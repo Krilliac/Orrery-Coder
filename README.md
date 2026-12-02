@@ -10,6 +10,7 @@ but their measured coding and autonomous-debugging success is limited.
 | --- | --- | ---: | --- | --- |
 | `dense-214m` | Dense transformer | 213,953,536 | `checkpoints/dense-214m` | `dense-214m-v1` |
 | `moe-1b` | Shared expert plus top-2 of 5 routed experts per block | 1,142,031,361 | `checkpoints/moe-1b` | `moe-1b-v1` |
+| `moe-3b` | Shared expert plus top-2 of 5 per block | 3,056,315,393 | `checkpoints/moe-3b` | `moe-3b-v1` |
 
 The checkpoints use the original 32,768-token tokenizer and a 2,048-token context window.
 The 1.142B MoE has 16 blocks and approximately 491.9M nominal active parameters per
@@ -180,3 +181,5 @@ generated programs; consult the verified source records and applicable upstream
 terms.
 
 Measured CPU and GPU resource use is documented in [HARDWARE.md](HARDWARE.md). The ongoing larger-model track has separate [data provenance](FOUNDATION_PROVENANCE.md).
+
+See the separate [3B model card](checkpoints/moe-3b/MODEL_CARD.md) for its training and release scope.

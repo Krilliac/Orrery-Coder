@@ -1,0 +1,81 @@
+{
+  "files": [
+    {
+      "bytes": 416905888,
+      "name": "adapted-00001-of-00004.safetensors",
+      "sha256": "21a7b55521627e0a7eb6a6c1a8fd22d4f218caed6acb40f9da1e3d2fdb4743a4"
+    },
+    {
+      "bytes": 415348392,
+      "name": "adapted-00002-of-00004.safetensors",
+      "sha256": "acfbaf654904649cc5c8395072cc8eb282bf6810b54ed59742fc6e7e0874fa7a"
+    },
+    {
+      "bytes": 415332896,
+      "name": "adapted-00003-of-00004.safetensors",
+      "sha256": "daef89b3772859e524847bdb85152c5d5f3c711ae40ad2a5729301cbb1a6d80e"
+    },
+    {
+      "bytes": 12598528,
+      "name": "adapted-00004-of-00004.safetensors",
+      "sha256": "cd02b4840ada44d13d8676a3dbccbcac1ceb631db25e50dc32bfb67215ab7ea6"
+    },
+    {
+      "bytes": 102255338,
+      "name": "frozen-00001-of-00011.safetensors",
+      "sha256": "7f760db36d72798fdc8da600a3e22291f91967a387b11ff033e6bf49af86fe3b"
+    },
+    {
+      "bytes": 1258291344,
+      "name": "frozen-00002-of-00011.safetensors",
+      "sha256": "9c7a96ca3e1afd8d063ebaf18a969e796c0be9dbe47ccb774b8570369f868fe9"
+    },
+    {
+      "bytes": 412139704,
+      "name": "frozen-00003-of-00011.safetensors",
+      "sha256": "135823600956702af9dfa11c5d5b49180c5a763ea2f7329bac43ec24172aa9ae"
+    },
+    {
+      "bytes": 412108672,
+      "name": "frozen-00004-of-00011.safetensors",
+      "sha256": "9c04a981ba3b959227d273e99f0e4928118ac2c36f613d7672332e81d7ecc786"
+    },
+    {
+      "bytes": 410542944,
+      "name": "frozen-00005-of-00011.safetensors",
+      "sha256": "8bc6e015be31f64c2c1efd11d9258c3c3467a299e05a94aec377264505acf8df"
+    },
+    {
+      "bytes": 412108672,
+      "name": "frozen-00006-of-00011.safetensors",
+      "sha256": "f7199b287905065d7b79752b4af7696c8473a19d2dae79ad8b8596978c9e7890"
+    },
+    {
+      "bytes": 412108664,
+      "name": "frozen-00007-of-00011.safetensors",
+      "sha256": "b15b1d334c4133868a17f07306805cbd92fbcf45cf402c01ecef2a45fde3e087"
+    },
+    {
+      "bytes": 410542896,
+      "name": "frozen-00008-of-00011.safetensors",
+      "sha256": "f6e84c520694a6872aad1773a71a77189df41ad9d4f6b1d71a0a0e1c14f93731"
+    },
+    {
+      "bytes": 412108632,
+      "name": "frozen-00009-of-00011.safetensors",
+      "sha256": "2c240ee4dea7697a1a3a6d2d04bb7d1d781414f16ff5fa5059caf83c33bd53e5"
+    },
+    {
+      "bytes": 412108624,
+      "name": "frozen-00010-of-00011.safetensors",
+      "sha256": "1a36bba29af2e06672fe53697261bd1336408a96ea7ce60c6ed32d8231167789"
+    },
+    {
+      "bytes": 198193888,
+      "name": "frozen-00011-of-00011.safetensors",
+      "sha256": "49de22ce51a1cc27b7faaa910f61df814c7f28ac9aeb9adf333dfc5126cb6bbd"
+    }
+  ],
+  "repo": "Krilliac/Orrery-Coder",
+  "tag": "moe-3b-v1"
+}
