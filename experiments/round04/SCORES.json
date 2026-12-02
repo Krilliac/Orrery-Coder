@@ -151,5 +151,46 @@
         "trace_summary_sha256": "a0650bacc0d74b1b56b5c1b336958476ab6cbcb7d6acf0c201c6b10e965a5301"
       }
     }
+  },
+  "filename_diagnosis": {
+    "timing": "post-selection",
+    "confirmation": {
+      "parent": {},
+      "candidate": {
+        "attempted": 9,
+        "requested_solution_py": 9,
+        "undeclared": 9
+      }
+    },
+    "renamed_control": {
+      "scope": "Post-selection supplied-history filename-only development control; the same code, tests, native serialization and greedy generation budget.",
+      "models": {
+        "parent": {
+          "tasks": 37,
+          "all_provider_passed": 5,
+          "original_provider_passes": 5,
+          "edit_proposed": 33,
+          "edit_correct_destination": 31,
+          "edit_still_solution_py": 0,
+          "cases_with_message_differences_beyond_filename": 0,
+          "original_only_provider_passes": 1,
+          "renamed_only_provider_passes": 1,
+          "receipt_sha256": "ebf2306e949cdabc14d039b88398dfdf6e1fba41094e5bdfd9f79d9086f37a10"
+        },
+        "candidate": {
+          "tasks": 37,
+          "all_provider_passed": 11,
+          "original_provider_passes": 14,
+          "edit_proposed": 37,
+          "edit_correct_destination": 35,
+          "edit_still_solution_py": 0,
+          "cases_with_message_differences_beyond_filename": 0,
+          "original_only_provider_passes": 5,
+          "renamed_only_provider_passes": 2,
+          "receipt_sha256": "f117225200754e7d5502aa6af15363201160b3a686de19c0ecef29d3678d6bf7"
+        }
+      },
+      "report_text": "In a separate post-selection control, only the declared filename and corresponding read path changed on the 37 mutation cases. With the read and failing-test history supplied, the parent passed 5/37 and the candidate passed 11/37, compared with 5/37 and 14/37 under the original filename. The candidate selected the correct renamed destination on 35/37 cases and used the old filename on 0. It could use a new path given a clear, short history. Identifying and retaining the right file in unfamiliar workspaces remains an open problem."
+    }
   }
 }

@@ -60,3 +60,9 @@ Both frozen models were scored on the same 37 mutation tasks. Within each model,
 | Read and failing test supplied | 5/37 | 14/37 |
 | Model gathers evidence | 3/37 | 15/37 |
 | Model also verifies and declares completion | 3/37 | 15/37 |
+
+## Filename diagnosis
+
+After checkpoint selection, the candidate requested nine edits across the ten fresh workspaces. Every edit targeted the undeclared filename `solution.py`, and the runtime rejected all nine. That filename is shared by the 400 mutation trajectories. The parent proposed zero edits on this suite.
+
+In a separate post-selection control, only the declared filename and corresponding read path changed on the 37 mutation cases. With the read and failing-test history supplied, the parent passed 5/37 and the candidate passed 11/37, compared with 5/37 and 14/37 under the original filename. The candidate selected the correct renamed destination on 35/37 cases and used the old filename on 0. It could use a new path given a clear, short history. Identifying and retaining the right file in unfamiliar workspaces remains an open problem.
