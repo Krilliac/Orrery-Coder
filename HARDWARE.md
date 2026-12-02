@@ -65,17 +65,21 @@ these process figures. A sufficient total-system RAM minimum was not measured.
 
 ## CPU-only inference
 
-Two bounded CPU-only profiles used native FP32 weights, 29 prompt + 12 generated
-tokens and at most two compute threads, with CUDA hidden.
+Four bounded CPU-only profiles used 29 prompt + 12 generated tokens with CUDA
+hidden. The 214M and 538M runs used at most two compute threads; the 1.142B and
+3.056B runs used one. Native weights remained FP32 except for the BF16 3.056B
+control. All parameters, including MoE lookup tables, resided on CPU.
 
 | CPU-only profile | Peak process working set | Peak process commit charge |
 | --- | ---: | ---: |
 | Released dense 214M | 1.54 GiB | 1.96 GiB |
 | Dense 538M control | 2.76 GiB | 3.19 GiB |
+| Released MoE 1.142B | 5.00 GiB | 5.39 GiB |
+| MoE 3.056B control | 6.46 GiB | 6.90 GiB |
 
-No CPU-only peak resource measurement is available here for the released 1.142B
-or 3.056B control. A separate CPU smoke test does not establish a peak or a RAM
-minimum. These short CPU requests do not measure near-full-context CPU usage or
+These are complete loading-plus-short-generation process peaks, rather than
+minimum RAM specifications. The larger profiles ran sequentially after fresh
+available-RAM checks. They do not measure near-full-context CPU usage or establish
 interactive throughput.
 
 ## Training is a different workload
