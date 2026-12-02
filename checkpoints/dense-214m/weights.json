@@ -1,0 +1,11 @@
+{
+  "repo": "Krilliac/Orrery-Coder",
+  "tag": "dense-214m-v1",
+  "files": [
+    {
+      "name": "model.safetensors",
+      "bytes": 855833488,
+      "sha256": "27c3d517539990a99c8a91be31ce58e3948217403483c4e02425ba29be0b099c"
+    }
+  ]
+}

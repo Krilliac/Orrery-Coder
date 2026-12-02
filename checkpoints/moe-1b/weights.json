@@ -1,0 +1,56 @@
+{
+  "repo": "Krilliac/Orrery-Coder",
+  "tag": "moe-1b-v1",
+  "files": [
+    {
+      "name": "model-00001-of-00010.safetensors",
+      "bytes": 136340196,
+      "sha256": "9f9497232267770b53aa4cc978b1fdaac27e05734435c9611457aceafcc89d66"
+    },
+    {
+      "name": "model-00002-of-00010.safetensors",
+      "bytes": 939524232,
+      "sha256": "2d5bae522e95987edc9d2b70d2b382dbbd28f41ce66ada01088b16d9a9b6622a"
+    },
+    {
+      "name": "model-00003-of-00010.safetensors",
+      "bytes": 438410784,
+      "sha256": "772bed2f5f3773b5b6ecda6c24ee713fcef05f88bfb95825bb6f1ae0b50485ce"
+    },
+    {
+      "name": "model-00004-of-00010.safetensors",
+      "bytes": 436272264,
+      "sha256": "569649a94979cfdb4b4b188154e2156bfbbea75f199a891d0e0d9ddd3b7f4ef8"
+    },
+    {
+      "name": "model-00005-of-00010.safetensors",
+      "bytes": 436272264,
+      "sha256": "ffe118588726ffc49231a74bfb624ad809431360014517e862e9c4c1944d3e29"
+    },
+    {
+      "name": "model-00006-of-00010.safetensors",
+      "bytes": 436272264,
+      "sha256": "5d1ad1db96995ecc607f528fd8a329e3f73c15976b634b0a598bdb39802f138c"
+    },
+    {
+      "name": "model-00007-of-00010.safetensors",
+      "bytes": 436272208,
+      "sha256": "151225844d30a0fd892f804d228b71ffbfd2663a825c5526e35e5abba29880ff"
+    },
+    {
+      "name": "model-00008-of-00010.safetensors",
+      "bytes": 436272208,
+      "sha256": "ab1fadd5cb57f28808b20c23e6b9f51110a0d80c86f71d9fc2e74e21d9699c09"
+    },
+    {
+      "name": "model-00009-of-00010.safetensors",
+      "bytes": 436272208,
+      "sha256": "dc7ef2bdc84b948aec746a62f09a4def66ed7d34f20e5c9e4ac46600b9a8ca7e"
+    },
+    {
+      "name": "model-00010-of-00010.safetensors",
+      "bytes": 436268016,
+      "sha256": "72fe92865e407d6e3acaedbdc48221daf4a4c300ba0cc94e7fb5df142763b1a5"
+    }
+  ]
+}

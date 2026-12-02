@@ -1,0 +1,144 @@
+"""Local chat with a packaged export: python chat.py dense-214m --prompt 'Hello'.
+
+Run without --prompt for interactive chat; /reset clears history and /quit exits.
+CPU is the default. --device cuda explicitly opts into GPU inference while the
+Engram lookup table remains in CPU memory. No training or network access occurs.
+"""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import re
+import sys
+
+
+def place_model(model, device):
+    """Move compute weights while keeping an existing CPU Engram table on CPU."""
+    if device.type == 'cpu':
+        return model.to(device)
+    inner = getattr(model, 'model', model)
+    engram = getattr(inner, 'engram', None)
+    table = getattr(engram, 'table', None)
+    keep_cpu = table is not None and table.weight.device.type == 'cpu'
+    if keep_cpu:
+        engram.table = None
+    try:
+        model.to(device)
+    finally:
+        if keep_cpu:
+            engram.table = table
+    return model
+
+
+def end_token_ids(model, tokenizer):
+    """Keep saved EOS IDs and the saved template's native turn-end marker."""
+    configured = getattr(model.generation_config, 'eos_token_id', None)
+    values = list(configured) if isinstance(configured, (list, tuple)) else [configured]
+    values.append(tokenizer.eos_token_id)
+    # This exact marker is part of the packaged native chat template, not a new
+    # vocabulary entry. An absent marker must never become the unknown-token ID.
+    if '<|im_end|>' in tokenizer.get_vocab():
+        values.append(tokenizer.convert_tokens_to_ids('<|im_end|>'))
+    result = list(dict.fromkeys(v for v in values if isinstance(v, int) and v >= 0))
+    if not result:
+        raise ValueError('The local export has no saved end-of-sequence token.')
+    return result
+
+
+def respond(model, tokenizer, messages, device, max_new_tokens):
+    """Generate greedily from the native saved template without truncation."""
+    import torch
+    if not tokenizer.chat_template:
+        raise ValueError('This local export has no saved chat template.')
+    tokens = tokenizer.apply_chat_template(messages, tokenize=True,
+        add_generation_prompt=True, return_tensors='pt', return_dict=True)
+    width = tokens['input_ids'].shape[-1]
+    limit = getattr(model.config, 'max_position_embeddings', None)
+    if not isinstance(limit, int) or limit <= 0:
+        raise ValueError('The local export has no valid context limit.')
+    if width + max_new_tokens > limit:
+        raise ValueError(f'Context limit: {width} prompt tokens + {max_new_tokens} output tokens '
+            f'exceeds {limit}. Shorten the prompt, lower --max-new-tokens, or use /reset.')
+    inputs = {key: value.to(device) for key, value in tokens.items()}
+    options = dict(max_new_tokens=max_new_tokens, do_sample=False, use_cache=True,
+        eos_token_id=end_token_ids(model, tokenizer))
+    if tokenizer.pad_token_id is not None:
+        options['pad_token_id'] = tokenizer.pad_token_id
+    model.eval()
+    with torch.inference_mode():
+        output = model.generate(**inputs, **options)
+    return tokenizer.decode(output[0, width:], skip_special_tokens=True).strip()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('checkpoint', help='Packaged checkpoint name, e.g. dense-214m or moe-1b')
+    parser.add_argument('--prompt', help='One prompt; omit for interactive chat')
+    parser.add_argument('--device', choices=('cpu', 'cuda'), default='cpu')
+    parser.add_argument('--max-new-tokens', type=int, default=192)
+    parser.add_argument('--threads', type=int, default=1, help='CPU Torch threads (default: 1)')
+    args = parser.parse_args(argv)
+    if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,63}', args.checkpoint):
+        parser.error('checkpoint must be a local lowercase name containing letters, digits or hyphens')
+    if not 1 <= args.max_new_tokens <= 1024 or not 1 <= args.threads <= 32:
+        parser.error('--max-new-tokens must be 1..1024 and --threads must be 1..32')
+    if args.prompt is not None and not args.prompt.strip():
+        parser.error('--prompt must not be empty')
+    local = Path(__file__).resolve().parent / 'checkpoints' / args.checkpoint
+    if not local.is_dir():
+        parser.error('unknown checkpoint: local checkpoint directory is missing')
+    try:
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+        torch.set_num_threads(args.threads)
+        device = torch.device(args.device)
+        if device.type == 'cuda' and not torch.cuda.is_available():
+            raise ValueError('CUDA is unavailable; use the default --device cpu.')
+        # Custom model definitions are bundled in this local checkout. These
+        # calls never resolve a Hub identifier or fetch remote model/code files.
+        tokenizer = AutoTokenizer.from_pretrained(local, local_files_only=True, trust_remote_code=True)
+        model = AutoModelForCausalLM.from_pretrained(local, local_files_only=True, trust_remote_code=True)
+        place_model(model, device)
+        model.tie_weights()
+    except ImportError:
+        print('Install Torch and Transformers in this Python environment first.', file=sys.stderr)
+        return 1
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f'Cannot load local checkpoint: {str(exc)[:400]}\n'
+            f'If weights are missing, run: python fetch_weights.py {args.checkpoint}', file=sys.stderr)
+        return 1
+    if args.prompt is not None:
+        try:
+            print(respond(model, tokenizer, [{'role':'user','content':args.prompt}], device, args.max_new_tokens))
+            return 0
+        except (ValueError, RuntimeError) as exc:
+            print(str(exc)[:500], file=sys.stderr)
+            return 1
+    history = []
+    print('Local chat. /reset clears context; /quit exits.')
+    while True:
+        try:
+            prompt = input('You> ')
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if prompt.strip() in ('/quit', '/exit'):
+            return 0
+        if prompt.strip() == '/reset':
+            history.clear()
+            print('Context cleared.')
+            continue
+        if not prompt.strip():
+            continue
+        proposed = history + [{'role':'user','content':prompt}]
+        try:
+            answer = respond(model, tokenizer, proposed, device, args.max_new_tokens)
+        except (ValueError, RuntimeError) as exc:
+            print(str(exc)[:500], file=sys.stderr)
+            continue
+        history = proposed + [{'role':'assistant','content':answer}]
+        print('Assistant> ' + answer)
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
