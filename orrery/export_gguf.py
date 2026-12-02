@@ -1,0 +1,927 @@
+"""Self-contained pure-Python GGUF v3 exporter for Orrery checkpoints.
+
+Maps trained Orrery Hugging Face directories (safetensors or PyTorch) directly into
+standard GGUF v3 files compatible with Sonder-Inference (`sonder-infer plan/serve/bench`)
+and mainline/PrismML `llama.cpp` (`llama-server`, `llama-quantize`):
+
+  - Dense pure-GQA stack (`num_experts == 1`) -> `general.architecture = "qwen3"`
+  - FlexOlmo MoE (`num_experts > 1`, shared + routed SwiGLU experts) -> `general.architecture = "glm4moe"`
+
+Both mappings reproduce PyTorch `OrreryForCausalLM` exactly in these respects (the one exception, the
+final logit softcap, follows the list):
+  - Half-split RoPE (`LLAMA_ROPE_TYPE_NEOX`), QK-RMSNorm applied BEFORE RoPE
+  - Pre-norm RMSNorm (`eps = rms_norm_eps`), SwiGLU (`silu(gate) * up`), tied or untied LM head
+  - Exact Softmax top-k MoE routing (`expert_gating_func = 1`, `expert_weights_norm = top_k > 1`,
+    `expert_weights_scale = 1.0`, zero `exp_probs_b.bias`, plus `shared_expert` sum)
+  - Exact folding of non-zero `loop_cond` (`gamma[0]`, `beta[0]`) into `token_embd.weight` when
+    `num_prelude_layers == 0` and `loop_lora_rank == 0` (unties `output.weight` automatically)
+
+Neither GGUF architecture carries a final logit softcap: export refuses a softcap > 0 unless
+`allow_softcap_drop` is set, in which case the exported logits differ from PyTorch.
+
+Fails closed on unsupported features (`use_engram=True`, `num_recursions > 1`, `"deltanet"`
+layers, `use_prelude_injection`, `use_mor_gating`, `use_value_residual`, or `logit_softcap > 0`
+unless `--allow-softcap-drop` is explicitly passed).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import struct
+import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from safetensors import safe_open
+
+GGUF_MAGIC = b"GGUF"
+GGUF_VERSION = 3
+GGUF_DEFAULT_ALIGNMENT = 32
+
+# GGUF metadata value types (gguf.h)
+GGUF_TYPE_UINT8 = 0
+GGUF_TYPE_INT8 = 1
+GGUF_TYPE_UINT16 = 2
+GGUF_TYPE_INT16 = 3
+GGUF_TYPE_UINT32 = 4
+GGUF_TYPE_INT32 = 5
+GGUF_TYPE_FLOAT32 = 6
+GGUF_TYPE_BOOL = 7
+GGUF_TYPE_STRING = 8
+GGUF_TYPE_ARRAY = 9
+GGUF_TYPE_UINT64 = 10
+GGUF_TYPE_INT64 = 11
+GGUF_TYPE_FLOAT64 = 12
+
+# GGML tensor quantization types (ggml.h)
+GGML_TYPE_F32 = 0
+GGML_TYPE_F16 = 1
+GGML_TYPE_BF16 = 30
+
+# llama_ftype (llama.h -> general.file_type)
+LLAMA_FTYPE_ALL_F32 = 0
+LLAMA_FTYPE_MOSTLY_F16 = 1
+LLAMA_FTYPE_MOSTLY_BF16 = 32
+
+# llama_token_type (llama-vocab.h)
+LLAMA_TOKEN_TYPE_NORMAL = 1
+LLAMA_TOKEN_TYPE_UNKNOWN = 2
+LLAMA_TOKEN_TYPE_CONTROL = 3
+LLAMA_TOKEN_TYPE_USER_DEFINED = 4
+LLAMA_TOKEN_TYPE_UNUSED = 5
+
+# llama_expert_gating_func_type (llama-hparams.h)
+LLAMA_EXPERT_GATING_SOFTMAX = 1
+
+# Emits no BOS: when ``tokenizer.ggml.add_bos_token`` is true llama.cpp prepends it while tokenizing the
+# rendered prompt, and when it is false the model was not given one by its HF tokenizer either.
+DEFAULT_CHAT_TEMPLATE = (
+    "{% for message in messages %}"
+    "{{ message['role'] + ': ' + message['content'] + '\\n' }}"
+    "{% endfor %}"
+    "{% if add_generation_prompt %}assistant: {% endif %}"
+)
+
+OUTTYPE_MAP = {
+    "f32": (GGML_TYPE_F32, LLAMA_FTYPE_ALL_F32),
+    "f16": (GGML_TYPE_F16, LLAMA_FTYPE_MOSTLY_F16),
+    "bf16": (GGML_TYPE_BF16, LLAMA_FTYPE_MOSTLY_BF16),
+}
+
+
+def _align_up(offset: int, alignment: int = GGUF_DEFAULT_ALIGNMENT) -> int:
+    rem = offset % alignment
+    return offset if rem == 0 else offset + (alignment - rem)
+
+
+def _pack_string(s: str) -> bytes:
+    raw = s.encode("utf-8")
+    return struct.pack("<Q", len(raw)) + raw
+
+
+def _tensor_to_ggml_bytes(tensor: torch.Tensor, ggml_type: int) -> bytes:
+    """Convert a PyTorch tensor into contiguous little-endian raw bytes for GGML."""
+    t = tensor.detach().cpu()
+    if ggml_type == GGML_TYPE_F32:
+        arr = t.to(torch.float32).contiguous().numpy().astype("<f4", copy=False)
+        return arr.tobytes()
+    if ggml_type == GGML_TYPE_F16:
+        arr = t.to(torch.float16).contiguous().numpy().astype("<f2", copy=False)
+        return arr.tobytes()
+    if ggml_type == GGML_TYPE_BF16:
+        # Pure-PyTorch bfloat16 bit view (zero external ml_dtypes dependency)
+        arr = t.to(torch.bfloat16).contiguous().view(torch.uint16).numpy().astype("<u2", copy=False)
+        return arr.tobytes()
+    raise ValueError(f"Unsupported output ggml_type={ggml_type}")
+
+
+_GGML_ITEM_BYTES = {
+    GGML_TYPE_F32: 4,
+    GGML_TYPE_F16: 2,
+    GGML_TYPE_BF16: 2,
+}
+
+
+@dataclass
+class _TensorRecord:
+    name: str
+    ggml_dims: tuple[int, ...]
+    ggml_type: int
+    nbytes: int
+    producer: Callable[[], bytes]
+    offset: int = 0
+
+
+class GGUFWriter:
+    """Minimal, spec-compliant streaming GGUF v3 binary writer (32-byte aligned)."""
+
+    def __init__(self, alignment: int = GGUF_DEFAULT_ALIGNMENT):
+        if alignment <= 0 or (alignment & (alignment - 1)) != 0:
+            raise ValueError(f"GGUF alignment must be a power of two, got {alignment}")
+        self.alignment = alignment
+        self._kv: list[tuple[str, int, bytes]] = []
+        self._tensors: list[_TensorRecord] = []
+
+    def add_uint32(self, key: str, value: int) -> None:
+        self._kv.append((key, GGUF_TYPE_UINT32, struct.pack("<I", int(value))))
+
+    def add_int32(self, key: str, value: int) -> None:
+        self._kv.append((key, GGUF_TYPE_INT32, struct.pack("<i", int(value))))
+
+    def add_float32(self, key: str, value: float) -> None:
+        self._kv.append((key, GGUF_TYPE_FLOAT32, struct.pack("<f", float(value))))
+
+    def add_bool(self, key: str, value: bool) -> None:
+        self._kv.append((key, GGUF_TYPE_BOOL, struct.pack("<B", 1 if value else 0)))
+
+    def add_string(self, key: str, value: str) -> None:
+        self._kv.append((key, GGUF_TYPE_STRING, _pack_string(value)))
+
+    def add_string_array(self, key: str, values: list[str]) -> None:
+        parts = [struct.pack("<IQ", GGUF_TYPE_STRING, len(values))]
+        parts.extend(_pack_string(v) for v in values)
+        self._kv.append((key, GGUF_TYPE_ARRAY, b"".join(parts)))
+
+    def add_int32_array(self, key: str, values: list[int]) -> None:
+        arr = np.asarray(values, dtype="<i4")
+        payload = struct.pack("<IQ", GGUF_TYPE_INT32, len(values)) + arr.tobytes()
+        self._kv.append((key, GGUF_TYPE_ARRAY, payload))
+
+    def add_tensor(self, name: str, tensor: torch.Tensor, ggml_type: int) -> None:
+        shape = tuple(int(d) for d in tensor.shape)
+        self.add_lazy_tensor(name, shape, ggml_type, lambda t=tensor, dt=ggml_type: _tensor_to_ggml_bytes(t, dt))
+
+    def add_lazy_tensor(
+        self,
+        name: str,
+        pytorch_shape: tuple[int, ...],
+        ggml_type: int,
+        producer: Callable[[], bytes],
+    ) -> None:
+        if len(pytorch_shape) == 0 or len(pytorch_shape) > 4:
+            raise ValueError(f"Tensor {name!r} has unsupported rank {len(pytorch_shape)}")
+        if ggml_type not in _GGML_ITEM_BYTES:
+            raise ValueError(f"Unsupported output ggml_type={ggml_type}")
+        # PyTorch C-contiguous shape (d_{k-1}, ..., d_0) maps to GGML ne = (d_0, ..., d_{k-1})
+        ggml_dims = tuple(int(d) for d in reversed(pytorch_shape))
+        numel = 1
+        for d in pytorch_shape:
+            numel *= int(d)
+        nbytes = numel * _GGML_ITEM_BYTES[ggml_type]
+        self._tensors.append(
+            _TensorRecord(name=name, ggml_dims=ggml_dims, ggml_type=ggml_type, nbytes=nbytes, producer=producer)
+        )
+
+    def write(self, path: Path) -> int:
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+        # Assign aligned offsets relative to the start of the tensor data section
+        cur_offset = 0
+        for rec in self._tensors:
+            cur_offset = _align_up(cur_offset, self.alignment)
+            rec.offset = cur_offset
+            cur_offset += rec.nbytes
+
+        tmp_path = path.with_suffix(path.suffix + ".tmp")
+        with tmp_path.open("wb") as f:
+            # 1. File header
+            f.write(GGUF_MAGIC)
+            f.write(struct.pack("<IQQ", GGUF_VERSION, len(self._tensors), len(self._kv)))
+
+            # 2. Metadata KV section
+            for key, vtype, payload in self._kv:
+                f.write(_pack_string(key))
+                f.write(struct.pack("<I", vtype))
+                f.write(payload)
+
+            # 3. Tensor info table
+            for rec in self._tensors:
+                f.write(_pack_string(rec.name))
+                f.write(struct.pack("<I", len(rec.ggml_dims)))
+                for d in rec.ggml_dims:
+                    f.write(struct.pack("<Q", d))
+                f.write(struct.pack("<IQ", rec.ggml_type, rec.offset))
+
+            # 4. Align to data section start
+            header_end = f.tell()
+            data_start = _align_up(header_end, self.alignment)
+            if data_start > header_end:
+                f.write(b"\x00" * (data_start - header_end))
+
+            # 5. Stream tensor payloads one by one (low peak RAM even at 9B scale)
+            for rec in self._tensors:
+                target_pos = data_start + rec.offset
+                pos = f.tell()
+                if target_pos > pos:
+                    f.write(b"\x00" * (target_pos - pos))
+                raw = rec.producer()
+                if len(raw) != rec.nbytes:
+                    raise RuntimeError(
+                        f"Tensor {rec.name!r} produced {len(raw)} bytes, expected {rec.nbytes}"
+                    )
+                f.write(raw)
+
+            total_bytes = f.tell()
+
+        tmp_path.replace(path)
+        return total_bytes
+
+
+class _CheckpointTensorStore:
+    """Lazy tensor reader supporting single/sharded safetensors and fallback .bin checkpoints."""
+
+    def __init__(self, ckpt_dir: Path):
+        self.ckpt_dir = ckpt_dir
+        self._handles: list[Any] = []
+        self._key_map: dict[str, tuple[Any, str]] = {}
+        self._pt_dict: dict[str, torch.Tensor] | None = None
+
+        index_path = ckpt_dir / "model.safetensors.index.json"
+        single_st = ckpt_dir / "model.safetensors"
+        single_bin = ckpt_dir / "pytorch_model.bin"
+
+        if index_path.is_file():
+            idx = json.loads(index_path.read_text(encoding="utf-8"))
+            weight_map: dict[str, str] = idx["weight_map"]
+            shard_handles: dict[str, Any] = {}
+            for raw_key, shard_name in weight_map.items():
+                if shard_name not in shard_handles:
+                    h = safe_open(str(ckpt_dir / shard_name), framework="pt", device="cpu")
+                    shard_handles[shard_name] = h
+                    self._handles.append(h)
+                clean = raw_key.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+                self._key_map[clean] = (shard_handles[shard_name], raw_key)
+        elif single_st.is_file():
+            h = safe_open(str(single_st), framework="pt", device="cpu")
+            self._handles.append(h)
+            for raw_key in h.keys():
+                clean = raw_key.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+                self._key_map[clean] = (h, raw_key)
+        elif single_bin.is_file():
+            raw_sd = torch.load(single_bin, map_location="cpu", weights_only=True)
+            self._pt_dict = {
+                k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v
+                for k, v in raw_sd.items()
+            }
+        else:
+            raise FileNotFoundError(
+                f"No model.safetensors, model.safetensors.index.json, or pytorch_model.bin found in {ckpt_dir}"
+            )
+
+    def __contains__(self, key: str) -> bool:
+        if self._pt_dict is not None:
+            return key in self._pt_dict
+        return key in self._key_map
+
+    def get(self, key: str) -> torch.Tensor:
+        if self._pt_dict is not None:
+            return self._pt_dict[key]
+        h, raw_key = self._key_map[key]
+        return h.get_tensor(raw_key)
+
+    def shape(self, key: str) -> tuple[int, ...]:
+        if self._pt_dict is not None:
+            return tuple(int(d) for d in self._pt_dict[key].shape)
+        h, raw_key = self._key_map[key]
+        return tuple(int(d) for d in h.get_slice(raw_key).get_shape())
+
+    def close(self) -> None:
+        self._handles.clear()
+        self._key_map.clear()
+        self._pt_dict = None
+
+
+def _post_processor_adds_bos(post_processor: Any, bos_token: str, bos_id: int) -> bool:
+    """True when a ``tokenizers`` post-processor block starts every single sequence with the BOS token.
+
+    Understands ``TemplateProcessing`` (what ``train_lm.build_or_load_tokenizer`` writes), also inside a
+    ``Sequence`` of post-processors. Pure function of the parsed JSON.
+    """
+    if not isinstance(post_processor, dict):
+        return False
+    kind = post_processor.get("type")
+    if kind == "Sequence":
+        return any(_post_processor_adds_bos(sub, bos_token, bos_id) for sub in post_processor.get("processors") or [])
+    if kind != "TemplateProcessing":
+        return False
+    single = post_processor.get("single") or []
+    first = single[0] if single and isinstance(single[0], dict) else {}
+    special = first.get("SpecialToken")
+    if not isinstance(special, dict):
+        return False
+    name = special.get("id")
+    if name == bos_token:
+        return True
+    mapped = (post_processor.get("special_tokens") or {}).get(name) or {}
+    return list(mapped.get("ids") or []) == [bos_id]
+
+
+def _load_tokenizer_payload(ckpt_dir: Path, vocab_size: int, cfg: dict[str, Any]) -> dict[str, Any]:
+    """Extract canonical GPT-2 ByteLevel BPE tokenizer metadata from tokenizer.json.
+
+    ``add_bos_token`` follows the tokenizer, so llama.cpp tokenizes a prompt the way the HF tokenizer
+    does: true when ``tokenizer.json``'s post-processor prepends BOS (every tokenizer built by
+    ``train_lm.build_or_load_tokenizer``), else ``tokenizer_config.json``'s ``add_bos_token`` when it is
+    a boolean, else false (older tokenizers with neither). With it true, a chat template that writes
+    BOS itself is refused, because llama.cpp would then add a second one.
+    """
+    tok_json_path = ckpt_dir / "tokenizer.json"
+    if not tok_json_path.is_file():
+        raise FileNotFoundError(f"Missing tokenizer.json in {ckpt_dir}; required for self-contained GGUF export.")
+    tok_data = json.loads(tok_json_path.read_text(encoding="utf-8"))
+    tok_cfg: dict[str, Any] = {}
+    tok_cfg_path = ckpt_dir / "tokenizer_config.json"
+    if tok_cfg_path.is_file():
+        tok_cfg = json.loads(tok_cfg_path.read_text(encoding="utf-8"))
+
+    model_block = tok_data.get("model") or {}
+    model_type = str(model_block.get("type", "")).upper()
+    if model_type != "BPE":
+        raise ValueError(f"Unsupported tokenizer model type {model_type!r}; expected 'BPE'.")
+
+    vocab: dict[str, int] = model_block.get("vocab") or {}
+    added_tokens: list[dict[str, Any]] = tok_data.get("added_tokens") or []
+
+    id_to_token: dict[int, str] = {int(tid): tok for tok, tid in vocab.items()}
+    special_ids: set[int] = set()
+    user_defined_ids: set[int] = set()
+    for entry in added_tokens:
+        tid = int(entry["id"])
+        id_to_token[tid] = str(entry["content"])
+        if entry.get("special"):
+            special_ids.add(tid)
+        else:
+            user_defined_ids.add(tid)
+
+    max_tok_id = max(id_to_token.keys(), default=-1)
+    effective_vocab = max(vocab_size, max_tok_id + 1)
+    if effective_vocab != vocab_size:
+        raise ValueError(
+            f"Tokenizer max id ({max_tok_id}) exceeds config.vocab_size ({vocab_size})."
+        )
+
+    def _resolve_special_id(name_key: str, cfg_key: str, default_str: str, fallback_id: int) -> int:
+        tok_str = tok_cfg.get(name_key)
+        if isinstance(tok_str, dict):
+            tok_str = tok_str.get("content")
+        if isinstance(tok_str, str) and tok_str in vocab:
+            return int(vocab[tok_str])
+        for entry in added_tokens:
+            if tok_str and entry.get("content") == tok_str:
+                return int(entry["id"])
+            if not tok_str and entry.get("content") == default_str:
+                return int(entry["id"])
+        if cfg.get(cfg_key) is not None:
+            return int(cfg[cfg_key])
+        return fallback_id
+
+    pad_id = _resolve_special_id("pad_token", "pad_token_id", "<pad>", 0)
+    bos_id = _resolve_special_id("bos_token", "bos_token_id", "<bos>", 1)
+    eos_id = _resolve_special_id("eos_token", "eos_token_id", "<eos>", 2)
+    unk_id = _resolve_special_id("unk_token", "unk_token_id", "<unk>", 3)
+
+    tokens: list[str] = []
+    token_types: list[int] = []
+    for tid in range(vocab_size):
+        if tid in id_to_token:
+            tokens.append(id_to_token[tid])
+            if tid == unk_id:
+                token_types.append(LLAMA_TOKEN_TYPE_UNKNOWN)
+            elif tid in special_ids or tid in (pad_id, bos_id, eos_id):
+                token_types.append(LLAMA_TOKEN_TYPE_CONTROL)
+            elif tid in user_defined_ids:
+                token_types.append(LLAMA_TOKEN_TYPE_USER_DEFINED)
+            else:
+                token_types.append(LLAMA_TOKEN_TYPE_NORMAL)
+        else:
+            tokens.append(f"<extra_unused_{tid}>")
+            token_types.append(LLAMA_TOKEN_TYPE_UNUSED)
+
+    raw_merges = model_block.get("merges") or []
+    merges: list[str] = []
+    for m in raw_merges:
+        if isinstance(m, (list, tuple)) and len(m) == 2:
+            merges.append(f"{m[0]} {m[1]}")
+        else:
+            merges.append(str(m))
+
+    chat_template = tok_cfg.get("chat_template") or DEFAULT_CHAT_TEMPLATE
+
+    bos_token = id_to_token.get(bos_id, "<bos>")
+    if _post_processor_adds_bos(tok_data.get("post_processor"), bos_token, bos_id):
+        add_bos_token = True
+    elif isinstance(tok_cfg.get("add_bos_token"), bool):
+        add_bos_token = bool(tok_cfg["add_bos_token"])
+    else:
+        add_bos_token = False
+    if add_bos_token and (bos_token in str(chat_template) or "bos_token" in str(chat_template)):
+        raise ValueError(
+            f"The chat template in {tok_cfg_path} writes the BOS token itself, but this tokenizer already adds "
+            f"BOS (tokenizer.ggml.add_bos_token = true), so llama.cpp would produce two. Remove BOS from the "
+            f"chat template."
+        )
+
+    return {
+        "tokens": tokens,
+        "token_types": token_types,
+        "merges": merges,
+        "bos_token_id": bos_id,
+        "eos_token_id": eos_id,
+        "pad_token_id": pad_id,
+        "unk_token_id": unk_id,
+        "add_bos_token": add_bos_token,
+        "add_eos_token": False,
+        "chat_template": str(chat_template),
+    }
+
+
+def find_llama_quantize(explicit_bin: Path | None = None) -> Path | None:
+    """Locate a local llama-quantize binary if installed."""
+    if explicit_bin is not None:
+        if not explicit_bin.is_file():
+            raise FileNotFoundError(f"--quantize-bin not found: {explicit_bin}")
+        return explicit_bin
+    on_path = shutil.which("llama-quantize")
+    if on_path:
+        return Path(on_path)
+    candidates = [
+        Path.home() / "AppData" / "Local" / "Programs" / "Ollama" / "lib" / "ollama" / "llama-quantize.exe",
+        Path("D:/ollama/runtimes/PrismML-Eng/llama.cpp/build/bin/Release/llama-quantize.exe"),
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _collect_layer_prefixes(cfg: dict[str, Any]) -> list[tuple[str, str]]:
+    """Return ordered (tensor_prefix, layer_type) across prelude, trunk, and coda."""
+    out: list[tuple[str, str]] = []
+    for i, lt in enumerate(cfg.get("prelude_layer_types") or []):
+        out.append((f"model.prelude.{i}", str(lt)))
+    for i, lt in enumerate(cfg.get("trunk_layer_types") or []):
+        out.append((f"model.trunk.{i}", str(lt)))
+    for i, lt in enumerate(cfg.get("coda_layer_types") or []):
+        out.append((f"model.coda.{i}", str(lt)))
+    return out
+
+
+def export_orrery_to_gguf(
+    ckpt_dir: Path,
+    out_path: Path,
+    *,
+    outtype: str = "bf16",
+    model_name: str | None = None,
+    allow_softcap_drop: bool = False,
+    quantize: str | None = None,
+    quantize_bin: Path | None = None,
+    keep_unquantized: bool = False,
+) -> dict[str, Any]:
+    """Export an Orrery HF checkpoint directory to a GGUF v3 file.
+
+    Returns a structured dictionary with architecture, tensor counts, file size,
+    and optional quantization artifact details.
+    """
+    ckpt_dir = Path(ckpt_dir)
+    out_path = Path(out_path)
+    outtype_key = outtype.lower()
+    if outtype_key not in OUTTYPE_MAP:
+        raise ValueError(f"outtype must be one of {sorted(OUTTYPE_MAP)}, got {outtype!r}")
+    weight_ggml_type, file_type_id = OUTTYPE_MAP[outtype_key]
+
+    cfg_path = ckpt_dir / "config.json"
+    if not cfg_path.is_file():
+        raise FileNotFoundError(f"Missing config.json in {ckpt_dir}")
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if cfg.get("model_type") != "orrery":
+        raise ValueError(f"Expected model_type='orrery', got {cfg.get('model_type')!r}")
+
+    # Fail-closed compatibility validation
+    if cfg.get("use_engram", False):
+        raise ValueError(
+            "Cannot export Orrery checkpoint with use_engram=True to stock llama.cpp GGUF "
+            "(hashed Engram conditional memory has no llama.cpp op). "
+            "Use an Engram-free GGUF-native preset (`1b-gguf-core` or `1b-gguf`) and let "
+            "Sonder-Inference handle Host-RAM MoE offloading via `--n-cpu-moe`."
+        )
+    if int(cfg.get("num_recursions", 1)) != 1:
+        raise ValueError(
+            f"Cannot export recursive checkpoint (num_recursions={cfg.get('num_recursions')}) to GGUF; "
+            "requires num_recursions == 1."
+        )
+    for flag in ("use_prelude_injection", "use_mor_gating", "use_value_residual"):
+        if cfg.get(flag, False):
+            raise ValueError(f"Cannot export checkpoint with {flag}=True to standard GGUF.")
+
+    softcap = float(cfg.get("logit_softcap", 0.0))
+    if softcap > 0.0 and not allow_softcap_drop:
+        raise ValueError(
+            f"Checkpoint has logit_softcap={softcap}, which `qwen3`/`glm4moe` in llama.cpp do not apply. "
+            "Train with a GGUF-native preset (`1b-gguf-core`, `1b-gguf`, `tiny-gguf`, or `--logit-softcap 0.0`) "
+            "for exact logit parity, or pass `--allow-softcap-drop` to export without softcap."
+        )
+
+    layers = _collect_layer_prefixes(cfg)
+    if not layers:
+        raise ValueError("Checkpoint has 0 transformer blocks.")
+    bad_mixers = sorted({lt for _, lt in layers if lt != "gqa"})
+    if bad_mixers:
+        raise ValueError(
+            f"Unsupported layer mixer(s) for GGUF export: {bad_mixers}. "
+            "Currently supported: pure GQA layers (`gqa`) for exact `qwen3`/`glm4moe` export."
+        )
+
+    vocab_size = int(cfg["vocab_size"])
+    hidden_size = int(cfg["hidden_size"])
+    intermediate_size = int(cfg["intermediate_size"])
+    num_heads = int(cfg["num_attention_heads"])
+    num_kv_heads = int(cfg["num_key_value_heads"])
+    head_dim = int(cfg.get("head_dim") or (hidden_size // num_heads))
+    max_pos = int(cfg.get("max_position_embeddings", 2048))
+    rope_theta = float(cfg.get("rope_theta", 10000.0))
+    rms_eps = float(cfg.get("rms_norm_eps", 1e-6))
+    num_experts = int(cfg.get("num_experts", 1))
+    num_experts_per_tok = int(cfg.get("num_experts_per_tok", 1))
+    shared_ff = int(cfg.get("shared_expert_intermediate_size") or intermediate_size)
+    tie_word_embeddings = bool(cfg.get("tie_word_embeddings", True))
+
+    is_moe = num_experts > 1
+    if is_moe:
+        if shared_ff % intermediate_size != 0:
+            raise ValueError(
+                f"glm4moe GGUF requires shared_expert_intermediate_size ({shared_ff}) to be a multiple "
+                f"of intermediate_size ({intermediate_size})."
+            )
+        n_expert_shared = shared_ff // intermediate_size
+        arch = "glm4moe"
+    else:
+        n_expert_shared = 0
+        arch = "qwen3"
+
+    tok_payload = _load_tokenizer_payload(ckpt_dir, vocab_size=vocab_size, cfg=cfg)
+    store = _CheckpointTensorStore(ckpt_dir)
+
+    try:
+        # Check whether loop_cond exists and is non-zero; fold exactly into token_embd if possible
+        loop_cond_folded = False
+        embed_w = store.get("model.embed_tokens.weight")
+        if not tie_word_embeddings:
+            if "lm_head.weight" not in store:
+                raise ValueError(
+                    "Checkpoint has tie_word_embeddings=False but is missing 'lm_head.weight'; "
+                    "refusing to silently tie output.weight to token_embd.weight."
+                )
+            lm_head_w = store.get("lm_head.weight")
+        else:
+            lm_head_w = None
+
+        if "model.loop_cond.gamma" in store or "model.loop_cond.beta" in store:
+            gamma0 = store.get("model.loop_cond.gamma")[0].float() if "model.loop_cond.gamma" in store else None
+            beta0 = store.get("model.loop_cond.beta")[0].float() if "model.loop_cond.beta" in store else None
+            lora_b = store.get("model.loop_cond.lora_b")[0].float() if "model.loop_cond.lora_b" in store else None
+
+            gamma_nonzero = gamma0 is not None and float(gamma0.abs().max().item()) > 0.0
+            beta_nonzero = beta0 is not None and float(beta0.abs().max().item()) > 0.0
+            lora_nonzero = lora_b is not None and float(lora_b.abs().max().item()) > 0.0
+
+            if lora_nonzero:
+                raise ValueError(
+                    "Checkpoint has non-zero loop_cond.lora_b weights, which cannot be represented in standard GGUF."
+                )
+            if gamma_nonzero or beta_nonzero:
+                if int(cfg.get("num_prelude_layers", 0)) > 0:
+                    raise ValueError(
+                        "Cannot fold non-zero loop_cond into token_embd when num_prelude_layers > 0."
+                    )
+                # Preserve exact untied lm_head from the original embedding before folding affine loop_cond
+                if lm_head_w is None:
+                    lm_head_w = embed_w.clone()
+                folded = embed_w.float()
+                if gamma0 is not None:
+                    folded = folded * (1.0 + gamma0.unsqueeze(0))
+                if beta0 is not None:
+                    folded = folded + beta0.unsqueeze(0)
+                # Keep folded result in FP32 so _tensor_to_ggml_bytes casts once to weight_ggml_type
+                embed_w = folded
+                loop_cond_folded = True
+
+        writer = GGUFWriter(alignment=GGUF_DEFAULT_ALIGNMENT)
+
+        # --- General metadata ---
+        resolved_name = model_name or ckpt_dir.name
+        writer.add_string("general.architecture", arch)
+        writer.add_string("general.type", "model")
+        writer.add_string("general.name", resolved_name)
+        writer.add_string("general.basename", "Orrery")
+        writer.add_uint32("general.file_type", file_type_id)
+        writer.add_uint32("general.quantization_version", 2)
+        writer.add_uint32("general.alignment", GGUF_DEFAULT_ALIGNMENT)
+        writer.add_string("orrery.model_type", "orrery")
+        writer.add_bool("orrery.loop_cond_folded", loop_cond_folded)
+
+        # --- Architecture hyperparameters ---
+        writer.add_uint32(f"{arch}.context_length", max_pos)
+        writer.add_uint32(f"{arch}.embedding_length", hidden_size)
+        writer.add_uint32(f"{arch}.block_count", len(layers))
+        writer.add_uint32(f"{arch}.feed_forward_length", intermediate_size)
+        writer.add_uint32(f"{arch}.attention.head_count", num_heads)
+        writer.add_uint32(f"{arch}.attention.head_count_kv", num_kv_heads)
+        writer.add_uint32(f"{arch}.attention.key_length", head_dim)
+        writer.add_uint32(f"{arch}.attention.value_length", head_dim)
+        writer.add_float32(f"{arch}.attention.layer_norm_rms_epsilon", rms_eps)
+        writer.add_float32(f"{arch}.rope.freq_base", rope_theta)
+        writer.add_uint32(f"{arch}.rope.dimension_count", head_dim)
+        writer.add_uint32(f"{arch}.vocab_size", vocab_size)
+
+        if is_moe:
+            writer.add_uint32(f"{arch}.expert_count", num_experts)
+            writer.add_uint32(f"{arch}.expert_used_count", num_experts_per_tok)
+            writer.add_uint32(f"{arch}.expert_feed_forward_length", intermediate_size)
+            writer.add_uint32(f"{arch}.expert_shared_count", n_expert_shared)
+            writer.add_uint32(f"{arch}.leading_dense_block_count", 0)
+            writer.add_bool(f"{arch}.expert_weights_norm", num_experts_per_tok > 1)
+            writer.add_float32(f"{arch}.expert_weights_scale", 1.0)
+            writer.add_uint32(f"{arch}.expert_gating_func", LLAMA_EXPERT_GATING_SOFTMAX)
+            writer.add_uint32(f"{arch}.nextn_predict_layers", 0)
+
+        # --- Tokenizer metadata (canonical GPT-2 ByteLevel BPE) ---
+        writer.add_string("tokenizer.ggml.model", "gpt2")
+        writer.add_string("tokenizer.ggml.pre", "gpt-2")
+        writer.add_string_array("tokenizer.ggml.tokens", tok_payload["tokens"])
+        writer.add_int32_array("tokenizer.ggml.token_type", tok_payload["token_types"])
+        writer.add_string_array("tokenizer.ggml.merges", tok_payload["merges"])
+        writer.add_uint32("tokenizer.ggml.bos_token_id", tok_payload["bos_token_id"])
+        writer.add_uint32("tokenizer.ggml.eos_token_id", tok_payload["eos_token_id"])
+        writer.add_uint32("tokenizer.ggml.unknown_token_id", tok_payload["unk_token_id"])
+        writer.add_uint32("tokenizer.ggml.padding_token_id", tok_payload["pad_token_id"])
+        writer.add_bool("tokenizer.ggml.add_bos_token", tok_payload["add_bos_token"])
+        writer.add_bool("tokenizer.ggml.add_eos_token", tok_payload["add_eos_token"])
+        writer.add_string("tokenizer.chat_template", tok_payload["chat_template"])
+
+        # --- Tensors (streamed lazily so peak RAM stays small even for 9B models) ---
+        # Always keep 1D norms/biases and MoE router gates in F32 for llama.cpp kernel precision
+        def _add_store_tensor(gguf_name: str, store_key: str, ggml_type: int) -> None:
+            writer.add_lazy_tensor(
+                gguf_name,
+                store.shape(store_key),
+                ggml_type,
+                lambda k=store_key, dt=ggml_type: _tensor_to_ggml_bytes(store.get(k), dt),
+            )
+
+        def _add_stacked_experts(gguf_name: str, keys: list[str], ggml_type: int) -> None:
+            first_shape = store.shape(keys[0])
+            stacked_shape = (len(keys),) + first_shape
+
+            def _produce(ks: list[str] = keys, dt: int = ggml_type) -> bytes:
+                # Stream expert-by-expert into contiguous stacked bytes without holding full 3D copy
+                return b"".join(_tensor_to_ggml_bytes(store.get(k), dt) for k in ks)
+
+            writer.add_lazy_tensor(gguf_name, stacked_shape, ggml_type, _produce)
+
+        writer.add_tensor("token_embd.weight", embed_w, weight_ggml_type)
+        _add_store_tensor("output_norm.weight", "model.norm.weight", GGML_TYPE_F32)
+        if lm_head_w is not None:
+            writer.add_tensor("output.weight", lm_head_w, weight_ggml_type)
+
+        for il, (prefix, _) in enumerate(layers):
+            _add_store_tensor(f"blk.{il}.attn_norm.weight", f"{prefix}.attn_norm.weight", GGML_TYPE_F32)
+            _add_store_tensor(f"blk.{il}.attn_q.weight", f"{prefix}.mixer.q_proj.weight", weight_ggml_type)
+            _add_store_tensor(f"blk.{il}.attn_k.weight", f"{prefix}.mixer.k_proj.weight", weight_ggml_type)
+            _add_store_tensor(f"blk.{il}.attn_v.weight", f"{prefix}.mixer.v_proj.weight", weight_ggml_type)
+            _add_store_tensor(f"blk.{il}.attn_output.weight", f"{prefix}.mixer.o_proj.weight", weight_ggml_type)
+            _add_store_tensor(f"blk.{il}.attn_q_norm.weight", f"{prefix}.mixer.q_norm.weight", GGML_TYPE_F32)
+            _add_store_tensor(f"blk.{il}.attn_k_norm.weight", f"{prefix}.mixer.k_norm.weight", GGML_TYPE_F32)
+
+            if not is_moe:
+                _add_store_tensor(f"blk.{il}.ffn_norm.weight", f"{prefix}.ffn_norm.weight", GGML_TYPE_F32)
+                _add_store_tensor(f"blk.{il}.ffn_gate.weight", f"{prefix}.ffn.ffn.gate_proj.weight", weight_ggml_type)
+                _add_store_tensor(f"blk.{il}.ffn_up.weight", f"{prefix}.ffn.ffn.up_proj.weight", weight_ggml_type)
+                _add_store_tensor(f"blk.{il}.ffn_down.weight", f"{prefix}.ffn.ffn.down_proj.weight", weight_ggml_type)
+            else:
+                _add_store_tensor(f"blk.{il}.post_attention_norm.weight", f"{prefix}.ffn_norm.weight", GGML_TYPE_F32)
+                _add_store_tensor(f"blk.{il}.ffn_gate_inp.weight", f"{prefix}.ffn.router.weight", GGML_TYPE_F32)
+                # glm4moe requires blk.{il}.exp_probs_b.bias; all zeros preserves exact Softmax routing
+                writer.add_lazy_tensor(
+                    f"blk.{il}.exp_probs_b.bias",
+                    (num_experts,),
+                    GGML_TYPE_F32,
+                    lambda n=num_experts: bytes(4 * n),
+                )
+                _add_stacked_experts(
+                    f"blk.{il}.ffn_gate_exps.weight",
+                    [f"{prefix}.ffn.experts.{e}.gate_proj.weight" for e in range(num_experts)],
+                    weight_ggml_type,
+                )
+                _add_stacked_experts(
+                    f"blk.{il}.ffn_up_exps.weight",
+                    [f"{prefix}.ffn.experts.{e}.up_proj.weight" for e in range(num_experts)],
+                    weight_ggml_type,
+                )
+                _add_stacked_experts(
+                    f"blk.{il}.ffn_down_exps.weight",
+                    [f"{prefix}.ffn.experts.{e}.down_proj.weight" for e in range(num_experts)],
+                    weight_ggml_type,
+                )
+                _add_store_tensor(
+                    f"blk.{il}.ffn_gate_shexp.weight",
+                    f"{prefix}.ffn.shared_expert.gate_proj.weight",
+                    weight_ggml_type,
+                )
+                _add_store_tensor(
+                    f"blk.{il}.ffn_up_shexp.weight",
+                    f"{prefix}.ffn.shared_expert.up_proj.weight",
+                    weight_ggml_type,
+                )
+                _add_store_tensor(
+                    f"blk.{il}.ffn_down_shexp.weight",
+                    f"{prefix}.ffn.shared_expert.down_proj.weight",
+                    weight_ggml_type,
+                )
+
+        if quantize:
+            base_gguf = out_path.with_name(f"{out_path.stem}.{outtype_key}.tmp.gguf")
+        else:
+            base_gguf = out_path
+
+        base_bytes = writer.write(base_gguf)
+        result: dict[str, Any] = {
+            "output_path": str(out_path.resolve()),
+            "architecture": arch,
+            "outtype": outtype_key,
+            "num_layers": len(layers),
+            "num_experts": num_experts,
+            "num_experts_per_tok": num_experts_per_tok if is_moe else 0,
+            "tensor_count": len(writer._tensors),
+            "kv_count": len(writer._kv),
+            "tied_output": lm_head_w is None,
+            "loop_cond_folded": loop_cond_folded,
+            "softcap_dropped": softcap > 0.0,
+            "file_size_bytes": base_bytes,
+            "file_size_mb": round(base_bytes / (1024 ** 2), 2),
+        }
+
+        if quantize:
+            qbin = find_llama_quantize(quantize_bin)
+            if qbin is None:
+                if not keep_unquantized and base_gguf.exists():
+                    base_gguf.unlink()
+                raise FileNotFoundError(
+                    "llama-quantize binary not found. Pass --quantize-bin PATH or export without --quantize."
+                )
+            proc = subprocess.run(
+                [str(qbin), str(base_gguf), str(out_path), quantize],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                if not keep_unquantized and base_gguf.exists():
+                    base_gguf.unlink()
+                raise RuntimeError(
+                    f"llama-quantize failed (exit {proc.returncode}):\n{proc.stderr or proc.stdout}"
+                )
+            q_bytes = out_path.stat().st_size
+            result["quantize"] = quantize
+            result["quantize_bin"] = str(qbin)
+            result["unquantized_size_bytes"] = base_bytes
+            result["file_size_bytes"] = q_bytes
+            result["file_size_mb"] = round(q_bytes / (1024 ** 2), 2)
+            result["compression_ratio"] = round(base_bytes / max(1, q_bytes), 2)
+            if not keep_unquantized and base_gguf.exists():
+                base_gguf.unlink()
+            else:
+                result["unquantized_path"] = str(base_gguf.resolve())
+
+        return result
+    finally:
+        store.close()
+
+
+def read_gguf_header(path: Path) -> dict[str, Any]:
+    """Minimal pure-Python GGUF v2/v3 header parser for verification & unit tests."""
+    scalar_fmts: dict[int, tuple[str, int]] = {
+        GGUF_TYPE_UINT8: ("<B", 1),
+        GGUF_TYPE_INT8: ("<b", 1),
+        GGUF_TYPE_UINT16: ("<H", 2),
+        GGUF_TYPE_INT16: ("<h", 2),
+        GGUF_TYPE_UINT32: ("<I", 4),
+        GGUF_TYPE_INT32: ("<i", 4),
+        GGUF_TYPE_FLOAT32: ("<f", 4),
+        GGUF_TYPE_BOOL: ("<B", 1),
+        GGUF_TYPE_UINT64: ("<Q", 8),
+        GGUF_TYPE_INT64: ("<q", 8),
+        GGUF_TYPE_FLOAT64: ("<d", 8),
+    }
+
+    with Path(path).open("rb") as f:
+        magic = f.read(4)
+        if magic != GGUF_MAGIC:
+            raise ValueError(f"Not a GGUF file (magic={magic!r})")
+        version, n_tensors, n_kv = struct.unpack("<IQQ", f.read(20))
+
+        def read_str() -> str:
+            (n,) = struct.unpack("<Q", f.read(8))
+            return f.read(n).decode("utf-8")
+
+        def read_scalar(vt: int) -> Any:
+            fmt, sz = scalar_fmts[vt]
+            val = struct.unpack(fmt, f.read(sz))[0]
+            return bool(val) if vt == GGUF_TYPE_BOOL else val
+
+        kv: dict[str, Any] = {}
+        for _ in range(n_kv):
+            key = read_str()
+            (vt,) = struct.unpack("<I", f.read(4))
+            if vt == GGUF_TYPE_STRING:
+                kv[key] = read_str()
+            elif vt == GGUF_TYPE_ARRAY:
+                item_vt, count = struct.unpack("<IQ", f.read(12))
+                if item_vt == GGUF_TYPE_STRING:
+                    kv[key] = [read_str() for _ in range(count)]
+                else:
+                    kv[key] = [read_scalar(item_vt) for _ in range(count)]
+            else:
+                kv[key] = read_scalar(vt)
+
+        tensors: dict[str, dict[str, Any]] = {}
+        for _ in range(n_tensors):
+            name = read_str()
+            (n_dims,) = struct.unpack("<I", f.read(4))
+            dims = list(struct.unpack(f"<{n_dims}Q", f.read(8 * n_dims)))
+            ggml_type, offset = struct.unpack("<IQ", f.read(12))
+            tensors[name] = {"dims": dims, "type": ggml_type, "offset": offset}
+
+        alignment = int(kv.get("general.alignment", GGUF_DEFAULT_ALIGNMENT))
+        data_offset = _align_up(f.tell(), alignment)
+
+    return {
+        "version": version,
+        "tensor_count": n_tensors,
+        "kv_count": n_kv,
+        "data_offset": data_offset,
+        "metadata": kv,
+        "tensors": tensors,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ckpt", type=Path, required=True, help="Input Orrery HF checkpoint directory")
+    parser.add_argument("--out", type=Path, required=True, help="Output .gguf file path")
+    parser.add_argument("--outtype", choices=["f32", "f16", "bf16"], default="bf16", help="Unquantized tensor dtype")
+    parser.add_argument("--name", type=str, default=None, help="Optional general.name metadata override")
+    parser.add_argument(
+        "--allow-softcap-drop",
+        action="store_true",
+        help="Allow exporting checkpoints trained with logit_softcap > 0 (drops softcap in llama.cpp)",
+    )
+    parser.add_argument(
+        "--quantize",
+        type=str,
+        default=None,
+        help="Optional llama-quantize target (e.g. Q8_0, Q4_K_M, TQ1_0, TQ2_0, NVFP4)",
+    )
+    parser.add_argument("--quantize-bin", type=Path, default=None, help="Explicit path to llama-quantize executable")
+    parser.add_argument("--keep-unquantized", action="store_true", help="Keep intermediate unquantized GGUF")
+    args = parser.parse_args()
+
+    info = export_orrery_to_gguf(
+        args.ckpt,
+        args.out,
+        outtype=args.outtype,
+        model_name=args.name,
+        allow_softcap_drop=args.allow_softcap_drop,
+        quantize=args.quantize,
+        quantize_bin=args.quantize_bin,
+        keep_unquantized=args.keep_unquantized,
+    )
+    print(json.dumps(info, indent=2))
+
+
+if __name__ == "__main__":
+    main()
