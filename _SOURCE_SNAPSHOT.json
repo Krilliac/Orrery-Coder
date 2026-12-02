@@ -1,0 +1,88 @@
+{
+  "source_alias": "claude-frozen-experiment-launchers",
+  "original_commit": null,
+  "original_ref": null,
+  "disposition": "historical-research-or-experiment-source",
+  "note": "Authored technical material, not private conversations; reported measurements not rerun in this archive lane.",
+  "original_files": [
+    {
+      "path": "experiments/chain_e1_e23.sh",
+      "sha256": "3c87aa38d3affde0ed2180d60d02f55504284077e1781bf9a910910d9582bde1",
+      "bytes": 1824,
+      "git_blob": "d9f434884a4bc5cd5e7930b1a7922ee25f7185f4",
+      "original_relative_path": "experiments/chain_e1_e23.sh"
+    },
+    {
+      "path": "experiments/chain_e4.sh",
+      "sha256": "dd70f90b2052ef284a7372cbcd25d29b14980a3d121631e84007f7f0e38e4fa2",
+      "bytes": 1103,
+      "git_blob": "ed02701ac6f49338c11ee43120822c9cf46ace44",
+      "original_relative_path": "experiments/chain_e4.sh"
+    },
+    {
+      "path": "experiments/chain_muon1e3.sh",
+      "sha256": "ef04ccf5e3d263d8d9d1df8cab68cbfad227d73b6cdd657b4b3e8c178ef0761f",
+      "bytes": 830,
+      "git_blob": "90c0c15f3b1f4df72121cdb13600f84fb8df38fd",
+      "original_relative_path": "experiments/chain_muon1e3.sh"
+    },
+    {
+      "path": "experiments/e0_queue.sh",
+      "sha256": "37655e6b60784b10ab2fded0413b302d9dd3ba7d08da83b1fb988bcbe2d43754",
+      "bytes": 570,
+      "git_blob": "6179ddb57376eb8cbc433adcedab4e1729572847",
+      "original_relative_path": "experiments/e0_queue.sh"
+    },
+    {
+      "path": "experiments/e1_queue.sh",
+      "sha256": "f16b407f75e3185646c498bde5c2de57177af15f0f0b513080ae4670a9390b75",
+      "bytes": 789,
+      "git_blob": "c66b6707a04bfd06f987a22981f21b084907375e",
+      "original_relative_path": "experiments/e1_queue.sh"
+    },
+    {
+      "path": "experiments/e23_queue.sh",
+      "sha256": "1cedce9dbb68e02bf03a77a72c68015121a2ec65dd56782c7825c64e4ee1d394",
+      "bytes": 1172,
+      "git_blob": "72be50503419e2e62d8b9d20ef50c3d6d9f78372",
+      "original_relative_path": "experiments/e23_queue.sh"
+    },
+    {
+      "path": "experiments/e4_queue.sh",
+      "sha256": "8c0c752fba5594a3909e99042dd26bfece0022093f40b59fb250f90420768a1d",
+      "bytes": 1135,
+      "git_blob": "83ee4ac13482bbb8f008e431002482964c077125",
+      "original_relative_path": "experiments/e4_queue.sh"
+    },
+    {
+      "path": "experiments/run_arm.sh",
+      "sha256": "0d031009efa7524d4fc2c6ee9994f85fef246565a7f9c8a936b05b13a0e78daf",
+      "bytes": 1027,
+      "git_blob": "73fa5dcd4b6142642f2875a6815011039f77f27c",
+      "original_relative_path": "experiments/run_arm.sh"
+    },
+    {
+      "path": "experiments/run_arm2.sh",
+      "sha256": "ece53d80d920e8afd847ee31685b5aef9e013fa7714ac3297172e3d1cd7f84f9",
+      "bytes": 1040,
+      "git_blob": "737e8786850509e7fb012d730b06f9c1f8a47d5f",
+      "original_relative_path": "experiments/run_arm2.sh"
+    },
+    {
+      "path": "experiments/run_arm3.sh",
+      "sha256": "9dc3dc0c395d5e4acc129d915e94e1f90d700933aff2eeb14171cb2e27accd22",
+      "bytes": 1057,
+      "git_blob": "8d01b84ee4c534fcd9f6159664ded6993f7f2892",
+      "original_relative_path": "experiments/run_arm3.sh"
+    },
+    {
+      "path": "experiments/supervise.sh",
+      "sha256": "2c4ce60919a34d8b529d8266c55c62e0571b16b8f28e6d6c0d4ab509a01fe81e",
+      "bytes": 4197,
+      "git_blob": "f6ce4bdc0027515977af9ecb8158bdc60c38e40c",
+      "original_relative_path": "experiments/supervise.sh"
+    }
+  ],
+  "source_only": true,
+  "historical_claims_revalidated": false
+}
