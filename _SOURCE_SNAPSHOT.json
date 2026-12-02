@@ -1,17 +1,15 @@
 {
   "source_alias": "index",
-  "original_commit": null,
-  "original_ref": null,
   "disposition": "archive-catalog",
-  "note": "Machine-readable provenance aliases and relative source paths only.",
+  "note": "Complete source catalog including exact performance patch artifacts.",
   "source_only": true,
   "original_files": [
     {
       "path": "ARCHIVE_INDEX.json",
-      "sha256": "cf8e1099fdc0b42c1b5495ab3c05508669899e501108a027ba3910a7f0720e85",
-      "bytes": 436947,
-      "git_blob": "d7959fe2b13dfd16bc5a43db09461fc8d82b87b6",
-      "original_relative_path": "generated archive index"
+      "sha256": "a1e7748c81a38aaf646f8cb2bd631fbe3782e759ebfe412db11b9143acdd4f9e",
+      "bytes": 441824,
+      "git_blob": "f7b418b4b489fcfca8a1239c210e1ff268be7d35",
+      "original_relative_path": "generated complete archive index"
     },
     {
       "path": "README.md",
