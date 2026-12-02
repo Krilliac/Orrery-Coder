@@ -11,16 +11,16 @@ but their measured coding and autonomous-debugging success is limited.
 | `dense-214m` | Dense transformer | 213,953,536 | `checkpoints/dense-214m` | `dense-214m-v1` |
 | `moe-1b` | Shared expert plus top-2 of 5 routed experts per block | 1,142,031,361 | `checkpoints/moe-1b` | `moe-1b-v1` |
 
-Both use the original 32,768-token tokenizer and a 2,048-token context window.
-The MoE has 16 blocks and approximately 491.9M nominal active parameters per
+The checkpoints use the original 32,768-token tokenizer and a 2,048-token context window.
+The 1.142B MoE has 16 blocks and approximately 491.9M nominal active parameters per
 token. That is parameter accounting, not a measured memory or FLOP requirement:
 all stored weights still need storage. Its 234.9M-parameter host lookup table
 remained frozen, with an untrained value projection, in this release.
 
-These are the previously released 214M dense and 1.142B MoE checkpoints. Ongoing
-training experiments and proposed larger sizes are not included in these two
-release tags. A new checkpoint requires its own pinned assets and measurements;
-the results below must not be transferred to a different checkpoint.
+The 214M dense checkpoint remains the default. The held-out comparison covers
+the released models and three new candidates. The trained 3.056B MoE passed
+8 of 88 Python functions and completed 0 of 10 fresh debugging workspaces.
+[Evaluation and selection results](EVALUATION.md)
 
 ## Download
 
