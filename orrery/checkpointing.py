@@ -1,0 +1,912 @@
+"""Exact resumable training-state checkpointing for Orrery.
+
+Separate from portable Hugging Face ``save_pretrained`` exports, this module saves
+and restores full training state so an interrupted run continues the same trajectory
+(verified on CPU to ``atol=1e-6`` on a small model; not claimed bitwise on GPU):
+  - Cleanly unwrapped model weights (strips ``torch.compile`` ``_orig_mod`` wrappers at
+    both top-level and per-block submodule levels).
+  - Full optimizer state (compatible with ``HybridMuonAdamW``, ``DualOptimizer``, or any
+    standard PyTorch optimizer).
+  - Global ``step``, ``tokens_seen``, and ``loader.state_dict()``.
+  - Python, NumPy, Torch CPU, and (when initialized) Torch CUDA RNG states.
+  - Tokenizer (``tokenizer.json``) and shard ``manifest.json`` SHA-256 verification on
+    both save and restore.
+
+Safety:
+  - Writes go to a temp file that is flushed and fsynced before the atomic rename.
+  - A state with non-finite weights is refused, so a NaN run never replaces a good state.
+  - ``CheckpointRotator`` gives every training trajectory its own directory ``runs/<run_id>/``
+    (a fresh run and every resume get a new ``run_id``; a resume records its ``parent``). It keeps
+    the newest ``keep_last`` step states plus write-once milestones there, and never deletes,
+    overwrites or moves a state file outside its own run directory. ``training_state.pt`` and
+    ``latest.json`` next to ``runs/`` point at the newest state of the run that saved last.
+  - ``validate_resume_config`` compares the run settings saved in a state with the ones
+    a resume was started with.
+"""
+from __future__ import annotations
+
+import json
+import os
+import random
+import re
+import secrets
+import shutil
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+import numpy as np
+import torch
+
+from orrery.data_pipeline import (
+    compute_file_sha256,
+    compute_tokenizer_sha256,
+    load_manifest,
+)
+
+
+CHECKPOINT_FORMAT_VERSION = 1
+
+
+def unwrap_model(model: torch.nn.Module) -> torch.nn.Module:
+    """Unwrap top-level ``torch.compile`` (``_orig_mod``) wrappers cleanly."""
+    cur = model
+    while hasattr(cur, "_orig_mod"):
+        cur = getattr(cur, "_orig_mod")
+    return cur
+
+
+def _strip_orig_mod_key(key: str) -> str:
+    """Remove any ``_orig_mod`` segments introduced by top-level or per-block ``torch.compile``."""
+    parts = [part for part in key.split(".") if part != "_orig_mod"]
+    return ".".join(parts)
+
+
+def clean_state_dict(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Return a state_dict with all ``_orig_mod`` key segments removed."""
+    cleaned: dict[str, torch.Tensor] = {}
+    for k, v in state_dict.items():
+        ck = _strip_orig_mod_key(k)
+        if ck in cleaned:
+            raise ValueError(f"Duplicate canonical state_dict key after unwrapping _orig_mod: {ck!r}")
+        cleaned[ck] = v
+    return cleaned
+
+
+def extract_clean_model_state_dict(
+    model: torch.nn.Module,
+    *,
+    to_cpu: bool = True,
+) -> dict[str, torch.Tensor]:
+    """Extract canonical unwrapped model state_dict cleanly across eager or compiled models."""
+    raw = unwrap_model(model)
+    raw_sd = clean_state_dict(raw.state_dict())
+    if not to_cpu:
+        return raw_sd
+    return {k: v.detach().cpu() for k, v in raw_sd.items()}
+
+
+def load_clean_model_state_dict(
+    model: torch.nn.Module,
+    saved_state_dict: dict[str, torch.Tensor],
+    *,
+    strict: bool = True,
+) -> Any:
+    """Load a canonical unwrapped state_dict into either an eager or compiled target model."""
+    target = unwrap_model(model)
+    canonical_saved = clean_state_dict(saved_state_dict)
+
+    target_keys = list(target.state_dict().keys())
+    canon_to_target: dict[str, str] = {}
+    for tk in target_keys:
+        ck = _strip_orig_mod_key(tk)
+        if ck in canon_to_target:
+            raise ValueError(f"Duplicate canonical key in target model: {ck!r}")
+        canon_to_target[ck] = tk
+
+    remapped: dict[str, torch.Tensor] = {}
+    for ck, tensor in canonical_saved.items():
+        tk = canon_to_target.get(ck, ck)
+        remapped[tk] = tensor
+
+    return target.load_state_dict(remapped, strict=strict)
+
+
+def capture_rng_state() -> dict[str, Any]:
+    """Capture Python, NumPy, Torch CPU, and (if active) Torch CUDA RNG states without initializing CUDA."""
+    cuda_states: list[torch.Tensor] | None = None
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
+        cuda_states = [s.detach().cpu().to(torch.uint8) for s in torch.cuda.get_rng_state_all()]
+    return {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch_cpu": torch.get_rng_state().detach().cpu().to(torch.uint8),
+        "torch_cuda": cuda_states,
+    }
+
+
+def restore_rng_state(rng_state: dict[str, Any]) -> None:
+    """Restore Python, NumPy, Torch CPU, and (if saved & available) Torch CUDA RNG states."""
+    if not isinstance(rng_state, dict):
+        raise ValueError(f"Invalid rng_state payload: expected dict, got {type(rng_state).__name__}")
+
+    if "python" in rng_state and rng_state["python"] is not None:
+        random.setstate(rng_state["python"])
+    if "numpy" in rng_state and rng_state["numpy"] is not None:
+        np.random.set_state(rng_state["numpy"])
+    if "torch_cpu" in rng_state and rng_state["torch_cpu"] is not None:
+        cpu_state = rng_state["torch_cpu"]
+        if not isinstance(cpu_state, torch.Tensor):
+            cpu_state = torch.tensor(cpu_state, dtype=torch.uint8)
+        torch.set_rng_state(cpu_state.to(device="cpu", dtype=torch.uint8))
+
+    cuda_states = rng_state.get("torch_cuda")
+    if cuda_states is not None and torch.cuda.is_available():
+        num_devs = torch.cuda.device_count()
+        if len(cuda_states) == num_devs:
+            torch.cuda.set_rng_state_all(
+                [s.to(device="cpu", dtype=torch.uint8) for s in cuda_states]
+            )
+        else:
+            for dev_idx in range(min(len(cuda_states), num_devs)):
+                torch.cuda.set_rng_state(
+                    cuda_states[dev_idx].to(device="cpu", dtype=torch.uint8),
+                    device=dev_idx,
+                )
+
+
+def _resolve_manifest_path(manifest_path: str | Path) -> Path:
+    p = Path(manifest_path)
+    return p / "manifest.json" if p.is_dir() else p
+
+
+def _validate_manifest_tokenizer_consistency(
+    manifest_path: Path,
+    tokenizer_sha256: str,
+) -> None:
+    manifest = load_manifest(manifest_path)
+    manifest_tok_sha = manifest.get("tokenizer_json_sha256")
+    if manifest_tok_sha is not None and manifest_tok_sha != tokenizer_sha256:
+        raise ValueError(
+            f"Tokenizer SHA-256 does not match manifest {manifest_path}: "
+            f"manifest={manifest_tok_sha}, tokenizer={tokenizer_sha256}"
+        )
+
+
+class NonFiniteStateError(ValueError):
+    """Raised instead of saving a training state whose loss or weights are NaN/Inf."""
+
+
+class ResumeMismatchError(ValueError):
+    """Raised when a resume is started with settings that differ from the saved run."""
+
+
+def find_non_finite_tensors(model: torch.nn.Module) -> list[str]:
+    """Return the names of floating-point parameters/buffers that hold any NaN or Inf.
+
+    One ``isfinite().all()`` reduction per tensor on its own device and a single host sync at the end.
+    """
+    names: list[str] = []
+    flags: list[torch.Tensor] = []
+    for name, tensor in unwrap_model(model).state_dict().items():
+        if tensor.is_floating_point() and tensor.numel() > 0:
+            names.append(_strip_orig_mod_key(name))
+            flags.append(torch.isfinite(tensor).all().to("cpu"))
+    if not flags:
+        return []
+    ok = torch.stack(flags).tolist()
+    return [name for name, good in zip(names, ok) if not good]
+
+
+def _fsync_dir(directory: Path) -> None:
+    """Flush a directory entry after a rename (POSIX only; Windows has no directory fsync)."""
+    if os.name != "posix":
+        return
+    try:
+        fd = os.open(str(directory), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def save_training_state(
+    path: str | Path,
+    model: torch.nn.Module,
+    optimizer: Any,
+    step: int,
+    tokens_seen: int,
+    loader: Any,
+    tokenizer_dir: str | Path,
+    manifest_path: str | Path,
+    extra: dict[str, Any] | None = None,
+    *,
+    require_finite: bool = True,
+) -> dict[str, Any]:
+    """Atomically save complete resumable training state with SHA-256 integrity hashes.
+
+    The payload is written to ``<path>.tmp``, flushed and fsynced, then renamed over ``path``, so a
+    crash or power loss leaves either the previous state or the new one, never a torn file.
+    With ``require_finite`` (default) a model holding any NaN/Inf weight raises
+    ``NonFiniteStateError`` before anything is written, leaving the previous state in place.
+
+    Returns a compact metadata summary dict.
+    """
+    ckpt_path = Path(path)
+    if require_finite:
+        bad = find_non_finite_tensors(model)
+        if bad:
+            raise NonFiniteStateError(
+                f"Refusing to save non-finite model state to {ckpt_path} (step {int(step)}): "
+                f"{len(bad)} tensor(s) hold NaN/Inf, e.g. {bad[:3]}. The previous state was left untouched."
+            )
+    ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+    m_path = _resolve_manifest_path(manifest_path)
+
+    tokenizer_sha256 = compute_tokenizer_sha256(tokenizer_dir)
+    manifest_sha256 = compute_file_sha256(m_path)
+    _validate_manifest_tokenizer_consistency(m_path, tokenizer_sha256)
+
+    payload: dict[str, Any] = {
+        "format_version": CHECKPOINT_FORMAT_VERSION,
+        "step": int(step),
+        "tokens_seen": int(tokens_seen),
+        "tokenizer_sha256": tokenizer_sha256,
+        "manifest_sha256": manifest_sha256,
+        "model_state_dict": extract_clean_model_state_dict(model, to_cpu=True),
+        "optimizer_state_dict": optimizer.state_dict() if optimizer is not None else None,
+        "loader_state_dict": loader.state_dict() if loader is not None else None,
+        "rng_state": capture_rng_state(),
+        "extra": extra,
+    }
+
+    tmp_path = ckpt_path.with_name(ckpt_path.name + ".tmp")
+    try:
+        with tmp_path.open("wb") as f:
+            torch.save(payload, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, ckpt_path)
+        _fsync_dir(ckpt_path.parent)
+    except BaseException:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+    return {
+        "path": str(ckpt_path.resolve()),
+        "step": int(step),
+        "tokens_seen": int(tokens_seen),
+        "tokenizer_sha256": tokenizer_sha256,
+        "manifest_sha256": manifest_sha256,
+        "num_bytes": ckpt_path.stat().st_size,
+    }
+
+
+def load_training_state(
+    path: str | Path,
+    model: torch.nn.Module,
+    optimizer: Any | None = None,
+    loader: Any | None = None,
+    tokenizer_dir: str | Path | None = None,
+    manifest_path: str | Path | None = None,
+    *,
+    strict: bool = True,
+    restore_rng: bool = True,
+    map_location: Any = "cpu",
+    validate_extra: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Validate tokenizer & manifest SHA-256 hashes and restore exact training state.
+
+    ``validate_extra`` (optional) is called with the saved ``extra`` dict after the hash checks and
+    before the model, optimizer, loader or RNG are touched; raise from it to refuse the resume.
+
+    Note: Uses ``torch.load(..., weights_only=False)`` because full training checkpoints
+    include Python/NumPy RNG states and arbitrary ``extra`` metadata. Only load trusted
+    local training checkpoints; use safetensors HF exports for untrusted/portable weights.
+    """
+    ckpt_path = Path(path)
+    if not ckpt_path.is_file():
+        raise FileNotFoundError(f"Training checkpoint not found: {ckpt_path}")
+    if tokenizer_dir is None:
+        raise ValueError("tokenizer_dir is required to verify tokenizer SHA-256 on restore.")
+    if manifest_path is None:
+        raise ValueError("manifest_path is required to verify manifest SHA-256 on restore.")
+
+    m_path = _resolve_manifest_path(manifest_path)
+    actual_tokenizer_sha256 = compute_tokenizer_sha256(tokenizer_dir)
+    actual_manifest_sha256 = compute_file_sha256(m_path)
+
+    ckpt = torch.load(ckpt_path, map_location=map_location, weights_only=False)
+    if not isinstance(ckpt, dict):
+        raise ValueError(f"Invalid checkpoint object in {ckpt_path}: expected dict")
+
+    saved_tokenizer_sha256 = ckpt.get("tokenizer_sha256")
+    if saved_tokenizer_sha256 != actual_tokenizer_sha256:
+        raise ValueError(
+            f"Tokenizer SHA-256 mismatch when restoring {ckpt_path}: "
+            f"checkpoint={saved_tokenizer_sha256}, current={actual_tokenizer_sha256}"
+        )
+
+    saved_manifest_sha256 = ckpt.get("manifest_sha256")
+    if saved_manifest_sha256 != actual_manifest_sha256:
+        raise ValueError(
+            f"Manifest SHA-256 mismatch when restoring {ckpt_path}: "
+            f"checkpoint={saved_manifest_sha256}, current={actual_manifest_sha256}"
+        )
+
+    _validate_manifest_tokenizer_consistency(m_path, actual_tokenizer_sha256)
+
+    if validate_extra is not None:
+        validate_extra(ckpt.get("extra") or {})
+
+    load_clean_model_state_dict(model, ckpt["model_state_dict"], strict=strict)
+
+    if optimizer is not None:
+        opt_sd = ckpt.get("optimizer_state_dict")
+        if opt_sd is None:
+            raise ValueError(f"Checkpoint {ckpt_path} has no optimizer_state_dict to restore.")
+        optimizer.load_state_dict(opt_sd)
+
+    if loader is not None:
+        loader_sd = ckpt.get("loader_state_dict")
+        if loader_sd is None:
+            raise ValueError(f"Checkpoint {ckpt_path} has no loader_state_dict to restore.")
+        loader.load_state_dict(loader_sd)
+
+    if restore_rng and ckpt.get("rng_state") is not None:
+        restore_rng_state(ckpt["rng_state"])
+
+    return {
+        "format_version": int(ckpt.get("format_version", 1)),
+        "step": int(ckpt["step"]),
+        "tokens_seen": int(ckpt["tokens_seen"]),
+        "tokenizer_sha256": saved_tokenizer_sha256,
+        "manifest_sha256": saved_manifest_sha256,
+        "extra": ckpt.get("extra"),
+    }
+
+
+def validate_resume_config(
+    saved: dict[str, Any] | None,
+    current: dict[str, Any],
+    *,
+    allow_mismatch: bool = False,
+) -> list[str]:
+    """Compare the run settings stored in a state with the settings of the resuming run.
+
+    Only keys present in both are compared (states written before a key existed skip it). Returns the
+    list of human-readable differences; raises ``ResumeMismatchError`` when there are any and
+    ``allow_mismatch`` is False.
+    """
+    saved_cfg = saved or {}
+    diffs: list[str] = []
+    for key in sorted(set(saved_cfg) & set(current)):
+        if saved_cfg[key] != current[key]:
+            diffs.append(f"{key}: saved={saved_cfg[key]!r}, now={current[key]!r}")
+    if diffs and not allow_mismatch:
+        raise ResumeMismatchError(
+            "Resume arguments differ from the saved run (" + "; ".join(diffs) + "). "
+            "Restart with the original arguments, or pass --allow-resume-mismatch to continue anyway "
+            "(the schedule and data order will not match the original run)."
+        )
+    return diffs
+
+
+def append_jsonl(path: str | Path, record: dict[str, Any]) -> None:
+    """Append one JSON record as a line and flush it to the OS (one open/close per call)."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("a", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(record, separators=(",", ":")) + "\n")
+        f.flush()
+
+
+_MILESTONE_TAG_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+RUNS_DIRNAME = "runs"
+RUN_JSON_NAME = "run.json"
+LATEST_JSON_NAME = "latest.json"
+RUN_LAYOUT_VERSION = 1
+
+
+def new_run_id(now: datetime | None = None) -> str:
+    """A new run id: UTC timestamp to the second plus four random hex digits, e.g. ``20261128T071233-a3f9``.
+
+    Ids sort by creation time (to the second). The suffix only keeps two runs started in the same second
+    apart; ``CheckpointRotator.begin_run`` draws another id if the directory already exists.
+    """
+    stamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%S")
+    return f"{stamp}-{secrets.token_hex(2)}"
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    """Write ``payload`` to ``path`` through a fsynced temp file and a rename. Raises ``OSError``."""
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with tmp.open("w", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(payload, indent=2) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    _fsync_dir(path.parent)
+
+
+def run_states(run_dir: str | Path, suffix: str = ".pt") -> list[tuple[int, Path]]:
+    """Rolling states ``state.stepNNNNNNNNN<suffix>`` directly inside one run directory, lowest step first."""
+    pattern = re.compile(r"state\.step(\d+)" + re.escape(suffix) + r"$")
+    found: list[tuple[int, Path]] = []
+    directory = Path(run_dir)
+    if directory.is_dir():
+        for entry in directory.iterdir():
+            m = pattern.match(entry.name)
+            if m and entry.is_file():
+                found.append((int(m.group(1)), entry))
+    return sorted(found)
+
+
+def read_latest(root: str | Path) -> dict[str, Any] | None:
+    """Return ``latest.json`` of a state directory with ``path`` made absolute, or None if absent/unreadable."""
+    root_path = Path(root)
+    try:
+        loaded = json.loads((root_path / LATEST_JSON_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(loaded, dict) or not isinstance(loaded.get("path"), str):
+        return None
+    target = Path(loaded["path"])
+    loaded["path"] = str(target if target.is_absolute() else root_path / target)
+    return loaded
+
+
+def existing_state_artifacts(state_path: str | Path) -> list[str]:
+    """Names of training-state files already present next to ``state_path`` (empty list: none).
+
+    Looks for ``runs/`` with anything in it, the plain state file, ``latest.json``, files of the older flat
+    layout (``<stem>.stepN<suffix>``, ``<stem>.milestone-*<suffix>``, any other ``<stem>.*<suffix>``) and a
+    ``superseded/`` directory. Read-only.
+    """
+    plain = Path(state_path)
+    root = plain.parent
+    if not root.is_dir():
+        return []
+    found: list[str] = []
+    runs = root / RUNS_DIRNAME
+    if runs.is_dir() and any(runs.iterdir()):
+        found.append(f"{RUNS_DIRNAME}/")
+    if (root / "superseded").is_dir():
+        found.append("superseded/")
+    flat = re.compile(re.escape(plain.stem) + r"\..+" + re.escape(plain.suffix) + r"$")
+    for entry in sorted(root.iterdir()):
+        if entry.is_file() and (entry.name in (plain.name, LATEST_JSON_NAME) or flat.match(entry.name)):
+            found.append(entry.name)
+    return found
+
+
+def resolve_resume_target(spec: str | Path, state_path: str | Path) -> Path:
+    """Turn a ``--resume-state`` value into the state file to load. Read-only; raises ``FileNotFoundError``.
+
+    ``spec`` is one of:
+      - ``latest``: the file named by ``latest.json`` next to ``state_path``; if there is no usable
+        ``latest.json`` (a directory written by the older flat layout), the plain ``state_path`` itself;
+      - a run directory (``<out>/runs/<run_id>``): its rolling state with the highest step;
+      - a state file: a rolling state, a milestone, the plain ``training_state.pt``, or a file of the older
+        flat layout.
+    """
+    plain = Path(state_path)
+    root = plain.parent
+    if str(spec) == "latest":
+        latest = read_latest(root)
+        if latest is not None and Path(latest["path"]).is_file():
+            return Path(latest["path"])
+        if plain.is_file():
+            return plain
+        raise FileNotFoundError(
+            f"--resume-state latest: neither {root / LATEST_JSON_NAME} (naming an existing file) nor {plain} exists."
+        )
+    target = Path(spec)
+    if target.is_dir():
+        states = run_states(target, plain.suffix)
+        if not states:
+            raise FileNotFoundError(
+                f"--resume-state {target} is a directory without a state.stepNNNNNNNNN{plain.suffix} file. Pass a run "
+                f"directory ({root / RUNS_DIRNAME / '<run_id>'}), a state file, or 'latest'."
+            )
+        return states[-1][1]
+    if target.is_file():
+        return target
+    raise FileNotFoundError(f"--resume-state {target}: no such state file or run directory.")
+
+
+def _same_content(a: Path, b: Path) -> bool:
+    """True if two paths are the same file (hard links) or hold identical bytes (size, then SHA-256)."""
+    try:
+        if os.path.samefile(a, b):
+            return True
+    except OSError:
+        pass
+    if a.stat().st_size != b.stat().st_size:
+        return False
+    return compute_file_sha256(a) == compute_file_sha256(b)
+
+
+class CheckpointRotator:
+    """Training-state saves of one trajectory (one ``run_id``), kept in that run's own directory.
+
+    Layout for ``state_path = <root>/training_state.pt``:
+      - ``<root>/runs/<run_id>/state.step000001234.pt``: rolling saves; only the newest ``keep_last``
+        written by this object are kept.
+      - ``<root>/runs/<run_id>/milestone-<tag>.pt``: milestones; write-once, never deleted here.
+      - ``<root>/runs/<run_id>/run.json``: run id, creation time, ``parent`` and the caller's ``run_meta``.
+      - ``<root>/training_state.pt`` and ``<root>/latest.json``: pointer to the newest state of the run
+        that saved last (``latest.json`` holds ``run_id``, ``step``, ``path``). A convenience copy: the
+        file in the run directory is the durable one.
+
+    Run identity: one object is one trajectory. A fresh run and every resume construct a new object and
+    so get a new ``run_id`` and a new, empty directory (``begin_run`` refuses to adopt an existing one).
+    A resume passes ``parent = {"run_id", "step", "file"}`` naming the state it continues from; it is
+    written to ``run.json`` and into the ``extra`` of every state saved (keys ``run_id`` and ``parent``).
+
+    What is written where: state files, milestones and ``run.json`` are created only inside
+    ``runs/<run_id>/``, and rotation deletes only rolling files that this object itself wrote. Outside
+    that directory the only paths ever written are the pointer pair above (and their ``.tmp`` files).
+    Files of other runs and of the older flat layout (``training_state.stepN.pt``,
+    ``training_state.milestone-*.pt``, ``superseded/``) are never deleted, overwritten or moved. One
+    exception keeps data rather than removing it: a plain ``training_state.pt`` that is not known to be
+    a duplicate (a single hard link, and no ``latest.json`` naming another existing file of the same
+    size) is renamed to ``training_state.preserved-<utc>-<hex>.pt`` before the pointer is replaced.
+
+    Hard links are used for the pointer and for milestones where the filesystem allows (NTFS, ext4), so
+    they cost no extra disk; otherwise they are fsynced copies. Each state is written through
+    ``save_training_state`` (temp file, fsync, atomic rename); a failed or refused save leaves every
+    existing state as it was.
+
+    Ownership/threading: holds its paths, the list of rolling files it wrote (in save order) and the
+    step the pointer holds. Copying or sharing an object between processes is not supported; one writer
+    per run directory; not thread-safe.
+    """
+
+    def __init__(
+        self,
+        state_path: str | Path,
+        keep_last: int = 2,
+        *,
+        run_id: str | None = None,
+        parent: dict[str, Any] | None = None,
+        run_meta: dict[str, Any] | None = None,
+    ) -> None:
+        if keep_last < 1:
+            raise ValueError(f"keep_last must be >= 1, got {keep_last}")
+        if run_id is not None and (not run_id or _MILESTONE_TAG_RE.search(run_id) or run_id in (".", "..")):
+            raise ValueError(f"run_id may only hold letters, digits, '_', '.' and '-', got {run_id!r}")
+        if parent is not None and not {"run_id", "step", "file"} <= set(parent):
+            raise ValueError(f"parent needs the keys run_id, step and file, got {sorted(parent)}")
+        self.state_path = Path(state_path)
+        self.keep_last = int(keep_last)
+        self._stem = self.state_path.stem
+        self._suffix = self.state_path.suffix
+        self._explicit_run_id = run_id is not None
+        self._run_id = run_id if run_id is not None else new_run_id()
+        self.parent: dict[str, Any] | None = (
+            None
+            if parent is None
+            else {"run_id": parent["run_id"], "step": int(parent["step"]), "file": str(parent["file"])}
+        )
+        self._run_meta = dict(run_meta or {})
+        self._begun = False
+        # Rolling files written by this object, oldest save first: the only files rotation may delete.
+        self._rolling: list[Path] = []
+        # Step held by the plain ``state_path`` when this object wrote it (None otherwise).
+        self._latest_step: int | None = None
+
+    @property
+    def run_id(self) -> str:
+        """This trajectory's id. Final once ``begin_run`` has returned (it may redraw a colliding id)."""
+        return self._run_id
+
+    @property
+    def root(self) -> Path:
+        return self.state_path.parent
+
+    @property
+    def runs_dir(self) -> Path:
+        return self.root / RUNS_DIRNAME
+
+    @property
+    def run_dir(self) -> Path:
+        return self.runs_dir / self._run_id
+
+    @property
+    def latest_json_path(self) -> Path:
+        return self.root / LATEST_JSON_NAME
+
+    def step_path(self, step: int) -> Path:
+        return self.run_dir / f"state.step{int(step):09d}{self._suffix}"
+
+    def milestone_path(self, tag: str) -> Path:
+        clean = _MILESTONE_TAG_RE.sub("-", str(tag)).strip("-") or "milestone"
+        return self.run_dir / f"milestone-{clean}{self._suffix}"
+
+    def rolling_states(self) -> list[tuple[int, Path]]:
+        """Rolling states present in this run's directory, lowest step first."""
+        return run_states(self.run_dir, self._suffix)
+
+    def begin_run(self) -> Path:
+        """Create this run's directory and ``run.json`` (idempotent); return the directory.
+
+        The directory must not exist yet: a generated id is redrawn on a collision, an explicit
+        ``run_id`` that already has a directory raises ``FileExistsError``. Raises ``OSError`` if the
+        directory or ``run.json`` cannot be written. Nothing outside ``runs/<run_id>/`` is touched.
+        """
+        if self._begun:
+            return self.run_dir
+        self.runs_dir.mkdir(parents=True, exist_ok=True)
+        for attempt in range(16):
+            try:
+                self.run_dir.mkdir()
+                break
+            except FileExistsError:
+                if self._explicit_run_id or attempt == 15:
+                    raise FileExistsError(
+                        f"Run directory {self.run_dir} already exists; a run never reuses another run's directory."
+                    ) from None
+                self._run_id = new_run_id()
+        _write_json_atomic(
+            self.run_dir / RUN_JSON_NAME,
+            {
+                "layout_version": RUN_LAYOUT_VERSION,
+                "run_id": self._run_id,
+                "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "parent": self.parent,
+                "keep_last": self.keep_last,
+                **self._run_meta,
+            },
+        )
+        _fsync_dir(self.runs_dir)
+        self._begun = True
+        return self.run_dir
+
+    @staticmethod
+    def _link_or_copy(src: Path, dst: Path) -> None:
+        """Make ``dst`` refer to the same content as ``src`` atomically (hard link, else fsynced copy).
+
+        Replaces an existing ``dst``. Raises ``OSError`` (on Windows ``PermissionError`` when another
+        process has ``dst`` open); the temp file is removed again in that case.
+        """
+        tmp = dst.with_name(dst.name + ".tmp")
+        try:
+            if tmp.exists():
+                tmp.unlink()
+            try:
+                os.link(src, tmp)
+            except OSError:
+                shutil.copyfile(src, tmp)
+                with tmp.open("rb+") as f:
+                    os.fsync(f.fileno())
+            os.replace(tmp, dst)
+        except BaseException:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+        _fsync_dir(dst.parent)
+
+    def _pointer_is_known_duplicate(self) -> bool:
+        """True when replacing the plain ``state_path`` cannot lose a state (or there is none to lose)."""
+        try:
+            st = os.stat(self.state_path)
+        except FileNotFoundError:
+            return True
+        if st.st_nlink > 1:
+            return True
+        return self._latest_names_another_copy(read_latest(self.root), st.st_size)
+
+    def _latest_names_another_copy(self, latest: dict[str, Any] | None, pointer_size: int) -> bool:
+        """True when ``latest.json`` names an existing file, other than the pointer, of the pointer's size."""
+        if latest is None:
+            return False
+        named = Path(latest["path"])
+        try:
+            return named.is_file() and not os.path.samefile(named, self.state_path) and named.stat().st_size == pointer_size
+        except OSError:
+            return False
+
+    def point_latest_at(self, src: str | Path, *, run_id: str | None, step: int) -> str | None:
+        """Point ``latest.json`` and the plain ``state_path`` at the saved state ``src``.
+
+        Never raises for a filesystem error: every ``OSError`` (for example ``PermissionError``
+        WinError 5 from ``os.replace`` on Windows while another process has ``training_state.pt`` open)
+        is caught, printed as a warning and returned as text. Returns None when both were updated.
+        ``src`` itself is only read (hard-linked or copied). When ``src`` is the plain ``state_path``
+        itself and ``latest.json`` already names the file it is a copy of (same step), nothing is
+        written.
+        """
+        src_path = Path(src)
+        step = int(step)
+        errors: list[str] = []
+        try:
+            if self.state_path.exists() and os.path.samefile(src_path, self.state_path):
+                latest = read_latest(self.root)
+                if (
+                    latest is not None
+                    and latest.get("step") == step
+                    and self._latest_names_another_copy(latest, self.state_path.stat().st_size)
+                ):
+                    return None
+        except OSError:
+            pass
+        try:
+            duplicate = self._pointer_is_known_duplicate()
+        except OSError as exc:
+            duplicate = False
+            errors.append(f"checking {self.state_path.name}: {type(exc).__name__}: {exc}")
+        try:
+            try:
+                recorded = src_path.resolve().relative_to(self.root.resolve()).as_posix()
+            except ValueError:
+                recorded = str(src_path.resolve())
+            _write_json_atomic(
+                self.latest_json_path,
+                {
+                    "run_id": run_id,
+                    "step": step,
+                    "path": recorded,
+                    "updated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                },
+            )
+        except OSError as exc:
+            errors.append(f"{LATEST_JSON_NAME}: {type(exc).__name__}: {exc}")
+        try:
+            already = self.state_path.exists() and os.path.samefile(src_path, self.state_path)
+            if not already:
+                if not duplicate and self.state_path.exists():
+                    kept = self.root / (
+                        f"{self._stem}.preserved-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}-"
+                        f"{secrets.token_hex(2)}{self._suffix}"
+                    )
+                    os.replace(self.state_path, kept)
+                    print(
+                        f"NOTE: {self.state_path} was not a known copy of another state file, so it was kept as "
+                        f"{kept.name} before the pointer was replaced.",
+                        flush=True,
+                    )
+                self._link_or_copy(src_path, self.state_path)
+        except OSError as exc:
+            errors.append(f"{self.state_path.name}: {type(exc).__name__}: {exc}")
+        if not errors:
+            return None
+        message = "; ".join(errors)
+        print(
+            f"WARNING: could not point {self.state_path.name}/{LATEST_JSON_NAME} at {src_path} ({message}). "
+            f"Training continues; that state file itself is complete and is the one to resume from.",
+            flush=True,
+        )
+        return message
+
+    def save(self, *, step: int, milestone: str | None = None, **save_kwargs: Any) -> dict[str, Any]:
+        """Save one state for ``step`` into this run's directory, update the pointer, then rotate.
+
+        ``save_kwargs`` go to ``save_training_state``; ``extra`` gains ``run_id`` and ``parent``.
+
+        Raises exactly two kinds of error, both before or while the state file is written, and both
+        leave every existing state untouched:
+          - whatever ``save_training_state`` raises: ``NonFiniteStateError`` (NaN/Inf weights),
+            ``ValueError`` (tokenizer does not match the manifest), ``OSError`` (tokenizer or manifest
+            unreadable, or the state file could not be written);
+          - ``OSError`` from ``begin_run`` on the first save, if the run directory or ``run.json``
+            cannot be created.
+        Once the state file is on disk nothing raises ``OSError``: a failed pointer update is reported
+        as ``latest_error`` in the returned dict, a failed milestone as ``milestone_error``, and a
+        rolling file that cannot be deleted stays; each is printed as a warning.
+
+        Returns the ``save_training_state`` summary plus ``run_id``, ``latest_path`` (or
+        ``latest_error``) and, with ``milestone``, ``milestone_path`` (or ``milestone_error``).
+        """
+        step = int(step)
+        self.begin_run()
+        extra = dict(save_kwargs.pop("extra", None) or {})
+        extra["run_id"] = self._run_id
+        extra["parent"] = self.parent
+        step_file = self.step_path(step)
+        info = save_training_state(step_file, step=step, extra=extra, **save_kwargs)
+        info["run_id"] = self._run_id
+        if step_file in self._rolling:
+            self._rolling.remove(step_file)
+        self._rolling.append(step_file)
+
+        latest_error = self.point_latest_at(step_file, run_id=self._run_id, step=step)
+        if latest_error is None:
+            self._latest_step = step
+            info["latest_path"] = str(self.state_path.resolve())
+        else:
+            self._latest_step = None
+            info["latest_error"] = latest_error
+
+        if milestone is not None:
+            try:
+                info["milestone_path"] = str(self.mark_milestone(step, milestone).resolve())
+            except OSError as exc:
+                info["milestone_error"] = f"{type(exc).__name__}: {exc}"
+                print(
+                    f"WARNING: state of step {step} was saved, but milestone {milestone!r} could not be "
+                    f"written: {type(exc).__name__}: {exc}",
+                    flush=True,
+                )
+
+        # Rotation: only files this object wrote, oldest save first; the file just written is last.
+        while len(self._rolling) > self.keep_last:
+            old_path = self._rolling.pop(0)
+            try:
+                old_path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                print(
+                    f"WARNING: could not delete rotated-out state {old_path}: {type(exc).__name__}: {exc}. "
+                    f"It is left in place.",
+                    flush=True,
+                )
+        return info
+
+    def mark_milestone(self, step: int, tag: str) -> Path:
+        """Keep the already-saved state of ``step`` as this run's milestone ``tag`` (write-once).
+
+        Source: this run's step file; if that is gone, the plain ``state_path`` when this object's last
+        pointer update was for ``step``. A milestone file that already exists is never replaced: if it
+        holds the same state (same file or identical bytes) its path is returned, otherwise
+        ``FileExistsError`` is raised. Raises ``FileNotFoundError`` when no saved state of ``step`` is
+        available, and ``OSError`` if the link/copy fails (a caller inside a training loop should warn
+        and continue rather than let any of these end the run).
+        """
+        step = int(step)
+        step_file = self.step_path(step)
+        if step_file.is_file():
+            src = step_file
+        elif self._latest_step == step and self.state_path.is_file():
+            src = self.state_path
+        else:
+            raise FileNotFoundError(f"No saved state for step {step} to mark as milestone {tag!r}: {step_file}")
+        dst = self.milestone_path(tag)
+        if dst.exists():
+            if _same_content(src, dst):
+                return dst
+            raise FileExistsError(
+                f"Milestone {dst} already exists in run {self._run_id} with a different state; milestones are "
+                f"write-once and it was left as it is (asked to mark step {step})."
+            )
+        self.begin_run()
+        try:
+            os.link(src, dst)  # fails rather than replaces if dst appeared meanwhile
+        except FileExistsError:
+            raise
+        except OSError:
+            tmp = dst.with_name(dst.name + ".tmp")
+            try:
+                shutil.copyfile(src, tmp)
+                with tmp.open("rb+") as f:
+                    os.fsync(f.fileno())
+                if dst.exists():
+                    raise FileExistsError(f"Milestone {dst} already exists; it was left as it is.")
+                os.rename(tmp, dst)
+            except BaseException:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                raise
+        _fsync_dir(dst.parent)
+        return dst

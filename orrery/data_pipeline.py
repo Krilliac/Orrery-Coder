@@ -1,0 +1,1871 @@
+"""Reproducible pretokenized data pipeline and pinned mmap shard loader for Orrery.
+
+Provides:
+  - ``prepare_shards`` (also runnable as a CLI): reads documents from a Hugging Face stream
+    or from local parquet files (``data_files``) and writes a document-level disjoint ``val.bin``
+    and train data. A Hub stream is split by position (the head range the tokenizer was trained
+    on, then validation, then training: head-biased). Local parquet files are split by whole row
+    groups: the tokenizer's and the validation set's row groups are taken at a fixed stride over
+    all files (``row_group_stride_order``) and training reads every other row group. Train output
+    is either one ``train.bin`` (legacy, manifest format 1) or numbered
+    ``train_000.bin, train_001.bin, ...`` shards (manifest format 2) of uint16 tokens packed
+    as ``<bos> ... <eos>`` (matching ``PackedTokenStream``), with a SHA-256 verified
+    ``manifest.json``. Multi-shard prep shuffles documents inside each shard with a seed,
+    rewrites the manifest after every finished shard, and can resume/append.
+  - ``PinnedShardLoader``: mmaps one or more uint16 shards as a single token stream,
+    partitions it into disjoint contiguous slices across ``world_size`` workers, stages
+    batches into a reusable ring of pinned host int64 buffers for ``non_blocking=True`` H2D
+    transfers (a CUDA event per ring slot keeps a buffer from being refilled before its copy
+    has finished), supports ``set_shape`` without losing cursor position, refuses to wrap into a
+    second epoch unless ``allow_epochs=True`` (each later epoch starts at a seeded random
+    offset), and exposes an exact ``state_dict`` / ``load_state_dict``.
+  - ``load_val_tokens``: a fixed validation slice defined in tokens (independent of batch
+    size and sequence length). ``load_val_batches`` is the older batch-count form.
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import hashlib
+import json
+import math
+import os
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Collection, Iterable, Iterator, Sequence
+
+import numpy as np
+import torch
+from transformers import PreTrainedTokenizerFast
+
+
+MANIFEST_FORMAT_VERSION = 1  # single train.bin
+MANIFEST_FORMAT_VERSION_SHARDED = 2  # train_000.bin, train_001.bin, ...
+DEFAULT_VAL_TOKENS = 2_097_152
+DEFAULT_VAL_DOCS = 1500  # Hub-stream / dataset_iter validation size (documents)
+DEFAULT_SPLIT_SEED = 1337
+UINT16_MAX = np.iinfo(np.uint16).max
+
+
+def compute_file_sha256(path: str | Path) -> str:
+    """Compute hex SHA-256 of a file using streaming C-accelerated file_digest."""
+    file_path = Path(path)
+    if not file_path.is_file():
+        raise FileNotFoundError(f"Expected file does not exist: {file_path}")
+    with file_path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def resolve_tokenizer_json(tokenizer_dir: str | Path) -> Path:
+    """Resolve ``tokenizer.json`` from either a tokenizer directory or direct file path."""
+    p = Path(tokenizer_dir)
+    if p.is_file():
+        return p
+    tok_json = p / "tokenizer.json"
+    if not tok_json.is_file():
+        raise FileNotFoundError(f"tokenizer.json not found in {p}")
+    return tok_json
+
+
+def compute_tokenizer_sha256(tokenizer_dir: str | Path) -> str:
+    """Compute SHA-256 of ``tokenizer.json`` inside ``tokenizer_dir``."""
+    return compute_file_sha256(resolve_tokenizer_json(tokenizer_dir))
+
+
+def load_manifest(manifest_path: str | Path) -> dict[str, Any]:
+    """Load and parse ``manifest.json``."""
+    p = Path(manifest_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Manifest not found: {p}")
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def manifest_train_shards(manifest: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return the ordered train shard records for either manifest format.
+
+    Format 1 has a single ``shards["train"]`` record (``train.bin``); format 2 lists numbered
+    shards under ``shards["train_shards"]``.
+    """
+    shards = manifest.get("shards", {})
+    listed = shards.get("train_shards")
+    if isinstance(listed, list):
+        return [dict(info) for info in listed]
+    single = shards.get("train")
+    if isinstance(single, dict):
+        return [dict(single)]
+    return []
+
+
+def verify_manifest(
+    manifest_or_dir: str | Path,
+    tokenizer_dir: str | Path | None = None,
+    *,
+    allow_incomplete: bool = False,
+) -> dict[str, Any]:
+    """Validate shard existence, sizes, SHA-256 digests, doc disjointness, and optional tokenizer hash.
+
+    A manifest marked ``"complete": false`` (a multi-shard prep that stopped before its token target)
+    is refused unless ``allow_incomplete=True`` (``--allow-incomplete-data``); its finished shards are
+    valid, but it holds less data than was asked for.
+    """
+    p = Path(manifest_or_dir)
+    manifest_path = p / "manifest.json" if p.is_dir() else p
+    out_dir = manifest_path.parent
+    manifest = load_manifest(manifest_path)
+
+    if manifest.get("complete") is False and not allow_incomplete:
+        have = manifest.get("token_counts", {}).get("train")
+        want = manifest.get("target_train_tokens")
+        raise ValueError(
+            f"Data prep in {manifest_path} is incomplete ({have} of {want} train tokens written). "
+            f"Finish it (data_pipeline.py --resume) or pass --allow-incomplete-data to use what is there."
+        )
+
+    doc_ranges = manifest.get("doc_ranges", {})
+    skip_rng = doc_ranges.get("tokenizer_skip")
+    val_rng = doc_ranges.get("val")
+    train_rng = doc_ranges.get("train")
+    split = manifest.get("row_group_split")
+    if split is not None:
+        # Local parquet source: tokenizer, validation and training are disjoint sets of whole row groups.
+        if not (isinstance(train_rng, list) and len(train_rng) == 2 and train_rng[0] == 0 and train_rng[0] < train_rng[1]):
+            raise ValueError(f"Invalid doc_ranges in {manifest_path}: {doc_ranges!r}")
+        try:
+            tok_groups = {(int(f), int(g)) for f, g in split["tokenizer"]}
+            val_groups = {(int(f), int(g)) for f, g in split["val"]}
+            excluded = {(int(f), int(g)) for f, g in split["excluded_from_train"]}
+            listed = len(split["tokenizer"]) + len(split["val"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid row group split in {manifest_path}: {type(exc).__name__}: {exc}") from exc
+        if not val_groups or tok_groups & val_groups or excluded != tok_groups | val_groups or listed != len(excluded):
+            raise ValueError(
+                f"Row group split in {manifest_path} is not disjoint: {len(tok_groups)} tokenizer and "
+                f"{len(val_groups)} validation row groups share {sorted(tok_groups & val_groups)}; "
+                f"{len(excluded)} are excluded from training."
+            )
+    else:
+        if not (
+            isinstance(skip_rng, list)
+            and len(skip_rng) == 2
+            and isinstance(val_rng, list)
+            and len(val_rng) == 2
+            and isinstance(train_rng, list)
+            and len(train_rng) == 2
+        ):
+            raise ValueError(f"Invalid doc_ranges in {manifest_path}: {doc_ranges!r}")
+
+        if not (skip_rng[0] == 0 and skip_rng[1] <= val_rng[0] and val_rng[0] < val_rng[1] and val_rng[1] <= train_rng[0] and train_rng[0] < train_rng[1]):
+            raise ValueError(
+                f"Document ranges are not strictly ordered and disjoint in {manifest_path}: "
+                f"skip={skip_rng}, val={val_rng}, train={train_rng}"
+            )
+
+    if tokenizer_dir is not None:
+        actual_tok_sha = compute_tokenizer_sha256(tokenizer_dir)
+        expected_tok_sha = manifest.get("tokenizer_json_sha256")
+        if actual_tok_sha != expected_tok_sha:
+            raise ValueError(
+                f"Tokenizer SHA-256 mismatch for {manifest_path}: "
+                f"expected {expected_tok_sha}, got {actual_tok_sha}"
+            )
+
+    shards = manifest.get("shards", {})
+    val_info = shards.get("val")
+    if not isinstance(val_info, dict):
+        raise ValueError(f"Missing shard metadata for 'val' in {manifest_path}")
+    train_infos = manifest_train_shards(manifest)
+    if not train_infos:
+        raise ValueError(f"Missing shard metadata for 'train' in {manifest_path}")
+
+    prev_end: int | None = None
+    for info in train_infos:
+        rng = info.get("doc_range")
+        if rng is None:
+            continue
+        if not (isinstance(rng, list) and len(rng) == 2 and rng[0] < rng[1]):
+            raise ValueError(f"Invalid doc_range for {info.get('filename')} in {manifest_path}: {rng!r}")
+        if rng[0] < train_rng[0] or rng[1] > train_rng[1] or (prev_end is not None and rng[0] != prev_end):
+            raise ValueError(
+                f"Train shard doc ranges are not contiguous and disjoint in {manifest_path}: "
+                f"{info.get('filename')} has {rng}, previous shard ended at {prev_end}, train={train_rng}"
+            )
+        prev_end = int(rng[1])
+
+    expected_train_total = manifest.get("token_counts", {}).get("train")
+    actual_train_total = sum(int(info["num_tokens"]) for info in train_infos)
+    if expected_train_total is not None and int(expected_train_total) != actual_train_total:
+        raise ValueError(
+            f"Train token count mismatch in {manifest_path}: token_counts.train={expected_train_total}, "
+            f"sum of shards={actual_train_total}"
+        )
+
+    for info in [val_info, *train_infos]:
+        shard_path = out_dir / info["filename"]
+        if not shard_path.is_file():
+            raise FileNotFoundError(f"Shard file missing: {shard_path}")
+        actual_bytes = shard_path.stat().st_size
+        expected_bytes = int(info["num_bytes"])
+        expected_tokens = int(info["num_tokens"])
+        if actual_bytes != expected_bytes or expected_bytes != expected_tokens * 2:
+            raise ValueError(
+                f"Shard byte size mismatch for {shard_path}: "
+                f"disk={actual_bytes}, manifest_bytes={expected_bytes}, manifest_tokens={expected_tokens}"
+            )
+        actual_sha = compute_file_sha256(shard_path)
+        if actual_sha != info["sha256"]:
+            raise ValueError(
+                f"Shard SHA-256 mismatch for {shard_path}: "
+                f"expected {info['sha256']}, got {actual_sha}"
+            )
+
+    return manifest
+
+
+def encode_literal_batch(tokenizer: PreTrainedTokenizerFast, texts: Sequence[str]) -> list[list[int]]:
+    """Encode document text for training/validation data: no special tokens added, none recognised.
+
+    Text such as ``<eos>`` or ``<|im_start|>`` inside a document is data, not control: it is encoded as
+    its bytes, so it can never produce a special-token id (document boundaries are the ``<bos>``/``<eos>``
+    ids the caller inserts). Done with the ``tokenizers`` backend's ``encode_special_tokens`` switch, set
+    for the duration of the call and restored afterwards (also on error).
+
+    Thread affinity: mutates the shared backend tokenizer while it runs; do not encode prompts with the
+    same tokenizer object from another thread at the same time.
+    """
+    if not texts:
+        return []
+    backend = getattr(tokenizer, "_tokenizer", None)
+    if backend is None or not hasattr(backend, "encode_special_tokens"):
+        raise TypeError(
+            "encode_literal_batch needs a fast tokenizer whose `tokenizers` backend has `encode_special_tokens` "
+            f"(got {type(tokenizer).__name__}); refusing to encode documents with special-token matching on."
+        )
+    previous = bool(backend.encode_special_tokens)
+    backend.encode_special_tokens = True
+    try:
+        return [enc.ids for enc in backend.encode_batch(list(texts), add_special_tokens=False)]
+    finally:
+        backend.encode_special_tokens = previous
+
+
+def resolve_data_files(spec: str | Path | Sequence[str | Path]) -> list[Path]:
+    """Resolve ``--data-files`` to parquet files in a fixed order.
+
+    ``spec`` is a directory (its ``*.parquet`` files, not recursive), a glob pattern, one file, or a
+    sequence of those. The result is de-duplicated and sorted by file name, then by full path, so the
+    document order does not depend on directory listing order. Raises ``FileNotFoundError`` if nothing
+    matches.
+    """
+    items = [spec] if isinstance(spec, (str, os.PathLike)) else list(spec)
+    found: dict[str, Path] = {}
+    for item in items:
+        path = Path(item)
+        if path.is_dir():
+            matches = [m for m in path.glob("*.parquet") if m.is_file()]
+        elif path.is_file():
+            matches = [path]
+        else:
+            matches = [Path(m) for m in glob.glob(str(item)) if Path(m).is_file()]
+        for match in matches:
+            resolved = match.resolve()
+            found[str(resolved)] = resolved
+    if not found:
+        raise FileNotFoundError(f"No parquet data files match {spec!r}")
+    return sorted(found.values(), key=lambda f: (f.name, str(f)))
+
+
+def describe_data_files(files: Sequence[str | Path]) -> list[dict[str, Any]]:
+    """Name, byte size and row count (from the parquet footer; no column data is read) of each file."""
+    import pyarrow.parquet as pq
+
+    out: list[dict[str, Any]] = []
+    for f in files:
+        path = Path(f)
+        out.append(
+            {"name": path.name, "num_bytes": path.stat().st_size, "num_rows": int(pq.read_metadata(path).num_rows)}
+        )
+    return out
+
+
+def _read_parquet_row_group(parquet_file: Any, index: int, text_field: str) -> Any:
+    """Read one row group's text column as a ``pyarrow.Table`` (the only place column data is read)."""
+    return parquet_file.read_row_group(index, columns=[text_field])
+
+
+def list_parquet_row_groups(files: Sequence[str | Path]) -> list[tuple[int, int, int]]:
+    """``(file_index, row_group_index, num_rows)`` of every row group, in file order then group order.
+
+    Reads the footers only (no column data). ``file_index`` is the position in ``files``.
+    """
+    import pyarrow.parquet as pq
+
+    groups: list[tuple[int, int, int]] = []
+    for file_index, f in enumerate(files):
+        meta = pq.read_metadata(str(f))
+        for index in range(meta.num_row_groups):
+            groups.append((file_index, index, int(meta.row_group(index).num_rows)))
+    return groups
+
+
+def row_group_stride_order(
+    groups: Sequence[tuple[int, int, int]],
+    seed: int,
+) -> tuple[list[tuple[int, int]], dict[str, int]]:
+    """Order in which row groups are taken for the tokenizer sample and the validation set.
+
+    The ``G`` non-empty row groups, numbered in file order, are visited at a fixed stride:
+    ``position_i = (start + i * step) mod G``, with ``step`` the integer nearest to ``G / golden
+    ratio`` that is coprime with ``G`` (so every group is visited exactly once) and ``start`` taken
+    from a SHA-256 of ``seed`` and the row-group table. With that stride the first ``n`` groups, for
+    any ``n``, lie roughly evenly over the whole corpus, which is what is needed here: how many
+    groups hold the tokenizer's byte target is only known once they have been read.
+
+    Deterministic: depends only on ``seed`` and ``groups`` (file order, groups per file, rows per
+    group). Returns ``(order, info)``; ``info`` holds ``seed``, ``num_row_groups``, ``start``, ``step``.
+    """
+    usable = [(int(f), int(g)) for f, g, rows in groups if int(rows) > 0]
+    count = len(usable)
+    info = {"seed": int(seed), "num_row_groups": count, "start": 0, "step": 1}
+    if count == 0:
+        return [], info
+    table = json.dumps([int(seed), [[int(f), int(g), int(rows)] for f, g, rows in groups]], separators=(",", ":"))
+    start = int.from_bytes(hashlib.sha256(table.encode("utf-8")).digest()[:8], "big") % count
+    step = max(1, round(count * 0.6180339887498949))
+    while math.gcd(step, count) != 1:
+        step += 1
+    info.update(start=start, step=step)
+    return [usable[(start + i * step) % count] for i in range(count)], info
+
+
+def _open_parquet_text_file(path: str | Path, text_field: str) -> Any:
+    """Open one parquet file for reading ``text_field``; the caller closes it. Raises if the column is absent."""
+    import pyarrow.parquet as pq
+
+    parquet_file = pq.ParquetFile(str(path))
+    if text_field not in parquet_file.schema_arrow.names:
+        names = parquet_file.schema_arrow.names
+        parquet_file.close()
+        raise ValueError(f"{path} has no column {text_field!r} (columns: {names})")
+    return parquet_file
+
+
+def iter_parquet_documents(
+    files: Sequence[str | Path],
+    text_field: str = "text",
+    skip_rows: int = 0,
+    exclude_row_groups: Collection[tuple[int, int]] | None = None,
+    read_log: list[tuple[int, int]] | None = None,
+) -> Iterator[dict[str, str]]:
+    """Yield ``{text_field: text}`` for the rows of ``files``, in the given file order and row order.
+
+    Reads one row group of the text column at a time, so memory is bounded by the largest row group
+    (never a whole file). A null cell yields an empty string, keeping row indices exact.
+
+    ``exclude_row_groups`` holds ``(file_index, row_group_index)`` pairs that are left out whole:
+    they are neither read nor counted. ``skip_rows`` then skips that many leading rows of what
+    remains, using the footers' row counts, without reading the row groups that are skipped whole.
+    ``read_log`` (optional) receives the ``(file_index, row_group_index)`` of every row group whose
+    data is read, just before the read.
+
+    Ownership: opens each file only while iterating over it and closes it afterwards (also when the
+    generator is closed early). Single-threaded.
+    """
+    import pyarrow.parquet as pq
+
+    excluded = {(int(f), int(g)) for f, g in (exclude_row_groups or ())}
+    to_skip = max(0, int(skip_rows))
+    for file_index, f in enumerate(files):
+        parquet_file = pq.ParquetFile(str(f))
+        try:
+            meta = parquet_file.metadata
+            column_checked = False
+            for index in range(meta.num_row_groups):
+                if (file_index, index) in excluded:
+                    continue
+                group_rows = meta.row_group(index).num_rows
+                if to_skip >= group_rows:
+                    to_skip -= group_rows
+                    continue
+                if not column_checked:
+                    if text_field not in parquet_file.schema_arrow.names:
+                        raise ValueError(f"{f} has no column {text_field!r} (columns: {parquet_file.schema_arrow.names})")
+                    column_checked = True
+                if read_log is not None:
+                    read_log.append((file_index, index))
+                texts = _read_parquet_row_group(parquet_file, index, text_field).column(0).to_pylist()
+                if to_skip:
+                    texts = texts[to_skip:]
+                    to_skip = 0
+                for text in texts:
+                    yield {text_field: text if isinstance(text, str) else ""}
+        finally:
+            parquet_file.close()
+
+
+def iter_parquet_row_groups(
+    files: Sequence[str | Path],
+    groups: Iterable[tuple[int, int]],
+    text_field: str = "text",
+    read_log: list[tuple[int, int]] | None = None,
+) -> Iterator[dict[str, str]]:
+    """Yield ``{text_field: text}`` for every row of the listed row groups, in the order listed.
+
+    ``groups`` holds ``(file_index, row_group_index)`` pairs and is consumed lazily, one row group at
+    a time; ``read_log`` (optional) receives each pair just before its data is read, so after an early
+    stop it lists exactly the row groups that were read (the last one possibly only partly yielded).
+    A null cell yields an empty string.
+
+    Ownership: keeps one file open at a time and closes it when the order moves to another file, at
+    the end, and when the generator is closed early. Single-threaded.
+    """
+    open_index: int | None = None
+    parquet_file: Any = None
+    try:
+        for file_index, group_index in groups:
+            file_index, group_index = int(file_index), int(group_index)
+            if file_index != open_index:
+                if parquet_file is not None:
+                    parquet_file.close()
+                    parquet_file = None
+                parquet_file = _open_parquet_text_file(files[file_index], text_field)
+                open_index = file_index
+            if read_log is not None:
+                read_log.append((file_index, group_index))
+            texts = _read_parquet_row_group(parquet_file, group_index, text_field).column(0).to_pylist()
+            for text in texts:
+                yield {text_field: text if isinstance(text, str) else ""}
+    finally:
+        if parquet_file is not None:
+            parquet_file.close()
+
+
+def row_groups_covering_head(groups: Sequence[tuple[int, int, int]], head_rows: int) -> list[tuple[int, int]]:
+    """Row groups that hold any of the first ``head_rows`` rows of the files (whole groups, file order)."""
+    covering: list[tuple[int, int]] = []
+    first_row = 0
+    for file_index, index, rows in groups:
+        if first_row >= head_rows:
+            break
+        if rows > 0:
+            covering.append((int(file_index), int(index)))
+        first_row += int(rows)
+    return covering
+
+
+def load_tokenizer_build_record(tokenizer_dir: str | Path) -> dict[str, Any] | None:
+    """Return ``tokenizer_build.json`` (written when a tokenizer is trained here), or None if absent."""
+    p = Path(tokenizer_dir)
+    record = (p if p.is_dir() else p.parent) / "tokenizer_build.json"
+    if not record.is_file():
+        return None
+    loaded = json.loads(record.read_text(encoding="utf-8"))
+    return loaded if isinstance(loaded, dict) else None
+
+
+def _same_document_source(
+    build: dict[str, Any],
+    dataset: str,
+    config: str,
+    dataset_revision: str | None,
+    data_files: list[dict[str, Any]] | None,
+    split: str = "train",
+) -> bool:
+    """True when a tokenizer build record names the same document stream as this prep.
+
+    Local files: same names and sizes in the same order (``split`` is only a label there: the files
+    are the stream). Hub dataset: same dataset, config and split, and the same revision when both are
+    recorded. A build record without ``split`` was streamed from ``train`` (the only split the
+    tokenizer builder reads).
+    """
+    build_files = build.get("data_files")
+    if data_files is not None or build_files:
+        if data_files is None or not isinstance(build_files, list):
+            return False
+        mine = [(f["name"], int(f["num_bytes"])) for f in data_files]
+        theirs = [(f.get("name"), int(f.get("num_bytes", -1))) for f in build_files]
+        return mine == theirs
+    if build.get("dataset") != dataset or build.get("dataset_config") != config:
+        return False
+    if (build.get("split") or "train") != split:
+        return False
+    build_revision = build.get("dataset_revision")
+    return not (build_revision and dataset_revision and build_revision != dataset_revision)
+
+
+def _pack_to_uint16_bytes(token_ids: list[int]) -> bytes:
+    """Validate token ID bounds and serialize as little-endian uint16 bytes."""
+    if not token_ids:
+        return b""
+    arr64 = np.asarray(token_ids, dtype=np.int64)
+    min_id = int(arr64.min())
+    max_id = int(arr64.max())
+    if min_id < 0 or max_id > UINT16_MAX:
+        raise ValueError(
+            f"Token IDs out of uint16 range [0, {UINT16_MAX}]: min={min_id}, max={max_id}"
+        )
+    return arr64.astype(np.uint16, copy=False).tobytes()
+
+
+def _resolve_dataset_revision(dataset: str, revision: str | None) -> str | None:
+    """Return the dataset git revision to pin: the explicit one, else the Hub's current commit, else None."""
+    if revision:
+        return str(revision)
+    try:
+        from huggingface_hub import HfApi
+
+        sha = HfApi().dataset_info(dataset).sha
+        return str(sha) if sha else None
+    except Exception:
+        return None
+
+
+def _iter_encoded_docs(
+    ds_it: Iterator[Any],
+    start_doc_idx: int,
+    tokenizer: PreTrainedTokenizerFast,
+    text_field: str,
+    batch_size_fn: Callable[[], int],
+) -> Iterator[tuple[int, list[int] | None]]:
+    """Yield ``(raw_doc_index, token_ids_or_None)`` lazily, batch-encoding ``batch_size_fn()`` rows at a time.
+
+    Empty documents (and documents that encode to nothing) yield ``None`` so raw indices stay exact.
+    Rows fetched in a batch but not consumed by the caller are discarded with the generator.
+    """
+    doc_idx = start_doc_idx
+    while True:
+        want = max(1, int(batch_size_fn()))
+        texts: list[str] = []
+        for _ in range(want):
+            try:
+                row = next(ds_it)
+            except StopIteration:
+                break
+            text = row.get(text_field, "") if isinstance(row, dict) else ""
+            texts.append(text if text else "")
+        if not texts:
+            return
+        encoded = iter(encode_literal_batch(tokenizer, [t for t in texts if t]))
+        for text in texts:
+            ids = next(encoded) if text else None
+            yield doc_idx, (ids if ids else None)
+            doc_idx += 1
+
+
+def _fsync_file(f: Any) -> None:
+    f.flush()
+    os.fsync(f.fileno())
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        f.write(json.dumps(payload, indent=2) + "\n")
+        _fsync_file(f)
+    os.replace(tmp, path)
+
+
+def _load_resumable_prep(
+    out_path: Path,
+    expected: dict[str, Any],
+    shard_tokens: int,
+) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+    """Return ``(previous_manifest, finished_train_shards)`` for an appendable earlier prep, or None if absent.
+
+    A shard is finished when it reached ``shard_tokens`` and its file still matches the recorded size and
+    SHA-256. A trailing short shard (cut at the earlier token target) is redone so that prep + append yields
+    the same shards as a single pass. Raises if the earlier prep used different inputs.
+    """
+    manifest_path = out_path / "manifest.json"
+    if not manifest_path.is_file():
+        return None
+    prev = load_manifest(manifest_path)
+    if int(prev.get("format_version", 1)) != MANIFEST_FORMAT_VERSION_SHARDED:
+        raise ValueError(
+            f"Cannot resume/append {manifest_path}: it is a format {prev.get('format_version')} "
+            f"(single train.bin) manifest; use a new --out-dir for multi-shard data."
+        )
+    mismatched = {
+        key: (prev.get(key), want)
+        for key, want in expected.items()
+        if prev.get(key) != want
+    }
+    if mismatched:
+        raise ValueError(
+            f"Cannot resume/append {manifest_path}: the earlier prep used different settings "
+            f"(saved, requested): {mismatched}"
+        )
+
+    val_info = prev["shards"]["val"]
+    val_path = out_path / val_info["filename"]
+    if not val_path.is_file() or compute_file_sha256(val_path) != val_info["sha256"]:
+        raise ValueError(f"Cannot resume/append {manifest_path}: {val_path} is missing or does not match its SHA-256.")
+
+    finished: list[dict[str, Any]] = []
+    for info in manifest_train_shards(prev):
+        shard_path = out_path / info["filename"]
+        if int(info["num_tokens"]) < shard_tokens:
+            break
+        if not shard_path.is_file() or shard_path.stat().st_size != int(info["num_bytes"]):
+            break
+        if compute_file_sha256(shard_path) != info["sha256"]:
+            break
+        finished.append(info)
+    return prev, finished
+
+
+def prepare_shards(
+    out_dir: str | Path,
+    tokenizer_dir: str | Path,
+    dataset: str = "HuggingFaceFW/fineweb-edu",
+    config: str = "sample-10BT",
+    skip_tokenizer_docs: int | None = None,
+    val_docs: int | None = None,
+    train_tokens: int = 20_000_000,
+    *,
+    val_tokens: int | None = None,
+    split_seed: int | None = None,
+    split: str = "train",
+    text_field: str = "text",
+    dataset_iter: Iterable[dict[str, Any]] | None = None,
+    data_files: str | Path | Sequence[str | Path] | None = None,
+    batch_encode_size: int = 512,
+    shard_tokens: int | None = None,
+    shuffle_seed: int | None = None,
+    resume: bool = False,
+    dataset_revision: str | None = None,
+) -> dict[str, Any]:
+    """Stream, tokenize, pack, and persist document-disjoint ``val.bin`` and train shards.
+
+    Document source: local parquet files (``data_files``: a directory, glob or list, in sorted
+    file-name order), else ``dataset_iter``, else the Hugging Face dataset ``dataset``/``config``
+    streamed in its own order.
+
+    Stream layout (``dataset_iter`` or the Hub; raw 0-based stream indices, empty rows included).
+    This split is head-biased: the tokenizer and validation documents are the first documents of
+    the stream, whatever order the dataset is stored in.
+      - ``[0, skip_tokenizer_docs)``: skipped; this is the head range the tokenizer was trained on.
+      - ``[skip_tokenizer_docs, skip_tokenizer_docs + val_docs)``: strictly ``val.bin``
+        (``val_docs`` defaults to 1500).
+      - ``[skip_tokenizer_docs + val_docs, train_end_doc)``: train data until ``train_tokens``
+        tokens are reached (finishing the boundary document cleanly with ``<eos>``).
+
+    Local parquet layout (``data_files``): three disjoint sets of whole row groups.
+      - Tokenizer: the row groups listed in ``tokenizer_build.json`` (``row_groups``, written by
+        ``train_lm.build_or_load_tokenizer`` for the same files). For a tokenizer built from the
+        head of the same files, or with ``skip_tokenizer_docs`` given, the row groups holding rows
+        ``[0, N)`` are excluded as well.
+      - Validation: whole row groups in ``row_group_stride_order(groups, split_seed)`` order,
+        leaving out the tokenizer's, until ``val_tokens`` tokens (default 2,097,152) are written.
+        ``split_seed`` defaults to the tokenizer build's ``sample_seed`` (else 1337); with the same
+        seed validation continues the stride where the tokenizer sample stopped. ``val_docs`` does
+        not apply and is refused.
+      - Training: every row of every other row group, in file order. Train document indices
+        (``doc_ranges.train``, shard ``doc_range``) count the rows of that stream.
+      The manifest's ``row_group_split`` records the three lists as ``[file_index, row_group]``
+      pairs (``file_index`` into ``data_files``); a prep that read an excluded row group for
+      training raises instead of writing a manifest.
+
+    ``skip_tokenizer_docs=None`` (default) takes the tokenizer's documents from ``tokenizer_build.json``
+    in the tokenizer directory (``docs_consumed`` or ``row_groups``, written when the tokenizer is
+    trained); without that record the value must be given. If the record names the same source, a
+    smaller value is refused, and the manifest's ``tokenizer_sample.disjoint_from_val_and_train`` is
+    ``true``. It is ``null`` whenever that cannot be checked (no record, or a tokenizer built from a
+    different source): val and train are always disjoint from each other, but disjointness from the
+    tokenizer's documents is then unverified.
+
+    Each non-empty document is packed identically to ``PackedTokenStream``:
+    ``[bos_token_id] + encode_literal_batch(text) + [eos_token_id]``. Special-token text inside a
+    document is encoded as plain bytes, so the only special ids in a shard are those two.
+
+    Train output:
+      - ``shard_tokens=None`` (default): one ``train.bin`` and a format-1 manifest, exactly as before.
+      - ``shard_tokens=N``: ``train_000.bin, train_001.bin, ...``; each shard takes a contiguous run of
+        documents and closes at the first document boundary at or past ``N`` tokens. The format-2
+        manifest lists every shard with its SHA-256 and document range, and is rewritten atomically
+        after each finished shard, so an interrupted prep keeps what it finished.
+      - ``shuffle_seed=S``: documents are shuffled inside each train shard (seeded by ``(S, shard index)``).
+        The shuffle window is one shard, held in memory as packed bytes (2 bytes per token).
+      - ``resume=True`` (multi-shard only): keeps ``val.bin`` and every finished full shard of an earlier
+        prep with the same settings and appends until ``train_tokens``. The stream is still read from
+        the start to reach the resume point.
+
+    Ownership/threading: single-threaded; owns the files it writes under ``out_dir``. Not safe to run
+    twice concurrently on one ``out_dir``.
+    """
+    if skip_tokenizer_docs is not None and skip_tokenizer_docs < 0:
+        raise ValueError(f"skip_tokenizer_docs must be >= 0, got {skip_tokenizer_docs}")
+    if data_files is not None and dataset_iter is not None:
+        raise ValueError("Pass either data_files or dataset_iter, not both.")
+    grouped = data_files is not None
+    if grouped:
+        if val_docs is not None:
+            raise ValueError(
+                "val_docs does not apply to data_files: the validation set is whole row groups sized by "
+                "val_tokens (--val-tokens)."
+            )
+        val_tokens = DEFAULT_VAL_TOKENS if val_tokens is None else int(val_tokens)
+        if val_tokens < 1:
+            raise ValueError(f"val_tokens must be >= 1, got {val_tokens}")
+        val_docs = 0
+    else:
+        if val_tokens is not None:
+            raise ValueError("val_tokens applies to data_files only; a document stream is sized by val_docs (--val-docs).")
+        if split_seed is not None:
+            raise ValueError("split_seed applies to data_files only (it orders the row groups).")
+        val_docs = DEFAULT_VAL_DOCS if val_docs is None else int(val_docs)
+        if val_docs < 1:
+            raise ValueError(f"val_docs must be >= 1, got {val_docs}")
+    if train_tokens < 1:
+        raise ValueError(f"train_tokens must be >= 1, got {train_tokens}")
+    if batch_encode_size < 1:
+        raise ValueError(f"batch_encode_size must be >= 1, got {batch_encode_size}")
+    if shard_tokens is not None and shard_tokens < 1:
+        raise ValueError(f"shard_tokens must be >= 1 when given, got {shard_tokens}")
+    sharded = shard_tokens is not None
+    if resume and not sharded:
+        raise ValueError("resume=True requires multi-shard output (shard_tokens).")
+
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    tok_path = Path(tokenizer_dir)
+    tok_sha256 = compute_tokenizer_sha256(tok_path)
+
+    tokenizer = PreTrainedTokenizerFast.from_pretrained(str(tok_path))
+    vocab_size = len(tokenizer)
+    if vocab_size > UINT16_MAX + 1:
+        raise ValueError(
+            f"Tokenizer vocab_size={vocab_size} exceeds uint16 capacity ({UINT16_MAX + 1})"
+        )
+
+    bos_id = tokenizer.bos_token_id
+    eos_id = tokenizer.eos_token_id
+    pad_id = tokenizer.pad_token_id
+    unk_id = tokenizer.unk_token_id
+    if bos_id is None or eos_id is None:
+        raise ValueError(
+            f"Tokenizer must define bos_token_id and eos_token_id (got bos={bos_id}, eos={eos_id})"
+        )
+
+    # Local files are opened later, positioned at the first document that is needed.
+    parquet_files: list[Path] | None = None
+    data_file_records: list[dict[str, Any]] | None = None
+    ds_it: Iterator[Any] | None = None
+    if data_files is not None:
+        parquet_files = resolve_data_files(data_files)
+        data_file_records = describe_data_files(parquet_files)
+        dataset_revision = str(dataset_revision) if dataset_revision else None
+    elif dataset_iter is None:
+        from datasets import load_dataset
+
+        dataset_revision = _resolve_dataset_revision(dataset, dataset_revision)
+        stream = load_dataset(dataset, config, split=split, streaming=True, revision=dataset_revision)
+        ds_it = iter(stream)
+    else:
+        ds_it = iter(dataset_iter)
+
+    # Where the tokenizer's documents end, and whether val/train can be shown to start after them.
+    tok_build = load_tokenizer_build_record(tok_path)
+    tok_docs: int | None = None
+    same_source: bool | None = None
+    build_groups = tok_build.get("row_groups") if tok_build is not None else None
+    if tok_build is not None and isinstance(tok_build.get("docs_consumed"), int):
+        tok_docs = int(tok_build["docs_consumed"])
+        same_source = _same_document_source(tok_build, dataset, config, dataset_revision, data_file_records, split)
+    elif isinstance(build_groups, list):
+        same_source = _same_document_source(tok_build, dataset, config, dataset_revision, data_file_records, split)
+
+    # Local parquet files: the tokenizer's documents are whole row groups.
+    all_groups: list[tuple[int, int, int]] = []
+    tok_groups: set[tuple[int, int]] = set()
+    tok_groups_verified: bool | None = None
+    tok_groups_source = "none"
+    split_order: list[tuple[int, int]] = []
+    split_info: dict[str, int] = {}
+    if grouped:
+        assert parquet_files is not None
+        all_groups = list_parquet_row_groups(parquet_files)
+        known_groups = {(f, g) for f, g, _rows in all_groups}
+        if isinstance(build_groups, list) and same_source:
+            tok_groups = {(int(f), int(g)) for f, g in build_groups}
+            unknown = sorted(tok_groups - known_groups)
+            if unknown:
+                raise ValueError(
+                    f"tokenizer_build.json in {tok_path} lists row groups these files do not have: {unknown[:5]}"
+                )
+            tok_groups_verified = True
+            tok_groups_source = "tokenizer_build.json row_groups"
+            if skip_tokenizer_docs is None:
+                skip_tokenizer_docs = 0
+        if skip_tokenizer_docs is None:
+            if tok_docs is None:
+                raise ValueError(
+                    f"{tok_path} has no tokenizer_build.json that lists the documents of these files the tokenizer "
+                    f"was trained on, so they cannot be excluded: pass skip_tokenizer_docs (--skip-tokenizer-docs) "
+                    f"explicitly (0 excludes nothing; the manifest then records disjointness as unverified)."
+                )
+            skip_tokenizer_docs = tok_docs
+            if not same_source:
+                print(
+                    f"WARNING: the tokenizer in {tok_path} was built from a different document source than this prep; "
+                    f"excluding the row groups of its first {tok_docs:,} documents anyway, but disjointness from it "
+                    f"is not verified.",
+                    flush=True,
+                )
+        elif tok_docs is not None and same_source and skip_tokenizer_docs < tok_docs:
+            raise ValueError(
+                f"skip_tokenizer_docs={skip_tokenizer_docs} is inside the tokenizer's training range: the tokenizer in "
+                f"{tok_path} was trained on the first {tok_docs:,} documents of this source. Use {tok_docs} or more "
+                f"(or omit it to use the recorded count)."
+            )
+        if skip_tokenizer_docs > 0:
+            tok_groups |= set(row_groups_covering_head(all_groups, skip_tokenizer_docs))
+            if tok_groups_source == "none":
+                tok_groups_source = f"row groups holding rows [0, {skip_tokenizer_docs})"
+            else:
+                tok_groups_source += f" + row groups holding rows [0, {skip_tokenizer_docs})"
+        if tok_docs is not None and same_source:
+            tok_groups_verified = True
+        if split_seed is None:
+            build_seed = tok_build.get("sample_seed") if tok_build is not None else None
+            split_seed = int(build_seed) if isinstance(build_seed, int) else DEFAULT_SPLIT_SEED
+        split_order, split_info = row_group_stride_order(all_groups, int(split_seed))
+    elif skip_tokenizer_docs is None:
+        if tok_docs is None:
+            raise ValueError(
+                f"{tok_path} has no tokenizer_build.json with docs_consumed, so the number of documents the "
+                f"tokenizer was trained on is unknown: pass skip_tokenizer_docs (--skip-tokenizer-docs) explicitly."
+                + (
+                    " (Its build record lists row groups of local parquet files: prepare shards from the same "
+                    "files with --data-files.)"
+                    if isinstance(build_groups, list)
+                    else ""
+                )
+            )
+        skip_tokenizer_docs = tok_docs
+        if not same_source:
+            print(
+                f"WARNING: the tokenizer in {tok_path} was built from a different document source than this prep; "
+                f"skipping its {tok_docs:,} documents anyway, but disjointness from it is not verified.",
+                flush=True,
+            )
+    elif tok_docs is not None and same_source and skip_tokenizer_docs < tok_docs:
+        raise ValueError(
+            f"skip_tokenizer_docs={skip_tokenizer_docs} is inside the tokenizer's training range: the tokenizer in "
+            f"{tok_path} was trained on the first {tok_docs:,} documents of this source. Use {tok_docs} or more "
+            f"(or omit it to use the recorded count)."
+        )
+    tokenizer_sample: dict[str, Any] = {
+        "docs_consumed": tok_docs,
+        "same_source": same_source,
+        "disjoint_from_val_and_train": True if (tok_docs is not None and same_source) else None,
+    }
+    if grouped:
+        tokenizer_sample["disjoint_from_val_and_train"] = tok_groups_verified
+        tokenizer_sample["layout"] = "row_groups"
+        tokenizer_sample["row_groups"] = len(tok_groups)
+        tokenizer_sample["row_groups_source"] = tok_groups_source
+
+    t0 = time.perf_counter()
+
+    # Row-group mode: validation is not a document range, and train indices count the train stream.
+    val_start_doc = 0 if grouped else skip_tokenizer_docs
+    val_end_doc = val_start_doc + val_docs
+    train_start_doc = val_end_doc
+    val_groups: list[tuple[int, int]] = []
+    val_raw_docs = 0 if grouped else val_docs
+    train_read_log: list[tuple[int, int]] = []
+    shuffle_info = {"seed": int(shuffle_seed), "scope": "within_shard"} if shuffle_seed is not None else None
+
+    kept_shards: list[dict[str, Any]] = []
+    prev_manifest: dict[str, Any] | None = None
+    if resume:
+        assert shard_tokens is not None
+        resumable = _load_resumable_prep(
+            out_path,
+            expected={
+                "dataset": dataset,
+                "config": config,
+                "split": split,
+                "text_field": text_field,
+                "tokenizer_json_sha256": tok_sha256,
+                "shard_tokens": int(shard_tokens),
+                "shuffle": shuffle_info,
+                "dataset_revision": dataset_revision,
+                "data_files": data_file_records,
+            },
+            shard_tokens=int(shard_tokens),
+        )
+        if resumable is not None:
+            prev_manifest, kept_shards = resumable
+            prev_ranges = prev_manifest.get("doc_ranges", {})
+            if grouped:
+                prev_split = prev_manifest.get("row_group_split") or {}
+                wanted = {
+                    "seed": split_info.get("seed"),
+                    "tokenizer": [list(g) for g in sorted(tok_groups)],
+                    "val_target_tokens": val_tokens,
+                }
+                saved = {key: prev_split.get(key) for key in wanted}
+                if saved != wanted or not prev_split.get("val"):
+                    raise ValueError(
+                        f"Cannot resume/append {out_path / 'manifest.json'}: its row-group split differs from this "
+                        f"prep (saved seed/val target {saved['seed']}/{saved['val_target_tokens']} with "
+                        f"{len(saved['tokenizer'] or [])} tokenizer row groups; requested {wanted['seed']}/"
+                        f"{wanted['val_target_tokens']} with {len(wanted['tokenizer'])})."
+                    )
+                val_groups = [(int(f), int(g)) for f, g in prev_split["val"]]
+                val_raw_docs = int(prev_manifest.get("doc_counts", {}).get("val_raw_docs", 0))
+            elif prev_ranges.get("tokenizer_skip") != [0, skip_tokenizer_docs] or prev_ranges.get("val") != [
+                val_start_doc,
+                val_end_doc,
+            ]:
+                raise ValueError(
+                    f"Cannot resume/append {out_path / 'manifest.json'}: skip/val document ranges differ "
+                    f"(saved {prev_ranges}, requested skip={skip_tokenizer_docs}, val_docs={val_docs})."
+                )
+
+    # Phase 1: strictly skip the prefix [0, skip_tokenizer_docs), plus val and finished train docs on resume.
+    resume_doc = int(kept_shards[-1]["doc_range"][1]) if kept_shards else train_start_doc
+    # (Local parquet: the tokenizer's rows are excluded as row groups, so only finished train rows are skipped.)
+    skip_until = resume_doc if (prev_manifest is not None or grouped) else skip_tokenizer_docs
+    doc_idx = 0
+    # Local parquet files are opened after the validation row groups are known (see below).
+    assert grouped or ds_it is not None
+    while not grouped and doc_idx < skip_until:
+        try:
+            next(ds_it)
+        except StopIteration as exc:
+            raise ValueError(
+                f"Dataset exhausted at doc {doc_idx} while skipping {skip_until} already-assigned docs."
+            ) from exc
+        doc_idx += 1
+
+    val_tmp = out_path / "val.bin.tmp"
+    manifest_tmp = out_path / "manifest.json.tmp"
+    tmp_paths: list[Path] = [val_tmp, manifest_tmp]
+
+    val_tokens_written = 0
+    val_nonempty_docs = 0
+    val_sha256 = ""
+
+    def _row_group_split() -> dict[str, Any]:
+        """The three disjoint row-group sets of a local parquet prep; raises if they are not disjoint."""
+        excluded = tok_groups | set(val_groups)
+        read_excluded = sorted(set(train_read_log) & excluded)
+        if tok_groups & set(val_groups) or read_excluded or len(set(val_groups)) != len(val_groups):
+            raise RuntimeError(
+                f"Row group split is not disjoint: tokenizer/validation overlap {sorted(tok_groups & set(val_groups))}, "
+                f"excluded row groups read for training {read_excluded}. No manifest was written."
+            )
+        return {
+            **split_info,
+            "order": "position_i = (start + i * step) mod num_row_groups over the non-empty row groups in file order",
+            "pairs": "[file_index into data_files, row_group_index]",
+            "tokenizer": [list(g) for g in sorted(tok_groups)],
+            "tokenizer_source": tok_groups_source,
+            "val": [list(g) for g in val_groups],
+            "val_target_tokens": val_tokens,
+            "excluded_from_train": [list(g) for g in sorted(excluded)],
+            "train": "all rows of every row group not in excluded_from_train, in file order",
+            "disjoint": True,
+        }
+
+    def _build_manifest(train_records: list[dict[str, Any]], complete: bool) -> dict[str, Any]:
+        train_total = sum(int(r["num_tokens"]) for r in train_records)
+        train_end = int(train_records[-1]["doc_range"][1]) if train_records else train_start_doc
+        manifest: dict[str, Any] = {
+            "format_version": MANIFEST_FORMAT_VERSION_SHARDED if sharded else MANIFEST_FORMAT_VERSION,
+            "dtype": "uint16",
+            "dataset": dataset,
+            "config": config,
+            "split": split,
+            "text_field": text_field,
+            "dataset_revision": dataset_revision,
+            "data_files": data_file_records,
+            "tokenizer_sample": tokenizer_sample,
+            "tokenizer_dir": str(tok_path.resolve()),
+            "tokenizer_json_sha256": tok_sha256,
+            "vocab_size": vocab_size,
+            "bos_token_id": bos_id,
+            "eos_token_id": eos_id,
+            "pad_token_id": pad_id,
+            "unk_token_id": unk_id,
+            "special_token_ids": {
+                "bos_token_id": bos_id,
+                "eos_token_id": eos_id,
+                "pad_token_id": pad_id,
+                "unk_token_id": unk_id,
+            },
+            "doc_ranges": {
+                "tokenizer_skip": [0, skip_tokenizer_docs],
+                "val": [val_start_doc, val_end_doc],
+                "train": [train_start_doc, train_end],
+            },
+            "doc_counts": {
+                "tokenizer_skip": skip_tokenizer_docs,
+                "val_raw_docs": val_raw_docs,
+                "val_nonempty_docs": val_nonempty_docs,
+                "train_raw_docs": sum(int(r["raw_docs"]) for r in train_records),
+                "train_nonempty_docs": sum(int(r["nonempty_docs"]) for r in train_records),
+            },
+            "token_counts": {
+                "val": val_tokens_written,
+                "train": train_total,
+            },
+            "target_train_tokens": train_tokens,
+            "shuffle": shuffle_info,
+            "shards": {
+                "val": {
+                    "filename": "val.bin",
+                    "num_tokens": val_tokens_written,
+                    "num_bytes": val_tokens_written * 2,
+                    "sha256": val_sha256,
+                },
+            },
+            "elapsed_seconds": round(time.perf_counter() - t0, 2),
+            "created_utc": datetime.now(timezone.utc).isoformat(),
+        }
+        if grouped:
+            # Tokenizer and validation are row groups, not document ranges; train indices count the
+            # rows of the train stream (files in order without the excluded row groups).
+            manifest["doc_ranges"] = {
+                "tokenizer_skip": None,
+                "val": None,
+                "train": [train_start_doc, train_end],
+                "index_space": "rows of data_files in file order, without row_group_split.excluded_from_train",
+            }
+            manifest["doc_counts"]["tokenizer_skip"] = None
+            manifest["row_group_split"] = _row_group_split()
+        if sharded:
+            manifest["shard_tokens"] = int(shard_tokens)  # type: ignore[arg-type]
+            manifest["complete"] = bool(complete)
+            manifest["shards"]["train_shards"] = train_records
+        else:
+            only = train_records[0]
+            manifest["shards"]["train"] = {
+                "filename": only["filename"],
+                "num_tokens": only["num_tokens"],
+                "num_bytes": only["num_bytes"],
+                "sha256": only["sha256"],
+            }
+        return manifest
+
+    try:
+        if prev_manifest is not None:
+            # Resume: val.bin was verified against the earlier manifest and is kept untouched.
+            prev_val = prev_manifest["shards"]["val"]
+            val_tokens_written = int(prev_val["num_tokens"])
+            val_sha256 = str(prev_val["sha256"])
+            val_nonempty_docs = int(prev_manifest.get("doc_counts", {}).get("val_nonempty_docs", 0))
+        elif grouped:
+            # Phase 2 (local parquet): whole row groups in stride order, skipping the tokenizer's,
+            # until val_tokens tokens are written.
+            assert parquet_files is not None and val_tokens is not None
+            val_hasher = hashlib.sha256()
+            with val_tmp.open("wb") as val_f:
+                for candidate in split_order:
+                    if val_tokens_written >= val_tokens:
+                        break
+                    if candidate in tok_groups:
+                        continue
+                    val_groups.append(candidate)
+                    texts = [row[text_field] for row in iter_parquet_row_groups(parquet_files, [candidate], text_field)]
+                    val_raw_docs += len(texts)
+                    texts = [t for t in texts if t]
+                    for offset in range(0, len(texts), batch_encode_size):
+                        chunk_ids = []
+                        for ids in encode_literal_batch(tokenizer, texts[offset : offset + batch_encode_size]):
+                            if ids:
+                                val_nonempty_docs += 1
+                                chunk_ids.append(bos_id)
+                                chunk_ids.extend(ids)
+                                chunk_ids.append(eos_id)
+                        if chunk_ids:
+                            raw = _pack_to_uint16_bytes(chunk_ids)
+                            val_f.write(raw)
+                            val_hasher.update(raw)
+                            val_tokens_written += len(chunk_ids)
+                _fsync_file(val_f)
+
+            if val_tokens_written == 0:
+                raise ValueError("Validation split produced 0 tokens: no row group is left after the tokenizer's.")
+            val_sha256 = val_hasher.hexdigest()
+            if sharded:
+                os.replace(val_tmp, out_path / "val.bin")
+        else:
+            # Phase 2: strictly pack val docs [skip_tokenizer_docs, skip_tokenizer_docs + val_docs)
+            val_hasher = hashlib.sha256()
+            with val_tmp.open("wb") as val_f:
+                while doc_idx < val_end_doc:
+                    want = min(batch_encode_size, val_end_doc - doc_idx)
+                    batch_texts: list[str] = []
+                    for _ in range(want):
+                        try:
+                            row = next(ds_it)
+                        except StopIteration as exc:
+                            raise ValueError(
+                                f"Dataset exhausted at doc {doc_idx} before collecting {val_docs} val docs."
+                            ) from exc
+                        doc_idx += 1
+                        text = row.get(text_field, "") if isinstance(row, dict) else ""
+                        if text:
+                            batch_texts.append(text)
+
+                    if not batch_texts:
+                        continue
+
+                    encoded_batch = encode_literal_batch(tokenizer, batch_texts)
+                    chunk_ids: list[int] = []
+                    for ids in encoded_batch:
+                        if ids:
+                            val_nonempty_docs += 1
+                            chunk_ids.append(bos_id)
+                            chunk_ids.extend(ids)
+                            chunk_ids.append(eos_id)
+                    if chunk_ids:
+                        raw = _pack_to_uint16_bytes(chunk_ids)
+                        val_f.write(raw)
+                        val_hasher.update(raw)
+                        val_tokens_written += len(chunk_ids)
+                _fsync_file(val_f)
+
+            if val_tokens_written == 0:
+                raise ValueError(
+                    f"Validation split produced 0 tokens across docs [{val_start_doc}, {val_end_doc})."
+                )
+            val_sha256 = val_hasher.hexdigest()
+            if sharded:
+                os.replace(val_tmp, out_path / "val.bin")
+
+        if grouped:
+            # Train stream: every row group that is neither the tokenizer's nor validation's.
+            assert parquet_files is not None
+            excluded_groups = tok_groups | set(val_groups)
+            assert not (tok_groups & set(val_groups)), "tokenizer and validation row groups overlap"
+            train_rows = sum(rows for f, g, rows in all_groups if (f, g) not in excluded_groups)
+            if skip_until > train_rows:
+                raise ValueError(
+                    f"Dataset exhausted at doc {train_rows} while skipping {skip_until} already-assigned docs."
+                )
+            # Row groups that are excluded or skipped whole are not read.
+            ds_it = iter_parquet_documents(
+                parquet_files,
+                text_field=text_field,
+                skip_rows=skip_until,
+                exclude_row_groups=excluded_groups,
+                read_log=train_read_log,
+            )
+        assert ds_it is not None
+
+        # Phase 3: pack train docs [train_start_doc, ...) until train_tokens reached
+        train_records: list[dict[str, Any]] = list(kept_shards)
+        total_written = sum(int(r["num_tokens"]) for r in train_records)
+
+        def _adaptive_batch() -> int:
+            # Narrow batch size near target so we avoid over-fetching/encoding unused tail docs.
+            remaining = train_tokens - total_written
+            return min(batch_encode_size, max(8, (remaining // 500) + 8))
+
+        docs = _iter_encoded_docs(ds_it, resume_doc, tokenizer, text_field, _adaptive_batch)
+        exhausted = False
+        pending_legacy: tuple[Path, Path] | None = None
+        while total_written < train_tokens and not exhausted:
+            shard_idx = len(train_records)
+            filename = f"train_{shard_idx:03d}.bin" if sharded else "train.bin"
+            shard_tmp = out_path / (filename + ".tmp")
+            tmp_paths.append(shard_tmp)
+            hasher = hashlib.sha256()
+            shard_written = 0
+            shard_raw_docs = 0
+            shard_nonempty_docs = 0
+            shard_first_doc: int | None = None
+            shard_end_doc = 0
+            buffered: list[bytes] | None = [] if shuffle_seed is not None else None
+
+            with shard_tmp.open("wb") as train_f:
+                for cur_idx, ids in docs:
+                    if shard_first_doc is None:
+                        shard_first_doc = cur_idx
+                    shard_raw_docs += 1
+                    shard_end_doc = cur_idx + 1
+                    if not ids:
+                        continue
+                    raw = _pack_to_uint16_bytes([bos_id, *ids, eos_id])
+                    shard_nonempty_docs += 1
+                    shard_written += len(ids) + 2
+                    total_written += len(ids) + 2
+                    if buffered is not None:
+                        buffered.append(raw)
+                    else:
+                        train_f.write(raw)
+                        hasher.update(raw)
+                    if total_written >= train_tokens or (sharded and shard_written >= shard_tokens):  # type: ignore[operator]
+                        break
+                else:
+                    exhausted = True
+
+                if buffered:
+                    order = np.random.default_rng([int(shuffle_seed), shard_idx]).permutation(len(buffered))  # type: ignore[arg-type]
+                    for j in order.tolist():
+                        train_f.write(buffered[j])
+                        hasher.update(buffered[j])
+                    buffered = None
+                _fsync_file(train_f)
+
+            if shard_written == 0 or shard_first_doc is None:
+                shard_tmp.unlink()
+                break
+
+            record = {
+                "filename": filename,
+                "num_tokens": shard_written,
+                "num_bytes": shard_written * 2,
+                "sha256": hasher.hexdigest(),
+                "doc_range": [shard_first_doc, shard_end_doc],
+                "raw_docs": shard_raw_docs,
+                "nonempty_docs": shard_nonempty_docs,
+            }
+            if sharded:
+                os.replace(shard_tmp, out_path / filename)
+                train_records.append(record)
+                _atomic_write_json(out_path / "manifest.json", _build_manifest(train_records, total_written >= train_tokens))
+            else:
+                train_records.append(record)
+                pending_legacy = (shard_tmp, out_path / filename)
+
+        if total_written < train_tokens:
+            raise ValueError(
+                f"Dataset exhausted after {total_written:,} train tokens "
+                f"(requested {train_tokens:,})."
+            )
+
+        if sharded:
+            manifest = _build_manifest(train_records, True)
+            _atomic_write_json(out_path / "manifest.json", manifest)
+            return manifest
+
+        assert pending_legacy is not None
+        os.replace(val_tmp, out_path / "val.bin")
+        os.replace(pending_legacy[0], pending_legacy[1])
+        manifest = _build_manifest(train_records, True)
+        _atomic_write_json(out_path / "manifest.json", manifest)
+        return manifest
+    except Exception:
+        for tmp in tmp_paths:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        raise
+    finally:
+        close_source = getattr(ds_it, "close", None)
+        if parquet_files is not None and close_source is not None:
+            close_source()
+
+
+class EpochWrapError(RuntimeError):
+    """Raised when a loader reaches the end of its data and ``allow_epochs`` is False."""
+
+
+class PinnedShardLoader:
+    """Memory-mapped uint16 shard loader with disjoint worker partitioning, pinned ring H2D, and exact resume.
+
+    ``bin_path`` is one shard file or an ordered sequence of shard files that are read as a single
+    concatenated token stream. The worker slice ``[shard_start, shard_end)`` is taken from that stream.
+
+    Epochs: epoch 0 reads the worker slice from its head. At the end of the slice the loader raises
+    ``EpochWrapError`` unless ``allow_epochs=True``; with it, every later epoch reads the whole slice
+    once as a ring starting at a random offset seeded by ``(epoch_seed, worker_rank, epoch)``, so window
+    boundaries differ between epochs, and the start of each epoch is logged.
+
+    Pinned ring: on CUDA each batch is staged in one of ``ring_size`` pinned host buffers and copied
+    with ``non_blocking=True``. A CUDA event is recorded on the copy's stream after each copy and waited
+    on before that slot is written again, so a host buffer is never refilled while its copy is still
+    in flight, whatever the ring size and however many batches the caller queues. On CPU there are no
+    events.
+
+    Ownership/threading: owns its mmaps, host staging ring and ring events; use from one thread only;
+    ``close()`` releases the mmaps (needed on Windows before the files can be replaced). Hot path
+    (``next_batch``): no allocation on CUDA after each slot's first use (ring buffers and events are
+    reused), one or two mmap-to-host copies, one event wait (normally already complete) and one event
+    record per call.
+    """
+
+    def __init__(
+        self,
+        bin_path: str | Path | Sequence[str | Path],
+        seq_len: int,
+        batch_size: int,
+        worker_rank: int = 0,
+        world_size: int = 1,
+        ring_size: int = 3,
+        pin_memory: bool = True,
+        *,
+        allow_epochs: bool = False,
+        epoch_seed: int = 0,
+        known_sha256: Sequence[str] | None = None,
+    ) -> None:
+        if seq_len < 1:
+            raise ValueError(f"seq_len must be >= 1, got {seq_len}")
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+        if world_size < 1:
+            raise ValueError(f"world_size must be >= 1, got {world_size}")
+        if not (0 <= worker_rank < world_size):
+            raise ValueError(
+                f"worker_rank must satisfy 0 <= worker_rank < world_size, "
+                f"got worker_rank={worker_rank}, world_size={world_size}"
+            )
+        if ring_size < 1:
+            raise ValueError(f"ring_size must be >= 1, got {ring_size}")
+
+        raw_paths = [bin_path] if isinstance(bin_path, (str, os.PathLike)) else list(bin_path)
+        if not raw_paths:
+            raise ValueError("PinnedShardLoader needs at least one shard file.")
+        self.bin_paths: list[Path] = [Path(p).resolve() for p in raw_paths]
+        self.bin_path = self.bin_paths[0]
+        if known_sha256 is not None and len(known_sha256) != len(self.bin_paths):
+            raise ValueError(
+                f"known_sha256 has {len(known_sha256)} entries for {len(self.bin_paths)} shard files."
+            )
+
+        self._mmaps: list[np.memmap] | None = []
+        self._sizes: list[int] = []
+        self._ring: list[torch.Tensor] | None = None
+        self._ring_np: list[np.ndarray] | None = None
+        # One CUDA event per ring slot, recorded after the slot's last non-blocking copy (None: no copy pending).
+        self._ring_events: list[Any] = [None] * int(ring_size)
+        for path in self.bin_paths:
+            if not path.is_file():
+                self.close()
+                raise FileNotFoundError(f"Shard file not found: {path}")
+            file_bytes = path.stat().st_size
+            if file_bytes == 0 or file_bytes % 2 != 0:
+                self.close()
+                raise ValueError(
+                    f"Shard {path} must have non-zero even byte length (uint16), got {file_bytes}"
+                )
+            mm = np.memmap(path, dtype=np.uint16, mode="r")
+            self._mmaps.append(mm)
+            self._sizes.append(int(mm.shape[0]))
+
+        # ``known_sha256`` lets a caller that has just verified the manifest skip a second full read.
+        self.shard_sha256s: list[str] = (
+            [str(h) for h in known_sha256]
+            if known_sha256 is not None
+            else [compute_file_sha256(path) for path in self.bin_paths]
+        )
+        self.shard_sha256 = (
+            self.shard_sha256s[0]
+            if len(self.shard_sha256s) == 1
+            else hashlib.sha256("\n".join(self.shard_sha256s).encode("ascii")).hexdigest()
+        )
+        self._bounds: list[int] = [0]
+        for size in self._sizes:
+            self._bounds.append(self._bounds[-1] + size)
+        self.total_tokens = self._bounds[-1]
+
+        # Contiguous balanced disjoint partitioning across [0, total_tokens)
+        base = self.total_tokens // world_size
+        rem = self.total_tokens % world_size
+        self.shard_start = worker_rank * base + min(worker_rank, rem)
+        self.shard_end = self.shard_start + base + (1 if worker_rank < rem else 0)
+        self.shard_len = self.shard_end - self.shard_start
+
+        if batch_size * seq_len > self.shard_len:
+            self.close()
+            raise ValueError(
+                f"Worker rank {worker_rank}/{world_size} shard has {self.shard_len} tokens, "
+                f"which is smaller than one batch ({batch_size} * {seq_len} = {batch_size * seq_len})."
+            )
+
+        self.seq_len = int(seq_len)
+        self.batch_size = int(batch_size)
+        self.worker_rank = int(worker_rank)
+        self.world_size = int(world_size)
+        self.ring_size = int(ring_size)
+        self.pin_memory = bool(pin_memory)
+        self.allow_epochs = bool(allow_epochs)
+        self.epoch_seed = int(epoch_seed)
+
+        # ``_cursor`` counts tokens consumed in the current epoch; the read position is
+        # ``(_epoch_offset + _cursor) % shard_len`` inside the worker slice.
+        self._cursor: int = 0
+        self._epoch: int = 0
+        self._epoch_offset: int = 0
+        self._tokens_yielded: int = 0
+
+        # Reusable host int64 staging ring (lazily allocated per target device type & shape)
+        self._ring_pinned: bool = False
+        self._ring_idx: int = 0
+
+    @property
+    def cursor(self) -> int:
+        return self._cursor
+
+    @property
+    def epoch(self) -> int:
+        return self._epoch
+
+    @property
+    def epoch_offset(self) -> int:
+        return self._epoch_offset
+
+    @property
+    def tokens_yielded(self) -> int:
+        return self._tokens_yielded
+
+    @property
+    def is_pinned(self) -> bool:
+        return bool(self._ring and self._ring_pinned)
+
+    def _wait_ring_events(self) -> None:
+        """Block until every pending non-blocking copy out of the ring has finished, then forget the events."""
+        for event in self._ring_events:
+            if event is not None:
+                event.synchronize()
+        self._ring_events = [None] * len(self._ring_events)
+
+    def _ensure_ring(self, use_pinned: bool) -> None:
+        if self._ring is not None and self._ring_pinned == use_pinned:
+            return
+        # The old buffers are about to be dropped: let their copies finish first.
+        self._wait_ring_events()
+        self._ring = [
+            torch.empty(
+                (self.batch_size, self.seq_len),
+                dtype=torch.int64,
+                pin_memory=use_pinned,
+            )
+            for _ in range(self.ring_size)
+        ]
+        self._ring_np = [buf.view(-1).numpy() for buf in self._ring]
+        self._ring_pinned = use_pinned
+        self._ring_idx = 0
+
+    def set_shape(self, batch_size: int, seq_len: int) -> None:
+        """Resize (batch_size, seq_len) for sequence-length warmup while preserving cursor & epoch."""
+        if batch_size < 1 or seq_len < 1:
+            raise ValueError(f"batch_size and seq_len must be >= 1, got ({batch_size}, {seq_len})")
+        if batch_size * seq_len > self.shard_len:
+            raise ValueError(
+                f"Requested batch ({batch_size} * {seq_len} = {batch_size * seq_len}) exceeds "
+                f"worker shard length ({self.shard_len})."
+            )
+        if int(batch_size) != self.batch_size or int(seq_len) != self.seq_len:
+            self._wait_ring_events()
+            self.batch_size = int(batch_size)
+            self.seq_len = int(seq_len)
+            self._ring = None
+            self._ring_np = None
+            self._ring_idx = 0
+
+    def _offset_for_epoch(self, epoch: int) -> int:
+        if epoch == 0:
+            return 0
+        rng = np.random.default_rng([self.epoch_seed, self.worker_rank, epoch])
+        return int(rng.integers(0, self.shard_len))
+
+    def _wrap_error(self) -> EpochWrapError:
+        return EpochWrapError(
+            f"Training data exhausted: worker rank {self.worker_rank}/{self.world_size} has read "
+            f"{self._cursor:,} of {self.shard_len:,} tokens of epoch {self._epoch} and cannot serve another "
+            f"batch of {self.batch_size * self.seq_len:,}. Prepare more shards, or pass "
+            f"allow_epochs=True (--allow-epochs) to train over the same data again."
+        )
+
+    def _begin_next_epoch(self) -> None:
+        if not self.allow_epochs:
+            raise self._wrap_error()
+        self._epoch += 1
+        self._epoch_offset = self._offset_for_epoch(self._epoch)
+        self._cursor = 0
+        print(
+            f"[data] rank {self.worker_rank}/{self.world_size}: epoch {self._epoch} starts at token offset "
+            f"{self._epoch_offset:,} of {self.shard_len:,} (epoch_seed={self.epoch_seed})",
+            flush=True,
+        )
+
+    def _read_linear(self, start: int, n: int, out: np.ndarray) -> None:
+        """Copy ``n`` tokens starting ``start`` tokens into the worker slice (no wrap) into ``out``."""
+        assert self._mmaps is not None
+        pos = self.shard_start + start
+        # Index of the shard file holding ``pos``.
+        idx = 0
+        while self._bounds[idx + 1] <= pos:
+            idx += 1
+        done = 0
+        while done < n:
+            local = pos - self._bounds[idx]
+            take = min(n - done, self._sizes[idx] - local)
+            out[done : done + take] = self._mmaps[idx][local : local + take]
+            done += take
+            pos += take
+            idx += 1
+
+    def _read_ring(self, consumed: int, n: int, out: np.ndarray) -> None:
+        """Copy ``n`` tokens of the current epoch, starting after ``consumed`` tokens, into ``out``."""
+        start = (self._epoch_offset + consumed) % self.shard_len
+        first = min(n, self.shard_len - start)
+        self._read_linear(start, first, out[:first])
+        if first < n:
+            self._read_linear(0, n - first, out[first:])
+
+    def next_batch(self, device: torch.device | str) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return ``(x, y)`` of shape ``(batch_size, seq_len)`` where ``y`` aliases ``x`` (no clone).
+
+        Uses reusable pinned host int64 buffers and ``non_blocking=True`` DMA on CUDA.
+        On CPU, returns a detached copy from the staging buffer so callers holding multiple
+        batches never see ring-buffer aliasing, while ``y`` still aliases ``x`` directly.
+
+        Raises ``EpochWrapError`` (cursor and epoch unchanged) when the batch would run past the end
+        of the data and ``allow_epochs`` is False.
+        """
+        if self._mmaps is None:
+            raise RuntimeError("PinnedShardLoader has been closed.")
+
+        need = self.batch_size * self.seq_len
+        remaining = self.shard_len - self._cursor
+        if need > remaining and not self.allow_epochs:
+            raise self._wrap_error()
+
+        dev = torch.device(device)
+        use_pinned = bool(self.pin_memory and dev.type == "cuda" and torch.cuda.is_available())
+        self._ensure_ring(use_pinned)
+        assert self._ring is not None and self._ring_np is not None
+
+        slot = self._ring_idx
+        self._ring_idx = (slot + 1) % self.ring_size
+        host_buf = self._ring[slot]
+        host_np = self._ring_np[slot]
+        # This slot's previous non-blocking copy must have left the host buffer before it is refilled.
+        slot_event = self._ring_events[slot]
+        if slot_event is not None:
+            slot_event.synchronize()
+
+        if need <= remaining:
+            self._read_ring(self._cursor, need, host_np)
+            self._cursor += need
+        else:
+            # Finish this epoch, then continue the same batch from the next epoch's offset.
+            if remaining > 0:
+                self._read_ring(self._cursor, remaining, host_np[:remaining])
+            self._begin_next_epoch()
+            rest = need - remaining
+            self._read_ring(0, rest, host_np[remaining:])
+            self._cursor = rest
+
+        self._tokens_yielded += need
+
+        if dev.type == "cpu":
+            x = host_buf.clone()
+        else:
+            x = host_buf.to(dev, non_blocking=use_pinned)
+            if use_pinned:
+                if slot_event is None:
+                    slot_event = torch.cuda.Event()
+                    self._ring_events[slot] = slot_event
+                slot_event.record(torch.cuda.current_stream(dev))
+        return x, x
+
+    def state_dict(self) -> dict[str, Any]:
+        """Return exact serializable cursor/epoch/worker/shard-integrity state."""
+        return {
+            "format_version": 2,
+            "cursor": self._cursor,
+            "epoch": self._epoch,
+            "epoch_offset": self._epoch_offset,
+            "epoch_seed": self.epoch_seed,
+            "worker_rank": self.worker_rank,
+            "world_size": self.world_size,
+            "shard_sha256": self.shard_sha256,
+            "num_shard_files": len(self.bin_paths),
+            "shard_start": self.shard_start,
+            "shard_end": self.shard_end,
+            "shard_len": self.shard_len,
+            "batch_size": self.batch_size,
+            "seq_len": self.seq_len,
+            "tokens_yielded": self._tokens_yielded,
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        """Restore exact cursor/epoch after verifying shard SHA-256 and worker geometry.
+
+        The saved ``epoch_seed`` and ``epoch_offset`` win over the constructor's, so a resumed run
+        continues the same token order. States written before epoch offsets existed load as offset 0.
+        """
+        if not isinstance(state, dict):
+            raise ValueError(f"Expected loader state_dict to be a dict, got {type(state).__name__}")
+
+        saved_sha = state.get("shard_sha256")
+        if saved_sha != self.shard_sha256:
+            raise ValueError(
+                f"Shard SHA-256 mismatch on loader restore: "
+                f"checkpoint={saved_sha}, current={self.shard_sha256} ({self.bin_path})"
+            )
+
+        saved_rank = state.get("worker_rank")
+        saved_world = state.get("world_size")
+        if saved_rank != self.worker_rank or saved_world != self.world_size:
+            raise ValueError(
+                f"Worker topology mismatch on loader restore: "
+                f"checkpoint=(rank={saved_rank}, world={saved_world}), "
+                f"current=(rank={self.worker_rank}, world={self.world_size})"
+            )
+
+        cursor = int(state["cursor"])
+        epoch = int(state["epoch"])
+        epoch_offset = int(state.get("epoch_offset", 0))
+        if not (0 <= cursor <= self.shard_len):
+            raise ValueError(
+                f"Saved cursor {cursor} out of bounds for worker shard_len={self.shard_len}"
+            )
+        if epoch < 0:
+            raise ValueError(f"Saved epoch must be >= 0, got {epoch}")
+        if not (0 <= epoch_offset < self.shard_len):
+            raise ValueError(
+                f"Saved epoch_offset {epoch_offset} out of bounds for worker shard_len={self.shard_len}"
+            )
+
+        self._cursor = cursor
+        self._epoch = epoch
+        self._epoch_offset = epoch_offset
+        if "epoch_seed" in state:
+            self.epoch_seed = int(state["epoch_seed"])
+        self._tokens_yielded = int(state.get("tokens_yielded", 0))
+
+    def close(self) -> None:
+        """Explicitly release underlying mmap handles (important on Windows)."""
+        if getattr(self, "_ring_events", None):
+            try:
+                self._wait_ring_events()
+            except Exception:
+                # Interpreter or CUDA shutdown: nothing left to protect.
+                self._ring_events = [None] * len(self._ring_events)
+        mmaps = getattr(self, "_mmaps", None)
+        if mmaps is not None:
+            for arr in mmaps:
+                mm = getattr(arr, "_mmap", None)
+                if mm is not None:
+                    try:
+                        mm.close()
+                    except Exception:
+                        pass
+            self._mmaps = None
+        self._ring = None
+        self._ring_np = None
+
+    def __enter__(self) -> "PinnedShardLoader":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def _val_shard_token_count(val_bin_path: str | Path) -> tuple[Path, int]:
+    p = Path(val_bin_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Validation shard not found: {p}")
+    file_bytes = p.stat().st_size
+    if file_bytes == 0 or file_bytes % 2 != 0:
+        raise ValueError(
+            f"Validation shard {p} must have non-zero even byte length (uint16), got {file_bytes}"
+        )
+    return p, file_bytes // 2
+
+
+def _read_val_tokens(p: Path, num_tokens: int) -> torch.Tensor:
+    need_bytes = num_tokens * 2
+    with p.open("rb") as f:
+        raw = f.read(need_bytes)
+    if len(raw) != need_bytes:
+        raise IOError(f"Short read from {p}: expected {need_bytes} bytes, got {len(raw)}")
+    arr16 = np.frombuffer(raw, dtype=np.uint16)
+    return torch.from_numpy(np.ascontiguousarray(arr16, dtype=np.int64))
+
+
+def load_val_batches(
+    val_bin_path: str | Path,
+    seq_len: int,
+    batch_size: int,
+    max_batches: int = 32,
+) -> list[torch.Tensor]:
+    """Load up to ``max_batches`` deterministic CPU int64 tensors of shape ``(batch_size, seq_len)``.
+
+    The slice this covers depends on ``batch_size`` and ``seq_len``; prefer ``load_val_tokens`` when
+    runs with different shapes must be compared on the same tokens.
+    """
+    if seq_len < 1 or batch_size < 1 or max_batches < 1:
+        raise ValueError(
+            f"seq_len, batch_size, and max_batches must all be >= 1 "
+            f"(got seq_len={seq_len}, batch_size={batch_size}, max_batches={max_batches})"
+        )
+
+    p, total_tokens = _val_shard_token_count(val_bin_path)
+    tokens_per_batch = batch_size * seq_len
+    available_batches = total_tokens // tokens_per_batch
+    if available_batches < 1:
+        raise ValueError(
+            f"Validation shard {p} has only {total_tokens} tokens, "
+            f"fewer than one batch ({batch_size} * {seq_len} = {tokens_per_batch})."
+        )
+
+    num_batches = min(max_batches, available_batches)
+    tensor = _read_val_tokens(p, num_batches * tokens_per_batch).view(num_batches, batch_size, seq_len)
+    return [t.contiguous() for t in tensor.unbind(0)]
+
+
+def load_val_tokens(
+    val_bin_path: str | Path,
+    seq_len: int,
+    batch_size: int,
+    val_tokens: int = DEFAULT_VAL_TOKENS,
+) -> list[torch.Tensor]:
+    """Load a fixed validation slice defined in tokens as CPU int64 batches of ``(<=batch_size, seq_len)``.
+
+    The slice is the first ``min(val_tokens, tokens in val.bin)`` tokens, rounded down to whole
+    sequences. ``batch_size`` only decides how the sequences are grouped (the last batch may be
+    smaller), so it never changes which tokens are evaluated; ``seq_len`` changes them only when it does
+    not divide the slice (the default 2,097,152 is divisible by every power-of-two length up to 2^21).
+    """
+    if seq_len < 1 or batch_size < 1 or val_tokens < 1:
+        raise ValueError(
+            f"seq_len, batch_size, and val_tokens must all be >= 1 "
+            f"(got seq_len={seq_len}, batch_size={batch_size}, val_tokens={val_tokens})"
+        )
+    p, total_tokens = _val_shard_token_count(val_bin_path)
+    num_seqs = min(val_tokens, total_tokens) // seq_len
+    if num_seqs < 1:
+        raise ValueError(
+            f"Validation shard {p} has only {total_tokens} tokens, fewer than one sequence of {seq_len}."
+        )
+    seqs = _read_val_tokens(p, num_seqs * seq_len).view(num_seqs, seq_len)
+    return [chunk.contiguous() for chunk in torch.split(seqs, batch_size, dim=0)]
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    pkg_dir = Path(__file__).resolve().parent
+    parser = argparse.ArgumentParser(description="Prepare document-disjoint pretokenized uint16 shards for Orrery.")
+    parser.add_argument("--out-dir", type=Path, default=pkg_dir / "data_cache")
+    parser.add_argument(
+        "--tokenizer-dir",
+        type=Path,
+        default=pkg_dir / "hf_release" / "_tokenizer_cache",
+    )
+    parser.add_argument("--dataset", type=str, default="HuggingFaceFW/fineweb-edu")
+    parser.add_argument("--config", type=str, default="sample-10BT")
+    parser.add_argument("--split", type=str, default="train")
+    parser.add_argument("--text-field", type=str, default="text")
+    parser.add_argument(
+        "--data-files",
+        type=str,
+        default=None,
+        help="Local parquet source instead of Hub streaming: a directory, a glob, or one file "
+        "(sorted by file name). Tokenizer, validation and training are then disjoint sets of whole row groups, "
+        "the first two spread over all files. --dataset/--config/--dataset-revision are only recorded.",
+    )
+    parser.add_argument(
+        "--skip-tokenizer-docs",
+        type=int,
+        default=None,
+        help="Leading documents to skip because the tokenizer was trained on them "
+        "(default: from tokenizer_build.json in --tokenizer-dir). With --data-files the row groups holding "
+        "those rows are excluded, in addition to the row groups the build record lists.",
+    )
+    parser.add_argument(
+        "--val-docs",
+        type=int,
+        default=None,
+        help=f"Validation documents when streaming (default {DEFAULT_VAL_DOCS}); not used with --data-files",
+    )
+    parser.add_argument(
+        "--val-tokens",
+        type=int,
+        default=None,
+        help=f"With --data-files: validation tokens to collect, in whole row groups (default {DEFAULT_VAL_TOKENS:,})",
+    )
+    parser.add_argument(
+        "--split-seed",
+        type=int,
+        default=None,
+        help="With --data-files: seed of the row-group stride that picks the validation row groups "
+        f"(default: the tokenizer build's sample seed, else {DEFAULT_SPLIT_SEED})",
+    )
+    parser.add_argument("--train-tokens", type=int, default=20_000_000)
+    parser.add_argument("--batch-encode-size", type=int, default=512)
+    parser.add_argument(
+        "--shard-tokens",
+        type=int,
+        default=100_000_000,
+        help="Tokens per numbered train shard (train_000.bin, ...). 0 writes the legacy single train.bin.",
+    )
+    parser.add_argument(
+        "--shuffle-seed",
+        type=int,
+        default=1337,
+        help="Seed for the document shuffle inside each train shard. -1 keeps stream order.",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Keep finished shards of an earlier multi-shard prep in --out-dir and append up to --train-tokens.",
+    )
+    parser.add_argument(
+        "--dataset-revision",
+        type=str,
+        default=None,
+        help="Dataset git revision to pin and record (with --data-files: recorded as given, never looked up)",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_arg_parser()
+    args = parser.parse_args(argv)
+    source = f"local parquet {args.data_files}" if args.data_files else f"{args.dataset}/{args.config}"
+    skip_txt = "from tokenizer_build.json" if args.skip_tokenizer_docs is None else str(args.skip_tokenizer_docs)
+    val_txt = (
+        f"val_tokens={DEFAULT_VAL_TOKENS if args.val_tokens is None else args.val_tokens:,} in whole row groups"
+        if args.data_files
+        else f"val_docs={DEFAULT_VAL_DOCS if args.val_docs is None else args.val_docs}"
+    )
+    print(
+        f"Preparing shards in {args.out_dir} from {source} "
+        f"(skip={skip_txt}, {val_txt}, "
+        f"train_tokens={args.train_tokens:,})...",
+        flush=True,
+    )
+    manifest = prepare_shards(
+        out_dir=args.out_dir,
+        tokenizer_dir=args.tokenizer_dir,
+        dataset=args.dataset,
+        config=args.config,
+        skip_tokenizer_docs=args.skip_tokenizer_docs,
+        val_docs=args.val_docs,
+        train_tokens=args.train_tokens,
+        val_tokens=args.val_tokens,
+        split_seed=args.split_seed,
+        split=args.split,
+        text_field=args.text_field,
+        batch_encode_size=args.batch_encode_size,
+        shard_tokens=args.shard_tokens if args.shard_tokens > 0 else None,
+        shuffle_seed=args.shuffle_seed if args.shuffle_seed >= 0 else None,
+        resume=args.resume,
+        dataset_revision=args.dataset_revision,
+        data_files=args.data_files,
+    )
+    print(json.dumps(manifest, indent=2), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
