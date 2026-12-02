@@ -1,5 +1,7 @@
 # Measured hardware usage
 
+[Matched 1B BF16 and INT4 inference results](PRECISION.md)
+
 All four bounded GPU inference profiles completed on a 16 GB RTX 5070 Ti.
 These are measured workloads, not minimum hardware specifications. Figures use
 GiB (1,073,741,824 bytes). They describe single-request native PyTorch inference,
@@ -98,3 +100,5 @@ memory; the inference table does not predict a training budget. The 13.2 GiB
 board observation includes non-training device usage and is not an exact Torch
 allocation peak. No universal 16 GB training claim, full 3B training peak, or
 minimum host RAM requirement is established by these measurements.
+
+The completed 538M instruction-tuning run peaked at 12.89 GiB of Torch allocations. The 3.056B MoE trained 5,445,632 adapter, router and value-projection parameters for 464 updates with a peak allocation of 8.91 GiB on the same workstation.

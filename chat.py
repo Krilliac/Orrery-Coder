@@ -75,8 +75,8 @@ def main(argv=None):
     parser.add_argument('checkpoint', help='Packaged checkpoint name, e.g. dense-214m or moe-1b')
     parser.add_argument('--prompt', help='One prompt; omit for interactive chat')
     parser.add_argument('--device', choices=('cpu', 'cuda'), default='cpu')
-    parser.add_argument('--dtype', choices=('native', 'bf16'), default='native',
-                        help='Load saved weights at native precision or convert to bfloat16 for inference')
+    parser.add_argument('--dtype', choices=('native', 'bf16', 'int4'), default='native',
+                        help='Inference weight format. int4 requires CUDA and TorchAO.')
     parser.add_argument('--max-new-tokens', type=int, default=192)
     parser.add_argument('--threads', type=int, default=1, help='CPU Torch threads (default: 1)')
     args = parser.parse_args(argv)
@@ -86,6 +86,8 @@ def main(argv=None):
         parser.error('--max-new-tokens must be 1..1024 and --threads must be 1..32')
     if args.prompt is not None and not args.prompt.strip():
         parser.error('--prompt must not be empty')
+    if args.dtype == 'int4' and args.device != 'cuda':
+        parser.error('--dtype int4 requires --device cuda')
     local = Path(__file__).resolve().parent / 'checkpoints' / args.checkpoint
     if not local.is_dir():
         parser.error('unknown checkpoint: local checkpoint directory is missing')
@@ -99,11 +101,19 @@ def main(argv=None):
         # Custom model definitions are bundled in this local checkout. These
         # calls never resolve a Hub identifier or fetch remote model/code files.
         tokenizer = AutoTokenizer.from_pretrained(local, local_files_only=True, trust_remote_code=True)
-        precision = {'dtype': torch.bfloat16} if args.dtype == 'bf16' else {}
+        if args.dtype == 'int4':
+            from low_precision import pack_large_linears
+            try:
+                import torchao.quantization
+            except ImportError as exc:
+                raise ValueError('For INT4, install torchao==0.18.0 in the Torch environment.') from exc
+        precision = {'dtype': torch.bfloat16} if args.dtype in ('bf16', 'int4') else {}
         model = AutoModelForCausalLM.from_pretrained(local, local_files_only=True,
                                                     trust_remote_code=True, **precision)
         place_model(model, device)
         model.tie_weights()
+        if args.dtype == 'int4':
+            pack_large_linears(model.eval(), device)
     except ImportError:
         print('Install Torch and Transformers in this Python environment first.', file=sys.stderr)
         return 1

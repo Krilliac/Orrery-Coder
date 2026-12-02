@@ -63,6 +63,18 @@ python chat.py moe-1b --device cuda --dtype bf16 --prompt "Write a Python functi
 Omit `--prompt` for interactive chat. The default precision follows the
 checkpoint. A BF16 load leaves the original download intact.
 
+The released 1.142B MoE also supports mixed INT4 inference on a compatible CUDA
+GPU. Install the optional TorchAO package alongside the tested PyTorch version.
+
+```console
+python -m pip install torchao==0.18.0
+python chat.py moe-1b --device cuda --dtype int4 --prompt "Write a Python function that adds two integers."
+```
+
+This packs attention and feed-forward projections at load time. It keeps the CPU
+lookup table, embeddings and routers in BF16. The checkpoint on disk stays at
+its original precision. See the [matched memory measurements](PRECISION.md).
+
 This CPU BF16 example uses only the downloaded directory. Replace the directory
 with `checkpoints/moe-1b` to load the sparse checkpoint. Framework/runtime buffers
 need memory beyond the parameter storage, and CPU generation can be slow.
