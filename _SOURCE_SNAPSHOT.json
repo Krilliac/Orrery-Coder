@@ -1,0 +1,60 @@
+{
+  "source_alias": "orrery-research-notes",
+  "original_commit": null,
+  "original_ref": null,
+  "disposition": "historical-research-or-experiment-source",
+  "note": "Authored technical material, not private conversations; reported measurements not rerun in this archive lane.",
+  "original_files": [
+    {
+      "path": "research/reports/Orrery model improvement research.md",
+      "sha256": "f9b4cc2f1e6a5d626308501eba73d5579bc5904598547e41af75fcb122208399",
+      "bytes": 38560,
+      "git_blob": "9109ac3a35eea7334b9d008bda51ec6ef10c3ec3",
+      "original_relative_path": "research/reports/Orrery model improvement research.md"
+    },
+    {
+      "path": "research/research_notes/Orrery model improvement research/10_inspection_architecture.md",
+      "sha256": "2afe3a473d5f3163a3ca33e90c0c7c1b02e33724cef7759d76f9da0d03604a98",
+      "bytes": 12592,
+      "git_blob": "e721cc2f5dc4fbc0b039924f7e87594a1a906ed8",
+      "original_relative_path": "research/research_notes/Orrery model improvement research/10_inspection_architecture.md"
+    },
+    {
+      "path": "research/research_notes/Orrery model improvement research/11_inspection_training.md",
+      "sha256": "c7bd7a7c1be7a1fce788d7da95f2fb1563219b2d9da3619b4cd539af5c6e3f4a",
+      "bytes": 14382,
+      "git_blob": "fca3a96cb9486fab97d2c807515dbf8aa14e23fb",
+      "original_relative_path": "research/research_notes/Orrery model improvement research/11_inspection_training.md"
+    },
+    {
+      "path": "research/research_notes/Orrery model improvement research/20_pretraining_recipes.md",
+      "sha256": "5c4ab6527465e4f9b3e210a8852eebc7448ea4b63ec55552f3d37190a2bfd9ef",
+      "bytes": 23267,
+      "git_blob": "c51ca458b2f98ae0bdb05d47a28992a2f243e5b8",
+      "original_relative_path": "research/research_notes/Orrery model improvement research/20_pretraining_recipes.md"
+    },
+    {
+      "path": "research/research_notes/Orrery model improvement research/21_architecture_evidence.md",
+      "sha256": "62baf0803edcf8dd59052895ed6feddb0857678295eb629229233cd6b28dd07d",
+      "bytes": 24062,
+      "git_blob": "7855f51d641d29e056e138b1e205a3e4b61dff2f",
+      "original_relative_path": "research/research_notes/Orrery model improvement research/21_architecture_evidence.md"
+    },
+    {
+      "path": "research/research_notes/Orrery model improvement research/22_optimizers_distributed.md",
+      "sha256": "abccc63311e8450b49eb4323d6372877a843cc0e83846d056a552cfb91431589",
+      "bytes": 24783,
+      "git_blob": "6e66f8ae8f74a66ac9df746abab520cd3ba144a0",
+      "original_relative_path": "research/research_notes/Orrery model improvement research/22_optimizers_distributed.md"
+    },
+    {
+      "path": "research/research_notes/Orrery model improvement research/23_posttrain_eval_release.md",
+      "sha256": "e9f60d5d344f0ab866eacada68a654875bfa753aa427237d365fbb203a9ff3f8",
+      "bytes": 17652,
+      "git_blob": "3f461e368172265dbf0c7364f141775b7be79511",
+      "original_relative_path": "research/research_notes/Orrery model improvement research/23_posttrain_eval_release.md"
+    }
+  ],
+  "source_only": true,
+  "historical_claims_revalidated": false
+}
