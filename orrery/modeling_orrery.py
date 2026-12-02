@@ -1794,8 +1794,16 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         return_logits: bool | None = None,
         return_pure_ce: bool = False,
         return_dict: bool | None = True,
+        logits_to_keep: int | torch.Tensor = 0,
         **kwargs,
     ) -> CausalLMOutputWithPast:
+        # Keep full-sequence logits/loss when labels are present. Inference may
+        # project the last N positions, or a one-dimensional LongTensor index.
+        if isinstance(logits_to_keep, torch.Tensor):
+            if logits_to_keep.ndim != 1 or logits_to_keep.dtype != torch.long:
+                raise ValueError("logits_to_keep indices must be a one-dimensional LongTensor")
+        elif type(logits_to_keep) is not int or logits_to_keep < 0:
+            raise ValueError("logits_to_keep must be a nonnegative integer or LongTensor")
         outputs = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -1827,7 +1835,10 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                 softcap=softcap,
             )
         else:
-            logits = self.lm_head(h)
+            positions = slice(None)
+            if labels is None:
+                positions = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
+            logits = self.lm_head(h[:, positions, :])
             if softcap > 0.0:
                 logits = softcap * torch.tanh(logits / softcap)
             if labels is not None:
@@ -1976,6 +1987,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
             "position_ids": position_ids,
             "use_cache": use_cache,
             "num_recursions": kwargs.get("num_recursions", None),
+            "logits_to_keep": kwargs.get("logits_to_keep", 0),
         }
         if model_inputs_embeds is not None:
             out["inputs_embeds"] = model_inputs_embeds
