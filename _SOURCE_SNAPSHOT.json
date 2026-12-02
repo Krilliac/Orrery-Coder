@@ -1,0 +1,25 @@
+{
+  "source_alias": "historical-generated-python-copies",
+  "original_commit": null,
+  "original_ref": null,
+  "disposition": "historical-source-variants-only",
+  "note": "Unique source Python preserved; generated weights/tokenizer/cache assets excluded.",
+  "original_files": [
+    {
+      "path": "orrery/hf_release/orrery-tiny/configuration_orrery.py",
+      "sha256": "219666dd66a0a3db82e2c3dc4d7407bfde474ab4a852ead149be8939f9180d00",
+      "bytes": 7704,
+      "git_blob": "3094ec4c32d0040c6d33dafef47e6c164a73064c",
+      "original_relative_path": "orrery/hf_release/orrery-tiny/configuration_orrery.py"
+    },
+    {
+      "path": "orrery/hf_release/orrery-tiny/modeling_orrery.py",
+      "sha256": "4bc3820b72a647898af6ec0086f78f437c9338ecc3f3f619f6355c827cf86603",
+      "bytes": 69028,
+      "git_blob": "8ddaeefb3c467810e7d06f43d20a98ffd80e13cb",
+      "original_relative_path": "orrery/hf_release/orrery-tiny/modeling_orrery.py"
+    }
+  ],
+  "source_only": true,
+  "historical_claims_revalidated": false
+}
