@@ -1,0 +1,1969 @@
+"""Orrery Hugging Face PreTrainedModel implementation.
+
+Self-contained for `AutoModelForCausalLM.from_pretrained(..., trust_remote_code=True)`:
+  - Chunkwise parallel WY Gated DeltaNet (exact parity with O(1) step recurrence)
+  - Full RoPE Grouped-Query Attention with QK-RMSNorm
+  - Weight-tied Recursive Hybrid Trunk with Huginn-style prelude injection,
+    per-loop FiLM + low-rank modulation, and Mixture-of-Recursions token gating
+  - Engram Conditional Memory (deterministic bigram/trigram hashed table with
+    optional host-CPU RAM offload and context-aware gated residual fusion)
+  - Pluggable FlexOlmo / Branch-Train-Mix sparse SwiGLU expert banks
+"""
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from transformers import GenerationMixin, PreTrainedModel
+from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
+
+_USE_CACHE_FIELD = "cache" in getattr(BaseModelOutputWithPast, "__dataclass_fields__", {})
+
+from .configuration_orrery import OrreryConfig, normalize_attn_output_gate, validate_kv_short_conv
+
+try:
+    from transformers.cache_utils import Cache
+except Exception:  # pragma: no cover
+    Cache = object  # type: ignore
+
+try:
+    from fla.ops.gated_delta_rule import chunk_gated_delta_rule as _FLA_CHUNK_GDN
+except Exception:  # pragma: no cover
+    _FLA_CHUNK_GDN = None
+
+try:
+    from fla.ops.gated_delta_rule import fused_recurrent_gated_delta_rule as _FLA_RECURRENT_GDN
+except Exception:  # pragma: no cover
+    _FLA_RECURRENT_GDN = None
+
+try:
+    from fla.modules import FusedLinearCrossEntropyLoss as _FLA_FLCE
+except Exception:  # pragma: no cover
+    _FLA_FLCE = None
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_dtype = x.dtype
+        xf = x.float()
+        inv_rms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (xf * inv_rms).to(orig_dtype) * self.weight
+
+
+class RotaryEmbedding(nn.Module):
+    def __init__(self, head_dim: int, max_position_embeddings: int = 2048, theta: float = 10000.0):
+        super().__init__()
+        self.head_dim = head_dim
+        self.theta = float(theta)
+        self.default_max_pos = max_position_embeddings
+        # Keep caches as plain attributes (not non-persistent buffers) so transformers 5.x
+        # meta-device initialization / to_empty() never leaves uninitialized RoPE tables.
+        self._cos_cache: torch.Tensor | None = None
+        self._sin_cache: torch.Tensor | None = None
+        self._cached_len: int = 0
+        self._cached_device: torch.device | None = None
+
+    def _inv_freq(self, device: torch.device) -> torch.Tensor:
+        return 1.0 / (
+            self.theta ** (torch.arange(0, self.head_dim, 2, device=device, dtype=torch.float32) / self.head_dim)
+        )
+
+    def _build_cache(self, seq_len: int, device: torch.device):
+        inv_freq = self._inv_freq(device)
+        t = torch.arange(seq_len, device=device, dtype=torch.float32)
+        freqs = torch.outer(t, inv_freq)
+        emb = torch.cat([freqs, freqs], dim=-1)
+        self._cos_cache = emb.cos()
+        self._sin_cache = emb.sin()
+        self._cached_len = seq_len
+        self._cached_device = device
+
+    def _ensure_cache(self, need: int, device: torch.device):
+        if (
+            self._cos_cache is None
+            or need > self._cached_len
+            or self._cached_device != device
+        ):
+            target = max(need, self.default_max_pos)
+            if self._cached_device == device and need > self._cached_len and self._cached_len > 0:
+                target = max(target, self._cached_len * 2)
+            self._build_cache(target, device=device)
+
+    def forward(
+        self,
+        position_ids: torch.Tensor | None = None,
+        dtype: torch.dtype = torch.float32,
+        past_len: int | None = None,
+        seq_len: int | None = None,
+        device: torch.device | None = None,
+        max_pos: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if position_ids is None:
+            if past_len is None or seq_len is None:
+                raise ValueError(
+                    "RotaryEmbedding.forward requires either `position_ids` or both `past_len` and `seq_len`."
+                )
+            dev = device if device is not None else (self._cached_device or torch.device("cpu"))
+            start = int(past_len)
+            length = int(seq_len)
+            need = max(1, start + length)
+            self._ensure_cache(need, device=dev)
+            cos = self._cos_cache[start : start + length].to(dtype).unsqueeze(0)
+            sin = self._sin_cache[start : start + length].to(dtype).unsqueeze(0)
+            return cos, sin
+
+        if max_pos is None:
+            # Caller-supplied positions with no known bound: compute the angles directly instead of
+            # reading the largest position back from the device (a `.item()` sync) to size the table.
+            # Same FP32 products as `_build_cache`, so the values are identical to the cached lookup.
+            inv_freq = self._inv_freq(position_ids.device)
+            freqs = position_ids.to(torch.float32).unsqueeze(-1) * inv_freq
+            emb = torch.cat([freqs, freqs], dim=-1)
+            return emb.cos().to(dtype), emb.sin().to(dtype)
+        need = max(1, int(max_pos) + 1)
+        self._ensure_cache(need, device=position_ids.device)
+        cos = self._cos_cache[position_ids].to(dtype)
+        sin = self._sin_cache[position_ids].to(dtype)
+        return cos, sin
+
+
+def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    # x: [B, H, T, D], cos/sin: [B, T, D] -> [B, 1, T, D]
+    cos = cos.unsqueeze(1)
+    sin = sin.unsqueeze(1)
+    half = x.shape[-1] // 2
+    x1, x2 = x[..., :half], x[..., half:]
+    rotated = torch.cat((-x2, x1), dim=-1)
+    return x * cos + rotated * sin
+
+
+class OrreryCache(Cache):
+    """Unified hybrid cache for Orrery.
+
+    Holds:
+      - GQA KV caches keyed by execution slot index
+      - Gated DeltaNet recurrent matrix states `S` and causal Conv1d states by slot index
+      - Engram rolling 2-token history and Engram causal Conv1d state
+    """
+
+    def __init__(self):
+        # transformers 5.x requires layers=[] in Cache.__init__; fall back cleanly for 4.x
+        try:
+            super().__init__(layers=[])
+        except TypeError:
+            try:
+                super().__init__()
+            except Exception:
+                pass
+        self.kv_cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self.delta_state: dict[int, torch.Tensor] = {}
+        self.conv_state: dict[int, torch.Tensor] = {}
+        # GQA K/V short-conv history (config.kv_short_conv = k): per execution slot, the last k-1
+        # PRE-conv K and V projection rows, each [B, k-1, num_kv_heads * head_dim] (zeros for masked rows).
+        self.kvconv_state: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self.engram_last_tokens: torch.Tensor | None = None
+        self.engram_conv_state: torch.Tensor | None = None
+        self._seen_tokens: int = 0
+        # Number of block executions (prelude + trunk * recursions + coda) that filled this cache
+        self._num_slots: int | None = None
+
+    def get_seq_length(self, layer_idx: int = 0) -> int:
+        if layer_idx in self.kv_cache:
+            return int(self.kv_cache[layer_idx][0].shape[2])
+        return self._seen_tokens
+
+    def get_max_cache_shape(self) -> int | None:
+        return None
+
+    def get_max_length(self) -> int | None:
+        return None
+
+    def __len__(self) -> int:
+        return max(len(self.kv_cache), len(self.delta_state))
+
+    @property
+    def is_croppable(self) -> bool:
+        """True only when no recurrent DeltaNet/Conv/Engram states are present."""
+        return not (
+            bool(self.delta_state)
+            or bool(self.conv_state)
+            or bool(self.kvconv_state)
+            or self.engram_conv_state is not None
+            or self.engram_last_tokens is not None
+        )
+
+    @property
+    def batch_size(self) -> int:
+        """Batch dimension of cached tensors, or -1 if the cache has not been populated yet."""
+        if self.kv_cache:
+            return int(next(iter(self.kv_cache.values()))[0].shape[0])
+        if self.delta_state:
+            return int(next(iter(self.delta_state.values())).shape[0])
+        if self.conv_state:
+            return int(next(iter(self.conv_state.values())).shape[0])
+        if self.kvconv_state:
+            return int(next(iter(self.kvconv_state.values()))[0].shape[0])
+        if self.engram_last_tokens is not None:
+            return int(self.engram_last_tokens.shape[0])
+        if self.engram_conv_state is not None:
+            return int(self.engram_conv_state.shape[0])
+        return -1
+
+    def reset(self) -> None:
+        """Clear all cached KV, recurrent, conv, and Engram states."""
+        self.kv_cache.clear()
+        self.delta_state.clear()
+        self.conv_state.clear()
+        self.kvconv_state.clear()
+        self.engram_last_tokens = None
+        self.engram_conv_state = None
+        self._seen_tokens = 0
+        self._num_slots = None
+
+    def update_kv(
+        self, slot_idx: int, key_states: torch.Tensor, value_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if slot_idx in self.kv_cache:
+            prev_k, prev_v = self.kv_cache[slot_idx]
+            key_states = torch.cat([prev_k, key_states], dim=2)
+            value_states = torch.cat([prev_v, value_states], dim=2)
+        self.kv_cache[slot_idx] = (key_states, value_states)
+        return key_states, value_states
+
+    def crop(self, max_length: int):
+        if max_length < 0:
+            max_length = max(0, self._seen_tokens + max_length)
+        if not self.is_croppable and max_length < self._seen_tokens:
+            raise NotImplementedError(
+                f"Cannot crop OrreryCache from {self._seen_tokens} to {max_length}: "
+                "Gated DeltaNet / Conv1d / Engram recurrent states cannot be truncated "
+                "without rollback or recomputing from the prefix."
+            )
+        self._seen_tokens = min(self._seen_tokens, max_length)
+        for k, (ks, vs) in list(self.kv_cache.items()):
+            self.kv_cache[k] = (ks[:, :, :max_length, :], vs[:, :, :max_length, :])
+        if self._seen_tokens == 0:
+            self._num_slots = None
+
+    def batch_repeat_interleave(self, repeats: int):
+        for k, (ks, vs) in list(self.kv_cache.items()):
+            self.kv_cache[k] = (
+                ks.repeat_interleave(repeats, dim=0),
+                vs.repeat_interleave(repeats, dim=0),
+            )
+        for k, s in list(self.delta_state.items()):
+            self.delta_state[k] = s.repeat_interleave(repeats, dim=0)
+        for k, c in list(self.conv_state.items()):
+            self.conv_state[k] = c.repeat_interleave(repeats, dim=0)
+        for k, (kc, vc) in list(self.kvconv_state.items()):
+            self.kvconv_state[k] = (kc.repeat_interleave(repeats, dim=0), vc.repeat_interleave(repeats, dim=0))
+        if self.engram_last_tokens is not None:
+            self.engram_last_tokens = self.engram_last_tokens.repeat_interleave(repeats, dim=0)
+        if self.engram_conv_state is not None:
+            self.engram_conv_state = self.engram_conv_state.repeat_interleave(repeats, dim=0)
+
+    def batch_select_indices(self, indices: torch.Tensor):
+        for k, (ks, vs) in list(self.kv_cache.items()):
+            idx = indices.to(device=ks.device)
+            self.kv_cache[k] = (ks[idx], vs[idx])
+        for k, s in list(self.delta_state.items()):
+            self.delta_state[k] = s[indices.to(device=s.device)]
+        for k, c in list(self.conv_state.items()):
+            self.conv_state[k] = c[indices.to(device=c.device)]
+        for k, (kc, vc) in list(self.kvconv_state.items()):
+            idx = indices.to(device=kc.device)
+            self.kvconv_state[k] = (kc[idx], vc[idx])
+        if self.engram_last_tokens is not None:
+            self.engram_last_tokens = self.engram_last_tokens[
+                indices.to(device=self.engram_last_tokens.device)
+            ]
+        if self.engram_conv_state is not None:
+            self.engram_conv_state = self.engram_conv_state[
+                indices.to(device=self.engram_conv_state.device)
+            ]
+
+    def reorder_cache(self, beam_idx: torch.LongTensor):
+        """Reorder every cached KV, DeltaNet, Conv1d, and Engram state for beam search."""
+        self.batch_select_indices(beam_idx)
+
+
+class CausalDepthwiseConv1d(nn.Module):
+    """Depthwise causal Conv1d with exact incremental state support."""
+
+    def __init__(self, channels: int, kernel_size: int = 4):
+        super().__init__()
+        self.channels = channels
+        self.kernel_size = kernel_size
+        self.conv = nn.Conv1d(
+            channels,
+            channels,
+            kernel_size=kernel_size,
+            groups=channels,
+            bias=True,
+        )
+
+    def forward(
+        self, x: torch.Tensor, conv_state: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # x: [B, T, C]
+        bsz, seq_len, channels = x.shape
+        xt = x.transpose(1, 2)  # [B, C, T]
+        pad_len = self.kernel_size - 1
+        if pad_len == 0:
+            return self.conv(xt).transpose(1, 2), xt.new_empty(bsz, channels, 0)
+
+        if conv_state is None:
+            prefix = torch.zeros(bsz, channels, pad_len, device=x.device, dtype=x.dtype)
+        else:
+            prefix = conv_state.to(device=x.device, dtype=x.dtype)
+
+        full = torch.cat([prefix, xt], dim=-1)  # [B, C, T + K - 1]
+        new_state = full[:, :, -pad_len:].detach()
+        out = self.conv(full)  # [B, C, T]
+        return out.transpose(1, 2), new_state
+
+
+class _ZeroInitLinear(nn.Linear):
+    """Linear whose weight and bias start at exactly zero and that draws no random numbers, so adding it
+    never shifts the RNG stream of the surrounding model (same seed -> same shared weights)."""
+
+    _orrery_zero_init = True
+
+    def reset_parameters(self) -> None:
+        nn.init.zeros_(self.weight)
+        if self.bias is not None:
+            nn.init.zeros_(self.bias)
+
+
+class KVShortConv(nn.Module):
+    """Depthwise causal 1-D conv (kernel k, no bias) over the sequence, separately for K and V projections.
+
+    Weights are [C, 1, k] (tap k-1 is the current token) and initialised to the identity, so a freshly
+    built layer is function-preserving. The caller passes the last k-1 pre-conv rows of the previous call
+    (or None for zeros) and receives the new tail, which makes step-by-step decoding equal the full forward.
+    """
+
+    def __init__(self, channels: int, kernel_size: int):
+        super().__init__()
+        self.channels = channels
+        self.kernel_size = kernel_size
+        self.k_weight = nn.Parameter(torch.zeros(channels, 1, kernel_size))
+        self.v_weight = nn.Parameter(torch.zeros(channels, 1, kernel_size))
+        self.reset_identity()
+
+    def reset_identity(self) -> None:
+        with torch.no_grad():
+            for w in (self.k_weight, self.v_weight):
+                w.zero_()
+                w[:, 0, -1] = 1.0
+
+    def _conv(
+        self, x: torch.Tensor, weight: torch.Tensor, prefix: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # x: [B, T, C] -> out [B, T, C], tail [B, k-1, C] (pre-conv rows)
+        pad = self.kernel_size - 1
+        if prefix is None:
+            full = F.pad(x, (0, 0, pad, 0))  # zero history without a separate prefix tensor
+        else:
+            full = torch.cat([prefix.to(device=x.device, dtype=x.dtype), x], dim=1)
+        out = F.conv1d(full.transpose(1, 2), weight.to(dtype=x.dtype), groups=self.channels)
+        # Contiguous [B, T, C]: a transposed view would hand SDPA K/V with stride(-1) != 1, which every fused
+        # kernel refuses (silent fallback to the math kernel).
+        return out.transpose(1, 2).contiguous(), full[:, -pad:, :].detach()
+
+    def forward(
+        self,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        state: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        k_out, k_tail = self._conv(k, self.k_weight, None if state is None else state[0])
+        v_out, v_tail = self._conv(v, self.v_weight, None if state is None else state[1])
+        return k_out, v_out, (k_tail, v_tail)
+
+
+class GatedDeltaNetAttention(nn.Module):
+    """Exact Gated DeltaNet with chunkwise WY parallel training & O(1) recurrent decode.
+
+    Recurrence per head:
+        S_t = alpha_t * S_{t-1} + beta_t * k_t * (v_t - alpha_t * S_{t-1}^T k_t)^T
+        o_t = S_t^T q_t
+
+    In chunkwise WY form over chunk length C:
+        gamma_i = prod_{m=0}^i alpha_m
+        M_{i,j} = beta_i * (gamma_i / gamma_j) * (k_i^T k_j)  for i > j, else 0
+        W = (I + M)^{-1} (diag(beta * gamma) K)
+        U_0 = (I + M)^{-1} (diag(beta) V)
+        U = U_0 - W S_init
+        O = (diag(gamma) Q) S_init + tril((Q K^T) * (gamma_i / gamma_j)) U
+        S_next = gamma_{C-1} S_init + (diag(gamma_{C-1} / gamma) K)^T U
+    """
+
+    def __init__(self, config: OrreryConfig):
+        super().__init__()
+        self.hidden_size = config.hidden_size
+        self.num_heads = config.deltanet_heads
+        self.head_dim = config.deltanet_head_dim
+        self.inner_dim = self.num_heads * self.head_dim
+        self.chunk_size = config.deltanet_chunk_size
+        # Default to legacy 'logsigmoid' only if an older config omits the attribute; new configs default to 'mamba2'.
+        self.decay_mode = str(getattr(config, "deltanet_decay_mode", "logsigmoid"))
+
+        self.qkv_proj = nn.Linear(self.hidden_size, 3 * self.inner_dim, bias=False)
+        self.short_conv = CausalDepthwiseConv1d(3 * self.inner_dim, kernel_size=config.deltanet_conv_kernel)
+        if self.decay_mode == "mamba2":
+            # Canonical Mamba-2 / Gated DeltaNet multi-scale log-decay:
+            # g = -exp(A_log) * softplus(alpha_proj(x) + dt_bias)
+            self.alpha_proj = nn.Linear(self.hidden_size, self.num_heads, bias=False)
+            self.beta_proj = nn.Linear(self.hidden_size, self.num_heads, bias=True)
+            self.A_log = nn.Parameter(torch.zeros(self.num_heads, dtype=torch.float32))
+            self.dt_bias = nn.Parameter(torch.zeros(self.num_heads, dtype=torch.float32))
+            self.A_log._no_weight_decay = True
+            self.dt_bias._no_weight_decay = True
+        else:
+            self.alpha_proj = nn.Linear(self.hidden_size, self.num_heads, bias=True)
+            self.beta_proj = nn.Linear(self.hidden_size, self.num_heads, bias=True)
+            self.A_log = None
+            self.dt_bias = None
+        self.g_proj = nn.Linear(self.hidden_size, self.inner_dim, bias=False)
+        self.head_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.o_proj = nn.Linear(self.inner_dim, self.hidden_size, bias=False)
+        self.o_proj._orrery_residual_out = True
+
+        self._reset_decay_parameters()
+
+    def _reset_decay_parameters(self):
+        """Initialize decay and write-gate parameters cleanly (safe across post_init & meta device)."""
+        if self.decay_mode == "mamba2":
+            if self.A_log is not None and self.A_log.device.type != "meta":
+                with torch.no_grad():
+                    if self.num_heads == 1:
+                        u = torch.tensor([0.5], dtype=torch.float32, device=self.A_log.device)
+                    else:
+                        u = torch.linspace(0.0, 1.0, self.num_heads, dtype=torch.float32, device=self.A_log.device)
+                    # Stratified geometric multi-scale coverage across heads:
+                    # A in [0.5, 16.0], dt in [0.001, 0.1] -> initial half-lives span ~0.4 to ~1,386 tokens.
+                    a_init = 0.5 * (32.0 ** u)
+                    dt_init = 0.001 * (100.0 ** u)
+                    inv_dt = dt_init + torch.log(-torch.expm1(-dt_init))
+                    self.A_log.copy_(torch.log(a_init).to(dtype=self.A_log.dtype))
+                    self.dt_bias.copy_(inv_dt.to(dtype=self.dt_bias.dtype))
+            if self.beta_proj.bias is not None and self.beta_proj.bias.device.type != "meta":
+                nn.init.zeros_(self.beta_proj.bias)
+        else:
+            # Legacy uniform logsigmoid retention (~0.90) and beta (~0.27)
+            if self.alpha_proj.bias is not None and self.alpha_proj.bias.device.type != "meta":
+                nn.init.constant_(self.alpha_proj.bias, 2.2)
+            if self.beta_proj.bias is not None and self.beta_proj.bias.device.type != "meta":
+                nn.init.constant_(self.beta_proj.bias, -1.0)
+
+    @staticmethod
+    def _get_chunk_masks(C: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        # Pure functional creation (constant-folded by torch.compile, safe under activation checkpointing)
+        with torch.no_grad():
+            tril_mask = torch.ones(C, C, device=device, dtype=torch.bool).tril(diagonal=0)
+            strict_tril = torch.ones(C, C, device=device, dtype=torch.bool).tril(diagonal=-1)
+            eye = torch.eye(C, device=device, dtype=torch.float32)
+        return tril_mask, strict_tril, eye
+
+    def _step_recurrent(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        alpha: torch.Tensor,
+        beta: torch.Tensor,
+        state: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # q, k, v: [B, H, T, D]; alpha, beta: [B, H, T]
+        bsz, heads, seq_len, dim = q.shape
+        if state is None:
+            S = torch.zeros(bsz, heads, dim, dim, device=q.device, dtype=torch.float32)
+        else:
+            S = state.float()
+
+        qf, kf, vf = q.float(), k.float(), v.float()
+        af, bf = alpha.float(), beta.float()
+        outs = []
+        for t in range(seq_len):
+            qt = qf[:, :, t, :]  # [B, H, D]
+            kt = kf[:, :, t, :]
+            vt = vf[:, :, t, :]
+            at = af[:, :, t].unsqueeze(-1).unsqueeze(-1)  # [B, H, 1, 1]
+            bt = bf[:, :, t].unsqueeze(-1)  # [B, H, 1]
+
+            S_decayed = at * S
+            pred = torch.einsum("bhdk,bhd->bhk", S_decayed, kt)  # S_decayed^T k_t
+            ut = bt * (vt - pred)  # [B, H, D]
+            S = S_decayed + torch.einsum("bhd,bhk->bhdk", kt, ut)
+            ot = torch.einsum("bhdk,bhd->bhk", S, qt)
+            outs.append(ot)
+
+        out = torch.stack(outs, dim=2).to(q.dtype)
+        return out, S
+
+    def _chunkwise_parallel(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        log_alpha: torch.Tensor,
+        beta: torch.Tensor,
+        state: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # q, k, v: [B, H, T, D]; log_alpha (<= 0), beta: [B, H, T]
+        bsz, heads, seq_len, dim = q.shape
+        C = self.chunk_size
+        pad = (C - (seq_len % C)) % C
+
+        # Use native BF16 Tensor Cores on CUDA for heavy C x D matmuls when input is BF16;
+        # keep exact FP32 when input is FP32 (for strict numerical parity tests).
+        use_bf16_mm = q.device.type == "cuda" and q.dtype == torch.bfloat16
+        mm_dtype = torch.bfloat16 if use_bf16_mm else torch.float32
+
+        qm, km, vm = q.to(mm_dtype), k.to(mm_dtype), v.to(mm_dtype)
+        laf = log_alpha.float().clamp(max=0.0)
+        bf = beta.float()
+
+        if pad > 0:
+            qm = F.pad(qm, (0, 0, 0, pad))
+            km = F.pad(km, (0, 0, 0, pad))
+            vm = F.pad(vm, (0, 0, 0, pad))
+            laf = F.pad(laf, (0, pad), value=0.0)
+            bf = F.pad(bf, (0, pad), value=0.0)
+
+        num_chunks = (seq_len + pad) // C
+        qc = qm.view(bsz, heads, num_chunks, C, dim)
+        kc = km.view(bsz, heads, num_chunks, C, dim)
+        vc = vm.view(bsz, heads, num_chunks, C, dim)
+        log_a = laf.view(bsz, heads, num_chunks, C)
+        bc = bf.view(bsz, heads, num_chunks, C)
+
+        # Cumulative log-decay inside each chunk in FP32: log_gamma <= 0, so exp(diff) <= 1 on lower triangle
+        log_gamma = torch.cumsum(log_a, dim=-1)  # [B, H, N, C]
+        gamma = torch.exp(log_gamma)  # [B, H, N, C]
+
+        tril_mask, strict_tril, eye = self._get_chunk_masks(C, q.device)
+        diff = log_gamma.unsqueeze(-1) - log_gamma.unsqueeze(-2)
+        decay_tril = torch.exp(diff.masked_fill(~tril_mask, -1e9)) * tril_mask
+        decay_strict = torch.exp(diff.masked_fill(~strict_tril, -1e9)) * strict_tril
+
+        # Build strictly lower-triangular M across ALL chunks in parallel
+        kk = torch.matmul(kc, kc.transpose(-1, -2)).float()
+        M = (bc.unsqueeze(-1) * decay_strict) * kk
+
+        # Solve (I + M) [W | U0] = [diag(beta * gamma) K | diag(beta) V] by forward substitution in FP32.
+        # (I + M) is unit lower-triangular, so the solve is backward-stable for any key correlation;
+        # the former explicit inverse (I - M)(I + M^2)(I + M^4)... lost all precision at chunk 64 once
+        # keys were correlated (the powers of M grow before they vanish and cancel catastrophically).
+        rhs_w = (bc * gamma).unsqueeze(-1) * kc.float()
+        rhs_u = bc.unsqueeze(-1) * vc.float()
+        solved = torch.linalg.solve_triangular(
+            eye + M, torch.cat([rhs_w, rhs_u], dim=-1), upper=False, unitriangular=True
+        )
+        W = solved[..., :dim].to(mm_dtype)
+        U0 = solved[..., dim:].to(mm_dtype)
+
+        # Precompute intra-chunk attention weights & state-update key weights across all chunks
+        qk_decay = (torch.matmul(qc, kc.transpose(-1, -2)) * decay_tril.to(mm_dtype))
+        q_gamma = qc * gamma.to(mm_dtype).unsqueeze(-1)
+        log_gamma_end = log_gamma[..., -1:]
+        gamma_end = torch.exp(log_gamma_end).unsqueeze(-1)  # FP32 [B, H, N, 1, 1]
+        k_end_scale = (torch.exp((log_gamma_end - log_gamma).clamp(max=0.0)).to(mm_dtype).unsqueeze(-1) * kc)
+
+        if state is None:
+            S = torch.zeros(bsz, heads, dim, dim, device=q.device, dtype=torch.float32)
+        else:
+            S = state.float()
+
+        out_chunks = []
+        for c in range(num_chunks):
+            S_mm = S.to(mm_dtype)
+            U = U0[:, :, c] - torch.matmul(W[:, :, c], S_mm)
+            O_c = torch.matmul(q_gamma[:, :, c], S_mm) + torch.matmul(qk_decay[:, :, c], U)
+            out_chunks.append(O_c)
+            S = gamma_end[:, :, c] * S + torch.matmul(k_end_scale[:, :, c].transpose(-1, -2), U).float()
+
+        out = torch.cat(out_chunks, dim=2)[:, :, :seq_len, :].to(q.dtype)
+        return out, S
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_ids: torch.Tensor | None = None,
+        cache: OrreryCache | None = None,
+        slot_idx: int = 0,
+        use_cache: bool = False,
+        force_recurrent: bool = False,
+        attention_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        bsz, seq_len, _ = hidden_states.shape
+
+        qkv = self.qkv_proj(hidden_states)
+        if attention_mask is not None:
+            m_bt = attention_mask.to(dtype=qkv.dtype).unsqueeze(-1)  # [B, T, 1]
+            qkv = qkv * m_bt
+        else:
+            m_bt = None
+
+        prev_conv = cache.conv_state.get(slot_idx) if cache is not None else None
+        qkv, new_conv = self.short_conv(qkv, conv_state=prev_conv)
+        if attention_mask is not None and prev_conv is not None and seq_len == 1:
+            new_conv = torch.where(
+                attention_mask[:, :1].bool().unsqueeze(-1),
+                new_conv,
+                prev_conv.to(device=new_conv.device, dtype=new_conv.dtype),
+            )
+        qkv = F.silu(qkv)
+        if m_bt is not None:
+            qkv = qkv * m_bt
+        q, k, v = qkv.chunk(3, dim=-1)
+
+        prev_state = cache.delta_state.get(slot_idx) if cache is not None else None
+        use_fla_chunk = (
+            _FLA_CHUNK_GDN is not None
+            and hidden_states.device.type == "cuda"
+            and not force_recurrent
+            and seq_len > 1
+            and self.chunk_size in (16, 32, 64)
+            and self.head_dim >= 16
+        )
+        use_fla_recurrent = (
+            _FLA_RECURRENT_GDN is not None
+            and hidden_states.device.type == "cuda"
+            and not force_recurrent
+            and seq_len == 1
+            and self.head_dim >= 16
+        )
+
+        if use_fla_chunk or use_fla_recurrent:
+            # Accelerated SRAM Triton paths (flash-linear-attention): exact match to our recurrence!
+            q_bt = q.view(bsz, seq_len, self.num_heads, self.head_dim)
+            k_bt = k.view(bsz, seq_len, self.num_heads, self.head_dim)
+            v_bt = v.view(bsz, seq_len, self.num_heads, self.head_dim)
+            alpha_raw = self.alpha_proj(hidden_states)
+            beta_raw = self.beta_proj(hidden_states)
+            if self.decay_mode == "mamba2" and attention_mask is None:
+                # Fused in-kernel Mamba-2 / GDN gate: g = -exp(A_log) * softplus(alpha_raw + dt_bias)
+                g_arg = alpha_raw
+                use_gate_in_kernel = True
+                a_log_arg = self.A_log
+                dt_bias_arg = self.dt_bias
+                beta_arg = beta_raw
+                use_beta_sig = True
+            else:
+                if self.decay_mode == "mamba2":
+                    g_log = -self.A_log.float().exp() * F.softplus(alpha_raw.float() + self.dt_bias.float())
+                else:
+                    g_log = F.logsigmoid(alpha_raw.float())
+                use_gate_in_kernel = False
+                a_log_arg = None
+                dt_bias_arg = None
+                if attention_mask is not None:
+                    m_f = attention_mask.float().unsqueeze(-1)  # [B, T, 1]
+                    g_log = g_log * m_f  # exp(0) = 1.0 -> leave state undecayed on pad
+                    beta_arg = (torch.sigmoid(beta_raw.float()) * m_f).to(q_bt.dtype)
+                    use_beta_sig = False
+                else:
+                    beta_arg = beta_raw
+                    use_beta_sig = True
+                g_arg = g_log
+
+            if use_fla_chunk:
+                o_bt, new_state = _FLA_CHUNK_GDN(
+                    q_bt,
+                    k_bt,
+                    v_bt,
+                    g_arg,
+                    beta_arg,
+                    scale=1.0,
+                    initial_state=prev_state,
+                    output_final_state=use_cache,
+                    use_qk_l2norm_in_kernel=True,
+                    use_gate_in_kernel=use_gate_in_kernel,
+                    A_log=a_log_arg,
+                    dt_bias=dt_bias_arg,
+                    use_beta_sigmoid_in_kernel=use_beta_sig,
+                    chunk_size=self.chunk_size,
+                )
+            else:
+                o_bt, new_state = _FLA_RECURRENT_GDN(
+                    q_bt,
+                    k_bt,
+                    v_bt,
+                    g=g_arg,
+                    beta=beta_arg,
+                    scale=1.0,
+                    initial_state=prev_state,
+                    output_final_state=use_cache,
+                    use_qk_l2norm_in_kernel=True,
+                    use_gate_in_kernel=use_gate_in_kernel,
+                    A_log=a_log_arg,
+                    dt_bias=dt_bias_arg,
+                    use_beta_sigmoid_in_kernel=use_beta_sig,
+                )
+            if use_cache and cache is not None:
+                cache.conv_state[slot_idx] = new_conv
+                cache.delta_state[slot_idx] = new_state.detach()
+            o = self.head_norm(o_bt).reshape(bsz, seq_len, self.inner_dim)
+            gate = F.silu(self.g_proj(hidden_states))
+            out = self.o_proj(o * gate)
+            if m_bt is not None:
+                out = out * m_bt.to(dtype=out.dtype)
+            return out
+
+        q = q.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        k = k.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        v = v.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+
+        # L2-normalize Q and K per head for eigenvalue stability of (I - beta k k^T)
+        q = F.normalize(q.float(), p=2, dim=-1, eps=1e-6).to(hidden_states.dtype)
+        k = F.normalize(k.float(), p=2, dim=-1, eps=1e-6).to(hidden_states.dtype)
+
+        alpha_raw = self.alpha_proj(hidden_states).float()
+        if self.decay_mode == "mamba2":
+            log_alpha = (-self.A_log.float().exp() * F.softplus(alpha_raw + self.dt_bias.float())).transpose(1, 2)
+        else:
+            log_alpha = F.logsigmoid(alpha_raw).transpose(1, 2)  # [B, H, T]
+        beta = torch.sigmoid(self.beta_proj(hidden_states)).transpose(1, 2)  # [B, H, T]
+        if attention_mask is not None:
+            m_bh = attention_mask.unsqueeze(1).to(dtype=log_alpha.dtype)  # [B, 1, T]
+            log_alpha = log_alpha * m_bh  # exp(0) = 1.0 on pad
+            beta = beta * m_bh.to(dtype=beta.dtype)
+
+        if force_recurrent or seq_len == 1:
+            o, new_state = self._step_recurrent(q, k, v, torch.exp(log_alpha), beta, prev_state)
+        else:
+            o, new_state = self._chunkwise_parallel(q, k, v, log_alpha, beta, prev_state)
+
+        if use_cache and cache is not None:
+            cache.conv_state[slot_idx] = new_conv
+            cache.delta_state[slot_idx] = new_state.detach()
+
+        # Per-head RMSNorm + SiLU output gating
+        o = self.head_norm(o)
+        o = o.transpose(1, 2).reshape(bsz, seq_len, self.inner_dim)
+        gate = F.silu(self.g_proj(hidden_states))
+        out = self.o_proj(o * gate)
+        if m_bt is not None:
+            out = out * m_bt.to(dtype=out.dtype)
+        return out
+
+
+ATTENTION_BACKENDS = ("auto", "cudnn", "efficient", "math")
+
+
+def _sdpa_backend_list(name: str) -> list | None:
+    """Priority-ordered ``SDPBackend`` list for a runtime backend name (None = leave PyTorch's dispatch alone).
+
+    Every list ends in a backend that accepts any input (MATH, or EFFICIENT then MATH), so SDPA's kernel
+    selection falls back to the next entry when a backend does not support the input (for example cuDNN with
+    fp32). Only selection falls back: an error raised inside a kernel after it was selected is not retried.
+    """
+    if name == "auto":
+        return None
+    from torch.nn.attention import SDPBackend
+
+    if name == "cudnn":
+        return [SDPBackend.CUDNN_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
+    if name == "efficient":
+        return [SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
+    return [SDPBackend.MATH]
+
+
+def set_attention_backend(model: nn.Module, name: str) -> int:
+    """Select the SDPA kernel family on every ``GroupedQueryAttention`` under ``model``; returns how many.
+
+    A runtime setting only: it is a plain attribute on the modules, never part of the config, the state
+    dict or an export. Call it before ``torch.compile`` (the attribute is guarded by the compiled graph).
+    """
+    if name not in ATTENTION_BACKENDS:
+        raise ValueError(f"Unknown attention backend {name!r}; expected one of {ATTENTION_BACKENDS}")
+    count = 0
+    for module in model.modules():
+        if isinstance(module, GroupedQueryAttention):
+            module.attn_backend = name
+            count += 1
+    return count
+
+
+class GroupedQueryAttention(nn.Module):
+    """Full causal RoPE Grouped-Query Attention with QK-RMSNorm and SDPA."""
+
+    attn_backend: str = "auto"  # runtime-only, see set_attention_backend
+
+    def __init__(self, config: OrreryConfig):
+        super().__init__()
+        self.hidden_size = config.hidden_size
+        self.num_heads = config.num_attention_heads
+        self.num_kv_heads = config.num_key_value_heads
+        self.head_dim = config.head_dim
+        self.num_kv_groups = self.num_heads // self.num_kv_heads
+
+        self.q_proj = nn.Linear(self.hidden_size, self.num_heads * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(self.hidden_size, self.num_kv_heads * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(self.hidden_size, self.num_kv_heads * self.head_dim, bias=False)
+        self.o_proj = nn.Linear(self.num_heads * self.head_dim, self.hidden_size, bias=False)
+        self.o_proj._orrery_residual_out = True
+
+        self.q_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+
+        # out = attn * 2*sigmoid(W_g x + b_g); zero-initialised so the gate is exactly 1.0 at init.
+        #   "elementwise": one gate per head channel (num_heads * head_dim); "headwise": one per head.
+        #   Normalised here (not trusted from the config) so __init__ and forward always agree.
+        self.attn_gate_mode = normalize_attn_output_gate(getattr(config, "attn_output_gate", False))
+        if self.attn_gate_mode:
+            gate_out = self.num_heads * self.head_dim if self.attn_gate_mode == "elementwise" else self.num_heads
+            self.attn_gate = _ZeroInitLinear(self.hidden_size, gate_out, bias=True)
+        else:
+            self.attn_gate = None
+        kv_conv_k = validate_kv_short_conv(getattr(config, "kv_short_conv", 0))
+        self.kv_conv = (
+            KVShortConv(self.num_kv_heads * self.head_dim, kv_conv_k) if kv_conv_k > 0 else None
+        )
+
+    def _sdpa(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+        is_causal: bool = False,
+    ) -> torch.Tensor:
+        backends = _sdpa_backend_list(self.attn_backend)
+        if backends is None:
+            return self._sdpa_dispatch(q, k, v, attn_mask, is_causal)
+        from torch.nn.attention import sdpa_kernel
+
+        with sdpa_kernel(backends, set_priority=True):
+            return self._sdpa_dispatch(q, k, v, attn_mask, is_causal)
+
+    def _sdpa_dispatch(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        attn_mask: torch.Tensor | None,
+        is_causal: bool,
+    ) -> torch.Tensor:
+        enable_gqa = self.num_kv_groups > 1
+        try:
+            return F.scaled_dot_product_attention(
+                q, k, v, attn_mask=attn_mask, is_causal=is_causal, enable_gqa=enable_gqa
+            )
+        except TypeError:
+            if enable_gqa:
+                k = k.repeat_interleave(self.num_kv_groups, dim=1)
+                v = v.repeat_interleave(self.num_kv_groups, dim=1)
+            return F.scaled_dot_product_attention(
+                q, k, v, attn_mask=attn_mask, is_causal=is_causal
+            )
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        cache: OrreryCache | None = None,
+        slot_idx: int = 0,
+        use_cache: bool = False,
+        attention_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        bsz, seq_len, _ = hidden_states.shape
+        q = self.q_proj(hidden_states).view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        k_flat = self.k_proj(hidden_states)
+        v_flat = self.v_proj(hidden_states)
+        if self.kv_conv is not None:
+            if attention_mask is not None:
+                # Masked (left-pad) rows must not feed the conv: zero them before it. They are never attended.
+                row_valid = attention_mask[:, -seq_len:].to(device=k_flat.device, dtype=k_flat.dtype).unsqueeze(-1)
+                k_flat = k_flat * row_valid
+                v_flat = v_flat * row_valid
+            prev_state = cache.kvconv_state.get(slot_idx) if cache is not None else None
+            k_flat, v_flat, new_state = self.kv_conv(k_flat, v_flat, prev_state)
+            if cache is not None and use_cache:
+                cache.kvconv_state[slot_idx] = new_state
+        k = k_flat.view(bsz, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        v = v_flat.view(bsz, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+
+        q = apply_rope(self.q_norm(q), cos, sin)
+        k = apply_rope(self.k_norm(k), cos, sin)
+
+        if cache is not None:
+            if use_cache:
+                k, v = cache.update_kv(slot_idx, k, v)
+            elif slot_idx in cache.kv_cache:
+                # Read-only continuation against an existing prefix cache without mutating it.
+                prev_k, prev_v = cache.kv_cache[slot_idx]
+                k = torch.cat([prev_k, k], dim=2)
+                v = torch.cat([prev_v, v], dim=2)
+
+        kv_len = k.shape[2]
+        if attention_mask is not None:
+            # attention_mask: [B, kv_len] (1=real token, 0=pad)
+            past_len = kv_len - seq_len
+            q_idx = torch.arange(seq_len, device=q.device).unsqueeze(1) + past_len
+            k_idx = torch.arange(kv_len, device=q.device).unsqueeze(0)
+            causal = (k_idx <= q_idx).unsqueeze(0).unsqueeze(0)  # [1, 1, T, KV]
+            key_valid = attention_mask.bool().unsqueeze(1).unsqueeze(2)  # [B, 1, 1, KV]
+            mask = causal & key_valid
+            # Guard against all-False rows (e.g., left-padded query positions) which yield NaN in SDPA
+            has_any = mask.any(dim=-1, keepdim=True)
+            diag = (k_idx == q_idx).unsqueeze(0).unsqueeze(0)
+            mask = mask | (~has_any & diag)
+            attn_out = self._sdpa(q, k, v, attn_mask=mask, is_causal=False)
+        elif seq_len == kv_len:
+            attn_out = self._sdpa(q, k, v, is_causal=True)
+        elif seq_len == 1:
+            attn_out = self._sdpa(q, k, v, is_causal=False)
+        else:
+            past_len = kv_len - seq_len
+            q_idx = torch.arange(seq_len, device=q.device).unsqueeze(1) + past_len
+            k_idx = torch.arange(kv_len, device=q.device).unsqueeze(0)
+            mask = k_idx <= q_idx
+            attn_out = self._sdpa(q, k, v, attn_mask=mask, is_causal=False)
+
+        attn_out = attn_out.transpose(1, 2).reshape(bsz, seq_len, self.num_heads * self.head_dim)
+        if self.attn_gate is not None:
+            gate = 2.0 * torch.sigmoid(self.attn_gate(hidden_states))
+            if self.attn_gate_mode == "headwise":
+                attn_out = (attn_out.view(bsz, seq_len, self.num_heads, self.head_dim) * gate.unsqueeze(-1)).reshape(
+                    bsz, seq_len, self.num_heads * self.head_dim
+                )
+            else:
+                attn_out = attn_out * gate
+        return self.o_proj(attn_out)
+
+
+class SwiGLUFFN(nn.Module):
+    def __init__(self, hidden_size: int, intermediate_size: int):
+        super().__init__()
+        self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
+        # Marks residual-stream output projections for `residual_init="scaled"` (see `_init_weights`)
+        self.down_proj._orrery_residual_out = True
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
+class FlexOlmoMoEFFN(nn.Module):
+    """Modular Expert FFN supporting zero-sync Branch-Train-Mix / FlexOlmo training.
+
+    When `num_experts == 1`, acts as a single SwiGLU FFN with zero routing overhead.
+    When `num_experts > 1`, pairs an always-active shared expert with `num_experts`
+    routed domain experts that can be frozen/unfrozen individually per GPU/node.
+    """
+
+    def __init__(self, config: OrreryConfig):
+        super().__init__()
+        self.num_experts = config.num_experts
+        self.top_k = config.num_experts_per_tok
+        self.router_aux_loss_coef = config.router_aux_loss_coef
+
+        if self.num_experts == 1:
+            self.ffn = SwiGLUFFN(config.hidden_size, config.intermediate_size)
+        else:
+            self.shared_expert = SwiGLUFFN(
+                config.hidden_size, config.shared_expert_intermediate_size
+            )
+            self.router = nn.Linear(config.hidden_size, self.num_experts, bias=False)
+            self.experts = nn.ModuleList(
+                [SwiGLUFFN(config.hidden_size, config.intermediate_size) for _ in range(self.num_experts)]
+            )
+        # When set by `freeze_for_expert(..., offload_inactive_experts=True)`, only this
+        # branch expert resides on GPU and runs via a static-shape, compile-friendly path.
+        self._active_branch_expert: int | None = None
+
+    def forward(
+        self, x: torch.Tensor, attention_mask: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        # attention_mask: optional [B, T] (1 = real token); only used to keep padded positions out of
+        # the load-balancing statistics. Routing itself is per token and unaffected.
+        if self.num_experts == 1:
+            return self.ffn(x), None
+
+        bsz, seq_len, dim = x.shape
+        flat = x.reshape(-1, dim)
+        logits = self.router(flat)
+        probs = F.softmax(logits.float(), dim=-1)
+        topk_vals, topk_idx = torch.topk(probs, self.top_k, dim=-1)
+        if self.top_k > 1:
+            topk_vals = topk_vals / topk_vals.sum(dim=-1, keepdim=True).clamp(min=1e-9)
+        topk_vals = topk_vals.to(x.dtype)
+
+        if self._active_branch_expert is not None:
+            # FlexOlmo single-expert branch fast path: inactive sibling experts stay parked
+            # in CPU RAM (zero VRAM, zero .nonzero() syncs, zero torch.compile graph breaks).
+            e_idx = self._active_branch_expert
+            mask = (topk_idx == e_idx).to(topk_vals.dtype)  # [N, top_k]
+            weight_e = (topk_vals * mask).sum(dim=-1).view(bsz, seq_len, 1)
+            routed_3d = self.experts[e_idx](x) * weight_e
+        else:
+            routed = torch.zeros_like(flat)
+            for e_idx, expert in enumerate(self.experts):
+                mask = topk_idx == e_idx  # [N, top_k]
+                if not mask.any():
+                    continue
+                tok_ids, slot_ids = mask.nonzero(as_tuple=True)
+                weights = topk_vals[tok_ids, slot_ids].unsqueeze(-1)
+                routed.index_add_(0, tok_ids, expert(flat[tok_ids]) * weights)
+            routed_3d = routed.view(bsz, seq_len, dim)
+
+        # Standard Switch/FlexOlmo load-balancing auxiliary loss
+        one_hot = F.one_hot(topk_idx[:, 0], num_classes=self.num_experts).float()
+        if attention_mask is None:
+            f_i = one_hot.mean(dim=0)
+            p_i = probs.mean(dim=0)
+        else:
+            valid = attention_mask.reshape(-1, 1).to(dtype=probs.dtype)
+            denom = valid.sum().clamp(min=1.0)
+            f_i = (one_hot * valid).sum(dim=0) / denom
+            p_i = (probs * valid).sum(dim=0) / denom
+        aux_loss = self.router_aux_loss_coef * self.num_experts * (f_i * p_i).sum()
+
+        out = self.shared_expert(x) + routed_3d
+        return out, aux_loss
+
+
+class EngramConditionalMemory(nn.Module):
+    """DeepSeek-Engram-style O(1) hashed N-gram Conditional Memory table.
+
+    Maps local bigrams (t-1, t) and trigrams (t-2, t-1, t) via deterministic multi-head
+    integer hashing into a large sparse embedding table that can reside in Host CPU RAM
+    (`engram_device='cpu'`) to sidestep GPU VRAM limits, fused via a context-aware gate.
+    """
+
+    _PRIMES_A = (1000003, 1000033, 1000037, 1000039, 1000081, 1000099, 1000117, 1000121)
+    _PRIMES_B = (2000003, 2000029, 2000039, 2000081, 2000083, 2000093, 2000107, 2000113)
+    _PRIMES_C = (3000017, 3000029, 3000047, 3000061, 3000073, 3000077, 3000089, 3000103)
+
+    def __init__(self, config: OrreryConfig):
+        super().__init__()
+        self.num_buckets = config.engram_num_buckets
+        self.engram_dim = config.engram_dim
+        self.num_heads = config.engram_num_heads
+        if self.engram_dim % self.num_heads != 0:
+            raise ValueError("engram_dim must be divisible by engram_num_heads")
+        self.head_dim = self.engram_dim // self.num_heads
+        self.hidden_size = config.hidden_size
+        self.engram_device_pref = config.engram_device
+
+        self.table = nn.Embedding(self.num_buckets, self.head_dim)
+        nn.init.normal_(self.table.weight, mean=0.0, std=0.02)
+
+        self.key_proj = nn.Linear(self.engram_dim, self.hidden_size, bias=False)
+        self.val_proj = nn.Linear(self.engram_dim, self.hidden_size, bias=False)
+        self.h_norm = RMSNorm(self.hidden_size, eps=config.rms_norm_eps)
+        self.k_norm = RMSNorm(self.hidden_size, eps=config.rms_norm_eps)
+        self.gate_bias = nn.Parameter(torch.tensor(-1.5))
+        self.short_conv = CausalDepthwiseConv1d(self.hidden_size, kernel_size=config.engram_conv_kernel)
+        # Tracks touched bucket indices when table is on CPU for sparse row-only optimizer steps
+        self._touched_bucket_chunks: list[torch.Tensor] = []
+
+    def place_table_on_cpu(self):
+        """Pin the sparse lookup table in host CPU RAM to save GPU VRAM (meta-device safe)."""
+        if self.table.weight.device.type != "meta":
+            self.table = self.table.to(device="cpu")
+
+    def pop_touched_buckets(self) -> torch.Tensor | None:
+        if not self._touched_bucket_chunks:
+            return None
+        idx = torch.unique(torch.cat(self._touched_bucket_chunks))
+        self._touched_bucket_chunks.clear()
+        return idx
+
+    def _compute_hashes(self, ids_with_hist: torch.Tensor) -> torch.Tensor:
+        # ids_with_hist: [B, T + 2] (prepended with 2 history tokens)
+        t0 = ids_with_hist[:, 2:].to(torch.int64)
+        t1 = ids_with_hist[:, 1:-1].to(torch.int64)
+        t2 = ids_with_hist[:, :-2].to(torch.int64)
+        mod = self.num_buckets
+        # Half heads hash bigrams, half hash trigrams
+        half = max(1, self.num_heads // 2)
+        buckets = []
+        for h in range(self.num_heads):
+            pa = self._PRIMES_A[h % len(self._PRIMES_A)]
+            pb = self._PRIMES_B[h % len(self._PRIMES_B)]
+            pc = self._PRIMES_C[h % len(self._PRIMES_C)]
+            if h < half:
+                val = ((t0 * pa) ^ (t1 * pb) + (h + 1) * 1315423911) % mod
+            else:
+                val = ((t0 * pa) ^ (t1 * pb) ^ (t2 * pc) + (h + 1) * 2654435761) % mod
+            buckets.append(val)
+        return torch.stack(buckets, dim=-1)  # [B, T, num_heads]
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        hidden_states: torch.Tensor,
+        cache: OrreryCache | None = None,
+        use_cache: bool = False,
+        attention_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        bsz, seq_len = input_ids.shape
+        if cache is not None and cache.engram_last_tokens is not None:
+            hist = cache.engram_last_tokens.to(device=input_ids.device, dtype=input_ids.dtype)
+        else:
+            hist = torch.zeros(bsz, 2, device=input_ids.device, dtype=input_ids.dtype)
+
+        eff_ids = input_ids * attention_mask.to(dtype=input_ids.dtype) if attention_mask is not None else input_ids
+        ids_with_hist = torch.cat([hist, eff_ids], dim=1)  # [B, T + 2]
+        if use_cache and cache is not None:
+            new_hist = ids_with_hist[:, -2:].detach()
+            if attention_mask is not None and cache.engram_last_tokens is not None and seq_len == 1:
+                new_hist = torch.where(
+                    attention_mask[:, :1].bool(),
+                    new_hist,
+                    hist.detach(),
+                )
+            cache.engram_last_tokens = new_hist
+
+        table_dev = self.table.weight.device
+        bucket_ids = self._compute_hashes(ids_with_hist.to(table_dev))  # [B, T, H]
+        # Only the sparse row-only optimizer group drains this list, and that group exists only for a
+        # trainable table: recording for a frozen table would grow host RAM without bound.
+        if self.training and table_dev.type == "cpu" and self.table.weight.requires_grad:
+            if attention_mask is not None:
+                valid_buckets = bucket_ids.detach()[attention_mask.to(table_dev).bool()]
+                if valid_buckets.numel() > 0:
+                    self._touched_bucket_chunks.append(valid_buckets.reshape(-1))
+            else:
+                self._touched_bucket_chunks.append(bucket_ids.detach().reshape(-1))
+        fetched = self.table(bucket_ids).reshape(bsz, seq_len, self.engram_dim)
+        if fetched.device != hidden_states.device or fetched.dtype != hidden_states.dtype:
+            fetched = fetched.to(
+                device=hidden_states.device,
+                dtype=hidden_states.dtype,
+                non_blocking=(table_dev.type == "cpu" and hidden_states.device.type == "cuda"),
+            )
+
+        # Context-aware scalar gate: suppresses noisy hash collisions dynamically
+        k_vec = self.k_norm(self.key_proj(fetched))
+        h_vec = self.h_norm(hidden_states)
+        score = (h_vec * k_vec).sum(dim=-1, keepdim=True) / math.sqrt(self.hidden_size)
+        gate = torch.sigmoid(score + self.gate_bias)
+        gated_val = gate * self.val_proj(fetched)
+        if attention_mask is not None:
+            gated_val = gated_val * attention_mask.to(dtype=gated_val.dtype).unsqueeze(-1)
+
+        prev_conv = cache.engram_conv_state if cache is not None else None
+        smoothed, new_conv = self.short_conv(gated_val, conv_state=prev_conv)
+        if use_cache and cache is not None:
+            if attention_mask is not None and prev_conv is not None and seq_len == 1:
+                new_conv = torch.where(
+                    attention_mask[:, :1].bool().unsqueeze(-1),
+                    new_conv,
+                    prev_conv.to(device=new_conv.device, dtype=new_conv.dtype),
+                )
+            cache.engram_conv_state = new_conv
+
+        delta = F.silu(smoothed)
+        if attention_mask is not None:
+            delta = delta * attention_mask.to(dtype=delta.dtype).unsqueeze(-1)
+        return hidden_states + delta
+
+
+class LoopStepConditioner(nn.Module):
+    """Per-recursion lightweight FiLM + low-rank modulation so shared trunk weights specialize."""
+
+    def __init__(self, hidden_size: int, max_recursions: int, rank: int = 16):
+        super().__init__()
+        self.max_recursions = max_recursions
+        self.rank = rank
+        self.gamma = nn.Parameter(torch.zeros(max_recursions, hidden_size))
+        self.beta = nn.Parameter(torch.zeros(max_recursions, hidden_size))
+        if rank > 0:
+            self.lora_a = nn.Parameter(torch.randn(max_recursions, hidden_size, rank) * 0.02)
+            self.lora_b = nn.Parameter(torch.zeros(max_recursions, rank, hidden_size))
+
+    def forward(self, x: torch.Tensor, loop_idx: int) -> torch.Tensor:
+        idx = min(loop_idx, self.max_recursions - 1)
+        out = x * (1.0 + self.gamma[idx]) + self.beta[idx]
+        if self.rank > 0:
+            out = out + torch.matmul(torch.matmul(x, self.lora_a[idx]), self.lora_b[idx])
+        return out
+
+
+class OrreryBlock(nn.Module):
+    def __init__(self, config: OrreryConfig, layer_type: str):
+        super().__init__()
+        self.layer_type = layer_type
+        self.attn_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        if layer_type == "deltanet":
+            self.mixer = GatedDeltaNetAttention(config)
+        elif layer_type == "gqa":
+            self.mixer = GroupedQueryAttention(config)
+        else:
+            raise ValueError(f"Unknown layer_type: {layer_type!r} (expected 'deltanet' or 'gqa')")
+        self.ffn_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.ffn = FlexOlmoMoEFFN(config)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        cache: OrreryCache | None = None,
+        slot_idx: int = 0,
+        use_cache: bool = False,
+        force_recurrent: bool = False,
+        cur_mask: torch.Tensor | None = None,
+        kv_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        normed = self.attn_norm(hidden_states)
+        if self.layer_type == "deltanet":
+            mixed = self.mixer(
+                normed,
+                cache=cache,
+                slot_idx=slot_idx,
+                use_cache=use_cache,
+                force_recurrent=force_recurrent,
+                attention_mask=cur_mask,
+            )
+        else:
+            mixed = self.mixer(
+                normed,
+                cos=cos,
+                sin=sin,
+                cache=cache,
+                slot_idx=slot_idx,
+                use_cache=use_cache,
+                attention_mask=kv_mask,
+            )
+        hidden_states = hidden_states + mixed
+        ffn_out, aux_loss = self.ffn(self.ffn_norm(hidden_states), attention_mask=cur_mask)
+        hidden_states = hidden_states + ffn_out
+        return hidden_states, aux_loss
+
+
+def unwrap_compiled_model(model: nn.Module) -> nn.Module:
+    """Unwrap a torch.compile-wrapped model and any compiled submodules in-place."""
+    while hasattr(model, "_orig_mod"):
+        model = model._orig_mod
+
+    def _unwrap_children(mod: nn.Module):
+        for child_name, child in list(mod._modules.items()):
+            if child is None:
+                continue
+            while hasattr(child, "_orig_mod"):
+                child = child._orig_mod
+            mod._modules[child_name] = child
+            _unwrap_children(child)
+
+    _unwrap_children(model)
+    return model
+
+
+class OrreryPreTrainedModel(PreTrainedModel):
+    config_class = OrreryConfig
+    base_model_prefix = "model"
+    supports_gradient_checkpointing = True
+    _no_split_modules = ["OrreryBlock"]
+
+    def _init_weights(self, module: nn.Module):
+        std = self.config.initializer_range
+        if isinstance(module, nn.Linear) and getattr(module, "_orrery_zero_init", False):
+            nn.init.zeros_(module.weight)
+            if module.bias is not None:
+                nn.init.zeros_(module.bias)
+        elif isinstance(module, KVShortConv):
+            module.reset_identity()
+        elif isinstance(module, nn.Linear):
+            if getattr(module, "_orrery_residual_out", False) and (
+                getattr(self.config, "residual_init", "scaled") == "scaled"
+            ):
+                # GPT-2 scheme: each block adds two branches to the residual stream, so their output
+                # projections are scaled down to keep the stream variance flat with depth.
+                std = std / math.sqrt(2.0 * max(1, self.config.effective_depth()))
+            nn.init.normal_(module.weight, mean=0.0, std=std)
+            if module.bias is not None:
+                nn.init.zeros_(module.bias)
+        elif isinstance(module, nn.Embedding):
+            nn.init.normal_(module.weight, mean=0.0, std=std)
+
+    def unwrap_compiled(self):
+        """Unwrap any torch.compile-wrapped submodules in-place and return self."""
+        return unwrap_compiled_model(self)
+
+    def save_pretrained(self, save_directory, *args, **kwargs):
+        # Ensure compiled submodules (e.g. torch.compile on individual blocks) never leak
+        # `_orig_mod.` prefixes into exported safetensors/bin checkpoints.
+        if kwargs.get("state_dict") is None:
+            sd = self.state_dict()
+            if any("._orig_mod." in k or k.startswith("_orig_mod.") for k in sd):
+                clean_sd = {
+                    k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v
+                    for k, v in sd.items()
+                }
+                kwargs["state_dict"] = clean_sd
+        return super().save_pretrained(save_directory, *args, **kwargs)
+
+
+class OrreryModel(OrreryPreTrainedModel):
+    def __init__(self, config: OrreryConfig):
+        super().__init__(config)
+        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
+        self.embed_norm = (
+            RMSNorm(config.hidden_size, eps=config.rms_norm_eps) if getattr(config, "embed_norm", False) else None
+        )
+        self.rotary_emb = RotaryEmbedding(
+            config.head_dim,
+            max_position_embeddings=config.max_position_embeddings,
+            theta=config.rope_theta,
+        )
+
+        self.engram = EngramConditionalMemory(config) if config.use_engram else None
+        self.prelude = nn.ModuleList(
+            [OrreryBlock(config, lt) for lt in config.prelude_layer_types]
+        )
+        self.trunk = nn.ModuleList(
+            [OrreryBlock(config, lt) for lt in config.trunk_layer_types]
+        )
+        self.coda = nn.ModuleList(
+            [OrreryBlock(config, lt) for lt in config.coda_layer_types]
+        )
+
+        self.loop_cond = (
+            LoopStepConditioner(
+                config.hidden_size, config.max_recursions, rank=config.loop_lora_rank
+            )
+            if getattr(config, "use_loop_cond", True)
+            else None
+        )
+        if config.use_prelude_injection:
+            self.inject_gate = nn.Linear(2 * config.hidden_size, config.hidden_size, bias=True)
+            nn.init.zeros_(self.inject_gate.weight)
+            nn.init.constant_(self.inject_gate.bias, -1.0)
+        else:
+            self.inject_gate = None
+
+        if config.use_mor_gating:
+            # Mixture-of-Recursions token-level adaptive residual gating across loop steps
+            self.mor_router = nn.Linear(config.hidden_size, 1, bias=True)
+            nn.init.zeros_(self.mor_router.weight)
+            nn.init.constant_(self.mor_router.bias, 1.5)
+        else:
+            self.mor_router = None
+
+        if config.use_value_residual:
+            self.value_res_gate = nn.Parameter(torch.zeros(config.hidden_size))
+        else:
+            self.value_res_gate = None
+
+        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.gradient_checkpointing = False
+
+        self.post_init()
+        # Re-apply Gated DeltaNet decay/write parameters and Engram gate bias after post_init
+        for m in self.modules():
+            if isinstance(m, GatedDeltaNetAttention):
+                m._reset_decay_parameters()
+            elif isinstance(m, EngramConditionalMemory):
+                nn.init.constant_(m.gate_bias, -1.5)
+        if self.inject_gate is not None:
+            nn.init.zeros_(self.inject_gate.weight)
+            nn.init.constant_(self.inject_gate.bias, -1.0)
+        if self.mor_router is not None:
+            nn.init.zeros_(self.mor_router.weight)
+            nn.init.constant_(self.mor_router.bias, 1.5)
+
+        if self.engram is not None and config.engram_device == "cpu":
+            self.engram.place_table_on_cpu()
+
+    def router_requires_grad(self) -> bool:
+        """True when at least one MoE router is trainable (the only case the aux loss can act on)."""
+        for block in (*self.prelude, *self.trunk, *self.coda):
+            ffn = block.ffn
+            if ffn.num_experts > 1 and ffn.router.weight.requires_grad:
+                return True
+        return False
+
+    def _run_block(
+        self,
+        block: OrreryBlock,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        cache: OrreryCache | None,
+        slot_idx: int,
+        use_cache: bool,
+        force_recurrent: bool,
+        cur_mask: torch.Tensor | None = None,
+        kv_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if self.gradient_checkpointing and self.training and not use_cache:
+            # Checkpoint wrapper (aux_loss recomputed cleanly)
+            def fn(h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                out, aux = block(
+                    h, cos=cos, sin=sin, cache=None, slot_idx=slot_idx,
+                    use_cache=False, force_recurrent=force_recurrent,
+                    cur_mask=cur_mask, kv_mask=kv_mask,
+                )
+                if aux is None:
+                    aux = h.new_zeros(())
+                return out, aux
+
+            out, aux = torch.utils.checkpoint.checkpoint(fn, x, use_reentrant=False)
+            return out, (aux if self.config.num_experts > 1 else None)
+        return block(
+            x, cos=cos, sin=sin, cache=cache, slot_idx=slot_idx,
+            use_cache=use_cache, force_recurrent=force_recurrent,
+            cur_mask=cur_mask, kv_mask=kv_mask,
+        )
+
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        past_key_values: OrreryCache | None = None,
+        inputs_embeds: torch.FloatTensor | None = None,
+        use_cache: bool | None = None,
+        num_recursions: int | None = None,
+        force_recurrent: bool = False,
+        return_dict: bool | None = True,
+        **kwargs,
+    ) -> BaseModelOutputWithPast:
+        if "cache" in kwargs and past_key_values is None:
+            past_key_values = kwargs.pop("cache")
+
+        use_cache = bool(use_cache) if use_cache is not None else False
+        if past_key_values is not None and not isinstance(past_key_values, OrreryCache):
+            other_len = past_key_values.get_seq_length() if hasattr(past_key_values, "get_seq_length") else 0
+            if other_len > 0:
+                raise TypeError(
+                    f"OrreryModel requires OrreryCache for non-empty past states, got {type(past_key_values).__name__}."
+                )
+            past_key_values = OrreryCache() if use_cache else None
+        if use_cache and past_key_values is None:
+            past_key_values = OrreryCache()
+        cache = past_key_values if isinstance(past_key_values, OrreryCache) else None
+
+        if inputs_embeds is None:
+            if input_ids is None:
+                raise ValueError("Either input_ids or inputs_embeds must be provided.")
+            x = self.embed_tokens(input_ids)
+        else:
+            x = inputs_embeds
+        if self.embed_norm is not None:
+            x = self.embed_norm(x)
+
+        if self.engram is not None and input_ids is None:
+            raise ValueError(
+                "Engram is enabled (config.use_engram=True) and hashes token ids, so `inputs_embeds` without "
+                "`input_ids` would silently skip it. Pass `input_ids` (optionally together with `inputs_embeds`)."
+            )
+
+        bsz, seq_len, _ = x.shape
+        past_len = cache.get_seq_length() if cache is not None else 0
+
+        recursions = self.config.num_recursions if num_recursions is None else int(num_recursions)
+        num_slots = len(self.prelude) + len(self.trunk) * recursions + len(self.coda)
+        cached_slots = getattr(cache, "_num_slots", None) if cache is not None else None
+        if cached_slots is not None and cached_slots != num_slots:
+            raise ValueError(
+                f"Cache was filled by {cached_slots} block executions but this call runs {num_slots} "
+                f"(num_recursions={recursions}). Prefill and decode must use the same num_recursions; "
+                "a different count would silently drop or misalign per-slot history."
+            )
+
+        cur_mask: torch.Tensor | None = None
+        kv_mask: torch.Tensor | None = None
+        if attention_mask is not None:
+            if attention_mask.ndim != 2:
+                raise ValueError(
+                    f"OrreryModel expects 2D attention_mask [B, T] or [B, past_len+T], got {tuple(attention_mask.shape)}"
+                )
+            am = attention_mask.to(device=x.device)
+            if am.shape[1] == past_len + seq_len:
+                kv_mask = am
+                cur_mask = am[:, -seq_len:]
+            elif am.shape[1] == seq_len and past_len > 0:
+                cur_mask = am
+                kv_mask = torch.cat([am.new_ones(bsz, past_len), am], dim=1)
+            else:
+                raise ValueError(
+                    f"attention_mask length {am.shape[1]} does not match past_len+seq_len ({past_len + seq_len}) or seq_len ({seq_len})"
+                )
+
+        if position_ids is None:
+            if kv_mask is not None:
+                pos_from_mask = (kv_mask.long().cumsum(dim=-1) - 1).clamp(min=0)[:, -seq_len:]
+                cos, sin = self.rotary_emb(
+                    pos_from_mask, dtype=x.dtype, max_pos=kv_mask.shape[1] - 1
+                )
+            else:
+                cos, sin = self.rotary_emb(
+                    position_ids=None,
+                    dtype=x.dtype,
+                    past_len=past_len,
+                    seq_len=seq_len,
+                    device=x.device,
+                )
+        else:
+            pos = position_ids.unsqueeze(0) if position_ids.ndim == 1 else position_ids
+            cos, sin = self.rotary_emb(pos, dtype=x.dtype)
+
+        if self.engram is not None and input_ids is not None:
+            x = self.engram(input_ids, x, cache=cache, use_cache=use_cache, attention_mask=cur_mask)
+
+        total_aux: torch.Tensor | None = None
+        aux_layers = 0
+        slot = 0
+
+        # 1. Prelude
+        for block in self.prelude:
+            x, aux = self._run_block(
+                block, x, cos, sin, cache, slot, use_cache, force_recurrent,
+                cur_mask=cur_mask, kv_mask=kv_mask,
+            )
+            if aux is not None:
+                total_aux = aux if total_aux is None else total_aux + aux
+                aux_layers += 1
+            slot += 1
+
+        # 2. Weight-Tied Recursive Hybrid Trunk
+        prelude_anchor = x
+        for r in range(recursions):
+            if r > 0 and self.inject_gate is not None:
+                g = torch.sigmoid(self.inject_gate(torch.cat([x, prelude_anchor], dim=-1)))
+                x = x * (1.0 - g) + prelude_anchor * g
+
+            x_before_loop = x
+            if self.loop_cond is not None:
+                x = self.loop_cond(x, r)
+            for block in self.trunk:
+                x, aux = self._run_block(
+                    block, x, cos, sin, cache, slot, use_cache, force_recurrent,
+                    cur_mask=cur_mask, kv_mask=kv_mask,
+                )
+                if aux is not None:
+                    total_aux = aux if total_aux is None else total_aux + aux
+                    aux_layers += 1
+                slot += 1
+
+            if self.mor_router is not None:
+                # Token-level soft adaptive recursion gate (allows easy tokens to bypass deep edits)
+                mor_w = torch.sigmoid(self.mor_router(x_before_loop))
+                x = x_before_loop + mor_w * (x - x_before_loop)
+
+        # 3. Coda
+        for block in self.coda:
+            x, aux = self._run_block(
+                block, x, cos, sin, cache, slot, use_cache, force_recurrent,
+                cur_mask=cur_mask, kv_mask=kv_mask,
+            )
+            if aux is not None:
+                total_aux = aux if total_aux is None else total_aux + aux
+                aux_layers += 1
+            slot += 1
+
+        if self.value_res_gate is not None:
+            x = x + self.value_res_gate * prelude_anchor
+
+        x = self.norm(x)
+        if use_cache and cache is not None:
+            cache._seen_tokens = past_len + seq_len
+            cache._num_slots = num_slots
+
+        cache_kwarg = {"cache": cache if use_cache else None} if _USE_CACHE_FIELD else {"past_key_values": cache if use_cache else None}
+        out = BaseModelOutputWithPast(
+            last_hidden_state=x,
+            **cache_kwarg,
+        )
+        # Mean over the MoE layer executions, so the balancing term does not scale with depth
+        out.aux_loss = total_aux / aux_layers if total_aux is not None else None
+        return out
+
+
+def _ce_chunk_sum(
+    h_chunk: torch.Tensor,
+    weight: torch.Tensor,
+    y_chunk: torch.Tensor,
+    softcap: float,
+) -> torch.Tensor:
+    logits = F.linear(h_chunk, weight)
+    if softcap > 0.0:
+        logits = softcap * torch.tanh(logits / softcap)
+    return F.cross_entropy(logits.float(), y_chunk, ignore_index=-100, reduction="sum")
+
+
+_FLCE_CACHE: dict[float, Any] = {}
+
+
+def _chunked_lm_loss(
+    hidden_states: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    target_ids: torch.Tensor,
+    chunk_size: int = 1024,
+    softcap: float = 0.0,
+) -> torch.Tensor:
+    """Memory-efficient fused/chunked cross-entropy (avoids [B*T, V] FP32 logit tensor)."""
+    flat_h = hidden_states.reshape(-1, hidden_states.size(-1))
+    flat_y = target_ids.reshape(-1)
+    if _FLA_FLCE is not None and flat_h.device.type == "cuda" and flat_h.size(0) >= 64:
+        cap = float(softcap) if softcap > 0.0 else 0.0
+        fn = _FLCE_CACHE.get(cap)
+        if fn is None:
+            fn = _FLA_FLCE(
+                ignore_index=-100,
+                logit_softcapping=(cap if cap > 0.0 else None),
+                num_chunks=8,
+            )
+            _FLCE_CACHE[cap] = fn
+        return fn(flat_h, flat_y, lm_head_weight.to(flat_h.dtype))
+
+    valid = (flat_y != -100).sum()
+    n = flat_h.size(0)
+    if n <= chunk_size:
+        return _ce_chunk_sum(flat_h, lm_head_weight, flat_y, softcap) / valid.clamp(min=1)
+
+    total = hidden_states.new_zeros((), dtype=torch.float32)
+    use_ckpt = torch.is_grad_enabled() and (flat_h.requires_grad or lm_head_weight.requires_grad)
+    for start in range(0, n, chunk_size):
+        end = min(start + chunk_size, n)
+        hc, yc = flat_h[start:end], flat_y[start:end]
+        if use_ckpt:
+            c_loss = torch.utils.checkpoint.checkpoint(
+                _ce_chunk_sum, hc, lm_head_weight, yc, softcap, use_reentrant=False
+            )
+        else:
+            c_loss = _ce_chunk_sum(hc, lm_head_weight, yc, softcap)
+        total = total + c_loss
+    return total / valid.clamp(min=1)
+
+
+class MultiTokenPredictionHead(nn.Module):
+    """DeepSeek-V3 style lightweight Multi-Token Prediction (MTP) auxiliary block.
+
+    Fuses RMSNorm(h_t) with RMSNorm(embed(tok_{t+1})) to predict tok_{t+2} using the
+    shared lm_head during training (+15-25% sample efficiency, zero inference overhead).
+    """
+
+    def __init__(self, config: OrreryConfig):
+        super().__init__()
+        self.h_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.e_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.proj = nn.Linear(2 * config.hidden_size, config.hidden_size, bias=False)
+        self.ffn_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.ffn = SwiGLUFFN(config.hidden_size, config.intermediate_size // 2)
+        self.out_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+
+    def forward(self, h: torch.Tensor, next_embeds: torch.Tensor) -> torch.Tensor:
+        x = self.proj(torch.cat([self.h_norm(h), self.e_norm(next_embeds)], dim=-1))
+        x = x + self.ffn(self.ffn_norm(x))
+        return self.out_norm(x)
+
+
+class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
+    config_class = OrreryConfig
+    _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
+
+    def __init__(self, config: OrreryConfig):
+        super().__init__(config)
+        self.model = OrreryModel(config)
+        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        self.mtp_heads = (
+            nn.ModuleList([MultiTokenPredictionHead(config) for _ in range(config.mtp_steps)])
+            if config.mtp_steps > 0
+            else None
+        )
+        self.post_init()
+
+    def get_input_embeddings(self) -> nn.Embedding:
+        return self.model.embed_tokens
+
+    def set_input_embeddings(self, value: nn.Embedding):
+        self.model.embed_tokens = value
+
+    def get_output_embeddings(self) -> nn.Linear:
+        return self.lm_head
+
+    def set_output_embeddings(self, new_embeddings: nn.Linear):
+        self.lm_head = new_embeddings
+
+    def freeze_for_expert(
+        self,
+        expert_idx: int,
+        train_router: bool = False,
+        offload_inactive_experts: bool = True,
+    ):
+        """FlexOlmo / Branch-Train-Mix helper: freeze everything except expert `expert_idx`.
+
+        When `offload_inactive_experts=True` (default), parks all sibling experts `j != expert_idx`
+        in host CPU RAM and routes only `experts[expert_idx]` on GPU so 1B/3B/9B expert branching
+        fits inside a single 16 GB consumer GPU with zero WDDM VRAM spill and zero compile graph breaks.
+        """
+        if self.config.num_experts <= 1:
+            raise ValueError("freeze_for_expert requires config.num_experts > 1")
+        if not (0 <= expert_idx < self.config.num_experts):
+            raise ValueError(f"expert_idx={expert_idx} out of range [0, {self.config.num_experts})")
+        for p in self.parameters():
+            p.requires_grad = False
+        for m in self.modules():
+            if isinstance(m, FlexOlmoMoEFFN) and m.num_experts > 1:
+                for p in m.experts[expert_idx].parameters():
+                    p.requires_grad = True
+                if train_router:
+                    for p in m.router.parameters():
+                        p.requires_grad = True
+                if offload_inactive_experts:
+                    m._active_branch_expert = expert_idx
+                    for j, exp in enumerate(m.experts):
+                        if j != expert_idx:
+                            first_p = next(exp.parameters(), None)
+                            if first_p is not None and first_p.device.type not in ("cpu", "meta"):
+                                exp.to("cpu")
+                else:
+                    m._active_branch_expert = None
+
+    def parameter_summary(self) -> dict[str, int]:
+        total = sum(p.numel() for p in self.parameters())
+        engram = (
+            sum(p.numel() for p in self.model.engram.table.parameters())
+            if self.model.engram is not None
+            else 0
+        )
+        core = total - engram
+        trunk = sum(p.numel() for p in self.model.trunk.parameters())
+        effective_unrolled = core + trunk * max(0, self.config.num_recursions - 1)
+        # Parameters one token actually reads: every routed expert outside the top-k is skipped, and
+        # the Engram table contributes one row per hash head instead of the whole table.
+        inactive_experts = 0
+        for m in self.modules():
+            if isinstance(m, FlexOlmoMoEFFN) and m.num_experts > 1:
+                per_expert = sum(p.numel() for p in m.experts[0].parameters())
+                inactive_experts += (m.num_experts - m.top_k) * per_expert
+        engram_rows_read = (
+            self.model.engram.num_heads * self.model.engram.head_dim if self.model.engram is not None else 0
+        )
+        active = total - inactive_experts - engram + engram_rows_read
+        return {
+            "total_params": total,
+            "active_params_per_token": active,
+            "core_vram_params": core,
+            "engram_table_params": engram,
+            "unique_trunk_params": trunk,
+            "effective_unrolled_core_params": effective_unrolled,
+            "effective_depth_layers": self.config.effective_depth(),
+        }
+
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        past_key_values: OrreryCache | None = None,
+        inputs_embeds: torch.FloatTensor | None = None,
+        labels: torch.LongTensor | None = None,
+        use_cache: bool | None = None,
+        num_recursions: int | None = None,
+        force_recurrent: bool = False,
+        return_logits: bool | None = None,
+        return_pure_ce: bool = False,
+        return_dict: bool | None = True,
+        **kwargs,
+    ) -> CausalLMOutputWithPast:
+        outputs = self.model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            num_recursions=num_recursions,
+            force_recurrent=force_recurrent,
+            return_dict=True,
+            **kwargs,
+        )
+        h = outputs.last_hidden_state
+        softcap = float(getattr(self.config, "logit_softcap", 0.0))
+        use_chunked = (
+            labels is not None
+            and bool(getattr(self.config, "use_chunked_ce", False))
+            and return_logits is not True
+        )
+
+        ce_loss: torch.Tensor | None = None
+        logits = None
+        if use_chunked:
+            ce_loss = _chunked_lm_loss(
+                h[:, :-1, :].contiguous(),
+                self.lm_head.weight,
+                labels[:, 1:].contiguous(),
+                chunk_size=int(getattr(self.config, "chunked_ce_size", 1024)),
+                softcap=softcap,
+            )
+        else:
+            logits = self.lm_head(h)
+            if softcap > 0.0:
+                logits = softcap * torch.tanh(logits / softcap)
+            if labels is not None:
+                shift_logits = logits[:, :-1, :].contiguous()
+                shift_labels = labels[:, 1:].contiguous()
+                valid = (shift_labels != -100).sum()
+                loss_sum = F.cross_entropy(
+                    shift_logits.float().view(-1, shift_logits.size(-1)),
+                    shift_labels.view(-1),
+                    ignore_index=-100,
+                    reduction="sum",
+                )
+                ce_loss = loss_sum / valid.clamp(min=1)
+
+        # Optional Multi-Token Prediction (DeepSeek-V3 style) during training
+        mtp_loss: torch.Tensor | None = None
+        if (
+            labels is not None
+            and not return_pure_ce
+            and self.mtp_heads is not None
+            and input_ids is not None
+            and h.size(1) > 2
+        ):
+            mtp_h = h
+            mtp_loss_sum = h.new_zeros((), dtype=torch.float32)
+            mtp_count = 0
+            for k_idx, head in enumerate(self.mtp_heads):
+                offset = k_idx + 2
+                if h.size(1) <= offset:
+                    break
+                cur_h = mtp_h[:, :-offset, :] if k_idx == 0 else mtp_h[:, :-1, :]
+                next_tok = input_ids[:, k_idx + 1 : h.size(1) - 1]
+                next_emb = self.model.embed_tokens(next_tok)
+                mtp_h = head(cur_h, next_emb)
+                tgt = labels[:, offset:].contiguous()
+                mtp_loss_sum = mtp_loss_sum + _chunked_lm_loss(
+                    mtp_h.contiguous(),
+                    self.lm_head.weight,
+                    tgt,
+                    chunk_size=int(getattr(self.config, "chunked_ce_size", 1024)),
+                    softcap=softcap,
+                )
+                mtp_count += 1
+            if mtp_count > 0:
+                mtp_loss = mtp_loss_sum / mtp_count
+
+        aux_loss: torch.Tensor | None = getattr(outputs, "aux_loss", None)
+
+        if ce_loss is None:
+            loss = None
+        elif return_pure_ce:
+            loss = ce_loss
+        else:
+            loss = ce_loss
+            if mtp_loss is not None:
+                loss = loss + float(getattr(self.config, "mtp_loss_weight", 0.3)) * mtp_loss
+            # With every router frozen the balancing term cannot change the routing; adding it would only
+            # offset the reported loss and push gradient into upstream weights through the router input.
+            if aux_loss is not None and self.model.router_requires_grad():
+                loss = loss + aux_loss
+
+        out_cache = getattr(outputs, "cache", None) if _USE_CACHE_FIELD else outputs.past_key_values
+        cache_kwarg = {"cache": out_cache} if _USE_CACHE_FIELD else {"past_key_values": out_cache}
+        out = CausalLMOutputWithPast(
+            loss=loss,
+            logits=logits,
+            **cache_kwarg,
+        )
+        out.ce_loss = ce_loss
+        out.aux_loss = aux_loss
+        out.mtp_loss = mtp_loss
+        return out
+
+    def prepare_inputs_for_generation(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        past_key_values: OrreryCache | None = None,
+        attention_mask: torch.Tensor | None = None,
+        inputs_embeds: torch.FloatTensor | None = None,
+        use_cache: bool = True,
+        cache: OrreryCache | None = None,
+        **kwargs,
+    ) -> dict[str, Any]:
+        # `cache` is the transformers 5.x name, `past_key_values` the 4.x one; both are accepted.
+        if past_key_values is None:
+            past_key_values = cache
+        if inputs_embeds is not None and self.model.engram is not None:
+            raise ValueError(
+                "generate() with `inputs_embeds` is not supported while Engram is enabled: Engram hashes "
+                "token ids. Pass `input_ids` instead."
+            )
+        past_len = past_key_values.get_seq_length() if isinstance(past_key_values, OrreryCache) else 0
+        is_first = kwargs.get("is_first_iteration")
+        use_embeds = inputs_embeds is not None and (past_len == 0 if is_first is None else bool(is_first))
+        if use_embeds:
+            if past_len > 0:
+                total_len = inputs_embeds.shape[1]
+                if attention_mask is not None and attention_mask.shape[1] > total_len:
+                    total_len = attention_mask.shape[1]
+                num_new = total_len - past_len
+                if num_new <= 0 or num_new > inputs_embeds.shape[1]:
+                    raise ValueError(
+                        f"Cache already holds {past_len} tokens but inputs_embeds spans {total_len} "
+                        f"(inputs_embeds length {inputs_embeds.shape[1]}): there are no new tokens to feed."
+                    )
+                inputs_embeds = inputs_embeds[:, inputs_embeds.shape[1] - num_new :, :]
+            elif not isinstance(past_key_values, OrreryCache):
+                past_key_values = OrreryCache() if use_cache else None
+            model_input_ids = None
+            model_inputs_embeds = inputs_embeds
+            cur_len = model_inputs_embeds.shape[1]
+        else:
+            if input_ids is None:
+                raise ValueError("prepare_inputs_for_generation requires `input_ids` or `inputs_embeds`.")
+            if past_len > 0:
+                # Feed every token the cache has not seen yet (a user prefix cache can be several tokens
+                # behind the prompt), never just the last one. `input_ids` is either the full sequence,
+                # only the new tokens (with a full-length attention_mask), or the tokens generated after
+                # an initial `inputs_embeds` prompt (whose length precedes `input_ids`).
+                total_len = input_ids.shape[1] + (inputs_embeds.shape[1] if inputs_embeds is not None else 0)
+                if attention_mask is not None and attention_mask.shape[1] > total_len:
+                    total_len = attention_mask.shape[1]
+                num_new = total_len - past_len
+                if num_new <= 0 or num_new > input_ids.shape[1]:
+                    raise ValueError(
+                        f"Cache already holds {past_len} tokens but the inputs span {total_len} "
+                        f"(input_ids length {input_ids.shape[1]}): there are no new tokens to feed, or the "
+                        "inputs do not line up with the cache. Pass the full sequence (prefix + new tokens), "
+                        "or the new tokens with a full-length attention_mask."
+                    )
+                input_ids = input_ids[:, input_ids.shape[1] - num_new :]
+            elif not isinstance(past_key_values, OrreryCache):
+                # generate() may hand over a generic DynamicCache; Orrery needs its own hybrid cache.
+                past_key_values = OrreryCache() if use_cache else None
+            model_input_ids = input_ids
+            model_inputs_embeds = None
+            cur_len = model_input_ids.shape[1]
+
+        position_ids = kwargs.get("position_ids", None)
+        if position_ids is not None and past_len > 0:
+            position_ids = position_ids[:, -cur_len :]
+
+        out: dict[str, Any] = {
+            "input_ids": model_input_ids,
+            "attention_mask": attention_mask,
+            "position_ids": position_ids,
+            "use_cache": use_cache,
+            "num_recursions": kwargs.get("num_recursions", None),
+        }
+        if model_inputs_embeds is not None:
+            out["inputs_embeds"] = model_inputs_embeds
+        if _USE_CACHE_FIELD:
+            out["cache"] = past_key_values
+        else:
+            out["past_key_values"] = past_key_values
+        return out
+
+
+OrreryModel.register_for_auto_class("AutoModel")
+OrreryForCausalLM.register_for_auto_class("AutoModelForCausalLM")
