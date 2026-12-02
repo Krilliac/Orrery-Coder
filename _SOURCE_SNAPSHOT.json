@@ -1,0 +1,249 @@
+{
+  "source_alias": "foundation-03-historical-timed-run",
+  "original_commit": null,
+  "original_ref": null,
+  "disposition": "historical-timed-run-source",
+  "note": "Actual phase/runner, screened data preparation, growth/selection, posttrain orchestration and eval-decision source. Static source templates remain exact. No logs, raw prompts/data/fixtures, auth/session data, GitHub administration, caches or weights. This is a post-window source snapshot, not a claim that every superseded recipe was executed or that unrecorded pre-run bytes can be reconstructed.",
+  "source_only": true,
+  "original_files": [
+    {
+      "path": "runs/foundation-03/audit_mix_overlap.py",
+      "sha256": "143aac0c5f76363670925679b8632877b1e49af4a7fbb3ddaa030655574783e2",
+      "bytes": 3344,
+      "git_blob": "1ce96689101e871a47cd40969db3826ad4ecefb5",
+      "original_relative_path": "runs/foundation-03/audit_mix_overlap.py"
+    },
+    {
+      "path": "runs/foundation-03/calculate_scaling_resources.py",
+      "sha256": "cfd3da938a302edf40a4c51fdc7b57bdeac9e8181ae8b9d2a4f0e4507b4510b2",
+      "bytes": 21558,
+      "git_blob": "9da254e7b1e7909b079000313a06051e9b3c325e",
+      "original_relative_path": "runs/foundation-03/calculate_scaling_resources.py"
+    },
+    {
+      "path": "runs/foundation-03/cast_dense.py",
+      "sha256": "ffce9db87818131f8684899c67ee0127e365b152dfeda2be3efaa411213e0b01",
+      "bytes": 1587,
+      "git_blob": "c66e8fd2b412fd896791868f00e8201759fd3a50",
+      "original_relative_path": "runs/foundation-03/cast_dense.py"
+    },
+    {
+      "path": "runs/foundation-03/combine_cpt.py",
+      "sha256": "ab5ded89a8196fb8f5df2d8534a2f61355ab8bac5572e2858b12cfe6e22da2c9",
+      "bytes": 3642,
+      "git_blob": "fcadc7eb4c3097b7c41eb3d4eefac7430940609a",
+      "original_relative_path": "runs/foundation-03/combine_cpt.py"
+    },
+    {
+      "path": "runs/foundation-03/deadline_guard.ps1",
+      "sha256": "9af17e9567eb55b5552f226deea330afd93bd23b53fe25f3b7ac692971948c4e",
+      "bytes": 1894,
+      "git_blob": "054dbbf66cbae8b8974173137d6ffffc83b00707",
+      "original_relative_path": "runs/foundation-03/deadline_guard.ps1"
+    },
+    {
+      "path": "runs/foundation-03/finish.py",
+      "sha256": "767101bbe82bb7be3503a59332c8f2c6ec25a91b7d5deb2baad028783a585a2d",
+      "bytes": 6531,
+      "git_blob": "4d0fa25652b079b6d2522b094b14a1dbba43e95b",
+      "original_relative_path": "runs/foundation-03/finish.py"
+    },
+    {
+      "path": "runs/foundation-03/flag_overlap.py",
+      "sha256": "6a5f258a8ed1f2b161d8beeedb99e4253fdb38d8805c69f7f18d0dc5fd453d84",
+      "bytes": 1230,
+      "git_blob": "073002b26a4b281ae975e758a94fc344fdd27fea",
+      "original_relative_path": "runs/foundation-03/flag_overlap.py"
+    },
+    {
+      "path": "runs/foundation-03/forward.py",
+      "sha256": "a6be0dc2c412864a90804e535b45e3c0c271f5261f4fc8903d90ca76bd4e893a",
+      "bytes": 4199,
+      "git_blob": "f9b1be166bfa9a21f90ac2c197bf4f19627b4be1",
+      "original_relative_path": "runs/foundation-03/forward.py"
+    },
+    {
+      "path": "runs/foundation-03/fresh_workspace.py",
+      "sha256": "7b844ce8dc79942acca3c203afadec62192e375104b6243bf0a37033f5eaf976",
+      "bytes": 1420,
+      "git_blob": "064eb75abedc5d02b9d065204b43607bbdcb98ce",
+      "original_relative_path": "runs/foundation-03/fresh_workspace.py"
+    },
+    {
+      "path": "runs/foundation-03/hardware_boundary.py",
+      "sha256": "5c41fad0c5375a65eef261f3b1ad902de7b01c8edc4e2127d73f44cc06831a49",
+      "bytes": 416,
+      "git_blob": "1d0d7071f91ea36d4771e28e2577699fd1e67cc2",
+      "original_relative_path": "runs/foundation-03/hardware_boundary.py"
+    },
+    {
+      "path": "runs/foundation-03/heldout_curve.py",
+      "sha256": "fde394bbe965c719db0865c7aa4b43934a00ea0ac16d96df6f3e17f1de148a31",
+      "bytes": 997,
+      "git_blob": "e3d6c7f077461bc157376df0d631b6268962f1c5",
+      "original_relative_path": "runs/foundation-03/heldout_curve.py"
+    },
+    {
+      "path": "runs/foundation-03/next_core.py",
+      "sha256": "dedfffcfb603712b3af817340123e544624d3d5d818586cb43c256dedd716061",
+      "bytes": 759,
+      "git_blob": "69b2d37cb4bcfcee14861f80af0bc5e02f906a79",
+      "original_relative_path": "runs/foundation-03/next_core.py"
+    },
+    {
+      "path": "runs/foundation-03/phase_a_clean.py",
+      "sha256": "8938234fb05d0e7695a10784ed2211359bc762a00dbbdf6c2e37c80707b2ed8e",
+      "bytes": 635,
+      "git_blob": "191f927c824b5a668c0db7d20ec0bb797df90b93",
+      "original_relative_path": "runs/foundation-03/phase_a_clean.py"
+    },
+    {
+      "path": "runs/foundation-03/phase_a.py",
+      "sha256": "8376d13f359219f676bba34caacee4ec1f8dfc2893062e8a2d94057729cd6626",
+      "bytes": 2301,
+      "git_blob": "383c55ed0a72c3616b41b3caafb85e0ded2c52c5",
+      "original_relative_path": "runs/foundation-03/phase_a.py"
+    },
+    {
+      "path": "runs/foundation-03/phase_b.py",
+      "sha256": "e654c5ba542cdec26cc8ddc1e6fc288fb090793819590efa228e5b1b622b4899",
+      "bytes": 3229,
+      "git_blob": "bc5bf87ee9623d6a82bc335708d9bfbed06cab8e",
+      "original_relative_path": "runs/foundation-03/phase_b.py"
+    },
+    {
+      "path": "runs/foundation-03/phase_c_profiled.py",
+      "sha256": "0b41c3e90820090ecbcc98206f2fc3ed386719e726fd08f8d79edb7efdd8bdc9",
+      "bytes": 707,
+      "git_blob": "251554b8d8107ac98986c9e72dbe563c31e0a203",
+      "original_relative_path": "runs/foundation-03/phase_c_profiled.py"
+    },
+    {
+      "path": "runs/foundation-03/phase_c_timed.py",
+      "sha256": "0c672ced57842ecb4fc190e9d935ee38ebb9c7c1a08930610fe96af34fa9cd79",
+      "bytes": 5872,
+      "git_blob": "1bad147ed245cf2ce48ec3c4fc583522216e1cba",
+      "original_relative_path": "runs/foundation-03/phase_c_timed.py"
+    },
+    {
+      "path": "runs/foundation-03/phase_c.py",
+      "sha256": "346fb6a3b4a7c41abaa41c6bace6fad157961afb4b2edaf650813e5fa4e1a1a8",
+      "bytes": 4547,
+      "git_blob": "82d6aadf0a98fefc9cb40a965cb25b71cf3bec48",
+      "original_relative_path": "runs/foundation-03/phase_c.py"
+    },
+    {
+      "path": "runs/foundation-03/precision_report.py",
+      "sha256": "aac5da3c948512cfbfe9e5f986967c4d20dfc79059d3a1e2a12ce6809ddd72fc",
+      "bytes": 3529,
+      "git_blob": "76b78b4adf63871e17ba5454813036bd59217dfd",
+      "original_relative_path": "runs/foundation-03/precision_report.py"
+    },
+    {
+      "path": "runs/foundation-03/prepare_bridge.py",
+      "sha256": "e4fd2d36925feadcb21716e12bb93271362e88b145e3a6ef2df42df8288aa24f",
+      "bytes": 1531,
+      "git_blob": "308fcdd9f09828e0ec35d7083812143d58bb37e1",
+      "original_relative_path": "runs/foundation-03/prepare_bridge.py"
+    },
+    {
+      "path": "runs/foundation-03/prepare_sft.py",
+      "sha256": "3d0c2421c2b7f9b6f87e1def07c7172ca4f3305fb0e3e1293c3449ed0ddef5cd",
+      "bytes": 4498,
+      "git_blob": "dc052bc830ac2357a73be9e7ecaa16f4f99d8916",
+      "original_relative_path": "runs/foundation-03/prepare_sft.py"
+    },
+    {
+      "path": "runs/foundation-03/prepare_wide.py",
+      "sha256": "2304bd0bc3f5963fc8e16b9ea32b3c3aa6ab0563e1f1fc60795d90bc385649a2",
+      "bytes": 578,
+      "git_blob": "bef7ad0236716385fd5d16996e229ee6c417ea57",
+      "original_relative_path": "runs/foundation-03/prepare_wide.py"
+    },
+    {
+      "path": "runs/foundation-03/profile_after_window.py",
+      "sha256": "44098fd76d86c4cd4504d21e899581998f5544ad1cb36969de17c4e661aee197",
+      "bytes": 2014,
+      "git_blob": "b1965a2ed7cbf63a75972896fe1e51d627edc211",
+      "original_relative_path": "runs/foundation-03/profile_after_window.py"
+    },
+    {
+      "path": "runs/foundation-03/recover_wide.py",
+      "sha256": "4f785f58a4fcb28d3e09620ed09bfcc608427798965fd011b1ab244632737bee",
+      "bytes": 865,
+      "git_blob": "45f8395eaca6950062458b8baf35da5937b026fd",
+      "original_relative_path": "runs/foundation-03/recover_wide.py"
+    },
+    {
+      "path": "runs/foundation-03/report03.py",
+      "sha256": "247894b32b92c9916a7a3b696f8288b8358961fa352afb07334634771e65da1d",
+      "bytes": 9570,
+      "git_blob": "d96b82af2ee7c9ac03a73e869fdabce751f6e49a",
+      "original_relative_path": "runs/foundation-03/report03.py"
+    },
+    {
+      "path": "runs/foundation-03/runner.py",
+      "sha256": "3459704db9da1ed0579295792c24a829b4cd5a9c44cf7b442eceb4bd94c7a581",
+      "bytes": 2982,
+      "git_blob": "45e131aef4c104f2fd66c86330d3a8098ac3f36a",
+      "original_relative_path": "runs/foundation-03/runner.py"
+    },
+    {
+      "path": "runs/foundation-03/seal_window.py",
+      "sha256": "3b9ad64a7cc53f45b8e1f8a1f67a148a1408a345dee16af4903bb3ad99a78645",
+      "bytes": 2424,
+      "git_blob": "94987ef2358559d7dee60652bafe4d4add2b0e5e",
+      "original_relative_path": "runs/foundation-03/seal_window.py"
+    },
+    {
+      "path": "runs/foundation-03/stock_growth.py",
+      "sha256": "023b93af9bc49151b768aa905847ae3de319e0f24ebc0f1701088c0f3d9922a8",
+      "bytes": 753,
+      "git_blob": "e8a546a537ba7fbbcf83df1c2c98aad96ff77f90",
+      "original_relative_path": "runs/foundation-03/stock_growth.py"
+    },
+    {
+      "path": "runs/foundation-03/stratified_val.py",
+      "sha256": "0c70591f13d921c2a3d5f1302e6eec62137bf5c276a2a0a94f4ccc2c2dc1c5a3",
+      "bytes": 2651,
+      "git_blob": "38768edb5767333355729a634d782eff510452b4",
+      "original_relative_path": "runs/foundation-03/stratified_val.py"
+    },
+    {
+      "path": "runs/foundation-03/strict_decision.py",
+      "sha256": "8d41c02bbb95aee73b6f7a8107f2b41ff5017693b1b616449026c87d3eae4da8",
+      "bytes": 1825,
+      "git_blob": "b69e9de27a0aedcb8ede48e3050a6ba817ade8b9",
+      "original_relative_path": "runs/foundation-03/strict_decision.py"
+    },
+    {
+      "path": "runs/foundation-03/width_parity.py",
+      "sha256": "efab3368f052f05452a4704229a220e0eb6f8445fcc1e9e85f267bc1ee8b0e81",
+      "bytes": 1735,
+      "git_blob": "881f78e7a6e9e88322739fa669dbb5f3b1d7d0df",
+      "original_relative_path": "runs/foundation-03/width_parity.py"
+    },
+    {
+      "path": "runs/continuation-02/trial_generate.py",
+      "sha256": "439b800bf0e7d23976a5677b090fe7adca4400d44b54116199a904ca414110ba",
+      "bytes": 3255,
+      "git_blob": "1b838bf7413e3c5d22995d5ae0ed16e928c50fb2",
+      "original_relative_path": "runs/continuation-02/trial_generate.py"
+    },
+    {
+      "path": "hf-smoke-scratch/package_smoke.py",
+      "sha256": "448254ca6451fabefbcb95877fab8580f7de7072dd636b22286c8bd8dac6a98a",
+      "bytes": 7309,
+      "git_blob": "e9c229a74515f06e5d19c0434603644362d46ab3",
+      "original_relative_path": "hf-smoke-scratch/package_smoke.py"
+    },
+    {
+      "path": "eval/foundation-03/workspace/bench.py",
+      "sha256": "a602c40e37f815316201fb45f0055a892c0abf032f745ad677c22733f79f9d28",
+      "bytes": 1365,
+      "git_blob": "699674bc10428fb17b3a2febda01fe131098892e",
+      "original_relative_path": "eval/foundation-03/workspace/bench.py"
+    }
+  ],
+  "historical_claims_revalidated": false
+}
