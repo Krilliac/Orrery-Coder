@@ -1,0 +1,102 @@
+{
+  "source_alias": "claude-orrery-research-docs",
+  "original_commit": null,
+  "original_ref": null,
+  "disposition": "historical-research-or-experiment-source",
+  "note": "Authored technical material, not private conversations; reported measurements not rerun in this archive lane.",
+  "original_files": [
+    {
+      "path": "docs/research/01_model_architecture.md",
+      "sha256": "ae5eeae34cdf793a853985209fef628a5d0e190fca5e6dfca7f187eb272edee1",
+      "bytes": 38756,
+      "git_blob": "86ae3a903b0e325656a9b85581ffc833efb7930b",
+      "original_relative_path": "docs/research/01_model_architecture.md"
+    },
+    {
+      "path": "docs/research/02_training_system.md",
+      "sha256": "05e07c8b63e14f3b406bcabd53414f8e00f9271e356bd95916823a099df1b8d1",
+      "bytes": 45064,
+      "git_blob": "69d598f74b14878b582a52dbd74adff47131b16d",
+      "original_relative_path": "docs/research/02_training_system.md"
+    },
+    {
+      "path": "docs/research/03_data_pipeline.md",
+      "sha256": "059529a3cca64be6d19df4bee31ced283bba0c95ffcb4c1e9cd7d0fdda2daa26",
+      "bytes": 27489,
+      "git_blob": "3211dd78a140be9b8d27570764c0a0d36ad8ddeb",
+      "original_relative_path": "docs/research/03_data_pipeline.md"
+    },
+    {
+      "path": "docs/research/04_experiments.md",
+      "sha256": "b9c9c45f4512e2265cc2237af7aaf3b444e5cbcccbba8a4788aa999883b420e3",
+      "bytes": 23428,
+      "git_blob": "752925414fbbf843c214a853ac063f4abe18af07",
+      "original_relative_path": "docs/research/04_experiments.md"
+    },
+    {
+      "path": "docs/research/05_platforms.md",
+      "sha256": "65d2a97393c8ae82af42bcc464722f99b724cb372076c224937d05aeb184a8c4",
+      "bytes": 9877,
+      "git_blob": "763e7e51b8e45644ae9ade38b01c134b435387a8",
+      "original_relative_path": "docs/research/05_platforms.md"
+    },
+    {
+      "path": "docs/research/06_pitfalls.md",
+      "sha256": "b784c24a08946650de0fb8188ab404aee6542435e76da9f3d7fea94132b89d7e",
+      "bytes": 23446,
+      "git_blob": "5c17199b270c89a03795d2f75a94a8584aaae757",
+      "original_relative_path": "docs/research/06_pitfalls.md"
+    },
+    {
+      "path": "docs/research/07_methodology_and_integrity.md",
+      "sha256": "09cd8ba71e3cca636bccd4e02d68ddee78f4c1401b06c83de187c8f7ba3a1736",
+      "bytes": 6725,
+      "git_blob": "8c27fe078dd4e7b8b8bb26d41f51ad3cc904e2b8",
+      "original_relative_path": "docs/research/07_methodology_and_integrity.md"
+    },
+    {
+      "path": "docs/research/08_nvidia_vs_amd.md",
+      "sha256": "8140e998ba9ce2d5de0cad6331b9bf861c1fcbe2ba9e89a40352e5979a80b27d",
+      "bytes": 7684,
+      "git_blob": "00ad913dea3399f2aab640c603dd7ca02ee39cbb",
+      "original_relative_path": "docs/research/08_nvidia_vs_amd.md"
+    },
+    {
+      "path": "docs/research/09_external_architecture_notes.md",
+      "sha256": "a305bd9973d06c5a914ae0f756af05e658ac35f6d1cc2ba64586702b9dea4e6a",
+      "bytes": 9412,
+      "git_blob": "a1a56d295ab3f74cce8c4c63109c41a287438734",
+      "original_relative_path": "docs/research/09_external_architecture_notes.md"
+    },
+    {
+      "path": "docs/research/10_post_training_notes.md",
+      "sha256": "d2407351ab51106fe0fd3af2ca23ece6d5ae29a78b0cb57b3069240595f427b0",
+      "bytes": 2282,
+      "git_blob": "0e3355741db7d68331bef206f47179ffe6afe60c",
+      "original_relative_path": "docs/research/10_post_training_notes.md"
+    },
+    {
+      "path": "docs/research/11_e0_e1_results.md",
+      "sha256": "c4ceeae58981bc6fd70cb3ec3b1c81468a2683ff94cc7d0f26303825a9143f54",
+      "bytes": 21316,
+      "git_blob": "f51eaa147013cac101423cff4a4ead5d87de0b97",
+      "original_relative_path": "docs/research/11_e0_e1_results.md"
+    },
+    {
+      "path": "docs/research/11_e1_val_loss.svg",
+      "sha256": "94e5199d4b075032e59d5366e43e3c6860ff1e9911d85622ea613ed94f0b3ecb",
+      "bytes": 5821,
+      "git_blob": "139a934dfdb10e34b3d10ee8760de4d45535be89",
+      "original_relative_path": "docs/research/11_e1_val_loss.svg"
+    },
+    {
+      "path": "docs/research/README.md",
+      "sha256": "582d89322cf236cc8ec13122f14aba050c51e16e0c50019c968a20dfbb1d99e6",
+      "bytes": 3161,
+      "git_blob": "10c78f1ac9a715234067e48fa21dc9dfece0d013",
+      "original_relative_path": "docs/research/README.md"
+    }
+  ],
+  "source_only": true,
+  "historical_claims_revalidated": false
+}
