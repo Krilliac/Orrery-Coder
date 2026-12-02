@@ -1,0 +1,163 @@
+"""Generate coding answers using the same chat template used for Orrery post-training."""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from pathlib import Path
+import sys
+
+import torch
+from transformers import PreTrainedTokenizerFast
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from orrery.modeling_orrery import OrreryForCausalLM, set_attention_backend
+from orrery.posttrain_code import TOOL_CHAT_TEMPLATE, configure_chat_tokenizer, conversation_token_ids, validate_messages
+
+
+@torch.inference_mode()
+def generate_responses(model, tokenizer, prompts: list, device, max_new_tokens=256, temperature=0.0, assistant_prefixes=None, tool_mode=None):
+    """Answer strings or message histories, using left padding and greedy decoding by default."""
+    device = torch.device(device)
+    if not prompts:
+        raise ValueError("Provide at least one prompt or conversation")
+    if max_new_tokens < 1 or not math.isfinite(temperature) or temperature < 0:
+        raise ValueError("Generation length or temperature is invalid")
+    configure_chat_tokenizer(tokenizer, tool_mode)
+    tool_mode = tokenizer.chat_template == TOOL_CHAT_TEMPLATE
+    histories = [validate_messages([{"role": "user", "content": p}] if isinstance(p, str) else p, tool_mode) for p in prompts]
+    rows = [conversation_token_ids(tokenizer, messages, tool_mode) for messages in histories]
+    prefixes = [""] * len(rows) if assistant_prefixes is None else assistant_prefixes
+    if len(prefixes) != len(rows) or not all(isinstance(prefix, str) for prefix in prefixes):
+        raise ValueError("Provide one assistant prefix per conversation")
+    for tokens, prefix in zip(rows, prefixes, strict=True):
+        if prefix:
+            extra = tokenizer.encode(prefix, add_special_tokens=False)
+            if set(tokenizer.all_special_ids).intersection(extra):
+                raise ValueError("Assistant prefix contains reserved control tokens")
+            tokens.extend(extra)
+    width = max(map(len, rows))
+    if width + max_new_tokens > model.config.max_position_embeddings:
+        raise ValueError(
+            f"Conversation needs {width} prompt tokens plus {max_new_tokens} answer tokens, "
+            f"exceeding the model context of {model.config.max_position_embeddings}. "
+            "Shorten the history or reset the conversation."
+        )
+    ids = torch.full((len(rows), width), tokenizer.pad_token_id, dtype=torch.long, device=device)
+    mask = torch.zeros_like(ids)
+    for i, row in enumerate(rows):
+        ids[i, -len(row):] = torch.tensor(row, dtype=torch.long, device=device)
+        mask[i, -len(row):] = 1
+    options = dict(
+        max_new_tokens=max_new_tokens, do_sample=temperature > 0,
+        eos_token_id=[tokenizer.eos_token_id, tokenizer.convert_tokens_to_ids("<|im_end|>")],
+        pad_token_id=tokenizer.pad_token_id, use_cache=True,
+    )
+    if temperature > 0:
+        options.update(temperature=temperature, top_p=0.95)
+    model.eval()
+    with torch.autocast("cuda", dtype=torch.bfloat16) if device.type == "cuda" else torch.no_grad():
+        generated = model.generate(input_ids=ids, attention_mask=mask, **options)
+    tails = tokenizer.batch_decode(generated[:, width:].tolist(), skip_special_tokens=True)
+    return [prefix + tail.rstrip() if prefix else tail.strip()
+            for prefix, tail in zip(prefixes, tails, strict=True)]
+
+
+def generate_response(model, tokenizer, prompt, device, max_new_tokens=256, temperature=0.0, tool_mode=None):
+    return generate_responses(model, tokenizer, [prompt], device, max_new_tokens, temperature, tool_mode=tool_mode)[0]
+
+
+def interactive_chat(model, tokenizer, device, max_new_tokens=256, temperature=0.0, system=None, index=None):
+    """Keep successful turns in memory. /reset clears them and /exit ends the session."""
+    prefix = [{"role": "system", "content": system}] if system else []
+    history = list(prefix)
+    print("Orrery coding chat. Enter /reset for a fresh conversation or /exit to finish.")
+    while True:
+        try:
+            prompt = input("You> ")
+        except (EOFError, KeyboardInterrupt):
+            break
+        if prompt.strip() in ("/exit", "/quit"):
+            break
+        if prompt.strip() == "/reset":
+            history = list(prefix)
+            print("Conversation reset.")
+            continue
+        if not prompt.strip():
+            continue
+        proposed = history + [{"role": "user", "content": prompt}]
+        try:
+            query = (index.messages(proposed,tokenizer,model.config.max_position_embeddings,max_new_tokens)
+                     if index is not None else proposed)
+            answer = generate_response(model, tokenizer, query, device, max_new_tokens, temperature)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            continue
+        if not answer:
+            print("The model returned an empty answer. Conversation history was preserved.", file=sys.stderr)
+            continue
+        history = proposed + [{"role": "assistant", "content": answer}]
+        print(f"Orrery> {answer}")
+    return history
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--model", required=True, type=Path)
+    group = p.add_mutually_exclusive_group(required=True)
+    group.add_argument("--prompt")
+    group.add_argument("--prompt-file", type=Path)
+    group.add_argument("--messages-file", type=Path, help="JSON message list or an object containing messages, ending in user")
+    group.add_argument("--interactive", action="store_true", help="Read one user turn per input line")
+    p.add_argument("--system", help="Optional initial system instruction for --interactive")
+    p.add_argument("--retrieval-index", type=Path, help="Optional local training-example index for few-shot context")
+    p.add_argument("--assistant-prefix", help="Start a single answer with this literal code prefix")
+    p.add_argument("--tool-mode", action="store_true", default=None,
+                   help="Enable native tool observation roles; saved tool templates are detected automatically")
+    p.add_argument("--max-new-tokens", type=int, default=256)
+    p.add_argument("--temperature", type=float, default=0.0)
+    p.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    args = p.parse_args(argv)
+    if args.system is not None and (not args.interactive or not args.system.strip()):
+        p.error("--system needs nonempty text and --interactive")
+    if args.interactive and args.assistant_prefix is not None:
+        p.error("--assistant-prefix applies to one answer; use --prompt or --messages-file")
+    device = torch.device(args.device)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise ValueError("CUDA is unavailable")
+    tokenizer = configure_chat_tokenizer(
+        PreTrainedTokenizerFast.from_pretrained(args.model, local_files_only=True), args.tool_mode
+    )
+    model = OrreryForCausalLM.from_pretrained(args.model, local_files_only=True)
+    from orrery.train_lm import place_model_on_device
+    place_model_on_device(model,device,"cpu" if model.config.use_engram else "off")
+    model.tie_weights()
+    set_attention_backend(model, "cudnn" if device.type == "cuda" else "auto")
+    if args.interactive:
+        if args.retrieval_index:
+            from orrery.coder_retrieval import ExampleIndex
+            with ExampleIndex(args.retrieval_index) as index:
+                return interactive_chat(model,tokenizer,device,args.max_new_tokens,args.temperature,args.system,index)
+        return interactive_chat(
+            model, tokenizer, device, args.max_new_tokens, args.temperature, args.system
+        )
+    if args.messages_file:
+        prompt = json.loads(args.messages_file.read_text(encoding="utf8"))
+        if isinstance(prompt, dict):
+            prompt = prompt.get("messages")
+        prompt = validate_messages(prompt, tokenizer.chat_template == TOOL_CHAT_TEMPLATE)
+    else:
+        prompt = args.prompt if args.prompt is not None else args.prompt_file.read_text(encoding="utf8")
+    if args.retrieval_index:
+        from orrery.coder_retrieval import ExampleIndex
+        with ExampleIndex(args.retrieval_index) as index:
+            prompt = index.messages(prompt,tokenizer,model.config.max_position_embeddings,args.max_new_tokens)
+    answer = generate_responses(model, tokenizer, [prompt], device, args.max_new_tokens, args.temperature,
+                                [args.assistant_prefix or ""], tool_mode=args.tool_mode)[0]
+    print(answer)
+    return answer
+
+
+if __name__ == "__main__":
+    main()

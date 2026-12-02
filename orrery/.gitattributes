@@ -1,0 +1,3 @@
+# These training fixture generators are identified by their exact source bytes.
+coding_curriculum.py text eol=lf
+prepare_workspace_repairs.py text eol=lf

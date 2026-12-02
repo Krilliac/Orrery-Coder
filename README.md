@@ -4,6 +4,23 @@ Small, experimental native PyTorch coding checkpoints, published for reproducibl
 inference and further research. They generate code and structured tool actions,
 but their measured coding and autonomous-debugging success is limited.
 
+## Working with the source
+
+The `orrery/` package contains the model, data pipeline, trainers, checkpoint
+growth and export, evaluation, constrained workspace tools and their tests.
+From a clone, install `requirements-training.txt` to prepare data and train or
+`requirements-test.txt` for the test suite. CUDA-specific features use the
+matching PyTorch build for your hardware. Flash Linear Attention, TorchAO and
+DirectML are optional backends with their own platform requirements.
+
+```console
+python -m orrery.train_lm --help
+python -m orrery.posttrain_code --help
+python -m pytest -q orrery/tests tests
+```
+
+[Coding and training commands](orrery/CODING.md) · [Architecture](orrery/README.md) · [Source provenance](SOURCE_MAP.md)
+
 ## Checkpoints
 
 | Download name | Architecture | Total parameters | Local directory | Release tag |

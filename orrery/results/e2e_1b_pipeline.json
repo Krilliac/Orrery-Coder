@@ -1,0 +1,155 @@
+{
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "torch": "2.14.1+cu130",
+  "microbatch_sweep_2048": [
+    {
+      "ok": true,
+      "batch_size": 4,
+      "grad_accum": 2,
+      "seq_len": 2048,
+      "tok_per_step": 16384,
+      "cold_s": 4.43,
+      "warm_tok_s": 30354.6,
+      "hours_per_1b_tok": 9.15,
+      "peak_vram_mb": 7271.9,
+      "peak_reserved_mb": 8374.0
+    },
+    {
+      "ok": true,
+      "batch_size": 8,
+      "grad_accum": 1,
+      "seq_len": 2048,
+      "tok_per_step": 16384,
+      "cold_s": 3.35,
+      "warm_tok_s": 30650.1,
+      "hours_per_1b_tok": 9.06,
+      "peak_vram_mb": 11129.9,
+      "peak_reserved_mb": 12362.0
+    }
+  ],
+  "stage1_core": {
+    "params": {
+      "total_params": 197176320,
+      "core_vram_params": 197176320,
+      "engram_table_params": 0,
+      "unique_trunk_params": 180389888,
+      "effective_unrolled_core_params": 197176320,
+      "effective_depth_layers": 16
+    },
+    "warm_tokens_per_sec": 26285.7,
+    "peak_vram_allocated_mb": 11129.9,
+    "gpu_optimizer_state_mb": 472.34,
+    "initial_val": {
+      "val_loss": 9.9433,
+      "val_ppl": 20811.64,
+      "val_batches": 8,
+      "val_tokens": 131072
+    },
+    "final_val": {
+      "step": 20,
+      "elapsed_seconds": 12.95,
+      "wall_seconds": 14.39,
+      "tokens": 327680,
+      "non_pad_tokens": 327680,
+      "train_loss": 7.1773,
+      "val_loss": 7.1463,
+      "val_ppl": 1269.41,
+      "val_batches": 8,
+      "val_tokens": 131072
+    }
+  },
+  "stage2_growth": {
+    "seconds": 29.0,
+    "src_params": {
+      "total_params": 197176320,
+      "core_vram_params": 197176320,
+      "engram_table_params": 0,
+      "unique_trunk_params": 180389888,
+      "effective_unrolled_core_params": 197176320,
+      "effective_depth_layers": 16
+    },
+    "dst_params": {
+      "total_params": 1125254145,
+      "core_vram_params": 890373121,
+      "engram_table_params": 234881024,
+      "unique_trunk_params": 872531968,
+      "effective_unrolled_core_params": 890373121,
+      "effective_depth_layers": 16
+    },
+    "transferred_tensors": 181,
+    "upcycled_expert_tensors": 240,
+    "attached_engram": true,
+    "step0_parity": {
+      "max_diff": 0.0,
+      "exact_match": true
+    }
+  },
+  "stage3_flexolmo_experts": {
+    "expert_0": {
+      "warm_tokens_per_sec": 21375.8,
+      "peak_vram_allocated_mb": 8193.1,
+      "gpu_optimizer_state_mb": 264.0,
+      "initial_val": {
+        "val_loss": 7.1466,
+        "val_ppl": 1269.75,
+        "val_batches": 4,
+        "val_tokens": 32768
+      },
+      "final_val": {
+        "step": 12,
+        "elapsed_seconds": 35.05,
+        "wall_seconds": 35.78,
+        "tokens": 98304,
+        "non_pad_tokens": 98304,
+        "train_loss": 7.1701,
+        "val_loss": 7.1175,
+        "val_ppl": 1233.38,
+        "val_batches": 4,
+        "val_tokens": 32768
+      }
+    },
+    "expert_1": {
+      "warm_tokens_per_sec": 22688.9,
+      "peak_vram_allocated_mb": 8196.6,
+      "gpu_optimizer_state_mb": 264.0,
+      "initial_val": {
+        "val_loss": 7.1466,
+        "val_ppl": 1269.75,
+        "val_batches": 4,
+        "val_tokens": 32768
+      },
+      "final_val": {
+        "step": 12,
+        "elapsed_seconds": 25.87,
+        "wall_seconds": 26.57,
+        "tokens": 98304,
+        "non_pad_tokens": 98304,
+        "train_loss": 7.1126,
+        "val_loss": 7.1028,
+        "val_ppl": 1215.39,
+        "val_batches": 4,
+        "val_tokens": 32768
+      }
+    }
+  },
+  "stage4_merge": {
+    "seconds": 193.34,
+    "merged_experts": 2,
+    "replaced_tensors": 96
+  },
+  "stage5_hf_reload_1b": {
+    "class": "OrreryForCausalLM",
+    "model_type": "orrery",
+    "total_params": 1125254145,
+    "static_bf16_vram_mb": 1698.3,
+    "peak_decode_vram_mb": 1732.0,
+    "engram_cpu_bf16_mb": 448.0,
+    "decode_tokens": 32,
+    "decode_ms_per_tok": 44.62,
+    "decode_tok_s": 22.4,
+    "expert0_down_norm": 5.0056,
+    "expert1_down_norm": 5.0308,
+    "expert2_untouched_norm": 0.0
+  },
+  "push_to_hf_dry_run": true
+}

@@ -1,0 +1,218 @@
+{
+  "source_kind": "original local Git object database; hashes pinned by commit",
+  "files": [
+    {
+      "source_commit": "4702004a80be455225456ff26dfe7fa42cb22825",
+      "source_path": "orrery/eval_downstream.py",
+      "source_sha256": "77e4acc89966eb6ce05a214376c1f069fb16a7634e7d965f1f083e462a0d77d2",
+      "destination_path": "orrery/eval_downstream.py",
+      "destination_sha256": "03755d1e94a91ead92cb6c691f3cfe87514a3919016164aad62118d2c5f3af74",
+      "changes": [
+        "Use current CPU-Engram-preserving place_model_on_device API after dtype cast",
+        "Prefer complete run_config.model_config in current states, preserve legacy architecture/config-dir fallback",
+        "Clarify supplied-checkpoint-only scoring wording; scoring methodology unchanged"
+      ]
+    },
+    {
+      "source_commit": "4702004a80be455225456ff26dfe7fa42cb22825",
+      "source_path": "orrery/tests/test_eval_downstream.py",
+      "source_sha256": "6db2b30566cf2ed8cea3e504cb2fbc0b6a6b4c6092197abecda8ef801faa8b5a",
+      "destination_path": "orrery/tests/test_eval_downstream.py",
+      "destination_sha256": "c7f58c7a3f315b1fc60ea4d62a1f27dab23be15fa948e9f5d3800d3f05c88f07",
+      "changes": [
+        "Preserve original scoring tests and hand-computed synthetic expectations",
+        "Add2parameterized CPU-only placement regression cases and2state-config loader regression cases",
+        "Skip synthetic parquet fixture tests if optional pyarrow dependency is absent"
+      ]
+    },
+    {
+      "source_commit": "0c0aaecb52b4fdf936be86d63a8c3ffd851ec58b",
+      "source_path": "docs/research/01_model_architecture.md",
+      "source_sha256": "ae5eeae34cdf793a853985209fef628a5d0e190fca5e6dfca7f187eb272edee1",
+      "destination_path": "docs/research/01_model_architecture.md",
+      "destination_sha256": "8ce695a33c5a89b2f9c7b1e595c6bf1aec3a36e614324f82bd067d2bb88d692a",
+      "changes": [
+        "Added historical-source/status notice; retained methodology and numerical results"
+      ]
+    },
+    {
+      "source_commit": "0c0aaecb52b4fdf936be86d63a8c3ffd851ec58b",
+      "source_path": "docs/research/02_training_system.md",
+      "source_sha256": "05e07c8b63e14f3b406bcabd53414f8e00f9271e356bd95916823a099df1b8d1",
+      "destination_path": "docs/research/02_training_system.md",
+      "destination_sha256": "6762029e92601fb594fe7983d77374ffbb2473d0983bcb8fba83c2e8340418e0",
+      "changes": [
+        "Added historical-source/status notice; retained methodology and numerical results"
+      ]
+    },
+    {
+      "source_commit": "0c0aaecb52b4fdf936be86d63a8c3ffd851ec58b",
+      "source_path": "docs/research/03_data_pipeline.md",
+      "source_sha256": "059529a3cca64be6d19df4bee31ced283bba0c95ffcb4c1e9cd7d0fdda2daa26",
+      "destination_path": "docs/research/03_data_pipeline.md",
+      "destination_sha256": "6734312668a2ebbcf98e03e5b5b131f4a804160327c2d42f19f2d74896e20803",
+      "changes": [
+        "Added historical-source/status notice; retained methodology and numerical results"
+      ]
+    },
+    {
+      "source_commit": "0c0aaecb52b4fdf936be86d63a8c3ffd851ec58b",
+      "source_path": "docs/research/04_experiments.md",
+      "source_sha256": "ca6bc6ec0c5c6721e604efe4934cb3fa77692ba0e7598d9d5916eb0900674037",
+      "destination_path": "docs/research/04_experiments.md",
+      "destination_sha256": "18e9d151856540c59a0413dc104d5cf0e6413e1e12c966c420856a5161b98913",
+      "changes": [
+        "Added historical-source/status notice; retained methodology and numerical results"
+      ]
+    },
+    {
+      "source_commit": "0c0aaecb52b4fdf936be86d63a8c3ffd851ec58b",
+      "source_path": "docs/research/05_platforms.md",
+      "source_sha256": "65d2a97393c8ae82af42bcc464722f99b724cb372076c224937d05aeb184a8c4",
+      "destination_path": "docs/research/05_platforms.md",
+      "destination_sha256": "a6c176b5194589f7b7100f062f905d11fd33740e9f2cf4b425fcafd3a30542a8",
+      "changes": [
+        "Added historical-source/status notice; retained methodology and numerical results",
+        "Replaced machine-local path with portable role/system-root reference",
+        "Replaced machine-local path with portable role/system-root reference",
+        "Replaced machine-local path with portable role/system-root reference",
+        "Replaced machine-local path with portable role/system-root reference",
+        "Replaced machine-local path with portable role/system-root reference",
+        "Replaced machine-local path with portable role/system-root reference"
+      ]
+    },
+    {
+      "source_commit": "0c0aaecb52b4fdf936be86d63a8c3ffd851ec58b",
+      "source_path": "docs/research/06_pitfalls.md",
+      "source_sha256": "b784c24a08946650de0fb8188ab404aee6542435e76da9f3d7fea94132b89d7e",
+      "destination_path": "docs/research/06_pitfalls.md",
+      "destination_sha256": "33f656a77d4d1076608ae0796b1474422a2e9e294319ac6cfefecf039387cffb",
+      "changes": [
+        "Added historical-source/status notice; retained methodology and numerical results",
+        "Replaced machine-local path with portable role/system-root reference"
+      ]
+    },
+    {
+      "source_commit": "0c0aaecb52b4fdf936be86d63a8c3ffd851ec58b",
+      "source_path": "docs/research/07_methodology_and_integrity.md",
+      "source_sha256": "09cd8ba71e3cca636bccd4e02d68ddee78f4c1401b06c83de187c8f7ba3a1736",
+      "destination_path": "docs/research/07_methodology_and_integrity.md",
+      "destination_sha256": "72f76d58a19d4cb82c87bb3ec98d41a94511242088f504debe6c3c609b6c709f",
+      "changes": [
+        "Added historical-source/status notice; retained methodology and numerical results"
+      ]
+    },
+    {
+      "source_commit": "0c0aaecb52b4fdf936be86d63a8c3ffd851ec58b",
+      "source_path": "docs/research/08_nvidia_vs_amd.md",
+      "source_sha256": "8140e998ba9ce2d5de0cad6331b9bf861c1fcbe2ba9e89a40352e5979a80b27d",
+      "destination_path": "docs/research/08_nvidia_vs_amd.md",
+      "destination_sha256": "1c4612b029d45296205e8c4601a006912bffe165beb81be93b2a6b557b8d87cb",
+      "changes": [
+        "Added historical-source/status notice; retained methodology and numerical results"
+      ]
+    },
+    {
+      "source_commit": "0c0aaecb52b4fdf936be86d63a8c3ffd851ec58b",
+      "source_path": "docs/research/09_external_architecture_notes.md",
+      "source_sha256": "a305bd9973d06c5a914ae0f756af05e658ac35f6d1cc2ba64586702b9dea4e6a",
+      "destination_path": "docs/research/09_external_architecture_notes.md",
+      "destination_sha256": "9809781f8e81ae752e576a39af66fc2a928f1897b010ae89726336ea6cc4e0fd",
+      "changes": [
+        "Added historical-source/status notice; retained methodology and numerical results"
+      ]
+    },
+    {
+      "source_commit": "0c0aaecb52b4fdf936be86d63a8c3ffd851ec58b",
+      "source_path": "docs/research/10_post_training_notes.md",
+      "source_sha256": "d2407351ab51106fe0fd3af2ca23ece6d5ae29a78b0cb57b3069240595f427b0",
+      "destination_path": "docs/research/10_post_training_notes.md",
+      "destination_sha256": "47df5903abd6bff62d41a8564374735a39e5c683f5cf6f29c4405d67c27b6944",
+      "changes": [
+        "Added historical-source/status notice; retained methodology and numerical results"
+      ]
+    },
+    {
+      "source_commit": "0c0aaecb52b4fdf936be86d63a8c3ffd851ec58b",
+      "source_path": "docs/research/11_e0_e1_results.md",
+      "source_sha256": "98aa7c68b4a2a545f3f99974d6de10f3273c1f767fefd731fbd548efaa9cd8f4",
+      "destination_path": "docs/research/11_e0_e1_results.md",
+      "destination_sha256": "f99df5ca1d77cfb61dbc5086943c0733f308936c92dea8ce4b46b6f76f25219c",
+      "changes": [
+        "Added historical-source/status notice; retained methodology and numerical results"
+      ]
+    },
+    {
+      "source_commit": "0c0aaecb52b4fdf936be86d63a8c3ffd851ec58b",
+      "source_path": "docs/research/11_e1_val_loss.svg",
+      "source_sha256": "94e5199d4b075032e59d5366e43e3c6860ff1e9911d85622ea613ed94f0b3ecb",
+      "destination_path": "docs/research/11_e1_val_loss.svg",
+      "destination_sha256": "94e5199d4b075032e59d5366e43e3c6860ff1e9911d85622ea613ed94f0b3ecb",
+      "changes": []
+    },
+    {
+      "source_commit": "0c0aaecb52b4fdf936be86d63a8c3ffd851ec58b",
+      "source_path": "docs/research/README.md",
+      "source_sha256": "0d7eccb4dfd976158bfddf1d245695e68064f8cb00bf7832ba8f50e99570f8cc",
+      "destination_path": "docs/research/README.md",
+      "destination_sha256": "340efb74fc29af231d87d2319f3c64b36d3c07a47977eab2080d7a7a98e39275",
+      "changes": [
+        "Added historical-source/status notice; retained methodology and numerical results"
+      ]
+    }
+  ],
+  "no_existing_files_overwritten": true,
+  "existing_data_scoring_unchanged": [
+    "orrery/build_holdout.py",
+    "orrery/score_docs.py"
+  ],
+  "evaluation_methodology_preserved": true,
+  "pending_adaptation": null,
+  "validation": {
+    "utc": "2026-12-02T03:03:38.049673+00:00",
+    "command": "python -B -m pytest -q -p no:cacheprovider orrery/tests/test_eval_downstream.py",
+    "passed": 21,
+    "skipped": 2,
+    "failed": 0,
+    "skip_reason": "Optional external trained-release/state/dataset smoke assets absent",
+    "cpu_only": true,
+    "cuda_visible_devices": "",
+    "omp_threads": 1,
+    "pytest_plugin_autoload": false,
+    "module_cli_help_exit": 0,
+    "script_cli_help_exit": 0,
+    "datasets_downloaded": false,
+    "training_run": false,
+    "scoring_function_ast_unchanged": {
+      "build_request_ids": "27e5d0ed7fc6484f06fe48cfef6c053e4c4ed2a3ceca7ba8d75f6accf7b6943b",
+      "Scorer.__init__": "e2e7f11a0085150170ace39f943b8ba28e742364fa79a6f66b956f782929eee9",
+      "Scorer.score": "b34f0e07db4b9f39c38a0ca9d50e25002925a8b117b20ae31e229fa8a4a5da0b",
+      "hellaswag_preprocess": "c31076ebb68e4ded1bcfa02e2f864b1dff0aaf562bf30a94df809f0f1851843e",
+      "hellaswag_doc": "47baa91be459777c6ebed4b969d9d4cdb3fe997aaefd957a61f4dddc95f9f604",
+      "arc_doc": "c2469618da062cfd8d36fda7ee7f753b202b9ff1833c131f9820673a15fee0c7",
+      "piqa_doc": "d4011be49a80513b288d0fb8d24e490db7041b8a1db8345a9d03a9fc0803e359",
+      "lambada_doc": "e0da82e7d9a979bb852631a6d13ea72f92a45f7c79bfcab0af76096d770d6ca3",
+      "read_parquet_rows": "fdffabc7c6def559cdb7f67285d40b3098f31c1d7f9ffaad1b1153a7a8734d9f",
+      "load_task_docs": "a62507f8d692c5af83f198c289c831710c90c01fd2e555a0f6f2fd18120c9888",
+      "encode_pair": "3bce7956a0e95de0cacf9cba04f9e4f85fa73fde497ef5ee8df3beab5a6aca0c",
+      "_stderr": "632d113943d58559b3dab2c3d0eb8f86b1dd1d843e4077d1e9a4c6fa070f136a",
+      "run_multiple_choice": "3318205b57326ef904fd38087ff7ee829f804590ce02a69b94168a84c1837cbc",
+      "run_lambada": "8f880d4daa829826f37c61fb48267989c5083f0edfec84f87bb4a7f073c332e7",
+      "run_task": "2225d7ee2261a3091db8e70156fba0a9eb540bf0e8e69f0786d04e47b60fa70f",
+      "sha256_file": "15aa2c1c84f8f31eedf4a2d5367f8432610ec075080d9df7ce71d62718112fd7",
+      "resolve_datasets": "e492df906c2ad33067de897658af195f547f543c040bb4272dce518933a59505",
+      "load_tokenizer": "2131b3ce02070e6277765ef0432abf74850ba1f897fef52104f73da06420cbd1",
+      "make_encoder": "ccea7bc060b10e65931de4352a41e55a6aa060af836a1261f3f1afd00d3fb2f7",
+      "git_revision": "2dc5d08840ab59f42cc14ccf6128cc5ad6bdc34b10b03df72f18ecd4e4657696",
+      "format_table": "f8eaa70ceeb921495d9ad98b140d553f9ff5b101b78c18fa158cb8e551ab378a",
+      "main": "9e36c09ac6a8e98b4b023b92f5bb037ed8ffbd2f11a627422c784070828a6821"
+    },
+    "only_changed_production_functions": [
+      "load_model",
+      "evaluate"
+    ],
+    "portable_research_links_checked": true,
+    "machine_absolute_paths_remaining": 0,
+    "missing_research_local_links": 0
+  }
+}
