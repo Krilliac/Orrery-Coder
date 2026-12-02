@@ -1,0 +1,3269 @@
+"""Train & package a Hugging Face-publishable Orrery Causal Language Model.
+
+Evidence-backed preset ladder (with DeepSeek U-optimal ~75% FlexOlmo / ~25% Engram). The `-core`
+presets are non-recursive (num_recursions=1: no weight-tied loop over the trunk); every preset ties the
+input embedding to the LM head (tie_word_embeddings=True). Parameter counts are the exact totals at the
+default 32,768-token vocab (the README preset table; asserted by test_orrery_presets_meta_instantiate); a
+16,384-token tokenizer has 16,384 x d fewer, since the embedding is the only vocab-dependent tensor:
+  - tiny         (40.12M: 6L GQA, d=576 — fast dev/sanity)
+  - 1b-core      (213.95M Stage-1 dense core: 16L GQA, d=1024 -> grow into `1b`!)
+  - 1b           (1.142B full Orrery-1B: 16L GQA + 5 FlexOlmo experts + 235M DDR5 Engram)
+  - 1b-long-core (235.31M Stage-1 long-ctx core: 16L 1:1 Mamba-2 DeltaNet+GQA, 8k ctx)
+  - 1b-long      (1.163B full Orrery-1B-Long: 16L 1:1 Hybrid + 5 FlexOlmo + 235M DDR5 Engram, 8k)
+  - 3b-core      (538.0M Stage-1 dense core: 20L GQA, d=1536 -> grow into `3b`!)
+  - 3b           (3.056B full Orrery-3B: 20L GQA + 5 FlexOlmo experts + 629M DDR5 Engram)
+  - 9b-core      (1.124B Stage-1 dense core: 24L GQA, d=2048 -> grow into `9b`!)
+  - 9b           (8.785B full Orrery-9B: 24L GQA + 7 FlexOlmo experts + 1.85B DDR5 Engram)
+
+Supports:
+  - Pretokenized document-disjoint mmap shards (`--data-dir` via `PinnedShardLoader`): one `train.bin`
+    or numbered `train_000.bin, ...`; a run that would re-read the data needs `--allow-epochs`, and an
+    unfinished prep needs `--allow-incomplete-data`
+  - Tokenizer build (`--build-tokenizer-only`) from local parquet files (`--data-files`: whole row
+    groups at a fixed stride over all files) or from the head of the Hub stream (head-biased); what
+    was read is recorded so data prep keeps validation and training documents apart from it
+  - Resumable training checkpoints (`--resume-state FILE|RUN_DIR|latest`): saved every
+    `--save-every-minutes` (default 30) and/or `--save-state-every` steps, on Ctrl-C and on errors,
+    never with a non-finite loss. Every run, and every resume, gets its own `<out>/runs/<run_id>/`
+    (last 2 states + write-once milestones + `run.json` naming the state it was resumed from) and
+    never touches another run's files; `<out>/training_state.pt` and `<out>/latest.json` point at the
+    newest state. A new run in an `--out` that already holds states needs `--new-run`. Resume
+    arguments are checked against the saved run (a changed learning rate is applied and logged;
+    other differences need `--allow-resume-mismatch`)
+  - Live `metrics.jsonl`, pure CE logged apart from the total loss, token-keyed WSD (`--total-tokens`)
+    with an automatic pre-decay checkpoint
+  - Shape-batched Hybrid Muon+AdamW (`--optimizer muon`) OR Fused AdamW + Sparse CPU Engram
+  - Zero GPU round-trip CPU Engram placement (`--engram-mode {cpu,gpu,off}`)
+  - Zero per-microbatch `.item()` syncs, pure next-token `out.ce_loss` validation, `--max-seconds`
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import importlib.metadata
+import inspect
+import json
+import math
+import os
+import platform
+import re
+import random
+import shutil
+import sys
+import time
+import types
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Iterable, Iterator
+
+import torch
+from tokenizers import Tokenizer, decoders, models, pre_tokenizers, processors, trainers
+from transformers import PreTrainedTokenizerFast
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from orrery.checkpointing import (  # noqa: E402
+    RUNS_DIRNAME,
+    CheckpointRotator,
+    NonFiniteStateError,
+    append_jsonl,
+    existing_state_artifacts,
+    load_training_state,
+    new_run_id,
+    resolve_resume_target,
+    resume_parent_file,
+    safe_print,
+    unwrap_model,
+    validate_resume_config,
+)
+from orrery.configuration_orrery import OrreryConfig  # noqa: E402
+from orrery.data_pipeline import (  # noqa: E402
+    DEFAULT_VAL_TOKENS,
+    PinnedShardLoader,
+    _resolve_dataset_revision,
+    compute_file_sha256,
+    compute_tokenizer_sidecars_sha256,
+    describe_data_files,
+    encode_literal_batch,
+    is_network_or_device_path,
+    iter_parquet_row_groups,
+    list_parquet_row_groups,
+    load_manifest,
+    load_tokenizer_build_record,
+    load_val_batches,
+    load_val_tokens,
+    manifest_train_shards,
+    resolve_data_files,
+    row_group_stride_order,
+    verify_manifest,
+)
+from orrery.modeling_orrery import ATTENTION_BACKENDS, OrreryForCausalLM, set_attention_backend  # noqa: E402
+from orrery.release_hygiene import scrub_release_files  # noqa: E402
+from orrery.muon import (  # noqa: E402
+    HybridMuonAdamW,
+    build_fused_adamw_with_sparse_engram,
+    core_parameters,
+    engram_cpu_grads_finite,
+)
+from orrery.push_to_hf import TRANSFORMERS_REQUIREMENT, card_feature_tags, config_layer_types  # noqa: E402
+from orrery.sparseloco import SparseLoCoWorker  # noqa: E402
+
+
+PRESETS = {
+    # G0: Fast single-GPU dev / sanity preset (40.12M at vocab 32,768, 6L GQA; the tok/s figures were measured on the older 16,384 vocab: ~160k tok/s @512, ~131k tok/s @2048 on RTX 5070 Ti)
+    "tiny": dict(
+        hidden_size=576,
+        intermediate_size=1536,
+        num_prelude_layers=0,
+        num_trunk_layers=6,
+        num_coda_layers=0,
+        num_recursions=1,
+        max_recursions=4,
+        num_attention_heads=9,
+        num_key_value_heads=3,
+        deltanet_heads=9,
+        deltanet_head_dim=64,
+        deltanet_chunk_size=64,
+        deltanet_decay_mode="mamba2",
+        prelude_layer_types=[],
+        trunk_layer_types=["gqa"] * 6,
+        coda_layer_types=[],
+        loop_lora_rank=0,
+        use_prelude_injection=False,
+        use_mor_gating=False,
+        use_engram=False,
+        num_experts=1,
+        logit_softcap=30.0,
+        use_chunked_ce=True,
+        use_value_residual=False,
+        max_position_embeddings=2048,
+    ),
+    # G1 Stage 1: 213.95M (vocab 32,768) non-recursive 16L GQA core, tied embeddings (fits easily in 16 GB VRAM -> grow via grow_model.py into `1b`!)
+    "1b-core": dict(
+        hidden_size=1024,
+        intermediate_size=2816,
+        num_prelude_layers=0,
+        num_trunk_layers=16,
+        num_coda_layers=0,
+        num_recursions=1,
+        max_recursions=4,
+        num_attention_heads=16,
+        num_key_value_heads=4,
+        deltanet_heads=16,
+        deltanet_head_dim=64,
+        deltanet_chunk_size=64,
+        deltanet_decay_mode="mamba2",
+        prelude_layer_types=[],
+        trunk_layer_types=["gqa"] * 16,
+        coda_layer_types=[],
+        loop_lora_rank=0,
+        use_prelude_injection=False,
+        use_mor_gating=False,
+        use_engram=False,
+        num_experts=1,
+        logit_softcap=30.0,
+        use_chunked_ce=True,
+        use_value_residual=False,
+        max_position_embeddings=2048,
+    ),
+    # G1 Full (1.142B total at vocab 32,768: 213.95M core + 692M 5-expert FlexOlmo [75% sparse] + 235M DDR5 Engram [25% sparse])
+    "1b": dict(
+        hidden_size=1024,
+        intermediate_size=2816,
+        num_prelude_layers=0,
+        num_trunk_layers=16,
+        num_coda_layers=0,
+        num_recursions=1,
+        max_recursions=4,
+        num_attention_heads=16,
+        num_key_value_heads=4,
+        deltanet_heads=16,
+        deltanet_head_dim=64,
+        deltanet_chunk_size=64,
+        deltanet_decay_mode="mamba2",
+        prelude_layer_types=[],
+        trunk_layer_types=["gqa"] * 16,
+        coda_layer_types=[],
+        loop_lora_rank=0,
+        use_prelude_injection=False,
+        use_mor_gating=False,
+        use_engram=True,
+        engram_num_buckets=1835008,  # ~235M sparse Engram params (~0.94 GB in DDR5)
+        engram_dim=512,
+        engram_num_heads=4,
+        engram_device="cpu",
+        num_experts=5,
+        num_experts_per_tok=2,
+        logit_softcap=30.0,
+        use_chunked_ce=True,
+        use_value_residual=False,
+        max_position_embeddings=2048,
+    ),
+    # G1-Long Stage 1: 235.31M (vocab 32,768) non-recursive 16L 1:1 Mamba-2 Gated DeltaNet + GQA, tied embeddings (2x smaller KV cache, faster at 4k-8k+)
+    "1b-long-core": dict(
+        hidden_size=1024,
+        intermediate_size=2816,
+        num_prelude_layers=0,
+        num_trunk_layers=16,
+        num_coda_layers=0,
+        num_recursions=1,
+        max_recursions=4,
+        num_attention_heads=16,
+        num_key_value_heads=4,
+        deltanet_heads=16,
+        deltanet_head_dim=64,
+        deltanet_chunk_size=64,
+        deltanet_decay_mode="mamba2",
+        prelude_layer_types=[],
+        trunk_layer_types=["deltanet", "gqa"] * 8,
+        coda_layer_types=[],
+        loop_lora_rank=0,
+        use_prelude_injection=False,
+        use_mor_gating=False,
+        use_engram=False,
+        num_experts=1,
+        logit_softcap=30.0,
+        use_chunked_ce=True,
+        use_value_residual=False,
+        max_position_embeddings=8192,
+    ),
+    # G1-Long Full (1.163B total at vocab 32,768: 16L 1:1 Mamba-2 Hybrid + 5 FlexOlmo experts + 235M DDR5 Engram, 8k ctx)
+    "1b-long": dict(
+        hidden_size=1024,
+        intermediate_size=2816,
+        num_prelude_layers=0,
+        num_trunk_layers=16,
+        num_coda_layers=0,
+        num_recursions=1,
+        max_recursions=4,
+        num_attention_heads=16,
+        num_key_value_heads=4,
+        deltanet_heads=16,
+        deltanet_head_dim=64,
+        deltanet_chunk_size=64,
+        deltanet_decay_mode="mamba2",
+        prelude_layer_types=[],
+        trunk_layer_types=["deltanet", "gqa"] * 8,
+        coda_layer_types=[],
+        loop_lora_rank=0,
+        use_prelude_injection=False,
+        use_mor_gating=False,
+        use_engram=True,
+        engram_num_buckets=1835008,
+        engram_dim=512,
+        engram_num_heads=4,
+        engram_device="cpu",
+        num_experts=5,
+        num_experts_per_tok=2,
+        logit_softcap=30.0,
+        use_chunked_ce=True,
+        use_value_residual=False,
+        max_position_embeddings=8192,
+    ),
+    # G2 Stage 1: 538.0M (vocab 32,768) non-recursive 20L GQA core, tied embeddings -> grow via grow_model.py into `3b`!
+    "3b-core": dict(
+        hidden_size=1536,
+        intermediate_size=4096,
+        num_prelude_layers=0,
+        num_trunk_layers=20,
+        num_coda_layers=0,
+        num_recursions=1,
+        max_recursions=4,
+        num_attention_heads=24,
+        num_key_value_heads=4,
+        deltanet_heads=24,
+        deltanet_head_dim=64,
+        deltanet_chunk_size=64,
+        deltanet_decay_mode="mamba2",
+        prelude_layer_types=[],
+        trunk_layer_types=["gqa"] * 20,
+        coda_layer_types=[],
+        loop_lora_rank=0,
+        use_prelude_injection=False,
+        use_mor_gating=False,
+        use_engram=False,
+        num_experts=1,
+        logit_softcap=30.0,
+        use_chunked_ce=True,
+        use_value_residual=False,
+        max_position_embeddings=2048,
+    ),
+    # G2 Full (3.056B total at vocab 32,768: 538.0M core + 1.89B 5-expert FlexOlmo [75% sparse] + 629M DDR5 Engram [25% sparse])
+    "3b": dict(
+        hidden_size=1536,
+        intermediate_size=4096,
+        num_prelude_layers=0,
+        num_trunk_layers=20,
+        num_coda_layers=0,
+        num_recursions=1,
+        max_recursions=4,
+        num_attention_heads=24,
+        num_key_value_heads=4,
+        deltanet_heads=24,
+        deltanet_head_dim=64,
+        deltanet_chunk_size=64,
+        deltanet_decay_mode="mamba2",
+        prelude_layer_types=[],
+        trunk_layer_types=["gqa"] * 20,
+        coda_layer_types=[],
+        loop_lora_rank=0,
+        use_prelude_injection=False,
+        use_mor_gating=False,
+        use_engram=True,
+        engram_num_buckets=4915200,  # ~629M sparse Engram params (~2.5 GB in DDR5)
+        engram_dim=512,
+        engram_num_heads=4,
+        engram_device="cpu",
+        num_experts=5,
+        num_experts_per_tok=2,
+        logit_softcap=30.0,
+        use_chunked_ce=True,
+        use_value_residual=False,
+        max_position_embeddings=2048,
+    ),
+    # G3 Stage 1: 1.124B (vocab 32,768) non-recursive 24L GQA core, tied embeddings -> grow via grow_model.py into `9b`!
+    "9b-core": dict(
+        hidden_size=2048,
+        intermediate_size=5632,
+        num_prelude_layers=0,
+        num_trunk_layers=24,
+        num_coda_layers=0,
+        num_recursions=1,
+        max_recursions=4,
+        num_attention_heads=32,
+        num_key_value_heads=4,
+        deltanet_heads=32,
+        deltanet_head_dim=64,
+        deltanet_chunk_size=64,
+        deltanet_decay_mode="mamba2",
+        prelude_layer_types=[],
+        trunk_layer_types=["gqa"] * 24,
+        coda_layer_types=[],
+        loop_lora_rank=0,
+        use_prelude_injection=False,
+        use_mor_gating=False,
+        use_engram=False,
+        num_experts=1,
+        logit_softcap=30.0,
+        use_chunked_ce=True,
+        use_value_residual=False,
+        max_position_embeddings=2048,
+    ),
+    # G3 Full (8.785B total at vocab 32,768: 1.124B core + 5.81B 7-expert FlexOlmo [76% sparse] + 1.85B DDR5 Engram [24% sparse])
+    "9b": dict(
+        hidden_size=2048,
+        intermediate_size=5632,
+        num_prelude_layers=0,
+        num_trunk_layers=24,
+        num_coda_layers=0,
+        num_recursions=1,
+        max_recursions=4,
+        num_attention_heads=32,
+        num_key_value_heads=4,
+        deltanet_heads=32,
+        deltanet_head_dim=64,
+        deltanet_chunk_size=64,
+        deltanet_decay_mode="mamba2",
+        prelude_layer_types=[],
+        trunk_layer_types=["gqa"] * 24,
+        coda_layer_types=[],
+        loop_lora_rank=0,
+        use_prelude_injection=False,
+        use_mor_gating=False,
+        use_engram=True,
+        engram_num_buckets=14417920,  # ~1.85B sparse Engram params (~7.4 GB in DDR5)
+        engram_dim=512,
+        engram_num_heads=4,
+        engram_device="cpu",
+        num_experts=7,
+        num_experts_per_tok=2,
+        logit_softcap=30.0,
+        use_chunked_ce=True,
+        use_value_residual=False,
+        max_position_embeddings=2048,
+    ),
+    # -------------------------------------------------------------------------
+    # Day-1 Sonder-Inference / llama.cpp GGUF-Native Presets
+    #   - logit_softcap=0.0, use_loop_cond=False, max_recursions=1, use_engram=False
+    #   - Dense cores (*-gguf-core, tiny-gguf) export 1:1 to `qwen3` GGUF
+    #   - FlexOlmo MoE (*-gguf) exports 1:1 to `glm4moe` GGUF (Host-RAM expert
+    #     offloading handled natively by Sonder-Inference `--n-cpu-moe` / SLRU cache)
+    # -------------------------------------------------------------------------
+    "tiny-gguf": dict(
+        hidden_size=576,
+        intermediate_size=1536,
+        num_prelude_layers=0,
+        num_trunk_layers=6,
+        num_coda_layers=0,
+        num_recursions=1,
+        max_recursions=1,
+        num_attention_heads=9,
+        num_key_value_heads=3,
+        deltanet_heads=9,
+        deltanet_head_dim=64,
+        deltanet_chunk_size=64,
+        deltanet_decay_mode="mamba2",
+        prelude_layer_types=[],
+        trunk_layer_types=["gqa"] * 6,
+        coda_layer_types=[],
+        loop_lora_rank=0,
+        use_loop_cond=False,
+        use_prelude_injection=False,
+        use_mor_gating=False,
+        use_engram=False,
+        num_experts=1,
+        logit_softcap=0.0,
+        use_chunked_ce=True,
+        use_value_residual=False,
+        max_position_embeddings=2048,
+    ),
+    "1b-gguf-core": dict(
+        hidden_size=1024,
+        intermediate_size=2816,
+        num_prelude_layers=0,
+        num_trunk_layers=16,
+        num_coda_layers=0,
+        num_recursions=1,
+        max_recursions=1,
+        num_attention_heads=16,
+        num_key_value_heads=4,
+        deltanet_heads=16,
+        deltanet_head_dim=64,
+        deltanet_chunk_size=64,
+        deltanet_decay_mode="mamba2",
+        prelude_layer_types=[],
+        trunk_layer_types=["gqa"] * 16,
+        coda_layer_types=[],
+        loop_lora_rank=0,
+        use_loop_cond=False,
+        use_prelude_injection=False,
+        use_mor_gating=False,
+        use_engram=False,
+        num_experts=1,
+        logit_softcap=0.0,
+        use_chunked_ce=True,
+        use_value_residual=False,
+        max_position_embeddings=2048,
+    ),
+    "1b-gguf": dict(
+        hidden_size=1024,
+        intermediate_size=2816,
+        num_prelude_layers=0,
+        num_trunk_layers=16,
+        num_coda_layers=0,
+        num_recursions=1,
+        max_recursions=1,
+        num_attention_heads=16,
+        num_key_value_heads=4,
+        deltanet_heads=16,
+        deltanet_head_dim=64,
+        deltanet_chunk_size=64,
+        deltanet_decay_mode="mamba2",
+        prelude_layer_types=[],
+        trunk_layer_types=["gqa"] * 16,
+        coda_layer_types=[],
+        loop_lora_rank=0,
+        use_loop_cond=False,
+        use_prelude_injection=False,
+        use_mor_gating=False,
+        use_engram=False,
+        num_experts=5,
+        num_experts_per_tok=2,
+        logit_softcap=0.0,
+        use_chunked_ce=True,
+        use_value_residual=False,
+        max_position_embeddings=2048,
+    ),
+    "3b-gguf-core": dict(
+        hidden_size=1536,
+        intermediate_size=4096,
+        num_prelude_layers=0,
+        num_trunk_layers=20,
+        num_coda_layers=0,
+        num_recursions=1,
+        max_recursions=1,
+        num_attention_heads=24,
+        num_key_value_heads=4,
+        deltanet_heads=24,
+        deltanet_head_dim=64,
+        deltanet_chunk_size=64,
+        deltanet_decay_mode="mamba2",
+        prelude_layer_types=[],
+        trunk_layer_types=["gqa"] * 20,
+        coda_layer_types=[],
+        loop_lora_rank=0,
+        use_loop_cond=False,
+        use_prelude_injection=False,
+        use_mor_gating=False,
+        use_engram=False,
+        num_experts=1,
+        logit_softcap=0.0,
+        use_chunked_ce=True,
+        use_value_residual=False,
+        max_position_embeddings=2048,
+    ),
+    "3b-gguf": dict(
+        hidden_size=1536,
+        intermediate_size=4096,
+        num_prelude_layers=0,
+        num_trunk_layers=20,
+        num_coda_layers=0,
+        num_recursions=1,
+        max_recursions=1,
+        num_attention_heads=24,
+        num_key_value_heads=4,
+        deltanet_heads=24,
+        deltanet_head_dim=64,
+        deltanet_chunk_size=64,
+        deltanet_decay_mode="mamba2",
+        prelude_layer_types=[],
+        trunk_layer_types=["gqa"] * 20,
+        coda_layer_types=[],
+        loop_lora_rank=0,
+        use_loop_cond=False,
+        use_prelude_injection=False,
+        use_mor_gating=False,
+        use_engram=False,
+        num_experts=5,
+        num_experts_per_tok=2,
+        logit_softcap=0.0,
+        use_chunked_ce=True,
+        use_value_residual=False,
+        max_position_embeddings=2048,
+    ),
+}
+
+
+def _pkg_version(module_or_dist: str) -> str | None:
+    try:
+        mod = __import__(module_or_dist)
+        ver = getattr(mod, "__version__", None)
+        if ver:
+            return str(ver)
+    except Exception:
+        pass
+    try:
+        return importlib.metadata.version(module_or_dist)
+    except Exception:
+        return None
+
+
+def collect_source_hashes(pkg_dir: Path | None = None) -> dict[str, str]:
+    """Compute SHA-256 digests of core Orrery source files for exact provenance."""
+    base = pkg_dir if pkg_dir is not None else Path(__file__).resolve().parent
+    tracked = (
+        "configuration_orrery.py",
+        "modeling_orrery.py",
+        "muon.py",
+        "train_lm.py",
+        "data_pipeline.py",
+        "checkpointing.py",
+    )
+    out: dict[str, str] = {}
+    for fname in tracked:
+        fpath = base / fname
+        if fpath.is_file():
+            out[fname] = compute_file_sha256(fpath)
+    return out
+
+
+def collect_backend_versions() -> dict[str, str | None]:
+    try:
+        directml_version = importlib.metadata.version("torch-directml")
+    except importlib.metadata.PackageNotFoundError:
+        directml_version = None
+    return {
+        "python": platform.python_version(),
+        "torch": torch.__version__,
+        "cuda": torch.version.cuda,
+        "hip": getattr(torch.version, "hip", None),
+        "torch_directml": directml_version,
+        "triton": _pkg_version("triton"),
+        "fla": _pkg_version("fla"),
+        "transformers": _pkg_version("transformers"),
+        "torchao": _pkg_version("torchao"),
+    }
+
+
+def resolve_training_device(spec: str) -> torch.device:
+    """Resolve an explicit backend without silently selecting a different adapter."""
+    if spec == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if spec == "cpu":
+        return torch.device("cpu")
+    if spec == "cuda":
+        if not torch.cuda.is_available():
+            raise ValueError("--device cuda requires a CUDA or ROCm PyTorch GPU installation")
+        return torch.device("cuda")
+    if spec.startswith("directml:"):
+        suffix = spec.partition(":")[2]
+        if not suffix.isascii() or not suffix.isdecimal():
+            raise ValueError("--device directml:<index> requires a nonnegative adapter index")
+        try:
+            import torch_directml
+        except ImportError as exc:
+            raise RuntimeError("--device directml:<index> requires torch-directml in this Python environment") from exc
+        index = int(suffix)
+        count = torch_directml.device_count()
+        if index >= count:
+            raise ValueError(f"DirectML adapter {index} is unavailable ({count} adapters found)")
+        return torch_directml.device(index)
+    raise ValueError("--device must be auto, cpu, cuda, or directml:<index>")
+
+
+def training_device_name(device: torch.device) -> str:
+    if device.type == "cuda":
+        return torch.cuda.get_device_name(device)
+    if device.type == "privateuseone":
+        import torch_directml
+        return torch_directml.device_name(device.index).rstrip("\x00")
+    return str(device)
+
+
+def training_autocast(device: torch.device):
+    """Use BF16 on CUDA/ROCm and eager FP32 on the other supported backends."""
+    if device.type == "cuda":
+        return torch.autocast("cuda", dtype=torch.bfloat16)
+    return contextlib.nullcontext()
+
+
+def validate_device_options(args: argparse.Namespace, device: torch.device) -> None:
+    if device.type != "privateuseone":
+        return
+    unsupported = [
+        flag for enabled, flag in (
+            (args.optimizer != "adamw", "--optimizer muon (select --optimizer adamw)"),
+            (args.compile, "--compile"),
+            (args.compile_ns, "--compile-ns"),
+            (args.fp8, "--fp8"),
+            (args.attn_backend != "auto", "--attn-backend (select auto)"),
+            (args.sync_optimizer_timing, "--sync-optimizer-timing"),
+        ) if enabled
+    ]
+    if unsupported:
+        raise ValueError("DirectML FP32 training does not support " + ", ".join(unsupported))
+
+
+def _keep_last_arg(value: str) -> int:
+    """argparse type for ``--keep-last``: an integer >= 1 (rotation always keeps the newest state)."""
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected an integer >= 1, got {value!r}") from None
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1 (the newest state is always kept), got {number}")
+    return number
+
+
+def parse_trunk_types(spec: str | None) -> list[str] | None:
+    if spec is None:
+        return None
+    parts = [s.strip().lower() for s in spec.split(",") if s.strip()]
+    if not parts:
+        raise ValueError(f"--trunk-types must contain at least one layer type, got {spec!r}")
+    valid = {"deltanet", "gqa"}
+    bad = [p for p in parts if p not in valid]
+    if bad:
+        raise ValueError(f"Unsupported layer type(s) in --trunk-types: {bad!r} (expected 'deltanet' or 'gqa')")
+    return parts
+
+
+def resolve_engram_mode(engram_mode: str | None, engram_device: str, preset_use_engram: bool = True) -> str:
+    """Resolve effective engram mode in {'cpu', 'gpu', 'off'} while keeping legacy --engram-device working."""
+    if engram_mode is not None:
+        return engram_mode
+    if not preset_use_engram:
+        return "off"
+    return "cpu" if engram_device == "cpu" else "gpu"
+
+
+def place_model_on_device(
+    model: OrreryForCausalLM,
+    device: torch.device,
+    engram_mode: str,
+) -> OrreryForCausalLM:
+    """Move model to `device` with ZERO GPU round-trip for CPU Engram AND inactive FlexOlmo experts."""
+    if device.type == "cpu":
+        return model.to(device)
+    raw = unwrap_model(model)
+    inner = getattr(raw, "model", raw)
+    engram = getattr(inner, "engram", None)
+    saved_engram_table = None
+    if engram_mode == "cpu" and engram is not None and getattr(engram, "table", None) is not None:
+        saved_engram_table = engram.table
+        engram.table = None
+
+    # Detach inactive FlexOlmo sibling experts so they stay in CPU RAM (zero GPU VRAM allocation!)
+    detached_experts: list[tuple[Any, int, Any]] = []
+    for mod in raw.modules():
+        active_idx = getattr(mod, "_active_branch_expert", None)
+        if active_idx is not None and hasattr(mod, "experts"):
+            for j in range(len(mod.experts)):
+                if j != active_idx:
+                    detached_experts.append((mod.experts, j, mod.experts[j]))
+                    mod.experts._modules[str(j)] = None
+
+    try:
+        model.to(device)
+    finally:
+        if saved_engram_table is not None and engram is not None:
+            engram.table = saved_engram_table
+        for exp_list, j, exp_mod in detached_experts:
+            exp_list._modules[str(j)] = exp_mod
+
+    if saved_engram_table is not None and engram is not None and engram.table.weight.device.type != "cpu":
+        engram.place_table_on_cpu()
+    if device.type == "privateuseone":
+        # PrivateUse1 conversion can replace each alias with a distinct Parameter.
+        # Restore sharing before optimizer groups capture the parameters.
+        raw.tie_weights()
+    return model
+
+
+def unwrap_compiled_blocks(model: OrreryForCausalLM) -> OrreryForCausalLM:
+    """Unwrap both top-level and per-block `torch.compile` wrappers for clean portable HF export."""
+    raw = unwrap_model(model)
+    inner = getattr(raw, "model", None)
+    if inner is not None:
+        for grp_name in ("prelude", "trunk", "coda"):
+            grp = getattr(inner, grp_name, None)
+            if grp is not None:
+                for i in range(len(grp)):
+                    grp[i] = unwrap_model(grp[i])
+    return raw
+
+
+DEFAULT_VOCAB_SIZE = 32768
+# Settings recorded in a state's run_config that may change on resume: the new value applies and is logged.
+RESUME_LR_KEYS = ("adam_lr", "muon_lr", "engram_lr")
+DEFAULT_TOKENIZER_SAMPLE_BYTES = 1 << 30
+DEFAULT_TOKENIZER_SAMPLE_PROB = 1.0
+NUM_SPECIAL_TOKENS = 64
+CORE_SPECIAL_TOKENS = ("<pad>", "<bos>", "<eos>", "<unk>")
+CHAT_SPECIAL_TOKENS = ("<|im_start|>", "<|im_end|>", "<|system|>", "<|user|>", "<|assistant|>", "<|tool|>")
+
+
+def build_special_tokens(total: int = NUM_SPECIAL_TOKENS) -> list[str]:
+    """Special tokens reserved at ids ``0..total-1``: pad/bos/eos/unk, chat markers, then ``<|reserved_N|>``."""
+    fixed = list(CORE_SPECIAL_TOKENS) + list(CHAT_SPECIAL_TOKENS)
+    if total < len(fixed):
+        raise ValueError(f"Need at least {len(fixed)} special tokens, got {total}")
+    return fixed + [f"<|reserved_{i}|>" for i in range(total - len(fixed))]
+
+
+def byte_level_symbols() -> list[str]:
+    """The GPT-2 ByteLevel symbol for each byte value 0..255 (index = byte)."""
+    printable = list(range(ord("!"), ord("~") + 1)) + list(range(0xA1, 0xAC + 1)) + list(range(0xAE, 0xFF + 1))
+    table = {b: chr(b) for b in printable}
+    shifted = 0
+    for b in range(256):
+        if b not in table:
+            table[b] = chr(256 + shifted)
+            shifted += 1
+    return [table[b] for b in range(256)]
+
+
+def tokenizer_missing_byte_symbols(tokenizer: PreTrainedTokenizerFast) -> list[int]:
+    """Byte values with no single-symbol token in a ByteLevel BPE vocab (text using them cannot round-trip)."""
+    vocab = tokenizer.get_vocab()
+    return [b for b, sym in enumerate(byte_level_symbols()) if sym not in vocab]
+
+
+def tokenizer_adds_bos(tokenizer: PreTrainedTokenizerFast) -> bool:
+    """True when encoding a prompt with special tokens starts with ``<bos>`` (the BOS post-processor is present)."""
+    bos_id = tokenizer.bos_token_id
+    if bos_id is None:
+        return False
+    ids = tokenizer("a", add_special_tokens=True)["input_ids"]
+    return bool(ids) and ids[0] == bos_id
+
+
+def legacy_tokenizer_problems(tokenizer: PreTrainedTokenizerFast) -> list[str]:
+    """Ways an existing tokenizer falls short of what ``build_or_load_tokenizer`` builds now (empty: none)."""
+    problems: list[str] = []
+    missing = tokenizer_missing_byte_symbols(tokenizer)
+    if missing:
+        problems.append(
+            f"it lacks {len(missing)} of 256 byte symbols (e.g. {[hex(b) for b in missing[:8]]}), so text using "
+            f"those bytes is not encoded losslessly"
+        )
+    if not tokenizer_adds_bos(tokenizer):
+        problems.append(
+            "it has no <bos> post-processor, so prompts are encoded without the <bos> every training document starts with"
+        )
+    return problems
+
+
+class LegacyTokenizerError(ValueError):
+    """Raised when a new training run is started on a tokenizer built before the current builder."""
+
+
+def sample_tokenizer_texts(
+    doc_iter: Iterable[Any],
+    target_bytes: int,
+    seed: int,
+    keep_prob: float = DEFAULT_TOKENIZER_SAMPLE_PROB,
+    text_field: str = "text",
+    max_docs: int | None = None,
+    stats: dict[str, int] | None = None,
+) -> Iterator[str]:
+    """Yield documents from the head of ``doc_iter`` until ``target_bytes`` of UTF-8 text have been yielded.
+
+    The stream is read in order and reading stops with the document that reaches the target, so the
+    tokenizer's documents are the head range ``[0, docs_consumed)`` of the stream. With the default
+    ``keep_prob=1.0`` every non-empty document in that range is used. A smaller ``keep_prob`` keeps each
+    with that probability (``random.Random(seed)``), which spreads the same number of bytes over a head
+    range about ``1 / keep_prob`` times longer; all of that longer range still counts as consumed.
+    If the stream ends first, the sample is simply smaller.
+
+    ``stats`` (optional) receives ``docs_consumed`` (rows read from the stream, empty rows included: the
+    index at which unread documents start), ``docs_seen`` (non-empty rows read), ``docs_kept`` and
+    ``bytes_kept``. It is current whenever the generator is suspended or finished.
+    """
+    if not (0.0 < keep_prob <= 1.0):
+        raise ValueError(f"keep_prob must be in (0, 1], got {keep_prob}")
+    rng = random.Random(seed)
+    consumed = seen = kept = kept_bytes = 0
+
+    def _report() -> None:
+        if stats is not None:
+            stats.update(docs_consumed=consumed, docs_seen=seen, docs_kept=kept, bytes_kept=kept_bytes)
+
+    _report()
+    for row in doc_iter:
+        consumed += 1
+        text = row.get(text_field, "") if isinstance(row, dict) else row
+        if not text:
+            continue
+        seen += 1
+        if rng.random() < keep_prob:
+            kept += 1
+            kept_bytes += len(text.encode("utf-8"))
+            _report()
+            yield text
+            if kept_bytes >= target_bytes or (max_docs is not None and kept >= max_docs):
+                return
+    _report()
+
+
+def build_or_load_tokenizer(
+    tok_dir: Path,
+    dataset_name: str,
+    dataset_config: str,
+    vocab_size: int = DEFAULT_VOCAB_SIZE,
+    sample_docs: int | None = None,
+    *,
+    sample_bytes: int = DEFAULT_TOKENIZER_SAMPLE_BYTES,
+    sample_prob: float = DEFAULT_TOKENIZER_SAMPLE_PROB,
+    seed: int = 1337,
+    dataset_iter: Iterable[Any] | None = None,
+    dataset_revision: str | None = None,
+    num_special_tokens: int = NUM_SPECIAL_TOKENS,
+    data_files: str | Path | list[str | Path] | None = None,
+    text_field: str = "text",
+    allow_legacy: bool = True,
+) -> PreTrainedTokenizerFast:
+    """Load the tokenizer in ``tok_dir``, or train a GPT-2-style ByteLevel BPE there.
+
+    A newly trained tokenizer:
+      - has all 256 byte symbols in the vocab (``initial_alphabet``), so any text round-trips;
+      - reserves ``num_special_tokens`` specials at the lowest ids (see ``build_special_tokens``);
+      - prepends ``<bos>`` through a ``TemplateProcessing`` post-processor when called with special
+        tokens (the default for inference prompts); ``encode(..., add_special_tokens=False)``, which the
+        shard pipeline uses, is unaffected;
+      - is trained on ``sample_bytes`` of text (see ``sample_tokenizer_texts``; ``sample_docs``
+        optionally caps the number of documents), taken from one of two sources:
+          * local parquet files (``data_files``, sorted by file name): whole row groups in
+            ``data_pipeline.row_group_stride_order(groups, seed)`` order, a fixed stride over the row
+            groups of all files, until the byte target is reached. ``tokenizer_build.json`` records
+            ``sample_layout = "row_groups"`` and ``row_groups``, the ``[file_index, row_group]`` pairs
+            that were read (the last one counts whole even if the target was reached inside it);
+            ``data_pipeline.prepare_shards`` excludes exactly those row groups from validation and
+            training.
+          * ``dataset_iter``, else the Hub dataset streamed unshuffled: the first ``sample_bytes`` of
+            the stream, read in order. This sample is head-biased (it sees only the start of the
+            dataset, whatever order that is stored in). ``tokenizer_build.json`` records
+            ``docs_consumed``, the number of leading stream documents read, which ``prepare_shards``
+            skips so validation and training documents start after them.
+    It remains a plain ByteLevel BPE (``tokenizer.ggml.model = gpt2`` in the GGUF exporter).
+
+    An existing tokenizer is returned unchanged. If it lacks byte symbols or the ``<bos>``
+    post-processor (built before this builder), a warning is printed, or with ``allow_legacy=False``
+    ``LegacyTokenizerError`` is raised (``train_lm`` does that for a new run without
+    ``--allow-legacy-tokenizer``).
+    """
+    tok_json = tok_dir / "tokenizer.json"
+    if tok_json.exists():
+        loaded = PreTrainedTokenizerFast.from_pretrained(tok_dir)
+        problems = legacy_tokenizer_problems(loaded)
+        if problems:
+            detail = f"tokenizer in {tok_dir} is a legacy tokenizer: " + "; ".join(problems) + "."
+            if not allow_legacy:
+                raise LegacyTokenizerError(
+                    f"Refusing to start a new training run: {detail} Train a new tokenizer (a new --tokenizer-dir, "
+                    f"then prepare shards with it), or pass --allow-legacy-tokenizer to use this one anyway."
+                )
+            print(f"WARNING: {detail} Train a new tokenizer (new --tokenizer-dir) before a long run.", flush=True)
+        return loaded
+
+    specials = build_special_tokens(num_special_tokens)
+    if vocab_size < len(specials) + 256:
+        raise ValueError(
+            f"vocab_size={vocab_size} cannot hold {len(specials)} special tokens plus 256 byte symbols."
+        )
+
+    if data_files is not None and dataset_iter is not None:
+        raise ValueError("Pass either data_files or dataset_iter, not both.")
+    data_file_records: list[dict[str, Any]] | None = None
+    groups_read: list[tuple[int, int]] = []
+    group_order_info: dict[str, int] | None = None
+    ds: Any
+    if data_files is not None:
+        parquet_files = resolve_data_files(data_files)
+        data_file_records = describe_data_files(parquet_files)
+        dataset_revision = str(dataset_revision) if dataset_revision else None
+        # Whole row groups at a fixed stride over all files; groups_read receives each one as it is read.
+        group_order, group_order_info = row_group_stride_order(list_parquet_row_groups(parquet_files), seed)
+        ds = iter_parquet_row_groups(parquet_files, group_order, text_field=text_field, read_log=groups_read)
+        source_txt = (
+            f"row groups spread over {len(parquet_files)} local parquet file(s) "
+            f"({group_order_info['num_row_groups']:,} row groups, stride {group_order_info['step']:,})"
+        )
+        head_txt = "up to"
+    elif dataset_iter is None:
+        from datasets import load_dataset
+
+        # Stream order, not shuffled: data prep reads the same order and starts after these documents.
+        dataset_revision = _resolve_dataset_revision(dataset_name, dataset_revision)
+        ds = load_dataset(dataset_name, dataset_config, split="train", streaming=True, revision=dataset_revision)
+        source_txt = f"the head of {dataset_name}/{dataset_config} (head-biased: only the start of the stream is seen)"
+        head_txt = "first"
+    else:
+        ds = dataset_iter
+        source_txt = f"the head of {dataset_name}"
+        head_txt = "first"
+
+    print(
+        f"Training {vocab_size}-token byte-level BPE tokenizer from {source_txt} "
+        f"({head_txt} {sample_bytes:,} bytes of text, keep probability {sample_prob}, seed {seed})...",
+        flush=True,
+    )
+    sample_stats: dict[str, int] = {}
+    texts = sample_tokenizer_texts(
+        ds,
+        target_bytes=sample_bytes,
+        seed=seed,
+        keep_prob=sample_prob,
+        text_field=text_field,
+        max_docs=sample_docs,
+        stats=sample_stats,
+    )
+
+    tok = Tokenizer(models.BPE(unk_token="<unk>"))
+    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tok.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(
+        vocab_size=vocab_size,
+        min_frequency=2,
+        special_tokens=specials,
+        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+    )
+    try:
+        tok.train_from_iterator(texts, trainer=trainer)
+    finally:
+        texts.close()
+        if data_files is not None:
+            ds.close()  # releases the parquet file that was open when sampling stopped
+    bos_id = tok.token_to_id("<bos>")
+    tok.post_processor = processors.TemplateProcessing(
+        single="<bos> $A",
+        pair="<bos> $A $B",
+        special_tokens=[("<bos>", bos_id)],
+    )
+    tok_dir.mkdir(parents=True, exist_ok=True)
+    tok.save(str(tok_json))
+
+    fast = PreTrainedTokenizerFast(
+        tokenizer_file=str(tok_json),
+        bos_token="<bos>",
+        eos_token="<eos>",
+        pad_token="<pad>",
+        unk_token="<unk>",
+        clean_up_tokenization_spaces=False,
+    )
+    missing = tokenizer_missing_byte_symbols(fast)
+    if missing:
+        tok_json.unlink()
+        raise RuntimeError(f"Trained tokenizer lacks byte symbols {[hex(b) for b in missing]}; refusing to save it.")
+    fast.save_pretrained(tok_dir)
+    build_record: dict[str, Any] = {
+        "dataset": dataset_name,
+        "dataset_config": dataset_config,
+        "split": "train",
+        "dataset_revision": dataset_revision,
+        "data_files": data_file_records,
+        "text_field": text_field,
+        "sample_layout": "head_range",
+        "stream_order": "source order, head range [0, docs_consumed)",
+        "vocab_size": len(fast),
+        "num_special_tokens": len(specials),
+        "sample_target_bytes": sample_bytes,
+        "sample_keep_prob": sample_prob,
+        "sample_seed": seed,
+        **sample_stats,
+    }
+    if group_order_info is not None:
+        # Local parquet files: the sample is a set of whole row groups, not a head range.
+        build_record["sample_layout"] = "row_groups"
+        build_record["stream_order"] = (
+            "whole row groups, position_i = (start + i * step) mod num_row_groups over the non-empty row groups "
+            "in file order"
+        )
+        build_record["rows_read"] = build_record.pop("docs_consumed", 0)
+        build_record["docs_consumed"] = None
+        build_record["row_group_order"] = group_order_info
+        build_record["row_groups"] = [list(g) for g in sorted(set(groups_read))]
+    (tok_dir / "tokenizer_build.json").write_text(json.dumps(build_record, indent=2) + "\n", encoding="utf-8")
+    if sample_stats.get("bytes_kept", 0) < sample_bytes:
+        print(
+            f"NOTE: tokenizer sample is {sample_stats.get('bytes_kept', 0):,} bytes "
+            f"({sample_stats.get('docs_kept', 0):,} of {sample_stats.get('docs_seen', 0):,} documents), below the "
+            f"{sample_bytes:,}-byte target: the document stream ended first (or --tokenizer-sample-prob < 1 "
+            f"thinned it out).",
+            flush=True,
+        )
+    if group_order_info is not None:
+        trained_on = (
+            f"{len(build_record['row_groups']):,} of {group_order_info['num_row_groups']:,} row groups in "
+            f"{len({g[0] for g in build_record['row_groups']})} file(s), which data prep excludes"
+        )
+    else:
+        trained_on = f"stream documents [0, {sample_stats.get('docs_consumed', 0):,}), which data prep skips"
+    print(f"Saved tokenizer to {tok_dir} (vocab={len(fast)}; trained on {trained_on})", flush=True)
+    return fast
+
+
+class PackedTokenStream:
+    """Zero-padding packed sequence iterator over streaming Hugging Face datasets."""
+
+    def __init__(self, dataset_iter, tokenizer: PreTrainedTokenizerFast):
+        self.it = iter(dataset_iter)
+        self.tok = tokenizer
+        self.eos = tokenizer.eos_token_id
+        self.bos = tokenizer.bos_token_id
+        self.buf: list[int] = []
+
+    def next_batch(self, batch_size: int, seq_len: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        need = batch_size * seq_len
+        while len(self.buf) < need:
+            row = next(self.it)
+            text = row.get("text", "")
+            if not text:
+                continue
+            # Document text is data: special-token text in it must not become control ids.
+            ids = encode_literal_batch(self.tok, [text])[0]
+            if ids:
+                self.buf.append(self.bos)
+                self.buf.extend(ids)
+                self.buf.append(self.eos)
+        chunk = self.buf[:need]
+        del self.buf[:need]
+        x = torch.tensor(chunk, dtype=torch.long, device=device).view(batch_size, seq_len)
+        return x, x
+
+
+class LRSchedule:
+    """LR multiplier as a function of position, in steps (``unit=1``) or tokens (``unit=tokens per step``).
+
+    - Warmup: linear, ``(pos + unit) / warmup`` for ``pos < warmup``.
+    - ``wsd``: 1.0 until ``stable_end``, then linear decay to ``min_lr_ratio`` at ``total``.
+    - ``cosine``: cosine from 1.0 at the end of warmup to ``min_lr_ratio`` at ``total``.
+
+    Convention: ``__call__(pos)`` is the multiplier applied to the update that STARTS at ``pos`` (the update
+    consuming positions ``pos`` .. ``pos + unit``). Warmup is therefore "end of update" (``(pos + unit) / warmup``
+    reaches 1.0 on the last warmup update), and the decay reaches ``min_lr_ratio`` at ``pos == total``, the position
+    after the last update. The last update itself runs at ``min_lr_ratio + (1 - min_lr_ratio) * unit / decay_span``
+    (exact when ``total`` is a multiple of ``unit``, otherwise an upper bound), one decay step above the floor. That is deliberate: with the default floor of 0.0 an exact-floor last update
+    would run at learning rate 0 and be a wasted update.
+
+    Immutable after construction; pure function of ``pos``.
+    """
+
+    def __init__(
+        self,
+        kind: str,
+        total: int,
+        warmup: int,
+        decay_frac: float = 0.15,
+        min_lr_ratio: float | None = None,
+        unit: int = 1,
+    ) -> None:
+        if kind not in ("wsd", "cosine"):
+            raise ValueError(f"Unknown schedule kind {kind!r}")
+        if min_lr_ratio is None:
+            # WSD decays to zero by default (release schedule); cosine keeps its historical 0.1 floor.
+            min_lr_ratio = 0.0 if kind == "wsd" else 0.1
+        if not (0.0 <= min_lr_ratio <= 1.0):
+            raise ValueError(f"min_lr_ratio must be in [0, 1], got {min_lr_ratio}")
+        if not (0.0 <= decay_frac <= 1.0):
+            raise ValueError(f"decay_frac must be in [0, 1], got {decay_frac}")
+        self.kind = kind
+        self.total = int(total)
+        self.warmup = int(warmup)
+        self.unit = max(1, int(unit))
+        self.decay_frac = float(decay_frac)
+        self.min_lr_ratio = float(min_lr_ratio)
+        decay = 0 if self.decay_frac == 0.0 else max(self.unit, int(round(self.total * self.decay_frac)))
+        self.stable_end = max(self.warmup, self.total - decay)
+
+    def in_decay(self, pos: int) -> bool:
+        """True once a WSD schedule has left its flat phase."""
+        return self.kind == "wsd" and pos >= self.stable_end
+
+    def __call__(self, pos: int) -> float:
+        if pos < self.warmup:
+            return min(1.0, (pos + self.unit) / max(self.unit, self.warmup))
+        floor = self.min_lr_ratio
+        if self.kind == "wsd":
+            if pos < self.stable_end:
+                return 1.0
+            prog = min(1.0, (pos - self.stable_end) / max(1, self.total - self.stable_end))
+            return floor + (1.0 - floor) * (1.0 - prog)
+        prog = min(1.0, (pos - self.warmup) / max(1, self.total - self.warmup))
+        return floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * prog))
+
+
+def make_lr_schedule(
+    kind: str,
+    steps: int,
+    warmup: int,
+    decay_frac: float = 0.15,
+    min_lr_ratio: float | None = None,
+    unit: int = 1,
+) -> LRSchedule:
+    """Cosine or Warmup-Stable-Decay (WSD) schedule (WSD enables lossless G-Stack / branching).
+
+    ``steps`` and ``warmup`` are in steps by default. To key the schedule on tokens, pass the token
+    totals and ``unit=tokens_per_step`` and call the result with ``tokens_seen``.
+    ``min_lr_ratio=None`` means 0.0 for WSD and 0.1 for cosine.
+    """
+    return LRSchedule(kind, steps, warmup, decay_frac=decay_frac, min_lr_ratio=min_lr_ratio, unit=unit)
+
+
+def _fp8_module_filter(mod: torch.nn.Module, fqn: str) -> bool:
+    """True for Linear layers that may be converted to FP8 training (large 2D hidden matmuls only)."""
+    if not isinstance(mod, torch.nn.Linear):
+        return False
+    if (
+        "lm_head" in fqn
+        or "mtp_heads" in fqn
+        or "router" in fqn
+        or "alpha_proj" in fqn
+        or "beta_proj" in fqn
+        or "attn_gate" in fqn  # zero-init gate: exactly 1.0 at init must not pass through FP8 rounding
+    ):
+        return False
+    return mod.in_features % 16 == 0 and mod.out_features % 16 == 0 and min(mod.in_features, mod.out_features) >= 256
+
+
+def maybe_enable_fp8(model: OrreryForCausalLM) -> int:
+    """Convert large 2D hidden Linear layers to TorchAO FP8 training on Blackwell/RDNA4.
+
+    Returns the number of converted modules (0: TorchAO is unavailable or declined before touching the model, and
+    the run continues in BF16). Raises ``RuntimeError`` when FP8 was requested but cannot be honoured safely:
+    no module is eligible, or the conversion failed after some modules had already been swapped (the model would
+    be partly FP8 while reported as BF16).
+    """
+    try:
+        from torchao.float8 import Float8LinearConfig, convert_to_float8_training
+    except Exception as exc:  # noqa: BLE001 - TorchAO missing or broken: nothing was converted
+        print(f"WARNING: FP8 training unavailable ({exc}); continuing in BF16.", flush=True)
+        return 0
+
+    eligible = [fqn for fqn, mod in model.named_modules() if _fp8_module_filter(mod, fqn)]
+    if not eligible:
+        raise RuntimeError("--fp8 was requested but no Linear layer is eligible for FP8 conversion; refusing to continue.")
+
+    def _converted() -> int:
+        return sum(1 for fqn in eligible if type(model.get_submodule(fqn)) is not torch.nn.Linear)
+
+    try:
+        convert_to_float8_training(model, config=Float8LinearConfig(), module_filter_fn=_fp8_module_filter)
+    except Exception as exc:  # noqa: BLE001
+        swapped = _converted()
+        if swapped:
+            raise RuntimeError(
+                f"FP8 conversion failed after {swapped} of {len(eligible)} modules were already converted "
+                f"({type(exc).__name__}: {exc}); the model is partly FP8, so the run is aborted."
+            ) from exc
+        print(f"WARNING: FP8 training unavailable ({exc}); continuing in BF16.", flush=True)
+        return 0
+    converted = _converted()
+    if converted == 0:
+        raise RuntimeError(
+            f"--fp8 was requested but the conversion changed none of the {len(eligible)} eligible modules; "
+            f"refusing to continue as if FP8 were active."
+        )
+    return converted
+
+
+@contextlib.contextmanager
+def plain_linear_forward(model: torch.nn.Module) -> Iterator[int]:
+    """Run every TorchAO ``Float8Linear`` of ``model`` as an ordinary ``nn.Linear`` inside the block.
+
+    A saved release reloads those layers as ordinary linears from the master weights, so release metrics must
+    describe that arithmetic, not FP8 matmuls. Yields the number of layers switched; each instance override is
+    removed on exit, even on error. No-op (yields 0) for a model with no ``Float8Linear``.
+    """
+    swapped = [
+        m for m in model.modules()
+        if isinstance(m, torch.nn.Linear) and type(m).__name__ == "Float8Linear"
+    ]
+    for m in swapped:
+        m.forward = types.MethodType(torch.nn.Linear.forward, m)
+    try:
+        yield len(swapped)
+    finally:
+        for m in swapped:
+            del m.forward
+
+
+@torch.no_grad()
+def evaluate_val(model: OrreryForCausalLM, val_batches: list[torch.Tensor], device: torch.device) -> dict[str, Any]:
+    """Evaluate pure next-token cross-entropy (`out.ce_loss`, fallback `out.loss`) with zero aux/MTP pollution."""
+    was_training = model.training
+    model.eval()
+    raw_model = unwrap_model(model)
+    loss_sum_t = torch.zeros((), device=device, dtype=torch.float32)
+    val_tokens = 0
+    supports_pure_ce = True
+    saved_mtp = None
+    mtp_disabled = False
+    try:
+        for x in val_batches:
+            # Next-token targets: every position but the first of each row. The model's CE is the mean over
+            # exactly these, so they are both the count reported and the weight of this batch's mean.
+            scored = int(x.shape[0]) * max(0, int(x.shape[-1]) - 1)
+            val_tokens += scored
+            xb = x.to(device, non_blocking=(device.type == "cuda"))
+            with training_autocast(device):
+                if supports_pure_ce:
+                    try:
+                        out = model(input_ids=xb, labels=xb, return_pure_ce=True)
+                    except TypeError:
+                        supports_pure_ce = False
+                        saved_mtp = getattr(raw_model, "mtp_heads", None)
+                        raw_model.mtp_heads = None
+                        mtp_disabled = True
+                        out = model(input_ids=xb, labels=xb)
+                else:
+                    out = model(input_ids=xb, labels=xb)
+            ce = getattr(out, "ce_loss", None)
+            loss_t = ce if ce is not None else out.loss
+            # Weight by tokens so a smaller last batch (fixed token slice) does not skew the mean.
+            loss_sum_t = loss_sum_t + loss_t.detach().float() * float(scored)
+    finally:
+        if mtp_disabled:
+            raw_model.mtp_heads = saved_mtp
+        if was_training:
+            model.train()
+
+    mean_loss = float((loss_sum_t / max(1, val_tokens)).item())
+    return {
+        "val_loss": round(mean_loss, 4),
+        "val_ppl": round(math.exp(min(20.0, mean_loss)), 2),
+        "val_batches": len(val_batches),
+        "val_tokens": val_tokens,
+    }
+
+
+FINEWEB_EDU_DATASET = "HuggingFaceFW/fineweb-edu"
+
+
+def _ablation_markdown(pkg_dir: Path) -> str:
+    """Optional ablation table from ``results/ablation_tasks.json`` (a separate small recursive Muon model)."""
+    ablation_path = pkg_dir / "results" / "ablation_tasks.json"
+    if not ablation_path.exists():
+        return ""
+    ab = json.loads(ablation_path.read_text(encoding="utf-8"))
+    bd, am = ab["baseline_dense"], ab["orrery"]
+
+    def _grp_pct(by_cmd: dict, keys: tuple[str, ...]) -> str:
+        ex = sum(by_cmd[k]["exact"] for k in keys if k in by_cmd)
+        tot = sum(by_cmd[k]["cases"] for k in keys if k in by_cmd)
+        return f"{100.0 * ex / max(1, tot):.1f}%"
+
+    seq_keys = ("copy", "reverse", "shift", "unshift", "reverse_shift", "reverse_unshift")
+    q_keys = ("qsim2", "qsim3")
+    opt_ratio = bd["optimizer_state_mb"] / max(0.01, am["optimizer_state_mb"])
+    param_delta = 100.0 * (am["core_vram_params"] - bd["core_vram_params"]) / max(1, bd["core_vram_params"])
+    bd_hist = " / ".join(f"{h['accuracy_pct']}%" for h in bd["history"])
+    am_hist = " / ".join(f"{h['accuracy_pct']}%" for h in am["history"])
+    return f"""
+## Architectural Ablation on a Separate Small Model (Exact-Oracle Symbolic & Quantum Circuits)
+
+Not measured on this checkpoint. Measured on `{ab['device']}` (`{ab['steps']}` steps, batch `{ab['batch']}`, `{ab['eval_cases']}` held-out prompts):
+
+| Model | Core VRAM Params | Optimizer State | Held-Out Exact Match Progression | Sequence Ops | Quantum 2–3q Stabilizer |
+|---|---:|---:|---:|---:|---:|
+| Standard Dense 6L (AdamW) | {bd['core_vram_params']:,} | {bd['optimizer_state_mb']} MB | {bd_hist} | {_grp_pct(bd['final_eval']['by_command'], seq_keys)} | {_grp_pct(bd['final_eval']['by_command'], q_keys)} |
+| **Orrery 4-Unique → 10-Eff (Muon)** | **{am['core_vram_params']:,}** ({param_delta:+.1f}%) | **{am['optimizer_state_mb']} MB** ({opt_ratio:.2f}× smaller) | **{am_hist}** | **{_grp_pct(am['final_eval']['by_command'], seq_keys)}** | **{_grp_pct(am['final_eval']['by_command'], q_keys)}** |
+"""
+
+
+def build_model_card(
+    metrics: dict[str, Any],
+    config: dict[str, Any],
+    samples: list[dict],
+    ablation_md: str = "",
+) -> str:
+    """Render the model card for one checkpoint from its training metrics and its own config.
+
+    Tags and prose name a feature only when ``config`` (FlexOlmo experts, Engram, DeltaNet layers) or
+    ``metrics`` (Muon optimizer, SparseLoCo coordinator) show that this checkpoint used it. Pure function.
+    """
+    p = metrics["param_summary"]
+    optimizer = metrics.get("optimizer")
+    sparseloco = bool(metrics.get("sparseloco", False))
+    use_engram = bool(config.get("use_engram", False))
+    num_experts = int(config.get("num_experts", 1) or 1)
+    softcap = float(config.get("logit_softcap", 0.0) or 0.0)
+    all_types = config_layer_types(config)
+    n_gqa = sum(1 for t in all_types if t == "gqa")
+    n_gdn = sum(1 for t in all_types if t == "deltanet")
+    num_recursions = int(metrics.get("num_recursions", config.get("num_recursions", 1)) or 1)
+
+    tags = ["orrery", *card_feature_tags(config, optimizer=optimizer, sparseloco=sparseloco), "custom_code"]
+    tags_yaml = "\n".join(f"- {t}" for t in tags)
+    allocated = metrics["peak_vram_allocated_mb"]
+    reserved = metrics["peak_vram_reserved_mb"]
+    peak_vram = f"{allocated} MB / {reserved} MB" if allocated is not None else "Unavailable"
+
+    dataset = str(metrics.get("dataset") or "unknown")
+    dataset_config = metrics.get("dataset_config")
+    dataset_revision = metrics.get("dataset_revision")
+    revision_txt = f"revision `{dataset_revision}`" if dataset_revision else "revision not recorded"
+    config_txt = f"`{dataset_config}`, " if dataset_config else ""
+    dataset_desc = f"`{dataset}` ({config_txt}{revision_txt})"
+    if dataset == FINEWEB_EDU_DATASET:
+        data_license_md = (
+            f"Training text: [FineWeb-Edu](https://huggingface.co/datasets/{FINEWEB_EDU_DATASET}) "
+            f"({config_txt}{revision_txt}) by HuggingFaceFW, used under the Open Data Commons Attribution "
+            f"License (ODC-By) v1.0. FineWeb-Edu is derived from Common Crawl, and its use is also subject to "
+            f"the Common Crawl Terms of Use."
+        )
+    else:
+        data_license_md = (
+            f"Training text: {dataset_desc}. Check that dataset's licence and attribution terms before "
+            f"redistributing this checkpoint."
+        )
+
+    attn_extras = "QK-RMSNorm" + (f", logit soft-cap {softcap:g}" if softcap > 0 else "")
+    if n_gdn == 0:
+        mixer_desc = f"RoPE grouped-query attention ({n_gqa} GQA blocks, {attn_extras})"
+    else:
+        mixer_desc = f"Hybrid Mamba-2 Gated DeltaNet + RoPE grouped-query attention ({n_gdn} DeltaNet + {n_gqa} GQA blocks, {attn_extras})"
+    if num_recursions > 1:
+        depth_desc = (
+            f"Recursive depth ({p['effective_depth_layers']} effective layers from {metrics['unique_layers']} "
+            f"unique blocks, `{num_recursions}x` trunk loops)"
+        )
+    else:
+        depth_desc = f"{p['effective_depth_layers']}-layer backbone with independent (non-shared) layers"
+
+    highlights = [f"**Backbone:** {depth_desc}", f"**Sequence mixer:** {mixer_desc}"]
+    if use_engram:
+        highlights.append(
+            f"**Conditional memory (Engram):** hashed N-gram memory table with `{p['engram_table_params']:,}` "
+            f"sparse parameters (mode `{metrics.get('engram_mode')}`), which can be kept in host RAM"
+        )
+    if num_experts > 1:
+        highlights.append(
+            f"**FlexOlmo experts:** `{num_experts}` feed-forward experts per block, "
+            f"`{config.get('num_experts_per_tok', 1)}` active per token"
+        )
+    if optimizer == "muon":
+        opt_desc = "`muon` (Muon with Newton-Schulz orthogonalised updates on 2D hidden weights, AdamW on the rest)"
+    else:
+        opt_desc = f"`{optimizer}`"
+    schedule_names = {"wsd": "warmup-stable-decay (WSD)", "cosine": "cosine"}
+    schedule = metrics.get("schedule")
+    train_desc = f"**Training:** optimizer {opt_desc}, {schedule_names.get(schedule, schedule)} learning-rate schedule"
+    if sparseloco:
+        train_desc += ", outer steps synchronised through a SparseLoCo coordinator (sparse int8 deltas over HTTP)"
+    highlights.append(train_desc)
+    highlights_md = "\n".join(f"{i}. {h}" for i, h in enumerate(highlights, start=1))
+
+    engram_rows = ""
+    if use_engram:
+        engram_rows = (
+            f"| Engram memory parameters | {p['engram_table_params']:,} |\n"
+            f"| Engram mode / placement | `{metrics.get('engram_mode')}` (`{metrics.get('engram_device')}`) |\n"
+        )
+    engram_quickstart = ""
+    if use_engram:
+        engram_quickstart = (
+            "\n# Optional: keep the Engram memory table in host RAM to save GPU memory\n"
+            "if model.model.engram is not None:\n"
+            "    model.model.engram.place_table_on_cpu()\n"
+        )
+
+    final_val = metrics.get("final_val") or {}
+    val_tokens = final_val.get("val_tokens")
+    val_scope = f" ({val_tokens:,} tokens)" if isinstance(val_tokens, int) else ""
+
+    sample_md = "\n".join(
+        f"**Prompt:** `{s['prompt']}`\n```text\n{s['generation']}\n```"
+        for s in samples
+    ) if samples else "_Sample generation skipped for this run._"
+
+    return f"""---
+license: mit
+language:
+- en
+library_name: transformers
+pipeline_tag: text-generation
+tags:
+{tags_yaml}
+datasets:
+- {dataset}
+---
+
+# Orrery (`{metrics['preset']}`)
+
+**Orrery** is an experimental, from-scratch causal language model family built to train on a single consumer 16 GB GPU.
+
+> **Scope note:** This checkpoint was trained from scratch on one consumer GPU for `{metrics['tokens_seen']:,}` tokens (`{metrics['steps_completed']:,}` steps, `{metrics['wall_seconds']:.1f}s`). It is a research checkpoint, not a production model. Only the features listed below are present in it.
+
+## What This Checkpoint Contains
+
+{highlights_md}
+
+## Parameter & Measured Training Summary
+
+| Metric | Measured Value |
+|---|---:|
+| Total parameters | {p['total_params']:,} |
+| Core parameters | {p['core_vram_params']:,} |
+{engram_rows}| Effective depth (layers) | {p['effective_depth_layers']} |
+| Training device | `{metrics['device']}` |
+| Optimizer | `{optimizer}` |
+| Peak training VRAM (allocated / reserved) | {peak_vram} |
+| GPU optimizer state footprint | {metrics['gpu_optimizer_state_mb']} MB |
+| Tokens trained | {metrics['tokens_seen']:,} |
+| Throughput this session / warm | {metrics['tokens_per_sec']:,.0f} tok/s (warm: {metrics['warm_tokens_per_sec']:,.0f} tok/s) |
+| Held-out validation loss / perplexity{val_scope} | {final_val.get('val_loss')} / {final_val.get('val_ppl')} |
+| Training dataset | {dataset_desc} |
+{ablation_md}
+## Requirements
+
+```bash
+pip install "{TRANSFORMERS_REQUIREMENT}" torch
+```
+
+## Quickstart (`transformers`)
+
+```python
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+repo_id = "YOUR_HF_USERNAME/orrery-{metrics['preset']}"
+tokenizer = AutoTokenizer.from_pretrained(repo_id)
+model = AutoModelForCausalLM.from_pretrained(
+    repo_id,
+    trust_remote_code=True,
+    dtype=torch.bfloat16,
+).to("cuda")
+{engram_quickstart}
+inputs = tokenizer("The solar system consists of", return_tensors="pt").to("cuda")
+out = model.generate(**inputs, max_new_tokens=64, do_sample=True, temperature=0.8, top_p=0.9)
+print(tokenizer.decode(out[0], skip_special_tokens=True))
+```
+
+## Sample Generations (Measured from Saved Checkpoint)
+
+{sample_md}
+
+## License and Data Attribution
+
+Model code, weights, and tokenizer are released under the **MIT License**.
+
+{data_license_md}
+"""
+
+
+def package_hf_release(
+    model: OrreryForCausalLM,
+    tokenizer: PreTrainedTokenizerFast,
+    out_dir: Path,
+    metrics: dict,
+    samples: list[dict],
+):
+    out_dir.mkdir(parents=True, exist_ok=True)
+    metrics = publishable_metrics(metrics)  # the published copy carries no local absolute paths
+    # Unwrap both top-level and per-block torch.compile wrappers so safetensors keys are 100% clean
+    raw_model = unwrap_compiled_blocks(model)
+    if any(p.device.type == "privateuseone" for p in raw_model.parameters()):
+        # Transformers inspects storage addresses for safetensors, which DirectML tensors hide.
+        # Preserve each Parameter/buffer alias while copying the export to ordinary CPU storage.
+        state = raw_model.state_dict()
+        aliases = {name: id(value) for name, value in raw_model.named_parameters(remove_duplicate=False)}
+        aliases.update({name: id(value) for name, value in raw_model.named_buffers(remove_duplicate=False)})
+        copied: dict[int, torch.Tensor] = {}
+        for name, value in state.items():
+            alias = aliases.get(name, id(value))
+            if alias not in copied:
+                copied[alias] = value.detach().cpu()
+            state[name] = copied[alias]
+        raw_model.save_pretrained(out_dir, safe_serialization=True, state_dict=state)
+    else:
+        raw_model.save_pretrained(out_dir, safe_serialization=True)
+    tokenizer.save_pretrained(out_dir)
+    scrub_release_files(out_dir)  # config.json: canonical local auto_map; tokenizer_config.json: no auto_map
+
+    pkg_dir = Path(__file__).resolve().parent
+    shutil.copy2(pkg_dir / "configuration_orrery.py", out_dir / "configuration_orrery.py")
+    shutil.copy2(pkg_dir / "modeling_orrery.py", out_dir / "modeling_orrery.py")
+    (out_dir / "training_metrics.json").write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
+
+    config = raw_model.config.to_dict()
+    # The ablation table describes a small recursive Muon model; only attach it to that kind of checkpoint.
+    recursive_muon = int(config.get("num_recursions", 1) or 1) > 1 and metrics.get("optimizer") == "muon"
+    ablation_md = _ablation_markdown(pkg_dir) if recursive_muon else ""
+    readme = build_model_card(metrics, config, samples, ablation_md=ablation_md)
+    (out_dir / "README.md").write_text(readme, encoding="utf-8")
+    print(f"\nPackaged Hugging Face release directory at: {out_dir}", flush=True)
+
+
+def _resolve_tokenizer_dir(args: argparse.Namespace) -> Path:
+    if args.tokenizer_dir is not None:
+        return args.tokenizer_dir
+    if args.data_dir is not None:
+        manifest_path = args.data_dir / "manifest.json"
+        if manifest_path.is_file():
+            manifest = load_manifest(manifest_path)
+            manifest_tok_dir = manifest.get("tokenizer_dir")
+            if is_network_or_device_path(manifest_tok_dir):
+                # Refused lexically: probing it would make Windows open an SMB connection (NTLM hash leak).
+                raise ValueError(
+                    f"The manifest {manifest_path} names tokenizer_dir {manifest_tok_dir!r}, a network or device "
+                    f"path; refusing to touch it. Pass --tokenizer-dir explicitly."
+                )
+            if isinstance(manifest_tok_dir, str) and manifest_tok_dir and (
+                Path(manifest_tok_dir) / "tokenizer.json"
+            ).is_file():
+                print(f"Tokenizer directory taken from the data manifest: {manifest_tok_dir}", flush=True)
+                return Path(manifest_tok_dir)
+        default_cache = ROOT / "orrery" / "hf_release" / "_tokenizer_cache"
+        if (default_cache / "tokenizer.json").is_file():
+            return default_cache
+    return args.out / "_tokenizer_cache"
+
+
+SHAPE_OVERRIDE_ARGS = ("hidden_size", "intermediate_size", "num_attention_heads", "num_key_value_heads")
+
+
+def _apply_shape_overrides(preset_cfg: dict[str, Any], args: argparse.Namespace) -> None:
+    """Apply --hidden-size / --intermediate-size / --num-attention-heads / --num-key-value-heads /
+    --residual-init to ``preset_cfg`` in place, validating the resulting shape. head_dim stays derived
+    (hidden_size // num_attention_heads) because the presets do not set it. The deltanet mixer has its own
+    head geometry, so the width and head flags are refused while any layer is deltanet."""
+    for name in SHAPE_OVERRIDE_ARGS:
+        value = getattr(args, name, None)
+        if value is None:
+            continue
+        flag = "--" + name.replace("_", "-")
+        if int(value) <= 0:
+            raise ValueError(f"{flag} must be a positive integer, got {value}")
+        preset_cfg[name] = int(value)
+
+    residual_init = getattr(args, "residual_init", None)
+    if residual_init is not None:
+        preset_cfg["residual_init"] = residual_init
+
+    # Opt-in architecture features (E4); absent flags leave the preset's (off) values untouched.
+    if getattr(args, "attn_output_gate", None):
+        preset_cfg["attn_output_gate"] = args.attn_output_gate
+    kv_short_conv = getattr(args, "kv_short_conv", None)
+    if kv_short_conv is not None:
+        if int(kv_short_conv) < 0 or int(kv_short_conv) == 1:
+            raise ValueError(f"--kv-short-conv must be 0 (off) or a kernel size >= 2, got {kv_short_conv}")
+        preset_cfg["kv_short_conv"] = int(kv_short_conv)
+    if getattr(args, "embed_norm", None):
+        preset_cfg["embed_norm"] = True
+
+    if all(getattr(args, name, None) is None for name in SHAPE_OVERRIDE_ARGS):
+        return
+    layer_types = [t for key in ("prelude_layer_types", "trunk_layer_types", "coda_layer_types")
+                   for t in (preset_cfg.get(key) or [])]
+    if any(
+        getattr(args, name, None) is not None for name in ("hidden_size", "num_attention_heads", "num_key_value_heads")
+    ) and "deltanet" in layer_types:
+        raise ValueError(
+            "--hidden-size/--num-attention-heads/--num-key-value-heads are GQA-only overrides and are refused "
+            "while any layer is deltanet (its heads are set by the preset's deltanet_heads/deltanet_head_dim); "
+            "use --trunk-types to make every layer gqa, or another preset"
+        )
+    hidden, heads, kv = (int(preset_cfg[k]) for k in ("hidden_size", "num_attention_heads", "num_key_value_heads"))
+    if hidden % heads != 0:
+        raise ValueError(f"hidden_size ({hidden}) must be divisible by num_attention_heads ({heads}); head_dim = hidden_size // num_attention_heads")
+    if heads % kv != 0:
+        raise ValueError(f"num_attention_heads ({heads}) must be divisible by num_key_value_heads ({kv})")
+    head_dim = hidden // heads
+    if head_dim % 8 != 0:
+        raise ValueError(
+            f"derived head_dim = hidden_size ({hidden}) // num_attention_heads ({heads}) = {head_dim} must be a "
+            f"multiple of 8 (RoPE needs an even head_dim and the SDPA kernels want a multiple of 8)"
+        )
+
+
+# Flags that only build a new model's config (_build_config_from_args); --resume loads the config from the
+# checkpoint, so they would be silently ignored.
+RESUME_IGNORED_ARGS = (
+    "prelude_layers", "coda_layers", "trunk_layers", "trunk_types", "num_recursions", "logit_softcap",
+    "hidden_size", "intermediate_size", "num_attention_heads", "num_key_value_heads", "residual_init",
+    "attn_output_gate", "kv_short_conv", "embed_norm",
+)
+
+
+def _refuse_overrides_with_resume(args: argparse.Namespace) -> None:
+    if args.resume is None:
+        return
+    given = ["--" + name.replace("_", "-") for name in RESUME_IGNORED_ARGS if getattr(args, name, None) is not None]
+    if given:
+        raise ValueError(
+            f"{', '.join(given)} cannot be combined with --resume: the model config comes from the checkpoint "
+            f"({args.resume}), so these flags would be ignored. Drop them, or start a new run without --resume."
+        )
+
+
+def _shape_override_summary(args: argparse.Namespace) -> str:
+    parts = [f"{name}={getattr(args, name)}" for name in (*SHAPE_OVERRIDE_ARGS, "residual_init", "attn_output_gate", "kv_short_conv", "embed_norm") if getattr(args, name, None) is not None]
+    return ", ".join(parts) if parts else "none"
+
+
+def _build_config_from_args(
+    args: argparse.Namespace,
+    tokenizer: PreTrainedTokenizerFast,
+    engram_mode: str,
+) -> OrreryConfig:
+    preset_cfg = dict(PRESETS[args.preset])
+    preset_cfg["vocab_size"] = len(tokenizer)
+    preset_cfg["mtp_steps"] = args.mtp_steps
+    preset_cfg["bos_token_id"] = tokenizer.bos_token_id
+    preset_cfg["eos_token_id"] = tokenizer.eos_token_id
+    preset_cfg["pad_token_id"] = tokenizer.pad_token_id
+
+    # Engram mode override
+    if engram_mode == "off":
+        preset_cfg["use_engram"] = False
+        preset_cfg["engram_device"] = "cpu"
+    elif engram_mode == "cpu":
+        preset_cfg["use_engram"] = True
+        preset_cfg["engram_device"] = "cpu"
+    else:  # "gpu"
+        preset_cfg["use_engram"] = True
+        preset_cfg["engram_device"] = "cuda" if torch.cuda.is_available() else "cpu"
+
+    # Architecture overrides for controlled experiments
+    if args.prelude_layers is not None:
+        preset_cfg["num_prelude_layers"] = int(args.prelude_layers)
+        if "prelude_layer_types" in preset_cfg and (
+            preset_cfg["prelude_layer_types"] is None
+            or len(preset_cfg["prelude_layer_types"]) != int(args.prelude_layers)
+        ):
+            preset_cfg["prelude_layer_types"] = None
+
+    if args.coda_layers is not None:
+        preset_cfg["num_coda_layers"] = int(args.coda_layers)
+        if "coda_layer_types" in preset_cfg and (
+            preset_cfg["coda_layer_types"] is None
+            or len(preset_cfg["coda_layer_types"]) != int(args.coda_layers)
+        ):
+            preset_cfg["coda_layer_types"] = None
+
+    parsed_trunk_types = parse_trunk_types(args.trunk_types)
+    if args.trunk_layers is not None and parsed_trunk_types is not None:
+        if len(parsed_trunk_types) != int(args.trunk_layers):
+            raise ValueError(
+                f"--trunk-layers ({args.trunk_layers}) must match len(--trunk-types) ({len(parsed_trunk_types)})"
+            )
+        preset_cfg["num_trunk_layers"] = int(args.trunk_layers)
+        preset_cfg["trunk_layer_types"] = parsed_trunk_types
+    elif parsed_trunk_types is not None:
+        preset_cfg["num_trunk_layers"] = len(parsed_trunk_types)
+        preset_cfg["trunk_layer_types"] = parsed_trunk_types
+    elif args.trunk_layers is not None:
+        existing_types = preset_cfg.get("trunk_layer_types")
+        if existing_types is not None and len(existing_types) != int(args.trunk_layers):
+            if len(set(existing_types)) > 1:
+                raise ValueError(
+                    f"--trunk-layers {args.trunk_layers} changes the length of the preset's mixed trunk layout "
+                    f"{list(existing_types)}; pass --trunk-types with {args.trunk_layers} entries to say which layer types to use"
+                )
+            # A uniform list (e.g. all gqa) resizes to the new length.
+            preset_cfg["trunk_layer_types"] = [existing_types[0]] * int(args.trunk_layers)
+        preset_cfg["num_trunk_layers"] = int(args.trunk_layers)
+
+    _apply_shape_overrides(preset_cfg, args)
+
+    if args.num_recursions is not None:
+        preset_cfg["num_recursions"] = int(args.num_recursions)
+        preset_cfg["max_recursions"] = max(
+            int(preset_cfg.get("max_recursions", 8)), int(args.num_recursions)
+        )
+        if int(args.num_recursions) > 1:
+            preset_cfg["use_loop_cond"] = True
+
+    if args.logit_softcap is not None:
+        preset_cfg["logit_softcap"] = float(args.logit_softcap)
+
+    return OrreryConfig(**preset_cfg)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--preset", choices=list(PRESETS.keys()), default="tiny")
+    parser.add_argument(
+        "--device", default="auto", metavar="BACKEND",
+        help="Training device: auto (CUDA/ROCm if available, otherwise CPU), cpu, cuda, or directml:<adapter index>",
+    )
+    parser.add_argument("--dataset", default="HuggingFaceFW/fineweb-edu")
+    parser.add_argument("--dataset-config", default="sample-10BT")
+    parser.add_argument("--data-dir", type=Path, default=None, help="Pretokenized shard dir (train.bin, val.bin, manifest.json)")
+    parser.add_argument("--tokenizer-dir", type=Path, default=None, help="Optional explicit tokenizer dir")
+    parser.add_argument(
+        "--dataset-revision",
+        type=str,
+        default=None,
+        help="Dataset git revision to pin (recorded in the tokenizer build record and the model card; "
+        "with --data-files it is recorded as given)",
+    )
+    parser.add_argument(
+        "--data-files",
+        type=str,
+        default=None,
+        help="Local parquet source for a new tokenizer instead of Hub streaming: a directory, a glob, or one "
+        "file (sorted by file name). The sample is whole row groups at a fixed stride over all files. "
+        "Training itself reads shards (--data-dir).",
+    )
+    parser.add_argument(
+        "--build-tokenizer-only",
+        action="store_true",
+        help="Build (or load) the tokenizer in --tokenizer-dir, print its build record and exit without training",
+    )
+    parser.add_argument(
+        "--allow-legacy-tokenizer",
+        action="store_true",
+        help="Start a new run on an older tokenizer that lacks byte symbols or the <bos> post-processor "
+        "(resuming with --resume/--resume-state never needs this)",
+    )
+    parser.add_argument("--vocab-size", type=int, default=DEFAULT_VOCAB_SIZE, help="Vocab size when a new tokenizer is trained")
+    parser.add_argument(
+        "--tokenizer-sample-bytes",
+        type=int,
+        default=DEFAULT_TOKENIZER_SAMPLE_BYTES,
+        help="Bytes of text a new tokenizer is trained on (default 1 GiB): row groups spread over --data-files, "
+        "or the head of the Hub stream",
+    )
+    parser.add_argument(
+        "--tokenizer-sample-prob",
+        type=float,
+        default=DEFAULT_TOKENIZER_SAMPLE_PROB,
+        help="Per-document keep probability inside the tokenizer's sample (default 1.0: every document; "
+        "a smaller value reads about 1/p times as many row groups, or as much of the stream, for the same bytes)",
+    )
+    parser.add_argument("--seq-len", type=int, default=512)
+    parser.add_argument("--seq-warmup-frac", type=float, default=0.0, help="Fraction of steps at seq_len//2 with 2x batch")
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--grad-accum", type=int, default=4)
+    parser.add_argument("--steps", type=int, default=None, help="Optimizer steps (default 600, or derived from --total-tokens)")
+    parser.add_argument(
+        "--total-tokens",
+        type=int,
+        default=None,
+        help="Train for this many tokens and key the LR schedule on tokens seen instead of steps",
+    )
+    parser.add_argument("--max-seconds", type=float, default=None, help="Optional wall-clock training cap (equal-clock experiments)")
+    parser.add_argument("--warmup", type=int, default=60)
+    parser.add_argument("--schedule", choices=["wsd", "cosine"], default="wsd")
+    parser.add_argument("--decay-frac", type=float, default=0.15, help="Fraction of the WSD schedule spent in the final decay")
+    parser.add_argument(
+        "--min-lr-ratio",
+        type=float,
+        default=None,
+        help="Final LR as a fraction of the peak (default 0.0 for wsd, 0.1 for cosine)",
+    )
+
+    # Optimizer options
+    parser.add_argument("--optimizer", choices=["muon", "adamw"], default="muon")
+    parser.add_argument("--adam-lr", type=float, default=6e-4)
+    parser.add_argument("--muon-lr", type=float, default=4e-3)
+    parser.add_argument("--engram-lr", type=float, default=None)
+    parser.add_argument("--weight-decay", type=float, default=0.05)
+    parser.add_argument("--no-batched-ns", action="store_true", help="Disable shape-batched Newton-Schulz in Muon")
+    parser.add_argument("--compile-ns", action="store_true", help="Enable torch.compile on Newton-Schulz in Muon")
+
+    # Architecture & speedup options
+    parser.add_argument("--mtp-steps", type=int, default=0, help="Multi-Token Prediction auxiliary heads (0 disables)")
+    parser.add_argument("--engram-mode", choices=["cpu", "gpu", "off"], default=None, help="Engram placement: cpu, gpu, or off")
+    parser.add_argument("--engram-device", choices=["auto", "cpu", "cuda"], default="cpu", help="Legacy alias when --engram-mode omitted")
+    parser.add_argument("--num-recursions", type=int, default=None)
+    parser.add_argument("--trunk-types", type=str, default=None, help="Comma-separated trunk mixer types (e.g. deltanet,gqa,deltanet,gqa)")
+    parser.add_argument("--prelude-layers", type=int, default=None)
+    parser.add_argument("--trunk-layers", type=int, default=None)
+    parser.add_argument("--hidden-size", type=int, default=None, help="Override the preset hidden size (GQA presets only; head_dim stays hidden_size // num_attention_heads)")
+    parser.add_argument("--intermediate-size", type=int, default=None, help="Override the preset FFN intermediate size")
+    parser.add_argument("--num-attention-heads", type=int, default=None, help="Override the preset attention head count (GQA presets only)")
+    parser.add_argument("--num-key-value-heads", type=int, default=None, help="Override the preset key/value head count (GQA presets only)")
+    parser.add_argument("--residual-init", choices=("scaled", "uniform"), default=None, help="Init of attention o_proj / FFN down_proj: depth-scaled (GPT-2) or uniform initializer_range (default: the preset's)")
+    parser.add_argument("--attn-output-gate", choices=("headwise", "elementwise"), default=None, help="Attention output gate 2*sigmoid(W_g x + b_g) before o_proj, one gate per head (headwise) or per head channel (elementwise); zero-init, function-preserving; GQA layers only")
+    parser.add_argument("--kv-short-conv", type=int, default=None, metavar="K", help="Depthwise causal conv of kernel K over the K and V projections (identity-init; 0 = off; GQA layers)")
+    parser.add_argument("--embed-norm", action="store_true", default=None, help="RMSNorm on the token embeddings before the first block")
+    parser.add_argument("--coda-layers", type=int, default=None)
+    parser.add_argument("--logit-softcap", type=float, default=None, help="Override logit softcap (0.0 for GGUF/Sonder-Inference native)")
+    parser.add_argument("--export-gguf", choices=["f32", "f16", "bf16"], default=None, help="Automatically export a GGUF file after training")
+    parser.add_argument("--grad-checkpoint", action="store_true")
+    parser.add_argument("--compile", action="store_true", help="Enable torch.compile on GPU blocks")
+    parser.add_argument(
+        "--attn-backend",
+        choices=ATTENTION_BACKENDS,
+        default="auto",
+        help="SDPA kernel family (runtime only; never saved in the config): auto = PyTorch's dispatch; "
+        "cudnn = cuDNN attention, falling back to mem-efficient then math; efficient; math.",
+    )
+    parser.add_argument("--fp8", action="store_true", help="Enable TorchAO FP8 training for Blackwell/RDNA4")
+    parser.add_argument("--train-expert", type=int, default=None, help="FlexOlmo mode: freeze all except expert IDX")
+
+    # Eval, sharding, logging & resume options
+    parser.add_argument("--eval-every", type=int, default=200)
+    parser.add_argument("--eval-every-seconds", type=float, default=None, help="Optional periodic eval interval in training seconds")
+    parser.add_argument("--log-every", type=int, default=25)
+    parser.add_argument(
+        "--combine-step-stats", action="store_true",
+        help="Copy pure CE together with the required pre-update loss/norm check to avoid a later logging synchronization",
+    )
+    parser.add_argument(
+        "--val-tokens",
+        type=int,
+        default=DEFAULT_VAL_TOKENS,
+        help="Fixed validation slice in tokens (first N tokens of val.bin), independent of batch size and seq len",
+    )
+    parser.add_argument(
+        "--val-batches",
+        type=int,
+        default=None,
+        help="Legacy: validate on this many (batch-size x seq-len) batches instead of --val-tokens",
+    )
+    parser.add_argument(
+        "--allow-epochs",
+        action="store_true",
+        help="Allow the run to read the training data more than once (each new epoch starts at a seeded offset)",
+    )
+    parser.add_argument("--worker-rank", type=int, default=0)
+    parser.add_argument("--world-size", type=int, default=1)
+    parser.add_argument("--seed", type=int, default=1337)
+    parser.add_argument("--resume", type=Path, default=None, help="Optional HF checkpoint dir to initialize weights from")
+    parser.add_argument(
+        "--resume-state",
+        type=str,
+        default=None,
+        help="Resume exactly from a training state: a state file (.pt), a run directory "
+        "(<out>/runs/<run_id>: its newest state), or 'latest' (the state <out>/latest.json names). "
+        "The resumed run saves into a new run directory of its own. States are read in the restricted "
+        "(weights_only) format, so a state file cannot run code; still only resume from files you wrote.",
+    )
+    parser.add_argument(
+        "--trust-legacy-state-pickle",
+        action="store_true",
+        help="One-time escape hatch: load a --resume-state file that does not fit the restricted format with full "
+        "pickle (runs arbitrary pickled code; only for a state you wrote yourself)",
+    )
+    parser.add_argument(
+        "--new-run",
+        action="store_true",
+        help="Start a new run although --out already holds training states (refused otherwise). The new run "
+        "gets its own run directory; no existing state file is changed.",
+    )
+    parser.add_argument("--save-state-every", type=int, default=0, help="Also save training state every N steps (0 disables)")
+    parser.add_argument(
+        "--save-every-minutes",
+        type=float,
+        default=30.0,
+        help="Save training state every N minutes of wall time (needs --data-dir; 0 disables)",
+    )
+    parser.add_argument("--keep-last", type=_keep_last_arg, default=2, help="Rotating training states to keep (milestones are kept as well)")
+    parser.add_argument("--milestone-every", type=int, default=0, help="Keep a permanent milestone state every N steps (0 disables)")
+    parser.add_argument(
+        "--allow-resume-mismatch",
+        action="store_true",
+        help="Resume even if preset/optimizer/shape/schedule/length/weight-decay/seed/architecture arguments "
+        "differ from the saved run (a changed learning rate never needs this: it is applied and logged)",
+    )
+    parser.add_argument(
+        "--allow-incomplete-data",
+        action="store_true",
+        help="Train on a --data-dir whose manifest says the prep did not finish (\"complete\": false)",
+    )
+    parser.add_argument(
+        "--verify-data",
+        choices=("cached", "full"),
+        default="cached",
+        help="How --data-dir shards are checked at launch. cached (default): trust a shard whose SHA-256 was "
+        "verified before and whose size, mtime and inode are unchanged (sidecar .verified_sha256.json). full: "
+        "hash every shard and refresh the sidecar. An in-place edit preserving size and mtime defeats cached.",
+    )
+    parser.add_argument("--metrics-jsonl", type=Path, default=None, help="Live metrics log (default: <out>/metrics.jsonl)")
+    parser.add_argument(
+        "--sync-optimizer-timing",
+        action="store_true",
+        help="Bracket optimizer step timers with torch.cuda.synchronize (accurate timers, slightly slower)",
+    )
+    parser.add_argument(
+        "--state-path",
+        type=Path,
+        default=None,
+        help="Path of the newest-state pointer (default: <out>/training_state.pt); runs/ and latest.json are "
+        "kept in the same directory",
+    )
+    parser.add_argument("--skip-samples", action="store_true", help="Skip post-training sample text generation")
+    parser.add_argument("--coordinator", type=str, default=None, help="Optional SparseLoCo coordinator URL")
+    parser.add_argument("--worker-id", type=str, default="main-5070ti")
+    parser.add_argument("--sync-every", type=int, default=100)
+    parser.add_argument("--sparse-density", type=float, default=0.05)
+    parser.add_argument("--out", type=Path, default=ROOT / "orrery" / "hf_release")
+    parser.add_argument("--release-name", type=str, default=None, help="Optional release folder name under --out")
+    return parser
+
+
+# OrreryConfig fields that do not change what the model computes (placement only).
+_CONFIG_PLACEMENT_FIELDS = frozenset({"engram_device"})
+
+
+def computation_config(cfg: OrreryConfig) -> dict[str, Any]:
+    """Every ``OrreryConfig`` constructor field that affects the computation, as plain JSON values.
+
+    Part of ``run_config`` so a resume refuses a changed ``rope_theta``, ``rms_norm_eps``, softcap, MoE or MTP setting
+    (most of them keep every tensor shape, so the state would load without complaint). ``__recorded__`` marks a
+    state that has the record at all (see ``_check_resume``).
+    """
+    out: dict[str, Any] = {"__recorded__": True}
+    for name in inspect.signature(OrreryConfig.__init__).parameters:
+        if name in ("self", "kwargs") or name in _CONFIG_PLACEMENT_FIELDS:
+            continue
+        value = getattr(cfg, name, None)
+        out[name] = list(value) if isinstance(value, (list, tuple)) else value
+    return out
+
+
+def _validate_run_args(args: argparse.Namespace) -> None:
+    """Refuse nonsensical counts and paths before anything is built or allocated."""
+    problems: list[str] = []
+
+    def at_least(flag: str, value: Any, minimum: float) -> None:
+        if value is not None and value < minimum:
+            problems.append(f"{flag} must be >= {minimum:g}, got {value}")
+
+    at_least("--seq-len", args.seq_len, 1)
+    at_least("--batch-size", args.batch_size, 1)
+    at_least("--grad-accum", args.grad_accum, 1)
+    at_least("--steps", args.steps, 1)
+    at_least("--total-tokens", args.total_tokens, 1)
+    at_least("--num-recursions", args.num_recursions, 1)
+    at_least("--val-batches", args.val_batches, 1)
+    at_least("--val-tokens", args.val_tokens, 1)
+    at_least("--world-size", args.world_size, 1)
+    at_least("--sync-every", args.sync_every, 1)
+    at_least("--vocab-size", args.vocab_size, 1)
+    at_least("--eval-every", args.eval_every, 0)
+    at_least("--eval-every-seconds", args.eval_every_seconds, 0)
+    at_least("--log-every", args.log_every, 0)
+    at_least("--warmup", args.warmup, 0)
+    at_least("--mtp-steps", args.mtp_steps, 0)
+    at_least("--save-state-every", args.save_state_every, 0)
+    at_least("--milestone-every", args.milestone_every, 0)
+    at_least("--prelude-layers", args.prelude_layers, 0)
+    at_least("--trunk-layers", args.trunk_layers, 0)
+    at_least("--coda-layers", args.coda_layers, 0)
+    if args.max_seconds is not None and not args.max_seconds > 0:
+        problems.append(f"--max-seconds must be > 0, got {args.max_seconds}")
+    if not 0 <= args.worker_rank < max(1, args.world_size):
+        problems.append(f"--worker-rank must satisfy 0 <= rank < --world-size, got {args.worker_rank} of {args.world_size}")
+    if args.release_name:
+        name_path = Path(args.release_name)
+        if name_path.is_absolute() or name_path.anchor or name_path.drive or ".." in name_path.parts:
+            problems.append(
+                f"--release-name {args.release_name!r} must be a relative name under --out (no absolute path, no '..')"
+            )
+        else:
+            out_real = os.path.normcase(os.path.realpath(args.out))
+            rel_real = os.path.normcase(os.path.realpath(Path(args.out) / name_path))
+            try:
+                outside = os.path.commonpath([out_real, rel_real]) != out_real
+            except ValueError:  # different drives
+                outside = True
+            if outside:
+                problems.append(f"--release-name {args.release_name!r} resolves outside --out ({out_real})")
+            elif rel_real == out_real:
+                problems.append(f"--release-name {args.release_name!r} resolves to --out itself; name a directory under it")
+            else:
+                runs_real = os.path.normcase(os.path.join(out_real, RUNS_DIRNAME))
+                if os.path.commonpath([rel_real, runs_real]) == runs_real:
+                    problems.append(
+                        f"--release-name {args.release_name!r} is inside {RUNS_DIRNAME}/, which holds training states"
+                    )
+    if problems:
+        raise ValueError("Invalid arguments: " + "; ".join(problems))
+
+
+_ABS_PATH_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|/)")
+
+
+def publishable_metrics(value: Any) -> Any:
+    """A copy of ``value`` safe to publish: every string that is an absolute local path is cut to its last component."""
+    if isinstance(value, dict):
+        return {k: publishable_metrics(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [publishable_metrics(v) for v in value]
+    if isinstance(value, str) and len(value) > 1 and _ABS_PATH_RE.match(value):
+        return value.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    return value
+
+
+def _timed_eval(model: OrreryForCausalLM, val_batches: list[torch.Tensor], device: torch.device) -> tuple[dict[str, Any], float]:
+    """Run ``evaluate_val`` and return ``(result, seconds)``.
+
+    On CUDA the device is synchronised before the timer starts, so optimizer kernels still queued from the step
+    that triggered this eval are not charged to ``eval_seconds_total`` (which is subtracted from training time).
+    """
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    t_start = time.perf_counter()
+    result = evaluate_val(model, val_batches, device)
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    return result, time.perf_counter() - t_start
+
+
+def _check_release_dir_free(release_dir: Path, run_id: str | None, parent_run_id: str | None = None) -> None:
+    """Refuse to write a release over one that another run produced (only reachable with an explicit --release-name).
+
+    A release written by this run's direct parent (the run this one resumes) is the same lineage and may be replaced.
+    """
+    metrics_file = release_dir / "training_metrics.json"
+    if not metrics_file.is_file():
+        return
+    try:
+        existing = json.loads(metrics_file.read_text(encoding="utf-8")).get("run_id")
+    except (OSError, ValueError):
+        existing = "unreadable"
+    # A release with no run_id (written before run ids existed) is never this run's own: it is a clash.
+    if existing is None or (existing != run_id and not (parent_run_id is not None and existing == parent_run_id)):
+        raise ValueError(
+            f"Release directory {release_dir} already holds the release of another run"
+            f"{' (an older release that records no run_id)' if existing is None else ''} (run_id {existing!r}); "
+            f"this is run {run_id!r}. Choose a different --release-name, or omit it for a per-run directory."
+        )
+
+
+def verify_data_manifest(
+    data_dir: Path, tok_dir: Path | None, args: argparse.Namespace, say: Callable[[str], None] | None = None
+) -> dict[str, Any]:
+    """``verify_manifest`` for a training launch, honouring ``--verify-data``; prints hashed vs trusted counts.
+
+    ``full`` never reads or trusts the sidecar (``trust_cache=False``) but still rewrites it on success.
+    """
+    say = say or (lambda line: print(line, flush=True))
+    stats: dict[str, int] = {}
+    manifest = verify_manifest(
+        data_dir,
+        tokenizer_dir=tok_dir,
+        allow_incomplete=args.allow_incomplete_data,
+        use_cache=True,
+        trust_cache=args.verify_data != "full",
+        cache_stats=stats,
+    )
+    say(f"Data verification ({args.verify_data}): {stats['hashed']} hashed, {stats['trusted']} trusted from cache")
+    return manifest
+
+
+def main(argv: list[str] | None = None) -> dict[str, Any]:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    _validate_run_args(args)
+    _refuse_overrides_with_resume(args)
+    device = resolve_training_device(args.device)
+    if not args.build_tokenizer_only:
+        validate_device_options(args, device)
+
+    if (args.resume_state is not None or args.save_state_every > 0 or args.milestone_every > 0) and args.data_dir is None:
+        raise ValueError(
+            "--resume-state, --save-state-every, and --milestone-every require --data-dir (with manifest.json) for exact reproducible resume."
+        )
+
+    # Run length: --steps, or --total-tokens (which also keys the LR schedule on tokens seen).
+    tokens_per_step = args.batch_size * args.seq_len * args.grad_accum
+    explicit_steps = args.steps
+    token_keyed = args.total_tokens is not None
+    if token_keyed:
+        if args.total_tokens < tokens_per_step:
+            raise ValueError(
+                f"--total-tokens ({args.total_tokens:,}) is less than one optimizer step ({tokens_per_step:,} tokens)."
+            )
+        token_steps = math.ceil(args.total_tokens / tokens_per_step)
+        args.steps = token_steps if explicit_steps is None else min(explicit_steps, token_steps)
+    elif args.steps is None:
+        args.steps = 600
+    # Run length as planned from this invocation's arguments alone (before a resume derives the end step
+    # from the tokens still to come). It is the same for every resume with the same arguments.
+    planned_steps = args.steps
+
+    # Training-state saves need the shard manifest; the streaming fallback cannot be resumed exactly.
+    can_save_state = args.data_dir is not None
+    save_every_s = max(0.0, float(args.save_every_minutes) * 60.0)
+    saving_enabled = can_save_state and (args.save_state_every > 0 or save_every_s > 0 or args.milestone_every > 0)
+    if not can_save_state and save_every_s > 0:
+        print(
+            "NOTE: no --data-dir, so no training state is saved (--save-every-minutes needs pretokenized shards).",
+            flush=True,
+        )
+
+    # Which trajectory this is, decided before anything is built or written.
+    state_path = args.state_path if args.state_path is not None else (args.out / "training_state.pt")
+    resume_file: Path | None = None
+    if args.resume_state is not None:
+        # A file, a run directory or 'latest'; a missing target fails here.
+        resume_file = resolve_resume_target(args.resume_state, state_path)
+    elif can_save_state and not args.new_run and not args.build_tokenizer_only:
+        present = existing_state_artifacts(state_path)
+        if present:
+            shown = ", ".join(present[:6]) + (f", ... ({len(present)} entries)" if len(present) > 6 else "")
+            raise ValueError(
+                f"Refusing to start a new run in {state_path.parent}: it already holds training states ({shown}). "
+                f"Continue one with --resume-state (a state file, a run directory under runs/, or 'latest'), pass "
+                f"--new-run to start another run next to them (nothing existing is changed), or use a new --out."
+            )
+
+    torch.manual_seed(args.seed)
+    if device.type == "cuda":
+        torch.cuda.manual_seed_all(args.seed)
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+
+    tok_dir = _resolve_tokenizer_dir(args)
+    # A legacy tokenizer is refused for a new run only; a run continued from a checkpoint keeps its own.
+    continuing = args.resume is not None or args.resume_state is not None
+    tokenizer = build_or_load_tokenizer(
+        tok_dir,
+        args.dataset,
+        args.dataset_config,
+        vocab_size=args.vocab_size,
+        sample_bytes=args.tokenizer_sample_bytes,
+        sample_prob=args.tokenizer_sample_prob,
+        seed=args.seed,
+        dataset_revision=args.dataset_revision,
+        data_files=args.data_files,
+        allow_legacy=args.allow_legacy_tokenizer or continuing or args.build_tokenizer_only,
+    )
+    if args.build_tokenizer_only:
+        build_record = load_tokenizer_build_record(tok_dir) or {}
+        summary = {
+            "tokenizer_dir": str(tok_dir),
+            "vocab_size": len(tokenizer),
+            "sample_layout": build_record.get("sample_layout"),
+            "docs_consumed": build_record.get("docs_consumed"),
+            "row_groups": len(build_record["row_groups"]) if isinstance(build_record.get("row_groups"), list) else None,
+            "bytes_kept": build_record.get("bytes_kept"),
+            "dataset_revision": build_record.get("dataset_revision"),
+        }
+        print(f"Tokenizer ready (--build-tokenizer-only): {json.dumps(summary)}", flush=True)
+        return summary
+    if args.data_files is not None and args.data_dir is None:
+        raise ValueError(
+            "--data-files only feeds the tokenizer build. Prepare shards from the same files "
+            "(data_pipeline.py --data-files ...) and train with --data-dir."
+        )
+
+    manifest_info: dict[str, Any] | None = None
+    manifest_path: Path | None = None
+    if args.data_dir is not None:
+        manifest_path = args.data_dir / "manifest.json"
+        manifest_info = verify_data_manifest(args.data_dir, tok_dir, args)
+
+    if args.resume is not None:
+        model = OrreryForCausalLM.from_pretrained(args.resume)
+        cfg = model.config
+        if args.engram_mode == "off" and model.model.engram is not None:
+            raise ValueError("Cannot pass --engram-mode off when loading a checkpoint that has an Engram module.")
+        engram_mode = resolve_engram_mode(
+            args.engram_mode,
+            args.engram_device if args.engram_mode is not None else getattr(cfg, "engram_device", args.engram_device),
+            preset_use_engram=bool(getattr(cfg, "use_engram", False)),
+        )
+    else:
+        engram_mode = resolve_engram_mode(
+            args.engram_mode,
+            args.engram_device,
+            preset_use_engram=bool(PRESETS[args.preset].get("use_engram", True)),
+        )
+        cfg = _build_config_from_args(args, tokenizer, engram_mode)
+        model = OrreryForCausalLM(cfg)
+        print(
+            f"Model shape overrides: {_shape_override_summary(args)} | hidden_size={cfg.hidden_size}, "
+            f"intermediate_size={cfg.intermediate_size}, heads={cfg.num_attention_heads}/{cfg.num_key_value_heads} (q/kv), "
+            f"head_dim={cfg.head_dim}, residual_init={cfg.residual_init}, attn_output_gate={cfg.attn_output_gate}, "
+            f"kv_short_conv={cfg.kv_short_conv}, embed_norm={cfg.embed_norm} | "
+            f"{model.parameter_summary()['total_params']:,} params",
+            flush=True,
+        )
+
+    # Freeze & mark inactive sibling experts BEFORE GPU transfer so they NEVER allocate VRAM!
+    if args.train_expert is not None:
+        model.freeze_for_expert(args.train_expert, train_router=False, offload_inactive_experts=True)
+        print(
+            f"FlexOlmo mode active: training ONLY expert {args.train_expert} "
+            f"(inactive sibling experts parked on CPU RAM)",
+            flush=True,
+        )
+
+    if device.type == "privateuseone":
+        model.float()
+    # Keep CPU Engram tables and inactive sibling experts in host RAM during transfer.
+    model = place_model_on_device(model, device, engram_mode)
+    if device.type == "privateuseone" and model.model.engram is not None:
+        cfg.engram_device = engram_mode  # Portable placement preference, independent of the local adapter index.
+
+    if args.grad_checkpoint:
+        if hasattr(model, "activation_checkpointing_enable"):
+            model.activation_checkpointing_enable()
+        else:
+            model.gradient_checkpointing_enable()
+
+    fp8_converted = 0
+    if args.fp8 and device.type == "cuda":
+        fp8_converted = maybe_enable_fp8(model)
+    fp8_active = fp8_converted > 0
+    if args.fp8:
+        print(f"TorchAO FP8 active: {fp8_active} ({fp8_converted} modules converted)", flush=True)
+
+    n_attn = set_attention_backend(model, args.attn_backend)
+    print(f"SDPA backend: {args.attn_backend} ({n_attn} attention modules)", flush=True)
+
+    if args.compile and device.type == "cuda":
+        # Compile individual transformer blocks cleanly so CPU-offloaded Engram stays graph-break-free
+        for grp in (model.model.prelude, model.model.trunk, model.model.coda):
+            for i in range(len(grp)):
+                grp[i] = torch.compile(grp[i])
+        print("torch.compile enabled on GPU blocks", flush=True)
+
+    p_summary = model.parameter_summary()
+    print(f"Device: {device} ({training_device_name(device)})")
+    print(f"Orrery ({args.preset}) | opt={args.optimizer} | engram={engram_mode} | params: {json.dumps(p_summary)}", flush=True)
+
+    if args.optimizer == "muon":
+        optimizer: Any = HybridMuonAdamW.from_model(
+            model,
+            adam_lr=args.adam_lr,
+            muon_lr=args.muon_lr,
+            weight_decay=args.weight_decay,
+            engram_lr=args.engram_lr,
+            batched_ns=not args.no_batched_ns,
+            compile_ns=args.compile_ns,
+        )
+    else:
+        optimizer = build_fused_adamw_with_sparse_engram(
+            model,
+            lr=args.adam_lr,
+            weight_decay=args.weight_decay,
+            engram_lr=args.engram_lr,
+        )
+
+    if args.sync_optimizer_timing:
+        optimizer.sync_timing = True
+
+    clip_params = core_parameters(model)
+    base_lrs = [g["lr"] for g in optimizer.param_groups]
+    # Per-group decay as built from this run's arguments (embeddings, norms and the Engram table stay at 0.0).
+    # Restoring an optimizer state reinstates the saved values, so these are re-applied after a resume.
+    base_wds = [g["weight_decay"] for g in optimizer.param_groups]
+
+    worker = None
+    if args.coordinator:
+        worker = SparseLoCoWorker(args.coordinator, args.worker_id, density=args.sparse_density)
+        v = worker.pull(model)
+        if engram_mode == "cpu" and unwrap_model(model).model.engram is not None:
+            unwrap_model(model).model.engram.place_table_on_cpu()
+        print(f"Connected to SparseLoCo coordinator at {args.coordinator} (version {v})", flush=True)
+
+    shard_loader: PinnedShardLoader | None = None
+    packer: PackedTokenStream | None = None
+    if args.data_dir is not None:
+        assert manifest_info is not None and manifest_path is not None
+        # One train.bin (manifest format 1) or numbered train_NNN.bin shards (format 2), read as one stream.
+        train_infos = manifest_train_shards(manifest_info)
+        val_bin = args.data_dir / manifest_info["shards"]["val"]["filename"]
+        shard_loader = PinnedShardLoader(
+            [args.data_dir / info["filename"] for info in train_infos],
+            seq_len=args.seq_len,
+            batch_size=args.batch_size,
+            worker_rank=args.worker_rank,
+            world_size=args.world_size,
+            pin_memory=(device.type == "cuda"),
+            allow_epochs=args.allow_epochs,
+            epoch_seed=args.seed,
+            known_sha256=[info["sha256"] for info in train_infos],  # the manifest's digests: verified this launch, or trusted from the verified-hash cache
+        )
+        if args.val_batches is not None:
+            val_batches = load_val_batches(
+                val_bin,
+                seq_len=args.seq_len,
+                batch_size=args.batch_size,
+                max_batches=args.val_batches,
+            )
+        else:
+            val_batches = load_val_tokens(
+                val_bin,
+                seq_len=args.seq_len,
+                batch_size=args.batch_size,
+                val_tokens=args.val_tokens,
+            )
+        val_slice_tokens = sum(int(b.numel()) for b in val_batches)
+        if args.val_batches is None and val_slice_tokens < (args.val_tokens // args.seq_len) * args.seq_len:
+            print(
+                f"NOTE: val.bin holds fewer than --val-tokens={args.val_tokens:,}; validating on {val_slice_tokens:,} tokens.",
+                flush=True,
+            )
+        print(
+            f"Loaded pretokenized shards from {args.data_dir}: {len(train_infos)} train shard file(s), "
+            f"rank={args.worker_rank}/{args.world_size} ({shard_loader.shard_len:,} train tok), "
+            f"fixed val slice of {val_slice_tokens:,} tokens in {len(val_batches)} batches",
+            flush=True,
+        )
+    else:
+        from datasets import load_dataset
+
+        stream = load_dataset(
+            args.dataset, args.dataset_config, split="train", streaming=True, revision=args.dataset_revision
+        )
+        packer = PackedTokenStream(iter(stream), tokenizer)
+        n_stream_val = args.val_batches if args.val_batches is not None else 24
+        print(f"Building {n_stream_val} held-out validation batches (streaming fallback)...", flush=True)
+        val_batches = [
+            packer.next_batch(args.batch_size, args.seq_len, torch.device("cpu"))[0]
+            for _ in range(n_stream_val)
+        ]
+
+    start_step = 0
+    tokens_seen = 0
+    non_pad_tokens = 0
+    history: list[dict[str, Any]] = []
+    metrics_jsonl = args.metrics_jsonl if args.metrics_jsonl is not None else (args.out / "metrics.jsonl")
+    # Created only after every start-up check has passed (see below): until then nothing is written.
+    rotator: CheckpointRotator | None = None
+    run_parent: dict[str, Any] | None = None
+
+    if token_keyed:
+        schedule = make_lr_schedule(
+            args.schedule,
+            args.total_tokens,
+            args.warmup * tokens_per_step,
+            decay_frac=args.decay_frac,
+            min_lr_ratio=args.min_lr_ratio,
+            unit=tokens_per_step,
+        )
+    else:
+        schedule = make_lr_schedule(
+            args.schedule, args.steps, args.warmup, decay_frac=args.decay_frac, min_lr_ratio=args.min_lr_ratio
+        )
+
+    # Settings a resumed run must share with the run that wrote the state. The learning rates
+    # (RESUME_LR_KEYS) are the exception: a changed value is applied from the resume point and logged.
+    run_config: dict[str, Any] = {
+        "preset": args.preset,
+        "optimizer": args.optimizer,
+        "adam_lr": args.adam_lr,
+        "muon_lr": args.muon_lr if args.optimizer == "muon" else None,
+        "engram_lr": args.engram_lr,
+        "weight_decay": args.weight_decay,
+        "train_expert": args.train_expert,
+        "seed": args.seed,
+        "architecture": {
+            "vocab_size": cfg.vocab_size,
+            "hidden_size": cfg.hidden_size,
+            "intermediate_size": cfg.intermediate_size,
+            "num_attention_heads": cfg.num_attention_heads,
+            "num_key_value_heads": cfg.num_key_value_heads,
+            "residual_init": cfg.residual_init,
+            "attn_output_gate": cfg.attn_output_gate,
+            "kv_short_conv": int(cfg.kv_short_conv),
+            "embed_norm": bool(cfg.embed_norm),
+            "num_prelude_layers": cfg.num_prelude_layers,
+            "num_trunk_layers": cfg.num_trunk_layers,
+            "num_coda_layers": cfg.num_coda_layers,
+            "num_recursions": cfg.num_recursions,
+            "prelude_layer_types": list(cfg.prelude_layer_types),
+            "trunk_layer_types": list(cfg.trunk_layer_types),
+            "coda_layer_types": list(cfg.coda_layer_types),
+            "num_experts": cfg.num_experts,
+            "use_engram": bool(cfg.use_engram),
+            "logit_softcap": float(cfg.logit_softcap),
+        },
+        # FP8 changes the matmul arithmetic: what was asked for, what actually happened, and how many modules.
+        "fp8": {
+            "requested": bool(args.fp8),
+            "active": bool(fp8_active),
+            "converted_modules": int(fp8_converted),
+        },
+        "model_config": computation_config(cfg),
+        "engram_mode": engram_mode,
+        "seq_len": args.seq_len,
+        "batch_size": args.batch_size,
+        "grad_accum": args.grad_accum,
+        "seq_warmup_frac": args.seq_warmup_frac,
+        "schedule": args.schedule,
+        # The configured --steps. A --total-tokens run without --steps has none: its length is derived from
+        # total_tokens and the batch settings, which are compared on their own.
+        "steps": explicit_steps if token_keyed else args.steps,
+        # Derived: the step this invocation trains to. Informational; never compared on resume.
+        "end_step": args.steps,
+        "total_tokens": args.total_tokens,
+        "warmup": args.warmup,
+        "decay_frac": args.decay_frac,
+        "min_lr_ratio": schedule.min_lr_ratio,
+        # The warmup length in tokens as first planned (a token-keyed run): a resume with another batch geometry
+        # keeps it. Informational for the comparison (see _check_resume), which does not compare it.
+        "warmup_tokens": args.warmup * tokens_per_step if token_keyed else None,
+        # SHA-256 over the tokenizer sidecars (special tokens, build record, tokenizer config).
+        "tokenizer_sidecars_sha256": compute_tokenizer_sidecars_sha256(tok_dir),
+        "mtp_steps": args.mtp_steps,
+        "worker_rank": args.worker_rank,
+        "world_size": args.world_size,
+    }
+
+    log_failures = {"count": 0, "last_warned": float("-inf")}
+    # run_id of this trajectory, set once the start-up checks have passed; stamped on every log record.
+    log_context: dict[str, Any] = {"run_id": None}
+
+    def _log_event(event: str, **fields: Any) -> None:
+        """Append one record to metrics.jsonl. Never raises: a failed write is counted and reported at most
+        once a minute, so a full disk or a locked log file cannot stop training or hide another error.
+        The report itself is best effort: if stdout is closed or broken too, it is dropped."""
+        try:
+            append_jsonl(
+                metrics_jsonl,
+                {
+                    "event": event,
+                    "time_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "run_id": log_context["run_id"],
+                    **fields,
+                },
+            )
+        except Exception as log_exc:  # noqa: BLE001 - logging must not take the run down
+            log_failures["count"] += 1
+            now = time.monotonic()
+            if now - log_failures["last_warned"] >= 60.0:
+                log_failures["last_warned"] = now
+                safe_print(
+                    f"WARNING: metrics log write to {metrics_jsonl} failed ({log_failures['count']} failed "
+                    f"write(s) so far, latest event {event!r}): {type(log_exc).__name__}: {log_exc}. "
+                    f"Training continues; these records are missing from the log."
+                )
+
+    resume_lr_changes: list[str] = []
+    saved_warmup: dict[str, Any] = {}
+
+    try:
+        if resume_file is not None:
+            assert manifest_path is not None
+
+            def _check_resume(extra: dict[str, Any]) -> None:
+                saved_cfg = dict(extra.get("run_config") or {})
+                legacy_steps = token_keyed and "end_step" not in saved_cfg
+                saved_cfg.pop("end_step", None)  # derived, see run_config
+                for legacy_key in ("preset", "optimizer", "engram_mode"):
+                    # States written before run_config existed carry these three at the top level.
+                    if legacy_key in extra:
+                        saved_cfg.setdefault(legacy_key, extra[legacy_key])
+                saved_arch = saved_cfg.get("architecture")
+                if isinstance(saved_arch, dict):
+                    # States written before the shape/init overrides existed lack these keys. Such a run had no
+                    # overrides: heads and kv heads came from its preset (recorded as run_config["preset"], or
+                    # at the top level in the oldest states) and the residual init was always 'scaled'. Fill
+                    # them in so a differing override is refused by name rather than skipped (or failing later
+                    # as a state_dict shape error). With an unknown preset only residual_init can be filled.
+                    saved_arch = dict(saved_arch)
+                    legacy_preset = PRESETS.get(saved_cfg.get("preset"))
+                    if legacy_preset is not None:
+                        for shape_key in ("num_attention_heads", "num_key_value_heads"):
+                            if shape_key not in saved_arch and shape_key in legacy_preset:
+                                saved_arch[shape_key] = legacy_preset[shape_key]
+                    saved_arch.setdefault("residual_init", "scaled")
+                    # States written before the E4 features existed had them all off.
+                    saved_arch.setdefault("attn_output_gate", False)
+                    saved_arch.setdefault("kv_short_conv", 0)
+                    saved_arch.setdefault("embed_norm", False)
+                    saved_cfg["architecture"] = saved_arch
+                # States written before FP8 status and the full model config were recorded cannot vouch for either.
+                # Fill the missing records with values that differ from any real run, so the comparison refuses
+                # them by name (unless --allow-resume-mismatch) instead of skipping the absent keys.
+                if not isinstance(saved_cfg.get("fp8"), dict):
+                    saved_cfg["fp8"] = {"requested": None, "active": None, "converted_modules": None}
+                if not isinstance(saved_cfg.get("model_config"), dict):
+                    saved_cfg["model_config"] = {"__recorded__": False}
+                # States written before the tokenizer sidecars were hashed cannot vouch for them either.
+                saved_cfg.setdefault("tokenizer_sidecars_sha256", "<not recorded>")
+                # The warmup budget of a token-keyed run is anchored to the run that wrote the state, not
+                # recomputed from this run's batch geometry. States without the record derive it from their own.
+                saved_tokens_per_step = None
+                if all(isinstance(saved_cfg.get(k), int) for k in ("batch_size", "seq_len", "grad_accum")):
+                    saved_tokens_per_step = saved_cfg["batch_size"] * saved_cfg["seq_len"] * saved_cfg["grad_accum"]
+                anchor = saved_cfg.pop("warmup_tokens", None)
+                if anchor is None and saved_cfg.get("total_tokens") is not None and saved_tokens_per_step is not None:
+                    if isinstance(saved_cfg.get("warmup"), int):
+                        anchor = saved_cfg["warmup"] * saved_tokens_per_step
+                saved_warmup.update(tokens=anchor, steps=saved_cfg.get("warmup"))
+                for lr_key in RESUME_LR_KEYS:
+                    if lr_key in saved_cfg and saved_cfg[lr_key] != run_config[lr_key]:
+                        resume_lr_changes.append(f"{lr_key}: saved={saved_cfg[lr_key]!r}, now={run_config[lr_key]!r}")
+                    saved_cfg.pop(lr_key, None)
+                current_cfg = {k: v for k, v in run_config.items() if k not in ("end_step", "warmup_tokens")}
+                if legacy_steps:
+                    # States written before ``end_step`` existed recorded the run length their arguments
+                    # derived (min(--steps, tokens-derived)) as ``steps``: compare like with like.
+                    current_cfg["steps"] = planned_steps
+                diffs = validate_resume_config(
+                    saved_cfg,
+                    current_cfg,
+                    allow_mismatch=args.allow_resume_mismatch,
+                )
+                if diffs:
+                    print(f"WARNING: resuming with changed arguments (--allow-resume-mismatch): {diffs}", flush=True)
+
+            resumed = load_training_state(
+                resume_file,
+                model=model,
+                optimizer=optimizer,
+                loader=shard_loader,
+                tokenizer_dir=tok_dir,
+                manifest_path=manifest_path,
+                restore_rng=True,
+                validate_extra=_check_resume,
+                trust_legacy_pickle=args.trust_legacy_state_pickle,
+            )
+            if engram_mode == "cpu" and unwrap_model(model).model.engram is not None:
+                if unwrap_model(model).model.engram.table.weight.device.type != "cpu":
+                    unwrap_model(model).model.engram.place_table_on_cpu()
+            start_step = int(resumed["step"])
+            tokens_seen = int(resumed["tokens_seen"])
+            if token_keyed:
+                # Derive the ending step from remaining tokens so resuming with a different
+                # batch_size/seq_len/grad_accum still trains to --total-tokens accurately.
+                remaining_tokens = max(0, args.total_tokens - tokens_seen)
+                target_steps = start_step + math.ceil(remaining_tokens / tokens_per_step)
+                args.steps = target_steps if explicit_steps is None else min(explicit_steps, target_steps)
+                run_config["end_step"] = args.steps
+            extra = resumed.get("extra") or {}
+            non_pad_tokens = int(extra.get("non_pad_tokens", tokens_seen))
+            if token_keyed:
+                anchored = saved_warmup.get("tokens")
+                if (
+                    isinstance(anchored, int)
+                    and saved_warmup.get("steps") == args.warmup  # an explicitly changed --warmup applies
+                    and anchored != args.warmup * tokens_per_step
+                ):
+                    print(
+                        f"NOTE: the batch geometry changed on resume; the warmup stays at its original "
+                        f"{anchored:,} tokens (this geometry alone would make it {args.warmup * tokens_per_step:,}).",
+                        flush=True,
+                    )
+                    schedule = make_lr_schedule(
+                        args.schedule,
+                        args.total_tokens,
+                        anchored,
+                        decay_frac=args.decay_frac,
+                        min_lr_ratio=args.min_lr_ratio,
+                        unit=tokens_per_step,
+                    )
+                    run_config["warmup_tokens"] = anchored
+                elif isinstance(anchored, int) and saved_warmup.get("steps") == args.warmup:
+                    run_config["warmup_tokens"] = anchored
+            # Weight decay: the command line wins, like the learning rates. The restored optimizer state carries
+            # the saved decay, so apply this run's per-group values (recorded in run_config["weight_decay"]).
+            for g, bwd in zip(optimizer.param_groups, base_wds):
+                g["weight_decay"] = bwd
+            # Learning rates: the command line wins. ``base_lrs`` stays as built from this run's
+            # arguments (the per-step loop sets every group's lr from it), and a difference from the
+            # saved run is reported rather than silently replaced by the saved values.
+            saved_base_lrs = extra.get("base_lrs")
+            if (
+                not resume_lr_changes
+                and isinstance(saved_base_lrs, list)
+                and len(saved_base_lrs) == len(base_lrs)
+                and [float(v) for v in saved_base_lrs] != [float(v) for v in base_lrs]
+            ):
+                # States written before the learning rates were part of run_config.
+                resume_lr_changes.append(
+                    f"base_lrs: saved={[float(v) for v in saved_base_lrs]}, now={[float(v) for v in base_lrs]}"
+                )
+            if resume_lr_changes:
+                print(
+                    f"WARNING: learning rate changed on resume; the command-line values apply from step "
+                    f"{start_step + 1} on (the saved ones are not used): {resume_lr_changes}",
+                    flush=True,
+                )
+            if isinstance(extra.get("history"), list):
+                history = list(extra["history"])
+            # The state this run continues from. Its run id is read from the state itself (None for a
+            # state of the older flat layout), never inferred from a path or a step number.
+            # The plain training_state.pt is a pointer the next save re-points, so the real file is recorded.
+            run_parent = {
+                "run_id": extra.get("run_id"),
+                "step": start_step,
+                **resume_parent_file(resume_file, state_path, extra.get("run_id")),
+            }
+            print(
+                f"Resumed exact training state from {resume_file} (run {run_parent['run_id'] or 'unknown: flat layout'}): "
+                f"step={start_step}, tokens_seen={tokens_seen:,}",
+                flush=True,
+            )
+
+        # Fail before training, not hours in: a fixed-length run must fit in the unread data.
+        if shard_loader is not None and not args.allow_epochs and args.max_seconds is None:
+            planned_tokens = max(0, args.steps - start_step) * tokens_per_step
+            unread_tokens = shard_loader.shard_len - shard_loader.cursor
+            if planned_tokens > unread_tokens:
+                raise ValueError(
+                    f"This run needs {planned_tokens:,} more training tokens but only {unread_tokens:,} are unread "
+                    f"(worker slice of {shard_loader.shard_len:,} tokens, epoch {shard_loader.epoch}). "
+                    f"Prepare more shards, shorten the run, or pass --allow-epochs to train over the data again."
+                )
+
+        # Every start-up check has passed (tokenizer, manifest, resume settings, token budget): only now
+        # does this trajectory get its identity and write anything next to the states.
+        # The run id is decided here, before anything is written, so the release-clash check below knows it.
+        planned_run_id = new_run_id()
+        if args.release_name:
+            # Before begin_run(): a refused launch must not leave an orphan runs/<run_id>/run.json behind.
+            _check_release_dir_free(
+                args.out / args.release_name, planned_run_id, run_parent.get("run_id") if run_parent is not None else None
+            )
+        if can_save_state:
+            rotator = CheckpointRotator(
+                state_path,
+                run_id=planned_run_id,
+                keep_last=args.keep_last,
+                parent=run_parent,
+                run_meta={"argv": list(sys.argv[1:] if argv is None else argv), "run_config": run_config},
+            )
+            if saving_enabled:
+                rotator.begin_run()  # runs/<run_id>/run.json; a resume never reuses its parent's directory
+            log_context["run_id"] = rotator.run_id
+            print(
+                f"Run {rotator.run_id}: training states go to {rotator.run_dir}"
+                + ("" if saving_enabled else " (saving is disabled for this run)"),
+                flush=True,
+            )
+            if saving_enabled and run_parent is not None and resume_file is not None:
+                # Point training_state.pt/latest.json at the durable resumed state right away, so a crash
+                # before the first save cannot leave them on another trajectory (or self-referencing pointer).
+                rotator.point_latest_at(Path(run_parent["file"]), run_id=run_parent["run_id"], step=start_step)
+        else:
+            log_context["run_id"] = planned_run_id  # no state is saved without --data-dir; the log still names the run
+
+        # Where the release goes, decided (and checked) before training so a clash fails now, not hours in.
+        # The default name carries the run id: two trajectories sharing one --out never share a release.
+        if args.release_name:
+            rel_name = args.release_name
+        elif args.train_expert is not None:
+            rel_name = f"orrery-{args.preset}-expert{args.train_expert}-{log_context['run_id']}"
+        else:
+            rel_name = f"orrery-{args.preset}-{log_context['run_id']}"
+        release_dir = args.out / rel_name
+
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
+            torch.cuda.synchronize(device)
+
+        t_init_val0 = time.perf_counter()
+        init_val = evaluate_val(model, val_batches, device)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        init_val_s = time.perf_counter() - t_init_val0
+        print(f"Initial held-out val: {init_val} ({init_val_s:.2f}s)", flush=True)
+        if not history:
+            history.append(
+                {
+                    "step": start_step,
+                    "elapsed_seconds": 0.0,
+                    "wall_seconds": 0.0,
+                    "tokens": tokens_seen,
+                    "non_pad_tokens": non_pad_tokens,
+                    **init_val,
+                }
+            )
+        _log_event(
+            "run_start",
+            step=start_step,
+            tokens=tokens_seen,
+            resumed_from=str(resume_file) if resume_file is not None else None,
+            parent=run_parent,
+            run_config=run_config,
+            seed=args.seed,
+            epoch=shard_loader.epoch if shard_loader is not None else None,
+            **init_val,
+        )
+        if resume_lr_changes:
+            _log_event("resume_lr_change", step=start_step, changes=resume_lr_changes, base_lrs=base_lrs)
+
+        t0 = time.perf_counter()
+        eval_seconds_total = 0.0
+        last_eval_train_s = 0.0
+        last_eval_step = start_step
+        seq_warmup_steps = int(round(planned_steps * args.seq_warmup_frac))
+        model.train()
+
+        # Cold compile vs warm throughput tracking
+        first_step_s = 0.0
+        warm_start_idx = start_step + (1 if args.compile else 0)
+        warm_t0: float | None = None
+        warm_eval_s_at_start = 0.0
+        warm_tokens_at_start = tokens_seen
+        warm_steps = 0
+        steps_completed = start_step
+        last_train_loss: float | None = None
+        last_train_ce: float | None = None
+        stopped_by_clock = False
+
+        # Throughput counts this session only: a resumed run did not produce the earlier tokens.
+        session_start_tokens = tokens_seen
+        last_saved_step = -1
+        last_save_wall = time.perf_counter()
+        in_optimizer_step = False
+        # Last completed step boundary, for a consistent save if a step is cut short.
+        boundary_tokens = tokens_seen
+        boundary_non_pad = non_pad_tokens
+        boundary_loader_state = shard_loader.state_dict() if shard_loader is not None else None
+
+        def _save_state(reason: str, milestone: str | None = None) -> None:
+            """Save the state of the last completed step through the rotator (no-op without --data-dir)."""
+            nonlocal last_saved_step, last_save_wall
+            if rotator is None:
+                return
+            assert manifest_path is not None
+            if steps_completed == last_saved_step:
+                if milestone is None:
+                    return
+                try:
+                    rotator.mark_milestone(steps_completed, milestone)
+                    return
+                except OSError as ms_exc:
+                    # Bookkeeping only: the weights are fine, so write the state again instead of stopping.
+                    safe_print(
+                        f"WARNING: could not mark the saved state of step {steps_completed} as milestone "
+                        f"{milestone!r} ({type(ms_exc).__name__}: {ms_exc}); saving the state again."
+                    )
+            info = rotator.save(
+                step=steps_completed,
+                milestone=milestone,
+                model=model,
+                optimizer=optimizer,
+                tokens_seen=tokens_seen,
+                loader=shard_loader,
+                tokenizer_dir=tok_dir,
+                manifest_path=manifest_path,
+                extra={
+                    "non_pad_tokens": non_pad_tokens,
+                    "base_lrs": base_lrs,
+                    "history": history,
+                    "preset": args.preset,
+                    "optimizer": args.optimizer,
+                    "engram_mode": engram_mode,
+                    "run_config": run_config,
+                    "save_reason": reason,
+                },
+            )
+            last_saved_step = steps_completed
+            last_save_wall = time.perf_counter()
+            tag = f" [milestone {milestone}]" if milestone is not None else ""
+            safe_print(
+                f"  Saved training state at step {steps_completed} ({reason}){tag} -> {info['path']}"
+            )
+            save_fields: dict[str, Any] = {}
+            for problem in ("latest_error", "milestone_error"):
+                if problem in info:
+                    save_fields[problem] = info[problem]
+            _log_event(
+                "save",
+                step=steps_completed,
+                tokens=tokens_seen,
+                reason=reason,
+                milestone=milestone,
+                path=info["path"],
+                **save_fields,
+            )
+
+        try:
+            for step in range(start_step, args.steps):
+                if step == warm_start_idx and warm_t0 is None:
+                    if device.type == "cuda":
+                        torch.cuda.synchronize(device)
+                    warm_t0 = time.perf_counter()
+                    warm_eval_s_at_start = eval_seconds_total
+                    warm_tokens_at_start = tokens_seen
+
+                step_t0 = time.perf_counter() if step == start_step else 0.0
+
+                sched_pos = tokens_seen if token_keyed else step
+                # First step of the WSD decay phase: keep the flat-LR state as a permanent milestone
+                # (the branching point for growth / expert training).
+                if (
+                    saving_enabled
+                    and steps_completed > 0
+                    and schedule.in_decay(sched_pos)
+                    and not schedule.in_decay(sched_pos - schedule.unit)
+                ):
+                    _save_state("pre-decay", milestone="pre-decay")
+
+                mult = schedule(sched_pos)
+                for g, blr in zip(optimizer.param_groups, base_lrs):
+                    g["lr"] = blr * mult
+
+                if step < seq_warmup_steps and args.seq_len >= 256:
+                    cur_seq = args.seq_len // 2
+                    cur_bsz = args.batch_size * 2
+                else:
+                    cur_seq = args.seq_len
+                    cur_bsz = args.batch_size
+
+                if shard_loader is not None:
+                    shard_loader.set_shape(cur_bsz, cur_seq)
+
+                optimizer.zero_grad(set_to_none=True)
+                step_loss_t = torch.zeros((), device=device, dtype=torch.float32)
+                step_ce_t = torch.zeros((), device=device, dtype=torch.float32)
+                for _ in range(args.grad_accum):
+                    if shard_loader is not None:
+                        x, y = shard_loader.next_batch(device)
+                    else:
+                        assert packer is not None
+                        x, y = packer.next_batch(cur_bsz, cur_seq, device)
+                    n_tok = int(x.numel())
+                    tokens_seen += n_tok
+                    # Zero-padding packed token stream: 100% of tokens are non-padding
+                    non_pad_tokens += n_tok
+                    with training_autocast(device):
+                        out = model(input_ids=x, labels=y)
+                        loss = out.loss / args.grad_accum
+                    loss.backward()
+                    step_loss_t = step_loss_t + loss.detach().float()
+                    # Pure next-token CE, apart from any auxiliary terms folded into ``loss``.
+                    ce = getattr(out, "ce_loss", None)
+                    ce_t = ce if ce is not None else out.loss
+                    step_ce_t = step_ce_t + ce_t.detach().float() / args.grad_accum
+
+                # Clip first (on the device, no sync), then ONE device-to-host transfer per optimizer step
+                # (not per microbatch) that carries both the loss and the gradient norm. Neither a NaN loss
+                # nor a NaN/Inf gradient is ever applied or saved.
+                if clip_params:
+                    grad_norm_t = torch.nn.utils.clip_grad_norm_(clip_params, 1.0).detach().float().reshape(())
+                else:
+                    grad_norm_t = torch.zeros((), device=step_loss_t.device, dtype=torch.float32)
+                step_ce_value: float | None = None
+                if args.combine_step_stats:
+                    last_train_loss, grad_norm, step_ce_value = torch.stack([
+                        step_loss_t.reshape(()), grad_norm_t.to(step_loss_t.device), step_ce_t.reshape(()),
+                    ]).cpu().tolist()
+                else:
+                    last_train_loss, grad_norm = torch.stack([step_loss_t.reshape(()), grad_norm_t.to(step_loss_t.device)]).cpu().tolist()
+                last_saved_txt = last_saved_step if last_saved_step >= 0 else "none"
+                if not math.isfinite(last_train_loss):
+                    raise NonFiniteStateError(
+                        f"Non-finite training loss ({last_train_loss}) at step {step + 1}; aborting before the "
+                        f"optimizer step. The last saved state (step {last_saved_txt}"
+                        f" of this session) was left untouched."
+                    )
+                if not math.isfinite(grad_norm):
+                    raise NonFiniteStateError(
+                        f"Non-finite gradient norm ({grad_norm}) at step {step + 1}; aborting before the "
+                        f"optimizer step. The last saved state (step {last_saved_txt}"
+                        f" of this session) was left untouched."
+                    )
+                if engram_mode == "cpu" and not engram_cpu_grads_finite(model):
+                    # The CPU-resident Engram table is outside ``clip_params``, so the norm above misses it.
+                    raise NonFiniteStateError(
+                        f"Non-finite Engram table gradient (CPU) at step {step + 1}; aborting before the "
+                        f"optimizer step. The last saved state (step {last_saved_txt}"
+                        f" of this session) was left untouched."
+                    )
+                in_optimizer_step = True
+                optimizer.step()
+                # The new weights, step number, counters and loader cursor become the step boundary together. The
+                # state stays checkpoint-ineligible (still "inside the optimizer step") until all of them are
+                # published, so an interrupt in between saves nothing rather than new weights under the old label.
+                new_loader_state = shard_loader.state_dict() if shard_loader is not None else None
+                steps_completed = step + 1
+                boundary_tokens = tokens_seen
+                boundary_non_pad = non_pad_tokens
+                if shard_loader is not None:
+                    boundary_loader_state = new_loader_state
+                in_optimizer_step = False
+                if step == start_step:
+                    if device.type == "cuda" and args.compile:
+                        torch.cuda.synchronize(device)
+                    first_step_s = time.perf_counter() - step_t0
+                if step >= warm_start_idx:
+                    warm_steps += 1
+
+                if worker is not None and steps_completed % args.sync_every == 0:
+                    sync_rec = worker.push_and_pull(model, local_steps=args.sync_every)
+                    if engram_mode == "cpu" and unwrap_model(model).model.engram is not None:
+                        unwrap_model(model).model.engram.place_table_on_cpu()
+                    print(f"  [SparseLoCo] {sync_rec}", flush=True)
+
+                wall_now = time.perf_counter() - t0
+                train_now = max(0.0, wall_now - eval_seconds_total)
+                hit_clock_cap = args.max_seconds is not None and train_now >= args.max_seconds
+                is_last = (steps_completed == args.steps) or hit_clock_cap
+
+                need_log = (steps_completed % max(1, args.log_every) == 0) or (step == start_step) or is_last
+                need_step_eval = (args.eval_every > 0 and steps_completed % args.eval_every == 0)
+                need_time_eval = (
+                    args.eval_every_seconds is not None
+                    and args.eval_every_seconds > 0
+                    and (train_now - last_eval_train_s) >= args.eval_every_seconds
+                )
+                need_eval = need_step_eval or need_time_eval or is_last
+
+                if need_log or need_eval:
+                    last_train_ce = step_ce_value if step_ce_value is not None else float(step_ce_t.item())
+
+                if need_log:
+                    session_tps = (tokens_seen - session_start_tokens) / max(train_now, 1e-6)
+                    epoch_now = shard_loader.epoch if shard_loader is not None else 0
+                    print(
+                        f"step {steps_completed:5d}/{args.steps} | seq={cur_seq} | loss={last_train_loss:.4f} | "
+                        f"ce={last_train_ce:.4f} | lr_mult={mult:.4f} | ep={epoch_now} | "
+                        f"tok={tokens_seen:,} | {session_tps:,.0f} tok/s | {train_now:.1f}s",
+                        flush=True,
+                    )
+                    _log_event(
+                        "train",
+                        step=steps_completed,
+                        loss=round(last_train_loss, 6),
+                        ce_loss=round(last_train_ce, 6),
+                        lr_mult=round(mult, 6),
+                        tokens=tokens_seen,
+                        session_tokens=tokens_seen - session_start_tokens,
+                        tokens_per_sec=round(session_tps, 1),
+                        train_seconds=round(train_now, 2),
+                        epoch=epoch_now,
+                        seq_len=cur_seq,
+                    )
+
+                if need_eval:
+                    val_res, ev_seconds = _timed_eval(model, val_batches, device)
+                    eval_seconds_total += ev_seconds
+                    last_eval_train_s = train_now
+                    last_eval_step = steps_completed
+                    wall_after_ev = time.perf_counter() - t0
+                    history.append(
+                        {
+                            "step": steps_completed,
+                            "elapsed_seconds": round(train_now, 2),
+                            "wall_seconds": round(wall_after_ev, 2),
+                            "tokens": tokens_seen,
+                            "non_pad_tokens": non_pad_tokens,
+                            "train_loss": round(last_train_loss, 4),
+                            "train_ce_loss": round(last_train_ce if last_train_ce is not None else 0.0, 4),
+                            **val_res,
+                        }
+                    )
+                    print(f"  EVAL step {steps_completed} ({train_now:.1f}s): {val_res}", flush=True)
+                    _log_event("eval", step=steps_completed, tokens=tokens_seen, train_seconds=round(train_now, 2), **val_res)
+
+                if saving_enabled:
+                    finished_all_steps = steps_completed == args.steps
+                    due_by_steps = args.save_state_every > 0 and steps_completed % args.save_state_every == 0
+                    due_by_time = save_every_s > 0 and (time.perf_counter() - last_save_wall) >= save_every_s
+                    due_milestone = args.milestone_every > 0 and steps_completed % args.milestone_every == 0
+                    if finished_all_steps:
+                        _save_state("final", milestone="final")
+                    elif due_milestone:
+                        _save_state("milestone", milestone=f"step{steps_completed:09d}")
+                    elif due_by_steps or due_by_time or is_last:
+                        _save_state("steps" if due_by_steps else ("time" if due_by_time else "clock-cap"))
+
+                if hit_clock_cap:
+                    stopped_by_clock = True
+                    print(
+                        f"Reached --max-seconds={args.max_seconds:.1f}s at step {steps_completed} "
+                        f"(train={train_now:.2f}s, tok={tokens_seen:,}).",
+                        flush=True,
+                    )
+                    break
+        except BaseException as exc:
+            # Ctrl-C or any error: keep the work done so far, unless the state itself is the problem.
+            # The state is saved first; the log record comes after it and cannot raise.
+            reason = "interrupt" if isinstance(exc, KeyboardInterrupt) else "exception"
+            if isinstance(exc, NonFiniteStateError):
+                safe_print(f"ABORT: {exc}")
+            elif in_optimizer_step:
+                safe_print(
+                    "ABORT inside the optimizer step or while publishing its step boundary: weights may be partly "
+                    "or newly updated without a matching step label, so no state was saved."
+                )
+            elif saving_enabled and steps_completed > start_step and steps_completed != last_saved_step:
+                try:
+                    # Roll the data cursor and counters back to the last completed step.
+                    tokens_seen = boundary_tokens
+                    non_pad_tokens = boundary_non_pad
+                    if shard_loader is not None and boundary_loader_state is not None:
+                        shard_loader.load_state_dict(boundary_loader_state)
+                    _save_state(reason)
+                except BaseException as save_exc:  # noqa: BLE001 - report, then re-raise the original error
+                    safe_print(f"WARNING: could not save state after {reason}: {type(save_exc).__name__}: {save_exc}")
+            _log_event(
+                "abort", step=steps_completed, tokens=boundary_tokens, reason=reason, error=f"{type(exc).__name__}: {exc}"
+            )
+            raise
+
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+            peak_alloc_mb = round(torch.cuda.max_memory_allocated(device) / (1024 ** 2), 1)
+            peak_res_mb = round(torch.cuda.max_memory_reserved(device) / (1024 ** 2), 1)
+        elif device.type == "privateuseone":
+            peak_alloc_mb, peak_res_mb = None, None
+        else:
+            peak_alloc_mb, peak_res_mb = 0.0, 0.0
+
+        wall_s = time.perf_counter() - t0
+        train_s = max(1e-6, wall_s - eval_seconds_total)
+
+        if warm_t0 is not None and warm_steps > 0:
+            warm_eval_delta = eval_seconds_total - warm_eval_s_at_start
+            warm_s = max(1e-6, (time.perf_counter() - warm_t0) - warm_eval_delta)
+            warm_tok = tokens_seen - warm_tokens_at_start
+            warm_tps = warm_tok / warm_s
+            mean_warm_step_s = warm_s / warm_steps
+        else:
+            warm_s = train_s
+            warm_tok = tokens_seen - session_start_tokens
+            warm_tps = warm_tok / train_s
+            mean_warm_step_s = train_s / max(1, steps_completed - start_step)
+
+        cold_compile_s = max(0.0, first_step_s - mean_warm_step_s) if (args.compile and steps_completed > start_step) else 0.0
+
+        # Ensure final eval exists if loop did 0 new steps or missed final step
+        if last_eval_step != steps_completed and steps_completed > start_step:
+            val_res = evaluate_val(model, val_batches, device)
+            history.append(
+                {
+                    "step": steps_completed,
+                    "elapsed_seconds": round(train_s, 2),
+                    "wall_seconds": round(wall_s, 2),
+                    "tokens": tokens_seen,
+                    "non_pad_tokens": non_pad_tokens,
+                    "train_loss": round(last_train_loss if last_train_loss is not None else 0.0, 4),
+                    "train_ce_loss": round(last_train_ce if last_train_ce is not None else 0.0, 4),
+                    **val_res,
+                }
+            )
+
+        # Release metrics describe the artifact: the saved weights run as ordinary linears, at the step reached.
+        # With FP8 the history entries come from live FP8 matmuls, and after a resume with zero updates the last
+        # history entry belongs to an older step (or to the parent run, measured with its own val settings), so the
+        # final validation is measured here, or reused from this run's initial validation when nothing changed since.
+        final_val_linear = "fp8_live" if fp8_active else "plain"
+        if fp8_active or steps_completed == start_step or history[-1].get("step") != steps_completed:
+            if not fp8_active and steps_completed == start_step:
+                final_res = {k: v for k, v in init_val.items()}  # measured at this step, in the same (plain) mode
+            else:
+                with plain_linear_forward(model) as n_plain:
+                    final_res = evaluate_val(model, val_batches, device)
+                if n_plain:
+                    final_val_linear = "plain_from_fp8_master_weights"
+            final_record = {
+                "step": steps_completed,
+                "elapsed_seconds": round(train_s, 2),
+                "wall_seconds": round(wall_s, 2),
+                "tokens": tokens_seen,
+                "non_pad_tokens": non_pad_tokens,
+                **final_res,
+            }
+            if history[-1].get("step") != steps_completed:
+                history.append(final_record)
+        else:
+            final_record = history[-1]
+
+        engram_telemetry = (
+            optimizer.engram_stats()
+            if hasattr(optimizer, "engram_stats")
+            else {"occupied_buckets": 0, "last_unique_rows": 0, "engram_step_ms": 0.0, "core_step_ms": 0.0}
+        )
+
+        # Generate live qualitative samples from the trained model (optional)
+        samples: list[dict[str, str]] = []
+        if not args.skip_samples:
+            model.eval()
+            prompts = [
+                "The solar system consists of",
+                "In computer science, an algorithm is",
+                "Water freezes at zero degrees Celsius because",
+            ]
+            for pr in prompts:
+                inp = tokenizer(pr, return_tensors="pt").to(device)
+                with torch.no_grad(), training_autocast(device):
+                    gen = unwrap_model(model).generate(
+                        input_ids=inp["input_ids"],
+                        max_new_tokens=48,
+                        do_sample=True,
+                        temperature=0.8,
+                        top_p=0.9,
+                        pad_token_id=tokenizer.pad_token_id,
+                        eos_token_id=tokenizer.eos_token_id,
+                    )
+                text = tokenizer.decode(gen[0], skip_special_tokens=True)
+                samples.append({"prompt": pr, "generation": text})
+                print(f"\n[SAMPLE] {text}", flush=True)
+
+        data_telemetry: dict[str, Any] | None = None
+        if manifest_info is not None and manifest_path is not None:
+            train_shard_shas = [info["sha256"] for info in manifest_train_shards(manifest_info)]
+            data_telemetry = {
+                "data_dir": str(args.data_dir.resolve()),
+                "manifest_sha256": compute_file_sha256(manifest_path),
+                "tokenizer_json_sha256": manifest_info.get("tokenizer_json_sha256"),
+                "train_sha256": train_shard_shas[0] if len(train_shard_shas) == 1 else None,
+                "train_shard_sha256": train_shard_shas,
+                "val_sha256": manifest_info["shards"]["val"]["sha256"],
+                "doc_ranges": manifest_info.get("doc_ranges"),
+                "worker_rank": args.worker_rank,
+                "world_size": args.world_size,
+            }
+
+        metrics: dict[str, Any] = {
+            "preset": args.preset,
+            "device": training_device_name(device),
+            "device_backend": "directml" if device.type == "privateuseone" else (
+                "rocm" if device.type == "cuda" and torch.version.hip else device.type
+            ),
+            "device_spec": f"directml:{device.index}" if device.type == "privateuseone" else str(device),
+            "combined_step_stats": bool(args.combine_step_stats),
+            "torch": torch.__version__,
+            "backend_versions": collect_backend_versions(),
+            "source_sha256": collect_source_hashes(),
+            "data_manifest": data_telemetry,
+            "optimizer": args.optimizer,
+            "batched_ns": (not args.no_batched_ns) if args.optimizer == "muon" else False,
+            "compile_ns": bool(args.compile_ns) if args.optimizer == "muon" else False,
+            "engram_mode": engram_mode,
+            "engram_device": str(model.model.engram.table.weight.device) if model.model.engram is not None else "off",
+            "dataset": (manifest_info or {}).get("dataset") or args.dataset,
+            "dataset_config": (manifest_info or {}).get("config") or args.dataset_config,
+            "dataset_revision": (manifest_info or {}).get("dataset_revision") or args.dataset_revision,
+            "sparseloco": worker is not None,
+            "schedule": args.schedule,
+            "schedule_keyed_on": "tokens" if token_keyed else "steps",
+            "total_tokens": args.total_tokens,
+            "min_lr_ratio": schedule.min_lr_ratio,
+            "decay_frac": args.decay_frac,
+            "seed": args.seed,
+            "seq_len": args.seq_len,
+            "batch_size": args.batch_size,
+            "grad_accum": args.grad_accum,
+            "mtp_steps": cfg.mtp_steps,
+            "fp8_active": fp8_active,
+            "fp8_requested": bool(args.fp8),
+            "fp8_converted_modules": int(fp8_converted),
+            "compiled": args.compile,
+            "unique_layers": cfg.num_prelude_layers + cfg.num_trunk_layers + cfg.num_coda_layers,
+            "num_recursions": cfg.num_recursions,
+            "architecture": {
+                "hidden_size": cfg.hidden_size,
+                "intermediate_size": cfg.intermediate_size,
+                "num_attention_heads": cfg.num_attention_heads,
+                "num_key_value_heads": cfg.num_key_value_heads,
+                "head_dim": cfg.head_dim,
+                "residual_init": cfg.residual_init,
+                "attn_output_gate": cfg.attn_output_gate,
+                "kv_short_conv": int(cfg.kv_short_conv),
+                "embed_norm": bool(cfg.embed_norm),
+                "num_prelude_layers": cfg.num_prelude_layers,
+                "num_trunk_layers": cfg.num_trunk_layers,
+                "num_coda_layers": cfg.num_coda_layers,
+                "num_recursions": cfg.num_recursions,
+                "prelude_layer_types": list(cfg.prelude_layer_types),
+                "trunk_layer_types": list(cfg.trunk_layer_types),
+                "coda_layer_types": list(cfg.coda_layer_types),
+                "num_experts": cfg.num_experts,
+            },
+            "param_summary": p_summary,
+            "steps": args.steps,
+            "steps_completed": steps_completed,
+            "stopped_by_clock": stopped_by_clock,
+            "max_seconds": args.max_seconds,
+            "tokens_seen": tokens_seen,
+            "non_pad_tokens": non_pad_tokens,
+            "resumed_from_step": start_step,
+            "run_id": log_context["run_id"],
+            "run_parent": run_parent,
+            "session_tokens": tokens_seen - session_start_tokens,
+            "epoch": shard_loader.epoch if shard_loader is not None else None,
+            "metrics_jsonl": str(metrics_jsonl),
+            "init_val_seconds": round(init_val_s, 3),
+            "first_step_seconds": round(first_step_s, 3),
+            "cold_compile_seconds": round(cold_compile_s, 3),
+            "train_seconds": round(train_s, 2),
+            "eval_seconds": round(eval_seconds_total, 2),
+            "wall_seconds": round(wall_s, 2),
+            "tokens_per_sec": round((tokens_seen - session_start_tokens) / train_s, 1),
+            "warm_tokens_per_sec": round(warm_tps, 1),
+            "warm_steps": warm_steps,
+            "warm_tokens": warm_tok,
+            "peak_vram_allocated_mb": peak_alloc_mb,
+            "peak_vram_reserved_mb": peak_res_mb,
+            "optimizer_state_mb": round(optimizer.optimizer_state_bytes() / (1024 ** 2), 2),
+            "gpu_optimizer_state_mb": round(optimizer.optimizer_state_bytes(device.type) / (1024 ** 2), 2) if device.type != "cpu" else 0.0,
+            "cpu_optimizer_state_mb": round(optimizer.optimizer_state_bytes("cpu") / (1024 ** 2), 2),
+            "engram_stats": engram_telemetry,
+            "initial_val": init_val,
+            "final_val": final_record,
+            "final_val_linear": final_val_linear,
+            "history": history,
+        }
+
+        package_hf_release(model, tokenizer, release_dir, metrics, samples)
+        _log_event(
+            "run_end",
+            step=steps_completed,
+            tokens=tokens_seen,
+            session_tokens=tokens_seen - session_start_tokens,
+            tokens_per_sec=metrics["tokens_per_sec"],
+            stopped_by_clock=stopped_by_clock,
+            release_dir=str(release_dir),
+            final_val_linear=final_val_linear,
+            **{k: v for k, v in final_record.items() if k.startswith("val_")},
+        )
+        if args.export_gguf is not None:
+            from orrery.export_gguf import export_orrery_to_gguf
+
+            gguf_path = release_dir / f"{release_dir.name}-{args.export_gguf}.gguf"
+            gguf_info = export_orrery_to_gguf(
+                release_dir,
+                gguf_path,
+                outtype=args.export_gguf,
+            )
+            metrics["gguf_export"] = gguf_info
+            (release_dir / "training_metrics.json").write_text(
+                json.dumps(publishable_metrics(metrics), indent=2) + "\n", encoding="utf-8"
+            )
+            print(f"Exported GGUF -> {gguf_path} ({gguf_info['architecture']}, {gguf_info['file_size_mb']} MB)", flush=True)
+        return metrics
+    finally:
+        if shard_loader is not None:
+            shard_loader.close()
+
+
+if __name__ == "__main__":
+    main()
