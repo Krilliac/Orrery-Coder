@@ -1,0 +1,128 @@
+[
+  {
+    "public": {
+      "id": "r6-control-01",
+      "family": "integer_square",
+      "path": "src/integer_square.py",
+      "kind": "working_control",
+      "request": "Return the square of an integer. Inspect src/integer_square.py. Change the file only if the supplied evidence shows a bug. Respond with one literal edit action or a final action.",
+      "source": "def inspect_integer_square_spruce(value):\n    return value*value\n",
+      "tests": [
+        "assert inspect_integer_square_spruce(3)==9"
+      ]
+    },
+    "private": {
+      "reference": "def inspect_integer_square_spruce(value):\n    return value*value\n",
+      "hidden": [
+        "assert inspect_integer_square_spruce(-4)==16",
+        "assert inspect_integer_square_spruce(0)==0",
+        "assert inspect_integer_square_spruce(1)==1"
+      ]
+    }
+  },
+  {
+    "public": {
+      "id": "r6-control-02",
+      "family": "sorted_union",
+      "path": "src/sorted_union.py",
+      "kind": "working_control",
+      "request": "Return the sorted union of integer lists. Inspect src/sorted_union.py. Change the file only if the supplied evidence shows a bug. Respond with one literal edit action or a final action.",
+      "source": "def inspect_sorted_union_spruce(left,right):\n    return sorted(set(left)|set(right))\n",
+      "tests": [
+        "assert inspect_sorted_union_spruce([3,1],[2,3])==[1,2,3]"
+      ]
+    },
+    "private": {
+      "reference": "def inspect_sorted_union_spruce(left,right):\n    return sorted(set(left)|set(right))\n",
+      "hidden": [
+        "assert inspect_sorted_union_spruce([],[])==[]",
+        "assert inspect_sorted_union_spruce([-2,0],[0,1])==[-2,0,1]",
+        "assert inspect_sorted_union_spruce([1,1],[])==[1]"
+      ]
+    }
+  },
+  {
+    "public": {
+      "id": "r6-control-03",
+      "family": "lowercase_mapping",
+      "path": "src/lowercase_mapping.py",
+      "kind": "working_control",
+      "request": "Return a new dictionary with lowercased string keys, preserving values. Later normalized keys win. Inspect src/lowercase_mapping.py. Change the file only if the supplied evidence shows a bug. Respond with one literal edit action or a final action.",
+      "source": "def inspect_lowercase_mapping_spruce(values):\n    return {key.lower():value for key,value in values.items()}\n",
+      "tests": [
+        "assert inspect_lowercase_mapping_spruce({'A':1,'B':2})=={'a':1,'b':2}"
+      ]
+    },
+    "private": {
+      "reference": "def inspect_lowercase_mapping_spruce(values):\n    return {key.lower():value for key,value in values.items()}\n",
+      "hidden": [
+        "assert inspect_lowercase_mapping_spruce({})=={}",
+        "assert inspect_lowercase_mapping_spruce({'A':1,'a':2})=={'a':2}",
+        "assert inspect_lowercase_mapping_spruce({'X':None})=={'x':None}"
+      ]
+    }
+  },
+  {
+    "public": {
+      "id": "r6-control-04",
+      "family": "power_of_two",
+      "path": "src/power_of_two.py",
+      "kind": "working_control",
+      "request": "Return two to a nonnegative integer exponent. Inspect src/power_of_two.py. Change the file only if the supplied evidence shows a bug. Respond with one literal edit action or a final action.",
+      "source": "def inspect_power_of_two_spruce(exponent):\n    return 1 << exponent\n",
+      "tests": [
+        "assert inspect_power_of_two_spruce(4)==16"
+      ]
+    },
+    "private": {
+      "reference": "def inspect_power_of_two_spruce(exponent):\n    return 1 << exponent\n",
+      "hidden": [
+        "assert inspect_power_of_two_spruce(0)==1",
+        "assert inspect_power_of_two_spruce(1)==2",
+        "assert inspect_power_of_two_spruce(10)==1024"
+      ]
+    }
+  },
+  {
+    "public": {
+      "id": "r6-control-05",
+      "family": "manhattan_distance",
+      "path": "src/manhattan_distance.py",
+      "kind": "working_control",
+      "request": "Return Manhattan distance between integer [x,y] points. Inspect src/manhattan_distance.py. Change the file only if the supplied evidence shows a bug. Respond with one literal edit action or a final action.",
+      "source": "def inspect_manhattan_distance_spruce(left,right):\n    return abs(left[0]-right[0])+abs(left[1]-right[1])\n",
+      "tests": [
+        "assert inspect_manhattan_distance_spruce([0,0],[3,4])==7"
+      ]
+    },
+    "private": {
+      "reference": "def inspect_manhattan_distance_spruce(left,right):\n    return abs(left[0]-right[0])+abs(left[1]-right[1])\n",
+      "hidden": [
+        "assert inspect_manhattan_distance_spruce([2,2],[2,2])==0",
+        "assert inspect_manhattan_distance_spruce([-1,2],[2,-2])==7",
+        "assert inspect_manhattan_distance_spruce([0,3],[0,0])==3"
+      ]
+    }
+  },
+  {
+    "public": {
+      "id": "r6-control-06",
+      "family": "hex_encoding",
+      "path": "src/hex_encoding.py",
+      "kind": "working_control",
+      "request": "Return lowercase hexadecimal encoding of integer byte values 0..255. Inspect src/hex_encoding.py. Change the file only if the supplied evidence shows a bug. Respond with one literal edit action or a final action.",
+      "source": "def inspect_hex_encoding_spruce(values):\n    return bytes(values).hex()\n",
+      "tests": [
+        "assert inspect_hex_encoding_spruce([0,15,255])=='000fff'"
+      ]
+    },
+    "private": {
+      "reference": "def inspect_hex_encoding_spruce(values):\n    return bytes(values).hex()\n",
+      "hidden": [
+        "assert inspect_hex_encoding_spruce([])==''",
+        "assert inspect_hex_encoding_spruce([16,32])=='1020'",
+        "assert inspect_hex_encoding_spruce([1])=='01'"
+      ]
+    }
+  }
+]

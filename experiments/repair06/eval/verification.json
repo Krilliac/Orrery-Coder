@@ -1,0 +1,245 @@
+{
+  "proof": [
+    {
+      "id": "r6-01",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "hidden_assertions": 4,
+      "messages_sha256": "0a8772157c9b4e8c48f090fba2770524ad25182adf6f712e561401aa59b4db56"
+    },
+    {
+      "id": "r6-02",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "hidden_assertions": 4,
+      "messages_sha256": "bc247ec0c92015709d718710a5fa92ef70c67d23f586bec3728bb00c3d791d66"
+    },
+    {
+      "id": "r6-03",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "hidden_assertions": 4,
+      "messages_sha256": "f6e8b927b8416e2a25194e00a9b34c35db81a5eb340c2b5498bba3f358d2378b"
+    },
+    {
+      "id": "r6-04",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "hidden_assertions": 4,
+      "messages_sha256": "29580fd059a64b309884866fd9ac38ca16a5eab5f92523596c54930f33d7fe76"
+    },
+    {
+      "id": "r6-05",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "hidden_assertions": 4,
+      "messages_sha256": "8f85174e3ac461450052c259db4a2674797309c536011170cfbf7e64a8c1e0b4"
+    },
+    {
+      "id": "r6-06",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "hidden_assertions": 4,
+      "messages_sha256": "c18c2e9f8d394e31d37044b4a738c3b83d15a18ffa37429fe5b36f72c6202dc3"
+    },
+    {
+      "id": "r6-07",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "hidden_assertions": 4,
+      "messages_sha256": "02ad87410b2421c252c82dd3f1b2e59e04e72008551f77e74b32c8838f48fb22"
+    },
+    {
+      "id": "r6-08",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "hidden_assertions": 4,
+      "messages_sha256": "1fd1f8171474f49a63df9403f52183049d2d6b2936d78427ae112bc186cd92b5"
+    },
+    {
+      "id": "r6-09",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "hidden_assertions": 4,
+      "messages_sha256": "6ae28749ef2f6edad3df3d95b81123895fc52867a54c428b03f806a98432ff63"
+    },
+    {
+      "id": "r6-10",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "hidden_assertions": 4,
+      "messages_sha256": "d5c7353ab9d0fcbbaec54075baa910b30654d033bc22c5448ee71fab7188ae5d"
+    },
+    {
+      "id": "r6-11",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "hidden_assertions": 4,
+      "messages_sha256": "2ad29786b7ce0a43d100e049f5412faebbda7ee8bfd9361b217930b011813ee1"
+    },
+    {
+      "id": "r6-12",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "hidden_assertions": 4,
+      "messages_sha256": "0b223ae18fcc33d10f43ada3bc425f620147e6816d9ece419effef98e2b70a46"
+    },
+    {
+      "id": "r6-13",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "hidden_assertions": 4,
+      "messages_sha256": "1631ae896b9d916672dedbe06b64116ec8c3eac44f84026eb92f854bd74155a0"
+    },
+    {
+      "id": "r6-14",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "hidden_assertions": 4,
+      "messages_sha256": "ebcd1c28315c36d229e5409e7a478059a02cc0eec5a3bca90cf8114a6616b13e"
+    },
+    {
+      "id": "r6-15",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "hidden_assertions": 4,
+      "messages_sha256": "d8d66e0d02aa59c69f439c0172342a26b5bf96e33efbaa86e9bd4eb54e3027ed"
+    },
+    {
+      "id": "r6-16",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "hidden_assertions": 4,
+      "messages_sha256": "e533cb2de6dd2eff59c06b4c766814b46714ef2e15097becf985395224fc509b"
+    },
+    {
+      "id": "r6-17",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "hidden_assertions": 4,
+      "messages_sha256": "904d64ff09c2b7515e09bc46c5f8006fc4bb8067facf1c73581bc0ccca83055f"
+    },
+    {
+      "id": "r6-18",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "hidden_assertions": 4,
+      "messages_sha256": "17ac2079c5532c5438c09f1a9d4f70320ff286d0d1e0be84ae0849f7a91e2a44"
+    },
+    {
+      "id": "r6-19",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "hidden_assertions": 4,
+      "messages_sha256": "ff22c30ed1b9eef0b80c9794e9deb588bcd2643c043c970a61e790d4400e462e"
+    },
+    {
+      "id": "r6-20",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "hidden_assertions": 4,
+      "messages_sha256": "7084ee7c6e12c0eabd939241bce61bb78f6b4b1dee0c84d750d5a92a781d34f3"
+    },
+    {
+      "id": "r6-21",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "hidden_assertions": 4,
+      "messages_sha256": "23d308c9fc8da67baeaf043571bbf2f22736270b54ea923aef5881e381d21c29"
+    },
+    {
+      "id": "r6-22",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "hidden_assertions": 4,
+      "messages_sha256": "472d53a25c225a62ac3d777bfd7bb0162925b64351f04599af1487abd75c595f"
+    },
+    {
+      "id": "r6-23",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "hidden_assertions": 4,
+      "messages_sha256": "233fbdf1c7e21499aa68eafb7f937128ef115dcbccc637bfaf718f0cfcdc40c6"
+    },
+    {
+      "id": "r6-24",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "hidden_assertions": 4,
+      "messages_sha256": "9c782166d6411505f8dcedd617084415536979fa8c2f607153a941251c7f7c32"
+    },
+    {
+      "id": "r6-control-01",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "reference_all_passed": true,
+      "hidden_assertions": 3,
+      "messages_sha256": "76127b1b41c87a05cb98953958b7d128f0837213969bc9792089aa8f1e6d1802"
+    },
+    {
+      "id": "r6-control-02",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "reference_all_passed": true,
+      "hidden_assertions": 3,
+      "messages_sha256": "8306c4f894f0274f4f30493f091606405211a5e82fdecb9c8b5e3b7ebf10f3e6"
+    },
+    {
+      "id": "r6-control-03",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "reference_all_passed": true,
+      "hidden_assertions": 3,
+      "messages_sha256": "089d299f71d637dd9ac4acb7e823d244e9d35cb6257da76c08d60efcebe460cf"
+    },
+    {
+      "id": "r6-control-04",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "reference_all_passed": true,
+      "hidden_assertions": 3,
+      "messages_sha256": "6755c41b8d1a58b2105b36e3ad040f06528a72bf8dc468a3ebd50abddd96e4eb"
+    },
+    {
+      "id": "r6-control-05",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "reference_all_passed": true,
+      "hidden_assertions": 3,
+      "messages_sha256": "70025a4e947a3257fe54d2833a5b9221817156f4e5b554e778a24d3a2e085c4c"
+    },
+    {
+      "id": "r6-control-06",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "reference_all_passed": true,
+      "hidden_assertions": 3,
+      "messages_sha256": "bf1a097c053f51921da40d070c5536a64536fdead40baca6f6d5b1878c079efd"
+    }
+  ],
+  "protocol_sha256": "5225afcecd00fa239a71854e2fb0e099f122f9e009b6c5f0f1ab96c0befb170f"
+}
