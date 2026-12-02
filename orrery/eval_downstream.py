@@ -1,0 +1,551 @@
+"""Zero-shot downstream evaluation for Orrery models, scored only with the model's own log-likelihoods.
+
+Tasks (lm-evaluation-harness conventions, re-implemented here; no pretrained model of any kind is used):
+
+* ``hellaswag``, ``arc_easy``, ``arc_challenge``, ``piqa``: multiple choice. For each choice the log-likelihood
+  of the continuation (a leading space plus the choice text) given the context is computed. ``acc`` picks the
+  largest summed log-likelihood, ``acc_norm`` the largest log-likelihood divided by the character count of the
+  choice text without the leading space (lm-eval's ``len(choice)``; the delimiter is not counted).
+* ``lambada_openai``: the final word of each passage is the target (leading space plus the word). ``acc`` is 1
+  when greedy decoding reproduces every token of the target, ``perplexity`` is ``exp(-mean target log-likelihood)``
+  over passages (the log-likelihood summed over the target's tokens per passage).
+
+Every request is ``<bos> context continuation``; the model was trained on documents that start with ``<bos>``.
+A request longer than the model window is left-truncated: context tokens are dropped from the front (the
+``<bos>`` stays) and counted. A continuation that alone exceeds the window is clipped to its first tokens and
+counted separately.
+
+Inputs: a release directory (``OrreryForCausalLM.from_pretrained``, local files only) or a training state ``.pt``
+(``orrery.checkpointing.load_state_file``, restricted unpickler), plus a tokenizer directory. For a state file the
+architecture comes from ``--config-dir`` (a release directory), else from the ``architecture`` recorded in the
+state's ``extra.run_config``; the strict state-dict load rejects a wrong shape.
+
+Deterministic: datasets are read in file order (``--limit N`` keeps the first N), no sampling, requests are
+batched longest-first with a stable order, and the model runs in ``eval`` mode under ``torch.no_grad``.
+Datasets are data only: parquet is read with pyarrow, the files are checked against the SHA-256 recorded in
+``MANIFEST.json``, and nothing in them is executed.
+
+Usage::
+
+    CUDA_VISIBLE_DEVICES=-1 python orrery/eval_downstream.py --release OUT/orrery-tiny \\
+        --tokenizer-dir data/tok32k_v1 --limit 200 --out eval.json
+    python orrery/eval_downstream.py --state OUT/training_state.pt --tokenizer-dir data/tok32k_v1 \\
+        --tasks hellaswag,piqa
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+if __package__ in (None, ""):  # run as a script: make `orrery` importable (also works under python -I)
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import torch
+import torch.nn.functional as F
+
+SCHEMA_VERSION = 1
+# Eval datasets: $ORRERY_EVAL_DATA, else <repo>/data/evals.
+DEFAULT_DATA_DIR = Path(os.environ.get("ORRERY_EVAL_DATA") or (Path(__file__).resolve().parent.parent / "data" / "evals"))
+MC_TASKS = ("hellaswag", "arc_easy", "arc_challenge", "piqa")
+ALL_TASKS = MC_TASKS + ("lambada_openai",)
+# Chance level of `acc` per task. LAMBADA has no meaningful chance level (open vocabulary).
+CHANCE = {"hellaswag": 0.25, "arc_easy": 0.25, "arc_challenge": 0.25, "piqa": 0.5, "lambada_openai": 0.0}
+# Dataset file relative to the data dir; the revision and sha256 are read from MANIFEST.json.
+DATASET_FILES = {
+    "hellaswag": "hellaswag/data/validation-00000-of-00001.parquet",
+    "arc_easy": "arc_easy/ARC-Easy/test-00000-of-00001.parquet",
+    "arc_challenge": "arc_challenge/ARC-Challenge/test-00000-of-00001.parquet",
+    "piqa": "piqa/piqa_validation.parquet",
+    "lambada_openai": "lambada_openai/en/test/en.parquet",
+}
+
+
+# --------------------------------------------------------------------------------------------------------------
+# Scoring core
+# --------------------------------------------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Scored:
+    """Result of one (context, continuation) request."""
+
+    loglik: float
+    greedy: bool  # every continuation token was the argmax at its position
+    ctx_truncated: bool  # context tokens were dropped from the front to fit the window
+    cont_clipped: bool  # the continuation alone exceeded the window and was clipped
+
+
+def build_request_ids(
+    ctx: Sequence[int], cont: Sequence[int], bos_id: int, max_len: int
+) -> tuple[list[int], list[int], bool, bool]:
+    """Return ``(input_ids, cont_ids, ctx_truncated, cont_clipped)`` for ``<bos> ctx cont``.
+
+    ``input_ids`` is the sequence minus its last token (the model input, at most ``max_len`` tokens); the targets
+    of the continuation are ``cont_ids`` (possibly clipped) and are predicted by the last ``len(cont_ids)``
+    positions of ``input_ids``.
+    """
+    if max_len < 2:
+        raise ValueError(f"max_len must be >= 2, got {max_len}")
+    cont = list(cont)
+    if not cont:
+        raise ValueError("empty continuation")
+    clipped = len(cont) > max_len  # BOS + continuation must fit in max_len + 1 tokens
+    if clipped:
+        cont = cont[:max_len]
+    budget = max_len - len(cont)  # context tokens that fit next to BOS and the continuation
+    ctx = list(ctx)
+    truncated = len(ctx) > budget
+    if truncated:
+        ctx = ctx[len(ctx) - budget :] if budget > 0 else []
+    seq = [bos_id, *ctx, *cont]
+    return seq[:-1], cont, truncated, clipped
+
+
+class Scorer:
+    """Batched log-likelihood scoring of continuations with a causal LM.
+
+    ``model(input_ids=LongTensor[B, T])`` must return an object with ``.logits`` of shape ``[B, T, V]``. Batches
+    are right-padded with ``pad_id``; a causal model's earlier positions do not see the padding, so no attention
+    mask is passed. Not thread-safe; one instance per model.
+    """
+
+    def __init__(
+        self,
+        model: Callable[..., Any],
+        bos_id: int,
+        pad_id: int,
+        max_len: int,
+        device: torch.device | str = "cpu",
+        batch_size: int = 16,
+        max_batch_tokens: int = 4096,
+    ) -> None:
+        self.model = model
+        self.bos_id = int(bos_id)
+        self.pad_id = int(pad_id)
+        self.max_len = int(max_len)
+        self.device = torch.device(device)
+        self.batch_size = max(1, int(batch_size))
+        self.max_batch_tokens = max(1, int(max_batch_tokens))
+
+    @torch.no_grad()
+    def score(self, requests: Sequence[tuple[Sequence[int], Sequence[int]]]) -> list[Scored]:
+        prepared = [build_request_ids(c, k, self.bos_id, self.max_len) for c, k in requests]
+        order = sorted(range(len(prepared)), key=lambda i: (-len(prepared[i][0]), i))  # longest first, stable
+        results: list[Scored | None] = [None] * len(prepared)
+        pos = 0
+        while pos < len(order):
+            longest = len(prepared[order[pos]][0])
+            take = max(1, min(self.batch_size, self.max_batch_tokens // max(1, longest)))
+            idx = order[pos : pos + take]
+            pos += take
+            width = longest
+            batch = torch.full((len(idx), width), self.pad_id, dtype=torch.long)
+            for row, i in enumerate(idx):
+                ids = prepared[i][0]
+                batch[row, : len(ids)] = torch.tensor(ids, dtype=torch.long)
+            logits = self.model(input_ids=batch.to(self.device)).logits
+            for row, i in enumerate(idx):
+                ids, cont, trunc, clip = prepared[i]
+                start = len(ids) - len(cont)
+                logp = F.log_softmax(logits[row, start : len(ids)].float(), dim=-1)
+                tgt = torch.tensor(cont, dtype=torch.long, device=logp.device)
+                ll = logp.gather(-1, tgt.unsqueeze(-1)).sum().item()
+                greedy = bool((logp.argmax(-1) == tgt).all().item())
+                results[i] = Scored(float(ll), greedy, trunc, clip)
+        if any(r is None for r in results):
+            raise RuntimeError("internal error: a request was not scored")
+        return results  # type: ignore[return-value]
+
+
+# --------------------------------------------------------------------------------------------------------------
+# Tasks
+# --------------------------------------------------------------------------------------------------------------
+@dataclass(frozen=True)
+class MCDoc:
+    context: str
+    choices: tuple[str, ...]
+    gold: int
+
+
+@dataclass(frozen=True)
+class LambadaDoc:
+    context: str
+    target: str  # the last word, without the leading space
+
+
+def hellaswag_preprocess(text: str) -> str:
+    """lm-eval's HellaSwag text cleanup: drop ``[...]`` markers, turn `` [title]`` into a sentence break."""
+    text = text.strip()
+    text = text.replace(" [title]", ". ")
+    text = re.sub(r"\[.*?\]", "", text)
+    return text.replace("  ", " ")
+
+
+def hellaswag_doc(row: dict[str, Any]) -> MCDoc:
+    ctx = row["ctx_a"] + " " + row["ctx_b"].capitalize()
+    query = hellaswag_preprocess(row["activity_label"] + ": " + ctx)
+    return MCDoc(query, tuple(hellaswag_preprocess(e) for e in row["endings"]), int(row["label"]))
+
+
+def arc_doc(row: dict[str, Any]) -> MCDoc | None:
+    labels = [str(x) for x in row["choices"]["label"]]
+    key = str(row["answerKey"])
+    if key not in labels:
+        return None
+    texts = tuple(str(x) for x in row["choices"]["text"])
+    return MCDoc("Question: " + row["question"] + "\nAnswer:", texts, labels.index(key))
+
+
+def piqa_doc(row: dict[str, Any]) -> MCDoc:
+    return MCDoc("Question: " + row["goal"] + "\nAnswer:", (row["sol1"], row["sol2"]), int(row["label"]))
+
+
+def lambada_doc(row: dict[str, Any]) -> LambadaDoc:
+    ctx, _, target = row["text"].rpartition(" ")
+    return LambadaDoc(ctx, target)
+
+
+def read_parquet_rows(path: Path, limit: int | None) -> list[dict[str, Any]]:
+    import pyarrow.parquet as pq
+
+    table = pq.ParquetFile(str(path)).read()
+    if limit is not None:
+        table = table.slice(0, limit)
+    return table.to_pylist()
+
+
+def load_task_docs(task: str, path: Path, limit: int | None) -> list[Any]:
+    # ARC rows may be skipped (answer key not among the labels), so over-read before limiting.
+    rows = read_parquet_rows(path, None if task.startswith("arc_") else limit)
+    if task == "hellaswag":
+        docs: list[Any] = [hellaswag_doc(r) for r in rows]
+    elif task in ("arc_easy", "arc_challenge"):
+        docs = [d for d in (arc_doc(r) for r in rows) if d is not None]
+    elif task == "piqa":
+        docs = [piqa_doc(r) for r in rows]
+    elif task == "lambada_openai":
+        docs = [lambada_doc(r) for r in rows]
+    else:
+        raise ValueError(f"unknown task {task!r}")
+    return docs[:limit] if limit is not None else docs
+
+
+EncodeFn = Callable[[str], list[int]]
+
+
+def encode_pair(encode: EncodeFn, context: str, continuation: str, ctx_ids: list[int] | None = None) -> tuple[list[int], list[int]]:
+    """lm-eval's pair encoding: trailing whitespace of the context move to the continuation, the context is encoded
+    alone, and the continuation tokens are whatever the joint encoding adds beyond the context's length."""
+    stripped = context.rstrip()
+    if len(stripped) != len(context):
+        context, continuation = stripped, context[len(stripped) :] + continuation
+        ctx_ids = None
+    if ctx_ids is None:
+        ctx_ids = encode(context)
+    whole = encode(context + continuation)
+    return list(ctx_ids), whole[len(ctx_ids) :]
+
+
+def _stderr(p: float, n: int) -> float:
+    return math.sqrt(p * (1.0 - p) / (n - 1)) if n > 1 else 0.0
+
+
+def run_multiple_choice(task: str, docs: Sequence[MCDoc], encode: EncodeFn, scorer: Scorer) -> dict[str, Any]:
+    requests: list[tuple[list[int], list[int]]] = []
+    spans: list[tuple[int, int]] = []
+    char_lens: list[int] = []
+    for doc in docs:
+        ctx_ids = encode(doc.context) if doc.context == doc.context.rstrip() else None
+        start = len(requests)
+        for choice in doc.choices:
+            requests.append(encode_pair(encode, doc.context, " " + choice, ctx_ids))
+            char_lens.append(max(1, len(choice)))  # characters, no delimiter (lm-eval)
+        spans.append((start, len(requests)))
+    scored = scorer.score(requests)
+    correct = correct_norm = 0
+    for doc, (a, b) in zip(docs, spans):
+        lls = [scored[i].loglik for i in range(a, b)]
+        norm = [scored[i].loglik / char_lens[i] for i in range(a, b)]
+        correct += int(max(range(len(lls)), key=lls.__getitem__) == doc.gold)  # first maximum wins on ties
+        correct_norm += int(max(range(len(norm)), key=norm.__getitem__) == doc.gold)
+    n = len(docs)
+    acc, acc_norm = (correct / n, correct_norm / n) if n else (float("nan"), float("nan"))
+    return {
+        "n": n,
+        "acc": acc,
+        "acc_stderr": _stderr(acc, n) if n else float("nan"),
+        "acc_norm": acc_norm,
+        "acc_norm_stderr": _stderr(acc_norm, n) if n else float("nan"),
+        "chance_acc": CHANCE[task],
+        "requests": len(requests),
+        "truncated_requests": sum(s.ctx_truncated for s in scored),
+        "clipped_continuations": sum(s.cont_clipped for s in scored),
+    }
+
+
+def run_lambada(task: str, docs: Sequence[LambadaDoc], encode: EncodeFn, scorer: Scorer) -> dict[str, Any]:
+    requests = [encode_pair(encode, d.context, " " + d.target) for d in docs]
+    scored = scorer.score(requests)
+    n = len(docs)
+    hits = sum(s.greedy for s in scored)
+    mean_ll = sum(s.loglik for s in scored) / n if n else float("nan")
+    acc = hits / n if n else float("nan")
+    return {
+        "n": n,
+        "acc": acc,
+        "acc_stderr": _stderr(acc, n) if n else float("nan"),
+        "perplexity": math.exp(-mean_ll) if n else float("nan"),
+        "mean_target_loglik": mean_ll,
+        "chance_acc": CHANCE[task],
+        "requests": len(requests),
+        "truncated_requests": sum(s.ctx_truncated for s in scored),
+        "clipped_continuations": sum(s.cont_clipped for s in scored),
+    }
+
+
+def run_task(task: str, docs: Sequence[Any], encode: EncodeFn, scorer: Scorer) -> dict[str, Any]:
+    if task == "lambada_openai":
+        return run_lambada(task, docs, encode, scorer)
+    return run_multiple_choice(task, docs, encode, scorer)
+
+
+# --------------------------------------------------------------------------------------------------------------
+# Datasets, models, output
+# --------------------------------------------------------------------------------------------------------------
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def resolve_datasets(data_dir: Path, tasks: Sequence[str]) -> tuple[dict[str, Path], dict[str, Any]]:
+    """Map each requested task to its verified parquet file, and collect revision info for the output.
+
+    A file whose SHA-256 differs from ``MANIFEST.json`` raises; a task whose file is absent is omitted.
+    """
+    manifest_path = data_dir / "MANIFEST.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(
+            f"{manifest_path} not found: set ORRERY_EVAL_DATA or pass --data-dir to the folder holding MANIFEST.json"
+        )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    paths: dict[str, Path] = {}
+    info: dict[str, Any] = {}
+    for task in tasks:
+        path = data_dir / DATASET_FILES[task]
+        entry = manifest.get(task)
+        if not path.is_file() or entry is None:
+            continue
+        rel = path.relative_to(data_dir / task).as_posix()
+        recorded = {f["file"]: f["sha256"] for f in entry["files"]}
+        if recorded.get(rel) != sha256_file(path):
+            raise ValueError(f"{path}: sha256 does not match MANIFEST.json for {task}")
+        paths[task] = path
+        info[task] = {"repo": entry["repo"], "revision": entry["revision"], "file": rel, "sha256": recorded[rel]}
+    return paths, info
+
+
+def load_tokenizer(tokenizer_dir: Path) -> Any:
+    from transformers import PreTrainedTokenizerFast
+
+    return PreTrainedTokenizerFast.from_pretrained(str(tokenizer_dir), local_files_only=True)
+
+
+def make_encoder(tokenizer: Any) -> EncodeFn:
+    """Encode text as data: no special tokens added and none recognised in the text (as in training)."""
+    from orrery.data_pipeline import encode_literal_batch
+
+    return lambda text: encode_literal_batch(tokenizer, [text])[0]
+
+
+def load_model(release: Path | None, state: Path | None, config_dir: Path | None) -> tuple[Any, dict[str, Any]]:
+    """Load the model on CPU in eval mode and describe it. Exactly one of ``release`` / ``state``."""
+    from orrery.checkpointing import load_clean_model_state_dict, load_state_file
+    from orrery.configuration_orrery import OrreryConfig
+    from orrery.modeling_orrery import OrreryForCausalLM
+
+    if (release is None) == (state is None):
+        raise ValueError("give exactly one of --release / --state")
+    if release is not None:
+        model = OrreryForCausalLM.from_pretrained(str(release), local_files_only=True, use_safetensors=True)
+        identity: dict[str, Any] = {"kind": "release", "path": str(release), "step": None, "tokens": None}
+        metrics = release / "training_metrics.json"
+        if metrics.is_file():
+            m = json.loads(metrics.read_text(encoding="utf-8"))
+            identity["step"] = m.get("steps_completed", m.get("step"))
+            identity["tokens"] = m.get("tokens_seen")
+    else:
+        assert state is not None
+        payload = load_state_file(state)
+        if config_dir is not None:
+            config = OrreryConfig.from_pretrained(str(config_dir), local_files_only=True)
+            config_source = str(config_dir)
+        else:
+            arch = ((payload.get("extra") or {}).get("run_config") or {}).get("architecture")
+            if not arch:
+                raise ValueError(f"{state} records no architecture; pass --config-dir (a release directory)")
+            config = OrreryConfig(**arch)
+            config_source = "state extra.run_config.architecture"
+        model = OrreryForCausalLM(config)
+        load_clean_model_state_dict(model, payload["model_state_dict"], strict=True)
+        identity = {
+            "kind": "state",
+            "path": str(state),
+            "step": int(payload["step"]),
+            "tokens": int(payload["tokens_seen"]),
+            "config_source": config_source,
+            "tokenizer_sha256": payload.get("tokenizer_sha256"),
+        }
+    model.eval()
+    return model, identity
+
+
+def git_revision() -> str | None:
+    """``git rev-parse HEAD`` of the repository holding this module (``-dirty`` appended when the module's folder has
+    uncommitted changes), or None when git or the repo is unavailable."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=10, check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    rev = out.stdout.strip()
+    if not rev:
+        return None
+    try:
+        dirty = subprocess.run(
+            ["git", "-C", str(Path(__file__).resolve().parent), "status", "--porcelain", "--", "."],
+            capture_output=True, text=True, timeout=10, check=True,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return rev
+    return rev + ("-dirty" if dirty else "")
+
+
+def format_table(result: dict[str, Any]) -> str:
+    rows = [("task", "n", "acc", "acc_norm", "ppl", "chance", "trunc")]
+    for task, r in result["tasks"].items():
+        rows.append(
+            (
+                task,
+                str(r["n"]),
+                f"{r['acc']:.4f}",
+                f"{r['acc_norm']:.4f}" if "acc_norm" in r else "-",
+                f"{r['perplexity']:.2f}" if "perplexity" in r else "-",
+                f"{r['chance_acc']:.2f}" if r["chance_acc"] else "~0",
+                str(r["truncated_requests"]),
+            )
+        )
+    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
+    return "\n".join("  ".join(c.rjust(w) if i else c.ljust(w) for i, (c, w) in enumerate(zip(row, widths))) for row in rows)
+
+
+def evaluate(
+    model: Any,
+    identity: dict[str, Any],
+    tokenizer: Any,
+    tasks: Sequence[str],
+    data_dir: Path,
+    *,
+    limit: int | None = None,
+    batch_size: int = 16,
+    max_batch_tokens: int = 4096,
+    max_seq_len: int | None = None,
+    device: str = "cpu",
+    dtype: str = "float32",
+    encode: EncodeFn | None = None,
+) -> dict[str, Any]:
+    paths, dataset_info = resolve_datasets(data_dir, tasks)
+    missing = [t for t in tasks if t not in paths]
+    if missing:
+        raise FileNotFoundError(f"no dataset files for {missing} under {data_dir} (see MANIFEST.json)")
+    dev = torch.device(device)
+    model.to(dev, dtype={"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch.float16}[dtype])
+    window = int(max_seq_len or model.config.max_position_embeddings)
+    bos_id, pad_id = tokenizer.bos_token_id, tokenizer.pad_token_id
+    if bos_id is None:
+        raise ValueError("tokenizer has no <bos> token")
+    scorer = Scorer(model, bos_id, bos_id if pad_id is None else pad_id, window, dev, batch_size, max_batch_tokens)
+    encode = encode if encode is not None else make_encoder(tokenizer)
+    out_tasks = {t: run_task(t, load_task_docs(t, paths[t], limit), encode, scorer) for t in tasks}
+    result = {
+        "schema_version": SCHEMA_VERSION,
+        "model": identity,
+        "eval": {
+            "limit": limit,
+            "max_seq_len": window,
+            "device": str(dev),
+            "dtype": dtype,
+            "batch_size": batch_size,
+            "max_batch_tokens": max_batch_tokens,
+            "bos_prepended": True,
+            "truncation_keeps_bos": True,
+            "acc_norm_rule": "chars_no_delimiter (lm-eval)",
+            "num_recursions": getattr(model.config, "num_recursions", None),
+            "harness_git_revision": git_revision(),
+        },
+        "datasets": dataset_info,
+        "tasks": out_tasks,
+    }
+    return result
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Zero-shot downstream evaluation of an Orrery model.")
+    src = p.add_mutually_exclusive_group(required=True)
+    src.add_argument("--release", type=Path, help="HF-style release directory (local files only)")
+    src.add_argument("--state", type=Path, help="training state .pt (restricted loader)")
+    p.add_argument("--config-dir", type=Path, help="release directory whose config.json to use with --state")
+    p.add_argument("--tokenizer-dir", type=Path, required=True)
+    p.add_argument("--tasks", default=",".join(ALL_TASKS), help=f"comma list of {', '.join(ALL_TASKS)}")
+    p.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR,
+                   help=f"folder with MANIFEST.json and the datasets (default: $ORRERY_EVAL_DATA or {DEFAULT_DATA_DIR})")
+    p.add_argument("--limit", type=int, default=None, help="first N documents per task")
+    p.add_argument("--batch-size", type=int, default=None, help="requests per forward (default 64 on cuda, 16 on cpu); --max-batch-tokens also caps it")
+    p.add_argument("--max-batch-tokens", type=int, default=4096, help="cap on padded tokens per forward batch")
+    p.add_argument("--max-seq-len", type=int, default=None, help="window (default: config max_position_embeddings)")
+    p.add_argument("--device", default="auto", help="auto (cuda if available), cpu or cuda")
+    p.add_argument("--dtype", default="float32", choices=["float32", "bfloat16", "float16"])
+    p.add_argument("--out", type=Path, default=None, help="write the result JSON here")
+    args = p.parse_args(argv)
+
+    tasks = [t.strip() for t in args.tasks.split(",") if t.strip()]
+    bad = [t for t in tasks if t not in ALL_TASKS]
+    if bad:
+        p.error(f"unknown task(s) {bad}")
+    if args.limit is not None and args.limit < 1:
+        p.error("--limit must be >= 1")
+    device = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
+
+    if not (args.data_dir / "MANIFEST.json").is_file():
+        p.error(f"no MANIFEST.json under {args.data_dir}: set ORRERY_EVAL_DATA or pass --data-dir")
+    batch_size = args.batch_size if args.batch_size is not None else (64 if device == "cuda" else 16)
+    model, identity = load_model(args.release, args.state, args.config_dir)
+    tokenizer = load_tokenizer(args.tokenizer_dir)
+    identity["tokenizer_dir"] = str(args.tokenizer_dir)
+    tok_json = args.tokenizer_dir / "tokenizer.json"
+    identity["tokenizer_json_sha256"] = sha256_file(tok_json) if tok_json.is_file() else None
+    result = evaluate(
+        model, identity, tokenizer, tasks, args.data_dir,
+        limit=args.limit, batch_size=batch_size, max_batch_tokens=args.max_batch_tokens,
+        max_seq_len=args.max_seq_len, device=device, dtype=args.dtype,
+    )
+    print(format_table(result))
+    if args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

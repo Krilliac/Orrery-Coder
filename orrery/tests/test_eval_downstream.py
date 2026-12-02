@@ -1,0 +1,369 @@
+"""Tests for the zero-shot downstream evaluation harness (``orrery/eval_downstream.py``).
+
+The scoring tests use a fake bigram model whose log-likelihoods can be computed by hand, and a fake character
+tokenizer, so they need no trained model, tokenizer or downloaded dataset.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(ROOT))
+
+from orrery import eval_downstream as ed
+
+# Fake vocabulary: 0 = <bos>/<pad>, 1 = "a", 2 = "b", 3 = "c", 4 = " ".
+CHAR_IDS = {"a": 1, "b": 2, "c": 3, " ": 4}
+# P(next | previous), one row per previous token (rows sum to 1).
+BIGRAM = [
+    [0.02, 0.90, 0.02, 0.02, 0.04],  # after <bos>
+    [0.02, 0.02, 0.02, 0.02, 0.92],  # after "a"
+    [0.10, 0.10, 0.10, 0.10, 0.60],  # after "b"
+    [0.10, 0.10, 0.10, 0.60, 0.10],  # after "c"
+    [0.04, 0.04, 0.40, 0.50, 0.02],  # after " "
+]
+
+
+def fake_encode(text: str) -> list[int]:
+    return [CHAR_IDS.get(c.lower(), 4) for c in text]  # any other character acts as a space
+
+
+class BigramModel(torch.nn.Module):
+    """logits[b, t] = log P(next | input_ids[b, t]); also records the inputs it saw."""
+
+    def __init__(self, max_len: int = 64) -> None:
+        super().__init__()
+        self.table = torch.tensor(BIGRAM).log()
+        self.config = SimpleNamespace(max_position_embeddings=max_len)
+        self.seen: list[torch.Tensor] = []
+        self.anchor = torch.nn.Parameter(torch.zeros(1))  # so .to(device, dtype) has something to move
+
+    def forward(self, input_ids: torch.Tensor) -> SimpleNamespace:
+        self.seen.append(input_ids.clone())
+        return SimpleNamespace(logits=self.table.to(input_ids.device)[input_ids])
+
+
+def scorer(model: BigramModel | None = None, max_len: int = 64, **kw) -> ed.Scorer:
+    return ed.Scorer(model or BigramModel(max_len), bos_id=0, pad_id=0, max_len=max_len, **kw)
+
+
+def mc(task: str, doc: ed.MCDoc, sc: ed.Scorer) -> dict:
+    return ed.run_multiple_choice(task, [doc], fake_encode, sc)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Scoring math
+# ---------------------------------------------------------------------------------------------------------------
+def test_loglik_matches_hand_computation():
+    # <bos> a | " b": P(" "|a) * P(b|" ") = .92 * .4 ; " cc": .92 * .5 * .6
+    got = scorer().score([([1], [4, 2]), ([1], [4, 3, 3])])
+    assert got[0].loglik == pytest.approx(math.log(0.92 * 0.4), abs=1e-5)
+    assert got[1].loglik == pytest.approx(math.log(0.92 * 0.5 * 0.6), abs=1e-5)
+    assert not got[0].ctx_truncated and not got[0].cont_clipped
+
+
+def test_batching_with_padding_equals_single_scoring():
+    reqs = [([1], [4, 2]), ([1, 2, 3, 1, 1, 2], [4, 3, 3]), ([], [1, 4, 3])]
+    single = [scorer().score([r])[0].loglik for r in reqs]
+    for bs in (1, 2, 8):
+        batched = scorer(batch_size=bs).score(reqs)
+        assert [s.loglik for s in batched] == pytest.approx(single, abs=1e-5)
+    # token budget forces one request per batch as well
+    tiny_budget = scorer(batch_size=8, max_batch_tokens=1).score(reqs)
+    assert [s.loglik for s in tiny_budget] == pytest.approx(single, abs=1e-5)
+
+
+def test_acc_and_acc_norm_each_pick_the_right_answer():
+    # " b" (1 byte): ll = ln .368 = -0.9997, per byte -0.9997.  " cc" (2 bytes): ll = ln .276 = -1.2873,
+    # per byte -0.6437.  acc prefers "b", acc_norm prefers "cc": they disagree.
+    sc = scorer()
+    gold_b = mc("piqa", ed.MCDoc("a", ("b", "cc"), 0), sc)
+    assert (gold_b["acc"], gold_b["acc_norm"]) == (1.0, 0.0)
+    gold_cc = mc("piqa", ed.MCDoc("a", ("b", "cc"), 1), sc)
+    assert (gold_cc["acc"], gold_cc["acc_norm"]) == (0.0, 1.0)
+    assert gold_b["n"] == 1 and gold_b["requests"] == 2 and gold_b["chance_acc"] == 0.5
+
+
+def test_acc_norm_divides_by_characters_not_bytes():
+    # X = "cc": ll -1.2873, 2 chars = 2 bytes -> -0.6437 either way.
+    # Y = "é" (one char, two bytes, token 3): ll = ln(.92 * .5) = -0.7765; per char -0.7765 (loses to X),
+    # per byte -0.3882 (would beat X). lm-eval divides by len(choice) in characters, so X wins acc_norm,
+    # while the raw log-likelihood (acc) prefers Y.
+    enc = {"a": 1, "b": 2, "c": 3, " ": 4, "é": 3}
+    res = ed.run_multiple_choice("piqa", [ed.MCDoc("a", ("cc", "é"), 0)], lambda t: [enc[c] for c in t], scorer())
+    assert res["acc_norm"] == 1.0 and res["acc"] == 0.0
+
+
+def test_lambada_multi_token_target_and_perplexity():
+    docs = [ed.LambadaDoc("a", "cc"), ed.LambadaDoc("a", "cb")]
+    res = ed.run_lambada("lambada_openai", docs, fake_encode, scorer())
+    # " cc" = [4,3,3]: argmax after a is " ", after " " is c, after c is c: every token greedy.
+    # " cb" = [4,3,2]: the last token is b but the argmax after c is c, so one wrong token fails the word.
+    assert res["acc"] == 0.5 and res["n"] == 2
+    ll1 = math.log(0.92 * 0.5 * 0.6)
+    ll2 = math.log(0.92 * 0.5 * 0.1)
+    assert res["mean_target_loglik"] == pytest.approx((ll1 + ll2) / 2, abs=1e-5)
+    assert res["perplexity"] == pytest.approx(math.exp(-(ll1 + ll2) / 2), rel=1e-5)
+
+
+def test_encode_pair_moves_trailing_whitespace_and_splits_by_context_length():
+    ctx, cont = ed.encode_pair(fake_encode, "a  ", "b")
+    assert ctx == [1] and cont == [4, 4, 2]
+    # all trailing whitespace moves, not only spaces (the fake encoder maps "\n" to the space token)
+    ctx, cont = ed.encode_pair(fake_encode, "a \n", "b")
+    assert ctx == [1] and cont == [4, 4, 2]
+    ctx, cont = ed.encode_pair(fake_encode, "ab", " c")
+    assert ctx == [1, 2] and cont == [4, 3]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Truncation
+# ---------------------------------------------------------------------------------------------------------------
+def test_build_request_ids_left_truncates_context_and_keeps_bos():
+    ids, cont, trunc, clip = ed.build_request_ids(list(range(1, 11)), [4, 2], bos_id=0, max_len=6)
+    assert (trunc, clip) == (True, False)
+    assert ids == [0, 7, 8, 9, 10, 4]  # bos + the 4 newest context tokens + all but the last continuation token
+    assert cont == [4, 2] and len(ids) == 6
+
+
+def test_build_request_ids_exact_fit_is_not_truncated():
+    ids, cont, trunc, clip = ed.build_request_ids([1, 2, 3, 1], [4, 2], bos_id=0, max_len=6)
+    assert (trunc, clip) == (False, False) and ids == [0, 1, 2, 3, 1, 4]
+
+
+def test_build_request_ids_clips_a_continuation_longer_than_the_window():
+    ids, cont, trunc, clip = ed.build_request_ids([1, 2], [1, 2, 3, 1, 2, 3, 1], bos_id=0, max_len=4)
+    assert (trunc, clip) == (True, True)
+    assert cont == [1, 2, 3, 1] and ids == [0, 1, 2, 3]
+
+
+def test_truncated_requests_are_counted_and_still_scored_exactly():
+    model = BigramModel(max_len=8)
+    sc = scorer(model, max_len=8)
+    long_ctx = "abcabcabcabcabcabca"  # 19 tokens, far over the window of 8
+    res = mc("hellaswag", ed.MCDoc(long_ctx, ("b", "cc"), 0), sc)
+    assert res["truncated_requests"] == 2 and res["clipped_continuations"] == 0
+    assert max(x.shape[1] for x in model.seen) <= 8
+    # a bigram model only sees the previous token, so truncation must not change the log-likelihood
+    short = scorer(max_len=64).score([(fake_encode("a"), [4, 2])])[0].loglik
+    long = sc.score([(fake_encode(long_ctx), [4, 2])])[0]
+    assert long.ctx_truncated
+    # the last context token is "a" in both, so the likelihoods agree exactly
+    assert long.loglik == pytest.approx(short, abs=1e-5)
+    untouched = mc("hellaswag", ed.MCDoc("a", ("b", "cc"), 0), sc)
+    assert untouched["truncated_requests"] == 0
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Task preprocessing
+# ---------------------------------------------------------------------------------------------------------------
+def test_hellaswag_preprocessing():
+    assert ed.hellaswag_preprocess("  A man [header] plays [title] the  drums [step] now. ") == "A man plays. the drums now."
+    doc = ed.hellaswag_doc(
+        {
+            "activity_label": "Roof shingle removal",
+            "ctx_a": "A man is sitting on a roof.",
+            "ctx_b": "he",
+            "endings": ["is using wrap [substeps] to wrap skis.", "starts pulling up roofing."],
+            "label": "1",
+        }
+    )
+    assert doc.context == "Roof shingle removal: A man is sitting on a roof. He"
+    assert doc.choices == ("is using wrap to wrap skis.", "starts pulling up roofing.")
+    assert doc.gold == 1
+
+
+def test_arc_piqa_lambada_docs():
+    arc = ed.arc_doc({"question": "Q?", "choices": {"text": ["x", "y"], "label": ["1", "2"]}, "answerKey": "2"})
+    assert arc == ed.MCDoc("Question: Q?\nAnswer:", ("x", "y"), 1)
+    assert ed.arc_doc({"question": "Q?", "choices": {"text": ["x"], "label": ["A"]}, "answerKey": "Z"}) is None
+    assert ed.piqa_doc({"goal": "G", "sol1": "s1", "sol2": "s2", "label": 1}) == ed.MCDoc("Question: G\nAnswer:", ("s1", "s2"), 1)
+    assert ed.lambada_doc({"text": "one two three"}) == ed.LambadaDoc("one two", "three")
+    assert ed.lambada_doc({"text": "one two three\n"}) == ed.LambadaDoc("one two", "three\n")  # no strip, as lm-eval
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Output schema (tiny synthetic dataset directory + fake model)
+# ---------------------------------------------------------------------------------------------------------------
+def _write_parquet(path: Path, rows: list[dict]) -> str:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.Table.from_pylist(rows), str(path))
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def make_data_dir(root: Path) -> Path:
+    rows = {
+        "hellaswag": [{"activity_label": "a", "ctx_a": "a b", "ctx_b": "c", "endings": ["b", "cc", "a", "c"], "label": "1"}] * 3,
+        "arc_easy": [{"id": "x", "question": "a", "choices": {"text": ["b", "c"], "label": ["A", "B"]}, "answerKey": "B"}] * 3,
+        "arc_challenge": [{"id": "x", "question": "a", "choices": {"text": ["b", "c"], "label": ["A", "B"]}, "answerKey": "A"}] * 3,
+        "piqa": [{"goal": "a", "sol1": "b", "sol2": "cc", "label": 0}] * 3,
+        "lambada_openai": [{"text": "a b a cc"}] * 3,
+    }
+    manifest = {}
+    for task, rel in ed.DATASET_FILES.items():
+        digest = _write_parquet(root / rel, rows[task])
+        manifest[task] = {
+            "repo": f"fake/{task}",
+            "revision": "0" * 40,
+            "files": [{"file": Path(rel).relative_to(task).as_posix(), "size": 1, "sha256": digest}],
+        }
+    (root / "MANIFEST.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return root
+
+
+def test_padding_invariance_with_a_real_small_model():
+    from orrery.modeling_orrery import OrreryForCausalLM
+    from orrery.tests.test_orrery import small_config
+
+    torch.manual_seed(0)
+    model = OrreryForCausalLM(small_config(vocab_size=64, max_position_embeddings=64)).eval()
+    rng = torch.Generator().manual_seed(1)
+    reqs = []
+    for n_ctx, n_cont in [(3, 2), (17, 4), (9, 1), (30, 5), (1, 3)]:
+        ctx = torch.randint(4, 64, (n_ctx,), generator=rng).tolist()
+        cont = torch.randint(4, 64, (n_cont,), generator=rng).tolist()
+        reqs.append((ctx, cont))
+    sc = lambda **kw: ed.Scorer(model, bos_id=1, pad_id=0, max_len=64, **kw)  # noqa: E731
+    single = [sc(batch_size=1).score([r])[0].loglik for r in reqs]
+    batched = [s.loglik for s in sc(batch_size=8).score(reqs)]
+    assert batched == pytest.approx(single, abs=1e-4)
+
+
+def fake_tokenizer() -> SimpleNamespace:
+    return SimpleNamespace(bos_token_id=0, pad_token_id=0)
+
+
+def test_evaluate_json_schema_and_determinism(tmp_path):
+    data = make_data_dir(tmp_path / "evals")
+    identity = {"kind": "release", "path": "fake", "step": 7, "tokens": 700}
+    kw = dict(limit=2, encode=fake_encode)
+    first = ed.evaluate(BigramModel(), dict(identity), fake_tokenizer(), list(ed.ALL_TASKS), data, **kw)
+    second = ed.evaluate(BigramModel(), dict(identity), fake_tokenizer(), list(ed.ALL_TASKS), data, **kw)
+    assert first == second  # deterministic
+    json.loads(json.dumps(first))  # serialisable
+    assert first["schema_version"] == ed.SCHEMA_VERSION
+    assert first["model"] == identity
+    assert set(first) == {"schema_version", "model", "eval", "datasets", "tasks"}
+    assert set(first["eval"]) >= {"limit", "max_seq_len", "device", "dtype", "batch_size", "bos_prepended", "truncation_keeps_bos", "acc_norm_rule", "num_recursions", "harness_git_revision"}
+    assert first["eval"]["acc_norm_rule"] == "chars_no_delimiter (lm-eval)" and first["eval"]["truncation_keeps_bos"] is True
+    rev = first["eval"]["harness_git_revision"]
+    assert rev is None or (len(rev.split("-")[0]) == 40 and rev[40:] in ("", "-dirty"))
+    assert first["eval"]["limit"] == 2 and first["eval"]["max_seq_len"] == 64
+    assert list(first["tasks"]) == list(ed.ALL_TASKS)
+    for task in ed.MC_TASKS:
+        r = first["tasks"][task]
+        assert set(r) >= {"n", "acc", "acc_stderr", "acc_norm", "acc_norm_stderr", "chance_acc", "truncated_requests"}
+        assert r["n"] == 2
+    assert set(first["tasks"]["lambada_openai"]) >= {"n", "acc", "perplexity", "truncated_requests"}
+    for task in ed.ALL_TASKS:
+        d = first["datasets"][task]
+        assert d["revision"] == "0" * 40 and d["repo"] == f"fake/{task}" and len(d["sha256"]) == 64
+    assert "lambada_openai" in ed.format_table(first)
+
+
+def test_evaluate_rejects_a_dataset_whose_hash_changed(tmp_path):
+    data = make_data_dir(tmp_path / "evals")
+    target = data / ed.DATASET_FILES["piqa"]
+    target.write_bytes(target.read_bytes() + b"\x00")
+    with pytest.raises(ValueError, match="sha256"):
+        ed.evaluate(BigramModel(), {}, fake_tokenizer(), ["piqa"], data, encode=fake_encode)
+
+
+def test_evaluate_reports_a_missing_dataset(tmp_path):
+    data = make_data_dir(tmp_path / "evals")
+    (data / ed.DATASET_FILES["piqa"]).unlink()
+    with pytest.raises(FileNotFoundError):
+        ed.evaluate(BigramModel(), {}, fake_tokenizer(), ["piqa"], data, encode=fake_encode)
+
+
+def test_missing_manifest_is_named_before_any_model_load(tmp_path, monkeypatch):
+    empty = tmp_path / "no_evals"
+    empty.mkdir()
+    with pytest.raises(FileNotFoundError, match="ORRERY_EVAL_DATA"):
+        ed.resolve_datasets(empty, ["piqa"])
+
+    def _no_load(*a, **k):
+        raise AssertionError("model loaded before the data dir was checked")
+
+    monkeypatch.setattr(ed, "load_model", _no_load)
+    with pytest.raises(SystemExit):
+        ed.main(["--release", str(tmp_path), "--tokenizer-dir", str(tmp_path), "--data-dir", str(empty)])
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Smoke test against the real tiny run (skipped when the files are absent)
+# ---------------------------------------------------------------------------------------------------------------
+# Set ORRERY_SMOKE_RELEASE (release dir) and ORRERY_SMOKE_TOKENIZER (tokenizer dir); optionally
+# ORRERY_SMOKE_STATE (training state .pt) and ORRERY_EVAL_DATA (datasets dir, see ed.DEFAULT_DATA_DIR).
+SMOKE_RELEASE = Path(os.environ["ORRERY_SMOKE_RELEASE"]) if os.environ.get("ORRERY_SMOKE_RELEASE") else None
+SMOKE_STATE = Path(os.environ["ORRERY_SMOKE_STATE"]) if os.environ.get("ORRERY_SMOKE_STATE") else None
+SMOKE_TOKENIZER = Path(os.environ["ORRERY_SMOKE_TOKENIZER"]) if os.environ.get("ORRERY_SMOKE_TOKENIZER") else None
+
+
+def _data_ready() -> bool:
+    return (ed.DEFAULT_DATA_DIR / "MANIFEST.json").is_file() and all(
+        (ed.DEFAULT_DATA_DIR / rel).is_file() for rel in ed.DATASET_FILES.values()
+    )
+
+
+def _smoke_ready() -> bool:
+    return (
+        SMOKE_RELEASE is not None
+        and (SMOKE_RELEASE / "model.safetensors").is_file()
+        and SMOKE_TOKENIZER is not None
+        and (SMOKE_TOKENIZER / "tokenizer.json").is_file()
+        and _data_ready()
+    )
+
+
+@pytest.mark.skipif(not _smoke_ready(), reason="tiny smoke release, tokenizer or eval datasets not present")
+def test_smoke_release_cpu_limit_20(tmp_path):
+    out = tmp_path / "eval.json"
+    rc = ed.main(
+        [
+            "--release", str(SMOKE_RELEASE),
+            "--tokenizer-dir", str(SMOKE_TOKENIZER),
+            "--limit", "20", "--device", "cpu", "--max-seq-len", "128",
+            "--out", str(out),
+        ]
+    )
+    assert rc == 0
+    result = json.loads(out.read_text(encoding="utf-8"))
+    assert list(result["tasks"]) == list(ed.ALL_TASKS)
+    for task, r in result["tasks"].items():
+        assert r["n"] == 20
+        assert 0.0 <= r["acc"] <= 1.0
+    assert result["tasks"]["lambada_openai"]["perplexity"] > 1.0
+    assert result["model"]["kind"] == "release" and result["eval"]["device"] == "cpu"
+    assert all(len(d["revision"]) == 40 for d in result["datasets"].values())
+
+
+@pytest.mark.skipif(
+    not (_smoke_ready() and SMOKE_STATE is not None and SMOKE_STATE.is_file()), reason="smoke training state not present"
+)
+def test_smoke_state_matches_release_loader_shape(tmp_path):
+    out = tmp_path / "eval_state.json"
+    rc = ed.main(
+        [
+            "--state", str(SMOKE_STATE),
+            "--tokenizer-dir", str(SMOKE_TOKENIZER),
+            "--tasks", "piqa,lambada_openai", "--limit", "5", "--device", "cpu", "--max-seq-len", "128",
+            "--out", str(out),
+        ]
+    )
+    assert rc == 0
+    result = json.loads(out.read_text(encoding="utf-8"))
+    assert result["model"]["kind"] == "state" and isinstance(result["model"]["step"], int)
+    assert result["model"]["tokens"] > 0
