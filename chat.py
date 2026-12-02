@@ -75,6 +75,8 @@ def main(argv=None):
     parser.add_argument('checkpoint', help='Packaged checkpoint name, e.g. dense-214m or moe-1b')
     parser.add_argument('--prompt', help='One prompt; omit for interactive chat')
     parser.add_argument('--device', choices=('cpu', 'cuda'), default='cpu')
+    parser.add_argument('--dtype', choices=('native', 'bf16'), default='native',
+                        help='Load saved weights at native precision or convert to bfloat16 for inference')
     parser.add_argument('--max-new-tokens', type=int, default=192)
     parser.add_argument('--threads', type=int, default=1, help='CPU Torch threads (default: 1)')
     args = parser.parse_args(argv)
@@ -97,7 +99,9 @@ def main(argv=None):
         # Custom model definitions are bundled in this local checkout. These
         # calls never resolve a Hub identifier or fetch remote model/code files.
         tokenizer = AutoTokenizer.from_pretrained(local, local_files_only=True, trust_remote_code=True)
-        model = AutoModelForCausalLM.from_pretrained(local, local_files_only=True, trust_remote_code=True)
+        precision = {'dtype': torch.bfloat16} if args.dtype == 'bf16' else {}
+        model = AutoModelForCausalLM.from_pretrained(local, local_files_only=True,
+                                                    trust_remote_code=True, **precision)
         place_model(model, device)
         model.tie_weights()
     except ImportError:

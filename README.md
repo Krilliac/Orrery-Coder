@@ -53,6 +53,16 @@ notebooks or committed configuration.
 
 ## Generate locally
 
+For a single prompt on a CUDA GPU, load the checkpoint in BF16 to reduce
+weight storage. The MoE keeps its lookup table in system RAM.
+
+```console
+python chat.py moe-1b --device cuda --dtype bf16 --prompt "Write a Python function that adds two integers."
+```
+
+Omit `--prompt` for interactive chat. The default precision follows the
+checkpoint. A BF16 load leaves the original download intact.
+
 This CPU BF16 example uses only the downloaded directory. Replace the directory
 with `checkpoints/moe-1b` to load the sparse checkpoint. Framework/runtime buffers
 need memory beyond the parameter storage, and CPU generation can be slow.
