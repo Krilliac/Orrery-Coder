@@ -1,0 +1,151 @@
+{
+  "source_alias": "ag-desktop-current",
+  "original_commit": "2480af3166ae6e4d4d1fb3859320f50930c640c1",
+  "original_ref": "refs/heads/claude/library-expansion",
+  "disposition": "pending-authoritative-fork-reconciliation",
+  "note": "Working bytes preserved, including dirty source; Git ancestry is not a correctness claim.",
+  "original_files": [
+    {
+      "path": "orrery/checkpointing.py",
+      "sha256": "215c9a57bf031af85c2d2bfe013e488c24835c584da77ee69ebb572154a53815",
+      "bytes": 11159,
+      "git_blob": "345b6a1e7fa99f7888b0a54201a7d45e9c2b36f6",
+      "original_relative_path": "orrery/checkpointing.py"
+    },
+    {
+      "path": "orrery/configuration_orrery.py",
+      "sha256": "6a930dcb00a6e0c132a1367436db7343d0a829a1a5f3c5e702e77947c14ba3d7",
+      "bytes": 7791,
+      "git_blob": "2903082d5ad2889b37a587193adb1f755b27263c",
+      "original_relative_path": "orrery/configuration_orrery.py"
+    },
+    {
+      "path": "orrery/data_pipeline.py",
+      "sha256": "11f70d35adf4ae3c739c8a2b2a4eb1433395a8721abf982f075f1ad130ca1aa8",
+      "bytes": 30389,
+      "git_blob": "a2e1e8930e143a7fb224d29c3df105809183baea",
+      "original_relative_path": "orrery/data_pipeline.py"
+    },
+    {
+      "path": "orrery/export_gguf.py",
+      "sha256": "85bdf2857f2fb54670bcb69838211562171dfc4c5323e99e2935c440a7f82647",
+      "bytes": 37637,
+      "git_blob": "af7fb6730ecefa73ca34c5a70e64be9f68e9950d",
+      "original_relative_path": "orrery/export_gguf.py"
+    },
+    {
+      "path": "orrery/grow_model.py",
+      "sha256": "398369a98a5402a7b7d645b4d3b7644ec3750ebfab9ee02fc4b4939efb969818",
+      "bytes": 9451,
+      "git_blob": "c6dc90e7b08737e165820f61a4cd850166f8d1a7",
+      "original_relative_path": "orrery/grow_model.py"
+    },
+    {
+      "path": "orrery/merge_experts.py",
+      "sha256": "5bd4d2f7df870a0643593c2324cce3b551290b2fecf34e5b187153c0019cdeb7",
+      "bytes": 7946,
+      "git_blob": "c2ce698f79923d46fe9d1f3e86148a674528999f",
+      "original_relative_path": "orrery/merge_experts.py"
+    },
+    {
+      "path": "orrery/modeling_orrery.py",
+      "sha256": "2999f342f9c3b5e1e205608b15c5694f4e3da6acfb4c3ca940d223088ad87796",
+      "bytes": 71065,
+      "git_blob": "165852b7c4cec430a54a3bd8632f26b2ab84c0b3",
+      "original_relative_path": "orrery/modeling_orrery.py"
+    },
+    {
+      "path": "orrery/muon.py",
+      "sha256": "34cf79d2f08bfe8e15f73827c62775e4f418d5ade7e8b57c641ce19a9d73361f",
+      "bytes": 42688,
+      "git_blob": "955ed622b922867c2f23bce89ab13024531b23c7",
+      "original_relative_path": "orrery/muon.py"
+    },
+    {
+      "path": "orrery/push_to_hf.py",
+      "sha256": "5ffaf75b69ed037586a0ba46660214dcbb9c4c2a798c96341fc6691b3f60ec90",
+      "bytes": 1841,
+      "git_blob": "8443f800580513d0441368cf709510f060efda07",
+      "original_relative_path": "orrery/push_to_hf.py"
+    },
+    {
+      "path": "orrery/README.md",
+      "sha256": "f9c54c6806c566c0102f292ea885aa753c5142c7c4028ccd82cb80298f0e0d53",
+      "bytes": 6984,
+      "git_blob": "0e5670084594d9cfed28919645529d2bf6df4201",
+      "original_relative_path": "orrery/README.md"
+    },
+    {
+      "path": "orrery/sparseloco.py",
+      "sha256": "60edd5721646a4b7653f12197357aa72bda80046487ed8467d1aa13d3160f9fe",
+      "bytes": 12291,
+      "git_blob": "0c2e00b3feb36e69d3ef03da73c8c77c5aeabf69",
+      "original_relative_path": "orrery/sparseloco.py"
+    },
+    {
+      "path": "orrery/train_lm.py",
+      "sha256": "d8fc613af7d2080d37f61c45bed339c7e81855e9f552ac4b54ed7347630d34c7",
+      "bytes": 68751,
+      "git_blob": "803e19af787bb3c70c601b2f7897bb0dd5b92109",
+      "original_relative_path": "orrery/train_lm.py"
+    },
+    {
+      "path": "orrery/__init__.py",
+      "sha256": "fea56be9d76a15358d4c54d71577acc31ba57948556d0bc2c0ba76b84e8e2e5a",
+      "bytes": 1532,
+      "git_blob": "dd080c9b88e317ed4a9713be846f481f056c1e15",
+      "original_relative_path": "orrery/__init__.py"
+    },
+    {
+      "path": "orrery/tests/test_data_resume.py",
+      "sha256": "28587d19f191e4584c84999d5e1abdb291263e8b861cd0fea3f331fa2cde41f2",
+      "bytes": 23960,
+      "git_blob": "2968e6e7339cf1752419b261c07b859cbd6445cf",
+      "original_relative_path": "orrery/tests/test_data_resume.py"
+    },
+    {
+      "path": "orrery/tests/test_gguf_export.py",
+      "sha256": "42abd10cd28a473ed5fc6a16e28b2eb340d257e1f5e6c2083b01e1111e5098a5",
+      "bytes": 12308,
+      "git_blob": "24e1228048231aec4173b803fcd337330f6efa0e",
+      "original_relative_path": "orrery/tests/test_gguf_export.py"
+    },
+    {
+      "path": "orrery/tests/test_model_correctness.py",
+      "sha256": "c239ff9b62b6a29348fd16cd1e06abd46733fdac5ea373455e573a47df38ef47",
+      "bytes": 30189,
+      "git_blob": "3a788aca46cad6a2903eb503fa9e0cb89bb6ba65",
+      "original_relative_path": "orrery/tests/test_model_correctness.py"
+    },
+    {
+      "path": "orrery/tests/test_optimizer_parity.py",
+      "sha256": "4e9385dcd842a554fa76376281789497e687126bf82296cab75dce189cc33883",
+      "bytes": 18227,
+      "git_blob": "07071dbfc23b09bd91f598892922806f06a08182",
+      "original_relative_path": "orrery/tests/test_optimizer_parity.py"
+    },
+    {
+      "path": "orrery/tests/test_orrery.py",
+      "sha256": "9eb3543577a9d456fd06a7f78961e8e4ad60e2e36d685006a59f9998d3d4b779",
+      "bytes": 21527,
+      "git_blob": "047e1b736a1b93a98e27d89b8bfa12df87818ae6",
+      "original_relative_path": "orrery/tests/test_orrery.py"
+    },
+    {
+      "path": "orrery/tests/__init__.py",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0,
+      "git_blob": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "original_relative_path": "orrery/tests/__init__.py"
+    },
+    {
+      "path": "LICENSE",
+      "sha256": "28d0c3c5048eea5e8cc74a3701e5ca769f5ecd1439b1cad9de519567f2a56615",
+      "bytes": 1081,
+      "git_blob": "a6e8e24b3ab49a9fee0be1fea9df9cb04d948d20",
+      "original_relative_path": "LICENSE"
+    }
+  ],
+  "source_only": true,
+  "historical_claims_revalidated": false
+}
