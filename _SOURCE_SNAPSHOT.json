@@ -1,0 +1,165 @@
+{
+  "source_alias": "ag-baseline-90ae5e16",
+  "original_commit": "90ae5e169e2489f5923df7ed55c7b3de7d43dd81",
+  "original_ref": null,
+  "disposition": "baseline-already-in-current-ancestry",
+  "note": "Original commit message attributes baseline to Antigravity; per-line agent identity is not independently signed. Original committed pipeline QA JSON retained as historical reported evidence.",
+  "source_only": true,
+  "original_files": [
+    {
+      "path": "LICENSE",
+      "sha256": "28d0c3c5048eea5e8cc74a3701e5ca769f5ecd1439b1cad9de519567f2a56615",
+      "bytes": 1081,
+      "git_blob": "a6e8e24b3ab49a9fee0be1fea9df9cb04d948d20",
+      "original_relative_path": "LICENSE"
+    },
+    {
+      "path": "orrery/.gitignore",
+      "sha256": "12f667c3fa42837549d8016af19879c48199f88a685e79bfb12b3f7881f55ae3",
+      "bytes": 24,
+      "git_blob": "2553764c89cc28ebe2a0c4ddc3f76242c1ff4751",
+      "original_relative_path": "orrery/.gitignore"
+    },
+    {
+      "path": "orrery/README.md",
+      "sha256": "f9c54c6806c566c0102f292ea885aa753c5142c7c4028ccd82cb80298f0e0d53",
+      "bytes": 6984,
+      "git_blob": "0e5670084594d9cfed28919645529d2bf6df4201",
+      "original_relative_path": "orrery/README.md"
+    },
+    {
+      "path": "orrery/__init__.py",
+      "sha256": "fea56be9d76a15358d4c54d71577acc31ba57948556d0bc2c0ba76b84e8e2e5a",
+      "bytes": 1532,
+      "git_blob": "dd080c9b88e317ed4a9713be846f481f056c1e15",
+      "original_relative_path": "orrery/__init__.py"
+    },
+    {
+      "path": "orrery/checkpointing.py",
+      "sha256": "571fd0cc0ab306910e474e1a0ccfb845703325bc06aab20a5de9ab59b967dfdf",
+      "bytes": 10868,
+      "git_blob": "fb1c8acc48beca4b5fa2da3dfb05634f4695d5b0",
+      "original_relative_path": "orrery/checkpointing.py"
+    },
+    {
+      "path": "orrery/configuration_orrery.py",
+      "sha256": "07782192fd5feaaaef1ee19d889ad00715ab780424e7824594c7feff5c8923df",
+      "bytes": 7615,
+      "git_blob": "bc8412501fd1a25b9ff4ca3cb46f0128d1eec119",
+      "original_relative_path": "orrery/configuration_orrery.py"
+    },
+    {
+      "path": "orrery/data_pipeline.py",
+      "sha256": "1bf5c9c212d71ae2a9c8fe60862a53d59d4bf0286ad35a99b105e39886e2e59b",
+      "bytes": 29634,
+      "git_blob": "f3831814b3748ba435f093351d921a33df92618c",
+      "original_relative_path": "orrery/data_pipeline.py"
+    },
+    {
+      "path": "orrery/export_gguf.py",
+      "sha256": "85bdf2857f2fb54670bcb69838211562171dfc4c5323e99e2935c440a7f82647",
+      "bytes": 37637,
+      "git_blob": "af7fb6730ecefa73ca34c5a70e64be9f68e9950d",
+      "original_relative_path": "orrery/export_gguf.py"
+    },
+    {
+      "path": "orrery/grow_model.py",
+      "sha256": "c8f56599b5c34e5dd398109c86f34c31f9b8b9c26da8e0d5446782d04bc2ccaf",
+      "bytes": 9245,
+      "git_blob": "58523f8b485dab209cc1fb1d2bf96513fc6d8112",
+      "original_relative_path": "orrery/grow_model.py"
+    },
+    {
+      "path": "orrery/merge_experts.py",
+      "sha256": "5bd4d2f7df870a0643593c2324cce3b551290b2fecf34e5b187153c0019cdeb7",
+      "bytes": 7946,
+      "git_blob": "c2ce698f79923d46fe9d1f3e86148a674528999f",
+      "original_relative_path": "orrery/merge_experts.py"
+    },
+    {
+      "path": "orrery/modeling_orrery.py",
+      "sha256": "c66ab100b5f4a22d7cb628b8a55077a3fdfc88ca2ddd3b165091f0c41b901e5d",
+      "bytes": 69444,
+      "git_blob": "5b74a7590ed2fc395b2dcd6a196e46395f6c48a9",
+      "original_relative_path": "orrery/modeling_orrery.py"
+    },
+    {
+      "path": "orrery/muon.py",
+      "sha256": "43455d7ad7c1b403dcbd9829cad785d5df4edc53bffac7676ab4c598997dcae2",
+      "bytes": 41642,
+      "git_blob": "94c35dd2de12918402abf5433a9fea61412ea844",
+      "original_relative_path": "orrery/muon.py"
+    },
+    {
+      "path": "orrery/push_to_hf.py",
+      "sha256": "d7fc4aa785f5b04f549809e59f9b2fb3155380c2a6ff23264fdf24a9c90afb3d",
+      "bytes": 1792,
+      "git_blob": "a315206433dca52c0f9c328552a0103decef07d8",
+      "original_relative_path": "orrery/push_to_hf.py"
+    },
+    {
+      "path": "orrery/sparseloco.py",
+      "sha256": "5834837875acf2c53d8e8789cad8dfc09c30efe6bce4a8e198951d12aa826521",
+      "bytes": 11996,
+      "git_blob": "a40377c13f230b51028a2e2d412ee666996fa1cb",
+      "original_relative_path": "orrery/sparseloco.py"
+    },
+    {
+      "path": "orrery/tests/__init__.py",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0,
+      "git_blob": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "original_relative_path": "orrery/tests/__init__.py"
+    },
+    {
+      "path": "orrery/tests/test_data_resume.py",
+      "sha256": "ae4c3c25b5dd8916e3d607aba11290c6790a872fb44b37e4ed6619ca434e01f5",
+      "bytes": 23374,
+      "git_blob": "089ee7decc14bb39b511fffc12dde08a3289cf7d",
+      "original_relative_path": "orrery/tests/test_data_resume.py"
+    },
+    {
+      "path": "orrery/tests/test_gguf_export.py",
+      "sha256": "42abd10cd28a473ed5fc6a16e28b2eb340d257e1f5e6c2083b01e1111e5098a5",
+      "bytes": 12308,
+      "git_blob": "24e1228048231aec4173b803fcd337330f6efa0e",
+      "original_relative_path": "orrery/tests/test_gguf_export.py"
+    },
+    {
+      "path": "orrery/tests/test_model_correctness.py",
+      "sha256": "4a97a8223d5f19e1275500f771303dc73d8a6f5fde6fbbc8eef9b92e9436a9c6",
+      "bytes": 29542,
+      "git_blob": "b09d151dc5631d3da0f49be6fe07941e9d7a9754",
+      "original_relative_path": "orrery/tests/test_model_correctness.py"
+    },
+    {
+      "path": "orrery/tests/test_optimizer_parity.py",
+      "sha256": "a4d7900285cb0d44a819429186f552d2c8fdadf17f35387befda7845eac4eef3",
+      "bytes": 17830,
+      "git_blob": "0e343bcf0cec55e91b134bd59fa7e4f1630720af",
+      "original_relative_path": "orrery/tests/test_optimizer_parity.py"
+    },
+    {
+      "path": "orrery/tests/test_orrery.py",
+      "sha256": "8702f8925e8efb689a00fe50315516aa6afc6e00a1d442bba90c896b7e854136",
+      "bytes": 21029,
+      "git_blob": "650feb7d8c8a5218224acd71574966ba7789b323",
+      "original_relative_path": "orrery/tests/test_orrery.py"
+    },
+    {
+      "path": "orrery/train_lm.py",
+      "sha256": "c97f3bf8bae33a0b96ea9321b247efacb78491b88cf66e486f6e883415f3401a",
+      "bytes": 67136,
+      "git_blob": "ce4228580ceb94678967994d20c6759969766fea",
+      "original_relative_path": "orrery/train_lm.py"
+    },
+    {
+      "path": "orrery/results/e2e_1b_pipeline.json",
+      "sha256": "825e1dc1d90bb3e7f36f6b4c261908aad2b2c54967a02a7256216ce4f4e8f5a8",
+      "bytes": 3977,
+      "git_blob": "7b66979a538c9e2f1a08272bf0115d7e2a9cd756",
+      "original_relative_path": "orrery/results/e2e_1b_pipeline.json"
+    }
+  ],
+  "historical_claims_revalidated": false
+}
