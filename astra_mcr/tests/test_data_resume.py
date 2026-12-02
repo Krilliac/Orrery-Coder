@@ -1,0 +1,586 @@
+"""CPU-only tests for pretokenized shards, PinnedShardLoader, and exact resumable checkpointing."""
+from __future__ import annotations
+
+import json
+import random
+import shutil
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+import torch.nn as nn
+from transformers import PreTrainedTokenizerFast
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(ROOT))
+
+from astra_mcr.checkpointing import (
+    extract_clean_model_state_dict,
+    load_training_state,
+    save_training_state,
+)
+from astra_mcr.configuration_astra_mcr import AstraMCRConfig
+from astra_mcr.data_pipeline import (
+    PinnedShardLoader,
+    compute_file_sha256,
+    compute_tokenizer_sha256,
+    load_manifest,
+    load_val_batches,
+    prepare_shards,
+    verify_manifest,
+)
+from astra_mcr.modeling_astra_mcr import AstraMCRForCausalLM
+from astra_mcr.muon import HybridMuonAdamW, core_parameters
+from astra_mcr.train_lm import PackedTokenStream, make_lr_schedule
+
+
+FROZEN_TOK_DIR = ROOT / "astra_mcr" / "hf_release" / "_tokenizer_cache"
+DATA_CACHE_DIR = ROOT / "astra_mcr" / "data_cache"
+
+
+def _synthetic_docs(n_docs: int = 80) -> list[dict[str, str]]:
+    """Generate distinct synthetic documents with unique doc markers (and occasional empty docs)."""
+    docs: list[dict[str, str]] = []
+    for i in range(n_docs):
+        if i % 17 == 5:
+            docs.append({"text": ""})
+            continue
+        docs.append(
+            {
+                "text": (
+                    f"DOCMARKER_{i:04d} The quick brown fox jumps over lazy river number {i}. "
+                    f"Scientific observation {i}: energy equals mass times light squared in experiment {i * 7}."
+                )
+            }
+        )
+    return docs
+
+
+def _split_bos_eos_docs(tokens: np.ndarray, bos_id: int, eos_id: int) -> list[list[int]]:
+    """Split a flat packed uint16 stream back into per-document inner token lists."""
+    docs: list[list[int]] = []
+    cur: list[int] | None = None
+    for tid in tokens.tolist():
+        if tid == bos_id:
+            assert cur is None, "Encountered <bos> before previous document closed with <eos>"
+            cur = []
+        elif tid == eos_id:
+            assert cur is not None, "Encountered <eos> without matching <bos>"
+            docs.append(cur)
+            cur = None
+        else:
+            assert cur is not None, f"Token {tid} found outside <bos>...<eos> envelope"
+            cur.append(tid)
+    assert cur is None, "Trailing unclosed document missing <eos>"
+    return docs
+
+
+def _tiny_model_config(vocab_size: int) -> AstraMCRConfig:
+    return AstraMCRConfig(
+        vocab_size=vocab_size,
+        hidden_size=48,
+        intermediate_size=96,
+        num_prelude_layers=1,
+        num_trunk_layers=2,
+        num_coda_layers=1,
+        num_recursions=2,
+        max_recursions=4,
+        num_attention_heads=3,
+        num_key_value_heads=1,
+        deltanet_heads=3,
+        deltanet_head_dim=16,
+        deltanet_chunk_size=8,
+        prelude_layer_types=["deltanet"],
+        trunk_layer_types=["deltanet", "gqa"],
+        coda_layer_types=["gqa"],
+        loop_lora_rank=4,
+        use_engram=True,
+        engram_num_buckets=256,
+        engram_dim=24,
+        engram_num_heads=4,
+        engram_device="cpu",
+        num_experts=1,
+        mtp_steps=0,
+        logit_softcap=30.0,
+        use_chunked_ce=True,
+        chunked_ce_size=16,
+        use_value_residual=True,
+        max_position_embeddings=128,
+    )
+
+
+class _FakeOptimizedModule(nn.Module):
+    """Lightweight stand-in for torch._dynamo.OptimizedModule to test _orig_mod unwrapping on CPU."""
+
+    def __init__(self, orig_mod: nn.Module):
+        super().__init__()
+        self._orig_mod = orig_mod
+
+    def forward(self, *args, **kwargs):
+        return self._orig_mod(*args, **kwargs)
+
+
+def test_zero_doc_overlap_and_manifest_integrity(tmp_path: Path):
+    """Tokenizer-skip, val, and train splits must have zero document overlap and verified SHA-256 manifest."""
+    docs = _synthetic_docs(90)
+    out_dir = tmp_path / "shards"
+    manifest = prepare_shards(
+        out_dir=out_dir,
+        tokenizer_dir=FROZEN_TOK_DIR,
+        dataset="synthetic/unit-test",
+        config="v1",
+        skip_tokenizer_docs=12,
+        val_docs=8,
+        train_tokens=500,
+        dataset_iter=docs,
+        batch_encode_size=5,
+    )
+
+    verified = verify_manifest(out_dir, tokenizer_dir=FROZEN_TOK_DIR)
+    assert verified["tokenizer_json_sha256"] == compute_tokenizer_sha256(FROZEN_TOK_DIR)
+    assert verified["doc_ranges"]["tokenizer_skip"] == [0, 12]
+    assert verified["doc_ranges"]["val"] == [12, 20]
+    train_start, train_end = verified["doc_ranges"]["train"]
+    assert train_start == 20
+    assert train_end > train_start
+    assert verified["token_counts"]["train"] >= 500
+    assert verified["token_counts"]["val"] > 0
+
+    tok = PreTrainedTokenizerFast.from_pretrained(FROZEN_TOK_DIR)
+    assert manifest["bos_token_id"] == tok.bos_token_id
+    assert manifest["eos_token_id"] == tok.eos_token_id
+    assert manifest["pad_token_id"] == tok.pad_token_id
+
+    val_arr = np.fromfile(out_dir / "val.bin", dtype=np.uint16)
+    train_arr = np.fromfile(out_dir / "train.bin", dtype=np.uint16)
+    val_doc_ids = _split_bos_eos_docs(val_arr, tok.bos_token_id, tok.eos_token_id)
+    train_doc_ids = _split_bos_eos_docs(train_arr, tok.bos_token_id, tok.eos_token_id)
+
+    val_texts = [tok.decode(ids) for ids in val_doc_ids]
+    train_texts = [tok.decode(ids) for ids in train_doc_ids]
+
+    # Exact doc membership and strict disjointness
+    skip_markers = {f"DOCMARKER_{i:04d}" for i in range(0, 12) if docs[i]["text"]}
+    val_markers_expected = {f"DOCMARKER_{i:04d}" for i in range(12, 20) if docs[i]["text"]}
+    train_markers_expected = {f"DOCMARKER_{i:04d}" for i in range(20, train_end) if docs[i]["text"]}
+
+    val_joined = "\n".join(val_texts)
+    train_joined = "\n".join(train_texts)
+
+    for m in skip_markers:
+        assert m not in val_joined, f"Tokenizer-skip doc {m} leaked into val.bin"
+        assert m not in train_joined, f"Tokenizer-skip doc {m} leaked into train.bin"
+    for m in val_markers_expected:
+        assert m in val_joined, f"Expected val doc {m} missing from val.bin"
+        assert m not in train_joined, f"Val doc {m} leaked into train.bin"
+    for m in train_markers_expected:
+        assert m in train_joined, f"Expected train doc {m} missing from train.bin"
+        assert m not in val_joined, f"Train doc {m} leaked into val.bin"
+
+    # Tampering with shard bytes must fail verify_manifest cleanly
+    corrupt_dir = tmp_path / "corrupt"
+    shutil.copytree(out_dir, corrupt_dir)
+    raw = bytearray((corrupt_dir / "val.bin").read_bytes())
+    raw[0] ^= 0xFF
+    (corrupt_dir / "val.bin").write_bytes(bytes(raw))
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        verify_manifest(corrupt_dir, tokenizer_dir=FROZEN_TOK_DIR)
+
+
+def test_exact_shifted_target_parity_with_packed_token_stream(tmp_path: Path):
+    """PinnedShardLoader batches and shifted targets must match PackedTokenStream identically."""
+    docs = _synthetic_docs(120)
+    skip_n = 10
+    val_n = 10
+    out_dir = tmp_path / "parity_shards"
+    prepare_shards(
+        out_dir=out_dir,
+        tokenizer_dir=FROZEN_TOK_DIR,
+        dataset="synthetic/parity",
+        config="v1",
+        skip_tokenizer_docs=skip_n,
+        val_docs=val_n,
+        train_tokens=2048,
+        dataset_iter=docs,
+        batch_encode_size=7,
+    )
+
+    tok = PreTrainedTokenizerFast.from_pretrained(FROZEN_TOK_DIR)
+    stream_packer = PackedTokenStream(iter(docs[skip_n + val_n :]), tok)
+    cpu = torch.device("cpu")
+
+    torch.manual_seed(77)
+    model = AstraMCRForCausalLM(_tiny_model_config(len(tok))).eval()
+
+    with PinnedShardLoader(
+        out_dir / "train.bin",
+        seq_len=32,
+        batch_size=4,
+        worker_rank=0,
+        world_size=1,
+        ring_size=3,
+        pin_memory=False,
+    ) as loader:
+        # 3 batches at (4, 32), then test set_shape -> (8, 16) without cursor loss!
+        shapes = [(4, 32), (4, 32), (4, 32), (8, 16), (8, 16)]
+        for step_idx, (bsz, slen) in enumerate(shapes):
+            prev_cursor = loader.cursor
+            loader.set_shape(bsz, slen)
+            assert loader.cursor == prev_cursor, "set_shape must preserve cursor position"
+
+            x_load, y_load = loader.next_batch(cpu)
+            x_pack, y_pack = stream_packer.next_batch(bsz, slen, cpu)
+
+            # No unnecessary clone: y aliases x directly
+            assert y_load is x_load
+            assert x_load.dtype == torch.int64
+            assert torch.equal(x_load, x_pack), f"Input token mismatch at step {step_idx}"
+            assert torch.equal(y_load[:, 1:], y_pack[:, 1:]), f"Shifted target mismatch at step {step_idx}"
+
+            with torch.no_grad():
+                loss_load = model(input_ids=x_load, labels=y_load).loss
+                loss_pack = model(input_ids=x_pack, labels=y_pack).loss
+            assert torch.allclose(loss_load, loss_pack, atol=1e-7, rtol=0.0)
+
+
+def test_disjoint_multi_worker_shard_coverage_and_wrap(tmp_path: Path):
+    """world_size=2 workers must partition every token disjointly with zero overlap and clean wrap."""
+    shard_path = tmp_path / "unique_tokens.bin"
+    # Odd length (501 tokens) to test exact balanced partitioning and circular wrap
+    total_tokens = 501
+    arr = np.arange(1, total_tokens + 1, dtype=np.uint16)
+    shard_path.write_bytes(arr.tobytes())
+
+    with (
+        PinnedShardLoader(shard_path, seq_len=10, batch_size=5, worker_rank=0, world_size=2, pin_memory=False) as w0,
+        PinnedShardLoader(shard_path, seq_len=10, batch_size=5, worker_rank=1, world_size=2, pin_memory=False) as w1,
+    ):
+        assert w0.shard_start == 0
+        assert w0.shard_end == w1.shard_start
+        assert w1.shard_end == total_tokens
+        assert w0.shard_len + w1.shard_len == total_tokens
+
+        seen0: set[int] = set()
+        seen1: set[int] = set()
+        cpu = torch.device("cpu")
+
+        # Draw 6 batches of 50 tokens = 300 tokens per worker (> 251 -> crosses epoch 0 -> 1 cleanly!)
+        for _ in range(6):
+            x0, _ = w0.next_batch(cpu)
+            x1, _ = w1.next_batch(cpu)
+            seen0.update(x0.reshape(-1).tolist())
+            seen1.update(x1.reshape(-1).tolist())
+
+        assert w0.epoch == 1
+        assert w1.epoch == 1
+        assert seen0.isdisjoint(seen1), "Rank 0 and Rank 1 MUST NEVER share tokens"
+        assert seen0 | seen1 == set(range(1, total_tokens + 1)), "Workers must cover 100% of shard tokens"
+
+        # Loader load_state_dict must reject wrong worker_rank or wrong shard_sha256
+        sd0 = w0.state_dict()
+        with pytest.raises(ValueError, match="Worker topology mismatch"):
+            w1.load_state_dict(sd0)
+
+        bad_sha_sd = dict(sd0)
+        bad_sha_sd["shard_sha256"] = "0" * 64
+        with pytest.raises(ValueError, match="Shard SHA-256 mismatch"):
+            w0.load_state_dict(bad_sha_sd)
+
+
+def test_load_val_batches_deterministic(tmp_path: Path):
+    """load_val_batches must return deterministic CPU int64 tensors and guard short shards."""
+    val_path = tmp_path / "val.bin"
+    arr = np.arange(0, 600, dtype=np.uint16)
+    val_path.write_bytes(arr.tobytes())
+
+    b1 = load_val_batches(val_path, seq_len=16, batch_size=4, max_batches=32)
+    b2 = load_val_batches(val_path, seq_len=16, batch_size=4, max_batches=32)
+    assert len(b1) == 600 // 64 == 9
+    assert len(b1) == len(b2)
+    for t1, t2 in zip(b1, b2):
+        assert t1.device.type == "cpu"
+        assert t1.dtype == torch.int64
+        assert t1.shape == (4, 16)
+        assert torch.equal(t1, t2)
+
+    with pytest.raises(ValueError, match="fewer than one batch"):
+        load_val_batches(val_path, seq_len=100, batch_size=10, max_batches=4)
+
+
+def test_checkpoint_unwrap_compile_and_hash_validation(tmp_path: Path):
+    """save_training_state strips top-level and submodule _orig_mod; restore rejects hash mismatches."""
+    docs = _synthetic_docs(60)
+    shard_dir = tmp_path / "shards"
+    prepare_shards(
+        out_dir=shard_dir,
+        tokenizer_dir=FROZEN_TOK_DIR,
+        dataset="synthetic/ckpt",
+        config="v1",
+        skip_tokenizer_docs=5,
+        val_docs=5,
+        train_tokens=512,
+        dataset_iter=docs,
+    )
+    tok_copy = tmp_path / "tok"
+    shutil.copytree(FROZEN_TOK_DIR, tok_copy)
+    manifest_path = shard_dir / "manifest.json"
+    ckpt_path = tmp_path / "state.pt"
+
+    torch.manual_seed(99)
+    cfg = _tiny_model_config(vocab_size=16384)
+    base_model = AstraMCRForCausalLM(cfg)
+    # Wrap both a submodule (per-block compile pattern) and top-level model
+    base_model.model.trunk[0] = _FakeOptimizedModule(base_model.model.trunk[0])
+    wrapped_model = _FakeOptimizedModule(base_model)
+
+    clean_sd = extract_clean_model_state_dict(wrapped_model)
+    assert all("_orig_mod" not in k for k in clean_sd), "Unwrapped state_dict must not contain _orig_mod"
+
+    opt = HybridMuonAdamW.from_model(wrapped_model, adam_lr=1e-3, muon_lr=4e-3)
+    with PinnedShardLoader(shard_dir / "train.bin", seq_len=16, batch_size=2, pin_memory=False) as loader:
+        save_training_state(
+            ckpt_path,
+            wrapped_model,
+            opt,
+            step=1,
+            tokens_seen=32,
+            loader=loader,
+            tokenizer_dir=tok_copy,
+            manifest_path=manifest_path,
+            extra={"note": "compile-unwrap-test"},
+        )
+
+        # Saved checkpoint keys must have zero _orig_mod segments
+        raw_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        assert all("_orig_mod" not in k for k in raw_ckpt["model_state_dict"])
+
+        # Restore cleanly into a fresh unwrapped model
+        fresh_unwrapped = AstraMCRForCausalLM(cfg)
+        fresh_opt = HybridMuonAdamW.from_model(fresh_unwrapped, adam_lr=1e-3, muon_lr=4e-3)
+        res = load_training_state(
+            ckpt_path, fresh_unwrapped, fresh_opt, loader, tok_copy, manifest_path
+        )
+        assert res["step"] == 1
+        assert res["tokens_seen"] == 32
+        assert res["extra"] == {"note": "compile-unwrap-test"}
+        for k, v in fresh_unwrapped.state_dict().items():
+            assert torch.equal(v, clean_sd[k])
+
+        # Restore cleanly into a fresh block-wrapped model too
+        fresh_wrapped = AstraMCRForCausalLM(cfg)
+        fresh_wrapped.model.trunk[0] = _FakeOptimizedModule(fresh_wrapped.model.trunk[0])
+        load_training_state(
+            ckpt_path, fresh_wrapped, None, None, tok_copy, manifest_path
+        )
+        for k, v in extract_clean_model_state_dict(fresh_wrapped).items():
+            assert torch.equal(v, clean_sd[k])
+
+        # Tamper with manifest.json -> must raise ValueError
+        bad_manifest = tmp_path / "bad_manifest.json"
+        m_obj = load_manifest(manifest_path)
+        m_obj["dataset"] = "tampered/dataset"
+        bad_manifest.write_text(json.dumps(m_obj), encoding="utf-8")
+        with pytest.raises(ValueError, match="Manifest SHA-256 mismatch"):
+            load_training_state(
+                ckpt_path, fresh_unwrapped, fresh_opt, loader, tok_copy, bad_manifest
+            )
+
+        # Tamper with tokenizer.json -> must raise ValueError
+        bad_tok_dir = tmp_path / "bad_tok"
+        shutil.copytree(tok_copy, bad_tok_dir)
+        (bad_tok_dir / "tokenizer.json").write_text(
+            (bad_tok_dir / "tokenizer.json").read_text(encoding="utf-8") + " ",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="Tokenizer SHA-256 mismatch"):
+            load_training_state(
+                ckpt_path, fresh_unwrapped, fresh_opt, loader, bad_tok_dir, manifest_path
+            )
+
+
+def test_exact_interruption_parity_8_steps(tmp_path: Path):
+    """8 uninterrupted steps must match 4 steps -> save -> fresh restore -> 4 steps bitwise/atol=1e-6."""
+    docs = _synthetic_docs(120)
+    shard_dir = tmp_path / "resume_shards"
+    prepare_shards(
+        out_dir=shard_dir,
+        tokenizer_dir=FROZEN_TOK_DIR,
+        dataset="synthetic/resume",
+        config="v1",
+        skip_tokenizer_docs=10,
+        val_docs=10,
+        train_tokens=2048,
+        dataset_iter=docs,
+    )
+    manifest_path = shard_dir / "manifest.json"
+    train_bin = shard_dir / "train.bin"
+    ckpt_path = tmp_path / "step4_state.pt"
+
+    tok = PreTrainedTokenizerFast.from_pretrained(FROZEN_TOK_DIR)
+    cfg = _tiny_model_config(vocab_size=len(tok))
+    total_steps = 8
+    grad_accum = 2
+    batch_size = 2
+    seq_len = 24
+    schedule = make_lr_schedule("wsd", steps=total_steps, warmup=3)
+    cpu = torch.device("cpu")
+
+    def _seed_all(seed: int) -> None:
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+
+    def _run_step(model, opt, clip_params, base_lrs, loader, step_idx: int):
+        mult = schedule(step_idx)
+        for g, blr in zip(opt.param_groups, base_lrs):
+            g["lr"] = blr * mult
+        lrs = [float(g["lr"]) for g in opt.param_groups]
+
+        opt.zero_grad(set_to_none=True)
+        step_loss = 0.0
+        batch_ids: list[torch.Tensor] = []
+        step_tokens = 0
+        for _ in range(grad_accum):
+            x, y = loader.next_batch(cpu)
+            batch_ids.append(x.clone())
+            step_tokens += int(x.numel())
+            loss = model(input_ids=x, labels=y).loss / grad_accum
+            loss.backward()
+            step_loss += float(loss.item())
+
+        torch.nn.utils.clip_grad_norm_(clip_params, 1.0)
+        opt.step()
+
+        # Also sample all three RNG streams each step to verify exact RNG restoration
+        rng_sample = (
+            random.random(),
+            float(np.random.rand()),
+            float(torch.rand(1).item()),
+        )
+        return {
+            "batch_ids": batch_ids,
+            "lrs": lrs,
+            "loss": step_loss,
+            "tokens": step_tokens,
+            "rng_sample": rng_sample,
+        }
+
+    # --- Run A: 8 uninterrupted steps ---
+    _seed_all(2026)
+    model_a = AstraMCRForCausalLM(cfg)
+    opt_a = HybridMuonAdamW.from_model(model_a, adam_lr=1e-3, muon_lr=4e-3, weight_decay=0.05)
+    clip_a = core_parameters(model_a)
+    base_lrs_a = [float(g["lr"]) for g in opt_a.param_groups]
+    records_a = []
+    tokens_a = 0
+    with PinnedShardLoader(train_bin, seq_len=seq_len, batch_size=batch_size, pin_memory=False) as loader_a:
+        for step in range(total_steps):
+            rec = _run_step(model_a, opt_a, clip_a, base_lrs_a, loader_a, step)
+            tokens_a += rec["tokens"]
+            records_a.append(rec)
+        final_loader_sd_a = loader_a.state_dict()
+    final_weights_a = {k: v.detach().clone() for k, v in model_a.state_dict().items()}
+
+    # --- Run B: 4 steps -> save -> scramble RNG -> fresh objects -> restore -> 4 steps ---
+    _seed_all(2026)
+    model_b1 = AstraMCRForCausalLM(cfg)
+    opt_b1 = HybridMuonAdamW.from_model(model_b1, adam_lr=1e-3, muon_lr=4e-3, weight_decay=0.05)
+    clip_b1 = core_parameters(model_b1)
+    base_lrs_b = [float(g["lr"]) for g in opt_b1.param_groups]
+    records_b = []
+    tokens_b = 0
+    with PinnedShardLoader(train_bin, seq_len=seq_len, batch_size=batch_size, pin_memory=False) as loader_b1:
+        for step in range(4):
+            rec = _run_step(model_b1, opt_b1, clip_b1, base_lrs_b, loader_b1, step)
+            tokens_b += rec["tokens"]
+            records_b.append(rec)
+        save_training_state(
+            ckpt_path,
+            model_b1,
+            opt_b1,
+            step=4,
+            tokens_seen=tokens_b,
+            loader=loader_b1,
+            tokenizer_dir=FROZEN_TOK_DIR,
+            manifest_path=manifest_path,
+            extra={"base_lrs": base_lrs_b},
+        )
+
+    # Deliberately scramble RNG and construct brand-new model, optimizer, and loader
+    _seed_all(999999)
+    model_b2 = AstraMCRForCausalLM(cfg)
+    opt_b2 = HybridMuonAdamW.from_model(model_b2, adam_lr=1e-3, muon_lr=4e-3, weight_decay=0.05)
+    clip_b2 = core_parameters(model_b2)
+    with PinnedShardLoader(train_bin, seq_len=seq_len, batch_size=batch_size, pin_memory=False) as loader_b2:
+        resumed = load_training_state(
+            ckpt_path,
+            model_b2,
+            opt_b2,
+            loader_b2,
+            FROZEN_TOK_DIR,
+            manifest_path,
+        )
+        assert resumed["step"] == 4
+        assert resumed["tokens_seen"] == tokens_b
+        restored_base_lrs = resumed["extra"]["base_lrs"]
+        tokens_b2 = resumed["tokens_seen"]
+
+        for step in range(resumed["step"], total_steps):
+            rec = _run_step(model_b2, opt_b2, clip_b2, restored_base_lrs, loader_b2, step)
+            tokens_b2 += rec["tokens"]
+            records_b.append(rec)
+        final_loader_sd_b = loader_b2.state_dict()
+    final_weights_b = {k: v.detach().clone() for k, v in model_b2.state_dict().items()}
+
+    # Assert exact parity across ALL 8 steps (especially post-resume steps 4..7)
+    assert tokens_a == tokens_b2
+    assert final_loader_sd_a == final_loader_sd_b
+    for step in range(total_steps):
+        ra, rb = records_a[step], records_b[step]
+        assert ra["lrs"] == rb["lrs"], f"LR mismatch at step {step}: {ra['lrs']} vs {rb['lrs']}"
+        assert ra["rng_sample"] == rb["rng_sample"], f"RNG mismatch at step {step}"
+        for mb_idx, (xa, xb) in enumerate(zip(ra["batch_ids"], rb["batch_ids"])):
+            assert torch.equal(xa, xb), f"Batch token ID mismatch at step {step}, microbatch {mb_idx}"
+        assert abs(ra["loss"] - rb["loss"]) <= 1e-6, (
+            f"Loss mismatch at step {step}: {ra['loss']} vs {rb['loss']} "
+            f"(diff={abs(ra['loss'] - rb['loss'])})"
+        )
+
+    for k in final_weights_a:
+        assert torch.allclose(final_weights_a[k], final_weights_b[k], atol=1e-6, rtol=0.0), (
+            f"Weight mismatch in {k}: max_diff={(final_weights_a[k] - final_weights_b[k]).abs().max().item()}"
+        )
+
+
+def test_populated_fineweb_edu_data_cache_integrity():
+    """Verify the frozen FineWeb-Edu shards in astra_mcr/data_cache meet all invariants."""
+    manifest_path = DATA_CACHE_DIR / "manifest.json"
+    if not manifest_path.is_file():
+        pytest.skip(f"Populated data_cache not found at {DATA_CACHE_DIR}")
+
+    manifest = verify_manifest(DATA_CACHE_DIR, tokenizer_dir=FROZEN_TOK_DIR)
+    assert manifest["dataset"] == "HuggingFaceFW/fineweb-edu"
+    assert manifest["config"] == "sample-10BT"
+    assert manifest["doc_ranges"]["tokenizer_skip"] == [0, 12000]
+    assert manifest["doc_ranges"]["val"] == [12000, 13500]
+    assert manifest["doc_ranges"]["train"][0] == 13500
+    assert manifest["token_counts"]["train"] >= 20_000_000
+    assert manifest["token_counts"]["val"] >= 500_000
+
+    val_batches = load_val_batches(DATA_CACHE_DIR / "val.bin", seq_len=512, batch_size=8, max_batches=32)
+    assert len(val_batches) == 32
+    assert val_batches[0].shape == (8, 512)
+    assert val_batches[0].dtype == torch.int64
+
+    with PinnedShardLoader(
+        DATA_CACHE_DIR / "train.bin", seq_len=512, batch_size=8, pin_memory=False
+    ) as loader:
+        assert loader.shard_sha256 == manifest["shards"]["train"]["sha256"]
+        assert loader.total_tokens == manifest["token_counts"]["train"]
+        x, y = loader.next_batch("cpu")
+        assert y is x
+        assert x.shape == (8, 512)
+        assert int(x.min().item()) >= 0
+        assert int(x.max().item()) < manifest["vocab_size"]

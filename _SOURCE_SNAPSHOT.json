@@ -1,0 +1,179 @@
+{
+  "source_alias": "ag-mcr-orrery-predecessor-current",
+  "original_commit": "2480af3166ae6e4d4d1fb3859320f50930c640c1",
+  "original_ref": null,
+  "disposition": "historical-orrery-predecessor",
+  "note": "Included solely because the AG Orrery technical report explicitly links this package; no unrelated Astra/cyber directories.",
+  "original_files": [
+    {
+      "path": "astra_mcr/baseline.py",
+      "sha256": "4a118f163e09b47d5c27321982cbcc3ead35d4dee00b41655b15968ebff8f636",
+      "bytes": 3771,
+      "git_blob": "af48975572da027903e49b6b0894c66f874eb01e",
+      "original_relative_path": "astra_mcr/baseline.py"
+    },
+    {
+      "path": "astra_mcr/bench_decode.py",
+      "sha256": "5048a5af9ca931650d92ecfa651d2ab917bcbe938a4a6323ad7e233e335bc9b2",
+      "bytes": 21670,
+      "git_blob": "9ee36595b51a6474ceeca2537ecab5279ffb890a",
+      "original_relative_path": "astra_mcr/bench_decode.py"
+    },
+    {
+      "path": "astra_mcr/bench_speedups.py",
+      "sha256": "8d48d4f50e3a63779379f567fb8cf419307d9d9af3bd426f2a88d668c819d307",
+      "bytes": 6520,
+      "git_blob": "32150a0922e71d1569050ae7fcce6150d04ef797",
+      "original_relative_path": "astra_mcr/bench_speedups.py"
+    },
+    {
+      "path": "astra_mcr/checkpointing.py",
+      "sha256": "de2c00d6c47925b79c092bf34906ef6972ea9aa5cb41869a717532924c5a2bb7",
+      "bytes": 10874,
+      "git_blob": "b0a33c86628c29b64bc009f02ae2afd3363ca9f1",
+      "original_relative_path": "astra_mcr/checkpointing.py"
+    },
+    {
+      "path": "astra_mcr/chunked_ce.py",
+      "sha256": "61827d67e41ad0f3ce4d0373e3e0d888e30fa7c4bc6def8e8f52a258e32f891a",
+      "bytes": 2691,
+      "git_blob": "5af678443611b90a9e0dd4d439dc9299a71db18f",
+      "original_relative_path": "astra_mcr/chunked_ce.py"
+    },
+    {
+      "path": "astra_mcr/configuration_astra_mcr.py",
+      "sha256": "68e2a005049a940e1c71cfc90e0ce19b0b64dab232a85f42c7dd34de8d2da00f",
+      "bytes": 7810,
+      "git_blob": "fe0901e058f35dce4337d885cba7590974a9a38b",
+      "original_relative_path": "astra_mcr/configuration_astra_mcr.py"
+    },
+    {
+      "path": "astra_mcr/data_pipeline.py",
+      "sha256": "3d06f272a703750671e231c24857c5b173972121166a7e2a2cfc6fb2d782b1b3",
+      "bytes": 29640,
+      "git_blob": "716e8f208775c4fad6952cb5e44a16332c76fd5d",
+      "original_relative_path": "astra_mcr/data_pipeline.py"
+    },
+    {
+      "path": "astra_mcr/grow_model.py",
+      "sha256": "84390adf63b4ce51cc8d278d4b204564525092b31bcd7e062c9f98aa8cf3a5cc",
+      "bytes": 7184,
+      "git_blob": "3575ef131fe4bb327f967ac34a89ff53e61cf4d7",
+      "original_relative_path": "astra_mcr/grow_model.py"
+    },
+    {
+      "path": "astra_mcr/merge_experts.py",
+      "sha256": "948b221ace0acbdee4b052417f96fb122cc29eb5c30eea96c1375e46b1dca5a4",
+      "bytes": 2417,
+      "git_blob": "251900b71b91741b9fdc163c5a5d2270b86a4194",
+      "original_relative_path": "astra_mcr/merge_experts.py"
+    },
+    {
+      "path": "astra_mcr/modeling_astra_mcr.py",
+      "sha256": "93374283d4c0c1e27147052e54f82944a2b97d3a912c6763b585464e6dd48f7e",
+      "bytes": 67534,
+      "git_blob": "d3f104062dfca52ade13ccd75d8d04612d2de7a4",
+      "original_relative_path": "astra_mcr/modeling_astra_mcr.py"
+    },
+    {
+      "path": "astra_mcr/muon.py",
+      "sha256": "43455d7ad7c1b403dcbd9829cad785d5df4edc53bffac7676ab4c598997dcae2",
+      "bytes": 41642,
+      "git_blob": "94c35dd2de12918402abf5433a9fea61412ea844",
+      "original_relative_path": "astra_mcr/muon.py"
+    },
+    {
+      "path": "astra_mcr/push_to_hf.py",
+      "sha256": "4e8514b804311232798255b38de378f55bb2d9af7184daf2b88ba40611043ecc",
+      "bytes": 1816,
+      "git_blob": "f5410f3158d26b8aa8ee2f85563a155bc6041f17",
+      "original_relative_path": "astra_mcr/push_to_hf.py"
+    },
+    {
+      "path": "astra_mcr/README.md",
+      "sha256": "d69fd3a1bf7033efc8cf83c5bc256de1b5fa11ae763786dc8e16453c9354cbe9",
+      "bytes": 2806,
+      "git_blob": "45b1302437a4d16134c89b20ab1ac0e763a9ff09",
+      "original_relative_path": "astra_mcr/README.md"
+    },
+    {
+      "path": "astra_mcr/run_experiments.py",
+      "sha256": "a1452aa77e5cb637f0fb817217c3725f4fa8bb606ce2439e76da82bf5ee0772b",
+      "bytes": 62222,
+      "git_blob": "8abed8ea09a86b67027cbe48cc385002e17ce322",
+      "original_relative_path": "astra_mcr/run_experiments.py"
+    },
+    {
+      "path": "astra_mcr/run_finalists.py",
+      "sha256": "75ae96faf3dadb9850d2555c961f9427d4a5f2e67548fa0fcf4fb25b90165568",
+      "bytes": 22244,
+      "git_blob": "3abce7329a79b9e6c67920d5fbf58e2af2e71fbe",
+      "original_relative_path": "astra_mcr/run_finalists.py"
+    },
+    {
+      "path": "astra_mcr/sparseloco.py",
+      "sha256": "a79d82bd35d8023359416a522bc41b1c0e84cef8cc3c20d6df4d1f15d32c28f7",
+      "bytes": 11988,
+      "git_blob": "4f4d2ee017e84297447ffbc247dbcdda3bb7dba8",
+      "original_relative_path": "astra_mcr/sparseloco.py"
+    },
+    {
+      "path": "astra_mcr/train_ablation.py",
+      "sha256": "b92bfd1b672eeafd246f50076b57eede42898c22380769a07493a6626579559c",
+      "bytes": 11321,
+      "git_blob": "0bf563695caeb969ecd702430af2b8d1a3666d19",
+      "original_relative_path": "astra_mcr/train_ablation.py"
+    },
+    {
+      "path": "astra_mcr/train_lm.py",
+      "sha256": "22845f9d4b6052aa52c31a79292dd49860dbc889c703fd93974e02dd5219465c",
+      "bytes": 56928,
+      "git_blob": "6143c87825e280d5acfbb4907025680af11321a3",
+      "original_relative_path": "astra_mcr/train_lm.py"
+    },
+    {
+      "path": "astra_mcr/__init__.py",
+      "sha256": "69b81b4e6fcb3b1431efecc6b0d10ec09a462a6af3ec370ea2aac8b2d182ba74",
+      "bytes": 958,
+      "git_blob": "13b1fc6a80f8abf7e0f650360762e75336a977a7",
+      "original_relative_path": "astra_mcr/__init__.py"
+    },
+    {
+      "path": "astra_mcr/tests/test_astra_mcr.py",
+      "sha256": "e87b7fdb6e56591fd4532c6ab157cea3444018332c6be4fcd77c9e51955c63b9",
+      "bytes": 16031,
+      "git_blob": "887016b609dca3c6b3cc12425bab13c837a57684",
+      "original_relative_path": "astra_mcr/tests/test_astra_mcr.py"
+    },
+    {
+      "path": "astra_mcr/tests/test_data_resume.py",
+      "sha256": "d00e1e9eaa21241e856a9e2513f6eb2233df4e40e2aa6c6716ef700b17688e15",
+      "bytes": 23429,
+      "git_blob": "89081f5009d8406be3591d9133836599f261131d",
+      "original_relative_path": "astra_mcr/tests/test_data_resume.py"
+    },
+    {
+      "path": "astra_mcr/tests/test_model_correctness.py",
+      "sha256": "bd3362ca78c9ecd7736a58d6fdcd665266d3ad204d24d70d57d961957bb1a712",
+      "bytes": 29625,
+      "git_blob": "3b57dfadf5aaef6516ffe0ab9c333b679aea6bf7",
+      "original_relative_path": "astra_mcr/tests/test_model_correctness.py"
+    },
+    {
+      "path": "astra_mcr/tests/test_optimizer_parity.py",
+      "sha256": "2d6dc349a9a392cbe16bfac96acde2ae7bc95782f769e3af762964dc68f0e2a6",
+      "bytes": 17887,
+      "git_blob": "dc655a67dcd4b3f81e1ad1b3910528dead5f1193",
+      "original_relative_path": "astra_mcr/tests/test_optimizer_parity.py"
+    },
+    {
+      "path": "LICENSE",
+      "sha256": "28d0c3c5048eea5e8cc74a3701e5ca769f5ecd1439b1cad9de519567f2a56615",
+      "bytes": 1081,
+      "git_blob": "a6e8e24b3ab49a9fee0be1fea9df9cb04d948d20",
+      "original_relative_path": "LICENSE"
+    }
+  ],
+  "source_only": true,
+  "historical_claims_revalidated": false
+}
