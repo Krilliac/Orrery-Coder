@@ -156,3 +156,5 @@ materials retain their own notices and terms in [notices/](notices/). This card
 does not assert a blanket license grant for model weights, training data, or
 generated programs; consult the verified source records and applicable upstream
 terms.
+
+Measured CPU and GPU resource use is documented in [HARDWARE.md](HARDWARE.md). The ongoing larger-model track has separate [data provenance](FOUNDATION_PROVENANCE.md).

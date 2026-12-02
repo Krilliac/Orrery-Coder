@@ -1,0 +1,568 @@
+{
+  "purpose": "Public source notices and aggregate prepared-corpus provenance for ongoing foundation track; not a model-release or training-completion receipt",
+  "foundation_release": "release-004",
+  "superseded_not_inputs": [
+    "release-001",
+    "release-002",
+    "release-003"
+  ],
+  "foundation_ready_sha256": "1eac51cf19236360cafc203dc0c8c0278943057f25a3781afafee52a7bd96e2b",
+  "foundation_corpus_manifest_sha256": "d9160accaa8cea47462d475de867db9309f98ff77f3360c4d00b615b2d4fc06a",
+  "foundation_shard_manifest_sha256": "c04cb1d37f6fd106bc9222c325fe21d10a565acd3491c0a871ecd77dcbc048a4",
+  "foundation_counts": {
+    "dev_docs": 585,
+    "dev_tokens": 2710713,
+    "train_docs": 12977,
+    "train_tokens": 72200082
+  },
+  "sources": [
+    {
+      "name": "cpython",
+      "version": "v3.13.11",
+      "archive_url": "https://codeload.github.com/python/cpython/tar.gz/627894459a84be3488a1789919679c997056a03c",
+      "archive_sha256": "7f324e43aef4c59fd9996e45e312694d9129f8df1ef400bfbeb93c19c32eda64",
+      "repository": "python/cpython",
+      "commit": "627894459a84be3488a1789919679c997056a03c",
+      "notice_families": [
+        "PSF-2.0-and-retained-historical-notices"
+      ],
+      "notices": [
+        {
+          "path": "notices/foundation-03/upstream/cpython/LICENSE",
+          "sha256": "78b12c3a81360b357002334f0e70ea0e92eebf7a9b358805c03c48484945f3bb"
+        }
+      ],
+      "prepared_counts": {
+        "train_docs": 83,
+        "train_tokens": 705312
+      }
+    },
+    {
+      "name": "scipy",
+      "version": "1.16.3",
+      "archive_url": "https://files.pythonhosted.org/packages/0a/ca/d8ace4f98322d01abcd52d381134344bf7b431eba7ed8b42bdea5a3c2ac9/scipy-1.16.3.tar.gz",
+      "archive_sha256": "01e87659402762f43bd2fee13370553a17ada367d42e7487800bf2916535aecb",
+      "repository": null,
+      "commit": null,
+      "notice_families": [
+        "BSD-style"
+      ],
+      "notices": [
+        {
+          "path": "notices/foundation-03/upstream/scipy/LICENSE.txt",
+          "sha256": "221e59f5e910fd7f94e44f0dac77436a11338c285c6346232e4a850a50da0e94"
+        },
+        {
+          "path": "notices/foundation-03/upstream/scipy/LICENSES_bundled.txt",
+          "sha256": "191e182f2187a6818ffe02264d1efd4a4c8f527432c8f13099aea0022f8b1696"
+        }
+      ],
+      "prepared_counts": {
+        "dev_docs": 11,
+        "dev_tokens": 34974,
+        "train_docs": 2421,
+        "train_tokens": 16218293
+      }
+    },
+    {
+      "name": "scikit-learn",
+      "version": "1.7.2",
+      "archive_url": "https://files.pythonhosted.org/packages/98/c2/a7855e41c9d285dfe86dc50b250978105dce513d6e459ea66a6aeb0e1e0c/scikit_learn-1.7.2.tar.gz",
+      "archive_sha256": "20e9e49ecd130598f1ca38a1d85090e1a600147b9c02fa6f15d69cb53d968fda",
+      "repository": null,
+      "commit": null,
+      "notice_families": [
+        "BSD-style"
+      ],
+      "notices": [
+        {
+          "path": "notices/foundation-03/upstream/scikit-learn/COPYING",
+          "sha256": "75684d16f4662ab842ed5af9482ac01939aee83c8243d89993616d959d3053f8"
+        }
+      ],
+      "prepared_counts": {
+        "dev_docs": 77,
+        "dev_tokens": 683912,
+        "train_docs": 707,
+        "train_tokens": 4909370
+      }
+    },
+    {
+      "name": "sympy",
+      "version": "1.14.0",
+      "archive_url": "https://files.pythonhosted.org/packages/83/d3/803453b36afefb7c2bb238361cd4ae6125a569b4db67cd9e79846ba2d68c/sympy-1.14.0.tar.gz",
+      "archive_sha256": "d3d3fe8df1e5a0b42f0e7bdf50541697dbe7d23746e894990c030e2b05e72517",
+      "repository": null,
+      "commit": null,
+      "notice_families": [
+        "BSD-style",
+        "MIT"
+      ],
+      "notices": [
+        {
+          "path": "notices/foundation-03/upstream/sympy/LICENSE",
+          "sha256": "07a5e9819f727b4986ad2829c7a29a6320d42575f720eb24d71b7fef573a0286"
+        }
+      ],
+      "prepared_counts": {
+        "dev_docs": 17,
+        "dev_tokens": 137372,
+        "train_docs": 898,
+        "train_tokens": 5939629
+      }
+    },
+    {
+      "name": "numpy",
+      "version": "2.3.5",
+      "archive_url": "https://files.pythonhosted.org/packages/76/65/21b3bc86aac7b8f2862db1e808f1ea22b028e30a225a34a5ede9bf8678f2/numpy-2.3.5.tar.gz",
+      "archive_sha256": "784db1dcdab56bf0517743e746dfb0f885fc68d948aba86eeec2cba234bdf1c0",
+      "repository": null,
+      "commit": null,
+      "notice_families": [
+        "BSD-style"
+      ],
+      "notices": [
+        {
+          "path": "notices/foundation-03/upstream/numpy/LICENSE.txt",
+          "sha256": "1be1df33863f97a7bc1c4d67980bd6c69c9a6fef0a5ee76e6ad6cb91e56e8491"
+        },
+        {
+          "path": "notices/foundation-03/upstream/numpy/LICENSES_bundled.txt",
+          "sha256": "7fe52683ce840a3103e9cc82fe92252b2c533061ca4f9b8d6f3d4d835f7c32f9"
+        }
+      ],
+      "prepared_counts": {
+        "dev_docs": 139,
+        "dev_tokens": 218009,
+        "train_docs": 1389,
+        "train_tokens": 6004370
+      }
+    },
+    {
+      "name": "pandas",
+      "version": "2.3.3",
+      "archive_url": "https://files.pythonhosted.org/packages/33/01/d40b85317f86cf08d853a4f495195c73815fdf205eef3993821720274518/pandas-2.3.3.tar.gz",
+      "archive_sha256": "e05e1af93b977f7eafa636d043f9f94c7ee3ac81af99c13508215942e64c993b",
+      "repository": null,
+      "commit": null,
+      "notice_families": [
+        "BSD-style"
+      ],
+      "notices": [
+        {
+          "path": "notices/foundation-03/upstream/pandas/LICENSE",
+          "sha256": "533eb6d0b98e5be3ddd12dce97be35dd11282f5c47cdf8d08c81756fd5d70a26"
+        }
+      ],
+      "prepared_counts": {
+        "dev_docs": 6,
+        "dev_tokens": 1358,
+        "train_docs": 1256,
+        "train_tokens": 9446916
+      }
+    },
+    {
+      "name": "boost-math",
+      "version": "boost-1.89.0",
+      "archive_url": "https://codeload.github.com/boostorg/math/tar.gz/5e088ffe2ed0e237b9069e3a7352865283d8f196",
+      "archive_sha256": "f77a6ee6ae2c3384591c9a1161e938361059188659665beb85064b16de154c63",
+      "repository": "boostorg/math",
+      "commit": "5e088ffe2ed0e237b9069e3a7352865283d8f196",
+      "notice_families": [
+        "BSL-1.0",
+        "MIT"
+      ],
+      "notices": [
+        {
+          "path": "notices/foundation-03/upstream/boost-math/LICENSE",
+          "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566"
+        }
+      ],
+      "prepared_counts": {
+        "dev_docs": 60,
+        "dev_tokens": 280540,
+        "train_docs": 1316,
+        "train_tokens": 5176442
+      }
+    },
+    {
+      "name": "boost-geometry",
+      "version": "boost-1.89.0",
+      "archive_url": "https://codeload.github.com/boostorg/geometry/tar.gz/617d75e0cda78b1f05590319200973514b609097",
+      "archive_sha256": "9d9114af6f512893ff5c0204ea06884195970af9f290de22ab8e7cc6bccbd98e",
+      "repository": "boostorg/geometry",
+      "commit": "617d75e0cda78b1f05590319200973514b609097",
+      "notice_families": [
+        "BSL-1.0",
+        "MIT"
+      ],
+      "notices": [
+        {
+          "path": "notices/foundation-03/upstream/boost-geometry/LICENSE_1_0.txt",
+          "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566"
+        }
+      ],
+      "prepared_counts": {
+        "dev_docs": 122,
+        "dev_tokens": 379775,
+        "train_docs": 1626,
+        "train_tokens": 5440417
+      }
+    },
+    {
+      "name": "attrs",
+      "version": "25.4.0",
+      "archive_url": "https://files.pythonhosted.org/packages/6b/5c/685e6633917e101e5dcb62b9dd76946cbb57c26e133bae9e0cd36033c0a9/attrs-25.4.0.tar.gz",
+      "archive_sha256": "16d5969b87f0859ef33a48b35d55ac1be6e42ae49d5e853b597db70c35c57e11",
+      "repository": null,
+      "commit": null,
+      "notice_families": [
+        "MIT"
+      ],
+      "notices": [
+        {
+          "path": "notices/foundation-03/upstream/attrs/LICENSE",
+          "sha256": "882115c95dfc2af1eeb6714f8ec6d5cbcabf667caff8729f42420da63f714e9f"
+        }
+      ],
+      "prepared_counts": {
+        "dev_docs": 1,
+        "dev_tokens": 1850,
+        "train_docs": 48,
+        "train_tokens": 199764
+      }
+    },
+    {
+      "name": "more-itertools",
+      "version": "10.8.0",
+      "archive_url": "https://files.pythonhosted.org/packages/ea/5d/38b681d3fce7a266dd9ab73c66959406d565b3e85f21d5e66e1181d93721/more_itertools-10.8.0.tar.gz",
+      "archive_sha256": "f638ddf8a1a0d134181275fb5d58b086ead7c6a72429ad725c67503f13ba30bd",
+      "repository": null,
+      "commit": null,
+      "notice_families": [
+        "MIT"
+      ],
+      "notices": [
+        {
+          "path": "notices/foundation-03/upstream/more-itertools/LICENSE",
+          "sha256": "09f1c8c9e941af3e584d59641ea9b87d83c0cb0fd007eb5ef391a7e2643c1a46"
+        }
+      ],
+      "prepared_counts": {
+        "train_docs": 4,
+        "train_tokens": 39717
+      }
+    },
+    {
+      "name": "mpmath",
+      "version": "1.3.0",
+      "archive_url": "https://files.pythonhosted.org/packages/e0/47/dd32fa426cc72114383ac549964eecb20ecfd886d1e5ccf5340b55b02f57/mpmath-1.3.0.tar.gz",
+      "archive_sha256": "7a28eb2a9774d00c7bc92411c19a89209d5da7c4c9a9e227be8330a23a25b91f",
+      "repository": null,
+      "commit": null,
+      "notice_families": [
+        "BSD-style"
+      ],
+      "notices": [
+        {
+          "path": "notices/foundation-03/upstream/mpmath/LICENSE",
+          "sha256": "c26cae81da4508e5e249985777a33821f183223ebb74d7f8cfbf90fe7eef2fb7"
+        }
+      ],
+      "prepared_counts": {
+        "dev_docs": 1,
+        "dev_tokens": 2884,
+        "train_docs": 36,
+        "train_tokens": 355862
+      }
+    },
+    {
+      "name": "networkx",
+      "version": "3.5",
+      "archive_url": "https://files.pythonhosted.org/packages/6c/4f/ccdb8ad3a38e583f214547fd2f7ff1fc160c43a75af88e6aec213404b96a/networkx-3.5.tar.gz",
+      "archive_sha256": "d4c6f9cf81f52d69230866796b82afbccdec3db7ae4fbd1b65ea750feed50037",
+      "repository": null,
+      "commit": null,
+      "notice_families": [
+        "BSD-style"
+      ],
+      "notices": [
+        {
+          "path": "notices/foundation-03/upstream/networkx/LICENSE.txt",
+          "sha256": "3cf7c3a179d817b23b8b8568211769fefdf93797d207d984b8b2fa24d0220b33"
+        }
+      ],
+      "prepared_counts": {
+        "dev_docs": 18,
+        "dev_tokens": 213278,
+        "train_docs": 491,
+        "train_tokens": 2366895
+      }
+    },
+    {
+      "name": "nltk",
+      "version": "3.9.2",
+      "archive_url": "https://files.pythonhosted.org/packages/f9/76/3a5e4312c19a028770f86fd7c058cf9f4ec4321c6cf7526bab998a5b683c/nltk-3.9.2.tar.gz",
+      "archive_sha256": "0f409e9b069ca4177c1903c3e843eef90c7e92992fa4931ae607da6de49e1419",
+      "repository": null,
+      "commit": null,
+      "notice_families": [
+        "Apache-2.0"
+      ],
+      "notices": [
+        {
+          "path": "notices/foundation-03/upstream/nltk/LICENSE.txt",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        }
+      ],
+      "prepared_counts": {
+        "dev_docs": 19,
+        "dev_tokens": 163725,
+        "train_docs": 282,
+        "train_tokens": 1726751
+      }
+    },
+    {
+      "name": "pyyaml",
+      "version": "6.0.3",
+      "archive_url": "https://files.pythonhosted.org/packages/05/8e/961c0007c59b8dd7729d542c61a4d537767a59645b82a0b521206e1e25c2/pyyaml-6.0.3.tar.gz",
+      "archive_sha256": "d76623373421df22fb4cf8817020cbb7ef15c725b9d5e45f17e189bfc384190f",
+      "repository": null,
+      "commit": null,
+      "notice_families": [
+        "MIT"
+      ],
+      "notices": [
+        {
+          "path": "notices/foundation-03/upstream/pyyaml/LICENSE",
+          "sha256": "8d3928f9dc4490fd635707cb88eb26bd764102a7282954307d3e5167a577e8a4"
+        }
+      ],
+      "prepared_counts": {
+        "dev_docs": 1,
+        "dev_tokens": 164,
+        "train_docs": 36,
+        "train_tokens": 141259
+      }
+    },
+    {
+      "name": "scikit-image",
+      "version": "0.25.2",
+      "archive_url": "https://files.pythonhosted.org/packages/c7/a8/3c0f256012b93dd2cb6fda9245e9f4bff7dc0486880b248005f15ea2255e/scikit_image-0.25.2.tar.gz",
+      "archive_sha256": "e5a37e6cd4d0c018a7a55b9d601357e3382826d3888c10d0213fc63bff977dde",
+      "repository": null,
+      "commit": null,
+      "notice_families": [
+        "BSD-style",
+        "MIT"
+      ],
+      "notices": [
+        {
+          "path": "notices/foundation-03/upstream/scikit-image/LICENSE.txt",
+          "sha256": "611d3207504dcb4a808df209d2e7c9b4f2e89fe690f84735c0d548160966b527"
+        }
+      ],
+      "prepared_counts": {
+        "dev_docs": 53,
+        "dev_tokens": 262396,
+        "train_docs": 438,
+        "train_tokens": 1329983
+      }
+    },
+    {
+      "name": "seaborn",
+      "version": "0.13.2",
+      "archive_url": "https://files.pythonhosted.org/packages/86/59/a451d7420a77ab0b98f7affa3a1d78a313d2f7281a57afb1a34bae8ab412/seaborn-0.13.2.tar.gz",
+      "archive_sha256": "93e60a40988f4d65e9f4885df477e2fdaff6b73a9ded434c1ab356dd57eefff7",
+      "repository": null,
+      "commit": null,
+      "notice_families": [
+        "BSD-style"
+      ],
+      "notices": [
+        {
+          "path": "notices/foundation-03/upstream/seaborn/LICENSE.md",
+          "sha256": "357ad276e086fab501163d4e9a0ae13c2fd0647eb08d2305fbc0ca3813892601"
+        }
+      ],
+      "prepared_counts": {
+        "dev_docs": 4,
+        "dev_tokens": 1263,
+        "train_docs": 120,
+        "train_tokens": 834809
+      }
+    },
+    {
+      "name": "sortedcontainers",
+      "version": "2.4.0",
+      "archive_url": "https://files.pythonhosted.org/packages/e8/c4/ba2f8066cceb6f23394729afe52f3bf7adec04bf9ed2c820b39e19299111/sortedcontainers-2.4.0.tar.gz",
+      "archive_sha256": "25caa5a06cc30b6b83d11423433f65d1f9d76c4c6a0c90e3379eaa43b9bfdb88",
+      "repository": null,
+      "commit": null,
+      "notice_families": [
+        "Apache-2.0"
+      ],
+      "notices": [
+        {
+          "path": "notices/foundation-03/upstream/sortedcontainers/LICENSE",
+          "sha256": "1db7cae7fce6452e2e608e401a0f953e0133e4c2d75db69fb8ae851d2086f5b6"
+        }
+      ],
+      "prepared_counts": {
+        "train_docs": 5,
+        "train_tokens": 63341
+      }
+    },
+    {
+      "name": "spacy",
+      "version": "3.8.11",
+      "archive_url": "https://files.pythonhosted.org/packages/59/9f/424244b0e2656afc9ff82fb7a96931a47397bfce5ba382213827b198312a/spacy-3.8.11.tar.gz",
+      "archive_sha256": "54e1e87b74a2f9ea807ffd606166bf29ac45e2bd81ff7f608eadc7b05787d90d",
+      "repository": null,
+      "commit": null,
+      "notice_families": [
+        "MIT"
+      ],
+      "notices": [
+        {
+          "path": "notices/foundation-03/upstream/spacy/LICENSE",
+          "sha256": "3f4378e67708fecacd3e27651c8bc0f977cf20789e19da0d81a2840e7cf573a2"
+        }
+      ],
+      "prepared_counts": {
+        "dev_docs": 50,
+        "dev_tokens": 252507,
+        "train_docs": 719,
+        "train_tokens": 1857145
+      }
+    },
+    {
+      "name": "statsmodels",
+      "version": "0.14.6",
+      "archive_url": "https://files.pythonhosted.org/packages/0d/81/e8d74b34f85285f7335d30c5e3c2d7c0346997af9f3debf9a0a9a63de184/statsmodels-0.14.6.tar.gz",
+      "archive_sha256": "4d17873d3e607d398b85126cd4ed7aad89e4e9d89fc744cdab1af3189a996c2a",
+      "repository": null,
+      "commit": null,
+      "notice_families": [
+        "BSD-style"
+      ],
+      "notices": [
+        {
+          "path": "notices/foundation-03/upstream/statsmodels/LICENSE.txt",
+          "sha256": "1ca78e1dec9dcebc55f3b96a862317f23e76422c5fc943568d955aad1f6b5fad"
+        }
+      ],
+      "prepared_counts": {
+        "train_docs": 930,
+        "train_tokens": 7406795
+      }
+    },
+    {
+      "name": "xarray",
+      "version": "2025.11.0",
+      "archive_url": "https://files.pythonhosted.org/packages/39/ad/b072c970cfb2e2724509bf1e8d7fb4084cc186a90d486c9ac4a48ff83186/xarray-2025.11.0.tar.gz",
+      "archive_sha256": "d7a4aa4500edbfd60676b1613db97da309ab144cac0bcff0cbf483c61c662af1",
+      "repository": null,
+      "commit": null,
+      "notice_families": [
+        "Apache-2.0"
+      ],
+      "notices": [
+        {
+          "path": "notices/foundation-03/upstream/xarray/LICENSE",
+          "sha256": "533d735a2bbc40eccebe20014c38a2bf6fb1afd488398d2c508006496099af17"
+        }
+      ],
+      "prepared_counts": {
+        "dev_docs": 6,
+        "dev_tokens": 76706,
+        "train_docs": 172,
+        "train_tokens": 2037012
+      }
+    }
+  ],
+  "nvidia_source": {
+    "repo": "nvidia/OpenCodeInstruct",
+    "owner": "NVIDIA Corporation",
+    "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+    "url": "https://huggingface.co/datasets/nvidia/OpenCodeInstruct/tree/8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+    "license": "CC-BY-4.0",
+    "license_text_url": "https://creativecommons.org/licenses/by/4.0/legalcode.txt"
+  },
+  "derived_datasets": {
+    "instruct-03": {
+      "sealed_ready_sha256": "94cef5cb1724453057994b9b28b1df5d1a576966557b4f61e068b26cf842e3be",
+      "train_rows": 8564,
+      "dev_rows": 436,
+      "train_sha256": "621f9832f0051e72d8470f99b7445e7f42b312aed92cee7f45715de9c5946177",
+      "dev_sha256": "00f8584ddcd6e0a61fb1c64982a66c4652853c4fb8c69cbdcbe5d832a564b0e5",
+      "manifest_sha256": "e5c36e945399f9f33b49b28773ba45040c8171e7f4e93d0350f6ebf60d25e388",
+      "independent_correctness": false
+    },
+    "program-foundation-03": {
+      "sealed_ready_sha256": "0118b8997c7f1ff592002fa8389e833a8721f7fdc613aef2f8c3068bc5a9f0aa",
+      "train_tokens": 17560195,
+      "val_tokens": 945074,
+      "train_documents": 27740,
+      "val_documents": 1494,
+      "corpus_manifest_sha256": "c743ea182ec163b5fed26d95f8e44b78a6a581caefb4679170825f01fa7fb681",
+      "native_manifest_sha256": "2575fed08a69431aafc2f2d15939996ba5a90fab8ae846c70842821203a23256"
+    },
+    "tools-03": {
+      "sealed_ready_sha256": "09704dd6ed86610784e0ca7c30c0d0c7efc2652b96951869e3bcca1c49eb3c09",
+      "workspaces": 550,
+      "sft_rows": 3401,
+      "train_sha256": "a5e30ad98ca1d42e9d654ea0eda249717a3095b8f2bc8eb7a814480ab2c3afda",
+      "dev_sha256": "733e07e1c47dc63b4cdb7d48ca39c7cf9ff1901b3195ca8d5f04f67e8c728d7e",
+      "manifest_sha256": "09516baeb7ff6b0d08ceb1709920b2e8765b81b1bde8e0b6584dae0f02fa4655",
+      "verification_sha256": "be4998ad71aa50d65fa022acf0f24fd305c16cf3260cef79dbcb03885b84cb3c",
+      "independent_correctness": false,
+      "prepared_counts": {
+        "source_rows_considered": 1404,
+        "fresh_reference_calls": 937,
+        "mutation_prechecks": 882,
+        "accepted": 550,
+        "dropped_complete_pairs": 500,
+        "sft_rows": 3401,
+        "accepted_workspaces": 550,
+        "train_workspaces": 517,
+        "train_rows": 3196,
+        "long_source_or_requirement": 454,
+        "no_failed_single_line_mutation": 229,
+        "mandatory_evidence_exceeds_1024": 158,
+        "dev_workspaces": 33,
+        "dev_rows": 205,
+        "duplicate_source_group": 13
+      }
+    }
+  },
+  "retained_file_sha256": {
+    "notices/foundation-03/upstream/cpython/LICENSE": "78b12c3a81360b357002334f0e70ea0e92eebf7a9b358805c03c48484945f3bb",
+    "notices/foundation-03/upstream/scipy/LICENSE.txt": "221e59f5e910fd7f94e44f0dac77436a11338c285c6346232e4a850a50da0e94",
+    "notices/foundation-03/upstream/scipy/LICENSES_bundled.txt": "191e182f2187a6818ffe02264d1efd4a4c8f527432c8f13099aea0022f8b1696",
+    "notices/foundation-03/upstream/scikit-learn/COPYING": "75684d16f4662ab842ed5af9482ac01939aee83c8243d89993616d959d3053f8",
+    "notices/foundation-03/upstream/sympy/LICENSE": "07a5e9819f727b4986ad2829c7a29a6320d42575f720eb24d71b7fef573a0286",
+    "notices/foundation-03/upstream/numpy/LICENSE.txt": "1be1df33863f97a7bc1c4d67980bd6c69c9a6fef0a5ee76e6ad6cb91e56e8491",
+    "notices/foundation-03/upstream/numpy/LICENSES_bundled.txt": "7fe52683ce840a3103e9cc82fe92252b2c533061ca4f9b8d6f3d4d835f7c32f9",
+    "notices/foundation-03/upstream/pandas/LICENSE": "533eb6d0b98e5be3ddd12dce97be35dd11282f5c47cdf8d08c81756fd5d70a26",
+    "notices/foundation-03/upstream/boost-math/LICENSE": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
+    "notices/foundation-03/upstream/boost-geometry/LICENSE_1_0.txt": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
+    "notices/foundation-03/upstream/attrs/LICENSE": "882115c95dfc2af1eeb6714f8ec6d5cbcabf667caff8729f42420da63f714e9f",
+    "notices/foundation-03/upstream/more-itertools/LICENSE": "09f1c8c9e941af3e584d59641ea9b87d83c0cb0fd007eb5ef391a7e2643c1a46",
+    "notices/foundation-03/upstream/mpmath/LICENSE": "c26cae81da4508e5e249985777a33821f183223ebb74d7f8cfbf90fe7eef2fb7",
+    "notices/foundation-03/upstream/networkx/LICENSE.txt": "3cf7c3a179d817b23b8b8568211769fefdf93797d207d984b8b2fa24d0220b33",
+    "notices/foundation-03/upstream/nltk/LICENSE.txt": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "notices/foundation-03/upstream/pyyaml/LICENSE": "8d3928f9dc4490fd635707cb88eb26bd764102a7282954307d3e5167a577e8a4",
+    "notices/foundation-03/upstream/scikit-image/LICENSE.txt": "611d3207504dcb4a808df209d2e7c9b4f2e89fe690f84735c0d548160966b527",
+    "notices/foundation-03/upstream/seaborn/LICENSE.md": "357ad276e086fab501163d4e9a0ae13c2fd0647eb08d2305fbc0ca3813892601",
+    "notices/foundation-03/upstream/sortedcontainers/LICENSE": "1db7cae7fce6452e2e608e401a0f953e0133e4c2d75db69fb8ae851d2086f5b6",
+    "notices/foundation-03/upstream/spacy/LICENSE": "3f4378e67708fecacd3e27651c8bc0f977cf20789e19da0d81a2840e7cf573a2",
+    "notices/foundation-03/upstream/statsmodels/LICENSE.txt": "1ca78e1dec9dcebc55f3b96a862317f23e76422c5fc943568d955aad1f6b5fad",
+    "notices/foundation-03/upstream/xarray/LICENSE": "533d735a2bbc40eccebe20014c38a2bf6fb1afd488398d2c508006496099af17",
+    "notices/foundation-03/opencodeinstruct/UPSTREAM_README.md": "2449b70191f455f0e904ff78fabfd7185f20dbe89165ce70ca39a8193241ebd4",
+    "notices/foundation-03/opencodeinstruct/CC-BY-4.0.txt": "9ba9550ad48438d0836ddab3da480b3b69ffa0aac7b7878b5a0039e7ab429411"
+  },
+  "included_training_examples": false,
+  "included_private_tasks": false,
+  "included_original_logs": false
+}
