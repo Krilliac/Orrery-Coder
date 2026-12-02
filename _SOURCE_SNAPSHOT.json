@@ -1,0 +1,53 @@
+{
+  "source_alias": "claude-profile-launchers",
+  "original_commit": null,
+  "original_ref": null,
+  "disposition": "historical-research-or-experiment-source",
+  "note": "Authored technical material, not private conversations; reported measurements not rerun in this archive lane.",
+  "original_files": [
+    {
+      "path": "profiles/all.sh",
+      "sha256": "53855c0397471b7561ce5d3eb050202b94f320946781f54a18409530fc4086a5",
+      "bytes": 974,
+      "git_blob": "46846a0c1f2903ab3480ee415a748528f2c605e2",
+      "original_relative_path": "profiles/all.sh"
+    },
+    {
+      "path": "profiles/analyze_runs.py",
+      "sha256": "ea0c8530bf031f4988581b0eb7dee70ed50ad3d32daf9dca35f647ae25e7f565",
+      "bytes": 1967,
+      "git_blob": "9c3a421b230d6fb6c45db4187e361c5530bcfdbe",
+      "original_relative_path": "profiles/analyze_runs.py"
+    },
+    {
+      "path": "profiles/drv.py",
+      "sha256": "caaf7d48df4ae4d630d519ec789fa0777d93461c8c973c0c9b306836fbc4e7a7",
+      "bytes": 2642,
+      "git_blob": "d00addb56fa9bd98c9c1017b837d8f3909e828b7",
+      "original_relative_path": "profiles/drv.py"
+    },
+    {
+      "path": "profiles/micro.py",
+      "sha256": "22b338562e430c7468eaafc4fdfbffbce1da36747282e6a19fdc9c34afbec742",
+      "bytes": 2193,
+      "git_blob": "e8959156cea9a5869c29f7352fe4a421d79850fb",
+      "original_relative_path": "profiles/micro.py"
+    },
+    {
+      "path": "profiles/run.sh",
+      "sha256": "c69a8fc2f505ec4134199bd8877acf815f3f571270189ede3abe91d3ba7ad055",
+      "bytes": 745,
+      "git_blob": "eff60ebb1f693cf49041293d525a3fb226022bb2",
+      "original_relative_path": "profiles/run.sh"
+    },
+    {
+      "path": "profiles/summarize_trace.py",
+      "sha256": "62c0978546bf6006bf235373c3b2902741117368c4665c74fb152b7245239211",
+      "bytes": 3968,
+      "git_blob": "76ea90819932edef1bf78d26b1d32b2cd6603289",
+      "original_relative_path": "profiles/summarize_trace.py"
+    }
+  ],
+  "source_only": true,
+  "historical_claims_revalidated": false
+}
