@@ -1,0 +1,87 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "wksp-cfg-35",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "r12-cfg-v1",
+      "tag": "synthetic_project_settings",
+      "facts": [
+        {
+          "id": "relay_min_items",
+          "question": "What is the configured relay min_items?",
+          "pointer": [
+            "relay_min_items"
+          ]
+        },
+        {
+          "id": "circuit_slot_count",
+          "question": "What is the configured circuit slot_count?",
+          "pointer": [
+            "circuit_slot_count"
+          ]
+        },
+        {
+          "id": "archive_safety_cap",
+          "question": "What is the configured archive safety_cap?",
+          "pointer": [
+            "archive_safety_cap"
+          ]
+        },
+        {
+          "id": "worker_period",
+          "question": "What is the configured worker period?",
+          "pointer": [
+            "worker_period"
+          ]
+        },
+        {
+          "id": "router_margin",
+          "question": "What is the configured router margin?",
+          "pointer": [
+            "router_margin"
+          ]
+        },
+        {
+          "id": "relay_max_items",
+          "question": "What is the configured relay max_items?",
+          "pointer": [
+            "relay_max_items"
+          ]
+        },
+        {
+          "id": "timer_floor",
+          "question": "What is the configured timer floor?",
+          "pointer": [
+            "timer_floor"
+          ]
+        },
+        {
+          "id": "tracker_safety_cap",
+          "question": "What is the configured tracker safety_cap?",
+          "pointer": [
+            "tracker_safety_cap"
+          ]
+        },
+        {
+          "id": "schema_horizon",
+          "question": "What is the configured schema horizon?",
+          "pointer": [
+            "schema_horizon"
+          ]
+        },
+        {
+          "id": "replica_budget",
+          "question": "What is the configured replica budget?",
+          "pointer": [
+            "replica_budget"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

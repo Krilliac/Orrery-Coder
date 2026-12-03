@@ -1,0 +1,18 @@
+{
+  "beacon_weight": 98376,
+  "kernel_horizon": "quartz-2867",
+  "pipeline_cutoff": true,
+  "header_stride": [
+    23,
+    -25
+  ],
+  "dispatch_margin": "5tTabmJr3qa",
+  "beacon_retries": {
+    "min": 19,
+    "max": 49
+  },
+  "tunnel_cutoff": -32.375,
+  "tunnel_delay": "auto",
+  "valve_floor": 12528,
+  "circuit_period": "quartz-39085"
+}

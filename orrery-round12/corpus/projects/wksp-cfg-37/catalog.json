@@ -1,0 +1,87 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "wksp-cfg-37",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "r12-cfg-v1",
+      "tag": "synthetic_project_settings",
+      "facts": [
+        {
+          "id": "schema_interval",
+          "question": "What is the configured schema interval?",
+          "pointer": [
+            "schema_interval"
+          ]
+        },
+        {
+          "id": "planner_ceiling",
+          "question": "What is the configured planner ceiling?",
+          "pointer": [
+            "planner_ceiling"
+          ]
+        },
+        {
+          "id": "encoder_retries",
+          "question": "What is the configured encoder retries?",
+          "pointer": [
+            "encoder_retries"
+          ]
+        },
+        {
+          "id": "stage_weight",
+          "question": "What is the configured stage weight?",
+          "pointer": [
+            "stage_weight"
+          ]
+        },
+        {
+          "id": "header_safety_cap",
+          "question": "What is the configured header safety_cap?",
+          "pointer": [
+            "header_safety_cap"
+          ]
+        },
+        {
+          "id": "journal_retries",
+          "question": "What is the configured journal retries?",
+          "pointer": [
+            "journal_retries"
+          ]
+        },
+        {
+          "id": "throttle_slot_count",
+          "question": "What is the configured throttle slot_count?",
+          "pointer": [
+            "throttle_slot_count"
+          ]
+        },
+        {
+          "id": "endpoint_budget",
+          "question": "What is the configured endpoint budget?",
+          "pointer": [
+            "endpoint_budget"
+          ]
+        },
+        {
+          "id": "queue_limit",
+          "question": "What is the configured queue limit?",
+          "pointer": [
+            "queue_limit"
+          ]
+        },
+        {
+          "id": "throttle_quota",
+          "question": "What is the configured throttle quota?",
+          "pointer": [
+            "throttle_quota"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

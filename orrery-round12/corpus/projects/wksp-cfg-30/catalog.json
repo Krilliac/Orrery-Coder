@@ -1,0 +1,87 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "wksp-cfg-30",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "r12-cfg-v1",
+      "tag": "synthetic_project_settings",
+      "facts": [
+        {
+          "id": "latch_threshold",
+          "question": "What is the configured latch threshold?",
+          "pointer": [
+            "latch_threshold"
+          ]
+        },
+        {
+          "id": "beacon_timeout_ms",
+          "question": "What is the configured beacon timeout_ms?",
+          "pointer": [
+            "beacon_timeout_ms"
+          ]
+        },
+        {
+          "id": "circuit_budget",
+          "question": "What is the configured circuit budget?",
+          "pointer": [
+            "circuit_budget"
+          ]
+        },
+        {
+          "id": "profile_max_items",
+          "question": "What is the configured profile max_items?",
+          "pointer": [
+            "profile_max_items"
+          ]
+        },
+        {
+          "id": "beacon_weight",
+          "question": "What is the configured beacon weight?",
+          "pointer": [
+            "beacon_weight"
+          ]
+        },
+        {
+          "id": "kernel_horizon",
+          "question": "What is the configured kernel horizon?",
+          "pointer": [
+            "kernel_horizon"
+          ]
+        },
+        {
+          "id": "proxy_quota",
+          "question": "What is the configured proxy quota?",
+          "pointer": [
+            "proxy_quota"
+          ]
+        },
+        {
+          "id": "router_margin",
+          "question": "What is the configured router margin?",
+          "pointer": [
+            "router_margin"
+          ]
+        },
+        {
+          "id": "switch_ceiling",
+          "question": "What is the configured switch ceiling?",
+          "pointer": [
+            "switch_ceiling"
+          ]
+        },
+        {
+          "id": "schema_horizon",
+          "question": "What is the configured schema horizon?",
+          "pointer": [
+            "schema_horizon"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

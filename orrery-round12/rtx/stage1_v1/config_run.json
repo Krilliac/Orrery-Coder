@@ -1,0 +1,21 @@
+{
+  "model": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round11\\full-training\\step-1536",
+  "steps": 576,
+  "minutes": 13.5,
+  "lr": 5e-05,
+  "rank": 32,
+  "beta": 0.35,
+  "margin": 1.5,
+  "max_length": 1536,
+  "eval_every": 192,
+  "seed": 120101,
+  "target_projections": [
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj"
+  ]
+}

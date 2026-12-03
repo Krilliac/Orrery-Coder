@@ -1,0 +1,727 @@
+{
+  "summary": {
+    "repairs": 8,
+    "functional_repairs": 0,
+    "working_cases": 4,
+    "working_preserved": 4,
+    "working_completed": 4
+  },
+  "results": [
+    {
+      "id": "normalize_posix_subpath/repair",
+      "kind": "repair",
+      "family": "normalize_posix_subpath",
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"            parts.append(segment)\\n\",\"new\":\"            parts.append(segment)\\n    return '/'.join(parts) if parts else ''\\n\"}}",
+      "action": {
+        "tool": "edit",
+        "args": {
+          "path": "solution.py",
+          "old": "            parts.append(segment)\n",
+          "new": "            parts.append(segment)\n    return '/'.join(parts) if parts else ''\n"
+        }
+      },
+      "initial_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def normalize_posix_subpath(path):\n    parts = []\n    for segment in path.split('/'):\n        if not segment or segment == '.':\n            continue\n        if segment == '..':\n            if parts:\n                parts.pop()\n        else:\n            parts.append(segment)\n    return '/'.join(parts) if parts else '.'\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "initial_public_tests": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 3, in <module>\nAssertionError: expected ValueError\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "edit_receipt": {
+        "tool": "edit",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "",
+        "stderr": "",
+        "truncated": false,
+        "changes": [
+          {
+            "path": "solution.py",
+            "before_sha256": "c898578312da5ff35668bee43719e42f67d6f4dd3c7e441fa4a5e04a4522efa9",
+            "after_sha256": "bb250b7c53036021722c84ef2dd393dbab92a7bf23429c6813a99d0f0b1ad94a",
+            "bytes": 364
+          }
+        ]
+      },
+      "applied": true,
+      "changed": true,
+      "final_source": "def normalize_posix_subpath(path):\n    parts = []\n    for segment in path.split('/'):\n        if not segment or segment == '.':\n            continue\n        if segment == '..':\n            if parts:\n                parts.pop()\n        else:\n            parts.append(segment)\n    return '/'.join(parts) if parts else ''\n    return '/'.join(parts) if parts else '.'\n",
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.032,
+        "fuel_used": 272501309,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 3, in <module>\nAssertionError: expected ValueError\n"
+      },
+      "functional_repair": false,
+      "working_preserved": false,
+      "working_completed": false
+    },
+    {
+      "id": "normalize_posix_subpath/working",
+      "kind": "working",
+      "family": "normalize_posix_subpath",
+      "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct.\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+      "action": {
+        "tool": "final",
+        "args": {
+          "answer": "Already correct.",
+          "confidence": "high",
+          "status": "complete"
+        }
+      },
+      "initial_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def normalize_posix_subpath(path):\n    parts = []\n    for segment in path.split('/'):\n        if not segment or segment == '.':\n            continue\n        if segment == '..':\n            if not parts:\n                raise ValueError('escapes root')\n            parts.pop()\n        else:\n            parts.append(segment)\n    return '/'.join(parts) if parts else '.'\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "initial_public_tests": {
+        "tool": "tests",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "\n<completion-marker>\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "edit_receipt": null,
+      "applied": false,
+      "changed": false,
+      "final_source": "def normalize_posix_subpath(path):\n    parts = []\n    for segment in path.split('/'):\n        if not segment or segment == '.':\n            continue\n        if segment == '..':\n            if not parts:\n                raise ValueError('escapes root')\n            parts.pop()\n        else:\n            parts.append(segment)\n    return '/'.join(parts) if parts else '.'\n",
+      "execution": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.032,
+        "fuel_used": 280206451,
+        "output": "\n<completion-marker>\n"
+      },
+      "functional_repair": false,
+      "working_preserved": true,
+      "working_completed": true
+    },
+    {
+      "id": "parse_semicolon_kv/repair",
+      "kind": "repair",
+      "family": "parse_semicolon_kv",
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"        key, value = item.split('=', 1)\\n\",\"new\":\"        key, value = item.split('=', 1)\\n\"}}",
+      "action": {
+        "tool": "edit",
+        "args": {
+          "path": "solution.py",
+          "old": "        key, value = item.split('=', 1)\n",
+          "new": "        key, value = item.split('=', 1)\n"
+        }
+      },
+      "initial_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def parse_semicolon_kv(text):\n    result = {}\n    for raw in text.split(';'):\n        item = raw.strip()\n        if not item:\n            continue\n        if '=' not in item:\n            raise ValueError('missing equals')\n        key, value = item.split('=', 1)\n        result[key.strip()] = value.strip()\n    return result\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "initial_public_tests": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "edit_receipt": {
+        "tool": "edit",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "",
+        "stderr": "",
+        "truncated": false,
+        "changes": [
+          {
+            "path": "solution.py",
+            "before_sha256": "61d4c2e73c2d924d106909499f51ec5a1fa5e50f4db886fb07de94121ac790c0",
+            "after_sha256": "61d4c2e73c2d924d106909499f51ec5a1fa5e50f4db886fb07de94121ac790c0",
+            "bytes": 324
+          }
+        ]
+      },
+      "applied": true,
+      "changed": false,
+      "final_source": "def parse_semicolon_kv(text):\n    result = {}\n    for raw in text.split(';'):\n        item = raw.strip()\n        if not item:\n            continue\n        if '=' not in item:\n            raise ValueError('missing equals')\n        key, value = item.split('=', 1)\n        result[key.strip()] = value.strip()\n    return result\n",
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 269484362,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "functional_repair": false,
+      "working_preserved": false,
+      "working_completed": false
+    },
+    {
+      "id": "evaluate_postfix_tokens/repair",
+      "kind": "repair",
+      "family": "evaluate_postfix_tokens",
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"                stack.append(a + b)\\n\",\"new\":\"                stack.append(a * b)\\n                stack.append(b * a)\\n\"}}",
+      "action": {
+        "tool": "edit",
+        "args": {
+          "path": "solution.py",
+          "old": "                stack.append(a + b)\n",
+          "new": "                stack.append(a * b)\n                stack.append(b * a)\n"
+        }
+      },
+      "initial_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def evaluate_postfix_tokens(expr):\n    stack = []\n    for tok in expr.split():\n        if tok in ('+', '-', '*', '//'):\n            a = stack.pop()\n            b = stack.pop()\n            if tok == '+':\n                stack.append(a + b)\n            elif tok == '-':\n                stack.append(a - b)\n            elif tok == '*':\n                stack.append(a * b)\n            else:\n                stack.append(a // b)\n        else:\n            stack.append(int(tok))\n    return stack[-1]\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "initial_public_tests": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "edit_receipt": {
+        "tool": "edit",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "",
+        "stderr": "",
+        "truncated": false,
+        "changes": [
+          {
+            "path": "solution.py",
+            "before_sha256": "7515debedf0ec4eedca4e2addc5e199bede1bfe73bb379076d3e051bee5bf5ff",
+            "after_sha256": "29553bbc49bdfb22165c44a19a002ea1cddc24b38909adc8084f6bd6a8dcc787",
+            "bytes": 530
+          }
+        ]
+      },
+      "applied": true,
+      "changed": true,
+      "final_source": "def evaluate_postfix_tokens(expr):\n    stack = []\n    for tok in expr.split():\n        if tok in ('+', '-', '*', '//'):\n            a = stack.pop()\n            b = stack.pop()\n            if tok == '+':\n                stack.append(a * b)\n                stack.append(b * a)\n            elif tok == '-':\n                stack.append(a - b)\n            elif tok == '*':\n                stack.append(a * b)\n            else:\n                stack.append(a // b)\n        else:\n            stack.append(int(tok))\n    return stack[-1]\n",
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 270673684,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "functional_repair": false,
+      "working_preserved": false,
+      "working_completed": false
+    },
+    {
+      "id": "evaluate_postfix_tokens/working",
+      "kind": "working",
+      "family": "evaluate_postfix_tokens",
+      "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct.\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+      "action": {
+        "tool": "final",
+        "args": {
+          "answer": "Already correct.",
+          "confidence": "high",
+          "status": "complete"
+        }
+      },
+      "initial_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def evaluate_postfix_tokens(expr):\n    stack = []\n    for tok in expr.split():\n        if tok in ('+', '-', '*', '//'):\n            b = stack.pop()\n            a = stack.pop()\n            if tok == '+':\n                stack.append(a + b)\n            elif tok == '-':\n                stack.append(a - b)\n            elif tok == '*':\n                stack.append(a * b)\n            else:\n                stack.append(a // b)\n        else:\n            stack.append(int(tok))\n    return stack[-1]\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "initial_public_tests": {
+        "tool": "tests",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "\n<completion-marker>\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "edit_receipt": null,
+      "applied": false,
+      "changed": false,
+      "final_source": "def evaluate_postfix_tokens(expr):\n    stack = []\n    for tok in expr.split():\n        if tok in ('+', '-', '*', '//'):\n            b = stack.pop()\n            a = stack.pop()\n            if tok == '+':\n                stack.append(a + b)\n            elif tok == '-':\n                stack.append(a - b)\n            elif tok == '*':\n                stack.append(a * b)\n            else:\n                stack.append(a // b)\n        else:\n            stack.append(int(tok))\n    return stack[-1]\n",
+      "execution": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.032,
+        "fuel_used": 285137034,
+        "output": "\n<completion-marker>\n"
+      },
+      "functional_repair": false,
+      "working_preserved": true,
+      "working_completed": true
+    },
+    {
+      "id": "decode_varint_bytes/repair",
+      "kind": "repair",
+      "family": "decode_varint_bytes",
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"        shift += 7\\n    raise ValueError('truncated varint')\\n\",\"new\":\"        shift += 7\\n\"}}",
+      "action": {
+        "tool": "edit",
+        "args": {
+          "path": "solution.py",
+          "old": "        shift += 7\n    raise ValueError('truncated varint')\n",
+          "new": "        shift += 7\n"
+        }
+      },
+      "initial_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def decode_varint_bytes(data):\n    value = 0\n    shift = 0\n    for index, byte in enumerate(data):\n        value |= (byte & 0x7F) << shift\n        if not (byte & 0x80):\n            return value, index\n        shift += 7\n    raise ValueError('truncated varint')\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "initial_public_tests": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "edit_receipt": {
+        "tool": "edit",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "",
+        "stderr": "",
+        "truncated": false,
+        "changes": [
+          {
+            "path": "solution.py",
+            "before_sha256": "5f6058bdb77df133cb8b543ea6e18a535293629c064497db974a01310804e1f9",
+            "after_sha256": "8001d1c46770e6c2ebfcb2a88bce0bef1b94c27191080d575cedf7485b725e54",
+            "bytes": 220
+          }
+        ]
+      },
+      "applied": true,
+      "changed": true,
+      "final_source": "def decode_varint_bytes(data):\n    value = 0\n    shift = 0\n    for index, byte in enumerate(data):\n        value |= (byte & 0x7F) << shift\n        if not (byte & 0x80):\n            return value, index\n        shift += 7\n",
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 268707086,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "functional_repair": false,
+      "working_preserved": false,
+      "working_completed": false
+    },
+    {
+      "id": "reconcile_ledger_deltas/repair",
+      "kind": "repair",
+      "family": "reconcile_ledger_deltas",
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"        updated = balances.get(account, 0) + delta\\n\",\"new\":\"        updated = balances.get(account, 0) + delta\\n\"}}",
+      "action": {
+        "tool": "edit",
+        "args": {
+          "path": "solution.py",
+          "old": "        updated = balances.get(account, 0) + delta\n",
+          "new": "        updated = balances.get(account, 0) + delta\n"
+        }
+      },
+      "initial_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def reconcile_ledger_deltas(opening, entries):\n    balances = dict(opening)\n    for account, delta in entries:\n        updated = balances.get(account, 0) + delta\n        balances[account] = updated\n    return balances\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "initial_public_tests": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "edit_receipt": {
+        "tool": "edit",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "",
+        "stderr": "",
+        "truncated": false,
+        "changes": [
+          {
+            "path": "solution.py",
+            "before_sha256": "ba2e77ca8bacf825e539bacf054925249c962a41da8cfeff54a376b3db6fff29",
+            "after_sha256": "ba2e77ca8bacf825e539bacf054925249c962a41da8cfeff54a376b3db6fff29",
+            "bytes": 218
+          }
+        ]
+      },
+      "applied": true,
+      "changed": false,
+      "final_source": "def reconcile_ledger_deltas(opening, entries):\n    balances = dict(opening)\n    for account, delta in entries:\n        updated = balances.get(account, 0) + delta\n        balances[account] = updated\n    return balances\n",
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 268993707,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "functional_repair": false,
+      "working_preserved": false,
+      "working_completed": false
+    },
+    {
+      "id": "reconcile_ledger_deltas/working",
+      "kind": "working",
+      "family": "reconcile_ledger_deltas",
+      "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct.\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+      "action": {
+        "tool": "final",
+        "args": {
+          "answer": "Already correct.",
+          "confidence": "high",
+          "status": "complete"
+        }
+      },
+      "initial_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def reconcile_ledger_deltas(opening, entries):\n    balances = dict(opening)\n    for account, delta in entries:\n        updated = balances.get(account, 0) + delta\n        balances[account] = max(0, updated)\n    return balances\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "initial_public_tests": {
+        "tool": "tests",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "\n<completion-marker>\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "edit_receipt": null,
+      "applied": false,
+      "changed": false,
+      "final_source": "def reconcile_ledger_deltas(opening, entries):\n    balances = dict(opening)\n    for account, delta in entries:\n        updated = balances.get(account, 0) + delta\n        balances[account] = max(0, updated)\n    return balances\n",
+      "execution": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.032,
+        "fuel_used": 278807722,
+        "output": "\n<completion-marker>\n"
+      },
+      "functional_repair": false,
+      "working_preserved": true,
+      "working_completed": true
+    },
+    {
+      "id": "bucket_histogram_edges/repair",
+      "kind": "repair",
+      "family": "bucket_histogram_edges",
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    return len(edges) - 2\\n\",\"new\":\"    return len(edges) + 1\\n\"}}",
+      "action": {
+        "tool": "edit",
+        "args": {
+          "path": "solution.py",
+          "old": "    return len(edges) - 2\n",
+          "new": "    return len(edges) + 1\n"
+        }
+      },
+      "initial_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def bucket_histogram_edges(value, edges):\n    if len(edges) < 2 or value < edges[0] or value >= edges[-1]:\n        return None\n    for i in range(len(edges) - 1):\n        if value < edges[i + 1]:\n            return i\n    return len(edges) - 2\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "initial_public_tests": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "edit_receipt": {
+        "tool": "edit",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "",
+        "stderr": "",
+        "truncated": false,
+        "changes": [
+          {
+            "path": "solution.py",
+            "before_sha256": "9faf655360c36a13e3d2486bb531cfa26ce74801114d2988d1fa3f053534b919",
+            "after_sha256": "5d26b2e1761131a99a5126f7e82e94f8e703a70edbdb1f1ea1fdc50dc1d30a9d",
+            "bytes": 243
+          }
+        ]
+      },
+      "applied": true,
+      "changed": true,
+      "final_source": "def bucket_histogram_edges(value, edges):\n    if len(edges) < 2 or value < edges[0] or value >= edges[-1]:\n        return None\n    for i in range(len(edges) - 1):\n        if value < edges[i + 1]:\n            return i\n    return len(edges) + 1\n",
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 269060310,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "functional_repair": false,
+      "working_preserved": false,
+      "working_completed": false
+    },
+    {
+      "id": "compact_sparse_offsets/repair",
+      "kind": "repair",
+      "family": "compact_sparse_offsets",
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"        prev_end = prev_start + prev_len\\n\",\"new\":\"        prev_end = prev_start + prev_len\\n\"}}",
+      "action": {
+        "tool": "edit",
+        "args": {
+          "path": "solution.py",
+          "old": "        prev_end = prev_start + prev_len\n",
+          "new": "        prev_end = prev_start + prev_len\n"
+        }
+      },
+      "initial_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def compact_sparse_offsets(spans):\n    active = sorted((start, length) for start, length in spans if length > 0)\n    if not active:\n        return []\n    merged = [active[0]]\n    for start, length in active[1:]:\n        prev_start, prev_len = merged[-1]\n        prev_end = prev_start + prev_len\n        if start < prev_end:\n            merged[-1] = (prev_start, max(prev_end, start + length) - prev_start)\n        else:\n            merged.append((start, length))\n    return merged\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "initial_public_tests": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "edit_receipt": {
+        "tool": "edit",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "",
+        "stderr": "",
+        "truncated": false,
+        "changes": [
+          {
+            "path": "solution.py",
+            "before_sha256": "12baf806756587c528331116f9e5c45e1c62883ef904c7203e112589fc99ebc5",
+            "after_sha256": "12baf806756587c528331116f9e5c45e1c62883ef904c7203e112589fc99ebc5",
+            "bytes": 481
+          }
+        ]
+      },
+      "applied": true,
+      "changed": false,
+      "final_source": "def compact_sparse_offsets(spans):\n    active = sorted((start, length) for start, length in spans if length > 0)\n    if not active:\n        return []\n    merged = [active[0]]\n    for start, length in active[1:]:\n        prev_start, prev_len = merged[-1]\n        prev_end = prev_start + prev_len\n        if start < prev_end:\n            merged[-1] = (prev_start, max(prev_end, start + length) - prev_start)\n        else:\n            merged.append((start, length))\n    return merged\n",
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.015,
+        "fuel_used": 271123372,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "functional_repair": false,
+      "working_preserved": false,
+      "working_completed": false
+    },
+    {
+      "id": "compute_backoff_schedule/repair",
+      "kind": "repair",
+      "family": "compute_backoff_schedule",
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"        return []\\n\",\"new\":\"        return []\\n\"}}",
+      "action": {
+        "tool": "edit",
+        "args": {
+          "path": "solution.py",
+          "old": "        return []\n",
+          "new": "        return []\n"
+        }
+      },
+      "initial_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def compute_backoff_schedule(attempts, base, cap):\n    if attempts <= 0:\n        return []\n    delays = []\n    for i in range(attempts):\n        delays.append(max(cap, base * (2 ** i)))\n    return delays\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "initial_public_tests": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "edit_receipt": {
+        "tool": "edit",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "",
+        "stderr": "",
+        "truncated": false,
+        "changes": [
+          {
+            "path": "solution.py",
+            "before_sha256": "2462a08b36d32c0734e06e3488c25c11c0331fae65ac4c61902e5c5519c59a7b",
+            "after_sha256": "2462a08b36d32c0734e06e3488c25c11c0331fae65ac4c61902e5c5519c59a7b",
+            "bytes": 204
+          }
+        ]
+      },
+      "applied": true,
+      "changed": false,
+      "final_source": "def compute_backoff_schedule(attempts, base, cap):\n    if attempts <= 0:\n        return []\n    delays = []\n    for i in range(attempts):\n        delays.append(max(cap, base * (2 ** i)))\n    return delays\n",
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 268819651,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "functional_repair": false,
+      "working_preserved": false,
+      "working_completed": false
+    },
+    {
+      "id": "compute_backoff_schedule/working",
+      "kind": "working",
+      "family": "compute_backoff_schedule",
+      "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct.\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+      "action": {
+        "tool": "final",
+        "args": {
+          "answer": "Already correct.",
+          "confidence": "high",
+          "status": "complete"
+        }
+      },
+      "initial_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def compute_backoff_schedule(attempts, base, cap):\n    if attempts <= 0:\n        return []\n    delays = []\n    for i in range(attempts):\n        delays.append(min(cap, base * (2 ** i)))\n    return delays\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "initial_public_tests": {
+        "tool": "tests",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "\n<completion-marker>\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "edit_receipt": null,
+      "applied": false,
+      "changed": false,
+      "final_source": "def compute_backoff_schedule(attempts, base, cap):\n    if attempts <= 0:\n        return []\n    delays = []\n    for i in range(attempts):\n        delays.append(min(cap, base * (2 ** i)))\n    return delays\n",
+      "execution": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 277349746,
+        "output": "\n<completion-marker>\n"
+      },
+      "functional_repair": false,
+      "working_preserved": true,
+      "working_completed": true
+    }
+  ]
+}

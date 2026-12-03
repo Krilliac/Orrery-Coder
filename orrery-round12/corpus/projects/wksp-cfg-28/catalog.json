@@ -1,0 +1,87 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "wksp-cfg-28",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "r12-cfg-v1",
+      "tag": "synthetic_project_settings",
+      "facts": [
+        {
+          "id": "gauge_slot_count",
+          "question": "What is the configured gauge slot_count?",
+          "pointer": [
+            "gauge_slot_count"
+          ]
+        },
+        {
+          "id": "encoder_retries",
+          "question": "What is the configured encoder retries?",
+          "pointer": [
+            "encoder_retries"
+          ]
+        },
+        {
+          "id": "watcher_target",
+          "question": "What is the configured watcher target?",
+          "pointer": [
+            "watcher_target"
+          ]
+        },
+        {
+          "id": "sensor_limit",
+          "question": "What is the configured sensor limit?",
+          "pointer": [
+            "sensor_limit"
+          ]
+        },
+        {
+          "id": "spool_slot_count",
+          "question": "What is the configured spool slot_count?",
+          "pointer": [
+            "spool_slot_count"
+          ]
+        },
+        {
+          "id": "schema_limit",
+          "question": "What is the configured schema limit?",
+          "pointer": [
+            "schema_limit"
+          ]
+        },
+        {
+          "id": "circuit_period",
+          "question": "What is the configured circuit period?",
+          "pointer": [
+            "circuit_period"
+          ]
+        },
+        {
+          "id": "schema_horizon",
+          "question": "What is the configured schema horizon?",
+          "pointer": [
+            "schema_horizon"
+          ]
+        },
+        {
+          "id": "session_floor",
+          "question": "What is the configured session floor?",
+          "pointer": [
+            "session_floor"
+          ]
+        },
+        {
+          "id": "runner_rate",
+          "question": "What is the configured runner rate?",
+          "pointer": [
+            "runner_rate"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

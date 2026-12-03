@@ -1,0 +1,48 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "wksp-py-dev-00",
+  "sources": [
+    {
+      "id": "python-behavior",
+      "path": "notes.json",
+      "kind": "fact_notes",
+      "trusted": true,
+      "revision": "r12-py-v1",
+      "tag": "WASI_verified_python_behavior",
+      "fact_ids": [
+        "py_expr_00",
+        "py_expr_01",
+        "py_expr_02",
+        "py_expr_03",
+        "py_expr_04",
+        "py_expr_05"
+      ]
+    }
+  ],
+  "probes": {
+    "py_expr_00": {
+      "kind": "wasi_expression",
+      "expression": "pow(4, 3, 15)"
+    },
+    "py_expr_01": {
+      "kind": "wasi_expression",
+      "expression": "int.bit_length(42)"
+    },
+    "py_expr_02": {
+      "kind": "wasi_expression",
+      "expression": "sorted([11, 3, 8, 2])"
+    },
+    "py_expr_03": {
+      "kind": "wasi_expression",
+      "expression": "list('host:8080'.partition(':'))"
+    },
+    "py_expr_04": {
+      "kind": "wasi_expression",
+      "expression": "'mod_init'.removeprefix('mod_')"
+    },
+    "py_expr_05": {
+      "kind": "wasi_expression",
+      "expression": "any(x < 0 for x in [3, -2, 7])"
+    }
+  }
+}

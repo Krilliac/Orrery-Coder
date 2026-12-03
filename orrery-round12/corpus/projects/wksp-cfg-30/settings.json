@@ -1,0 +1,18 @@
+{
+  "latch_threshold": -1723,
+  "beacon_timeout_ms": "pine-7940",
+  "circuit_budget": false,
+  "profile_max_items": [
+    35,
+    25
+  ],
+  "beacon_weight": "DCS3U",
+  "kernel_horizon": {
+    "min": 2,
+    "max": 42
+  },
+  "proxy_quota": 30.0,
+  "router_margin": "readonly",
+  "switch_ceiling": 83071,
+  "schema_horizon": "flint-54325"
+}

@@ -1,0 +1,8 @@
+{
+  "heartbeat_deadline": 27,
+  "checkpoint_threshold": 4800,
+  "socket_backlog": 144,
+  "handshake_timeout": "9s",
+  "circuit_cooldown": "amber-gw-",
+  "shutdown_grace": false
+}

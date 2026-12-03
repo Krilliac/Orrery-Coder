@@ -1,5 +1,7 @@
-"""Hugging Face PretrainedConfig for Orrery."""
+"""Hugging Face PretrainedConfig for Orrery (with opt-in Orrery-Delta pillars)."""
 from __future__ import annotations
+
+from typing import Any
 
 from transformers import PretrainedConfig
 
@@ -31,6 +33,118 @@ def validate_kv_short_conv(value) -> int:
     return value
 
 
+def resolve_adaptive_loop_range(
+    num_trunk_layers: int,
+    adaptive_loop_range: tuple[int, int] | list[int] | None,
+) -> list[int]:
+    """Resolve and validate the half-open `[start, end)` middle trunk slice."""
+    if num_trunk_layers < 1:
+        raise ValueError("use_adaptive_loop=True requires num_trunk_layers >= 1")
+    if adaptive_loop_range is None:
+        if num_trunk_layers >= 3:
+            start = max(1, round(0.3 * num_trunk_layers))
+            end = min(num_trunk_layers - 1, num_trunk_layers - start)
+            if end <= start:
+                start = max(0, (num_trunk_layers - 1) // 2)
+                end = min(num_trunk_layers, start + 1)
+            return [int(start), int(end)]
+        return [0, int(num_trunk_layers)]
+
+    if not isinstance(adaptive_loop_range, (tuple, list)) or len(adaptive_loop_range) != 2:
+        raise ValueError(
+            f"adaptive_loop_range must be a 2-element (start, end) range, got {adaptive_loop_range!r}"
+        )
+    start, end = int(adaptive_loop_range[0]), int(adaptive_loop_range[1])
+    if start < 0 or end > num_trunk_layers or start >= end:
+        raise ValueError(
+            f"adaptive_loop_range=({start}, {end}) out of bounds for num_trunk_layers={num_trunk_layers}"
+        )
+    return [start, end]
+
+
+def normalize_delta_config(config: Any) -> None:
+    """Normalize and validate all 4 Orrery-Delta opt-in config attributes in-place."""
+    use_adaptive = bool(getattr(config, "use_adaptive_loop", False))
+    config.use_adaptive_loop = use_adaptive
+    if use_adaptive:
+        passes = int(getattr(config, "adaptive_max_passes", 0) or 0)
+        config.adaptive_max_passes = 2 if passes == 0 else passes
+        if config.adaptive_max_passes < 1:
+            raise ValueError(
+                f"adaptive_max_passes must be >= 1 when use_adaptive_loop=True, got {config.adaptive_max_passes}"
+            )
+        config.adaptive_loop_range = resolve_adaptive_loop_range(
+            int(getattr(config, "num_trunk_layers", 0)),
+            getattr(config, "adaptive_loop_range", None),
+        )
+        msg_rank = int(getattr(config, "adaptive_msg_rank", 64) or 64)
+        if msg_rank < 1:
+            raise ValueError(f"adaptive_msg_rank must be >= 1, got {msg_rank}")
+        config.adaptive_msg_rank = msg_rank
+        config.adaptive_threshold = float(getattr(config, "adaptive_threshold", 0.5))
+    else:
+        config.adaptive_max_passes = int(getattr(config, "adaptive_max_passes", 0) or 0)
+        raw_range = getattr(config, "adaptive_loop_range", None)
+        config.adaptive_loop_range = list(raw_range) if raw_range is not None else None
+        config.adaptive_msg_rank = int(getattr(config, "adaptive_msg_rank", 64) or 64)
+        config.adaptive_threshold = float(getattr(config, "adaptive_threshold", 0.5))
+
+    use_delta_head = bool(getattr(config, "use_delta_head", False))
+    config.use_delta_head = use_delta_head
+    if use_delta_head:
+        rank = int(getattr(config, "delta_rank", 0) or 0)
+        config.delta_rank = 64 if rank == 0 else rank
+        if config.delta_rank < 1:
+            raise ValueError(f"delta_rank must be >= 1 when use_delta_head=True, got {config.delta_rank}")
+    else:
+        config.delta_rank = int(getattr(config, "delta_rank", 0) or 0)
+
+    use_pkm = bool(getattr(config, "use_pkm_memory", False))
+    config.use_pkm_memory = use_pkm
+    if use_pkm:
+        subkeys = int(getattr(config, "pkm_subkeys", 0) or 0)
+        top_k = int(getattr(config, "pkm_top_k", 0) or 0)
+        dim = int(getattr(config, "pkm_dim", 0) or 0)
+        config.pkm_subkeys = 256 if subkeys == 0 else subkeys
+        config.pkm_top_k = 8 if top_k == 0 else top_k
+        config.pkm_dim = 128 if dim == 0 else dim
+        if config.pkm_subkeys < 2:
+            raise ValueError(f"pkm_subkeys must be >= 2, got {config.pkm_subkeys}")
+        if config.pkm_top_k < 1:
+            raise ValueError(f"pkm_top_k must be >= 1, got {config.pkm_top_k}")
+        if config.pkm_dim < 2 or config.pkm_dim % 2 != 0:
+            raise ValueError(f"pkm_dim must be an even integer >= 2, got {config.pkm_dim}")
+    else:
+        config.pkm_subkeys = int(getattr(config, "pkm_subkeys", 0) or 0)
+        config.pkm_top_k = int(getattr(config, "pkm_top_k", 0) or 0)
+        config.pkm_dim = int(getattr(config, "pkm_dim", 0) or 0)
+    config.pkm_device = str(getattr(config, "pkm_device", "cpu") or "cpu")
+    pkm_layer_idx = getattr(config, "pkm_layer_idx", None)
+    config.pkm_layer_idx = int(pkm_layer_idx) if pkm_layer_idx is not None else None
+
+    use_mc = bool(getattr(config, "use_mental_compiler", False))
+    config.use_mental_compiler = use_mc
+    if use_mc:
+        mc_dim = int(getattr(config, "mental_compiler_hidden_dim", 0) or 0)
+        if mc_dim == 0:
+            hidden_size = int(getattr(config, "hidden_size", 576))
+            mc_dim = max(64, min(256, hidden_size // 4))
+        if mc_dim < 1:
+            raise ValueError(f"mental_compiler_hidden_dim must be >= 1, got {mc_dim}")
+        config.mental_compiler_hidden_dim = mc_dim
+    else:
+        config.mental_compiler_hidden_dim = int(getattr(config, "mental_compiler_hidden_dim", 0) or 0)
+
+
+def has_any_delta_pillar(config: Any) -> bool:
+    return bool(
+        getattr(config, "use_adaptive_loop", False)
+        or getattr(config, "use_delta_head", False)
+        or getattr(config, "use_pkm_memory", False)
+        or getattr(config, "use_mental_compiler", False)
+    )
+
+
 class OrreryConfig(PretrainedConfig):
     """Configuration class for Orrery (Consumer-Hardware-Native Modular Language Model).
 
@@ -41,6 +155,8 @@ class OrreryConfig(PretrainedConfig):
       - Losslessly attachable Host-RAM Engram Conditional Memory (`use_engram=True`) and
         zero-sync FlexOlmo sparse experts (`num_experts > 1`) for 1B / 3B / 9B scaling.
       - Optional post-pretraining recursive depth (`num_recursions > 1`) with per-loop FiLM/LoRA.
+      - Opt-in 4-Pillar `Orrery-Delta` extensions (`use_adaptive_loop`, `use_delta_head`,
+        `use_pkm_memory`, `use_mental_compiler`), all defaulting to False/0.
     """
 
     model_type = "orrery"
@@ -99,6 +215,22 @@ class OrreryConfig(PretrainedConfig):
         attn_output_gate: bool | str = False,
         kv_short_conv: int = 0,
         embed_norm: bool = False,
+        # Opt-in Orrery-Delta 4-pillar flags (all default False/0 so Dense/MoE & GGUF are unchanged)
+        use_adaptive_loop: bool = False,
+        adaptive_loop_range: tuple[int, int] | list[int] | None = None,
+        adaptive_max_passes: int = 0,
+        adaptive_msg_rank: int = 64,
+        adaptive_threshold: float = 0.5,
+        use_delta_head: bool = False,
+        delta_rank: int = 0,
+        use_pkm_memory: bool = False,
+        pkm_subkeys: int = 0,
+        pkm_top_k: int = 0,
+        pkm_dim: int = 0,
+        pkm_device: str = "cpu",
+        pkm_layer_idx: int | None = None,
+        use_mental_compiler: bool = False,
+        mental_compiler_hidden_dim: int = 0,
         tie_word_embeddings: bool = True,
         bos_token_id: int = 1,
         eos_token_id: int = 2,
@@ -127,7 +259,6 @@ class OrreryConfig(PretrainedConfig):
             )
         self.deltanet_decay_mode = deltanet_decay_mode
 
-        # Default RoPE GQA backbone (attention-only layers; weight-tied recursion is the separate num_recursions setting, and embeddings are tied by default) (proven winner at seq<=2048; pass explicit 'deltanet' list for Orrery-Long)
         if trunk_layer_types is None:
             trunk_layer_types = ["gqa" for _ in range(num_trunk_layers)]
         if prelude_layer_types is None:
@@ -171,10 +302,6 @@ class OrreryConfig(PretrainedConfig):
         self.rope_theta = rope_theta
         self.rms_norm_eps = rms_norm_eps
         self.initializer_range = initializer_range
-        # Init of residual-stream output projections (attention `o_proj`, FFN / expert `down_proj`):
-        #   "scaled"  -> std = initializer_range / sqrt(2 * effective depth)  (GPT-2 scheme, default)
-        #   "uniform" -> std = initializer_range, same as every other Linear (pre-2026-11-28 behaviour)
-        # Only affects freshly initialised weights; loading a checkpoint is unaffected.
         if residual_init not in ("scaled", "uniform"):
             raise ValueError(f"residual_init must be 'scaled' or 'uniform', got {residual_init!r}")
         self.residual_init = residual_init
@@ -184,12 +311,6 @@ class OrreryConfig(PretrainedConfig):
         self.mtp_steps = int(mtp_steps)
         self.mtp_loss_weight = float(mtp_loss_weight)
         self.use_value_residual = bool(use_value_residual)
-        # Opt-in architecture features (all off by default; flags-off models are unchanged):
-        #   attn_output_gate -> gate 2*sigmoid(W_g x + b_g) on the GQA output before o_proj. False = off,
-        #                       "headwise" (one gate per head) or "elementwise" (per head channel);
-        #                       True is accepted as "elementwise", "off"/None as False
-        #   kv_short_conv    -> depthwise causal conv of this kernel size on the K and V projections (0 = off)
-        #   embed_norm       -> RMSNorm on the token embeddings before the first block
         self.attn_output_gate = normalize_attn_output_gate(attn_output_gate)
         self.kv_short_conv = validate_kv_short_conv(kv_short_conv)
         self.embed_norm = bool(embed_norm)
@@ -200,6 +321,23 @@ class OrreryConfig(PretrainedConfig):
                 "attn_output_gate / kv_short_conv act on 'gqa' layers only, but this model has no gqa layer "
                 f"(layer types: {sorted(set(self.prelude_layer_types + self.trunk_layer_types + self.coda_layer_types))})"
             )
+
+        self.use_adaptive_loop = use_adaptive_loop
+        self.adaptive_loop_range = adaptive_loop_range
+        self.adaptive_max_passes = adaptive_max_passes
+        self.adaptive_msg_rank = adaptive_msg_rank
+        self.adaptive_threshold = adaptive_threshold
+        self.use_delta_head = use_delta_head
+        self.delta_rank = delta_rank
+        self.use_pkm_memory = use_pkm_memory
+        self.pkm_subkeys = pkm_subkeys
+        self.pkm_top_k = pkm_top_k
+        self.pkm_dim = pkm_dim
+        self.pkm_device = pkm_device
+        self.pkm_layer_idx = pkm_layer_idx
+        self.use_mental_compiler = use_mental_compiler
+        self.mental_compiler_hidden_dim = mental_compiler_hidden_dim
+        normalize_delta_config(self)
 
         # Effective total layer count exposed for HF tooling introspection
         self.num_hidden_layers = (
@@ -228,6 +366,10 @@ class OrreryConfig(PretrainedConfig):
     def effective_depth(self, num_recursions: int | None = None) -> int:
         r = self.num_recursions if num_recursions is None else num_recursions
         return self.num_prelude_layers + self.num_trunk_layers * r + self.num_coda_layers
+
+    @property
+    def has_delta_pillars(self) -> bool:
+        return has_any_delta_pillar(self)
 
 
 OrreryConfig.register_for_auto_class()

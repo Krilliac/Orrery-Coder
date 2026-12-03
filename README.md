@@ -1,6 +1,6 @@
 # Orrery Coder
 
-The [dense 1B round-eleven report](releases/dense-1b-round11/README.md) identifies the 1,009,856,512-parameter experimental checkpoint, its Windows kit and its held-out coding results.
+The [Round 12 & Orrery-Delta report](releases/dense-1b-round12/README.md) ([full metrics](orrery-round12/RESULTS.md)) documents the latest `selected-1b` (`1,009,856,512` dense params) and 4-pillar `Orrery-Delta-1B` (`1,019,762,311` total / `1,011,374,727` active params, `orrery/delta_core.py`) architectures, the 4-way Node1 RX 9060 XT shootout (`Adaptive Middle Loop + PKM` outperforming Dense and FlexOlmo MoE on equal compute), `1.97B` 40-layer lossless expansion, and 512/512 GGUF + Sonder logit-softcap parity. See also the [dense 1B round-eleven report](releases/dense-1b-round11/README.md).
 
 Small, experimental native PyTorch coding checkpoints, published for reproducible
 inference and further research. They generate code and structured tool actions,

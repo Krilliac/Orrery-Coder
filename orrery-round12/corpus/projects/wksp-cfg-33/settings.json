@@ -1,0 +1,19 @@
+{
+  "manifest_period": 68414,
+  "epoch_safety_cap": "slate-53425",
+  "journal_budget": true,
+  "replica_max_items": [
+    37,
+    -18,
+    31
+  ],
+  "replica_safety_cap": "3yUtx7pkUaM",
+  "probe_floor": {
+    "min": 16,
+    "max": 66
+  },
+  "worker_period": 22.5,
+  "router_limit": "auto",
+  "meter_safety_cap": 52815,
+  "conduit_threshold": "pine-81750"
+}

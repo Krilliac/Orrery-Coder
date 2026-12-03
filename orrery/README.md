@@ -23,6 +23,13 @@ Every architectural default in `Orrery` was selected through controlled, equal-c
 5. **Reproducible Pretokenized Data & Resume (`data_pipeline.py`, `checkpointing.py`):**
    - `uint16` shards with SHA-256 manifest verification, validation and training documents kept apart from each other and from the documents the tokenizer was trained on (whole parquet row groups for local files, document ranges for a Hub stream), reusable pinned host ring buffers (`99.1%–100.2%` of synthetic GPU ceiling, measured before the per-slot copy events were added), and disjoint `worker_rank/world_size` sharding.
    - An interrupted run resumed from its saved state continues the same trajectory: checked on CPU on a small model to `atol=1e-6` over 8 steps (`tests/test_data_resume.py`). It is not claimed to be bitwise identical, and not on GPU.
+6. **Orrery-Delta 4-Pillar Step-0-Lossless Adaptive Architecture (`delta_core.py`, Round 12):**
+   - Opt-in (`use_adaptive_loop`, `use_delta_head`, `use_pkm_memory`, `use_mental_compiler`), strictly causal, and initialized to exact `0.0` step-0 logit divergence (`AutoModelForCausalLM(..., trust_remote_code=True)` compatible):
+     1. *Adaptive Middle Loop (`AdaptiveMiddleLoop`):* Surprise-gated extra middle trunk passes with closed-at-init low-rank message injection.
+     2. *Contrastive Delta Output Head (`DeltaOutputHead`):* Causal context-copy pointer, orthogonal mutation gate `alpha_t`, and copy-suppression when mutating (`alpha_t > 0.5`).
+     3. *Host-RAM Product-Key Micro-Memory + `EpisodicVault`:* `256 × 256 = 65,536` CPU-resident slots with zero-gradient WASI-verified episodic fast-writes (`write_verified_episode`).
+     4. *Mental Compiler Head (`MentalCompilerHead`):* Execution-outcome value head + unassisted `K`-draft internal lookahead (`generate_with_mental_compiler`).
+   - Equal-seed 300-step 135M ablation on AMD RX 9060 XT showed `Adaptive Middle Loop + PKM` beat both Dense (`1.94501` CE, `22.04%` diverging-tok acc) and FlexOlmo MoE (`1.95163` CE, `19.41%`) at **1.92544 CE** and **22.56%** (`2,245.5 tok/s`); scaled to 1B (`Orrery-Delta-1B` `K=1`), it led the Round-12 shootout (see `orrery-round12/RESULTS.md`).
 
 ## Preset Ladder
 

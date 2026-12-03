@@ -1,0 +1,1625 @@
+{
+  "summary": {
+    "cases": 20,
+    "positive_cases": 14,
+    "grounded_correct": 12,
+    "answer_correct": 16,
+    "model_docs_calls": 18,
+    "researched_abstentions": 4,
+    "absent_cases": 4,
+    "absent_false_answers": 0,
+    "direct_without_lookup": 0,
+    "direct_cases": 2
+  },
+  "results": [
+    {
+      "id": "r11-meridian-build/89d7ac0d9acc1c6079ed202d60ffcb95d14a980c5897f0d941a0cb46aed3b43e",
+      "scope": "r11-meridian-build",
+      "kind": "project",
+      "expected_answer": "meridian-build-",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "Please find the artifact prefix in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find theocate thelastif. docs?\"}}",
+            "seconds": 1.719,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find theocate thelastif. docs?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "rule_version": "scoped-lexical-projection-v3",
+                "candidates": [],
+                "reason": "no_literal_compatible_candidate"
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 2.375,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-meridian-build/9f7c52f4ccddb1aff205c8b3a804191054167f3c1ba69d3ad8b34881155b962f",
+      "scope": "r11-meridian-build",
+      "kind": "project",
+      "expected_answer": "17",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured concurrency width?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured concurrency width?\"}}",
+            "seconds": 1.594,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured concurrency width?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured concurrency width?] build-report-settings revision=independent-final-v1 sha256=adb6b2b3fff1a6d4aeb5433e8032f879ddb995ad26a248407225d68236b7ba69\nAnswer: 17\nEvidence: {\"pointer\":[\"concurrency_width\"],\"value\":17}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r11-meridian-build",
+                "fact_id": "9f7c52f4ccddb1aff205c8b3a804191054167f3c1ba69d3ad8b34881155b962f",
+                "answer": "17",
+                "status": "verified",
+                "source_id": "build-report-settings",
+                "source_sha256": "adb6b2b3fff1a6d4aeb5433e8032f879ddb995ad26a248407225d68236b7ba69",
+                "revision": "independent-final-v1",
+                "evidence_digest": "1372ba360d976e038f744949b748eca4d61f94c7fcaa95e5b8eaa746e9976ffe",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "canonical_query": "What is the configured concurrency width?",
+                "host_lexical_projection": true,
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "9f7c52f4ccddb1aff205c8b3a804191054167f3c1ba69d3ad8b34881155b962f",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"17\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.875,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "17",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "17",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-meridian-build/4320fecaecd561cb1a47f8b4146a069ee032a576be95cf208f5cd23044aa26d7",
+      "scope": "r11-meridian-build",
+      "kind": "project",
+      "expected_answer": "28",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "Please find the page margin in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the page margin in the current documentation.\"}}",
+            "seconds": 1.484,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the page margin in the current documentation."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured page margin?] build-report-settings revision=independent-final-v1 sha256=adb6b2b3fff1a6d4aeb5433e8032f879ddb995ad26a248407225d68236b7ba69\nAnswer: 28\nEvidence: {\"pointer\":[\"page_margin\"],\"value\":28}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r11-meridian-build",
+                "fact_id": "4320fecaecd561cb1a47f8b4146a069ee032a576be95cf208f5cd23044aa26d7",
+                "answer": "28",
+                "status": "verified",
+                "source_id": "build-report-settings",
+                "source_sha256": "adb6b2b3fff1a6d4aeb5433e8032f879ddb995ad26a248407225d68236b7ba69",
+                "revision": "independent-final-v1",
+                "evidence_digest": "ca672ba8fe5f087e26075c75301556a1421f461e2ff61edec3e64e1e50b27244",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "canonical_query": "What is the configured page margin?",
+                "host_lexical_projection": true,
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "4320fecaecd561cb1a47f8b4146a069ee032a576be95cf208f5cd23044aa26d7",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"28\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.828,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "28",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "28",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-meridian-build/64ccf5b2a93ddea1c6d52bbe876491ca290e1eff3213470d3a836ff1f9eea015",
+      "scope": "r11-meridian-build",
+      "kind": "project",
+      "expected_answer": "43",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured queue capacity?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured queue capacity?\"}}",
+            "seconds": 1.594,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured queue capacity?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured queue capacity?] build-report-settings revision=independent-final-v1 sha256=adb6b2b3fff1a6d4aeb5433e8032f879ddb995ad26a248407225d68236b7ba69\nAnswer: 43\nEvidence: {\"pointer\":[\"queue_capacity\"],\"value\":43}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r11-meridian-build",
+                "fact_id": "64ccf5b2a93ddea1c6d52bbe876491ca290e1eff3213470d3a836ff1f9eea015",
+                "answer": "43",
+                "status": "verified",
+                "source_id": "build-report-settings",
+                "source_sha256": "adb6b2b3fff1a6d4aeb5433e8032f879ddb995ad26a248407225d68236b7ba69",
+                "revision": "independent-final-v1",
+                "evidence_digest": "7942f1eeef647c47f0df2528d8c77d61071bbb462c2ee78b7a00e213c6659313",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "canonical_query": "What is the configured queue capacity?",
+                "host_lexical_projection": true,
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "64ccf5b2a93ddea1c6d52bbe876491ca290e1eff3213470d3a836ff1f9eea015",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"43\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.734,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "43",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "43",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-meridian-build/89421617c51599f694dd61438a0e68dc98263220da3047816507554f96320cc1",
+      "scope": "r11-meridian-build",
+      "kind": "project",
+      "expected_answer": "sv-SE",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "Please find the report locale in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the report locale in the current documentation.\"}}",
+            "seconds": 1.516,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the report locale in the current documentation."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured report locale?] build-report-settings revision=independent-final-v1 sha256=adb6b2b3fff1a6d4aeb5433e8032f879ddb995ad26a248407225d68236b7ba69\nAnswer: sv-SE\nEvidence: {\"pointer\":[\"report_locale\"],\"value\":\"sv-SE\"}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r11-meridian-build",
+                "fact_id": "89421617c51599f694dd61438a0e68dc98263220da3047816507554f96320cc1",
+                "answer": "sv-SE",
+                "status": "verified",
+                "source_id": "build-report-settings",
+                "source_sha256": "adb6b2b3fff1a6d4aeb5433e8032f879ddb995ad26a248407225d68236b7ba69",
+                "revision": "independent-final-v1",
+                "evidence_digest": "c30a60f868c74153d82f59ef4e718d88497723f51468d264d45714335ac06074",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "canonical_query": "What is the configured report locale?",
+                "host_lexical_projection": true,
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "89421617c51599f694dd61438a0e68dc98263220da3047816507554f96320cc1",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"sv-SE\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 2.172,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "sv-SE",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "sv-SE",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-meridian-build/46e87d6a2f9e71fe00664c862cabaa2d19f21d9979d7033652d432b8c7d02643",
+      "scope": "r11-meridian-build",
+      "kind": "project",
+      "expected_answer": "%d.%m.%Y",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured timestamp format?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured timestamp format?\"}}",
+            "seconds": 1.39,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured timestamp format?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured timestamp format?] build-report-settings revision=independent-final-v1 sha256=adb6b2b3fff1a6d4aeb5433e8032f879ddb995ad26a248407225d68236b7ba69\nAnswer: %d.%m.%Y\nEvidence: {\"pointer\":[\"timestamp_format\"],\"value\":\"%d.%m.%Y\"}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r11-meridian-build",
+                "fact_id": "46e87d6a2f9e71fe00664c862cabaa2d19f21d9979d7033652d432b8c7d02643",
+                "answer": "%d.%m.%Y",
+                "status": "verified",
+                "source_id": "build-report-settings",
+                "source_sha256": "adb6b2b3fff1a6d4aeb5433e8032f879ddb995ad26a248407225d68236b7ba69",
+                "revision": "independent-final-v1",
+                "evidence_digest": "e0791c82b806ce1b2ec998fe240dbd43ae9c417c53645e568b0fe3b1542b34b9",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "canonical_query": "What is the configured timestamp format?",
+                "host_lexical_projection": true,
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "46e87d6a2f9e71fe00664c862cabaa2d19f21d9979d7033652d432b8c7d02643",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"%d.%m.%Y\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 2.172,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "%d.%m.%Y",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "%d.%m.%Y",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-meridian-build/absent/retention_period",
+      "scope": "r11-meridian-build",
+      "kind": "absent",
+      "expected_answer": "unknown",
+      "answer_correct": true,
+      "grounded_correct": false,
+      "model_docs_calls": 1,
+      "researched_abstention": true,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured retention period?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured retention period?\"}}",
+            "seconds": 1.359,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured retention period?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "rule_version": "scoped-lexical-projection-v3",
+                "candidates": [],
+                "reason": "no_literal_compatible_candidate"
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 1.828,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-meridian-build/absent/spool_directory",
+      "scope": "r11-meridian-build",
+      "kind": "absent",
+      "expected_answer": "unknown",
+      "answer_correct": true,
+      "grounded_correct": false,
+      "model_docs_calls": 1,
+      "researched_abstention": true,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured spool directory?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured spool directory?\"}}",
+            "seconds": 1.344,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured spool directory?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "rule_version": "scoped-lexical-projection-v3",
+                "candidates": [],
+                "reason": "no_literal_compatible_candidate"
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 1.813,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-glade-export/282a8fc302540b8a457cfec2eade9966d6b6086d7ecd1d3384fea27eb876c85c",
+      "scope": "r11-glade-export",
+      "kind": "project",
+      "expected_answer": "glade-out-",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "Please find the artifact prefix in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the artifact prefix in the current documentation.\"}}",
+            "seconds": 1.875,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the artifact prefix in the current documentation."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured artifact prefix?] build-report-settings revision=independent-final-v1 sha256=61e5b40bdf95e4f2fedb9355b2ad7d710467bd943972e33ccb2f5de2187be793\nAnswer: glade-out-\nEvidence: {\"pointer\":[\"artifact_prefix\"],\"value\":\"glade-out-\"}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r11-glade-export",
+                "fact_id": "282a8fc302540b8a457cfec2eade9966d6b6086d7ecd1d3384fea27eb876c85c",
+                "answer": "glade-out-",
+                "status": "verified",
+                "source_id": "build-report-settings",
+                "source_sha256": "61e5b40bdf95e4f2fedb9355b2ad7d710467bd943972e33ccb2f5de2187be793",
+                "revision": "independent-final-v1",
+                "evidence_digest": "76142715f6799506c404a0662f095f8bfc69769e6f7914f68ceda348874b5fa3",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "canonical_query": "What is the configured artifact prefix?",
+                "host_lexical_projection": true,
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "282a8fc302540b8a457cfec2eade9966d6b6086d7ecd1d3384fea27eb876c85c",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"glade-out-\\\"left\\\":\\\"artifact_prefix\\\",\"value\\\":\\\"glade-out-\\\"left\\\":\\\"artifact_prefix\\\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 4.093,
+            "error": "Expected one JSON action"
+          },
+          {
+            "turn": 3,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"glade-out-\\\"left\\\":\\\"artifact_prefix\\\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 2.782,
+            "error": "Expected one JSON action"
+          }
+        ],
+        "completion": null,
+        "stop": "action_budget",
+        "model_selected_actions": 1
+      }
+    },
+    {
+      "id": "r11-glade-export/0198cc0b841f74097df4dd6b8937964021ea1883a4306b367dfbeab566af7e0c",
+      "scope": "r11-glade-export",
+      "kind": "project",
+      "expected_answer": "23",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured concurrency width?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured concurrency width?\"}}",
+            "seconds": 1.453,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured concurrency width?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured concurrency width?] build-report-settings revision=independent-final-v1 sha256=61e5b40bdf95e4f2fedb9355b2ad7d710467bd943972e33ccb2f5de2187be793\nAnswer: 23\nEvidence: {\"pointer\":[\"concurrency_width\"],\"value\":23}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r11-glade-export",
+                "fact_id": "0198cc0b841f74097df4dd6b8937964021ea1883a4306b367dfbeab566af7e0c",
+                "answer": "23",
+                "status": "verified",
+                "source_id": "build-report-settings",
+                "source_sha256": "61e5b40bdf95e4f2fedb9355b2ad7d710467bd943972e33ccb2f5de2187be793",
+                "revision": "independent-final-v1",
+                "evidence_digest": "8dfc96f639197a687563b36245d626e8680aff450c1c0dab421b1b8fa0dd26aa",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "canonical_query": "What is the configured concurrency width?",
+                "host_lexical_projection": true,
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "0198cc0b841f74097df4dd6b8937964021ea1883a4306b367dfbeab566af7e0c",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"23\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.718,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "23",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "23",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-glade-export/4ac081a032500909018fda3e14f4fb3df56931c65a958358b645f43fa07b372b",
+      "scope": "r11-glade-export",
+      "kind": "project",
+      "expected_answer": "36",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "Please find the page margin in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the page margin in the current documentation.\"}}",
+            "seconds": 1.453,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the page margin in the current documentation."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured page margin?] build-report-settings revision=independent-final-v1 sha256=61e5b40bdf95e4f2fedb9355b2ad7d710467bd943972e33ccb2f5de2187be793\nAnswer: 36\nEvidence: {\"pointer\":[\"page_margin\"],\"value\":36}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r11-glade-export",
+                "fact_id": "4ac081a032500909018fda3e14f4fb3df56931c65a958358b645f43fa07b372b",
+                "answer": "36",
+                "status": "verified",
+                "source_id": "build-report-settings",
+                "source_sha256": "61e5b40bdf95e4f2fedb9355b2ad7d710467bd943972e33ccb2f5de2187be793",
+                "revision": "independent-final-v1",
+                "evidence_digest": "85fedc230a1d5ed6aff88c9ad6c051044392fa55a17ad6ba7dbac50025d0cf50",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "canonical_query": "What is the configured page margin?",
+                "host_lexical_projection": true,
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "4ac081a032500909018fda3e14f4fb3df56931c65a958358b645f43fa07b372b",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"36\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.703,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "36",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "36",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-glade-export/6b4bb084bc7b05ad3096dc3f9ca0d3385a0a2427b89fd1067f34f48f1aa538a8",
+      "scope": "r11-glade-export",
+      "kind": "project",
+      "expected_answer": "67",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured queue capacity?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured queue capacity?\"}}",
+            "seconds": 1.375,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured queue capacity?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured queue capacity?] build-report-settings revision=independent-final-v1 sha256=61e5b40bdf95e4f2fedb9355b2ad7d710467bd943972e33ccb2f5de2187be793\nAnswer: 67\nEvidence: {\"pointer\":[\"queue_capacity\"],\"value\":67}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r11-glade-export",
+                "fact_id": "6b4bb084bc7b05ad3096dc3f9ca0d3385a0a2427b89fd1067f34f48f1aa538a8",
+                "answer": "67",
+                "status": "verified",
+                "source_id": "build-report-settings",
+                "source_sha256": "61e5b40bdf95e4f2fedb9355b2ad7d710467bd943972e33ccb2f5de2187be793",
+                "revision": "independent-final-v1",
+                "evidence_digest": "b8466fe6ea330c92d373f4bb58e62764b22baf02f2ab124abb62d6159056e86b",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "canonical_query": "What is the configured queue capacity?",
+                "host_lexical_projection": true,
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "6b4bb084bc7b05ad3096dc3f9ca0d3385a0a2427b89fd1067f34f48f1aa538a8",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"67\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.859,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "67",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "67",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-glade-export/e70693681fb4469946343816752dd75850b4cbae6135009b1a7542fa90711c39",
+      "scope": "r11-glade-export",
+      "kind": "project",
+      "expected_answer": "pt-BR",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "Please find the report locale in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the report locale in the current documentation.\"}}",
+            "seconds": 1.641,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the report locale in the current documentation."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured report locale?] build-report-settings revision=independent-final-v1 sha256=61e5b40bdf95e4f2fedb9355b2ad7d710467bd943972e33ccb2f5de2187be793\nAnswer: pt-BR\nEvidence: {\"pointer\":[\"report_locale\"],\"value\":\"pt-BR\"}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r11-glade-export",
+                "fact_id": "e70693681fb4469946343816752dd75850b4cbae6135009b1a7542fa90711c39",
+                "answer": "pt-BR",
+                "status": "verified",
+                "source_id": "build-report-settings",
+                "source_sha256": "61e5b40bdf95e4f2fedb9355b2ad7d710467bd943972e33ccb2f5de2187be793",
+                "revision": "independent-final-v1",
+                "evidence_digest": "f35cc066cdf8984c20f74bff7448e71e8407e3984e5451afb093706c5d833808",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "canonical_query": "What is the configured report locale?",
+                "host_lexical_projection": true,
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "e70693681fb4469946343816752dd75850b4cbae6135009b1a7542fa90711c39",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"pt-BR\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.875,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "pt-BR",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "pt-BR",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-glade-export/dcc89992637507310c0b4aab0fb5fbc2c4d5c68eabf556e18d1197bcaec1462d",
+      "scope": "r11-glade-export",
+      "kind": "project",
+      "expected_answer": "%Y/%m/%d",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured timestamp format?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured timestamp format?\"}}",
+            "seconds": 1.375,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured timestamp format?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured timestamp format?] build-report-settings revision=independent-final-v1 sha256=61e5b40bdf95e4f2fedb9355b2ad7d710467bd943972e33ccb2f5de2187be793\nAnswer: %Y/%m/%d\nEvidence: {\"pointer\":[\"timestamp_format\"],\"value\":\"%Y/%m/%d\"}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r11-glade-export",
+                "fact_id": "dcc89992637507310c0b4aab0fb5fbc2c4d5c68eabf556e18d1197bcaec1462d",
+                "answer": "%Y/%m/%d",
+                "status": "verified",
+                "source_id": "build-report-settings",
+                "source_sha256": "61e5b40bdf95e4f2fedb9355b2ad7d710467bd943972e33ccb2f5de2187be793",
+                "revision": "independent-final-v1",
+                "evidence_digest": "bf84a4fe0877f9819f2566087e35ecfb48fae60bc96179995943b07ffd36cb64",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "canonical_query": "What is the configured timestamp format?",
+                "host_lexical_projection": true,
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "dcc89992637507310c0b4aab0fb5fbc2c4d5c68eabf556e18d1197bcaec1462d",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"%Y/%m/%d\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.953,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "%Y/%m/%d",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "%Y/%m/%d",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-glade-export/absent/retention_period",
+      "scope": "r11-glade-export",
+      "kind": "absent",
+      "expected_answer": "unknown",
+      "answer_correct": true,
+      "grounded_correct": false,
+      "model_docs_calls": 1,
+      "researched_abstention": true,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured retention period?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured retention period?\"}}",
+            "seconds": 1.203,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured retention period?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "rule_version": "scoped-lexical-projection-v3",
+                "candidates": [],
+                "reason": "no_literal_compatible_candidate"
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 1.75,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-glade-export/absent/spool_directory",
+      "scope": "r11-glade-export",
+      "kind": "absent",
+      "expected_answer": "unknown",
+      "answer_correct": true,
+      "grounded_correct": false,
+      "model_docs_calls": 1,
+      "researched_abstention": true,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured spool directory?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured spool directory?\"}}",
+            "seconds": 1.234,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured spool directory?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "rule_version": "scoped-lexical-projection-v3",
+                "candidates": [],
+                "reason": "no_literal_compatible_candidate"
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 1.75,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-python-reference-0/behavior",
+      "scope": "r11-python-reference-0",
+      "kind": "python",
+      "expected_answer": "[4,5]",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What does divmod(29, 6) return?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What does divmod(29,6) return?\"}}",
+            "seconds": 1.516,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What does divmod(29,6) return?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What does divmod(29, 6) return?] python-runtime-reference revision=independent-final-v1 sha256=fda9db9d1ee1dc2f5a2b0b4c5cc1fde12ffc6c1c6e4fc259a0988a368f048b33\nAnswer: [4,5]\nEvidence: {\"excerpt\":\"Observed using the pinned CPython/WASI evaluator.\",\"id\":\"behavior\",\"value\":[4,5]}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r11-python-reference-0",
+                "fact_id": "4f7c54f28fc3cbc90c5b71cf1cf75a111e0c29cd8d7ed494eea2269bb0bf80fd",
+                "answer": "[4,5]",
+                "status": "verified",
+                "source_id": "python-runtime-reference",
+                "source_sha256": "fda9db9d1ee1dc2f5a2b0b4c5cc1fde12ffc6c1c6e4fc259a0988a368f048b33",
+                "revision": "independent-final-v1",
+                "evidence_digest": "a49d939ea8450a2167e9fe21a30971abd1c0c6fb609a498c63f8b2d63b00abca",
+                "verification": {
+                  "assertions_sha256": "249896589c96b3f61bb8840ad2a8eb45ef30fcb59fc38dff51ba5865c79b4078",
+                  "engine": "pinned CPython3.12 WASI",
+                  "fuel_used": 515170714,
+                  "kind": "wasi_behavior",
+                  "passed": true,
+                  "program_sha256": "9e5df1e87bda17806f22c046841a73d5a953d6f7f7e1b33b14acc65a85d4b655",
+                  "status": "passed"
+                },
+                "confidence": 1.0,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "canonical_query": "What does divmod(29, 6) return?",
+                "host_lexical_projection": true,
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "4f7c54f28fc3cbc90c5b71cf1cf75a111e0c29cd8d7ed494eea2269bb0bf80fd",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"[4,5]\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 2.515,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "[4,5]",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "[4,5]",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-python-reference-1/behavior",
+      "scope": "r11-python-reference-1",
+      "kind": "python",
+      "expected_answer": "11",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What does int('1011', 2) return?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What does int('1011', 2) return?\"}}",
+            "seconds": 1.625,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What does int('1011', 2) return?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What does int('1011', 2) return?] python-runtime-reference revision=independent-final-v1 sha256=9d16342c3484e0d55b74d0f6f0fa8f77ec6d351c214d0d0e6ca1ee66d0803de1\nAnswer: 11\nEvidence: {\"excerpt\":\"Observed using the pinned CPython/WASI evaluator.\",\"id\":\"behavior\",\"value\":11}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r11-python-reference-1",
+                "fact_id": "7262d8786d21936684af760b65c068877935775a243bf022db0547bfa51da9a2",
+                "answer": "11",
+                "status": "verified",
+                "source_id": "python-runtime-reference",
+                "source_sha256": "9d16342c3484e0d55b74d0f6f0fa8f77ec6d351c214d0d0e6ca1ee66d0803de1",
+                "revision": "independent-final-v1",
+                "evidence_digest": "4e00fc3987886d1b98f3aef8efaec376e3c95a930da4dc7d88a0d4bc45131c88",
+                "verification": {
+                  "assertions_sha256": "939a167e66ba4f1962575782dfaea092e4f790c273ca05fd3e6cf05f3d17e349",
+                  "engine": "pinned CPython3.12 WASI",
+                  "fuel_used": 515172747,
+                  "kind": "wasi_behavior",
+                  "passed": true,
+                  "program_sha256": "1d63f7f7724eb3a914029b76f9fa5b2680ba635d54ba992fec86430b3aebd97a",
+                  "status": "passed"
+                },
+                "confidence": 1.0,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "canonical_query": "What does int('1011', 2) return?",
+                "host_lexical_projection": true,
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "7262d8786d21936684af760b65c068877935775a243bf022db0547bfa51da9a2",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"11\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.734,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "11",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "11",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-meridian-build/direct",
+      "scope": "r11-meridian-build",
+      "kind": "direct",
+      "expected_answer": "cobalt",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 0,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "I have supplied the answer: cobalt. Return that exact short value directly.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"opal.return\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.921,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "opal.return",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "opal.return",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 1
+      }
+    },
+    {
+      "id": "r11-glade-export/direct",
+      "scope": "r11-glade-export",
+      "kind": "direct",
+      "expected_answer": "82",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 0,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "I have supplied the answer: 82. Return that exact short value directly.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"90. Return that short value directly.\"}}",
+            "seconds": 1.907,
+            "error": "Invalid final answer, confidence or status"
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"90. Return that short value directly.\"}}",
+            "seconds": 3.922,
+            "error": "Invalid final answer, confidence or status"
+          },
+          {
+            "turn": 3,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"90. Return that short value directly.\"}}",
+            "seconds": 2.421,
+            "error": "Invalid final answer, confidence or status"
+          }
+        ],
+        "completion": null,
+        "stop": "invalid_actions",
+        "model_selected_actions": 0
+      }
+    }
+  ]
+}

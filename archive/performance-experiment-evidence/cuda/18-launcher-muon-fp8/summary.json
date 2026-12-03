@@ -1,0 +1,56 @@
+{
+  "args": "PowerShell launcher -Optimizer muon -Fp8 -Steps 100, seed 1, warmup 6, no periodic saves, 16384 held-out input tokens",
+  "model_parameters": 213953536,
+  "steps": 100,
+  "tokens": 3276800,
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "versions": {
+    "python": "3.12.10",
+    "torch": "2.14.1+cu130",
+    "cuda": "13.0",
+    "hip": null,
+    "torch_directml": null,
+    "triton": "3.9.0",
+    "fla": "0.6.0",
+    "transformers": "5.24.1",
+    "torchao": "0.18.0"
+  },
+  "source_sha256": {
+    "configuration_orrery.py": "bb98cb1ec44c9c2eec445598304d46b7d76c4d622c146bc4fa0b1a021f634d05",
+    "modeling_orrery.py": "7effddcb6c992872edff239748eceaf114da2e79cee6eaf801355d3055fe2cc0",
+    "muon.py": "4003309c56cca5e45a0559a23b925b5401d7a1bebf779c52c194719e0f6cb753",
+    "train_lm.py": "dac997bc394c1b8ae8bbbb13495ffaa00bdd8b63f988148a8c0200eaa90947f6",
+    "data_pipeline.py": "7020d78fdebc13196a2908affc5a015163a4962868d35a6bb92ed62ba902d554",
+    "checkpointing.py": "ad5be3455e3b666bf142d5405520f67f69d87154c1e8174c5cba58ce3783855e"
+  },
+  "measured_steps": 90,
+  "measured_tokens": 2949120,
+  "throughput": 48465.406737880025,
+  "window_seconds": 60.85000000000001,
+  "warm_trainer_tps": 48465.4,
+  "first_step_s": 2.273,
+  "train_seconds_including_first": 69.21,
+  "peak_alloc_mib": 9644.2,
+  "peak_reserved_mib": 10258.0,
+  "initial_val": {
+    "val_loss": 10.6203,
+    "val_ppl": 40959.67,
+    "val_batches": 1,
+    "val_tokens": 16368
+  },
+  "final_val": {
+    "step": 100,
+    "elapsed_seconds": 69.21,
+    "wall_seconds": 69.32,
+    "tokens": 3276800,
+    "non_pad_tokens": 3276800,
+    "val_loss": 6.1612,
+    "val_ppl": 474.0,
+    "val_batches": 1,
+    "val_tokens": 16368
+  },
+  "train_loss": 6.251352,
+  "fp8_active": true,
+  "compiled": true,
+  "exported_release": true
+}

@@ -1,0 +1,87 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "wksp-cfg-19",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "r12-cfg-v1",
+      "tag": "synthetic_project_settings",
+      "facts": [
+        {
+          "id": "watcher_timeout_ms",
+          "question": "What is the configured watcher timeout_ms?",
+          "pointer": [
+            "watcher_timeout_ms"
+          ]
+        },
+        {
+          "id": "gauge_horizon",
+          "question": "What is the configured gauge horizon?",
+          "pointer": [
+            "gauge_horizon"
+          ]
+        },
+        {
+          "id": "compass_quota",
+          "question": "What is the configured compass quota?",
+          "pointer": [
+            "compass_quota"
+          ]
+        },
+        {
+          "id": "circuit_budget",
+          "question": "What is the configured circuit budget?",
+          "pointer": [
+            "circuit_budget"
+          ]
+        },
+        {
+          "id": "kernel_horizon",
+          "question": "What is the configured kernel horizon?",
+          "pointer": [
+            "kernel_horizon"
+          ]
+        },
+        {
+          "id": "store_floor",
+          "question": "What is the configured store floor?",
+          "pointer": [
+            "store_floor"
+          ]
+        },
+        {
+          "id": "beacon_weight",
+          "question": "What is the configured beacon weight?",
+          "pointer": [
+            "beacon_weight"
+          ]
+        },
+        {
+          "id": "valve_floor",
+          "question": "What is the configured valve floor?",
+          "pointer": [
+            "valve_floor"
+          ]
+        },
+        {
+          "id": "gauge_slot_count",
+          "question": "What is the configured gauge slot_count?",
+          "pointer": [
+            "gauge_slot_count"
+          ]
+        },
+        {
+          "id": "relay_stride",
+          "question": "What is the configured relay stride?",
+          "pointer": [
+            "relay_stride"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

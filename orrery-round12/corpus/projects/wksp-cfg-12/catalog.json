@@ -1,0 +1,87 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "wksp-cfg-12",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "r12-cfg-v1",
+      "tag": "synthetic_project_settings",
+      "facts": [
+        {
+          "id": "stage_max_items",
+          "question": "What is the configured stage max_items?",
+          "pointer": [
+            "stage_max_items"
+          ]
+        },
+        {
+          "id": "relay_min_items",
+          "question": "What is the configured relay min_items?",
+          "pointer": [
+            "relay_min_items"
+          ]
+        },
+        {
+          "id": "replica_horizon",
+          "question": "What is the configured replica horizon?",
+          "pointer": [
+            "replica_horizon"
+          ]
+        },
+        {
+          "id": "ingress_target",
+          "question": "What is the configured ingress target?",
+          "pointer": [
+            "ingress_target"
+          ]
+        },
+        {
+          "id": "vault_weight",
+          "question": "What is the configured vault weight?",
+          "pointer": [
+            "vault_weight"
+          ]
+        },
+        {
+          "id": "proxy_max_items",
+          "question": "What is the configured proxy max_items?",
+          "pointer": [
+            "proxy_max_items"
+          ]
+        },
+        {
+          "id": "conduit_margin",
+          "question": "What is the configured conduit margin?",
+          "pointer": [
+            "conduit_margin"
+          ]
+        },
+        {
+          "id": "relay_cutoff",
+          "question": "What is the configured relay cutoff?",
+          "pointer": [
+            "relay_cutoff"
+          ]
+        },
+        {
+          "id": "spool_retries",
+          "question": "What is the configured spool retries?",
+          "pointer": [
+            "spool_retries"
+          ]
+        },
+        {
+          "id": "profile_max_items",
+          "question": "What is the configured profile max_items?",
+          "pointer": [
+            "profile_max_items"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

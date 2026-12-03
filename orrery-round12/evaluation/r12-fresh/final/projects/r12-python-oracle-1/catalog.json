@@ -1,0 +1,22 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "r12-python-oracle-1",
+  "sources": [
+    {
+      "id": "python-runtime-reference",
+      "path": "notes.json",
+      "kind": "fact_notes",
+      "trusted": true,
+      "revision": "r12-fresh-v1",
+      "fact_ids": [
+        "behavior"
+      ]
+    }
+  ],
+  "probes": {
+    "behavior": {
+      "kind": "wasi_expression",
+      "expression": "'alpha:beta:gamma'.split(':', 1)"
+    }
+  }
+}

@@ -1,0 +1,73 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "wksp-cfg-dev-01",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "r12-cfg-v1",
+      "tag": "synthetic_project_settings",
+      "facts": [
+        {
+          "id": "epoch_period",
+          "question": "What is the configured epoch period?",
+          "pointer": [
+            "epoch_period"
+          ]
+        },
+        {
+          "id": "timer_slot_count",
+          "question": "What is the configured timer slot_count?",
+          "pointer": [
+            "timer_slot_count"
+          ]
+        },
+        {
+          "id": "proxy_retries",
+          "question": "What is the configured proxy retries?",
+          "pointer": [
+            "proxy_retries"
+          ]
+        },
+        {
+          "id": "scheduler_safety_cap",
+          "question": "What is the configured scheduler safety_cap?",
+          "pointer": [
+            "scheduler_safety_cap"
+          ]
+        },
+        {
+          "id": "runner_delay",
+          "question": "What is the configured runner delay?",
+          "pointer": [
+            "runner_delay"
+          ]
+        },
+        {
+          "id": "timer_ttl_sec",
+          "question": "What is the configured timer ttl_sec?",
+          "pointer": [
+            "timer_ttl_sec"
+          ]
+        },
+        {
+          "id": "watcher_stride",
+          "question": "What is the configured watcher stride?",
+          "pointer": [
+            "watcher_stride"
+          ]
+        },
+        {
+          "id": "profile_threshold",
+          "question": "What is the configured profile threshold?",
+          "pointer": [
+            "profile_threshold"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

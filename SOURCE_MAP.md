@@ -29,6 +29,9 @@ The 1.142B and 3.056B releases are mixture-of-experts coding checkpoints.
 The 9B-family experiment reached a 1.124B dense backbone. A 27B checkpoint
 remains a future milestone. [Training provenance](FOUNDATION_PROVENANCE.md)
 
+| Historical branches (`archive/`) & Round 04 | All 44 remote branches (`main`, `experiments/*`, and all 39 `sources/*` snapshot branches) are unified into `main` history, with clean source metadata and audit records preserved under [archive/sources-index/ARCHIVE_INDEX.json](archive/sources-index/ARCHIVE_INDEX.json), [BRANCH-AUDIT.json](orrery-round12/branches/BRANCH-AUDIT.json), and `experiments/round04/`. |
+| Round 12 & `Orrery-Delta` | Implements [orrery/delta_core.py](orrery/delta_core.py), opt-in `--combine-step-stats` in `orrery/train_lm.py`, reproducible scripts/evaluations in [orrery-round12/RESULTS.md](orrery-round12/RESULTS.md), and the release summary in [releases/dense-1b-round12/README.md](releases/dense-1b-round12/README.md) without committing multi-GB weights. |
+
 ## Repeating the software checks
 
 Install `requirements-test.txt` in a Python 3.12 environment with the PyTorch

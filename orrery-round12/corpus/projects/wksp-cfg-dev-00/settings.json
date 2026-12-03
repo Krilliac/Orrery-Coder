@@ -1,0 +1,17 @@
+{
+  "circuit_target": 65934,
+  "node_delay": "pine-61770",
+  "monitor_safety_cap": false,
+  "compass_weight": [
+    -14,
+    13,
+    44
+  ],
+  "session_ceiling": "MQ3XX8ENNbDahP",
+  "compass_period": {
+    "min": 8,
+    "max": 46
+  },
+  "throttle_period": 3.0,
+  "monitor_delay": "no"
+}

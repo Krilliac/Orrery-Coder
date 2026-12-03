@@ -1,0 +1,47 @@
+diff --git a/orrery/train_lm.py b/orrery/train_lm.py
+index c2be947a..19794548 100644
+--- a/orrery/train_lm.py
++++ b/orrery/train_lm.py
+@@ -1840,6 +1840,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
+     parser.add_argument("--eval-every", type=int, default=200)
+     parser.add_argument("--eval-every-seconds", type=float, default=None, help="Optional periodic eval interval in training seconds")
+     parser.add_argument("--log-every", type=int, default=25)
++    parser.add_argument(
++        "--combine-step-stats", action="store_true",
++        help="Copy pure CE together with the required pre-update loss/norm check to avoid a later logging synchronization",
++    )
+     parser.add_argument(
+         "--val-tokens",
+         type=int,
+@@ -2865,7 +2869,13 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
+                     grad_norm_t = torch.nn.utils.clip_grad_norm_(clip_params, 1.0).detach().float().reshape(())
+                 else:
+                     grad_norm_t = torch.zeros((), device=step_loss_t.device, dtype=torch.float32)
+-                last_train_loss, grad_norm = torch.stack([step_loss_t.reshape(()), grad_norm_t.to(step_loss_t.device)]).cpu().tolist()
++                step_ce_value: float | None = None
++                if args.combine_step_stats:
++                    last_train_loss, grad_norm, step_ce_value = torch.stack([
++                        step_loss_t.reshape(()), grad_norm_t.to(step_loss_t.device), step_ce_t.reshape(()),
++                    ]).cpu().tolist()
++                else:
++                    last_train_loss, grad_norm = torch.stack([step_loss_t.reshape(()), grad_norm_t.to(step_loss_t.device)]).cpu().tolist()
+                 last_saved_txt = last_saved_step if last_saved_step >= 0 else "none"
+                 if not math.isfinite(last_train_loss):
+                     raise NonFiniteStateError(
+@@ -2926,7 +2936,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
+                 need_eval = need_step_eval or need_time_eval or is_last
+ 
+                 if need_log or need_eval:
+-                    last_train_ce = float(step_ce_t.item())
++                    last_train_ce = step_ce_value if step_ce_value is not None else float(step_ce_t.item())
+ 
+                 if need_log:
+                     session_tps = (tokens_seen - session_start_tokens) / max(train_now, 1e-6)
+@@ -3139,6 +3149,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
+                 "rocm" if device.type == "cuda" and torch.version.hip else device.type
+             ),
+             "device_spec": f"directml:{device.index}" if device.type == "privateuseone" else str(device),
++            "combined_step_stats": bool(args.combine_step_stats),
+             "torch": torch.__version__,
+             "backend_versions": collect_backend_versions(),
+             "source_sha256": collect_source_hashes(),

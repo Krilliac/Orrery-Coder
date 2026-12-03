@@ -1,0 +1,87 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "wksp-cfg-00",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "r12-cfg-v1",
+      "tag": "synthetic_project_settings",
+      "facts": [
+        {
+          "id": "pipeline_period",
+          "question": "What is the configured pipeline period?",
+          "pointer": [
+            "pipeline_period"
+          ]
+        },
+        {
+          "id": "dispatch_ttl_sec",
+          "question": "What is the configured dispatch ttl_sec?",
+          "pointer": [
+            "dispatch_ttl_sec"
+          ]
+        },
+        {
+          "id": "archive_stride",
+          "question": "What is the configured archive stride?",
+          "pointer": [
+            "archive_stride"
+          ]
+        },
+        {
+          "id": "runner_floor",
+          "question": "What is the configured runner floor?",
+          "pointer": [
+            "runner_floor"
+          ]
+        },
+        {
+          "id": "schema_min_items",
+          "question": "What is the configured schema min_items?",
+          "pointer": [
+            "schema_min_items"
+          ]
+        },
+        {
+          "id": "latch_period",
+          "question": "What is the configured latch period?",
+          "pointer": [
+            "latch_period"
+          ]
+        },
+        {
+          "id": "latch_min_items",
+          "question": "What is the configured latch min_items?",
+          "pointer": [
+            "latch_min_items"
+          ]
+        },
+        {
+          "id": "kernel_min_items",
+          "question": "What is the configured kernel min_items?",
+          "pointer": [
+            "kernel_min_items"
+          ]
+        },
+        {
+          "id": "relay_min_items",
+          "question": "What is the configured relay min_items?",
+          "pointer": [
+            "relay_min_items"
+          ]
+        },
+        {
+          "id": "manifest_stride",
+          "question": "What is the configured manifest stride?",
+          "pointer": [
+            "manifest_stride"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

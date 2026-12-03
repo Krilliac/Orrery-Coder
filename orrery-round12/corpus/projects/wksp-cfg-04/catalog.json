@@ -1,0 +1,87 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "wksp-cfg-04",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "r12-cfg-v1",
+      "tag": "synthetic_project_settings",
+      "facts": [
+        {
+          "id": "ingress_target",
+          "question": "What is the configured ingress target?",
+          "pointer": [
+            "ingress_target"
+          ]
+        },
+        {
+          "id": "spool_slot_count",
+          "question": "What is the configured spool slot_count?",
+          "pointer": [
+            "spool_slot_count"
+          ]
+        },
+        {
+          "id": "gauge_stride",
+          "question": "What is the configured gauge stride?",
+          "pointer": [
+            "gauge_stride"
+          ]
+        },
+        {
+          "id": "header_factor",
+          "question": "What is the configured header factor?",
+          "pointer": [
+            "header_factor"
+          ]
+        },
+        {
+          "id": "epoch_timeout_ms",
+          "question": "What is the configured epoch timeout_ms?",
+          "pointer": [
+            "epoch_timeout_ms"
+          ]
+        },
+        {
+          "id": "probe_max_items",
+          "question": "What is the configured probe max_items?",
+          "pointer": [
+            "probe_max_items"
+          ]
+        },
+        {
+          "id": "meter_timeout_ms",
+          "question": "What is the configured meter timeout_ms?",
+          "pointer": [
+            "meter_timeout_ms"
+          ]
+        },
+        {
+          "id": "gauge_slot_count",
+          "question": "What is the configured gauge slot_count?",
+          "pointer": [
+            "gauge_slot_count"
+          ]
+        },
+        {
+          "id": "relay_min_items",
+          "question": "What is the configured relay min_items?",
+          "pointer": [
+            "relay_min_items"
+          ]
+        },
+        {
+          "id": "valve_min_items",
+          "question": "What is the configured valve min_items?",
+          "pointer": [
+            "valve_min_items"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

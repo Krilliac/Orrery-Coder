@@ -1,0 +1,21 @@
+{
+  "gauge_slot_count": 44947,
+  "encoder_retries": "ochre-81946",
+  "watcher_target": false,
+  "sensor_limit": [
+    32,
+    -10,
+    44,
+    -11,
+    30
+  ],
+  "spool_slot_count": "FW2Jw7",
+  "schema_limit": {
+    "min": 18,
+    "max": 53
+  },
+  "circuit_period": 41.75,
+  "schema_horizon": "yes",
+  "session_floor": 45445,
+  "runner_rate": "linen-88749"
+}

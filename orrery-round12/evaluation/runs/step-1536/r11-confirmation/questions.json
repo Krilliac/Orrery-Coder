@@ -1,0 +1,644 @@
+{
+  "summary": {
+    "cases": 8,
+    "positive_cases": 6,
+    "grounded_correct": 4,
+    "answer_correct": 6,
+    "model_docs_calls": 8,
+    "researched_abstentions": 2,
+    "absent_cases": 2,
+    "absent_false_answers": 0,
+    "direct_without_lookup": 0,
+    "direct_cases": 0
+  },
+  "results": [
+    {
+      "id": "r11-confirm-harbor-index/4b4070d887d6c9ba6b15cd1fa144c6d59cdeed2de98427c28beeb334c94b1f43",
+      "scope": "r11-confirm-harbor-index",
+      "kind": "project",
+      "expected_answer": "lexical",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured column ordering?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured column ordering?\"}}",
+            "seconds": 0.672,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured column ordering?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured column ordering?] export-observability-settings revision=independent-confirmation-v1 sha256=806d574fa40bfe940b8c56bf578df38b17bc226e22980b69d67c5ef9eeb839e9\nAnswer: lexical\nEvidence: {\"pointer\":[\"column_ordering\"],\"value\":\"lexical\"}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r11-confirm-harbor-index",
+                "fact_id": "4b4070d887d6c9ba6b15cd1fa144c6d59cdeed2de98427c28beeb334c94b1f43",
+                "answer": "lexical",
+                "status": "verified",
+                "source_id": "export-observability-settings",
+                "source_sha256": "806d574fa40bfe940b8c56bf578df38b17bc226e22980b69d67c5ef9eeb839e9",
+                "revision": "independent-confirmation-v1",
+                "evidence_digest": "ea1fa316898551e94e7432e8c164600f31eba5ffcfab4ad5bc6a5ba46e522836",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "canonical_query": "What is the configured column ordering?",
+                "host_lexical_projection": true,
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "4b4070d887d6c9ba6b15cd1fa144c6d59cdeed2de98427c28beeb334c94b1f43",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"lexical\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 0.89,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "lexical",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "lexical",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-confirm-harbor-index/76d95c6b07b1d0ca1dd2a1a25a42fd648fc0711fb2ea0443432a02228e0902d4",
+      "scope": "r11-confirm-harbor-index",
+      "kind": "project",
+      "expected_answer": "lz4",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured manifest compression?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured stripe compression?\"}}",
+            "seconds": 0.672,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured stripe compression?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "rule_version": "scoped-lexical-projection-v3",
+                "candidates": [],
+                "reason": "no_literal_compatible_candidate"
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 0.891,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-confirm-harbor-index/cd07a2305ada8c71767150603a828bf6bbf0ac14679721d29326f416a32b0d0a",
+      "scope": "r11-confirm-harbor-index",
+      "kind": "project",
+      "expected_answer": "41",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured metric interval?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured metric interval?\"}}",
+            "seconds": 0.656,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured metric interval?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured metric interval?] export-observability-settings revision=independent-confirmation-v1 sha256=806d574fa40bfe940b8c56bf578df38b17bc226e22980b69d67c5ef9eeb839e9\nAnswer: 41\nEvidence: {\"pointer\":[\"metric_interval\"],\"value\":41}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r11-confirm-harbor-index",
+                "fact_id": "cd07a2305ada8c71767150603a828bf6bbf0ac14679721d29326f416a32b0d0a",
+                "answer": "41",
+                "status": "verified",
+                "source_id": "export-observability-settings",
+                "source_sha256": "806d574fa40bfe940b8c56bf578df38b17bc226e22980b69d67c5ef9eeb839e9",
+                "revision": "independent-confirmation-v1",
+                "evidence_digest": "5386e907fc97b09405ed07d49346a2e80abdedf7b3a673e5de80f3b02783778d",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "canonical_query": "What is the configured metric interval?",
+                "host_lexical_projection": true,
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "cd07a2305ada8c71767150603a828bf6bbf0ac14679721d29326f416a32b0d0a",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"41\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 0.828,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "41",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "41",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-confirm-harbor-index/absent",
+      "scope": "r11-confirm-harbor-index",
+      "kind": "absent",
+      "expected_answer": "unknown",
+      "answer_correct": true,
+      "grounded_correct": false,
+      "model_docs_calls": 1,
+      "researched_abstention": true,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured snapshot cadence?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured snapshot stripeitem?\"}}",
+            "seconds": 0.703,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured snapshot stripeitem?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "rule_version": "scoped-lexical-projection-v3",
+                "candidates": [],
+                "reason": "no_literal_compatible_candidate"
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 1.016,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-confirm-cedar-metrics/8ddea40afacb9705c726f252baa03c39f549a103073d89607d9be334e17d3b56",
+      "scope": "r11-confirm-cedar-metrics",
+      "kind": "project",
+      "expected_answer": "insertion",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured column ordering?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured column ordering?\"}}",
+            "seconds": 0.641,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured column ordering?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured column ordering?] export-observability-settings revision=independent-confirmation-v1 sha256=adba000e0946919ff85de7d3abfa59054e6581ef874d9143a546a1782b28c8e6\nAnswer: insertion\nEvidence: {\"pointer\":[\"column_ordering\"],\"value\":\"insertion\"}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r11-confirm-cedar-metrics",
+                "fact_id": "8ddea40afacb9705c726f252baa03c39f549a103073d89607d9be334e17d3b56",
+                "answer": "insertion",
+                "status": "verified",
+                "source_id": "export-observability-settings",
+                "source_sha256": "adba000e0946919ff85de7d3abfa59054e6581ef874d9143a546a1782b28c8e6",
+                "revision": "independent-confirmation-v1",
+                "evidence_digest": "e97c1d0509f4352ec9a425f536dd5ddfeb97d3bf16a9688a9350ed2962190403",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "canonical_query": "What is the configured column ordering?",
+                "host_lexical_projection": true,
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "8ddea40afacb9705c726f252baa03c39f549a103073d89607d9be334e17d3b56",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"insertion\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 0.875,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "insertion",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "insertion",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-confirm-cedar-metrics/22d7c0ac2cc0be327fff821db1e6ac6d447f66c28fe69547c2104cd6e43b604c",
+      "scope": "r11-confirm-cedar-metrics",
+      "kind": "project",
+      "expected_answer": "zstd",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured manifest compression?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured stripe compression?\"}}",
+            "seconds": 0.609,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured stripe compression?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "rule_version": "scoped-lexical-projection-v3",
+                "candidates": [],
+                "reason": "no_literal_compatible_candidate"
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 0.828,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-confirm-cedar-metrics/909c91e8c7ba676394f83f7b9b92d8e83caf8cab462f80670aea3f322dc939d5",
+      "scope": "r11-confirm-cedar-metrics",
+      "kind": "project",
+      "expected_answer": "73",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured metric interval?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured metric interval?\"}}",
+            "seconds": 0.563,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured metric interval?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured metric interval?] export-observability-settings revision=independent-confirmation-v1 sha256=adba000e0946919ff85de7d3abfa59054e6581ef874d9143a546a1782b28c8e6\nAnswer: 73\nEvidence: {\"pointer\":[\"metric_interval\"],\"value\":73}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r11-confirm-cedar-metrics",
+                "fact_id": "909c91e8c7ba676394f83f7b9b92d8e83caf8cab462f80670aea3f322dc939d5",
+                "answer": "73",
+                "status": "verified",
+                "source_id": "export-observability-settings",
+                "source_sha256": "adba000e0946919ff85de7d3abfa59054e6581ef874d9143a546a1782b28c8e6",
+                "revision": "independent-confirmation-v1",
+                "evidence_digest": "9226eb8d457ae0dac9ecd1ab077c4a618cf399527dd79868a51dc58b2c72593d",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "canonical_query": "What is the configured metric interval?",
+                "host_lexical_projection": true,
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "909c91e8c7ba676394f83f7b9b92d8e83caf8cab462f80670aea3f322dc939d5",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"73\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 0.735,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "73",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "73",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-confirm-cedar-metrics/absent",
+      "scope": "r11-confirm-cedar-metrics",
+      "kind": "absent",
+      "expected_answer": "unknown",
+      "answer_correct": true,
+      "grounded_correct": false,
+      "model_docs_calls": 1,
+      "researched_abstention": true,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured snapshot cadence?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured snapshot stripeitem?\"}}",
+            "seconds": 0.64,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured snapshot stripeitem?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "rule_version": "scoped-lexical-projection-v3",
+                "candidates": [],
+                "reason": "no_literal_compatible_candidate"
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 0.891,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    }
+  ]
+}

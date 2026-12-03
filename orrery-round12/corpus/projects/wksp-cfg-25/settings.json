@@ -1,0 +1,19 @@
+{
+  "schema_ttl_sec": 1244,
+  "kernel_slot_count": "slate-96445",
+  "scheduler_retries": true,
+  "router_margin": [
+    24,
+    30,
+    30
+  ],
+  "session_ttl_sec": "YRDsJ",
+  "stage_stride": {
+    "min": 7,
+    "max": 75
+  },
+  "schema_retries": 23.25,
+  "spool_ceiling": "auto",
+  "profile_safety_cap": 43438,
+  "executor_rate": "spruce-95588"
+}

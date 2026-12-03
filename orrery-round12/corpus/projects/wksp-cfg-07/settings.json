@@ -1,0 +1,19 @@
+{
+  "profile_limit": 73028,
+  "beacon_stride": "flint-61448",
+  "pipeline_cutoff": false,
+  "dispatch_margin": [
+    4,
+    -10,
+    -14
+  ],
+  "stage_interval": "2k-SueD-R3-y",
+  "conduit_slot_count": {
+    "min": 7,
+    "max": 79
+  },
+  "latch_cutoff": -37.75,
+  "mirror_slot_count": "yes",
+  "stage_weight": 69339,
+  "beacon_floor": "spruce-70517"
+}

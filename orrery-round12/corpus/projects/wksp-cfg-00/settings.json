@@ -1,0 +1,20 @@
+{
+  "pipeline_period": 28097,
+  "dispatch_ttl_sec": "pine-74458",
+  "archive_stride": false,
+  "runner_floor": [
+    25,
+    37,
+    6,
+    41
+  ],
+  "schema_min_items": "HCyF5",
+  "latch_period": {
+    "min": 19,
+    "max": 35
+  },
+  "latch_min_items": -38.875,
+  "kernel_min_items": "auto",
+  "relay_min_items": 30168,
+  "manifest_stride": "basalt-76088"
+}

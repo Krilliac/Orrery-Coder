@@ -1,0 +1,68 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "wksp-py-train-00",
+  "sources": [
+    {
+      "id": "python-behavior",
+      "path": "notes.json",
+      "kind": "fact_notes",
+      "trusted": true,
+      "revision": "r12-py-v1",
+      "tag": "WASI_verified_python_behavior",
+      "fact_ids": [
+        "py_expr_00",
+        "py_expr_01",
+        "py_expr_02",
+        "py_expr_03",
+        "py_expr_04",
+        "py_expr_05",
+        "py_expr_06",
+        "py_expr_07",
+        "py_expr_08",
+        "py_expr_09"
+      ]
+    }
+  ],
+  "probes": {
+    "py_expr_00": {
+      "kind": "wasi_expression",
+      "expression": "pow(3, 3, 17)"
+    },
+    "py_expr_01": {
+      "kind": "wasi_expression",
+      "expression": "pow(5, 3, 19)"
+    },
+    "py_expr_02": {
+      "kind": "wasi_expression",
+      "expression": "pow(7, 3, 23)"
+    },
+    "py_expr_03": {
+      "kind": "wasi_expression",
+      "expression": "pow(9, 3, 29)"
+    },
+    "py_expr_04": {
+      "kind": "wasi_expression",
+      "expression": "pow(4, 3, 13)"
+    },
+    "py_expr_05": {
+      "kind": "wasi_expression",
+      "expression": "pow(6, 3, 11)"
+    },
+    "py_expr_06": {
+      "kind": "wasi_expression",
+      "expression": "int.bit_length(7)"
+    },
+    "py_expr_07": {
+      "kind": "wasi_expression",
+      "expression": "int.bit_length(15)"
+    },
+    "py_expr_08": {
+      "kind": "wasi_expression",
+      "expression": "int.bit_length(31)"
+    },
+    "py_expr_09": {
+      "kind": "wasi_expression",
+      "expression": "int.bit_length(64)"
+    }
+  }
+}

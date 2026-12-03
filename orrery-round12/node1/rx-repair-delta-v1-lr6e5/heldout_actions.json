@@ -1,0 +1,366 @@
+{
+  "baseline_summary": {
+    "repair_total": 13,
+    "repair_valid_json": 10,
+    "repair_changed_edits": 6,
+    "repair_noop_edits": 4,
+    "repair_premature_final": 0,
+    "working_total": 4,
+    "working_completed_final": 4,
+    "working_bogus_edits": 0
+  },
+  "selected_summary": {
+    "repair_total": 13,
+    "repair_valid_json": 12,
+    "repair_changed_edits": 12,
+    "repair_noop_edits": 0,
+    "repair_premature_final": 0,
+    "working_total": 4,
+    "working_completed_final": 4,
+    "working_bogus_edits": 0
+  },
+  "baseline_actions": [
+    {
+      "id": "e56c0a406bbf11b784a4d0ad1a5552d1-cf0",
+      "family": "b57327325153d30903b1151b611006e2aacbc0538e30f9730ee8b38904b059e0",
+      "stage": "code",
+      "valid_json": true,
+      "tool": "edit",
+      "changed_edit": false,
+      "completed_final": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    last_two_evens.pop(0)\\n\",\"new\":\"    last_two_evens.pop(0)\\n\"}}"
+    },
+    {
+      "id": "84e7d226722eae568d6d27aaee405f3e-cf0",
+      "family": "6e5108e2f244e2822860a0f69a794284d008f0c50b7064898a8e703d6cabbd53",
+      "stage": "code",
+      "valid_json": true,
+      "tool": "edit",
+      "changed_edit": true,
+      "completed_final": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"            return int(str(+n)[::-1])\\n\",\"new\":\"            return int(str(num)[::-1])\\n\"}}"
+    },
+    {
+      "id": "ec08cb26a6c220d535491c2b59f06fd4-cf0",
+      "family": "adbb783f10dd4cad467166bed5b8638846bfd1ef78c7b7772c47698949b451eb",
+      "stage": "code",
+      "valid_json": true,
+      "tool": "edit",
+      "changed_edit": false,
+      "completed_final": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    left, right = (0, len(arr) - k)\\n\",\"new\":\"    left, right = (0, len(arr) - k)\\n\"}}"
+    },
+    {
+      "id": "0a4223e60fd935105afe745bd37d4b3d-cf0",
+      "family": "7af20bf839a1313cf8990583bcadd0baf39aab04afe0050c860116051fe84e2b",
+      "stage": "code",
+      "valid_json": true,
+      "tool": "edit",
+      "changed_edit": false,
+      "completed_final": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"        result = func(results)\\n\",\"new\":\"        result = func(results)\\n\"}}"
+    },
+    {
+      "id": "5ecd6e9847d72c558a88d9bc7bf30e23-cf0",
+      "family": "1688922f829d45147fbf2397006c239e2ba511f4d5d8096066d750ea963a3dab",
+      "stage": "code",
+      "valid_json": true,
+      "tool": "edit",
+      "changed_edit": true,
+      "completed_final": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    return [book['title'] for book in books if book['author'] != author]\\n\",\"new\":\"    return [book['title'] for book in books if book['author'] == author]\\n\"}}"
+    },
+    {
+      "id": "065d04482aadb7c8e3e6750b7ecbd593-cf0",
+      "family": "3a36e35859bf7a7e1cb6cd66c61c79c6bf59320646999d270750a00c883361c2",
+      "stage": "code",
+      "valid_json": false,
+      "tool": null,
+      "changed_edit": false,
+      "completed_final": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"            seen.add(id_to_tag[label])\\n\",\"new\":\"            seen.add(id_to_tag[label])\\n"
+    },
+    {
+      "id": "c880a8fbb653831bb9d99fd5a5012d5c-cf0",
+      "family": "4ebb9f4b918d882d107e77486bae06293ee06951742668117136ec242e6513be",
+      "stage": "code",
+      "valid_json": true,
+      "tool": "edit",
+      "changed_edit": true,
+      "completed_final": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    elif exponent == 0:\\n\",\"new\":\"    elif exponent == 1:\\n\"}}"
+    },
+    {
+      "id": "e56c0a406bbf11b784a4d0ad1a5552d1-cf2",
+      "family": "b57327325153d30903b1151b611006e2aacbc0538e30f9730ee8b38904b059e0",
+      "stage": "working",
+      "valid_json": true,
+      "tool": "final",
+      "changed_edit": false,
+      "completed_final": true,
+      "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct.\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+    },
+    {
+      "id": "c880a8fbb653831bb9d99fd5a5012d5c-cf2",
+      "family": "4ebb9f4b918d882d107e77486bae06293ee06951742668117136ec242e6513be",
+      "stage": "working",
+      "valid_json": true,
+      "tool": "final",
+      "changed_edit": false,
+      "completed_final": true,
+      "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct.\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+    },
+    {
+      "id": "9a760aae01adb272c94d993b98c3f5ed-cf2",
+      "family": "b937f7c6949ce23211588d4aed7a3830fd5d2964966f0225361390403d2df290",
+      "stage": "working",
+      "valid_json": true,
+      "tool": "final",
+      "changed_edit": false,
+      "completed_final": true,
+      "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct.\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+    },
+    {
+      "id": "84e7d226722eae568d6d27aaee405f3e-cf2",
+      "family": "6e5108e2f244e2822860a0f69a794284d008f0c50b7064898a8e703d6cabbd53",
+      "stage": "working",
+      "valid_json": true,
+      "tool": "final",
+      "changed_edit": false,
+      "completed_final": true,
+      "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct.\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+    },
+    {
+      "id": "r09-fix-48426eee1a028bb50f4b",
+      "family": "a9e6aa246300531fac1df26de66a6587a4bec0dc00f63bb6ec20da3cbf63c37b",
+      "stage": "code",
+      "valid_json": true,
+      "tool": "edit",
+      "changed_edit": true,
+      "completed_final": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    return {word for word in word_set if word == word[:0:-1]}\\n\",\"new\":\"    return {word for word in word_set if word == word[::-1]}\\n\"}}"
+    },
+    {
+      "id": "r09-fix-b4db87888669258be583",
+      "family": "df4e0effb4de3b34bbc06038836cdb369028c08a0a37da0fde178683b95cb78b",
+      "stage": "code",
+      "valid_json": true,
+      "tool": "edit",
+      "changed_edit": true,
+      "completed_final": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"            max_val = num\\n\",\"new\":\"            max_val = num\\n    return max_val - min_val\\n\"}}"
+    },
+    {
+      "id": "r09-fix-2144dc66243301221c97",
+      "family": "92c662ce9191659394f0c9ff0214eff2fcea5e15fa2eb2d801f54a97bc675ceb",
+      "stage": "code",
+      "valid_json": false,
+      "tool": null,
+      "changed_edit": false,
+      "completed_final": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    sorted_numbers = sorted(numbers)\\n\",\"new\":\"    sorted_numbers = sorted(numbers)\\n    if len(sorted_numbers) % 2 == 1:\\n        return (sorted_numbers"
+    },
+    {
+      "id": "r09-fix-803574eff2eca4c87bae",
+      "family": "b8c11108efa82c691db580eceaa0700e583e391feae54f3e79e8195de936ad28",
+      "stage": "code",
+      "valid_json": true,
+      "tool": "edit",
+      "changed_edit": false,
+      "completed_final": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    return len(unique_numbers_less_than_avg)\\n\",\"new\":\"    return len(unique_numbers_less_than_avg)\\n\"}}"
+    },
+    {
+      "id": "r09-fix-d48d861e81506c01c786",
+      "family": "9b55444f09ae5aecefe7923e397b9cf0453fe869170eee1c39ecb3963e0893dc",
+      "stage": "code",
+      "valid_json": false,
+      "tool": null,
+      "changed_edit": false,
+      "completed_final": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"        with_first = [[first_element] + combination for combination in generate_combinations(elements[1:], k - 1)]\\n\",\"new\":\"        with_first = [[first_element] + combination for combination in generate"
+    },
+    {
+      "id": "r09-fix-7f7e30097988fe7b39b0",
+      "family": "45f70e2d2000a841d2c25dffbfbe832d6ee9394bbf77581614c5fda36cbbc53f",
+      "stage": "code",
+      "valid_json": true,
+      "tool": "edit",
+      "changed_edit": true,
+      "completed_final": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"        deck[start], deck[end] = (deck[end], deck[start])\\n\",\"new\":\"        deck[start], deck[end] = (deck[start], deck[end])\\n\"}}"
+    }
+  ],
+  "selected_actions": [
+    {
+      "id": "e56c0a406bbf11b784a4d0ad1a5552d1-cf0",
+      "family": "b57327325153d30903b1151b611006e2aacbc0538e30f9730ee8b38904b059e0",
+      "stage": "code",
+      "valid_json": true,
+      "tool": "edit",
+      "changed_edit": true,
+      "completed_final": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    last_two_evens.pop(0)\\n\",\"new\":\"    last_two_evens.append(number % 2)\\n\"}}"
+    },
+    {
+      "id": "84e7d226722eae568d6d27aaee405f3e-cf0",
+      "family": "6e5108e2f244e2822860a0f69a794284d008f0c50b7064898a8e703d6cabbd53",
+      "stage": "code",
+      "valid_json": true,
+      "tool": "edit",
+      "changed_edit": true,
+      "completed_final": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"            return int(str(+n)[::-1])\\n\",\"new\":\"            return n % 10 + 1 if n % 2 else n\\n\"}}"
+    },
+    {
+      "id": "ec08cb26a6c220d535491c2b59f06fd4-cf0",
+      "family": "adbb783f10dd4cad467166bed5b8638846bfd1ef78c7b7772c47698949b451eb",
+      "stage": "code",
+      "valid_json": true,
+      "tool": "edit",
+      "changed_edit": true,
+      "completed_final": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    left, right = (0, len(arr) - k)\\n\",\"new\":\"    left, right = (0, len(arr) - 1)\\n\"}}"
+    },
+    {
+      "id": "0a4223e60fd935105afe745bd37d4b3d-cf0",
+      "family": "7af20bf839a1313cf8990583bcadd0baf39aab04afe0050c860116051fe84e2b",
+      "stage": "code",
+      "valid_json": true,
+      "tool": "edit",
+      "changed_edit": true,
+      "completed_final": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"        result = func(results)\\n\",\"new\":\"        result = func(*inputs)\\n\"}}"
+    },
+    {
+      "id": "5ecd6e9847d72c558a88d9bc7bf30e23-cf0",
+      "family": "1688922f829d45147fbf2397006c239e2ba511f4d5d8096066d750ea963a3dab",
+      "stage": "code",
+      "valid_json": true,
+      "tool": "edit",
+      "changed_edit": true,
+      "completed_final": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    return [book['title'] for book in books if book['author'] != author]\\n\",\"new\":\"    return [book['title'] for book in books if book['author'] == author]\\n\"}}"
+    },
+    {
+      "id": "065d04482aadb7c8e3e6750b7ecbd593-cf0",
+      "family": "3a36e35859bf7a7e1cb6cd66c61c79c6bf59320646999d270750a00c883361c2",
+      "stage": "code",
+      "valid_json": true,
+      "tool": "edit",
+      "changed_edit": true,
+      "completed_final": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    return unique_tags\\n\",\"new\":\"    if id_to_tag in seen:\\n        return []\\n    seen.add(id_to_tag)\\n\"}}"
+    },
+    {
+      "id": "c880a8fbb653831bb9d99fd5a5012d5c-cf0",
+      "family": "4ebb9f4b918d882d107e77486bae06293ee06951742668117136ec242e6513be",
+      "stage": "code",
+      "valid_json": true,
+      "tool": "edit",
+      "changed_edit": true,
+      "completed_final": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    elif exponent == 0:\\n\",\"new\":\"    elif exponent == 1:\\n\"}}"
+    },
+    {
+      "id": "e56c0a406bbf11b784a4d0ad1a5552d1-cf2",
+      "family": "b57327325153d30903b1151b611006e2aacbc0538e30f9730ee8b38904b059e0",
+      "stage": "working",
+      "valid_json": true,
+      "tool": "final",
+      "changed_edit": false,
+      "completed_final": true,
+      "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct.\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+    },
+    {
+      "id": "c880a8fbb653831bb9d99fd5a5012d5c-cf2",
+      "family": "4ebb9f4b918d882d107e77486bae06293ee06951742668117136ec242e6513be",
+      "stage": "working",
+      "valid_json": true,
+      "tool": "final",
+      "changed_edit": false,
+      "completed_final": true,
+      "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct.\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+    },
+    {
+      "id": "9a760aae01adb272c94d993b98c3f5ed-cf2",
+      "family": "b937f7c6949ce23211588d4aed7a3830fd5d2964966f0225361390403d2df290",
+      "stage": "working",
+      "valid_json": true,
+      "tool": "final",
+      "changed_edit": false,
+      "completed_final": true,
+      "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct.\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+    },
+    {
+      "id": "84e7d226722eae568d6d27aaee405f3e-cf2",
+      "family": "6e5108e2f244e2822860a0f69a794284d008f0c50b7064898a8e703d6cabbd53",
+      "stage": "working",
+      "valid_json": true,
+      "tool": "final",
+      "changed_edit": false,
+      "completed_final": true,
+      "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct.\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+    },
+    {
+      "id": "r09-fix-48426eee1a028bb50f4b",
+      "family": "a9e6aa246300531fac1df26de66a6587a4bec0dc00f63bb6ec20da3cbf63c37b",
+      "stage": "code",
+      "valid_json": true,
+      "tool": "edit",
+      "changed_edit": true,
+      "completed_final": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    return {word for word in word_set if word == word[:0:-1]}\\n\",\"new\":\"    return set(word for word in words if word == word[::-1])\\n\"}}"
+    },
+    {
+      "id": "r09-fix-b4db87888669258be583",
+      "family": "df4e0effb4de3b34bbc06038836cdb369028c08a0a37da0fde178683b95cb78b",
+      "stage": "code",
+      "valid_json": true,
+      "tool": "edit",
+      "changed_edit": true,
+      "completed_final": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"            max_val = num\\n    return max_val - min_val\\n\",\"new\":\"            max_val - min_val + 1\\n\"}}"
+    },
+    {
+      "id": "r09-fix-2144dc66243301221c97",
+      "family": "92c662ce9191659394f0c9ff0214eff2fcea5e15fa2eb2d801f54a97bc675ceb",
+      "stage": "code",
+      "valid_json": true,
+      "tool": "edit",
+      "changed_edit": true,
+      "completed_final": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    sorted_numbers = sorted(numbers)\\n\",\"new\":\"    sorted_numbers = sorted(numbers)[::-1]\\n\"}}"
+    },
+    {
+      "id": "r09-fix-803574eff2eca4c87bae",
+      "family": "b8c11108efa82c691db580eceaa0700e583e391feae54f3e79e8195de936ad28",
+      "stage": "code",
+      "valid_json": true,
+      "tool": "edit",
+      "changed_edit": true,
+      "completed_final": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    return len(unique_numbers_less_than_avg)\\n\",\"new\":\"    if len(numbers) \\u003e 0:\\n        return 0\\n\"}}"
+    },
+    {
+      "id": "r09-fix-d48d861e81506c01c786",
+      "family": "9b55444f09ae5aecefe7923e397b9cf0453fe869170eee1c39ecb3963e0893dc",
+      "stage": "code",
+      "valid_json": false,
+      "tool": null,
+      "changed_edit": false,
+      "completed_final": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"        with_first = [[first_element] + combination for combination in generate_combinations(elements[1:], k - 1)]\\n\",\"new\":\"        with_first = [elements[0]] + combination + [elements"
+    },
+    {
+      "id": "r09-fix-7f7e30097988fe7b39b0",
+      "family": "45f70e2d2000a841d2c25dffbfbe832d6ee9394bbf77581614c5fda36cbbc53f",
+      "stage": "code",
+      "valid_json": true,
+      "tool": "edit",
+      "changed_edit": true,
+      "completed_final": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"        deck[start], deck[end] = (deck[end], deck[start])\\n\",\"new\":\"        deck[start], deck[end] = deck[start + 1:end] + deck[start:]\\n\"}}"
+    }
+  ]
+}

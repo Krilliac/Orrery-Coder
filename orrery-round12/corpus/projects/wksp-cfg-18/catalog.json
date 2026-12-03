@@ -1,0 +1,87 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "wksp-cfg-18",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "r12-cfg-v1",
+      "tag": "synthetic_project_settings",
+      "facts": [
+        {
+          "id": "schema_horizon",
+          "question": "What is the configured schema horizon?",
+          "pointer": [
+            "schema_horizon"
+          ]
+        },
+        {
+          "id": "pipeline_safety_cap",
+          "question": "What is the configured pipeline safety_cap?",
+          "pointer": [
+            "pipeline_safety_cap"
+          ]
+        },
+        {
+          "id": "monitor_ceiling",
+          "question": "What is the configured monitor ceiling?",
+          "pointer": [
+            "monitor_ceiling"
+          ]
+        },
+        {
+          "id": "fleet_min_items",
+          "question": "What is the configured fleet min_items?",
+          "pointer": [
+            "fleet_min_items"
+          ]
+        },
+        {
+          "id": "manifest_period",
+          "question": "What is the configured manifest period?",
+          "pointer": [
+            "manifest_period"
+          ]
+        },
+        {
+          "id": "manifest_stride",
+          "question": "What is the configured manifest stride?",
+          "pointer": [
+            "manifest_stride"
+          ]
+        },
+        {
+          "id": "broker_quota",
+          "question": "What is the configured broker quota?",
+          "pointer": [
+            "broker_quota"
+          ]
+        },
+        {
+          "id": "broker_limit",
+          "question": "What is the configured broker limit?",
+          "pointer": [
+            "broker_limit"
+          ]
+        },
+        {
+          "id": "tunnel_margin",
+          "question": "What is the configured tunnel margin?",
+          "pointer": [
+            "tunnel_margin"
+          ]
+        },
+        {
+          "id": "fleet_target",
+          "question": "What is the configured fleet target?",
+          "pointer": [
+            "fleet_target"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

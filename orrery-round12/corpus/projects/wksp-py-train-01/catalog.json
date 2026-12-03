@@ -1,0 +1,68 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "wksp-py-train-01",
+  "sources": [
+    {
+      "id": "python-behavior",
+      "path": "notes.json",
+      "kind": "fact_notes",
+      "trusted": true,
+      "revision": "r12-py-v1",
+      "tag": "WASI_verified_python_behavior",
+      "fact_ids": [
+        "py_expr_00",
+        "py_expr_01",
+        "py_expr_02",
+        "py_expr_03",
+        "py_expr_04",
+        "py_expr_05",
+        "py_expr_06",
+        "py_expr_07",
+        "py_expr_08",
+        "py_expr_09"
+      ]
+    }
+  ],
+  "probes": {
+    "py_expr_00": {
+      "kind": "wasi_expression",
+      "expression": "int.bit_length(127)"
+    },
+    "py_expr_01": {
+      "kind": "wasi_expression",
+      "expression": "int.bit_length(255)"
+    },
+    "py_expr_02": {
+      "kind": "wasi_expression",
+      "expression": "sorted([9, 2, 7, 1])"
+    },
+    "py_expr_03": {
+      "kind": "wasi_expression",
+      "expression": "sorted([14, -3, 8, 0])"
+    },
+    "py_expr_04": {
+      "kind": "wasi_expression",
+      "expression": "sorted([5, 5, 1, 9])"
+    },
+    "py_expr_05": {
+      "kind": "wasi_expression",
+      "expression": "sorted([-12, -4, -19, 3])"
+    },
+    "py_expr_06": {
+      "kind": "wasi_expression",
+      "expression": "'a/b/c'.rsplit('/', 1)"
+    },
+    "py_expr_07": {
+      "kind": "wasi_expression",
+      "expression": "'x:y:z'.rsplit(':', 1)"
+    },
+    "py_expr_08": {
+      "kind": "wasi_expression",
+      "expression": "'one_two_three'.rsplit('_', 1)"
+    },
+    "py_expr_09": {
+      "kind": "wasi_expression",
+      "expression": "'plain'.rsplit(',', 1)"
+    }
+  }
+}

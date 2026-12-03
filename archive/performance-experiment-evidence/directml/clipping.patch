@@ -1,0 +1,68 @@
+diff --git a/orrery/train_lm.py b/orrery/train_lm.py
+index c2be947a..4a7b76dd 100644
+--- a/orrery/train_lm.py
++++ b/orrery/train_lm.py
+@@ -630,6 +630,8 @@ def training_autocast(device: torch.device):
+ 
+ def validate_device_options(args: argparse.Namespace, device: torch.device) -> None:
+     if device.type != "privateuseone":
++        if getattr(args, "directml_flat_grad_norm", False):
++            raise ValueError("--directml-flat-grad-norm requires --device directml:<index>")
+         return
+     unsupported = [
+         flag for enabled, flag in (
+@@ -645,6 +647,23 @@ def validate_device_options(args: argparse.Namespace, device: torch.device) -> N
+         raise ValueError("DirectML FP32 training does not support " + ", ".join(unsupported))
+ 
+ 
++@torch.no_grad()
++def clip_grad_norm_flat_(parameters: list[torch.nn.Parameter], max_norm: float) -> torch.Tensor:
++    """Reduce dense FP32 gradients together to avoid a norm dispatch per parameter."""
++    grads = [p.grad for p in parameters if p.grad is not None]
++    if not grads:
++        return torch.tensor(0.0)
++    first_device = grads[0].device
++    if any(g.layout != torch.strided or g.dtype != torch.float32 or g.device != first_device for g in grads):
++        return torch.nn.utils.clip_grad_norm_(parameters, max_norm)
++    flat = torch.cat([g.detach().reshape(-1) for g in grads])
++    total_norm = torch.linalg.vector_norm(flat, 2.0)
++    clip_coefficient = (max_norm / (total_norm + 1e-6)).clamp(max=1.0)
++    for grad in grads:
++        grad.mul_(clip_coefficient)
++    return total_norm
++
++
+ def _keep_last_arg(value: str) -> int:
+     """argparse type for ``--keep-last``: an integer >= 1 (rotation always keeps the newest state)."""
+     try:
+@@ -1729,6 +1748,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
+         "--device", default="auto", metavar="BACKEND",
+         help="Training device: auto (CUDA/ROCm if available, otherwise CPU), cpu, cuda, or directml:<adapter index>",
+     )
++    parser.add_argument(
++        "--directml-flat-grad-norm", action="store_true",
++        help="Experimental DirectML clipping: combine dense gradients for one norm reduction (uses a full-gradient temporary)",
++    )
+     parser.add_argument("--dataset", default="HuggingFaceFW/fineweb-edu")
+     parser.add_argument("--dataset-config", default="sample-10BT")
+     parser.add_argument("--data-dir", type=Path, default=None, help="Pretokenized shard dir (train.bin, val.bin, manifest.json)")
+@@ -2862,7 +2885,10 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
+                 # (not per microbatch) that carries both the loss and the gradient norm. Neither a NaN loss
+                 # nor a NaN/Inf gradient is ever applied or saved.
+                 if clip_params:
+-                    grad_norm_t = torch.nn.utils.clip_grad_norm_(clip_params, 1.0).detach().float().reshape(())
++                    if args.directml_flat_grad_norm:
++                        grad_norm_t = clip_grad_norm_flat_(clip_params, 1.0).detach().float().reshape(())
++                    else:
++                        grad_norm_t = torch.nn.utils.clip_grad_norm_(clip_params, 1.0).detach().float().reshape(())
+                 else:
+                     grad_norm_t = torch.zeros((), device=step_loss_t.device, dtype=torch.float32)
+                 last_train_loss, grad_norm = torch.stack([step_loss_t.reshape(()), grad_norm_t.to(step_loss_t.device)]).cpu().tolist()
+@@ -3139,6 +3165,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
+                 "rocm" if device.type == "cuda" and torch.version.hip else device.type
+             ),
+             "device_spec": f"directml:{device.index}" if device.type == "privateuseone" else str(device),
++            "directml_flat_grad_norm": bool(args.directml_flat_grad_norm),
+             "torch": torch.__version__,
+             "backend_versions": collect_backend_versions(),
+             "source_sha256": collect_source_hashes(),

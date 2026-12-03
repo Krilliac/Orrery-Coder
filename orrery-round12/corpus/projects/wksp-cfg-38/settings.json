@@ -1,0 +1,18 @@
+{
+  "schema_safety_cap": 82955,
+  "ingress_weight": "basalt-20619",
+  "gauge_stride": false,
+  "broker_margin": [
+    4,
+    8
+  ],
+  "profile_limit": "-CJCGpMHRSU3E",
+  "latch_max_items": {
+    "min": 16,
+    "max": 31
+  },
+  "replica_threshold": 2.375,
+  "router_slot_count": "enabled",
+  "queue_limit": 25621,
+  "relay_cutoff": "slate-30484"
+}

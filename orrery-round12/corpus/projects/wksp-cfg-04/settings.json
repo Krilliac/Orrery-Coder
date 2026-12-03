@@ -1,0 +1,20 @@
+{
+  "ingress_target": 57001,
+  "spool_slot_count": "basalt-9016",
+  "gauge_stride": true,
+  "header_factor": [
+    -19,
+    0,
+    33,
+    4
+  ],
+  "epoch_timeout_ms": "kXQX4QxrrDU",
+  "probe_max_items": {
+    "min": 7,
+    "max": 23
+  },
+  "meter_timeout_ms": -5.5,
+  "gauge_slot_count": "strict",
+  "relay_min_items": 79520,
+  "valve_min_items": "basalt-72023"
+}

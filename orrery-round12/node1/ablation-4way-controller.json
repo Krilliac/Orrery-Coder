@@ -1,0 +1,46 @@
+{
+  "seconds": 1879.218,
+  "pre_health": {
+    "gpu": [
+      {
+        "Name": "AMD Radeon 780M Graphics",
+        "ConfigManagerErrorCode": 0
+      },
+      {
+        "Name": "AMD Radeon RX 9060 XT",
+        "ConfigManagerErrorCode": 0
+      }
+    ],
+    "vram": {
+      "name": "AMD Radeon RX 9060 XT",
+      "free": 16943939584,
+      "total": 17095983104,
+      "torch": "2.9.1+rocm7.2.1",
+      "hip": "7.2.53211-158bd99533"
+    },
+    "disk_free_bytes": 91899166720,
+    "workers": []
+  },
+  "post_health": {
+    "gpu": [
+      {
+        "Name": "AMD Radeon 780M Graphics",
+        "ConfigManagerErrorCode": 0
+      },
+      {
+        "Name": "AMD Radeon RX 9060 XT",
+        "ConfigManagerErrorCode": 0
+      }
+    ],
+    "vram": {
+      "name": "AMD Radeon RX 9060 XT",
+      "free": 16943939584,
+      "total": 17095983104,
+      "torch": "2.9.1+rocm7.2.1",
+      "hip": "7.2.53211-158bd99533"
+    },
+    "disk_free_bytes": 91897720832,
+    "workers": []
+  },
+  "stdout": "WORKER_EXIT=0\n---STDOUT_TAIL---\n      \"heldout_overall_ce\": 1.97292,\n      \"diverging_token_acc\": 0.2025,\n      \"noop_preference_rate\": 0.4219,\n      \"greedy_noop_rate\": 0.0,\n      \"greedy_changed_rate\": 0.0,\n      \"greedy_exact_edit_rate\": 0.0,\n      \"greedy_working_complete_rate\": 1.0,\n      \"k4_changed_rate\": 0.0,\n      \"k4_noop_rate\": 0.0,\n      \"k4_exact_edit_rate\": 0.0,\n      \"mental_compiler_pair_acc\": 0.6667,\n      \"mental_compiler_threshold_acc\": 0.6354\n    }\n  ]\n}\n"
+}

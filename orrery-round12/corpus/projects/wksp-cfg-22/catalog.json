@@ -1,0 +1,87 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "wksp-cfg-22",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "r12-cfg-v1",
+      "tag": "synthetic_project_settings",
+      "facts": [
+        {
+          "id": "archive_min_items",
+          "question": "What is the configured archive min_items?",
+          "pointer": [
+            "archive_min_items"
+          ]
+        },
+        {
+          "id": "journal_retries",
+          "question": "What is the configured journal retries?",
+          "pointer": [
+            "journal_retries"
+          ]
+        },
+        {
+          "id": "relay_budget",
+          "question": "What is the configured relay budget?",
+          "pointer": [
+            "relay_budget"
+          ]
+        },
+        {
+          "id": "throttle_budget",
+          "question": "What is the configured throttle budget?",
+          "pointer": [
+            "throttle_budget"
+          ]
+        },
+        {
+          "id": "valve_delay",
+          "question": "What is the configured valve delay?",
+          "pointer": [
+            "valve_delay"
+          ]
+        },
+        {
+          "id": "filter_floor",
+          "question": "What is the configured filter floor?",
+          "pointer": [
+            "filter_floor"
+          ]
+        },
+        {
+          "id": "valve_min_items",
+          "question": "What is the configured valve min_items?",
+          "pointer": [
+            "valve_min_items"
+          ]
+        },
+        {
+          "id": "valve_floor",
+          "question": "What is the configured valve floor?",
+          "pointer": [
+            "valve_floor"
+          ]
+        },
+        {
+          "id": "conduit_slot_count",
+          "question": "What is the configured conduit slot_count?",
+          "pointer": [
+            "conduit_slot_count"
+          ]
+        },
+        {
+          "id": "throttle_slot_count",
+          "question": "What is the configured throttle slot_count?",
+          "pointer": [
+            "throttle_slot_count"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

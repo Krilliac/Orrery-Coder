@@ -1,0 +1,55 @@
+{
+  "facts": [
+    {
+      "id": "py_expr_00",
+      "question": "What does pow(4, 3, 15) return?",
+      "value": 4,
+      "excerpt": "Pure Python expression behavior verified in pinned CPython 3.12 WASI.",
+      "probe_id": "py_expr_00"
+    },
+    {
+      "id": "py_expr_01",
+      "question": "What does int.bit_length(42) return?",
+      "value": 6,
+      "excerpt": "Pure Python expression behavior verified in pinned CPython 3.12 WASI.",
+      "probe_id": "py_expr_01"
+    },
+    {
+      "id": "py_expr_02",
+      "question": "What does sorted([11, 3, 8, 2]) return?",
+      "value": [
+        2,
+        3,
+        8,
+        11
+      ],
+      "excerpt": "Pure Python expression behavior verified in pinned CPython 3.12 WASI.",
+      "probe_id": "py_expr_02"
+    },
+    {
+      "id": "py_expr_03",
+      "question": "What does list('host:8080'.partition(':')) return?",
+      "value": [
+        "host",
+        ":",
+        "8080"
+      ],
+      "excerpt": "Pure Python expression behavior verified in pinned CPython 3.12 WASI.",
+      "probe_id": "py_expr_03"
+    },
+    {
+      "id": "py_expr_04",
+      "question": "What does 'mod_init'.removeprefix('mod_') return?",
+      "value": "init",
+      "excerpt": "Pure Python expression behavior verified in pinned CPython 3.12 WASI.",
+      "probe_id": "py_expr_04"
+    },
+    {
+      "id": "py_expr_05",
+      "question": "What does any(x < 0 for x in [3, -2, 7]) return?",
+      "value": true,
+      "excerpt": "Pure Python expression behavior verified in pinned CPython 3.12 WASI.",
+      "probe_id": "py_expr_05"
+    }
+  ]
+}

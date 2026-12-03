@@ -1,0 +1,19 @@
+{
+  "timer_floor": 77303,
+  "probe_limit": "slate-33941",
+  "profile_safety_cap": false,
+  "queue_min_items": [
+    -12,
+    28,
+    23
+  ],
+  "runner_budget": "V7JBK_CrS",
+  "spool_retries": {
+    "min": 19,
+    "max": 44
+  },
+  "latch_cutoff": -5.5,
+  "sensor_period": "readonly",
+  "worker_factor": 15309,
+  "gauge_floor": "slate-85118"
+}

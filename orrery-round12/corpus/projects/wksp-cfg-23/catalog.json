@@ -1,0 +1,87 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "wksp-cfg-23",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "r12-cfg-v1",
+      "tag": "synthetic_project_settings",
+      "facts": [
+        {
+          "id": "circuit_stride",
+          "question": "What is the configured circuit stride?",
+          "pointer": [
+            "circuit_stride"
+          ]
+        },
+        {
+          "id": "stage_max_items",
+          "question": "What is the configured stage max_items?",
+          "pointer": [
+            "stage_max_items"
+          ]
+        },
+        {
+          "id": "throttle_quota",
+          "question": "What is the configured throttle quota?",
+          "pointer": [
+            "throttle_quota"
+          ]
+        },
+        {
+          "id": "kernel_slot_count",
+          "question": "What is the configured kernel slot_count?",
+          "pointer": [
+            "kernel_slot_count"
+          ]
+        },
+        {
+          "id": "stage_timeout_ms",
+          "question": "What is the configured stage timeout_ms?",
+          "pointer": [
+            "stage_timeout_ms"
+          ]
+        },
+        {
+          "id": "probe_floor",
+          "question": "What is the configured probe floor?",
+          "pointer": [
+            "probe_floor"
+          ]
+        },
+        {
+          "id": "header_safety_cap",
+          "question": "What is the configured header safety_cap?",
+          "pointer": [
+            "header_safety_cap"
+          ]
+        },
+        {
+          "id": "watcher_rate",
+          "question": "What is the configured watcher rate?",
+          "pointer": [
+            "watcher_rate"
+          ]
+        },
+        {
+          "id": "spool_delay",
+          "question": "What is the configured spool delay?",
+          "pointer": [
+            "spool_delay"
+          ]
+        },
+        {
+          "id": "scheduler_margin",
+          "question": "What is the configured scheduler margin?",
+          "pointer": [
+            "scheduler_margin"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

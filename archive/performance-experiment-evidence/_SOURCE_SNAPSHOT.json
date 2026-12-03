@@ -1,0 +1,310 @@
+{
+  "source_alias": "performance-experiment-evidence",
+  "disposition": "historical-selection-evidence",
+  "note": "Includes retained and rejected trials; do not enable prototypes automatically. CUDA microoptimizations below5% retention threshold were not retained. Exact9 source patch artifacts retained with report-relative links.",
+  "source_only": true,
+  "original_files": [
+    {
+      "path": "cuda/check_muon.py",
+      "sha256": "6fe201106297a50850e15b3bbda97417dd533ee964f3f03fb976e6f8e9f77d8d",
+      "bytes": 1332,
+      "git_blob": "b6a77fd506d1dc469ce8390b564a1504de5a0391",
+      "original_relative_path": "cuda/check_muon.py"
+    },
+    {
+      "path": "cuda/comparison.json",
+      "sha256": "fabf3e816560d15e1345270f005125778237d1dea1da7e4f972b35c883e23e4b",
+      "bytes": 6465,
+      "git_blob": "8edbb75ec3cacbe391ff4c1cdd5f1b1e33684fed",
+      "original_relative_path": "cuda/comparison.json"
+    },
+    {
+      "path": "cuda/muon-parity.json",
+      "sha256": "28b465f757dd45c0d9445c1dc0ed7b2e1953a142c5faaba6d7e43c4d16c1d650",
+      "bytes": 218,
+      "git_blob": "4dd96b50b1726863094b8c75310d28e04dbc9db3",
+      "original_relative_path": "cuda/muon-parity.json"
+    },
+    {
+      "path": "cuda/reloaded-exports.json",
+      "sha256": "7cec9191244268a502df4ad97238532360b2f21ecbb6b66a8804ba2ae6e3a2ea",
+      "bytes": 416,
+      "git_blob": "35e58212a0883fd32910c1576a555d0678b12d87",
+      "original_relative_path": "cuda/reloaded-exports.json"
+    },
+    {
+      "path": "cuda/report.py",
+      "sha256": "89af7230f4d37ac2ec2f28f35b1600e2584a3783d56746ee4a5ba556de26a591",
+      "bytes": 5853,
+      "git_blob": "f41ab8eacde4499b7ba5ea65226663c5692297f5",
+      "original_relative_path": "cuda/report.py"
+    },
+    {
+      "path": "cuda/RESULTS.md",
+      "sha256": "87f4d18c8057ff9ba86b17e56e004a68a3302babf179f6a8bc4296a81ed73ad8",
+      "bytes": 5099,
+      "git_blob": "f418889738cd78b912f82ea2c3e40e3e0d18a622",
+      "original_relative_path": "cuda/RESULTS.md"
+    },
+    {
+      "path": "cuda/run.py",
+      "sha256": "f4d874547d8c19573e545ef937d1c22a9f366e83a2bf0b7430ee44d07202fe0e",
+      "bytes": 4072,
+      "git_blob": "7ccd8c3527519f2a868ac6d5b50a9b2ee6f77684",
+      "original_relative_path": "cuda/run.py"
+    },
+    {
+      "path": "cuda/sample-parity.json",
+      "sha256": "c321a165d54e4fa860ab76d69ea269bff679b3847da28a2430a604f1e394b206",
+      "bytes": 453,
+      "git_blob": "4aaa925aeb7168773f88b4d521de4cdac62b97b3",
+      "original_relative_path": "cuda/sample-parity.json"
+    },
+    {
+      "path": "cuda/summarize.py",
+      "sha256": "5fe82526d0067265ab749fda86c1a85a11dc9b1f8665f2268f22c4336ec54101",
+      "bytes": 1821,
+      "git_blob": "990d1b6dcacafb8b3a3428d7808ed0aae0e23eaa",
+      "original_relative_path": "cuda/summarize.py"
+    },
+    {
+      "path": "cuda/verify_exports.py",
+      "sha256": "4b0d109a7c046dee022700f5ae86d31db2f177f9d0d3af5c986f8d552cef3169",
+      "bytes": 1642,
+      "git_blob": "034624f268173f054fa6d73b767b55355c1083fd",
+      "original_relative_path": "cuda/verify_exports.py"
+    },
+    {
+      "path": "cuda/01-eager-auto/summary.json",
+      "sha256": "98e150eb1d87ebba105775a24f4adf92a8ab275969072e0cd95638fef7c929e8",
+      "bytes": 2704,
+      "git_blob": "f88d303baa4e910cc030302ddd410397481076af",
+      "original_relative_path": "cuda/01-eager-auto/summary.json"
+    },
+    {
+      "path": "cuda/02-compiled-cudnn/summary.json",
+      "sha256": "6086f2baa481d536750bbdacae239edbae6ac091a761bab42489da51c0f75d3c",
+      "bytes": 2726,
+      "git_blob": "dfed4e0f91ff16ab096d5fe55821330b52b96a91",
+      "original_relative_path": "cuda/02-compiled-cudnn/summary.json"
+    },
+    {
+      "path": "cuda/03-compiled-auto/summary.json",
+      "sha256": "093a45a2b56d58b1b1c0d7db8441e9a895802b0cbb5b2ca8888d95f27f6bef17",
+      "bytes": 2712,
+      "git_blob": "326538cf10699816c212f1c8d4e5b5e9822cf747",
+      "original_relative_path": "cuda/03-compiled-auto/summary.json"
+    },
+    {
+      "path": "cuda/04-compiled-cudnn-b8/summary.json",
+      "sha256": "df4ab8d456a4b1a1eb93d7bb096f4ba87a6997d0217597a54f5607d2f62b663f",
+      "bytes": 2740,
+      "git_blob": "a9c4a221a2822fa0518bc71e4445b182d7c84196",
+      "original_relative_path": "cuda/04-compiled-cudnn-b8/summary.json"
+    },
+    {
+      "path": "cuda/05-fp8-cudnn/summary.json",
+      "sha256": "48abb50cba85c34936f4d0a9d4035ca730289d46c1caa2bf33893265b2798699",
+      "bytes": 2676,
+      "git_blob": "173a3c668767ace370cb0a435092e4f7d093435b",
+      "original_relative_path": "cuda/05-fp8-cudnn/summary.json"
+    },
+    {
+      "path": "cuda/06-ce4-fp8/summary.json",
+      "sha256": "a720678f0fc2e5d121be145604d92c7e26c38f324b37ee220e03b2e84ab51c65",
+      "bytes": 2744,
+      "git_blob": "eaff4e243e88a5283acec1df9569dd285a0e4405",
+      "original_relative_path": "cuda/06-ce4-fp8/summary.json"
+    },
+    {
+      "path": "cuda/07-native-norm-fp8/summary.json",
+      "sha256": "f8de39a5561ec2f3d4d60a10c67e909450bd66d1f474209a4795e0b28a266da3",
+      "bytes": 2770,
+      "git_blob": "07694a8202968ce849b9144d5ee1665eaa89e38b",
+      "original_relative_path": "cuda/07-native-norm-fp8/summary.json"
+    },
+    {
+      "path": "cuda/08-stats-fp8/summary.json",
+      "sha256": "c0c5ba4e6c73d80e0ccc06f77e18aab0300dd420f81e259172344a28fed883cf",
+      "bytes": 2779,
+      "git_blob": "5ff321807c090fce3836a3b0b773e195ed22874d",
+      "original_relative_path": "cuda/08-stats-fp8/summary.json"
+    },
+    {
+      "path": "cuda/09-fp8-recheck/summary.json",
+      "sha256": "9e0087139ca0393ad27d7aedb34e759ebffd0611fd588089b29c74f76a555f80",
+      "bytes": 2753,
+      "git_blob": "415a7f96a44a59a38eddb7fc0e3611ce546d9b8e",
+      "original_relative_path": "cuda/09-fp8-recheck/summary.json"
+    },
+    {
+      "path": "cuda/10-bf16-recheck/summary.json",
+      "sha256": "57ccc920f25b541bd00b913ca04912c36362119b5d7ffdd1c5771c4721c81e92",
+      "bytes": 2794,
+      "git_blob": "f6e931a2afdf08a1bc973770dfad15e3a628fcf5",
+      "original_relative_path": "cuda/10-bf16-recheck/summary.json"
+    },
+    {
+      "path": "cuda/11-eager-recheck/summary.json",
+      "sha256": "92b939e266489fbc0ed4d6c0f8a7dbc20dfbcedd048e3c12b4cfe0768ddd090a",
+      "bytes": 2792,
+      "git_blob": "2f84576657edfdf9b2d99c16c9337244ece46333",
+      "original_relative_path": "cuda/11-eager-recheck/summary.json"
+    },
+    {
+      "path": "cuda/12-muon-bf16/summary.json",
+      "sha256": "fbfc76fc3c25105559681750e47255581e132433056a77ac61e9516ff24d5455",
+      "bytes": 2806,
+      "git_blob": "8780fb5ededc4a39e847bb7b897823a8e081069a",
+      "original_relative_path": "cuda/12-muon-bf16/summary.json"
+    },
+    {
+      "path": "cuda/13-muon-fp8/summary.json",
+      "sha256": "c9b9719df706052a827591ed033a8a260828fc70f30d25dc0f6b1e7a48012c92",
+      "bytes": 2746,
+      "git_blob": "24fd187e6faf8b2b6c44de021991116811b7c2b9",
+      "original_relative_path": "cuda/13-muon-fp8/summary.json"
+    },
+    {
+      "path": "cuda/14-foreach-muon-fp8/summary.json",
+      "sha256": "014ba911c4ebce2e4782def3c93e1035343d50a4bb80ec9e1911d4ad7d390586",
+      "bytes": 2745,
+      "git_blob": "61972cded3429c32cbd6ed173412536c2b772535",
+      "original_relative_path": "cuda/14-foreach-muon-fp8/summary.json"
+    },
+    {
+      "path": "cuda/15-compile-ns-muon-fp8/summary.json",
+      "sha256": "190e66ea31e94fe703ea37ea74ee3121eca7a32aec12c2dfb1c67484aee4a3bb",
+      "bytes": 2791,
+      "git_blob": "51b4d93b7859dc73c4167bb9468d2707514bcae2",
+      "original_relative_path": "cuda/15-compile-ns-muon-fp8/summary.json"
+    },
+    {
+      "path": "cuda/16-sustained-fp8/summary.json",
+      "sha256": "34ba714614c32444321a39f72c86a35a40433887f7f8b2169194c087fb627e59",
+      "bytes": 2790,
+      "git_blob": "8f59b2aedfc61fc20d7c6a9b8523f8e95aad16b1",
+      "original_relative_path": "cuda/16-sustained-fp8/summary.json"
+    },
+    {
+      "path": "cuda/17-sustained-bf16/summary.json",
+      "sha256": "10ad718aee568a564a28618057633753ecbec7231fadf3f08a272fb628dc72b8",
+      "bytes": 2846,
+      "git_blob": "5f26513a74e50159035a5e01fd3c3fb0f599ae16",
+      "original_relative_path": "cuda/17-sustained-bf16/summary.json"
+    },
+    {
+      "path": "cuda/18-launcher-muon-fp8/summary.json",
+      "sha256": "81ee01d89f874083875f1abeef39fd21f2801bf3bbad460616096dba847737db",
+      "bytes": 1856,
+      "git_blob": "0319599bb52b5fbd5714f284edc4bc75f9f56137",
+      "original_relative_path": "cuda/18-launcher-muon-fp8/summary.json"
+    },
+    {
+      "path": "cuda/19-sustained-muon-bf16/summary.json",
+      "sha256": "cad1ba1fd9f7ff48b99fc864aadb1ce994533e8541431a071be79673c8e492b8",
+      "bytes": 2840,
+      "git_blob": "e95655bb64d2e2d61b88fbc33a359fd241990f61",
+      "original_relative_path": "cuda/19-sustained-muon-bf16/summary.json"
+    },
+    {
+      "path": "cuda/20-sustained-eager/summary.json",
+      "sha256": "80b7102a622e9f2675d5eeb37184ea035e0e663446f2476913ff3d13f3f2df07",
+      "bytes": 2820,
+      "git_blob": "3dd4a0bd9133c55d89a18e244612b90a8dfeabdf",
+      "original_relative_path": "cuda/20-sustained-eager/summary.json"
+    },
+    {
+      "path": "directml/compare.py",
+      "sha256": "883e6545d1f0c41909134b241a12d63b5c8a26a8bb5f2d2fc52b1fd8124c2a34",
+      "bytes": 4499,
+      "git_blob": "ddd4d2086c98685c274c6003220cda487119cad7",
+      "original_relative_path": "directml/compare.py"
+    },
+    {
+      "path": "directml/RESULTS.md",
+      "sha256": "768fb3da2f37bf5214c421a58cc216f430583cfe81b1a7a4d4adc9254e592ae3",
+      "bytes": 3396,
+      "git_blob": "6ea3374451f8b86605f7dc8d650f77f1dca9a600",
+      "original_relative_path": "directml/RESULTS.md"
+    },
+    {
+      "path": "directml/verify_resume.py",
+      "sha256": "ad52c42d3af1ea14657254344bd439ecf22a2fe9392dd8f39d5e6ef25c2cca2b",
+      "bytes": 3135,
+      "git_blob": "8df1c5e830cb9bac11dc6de462a1b6af531181d9",
+      "original_relative_path": "directml/verify_resume.py"
+    },
+    {
+      "path": "directml/retained-resume/summary.json",
+      "sha256": "d37aeaa7feadca0269a5a22f5bea8d6f9435ca32785210521bb936fb999ba0fc",
+      "bytes": 218,
+      "git_blob": "ac16b6f81200efbd7400634bb978d1da3cad469e",
+      "original_relative_path": "directml/retained-resume/summary.json"
+    },
+    {
+      "path": "cuda/model-candidate.patch",
+      "sha256": "aad87640b1b1d6ab534099efe34814e789dc87fb7eb72ed21496803a3ea2c848",
+      "bytes": 976,
+      "git_blob": "ff6db6ffbc6d964436d2886239df63073f8bef35",
+      "original_relative_path": "cuda/model-candidate.patch"
+    },
+    {
+      "path": "cuda/optimizer-candidate.patch",
+      "sha256": "b7488aad502e0fcaf498a1fbec1200b979dde8ba43be2a4622a1496c9023549a",
+      "bytes": 3058,
+      "git_blob": "ff838681afe0897e5ec21cb6fa3349cc2ce872a3",
+      "original_relative_path": "cuda/optimizer-candidate.patch"
+    },
+    {
+      "path": "cuda/trainer-candidate.patch",
+      "sha256": "1eb73ed980260f33f9d39186afe0249e8a568620d0168e384ee86515b271d59a",
+      "bytes": 2894,
+      "git_blob": "6b84d026a3402a8d4d114383cececf16da1e1ba5",
+      "original_relative_path": "cuda/trainer-candidate.patch"
+    },
+    {
+      "path": "directml/clipping.patch",
+      "sha256": "a6aaaacc7e0f72f1fe147275d78cff1514bb865cade9fc7166c79711d0b3c87f",
+      "bytes": 3970,
+      "git_blob": "32eb6806babe15db8a592cec63aa1763960fae4a",
+      "original_relative_path": "directml/clipping.patch"
+    },
+    {
+      "path": "directml/combined.patch",
+      "sha256": "5e40861f86fb2baea75fce8e74d3f26413a391a5f92e8d4721839025553e34ca",
+      "bytes": 3742,
+      "git_blob": "86be6482b372fb7d27811dc899b570f48c017341",
+      "original_relative_path": "directml/combined.patch"
+    },
+    {
+      "path": "directml/packed.patch",
+      "sha256": "b1ea9e9fc3b7c09041f42849a4a45ac0a0499e26dc92e7a3f5790e8fa18edad7",
+      "bytes": 8970,
+      "git_blob": "5e1e11d6455a31f333537f95cb530263128665b0",
+      "original_relative_path": "directml/packed.patch"
+    },
+    {
+      "path": "directml/qkv.patch",
+      "sha256": "5f22b90d846cbaebe72bb3932f4f00b26ff0ffa01247f62360c4c31e027a6018",
+      "bytes": 1815,
+      "git_blob": "1e797c787e223dc5205ab626245c1ba273c92d5c",
+      "original_relative_path": "directml/qkv.patch"
+    },
+    {
+      "path": "directml/rms.patch",
+      "sha256": "12a83dcc9e025d14d33196508db38b6e2ed7e26045f881cec33a7ae7fd21060a",
+      "bytes": 1613,
+      "git_blob": "eba12df8138ed1ed7c622f4c9369f497d250ec0d",
+      "original_relative_path": "directml/rms.patch"
+    },
+    {
+      "path": "directml/rope.patch",
+      "sha256": "ddf8a4c782abfcdfc959970b2cab3a0cbf69383ef5af375c8d17135f53570813",
+      "bytes": 1959,
+      "git_blob": "ad83d88393d81680ad6598b5323a253bc725b36b",
+      "original_relative_path": "directml/rope.patch"
+    }
+  ],
+  "historical_claims_revalidated": false
+}

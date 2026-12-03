@@ -1,0 +1,19 @@
+{
+  "schema_interval": 55304,
+  "planner_ceiling": "linen-39668",
+  "encoder_retries": true,
+  "stage_weight": [
+    6,
+    39,
+    37
+  ],
+  "header_safety_cap": "AxvVn9s8jp4nVWq",
+  "journal_retries": {
+    "min": 16,
+    "max": 25
+  },
+  "throttle_slot_count": 37.125,
+  "endpoint_budget": "manual",
+  "queue_limit": 19994,
+  "throttle_quota": "quartz-43672"
+}

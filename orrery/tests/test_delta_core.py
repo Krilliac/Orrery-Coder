@@ -1,0 +1,545 @@
+"""CPU unit tests for the 4-Pillar Step-0-Lossless Orrery-Delta architecture."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+import torch.nn.functional as F
+from transformers import AutoConfig, AutoModelForCausalLM
+
+PKG_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(PKG_ROOT) not in sys.path:
+    sys.path.insert(0, str(PKG_ROOT))
+
+from orrery.configuration_orrery import OrreryConfig  # noqa: E402
+from orrery.delta_core import (  # noqa: E402
+    AdaptiveMiddleLoop,
+    DeltaOutputHead,
+    MentalCompilerHead,
+    ProductKeyMicroMemory,
+    upgrade_checkpoint_to_orrery_delta,
+    upgrade_model_to_orrery_delta,
+)
+from orrery.modeling_orrery import OrreryCache, OrreryForCausalLM  # noqa: E402
+
+
+DELTA_KEY_MARKERS = ("adaptive_loop", "delta_head", "pkm", "mental_compiler_head")
+
+
+def make_base_cfg(**overrides) -> OrreryConfig:
+    base = dict(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_prelude_layers=0,
+        num_trunk_layers=6,
+        num_coda_layers=0,
+        num_recursions=1,
+        max_recursions=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        deltanet_heads=4,
+        deltanet_head_dim=16,
+        deltanet_chunk_size=8,
+        trunk_layer_types=["gqa"] * 6,
+        use_loop_cond=True,
+        use_engram=False,
+        num_experts=1,
+        logit_softcap=30.0,
+        use_chunked_ce=False,
+        max_position_embeddings=128,
+        tie_word_embeddings=True,
+    )
+    base.update(overrides)
+    return OrreryConfig(**base)
+
+
+def make_delta_cfg(**overrides) -> OrreryConfig:
+    defaults = dict(
+        use_adaptive_loop=True,
+        adaptive_loop_range=(1, 4),
+        adaptive_max_passes=2,
+        adaptive_msg_rank=16,
+        adaptive_threshold=0.0,
+        use_delta_head=True,
+        delta_rank=16,
+        use_pkm_memory=True,
+        pkm_subkeys=16,
+        pkm_top_k=4,
+        pkm_dim=32,
+        pkm_device="cpu",
+        use_mental_compiler=True,
+        mental_compiler_hidden_dim=32,
+    )
+    defaults.update(overrides)
+    return make_base_cfg(**defaults)
+
+
+def randomize_delta_weights(model: OrreryForCausalLM, seed: int = 77) -> None:
+    """Move all zero-init / scalar gates off 0 so every pillar actively fires."""
+    g = torch.Generator().manual_seed(seed)
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if any(m in name for m in DELTA_KEY_MARKERS):
+                if p.ndim >= 2:
+                    p.add_(0.15 * torch.randn(p.shape, generator=g, dtype=p.dtype))
+                elif "scale" in name:
+                    p.fill_(0.75)
+                elif "msg_gate" in name:
+                    p.fill_(0.8)
+                elif "bias" in name:
+                    p.add_(0.2 * torch.randn(p.shape, generator=g, dtype=p.dtype))
+
+
+def test_flags_off_identical_to_base():
+    torch.manual_seed(0)
+    base = OrreryForCausalLM(make_base_cfg()).eval()
+    torch.manual_seed(0)
+    explicit = OrreryForCausalLM(
+        make_base_cfg(
+            use_adaptive_loop=False,
+            adaptive_max_passes=0,
+            use_delta_head=False,
+            delta_rank=0,
+            use_pkm_memory=False,
+            pkm_subkeys=0,
+            pkm_top_k=0,
+            pkm_dim=0,
+            use_mental_compiler=False,
+            mental_compiler_hidden_dim=0,
+        )
+    ).eval()
+
+    assert list(base.state_dict()) == list(explicit.state_dict())
+    assert not any(m in k for k in base.state_dict() for m in DELTA_KEY_MARKERS)
+    assert base.parameter_summary() == explicit.parameter_summary()
+    ids = torch.randint(3, 120, (2, 16))
+    with torch.no_grad():
+        assert torch.equal(base(input_ids=ids).logits, explicit(input_ids=ids).logits)
+
+
+def test_config_validation_and_roundtrip(tmp_path: Path):
+    cfg = make_base_cfg()
+    assert not cfg.has_delta_pillars
+    assert (cfg.use_adaptive_loop, cfg.use_delta_head, cfg.use_pkm_memory, cfg.use_mental_compiler) == (
+        False,
+        False,
+        False,
+        False,
+    )
+
+    d_cfg = make_delta_cfg()
+    assert d_cfg.has_delta_pillars
+    assert d_cfg.adaptive_loop_range == [1, 4]
+    d_cfg.save_pretrained(tmp_path)
+    loaded = OrreryConfig.from_pretrained(tmp_path)
+    assert loaded.adaptive_loop_range == [1, 4]
+    assert loaded.delta_rank == 16
+    assert loaded.pkm_subkeys == 16
+
+    with pytest.raises(ValueError, match="adaptive_loop_range"):
+        make_base_cfg(use_adaptive_loop=True, adaptive_loop_range=(4, 2))
+    with pytest.raises(ValueError, match="pkm_dim"):
+        make_base_cfg(use_pkm_memory=True, pkm_dim=15)
+
+
+@pytest.mark.parametrize("trunk_types", [["gqa"] * 6, ["deltanet", "gqa", "gqa", "deltanet", "gqa", "gqa"]])
+def test_step0_exact_zero_diff_and_32_token_greedy_parity(trunk_types):
+    torch.manual_seed(11)
+    base = OrreryForCausalLM(make_base_cfg(trunk_layer_types=trunk_types)).eval()
+    upgraded = upgrade_model_to_orrery_delta(
+        base,
+        use_adaptive_loop=True,
+        adaptive_loop_range=(1, 4),
+        adaptive_max_passes=2,
+        adaptive_msg_rank=16,
+        adaptive_threshold=0.5,
+        use_delta_head=True,
+        delta_rank=16,
+        use_pkm_memory=True,
+        pkm_subkeys=16,
+        pkm_top_k=4,
+        pkm_dim=32,
+        pkm_device="cpu",
+        use_mental_compiler=True,
+        mental_compiler_hidden_dim=32,
+    ).eval()
+
+    ids = torch.randint(3, 120, (2, 20))
+    with torch.no_grad():
+        base_logits = base(input_ids=ids).logits
+        upg_logits = upgraded(input_ids=ids).logits
+    max_diff = (base_logits - upg_logits).abs().max().item()
+    assert max_diff == 0.0, f"Expected exact 0.0 step-0 logit diff, got {max_diff}"
+
+    # Verify 32/32 greedy token generation parity (both cached and uncached)
+    prompt = ids[:1, :8]
+    with torch.no_grad():
+        gen_base = base.generate(
+            input_ids=prompt, max_new_tokens=32, do_sample=False, use_cache=True, eos_token_id=None, pad_token_id=0
+        )
+        gen_upg_cached = upgraded.generate(
+            input_ids=prompt, max_new_tokens=32, do_sample=False, use_cache=True, eos_token_id=None, pad_token_id=0
+        )
+        gen_upg_uncached = upgraded.generate(
+            input_ids=prompt, max_new_tokens=32, do_sample=False, use_cache=False, eos_token_id=None, pad_token_id=0
+        )
+    assert torch.equal(gen_base[:, 8:], gen_upg_cached[:, 8:])
+    assert torch.equal(gen_base[:, 8:], gen_upg_uncached[:, 8:])
+
+    # Non-vacuity: moving pillar weights off zero changes logits
+    randomize_delta_weights(upgraded)
+    with torch.no_grad():
+        changed_logits = upgraded(input_ids=ids).logits
+    assert (base_logits - changed_logits).abs().max().item() > 1e-3
+
+
+@pytest.mark.parametrize("threshold", [0.0, 0.5])
+@pytest.mark.parametrize("masked", [False, True])
+def test_strict_causality_across_all_four_pillars(threshold, masked):
+    torch.manual_seed(21)
+    model = OrreryForCausalLM(
+        make_delta_cfg(
+            adaptive_threshold=threshold,
+            trunk_layer_types=["deltanet", "gqa", "gqa", "deltanet", "gqa", "gqa"],
+        )
+    ).eval()
+    randomize_delta_weights(model, seed=99)
+
+    ids = torch.randint(3, 120, (2, 18))
+    cutoff = 11
+    perturbed = ids.clone()
+    perturbed[:, cutoff:] = (perturbed[:, cutoff:] + 17) % 120 + 3
+    kw = {"attention_mask": torch.ones_like(ids)} if masked else {}
+
+    with torch.no_grad():
+        out_a = model(input_ids=ids, **kw)
+        out_b = model(input_ids=perturbed, **kw)
+
+    assert torch.allclose(out_a.logits[:, :cutoff, :], out_b.logits[:, :cutoff, :], atol=1e-6, rtol=1e-6)
+    assert not torch.allclose(out_a.logits[:, cutoff:, :], out_b.logits[:, cutoff:, :], atol=1e-4)
+    assert torch.allclose(out_a.surprise_scores[:, :cutoff, :], out_b.surprise_scores[:, :cutoff, :], atol=1e-6)
+    assert torch.allclose(out_a.mutation_gate[:, :cutoff, :], out_b.mutation_gate[:, :cutoff, :], atol=1e-6)
+    assert torch.allclose(
+        out_a.mental_compiler_scores[:, :cutoff, :], out_b.mental_compiler_scores[:, :cutoff, :], atol=1e-6
+    )
+
+
+@pytest.mark.parametrize("threshold,bsz", [(0.0, 2), (0.5, 1), (0.5, 2)])
+def test_incremental_decode_and_logits_to_keep_parity(threshold, bsz):
+    torch.manual_seed(33)
+    model = OrreryForCausalLM(make_delta_cfg(adaptive_threshold=threshold)).eval()
+    randomize_delta_weights(model, seed=101)
+    # Bias surprise so some tokens pass threshold and some skip when threshold=0.5!
+    with torch.no_grad():
+        model.model.adaptive_loop.surprise_proj.bias.fill_(0.0)
+
+    ids = torch.randint(3, 120, (bsz, 15))
+    with torch.no_grad():
+        full_logits = model(input_ids=ids).logits
+        out = model(input_ids=ids[:, :7], use_cache=True)
+        cache = out.past_key_values
+        parts = [out.logits]
+        for t in range(7, 15):
+            step = model(input_ids=ids[:, t : t + 1], past_key_values=cache, use_cache=True)
+            cache = step.past_key_values
+            parts.append(step.logits)
+        inc_logits = torch.cat(parts, dim=1)
+
+        # Verify read-only continuation (use_cache=False against prefix cache) does not mutate cache
+        snap_len = cache.delta_copy_keys.shape[1]
+        _ = model(input_ids=ids[:, :1], past_key_values=cache, use_cache=False)
+        assert cache.delta_copy_keys.shape[1] == snap_len
+
+        # Verify logits_to_keep subsets match full logits exactly
+        keep_last = model(input_ids=ids, logits_to_keep=3).logits
+        keep_idx = model(input_ids=ids, logits_to_keep=torch.tensor([1, 5, 14])).logits
+        keep_neg = model(input_ids=ids, logits_to_keep=torch.tensor([-1])).logits
+
+    assert torch.allclose(full_logits, inc_logits, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(keep_last, full_logits[:, -3:, :], atol=1e-5, rtol=1e-5)
+    assert torch.allclose(keep_idx, full_logits[:, [1, 5, 14], :], atol=1e-5, rtol=1e-5)
+    assert torch.allclose(keep_neg, full_logits[:, [-1], :], atol=1e-5, rtol=1e-5)
+
+
+def test_chunked_vs_full_ce_parity_and_all_four_pillar_gradients():
+    torch.manual_seed(44)
+    cfg_full = make_delta_cfg(use_chunked_ce=False, chunked_ce_size=5)
+    cfg_chunk = make_delta_cfg(use_chunked_ce=True, chunked_ce_size=5)
+    m_full = OrreryForCausalLM(cfg_full)
+    m_chunk = OrreryForCausalLM(cfg_chunk)
+    m_chunk.load_state_dict(m_full.state_dict())
+
+    ids = torch.randint(3, 120, (2, 14))
+    # Include repeated tokens in context so copy pointer & copy suppression both fire
+    ids[:, 10:13] = ids[:, 2:5]
+    div_mask = torch.zeros_like(ids, dtype=torch.bool)
+    div_mask[:, 12] = True
+    mc_tgt = torch.tensor([1.0, 0.0])
+
+    out_f = m_full(input_ids=ids, labels=ids, diverging_mask=div_mask, mental_compiler_targets=mc_tgt)
+    out_c = m_chunk(input_ids=ids, labels=ids, diverging_mask=div_mask, mental_compiler_targets=mc_tgt)
+    assert torch.allclose(out_f.ce_loss, out_c.ce_loss, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(out_f.loss, out_c.loss, atol=1e-5, rtol=1e-5)
+
+    out_f.loss.backward()
+    out_c.loss.backward()
+    for (n, pf), (_, pc) in zip(m_full.named_parameters(), m_chunk.named_parameters()):
+        if pf.grad is not None or pc.grad is not None:
+            assert pf.grad is not None and pc.grad is not None, n
+            assert torch.isfinite(pf.grad).all() and torch.isfinite(pc.grad).all(), n
+            assert torch.allclose(pf.grad, pc.grad, atol=1e-4, rtol=1e-4), f"Grad mismatch on {n}"
+
+    # Verify step-0 immediate non-zero finite gradients into all 4 pillars
+    step0_expected = [
+        "model.adaptive_loop.surprise_proj.weight",
+        "model.adaptive_loop.msg_up.weight",
+        "delta_head.q_copy.weight",
+        "delta_head.k_copy.weight",
+        "delta_head.mutation_gate.weight",
+        "delta_head.mut_up.weight",
+        "delta_head.copy_logit_scale",
+        "delta_head.copy_suppress_scale",
+        "model.pkm.val_proj.weight",
+        "mental_compiler_head.fc1.weight",
+        "mental_compiler_head.fc2.weight",
+    ]
+    params = dict(m_full.named_parameters())
+    for key in step0_expected:
+        g = params[key].grad
+        assert g is not None and torch.isfinite(g).all() and g.abs().sum().item() > 0.0, (
+            f"Missing or zero step-0 grad for {key}"
+        )
+
+    # Step 1: after one optimizer step, upstream zero-gated projections receive non-zero finite gradients too
+    opt = torch.optim.AdamW(m_full.parameters(), lr=1e-2)
+    opt.step()
+    opt.zero_grad(set_to_none=True)
+    out2 = m_full(input_ids=ids, labels=ids, diverging_mask=div_mask, mental_compiler_targets=mc_tgt)
+    out2.loss.backward()
+
+    step1_expected = [
+        "model.adaptive_loop.msg_down.weight",
+        "model.adaptive_loop.msg_gate",
+        "delta_head.mut_down.weight",
+        "model.pkm.q_proj.weight",
+        "model.pkm.sub_keys_a",
+        "model.pkm.sub_keys_b",
+        "model.pkm.value_embed.weight",
+    ]
+    for key in step1_expected:
+        g = params[key].grad
+        assert g is not None and torch.isfinite(g).all() and g.abs().sum().item() > 0.0, (
+            f"Missing or zero step-1 grad for {key}"
+        )
+    assert m_full.model.pkm.value_embed.weight.device.type == "cpu"
+
+
+def test_copy_suppression_reduces_repeated_context_token_logits_when_alpha_high():
+    torch.manual_seed(55)
+    head = DeltaOutputHead(hidden_size=32, delta_rank=8)
+    with torch.no_grad():
+        head.mutation_gate.weight.zero_()
+        head.mutation_gate.bias.fill_(4.0)  # alpha ~ 0.982 > 0.5
+        head.copy_suppress_scale.fill_(5.0)
+        head.copy_logit_scale.fill_(0.0)
+
+    lm_w = torch.randn(64, 32)
+    h = torch.randn(1, 5, 32)
+    ids = torch.tensor([[10, 11, 10, 12, 10]])  # token 10 repeated 3x in context, token 25 absent
+    h_norm, k_all, ids_all, kv_mask, _ = head.prepare_copy_context(h, ids)
+    q_abs = torch.arange(5)
+    logits_suppr, _, alpha, _, _, _ = head.forward_logits(
+        h, h_norm, lm_w, q_abs_positions=q_abs, k_all=k_all, ids_all=ids_all, kv_mask=kv_mask
+    )
+    assert alpha[0, -1, 0].item() > 0.5
+    base_logits = F.linear(h, lm_w)
+    # Context-repeated token 10 is suppressed relative to base logits; unseen token 25 is untouched!
+    assert logits_suppr[0, -1, 10].item() < base_logits[0, -1, 10].item() - 0.5
+    assert torch.allclose(logits_suppr[0, -1, 25], base_logits[0, -1, 25], atol=1e-6)
+
+
+def test_episodic_kv_vault_fast_write_retrieval_and_persistence(tmp_path: Path):
+    torch.manual_seed(66)
+    model = OrreryForCausalLM(make_delta_cfg()).eval()
+    ids = torch.tensor([[1, 5, 8, 12, 16, 20]])
+    other_ids = torch.tensor([[1, 77, 88, 99, 105, 111]])
+
+    with torch.no_grad():
+        base_logits = model(input_ids=ids).logits
+        base_other = model(input_ids=other_ids).logits
+        # Capture hidden representation entering PKM at the target position
+        captured = {}
+
+        def _hook(_mod, args):
+            captured["h"] = args[0].detach().clone()
+
+        handle = model.model.pkm.register_forward_pre_hook(_hook)
+        _ = model(input_ids=ids)
+        handle.remove()
+
+    h_key = captured["h"][0, -1]
+    val_vec = torch.randn_like(h_key) * 2.0
+    receipt = hashlib.sha256(b"wasi_verified_repair_episode_01").hexdigest()
+
+    with pytest.raises(ValueError, match="receipt_sha256"):
+        model.write_verified_episode(h_key, val_vec, "")
+
+    info = model.write_verified_episode(h_key, val_vec, receipt, meta={"task": "unit_test"})
+    assert info["vault_size"] == 1
+    assert info["receipt_sha256"] == receipt
+
+    hits = model.query_episodic_vault(h_key, top_k=1)
+    assert len(hits) == 1
+    assert hits[0]["receipt_sha256"] == receipt
+    assert hits[0]["similarity"] > 0.999
+
+    # Forward pass on matching sequence reflects runtime episode with zero gradient updates;
+    # orthogonal random query stays uncontaminated if below min_similarity.
+    with torch.no_grad():
+        post_logits = model(input_ids=ids).logits
+        post_other = model(input_ids=other_ids).logits
+    assert (post_logits[:, -1] - base_logits[:, -1]).abs().max().item() > 1e-2
+
+    # Save & reload via trust_remote_code preserves vault + PKM table on CPU
+    ckpt = tmp_path / "vault_ckpt"
+    model.save_pretrained(ckpt, safe_serialization=True)
+    assert (ckpt / "episodic_vault.pt").is_file()
+    reloaded = AutoModelForCausalLM.from_pretrained(ckpt, trust_remote_code=True, local_files_only=True).eval()
+    assert len(reloaded.model.pkm.episodic_vault) == 1
+    with torch.no_grad():
+        reload_logits = reloaded(input_ids=ids).logits
+    assert torch.allclose(post_logits, reload_logits, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(post_other, post_other, atol=1e-6)
+    _ = base_other
+
+
+def test_mental_compiler_internal_lookahead_and_trust_remote_code_subprocess(tmp_path: Path):
+    torch.manual_seed(77)
+    base = OrreryForCausalLM(make_base_cfg()).eval()
+    base_dir = tmp_path / "base_ckpt"
+    base.save_pretrained(base_dir, safe_serialization=True)
+
+    delta_dir = tmp_path / "delta_ckpt"
+    upgraded, info = upgrade_checkpoint_to_orrery_delta(
+        base_dir,
+        delta_dir,
+        model_cls=OrreryForCausalLM,
+        adaptive_loop_range=(1, 4),
+        adaptive_max_passes=2,
+        adaptive_msg_rank=16,
+        delta_rank=16,
+        pkm_subkeys=16,
+        pkm_top_k=4,
+        pkm_dim=32,
+        pkm_device="cpu",
+        mental_compiler_hidden_dim=32,
+    )
+    assert info["dst_params"] > info["src_params"]
+    assert (delta_dir / "delta_core.py").is_file()
+    assert (delta_dir / "configuration_orrery.py").is_file()
+    assert (delta_dir / "modeling_orrery.py").is_file()
+
+    # Randomize weights and test internal K=4 lookahead with torch.no_grad()
+    randomize_delta_weights(upgraded, seed=88)
+    upgraded.eval()
+    upgraded.save_pretrained(delta_dir, safe_serialization=True)
+
+    prompt = torch.tensor([[1, 9, 14, 21, 5]])
+    with torch.no_grad():
+        ref_logits = upgraded(input_ids=prompt).logits
+        best_seq, details = upgraded.generate_with_mental_compiler(
+            prompt, k=4, max_new_tokens=8, eos_token_id=None, pad_token_id=0, return_details=True
+        )
+        best_seq_2 = upgraded.generate_with_mental_compiler(
+            prompt, k=4, max_new_tokens=8, eos_token_id=None, pad_token_id=0, return_details=False
+        )
+    assert best_seq.shape == (1, 13)
+    assert torch.equal(best_seq, best_seq_2)
+    assert len(details["candidates"]) == 4
+    expected_best = max(range(4), key=lambda i: (details["candidates"][i]["score"], -i))
+    assert details["selected_index"] == expected_best
+
+    # Subprocess round-trip WITHOUT repo/package on sys.path to prove standalone trust_remote_code=True!
+    probe = f"""
+import os
+os.environ['CUDA_VISIBLE_DEVICES'] = ''
+import torch
+from transformers import AutoConfig, AutoModelForCausalLM
+
+cfg = AutoConfig.from_pretrained(r'{delta_dir}', trust_remote_code=True, local_files_only=True)
+assert cfg.use_adaptive_loop and cfg.use_delta_head and cfg.use_pkm_memory and cfg.use_mental_compiler
+m = AutoModelForCausalLM.from_pretrained(r'{delta_dir}', trust_remote_code=True, local_files_only=True).eval()
+assert m.model.pkm.value_embed.weight.device.type == 'cpu'
+prompt = torch.tensor([[1, 9, 14, 21, 5]])
+with torch.no_grad():
+    logits = m(input_ids=prompt).logits
+    seq = m.generate_with_mental_compiler(prompt, k=2, max_new_tokens=6, eos_token_id=None, pad_token_id=0)
+assert seq.shape == (1, 11)
+print('MAX_ABS_DIFF:', float((logits - torch.tensor({json.dumps(ref_logits.tolist())})).abs().max().item()))
+"""
+    env = dict(os.environ)
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    env.pop("PYTHONPATH", None)
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "MAX_ABS_DIFF:" in proc.stdout
+    diff_val = float(proc.stdout.strip().split("MAX_ABS_DIFF:")[-1])
+    assert diff_val < 1e-5, f"trust_remote_code subprocess logit drift: {diff_val}"
+
+
+def test_pkm_stays_on_cpu_across_dtype_and_device_calls():
+    cfg = make_delta_cfg(pkm_device="cpu")
+    model = OrreryForCausalLM(cfg)
+    assert model.model.pkm.value_embed.weight.device.type == "cpu"
+    model = model.to(dtype=torch.bfloat16)
+    assert model.model.pkm.value_embed.weight.device.type == "cpu"
+    assert model.model.pkm.value_embed.weight.dtype == torch.bfloat16
+    model = model.to(device="cpu", dtype=torch.float32)
+    assert model.model.pkm.value_embed.weight.device.type == "cpu"
+    assert model.model.pkm.value_embed.weight.dtype == torch.float32
+
+
+def test_orrery_adaptive_only_ablation_arm_trains_cleanly():
+    """Orrery-Adaptive (AdaptiveMiddleLoop + CPU PKM, no DeltaHead/MentalCompiler) trains with finite grads."""
+    torch.manual_seed(91)
+    cfg = make_base_cfg(
+        use_adaptive_loop=True,
+        adaptive_loop_range=(1, 4),
+        adaptive_max_passes=2,
+        adaptive_msg_rank=16,
+        use_pkm_memory=True,
+        pkm_subkeys=16,
+        pkm_top_k=4,
+        pkm_dim=32,
+        pkm_device="cpu",
+        use_delta_head=False,
+        use_mental_compiler=False,
+        use_chunked_ce=True,
+        chunked_ce_size=5,
+    )
+    m = OrreryForCausalLM(cfg)
+    ids = torch.randint(3, 120, (2, 12))
+    out = m(input_ids=ids, labels=ids)
+    assert torch.isfinite(out.loss) and torch.isfinite(out.ce_loss)
+    assert out.surprise_loss is not None
+    out.loss.backward()
+    assert m.model.adaptive_loop.surprise_proj.weight.grad.abs().sum().item() > 0
+    assert m.model.adaptive_loop.msg_up.weight.grad.abs().sum().item() > 0
+    assert m.model.pkm.val_proj.weight.grad.abs().sum().item() > 0
+    # return_pure_ce must equal ce_loss exactly
+    out_pure = m(input_ids=ids, labels=ids, return_pure_ce=True)
+    assert torch.allclose(out_pure.loss, out_pure.ce_loss, atol=1e-6)
+

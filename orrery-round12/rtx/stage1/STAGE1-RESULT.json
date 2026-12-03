@@ -1,0 +1,93 @@
+{
+  "complete": true,
+  "stage": "stage1_rank32_posttrain",
+  "initial": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round11\\full-training\\step-1536",
+  "initial_receipt_sha256": "1ca336b179c345a09d202cfca53c7fdbe3c4afa65e79b4129c9039b5942bb01b",
+  "rank": 32,
+  "target_projections": [
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj"
+  ],
+  "adapter_tensors": 280,
+  "trainable_parameters": 26869760,
+  "pareto_selected": false,
+  "selected_adapter": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round12\\rtx\\stage1\\step-160-rank32.safetensors",
+  "selected_sha256": "1e5b6c33a8858d77e70e8c9fa12f8ab52881f24c444dd616fd323d97435d69e0",
+  "starting_dev": {
+    "grounded": 8,
+    "abstained": 2,
+    "direct": 2,
+    "ordinary_repairs": 1,
+    "ordinary_working": 2,
+    "paired_repairs": 2,
+    "paired_working": 8,
+    "paired_complete": 1
+  },
+  "selected_dev": {
+    "grounded": 8,
+    "abstained": 2,
+    "direct": 2,
+    "ordinary_repairs": 1,
+    "ordinary_working": 2,
+    "paired_repairs": 2,
+    "paired_working": 8,
+    "paired_complete": 1
+  },
+  "checkpoints": [
+    {
+      "step": 160,
+      "metrics": {
+        "grounded": 8,
+        "abstained": 2,
+        "direct": 2,
+        "ordinary_repairs": 1,
+        "ordinary_working": 2,
+        "paired_repairs": 2,
+        "paired_working": 8,
+        "paired_complete": 1
+      },
+      "train_code_ce": 0.1406,
+      "dev_code_ce": 0.1483,
+      "adapter": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round12\\rtx\\stage1\\step-160-rank32.safetensors",
+      "adapter_sha256": "1e5b6c33a8858d77e70e8c9fa12f8ab52881f24c444dd616fd323d97435d69e0",
+      "pareto_improvement": false,
+      "elapsed_s": 491.5
+    },
+    {
+      "step": 280,
+      "metrics": {
+        "grounded": 8,
+        "abstained": 2,
+        "direct": 2,
+        "ordinary_repairs": 1,
+        "ordinary_working": 2,
+        "paired_repairs": 2,
+        "paired_working": 8,
+        "paired_complete": 1
+      },
+      "train_code_ce": 0.146,
+      "dev_code_ce": 0.161,
+      "adapter": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round12\\rtx\\stage1\\step-280-rank32.safetensors",
+      "adapter_sha256": "ce520968b0b334e58672a2c12129ef55e5156a782dd27f45568eba2552e989b0",
+      "pareto_improvement": false,
+      "elapsed_s": 870.0
+    }
+  ],
+  "steps": 280,
+  "requested_steps": 320,
+  "input_tokens": 1449561,
+  "supervised_tokens": 110068,
+  "samples": {
+    "admitted_code": 486,
+    "paired": 822,
+    "qa": 372
+  },
+  "elapsed_seconds": 871.95,
+  "peak_vram_bytes": 7565388800,
+  "gpu": "NVIDIA GeForce RTX 5070 Ti"
+}

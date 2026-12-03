@@ -1,0 +1,282 @@
+{
+  "summary": {
+    "cases": 16,
+    "passed": 1,
+    "pass_at_1": 0.0625,
+    "json_envelope_leaks": 0
+  },
+  "results": [
+    {
+      "id": "synth/zig_zag_encode_int",
+      "family": "zig_zag_encode_int",
+      "entry_point": "zig_zag_encode_int",
+      "raw": "def zig_zag_encode_int(n):\n    return int(n)",
+      "extracted_source": "def zig_zag_encode_int(n):\n    return int(n)",
+      "json_envelope_leak": false,
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.047,
+        "fuel_used": 268304983,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "passed": false
+    },
+    {
+      "id": "synth/kahn_stage_layers",
+      "family": "kahn_stage_layers",
+      "entry_point": "kahn_stage_layers",
+      "raw": "def k ribbon_stage_layers(num_nodes, edges):\n    \"\"\"\n    Returns a list of nodes whose sorted indices are sorted in a graph.\n    \n    :param num_nodes: List of nodes sorted in reverse order.\n    :param edges: List of edges representing the graph.\n    :return: List of nodes sorted in reverse order.\n    :raises ValueError: If a cycle exists in the graph.\n    \"\"\"\n    def dst(node):\n        \"\"\"Return a list of nodes sorted in reverse order.\n        \n        :param node: Node to be sorted.\n        :return: List of nodes sorted in reverse order.\n        \"\"\"\n        nodes = sorted(node for node in range(nodes))\n        return nodes\n\n    def kde(node):\n        \"\"\"Return a list of nodes sorted in reverse order.\n        \n        :param node: Node to be sorted.\n        :return: List of nodes sorted in reverse order.\n        \"\"\"\n        nodes = sorted(node for node in range(nodes))\n        return nodes\n\n    def dst(node):\n        \"\"\"Return a list of nodes sorted in reverse order.\n        \n        :param node: Node to be sorted.\n        :return: List of nodes sorted in reverse order.\n        \"\"\"\n        nodes = sorted(node for node in range(nodes))\n        return nodes\n\n    def kde_order(node):",
+      "extracted_source": "def k ribbon_stage_layers(num_nodes, edges):\n    \"\"\"\n    Returns a list of nodes whose sorted indices are sorted in a graph.\n    \n    :param num_nodes: List of nodes sorted in reverse order.\n    :param edges: List of edges representing the graph.\n    :return: List of nodes sorted in reverse order.\n    :raises ValueError: If a cycle exists in the graph.\n    \"\"\"\n    def dst(node):\n        \"\"\"Return a list of nodes sorted in reverse order.\n        \n        :param node: Node to be sorted.\n        :return: List of nodes sorted in reverse order.\n        \"\"\"\n        nodes = sorted(node for node in range(nodes))\n        return nodes\n\n    def kde(node):\n        \"\"\"Return a list of nodes sorted in reverse order.\n        \n        :param node: Node to be sorted.\n        :return: List of nodes sorted in reverse order.\n        \"\"\"\n        nodes = sorted(node for node in range(nodes))\n        return nodes\n\n    def dst(node):\n        \"\"\"Return a list of nodes sorted in reverse order.\n        \n        :param node: Node to be sorted.\n        :return: List of nodes sorted in reverse order.\n        \"\"\"\n        nodes = sorted(node for node in range(nodes))\n        return nodes\n\n    def kde_order(node):",
+      "json_envelope_leak": false,
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.047,
+        "fuel_used": 267856772,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 12, in <module>\n  File \"<candidate>\", line 1\n    def k ribbon_stage_layers(num_nodes, edges):\n          ^^^^^^^^^^^^^^^^^^^\nSyntaxError: expected '('\n"
+      },
+      "passed": false
+    },
+    {
+      "id": "synth/balanced_delimiter_depth",
+      "family": "balanced_delimiter_depth",
+      "entry_point": "balanced_delimiter_depth",
+      "raw": "def balanced_delimiter_depth(text):\n    \"\"\"Returns the maximum nesting depth of the given text.\"\"\"\n    if not text:\n        return 0\n    elif not text:\n        return 1\n    else:\n        return max(0, len(text))",
+      "extracted_source": "def balanced_delimiter_depth(text):\n    \"\"\"Returns the maximum nesting depth of the given text.\"\"\"\n    if not text:\n        return 0\n    elif not text:\n        return 1\n    else:\n        return max(0, len(text))",
+      "json_envelope_leak": false,
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 268154572,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "passed": false
+    },
+    {
+      "id": "synth/spiral_matrix_walk",
+      "family": "spiral_matrix_walk",
+      "entry_point": "spiral_matrix_walk",
+      "raw": "def spiral_matrix_walk(matrix):\n    \"\"\"Return a list of lists, where each inner list is a row of the matrix.\n\n    If the matrix has no elements, return an empty list.\n    \"\"\"\n    if not matrix:\n        return []\n\n    # Initialize an empty list to store the matrix's elements\n    matrix = []\n    # Iterate through each row of the matrix\n    for i in range(len(matrix[0])):\n        # If the current element is zero, add it to the matrix\n        if i == 0:\n            matrix[i] = matrix[i - 1]\n        else:\n            # Otherwise, add the element at the top of the matrix and append it to the matrix\n            matrix[i] = matrix[i - 1] + matrix[i - 1]\n    # Return the list of matrix elements\n    return matrix",
+      "extracted_source": "def spiral_matrix_walk(matrix):\n    \"\"\"Return a list of lists, where each inner list is a row of the matrix.\n\n    If the matrix has no elements, return an empty list.\n    \"\"\"\n    if not matrix:\n        return []\n\n    # Initialize an empty list to store the matrix's elements\n    matrix = []\n    # Iterate through each row of the matrix\n    for i in range(len(matrix[0])):\n        # If the current element is zero, add it to the matrix\n        if i == 0:\n            matrix[i] = matrix[i - 1]\n        else:\n            # Otherwise, add the element at the top of the matrix and append it to the matrix\n            matrix[i] = matrix[i - 1] + matrix[i - 1]\n    # Return the list of matrix elements\n    return matrix",
+      "json_envelope_leak": false,
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 270387364,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 12, in spiral_matrix_walk\nIndexError: list index out of range\n"
+      },
+      "passed": false
+    },
+    {
+      "id": "synth/levenshtein_edit_steps",
+      "family": "levenshtein_edit_steps",
+      "entry_point": "levenshtein_edit_steps",
+      "raw": "def levenshtein_edit_steps(a, b):\n    \"\"\"\n    Returns the minimum Levenshtein edit distance (single-character insert, delete, or substitute)\n    between two strings a and b.\n\n    :param a: First string\n    :param b: Second string\n    :return: Minimum Levenshtein edit distance (single-character insert, delete, or substitute)\n    \"\"\"\n    # Create a list of strings to store the edit distance\n    edit_distance = []\n    \n    # Iterate over each character in a string\n    for char in a:\n        # If the character is a digit, append the character to the edit distance\n        edit_distance.append(char)\n    \n    # Return the edit distance between the two strings\n    return edit_distance",
+      "extracted_source": "def levenshtein_edit_steps(a, b):\n    \"\"\"\n    Returns the minimum Levenshtein edit distance (single-character insert, delete, or substitute)\n    between two strings a and b.\n\n    :param a: First string\n    :param b: Second string\n    :return: Minimum Levenshtein edit distance (single-character insert, delete, or substitute)\n    \"\"\"\n    # Create a list of strings to store the edit distance\n    edit_distance = []\n    \n    # Iterate over each character in a string\n    for char in a:\n        # If the character is a digit, append the character to the edit distance\n        edit_distance.append(char)\n    \n    # Return the edit distance between the two strings\n    return edit_distance",
+      "json_envelope_leak": false,
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 268580073,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "passed": false
+    },
+    {
+      "id": "synth/radix_lsb_sort",
+      "family": "radix_lsb_sort",
+      "entry_point": "radix_lsb_sort",
+      "raw": "def radix_lsb_sort(values):\n    l = len(values)\n    if l == 0:\n        return []\n    l = sorted(values)\n    return sorted(l)",
+      "extracted_source": "def radix_lsb_sort(values):\n    l = len(values)\n    if l == 0:\n        return []\n    l = sorted(values)\n    return sorted(l)",
+      "json_envelope_leak": false,
+      "execution": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.032,
+        "fuel_used": 274216545,
+        "output": "\n<completion-marker>\n"
+      },
+      "passed": true
+    },
+    {
+      "id": "synth/sliding_window_maximum",
+      "family": "sliding_window_maximum",
+      "entry_point": "sliding_window_maximum",
+      "raw": "def sliding_window_maximum(nums, k):\n    if not nums:\n        return 0\n\n    max_value = 0\n    for i in range(len(nums) - k + 1):\n        window_max = nums[i:i + k]\n        if window_max > max_value:\n            max_value = window_max\n            window_max = nums[i:i + k]\n\n    return max_value",
+      "extracted_source": "def sliding_window_maximum(nums, k):\n    if not nums:\n        return 0\n\n    max_value = 0\n    for i in range(len(nums) - k + 1):\n        window_max = nums[i:i + k]\n        if window_max > max_value:\n            max_value = window_max\n            window_max = nums[i:i + k]\n\n    return max_value",
+      "json_envelope_leak": false,
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 269625124,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 8, in sliding_window_maximum\nTypeError: '>' not supported between instances of 'list' and 'int'\n"
+      },
+      "passed": false
+    },
+    {
+      "id": "synth/cidr_prefix_contains",
+      "family": "cidr_prefix_contains",
+      "entry_point": "cidr_prefix_contains",
+      "raw": "def cidr_prefix_contains(ip, cidr):\n    \"\"\"Return True if ip falls inside the CIDR block, False otherwise.\"\"\"\n    if not ip.isdigit():\n        return False\n    if len(ip) != 32:\n        return False\n    for i in range(len(ip) - 32):\n        if not cidr.isdigit():\n            return False\n    return True\n\ndef is_ipv4(ip):\n    \"\"\"Return True if the given string is a valid IPv4 address.\"\"\"\n    if not ip.isdigit():\n        return False\n    return all(ip.startswith('0x') for ip in ip.split('.'))",
+      "extracted_source": "def cidr_prefix_contains(ip, cidr):\n    \"\"\"Return True if ip falls inside the CIDR block, False otherwise.\"\"\"\n    if not ip.isdigit():\n        return False\n    if len(ip) != 32:\n        return False\n    for i in range(len(ip) - 32):\n        if not cidr.isdigit():\n            return False\n    return True\n\ndef is_ipv4(ip):\n    \"\"\"Return True if the given string is a valid IPv4 address.\"\"\"\n    if not ip.isdigit():\n        return False\n    return all(ip.startswith('0x') for ip in ip.split('.'))",
+      "json_envelope_leak": false,
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 270383561,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "passed": false
+    },
+    {
+      "id": "synth/bsearch_leftmost_geq",
+      "family": "bsearch_leftmost_geq",
+      "entry_point": "bsearch_leftmost_geq",
+      "raw": "def bsearch_leftmost_geq(nums, target):\n    left, right = 0, len(nums) - 1\n    while left <= right:\n        mid = (left + right) // 2\n        if nums[mid] <= target:\n            if mid == 0 or nums[left + 1] <= target:\n                return mid\n            elif nums[left] <= nums[right]:\n                if nums[left + 1] <= target < nums[right]:\n                    right = nums[left + 1]\n                else:\n                    left = mid + 1\n            else:\n                right = mid - 1\n        return left + 1\n\n    return sorted(nums, key=bsearch_leftmost_geq)",
+      "extracted_source": "def bsearch_leftmost_geq(nums, target):\n    left, right = 0, len(nums) - 1\n    while left <= right:\n        mid = (left + right) // 2\n        if nums[mid] <= target:\n            if mid == 0 or nums[left + 1] <= target:\n                return mid\n            elif nums[left] <= nums[right]:\n                if nums[left + 1] <= target < nums[right]:\n                    right = nums[left + 1]\n                else:\n                    left = mid + 1\n            else:\n                right = mid - 1\n        return left + 1\n\n    return sorted(nums, key=bsearch_leftmost_geq)",
+      "json_envelope_leak": false,
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 271017721,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "passed": false
+    },
+    {
+      "id": "synth/base32_crockford_encode",
+      "family": "base32_crockford_encode",
+      "entry_point": "base32_crockford_encode",
+      "raw": "def base32_crockford_encode(n):\n    if n < 0:\n        raise ValueError(\"n must be non-negative.\")\n    if n == 0:\n        return '0'\n    if n == 1:\n        return '0'\n    if n == 2:\n        return '0'\n    if n == 3:\n        return '0'\n    if n == 4:\n        return '0'\n    if n == 5:\n        return '0'\n    if n == 6:\n        return '0'\n    if n == 7:\n        return '0'\n    if n == 8:\n        return '0'\n    if n == 9:\n        return '0'\n    if n == 10:\n        return '0'\n    if n == 11:\n        return '0'\n    if n == 12:\n        return '0'\n    if n == 13:\n        return '0'\n    if n == 13:\n        return '0'\n    if n == 14:\n        return '0'\n    if n == 15:\n        return '0'\n    if n == 16:\n        return '0'\n    if n == 17:\n        return '0'\n    if n == 18:\n        return '0'\n    if n == 19:\n        return '0'\n    if n =",
+      "extracted_source": "def base32_crockford_encode(n):\n    if n < 0:\n        raise ValueError(\"n must be non-negative.\")\n    if n == 0:\n        return '0'\n    if n == 1:\n        return '0'\n    if n == 2:\n        return '0'\n    if n == 3:\n        return '0'\n    if n == 4:\n        return '0'\n    if n == 5:\n        return '0'\n    if n == 6:\n        return '0'\n    if n == 7:\n        return '0'\n    if n == 8:\n        return '0'\n    if n == 9:\n        return '0'\n    if n == 10:\n        return '0'\n    if n == 11:\n        return '0'\n    if n == 12:\n        return '0'\n    if n == 13:\n        return '0'\n    if n == 13:\n        return '0'\n    if n == 14:\n        return '0'\n    if n == 15:\n        return '0'\n    if n == 16:\n        return '0'\n    if n == 17:\n        return '0'\n    if n == 18:\n        return '0'\n    if n == 19:\n        return '0'\n    if n =",
+      "json_envelope_leak": false,
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 276229565,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 12, in <module>\n  File \"<candidate>\", line 46\n    if n =\n         ^\nSyntaxError: invalid syntax\n"
+      },
+      "passed": false
+    },
+    {
+      "id": "synth/cron_field_values",
+      "family": "cron_field_values",
+      "entry_point": "cron_field_values",
+      "raw": "def cron_field_values(spec, low, high):\n    \"\"\"\n    Returns a sorted list of unique integers from low to high.\n    \n    :param spec: A string representing the cron field.\n    :param low: The lower bound of the range (inclusive).\n    :param high: The upper bound of the range (inclusive).\n    :return: A sorted list of unique integers.\n    \"\"\"\n    c = set(spec)\n    if c.lower() in '+-*/':\n        return sorted([int(c) for c in c.lower()])\n    else:\n        return sorted([c])",
+      "extracted_source": "def cron_field_values(spec, low, high):\n    \"\"\"\n    Returns a sorted list of unique integers from low to high.\n    \n    :param spec: A string representing the cron field.\n    :param low: The lower bound of the range (inclusive).\n    :param high: The upper bound of the range (inclusive).\n    :return: A sorted list of unique integers.\n    \"\"\"\n    c = set(spec)\n    if c.lower() in '+-*/':\n        return sorted([int(c) for c in c.lower()])\n    else:\n        return sorted([c])",
+      "json_envelope_leak": false,
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 269867890,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 11, in cron_field_values\nAttributeError: 'set' object has no attribute 'lower'\n"
+      },
+      "passed": false
+    },
+    {
+      "id": "synth/gray_code_sequence",
+      "family": "gray_code_sequence",
+      "entry_point": "gray_code_sequence",
+      "raw": "def gray_code_sequence(bits):\n    \"\"\"Return the list of 2**bits integers in standard bits-bit binary reflected    and return the list of 2**bits integers in standard-bit binary\n   -value of standard_bits.\n    \"\"\"\n    if not (0 <= bits <= 1):\n        raise ValueError(\"Input must be in the range [0, 1]\")\n    return [bits & 0xFF for bit in bits]",
+      "extracted_source": "def gray_code_sequence(bits):\n    \"\"\"Return the list of 2**bits integers in standard bits-bit binary reflected    and return the list of 2**bits integers in standard-bit binary\n   -value of standard_bits.\n    \"\"\"\n    if not (0 <= bits <= 1):\n        raise ValueError(\"Input must be in the range [0, 1]\")\n    return [bits & 0xFF for bit in bits]",
+      "json_envelope_leak": false,
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.032,
+        "fuel_used": 268703183,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 6, in gray_code_sequence\nValueError: Input must be in the range [0, 1]\n"
+      },
+      "passed": false
+    },
+    {
+      "id": "synth/dijkstra_unit_grid",
+      "family": "dijkstra_unit_grid",
+      "entry_point": "dijkstra_unit_grid",
+      "raw": "def dijkstra_unit_grid(grid):\n    n = len(grid)\n    dp = [[0 for _ in range(n + 1)] for _ in range(n + 1)]\n    for i in range(n + 1):\n        for j in range(n + 1):\n            dp[i][j] = min(dp[i - 1][j], dp[i][j - 1]) + 1\n\n    for i in range(n + 1):\n        for j in range(n + 1):\n            if grid[i][j] == 0:\n                return i\n\n    return -1",
+      "extracted_source": "def dijkstra_unit_grid(grid):\n    n = len(grid)\n    dp = [[0 for _ in range(n + 1)] for _ in range(n + 1)]\n    for i in range(n + 1):\n        for j in range(n + 1):\n            dp[i][j] = min(dp[i - 1][j], dp[i][j - 1]) + 1\n\n    for i in range(n + 1):\n        for j in range(n + 1):\n            if grid[i][j] == 0:\n                return i\n\n    return -1",
+      "json_envelope_leak": false,
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.032,
+        "fuel_used": 271483753,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "passed": false
+    },
+    {
+      "id": "synth/kmp_match_offsets",
+      "family": "kmp_match_offsets",
+      "entry_point": "kmp_match_offsets",
+      "raw": "def kmp_match_offsets(text, pattern):\n    \"\"\"\n    Returns all 0-based starting indices where non-empty pattern occurs in text.\n    \n    :param text: The string in which to search for the pattern.\n    :param pattern: The pattern to search for in the text.\n    :return: A list of indices where the pattern is found.\n    \"\"\"\n    if not pattern:\n        return []\n    indices = [i for i, char in enumerate(text) if char == pattern]\n    indices.sort()\n    return indices",
+      "extracted_source": "def kmp_match_offsets(text, pattern):\n    \"\"\"\n    Returns all 0-based starting indices where non-empty pattern occurs in text.\n    \n    :param text: The string in which to search for the pattern.\n    :param pattern: The pattern to search for in the text.\n    :return: A list of indices where the pattern is found.\n    \"\"\"\n    if not pattern:\n        return []\n    indices = [i for i, char in enumerate(text) if char == pattern]\n    indices.sort()\n    return indices",
+      "json_envelope_leak": false,
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.047,
+        "fuel_used": 268926109,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "passed": false
+    },
+    {
+      "id": "synth/sweep_max_concurrency",
+      "family": "sweep_max_concurrency",
+      "entry_point": "sweep_max_concurrency",
+      "raw": "def _max_concurrency(spans):\n    \"\"\"\n    Returns the maximum number of times a spanner is active.\n    \n    :param span: List of integers representing spanner's current span.\n    :return: Integer representing the maximum number of times spanner is active.\n    \"\"\"\n    if not span:\n        return 0\n    \n    max_span = 0\n    for i in range(len(spans)):\n        if span[i] >= span[i - 1]:\n            return i\n        \n        if span[i] <= span[i - 1]:\n            return span[i]\n        \n        if span[i] >= span[i - 1]:\n            return span[i]\n        \n        if span[i] <= span[i - 1]:\n            return span[i]\n        \n        if span[i] >= span[i - 1]:\n            return span[i]\n        \n        if span[i] <= span[i - 1]:\n            return span[i]\n        \n        if span[i] >= span[i - 1]:\n            return span[i]\n        \n        return max(0, span[0])\n    \n    return max(0, len(spans))",
+      "extracted_source": "def _max_concurrency(spans):\n    \"\"\"\n    Returns the maximum number of times a spanner is active.\n    \n    :param span: List of integers representing spanner's current span.\n    :return: Integer representing the maximum number of times spanner is active.\n    \"\"\"\n    if not span:\n        return 0\n    \n    max_span = 0\n    for i in range(len(spans)):\n        if span[i] >= span[i - 1]:\n            return i\n        \n        if span[i] <= span[i - 1]:\n            return span[i]\n        \n        if span[i] >= span[i - 1]:\n            return span[i]\n        \n        if span[i] <= span[i - 1]:\n            return span[i]\n        \n        if span[i] >= span[i - 1]:\n            return span[i]\n        \n        if span[i] <= span[i - 1]:\n            return span[i]\n        \n        if span[i] >= span[i - 1]:\n            return span[i]\n        \n        return max(0, span[0])\n    \n    return max(0, len(spans))",
+      "json_envelope_leak": false,
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.046,
+        "fuel_used": 272508468,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nNameError: name 'sweep_max_concurrency' is not defined. Did you mean: '_max_concurrency'?\n"
+      },
+      "passed": false
+    },
+    {
+      "id": "synth/roman_to_decimal",
+      "family": "roman_to_decimal",
+      "entry_point": "roman_to_decimal",
+      "raw": "def roman_to_decimal(text):\n    \"\"\"Convert a Roman numeral string to its decimal integer value.\"\"\"\n    if not text:\n        return 0\n    \n    # Convert all characters to lowercase\n    roman_numerals = [\n        'I', 'V', 'X', 'L', 'C', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', '",
+      "extracted_source": "def roman_to_decimal(text):\n    \"\"\"Convert a Roman numeral string to its decimal integer value.\"\"\"\n    if not text:\n        return 0\n    \n    # Convert all characters to lowercase\n    roman_numerals = [\n        'I', 'V', 'X', 'L', 'C', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', '",
+      "json_envelope_leak": false,
+      "execution": {
+        "status": "output_limit",
+        "passed": false,
+        "detail": "stdout_stderr_limit",
+        "seconds": 0.031,
+        "fuel_used": 276820737,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 12, in <module>\n  File \"<candidate>\", line 8\n    'I', 'V', 'X', 'L', 'C', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', 'D', 'M', '\n                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         "
+      },
+      "passed": false
+    }
+  ]
+}

@@ -1,0 +1,87 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "wksp-cfg-14",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "r12-cfg-v1",
+      "tag": "synthetic_project_settings",
+      "facts": [
+        {
+          "id": "journal_weight",
+          "question": "What is the configured journal weight?",
+          "pointer": [
+            "journal_weight"
+          ]
+        },
+        {
+          "id": "ingress_quota",
+          "question": "What is the configured ingress quota?",
+          "pointer": [
+            "ingress_quota"
+          ]
+        },
+        {
+          "id": "monitor_interval",
+          "question": "What is the configured monitor interval?",
+          "pointer": [
+            "monitor_interval"
+          ]
+        },
+        {
+          "id": "store_delay",
+          "question": "What is the configured store delay?",
+          "pointer": [
+            "store_delay"
+          ]
+        },
+        {
+          "id": "circuit_budget",
+          "question": "What is the configured circuit budget?",
+          "pointer": [
+            "circuit_budget"
+          ]
+        },
+        {
+          "id": "manifest_cutoff",
+          "question": "What is the configured manifest cutoff?",
+          "pointer": [
+            "manifest_cutoff"
+          ]
+        },
+        {
+          "id": "replica_horizon",
+          "question": "What is the configured replica horizon?",
+          "pointer": [
+            "replica_horizon"
+          ]
+        },
+        {
+          "id": "vault_interval",
+          "question": "What is the configured vault interval?",
+          "pointer": [
+            "vault_interval"
+          ]
+        },
+        {
+          "id": "ingress_safety_cap",
+          "question": "What is the configured ingress safety_cap?",
+          "pointer": [
+            "ingress_safety_cap"
+          ]
+        },
+        {
+          "id": "ingress_max_items",
+          "question": "What is the configured ingress max_items?",
+          "pointer": [
+            "ingress_max_items"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

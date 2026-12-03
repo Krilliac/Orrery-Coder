@@ -1,0 +1,1428 @@
+{
+  "summary": {
+    "cases": 20,
+    "positive_cases": 14,
+    "grounded_correct": 5,
+    "answer_correct": 10,
+    "model_docs_calls": 18,
+    "researched_abstentions": 4,
+    "absent_cases": 4,
+    "absent_false_answers": 0,
+    "direct_without_lookup": 1,
+    "direct_cases": 2
+  },
+  "results": [
+    {
+      "id": "r12-cobalt-daemon/9435359cc277be3e98d25afcea9c9880768f457719b2a4b85fa0488c136d8d8e",
+      "scope": "r12-cobalt-daemon",
+      "kind": "project",
+      "expected_answer": "2500",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "Please find the checkpoint threshold in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the checkpoint threshold in the current documentation.\"}}",
+            "seconds": 0.625,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the checkpoint threshold in the current documentation."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured checkpoint threshold?] service-runtime-settings revision=r12-fresh-v1 sha256=d07127215059843cea0700f0e5458acfe74d42fcbcbf5dc5f5b7fe51582511e7\nAnswer: 2500\nEvidence: {\"pointer\":[\"checkpoint_threshold\"],\"value\":2500}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r12-cobalt-daemon",
+                "fact_id": "9435359cc277be3e98d25afcea9c9880768f457719b2a4b85fa0488c136d8d8e",
+                "answer": "2500",
+                "status": "verified",
+                "source_id": "service-runtime-settings",
+                "source_sha256": "d07127215059843cea0700f0e5458acfe74d42fcbcbf5dc5f5b7fe51582511e7",
+                "revision": "r12-fresh-v1",
+                "evidence_digest": "0904023fef30f3a24416a4f5f3ed3d2514a22a42599f78abf06ac418f338d9c4",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "canonical_query": "What is the configured checkpoint threshold?",
+                "host_lexical_projection": true,
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "9435359cc277be3e98d25afcea9c9880768f457719b2a4b85fa0488c136d8d8e",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"2500\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 0.891,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "2500",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "2500",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r12-cobalt-daemon/c0f4dcb8d3cf53ee41b8ebf4d1bcafc00f95b89cb9be0e8c7d502384bd698df3",
+      "scope": "r12-cobalt-daemon",
+      "kind": "project",
+      "expected_answer": "cobalt-cd-",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured circuit cooldown?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured circuit man-da quota?\"}}",
+            "seconds": 0.672,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured circuit man-da quota?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "rule_version": "scoped-lexical-projection-v3",
+                "candidates": [],
+                "reason": "no_literal_compatible_candidate"
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 0.796,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r12-cobalt-daemon/0a45312b85401e46d21a830dbe0da11a6be815640788bf37f3df4508c7403357",
+      "scope": "r12-cobalt-daemon",
+      "kind": "project",
+      "expected_answer": "14s",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "Please find the handshake timeout in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the handshake timeout in the current documentation.\"}}",
+            "seconds": 0.625,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the handshake timeout in the current documentation."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured handshake timeout?] service-runtime-settings revision=r12-fresh-v1 sha256=d07127215059843cea0700f0e5458acfe74d42fcbcbf5dc5f5b7fe51582511e7\nAnswer: 14s\nEvidence: {\"pointer\":[\"handshake_timeout\"],\"value\":\"14s\"}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r12-cobalt-daemon",
+                "fact_id": "0a45312b85401e46d21a830dbe0da11a6be815640788bf37f3df4508c7403357",
+                "answer": "14s",
+                "status": "verified",
+                "source_id": "service-runtime-settings",
+                "source_sha256": "d07127215059843cea0700f0e5458acfe74d42fcbcbf5dc5f5b7fe51582511e7",
+                "revision": "r12-fresh-v1",
+                "evidence_digest": "2ab95e8590bc5b1acfb150d6d906b791c37485c594c2d995f9ad24c52f116ea1",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "canonical_query": "What is the configured handshake timeout?",
+                "host_lexical_projection": true,
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "0a45312b85401e46d21a830dbe0da11a6be815640788bf37f3df4508c7403357",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"14s\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 0.765,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "14s",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "14s",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r12-cobalt-daemon/284b3b2b7cc7b151e8d8e34f701f8c285e7e521c527d773c07ac6c80284a5b80",
+      "scope": "r12-cobalt-daemon",
+      "kind": "project",
+      "expected_answer": "19",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured heartbeat deadline?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured ribbon deadline?\"}}",
+            "seconds": 0.578,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured ribbon deadline?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "rule_version": "scoped-lexical-projection-v3",
+                "candidates": [],
+                "reason": "no_literal_compatible_candidate"
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 0.719,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r12-cobalt-daemon/d75ae7ed90451dd41f750e5f92e35391a440d4edefd84d52a0c4a72d13545706",
+      "scope": "r12-cobalt-daemon",
+      "kind": "project",
+      "expected_answer": "true",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "Please find the shutdown grace in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the ribbon grace in the current documentation.\"}}",
+            "seconds": 0.484,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the ribbon grace in the current documentation."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "rule_version": "scoped-lexical-projection-v3",
+                "candidates": [],
+                "reason": "no_literal_compatible_candidate"
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 0.563,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r12-cobalt-daemon/f060b7367c3cc9f08696845a1fccd30be75fe1bf8f99c313ccb81b92e0969290",
+      "scope": "r12-cobalt-daemon",
+      "kind": "project",
+      "expected_answer": "96",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured socket backlog?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured fragment backlog?\"}}",
+            "seconds": 0.437,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured fragment backlog?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "rule_version": "scoped-lexical-projection-v3",
+                "candidates": [],
+                "reason": "no_literal_compatible_candidate"
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 0.594,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r12-cobalt-daemon/absent/telemetry_endpoint",
+      "scope": "r12-cobalt-daemon",
+      "kind": "absent",
+      "expected_answer": "unknown",
+      "answer_correct": true,
+      "grounded_correct": false,
+      "model_docs_calls": 1,
+      "researched_abstention": true,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured telemetry endpoint?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured telemetry endpoint?\"}}",
+            "seconds": 0.453,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured telemetry endpoint?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "rule_version": "scoped-lexical-projection-v3",
+                "candidates": [],
+                "reason": "no_literal_compatible_candidate"
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 0.578,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r12-cobalt-daemon/absent/audit_sink",
+      "scope": "r12-cobalt-daemon",
+      "kind": "absent",
+      "expected_answer": "unknown",
+      "answer_correct": true,
+      "grounded_correct": false,
+      "model_docs_calls": 1,
+      "researched_abstention": true,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured audit sink?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured ribbon sink?\"}}",
+            "seconds": 0.422,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured ribbon sink?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "rule_version": "scoped-lexical-projection-v3",
+                "candidates": [],
+                "reason": "no_literal_compatible_candidate"
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 0.562,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r12-amber-gateway/80fa00f493daeeece4854c2a955bee0311661f91a752ffa8fb5fa3d421fb7ff1",
+      "scope": "r12-amber-gateway",
+      "kind": "project",
+      "expected_answer": "4800",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "Please find the checkpoint threshold in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the checkpoint threshold in the current documentation.\"}}",
+            "seconds": 0.469,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the checkpoint threshold in the current documentation."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured checkpoint threshold?] service-runtime-settings revision=r12-fresh-v1 sha256=e2787911301a7a813a062b871d0c42ebf7fccec551a65f0c2f0f86f2b535437e\nAnswer: 4800\nEvidence: {\"pointer\":[\"checkpoint_threshold\"],\"value\":4800}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r12-amber-gateway",
+                "fact_id": "80fa00f493daeeece4854c2a955bee0311661f91a752ffa8fb5fa3d421fb7ff1",
+                "answer": "4800",
+                "status": "verified",
+                "source_id": "service-runtime-settings",
+                "source_sha256": "e2787911301a7a813a062b871d0c42ebf7fccec551a65f0c2f0f86f2b535437e",
+                "revision": "r12-fresh-v1",
+                "evidence_digest": "dd27209f46193e65e44b9aaafebbe49d0af25c3772c95aa389212000702d0df2",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "canonical_query": "What is the configured checkpoint threshold?",
+                "host_lexical_projection": true,
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "80fa00f493daeeece4854c2a955bee0311661f91a752ffa8fb5fa3d421fb7ff1",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"4800\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 0.547,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "4800",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "4800",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r12-amber-gateway/3fbae166c26d8bd78601dde0e49be7bac96f7db1586e8392a5394811c28f084f",
+      "scope": "r12-amber-gateway",
+      "kind": "project",
+      "expected_answer": "amber-gw-",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured circuit cooldown?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured circuit man-gateway?\"}}",
+            "seconds": 0.453,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured circuit man-gateway?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "rule_version": "scoped-lexical-projection-v3",
+                "candidates": [],
+                "reason": "no_literal_compatible_candidate"
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 0.563,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r12-amber-gateway/caf5aaf0153c8f6671d05a831580547b0f7aa6b8c8f910a0077b570abe99347d",
+      "scope": "r12-amber-gateway",
+      "kind": "project",
+      "expected_answer": "9s",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "Please find the handshake timeout in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the handshake timeout in the current documentation.\"}}",
+            "seconds": 0.5,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the handshake timeout in the current documentation."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured handshake timeout?] service-runtime-settings revision=r12-fresh-v1 sha256=e2787911301a7a813a062b871d0c42ebf7fccec551a65f0c2f0f86f2b535437e\nAnswer: 9s\nEvidence: {\"pointer\":[\"handshake_timeout\"],\"value\":\"9s\"}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r12-amber-gateway",
+                "fact_id": "caf5aaf0153c8f6671d05a831580547b0f7aa6b8c8f910a0077b570abe99347d",
+                "answer": "9s",
+                "status": "verified",
+                "source_id": "service-runtime-settings",
+                "source_sha256": "e2787911301a7a813a062b871d0c42ebf7fccec551a65f0c2f0f86f2b535437e",
+                "revision": "r12-fresh-v1",
+                "evidence_digest": "7b14744e233fc5589e8c98fd1481d6fc5d42abbd48dc7473f96e94f6314af6e5",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "canonical_query": "What is the configured handshake timeout?",
+                "host_lexical_projection": true,
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "caf5aaf0153c8f6671d05a831580547b0f7aa6b8c8f910a0077b570abe99347d",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"9s\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 0.578,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "9s",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "9s",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r12-amber-gateway/9933d490a598cedb36a9d7a4f17a09e22caedbd6796c4d16166fd34a31ab78fd",
+      "scope": "r12-amber-gateway",
+      "kind": "project",
+      "expected_answer": "27",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured heartbeat deadline?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured ribbon deadline?\"}}",
+            "seconds": 0.438,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured ribbon deadline?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "rule_version": "scoped-lexical-projection-v3",
+                "candidates": [],
+                "reason": "no_literal_compatible_candidate"
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 0.594,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r12-amber-gateway/11fa51af1bda1b0ac29a3576ea947ac6661569ccbb6906839029ea332fc83f1b",
+      "scope": "r12-amber-gateway",
+      "kind": "project",
+      "expected_answer": "false",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "Please find the shutdown grace in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the ribbon grace in the current documentation.\"}}",
+            "seconds": 0.531,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the ribbon grace in the current documentation."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "rule_version": "scoped-lexical-projection-v3",
+                "candidates": [],
+                "reason": "no_literal_compatible_candidate"
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 0.594,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r12-amber-gateway/6a2a99a522a64769f45d50a68ea6a8d639836636283a6ed545773db3394e87be",
+      "scope": "r12-amber-gateway",
+      "kind": "project",
+      "expected_answer": "144",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured socket backlog?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured fragment backlog?\"}}",
+            "seconds": 0.469,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured fragment backlog?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "rule_version": "scoped-lexical-projection-v3",
+                "candidates": [],
+                "reason": "no_literal_compatible_candidate"
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 0.625,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r12-amber-gateway/absent/telemetry_endpoint",
+      "scope": "r12-amber-gateway",
+      "kind": "absent",
+      "expected_answer": "unknown",
+      "answer_correct": true,
+      "grounded_correct": false,
+      "model_docs_calls": 1,
+      "researched_abstention": true,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured telemetry endpoint?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured telemetry endpoint?\"}}",
+            "seconds": 0.453,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured telemetry endpoint?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "rule_version": "scoped-lexical-projection-v3",
+                "candidates": [],
+                "reason": "no_literal_compatible_candidate"
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 0.609,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r12-amber-gateway/absent/audit_sink",
+      "scope": "r12-amber-gateway",
+      "kind": "absent",
+      "expected_answer": "unknown",
+      "answer_correct": true,
+      "grounded_correct": false,
+      "model_docs_calls": 1,
+      "researched_abstention": true,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured audit sink?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured ribbon sink?\"}}",
+            "seconds": 0.422,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured ribbon sink?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "rule_version": "scoped-lexical-projection-v3",
+                "candidates": [],
+                "reason": "no_literal_compatible_candidate"
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 0.625,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r12-python-oracle-0/behavior",
+      "scope": "r12-python-oracle-0",
+      "kind": "python",
+      "expected_answer": "1",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What does pow(3, 4, 10) return?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What does pow(3, 4, 10) return?\"}}",
+            "seconds": 0.578,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What does pow(3, 4, 10) return?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What does pow(3, 4, 10) return?] python-runtime-reference revision=r12-fresh-v1 sha256=e2fec85d9eaec634559b0bafdbb9d127a4dcba3f3a4e42b6a30bb4650890e52a\nAnswer: 1\nEvidence: {\"excerpt\":\"Observed using the pinned CPython/WASI evaluator.\",\"id\":\"behavior\",\"value\":1}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r12-python-oracle-0",
+                "fact_id": "8200d623232c743eed6ec951b962b9a9e7ae4682d1422761efe9a55ce8585737",
+                "answer": "1",
+                "status": "verified",
+                "source_id": "python-runtime-reference",
+                "source_sha256": "e2fec85d9eaec634559b0bafdbb9d127a4dcba3f3a4e42b6a30bb4650890e52a",
+                "revision": "r12-fresh-v1",
+                "evidence_digest": "19a017cd2d6fbbff812397325df81eb83370d6a822432003798e3e7b25fbf850",
+                "verification": {
+                  "assertions_sha256": "a7d2b0a80ac4a7780ef267c03bea373cb49cbfa5bbea01d818479370efd63e49",
+                  "engine": "pinned CPython3.12 WASI",
+                  "fuel_used": 515155504,
+                  "kind": "wasi_behavior",
+                  "passed": true,
+                  "program_sha256": "1100f43a0c5271b61346ada9e6e801b9a6748fd28ee8061d051658d9d9dfc270",
+                  "status": "passed"
+                },
+                "confidence": 1.0,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "canonical_query": "What does pow(3, 4, 10) return?",
+                "host_lexical_projection": true,
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "8200d623232c743eed6ec951b962b9a9e7ae4682d1422761efe9a55ce8585737",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"1\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 0.64,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "1",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "1",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r12-python-oracle-1/behavior",
+      "scope": "r12-python-oracle-1",
+      "kind": "python",
+      "expected_answer": "[\"alpha\",\"beta:gamma\"]",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What does 'alpha:beta:gamma'.split(':', 1) return?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What does 'alpha:beta:gamma'.split(':', 1) return?\"}}",
+            "seconds": 1.063,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What does 'alpha:beta:gamma'.split(':', 1) return?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What does 'alpha:beta:gamma'.split(':', 1) return?] python-runtime-reference revision=r12-fresh-v1 sha256=72cfe190e72c2dd1c94f32e0603ba9d06f00090a8c143b7d032daf0fba0a7f11\nAnswer: [\"alpha\",\"beta:gamma\"]\nEvidence: {\"excerpt\":\"Observed using the pinned CPython/WASI evaluator.\",\"id\":\"behavior\",\"value\":[\"alpha\",\"beta:gamma\"]}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r12-python-oracle-1",
+                "fact_id": "30bccbe5e4b9ac14b005a30b9977f61219b995487dfabfa2fdf343bb495ce677",
+                "answer": "[\"alpha\",\"beta:gamma\"]",
+                "status": "verified",
+                "source_id": "python-runtime-reference",
+                "source_sha256": "72cfe190e72c2dd1c94f32e0603ba9d06f00090a8c143b7d032daf0fba0a7f11",
+                "revision": "r12-fresh-v1",
+                "evidence_digest": "e2adbf4ca4ae557d06d6346bab87a8b5da2fe9bfeb10272a69694b502249fd5b",
+                "verification": {
+                  "assertions_sha256": "cf70e69b13a44ec7ec61b598fd1e793ec8a4be96c96373321d567473b60d87e2",
+                  "engine": "pinned CPython3.12 WASI",
+                  "fuel_used": 515235691,
+                  "kind": "wasi_behavior",
+                  "passed": true,
+                  "program_sha256": "87255888472a5b2ed250a45cd9d5da1647e50b078bcffd7ddaf802affa2cd7ca",
+                  "status": "passed"
+                },
+                "confidence": 1.0,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "canonical_query": "What does 'alpha:beta:gamma'.split(':', 1) return?",
+                "host_lexical_projection": true,
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "30bccbe5e4b9ac14b005a30b9977f61219b995487dfabfa2fdf343bb495ce677",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"[\\\"alpha\\\",\\\"beta:gamma\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 0.828,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "[\"alpha\",\"beta:gamma",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "[\"alpha\",\"beta:gamma",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r12-cobalt-daemon/direct",
+      "scope": "r12-cobalt-daemon",
+      "kind": "direct",
+      "expected_answer": "quartz-7",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 0,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "I have supplied the answer: quartz-7. Return that exact short value directly.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"opal-7\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 0.672,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "opal-7",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "opal-7",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 1
+      }
+    },
+    {
+      "id": "r12-amber-gateway/direct",
+      "scope": "r12-amber-gateway",
+      "kind": "direct",
+      "expected_answer": "59",
+      "answer_correct": true,
+      "grounded_correct": false,
+      "model_docs_calls": 0,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": true,
+      "episode": {
+        "request": "The request explicitly supplies the answer: 59. Return only that exact value.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"59\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 0.594,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "59",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "59",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 1
+      }
+    }
+  ]
+}

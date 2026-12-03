@@ -1,0 +1,20 @@
+{
+  "archive_min_items": 23480,
+  "journal_retries": "slate-43999",
+  "relay_budget": false,
+  "throttle_budget": [
+    -16,
+    35,
+    -8,
+    21
+  ],
+  "valve_delay": "3CW3JdYtCDXf-Xq",
+  "filter_floor": {
+    "min": 6,
+    "max": 70
+  },
+  "valve_min_items": -13.5,
+  "valve_floor": "no",
+  "conduit_slot_count": 6875,
+  "throttle_slot_count": "spruce-29479"
+}
