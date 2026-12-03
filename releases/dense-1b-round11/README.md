@@ -18,26 +18,20 @@ The F16 GGUF loaded and generated four tokens in the pinned CPU runtime. Live So
 | F16 GGUF | 2,121,659,136 | `7b8085fc3566db15dbd90e708cd8a1c569b714fcee6d78d846a0df55447bb498` |
 | Windows kit | 2,141,334,787 | `b7a3a8f70c178f03ccbfcdf0807231dee798b7f5d1fbec014375fc26f41e673d` |
 
-[Private GitHub release](https://github.com/Krilliac/Orrery-Coder/releases/tag/dense-1b-round11)
+## Restore from the local model archive
 
-## Download a model
+Round eleven's GitHub release was skipped. This branch contains the implementation, training and export scripts, evaluation records, and checksums. The trained weights and the complete archive remain on the training workstation. To run the same trained model on another machine, copy the F16 GGUF or Windows kit, or transfer the archive parts and restore them using Python 3.12 or newer.
 
-Use Python 3.12 or newer and a GitHub CLI login with read access to the private repository. From the checkout, run one of the following commands. The helper downloads the parts needed for that choice, verifies their SHA256 digests, and restores the original files under `restored`.
+With the transferred parts in a directory named `parts`, run the following from the repository root. Set `$set` to `final-kit`, `final-gguf`, or `selected-native` for the Windows kit, standalone export, or native training checkpoint respectively.
 
 ```powershell
-# Ready-to-run Windows kit
-python releases/dense-1b-round11/fetch.py --set final-kit --out restored
-
-# Standalone F16 GGUF
-python releases/dense-1b-round11/fetch.py --set final-gguf --out restored
-
-# Native checkpoint and training configuration
-python releases/dense-1b-round11/fetch.py --set selected-native --out restored
+$set = 'final-kit'
+python releases/dense-1b-round11/restore.py --manifest releases/dense-1b-round11/artifacts.json --parts ./parts --set $set --out ./restored
 ```
 
-Use `--list` to see all available checkpoints and experiments. Use `--all --out restored` to recover the whole archive, including the original 538M base from its earlier private release. Each operation reuses verified downloads in `orrery-download-cache`. Add `--verify-only` to reconstruct and check each file without keeping the restored model. The [artifact manifest](artifacts.json) records the original paths, byte lengths, and SHA256 digests.
+The restore utility checks each part and each reconstructed file against the [artifact manifest](artifacts.json). Add `--verify-only` to check reconstruction without keeping the output. Replaying training requires the starting weights and training inputs. The source manifest identifies provider inputs that must be obtained separately. A clean-machine replay producing identical weights remains unverified.
 
-The archive covers 356 artifact paths in 20 sets, totaling 41,183,247,433 original bytes. They include six distinct 1B checkpoints, an earlier 538M base, adapters, optimizer states, the Node1 weight update, GGUF exports, Windows kits, and evaluation data. The private release stores 23,449,104,044 bytes in 417 shared parts. Some sets also read the previously published 538M base. The [restoration audit](FINAL-CATALOG-AUDIT.json) records which objects are required to reconstruct the final catalog.
+The archive covers 356 artifact paths in 20 sets, totaling 41,183,247,433 original bytes. They include six distinct 1B checkpoints, an earlier 538M base, adapters, optimizer states, the Node1 weight update, GGUF exports, Windows kits, and evaluation data. The local archive stores 23,449,104,044 bytes in 417 shared parts. Some sets also read the previously published 538M base. The [restoration audit](FINAL-CATALOG-AUDIT.json) records which objects are required to reconstruct the final catalog.
 
 ## Repository layout
 
