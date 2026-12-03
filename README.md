@@ -1,5 +1,7 @@
 # Orrery Coder
 
+The [dense 1B round-eleven report](releases/dense-1b-round11/README.md) identifies the 1,009,856,512-parameter experimental checkpoint, its Windows kit and its held-out coding results.
+
 Small, experimental native PyTorch coding checkpoints, published for reproducible
 inference and further research. They generate code and structured tool actions,
 but their measured coding and autonomous-debugging success is limited.

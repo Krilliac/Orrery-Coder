@@ -1,0 +1,21 @@
+# Orrery dense 1B, round 11
+
+This experimental checkpoint has **1,009,856,512 dense parameters**. It was widened from the 538M model and selected after full-parameter training. Its native checkpoint is round eleven's `full-training/step-1536`. The Windows kit includes the F16 GGUF and a scoped project-memory snapshot.
+
+| Strict model check | Historical regression | Independent fresh test |
+| --- | ---: | ---: |
+| Correct answer after the model's source lookup | 14/14 | 13/14 |
+| Missing fact investigated and reported unknown | 4/4 | 4/4 |
+| Bug fixed by one model-generated edit | 1/4 | 0/4 |
+| Working code preserved and marked complete | 4/4 | 4/4 |
+
+The RTX 5070 Ti trained the selected full-weight checkpoint for 1,536 logical updates. A WASI test-worker timeout required replay from a saved optimizer and RNG state. Node1's RX 9060 XT trained the initial feed-forward update and completed a separate 256-step full-weight run. A subsequent 80/20 average tied the workstation checkpoint on the development checks.
+
+The F16 GGUF loaded and generated four tokens in the pinned CPU runtime. Live Sonder HTTP generation and full numerical parity were unverified at the end of this training round. The kit contained 81 verified payload files.
+
+| Artifact | Bytes | SHA256 |
+| --- | ---: | --- |
+| F16 GGUF | 2,121,659,136 | `7b8085fc3566db15dbd90e708cd8a1c569b714fcee6d78d846a0df55447bb498` |
+| Windows kit | 2,141,334,787 | `b7a3a8f70c178f03ccbfcdf0807231dee798b7f5d1fbec014375fc26f41e673d` |
+
+[Private GitHub release](https://github.com/Krilliac/Orrery-Coder/releases/tag/dense-1b-round11)
