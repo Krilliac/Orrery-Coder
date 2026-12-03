@@ -1,0 +1,60 @@
+{
+  "schema": "orrery-zero-cloud-preflight-receipt-v1",
+  "timestamp_utc": "2026-12-03T18:08:45.963842+00:00",
+  "preset": "zero-core-smoke-60m",
+  "device": "cuda",
+  "passed": true,
+  "checks": {
+    "init_ce": {
+      "ok": true,
+      "measured": 10.4677,
+      "expected_ln_v": 10.3972,
+      "abs_diff": 0.0705
+    },
+    "single_batch_overfit": {
+      "ok": true,
+      "steps_taken": 14,
+      "initial_ce": 10.4638,
+      "final_ce": 0.049388
+    },
+    "optimizer_group_grads": {
+      "ok": true,
+      "groups": [
+        {
+          "group_index": 0,
+          "kind": "muon",
+          "param_count": 56,
+          "grad_norm": 25.472651,
+          "nonzero_tensors": 56,
+          "nonfinite_tensors": 0,
+          "ok": true
+        },
+        {
+          "group_index": 1,
+          "kind": "adamw",
+          "param_count": 34,
+          "grad_norm": 4.804819,
+          "nonzero_tensors": 34,
+          "nonfinite_tensors": 0,
+          "ok": true
+        }
+      ]
+    },
+    "resume_equivalence": {
+      "ok": true,
+      "max_step_loss_diff": 0.0,
+      "threshold": 1e-05
+    },
+    "throughput": {
+      "ok": true,
+      "tokens_per_sec": 240.1,
+      "device": "NVIDIA GeForce RTX 5070 Ti"
+    },
+    "heldout_eval": {
+      "ok": true,
+      "val_loss": 10.1392,
+      "val_ppl": 25315.53,
+      "template_overlap_hits": 0
+    }
+  }
+}

@@ -476,6 +476,90 @@ class OrreryConfig(PretrainedConfig):
             **kwargs,
         )
 
+    @classmethod
+    def minimal_pretrain_core(
+        cls,
+        *,
+        vocab_size: int = 32768,
+        hidden_size: int = 512,
+        intermediate_size: int = 1408,
+        num_trunk_layers: int = 8,
+        num_attention_heads: int = 8,
+        num_key_value_heads: int = 2,
+        head_dim: int | None = None,
+        trunk_layer_types: list[str] | None = None,
+        deltanet_heads: int | None = None,
+        deltanet_head_dim: int = 64,
+        deltanet_conv_kernel: int = 4,
+        deltanet_chunk_size: int = 64,
+        deltanet_decay_mode: str = "mamba2",
+        max_position_embeddings: int = 2048,
+        rope_theta: float = 10000.0,
+        chunked_ce_size: int = 1024,
+        tie_word_embeddings: bool = True,
+        **kwargs,
+    ) -> "OrreryConfig":
+        """Frozen minimal core config for pretraining (A2: dense GQA default, all add-ons/aux off)."""
+        layers = list(trunk_layer_types) if trunk_layer_types is not None else ["gqa"] * int(num_trunk_layers)
+        if len(layers) != int(num_trunk_layers):
+            raise ValueError(
+                f"Expected len(trunk_layer_types) == num_trunk_layers ({num_trunk_layers}), got {len(layers)}"
+            )
+        base_kwargs = dict(
+            vocab_size=int(vocab_size),
+            hidden_size=int(hidden_size),
+            intermediate_size=int(intermediate_size),
+            num_prelude_layers=0,
+            num_trunk_layers=int(num_trunk_layers),
+            num_coda_layers=0,
+            num_recursions=1,
+            max_recursions=1,
+            num_attention_heads=int(num_attention_heads),
+            num_key_value_heads=int(num_key_value_heads),
+            head_dim=head_dim,
+            deltanet_heads=int(num_attention_heads if deltanet_heads is None else deltanet_heads),
+            deltanet_head_dim=int(deltanet_head_dim),
+            deltanet_conv_kernel=int(deltanet_conv_kernel),
+            deltanet_chunk_size=int(deltanet_chunk_size),
+            deltanet_decay_mode=str(deltanet_decay_mode),
+            trunk_layer_types=layers,
+            loop_lora_rank=0,
+            use_loop_cond=False,
+            use_prelude_injection=False,
+            use_mor_gating=False,
+            use_engram=False,
+            num_experts=1,
+            num_experts_per_tok=1,
+            shared_expert_intermediate_size=None,
+            router_aux_loss_coef=0.0,
+            max_position_embeddings=int(max_position_embeddings),
+            rope_theta=float(rope_theta),
+            logit_softcap=0.0,
+            use_chunked_ce=True,
+            chunked_ce_size=int(chunked_ce_size),
+            mtp_steps=0,
+            use_value_residual=False,
+            attn_output_gate=False,
+            kv_short_conv=0,
+            embed_norm=False,
+            use_adaptive_loop=False,
+            adaptive_loop_range=None,
+            adaptive_max_passes=0,
+            use_delta_head=False,
+            delta_rank=0,
+            delta_suppress_context_repeats=False,
+            use_pkm_memory=False,
+            use_mental_compiler=False,
+            use_span_delta=False,
+            use_boundary_deliberation=False,
+            deliberation_max_steps=0,
+            use_line_critic=False,
+            use_key_ridge_vault=False,
+            tie_word_embeddings=bool(tie_word_embeddings),
+        )
+        base_kwargs.update(kwargs)
+        return cls(**base_kwargs)
+
     def effective_depth(self, num_recursions: int | None = None) -> int:
         r = self.num_recursions if num_recursions is None else num_recursions
         return self.num_prelude_layers + self.num_trunk_layers * r + self.num_coda_layers

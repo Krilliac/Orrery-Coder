@@ -79,17 +79,46 @@ def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def compact_v2(code: str, max_chars: int = 2600, *, allow_try_raise: bool = True) -> str | None:
-    """Normalize a standalone pure-Python module for bounded WASI execution and context length."""
+def compact_v2(
+    code: str,
+    max_chars: int = 8000,
+    *,
+    max_funcs: int = 16,
+    max_ast_nodes: int = 1800,
+    allow_try_raise: bool = True,
+) -> str | None:
+    """Validate a standalone pure-Python module while strictly preserving original formatting and comments.
+
+    Unlike legacy compactors, this NEVER runs ``ast.unparse(tree)`` on the module,
+    preserving original indentation, comments, docstrings, and type hints verbatim,
+    and supports larger multi-function modules (``1..16`` top-level functions).
+    """
+    if not isinstance(code, str) or not code.strip():
+        return None
+    normalized = code.replace("\r\n", "\n")
+    if not normalized.endswith("\n"):
+        normalized += "\n"
+    if len(normalized) > max_chars:
+        return None
+
     try:
-        tree = ast.parse(code)
+        tree = ast.parse(normalized)
     except (SyntaxError, ValueError, TypeError):
         return None
     functions = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
-    if not 1 <= len(functions) <= 4:
+    if not 1 <= len(functions) <= max_funcs:
         return None
+
+    # Allow an optional module docstring Expr(Constant(str)) plus safe defs/imports/constants.
     allowed_top = (ast.FunctionDef, ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign)
-    for node in tree.body:
+    for idx, node in enumerate(tree.body):
+        if (
+            idx == 0
+            and isinstance(node, ast.Expr)
+            and isinstance(getattr(node, "value", None), ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            continue
         if not isinstance(node, allowed_top):
             return None
         if isinstance(node, ast.Import):
@@ -110,7 +139,11 @@ def compact_v2(code: str, max_chars: int = 2600, *, allow_try_raise: bool = True
     if not allow_try_raise:
         disallowed_nodes = (*disallowed_nodes, ast.Try, ast.Raise)
 
-    for node in ast.walk(tree):
+    all_nodes = list(ast.walk(tree))
+    if len(all_nodes) > max_ast_nodes:
+        return None
+
+    for node in all_nodes:
         if isinstance(node, disallowed_nodes):
             return None
         if isinstance(node, ast.Name) and (
@@ -130,30 +163,13 @@ def compact_v2(code: str, max_chars: int = 2600, *, allow_try_raise: bool = True
         ):
             return None
         if isinstance(node, ast.FunctionDef):
-            if node.decorator_list:
+            if node.decorator_list or not node.body:
                 return None
-            node.returns = None
-            if (
-                node.body
-                and isinstance(node.body[0], ast.Expr)
-                and isinstance(node.body[0].value, ast.Constant)
-                and isinstance(node.body[0].value.value, str)
-            ):
-                node.body.pop(0)
-            if not node.body:
-                return None
-        if isinstance(node, ast.arg):
-            node.annotation = None
-    value = ast.unparse(tree) + "\n"
-    if len(value) > max_chars or len(list(ast.walk(tree))) > 520:
-        return None
-    try:
-        ast.parse(value)
-    except SyntaxError:
-        return None
-    return value
+
+    return normalized
 
 
+validate_and_preserve_v2 = compact_v2
 compact_r12 = compact_v2
 
 

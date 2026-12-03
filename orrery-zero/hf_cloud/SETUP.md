@@ -1,11 +1,12 @@
 # Orrery-Zero Hugging Face Pro Cloud Burst Setup (`hf_cloud`)
 
-Turnkey guide for running Orrery-Zero training bursts on Hugging Face Jobs (including `rtx-pro-6000` 96 GB GDDR7 Blackwell and `1x`–`8x` multi-GPU DDP) using `orrery_cloud_train.py` and `hf_jobs_burst.py`.
+Turnkey guide for running **single-GPU** Orrery-Zero training bursts on Hugging Face Jobs using `orrery_cloud_train.py` (bootstrapping `orrery/train_lm.py`) and `hf_jobs_burst.py`.
 
 ## 1. Three-Step Account, Token & Billing Setup
 
 1. **Confirm HF Pro & Jobs Billing:**
    - Ensure your Hugging Face account has **HF Pro** active (`$2.00/mo` included inference/Jobs credits; current active credit ceiling `--credit-cap-usd 1.77` by default after `$0.23` used, max `38.6m` on `rtx-pro-6000`) and a payment method configured under `https://huggingface.co/settings/billing` before running bursts above your active credit cap (override with `--credit-cap-usd` or `--force-high-cost`).
+   - Wait to fund paid bursts until `preflight --run-checks` (`T3`) and `--calibrate-minutes` (`B6`) receipts are generated on hardware.
 2. **Create a Scoped Fine-Grained Token:**
    - Go to `https://huggingface.co/settings/tokens` and create a token with **Read** + **Write** access to your personal repos and **Jobs** permissions (never commit tokens into git or pass raw tokens in job `env` or CLI args).
 3. **Authenticate Locally in PowerShell:**
@@ -15,10 +16,11 @@ Turnkey guide for running Orrery-Zero training bursts on Hugging Face Jobs (incl
    C:\Users\Nathan\Desktop\astra_construct0\.venv-cuda\Scripts\hf.exe auth login
    ```
 
-## 2. Flavor & Budget Quick Reference
+## 2. Flavor & Honest FLOP-Grounded Budget Quick Reference
 
 Recommended default flavor: **`rtx-pro-6000`** (`$2.75/hr`, `23 vCPU`, `256 GB RAM`, `96 GB GDDR7 VRAM`).
-The `free-credit-smoke` profile defaults to `rtx-pro-6000` for `35m` (`$1.6042`, staying safely within the default `$1.77` remaining Pro credit ceiling out of `$2.00/mo`; raise via `--credit-cap-usd <usd>`). All `19` live HF flavors are defined in `hf_jobs_burst.py` (`GPU_BURST_CATALOG`).
+- **`free-credit-smoke`** uses `zero-core-smoke-60m` (`39.33M` dense-GQA core) on `rtx-pro-6000` for `35m` (`$1.6042 <= $1.77` remaining Pro credit cap).
+- **FLOP-grounded throughput projection (`[PROJECTED until calibrated via --calibrate-minutes]`):** training costs ~`6 x active_params` FLOPs/token; scaling from the RTX 5070 Ti `4.4k-5.4k tok/s` measurement (`~35 TFLOPS` on bare 1B), one `rtx-pro-6000` (`~2.4-2.7x` 5070 Ti) yields roughly **`12-15k tok/s`** at 1B class. Ten hours (`$27.50`) buys **`~0.43-0.54B tokens`** (NOT `2-3.5B` tokens), so target a `<= 350M` core (`zero-core-350m-gqa`, e.g. `20+ tokens/param` budget discipline) rather than an undertrained `1.5B` run. Multi-GPU (`2x`/`4x`/`8x`) profiles stay disabled until verified on real multi-GPU hardware. All `19` HF hardware flavors remain priced in `hf_jobs_burst.py` (`GPU_BURST_CATALOG`).
 
 ## 3. Copy-Paste PowerShell Workflow
 
@@ -32,60 +34,48 @@ $USER = "YOUR_HF_USERNAME"
 Set-Location $REPO
 ```
 
-### Step A — `preflight` (Auth, `hf_xet`, Decontamination Proof & Pricing)
+### Step A — `preflight` (Auth, `hf_xet`, Decontamination Proof, Pricing & Optional `--run-checks`)
 
 ```powershell
+# Metadata + auth + pricing inspection:
 & $PY orrery-zero/hf_cloud/orrery_cloud_train.py preflight
+
+# Full 6-gate T3 verification (init CE, 1-batch overfit CE<0.05, grad norms, resume<=1e-5, tok/s, held-out eval):
+& $PY orrery-zero/hf_cloud/orrery_cloud_train.py preflight --run-checks --preset zero-core-smoke-60m --device cuda
 ```
 
-### Step B — `stage` (Dry-Run First, Then Upload Private Bundle)
+### Step B — `stage` (Dry-Run First; Verified Tokenizer + Manifest SHA-256 Required)
 
 ```powershell
-# 1. Dry-run (default): verifies DECONTAMINATION-PROOF-ZERO.json (blocked_hits == 0)
+# 1. Dry-run (default): verifies proof (blocked_hits == 0) AND tokenizer SHA-256 == manifest.json
 & $PY orrery-zero/hf_cloud/orrery_cloud_train.py stage `
   --staging-repo "$USER/orrery-zero-staging" `
   --checkpoint-repo "$USER/orrery-zero-checkpoints" `
-  --data-dir "$WORK\orrery-zero\data" `
-  --tokenizer "$WORK\orrery-round12\rtx\selected-1b\tokenizer.json"
+  --data-dir "$WORK\orrery-zero\pretrain_shards" `
+  --tokenizer "$WORK\orrery-zero\tokenizer\tok32k_code_v2"
 
 # 2. Execute private staging upload (requires HF auth)
 & $PY orrery-zero/hf_cloud/orrery_cloud_train.py stage `
   --staging-repo "$USER/orrery-zero-staging" `
   --checkpoint-repo "$USER/orrery-zero-checkpoints" `
-  --data-dir "$WORK\orrery-zero\data" `
-  --tokenizer "$WORK\orrery-round12\rtx\selected-1b\tokenizer.json" `
+  --data-dir "$WORK\orrery-zero\pretrain_shards" `
+  --tokenizer "$WORK\orrery-zero\tokenizer\tok32k_code_v2" `
   --execute
 ```
 
-### Step C — `launch` (Dry-Run Default, Then `--execute`)
+### Step C — `launch` (Dry-Run Default, Calibration & LR Sweep, Then `--execute`)
 
 ```powershell
-# 1. Quick profile dry-run (35m RTX PRO 6000 = $1.6042 <= $1.77 default remaining Pro credit cap)
+# 1. Quick profile dry-run (35m RTX PRO 6000 on zero-core-smoke-60m = $1.6042 <= $1.77 default cap)
 & $PY orrery-zero/hf_cloud/orrery_cloud_train.py launch --profile free-credit-smoke
 
-# 1b. Explicit staging/checkpoint dry-run
+# 2. 5-minute calibration burst + LR sweep (records measured tok/s, tokens/$, implied TFLOPS receipt)
 & $PY orrery-zero/hf_cloud/orrery_cloud_train.py launch `
   --staging-repo "$USER/orrery-zero-staging" `
   --checkpoint-repo "$USER/orrery-zero-checkpoints" `
-  --profile free-credit-smoke `
-  --steps 200
-
-# 2. Submit job to HF Jobs (passes HF_TOKEN securely in-memory via secrets={...})
-& $PY orrery-zero/hf_cloud/orrery_cloud_train.py launch `
-  --staging-repo "$USER/orrery-zero-staging" `
-  --checkpoint-repo "$USER/orrery-zero-checkpoints" `
-  --profile free-credit-smoke `
-  --steps 200 `
-  --execute
-
-# Optional high-cost multi-GPU override (e.g. 2x RTX PRO 6000 for 4.5B/9B bursts):
-& $PY orrery-zero/hf_cloud/orrery_cloud_train.py launch `
-  --staging-repo "$USER/orrery-zero-staging" `
-  --checkpoint-repo "$USER/orrery-zero-checkpoints" `
-  --profile max-9b-fp8 `
-  --flavor rtx-pro-6000x2 `
-  --max-minutes 60 `
-  --force-high-cost `
+  --profile core-150m-gqa `
+  --calibrate-minutes 5 `
+  --lr-sweep `
   --execute
 ```
 

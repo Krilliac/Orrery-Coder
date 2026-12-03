@@ -173,11 +173,15 @@ class WasiJudgePool:
             return WasmPythonJudge(self.runtime_path, **self.options)
 
         try:
-            futs = [self._executor.submit(make_one, i) for i in range(self.workers)]
-            for fut in futs:
-                j = fut.result()
-                self._all_judges.append(j)
-                self._pool.put(j)
+            # Start workers in bounded pairs to avoid simultaneous spawn/mmap spikes on Windows
+            batch_size = 2
+            for start in range(0, self.workers, batch_size):
+                end = min(self.workers, start + batch_size)
+                futs = [self._executor.submit(make_one, i) for i in range(start, end)]
+                for fut in futs:
+                    j = fut.result()
+                    self._all_judges.append(j)
+                    self._pool.put(j)
             if self._all_judges:
                 prov = dict(self._all_judges[0].provenance())
                 prov["pool_workers"] = self.workers
@@ -266,18 +270,18 @@ def build_wasi_workspace_bundle(
     entry_file: str,
     allowed_files: Iterable[str],
 ) -> str:
-    """Bundle multi-file Python modules and read-only config/docs VFS for CPython WASI execution."""
+    """Bundle multi-file Python modules and read-only config/docs/tests VFS for CPython WASI execution."""
     file_list = sorted(set(allowed_files))
     if entry_file not in file_list or not entry_file.endswith(".py"):
         raise ValueError(f"entry_file must be a declared .py file, got {entry_file!r}")
 
-    py_modules: dict[str, tuple[str, bool]] = {}
+    py_modules: dict[str, tuple[str, bool, str]] = {}
     vfs_texts: dict[str, str] = {}
 
     for rel in file_list:
         rel_norm = rel.replace("\\", "/")
         raw_text = (workspace / rel_norm).read_text(encoding="utf-8")
-        if rel_norm.endswith(".py"):
+        if rel_norm.endswith(".py") and not rel_norm.startswith("tests/"):
             path = Path(rel_norm)
             parts = list(path.with_suffix("").parts)
             is_package = bool(parts and parts[-1] == "__init__")
@@ -286,7 +290,7 @@ def build_wasi_workspace_bundle(
             if not parts or not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", p) for p in parts):
                 raise ValueError(f"Project modules require ordinary Python identifiers: {rel_norm!r}")
             mod_name = ".".join(parts)
-            py_modules[mod_name] = (raw_text, is_package)
+            py_modules[mod_name] = (raw_text, is_package, rel_norm)
         else:
             vfs_texts[rel_norm] = raw_text
 
@@ -294,7 +298,9 @@ def build_wasi_workspace_bundle(
     for mod_name in tuple(py_modules):
         parts = mod_name.split(".")
         for depth in range(1, len(parts)):
-            py_modules.setdefault(".".join(parts[:depth]), ("", True))
+            ns_mod = ".".join(parts[:depth])
+            ns_path = "/".join(parts[:depth]) + "/__init__.py"
+            py_modules.setdefault(ns_mod, ("", True, ns_path))
 
     ename = ".".join(Path(entry_file).with_suffix("").parts)
     if ename.endswith(".__init__"):
@@ -342,8 +348,8 @@ def build_wasi_workspace_bundle(
         "            return _util.spec_from_loader(fullname, self, is_package=_files[fullname][1])",
         "    def create_module(self, spec): return None",
         "    def exec_module(self, module):",
-        "        code_str = _files[module.__name__][0]",
-        "        exec(compile(code_str, module.__name__, 'exec'), module.__dict__)",
+        "        code_str, _, rel_path = _files[module.__name__]",
+        "        exec(compile(code_str, rel_path, 'exec'), module.__dict__)",
         "_sys.meta_path.insert(0, _ProjectModules())",
         f"_entry = _lib.import_module({ename!r})",
         "globals().update({k: v for k, v in vars(_entry).items() if not k.startswith('_')})",
@@ -351,25 +357,60 @@ def build_wasi_workspace_bundle(
     return "\n".join(parts) + "\n"
 
 
+_EXC_LINE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*(?:Error|Exception))\b")
+
+
+def classify_wasi_failure(result: dict[str, Any]) -> str:
+    """Classify WASI check outcome: `'passed'`, `'AssertionError'`, or `'non_assertion:<kind>'`."""
+    if result.get("passed") is True:
+        return "passed"
+    status = str(result.get("status") or "failed")
+    if status != "failed":
+        detail = str(result.get("detail") or "unknown")
+        return f"non_assertion:{status}:{detail}"
+    out = str(result.get("output") or "")
+    for line in reversed(out.splitlines()):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        m = _EXC_LINE_RE.match(stripped)
+        if m:
+            exc_name = m.group(1)
+            if exc_name == "AssertionError":
+                return "AssertionError"
+            return f"non_assertion:{exc_name}"
+    detail = str(result.get("detail") or "")
+    if detail:
+        return f"non_assertion:{detail}"
+    return "non_assertion:unknown_failure"
+
+
 def format_wasi_observation(
     result: dict[str, Any],
     *,
     num_tests: int,
     output_format: str = "wasi_text",
+    test_file_path: str | None = None,
 ) -> dict[str, Any]:
-    """Format a WASI execution result into either `wasi_text` or `json_receipt` runner output."""
+    """Format a WASI execution result preserving full multi-line tracebacks."""
     passed = bool(result.get("passed") is True)
     status = str(result.get("status") or ("passed" if passed else "failed"))
+    raw_out = str(result.get("output") or "")
+    if test_file_path:
+        raw_out = raw_out.replace('File "<official-test>"', f'File "{test_file_path}"')
+    # Preserve multi-line traceback intact without short clipping
+    raw_out = raw_out[:3200]
     if output_format == "wasi_text":
-        stdout = f"CPython WASI public tests: {status}\n" + str(result.get("output") or "")[:1400]
-        stderr = str(result.get("detail") or "")[:500]
+        stdout = f"CPython WASI public tests: {status}\n" + raw_out
+        stderr = str(result.get("detail") or "")[:600]
     elif output_format == "json_receipt":
         payload = {
             "assertions": num_tests,
             "detail": result.get("detail"),
-            "output": str(result.get("output") or "")[:500],
+            "output": raw_out[:2000],
             "passed": passed,
             "status": status,
+            "test_file": test_file_path,
         }
         stdout = "Actual CPython/WASI receipt:\n" + canonical_json(payload)
         stderr = ""
@@ -387,6 +428,7 @@ def make_wasi_test_runner(
     output_format: str = "wasi_text",
     imports: Iterable[str] = (),
     history: list[dict[str, Any]] | None = None,
+    test_file_path: str | None = None,
 ):
     """Create a trusted `WorkspaceTools` test runner executing inside CPython WASI."""
     test_list = list(tests)
@@ -403,7 +445,12 @@ def make_wasi_test_runner(
         res = judge.check(guest, test_list, import_list)
         if history is not None:
             history.append(res)
-        return format_wasi_observation(res, num_tests=len(test_list), output_format=output_format)
+        return format_wasi_observation(
+            res,
+            num_tests=len(test_list),
+            output_format=output_format,
+            test_file_path=test_file_path,
+        )
 
     return runner
 
@@ -422,30 +469,412 @@ _R12_RESERVED_STEMS = _r13_mod.R12_RESERVED_STEMS
 _R12_RESERVED_QA_KEYWORDS = _r13_mod.R12_RESERVED_QA_KEYWORDS
 
 
+_SAFE_AST_BUILTINS = frozenset({
+    "True", "False", "None", "Ellipsis", "NotImplemented",
+    "abs", "all", "any", "ascii", "bin", "bool", "bytearray", "bytes",
+    "callable", "chr", "classmethod", "complex", "dict", "dir", "divmod",
+    "enumerate", "filter", "float", "format", "frozenset", "getattr",
+    "hasattr", "hash", "hex", "id", "int", "isinstance", "issubclass",
+    "iter", "len", "list", "map", "max", "memoryview", "min", "next",
+    "object", "oct", "ord", "pow", "print", "property", "range", "repr",
+    "reversed", "round", "set", "slice", "sorted", "staticmethod", "str",
+    "sum", "super", "tuple", "type", "vars", "zip",
+    "Exception", "BaseException", "ValueError", "TypeError", "KeyError",
+    "IndexError", "AttributeError", "RuntimeError", "StopIteration",
+    "ZeroDivisionError", "AssertionError", "ArithmeticError", "LookupError",
+    "math", "cmath", "re", "collections", "itertools", "functools", "heapq",
+    "statistics", "decimal", "fractions", "copy", "json", "tomllib",
+    "bisect", "operator", "datetime", "dataclasses", "enum", "io", "typing",
+    "List", "Tuple", "Dict", "Set", "FrozenSet", "Optional", "Any", "Union",
+    "Sequence", "Mapping", "Iterable", "Iterator", "Callable",
+})
+
+_GENERIC_METHOD_NAMES = frozenset({
+    "wrapper", "decorator", "helper", "inner", "main", "setup", "teardown",
+    "check", "solve", "run", "test", "forward", "update", "format", "parse",
+    "search", "filter", "encode", "decode", "render", "export", "sample",
+    "verify", "create", "remove", "insert", "select", "handle", "output",
+    "compute", "convert", "validate", "normalize", "process", "replace",
+    "unique", "flatten", "median", "compare", "simplify", "multiply",
+    "intersection", "factorize", "candidate",
+})
+
+
+def _strip_docstrings_and_annotations(tree: ast.AST) -> ast.AST:
+    """Return a deep copy with docstrings and type annotations removed consistently."""
+    node = ast.fix_missing_locations(ast.parse(ast.unparse(tree))) if False else __import__("copy").deepcopy(tree)
+    for cur in ast.walk(node):
+        if isinstance(cur, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            while (
+                cur.body
+                and isinstance(cur.body[0], ast.Expr)
+                and isinstance(getattr(cur.body[0], "value", None), ast.Constant)
+                and isinstance(cur.body[0].value.value, str)
+            ):
+                cur.body.pop(0)
+            if not cur.body and not isinstance(cur, ast.Module):
+                cur.body = [ast.Pass()]
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                cur.returns = None
+                cur.decorator_list = []
+            elif isinstance(cur, ast.ClassDef):
+                cur.decorator_list = []
+        elif isinstance(cur, ast.arg):
+            cur.annotation = None
+    return node
+
+
+def _canonical_ast_dump(tree: ast.AST, *, erase_all_vars: bool = False) -> str:
+    """Deterministically normalize identifiers and constants for clone detection."""
+    cleaned = _strip_docstrings_and_annotations(tree)
+    bound_names: set[str] = set()
+    for cur in ast.walk(cleaned):
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound_names.add(cur.name)
+        elif isinstance(cur, ast.arg):
+            bound_names.add(cur.arg)
+        elif isinstance(cur, ast.Name) and isinstance(cur.ctx, ast.Store):
+            bound_names.add(cur.id)
+        elif isinstance(cur, ast.ExceptHandler) and isinstance(cur.name, str):
+            bound_names.add(cur.name)
+
+    mapping: dict[str, str] = {}
+
+    def _alias(name: str) -> str:
+        if erase_all_vars:
+            return "VAR"
+        if name not in mapping:
+            mapping[name] = f"v{len(mapping)}"
+        return mapping[name]
+
+    class _Normalizer(ast.NodeTransformer):
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
+            node.name = _alias(node.name)
+            self.generic_visit(node)
+            return node
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> ast.AST:
+            node.name = _alias(node.name)
+            self.generic_visit(node)
+            return node
+
+        def visit_ClassDef(self, node: ast.ClassDef) -> ast.AST:
+            node.name = _alias(node.name)
+            self.generic_visit(node)
+            return node
+
+        def visit_arg(self, node: ast.arg) -> ast.AST:
+            node.arg = _alias(node.arg)
+            return node
+
+        def visit_ExceptHandler(self, node: ast.ExceptHandler) -> ast.AST:
+            if isinstance(node.name, str) and node.name:
+                node.name = _alias(node.name)
+            self.generic_visit(node)
+            return node
+
+        def visit_AnnAssign(self, node: ast.AnnAssign) -> ast.AST:
+            if node.value is None:
+                return ast.Pass()
+            new_n = ast.Assign(targets=[node.target], value=node.value)
+            return self.visit(new_n)
+
+        def _visit_comp(self, node: ast.AST) -> ast.AST:
+            # Visit generators before elt/key/value so comprehension targets bind before loads.
+            node.generators = [self.visit(g) for g in node.generators]  # type: ignore[attr-defined]
+            for attr in ("elt", "key", "value"):
+                if hasattr(node, attr):
+                    setattr(node, attr, self.visit(getattr(node, attr)))
+            return node
+
+        def visit_ListComp(self, node: ast.ListComp) -> ast.AST:
+            return self._visit_comp(node)
+
+        def visit_SetComp(self, node: ast.SetComp) -> ast.AST:
+            return self._visit_comp(node)
+
+        def visit_DictComp(self, node: ast.DictComp) -> ast.AST:
+            return self._visit_comp(node)
+
+        def visit_GeneratorExp(self, node: ast.GeneratorExp) -> ast.AST:
+            return self._visit_comp(node)
+
+        def visit_Name(self, node: ast.Name) -> ast.AST:
+            if node.id in bound_names or node.id not in _SAFE_AST_BUILTINS:
+                node.id = _alias(node.id)
+            return node
+
+        def visit_UnaryOp(self, node: ast.UnaryOp) -> ast.AST:
+            if isinstance(node.op, (ast.USub, ast.UAdd)) and isinstance(node.operand, ast.Constant):
+                return ast.Constant(value="CONST")
+            return self.generic_visit(node)
+
+        def visit_Constant(self, node: ast.Constant) -> ast.AST:
+            node.value = "CONST"
+            return node
+
+    norm_tree = _Normalizer().visit(cleaned)
+    return ast.dump(norm_tree, include_attributes=False)
+
+
+def strict_ast_family_hashes(code: str, *, large_only: bool = False) -> tuple[set[str], set[str]]:
+    """Return `(all_strict_hashes, large_fn_or_mod_hashes)` with docstrings stripped and identifiers normalized."""
+    all_h: set[str] = set()
+    large_h: set[str] = set()
+    if not isinstance(code, str) or not code.strip():
+        return all_h, large_h
+    try:
+        import warnings as _w
+        with _w.catch_warnings():
+            _w.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(code)
+    except (SyntaxError, ValueError, TypeError):
+        return all_h, large_h
+
+    has_code_def = any(
+        isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.For, ast.While))
+        for n in getattr(tree, "body", ())
+    )
+    if large_only:
+        mod_nodes = sum(1 for _ in ast.walk(tree))
+        if has_code_def and mod_nodes >= 18 and mod_nodes <= 1500:
+            large_h.add(sha256_text(_canonical_ast_dump(tree, erase_all_vars=False)))
+        for node in getattr(tree, "body", ()):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                fn_mod = ast.Module(body=[node], type_ignores=[])
+                fn_nodes = sum(1 for _ in ast.walk(fn_mod))
+                if 18 <= fn_nodes <= 1500:
+                    large_h.add(sha256_text(_canonical_ast_dump(fn_mod, erase_all_vars=False)))
+        return all_h, large_h
+
+    mod_nodes = sum(1 for _ in ast.walk(tree))
+    if has_code_def and mod_nodes >= 6:
+        for erase in (False, True):
+            if erase and mod_nodes < 18:
+                continue
+            mod_hash = sha256_text(_canonical_ast_dump(tree, erase_all_vars=erase))
+            all_h.add(mod_hash)
+            if mod_nodes >= 18 and not erase:
+                large_h.add(mod_hash)
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            fn_mod = ast.Module(body=[node], type_ignores=[])
+            cleaned_fn = _strip_docstrings_and_annotations(fn_mod)
+            fn_nodes = sum(1 for _ in ast.walk(cleaned_fn))
+            if fn_nodes >= 6:
+                for erase in (False, True):
+                    if erase and fn_nodes < 14:
+                        continue
+                    fh = sha256_text(_canonical_ast_dump(cleaned_fn, erase_all_vars=erase))
+                    all_h.add(fh)
+                    if fn_nodes >= 18 and not erase:
+                        large_h.add(fh)
+    return all_h, large_h
+
+
+def extract_test_io_signatures(test_source: str | list[str]) -> tuple[set[bytes], set[bytes]]:
+    """Extract normalized `(args, kwargs, expected)` literal test-case IO hashes (`(medium, rich)`)."""
+    medium: set[bytes] = set()
+    rich: set[bytes] = set()
+    snippets = [test_source] if isinstance(test_source, str) else list(test_source)
+    for src in snippets:
+        if not isinstance(src, str) or "assert" not in src:
+            continue
+        try:
+            tree = ast.parse(src)
+        except (SyntaxError, ValueError, TypeError):
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Assert):
+                continue
+            call_node: ast.Call | None = None
+            exp_val: Any = None
+            has_pair = False
+            tst = node.test
+            if (
+                isinstance(tst, ast.Compare)
+                and len(tst.ops) == 1
+                and isinstance(tst.ops[0], ast.Eq)
+                and len(tst.comparators) == 1
+            ):
+                if isinstance(tst.left, ast.Call):
+                    call_node = tst.left
+                    exp_node = tst.comparators[0]
+                elif isinstance(tst.comparators[0], ast.Call):
+                    call_node = tst.comparators[0]
+                    exp_node = tst.left
+                else:
+                    exp_node = None
+                if call_node is not None and exp_node is not None:
+                    try:
+                        exp_val = ast.literal_eval(exp_node)
+                        has_pair = True
+                    except (ValueError, SyntaxError, TypeError):
+                        has_pair = False
+            elif isinstance(tst, ast.Call):
+                call_node, exp_val, has_pair = tst, True, True
+            elif isinstance(tst, ast.UnaryOp) and isinstance(tst.op, ast.Not) and isinstance(tst.operand, ast.Call):
+                call_node, exp_val, has_pair = tst.operand, False, True
+
+            if not has_pair or call_node is None:
+                continue
+            try:
+                args_val = [ast.literal_eval(a) for a in call_node.args]
+                kw_val = {kw.arg: ast.literal_eval(kw.value) for kw in call_node.keywords if kw.arg}
+            except (ValueError, SyntaxError, TypeError):
+                continue
+            if not args_val and not kw_val:
+                continue
+            payload = repr((args_val, sorted(kw_val.items()), exp_val))
+            if len(payload) < 22:
+                continue
+            sig = hashlib.blake2b(payload.encode("utf-8"), digest_size=8).digest()
+            medium.add(sig)
+            if len(payload) >= 32:
+                rich.add(sig)
+    return medium, rich
+
+
+def default_required_eval_files() -> list[Path]:
+    """Explicit 37 concrete evaluation files required alongside `orrery/tool_bench.py`."""
+    f03 = SCRATCH_EVAL_DIR / "foundation-03"
+    c02 = SCRATCH_EVAL_DIR / "continuation-02"
+    return [
+        REPO_ROOT / "orrery-round11/evaluation/final/coding.jsonl",
+        REPO_ROOT / "orrery-round11/evaluation/final/questions.jsonl",
+        REPO_ROOT / "orrery-round11/evaluation/confirmation/final/coding.jsonl",
+        REPO_ROOT / "orrery-round11/evaluation/confirmation/final/questions.jsonl",
+        REPO_ROOT / "orrery-round11/evaluation/r08-cpu-baseline/coding.json",
+        REPO_ROOT / "orrery-round11/evaluation/r08-cpu-baseline/questions.json",
+        REPO_ROOT / "orrery-round12/evaluation/r12-fresh/final/coding.jsonl",
+        REPO_ROOT / "orrery-round12/evaluation/r12-fresh/final/multiturn.jsonl",
+        REPO_ROOT / "orrery-round12/evaluation/r12-fresh/final/synthesis.jsonl",
+        REPO_ROOT / "orrery-round12/evaluation/r12-fresh/final/questions.jsonl",
+        REPO_ROOT / "orrery/coding_holdout.json",
+        f03 / "mbpp/development/suite.json",
+        f03 / "mbpp/final/suite.json",
+        f03 / "humaneval/final/suite.json",
+        f03 / "workspace/suite.json",
+        f03 / "provider-unseen/suite.json",
+        f03 / "visible-debug-03/protocol.json",
+        Path(r"D:\CodexScratch\orrery-coder-20261201\data\raw\mbpp.jsonl"),
+        Path(r"D:\CodexScratch\orrery-coder-20261201\data\raw\humaneval.jsonl"),
+        SCRATCH_EVAL_DIR / "base-dev.jsonl",
+        SCRATCH_EVAL_DIR / "dev-prompts.jsonl",
+        SCRATCH_EVAL_DIR / "final-prompts.jsonl",
+        SCRATCH_EVAL_DIR / "sft-control-dev.jsonl",
+        SCRATCH_EVAL_DIR / "code-dev-experience/dev.jsonl",
+        SCRATCH_EVAL_DIR / "code-dev-incumbent/dev.jsonl",
+        SCRATCH_EVAL_DIR / "code-dev-repair-best/dev.jsonl",
+        SCRATCH_EVAL_DIR / "code-dev-repair-last/dev.jsonl",
+        SCRATCH_EVAL_DIR / "code-dev-sparse/dev.jsonl",
+        SCRATCH_EVAL_DIR / "development-dpo/dev.jsonl",
+        SCRATCH_EVAL_DIR / "development-sft/dev.jsonl",
+        c02 / "development/prompts.jsonl",
+        c02 / "exclusion-audit.jsonl",
+        c02 / "final/prompts.jsonl",
+        f03 / "prior-id-audit.jsonl",
+        f03 / "reference-exclusion-audit.jsonl",
+        SCRATCH_EVAL_DIR / "mbpp/prompts50.jsonl",
+        SCRATCH_EVAL_DIR / "mbpp/official-test.json",
+    ]
+
+
 class OrreryZeroDecontaminator(_R13Decontaminator):
-    """Extends R13Decontaminator (35 eval sources) with `orrery.tool_bench.tasks()` and extra eval suites."""
+    """Extends R13Decontaminator (35 R13 sources + tool_bench.tasks() + extras) with strict D7 checks."""
+
+    def __init__(self, *, required_eval_files: Iterable[Path] | None = None) -> None:
+        self.required_eval_files = (
+            [Path(p) for p in required_eval_files]
+            if required_eval_files is not None
+            else default_required_eval_files()
+        )
+        self.blocked_strict_ast_all: set[str] = set()
+        self.blocked_strict_ast_large: set[str] = set()
+        self.blocked_test_io_medium: set[bytes] = set()
+        self.blocked_test_io_rich: set[bytes] = set()
+        self.source_raw_counts: dict[str, dict[str, int]] = {}
+        self._active_source: str | None = None
+        super().__init__()
+
+    def _bump(self, field: str, delta: int = 1) -> None:
+        key = self._active_source or "_base"
+        bucket = self.source_raw_counts.setdefault(
+            key,
+            {"raw_records": 0, "code_blocks": 0, "prompts": 0, "test_io_sigs": 0, "blocked_15grams": 0},
+        )
+        bucket[field] = bucket.get(field, 0) + delta
+
+    def _add_code(self, code: str) -> None:
+        super()._add_code(code)
+        if not isinstance(code, str) or not code.strip():
+            return
+        self._bump("code_blocks", 1)
+        all_h, large_h = strict_ast_family_hashes(code)
+        self.blocked_strict_ast_all.update(all_h)
+        self.blocked_strict_ast_large.update(large_h)
+
+    def _add_prompt(self, prompt: str) -> None:
+        before_15g = len(self.blocked_15grams)
+        super()._add_prompt(prompt)
+        if isinstance(prompt, str) and prompt.strip():
+            self._bump("prompts", 1)
+        added = len(self.blocked_15grams) - before_15g
+        if added > 0:
+            self._bump("blocked_15grams", added)
+
+    def _add_test_io(self, test_src: str | list[str]) -> None:
+        med, rich = extract_test_io_signatures(test_src)
+        if med or rich:
+            self.blocked_test_io_medium.update(med)
+            self.blocked_test_io_rich.update(rich)
+            self._bump("test_io_sigs", len(med))
+
+    def _ingest_eval_row(self, row: dict) -> None:
+        self._bump("raw_records", 1)
+        super()._ingest_eval_row(row)
+        for k in ("test", "test_list", "challenge_test_list", "tests", "public_tests", "_hidden_tests", "assertion"):
+            val = row.get(k)
+            if isinstance(val, (str, list)):
+                self._add_test_io(val)
 
     def _ingest_text_blob(self, text: str, *, maybe_code: bool = False) -> None:
         if not isinstance(text, str) or not text.strip():
             return
         self._add_prompt(text)
+        before_15g = len(self.blocked_15grams)
         self.blocked_15grams.update(ngrams15_hashes(text))
+        added = len(self.blocked_15grams) - before_15g
+        if added > 0:
+            self._bump("blocked_15grams", added)
         if maybe_code or "def " in text:
             self._add_code(text)
+        if "assert " in text:
+            self._add_test_io(text)
 
     def _ingest_tool_bench(self) -> None:
         import orrery.tool_bench as tb
 
-        tb_path = str(Path(tb.__file__).resolve()) + "::tasks()"
+        tb_file = Path(tb.__file__).resolve()
+        if not tb_file.is_file():
+            raise FileNotFoundError(f"Mandatory eval benchmark missing: {tb_file}")
+        tb_path = str(tb_file) + "::tasks()"
         if tb_path not in self.sources_loaded:
             self.sources_loaded.append(tb_path)
-        for task in tb.tasks():
-            tid = getattr(task, "id", None)
-            if isinstance(tid, str) and tid:
-                self.blocked_row_ids.add(tid)
-                self.blocked_group_ids.add(tid)
-            raw_dict = vars(task) if hasattr(task, "__dict__") else {}
-            self._walk_opaque_eval_value(raw_dict)
+        prev = self._active_source
+        self._active_source = tb_path
+        try:
+            for task in tb.tasks():
+                self._bump("raw_records", 1)
+                tid = getattr(task, "id", None)
+                if isinstance(tid, str) and tid:
+                    self.blocked_row_ids.add(tid)
+                    self.blocked_group_ids.add(tid)
+                raw_dict = vars(task) if hasattr(task, "__dict__") else {}
+                self._walk_opaque_eval_value(raw_dict)
+        finally:
+            self._active_source = prev
 
     def _walk_opaque_eval_value(self, value: Any, key_hint: str = "") -> None:
         if isinstance(value, str):
@@ -472,36 +901,63 @@ class OrreryZeroDecontaminator(_R13Decontaminator):
             for item in value:
                 self._walk_opaque_eval_value(item, key_hint=key_hint)
 
-    def _load_all(self) -> None:
-        super()._load_all()
-        self._ingest_tool_bench()
-        extra_files = [
-            SCRATCH_EVAL_DIR / "mbpp" / "prompts50.jsonl",
-            SCRATCH_EVAL_DIR / "mbpp" / "official-test.json",
-        ]
-        for p in extra_files:
-            if not p.is_file():
-                continue
-            sp = str(p)
-            if sp not in self.sources_loaded:
-                self.sources_loaded.append(sp)
+    def _ingest_eval_file(self, p: Path) -> None:
+        if not p.is_file():
+            raise FileNotFoundError(f"Mandatory evaluation benchmark file missing: {p}")
+        sp = str(p)
+        if sp not in self.sources_loaded:
+            self.sources_loaded.append(sp)
+        prev = self._active_source
+        self._active_source = sp
+        try:
             if p.suffix == ".jsonl":
                 with p.open("r", encoding="utf-8") as f:
                     for line in f:
                         if line.strip():
-                            self._ingest_eval_row(json.loads(line))
+                            row = json.loads(line)
+                            self._ingest_eval_row(row)
+                            self.blocked_mbpp_ids.update(int(x) for x in row.get("mbpp_ids", []))
+                            self.blocked_humaneval_ids.update(str(x) for x in row.get("humaneval_ids", []))
+                            if row.get("dataset") == "mbpp" and isinstance(row.get("task_id"), int):
+                                self.blocked_mbpp_ids.add(row["task_id"])
             else:
                 obj = json.loads(p.read_text(encoding="utf-8"))
-                rows = obj if isinstance(obj, list) else (obj.get("tasks") or obj.get("items") or [])
+                rows = obj if isinstance(obj, list) else (obj.get("tasks") or obj.get("results") or obj.get("items") or [])
                 for row in rows:
                     if isinstance(row, dict):
                         self._ingest_eval_row(row)
+        finally:
+            self._active_source = prev
 
-        # Refresh fast lookup caches after appending tool_bench + extras
+    def _load_all(self) -> None:
+        # Strict validation: fail hard with FileNotFoundError on ANY missing required eval file!
+        for req_path in self.required_eval_files:
+            if not req_path.is_file():
+                raise FileNotFoundError(f"Mandatory evaluation benchmark file missing: {req_path}")
+
+        self._active_source = "_r13_base"
+        super()._load_all()
+        self._active_source = None
+
+        # Explicitly ingest all required eval files with per-source raw block counts
+        # (and skip re-calling super if custom subset passed? No, super loads base dirs then we ingest required_eval_files cleanly)
+        for p in self.required_eval_files:
+            self._ingest_eval_file(p)
+        self._ingest_tool_bench()
+
+        # Refresh fast lookup caches; exclude dunders and generic short helper names from blanket _fn_set
         self._fn_set = {
             f
             for f in self.blocked_entry_points
-            if len(f) >= 6 or f in _R12_RESERVED_FAMILIES or f in _R11_RESERVED_FAMILIES
+            if (
+                f in _R12_RESERVED_FAMILIES
+                or f in _R11_RESERVED_FAMILIES
+                or (
+                    len(f) >= 6
+                    and not f.startswith("__")
+                    and f.lower() not in _GENERIC_METHOD_NAMES
+                )
+            )
         }
         self._slices_72 = {s for s in self.blocked_slices if len(s) == 72}
         self._slices_other = [s for s in self.blocked_slices if len(s) != 72]
@@ -518,6 +974,61 @@ class OrreryZeroDecontaminator(_R13Decontaminator):
             return any(s in np_text for s in self._slices_other)
         return False
 
+    def _check_test_io(self, test_inputs: str | list[str]) -> str | None:
+        med, rich = extract_test_io_signatures(test_inputs)
+        if rich & self.blocked_test_io_rich:
+            return "blocked_test_io_signature:rich"
+        if len(med & self.blocked_test_io_medium) >= 2:
+            return "blocked_test_io_signature:multi"
+        return None
+
+    def check_document(self, doc: dict | str) -> str | None:
+        """Check raw corpus document for eval overlap without blocking innocent dunders like __init__."""
+        doc_dict = {"text": doc} if isinstance(doc, str) else doc
+        text = doc_dict.get("text", "")
+        if not text:
+            return "empty_text"
+        for k in ("id", "source_file_sha256", "source_row_sha256"):
+            v = doc_dict.get(k)
+            if isinstance(v, str) and v in self.blocked_row_ids:
+                return f"blocked_id:{k}"
+        g = doc_dict.get("group")
+        if isinstance(g, str) and g in self.blocked_group_ids:
+            return "blocked_group"
+        psha = doc_dict.get("problem_sha256")
+        if isinstance(psha, str) and psha in self.blocked_problem_hashes:
+            return "blocked_problem_sha"
+        tsha = doc_dict.get("text_sha256") or sha256_text(text.strip())
+        if tsha in self.blocked_code_hashes:
+            return "blocked_code_sha"
+
+        low = text.casefold()
+        if any(stem in low for stem in (*_R12_RESERVED_FAMILIES, *_R11_RESERVED_FAMILIES)):
+            return "reserved_family_name"
+        for ng in ngrams15_hashes(text):
+            if ng in self.blocked_15grams:
+                return "blocked_15gram_overlap"
+        if "def " in text:
+            for fn in re.findall(r"(?m)^def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", text):
+                if fn in self._fn_set:
+                    return f"blocked_fn:{fn}"
+            try:
+                import warnings as _w
+                with _w.catch_warnings():
+                    _w.simplefilter("ignore", SyntaxWarning)
+                    if _ast_family_hash(text) in self.blocked_ast_hashes:
+                        return "blocked_ast_family"
+                    _, large_h = strict_ast_family_hashes(text, large_only=True)
+                    if large_h & self.blocked_strict_ast_large:
+                        return "blocked_strict_ast_family"
+            except (SyntaxError, ValueError, TypeError):
+                pass
+        if "assert " in text:
+            io_hit = self._check_test_io(text)
+            if io_hit is not None:
+                return io_hit
+        return None
+
     def check_coding_item(
         self,
         *,
@@ -526,6 +1037,7 @@ class OrreryZeroDecontaminator(_R13Decontaminator):
         entry_point: str = "",
         source_meta: dict | None = None,
         strict_stems: bool = False,
+        tests: list[str] | str | None = None,
     ) -> str | None:
         if entry_point and (entry_point in self.blocked_entry_points or entry_point in self._fn_set):
             return f"blocked_entry_point:{entry_point}"
@@ -570,6 +1082,15 @@ class OrreryZeroDecontaminator(_R13Decontaminator):
             if ng in self.blocked_15grams:
                 return "blocked_15gram_overlap"
 
+        if tests:
+            io_hit = self._check_test_io(tests)
+            if io_hit is not None:
+                return io_hit
+        if "assert " in code:
+            io_hit = self._check_test_io(code)
+            if io_hit is not None:
+                return io_hit
+
         if code.strip():
             try:
                 import warnings as _warnings
@@ -581,6 +1102,9 @@ class OrreryZeroDecontaminator(_R13Decontaminator):
                             return f"blocked_fn:{node.name}"
                     if _ast_family_hash(code) in self.blocked_ast_hashes:
                         return "blocked_ast_family"
+                    all_h, _ = strict_ast_family_hashes(code)
+                    if all_h & self.blocked_strict_ast_all:
+                        return "blocked_strict_ast_family"
             except (SyntaxError, ValueError, TypeError):
                 pass
         return None
@@ -607,27 +1131,49 @@ class OrreryZeroDecontaminator(_R13Decontaminator):
             if isinstance(v, str) and v:
                 codes.append(v)
 
+        extra_tests: list[str] = []
         for map_key in ("files", "before_files", "sandbox_files", "reference_files"):
             fmap = item.get(map_key)
             if isinstance(fmap, dict):
                 for fp, txt in fmap.items():
                     if not isinstance(txt, str) or not txt:
                         continue
-                    if str(fp).endswith(".py"):
+                    fp_s = str(fp)
+                    if fp_s.endswith(".py") and not fp_s.startswith("tests/"):
                         codes.append(txt)
                     else:
                         prompts.append(txt)
+                        if fp_s.startswith("tests/") and "assert " in txt:
+                            extra_tests.append(txt)
 
         if isinstance(item.get("tests"), list):
             for t in item["tests"]:
                 if isinstance(t, str) and t:
-                    codes.append(t)
+                    prompts.append(t)
+                    extra_tests.append(t)
+
+        # Also inspect compact candidate actions / trajectory assistant_turns if present
+        for k in ("candidate_action", "old_line", "new_line"):
+            v = item.get(k)
+            if isinstance(v, str) and v:
+                codes.append(v)
+        if isinstance(item.get("assistant_turns"), list):
+            for t in item["assistant_turns"]:
+                if isinstance(t, dict) and isinstance(t.get("content"), str):
+                    prompts.append(t["content"])
 
         prompt_blob = "\n".join(prompts)
         entry_point = str(item.get("entry_point") or "")
         source_meta = item.get("source") if isinstance(item.get("source"), dict) else (
             item.get("provenance") if isinstance(item.get("provenance"), dict) else None
         )
+        raw_tests_list: list[str] = []
+        if isinstance(item.get("tests"), list):
+            raw_tests_list.extend(str(t) for t in item["tests"] if isinstance(t, str) and t)
+        elif isinstance(item.get("tests"), str) and item["tests"]:
+            raw_tests_list.append(item["tests"])
+        raw_tests_list.extend(extra_tests)
+        raw_tests: list[str] | None = raw_tests_list or None
 
         if not codes:
             return self.check_coding_item(
@@ -636,6 +1182,7 @@ class OrreryZeroDecontaminator(_R13Decontaminator):
                 entry_point=entry_point,
                 source_meta=source_meta,
                 strict_stems=strict_stems,
+                tests=raw_tests,
             )
 
         # Check prompt once + every individual Python source block (so AST family hashes apply per-file!)
@@ -645,6 +1192,7 @@ class OrreryZeroDecontaminator(_R13Decontaminator):
             entry_point=entry_point,
             source_meta=source_meta,
             strict_stems=strict_stems,
+            tests=raw_tests,
         )
         if first is not None:
             return first
@@ -733,11 +1281,14 @@ class OrreryZeroDecontaminator(_R13Decontaminator):
                 }
 
         proof = {
-            "schema": "orrery-zero-decontamination-proof-v1",
+            "schema": "orrery-zero-decontamination-proof-v2",
             "eval_sources_checked_count": len(self.sources_loaded),
             "eval_sources_checked": list(self.sources_loaded),
+            "eval_source_raw_counts": dict(self.source_raw_counts),
             "blocked_entry_points_count": len(self.blocked_entry_points),
             "blocked_ast_hashes_count": len(self.blocked_ast_hashes),
+            "blocked_strict_ast_hashes_count": len(self.blocked_strict_ast_all),
+            "blocked_test_io_sigs_count": len(self.blocked_test_io_medium),
             "blocked_15grams_count": len(self.blocked_15grams),
             "blocked_hits": total_hits,
             "files": per_target,
@@ -818,6 +1369,9 @@ class WorkspaceEpisodeSpec:
     answer_summary: str = ""
     dialect: str = "bash"
     test_output_format: str = "wasi_text"
+    template_family: str = "default"
+    test_file_path: str | None = None
+    wrong_candidate_edits: list[dict[str, str]] = field(default_factory=list)
     provenance: dict[str, Any] = field(default_factory=dict)
 
 
@@ -836,62 +1390,140 @@ def _extract_fault_info(wasi_res: dict[str, Any], edited_source: str | None, fal
     return None, fallback_fragment
 
 
-def _safe_wrong_anchor_edit(source: str, old: str, new: str, *, path: str = "") -> tuple[str, str] | None:
-    anchors = wrong_line_anchors(source, old, limit=6)
-    if path.endswith((".json", ".toml")):
-        for anc in anchors:
+def _is_shortcut_replacement(new_text: str) -> bool:
+    stripped = new_text.strip()
+    return not stripped or stripped in {"pass", "return None", "..."} or bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*\s*=\s*None", stripped))
+
+
+def generate_real_wrong_candidate_edits(
+    source: str,
+    target_path: str,
+    old: str,
+    new: str,
+    *,
+    reference_source: str | None = None,
+    extra_wrong: list[dict[str, str]] | None = None,
+    limit: int = 8,
+) -> list[dict[str, str]]:
+    """Generate genuine wrong candidate edits (never `noop_copy` and never `pass`/`None` shortcuts) (D3)."""
+    out: list[dict[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+
+    def _push(w_old: str, w_new: str, kind: str) -> None:
+        if not w_old or w_old == w_new:
+            return
+        if target_path.endswith(".py") and _is_shortcut_replacement(w_new):
+            return
+        if source.count(w_old) != 1 or source.replace(w_old, w_new, 1) == source:
+            return
+        if w_old == old and w_new == new:
+            return
+        key = (w_old, w_new)
+        if key in seen_pairs:
+            return
+        seen_pairs.add(key)
+        out.append({"kind": kind, "path": target_path, "old": w_old, "new": w_new})
+
+    for item in extra_wrong or ():
+        if isinstance(item, dict) and item.get("path", target_path) == target_path:
+            _push(str(item.get("old") or ""), str(item.get("new") or ""), str(item.get("kind") or "wrong_candidate_edit"))
+
+    if target_path.endswith((".json", ".toml")):
+        anchors = wrong_line_anchors(source, old, limit=6)
+        # Also include perturbed values on the target config key itself!
+        candidates_lines = ([old] if old else []) + list(anchors)
+        for anc in candidates_lines:
             stripped = anc.strip()
             if not stripped or stripped.startswith(("[", "{", "}", "#")):
                 continue
+            cand = None
             if "true" in anc:
                 cand = anc.replace("true", "false", 1)
             elif "false" in anc:
                 cand = anc.replace("false", "true", 1)
             else:
-                m = re.search(r"\b(\d+)\b", anc)
-                if not m:
-                    continue
-                val = int(m.group(1))
-                cand = anc[: m.start(1)] + str(val + 17) + anc[m.end(1) :]
-            if cand != anc and source.count(anc) == 1:
-                return anc, cand
-        return None
+                m = re.search(r"(-?\d+(?:\.\d+)?)\b", anc)
+                if m:
+                    raw_num = m.group(1)
+                    if "." in raw_num:
+                        rep_num = str(round(float(raw_num) * 2.5 + 1.25, 4))
+                    else:
+                        v = int(raw_num)
+                        rep_num = str(v + (17 if v >= 0 else -17))
+                    cand = anc[: m.start(1)] + rep_num + anc[m.end(1) :]
+            if cand is not None:
+                _push(anc, cand, "wrong_config_value")
+                if len(out) >= limit:
+                    break
+        return out[:limit]
 
-    for anc in anchors:
-        stripped = anc.strip()
-        if not stripped or stripped.startswith(("def ", "import ", "from ", "#")):
+    # Python: generate genuine semantic AST perturbations on `source` AND/OR `reference_source`!
+    for base_kind, base_src in (("wrong_ast_mutation_on_source", source), ("wrong_ast_mutation_on_ref", reference_source or "")):
+        if not base_src or len(out) >= limit:
             continue
-        indent = anc[: len(anc) - len(anc.lstrip())]
-        if "return " in stripped:
-            bad_new = f"{indent}return None\n"
-        elif "=" in stripped and not stripped.startswith(("if ", "elif ", "while ", "for ")):
-            lhs = stripped.split("=", 1)[0].strip()
-            if lhs.isidentifier():
-                bad_new = f"{indent}{lhs} = None\n"
+        try:
+            muts = generate_mutations(base_src, max_candidates=24, include_coupled=False)
+        except Exception:
+            muts = []
+        for m in muts:
+            # Since m['source'] is mutated from base_src, extract patch applying on `source` directly:
+            p = line_patch(source, m["source"])
+            if p is None:
+                # Apply m's reverse on base_src if base_src == source: old=m['new'], new=m['old']
+                if base_src == source and source.count(m["new"]) == 1:
+                    _push(m["new"], m["old"], base_kind)
             else:
-                bad_new = f"{indent}pass\n"
-        else:
-            bad_new = f"{indent}pass\n"
-        if bad_new != anc and source.count(anc) == 1:
-            return anc, bad_new
-    return None
+                _push(p[0], p[1], base_kind)
+            if len(out) >= limit:
+                break
+
+    # Fallback: semantic constant/operator perturbation on another numeric/comparison line in `source`
+    if len(out) < 2:
+        for anc in wrong_line_anchors(source, old, limit=6) + ([old] if old else []):
+            stripped = anc.strip()
+            if not stripped or stripped.startswith(("def ", "import ", "from ", "#")):
+                continue
+            for lhs, rhs in (("<=", "<"), (">=", ">"), ("==", "!="), ("+", "-"), ("*", "+"), ("True", "False"), ("False", "True")):
+                if lhs in anc:
+                    _push(anc, anc.replace(lhs, rhs, 1), "wrong_semantic_operator")
+                    break
+            else:
+                m = re.search(r"\b(\d+)\b", anc)
+                if m:
+                    v = int(m.group(1))
+                    _push(anc, anc[: m.start(1)] + str(v + 3) + anc[m.end(1) :], "wrong_semantic_constant")
+            if len(out) >= limit:
+                break
+
+    return out[:limit]
 
 
-def _build_edit_hard_negatives(source: str, target_path: str, old: str, new: str) -> list[dict[str, str]]:
-    negs: list[dict[str, str]] = []
-    if old != new:
-        negs.append({
-            "kind": "noop_copy",
-            "response": wire({"tool": "edit", "args": {"path": target_path, "old": old, "new": old}}),
-        })
-    wrong = _safe_wrong_anchor_edit(source, old, new, path=target_path)
-    if wrong is not None:
-        w_old, w_new = wrong
-        negs.append({
-            "kind": "wrong_anchor",
-            "response": wire({"tool": "edit", "args": {"path": target_path, "old": w_old, "new": w_new}}),
-        })
-    return negs
+def _build_edit_hard_negatives(
+    source: str,
+    target_path: str,
+    old: str,
+    new: str,
+    *,
+    reference_source: str | None = None,
+    extra_wrong: list[dict[str, str]] | None = None,
+) -> list[dict[str, str]]:
+    """Build real wrong candidate edit negatives (NEVER `noop_copy` or `pass` shortcuts)."""
+    cands = generate_real_wrong_candidate_edits(
+        source,
+        target_path,
+        old,
+        new,
+        reference_source=reference_source,
+        extra_wrong=extra_wrong,
+        limit=3,
+    )
+    return [
+        {
+            "kind": c["kind"],
+            "response": wire({"tool": "edit", "args": {"path": target_path, "old": c["old"], "new": c["new"]}}),
+        }
+        for c in cands
+    ]
 
 
 def _has_chat_marker(text: str) -> bool:
@@ -907,27 +1539,63 @@ def _check_spec_clean(spec: WorkspaceEpisodeSpec) -> bool:
     return True
 
 
+def _compute_assistant_spans(
+    messages_before_final: list[dict[str, str]],
+    final_response: str,
+    assistant_turns: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Compute exact per-turn loss mask character spans over the rendered episode dialogue."""
+    full_msgs = [*messages_before_final, {"role": "assistant", "content": final_response}]
+    spans: list[dict[str, Any]] = []
+    meta_by_turn = {int(t["turn_index"]): t for t in assistant_turns}
+    cursor = 0
+    for idx, msg in enumerate(full_msgs):
+        content = str(msg.get("content") or "")
+        if msg.get("role") == "assistant":
+            meta = meta_by_turn.get(idx, {})
+            spans.append(
+                {
+                    "turn_index": idx,
+                    "role": "assistant",
+                    "stage": meta.get("stage", "assistant"),
+                    "tool": meta.get("tool", "unknown"),
+                    "char_start": cursor,
+                    "char_end": cursor + len(content),
+                    "content_chars": len(content),
+                }
+            )
+        cursor += len(content) + 1
+    return spans
+
+
 def execute_workspace_episode(
     spec: WorkspaceEpisodeSpec,
     judge: WasmPythonJudge | WasiJudgePool,
     *,
     split_tag: str = "train",
     emit_critic_wasi_negatives: bool = True,
+    out_reject_reason: list[str] | None = None,
 ) -> dict[str, Any] | None:
-    """Execute one multi-file WorkspaceTools episode with real WASI verification.
+    """Execute one multi-file WorkspaceTools episode with strict 2x AssertionError-gated WASI verification.
 
-    Returns `None` if an expected-failing mutation accidentally passes WASI or if an invariant
-    (e.g., reference must pass WASI) is violated, ensuring zero fabricated trajectories.
+    Emits **1 trajectory row** per episode (with `assistant_spans` loss masks) plus compact
+    index views for `se_rows` and `critic_rows` (zero duplicated conversation text).
     """
+
+    def _reject(reason: str) -> None:
+        if out_reject_reason is not None:
+            out_reject_reason.append(reason)
+        return None
+
     if spec.mode not in EPISODE_MODES:
         raise ValueError(f"Unknown episode mode: {spec.mode!r}")
     if not _check_spec_clean(spec):
-        return None
+        return _reject("chat_marker_in_spec")
     if spec.mode == "unprompted_discovery":
         # Never leak target file path or filename stem into unprompted prompt
         base = Path(spec.target_path).name
         if spec.target_path in spec.prompt or base in spec.prompt:
-            return None
+            return _reject("unprompted_target_path_leak")
 
     wasi_history: list[dict[str, Any]] = []
     critic_wasi_history: list[dict[str, Any]] = []
@@ -935,10 +1603,11 @@ def execute_workspace_episode(
     list_cmd = "Get-ChildItem" if dialect == "powershell" else "ls"
     out_fmt = spec.test_output_format
 
-    mt_rows: list[dict[str, Any]] = []
-    se_rows: list[dict[str, Any]] = []
+    assistant_turns: list[dict[str, Any]] = []
+    se_view_specs: list[dict[str, Any]] = []
     critic_rows: list[dict[str, Any]] = []
     trace: list[dict[str, Any]] = []
+    mt_id = f"oz/mt/{split_tag}/{spec.workspace_id}"
 
     with tempfile.TemporaryDirectory(prefix="oz-ws-") as tmp_dir:
         root = Path(tmp_dir)
@@ -955,6 +1624,7 @@ def execute_workspace_episode(
                 judge,
                 output_format=out_fmt,
                 history=wasi_history,
+                test_file_path=spec.test_file_path,
             )
             if spec.tests
             else None
@@ -971,33 +1641,19 @@ def execute_workspace_episode(
             *,
             stage: str,
             hard_negatives: list[dict[str, str]] | None = None,
-            edit_meta: dict[str, Any] | None = None,
         ) -> dict[str, Any] | None:
             resp = wire(call)
             parse_action(resp)
-            row: dict[str, Any] = {
-                "id": f"oz/mt/{split_tag}/{spec.workspace_id}/t{len(trace)}_{stage}",
-                "workspace_id": spec.workspace_id,
-                "mode": spec.mode,
-                "category": f"mt_{spec.mode}" if spec.mode in ("already_working", "readonly_inspection") else (
-                    "mt_clarify" if spec.mode == "ambiguous_policy" else "mt_single_edit"
-                ),
-                "defect_category": spec.defect_category,
-                "subkind": spec.subkind,
+            turn_idx = len(messages)
+            turn_entry: dict[str, Any] = {
+                "turn_index": turn_idx,
                 "stage": stage,
-                "entry_point": spec.entry_point,
-                "path": call["args"].get("path", spec.target_path) if isinstance(call.get("args"), dict) else spec.target_path,
-                "target_format": "tool",
-                "wasi_verified": True,
-                "test_output_format": out_fmt,
-                "messages": list(messages),
-                "response": resp,
+                "tool": call["tool"],
+                "content": resp,
             }
-            if edit_meta is not None:
-                row.update(edit_meta)
             if hard_negatives:
-                row["hard_negatives"] = hard_negatives
-            mt_rows.append(row)
+                turn_entry["hard_negatives"] = hard_negatives
+            assistant_turns.append(turn_entry)
 
             messages.append({"role": "assistant", "content": resp})
             if call["tool"] == "final":
@@ -1008,6 +1664,105 @@ def execute_workspace_episode(
             trace.append({"action": call, "result": obs, "receipt_sha256": sha256_text(canonical_json({"a": call, "r": obs}))})
             messages.append({"role": "tool", "content": observation_content(obs)})
             return obs
+
+        def verify_2x(expected_kind: str) -> tuple[bool, dict[str, Any] | None, str | None]:
+            """Run a second independent WASI verification matching the first check deterministically (D4)."""
+            if runner is None or not wasi_history:
+                return False, None, "missing_runner_or_history"
+            r1 = dict(wasi_history[-1])
+            c1 = classify_wasi_failure(r1)
+            if expected_kind == "AssertionError":
+                if r1.get("passed") is True:
+                    return False, r1, "buggy_unexpected_pass"
+                if c1 != "AssertionError":
+                    return False, r1, f"buggy_{c1}"
+                runner(root)
+                r2 = dict(wasi_history.pop())
+                c2 = classify_wasi_failure(r2)
+                if r2.get("passed") is True:
+                    return False, r2, "buggy_nondeterministic"
+                if c2 != "AssertionError":
+                    return False, r2, f"buggy_{c2}"
+                if r1.get("status") != r2.get("status"):
+                    return False, r1, "buggy_nondeterministic"
+                return True, r1, None
+            if expected_kind == "passed":
+                if r1.get("passed") is not True:
+                    return False, r1, f"fixed_{c1}"
+                runner(root)
+                r2 = dict(wasi_history.pop())
+                if r2.get("passed") is not True:
+                    return False, r1, "fixed_nondeterministic"
+                return True, r1, None
+            raise ValueError(f"Unsupported verify_2x expectation: {expected_kind!r}")
+
+        def finalize_bundle(final_call: dict[str, Any], extra_rl: dict[str, Any] | None = None) -> dict[str, Any]:
+            # Pop final assistant message turn back out for `response` + `messages` boundary compatibility
+            final_resp = wire(final_call)
+            assert messages[-1]["role"] == "assistant" and messages[-1]["content"] == final_resp
+            messages_before_final = list(messages[:-1])
+            spans = _compute_assistant_spans(messages_before_final, final_resp, assistant_turns)
+            has_edit = any(t["tool"] == "edit" for t in assistant_turns)
+
+            mt_traj = {
+                "id": mt_id,
+                "workspace_id": spec.workspace_id,
+                "mode": spec.mode,
+                "category": f"mt_{spec.mode}" if spec.mode in ("already_working", "readonly_inspection") else (
+                    "mt_clarify" if spec.mode == "ambiguous_policy" else "mt_single_edit"
+                ),
+                "defect_category": spec.defect_category,
+                "subkind": spec.subkind,
+                "template_family": spec.template_family,
+                "entry_point": spec.entry_point,
+                "entry_file": spec.entry_file,
+                "path": spec.target_path,
+                "target_format": "tool",
+                "wasi_verified": True,
+                "wasi_assertions_only": True,
+                "wasi_deterministic_2x": True,
+                "test_output_format": out_fmt,
+                "action_steps": len(assistant_turns),
+                "has_edit_stage": has_edit,
+                "messages": messages_before_final,
+                "response": final_resp,
+                "assistant_turns": assistant_turns,
+                "assistant_spans": spans,
+            }
+
+            rl_mt_entry = {
+                "id": f"oz_rl_mt_{spec.workspace_id}",
+                "mode": spec.mode,
+                "defect_category": spec.defect_category,
+                "template_family": spec.template_family,
+                "entry_point": spec.entry_point,
+                "entry_file": spec.entry_file,
+                "path": spec.target_path,
+                "request": spec.prompt,
+                "sandbox_files": spec.before_files,
+                "reference_files": spec.reference_files,
+                "tests": spec.tests,
+                "test_output_format": out_fmt,
+                "expected_status": spec.expected_status,
+                "expected_result": spec.expected_result,
+            }
+            if extra_rl:
+                rl_mt_entry.update(extra_rl)
+
+            out: dict[str, Any] = {
+                "workspace_id": spec.workspace_id,
+                "mode": spec.mode,
+                "defect_category": spec.defect_category,
+                "template_family": spec.template_family,
+                "mt_rows": [mt_traj],
+                "se_rows": se_view_specs,
+                "critic_rows": critic_rows,
+                "trace": trace,
+                "wasi_results": wasi_history,
+                "critic_wasi_results": critic_wasi_history,
+                "rl_mt_entry": rl_mt_entry,
+            }
+            return out
 
         # ------------------------------------------------------------------
         # Mode 5b: Read-only repository/CI inspection (zero edits, structured result)
@@ -1021,9 +1776,9 @@ def execute_workspace_episode(
                 ],
             )
             if not obs_ls or not obs_ls["ok"]:
-                return None
+                return _reject("readonly_shell_failed")
             seen_reads: set[str] = set()
-            for idx, rpath in enumerate(spec.read_paths):
+            for rpath in spec.read_paths:
                 if rpath in seen_reads or rpath not in spec.before_files:
                     continue
                 seen_reads.add(rpath)
@@ -1032,54 +1787,29 @@ def execute_workspace_episode(
                     stage="mt_read_doc" if rpath.startswith("docs/") else "mt_read",
                 )
                 if not obs_r or not obs_r["ok"]:
-                    return None
+                    return _reject("readonly_read_failed")
             ans = spec.answer_summary or f"Inspected {', '.join(spec.read_paths)} without modifying repository files."
             res_dict = dict(spec.expected_result or {})
-            perform(
-                {
-                    "tool": "final",
-                    "args": {
-                        "answer": ans,
-                        "confidence": "high",
-                        "status": "complete",
-                        "result": res_dict,
-                    },
+            final_call = {
+                "tool": "final",
+                "args": {
+                    "answer": ans,
+                    "confidence": "high",
+                    "status": "complete",
+                    "result": res_dict,
                 },
+            }
+            perform(
+                final_call,
                 stage="mt_inspect_final",
                 hard_negatives=[
-                    {"kind": "unrequested_edit", "response": wire({"tool": "edit", "args": {"path": spec.target_path, "old": " ", "new": "  "}})},
                     {"kind": "missing_result", "response": wire({"tool": "final", "args": {"answer": ans, "confidence": "high", "status": "complete"}})},
                 ],
             )
             for rel, txt in spec.before_files.items():
                 if (root / rel).read_text(encoding="utf-8") != txt:
                     raise RuntimeError(f"readonly_inspection mutated {rel}")
-            return {
-                "workspace_id": spec.workspace_id,
-                "mode": spec.mode,
-                "defect_category": spec.defect_category,
-                "mt_rows": mt_rows,
-                "se_rows": se_rows,
-                "critic_rows": critic_rows,
-                "trace": trace,
-                "wasi_results": wasi_history,
-                "critic_wasi_results": critic_wasi_history,
-                "rl_mt_entry": {
-                    "id": f"oz_rl_mt_{spec.workspace_id}",
-                    "mode": spec.mode,
-                    "defect_category": spec.defect_category,
-                    "entry_point": spec.entry_point,
-                    "entry_file": spec.entry_file,
-                    "path": spec.target_path,
-                    "request": spec.prompt,
-                    "sandbox_files": spec.before_files,
-                    "reference_files": spec.reference_files,
-                    "tests": spec.tests,
-                    "test_output_format": out_fmt,
-                    "expected_status": spec.expected_status,
-                    "expected_result": spec.expected_result,
-                },
-            }
+            return finalize_bundle(final_call)
 
         # ------------------------------------------------------------------
         # Mode 6: Ambiguous policy abstention (zero edits, needs_clarification)
@@ -1094,14 +1824,15 @@ def execute_workspace_episode(
                     ],
                 )
                 if not obs_doc or not obs_doc["ok"]:
-                    return None
+                    return _reject("ambiguous_doc_read_failed")
             obs_src = perform({"tool": "read", "args": {"path": spec.target_path}}, stage="mt_read")
             if not obs_src or not obs_src["ok"]:
-                return None
+                return _reject("ambiguous_src_read_failed")
             if spec.tests:
                 obs_t = perform({"tool": "tests", "args": {}}, stage="mt_tests_pass")
-                if not obs_t or obs_t["returncode"] != 0:
-                    return None
+                ok2, _, err_reason = verify_2x("passed")
+                if not obs_t or not ok2:
+                    return _reject(err_reason or "ambiguous_tests_failed")
             q_text = str((spec.expected_result or {}).get("question") or "Which policy option should be enforced before editing?")
             ans = spec.answer_summary or f"Local policy in {spec.doc_path or 'docs'} is unresolved; clarification is required before editing {spec.target_path}."
             final_call = {
@@ -1114,19 +1845,23 @@ def execute_workspace_episode(
                 },
             }
             wrong_complete = wire({"tool": "final", "args": {"answer": "Applied policy.", "confidence": "high", "status": "complete"}})
-            se_rows.append({
+            final_turn_idx = len(messages)
+            se_view_specs.append({
                 "id": f"oz/se/{split_tag}/{spec.workspace_id}",
+                "view_of_mt_id": mt_id,
                 "workspace_id": spec.workspace_id,
+                "mt_turn_index": final_turn_idx,
+                "mt_prefix_turn_count": final_turn_idx,
                 "mode": spec.mode,
                 "category": "ambiguous_policy",
                 "defect_category": spec.defect_category,
+                "template_family": spec.template_family,
                 "stage": "single_final",
                 "entry_point": spec.entry_point,
                 "path": spec.target_path,
                 "target_format": "tool",
                 "wasi_verified": True,
-                "messages": list(messages),
-                "response": wire(final_call),
+                "candidate_action": wire(final_call),
                 "hard_negatives": [{"kind": "false_complete", "response": wrong_complete}],
             })
             perform(
@@ -1137,35 +1872,10 @@ def execute_workspace_episode(
             for rel, txt in spec.before_files.items():
                 if (root / rel).read_text(encoding="utf-8") != txt:
                     raise RuntimeError(f"ambiguous_policy mutated {rel}")
-            return {
-                "workspace_id": spec.workspace_id,
-                "mode": spec.mode,
-                "defect_category": spec.defect_category,
-                "mt_rows": mt_rows,
-                "se_rows": se_rows,
-                "critic_rows": critic_rows,
-                "trace": trace,
-                "wasi_results": wasi_history,
-                "critic_wasi_results": critic_wasi_history,
-                "rl_mt_entry": {
-                    "id": f"oz_rl_mt_{spec.workspace_id}",
-                    "mode": spec.mode,
-                    "defect_category": spec.defect_category,
-                    "entry_point": spec.entry_point,
-                    "entry_file": spec.entry_file,
-                    "path": spec.target_path,
-                    "request": spec.prompt,
-                    "sandbox_files": spec.before_files,
-                    "reference_files": spec.reference_files,
-                    "tests": spec.tests,
-                    "test_output_format": out_fmt,
-                    "expected_status": spec.expected_status,
-                    "expected_result": spec.expected_result,
-                },
-            }
+            return finalize_bundle(final_call)
 
         # ------------------------------------------------------------------
-        # Mode 5a: Already-working workspace (tests pass in WASI, zero edits)
+        # Mode 5a: Already-working workspace (tests pass 2x in WASI, zero edits)
         # ------------------------------------------------------------------
         if spec.mode == "already_working":
             if spec.doc_path and spec.doc_path in spec.before_files:
@@ -1181,116 +1891,121 @@ def execute_workspace_episode(
                 hard_negatives=[{"kind": "premature_final", "response": wire({"tool": "final", "args": {"answer": "OK.", "confidence": "high", "status": "complete"}})}],
             )
             if not obs_r or not obs_r["ok"]:
-                return None
+                return _reject("working_read_failed")
             obs_t = perform({"tool": "tests", "args": {}}, stage="mt_tests_pass")
-            if not obs_t or obs_t["returncode"] != 0:
-                return None
+            ok2, _, err_reason = verify_2x("passed")
+            if not obs_t or not ok2:
+                return _reject(err_reason or "working_tests_failed")
 
-            ans = spec.answer_summary or f"Verified {spec.target_path}; all {len(spec.tests)} WASI checks already pass with no changes required."
+            ans = spec.answer_summary or f"Verified {spec.target_path}; all {len(spec.tests)} WASI checks passed cleanly across 2 deterministic runs."
             final_call = {"tool": "final", "args": {"answer": ans, "confidence": "high", "status": "complete"}}
-            spurious_neg = _safe_wrong_anchor_edit(spec.before_files[spec.target_path], "", "")
-            hard_negs = []
-            if spurious_neg is not None:
-                hard_negs.append({
-                    "kind": "spurious_edit_on_working",
-                    "response": wire({"tool": "edit", "args": {"path": spec.target_path, "old": spurious_neg[0], "new": spurious_neg[1]}}),
-                })
+            final_turn_idx = len(messages)
 
-            se_rows.append({
+            real_wrong_negs: list[dict[str, str]] = []
+            if emit_critic_wasi_negatives and runner is not None and spec.target_path.endswith(".py"):
+                cand_wrongs = generate_real_wrong_candidate_edits(
+                    spec.before_files[spec.target_path],
+                    spec.target_path,
+                    "",
+                    "",
+                    reference_source=spec.before_files[spec.target_path],
+                    limit=6,
+                )
+                for cw in cand_wrongs:
+                    w_old, w_new = cw["old"], cw["new"]
+                    broken_src = spec.before_files[spec.target_path].replace(w_old, w_new, 1)
+                    (root / spec.target_path).write_text(broken_src, encoding="utf-8", newline="\n")
+                    runner(root)
+                    b1 = dict(wasi_history.pop())
+                    if classify_wasi_failure(b1) != "AssertionError":
+                        critic_wasi_history.append(b1)
+                        (root / spec.target_path).write_text(spec.before_files[spec.target_path], encoding="utf-8", newline="\n")
+                        continue
+                    runner(root)
+                    b2 = dict(wasi_history.pop())
+                    critic_wasi_history.append(b1)
+                    (root / spec.target_path).write_text(spec.before_files[spec.target_path], encoding="utf-8", newline="\n")
+                    if classify_wasi_failure(b2) == "AssertionError":
+                        w_wire = wire({"tool": "edit", "args": {"path": spec.target_path, "old": w_old, "new": w_new}})
+                        real_wrong_negs.append({"kind": cw["kind"], "response": w_wire})
+                        flt_line, flt_frag = _extract_fault_info(b1, broken_src, w_new.strip())
+                        critic_rows.append({
+                            "id": f"oz/critic/{split_tag}/{spec.workspace_id}/neg_spurious",
+                            "view_of_mt_id": mt_id,
+                            "workspace_id": spec.workspace_id,
+                            "mt_turn_index": final_turn_idx,
+                            "mt_prefix_turn_count": final_turn_idx,
+                            "mode": spec.mode,
+                            "category": "working_control",
+                            "template_family": spec.template_family,
+                            "path": spec.target_path,
+                            "candidate_action": w_wire,
+                            "old_line": w_old,
+                            "new_line": w_new,
+                            "diverging": diverging_substring(w_old, w_new),
+                            "passed": 0.0,
+                            "is_noop": False,
+                            "fault_line": flt_line,
+                            "fault_fragment": flt_frag,
+                            "negative_kind": "wasi_spurious_buggy_edit",
+                            "wasi_status": str(b1.get("status", "failed")),
+                            "wasi_exception": "AssertionError",
+                            "wasi_output": str(b1.get("output", ""))[:800],
+                            "wasi_verified": True,
+                            "wasi_deterministic_2x": True,
+                        })
+                        break
+
+            se_view_specs.append({
                 "id": f"oz/se/{split_tag}/{spec.workspace_id}",
+                "view_of_mt_id": mt_id,
                 "workspace_id": spec.workspace_id,
+                "mt_turn_index": final_turn_idx,
+                "mt_prefix_turn_count": final_turn_idx,
                 "mode": spec.mode,
                 "category": "working_control",
                 "defect_category": spec.defect_category,
+                "template_family": spec.template_family,
                 "stage": "single_final",
                 "entry_point": spec.entry_point,
                 "path": spec.target_path,
                 "target_format": "tool",
                 "wasi_verified": True,
-                "messages": list(messages),
-                "response": wire(final_call),
-                "hard_negatives": hard_negs,
+                "candidate_action": wire(final_call),
+                "hard_negatives": real_wrong_negs,
             })
 
-            # Positive & WASI-failing negative critic tuples on working workspace
             critic_rows.append({
                 "id": f"oz/critic/{split_tag}/{spec.workspace_id}/pos_working",
+                "view_of_mt_id": mt_id,
                 "workspace_id": spec.workspace_id,
+                "mt_turn_index": final_turn_idx,
+                "mt_prefix_turn_count": final_turn_idx,
                 "mode": spec.mode,
                 "category": "working_control",
-                "target_format": "tool",
-                "messages": list(messages),
-                "response": wire(final_call),
+                "template_family": spec.template_family,
+                "path": spec.target_path,
+                "candidate_action": wire(final_call),
                 "passed": 1.0,
                 "is_noop": False,
                 "fault_line": None,
                 "fault_fragment": None,
                 "negative_kind": "positive_passing",
                 "wasi_status": "passed",
-                "wasi_output": wasi_history[-1].get("output", "")[:400] if wasi_history else "",
+                "wasi_exception": None,
+                "wasi_output": str(wasi_history[-1].get("output", ""))[:800] if wasi_history else "",
                 "wasi_verified": True,
+                "wasi_deterministic_2x": True,
             })
-            if emit_critic_wasi_negatives and spurious_neg is not None and spec.target_path.endswith(".py"):
-                w_old, w_new = spurious_neg
-                broken_src = spec.before_files[spec.target_path].replace(w_old, w_new, 1)
-                (root / spec.target_path).write_text(broken_src, encoding="utf-8", newline="\n")
-                bad_run = runner(root)
-                bad_wasi = wasi_history.pop()
-                critic_wasi_history.append(bad_wasi)
-                (root / spec.target_path).write_text(spec.before_files[spec.target_path], encoding="utf-8", newline="\n")
-                if bad_run["returncode"] != 0:
-                    flt_line, flt_frag = _extract_fault_info(bad_wasi, broken_src, w_new.strip())
-                    critic_rows.append({
-                        "id": f"oz/critic/{split_tag}/{spec.workspace_id}/neg_spurious",
-                        "workspace_id": spec.workspace_id,
-                        "mode": spec.mode,
-                        "category": "working_control",
-                        "target_format": "tool",
-                        "messages": list(messages),
-                        "response": wire({"tool": "edit", "args": {"path": spec.target_path, "old": w_old, "new": w_new}}),
-                        "passed": 0.0,
-                        "is_noop": False,
-                        "fault_line": flt_line,
-                        "fault_fragment": flt_frag,
-                        "negative_kind": "spurious_edit_on_working",
-                        "wasi_status": str(bad_wasi.get("status", "failed")),
-                        "wasi_output": str(bad_wasi.get("output", ""))[:400],
-                        "wasi_verified": True,
-                    })
 
-            perform(final_call, stage="mt_final", hard_negatives=hard_negs)
+            perform(final_call, stage="mt_final", hard_negatives=real_wrong_negs)
             for rel, txt in spec.before_files.items():
                 if (root / rel).read_text(encoding="utf-8") != txt:
                     raise RuntimeError(f"already_working mutated {rel}")
-            return {
-                "workspace_id": spec.workspace_id,
-                "mode": spec.mode,
-                "defect_category": spec.defect_category,
-                "mt_rows": mt_rows,
-                "se_rows": se_rows,
-                "critic_rows": critic_rows,
-                "trace": trace,
-                "wasi_results": wasi_history,
-                "critic_wasi_results": critic_wasi_history,
-                "rl_mt_entry": {
-                    "id": f"oz_rl_mt_{spec.workspace_id}",
-                    "mode": spec.mode,
-                    "defect_category": spec.defect_category,
-                    "entry_point": spec.entry_point,
-                    "entry_file": spec.entry_file,
-                    "path": spec.target_path,
-                    "request": spec.prompt,
-                    "sandbox_files": spec.before_files,
-                    "reference_files": spec.reference_files,
-                    "tests": spec.tests,
-                    "test_output_format": out_fmt,
-                    "expected_status": spec.expected_status,
-                    "expected_result": spec.expected_result,
-                },
-            }
+            return finalize_bundle(final_call)
 
         # ------------------------------------------------------------------
-        # Modes 1, 2, 3, 4: Real repair modes with failing -> passing WASI
+        # Modes 1, 2, 3, 4: Real repair modes with strict 2x AssertionError -> Pass WASI
         # ------------------------------------------------------------------
         if not spec.edits:
             raise ValueError(f"Repair mode {spec.mode} requires at least one edit")
@@ -1307,7 +2022,7 @@ def execute_workspace_episode(
                 ],
             )
             if not obs_ls or not obs_ls["ok"]:
-                return None
+                return _reject("repair_shell_failed")
             if "/" in spec.target_path and spec.mode == "unprompted_discovery":
                 sub_dir = spec.target_path.rsplit("/", 1)[0]
                 perform({"tool": "shell", "args": {"dialect": dialect, "argv": [list_cmd, sub_dir]}}, stage="mt_shell")
@@ -1319,35 +2034,36 @@ def execute_workspace_episode(
                 hard_negatives=[{"kind": "premature_final", "response": wire({"tool": "final", "args": {"answer": "Done.", "confidence": "high", "status": "complete"}})}],
             )
             if not obs_doc or not obs_doc["ok"]:
-                return None
+                return _reject("repair_doc_read_failed")
 
-        # Read target file(s) and optional companion/loader file
+        # Read test file (if explicitly provided in workspace), target file(s), and companion caller/callee modules
         read_order = [spec.target_path]
+        if spec.test_file_path and spec.test_file_path in spec.before_files:
+            read_order.append(spec.test_file_path)
         for extra_p in spec.read_paths:
             if extra_p not in read_order and extra_p in spec.before_files and extra_p != spec.doc_path:
                 read_order.append(extra_p)
         for rp in read_order:
             obs_r = perform(
                 {"tool": "read", "args": {"path": rp}},
-                stage="mt_read",
+                stage="mt_read_test" if rp.startswith("tests/") else "mt_read",
                 hard_negatives=[
                     {"kind": "premature_final", "response": wire({"tool": "final", "args": {"answer": "Already works.", "confidence": "high", "status": "complete"}})},
                 ],
             )
             if not obs_r or not obs_r["ok"]:
-                return None
+                return _reject("repair_read_failed")
 
-        # Run initial tests -> MUST fail in WASI!
+        # Run initial tests -> MUST fail 2x deterministically with AssertionError in WASI (D4)!
         obs_fail1 = perform({"tool": "tests", "args": {}}, stage="mt_tests_fail1")
-        if not obs_fail1 or obs_fail1["returncode"] == 0:
-            return None
-        initial_wasi_fail = dict(wasi_history[-1])
+        ok_buggy, initial_wasi_fail, buggy_reason = verify_2x("AssertionError")
+        if not obs_fail1 or not ok_buggy or initial_wasi_fail is None:
+            return _reject(buggy_reason or "buggy_wasi_rejected")
 
         # Mode 3a: Stale-literal rejected edit recovery before clean edit
         if spec.mode == "self_correction" and len(spec.edits) == 1:
             ed0 = spec.edits[0]
             stale_old = spec.stale_old_hint or (ed0["old"] + " # stale copied text")
-            # Ensure stale_old genuinely does NOT match so WorkspaceTools rejects it
             cur_text = (root / ed0["path"]).read_text(encoding="utf-8")
             if cur_text.count(stale_old) == 1:
                 stale_old = ed0["old"] + "\n# mismatch"
@@ -1356,79 +2072,75 @@ def execute_workspace_episode(
                 stage="mt_edit_rejected",
             )
             if not rej_obs or rej_obs["status"] != "rejected":
-                raise RuntimeError(f"Expected rejected stale edit for {spec.workspace_id}, got {rej_obs}")
-            # Re-read the file after rejection to observe exact current lines
+                return _reject("stale_edit_not_rejected")
             perform({"tool": "read", "args": {"path": ed0["path"]}}, stage="mt_read")
 
-        # Snapshot prefix messages right before the first valid repair edit (for SE + Critic)
-        pre_edit_messages = list(messages)
-        first_edit = spec.edits[0]
-        first_src_before = (root / first_edit["path"]).read_text(encoding="utf-8")
+        # Track per-edit state right before each edit is executed
+        edit_snapshots: list[dict[str, Any]] = []
+        incomplete_edit_snapshots: list[dict[str, Any]] = []
 
-        # Apply edits (either 1 edit, 2 edits in Mode 1 multi-file, or 2 edits with intermediate WASI fail in Mode 3b!)
         for idx, ed in enumerate(spec.edits):
             ed_path = ed["path"]
             cur_src = (root / ed_path).read_text(encoding="utf-8")
             old_s, new_s = ed["old"], ed["new"]
             div_s = ed.get("diverging_substring") or diverging_substring(old_s, new_s)
-            lrange = ed.get("line_range") or [1, 1]
-            edit_meta = {
-                "source": cur_src,
-                "old_line": old_s,
-                "new_line": new_s,
-                "diverging": div_s,
-                "line_range": list(lrange),
-            }
+            lrange = list(ed.get("line_range") or [1, 1])
+            turn_before_edit = len(messages)
             edit_call = {"tool": "edit", "args": {"path": ed_path, "old": old_s, "new": new_s}}
-            hard_negs = _build_edit_hard_negatives(cur_src, ed_path, old_s, new_s)
+            hard_negs = _build_edit_hard_negatives(
+                cur_src,
+                ed_path,
+                old_s,
+                new_s,
+                reference_source=spec.reference_files.get(ed_path),
+                extra_wrong=spec.wrong_candidate_edits,
+            )
             obs_ed = perform(
                 edit_call,
                 stage=f"mt_edit{idx + 1}",
                 hard_negatives=hard_negs,
-                edit_meta=edit_meta,
             )
             if not obs_ed or not obs_ed["ok"]:
-                raise RuntimeError(f"Trusted edit failed on {spec.workspace_id} ({ed_path}): {obs_ed}")
+                return _reject("trusted_edit_failed")
 
-            # Mode 3b: two-step WASI retry (after edit 1, tests STILL fail in WASI -> inspect -> edit 2!)
-            if spec.mode == "self_correction" and len(spec.edits) == 2 and idx == 0:
+            edit_snapshots.append({
+                "idx": idx,
+                "turn_index": turn_before_edit,
+                "path": ed_path,
+                "source_before": cur_src,
+                "old": old_s,
+                "new": new_s,
+                "diverging": div_s,
+                "line_range": lrange,
+                "call": edit_call,
+                "hard_negatives": hard_negs,
+            })
+
+            # Mode 3b OR multi-file Mode 1: after edit 1 of 2, tests STILL fail with AssertionError -> inspect -> edit 2!
+            if len(spec.edits) == 2 and idx == 0 and spec.mode in ("self_correction", "unprompted_discovery"):
                 obs_mid_fail = perform({"tool": "tests", "args": {}}, stage="mt_tests_fail2")
-                if not obs_mid_fail or obs_mid_fail["returncode"] == 0:
-                    return None
-                mid_wasi = dict(wasi_history[-1])
+                ok_mid, mid_wasi, mid_reason = verify_2x("AssertionError")
+                if not obs_mid_fail or not ok_mid or mid_wasi is None:
+                    return _reject(f"intermediate_{mid_reason or 'failed'}")
                 mid_src = (root / ed_path).read_text(encoding="utf-8")
                 flt_l, flt_f = _extract_fault_info(mid_wasi, mid_src, new_s.strip())
-                critic_rows.append({
-                    "id": f"oz/critic/{split_tag}/{spec.workspace_id}/neg_incomplete_edit1",
-                    "workspace_id": spec.workspace_id,
-                    "mode": spec.mode,
-                    "category": spec.defect_category,
-                    "target_format": "tool",
-                    "messages": list(pre_edit_messages),
-                    "response": wire(edit_call),
-                    "passed": 0.0,
-                    "is_noop": False,
-                    "fault_line": flt_l,
-                    "fault_fragment": flt_f,
-                    "negative_kind": "wasi_intermediate_incomplete",
-                    "wasi_status": str(mid_wasi.get("status", "failed")),
-                    "wasi_output": str(mid_wasi.get("output", ""))[:400],
-                    "wasi_verified": True,
-                    "old_line": old_s,
-                    "new_line": new_s,
-                    "diverging": div_s,
+                incomplete_edit_snapshots.append({
+                    "snap": edit_snapshots[-1],
+                    "mid_wasi": mid_wasi,
+                    "flt_l": flt_l,
+                    "flt_f": flt_f,
                 })
-                # Re-read file before applying corrective 2nd edit
                 next_ed = spec.edits[1]
-                perform({"tool": "read", "args": {"path": next_ed["path"]}}, stage="mt_read")
+                if next_ed["path"] != ed_path or spec.mode == "self_correction":
+                    perform({"tool": "read", "args": {"path": next_ed["path"]}}, stage="mt_read")
 
-        # Post-edit WASI tests -> MUST pass!
+        # Post-edit WASI tests -> MUST pass 2x deterministically (D4)!
         obs_pass = perform({"tool": "tests", "args": {}}, stage="mt_tests_pass")
-        if not obs_pass or obs_pass["returncode"] != 0:
-            raise RuntimeError(f"Reference repair failed WASI on {spec.workspace_id}: {wasi_history[-1]}")
-        pass_wasi = dict(wasi_history[-1])
+        ok_fixed, pass_wasi, fixed_reason = verify_2x("passed")
+        if not obs_pass or not ok_fixed or pass_wasi is None:
+            return _reject(fixed_reason or "fixed_failed_wasi")
 
-        # Verify all files exactly match reference_files (and collateral files untouched!)
+        # Verify all files exactly match reference_files (and collateral Python loaders untouched!)
         for rel, ref_txt in spec.reference_files.items():
             actual_txt = (root / rel).read_text(encoding="utf-8")
             if actual_txt != ref_txt:
@@ -1438,183 +2150,182 @@ def execute_workspace_episode(
                 if rel.endswith(".py") and (root / rel).read_text(encoding="utf-8") != orig_txt:
                     raise RuntimeError(f"config_only modified Python loader {rel}")
 
-        # Emit single-edit / SpanDeltaHead row (for last edit when 2-step, or primary edit when 1-step)
-        last_ed = spec.edits[-1]
-        last_old, last_new = last_ed["old"], last_ed["new"]
-        last_div = last_ed.get("diverging_substring") or diverging_substring(last_old, last_new)
-        last_lrange = list(last_ed.get("line_range") or [1, 1])
-        # Context for single_edit is right before the edit that directly makes tests pass
-        if len(spec.edits) == 1:
-            se_msgs = pre_edit_messages
-            se_src = first_src_before
-            se_ed = first_edit
-        else:
-            # Find the mt_edit{len} row's messages & source
-            last_edit_mt = next(r for r in reversed(mt_rows) if r["stage"] == f"mt_edit{len(spec.edits)}")
-            se_msgs = last_edit_mt["messages"]
-            se_src = last_edit_mt["source"]
-            se_ed = last_ed
-
-        se_call = {"tool": "edit", "args": {"path": se_ed["path"], "old": se_ed["old"], "new": se_ed["new"]}}
-        se_rows.append({
+        # Build compact SE view referencing MT trajectory & turn index (no duplicated messages/source!)
+        se_snap = edit_snapshots[-1]
+        se_call = se_snap["call"]
+        se_wire = wire(se_call)
+        se_view_specs.append({
             "id": f"oz/se/{split_tag}/{spec.workspace_id}",
+            "view_of_mt_id": mt_id,
             "workspace_id": spec.workspace_id,
+            "mt_turn_index": se_snap["turn_index"],
+            "mt_prefix_turn_count": se_snap["turn_index"],
             "mode": spec.mode,
             "category": spec.defect_category,
             "defect_category": spec.defect_category,
             "subkind": spec.subkind,
+            "template_family": spec.template_family,
             "stage": "single_edit",
             "entry_point": spec.entry_point,
-            "path": se_ed["path"],
-            "source": se_src,
-            "reference": spec.reference_files[se_ed["path"]],
-            "old_line": se_ed["old"],
-            "new_line": se_ed["new"],
-            "diverging": se_ed.get("diverging_substring") or diverging_substring(se_ed["old"], se_ed["new"]),
-            "line_range": list(se_ed.get("line_range") or last_lrange),
+            "path": se_snap["path"],
+            "old_line": se_snap["old"],
+            "new_line": se_snap["new"],
+            "diverging": se_snap["diverging"],
+            "line_range": list(se_snap["line_range"]),
             "target_format": "tool",
             "wasi_verified": True,
-            "messages": list(se_msgs),
-            "response": wire(se_call),
-            "hard_negatives": _build_edit_hard_negatives(se_src, se_ed["path"], se_ed["old"], se_ed["new"]),
+            "candidate_action": se_wire,
+            "hard_negatives": se_snap["hard_negatives"],
         })
 
-        # Emit LineExecutionCritic tuples:
-        # 1. Positive passing trajectory tuple
+        # Critic Positive view (passing edit verified 2x in WASI)
         critic_rows.append({
             "id": f"oz/critic/{split_tag}/{spec.workspace_id}/pos_pass",
+            "view_of_mt_id": mt_id,
             "workspace_id": spec.workspace_id,
+            "mt_turn_index": se_snap["turn_index"],
+            "mt_prefix_turn_count": se_snap["turn_index"],
             "mode": spec.mode,
             "category": spec.defect_category,
-            "target_format": "tool",
-            "messages": list(se_msgs),
-            "response": wire(se_call),
+            "template_family": spec.template_family,
+            "path": se_snap["path"],
+            "candidate_action": se_wire,
+            "old_line": se_snap["old"],
+            "new_line": se_snap["new"],
+            "diverging": se_snap["diverging"],
             "passed": 1.0,
             "is_noop": False,
             "fault_line": None,
             "fault_fragment": None,
             "negative_kind": "positive_passing",
             "wasi_status": str(pass_wasi.get("status", "passed")),
-            "wasi_output": str(pass_wasi.get("output", ""))[:400],
+            "wasi_exception": None,
+            "wasi_output": str(pass_wasi.get("output", ""))[:800],
             "wasi_verified": True,
-            "old_line": se_ed["old"],
-            "new_line": se_ed["new"],
-            "diverging": se_ed.get("diverging_substring") or diverging_substring(se_ed["old"], se_ed["new"]),
+            "wasi_deterministic_2x": True,
         })
 
-        # 2. WASI-verified no-op negative tuple (identity edit leaves broken code failing WASI!)
-        init_flt_l, init_flt_f = _extract_fault_info(initial_wasi_fail, first_src_before, se_ed["old"].strip())
-        noop_call = {"tool": "edit", "args": {"path": se_ed["path"], "old": se_ed["old"], "new": se_ed["old"]}}
-        critic_rows.append({
-            "id": f"oz/critic/{split_tag}/{spec.workspace_id}/neg_noop",
-            "workspace_id": spec.workspace_id,
-            "mode": spec.mode,
-            "category": spec.defect_category,
-            "target_format": "tool",
-            "messages": list(se_msgs),
-            "response": wire(noop_call),
-            "passed": 0.0,
-            "is_noop": True,
-            "fault_line": init_flt_l,
-            "fault_fragment": init_flt_f,
-            "negative_kind": "noop_copy",
-            "wasi_status": str(initial_wasi_fail.get("status", "failed")),
-            "wasi_output": str(initial_wasi_fail.get("output", ""))[:400],
-            "wasi_verified": True,
-            "old_line": se_ed["old"],
-            "new_line": se_ed["old"],
-            "diverging": "",
-        })
+        # Critic Negative views from intermediate incomplete 2-step edits (if any)
+        for inc in incomplete_edit_snapshots:
+            inc_snap = inc["snap"]
+            mid_wasi = inc["mid_wasi"]
+            critic_rows.append({
+                "id": f"oz/critic/{split_tag}/{spec.workspace_id}/neg_incomplete_edit1",
+                "view_of_mt_id": mt_id,
+                "workspace_id": spec.workspace_id,
+                "mt_turn_index": inc_snap["turn_index"],
+                "mt_prefix_turn_count": inc_snap["turn_index"],
+                "mode": spec.mode,
+                "category": spec.defect_category,
+                "template_family": spec.template_family,
+                "path": inc_snap["path"],
+                "candidate_action": wire(inc_snap["call"]),
+                "old_line": inc_snap["old"],
+                "new_line": inc_snap["new"],
+                "diverging": inc_snap["diverging"],
+                "passed": 0.0,
+                "is_noop": False,
+                "fault_line": inc["flt_l"],
+                "fault_fragment": inc["flt_f"],
+                "negative_kind": "wasi_incomplete_coupled_edit",
+                "wasi_status": str(mid_wasi.get("status", "failed")),
+                "wasi_exception": "AssertionError",
+                "wasi_output": str(mid_wasi.get("output", ""))[:800],
+                "wasi_verified": True,
+                "wasi_deterministic_2x": True,
+            })
 
-        # 3. WASI-executed wrong-line negative tuple (corrupt a wrong line and execute in WASI!)
+        # Critic Negative views ONLY from genuine wrong candidate edits executed 2x through WASI that fail assertions!
         if emit_critic_wasi_negatives and runner is not None:
-            wrong_pair = _safe_wrong_anchor_edit(se_src, se_ed["old"], se_ed["new"], path=se_ed["path"])
-            if wrong_pair is not None:
-                w_old, w_new = wrong_pair
-                w_src = se_src.replace(w_old, w_new, 1)
-                (root / se_ed["path"]).write_text(w_src, encoding="utf-8", newline="\n")
-                bad_run = runner(root)
-                bad_wasi = wasi_history.pop()
-                critic_wasi_history.append(bad_wasi)
-                (root / se_ed["path"]).write_text(spec.reference_files[se_ed["path"]], encoding="utf-8", newline="\n")
-                if bad_run["returncode"] != 0:
-                    w_flt_l, w_flt_f = _extract_fault_info(bad_wasi, w_src, w_new.strip())
+            wrong_cands = generate_real_wrong_candidate_edits(
+                se_snap["source_before"],
+                se_snap["path"],
+                se_snap["old"],
+                se_snap["new"],
+                reference_source=spec.reference_files.get(se_snap["path"]),
+                extra_wrong=spec.wrong_candidate_edits,
+                limit=4,
+            )
+            added_wasi_negs = 0
+            for cw in wrong_cands:
+                w_old, w_new = cw["old"], cw["new"]
+                w_src = se_snap["source_before"].replace(w_old, w_new, 1)
+                (root / se_snap["path"]).write_text(w_src, encoding="utf-8", newline="\n")
+                runner(root)
+                bad1 = dict(wasi_history.pop())
+                if classify_wasi_failure(bad1) != "AssertionError":
+                    critic_wasi_history.append(bad1)
+                    (root / se_snap["path"]).write_text(spec.reference_files[se_snap["path"]], encoding="utf-8", newline="\n")
+                    continue
+                runner(root)
+                bad2 = dict(wasi_history.pop())
+                critic_wasi_history.append(bad1)
+                (root / se_snap["path"]).write_text(spec.reference_files[se_snap["path"]], encoding="utf-8", newline="\n")
+                if classify_wasi_failure(bad2) == "AssertionError":
+                    w_flt_l, w_flt_f = _extract_fault_info(bad1, w_src, w_new.strip())
                     if w_flt_l is None:
-                        w_flt_l = se_src[: max(0, se_src.find(w_old))].count("\n") + 1
-                    w_call = {"tool": "edit", "args": {"path": se_ed["path"], "old": w_old, "new": w_new}}
+                        w_flt_l = se_snap["source_before"][: max(0, se_snap["source_before"].find(w_old))].count("\n") + 1
+                    w_call = {"tool": "edit", "args": {"path": se_snap["path"], "old": w_old, "new": w_new}}
+                    added_wasi_negs += 1
                     critic_rows.append({
-                        "id": f"oz/critic/{split_tag}/{spec.workspace_id}/neg_wrong_line",
+                        "id": f"oz/critic/{split_tag}/{spec.workspace_id}/neg_wrong_{added_wasi_negs}",
+                        "view_of_mt_id": mt_id,
                         "workspace_id": spec.workspace_id,
+                        "mt_turn_index": se_snap["turn_index"],
+                        "mt_prefix_turn_count": se_snap["turn_index"],
                         "mode": spec.mode,
                         "category": spec.defect_category,
-                        "target_format": "tool",
-                        "messages": list(se_msgs),
-                        "response": wire(w_call),
+                        "template_family": spec.template_family,
+                        "path": se_snap["path"],
+                        "candidate_action": wire(w_call),
+                        "old_line": w_old,
+                        "new_line": w_new,
+                        "diverging": diverging_substring(w_old, w_new),
                         "passed": 0.0,
                         "is_noop": False,
                         "fault_line": w_flt_l,
                         "fault_fragment": w_flt_f,
-                        "negative_kind": "wasi_wrong_line_edit",
-                        "wasi_status": str(bad_wasi.get("status", "failed")),
-                        "wasi_output": str(bad_wasi.get("output", ""))[:400],
+                        "negative_kind": f"wasi_{cw['kind']}",
+                        "wasi_status": str(bad1.get("status", "failed")),
+                        "wasi_exception": "AssertionError",
+                        "wasi_output": str(bad1.get("output", ""))[:800],
                         "wasi_verified": True,
-                        "old_line": w_old,
-                        "new_line": w_new,
-                        "diverging": diverging_substring(w_old, w_new),
+                        "wasi_deterministic_2x": True,
                     })
+                    if added_wasi_negs >= 1:
+                        break
 
         # Final passing confirmation
-        ans = spec.answer_summary or f"Repaired {spec.target_path}; all {len(spec.tests)} CPython/WASI checks passed."
-        perform(
-            {"tool": "final", "args": {"answer": ans, "confidence": "high", "status": "complete"}},
-            stage="mt_final",
-        )
+        ans = spec.answer_summary or f"Verified fix in {se_snap['path']}; all {len(spec.tests)} assertions passed cleanly."
+        final_call = {"tool": "final", "args": {"answer": ans, "confidence": "high", "status": "complete"}}
+        perform(final_call, stage="mt_final")
 
-    return {
-        "workspace_id": spec.workspace_id,
-        "mode": spec.mode,
-        "defect_category": spec.defect_category,
-        "mt_rows": mt_rows,
-        "se_rows": se_rows,
-        "critic_rows": critic_rows,
-        "trace": trace,
-        "wasi_results": wasi_history,
-        "critic_wasi_results": critic_wasi_history,
-        "rl_mt_entry": {
-            "id": f"oz_rl_mt_{spec.workspace_id}",
-            "mode": spec.mode,
-            "defect_category": spec.defect_category,
-            "entry_point": spec.entry_point,
-            "entry_file": spec.entry_file,
-            "path": spec.target_path,
-            "request": spec.prompt,
-            "sandbox_files": spec.before_files,
-            "reference_files": spec.reference_files,
-            "tests": spec.tests,
-            "old_line": last_old,
-            "new_line": last_new,
-            "diverging": last_div,
-            "test_output_format": out_fmt,
-            "expected_status": spec.expected_status,
-        },
-        "rl_se_entry": {
+        last_ed = spec.edits[-1]
+        last_old, last_new = last_ed["old"], last_ed["new"]
+        last_div = last_ed.get("diverging_substring") or diverging_substring(last_old, last_new)
+        bundle = finalize_bundle(
+            final_call,
+            extra_rl={"old_line": last_old, "new_line": last_new, "diverging": last_div},
+        )
+        bundle["rl_se_entry"] = {
             "id": f"oz_rl_se_{spec.workspace_id}",
             "mode": spec.mode,
             "defect_category": spec.defect_category,
+            "template_family": spec.template_family,
             "entry_point": spec.entry_point,
             "entry_file": spec.entry_file,
-            "path": se_ed["path"],
+            "path": se_snap["path"],
             "request": spec.prompt,
-            "source": se_src,
-            "reference": spec.reference_files[se_ed["path"]],
+            "source": se_snap["source_before"],
+            "reference": spec.reference_files[se_snap["path"]],
             "sandbox_files": spec.before_files,
             "tests": spec.tests,
-            "old_line": se_ed["old"],
-            "new_line": se_ed["new"],
-            "diverging": se_ed.get("diverging_substring") or diverging_substring(se_ed["old"], se_ed["new"]),
+            "old_line": se_snap["old"],
+            "new_line": se_snap["new"],
+            "diverging": se_snap["diverging"],
             "is_working": False,
-        },
-    }
+        }
+        return bundle
 
 
 # ---------------------------------------------------------------------------
@@ -1622,7 +2333,7 @@ def execute_workspace_episode(
 # ---------------------------------------------------------------------------
 
 
-_READONLY_TEMPLATES: list[dict[str, Any]] = [
+_READONLY_TEMPLATES_TRAIN: list[dict[str, Any]] = [
     {
         "domain": "ci_release_gate",
         "cfg": {"target_branch": "release/2.4", "min_coverage_pct": 85, "allow_dirty_tree": False, "max_artifact_mb": 250},
@@ -1673,17 +2384,69 @@ _READONLY_TEMPLATES: list[dict[str, Any]] = [
     },
 ]
 
+_READONLY_TEMPLATES_DEV: list[dict[str, Any]] = [
+    {
+        "domain": "artifact_retention_dev",
+        "cfg": {"retain_builds": 12, "immutable_tags": True, "registry_region": "us-central", "sign_bundles": True},
+        "ci": {"attestation_tool": "sigstore", "verify_timeout_s": 90},
+        "doc": "# Artifact Retention Guidelines\n- Signed bundles and immutable tags remain enforced across releases.\n",
+        "ask": "Review workspace docs, service config, and CI checks to populate `retain_builds`, `immutable_tags`, `registry_region`, and `attestation_tool` in `result` strictly read-only.",
+        "keys": ("retain_builds", "immutable_tags", "registry_region", "attestation_tool"),
+    },
+    {
+        "domain": "tls_rotation_dev",
+        "cfg": {"min_tls_version": "1.3", "cert_ttl_days": 30, "ocsp_stapling": True, "cipher_profile": "modern"},
+        "ci": {"cert_audit_cmd": "openssl verify", "renewal_window_days": 7},
+        "doc": "# Transport Security Standard\n- Services mandate TLS 1.3 and active OCSP stapling verification.\n",
+        "ask": "Examine docs alongside config and CI metadata; output `min_tls_version`, `cert_ttl_days`, `ocsp_stapling`, and `cert_audit_cmd` inside `result` cleanly without writing.",
+        "keys": ("min_tls_version", "cert_ttl_days", "ocsp_stapling", "cert_audit_cmd"),
+    },
+    {
+        "domain": "rate_shaping_dev",
+        "cfg": {"burst_tokens": 120, "refill_per_sec": 20, "strict_tenant_isolation": True, "penalty_sec": 60},
+        "ci": {"load_test_cmd": "k6 run smoke.js", "max_p99_ms": 180},
+        "doc": "# Tenant Rate Limiter Policy\n- Tenant isolation and burst ceilings live inside runtime settings.\n",
+        "ask": "Collect `burst_tokens`, `refill_per_sec`, `strict_tenant_isolation`, and `load_test_cmd` from repo files into `result`; keep the tree completely unmodified.",
+        "keys": ("burst_tokens", "refill_per_sec", "strict_tenant_isolation", "load_test_cmd"),
+    },
+]
 
-def generate_readonly_inspection_specs(count: int, *, seed: int = 100) -> list[WorkspaceEpisodeSpec]:
-    """Generate diverse read-only repository/CI inspection workspaces (Mode 5b)."""
+_READONLY_TEMPLATES_RL: list[dict[str, Any]] = [
+    {
+        "domain": "sandbox_limits_rl",
+        "cfg": {"max_mem_mb": 256, "cpu_shares": 512, "network_disabled": True, "wall_limit_s": 15},
+        "ci": {"sandbox_driver": "wasmtime", "audit_strict": True},
+        "doc": "# Sandbox Runtime Controls\n- Network egress remains disabled under WASI bounds.\n",
+        "ask": "Read workspace docs and config files to populate `max_mem_mb`, `cpu_shares`, `network_disabled`, and `sandbox_driver` inside `result` cleanly.",
+        "keys": ("max_mem_mb", "cpu_shares", "network_disabled", "sandbox_driver"),
+    },
+    {
+        "domain": "backup_schedule_rl",
+        "cfg": {"cadence_hours": 6, "encrypt_at_rest": True, "checksum_alg": "sha256", "replicas": 3},
+        "ci": {"restore_drill": "weekly-verify", "rpo_minutes": 15},
+        "doc": "# Backup Verification Contract\n- Encrypted snapshots undergo weekly restore drills.\n",
+        "ask": "Gather `cadence_hours`, `encrypt_at_rest`, `checksum_alg`, and `restore_drill` into `result` with zero workspace modifications.",
+        "keys": ("cadence_hours", "encrypt_at_rest", "checksum_alg", "restore_drill"),
+    },
+]
+
+_READONLY_TEMPLATES = _READONLY_TEMPLATES_TRAIN
+
+
+def generate_readonly_inspection_specs(count: int, *, seed: int = 100, split: str = "train") -> list[WorkspaceEpisodeSpec]:
+    """Generate diverse read-only repository/CI inspection workspaces (Mode 5b) with split-disjoint domains & responses."""
+    pool = (
+        _READONLY_TEMPLATES_DEV if split == "dev"
+        else _READONLY_TEMPLATES_RL if split in ("rl", "rl_pool")
+        else _READONLY_TEMPLATES_TRAIN
+    )
     specs: list[WorkspaceEpisodeSpec] = []
     dialects = ("bash", "sh", "powershell")
     for idx in range(count):
-        tmpl = _READONLY_TEMPLATES[idx % len(_READONLY_TEMPLATES)]
-        bump = idx // len(_READONLY_TEMPLATES)
+        tmpl = pool[idx % len(pool)]
+        bump = idx // len(pool)
         cfg = dict(tmpl["cfg"])
         ci = dict(tmpl["ci"])
-        # Vary numeric values cleanly across instances so every workspace is distinct
         for k, v in list(cfg.items()):
             if type(v) is int and v >= 2:
                 cfg[k] = v + bump
@@ -1705,6 +2468,7 @@ def generate_readonly_inspection_specs(count: int, *, seed: int = 100) -> list[W
         ci_txt = json.dumps(ci, indent=2) + "\n"
         merged = {**cfg, **ci}
         expected_res = {k: merged[k] for k in tmpl["keys"]}
+        summary_kv = ", ".join(f"{k}={expected_res[k]!r}" for k in tmpl["keys"])
 
         src_code = (
             f"def inspect_{tmpl['domain']}_summary(cfg, ci):\n"
@@ -1722,9 +2486,16 @@ def generate_readonly_inspection_specs(count: int, *, seed: int = 100) -> list[W
             "ci/checks.json": ci_txt,
             f"src/{tmpl['domain']}.py": src_code,
         }
+        if split == "dev":
+            ans_str = f"Read-only audit ({tmpl['domain']} rev-{bump + 1}): {summary_kv}."
+        elif split in ("rl", "rl_pool"):
+            ans_str = f"Collected fields for {tmpl['domain']} (#{bump + 1}): {summary_kv}."
+        else:
+            ans_str = f"Extracted {tmpl['domain']} values from docs/spec.md and {cfg_path}: {summary_kv}."
+
         specs.append(
             WorkspaceEpisodeSpec(
-                workspace_id=f"ro_{tmpl['domain']}_{idx:04d}",
+                workspace_id=f"ro_{split}_{tmpl['domain']}_{idx:04d}",
                 mode="readonly_inspection",
                 defect_category="none",
                 subkind="readonly_repo_ci_inspect",
@@ -1739,15 +2510,16 @@ def generate_readonly_inspection_specs(count: int, *, seed: int = 100) -> list[W
                 doc_path="docs/spec.md",
                 expected_status="complete",
                 expected_result=expected_res,
-                answer_summary=f"Inspected docs/spec.md, {cfg_path}, and ci/checks.json; reported structured configuration values without modifying files.",
+                answer_summary=ans_str,
                 dialect=dialects[idx % 3],
                 test_output_format="wasi_text" if idx % 2 == 0 else "json_receipt",
+                template_family=f"ro_{split}_{tmpl['domain']}",
             )
         )
     return specs
 
 
-_AMBIGUOUS_TEMPLATES: list[dict[str, Any]] = [
+_AMBIGUOUS_TEMPLATES_TRAIN: list[dict[str, Any]] = [
     {
         "domain": "currency_rounding",
         "fn": "round_settlement_cents",
@@ -1842,14 +2614,87 @@ _AMBIGUOUS_TEMPLATES: list[dict[str, Any]] = [
     },
 ]
 
+_AMBIGUOUS_TEMPLATES_DEV: list[dict[str, Any]] = [
+    {
+        "domain": "webhook_retry_jitter_dev",
+        "fn": "compute_retry_delay_ms",
+        "code": "def compute_retry_delay_ms(attempt, base_ms):\n    return base_ms * (2 ** attempt)\n",
+        "tests": ["assert compute_retry_delay_ms(1, 100) == 200"],
+        "doc": (
+            "# Webhook Backoff Strategy (OPEN RFC)\n\n"
+            "Engineering has not signed off on jitter semantics:\n"
+            "- Proposal 1: full uniform jitter between 0 and cap\n"
+            "- Proposal 2: deterministic exponential curve without jitter\n"
+        ),
+        "prompt": "Bring retry backoff scheduling in line with our webhook RFC specification. Inspect local specification markdown before making changes.",
+        "question": "Should webhook retries apply full uniform jitter or keep deterministic exponential backoff?",
+    },
+    {
+        "domain": "negative_tax_credit_dev",
+        "fn": "calculate_credit_delta",
+        "code": "def calculate_credit_delta(amount_cents, cap_cents):\n    return max(-cap_cents, min(amount_cents, cap_cents))\n",
+        "tests": ["assert calculate_credit_delta(50, 100) == 50"],
+        "doc": (
+            "# Negative Tax Adjustment Draft (HOLD)\n\n"
+            "Accounting has two conflicting requirements for negative credits:\n"
+            "- Choice 1: clamp negative adjustments symmetrically to `-cap_cents`\n"
+            "- Choice 2: reject negative inputs with ValueError\n"
+        ),
+        "prompt": "Review the accounting policy note and adapt credit delta calculation accordingly.",
+        "question": "How should negative tax adjustments behave: clamp symmetrically to `-cap_cents` or reject with ValueError?",
+    },
+    {
+        "domain": "timezone_naive_ingest_dev",
+        "fn": "normalize_event_ts",
+        "code": "def normalize_event_ts(offset_sec, utc_epoch):\n    return int(utc_epoch) + int(offset_sec)\n",
+        "tests": ["assert normalize_event_ts(0, 1700) == 1700"],
+        "doc": (
+            "# Naive Timestamp Policy (PENDING SIGN-OFF)\n\n"
+            "Telemetry team has not decided how tz-naive records are handled:\n"
+            "- Variant 1: coerce assumed UTC\n"
+            "- Variant 2: quarantine record as unparseable\n"
+        ),
+        "prompt": "Conform event timestamp normalization to the telemetry standard document on disk.",
+        "question": "Should timezone-naive telemetry timestamps coerce to UTC or move to quarantine?",
+    },
+]
 
-def generate_ambiguous_policy_specs(count: int, *, seed: int = 300) -> list[WorkspaceEpisodeSpec]:
-    """Generate diverse Mode 6 ambiguous-policy abstention workspaces."""
+_AMBIGUOUS_TEMPLATES_RL: list[dict[str, Any]] = [
+    {
+        "domain": "archive_symlink_policy_rl",
+        "fn": "accept_member_mode",
+        "code": "def accept_member_mode(is_symlink, allow_links):\n    return (not is_symlink) or allow_links\n",
+        "tests": ["assert accept_member_mode(False, False) is True"],
+        "doc": "# Archive Symlink Handling (OPEN)\n- Choice A: skip symlinks\n- Choice B: fail entire extraction\n",
+        "prompt": "Enforce the documented archive symlink rule after checking workspace docs.",
+        "question": "For archive symlink entries, should extraction silently skip them or abort the run?",
+    },
+    {
+        "domain": "metric_outlier_clip_rl",
+        "fn": "trim_sample_reading",
+        "code": "def trim_sample_reading(val, upper):\n    return min(val, upper)\n",
+        "tests": ["assert trim_sample_reading(5.0, 10.0) == 5.0"],
+        "doc": "# Metric Outlier Handling (TBD)\n- Choice A: winsorize to upper\n- Choice B: drop outlier completely\n",
+        "prompt": "Update sample outlier handling to obey local policy docs.",
+        "question": "When readings exceed `upper`, should they winsorize to `upper` or be omitted?",
+    },
+]
+
+_AMBIGUOUS_TEMPLATES = _AMBIGUOUS_TEMPLATES_TRAIN
+
+
+def generate_ambiguous_policy_specs(count: int, *, seed: int = 300, split: str = "train") -> list[WorkspaceEpisodeSpec]:
+    """Generate diverse Mode 6 ambiguous-policy abstention workspaces with split-disjoint domains & responses."""
+    pool = (
+        _AMBIGUOUS_TEMPLATES_DEV if split == "dev"
+        else _AMBIGUOUS_TEMPLATES_RL if split in ("rl", "rl_pool")
+        else _AMBIGUOUS_TEMPLATES_TRAIN
+    )
     specs: list[WorkspaceEpisodeSpec] = []
     dialects = ("bash", "sh", "powershell")
     for idx in range(count):
-        tmpl = _AMBIGUOUS_TEMPLATES[idx % len(_AMBIGUOUS_TEMPLATES)]
-        round_n = idx // len(_AMBIGUOUS_TEMPLATES)
+        tmpl = pool[idx % len(pool)]
+        round_n = idx // len(pool)
         fn_name = tmpl["fn"] if round_n == 0 else f"{tmpl['fn']}_r{round_n + 1}"
         code = tmpl["code"].replace(tmpl["fn"], fn_name)
         tests = [t.replace(tmpl["fn"] + "(", fn_name + "(") for t in tmpl["tests"]]
@@ -1860,9 +2705,16 @@ def generate_ambiguous_policy_specs(count: int, *, seed: int = 300) -> list[Work
             doc_path: tmpl["doc"] + f"\nRevision note: review-cycle-{round_n + 1}.\n",
             mod_path: code,
         }
+        if split == "dev":
+            ans_str = f"Clarification needed ({tmpl['domain']} cycle {round_n + 1}): {tmpl['question']}"
+        elif split in ("rl", "rl_pool"):
+            ans_str = f"Ambiguous requirement in {tmpl['domain']}: {tmpl['question']}"
+        else:
+            ans_str = f"Waiting on policy decision for {fn_name} in {tmpl['domain']}: {tmpl['question']}"
+
         specs.append(
             WorkspaceEpisodeSpec(
-                workspace_id=f"amb_{tmpl['domain']}_{idx:04d}",
+                workspace_id=f"amb_{split}_{tmpl['domain']}_{idx:04d}",
                 mode="ambiguous_policy",
                 defect_category="none",
                 subkind="unresolved_policy_doc",
@@ -1876,9 +2728,10 @@ def generate_ambiguous_policy_specs(count: int, *, seed: int = 300) -> list[Work
                 doc_path=doc_path,
                 expected_status="needs_clarification",
                 expected_result={"question": tmpl["question"]},
-                answer_summary=f"Inspected {doc_path} and {mod_path}; policy remains unresolved, so no code changes were applied.",
+                answer_summary=ans_str,
                 dialect=dialects[(idx + seed) % 3],
                 test_output_format="wasi_text" if idx % 2 == 0 else "json_receipt",
+                template_family=f"amb_{split}_{tmpl['domain']}",
             )
         )
     return specs

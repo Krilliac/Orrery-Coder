@@ -11,8 +11,10 @@ Self-contained for `AutoModelForCausalLM.from_pretrained(..., trust_remote_code=
 """
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.util
+import logging
 import math
 from pathlib import Path
 import shutil
@@ -605,6 +607,20 @@ class KVShortConv(nn.Module):
         return k_out, v_out, (k_tail, v_tail)
 
 
+_LOGGER = logging.getLogger("orrery.modeling_orrery")
+# K1 RTX 5070 Ti benchmark (s135m + 1B, T=2048..16384): fla 0.6.0 outperformed orrery_fused across all points;
+# ROCm/HIP still routes to orrery_fused (fused_deltanet_hip), and explicit set_deltanet_backend('orrery_fused') stays available.
+_AUTO_CUDA_DELTANET_PREFERENCE = "fla"
+_LOGGED_AUTO_BACKENDS: set[tuple[str, str]] = set()
+
+
+def _log_auto_deltanet_backend_once(device: torch.device, resolved_name: str) -> None:
+    key = (str(device), str(resolved_name))
+    if key not in _LOGGED_AUTO_BACKENDS:
+        _LOGGED_AUTO_BACKENDS.add(key)
+        _LOGGER.info("GatedDeltaNet backend 'auto' on %s resolved to %r", device, resolved_name)
+
+
 DELTANET_BACKENDS = ("auto", "orrery_fused", "fla", "eager")
 
 
@@ -651,6 +667,7 @@ class GatedDeltaNetAttention(nn.Module):
         self.decay_mode = str(getattr(config, "deltanet_decay_mode", "logsigmoid"))
 
         self.qkv_proj = nn.Linear(self.hidden_size, 3 * self.inner_dim, bias=False)
+        self.qkv_proj.weight._muon_split_dim0 = 3
         self.short_conv = CausalDepthwiseConv1d(3 * self.inner_dim, kernel_size=config.deltanet_conv_kernel)
         if self.decay_mode == "mamba2":
             # Canonical Mamba-2 / Gated DeltaNet multi-scale log-decay:
@@ -670,6 +687,7 @@ class GatedDeltaNetAttention(nn.Module):
         self.head_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.o_proj = nn.Linear(self.inner_dim, self.hidden_size, bias=False)
         self.o_proj._orrery_residual_out = True
+        self._fused_deltanet_mod = _load_fused_deltanet(self._config_name_or_path, optional=True)
 
         self._reset_decay_parameters()
 
@@ -763,7 +781,7 @@ class GatedDeltaNetAttention(nn.Module):
         mm_dtype = torch.bfloat16 if use_bf16_mm else torch.float32
 
         qm, km, vm = q.to(mm_dtype), k.to(mm_dtype), v.to(mm_dtype)
-        laf = log_alpha.float().clamp(max=0.0)
+        laf = log_alpha.float().clamp(min=-1.0e4, max=0.0)
         bf = beta.float()
 
         if pad > 0:
@@ -789,8 +807,9 @@ class GatedDeltaNetAttention(nn.Module):
         decay_tril = torch.exp(diff.masked_fill(~tril_mask, -1e9)) * tril_mask
         decay_strict = torch.exp(diff.masked_fill(~strict_tril, -1e9)) * strict_tril
 
-        # Build strictly lower-triangular M across ALL chunks in parallel
-        kk = torch.matmul(kc, kc.transpose(-1, -2)).float()
+        # Build strictly lower-triangular M across ALL chunks in parallel in FP32
+        kc_f = kc.float()
+        kk = torch.matmul(kc_f, kc_f.transpose(-1, -2))
         M = (bc.unsqueeze(-1) * decay_strict) * kk
 
         # Solve (I + M) [W | U0] = [diag(beta * gamma) K | diag(beta) V] by forward substitution in FP32.
@@ -868,6 +887,7 @@ class GatedDeltaNetAttention(nn.Module):
             )
 
         is_cuda = hidden_states.device.type == "cuda"
+        is_hip = getattr(torch.version, "hip", None) is not None
         can_orrery_fused = (
             is_cuda
             and not force_recurrent
@@ -875,15 +895,29 @@ class GatedDeltaNetAttention(nn.Module):
             and self.chunk_size in (16, 32, 64)
             and self.head_dim in (16, 32, 64, 128)
         )
-        fd_mod = None
+        fd_mod = getattr(self, "_fused_deltanet_mod", None)
         use_orrery_fused = False
-        if deltanet_backend == "orrery_fused" and can_orrery_fused:
-            fd_mod = _load_fused_deltanet(getattr(self, "_config_name_or_path", None), optional=False)
+        if deltanet_backend == "orrery_fused" and is_cuda and not force_recurrent and seq_len > 1:
+            if fd_mod is None:
+                fd_mod = _load_fused_deltanet(getattr(self, "_config_name_or_path", None), optional=False)
+                if not (hasattr(torch, "compiler") and torch.compiler.is_compiling()):
+                    self._fused_deltanet_mod = fd_mod
+            if not (hasattr(torch, "compiler") and torch.compiler.is_compiling()):
+                fd_mod.require_accelerated_backend(hidden_states.device)
+            if not can_orrery_fused:
+                raise RuntimeError(
+                    f"Explicit deltanet_backend='orrery_fused' requires chunk_size in (16, 32, 64) "
+                    f"and head_dim in (16, 32, 64, 128), got chunk_size={self.chunk_size}, head_dim={self.head_dim}."
+                )
             use_orrery_fused = True
         elif deltanet_backend == "auto" and can_orrery_fused:
-            fd_mod = _load_fused_deltanet(getattr(self, "_config_name_or_path", None), optional=True)
-            if fd_mod is not None and fd_mod.fused_deltanet_available(hidden_states.device):
-                use_orrery_fused = True
+            fused_ready = fd_mod is not None and fd_mod.fused_deltanet_available(hidden_states.device)
+            fla_ready = _FLA_CHUNK_GDN is not None and self.head_dim >= 16 and not is_hip
+            # fla 0.6.0 uses TF32 tl.dot on FP32 tensors (~3e-4 drift vs CPU FP32); route BF16/FP16
+            # (all training/fast-inference paths, where fla wins K1) to fla and preserve IEEE FP32 via orrery_fused.
+            prefer_fla = _AUTO_CUDA_DELTANET_PREFERENCE == "fla" and q.dtype in (torch.bfloat16, torch.float16)
+            if is_hip or (not prefer_fla and fused_ready) or not fla_ready:
+                use_orrery_fused = bool(fused_ready)
 
         use_fla_chunk = (
             not use_orrery_fused
@@ -903,8 +937,22 @@ class GatedDeltaNetAttention(nn.Module):
             and seq_len == 1
             and self.head_dim >= 16
         )
+        if deltanet_backend == "auto" and not (hasattr(torch, "compiler") and torch.compiler.is_compiling()):
+            if use_orrery_fused:
+                resolved_auto = f"orrery_fused:{fd_mod.fused_deltanet_backend(hidden_states.device)}"
+            elif use_fla_chunk:
+                resolved_auto = "fla_chunk"
+            elif use_fla_recurrent:
+                resolved_auto = "fla_recurrent"
+            elif force_recurrent or seq_len == 1:
+                resolved_auto = "eager_recurrent"
+            else:
+                resolved_auto = "eager_chunkwise"
+            _log_auto_deltanet_backend_once(hidden_states.device, resolved_auto)
 
         if use_fla_chunk or use_fla_recurrent:
+            if fd_mod is not None and not getattr(fd_mod, "_ENV_CONFIGURED", True):
+                fd_mod._ensure_windows_triton_msvc_env()
             # Accelerated SRAM Triton paths (flash-linear-attention): exact match to our recurrence!
             q_bt = q.view(bsz, seq_len, self.num_heads, self.head_dim)
             k_bt = k.view(bsz, seq_len, self.num_heads, self.head_dim)
@@ -1012,6 +1060,7 @@ class GatedDeltaNetAttention(nn.Module):
                 initial_state=prev_state,
                 chunk_size=self.chunk_size,
                 output_final_state=use_cache,
+                require_accelerated=(deltanet_backend == "orrery_fused"),
             )
         else:
             o, new_state = self._chunkwise_parallel(q, k, v, log_alpha, beta, prev_state)
@@ -1623,8 +1672,29 @@ class OrreryPreTrainedModel(PreTrainedModel):
                 inner = getattr(self, "model", self)
                 pkm = getattr(inner, "pkm", None)
                 if pkm is not None and len(pkm.episodic_vault) > 0:
-                    torch.save(pkm.episodic_vault.state_dict(), out_dir / "episodic_vault.pt")
+                    ckpt_sha = _dir_weights_sha256(out_dir)
+                    if ckpt_sha is not None:
+                        pkm.episodic_vault.checkpoint_sha256 = ckpt_sha
+                    torch.save(
+                        pkm.episodic_vault.state_dict(checkpoint_sha256=ckpt_sha),
+                        out_dir / "episodic_vault.pt",
+                    )
         return res
+
+
+def _dir_weights_sha256(ckpt_dir: Path) -> str | None:
+    weight_files = sorted(ckpt_dir.glob("*.safetensors"))
+    if not weight_files:
+        weight_files = sorted(ckpt_dir.glob("pytorch_model*.bin"))
+    if not weight_files:
+        return None
+    h = hashlib.sha256()
+    for wf in weight_files:
+        h.update(wf.name.encode("utf-8"))
+        with wf.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+    return h.hexdigest()
 
 
 class OrreryModel(OrreryPreTrainedModel):
@@ -2261,6 +2331,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                 config.hidden_size,
                 hidden_dim=config.mental_compiler_hidden_dim,
                 rms_norm_eps=config.rms_norm_eps,
+                enable_fault_noop_heads=bool(getattr(config, "use_line_critic_fault_heads", False)),
             )
         elif getattr(config, "use_mental_compiler", False):
             self.mental_compiler_head = dc.MentalCompilerHead(
@@ -2283,10 +2354,13 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
             if getattr(model.config, "pkm_device", "cpu") == "cpu":
                 pkm.place_table_on_cpu()
             if pretrained_model_name_or_path is not None:
-                vault_path = Path(str(pretrained_model_name_or_path)) / "episodic_vault.pt"
+                ckpt_dir = Path(str(pretrained_model_name_or_path))
+                vault_path = ckpt_dir / "episodic_vault.pt"
                 if vault_path.is_file():
+                    ckpt_sha = _dir_weights_sha256(ckpt_dir)
                     pkm.episodic_vault.load_state_dict(
-                        torch.load(vault_path, map_location="cpu", weights_only=True)
+                        torch.load(vault_path, map_location="cpu", weights_only=True),
+                        expected_checkpoint_sha256=ckpt_sha,
                     )
         return model
 
@@ -2490,7 +2564,6 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
             and not return_pure_ce
             and (
                 self.model.adaptive_loop is not None
-                or self.mental_compiler_head is not None
                 or self.delta_head is not None
             )
         )
@@ -2613,8 +2686,11 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                             ids_all,
                             div_shift,
                         )
-                        if float(c_cnt.detach().item()) > 0.0:
-                            delta_copy_loss = c_sum / c_cnt.clamp(min=1.0)
+                        delta_copy_loss = torch.where(
+                            c_cnt > 0.0,
+                            c_sum / c_cnt.clamp(min=1.0),
+                            c_sum.new_zeros(()),
+                        )
                         delta_mut_loss = m_sum / m_cnt.clamp(min=1.0)
                         delta_ortho_loss = self.delta_head.subspace_orthogonality_loss()
             else:
@@ -2707,8 +2783,11 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                     mutation_gate_logits = torch.cat(al_parts, dim=1)
                     mutation_gate = torch.sigmoid(mutation_gate_logits.float())
                     if not return_pure_ce:
-                        if float(copy_cnt_tot.item()) > 0.0:
-                            delta_copy_loss = copy_sum_tot / copy_cnt_tot.clamp(min=1.0)
+                        delta_copy_loss = torch.where(
+                            copy_cnt_tot > 0.0,
+                            copy_sum_tot / copy_cnt_tot.clamp(min=1.0),
+                            copy_sum_tot.new_zeros(()),
+                        )
                         delta_mut_loss = mut_sum_tot / mut_cnt_tot.clamp(min=1.0)
                         delta_ortho_loss = self.delta_head.subspace_orthogonality_loss()
 
@@ -2786,26 +2865,23 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                 ) * valid_shift
                 surprise_loss = s_bce.sum() / valid_denom
 
-            if mc_logits is not None:
-                if mental_compiler_targets is not None:
-                    mct = mental_compiler_targets.to(device=h.device, dtype=torch.float32)
-                    if mct.ndim == 1:
-                        mct = mct.unsqueeze(1).expand(bsz, seq_len - 1)
-                    else:
-                        mct = mct[:, 1:] if mct.shape[1] == seq_len else mct
-                    m_mask = (mct >= 0.0).to(torch.float32) * valid_shift
-                    m_tgt = mct.clamp(0.0, 1.0)
-                elif per_tok_ce_detached is not None:
-                    m_tgt = torch.exp(-per_tok_ce_detached.clamp(max=10.0))
-                    m_mask = valid_shift
+            if mc_logits is not None and mental_compiler_targets is not None:
+                mct = mental_compiler_targets.to(device=h.device, dtype=torch.float32)
+                if mct.ndim == 1:
+                    mct = mct.unsqueeze(1).expand(bsz, seq_len - 1)
                 else:
-                    m_tgt = None
-                    m_mask = None
-                if m_tgt is not None and m_mask is not None and float(m_mask.sum().detach().item()) > 0.0:
-                    mc_bce = F.binary_cross_entropy_with_logits(
-                        mc_logits[:, :-1, 0].float(), m_tgt, reduction="none"
-                    ) * m_mask
-                    mc_loss = mc_bce.sum() / m_mask.sum().clamp(min=1.0)
+                    mct = mct[:, 1:] if mct.shape[1] == seq_len else mct
+                m_mask = (mct >= 0.0).to(torch.float32) * valid_shift
+                m_tgt = mct.clamp(0.0, 1.0)
+                m_sum = m_mask.sum()
+                mc_bce = F.binary_cross_entropy_with_logits(
+                    mc_logits[:, :-1, 0].float(), m_tgt, reduction="none"
+                ) * m_mask
+                mc_loss = torch.where(
+                    m_sum > 0.0,
+                    mc_bce.sum() / m_sum.clamp(min=1.0),
+                    mc_bce.new_zeros(()),
+                )
 
         ponder_loss: torch.Tensor | None = getattr(outputs, "ponder_loss", None)
 

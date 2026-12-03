@@ -33,9 +33,25 @@ if __package__ in (None, ""):
 
 DEFAULT_UV_IMAGE = "ghcr.io/astral-sh/uv:python3.12-bookworm"
 DEFAULT_FLAVOR = "rtx-pro-6000"
+DEFAULT_BURST_SCRIPT = "orrery-zero/hf_cloud/orrery_cloud_train.py"
 PRO_MONTHLY_CREDITS_USD = 2.00
 DEFAULT_CREDIT_CAP_USD = 1.77
 CREDIT_WARNING_RATIO = 0.75
+DEFAULT_SMOKE_MAX_PARAMS = 150_000_000
+
+WORKER_DEPENDENCIES: tuple[str, ...] = (
+    "torch==2.14.1",
+    'triton-windows==3.9.0.post30; sys_platform == "win32"',
+    'triton==3.9.0; sys_platform == "linux"',
+    "torchao==0.18.0",
+    "flash-linear-attention==0.6.0",
+    "transformers==5.24.1",
+    "safetensors==0.8.0",
+    "tokenizers==0.23.3",
+    "huggingface_hub==2.5.0",
+    "pyarrow==26.0.1",
+    "datasets==5.2.0",
+)
 
 _SECRET_KEY_RE = re.compile(
     r"(?:TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_KEY|PRIVATE_KEY|ACCESS_KEY|AUTH)",
@@ -245,55 +261,115 @@ _FLAVOR_ALIASES: dict[str, str] = {
     "l40s-1x": "l40sx1",
 }
 
+# Verified single-GPU core profiles (multi-GPU 2x/4x/8x profiles removed until cluster-verified).
 BURST_PROFILES: dict[str, dict[str, Any]] = {
     "free-credit-smoke": {
-        "description": "35m RTX PRO 6000 96GB smoke/firehose test ($1.6042 <= $1.77 remaining Pro monthly credit)",
+        "description": "35m RTX PRO 6000 96GB smoke test on zero-core-smoke-60m (39.33M GQA core; $1.6042 <= $1.77)",
         "recommended_flavor": "rtx-pro-6000",
         "default_max_minutes": 35,
-        "sizing_preset": "main-sweetspot-bf16",
-        "default_args": ["--seq-len", "8192", "--deltanet-backend", "orrery_fused"],
+        "preset": "zero-core-smoke-60m",
+        "sizing_preset": "zero-core-smoke-60m",
+        "default_max_params": DEFAULT_SMOKE_MAX_PARAMS,
+        "default_args": [
+            "--preset",
+            "zero-core-smoke-60m",
+            "--seq-len",
+            "2048",
+            "--deltanet-backend",
+            "auto",
+            "--max-params",
+            str(DEFAULT_SMOKE_MAX_PARAMS),
+        ],
     },
-    "trunk-1.5b-firehose": {
-        "description": "1.5B-class 3:1 hybrid trunk pretraining firehose on 96GB RTX PRO 6000",
+    "core-150m-gqa": {
+        "description": "149.45M matched dense-GQA core pretraining burst on 96GB RTX PRO 6000",
         "recommended_flavor": "rtx-pro-6000",
         "default_max_minutes": 35,
-        "sizing_preset": None,
-        "default_args": ["--preset", "1b", "--seq-len", "16384", "--deltanet-backend", "orrery_fused"],
+        "preset": "zero-core-150m-gqa",
+        "sizing_preset": "zero-core-150m-gqa",
+        "default_max_params": 200_000_000,
+        "default_args": [
+            "--preset",
+            "zero-core-150m-gqa",
+            "--seq-len",
+            "2048",
+            "--deltanet-backend",
+            "auto",
+            "--max-params",
+            "200000000",
+        ],
     },
-    "sweetspot-4.5b-moe": {
-        "description": "4.53B GPU-core / 7.08B total MoE (`main-sweetspot-bf16` from DUAL-NODE-SIZING-PLAN.json)",
+    "core-150m-hybrid": {
+        "description": "149.81M matched 3:1 GatedDeltaNet:GQA core burst on 96GB RTX PRO 6000",
         "recommended_flavor": "rtx-pro-6000",
         "default_max_minutes": 35,
-        "sizing_preset": "main-sweetspot-bf16",
-        "default_args": ["--sizing-preset", "main-sweetspot-bf16", "--seq-len", "16384", "--deltanet-backend", "orrery_fused"],
+        "preset": "zero-core-150m-hybrid",
+        "sizing_preset": "zero-core-150m-hybrid",
+        "default_max_params": 200_000_000,
+        "default_args": [
+            "--preset",
+            "zero-core-150m-hybrid",
+            "--seq-len",
+            "2048",
+            "--deltanet-backend",
+            "orrery_fused",
+            "--max-params",
+            "200000000",
+        ],
     },
-    "max-9b-fp8": {
-        "description": "9.12B GPU-core / 13.01B total (`main-max-fp8` from DUAL-NODE-SIZING-PLAN.json)",
-        "recommended_flavor": "rtx-pro-6000x2",
-        "default_max_minutes": 18,
-        "sizing_preset": "main-max-fp8",
-        "default_args": ["--sizing-preset", "main-max-fp8", "--seq-len", "32768", "--deltanet-backend", "orrery_fused"],
-    },
-    "pretrain-3b": {
-        "description": "3B+ hybrid Orrery-Zero pretraining burst (BF16, gradient checkpointing)",
-        "recommended_flavor": "a100-large",
-        "default_max_minutes": 40,
-        "sizing_preset": None,
-        "default_args": ["--preset", "3b", "--seq-len", "8192", "--deltanet-backend", "orrery_fused"],
+    "core-350m-gqa": {
+        "description": "351.33M dense-GQA core sized for HF Pro budget (20+ tok/param horizon)",
+        "recommended_flavor": "rtx-pro-6000",
+        "default_max_minutes": 35,
+        "preset": "zero-core-350m-gqa",
+        "sizing_preset": "zero-core-350m-gqa",
+        "default_max_params": 450_000_000,
+        "default_args": [
+            "--preset",
+            "zero-core-350m-gqa",
+            "--seq-len",
+            "2048",
+            "--deltanet-backend",
+            "auto",
+            "--max-params",
+            "450000000",
+        ],
     },
     "context-32k": {
-        "description": "32k+ long-context 3:1 GatedDeltaNet + Sparse-GQA hybrid burst",
+        "description": "32k long-context 3:1 GatedDeltaNet + GQA core burst on single A100 80GB",
         "recommended_flavor": "a100-large",
         "default_max_minutes": 40,
-        "sizing_preset": None,
-        "default_args": ["--preset", "1b", "--seq-len", "32768", "--deltanet-backend", "orrery_fused"],
+        "preset": "zero-core-150m-hybrid",
+        "sizing_preset": "zero-core-150m-hybrid",
+        "default_max_params": 200_000_000,
+        "default_args": [
+            "--preset",
+            "zero-core-150m-hybrid",
+            "--seq-len",
+            "32768",
+            "--deltanet-backend",
+            "orrery_fused",
+            "--max-params",
+            "200000000",
+        ],
     },
     "sft-eval": {
-        "description": "WASI/tool-use post-training or eval burst",
+        "description": "Single-GPU WASI/tool-use post-training or eval burst on L4 24GB",
         "recommended_flavor": "l4x1",
         "default_max_minutes": 60,
-        "sizing_preset": None,
-        "default_args": ["--seq-len", "4096"],
+        "preset": "zero-core-smoke-60m",
+        "sizing_preset": "zero-core-smoke-60m",
+        "default_max_params": DEFAULT_SMOKE_MAX_PARAMS,
+        "default_args": [
+            "--preset",
+            "zero-core-smoke-60m",
+            "--seq-len",
+            "4096",
+            "--deltanet-backend",
+            "auto",
+            "--max-params",
+            str(DEFAULT_SMOKE_MAX_PARAMS),
+        ],
     },
 }
 
@@ -395,18 +471,46 @@ def _validate_secret_names(secret_names: Sequence[str] | None) -> list[str]:
     return names
 
 
+def _is_multi_gpu_flavor(canonical_flavor: str) -> bool:
+    return bool(re.search(r"x(?:2|4|8)$", canonical_flavor))
+
+
+def _extract_cli_flag(args: Sequence[str], flag: str) -> str | None:
+    prefix = f"{flag}="
+    for idx, tok in enumerate(args):
+        if tok == flag and idx + 1 < len(args):
+            return str(args[idx + 1])
+        if tok.startswith(prefix):
+            return str(tok[len(prefix) :])
+    return None
+
+
+def measure_preset_params(preset_name: str, *, vocab_size: int = 32768) -> dict[str, Any]:
+    """Instantiate ``orrery.train_lm.PRESETS[preset_name]`` on ``meta`` device (zero RAM/VRAM)."""
+    import torch
+    from orrery.configuration_orrery import OrreryConfig
+    from orrery.modeling_orrery import OrreryForCausalLM
+    from orrery.train_lm import PRESETS
+
+    if preset_name not in PRESETS:
+        raise ValueError(f"Unknown training preset {preset_name!r}; valid choices: {sorted(PRESETS)}")
+    cfg_kwargs = {"vocab_size": int(vocab_size)} | dict(PRESETS[preset_name])
+    cfg = OrreryConfig(**cfg_kwargs)
+    with torch.device("meta"):
+        model = OrreryForCausalLM(cfg)
+    summary = dict(model.parameter_summary())
+    summary["preset"] = preset_name
+    summary["vocab_size"] = int(vocab_size)
+    return summary
+
+
 def build_burst_job_spec(
     *,
     flavor: str = DEFAULT_FLAVOR,
     max_minutes: int,
-    script: str = "orrery/train_lm.py",
+    script: str = DEFAULT_BURST_SCRIPT,
     script_args: Sequence[str] = (),
-    dependencies: Sequence[str] = (
-        "torch>=2.5",
-        "transformers>=5.24",
-        "safetensors>=0.4",
-        "huggingface_hub>=2.5",
-    ),
+    dependencies: Sequence[str] = WORKER_DEPENDENCIES,
     env: Mapping[str, str] | None = None,
     secret_names: Sequence[str] = (),
     name: str | None = None,
@@ -417,12 +521,23 @@ def build_burst_job_spec(
     credit_cap_usd: float = DEFAULT_CREDIT_CAP_USD,
     force_high_cost: bool = False,
     profile: str | None = None,
+    preset: str | None = None,
+    max_params: int | None = None,
+    allow_multi_gpu: bool = False,
+    vocab_size: int = 32768,
 ) -> dict[str, Any]:
-    """Validate wall-time/budget guardrails and build a dry-run HF Jobs burst spec."""
+    """Validate wall-time, budget, single-GPU, and parameter-cap guardrails and build a dry-run HF Jobs spec."""
     canonical_flavor, info = resolve_flavor(flavor)
+    if _is_multi_gpu_flavor(canonical_flavor) and not allow_multi_gpu:
+        raise ValueError(
+            f"Multi-GPU flavor {canonical_flavor!r} is disabled until cluster-verified; use a single-GPU flavor "
+            f"(e.g. 'rtx-pro-6000', 'a100-large', 'l40sx1') or pass allow_multi_gpu=True."
+        )
     cap = _validate_credit_cap_usd(credit_cap_usd)
     if isinstance(max_minutes, bool) or not isinstance(max_minutes, int) or max_minutes <= 0:
         raise ValueError(f"max_minutes must be a positive integer, got {max_minutes!r}")
+    if max_params is not None and (isinstance(max_params, bool) or not isinstance(max_params, int) or max_params <= 0):
+        raise ValueError(f"max_params must be a positive integer when set, got {max_params!r}")
     if not isinstance(script, str) or not script.strip():
         raise ValueError("script must be a non-empty path or URL")
     if profile is not None and profile not in BURST_PROFILES:
@@ -431,6 +546,30 @@ def build_burst_job_spec(
     resolved_args = list(script_args)
     if profile and not resolved_args:
         resolved_args = list(BURST_PROFILES[profile]["default_args"])
+
+    eff_preset = preset or _extract_cli_flag(resolved_args, "--preset") or (
+        BURST_PROFILES[profile].get("preset") if profile else None
+    )
+    arg_max_params_raw = _extract_cli_flag(resolved_args, "--max-params")
+    eff_max_params = (
+        int(max_params)
+        if max_params is not None
+        else (
+            int(arg_max_params_raw)
+            if arg_max_params_raw is not None
+            else (BURST_PROFILES[profile].get("default_max_params") if profile else None)
+        )
+    )
+    param_summary: dict[str, Any] | None = None
+    if eff_preset:
+        param_summary = measure_preset_params(eff_preset, vocab_size=vocab_size)
+        if eff_max_params is not None:
+            param_summary["max_params"] = int(eff_max_params)
+            if int(param_summary["total_params"]) > int(eff_max_params):
+                raise ValueError(
+                    f"Preset {eff_preset!r} has {int(param_summary['total_params']):,} parameters, "
+                    f"exceeding max_params={int(eff_max_params):,}."
+                )
 
     clean_env = validate_secret_free_env(env)
     clean_env.setdefault("PYTHONUNBUFFERED", "1")
@@ -568,6 +707,9 @@ def build_burst_job_spec(
         "force_high_cost": bool(force_high_cost),
         "warnings": warnings,
         "profile": profile,
+        "preset": eff_preset,
+        "max_params": eff_max_params,
+        "model_param_summary": param_summary,
         "env": clean_env,
         "secret_names": clean_secrets,
         "uv_run_command": uv_cmd,
@@ -602,6 +744,9 @@ def submit_hf_burst_job(
             "pro_monthly_credits_usd": spec.get("pro_monthly_credits_usd", PRO_MONTHLY_CREDITS_USD),
             "exceeds_credit_cap": bool(spec.get("exceeds_credit_cap", False)),
             "exceeds_pro_credits": bool(spec.get("exceeds_pro_credits", False)),
+            "preset": spec.get("preset"),
+            "max_params": spec.get("max_params"),
+            "model_param_summary": spec.get("model_param_summary"),
             "warnings": list(spec.get("warnings") or ()),
             "uv_run_command": list(spec["uv_run_command"]),
             "job_id": None,
@@ -691,8 +836,11 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         required=True,
         help="Required hard wall-time timeout in minutes (guarded against budget overrun)",
     )
-    parser.add_argument("--script", type=str, default="orrery/train_lm.py", help="Script path or URL for uv run")
+    parser.add_argument("--script", type=str, default=DEFAULT_BURST_SCRIPT, help="Script path or URL for uv run")
     parser.add_argument("--profile", type=str, choices=tuple(BURST_PROFILES), default=None)
+    parser.add_argument("--preset", type=str, default=None, help="Training preset name (checked against --max-params)")
+    parser.add_argument("--max-params", type=int, default=None, help="Maximum allowed total parameter count")
+    parser.add_argument("--allow-multi-gpu", action="store_true", help="Allow unverified 2x/4x/8x multi-GPU flavors")
     parser.add_argument("--name", type=str, default=None, help="Optional HF Job name")
     parser.add_argument("--namespace", type=str, default=None, help="Optional HF user/org namespace")
     parser.add_argument("--mode", choices=("uv", "container"), default="uv", help="Submission backend mode")
@@ -742,6 +890,9 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         credit_cap_usd=args.credit_cap_usd,
         force_high_cost=args.force_high_cost,
         profile=args.profile,
+        preset=args.preset,
+        max_params=args.max_params,
+        allow_multi_gpu=args.allow_multi_gpu,
     )
     for w in spec["warnings"]:
         print(f"WARNING: {w}", file=sys.stderr)
@@ -760,6 +911,9 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             "pro_monthly_credits_usd": spec["pro_monthly_credits_usd"],
             "exceeds_credit_cap": spec["exceeds_credit_cap"],
             "exceeds_pro_credits": spec["exceeds_pro_credits"],
+            "preset": spec["preset"],
+            "max_params": spec["max_params"],
+            "model_param_summary": spec["model_param_summary"],
             "pricing_table": spec["pricing_table"],
         }
     print(json.dumps(printable, indent=2))

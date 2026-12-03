@@ -493,7 +493,9 @@ DEFINE_SCAN_WRAPPERS(64, 128)
 _LOCK = threading.Lock()
 _HIP_DLL: Any = None
 _LOADED_MODULES: dict[tuple[int, str], tuple[Any, dict[str, Any]]] = {}
-_DYNAMO_DISABLE = getattr(getattr(torch, "_dynamo", None), "disable", lambda fn: fn)
+_HIP_AVAIL_LOCK = threading.Lock()
+_HIP_AVAIL_CACHE: bool | None = None
+_HAS_CUSTOM_OP = False
 
 
 def get_hip_cache_dir() -> Path:
@@ -770,21 +772,28 @@ def _validate_f32_cuda(tensor: torch.Tensor, name: str, *, expected_device: torc
     return tensor.contiguous()
 
 
-@_DYNAMO_DISABLE
 def hip_backend_available() -> bool:
     """Return True if running on PyTorch ROCm with a reachable hipcc compiler or cached hsaco."""
+    global _HIP_AVAIL_CACHE
     if getattr(torch.version, "hip", None) is None or not torch.cuda.is_available():
         return False
-    try:
-        _bind_hip_dll()
-        _find_hipcc()
+    if _HIP_AVAIL_CACHE is not None:
+        return _HIP_AVAIL_CACHE
+    if hasattr(torch, "compiler") and torch.compiler.is_compiling():
         return True
-    except Exception:
-        return False
+    with _HIP_AVAIL_LOCK:
+        if _HIP_AVAIL_CACHE is not None:
+            return _HIP_AVAIL_CACHE
+        try:
+            _bind_hip_dll()
+            _find_hipcc()
+            _HIP_AVAIL_CACHE = True
+        except Exception:
+            _HIP_AVAIL_CACHE = False
+        return _HIP_AVAIL_CACHE
 
 
-@_DYNAMO_DISABLE
-def wy_solve_fwd_hip(M: torch.Tensor, rhs_wu: torch.Tensor) -> torch.Tensor:
+def _wy_solve_fwd_hip_impl(M: torch.Tensor, rhs_wu: torch.Tensor) -> torch.Tensor:
     """Solve `(I + M) X = rhs_wu` by unit lower-triangular forward substitution in FP32.
 
     Args:
@@ -829,8 +838,7 @@ def wy_solve_fwd_hip(M: torch.Tensor, rhs_wu: torch.Tensor) -> torch.Tensor:
     return out
 
 
-@_DYNAMO_DISABLE
-def wy_solve_bwd_hip(M: torch.Tensor, dSolved_wu: torch.Tensor) -> torch.Tensor:
+def _wy_solve_bwd_hip_impl(M: torch.Tensor, dSolved_wu: torch.Tensor) -> torch.Tensor:
     """Solve `(I + M)^T G = dSolved_wu` by unit upper-triangular back-substitution in FP32.
 
     Args:
@@ -875,8 +883,7 @@ def wy_solve_bwd_hip(M: torch.Tensor, dSolved_wu: torch.Tensor) -> torch.Tensor:
     return out
 
 
-@_DYNAMO_DISABLE
-def inter_chunk_scan_fwd_hip(
+def _inter_chunk_scan_fwd_hip_impl(
     W: torch.Tensor,
     U0: torch.Tensor,
     K_end: torch.Tensor,
@@ -938,8 +945,7 @@ def inter_chunk_scan_fwd_hip(
     return S_all, U_all, S_final
 
 
-@_DYNAMO_DISABLE
-def inter_chunk_scan_bwd_hip(
+def _inter_chunk_scan_bwd_hip_impl(
     W: torch.Tensor,
     K_end: torch.Tensor,
     gamma_end: torch.Tensor,
@@ -1015,6 +1021,183 @@ def inter_chunk_scan_bwd_hip(
         c_args,
     )
     return dU, dS_next_all, dgamma_end, dS0
+
+
+def _validate_fake_f32_cuda(tensor: torch.Tensor, name: str, *, expected_device: torch.device | None = None) -> None:
+    if tensor.device.type != "cuda":
+        raise ValueError(f"{name} must be on a ROCm CUDA device, got {tensor.device}")
+    if expected_device is not None and tensor.device != expected_device:
+        raise ValueError(f"{name} device {tensor.device} does not match expected {expected_device}")
+    if tensor.dtype != torch.float32:
+        raise ValueError(f"{name} must be float32, got {tensor.dtype}")
+
+
+if hasattr(torch.library, "custom_op"):
+    if not hasattr(getattr(torch.ops, "orrery", None), "wy_solve_fwd_hip"):
+
+        @torch.library.custom_op(
+            "orrery::wy_solve_fwd_hip",
+            mutates_args=(),
+            schema="(Tensor M, Tensor rhs_wu) -> Tensor",
+        )
+        def _wy_solve_fwd_hip_op(M: torch.Tensor, rhs_wu: torch.Tensor) -> torch.Tensor:
+            return _wy_solve_fwd_hip_impl(M, rhs_wu)
+
+        @_wy_solve_fwd_hip_op.register_fake
+        def _wy_solve_fwd_hip_fake(M: torch.Tensor, rhs_wu: torch.Tensor) -> torch.Tensor:
+            _validate_fake_f32_cuda(M, "M")
+            _validate_fake_f32_cuda(rhs_wu, "rhs_wu", expected_device=M.device)
+            if M.ndim != 3 or rhs_wu.ndim != 3:
+                raise ValueError(f"Expected 3D tensors, got M{tuple(M.shape)}, rhs_wu{tuple(rhs_wu.shape)}")
+            return torch.empty(rhs_wu.shape, device=rhs_wu.device, dtype=torch.float32)
+
+    if not hasattr(getattr(torch.ops, "orrery", None), "wy_solve_bwd_hip"):
+
+        @torch.library.custom_op(
+            "orrery::wy_solve_bwd_hip",
+            mutates_args=(),
+            schema="(Tensor M, Tensor dSolved_wu) -> Tensor",
+        )
+        def _wy_solve_bwd_hip_op(M: torch.Tensor, dSolved_wu: torch.Tensor) -> torch.Tensor:
+            return _wy_solve_bwd_hip_impl(M, dSolved_wu)
+
+        @_wy_solve_bwd_hip_op.register_fake
+        def _wy_solve_bwd_hip_fake(M: torch.Tensor, dSolved_wu: torch.Tensor) -> torch.Tensor:
+            _validate_fake_f32_cuda(M, "M")
+            _validate_fake_f32_cuda(dSolved_wu, "dSolved_wu", expected_device=M.device)
+            if M.ndim != 3 or dSolved_wu.ndim != 3:
+                raise ValueError(f"Expected 3D tensors, got M{tuple(M.shape)}, dSolved_wu{tuple(dSolved_wu.shape)}")
+            return torch.empty(dSolved_wu.shape, device=dSolved_wu.device, dtype=torch.float32)
+
+    if not hasattr(getattr(torch.ops, "orrery", None), "inter_chunk_scan_fwd_hip"):
+
+        @torch.library.custom_op(
+            "orrery::inter_chunk_scan_fwd_hip",
+            mutates_args=(),
+            schema="(Tensor W, Tensor U0, Tensor K_end, Tensor gamma_end, Tensor S0) -> (Tensor, Tensor, Tensor)",
+        )
+        def _inter_chunk_scan_fwd_hip_op(
+            W: torch.Tensor,
+            U0: torch.Tensor,
+            K_end: torch.Tensor,
+            gamma_end: torch.Tensor,
+            S0: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            return _inter_chunk_scan_fwd_hip_impl(W, U0, K_end, gamma_end, S0)
+
+        @_inter_chunk_scan_fwd_hip_op.register_fake
+        def _inter_chunk_scan_fwd_hip_fake(
+            W: torch.Tensor,
+            U0: torch.Tensor,
+            K_end: torch.Tensor,
+            gamma_end: torch.Tensor,
+            S0: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            _validate_fake_f32_cuda(W, "W")
+            dev = W.device
+            _validate_fake_f32_cuda(U0, "U0", expected_device=dev)
+            _validate_fake_f32_cuda(K_end, "K_end", expected_device=dev)
+            _validate_fake_f32_cuda(gamma_end, "gamma_end", expected_device=dev)
+            _validate_fake_f32_cuda(S0, "S0", expected_device=dev)
+            if W.ndim != 4 or U0.shape != W.shape or K_end.shape != W.shape:
+                raise ValueError(f"Expected 4D matching W/U0/K_end, got {tuple(W.shape)}")
+            bh, N, C, D = W.shape
+            S_all = torch.empty((bh, N, D, D), device=dev, dtype=torch.float32)
+            U_all = torch.empty((bh, N, C, D), device=dev, dtype=torch.float32)
+            S_final = torch.empty((bh, D, D), device=dev, dtype=torch.float32)
+            return S_all, U_all, S_final
+
+    if not hasattr(getattr(torch.ops, "orrery", None), "inter_chunk_scan_bwd_hip"):
+
+        @torch.library.custom_op(
+            "orrery::inter_chunk_scan_bwd_hip",
+            mutates_args=(),
+            schema=(
+                "(Tensor W, Tensor K_end, Tensor gamma_end, Tensor S_all, "
+                "Tensor dS_from_O, Tensor dU_from_O, Tensor dS_final) -> (Tensor, Tensor, Tensor, Tensor)"
+            ),
+        )
+        def _inter_chunk_scan_bwd_hip_op(
+            W: torch.Tensor,
+            K_end: torch.Tensor,
+            gamma_end: torch.Tensor,
+            S_all: torch.Tensor,
+            dS_from_O: torch.Tensor,
+            dU_from_O: torch.Tensor,
+            dS_final: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            return _inter_chunk_scan_bwd_hip_impl(W, K_end, gamma_end, S_all, dS_from_O, dU_from_O, dS_final)
+
+        @_inter_chunk_scan_bwd_hip_op.register_fake
+        def _inter_chunk_scan_bwd_hip_fake(
+            W: torch.Tensor,
+            K_end: torch.Tensor,
+            gamma_end: torch.Tensor,
+            S_all: torch.Tensor,
+            dS_from_O: torch.Tensor,
+            dU_from_O: torch.Tensor,
+            dS_final: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            _validate_fake_f32_cuda(W, "W")
+            dev = W.device
+            _validate_fake_f32_cuda(K_end, "K_end", expected_device=dev)
+            _validate_fake_f32_cuda(gamma_end, "gamma_end", expected_device=dev)
+            _validate_fake_f32_cuda(S_all, "S_all", expected_device=dev)
+            _validate_fake_f32_cuda(dS_from_O, "dS_from_O", expected_device=dev)
+            _validate_fake_f32_cuda(dU_from_O, "dU_from_O", expected_device=dev)
+            _validate_fake_f32_cuda(dS_final, "dS_final", expected_device=dev)
+            if W.ndim != 4 or K_end.shape != W.shape or dU_from_O.shape != W.shape:
+                raise ValueError(f"Expected 4D matching W/K_end/dU_from_O, got {tuple(W.shape)}")
+            bh, N, C, D = W.shape
+            dU = torch.empty((bh, N, C, D), device=dev, dtype=torch.float32)
+            dS_next_all = torch.empty((bh, N, D, D), device=dev, dtype=torch.float32)
+            dgamma_end = torch.empty((bh, N), device=dev, dtype=torch.float32)
+            dS0 = torch.empty((bh, D, D), device=dev, dtype=torch.float32)
+            return dU, dS_next_all, dgamma_end, dS0
+
+    _HAS_CUSTOM_OP = True
+
+
+def wy_solve_fwd_hip(M: torch.Tensor, rhs_wu: torch.Tensor) -> torch.Tensor:
+    """Solve `(I + M) X = rhs_wu` via HIP kernel (custom_op under torch.compile)."""
+    if _HAS_CUSTOM_OP and hasattr(torch, "compiler") and torch.compiler.is_compiling():
+        return torch.ops.orrery.wy_solve_fwd_hip(M, rhs_wu)
+    return _wy_solve_fwd_hip_impl(M, rhs_wu)
+
+
+def wy_solve_bwd_hip(M: torch.Tensor, dSolved_wu: torch.Tensor) -> torch.Tensor:
+    """Solve `(I + M)^T G = dSolved_wu` via HIP kernel (custom_op under torch.compile)."""
+    if _HAS_CUSTOM_OP and hasattr(torch, "compiler") and torch.compiler.is_compiling():
+        return torch.ops.orrery.wy_solve_bwd_hip(M, dSolved_wu)
+    return _wy_solve_bwd_hip_impl(M, dSolved_wu)
+
+
+def inter_chunk_scan_fwd_hip(
+    W: torch.Tensor,
+    U0: torch.Tensor,
+    K_end: torch.Tensor,
+    gamma_end: torch.Tensor,
+    S0: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run fused forward inter-chunk scan via HIP kernel (custom_op under torch.compile)."""
+    if _HAS_CUSTOM_OP and hasattr(torch, "compiler") and torch.compiler.is_compiling():
+        return torch.ops.orrery.inter_chunk_scan_fwd_hip(W, U0, K_end, gamma_end, S0)
+    return _inter_chunk_scan_fwd_hip_impl(W, U0, K_end, gamma_end, S0)
+
+
+def inter_chunk_scan_bwd_hip(
+    W: torch.Tensor,
+    K_end: torch.Tensor,
+    gamma_end: torch.Tensor,
+    S_all: torch.Tensor,
+    dS_from_O: torch.Tensor,
+    dU_from_O: torch.Tensor,
+    dS_final: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run fused backward inter-chunk scan via HIP kernel (custom_op under torch.compile)."""
+    if _HAS_CUSTOM_OP and hasattr(torch, "compiler") and torch.compiler.is_compiling():
+        return torch.ops.orrery.inter_chunk_scan_bwd_hip(W, K_end, gamma_end, S_all, dS_from_O, dU_from_O, dS_final)
+    return _inter_chunk_scan_bwd_hip_impl(W, K_end, gamma_end, S_all, dS_from_O, dU_from_O, dS_final)
 
 
 __all__ = [

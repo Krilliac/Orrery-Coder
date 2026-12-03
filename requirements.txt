@@ -1,5 +1,12 @@
-# Tested with the CUDA 13.0 build of PyTorch 2.14.1. Choose a matching CPU or GPU build for your machine.
+# Tested with CUDA 13.0 PyTorch 2.14.1 in .venv-cuda. Choose matching CPU/CUDA/ROCm index URL if needed.
 torch==2.14.1
+triton-windows==3.9.0.post30; sys_platform == "win32"
+triton==3.9.0; sys_platform == "linux"
+flash-linear-attention==0.6.0
+torchao==0.18.0
 transformers==5.24.1
 safetensors==0.8.0
 tokenizers==0.23.3
+huggingface_hub==2.5.0
+pyarrow==26.0.1
+datasets==5.2.0

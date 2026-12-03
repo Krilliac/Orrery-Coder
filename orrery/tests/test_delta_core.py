@@ -28,6 +28,7 @@ from orrery.delta_core import (  # noqa: E402
     upgrade_model_to_orrery_delta,
 )
 from orrery.modeling_orrery import OrreryCache, OrreryForCausalLM  # noqa: E402
+from orrery.muon import HybridMuonAdamW, build_fused_adamw_with_sparse_engram  # noqa: E402
 
 
 DELTA_KEY_MARKERS = ("adaptive_loop", "delta_head", "pkm", "mental_compiler_head")
@@ -294,8 +295,11 @@ def test_chunked_vs_full_ce_parity_and_all_four_pillar_gradients():
     for (n, pf), (_, pc) in zip(m_full.named_parameters(), m_chunk.named_parameters()):
         if pf.grad is not None or pc.grad is not None:
             assert pf.grad is not None and pc.grad is not None, n
-            assert torch.isfinite(pf.grad).all() and torch.isfinite(pc.grad).all(), n
-            assert torch.allclose(pf.grad, pc.grad, atol=1e-4, rtol=1e-4), f"Grad mismatch on {n}"
+            assert pf.grad.is_sparse == pc.grad.is_sparse, n
+            pf_g = pf.grad.coalesce().to_dense() if pf.grad.is_sparse else pf.grad
+            pc_g = pc.grad.coalesce().to_dense() if pc.grad.is_sparse else pc.grad
+            assert torch.isfinite(pf_g).all() and torch.isfinite(pc_g).all(), n
+            assert torch.allclose(pf_g, pc_g, atol=1e-4, rtol=1e-4), f"Grad mismatch on {n}"
 
     # Verify step-0 immediate non-zero finite gradients into all 4 pillars
     step0_expected = [
@@ -319,7 +323,7 @@ def test_chunked_vs_full_ce_parity_and_all_four_pillar_gradients():
         )
 
     # Step 1: after one optimizer step, upstream zero-gated projections receive non-zero finite gradients too
-    opt = torch.optim.AdamW(m_full.parameters(), lr=1e-2)
+    opt = HybridMuonAdamW.from_model(m_full, adam_lr=1e-2, muon_lr=1e-2)
     opt.step()
     opt.zero_grad(set_to_none=True)
     out2 = m_full(input_ids=ids, labels=ids, diverging_mask=div_mask, mental_compiler_targets=mc_tgt)
@@ -336,7 +340,9 @@ def test_chunked_vs_full_ce_parity_and_all_four_pillar_gradients():
     ]
     for key in step1_expected:
         g = params[key].grad
-        assert g is not None and torch.isfinite(g).all() and g.abs().sum().item() > 0.0, (
+        assert g is not None, f"Missing step-1 grad for {key}"
+        g_vals = g.coalesce().values() if g.is_sparse else g
+        assert torch.isfinite(g_vals).all() and g_vals.abs().sum().item() > 0.0, (
             f"Missing or zero step-1 grad for {key}"
         )
     assert m_full.model.pkm.value_embed.weight.device.type == "cpu"
@@ -680,5 +686,275 @@ def test_delta_v2_step0_parity_and_mc_lookahead_controls():
         assert len(det_early["candidates"]) == 1
         assert det_early == det_early and det_default_2["selected_index"] == det_default["selected_index"]
         assert seq_early.shape == (1, prompt.shape[1] + 6)
+
+
+def test_a6_pkm_vault_scale_buffer_sparse_embed_and_dead_slots():
+    torch.manual_seed(601)
+    pkm = ProductKeyMicroMemory(hidden_size=32, subkeys=8, top_k=4, pkm_dim=16, pkm_device="cpu")
+    bufs = dict(pkm.named_buffers())
+    pars = dict(pkm.named_parameters())
+    assert "vault_scale" in bufs
+    assert "vault_scale" not in pars
+    assert pkm.sparse is True
+    assert pkm.value_embed.sparse is True
+    assert getattr(pkm.value_embed.weight, "_orrery_sparse_embed", False) is True
+
+    with torch.no_grad():
+        pkm.val_proj.weight.fill_(0.1)
+    x = torch.randn(2, 6, 32, requires_grad=True)
+    pkm.train()
+    out = pkm(x)
+    out.sum().backward()
+    g = pkm.value_embed.weight.grad
+    assert g is not None and g.is_sparse is True
+    assert torch.isfinite(g.coalesce().values()).all()
+    stats = pkm.dead_slot_stats()
+    assert stats["total_slots"] == 64
+    assert 0 < stats["active_slots"] < stats["total_slots"]
+
+
+def test_a7_episodic_vault_train_isolation_and_sha256_tamper_detection(tmp_path: Path):
+    torch.manual_seed(701)
+    base = OrreryForCausalLM(
+        make_base_cfg(
+            vocab_size=128,
+            hidden_size=64,
+            intermediate_size=128,
+            num_trunk_layers=4,
+            trunk_layer_types=["gqa"] * 4,
+            num_prelude_layers=0,
+            num_coda_layers=0,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            max_position_embeddings=128,
+        )
+    )
+    m = upgrade_model_to_orrery_delta(
+        base,
+        adaptive_loop_range=(1, 3),
+        adaptive_max_passes=2,
+        adaptive_msg_rank=16,
+        delta_rank=16,
+        pkm_subkeys=8,
+        pkm_top_k=4,
+        pkm_dim=16,
+        pkm_device="cpu",
+        mental_compiler_hidden_dim=16,
+    )
+    ids = torch.randint(3, 120, (1, 8))
+
+    m.train()
+    with torch.no_grad():
+        tr_before = m(input_ids=ids).logits.clone()
+        with pytest.raises(RuntimeError):
+            m.model.pkm.write_verified_episode(
+                torch.ones(64),
+                torch.ones(64) * 0.5,
+                "train_blocked",
+            )
+
+    captured_pkm_h: list[torch.Tensor] = []
+
+    def _grab_pkm_h(_mod, inputs):
+        if inputs and isinstance(inputs[0], torch.Tensor):
+            captured_pkm_h.append(inputs[0][0, -1].detach().clone())
+
+    m.eval()
+    with torch.no_grad():
+        hk = m.model.pkm.register_forward_pre_hook(_grab_pkm_h)
+        try:
+            ev_before = m(input_ids=ids).logits.clone()
+        finally:
+            hk.remove()
+        h_key = captured_pkm_h[0]
+        info = m.model.pkm.write_verified_episode(h_key, torch.ones(64) * 0.25, "verified_ep_1")
+        assert isinstance(info, dict) and "pkm_slot_id" in info
+        ev_after = m(input_ids=ids).logits.clone()
+        assert (ev_after - ev_before).abs().max().item() > 1e-4
+
+    m.train()
+    with torch.no_grad():
+        tr_after = m(input_ids=ids).logits.clone()
+    assert torch.allclose(tr_before, tr_after, atol=1e-6)
+
+    m.eval()
+    ckpt_dir = tmp_path / "vault_ckpt"
+    m.save_pretrained(ckpt_dir, safe_serialization=True)
+    assert (ckpt_dir / "episodic_vault.pt").is_file()
+
+    # Clean reload works and preserves vault contents.
+    reloaded = OrreryForCausalLM.from_pretrained(ckpt_dir, local_files_only=True).eval()
+    assert len(reloaded.model.pkm.episodic_vault.keys) == 1
+
+    # Tampering checkpoint_sha256 in episodic_vault.pt must raise ValueError.
+    vault_path = ckpt_dir / "episodic_vault.pt"
+    saved_vault = torch.load(vault_path, map_location="cpu", weights_only=True)
+    tampered_ckpt = dict(saved_vault)
+    tampered_ckpt["checkpoint_sha256"] = "0" * 64
+    torch.save(tampered_ckpt, vault_path)
+    with pytest.raises(ValueError, match="checkpoint_sha256"):
+        OrreryForCausalLM.from_pretrained(ckpt_dir, local_files_only=True)
+
+    # Restoring checkpoint_sha256 but tampering values triggers vault_sha256 check.
+    tampered_vals = dict(saved_vault)
+    tampered_vals["values"] = [v + 1.0 for v in saved_vault["values"]]
+    torch.save(tampered_vals, vault_path)
+    with pytest.raises(ValueError, match="vault_sha256"):
+        OrreryForCausalLM.from_pretrained(ckpt_dir, local_files_only=True)
+
+
+def test_a8_delta_output_head_skips_repeat_boost_allocation_by_default():
+    torch.manual_seed(801)
+    head = DeltaOutputHead(hidden_size=32, delta_rank=8)
+    assert head.suppress_context_repeats is False
+    h = torch.randn(1, 5, 32)
+    seq = torch.tensor([[10, 10, 20, 30, 10]])
+    h_n, k_all, ids_all, kv_mask, _ = head.prepare_copy_context(h, seq)
+    q_pos = torch.arange(5)
+
+    _, copy_vocab_def, boost_def, _ = head.compute_copy_distribution(h_n, q_pos, k_all, ids_all, kv_mask, vocab_size=64)
+    _, _, boost_false, _ = head.compute_copy_distribution(
+        h_n, q_pos, k_all, ids_all, kv_mask, vocab_size=64, include_repeat_boost=False
+    )
+    _, _, boost_true, _ = head.compute_copy_distribution(
+        h_n, q_pos, k_all, ids_all, kv_mask, vocab_size=64, include_repeat_boost=True
+    )
+    assert copy_vocab_def.shape == (1, 5, 64)
+    assert boost_def is None
+    assert boost_false is None
+    assert boost_true is not None and boost_true.shape == (1, 5, 64)
+    assert boost_true[0, 4, 10].item() > 0.0
+
+
+@pytest.mark.parametrize("batched_ns", [False, True])
+def test_t7_and_a11_muon_fp32_momentum_subkeys_conv_router_exempt_and_qkv_split(batched_ns: bool):
+    torch.manual_seed(901)
+    cfg = OrreryConfig(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_prelude_layers=0,
+        num_trunk_layers=2,
+        num_coda_layers=0,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        deltanet_heads=4,
+        deltanet_head_dim=16,
+        deltanet_chunk_size=16,
+        trunk_layer_types=["deltanet", "gqa"],
+        use_loop_cond=False,
+        use_engram=False,
+        num_experts=4,
+        num_experts_per_tok=2,
+        moe_layers=[1],
+        use_pkm_memory=True,
+        pkm_subkeys=32,
+        pkm_top_k=4,
+        pkm_dim=64,
+        pkm_device="cpu",
+        logit_softcap=0.0,
+        use_chunked_ce=False,
+        max_position_embeddings=64,
+        tie_word_embeddings=True,
+    )
+    model = OrreryForCausalLM(cfg).to(torch.bfloat16)
+    # Keep CPU PKM value_embed in fp32 on CPU for sparse row updates as in real training
+    model.model.pkm.value_embed.float()
+
+    opt = HybridMuonAdamW.from_model(model, adam_lr=1e-3, muon_lr=3e-3, weight_decay=0.05, batched_ns=batched_ns)
+
+    muon_param_ids: set[int] = set()
+    nodecay_param_ids: set[int] = set()
+    decay_param_ids: set[int] = set()
+    for grp in opt.param_groups:
+        ids_in_grp = {id(p) for p in grp["params"]}
+        if grp.get("use_muon"):
+            muon_param_ids |= ids_in_grp
+        elif float(grp.get("weight_decay", 0.0)) == 0.0:
+            nodecay_param_ids |= ids_in_grp
+        else:
+            decay_param_ids |= ids_in_grp
+
+    # A11: sub_keys (>=32x32) must NOT go to Muon; short_conv/kv_conv/router must be exempt from weight decay;
+    # qkv_proj must be tagged with _muon_split_dim0 == 3.
+    name_to_p = dict(model.named_parameters())
+    assert id(name_to_p["model.pkm.sub_keys_a"]) not in muon_param_ids
+    assert id(name_to_p["model.pkm.sub_keys_a"]) in decay_param_ids
+    assert id(name_to_p["model.pkm.sub_keys_b"]) in decay_param_ids
+    checked_conv = False
+    checked_router = False
+    checked_qkv = False
+    for name, p in name_to_p.items():
+        lname = name.lower()
+        if "short_conv" in lname or "kv_conv" in lname:
+            assert id(p) in nodecay_param_ids and id(p) not in muon_param_ids, name
+            checked_conv = True
+        if "router" in lname:
+            assert id(p) in nodecay_param_ids and id(p) not in muon_param_ids, name
+            checked_router = True
+        if "qkv_proj" in lname:
+            assert id(p) in muon_param_ids, name
+            assert getattr(p, "_muon_split_dim0", None) == 3, name
+            checked_qkv = True
+    assert checked_conv and checked_router and checked_qkv
+
+    # DualOptimizer / build_fused_adamw_with_sparse_engram must share identical no-decay + sparse PKM policy.
+    dual = build_fused_adamw_with_sparse_engram(model, lr=1e-3, weight_decay=0.05)
+    dual_nodecay = {
+        id(p)
+        for g in dual.core_optimizer.param_groups
+        if float(g.get("weight_decay", 0.0)) == 0.0
+        for p in g["params"]
+    }
+    dual_engram = {id(p) for g in dual.engram_optimizer.param_groups for p in g["params"]}
+    assert id(name_to_p["model.pkm.value_embed.weight"]) in dual_engram
+    opt_sparse = {id(p) for g in opt.param_groups if g.get("sparse_engram") for p in g["params"]}
+    assert id(name_to_p["model.pkm.value_embed.weight"]) in opt_sparse
+    for name, p in name_to_p.items():
+        lname = name.lower()
+        if "short_conv" in lname or "kv_conv" in lname or "router" in lname:
+            assert id(p) in dual_nodecay, name
+
+    # T7: Muon momentum_buffer must stay float32 even when parameters are bfloat16.
+    x = torch.randint(3, 120, (2, 32))
+    out = model(input_ids=x, labels=x)
+    out.loss.backward()
+    opt.step()
+    for p in name_to_p.values():
+        if id(p) in muon_param_ids:
+            assert opt.state[p]["momentum_buffer"].dtype == torch.float32
+
+    opt.zero_grad(set_to_none=True)
+    out2 = model(input_ids=x, labels=x)
+    out2.loss.backward()
+    dual.step()
+
+    # A11: split qkv_proj Muon update matches 3 separate Q, K, V Muon parameters.
+    w_q = torch.randn(32, 32, dtype=torch.bfloat16)
+    w_k = torch.randn(32, 32, dtype=torch.bfloat16)
+    w_v = torch.randn(32, 32, dtype=torch.bfloat16)
+    g_q = torch.randn(32, 32, dtype=torch.bfloat16)
+    g_k = torch.randn(32, 32, dtype=torch.bfloat16)
+    g_v = torch.randn(32, 32, dtype=torch.bfloat16)
+
+    p_qkv = torch.nn.Parameter(torch.cat([w_q, w_k, w_v], dim=0).clone())
+    p_qkv._muon_split_dim0 = 3
+    p_sep = [torch.nn.Parameter(w_q.clone()), torch.nn.Parameter(w_k.clone()), torch.nn.Parameter(w_v.clone())]
+
+    opt_split = HybridMuonAdamW(
+        [{"params": [p_qkv], "use_muon": True, "lr": 1e-2, "weight_decay": 0.05}],
+        batched_ns=batched_ns,
+    )
+    opt_sep = HybridMuonAdamW(
+        [{"params": p_sep, "use_muon": True, "lr": 1e-2, "weight_decay": 0.05}],
+        batched_ns=batched_ns,
+    )
+    p_qkv.grad = torch.cat([g_q, g_k, g_v], dim=0).clone()
+    for p, g in zip(p_sep, (g_q, g_k, g_v)):
+        p.grad = g.clone()
+    opt_split.step()
+    opt_sep.step()
+    assert torch.allclose(p_qkv.data, torch.cat([p.data for p in p_sep], dim=0), atol=1e-4, rtol=1e-4)
+
 
 

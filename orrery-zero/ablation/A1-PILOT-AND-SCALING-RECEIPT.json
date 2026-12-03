@@ -1,0 +1,374 @@
+{
+  "schema": "orrery-zero-a1-matched-ablation-v1",
+  "device": "cuda:0",
+  "tokenizer_dir": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\tokenizer\\tok32k_code_v2",
+  "data_dir": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\pretrain_shards",
+  "tokens_per_arm": 5000000,
+  "seeds": [
+    1337,
+    2027
+  ],
+  "optimizer": {
+    "type": "HybridMuonAdamW",
+    "muon_lr": 0.002,
+    "adam_lr": 0.0006,
+    "schedule": "wsd"
+  },
+  "match_meta": {
+    "arm1_gqa_params": 149449472,
+    "arm2_hybrid_params": 149808560,
+    "param_rel_diff": 0.002397,
+    "param_diff_pct": 0.2397,
+    "arm1_intermediate_size": 2688,
+    "arm2_intermediate_size": 2240,
+    "trunk_layers": 16,
+    "arm2_trunk_layer_types": [
+      "deltanet",
+      "deltanet",
+      "deltanet",
+      "gqa",
+      "deltanet",
+      "deltanet",
+      "deltanet",
+      "gqa",
+      "deltanet",
+      "deltanet",
+      "deltanet",
+      "gqa",
+      "deltanet",
+      "deltanet",
+      "deltanet",
+      "gqa"
+    ],
+    "source_presets": "train_lm.PRESETS"
+  },
+  "arms": {
+    "arm1_gqa": [
+      {
+        "arm": "arm1_gqa",
+        "seed": 1337,
+        "status": "MEASURED",
+        "steps": 153,
+        "tokens_seen": 5013504,
+        "wall_seconds": 257.12,
+        "tokens_per_sec": 19498.48,
+        "peak_vram_mb": 9091.12,
+        "final_bpb": 2.121353,
+        "trajectory": [
+          {
+            "step": 38,
+            "tokens_seen": 1245184,
+            "train_ce": 5.924679,
+            "val_shard_bpb": 2.479855,
+            "val_shard_ce_nats": 6.944824,
+            "heldout_bpb": 2.523223
+          },
+          {
+            "step": 76,
+            "tokens_seen": 2490368,
+            "train_ce": 5.267689,
+            "val_shard_bpb": 2.356507,
+            "val_shard_ce_nats": 6.599389,
+            "heldout_bpb": 2.320462
+          },
+          {
+            "step": 115,
+            "tokens_seen": 3768320,
+            "train_ce": 4.975574,
+            "val_shard_bpb": 2.216947,
+            "val_shard_ce_nats": 6.208551,
+            "heldout_bpb": 2.165824
+          },
+          {
+            "step": 153,
+            "tokens_seen": 5013504,
+            "train_ce": 3.147017,
+            "val_shard_bpb": 2.251012,
+            "val_shard_ce_nats": 6.303951,
+            "heldout_bpb": 2.121353
+          }
+        ],
+        "long_range_retrieval": {
+          "distance_tokens": 8400,
+          "sequence_len": 8484,
+          "target_tokens": 25,
+          "retrieval_ce_nats": 9.155893,
+          "retrieval_bpb": 13.209162
+        }
+      },
+      {
+        "arm": "arm1_gqa",
+        "seed": 2027,
+        "status": "MEASURED",
+        "steps": 153,
+        "tokens_seen": 5013504,
+        "wall_seconds": 256.39,
+        "tokens_per_sec": 19554.38,
+        "peak_vram_mb": 9089.49,
+        "final_bpb": 2.120777,
+        "trajectory": [
+          {
+            "step": 38,
+            "tokens_seen": 1245184,
+            "train_ce": 5.917481,
+            "val_shard_bpb": 2.463683,
+            "val_shard_ce_nats": 6.899533,
+            "heldout_bpb": 2.511218
+          },
+          {
+            "step": 76,
+            "tokens_seen": 2490368,
+            "train_ce": 5.273597,
+            "val_shard_bpb": 2.334551,
+            "val_shard_ce_nats": 6.537901,
+            "heldout_bpb": 2.307215
+          },
+          {
+            "step": 115,
+            "tokens_seen": 3768320,
+            "train_ce": 4.961444,
+            "val_shard_bpb": 2.228566,
+            "val_shard_ce_nats": 6.241089,
+            "heldout_bpb": 2.159948
+          },
+          {
+            "step": 153,
+            "tokens_seen": 5013504,
+            "train_ce": 3.146829,
+            "val_shard_bpb": 2.247448,
+            "val_shard_ce_nats": 6.293968,
+            "heldout_bpb": 2.120777
+          }
+        ],
+        "long_range_retrieval": {
+          "distance_tokens": 8400,
+          "sequence_len": 8484,
+          "target_tokens": 25,
+          "retrieval_ce_nats": 9.473258,
+          "retrieval_bpb": 13.667022
+        }
+      }
+    ],
+    "arm2_hybrid": [
+      {
+        "arm": "arm2_hybrid",
+        "seed": 1337,
+        "status": "MEASURED",
+        "steps": 153,
+        "tokens_seen": 5013504,
+        "wall_seconds": 276.07,
+        "tokens_per_sec": 18159.98,
+        "peak_vram_mb": 10513.88,
+        "final_bpb": 1.995307,
+        "trajectory": [
+          {
+            "step": 38,
+            "tokens_seen": 1245184,
+            "train_ce": 5.828551,
+            "val_shard_bpb": 2.468317,
+            "val_shard_ce_nats": 6.912512,
+            "heldout_bpb": 2.475811
+          },
+          {
+            "step": 76,
+            "tokens_seen": 2490368,
+            "train_ce": 4.885889,
+            "val_shard_bpb": 2.255611,
+            "val_shard_ce_nats": 6.316828,
+            "heldout_bpb": 2.185881
+          },
+          {
+            "step": 115,
+            "tokens_seen": 3768320,
+            "train_ce": 4.700792,
+            "val_shard_bpb": 2.133551,
+            "val_shard_ce_nats": 5.975,
+            "heldout_bpb": 2.046836
+          },
+          {
+            "step": 153,
+            "tokens_seen": 5013504,
+            "train_ce": 2.564471,
+            "val_shard_bpb": 2.175356,
+            "val_shard_ce_nats": 6.092076,
+            "heldout_bpb": 1.995307
+          }
+        ],
+        "long_range_retrieval": {
+          "distance_tokens": 8400,
+          "sequence_len": 8484,
+          "target_tokens": 25,
+          "retrieval_ce_nats": 8.947981,
+          "retrieval_bpb": 12.909208
+        }
+      },
+      {
+        "arm": "arm2_hybrid",
+        "seed": 2027,
+        "status": "MEASURED",
+        "steps": 153,
+        "tokens_seen": 5013504,
+        "wall_seconds": 271.9,
+        "tokens_per_sec": 18438.97,
+        "peak_vram_mb": 10505.12,
+        "final_bpb": 2.010016,
+        "trajectory": [
+          {
+            "step": 38,
+            "tokens_seen": 1245184,
+            "train_ce": 5.858855,
+            "val_shard_bpb": 2.475981,
+            "val_shard_ce_nats": 6.933973,
+            "heldout_bpb": 2.486364
+          },
+          {
+            "step": 76,
+            "tokens_seen": 2490368,
+            "train_ce": 4.918991,
+            "val_shard_bpb": 2.291695,
+            "val_shard_ce_nats": 6.417883,
+            "heldout_bpb": 2.202948
+          },
+          {
+            "step": 115,
+            "tokens_seen": 3768320,
+            "train_ce": 4.702928,
+            "val_shard_bpb": 2.153008,
+            "val_shard_ce_nats": 6.029489,
+            "heldout_bpb": 2.05784
+          },
+          {
+            "step": 153,
+            "tokens_seen": 5013504,
+            "train_ce": 2.589598,
+            "val_shard_bpb": 2.198022,
+            "val_shard_ce_nats": 6.155551,
+            "heldout_bpb": 2.010016
+          }
+        ],
+        "long_range_retrieval": {
+          "distance_tokens": 8400,
+          "sequence_len": 8484,
+          "target_tokens": 25,
+          "retrieval_ce_nats": 8.746001,
+          "retrieval_bpb": 12.617813
+        }
+      }
+    ]
+  },
+  "context_scaling": {
+    "arm1_gqa": [
+      {
+        "seq_len": 2048,
+        "status": "ok",
+        "iters": 5,
+        "prefill_median_ms": 17.384,
+        "prefill_min_ms": 17.053,
+        "peak_vram_mb": 698.08,
+        "theoretical_cache_mb": 32.0,
+        "measured_cache_mb": 32.0,
+        "kv_bytes_per_token": 16384,
+        "deltanet_fixed_state_bytes": 0
+      },
+      {
+        "seq_len": 8192,
+        "status": "ok",
+        "iters": 5,
+        "prefill_median_ms": 88.448,
+        "prefill_min_ms": 87.319,
+        "peak_vram_mb": 1666.25,
+        "theoretical_cache_mb": 128.0,
+        "measured_cache_mb": 128.0,
+        "kv_bytes_per_token": 16384,
+        "deltanet_fixed_state_bytes": 0
+      },
+      {
+        "seq_len": 16384,
+        "status": "ok",
+        "iters": 5,
+        "prefill_median_ms": 260.919,
+        "prefill_min_ms": 260.665,
+        "peak_vram_mb": 2958.19,
+        "theoretical_cache_mb": 256.0,
+        "measured_cache_mb": 256.0,
+        "kv_bytes_per_token": 16384,
+        "deltanet_fixed_state_bytes": 0
+      },
+      {
+        "seq_len": 32768,
+        "status": "ok",
+        "iters": 5,
+        "prefill_median_ms": 820.223,
+        "prefill_min_ms": 817.314,
+        "peak_vram_mb": 5542.31,
+        "theoretical_cache_mb": 512.0,
+        "measured_cache_mb": 512.0,
+        "kv_bytes_per_token": 16384,
+        "deltanet_fixed_state_bytes": 0
+      }
+    ],
+    "arm2_hybrid": [
+      {
+        "seq_len": 2048,
+        "status": "ok",
+        "iters": 5,
+        "prefill_median_ms": 17.745,
+        "prefill_min_ms": 17.673,
+        "peak_vram_mb": 863.59,
+        "theoretical_cache_mb": 10.25,
+        "measured_cache_mb": 10.408,
+        "kv_bytes_per_token": 4096,
+        "deltanet_fixed_state_bytes": 2359296
+      },
+      {
+        "seq_len": 8192,
+        "status": "ok",
+        "iters": 5,
+        "prefill_median_ms": 71.992,
+        "prefill_min_ms": 69.937,
+        "peak_vram_mb": 2336.64,
+        "theoretical_cache_mb": 34.25,
+        "measured_cache_mb": 34.408,
+        "kv_bytes_per_token": 4096,
+        "deltanet_fixed_state_bytes": 2359296
+      },
+      {
+        "seq_len": 16384,
+        "status": "ok",
+        "iters": 5,
+        "prefill_median_ms": 178.61,
+        "prefill_min_ms": 178.326,
+        "peak_vram_mb": 4300.76,
+        "theoretical_cache_mb": 66.25,
+        "measured_cache_mb": 66.408,
+        "kv_bytes_per_token": 4096,
+        "deltanet_fixed_state_bytes": 2359296
+      },
+      {
+        "seq_len": 32768,
+        "status": "ok",
+        "iters": 5,
+        "prefill_median_ms": 441.44,
+        "prefill_min_ms": 440.719,
+        "peak_vram_mb": 8228.85,
+        "theoretical_cache_mb": 130.25,
+        "measured_cache_mb": 130.408,
+        "kv_bytes_per_token": 4096,
+        "deltanet_fixed_state_bytes": 2359296
+      }
+    ]
+  },
+  "decision": {
+    "verdict": "PROVISIONAL_PILOT_ONLY_KEEP_DENSE_GQA",
+    "full_gate_1_met": false,
+    "tokens_per_arm": 5000000,
+    "gqa_mean_bpb": 2.121065,
+    "hybrid_mean_bpb": 2.002661,
+    "bpb_advantage_hybrid_over_gqa": 0.118403,
+    "gqa_seed_spread": 0.000576,
+    "hybrid_seed_spread": 0.014709,
+    "max_seed_spread": 0.014709,
+    "cache_savings_at_32k_mb": 381.75,
+    "rationale": "Run used 5,000,000 tokens/arm (< 300M full Gate-1 threshold); dense GQA remains default until 300M x 2 seeds completes."
+  }
+}

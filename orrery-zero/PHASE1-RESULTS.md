@@ -1,124 +1,86 @@
-# Orrery-Zero Phase-1 Verification & Benchmark Results
+# Orrery-Zero Verification, Benchmarks & Ablation Results
 
-**Status:** All 4 Phase-1 deliverables (`kernel-cuda`, `kernel-hip`, `wasi-factory`, `hf-pro`) independently audited and verified on `main`, with clean end-to-end RTX 5070 Ti smoke training, exact reload parity, full CPU+WASI + CUDA GPU pytest gates, and Hugging Face Pro dry-run checks.
+> **Generated deterministically** by `orrery-zero/scripts/render_phase1_results.py` directly from verified JSON receipts (`P2`/`P3`). Do not hand-edit numbers.
 
----
+## 1. E1 Evaluation Harness & Open Control Track (`[MEASURED]` + `[PUBLISHED]`)
 
-## 1. Test Gates Summary (Executed After All Final Edits)
+- **Prompt formats & stop rules:** `humaneval` (164 problems) and `mbpp_sanitized` (257 problems), evaluated deterministically inside CPython WASI on `cuda:0` (`cuda_available=True`).
 
-| Gate | Environment | Command Scope | Result | Wall Time |
-|---|---|---|---:|---:|
-| Full CPU + WASI + Sizing | `CUDA_VISIBLE_DEVICES="-1"`, `ORRERY_WASI_RUNTIME` set, `PYTHONPATH="$REPO;$WASM_SITE"` | `orrery/tests`, `tests`, `orrery-zero/sizing/test_dual_node_sizing.py` | **1,047 passed, 56 CUDA-gated skipped, 63 subtests passed, 0 failures** | 151.11 s |
-| CUDA GPU Kernel & v3 Core | `CUDA_VISIBLE_DEVICES="0"` (NVIDIA GeForce RTX 5070 Ti) | `orrery/tests/test_fused_deltanet.py`, `test_v3_core.py`, `test_delta_core.py` | **117 passed, 0 skipped, 0 failures** | 45.89 s |
-| Node1 ROCm/HIP Kernel Suite | `HIP_VISIBLE_DEVICES=1` (AMD Radeon RX 9060 XT `gfx1200`) | `orrery/tests/test_fused_deltanet.py` (`ABLATION-ZERO-HYBRID-RESULT.json`) | **89 passed, 0 failures** | 36.97 s |
-| WASI Factory & Execution | `CUDA_VISIBLE_DEVICES="-1"`, `ORRERY_WASI_RUNTIME` set | `test_wasi_factory.py`, `test_wasm_python_eval.py`, `test_workspace_tools.py`, `test_prepare_workspace_repairs.py` | **39 passed, 9 subtests passed, 0 failures** | 22.35 s |
-| HF Pro & ZeroGPU Cloud Offline | `CUDA_VISIBLE_DEVICES="-1"` | `orrery/tests/test_hf_pro_stream.py` (`22` tests, also included in 1,047 CPU run) | **22 passed, 0 failures** | 6.03 s |
+| Model | Params | Held-out `bpb` | HumanEval Greedy | HumanEval `n=20` pass@1 / pass@10 | MBPP-sanitized Greedy | MBPP `n=20` pass@1 / pass@10 |
+|---|---:|---:|---:|---:|---:|---:|
+| `HuggingFaceTB/SmolLM2-135M` | 134,515,008 | `0.5312` (738 docs) [MEASURED] | 0/164 (0.0%, 95% CI [0.0%, 2.3%]) [MEASURED] | 0.0000 / 0.0000 [MEASURED] | 14/257 (5.4%, 95% CI [3.3%, 8.9%]) [MEASURED] | 0.0267 / 0.1450 [MEASURED] |
+| `HuggingFaceTB/SmolLM2-360M` | 361,821,120 | `0.4434` (738 docs) [MEASURED] | 0/164 (0.0%, 95% CI [0.0%, 2.3%]) [MEASURED] | 0.0003 / 0.0030 [MEASURED] | 48/257 (18.7%, 95% CI [14.4%, 23.9%]) [MEASURED] | 0.0949 / 0.3596 [MEASURED] |
+| `Qwen/Qwen2.5-Coder-0.5B` | 494,032,768 | `0.3700` (738 docs) [MEASURED] | 45/164 (27.4%, 95% CI [21.2%, 34.7%]) [MEASURED] | 0.2195 / 0.5356 [MEASURED] | 118/257 (45.9%, 95% CI [39.9%, 52.0%]) [MEASURED] | 0.3385 / 0.6712 [MEASURED] |
+| `Qwen/Qwen2.5-Coder-1.5B` | 1,543,714,304 | `0.2974` (738 docs) [MEASURED] | 68/164 (41.5%, 95% CI [34.2%, 49.1%]) [MEASURED] | 0.3698 / 0.7515 [MEASURED] | 139/257 (54.1%, 95% CI [48.0%, 60.1%]) [MEASURED] | 0.4663 / 0.7852 [MEASURED] |
+| `D:\CodexScratch\orrery-coder-20261201\runs\foundation-03\github-consumer\checkout\checkpoints\dense-214m` | 213,953,536 | `0.9221` (738 docs) [MEASURED] | 3/164 (1.8%, 95% CI [0.6%, 5.2%]) [MEASURED] | 0.0174 / 0.0649 [MEASURED] | 14/257 (5.4%, 95% CI [3.3%, 8.9%]) [MEASURED] | 0.0461 / 0.1904 [MEASURED] |
 
----
+**E2 Published Token-Scale Calibration (`[PUBLISHED]`):**
+- `DeepSeek-Coder 1.3B` (`1.3B` params): `~2T` tokens (`[PUBLISHED]`).
+- `Qwen2.5-Coder 1.5B` (`1.5B` params): `~5.5T` tokens (`[PUBLISHED]`).
+- `StarCoder2-3B` (`3B` params): `>3T` tokens (`[PUBLISHED]`).
+- `phi-1` (`1.3B` params): `~7B unique / >50B seen` tokens (`[PUBLISHED]`, HumanEval `50.6%`).
 
-## 2. Fused Gated DeltaNet Kernels (RTX 5070 Ti Triton + Node1 Native HIP)
+## 2. A1 Matched Core Ablation (Dense GQA vs 3:1 Hybrid)
 
-### 2.1 NVIDIA GeForce RTX 5070 Ti (`orrery/fused_deltanet.py`, Triton, `torch 2.14.1+cu130`, `bfloat16`)
-Source: `orrery-zero/benchmarks/RTX5070TI-HYBRID-BENCH.json`
+- **Matched specification (`[MEASURED]`):** Dense GQA `149,449,472` params (`inter=2688`) vs 3:1 Hybrid `149,808,560` params (`inter=2240`, param delta `0.2397%`), all add-ons disabled, `5,000,000` tokens/arm across `2` seed(s) (`[1337, 2027]`) on `cuda:0`.
+- **Decision (`PROVISIONAL_PILOT_ONLY_KEEP_DENSE_GQA`):** GQA mean `bpb=2.121065` (spread `0.000576`) vs Hybrid mean `bpb=2.002661` (spread `0.014709`), delta `0.118403` [MEASURED]; 32k cache savings `381.75` MB [MEASURED]. Run used 5,000,000 tokens/arm (< 300M full Gate-1 threshold); dense GQA remains default until 300M x 2 seeds completes.
 
-- **`s135m` (`12 deltanet + 4 gqa`, `152,169,392` params):**
-  - Prefill speedup (`T = 1024..16384`): **`2.69x..3.59x`** (`T=16384`: **`195.08 ms`** fused vs `612.76 ms` eager).
-  - Train step throughput speedup (`T = 1024..16384`): **`2.57x..4.13x`** (peak **`20,221.4 tok/s`** vs `4,899.8 tok/s` at `T=4096`; at `T=16384`: **`15,673.4 tok/s`** vs `3,868.3 tok/s`, peak train VRAM **`3.267 GB`**).
-- **`1B` (`15 deltanet + 5 gqa`, `1,105,670,776` params):**
-  - Prefill speedup (`T = 1024..16384`): **`1.55x..1.89x`** (`T=16384`: **`760.69 ms`** fused vs `1,375.98 ms` eager).
-  - Train step throughput speedup (`T = 1024..16384`): **`1.84x..3.18x`** (`5,368.7 tok/s` vs `2,821.5 tok/s` at `T=2048`; at `T=16384`: **`4,433.9 tok/s`** vs `1,392.8 tok/s`, peak train VRAM **`9.25 GB`**).
+**arm1_gqa** (`2` seed(s)):
+- Seed `1337` (`153` steps, `5,013,504` tokens): `final_bpb=2.121353` [MEASURED], `19,498.48` tok/s [MEASURED], peak VRAM `9091.12` MB [MEASURED], >8400-tok retrieval CE `9.155893` (`bpb=13.209162`) [MEASURED].
+- Seed `2027` (`153` steps, `5,013,504` tokens): `final_bpb=2.120777` [MEASURED], `19,554.38` tok/s [MEASURED], peak VRAM `9089.49` MB [MEASURED], >8400-tok retrieval CE `9.473258` (`bpb=13.667022`) [MEASURED].
+**arm2_hybrid** (`2` seed(s)):
+- Seed `1337` (`153` steps, `5,013,504` tokens): `final_bpb=1.995307` [MEASURED], `18,159.98` tok/s [MEASURED], peak VRAM `10513.88` MB [MEASURED], >8400-tok retrieval CE `8.947981` (`bpb=12.909208`) [MEASURED].
+- Seed `2027` (`153` steps, `5,013,504` tokens): `final_bpb=2.010016` [MEASURED], `18,438.97` tok/s [MEASURED], peak VRAM `10505.12` MB [MEASURED], >8400-tok retrieval CE `8.746001` (`bpb=12.617813`) [MEASURED].
 
-### 2.2 Node1 AMD Radeon RX 9060 XT (`orrery/fused_deltanet_hip.py`, `gfx1200`, `torch 2.9.1+rocm7.2.1`)
-Source: `orrery-zero/node1/ABLATION-ZERO-HYBRID-RESULT.json` vs `orrery-round13/node1/ABLATION-V3-RESULT.json`
+| Context `T` | GQA Prefill (ms) | Hybrid Prefill (ms) | GQA Cache (MB) | Hybrid Cache (MB) | GQA Peak VRAM (MB) | Hybrid Peak VRAM (MB) |
+|---:|---:|---:|---:|---:|---:|---:|
+| `2,048` | `17.384` | `17.745` | `32.0` | `10.25` | `698.08` | `863.59` |
+| `8,192` | `88.448` | `71.992` | `128.0` | `34.25` | `1666.25` | `2336.64` |
+| `16,384` | `260.919` | `178.61` | `256.0` | `66.25` | `2958.19` | `4300.76` |
+| `32,768` | `820.223` | `441.44` | `512.0` | `130.25` | `5542.31` | `8228.85` |
 
-Matched 50-step `Orrery-v3` ablation (`seed=120203`, `lr=0.0003`):
+## 3. Kernel Benchmarks & Legacy Phase-1 Node1 Receipt (`[MEASURED]`)
 
-| Metric | Round 13 `arm6_v3_hybrid` (Eager) | Orrery-Zero `arm6_v3_hybrid` (HIP) | Orrery-Zero `arm5_v3_gqa` | Speedup / Delta |
-|---|---:|---:|---:|---:|
-| Active / Total Params | `160.97M / 169.36M` | `160,971,071 / 169,358,655` | `144,096,911 / 152,484,495` | `—` |
-| Steady-State Throughput (`tok/s`) | `132.87` | **`1,050.35`** | `1,241.84` | **`7.905x`** vs R13 (`84.6%` of pure GQA) |
-| Train Wall Time (50 steps) | `950.81 s` | **`119.81 s`** | `102.39 s` | **`7.936x` faster** vs R13 |
-| Eval Wall Time | `2,515.0 s` | **`206.25 s`** | `135.49 s` | **`12.194x` faster** vs R13 |
-| Step-50 CE Loss | `2.3831` | **`2.3784`** | `3.3762` | `-0.9978` vs GQA (`-0.0047` vs R13) |
-| Held-out Overall CE | `2.60037` | **`2.5805`** | `3.43449` | `-0.8540` vs GQA (`-0.0199` vs R13) |
-| Diverging Token Acc (`correct/953`) | `0.1847` | **`0.2057`** (`196/953`) | `0.0714` (`68/953`) | **`2.88x`** vs GQA |
+- **RTX 5070 Ti Kernel Benchmark (`NVIDIA GeForce RTX 5070 Ti`, `torch 2.14.1+cu130`, dtype `bfloat16`, active backend `triton`):**
+- **Scale `s135m` (`152,167,856` params, `deltanet=12, gqa=4`, single benchmark sweep):**
 
-Live HIP kernel call counters during `arm6_v3_hybrid`: `wy_fwd=8,756`, `scan_fwd=8,756`, `scan_bwd=4,378`, `wy_bwd=4,378` (`hip_modules_loaded=1`, `301/302` nonzero grad tensors).
+| Seq `T` | `eager` prefill (ms) / train (tok/s) / VRAM (GB) | `fla` prefill (ms) / train (tok/s) / VRAM (GB) | `orrery_fused` prefill (ms) / train (tok/s) / VRAM (GB) | `gqa` prefill (ms) / train (tok/s) / VRAM (GB) |
+|---:|---:|---:|---:|---:|
+| `2,048` | `79.97` ms / `3,914.3` tok/s / `0.89` GB [MEASURED] | `16.91` ms / `23,823.7` tok/s / `0.774` GB [MEASURED] | `21.01` ms / `17,313.8` tok/s / `0.87` GB [MEASURED] | `16.54` ms / `25,571.0` tok/s / `0.763` GB [MEASURED] |
+| `4,096` | `146.54` ms / `4,611.7` tok/s / `1.139` GB [MEASURED] | `30.81` ms / `28,146.7` tok/s / `0.917` GB [MEASURED] | `36.68` ms / `19,801.6` tok/s / `1.013` GB [MEASURED] | `34.06` ms / `24,395.3` tok/s / `0.879` GB [MEASURED] |
+| `8,192` | `271.16` ms / `4,441.4` tok/s / `1.633` GB [MEASURED] | `69.84` ms / `25,025.7` tok/s / `1.186` GB [MEASURED] | `81.62` ms / `17,509.7` tok/s / `1.287` GB [MEASURED] | `88.52` ms / `18,384.4` tok/s / `1.084` GB [MEASURED] |
+| `16,384` | `598.93` ms / `3,976.4` tok/s / `2.714` GB [MEASURED] | `171.05` ms / `20,426.2` tok/s / `1.818` GB [MEASURED] | `205.37` ms / `14,848.3` tok/s / `1.974` GB [MEASURED] | `266.75` ms / `12,079.7` tok/s / `1.661` GB [MEASURED] |
 
-`2k..16k` Context Scaling (`arm6_v3_hybrid_16k` vs Round 13):
+- **Scale `1B` (`1,105,667,704` params, `deltanet=15, gqa=5`, single benchmark sweep):**
 
-| Seq Len | R13 Prefill (ms) | Zero HIP Prefill (ms) | Speedup vs R13 | Hybrid Cache (KV + State) vs Dense | Peak VRAM |
-|---:|---:|---:|---:|---:|---:|
-| `2,048` | `3,375.0` | **`125.0`** | **`27.0x`** | `16.42 MB` (`12.0 + 4.42`) vs `32.0 MB` | `0.755 GB` |
-| `4,096` | `1,907.0` | **`266.0`** | **`7.169x`** | `28.42 MB` (`24.0 + 4.42`) vs `64.0 MB` | `1.082 GB` |
-| `8,192` | `2,937.0` | **`609.0`** | **`4.823x`** | `52.42 MB` (`48.0 + 4.42`) vs `128.0 MB` | `1.737 GB` |
-| `16,384` | `5,203.0` | **`1,375.0`** | **`3.784x`** | **`100.42 MB`** (`96.0 + 4.42`) vs `256.0 MB` | `3.047 GB` |
+| Seq `T` | `eager` prefill (ms) / train (tok/s) / VRAM (GB) | `fla` prefill (ms) / train (tok/s) / VRAM (GB) | `orrery_fused` prefill (ms) / train (tok/s) / VRAM (GB) | `gqa` prefill (ms) / train (tok/s) / VRAM (GB) |
+|---:|---:|---:|---:|---:|
+| `2,048` | `132.77` ms / `2,825.1` tok/s / `4.787` GB [MEASURED] | `75.03` ms / `6,728.2` tok/s / `4.56` GB [MEASURED] | `83.15` ms / `5,388.2` tok/s / `4.686` GB [MEASURED] | `71.74` ms / `6,974.4` tok/s / `4.459` GB [MEASURED] |
+| `4,096` | `262.86` ms / `3,091.9` tok/s / `5.37` GB [MEASURED] | `149.90` ms / `6,521.2` tok/s / `4.922` GB [MEASURED] | `162.08` ms / `5,284.0` tok/s / `4.982` GB [MEASURED] | `150.29` ms / `6,397.2` tok/s / `4.772` GB [MEASURED] |
+| `8,192` | `594.33` ms / `2,459.6` tok/s / `6.561` GB [MEASURED] | `323.67` ms / `5,989.1` tok/s / `5.664` GB [MEASURED] | `353.01` ms / `4,961.1` tok/s / `5.784` GB [MEASURED] | `356.08` ms / `5,182.9` tok/s / `5.432` GB [MEASURED] |
+| `16,384` | `1,307.85` ms / `1,460.4` tok/s / `8.945` GB [MEASURED] | `708.10` ms / `5,360.0` tok/s / `7.149` GB [MEASURED] | `761.14` ms / `4,545.7` tok/s / `7.388` GB [MEASURED] | `902.36` ms / `3,879.9` tok/s / `6.744` GB [MEASURED] |
 
----
+- **Node1 RX 9060 XT Legacy 50-Step v3 Ablation (`AMD Radeon RX 9060 XT`, seed `120203` — 1 seed, 50 steps, un-matched params + all pillars on):** `arm6_v3_hybrid` (`169,358,140` params) ran at `1328.63` tok/s vs `arm5_v3_gqa` (`152,483,980` params) at `1710.59` tok/s [MEASURED] (vs Round 13 eager baseline `132.87` tok/s -> `9.999x` vs eager). Held-out supervised CE (`32129` tokens): `2.62787` vs `3.44115` (not adopted as trunk evidence pending A1). At `16k` context on Node1, hybrid prefill measured `1358.06` ms (`100.42` MB cache) vs dense `arm1_dense_16k` `757.58` ms (`256.0` MB cache) [MEASURED].
 
-## 3. WASI Bug-Fix Factory & Decontamination Breakdown
+## 4. Tokenizer, Pretraining Shards, WASI Factory & Decontamination
 
-Sources: `orrery-zero/factory/FACTORY-MANIFEST.json`, `orrery-zero/factory/DECONTAMINATION-PROOF-ZERO.json`
+- **Tokenizer V2 (`B7`, `tok32k_code_v2`):** `32768` vocab, sha256 `5d1b9e1d842720e3...`, Python whitespace share `7.11%` (`3.483` chars/tok), C++ whitespace share `9.78%` (`3.340` chars/tok, combined delta vs `Qwen/Qwen2.5-Coder-0.5B` `9.69%`) [MEASURED].
+- **Pretraining Corpus (`B8`):** `57,766,009` unique train tokens, `2,381,593` held-out repo-split val tokens, `max_recommended_budget_tokens=231,064,036` (<= 4x unique cap) [MEASURED].
+- **WASI SFT/RL Factory (`FACTORY-MANIFEST.json`):** `2,518` verified workspaces (train `2,121`, dev `213`, rl `184`, edit-stage WASI episodes `2,122`), MT trajectories `2,334` / SE views `2,213` / Critic views `4,317`, `allow_llm_generated_seeds=False` [MEASURED].
+- **Decontamination (`DECONTAMINATION-PROOF-ZERO.json`):** `blocked_hits=0` across `38` eval sources (`blocked_ast_hashes=6,804`, `blocked_15grams=33,902`) [MEASURED].
 
-- **Decontamination firewall:** **`blocked_hits == 0`** across **`38` evaluation sources** (`2,521` blocked entry points, `6,804` AST hashes, `33,902` 15-grams checked across all 8 generated dataset files).
-- **WASI-verified workspaces (`WORK/orrery-zero/data/`, outside repo, `135,721,423` bytes staged count):** **`2,879` total** (`2,521` train, `179` dev, `179` RL pool; `704` non-failing/filtered rejected in `551.56 s`).
-- **Dataset counts:**
-  - Multi-turn SFT (`mt`): **`20,169` rows** (`mt_train=18,918`, `mt_dev=1,251`; tool calls: `read=7,096`, `tests=5,043`, `edit=2,926`, `final=2,688`, `shell=2,416`; output formats: `json_receipt=2,655`, `wasi_text=2,388`).
-  - Single-edit SFT (`se`): **`2,548` rows** (`se_train=2,390`, `se_dev=158`, carrying `diverging` span labels).
-  - LineExecutionCritic (`critic`): **`7,124` rows** (`critic_train=6,648`, `critic_dev=476`; `positive_passing=2,420`, `noop_copy=2,280`, `wasi_wrong_line_edit=2,197`, `wasi_intermediate_incomplete=227`).
-  - RL pools: `rl_mt_pool=179`, `rl_se_pool=152`; `workspace_summary_receipts.jsonl=2,879`.
-- **Coverage across episode modes (`7`) and defect classes (`17` = 16 Python AST + config constant mismatch):**
-  - Modes: `unprompted_discovery=1,043`, `direct_repair=745`, `self_correction=447`, `config_only=197`, `already_working=149`, `readonly_inspection=149`, `ambiguous_policy=149`.
-  - Defect categories: `config_constant_mismatch=197`, `wrong_return_var=194`, `inverted_condition=190`, `two_line_coupled_bug=189`, `dict_overwrite_vs_accumulate=184`, `wrong_operator=184`, `missing_edge_guard=183`, `comprehension_dict_bug=182`, `regex_string_arg_order=166`, `off_by_one=155`, `case_or_whitespace_norm_drop=138`, `wrong_accumulator_init=133`, `slice_endpoint_step=121`, `falsy_or_default_trap=104`, `early_break_vs_continue=51`, `lexicographic_vs_numeric_key=42`, `shallow_alias_input_mutation=19`.
+## 5. Sizing Plan, Cloud Calibration & Local Smoke Receipt
 
----
-
-## 4. End-to-End `Orrery-Zero` Hybrid Smoke Run (RTX 5070 Ti)
-
-Sources: `orrery-zero/train/smoke_orrery_zero_phase1.py`, `orrery-zero/train/SMOKE-PHASE1-RECEIPT.json`
-
-- **Model:** 100% random-init from-scratch `Orrery-Zero` `3:1` hybrid `Orrery-v3` (`8` trunk layers: `6 deltanet + 2 gqa`, `hidden_size=512`, `intermediate_size=1536`, `heads=8/2`, `deltanet_chunk_size=64`, `mtp_steps=2`, `logit_softcap=30.0`, `use_span_delta=True`, `use_boundary_deliberation=True` with newline boundary ID `[262]`, `use_line_critic=True`, `use_key_ridge_vault=True`, `pkm_device="cpu"`, `vocab_size=32768`; **`57,429,407` total / `49,040,799` core VRAM / `8,388,608` CPU PKM params**).
-- **Execution:** `NVIDIA GeForce RTX 5070 Ti` with Triton `fused_deltanet` active (`step_0_fused_deltanet_calls=324`), **`60` steps**, **`368,134` tokens** in **`41.75 s`** (**`8,816.91 tok/s`**), peak VRAM **`4,428.37 MB` allocated / `4,898.0 MB` reserved**.
-- **Loss & Gradient Audit:**
-  - Train loss: `step_0=10.0315` -> `step_59=1.581083` (`early_avg_5=8.015212` -> `late_avg_5=1.553532`).
-  - Held-out dev loss drop: `mt_ce_loss` `10.493083` -> **`0.608613`**, `se_total_loss` `14.318705` -> **`3.271707`**, `critic_loss` `1.253587` -> **`0.889915`**, `combined_loss` `26.065375` -> **`4.770235`**.
-  - Gradients: **`0` non-finite**, **`184 / 184`** trainable parameters received non-zero finite gradients (`embed_tokens` `1/1`, `deltanet_blocks` `96/96`, `gqa_blocks` `22/22`, `loop_cond` `2/2`, `adaptive_loop` `10/10`, `pkm_and_vault` `9/9`, `span_delta_head` `18/18`, `line_critic_head` `9/9`, `mtp_heads` `16/16`, `final_norm` `1/1`).
-- **Reload Parity & HF Pro Dry-Run (`WORK/orrery-zero/checkpoints/smoke-hybrid`, outside repo):**
-  - Bundled custom code (`configuration_orrery.py`, `modeling_orrery.py`, `delta_core.py`, `v3_core.py`, `fused_deltanet.py`, `fused_deltanet_hip.py`, `episodic_vault.pt`), `audit_release_json` clean (`0` findings), `check_model_card` verified all `8` tags (`orrery`, `gated-deltanet`, `orrery-v3`, `span-delta`, `boundary-deliberation`, `line-critic`, `key-ridge-vault`, `custom_code`).
-  - `save_pretrained` -> `AutoModelForCausalLM.from_pretrained(..., trust_remote_code=True)`: **`0.0` exact CPU FP32 max abs logit diff**, **`24/24` greedy token match**, CUDA reloaded 24-token generation verified.
-  - `orrery/push_to_hf.py --dry-run` -> exit `0`; `publish_factory_dataset_to_hf(..., dry_run=True)` -> `blocked_hits == 0`, `12` files (`135,721,423` bytes).
+**Dual-Node Presets (`DUAL-NODE-SIZING-PLAN.json`):**
+- `zero-core-smoke-60m` (`trainable`): core `39,331,328` / total `39,331,328` params, FP32-master train VRAM `1.223 GiB`, CPU table `0.0 GB`, GGUF `True` (`[PROJECTED]` budget formulas), `trainable_locally=True`.
+- `zero-core-150m-gqa` (`trainable`): core `149,449,472` / total `149,449,472` params, FP32-master train VRAM `2.729 GiB`, CPU table `0.0 GB`, GGUF `True` (`[PROJECTED]` budget formulas), `trainable_locally=True`.
+- `zero-core-150m-hybrid` (`trainable`): core `149,808,560` / total `149,808,560` params, FP32-master train VRAM `2.693 GiB`, CPU table `0.0 GB`, GGUF `False` (`[PROJECTED]` budget formulas), `trainable_locally=True`.
+- `zero-core-350m-gqa` (`trainable`): core `351,326,208` / total `351,326,208` params, FP32-master train VRAM `5.339 GiB`, CPU table `0.0 GB`, GGUF `True` (`[PROJECTED]` budget formulas), `trainable_locally=True`.
+- `main-sweetspot-bf16` (`serving_only`): core `4,530,112,109` / total `7,080,248,941` params, FP32-master train VRAM `52.626 GiB`, CPU table `38.65 GB`, GGUF `False` (`[PROJECTED]` budget formulas), `trainable_locally=False`.
+- **Calibration (`B6`, `zero-core-150m-gqa` on `local-rtx-5070-ti (target: rtx-pro-6000 @ $2.75/hr [PROJECTED])`):** measured `24,887.90` tok/s, `22.3169` TFLOPS [MEASURED]; `32,580,523.64` tok/USD @ `$2.75/hr` [PROJECTED].
+- **Calibration (`B6`, `zero-core-350m-gqa` on `local-rtx-5070-ti (target: rtx-pro-6000 @ $2.75/hr [PROJECTED])`):** measured `12,292.00` tok/s, `25.911` TFLOPS [MEASURED]; `16,091,345.45` tok/USD @ `$2.75/hr` [PROJECTED].
+- **Cloud Preflight (`T3`, `zero-core-smoke-60m` on `cuda`):** passed=`True` (`init_ce=10.4677`, `overfit_ce=0.049388`, `resume_diff=0.0`) [MEASURED].
+- **Local RTX 5070 Ti Smoke (`SMOKE-PHASE1-RECEIPT.json`):** `39,331,328` params (`muon` via `orrery.train_lm.main`), `60` steps (`122,880` tokens) at `15,042.10` tok/s, val `10.4933` -> `6.7405`, reload diff `0.0` [MEASURED].
 
 ---
-
-## 5. HF Pro Cloud, ZeroGPU Daily Harvest, Global `hf` CLI & Dual-Node Sizing
-
-- **HF Pro Release & Cloud Burst (`orrery/push_to_hf.py`, `orrery/hf_pro_stream.py`, `orrery-zero/hf_cloud/`):**
-  - `hf_pro_stream.py probe`: `hf_xet_available=True` (`hf_xet 1.8.0`), zero credential leaks.
-  - `hf_jobs_burst.py`: `19` live HF hardware flavors (`DEFAULT_FLAVOR="rtx-pro-6000"` `$2.75/hr`, `DEFAULT_CREDIT_CAP_USD=1.77`, `PRO_MONTHLY_CREDITS_USD=2.00`); `orrery_cloud_train.py` dry-run `launch --profile free-credit-smoke` verified `max_minutes=35`, `estimated_cost_usd=1.6042 <= 1.77`, pre-timeout checkpoint upload (`max_minutes - safety_margin_minutes`), `HF_TOKEN` passed transiently via `secrets={...}` only on `--execute`, `pull` blocked inside `REPO`.
-  - `space_zerogpu/app.py` (`run_v3_batch` / `score_v3_batch` `@gpu_decorator(duration=75)`) + `zerogpu_daily_harvest.py` (`40.0m/day` free quota, `36.0m` default cap, `ZeroGPUQuotaExceeded`, WASI `rollouts`/`score`, ledger & outputs stored under `WORK/orrery-zero/`).
-  - Global `hf` CLI (`C:\Users\Nathan\AppData\Local\Programs\Python\Python312\Scripts\hf.cmd`, `2.5.0`, `user=krill156`) + `hf-cli` skill synced cleanly across `.agents`, `.codex`, `.claude`, `.gemini/config` (`skill-lint.ps1 -Strict` -> `0 errors, 0 warnings` on all 4).
-- **Dual-Node Sizing (`orrery-zero/sizing/DUAL-NODE-SIZING-PLAN.json`):**
-  - `main-sweetspot-bf16`: `4,530,112,624` core / `7,080,249,456` total (`9.711 GiB` Main @ 32k, `6.289 GiB` free).
-  - `main-max-fp8`: `9,117,844,222` FP8 core / `13,010,158,334` total (`10.522 GiB` Main @ 32k, `5.478 GiB` free).
-  - `dual-replica-sonder`: `9.711 GiB` Main + `6.020 GiB` Node1 (`0` hop transfer, `2x K=8`).
-  - `asymmetric-pooled-vram`: `40L` split at layer `24` (`gqa`), `16,733,395,480` FP8/Q8 core / `20,625,709,592` total (`11.473 GiB` Main + `8.383 GiB` Node1 = `19.856 GiB` pooled, `5,120 B` single-hop / `15,360 B` 3x MTP).
-
----
-
-## 6. Key Artifacts
-
-**Tracked in Git (`publish-orrery/repository`):**
-- `orrery/fused_deltanet.py`, `orrery/fused_deltanet_hip.py`, `orrery/modeling_orrery.py`, `orrery/tests/test_fused_deltanet.py`
-- `orrery/ast_mutator_v2.py`, `orrery/wasi_factory.py`, `orrery/tests/test_wasi_factory.py`
-- `orrery/push_to_hf.py`, `orrery/hf_pro_stream.py`, `orrery/tests/test_hf_pro_stream.py`
-- `orrery-zero/benchmarks/{bench_rtx5070ti_hybrid.py,RTX5070TI-HYBRID-BENCH.json}`
-- `orrery-zero/node1/{run_node1_zero_ablation.py,ABLATION-ZERO-HYBRID-RESULT.json}`
-- `orrery-zero/factory/{build_orrery_zero_corpus.py,FACTORY-MANIFEST.json,DECONTAMINATION-PROOF-ZERO.json}`
-- `orrery-zero/hf_cloud/{__init__.py,hf_jobs_burst.py,orrery_cloud_train.py,zerogpu_daily_harvest.py,SETUP.md,space_zerogpu/*}`
-- `orrery-zero/sizing/{__init__.py,plan_dual_node_presets.py,DUAL-NODE-SIZING-PLAN.json,test_dual_node_sizing.py}`
-- `orrery-zero/train/{smoke_orrery_zero_phase1.py,SMOKE-PHASE1-RECEIPT.json}`
-- `orrery-zero/PHASE1-RESULTS.md`
-
-**Local Runtime Artifacts Kept Outside Repo (`WORK/orrery-zero/`):**
-- WASI-verified datasets: `WORK/orrery-zero/data/` (`135.72 MB` across SFT MT, SE, Critic, RL pools, and workspace receipts)
-- Smoke checkpoint: `WORK/orrery-zero/checkpoints/smoke-hybrid/` (`185` safetensors weights + bundled custom code + tokenizer + `episodic_vault.pt`)
+*Verify freshness with `python orrery-zero/scripts/render_phase1_results.py --check`.*

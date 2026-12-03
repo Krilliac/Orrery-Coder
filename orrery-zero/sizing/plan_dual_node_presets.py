@@ -1,24 +1,30 @@
-"""Main + Node1 Dual-GPU Parameter & Pooled-VRAM Planner for Orrery-Zero.
+"""Honest single- & dual-node VRAM, RAM, training-state, export, growth, and budget planner.
 
 Runs 100% on CPU/``meta`` device (zero GPU or large RAM allocation) using
-``OrreryConfig`` + ``OrreryForCausalLM`` under ``with torch.device("meta"):`` to
-measure exact parameter counts and byte-level VRAM/RAM budgets for Nathan's
-Main (RTX 5070 Ti 16 GiB, 31 GB RAM) + Node1 (RX 9060 XT 16 GiB, 48 GB RAM,
-10.77.0.0/30 2.5 GbE link) hardware across all 4 deployment modes:
+``OrreryConfig`` + ``OrreryForCausalLM`` + ``HybridMuonAdamW.from_model`` under
+``with torch.device("meta"):``.
 
-  1. ``main-sweetspot-bf16`` (~4.5B GPU core in BF16, ~7.1B total w/ CPU PKM/Engram)
-  2. ``main-max-fp8`` (~9.1B GPU core in FP8/Q8, ~13.0B total w/ CPU PKM/Engram)
-  3. ``dual-replica-sonder`` (Main primary BF16 + Node1 FP8/Q8 replica + Sonder reserve)
-  4. ``asymmetric-pooled-vram`` (60/40 layer-pipeline split across Main + Node1)
-
-Usage:
-  CUDA_VISIBLE_DEVICES="" python orrery-zero/sizing/plan_dual_node_presets.py
+External-review fixes (S1-S7):
+  - S1: Removed invented ``main-max-fp8`` & fake ``fp8_q8`` / ``dequant_staging`` numbers.
+  - S2: Explicit dense FP32 4-copy CPU table training RAM audit (~40.8 GB for 2.01B Engram +
+        0.54B PKM, exceeding 31 GB host RAM on Main).
+  - S3: Explicit GGUF exportability check (only pure dense/MoE GQA with ``use_engram=False``,
+        ``num_recursions=1``, ``logit_softcap=0.0`` exports to GGUF; hybrids serve via PyTorch BF16).
+  - S4: Removed hybrid "lossless growth" claims; ``grow_dense_core.py`` is restricted to dense tied
+        GQA cores, with live function-preservation verification (``max |logit diff| < 1e-4``).
+  - S5: Full training VRAM accounting (``fp32_master + bf16_weights + bf16_grads + optimizer +
+        activations``); presets ``>1.7B`` marked serving-only (``trainable_locally=False``,
+        ``trainable_via_sparseloco=False``).
+  - S6: Removed unimplemented 16.7B ``60/40`` pooled pipeline preset & 0.0845 ms/token MTP claims.
+  - S7: Includes ``size_model_from_budget(tok_s, hours, min_ratio=20)`` and exact per-optimizer-group
+        ``meta`` parameter/byte measurement verified by ``test_dual_node_sizing.py``.
 """
 from __future__ import annotations
 
 import json
 from pathlib import Path
 import sys
+import tempfile
 from typing import Any
 
 import torch
@@ -29,9 +35,11 @@ if str(REPO_ROOT) not in sys.path:
 
 from orrery.configuration_orrery import OrreryConfig  # noqa: E402
 from orrery.modeling_orrery import OrreryForCausalLM  # noqa: E402
+from orrery.muon import HybridMuonAdamW  # noqa: E402
 from orrery.v3_core import build_v3_hybrid_layer_types  # noqa: E402
 
 GIB = 1024 ** 3
+GB = 1000 ** 3
 MIB = 1024 ** 2
 
 HARDWARE_SPEC = {
@@ -39,8 +47,7 @@ HARDWARE_SPEC = {
         "name": "RTX 5070 Ti",
         "vram_gib": 16.0,
         "vram_bytes": 16 * GIB,
-        "target_max_vram_gib": 11.5,
-        "min_free_vram_gib": 4.5,
+        "safe_training_vram_gib": 14.5,
         "system_ram_gb": 31.0,
     },
     "node1": {
@@ -48,313 +55,30 @@ HARDWARE_SPEC = {
         "vram_gib": 16.0,
         "vram_bytes": 16 * GIB,
         "system_ram_gb": 48.0,
-        "min_sonder_reserve_gib": 7.5,
     },
-    "interconnect": {
-        "subnet": "10.77.0.0/30",
-        "link_gbps": 2.5,
-        "wire_bytes_per_sec": int(2.5e9 / 8),
-        "effective_payload_mb_per_sec": 287.5,
-        "base_rtt_ms": 0.20,
+    "realistic_hardware_envelope": {
+        "train_locally_fp32_master_max_b": 1.2,
+        "train_locally_pure_bf16_ckpt_max_b": 1.7,
+        "serve_locally_bf16_core_max_b": 5.1,
+        "serving_only_threshold_b": 1.7,
+        "train_4_5b_cloud_approx_state_gb": 72.0,
+        "train_4_5b_note": "Cloud only (~72 GB state across 2+ 80 GB GPUs); cannot train on 16 GiB / 31 GB host",
     },
 }
 
+# Only real implemented serving precisions in the repository (BF16 PyTorch and INT4 low_precision.py).
 PRECISION_BYTES: dict[str, float] = {
     "bf16": 2.0,
-    "fp8_q8": 1.0,
     "int4": 0.5,
 }
 
 
-def analytical_parameter_breakdown(cfg: OrreryConfig) -> dict[str, int]:
-    """Exact closed-form parameter count matching ``OrreryForCausalLM(cfg)``."""
-    h = int(cfg.hidden_size)
-    i = int(cfg.intermediate_size)
-    v = int(cfg.vocab_size)
-    all_types = list(cfg.prelude_layer_types) + list(cfg.trunk_layer_types) + list(cfg.coda_layer_types)
+def _zero_core_preset_config(name: str) -> OrreryConfig:
+    from orrery.train_lm import PRESETS
 
-    embed_params = v * h
-    embed_norm_params = h if getattr(cfg, "embed_norm", False) else 0
-    lm_head_extra = 0 if cfg.tie_word_embeddings else (v * h)
-    final_norm_params = h
-
-    # Single GatedDeltaNet block attention params
-    dn_h = int(cfg.deltanet_heads)
-    dn_d = int(cfg.deltanet_head_dim)
-    dn_inner = dn_h * dn_d
-    dn_conv = int(cfg.deltanet_conv_kernel)
-    dn_attn_params = (
-        h * (3 * dn_inner)  # qkv_proj
-        + (3 * dn_inner) * dn_conv + (3 * dn_inner)  # short_conv weight + bias
-        + h * dn_h + (dn_h if cfg.deltanet_decay_mode != "mamba2" else 0)  # alpha_proj
-        + h * dn_h + dn_h  # beta_proj
-        + (2 * dn_h if cfg.deltanet_decay_mode == "mamba2" else 0)  # A_log + dt_bias
-        + h * dn_inner  # g_proj
-        + dn_d  # head_norm
-        + dn_inner * h  # o_proj
-    )
-
-    # Single GroupedQueryAttention block attention params
-    n_heads = int(cfg.num_attention_heads)
-    n_kv = int(cfg.num_key_value_heads)
-    hd = int(cfg.head_dim)
-    gqa_attn_params = (
-        h * (n_heads * hd)  # q_proj
-        + h * (n_kv * hd)  # k_proj
-        + h * (n_kv * hd)  # v_proj
-        + (n_heads * hd) * h  # o_proj
-        + 2 * hd  # q_norm + k_norm
-    )
-
-    # Block FFN params (SwiGLU dense or FlexOlmo MoE)
-    n_exp = int(cfg.num_experts)
-    top_k = int(cfg.num_experts_per_tok)
-    shared_i = int(cfg.shared_expert_intermediate_size)
-    if n_exp > 1:
-        per_expert_ffn = 3 * h * i
-        ffn_params = (h * n_exp) + (3 * h * shared_i) + n_exp * per_expert_ffn
-        inactive_expert_ffn = (n_exp - top_k) * per_expert_ffn
-    else:
-        ffn_params = 3 * h * i
-        inactive_expert_ffn = 0
-
-    block_norms = 2 * h
-    dn_block_params = dn_attn_params + ffn_params + block_norms
-    gqa_block_params = gqa_attn_params + ffn_params + block_norms
-
-    n_dn = sum(1 for t in all_types if t == "deltanet")
-    n_gqa = sum(1 for t in all_types if t == "gqa")
-    layers_params = n_dn * dn_block_params + n_gqa * gqa_block_params
-    trunk_params = (
-        sum(1 for t in cfg.trunk_layer_types if t == "deltanet") * dn_block_params
-        + sum(1 for t in cfg.trunk_layer_types if t == "gqa") * gqa_block_params
-    )
-
-    # Engram Conditional Memory
-    engram_table_params = 0
-    engram_non_table_params = 0
-    engram_rows_read = 0
-    if cfg.use_engram:
-        e_head_dim = int(cfg.engram_dim) // int(cfg.engram_num_heads)
-        engram_table_params = int(cfg.engram_num_buckets) * e_head_dim
-        engram_rows_read = int(cfg.engram_num_heads) * e_head_dim
-        engram_non_table_params = (
-            1  # gate_bias
-            + h * int(cfg.engram_dim)  # key_proj
-            + h * int(cfg.engram_dim)  # val_proj
-            + 2 * h  # h_norm + k_norm
-            + h * int(cfg.engram_conv_kernel) + h  # short_conv weight + bias
-        )
-
-    # LoopStepConditioner (gamma + beta [+ optional LoRA])
-    loop_cond_params = 0
-    if getattr(cfg, "use_loop_cond", True):
-        mr = int(cfg.max_recursions)
-        lr = int(getattr(cfg, "loop_lora_rank", 0) or 0)
-        loop_cond_params = 2 * mr * h + (2 * mr * lr * h if lr > 0 else 0)
-
-    # BoundaryDeliberationLoop / AdaptiveMiddleLoop
-    loop_params = 0
-    if cfg.use_adaptive_loop:
-        msg_rank = int(cfg.adaptive_msg_rank)
-        max_passes = int(cfg.adaptive_max_passes)
-        loop_params = (
-            max(1, max_passes - 1)  # msg_gate
-            + (1 if cfg.use_boundary_deliberation else 0)  # boundary_boost
-            + h  # surprise_norm
-            + h + 1  # surprise_proj
-            + msg_rank * (2 * h)  # msg_down
-            + h * msg_rank  # msg_up
-            + (h * msg_rank if cfg.use_boundary_deliberation else 0)  # boundary_msg_up
-            + 2 * h + 2  # halt_proj
-        )
-
-    # ProductKeyMicroMemory + KeyRidgeEpisodicVault
-    pkm_table_params = 0
-    pkm_non_table_params = 0
-    pkm_rows_read = 0
-    if cfg.use_pkm_memory:
-        sk = int(cfg.pkm_subkeys)
-        pk_dim = int(cfg.pkm_dim)
-        half_pk = pk_dim // 2
-        pkm_table_params = (sk * sk) * pk_dim
-        pkm_rows_read = int(cfg.pkm_top_k) * pk_dim
-        pkm_non_table_params = (
-            2 * sk * half_pk  # sub_keys_a + sub_keys_b
-            + 1  # vault_scale
-            + h  # h_norm
-            + pk_dim * h  # q_proj
-            + pk_dim  # q_norm_a + q_norm_b
-            + h * pk_dim  # val_proj
-        )
-
-    # SpanDeltaHead / DeltaOutputHead
-    delta_head_params = 0
-    if cfg.use_delta_head:
-        dr = int(cfg.delta_rank)
-        delta_head_params = (
-            2  # copy_logit_scale + copy_suppress_scale
-            + h  # mut_norm
-            + 2 * dr * h  # q_copy + k_copy
-            + h + 1  # mutation_gate
-            + 2 * dr * h  # mut_down + mut_up
-        )
-        if cfg.use_span_delta:
-            delta_head_params += (
-                1  # span_cont_scale
-                + 6 * dr * h  # q/k for span_cont, span_start, span_end
-                + h + 1  # span_gate
-            )
-
-    # LineExecutionCritic / MentalCompilerHead
-    critic_params = 0
-    if cfg.use_mental_compiler:
-        mc = int(cfg.mental_compiler_hidden_dim)
-        critic_params = (
-            h  # norm
-            + mc * h + mc  # fc1
-            + mc + 1  # fc2
-        )
-        if cfg.use_line_critic:
-            critic_params += 2 * (mc + 1)  # fault_head + noop_head
-
-    # Multi-Token Prediction Heads
-    mtp_params = 0
-    if int(cfg.mtp_steps) > 0:
-        mtp_inter = max(1, i // 2)
-        per_mtp = (
-            3 * h  # h_norm, e_norm, ffn_norm
-            + h * (2 * h)  # proj
-            + 3 * h * mtp_inter  # SwiGLU FFN
-            + h  # out_norm
-        )
-        mtp_params = int(cfg.mtp_steps) * per_mtp
-
-    total_params = (
-        embed_params
-        + embed_norm_params
-        + lm_head_extra
-        + final_norm_params
-        + layers_params
-        + loop_cond_params
-        + engram_table_params
-        + engram_non_table_params
-        + loop_params
-        + pkm_table_params
-        + pkm_non_table_params
-        + delta_head_params
-        + critic_params
-        + mtp_params
-    )
-    engram_cpu = engram_table_params
-    pkm_cpu = pkm_table_params if cfg.pkm_device == "cpu" else 0
-    core_vram_params = total_params - engram_cpu - pkm_cpu
-    inactive_total = len(all_types) * inactive_expert_ffn
-    active_per_token = (
-        total_params
-        - inactive_total
-        - engram_table_params
-        + engram_rows_read
-        - pkm_table_params
-        + pkm_rows_read
-    )
-    return {
-        "total_params": total_params,
-        "core_vram_params": core_vram_params,
-        "active_params_per_token": active_per_token,
-        "engram_table_params": engram_table_params,
-        "pkm_table_params": pkm_table_params,
-        "unique_trunk_params": trunk_params,
-        "deltanet_block_params": dn_block_params,
-        "gqa_block_params": gqa_block_params,
-        "embed_params": embed_params + embed_norm_params,
-        "non_layer_tail_params": final_norm_params + lm_head_extra + delta_head_params + critic_params + mtp_params,
-        "non_layer_head_params": engram_non_table_params + pkm_non_table_params + loop_params,
-    }
-
-
-def compute_context_state_bytes(
-    cfg: OrreryConfig,
-    seq_len: int,
-    *,
-    num_gqa_layers: int | None = None,
-    num_deltanet_layers: int | None = None,
-    batch_size: int = 1,
-    include_aux_seq_buffers: bool = True,
-) -> dict[str, Any]:
-    """Compute exact GQA KV cache + DeltaNet recurrent/conv state bytes at ``seq_len``."""
-    all_types = list(cfg.prelude_layer_types) + list(cfg.trunk_layer_types) + list(cfg.coda_layer_types)
-    n_gqa = sum(1 for t in all_types if t == "gqa") if num_gqa_layers is None else int(num_gqa_layers)
-    n_dn = sum(1 for t in all_types if t == "deltanet") if num_deltanet_layers is None else int(num_deltanet_layers)
-
-    kv_bytes = batch_size * n_gqa * 2 * seq_len * int(cfg.num_key_value_heads) * int(cfg.head_dim) * 2
-    dn_inner = int(cfg.deltanet_heads) * int(cfg.deltanet_head_dim)
-    dn_state_bytes = (
-        batch_size
-        * n_dn
-        * int(cfg.deltanet_heads)
-        * int(cfg.deltanet_head_dim)
-        * int(cfg.deltanet_head_dim)
-        * 4
-    )
-    dn_conv_bytes = batch_size * n_dn * (3 * dn_inner) * max(0, int(cfg.deltanet_conv_kernel) - 1) * 2
-    aux_bytes = 0
-    if include_aux_seq_buffers and cfg.use_delta_head:
-        dr = int(cfg.delta_rank)
-        aux_bytes = batch_size * seq_len * (dr * 2 + (dr * 2 if cfg.use_span_delta else 0) + 8)
-
-    total = kv_bytes + dn_state_bytes + dn_conv_bytes + aux_bytes
-    return {
-        "seq_len": seq_len,
-        "num_gqa_layers": n_gqa,
-        "num_deltanet_layers": n_dn,
-        "gqa_kv_bytes": kv_bytes,
-        "gqa_kv_mib": round(kv_bytes / MIB, 2),
-        "deltanet_state_bytes": dn_state_bytes,
-        "deltanet_conv_bytes": dn_conv_bytes,
-        "deltanet_total_mib": round((dn_state_bytes + dn_conv_bytes) / MIB, 2),
-        "aux_sequence_bytes": aux_bytes,
-        "total_state_bytes": total,
-        "total_state_gib": round(total / GIB, 4),
-    }
-
-
-def compute_activation_headroom_bytes(
-    cfg: OrreryConfig,
-    *,
-    precision: str,
-    prefill_chunk: int = 2048,
-    include_ce_head: bool = True,
-) -> dict[str, Any]:
-    """Transparent byte-level runtime activation + dequant + CUDA/ROCm workspace budget."""
-    h = int(cfg.hidden_size)
-    i = int(cfg.intermediate_size)
-    v = int(cfg.vocab_size)
-    top_k = int(cfg.num_experts_per_tok)
-    dn_heads = int(cfg.deltanet_heads)
-    dn_chunk = int(cfg.deltanet_chunk_size)
-
-    runtime_ctx_bytes = 512 * MIB  # CUDA/HIP context + allocator reserve + Triton/SDPA scratch
-    hidden_buf_bytes = 4 * prefill_chunk * h * 2
-    moe_ffn_buf_bytes = (1 + top_k) * 3 * prefill_chunk * i * 2
-    wy_chunk_bytes = dn_heads * max(1, prefill_chunk // dn_chunk) * dn_chunk * dn_chunk * 4 * 4
-    ce_tile_bytes = (int(cfg.chunked_ce_size) * v * 4) if include_ce_head else 0
-
-    dequant_staging_bytes = 0
-    if precision in ("fp8_q8", "int4"):
-        # Peak 1-block BF16 dequant staging + kernel metadata buffer
-        one_block_params = (3 * h * i * int(cfg.num_experts)) + (4 * h * h)
-        dequant_staging_bytes = (one_block_params * 2) + (256 * MIB)
-
-    total = runtime_ctx_bytes + hidden_buf_bytes + moe_ffn_buf_bytes + wy_chunk_bytes + ce_tile_bytes + dequant_staging_bytes
-    return {
-        "prefill_chunk": prefill_chunk,
-        "runtime_ctx_mib": round(runtime_ctx_bytes / MIB, 2),
-        "activations_mib": round((hidden_buf_bytes + moe_ffn_buf_bytes + wy_chunk_bytes + ce_tile_bytes) / MIB, 2),
-        "dequant_staging_mib": round(dequant_staging_bytes / MIB, 2),
-        "total_headroom_bytes": total,
-        "total_headroom_gib": round(total / GIB, 4),
-    }
+    if name not in PRESETS:
+        raise ValueError(f"Missing expected preset {name!r} in orrery.train_lm.PRESETS")
+    return OrreryConfig(**({"vocab_size": 32768} | dict(PRESETS[name])))
 
 
 def _build_v3_hybrid_config(
@@ -410,340 +134,507 @@ def _build_v3_hybrid_config(
     )
 
 
-def measure_meta_model(cfg: OrreryConfig) -> dict[str, Any]:
-    """Instantiate ``OrreryForCausalLM(cfg)`` on ``meta`` device and verify vs formula."""
+def compute_context_state_bytes(
+    cfg: OrreryConfig,
+    seq_len: int,
+    *,
+    batch_size: int = 1,
+) -> dict[str, Any]:
+    """Compute exact GQA KV cache + DeltaNet recurrent/conv state bytes at ``seq_len``."""
+    all_types = list(cfg.prelude_layer_types) + list(cfg.trunk_layer_types) + list(cfg.coda_layer_types)
+    n_gqa = sum(1 for t in all_types if t == "gqa")
+    n_dn = sum(1 for t in all_types if t == "deltanet")
+    extra_delib_slots = 0
+    if bool(getattr(cfg, "use_adaptive_loop", False)) and getattr(cfg, "adaptive_loop_range", None):
+        lo, hi = cfg.adaptive_loop_range
+        passes = max(1, int(getattr(cfg, "adaptive_max_passes", 1)) - 1)
+        loop_slice = all_types[int(lo) : int(hi)]
+        extra_delib_gqa = sum(1 for t in loop_slice if t == "gqa") * passes
+        extra_delib_dn = sum(1 for t in loop_slice if t == "deltanet") * passes
+        extra_delib_slots = extra_delib_gqa + extra_delib_dn
+    else:
+        extra_delib_gqa = 0
+        extra_delib_dn = 0
+
+    eff_gqa = n_gqa + extra_delib_gqa
+    eff_dn = n_dn + extra_delib_dn
+    kv_bytes = batch_size * eff_gqa * 2 * seq_len * int(cfg.num_key_value_heads) * int(cfg.head_dim) * 2
+    dn_inner = int(cfg.deltanet_heads) * int(cfg.deltanet_head_dim)
+    dn_state_bytes = (
+        batch_size
+        * eff_dn
+        * int(cfg.deltanet_heads)
+        * int(cfg.deltanet_head_dim)
+        * int(cfg.deltanet_head_dim)
+        * 4
+    )
+    dn_conv_bytes = batch_size * eff_dn * (3 * dn_inner) * max(0, int(cfg.deltanet_conv_kernel) - 1) * 2
+    total = kv_bytes + dn_state_bytes + dn_conv_bytes
+    return {
+        "seq_len": int(seq_len),
+        "num_gqa_layers": n_gqa,
+        "num_deltanet_layers": n_dn,
+        "extra_deliberation_cache_slots": extra_delib_slots,
+        "gqa_kv_bytes": kv_bytes,
+        "gqa_kv_mib": round(kv_bytes / MIB, 2),
+        "deltanet_state_bytes": dn_state_bytes,
+        "deltanet_conv_bytes": dn_conv_bytes,
+        "deltanet_total_mib": round((dn_state_bytes + dn_conv_bytes) / MIB, 2),
+        "total_state_bytes": total,
+        "total_state_gib": round(total / GIB, 4),
+    }
+
+
+def compute_activation_headroom_bytes(
+    cfg: OrreryConfig,
+    *,
+    seq_len: int = 2048,
+    training: bool = False,
+) -> dict[str, Any]:
+    """Transparent runtime/activation memory estimate (zero invented FP8 dequant staging)."""
+    h = int(cfg.hidden_size)
+    i = int(cfg.intermediate_size)
+    v = int(cfg.vocab_size)
+    n_layers = len(list(cfg.prelude_layer_types) + list(cfg.trunk_layer_types) + list(cfg.coda_layer_types))
+    runtime_ctx_bytes = 512 * MIB
+    chunk_ce_bytes = int(cfg.chunked_ce_size) * v * 4 if training else 0
+    if training:
+        # Checkpointed-activation floor across sequence chunk + residual + MLP buffers
+        act_per_layer = (4 * seq_len * h * 2) + (3 * seq_len * i * 2)
+        act_bytes = max(1, n_layers // 2) * act_per_layer
+    else:
+        top_k = max(1, int(getattr(cfg, "num_experts_per_tok", 1)))
+        act_bytes = (4 * seq_len * h * 2) + (top_k * 3 * seq_len * i * 2)
+    total = runtime_ctx_bytes + act_bytes + chunk_ce_bytes
+    return {
+        "seq_len": int(seq_len),
+        "training": bool(training),
+        "runtime_ctx_mib": round(runtime_ctx_bytes / MIB, 2),
+        "activations_mib": round(act_bytes / MIB, 2),
+        "chunked_ce_mib": round(chunk_ce_bytes / MIB, 2),
+        "total_bytes": total,
+        "total_gib": round(total / GIB, 4),
+    }
+
+
+def measure_optimizer_group_breakdown(cfg: OrreryConfig) -> dict[str, Any]:
+    """Instantiate model on ``meta`` device + build ``HybridMuonAdamW`` to measure exact optimizer bytes."""
     with torch.device("meta"):
         model = OrreryForCausalLM(cfg)
-    meta_summary = model.parameter_summary()
-    formula = analytical_parameter_breakdown(cfg)
-    if meta_summary["total_params"] != formula["total_params"]:
-        raise AssertionError(
-            f"Formula total_params={formula['total_params']} != meta total_params={meta_summary['total_params']}"
-        )
-    if meta_summary["core_vram_params"] != formula["core_vram_params"]:
-        raise AssertionError(
-            f"Formula core_vram_params={formula['core_vram_params']} != meta core_vram_params={meta_summary['core_vram_params']}"
-        )
-    return {"model": model, "meta_summary": meta_summary, "formula": formula}
+    meta_summary = dict(model.parameter_summary())
+    opt = HybridMuonAdamW.from_model(model)
 
+    muon_params = 0
+    adam_gpu_params = 0
+    sparse_table_params = 0
+    engram_table_params = int(meta_summary.get("engram_table_params", 0))
+    pkm_table_params = int(meta_summary.get("pkm_table_params", 0))
+    cpu_pkm_accounted = 0
+    pkm_is_sparse = False
 
-def _weight_bytes_by_precision(param_count: int) -> dict[str, dict[str, float]]:
+    for g in opt.param_groups:
+        g_numel = sum(int(p.numel()) for p in g["params"])
+        if g.get("use_muon", False):
+            muon_params += g_numel
+        elif g.get("sparse_engram", False):
+            sparse_table_params += g_numel
+        else:
+            adam_gpu_params += g_numel
+
+    # K6 moved sparse PKM value_embed (_orrery_sparse_embed=True) into the sparse_engram CPU group.
+    if getattr(cfg, "use_pkm_memory", False) and str(getattr(cfg, "pkm_device", "cpu")) == "cpu":
+        cpu_pkm_accounted = pkm_table_params
+        if pkm_table_params > 0 and sparse_table_params >= engram_table_params + pkm_table_params:
+            adam_core_gpu_params = adam_gpu_params
+            pkm_is_sparse = True
+        else:
+            adam_core_gpu_params = max(0, adam_gpu_params - cpu_pkm_accounted)
+    else:
+        adam_core_gpu_params = adam_gpu_params
+
+    core_vram_params = int(meta_summary["core_vram_params"])
+    assert muon_params + adam_core_gpu_params == core_vram_params, (
+        muon_params,
+        adam_core_gpu_params,
+        core_vram_params,
+    )
+
     return {
-        prec: {
-            "bytes": int(round(param_count * bpp)),
-            "gib": round((param_count * bpp) / GIB, 4),
-        }
-        for prec, bpp in PRECISION_BYTES.items()
+        "parameter_summary": meta_summary,
+        "muon_params": muon_params,
+        "adam_gpu_params": adam_core_gpu_params,
+        "engram_sparse_table_params": sparse_table_params,
+        "engram_table_params": engram_table_params,
+        "pkm_cpu_table_params": cpu_pkm_accounted,
+        "pkm_is_sparse": pkm_is_sparse,
+        "gpu_total_params": core_vram_params,
     }
 
 
-def _single_node_vram_budget(
+def compute_training_and_serving_budgets(
     cfg: OrreryConfig,
-    core_params: int,
     *,
-    precision: str,
-    node_total_gib: float = 16.0,
-    num_gqa_layers: int | None = None,
-    num_deltanet_layers: int | None = None,
-    include_ce_head: bool = True,
+    seq_len_train: int = 2048,
+    seq_len_serve: int = 32768,
 ) -> dict[str, Any]:
-    bpp = PRECISION_BYTES[precision]
-    weight_bytes = int(round(core_params * bpp))
-    ctx_16k = compute_context_state_bytes(
-        cfg,
-        16384,
-        num_gqa_layers=num_gqa_layers,
-        num_deltanet_layers=num_deltanet_layers,
-        include_aux_seq_buffers=include_ce_head,
-    )
-    ctx_32k = compute_context_state_bytes(
-        cfg,
-        32768,
-        num_gqa_layers=num_gqa_layers,
-        num_deltanet_layers=num_deltanet_layers,
-        include_aux_seq_buffers=include_ce_head,
-    )
-    act = compute_activation_headroom_bytes(cfg, precision=precision, include_ce_head=include_ce_head)
+    """Compute full S1/S2/S5 GPU training VRAM, CPU host table RAM, and real serving budgets."""
+    groups = measure_optimizer_group_breakdown(cfg)
+    core_params = int(groups["gpu_total_params"])
+    muon_params = int(groups["muon_params"])
+    adam_gpu_params = int(groups["adam_gpu_params"])
+    engram_params = int(groups["parameter_summary"].get("engram_table_params", 0))
+    pkm_params = int(groups["pkm_cpu_table_params"])
 
-    used_16k_bytes = weight_bytes + ctx_16k["total_state_bytes"] + act["total_headroom_bytes"]
-    used_32k_bytes = weight_bytes + ctx_32k["total_state_bytes"] + act["total_headroom_bytes"]
-    used_16k_gib = round(used_16k_bytes / GIB, 3)
-    used_32k_gib = round(used_32k_bytes / GIB, 3)
+    # GPU training state accounting (S5): fp32_master + bf16_weights + bf16_grads + optimizer + activations
+    fp32_master_bytes = 4 * core_params
+    bf16_weights_bytes = 2 * core_params
+    bf16_grads_bytes = 2 * core_params
+    adam_opt_bytes = 8 * adam_gpu_params  # exp_avg (fp32) + exp_avg_sq (fp32)
+    muon_momentum_fp32_bytes = 4 * muon_params
+    muon_momentum_bf16_bytes = 2 * muon_params
+    act_train = compute_activation_headroom_bytes(cfg, seq_len=seq_len_train, training=True)
+
+    full_fp32_master_bytes = (
+        fp32_master_bytes
+        + bf16_weights_bytes
+        + bf16_grads_bytes
+        + adam_opt_bytes
+        + muon_momentum_fp32_bytes
+        + int(act_train["total_bytes"])
+    )
+    pure_bf16_train_bytes = (
+        bf16_weights_bytes
+        + bf16_grads_bytes
+        + adam_opt_bytes
+        + muon_momentum_bf16_bytes
+        + int(act_train["total_bytes"])
+    )
+
+    # CPU offload table accounting (S2): Engram sparse=False keeps 4 fp32 copies (16 B/param);
+    # sparse PKM (K6) omits dense 4th grad copy (3 fp32 copies = 12 B/param + row_step).
+    engram_4copy_bytes = 16 * engram_params
+    pkm_host_bytes = (12 * pkm_params) if groups.get("pkm_is_sparse") else (16 * pkm_params)
+    total_cpu_4copy_bytes = engram_4copy_bytes + pkm_host_bytes
+
+    serving_ctx = compute_context_state_bytes(cfg, seq_len=seq_len_serve)
+    serving_act = compute_activation_headroom_bytes(cfg, seq_len=2048, training=False)
+    serving_bf16_bytes = (core_params * 2) + serving_ctx["total_state_bytes"] + serving_act["total_bytes"]
+    serving_int4_bytes = (core_params // 2) + serving_ctx["total_state_bytes"] + serving_act["total_bytes"]
+
+    serving_only = (core_params > 1_700_000_000) or (round(full_fp32_master_bytes / GIB, 3) > 14.5)
+    trainable_locally = (round(full_fp32_master_bytes / GIB, 3) <= 14.5) and (round(total_cpu_4copy_bytes / GB, 2) <= 24.0)
+
     return {
-        "precision": precision,
-        "core_params": core_params,
-        "weights_gib": round(weight_bytes / GIB, 3),
-        "context_16k": ctx_16k,
-        "context_32k": ctx_32k,
-        "activation_headroom": act,
-        "total_vram_16k_gib": used_16k_gib,
-        "total_vram_32k_gib": used_32k_gib,
-        "free_vram_16k_gib": round(node_total_gib - used_16k_gib, 3),
-        "free_vram_32k_gib": round(node_total_gib - used_32k_gib, 3),
+        "optimizer_groups": groups,
+        "training_vram": {
+            "fp32_master_weights_bytes": fp32_master_bytes,
+            "bf16_weights_bytes": bf16_weights_bytes,
+            "bf16_grads_bytes": bf16_grads_bytes,
+            "adam_fp32_moments_bytes": adam_opt_bytes,
+            "muon_momentum_fp32_bytes": muon_momentum_fp32_bytes,
+            "muon_momentum_bf16_bytes": muon_momentum_bf16_bytes,
+            "activation_headroom_bytes": int(act_train["total_bytes"]),
+            "full_fp32_master_total_bytes": full_fp32_master_bytes,
+            "full_fp32_master_total_gib": round(full_fp32_master_bytes / GIB, 3),
+            "pure_bf16_total_bytes": pure_bf16_train_bytes,
+            "pure_bf16_total_gib": round(pure_bf16_train_bytes / GIB, 3),
+            "fits_16gib_fp32_master": round(full_fp32_master_bytes / GIB, 3) <= 14.5,
+            "fits_16gib_pure_bf16": round(pure_bf16_train_bytes / GIB, 3) <= 14.5,
+        },
+        "cpu_host_ram": {
+            "engram_dense_fp32_4copy_gb": round(engram_4copy_bytes / GB, 2),
+            "pkm_cpu_table_state_gb": round(pkm_host_bytes / GB, 2),
+            "total_cpu_table_training_gb": round(total_cpu_4copy_bytes / GB, 2),
+            "exceeds_31gb_host_ram": (total_cpu_4copy_bytes / GB) > 31.0,
+            "note": (
+                f"Engram (sparse=False 4-copy fp32 ~{round(engram_4copy_bytes / GB, 2)} GB) + "
+                f"PKM (~{round(pkm_host_bytes / GB, 2)} GB) = ~{round(total_cpu_4copy_bytes / GB, 2)} GB total, exceeding 31 GB RAM."
+                if (total_cpu_4copy_bytes / GB) > 31.0
+                else "Zero or bounded CPU-table overhead."
+            ),
+        },
+        "serving": {
+            "bf16_weights_gib": round((core_params * 2) / GIB, 3),
+            "int4_weights_gib": round((core_params * 0.5) / GIB, 3),
+            "context_32k_gib": serving_ctx["total_state_gib"],
+            "bf16_32k_total_gib": round(serving_bf16_bytes / GIB, 3),
+            "int4_32k_total_gib": round(serving_int4_bytes / GIB, 3),
+        },
+        "serving_only": bool(serving_only),
+        "trainable_locally": bool(trainable_locally),
+        "trainable_via_sparseloco": False if core_params > 1_700_000_000 else bool(trainable_locally),
     }
 
 
-def _host_ram_for_offloads(meta_summary: dict[str, int]) -> dict[str, float]:
-    cpu_params = int(meta_summary["engram_table_params"]) + int(meta_summary.get("pkm_table_params", 0))
+def assess_export_and_serving_compatibility(cfg: OrreryConfig) -> dict[str, Any]:
+    """Document true S3 export & quantized serving support matching ``export_gguf.py`` & ``low_precision.py``."""
+    ltypes = set(cfg.prelude_layer_types) | set(cfg.trunk_layer_types) | set(cfg.coda_layer_types)
+    has_deltanet = "deltanet" in ltypes
+    gguf_blockers: list[str] = []
+    if has_deltanet:
+        gguf_blockers.append("contains deltanet layers")
+    if bool(cfg.use_engram):
+        gguf_blockers.append("use_engram=True")
+    if int(cfg.num_recursions) != 1:
+        gguf_blockers.append(f"num_recursions={cfg.num_recursions}")
+    if float(cfg.logit_softcap) > 0.0:
+        gguf_blockers.append(f"logit_softcap={cfg.logit_softcap}")
+    if bool(getattr(cfg, "use_pkm_memory", False)) or bool(getattr(cfg, "use_delta_head", False)):
+        gguf_blockers.append("has PKM/delta_head add-ons")
+
+    gguf_exportable = len(gguf_blockers) == 0
+    real_paths = ["PyTorch BF16"]
+    if has_deltanet:
+        real_paths.append("PyTorch INT4 (partial: low_precision.py skips DeltaNet qkv_proj/g_proj)")
+    else:
+        real_paths.append("PyTorch INT4 (low_precision.py)")
+    if gguf_exportable:
+        real_paths.append("GGUF v3 (export_gguf.py -> qwen3)")
+
     return {
-        "cpu_offload_params": cpu_params,
-        "bf16_gib": round((cpu_params * 2) / GIB, 3),
-        "fp32_gib": round((cpu_params * 4) / GIB, 3),
+        "gguf_exportable": gguf_exportable,
+        "gguf_blockers": gguf_blockers,
+        "fp8_inference_supported": False,
+        "int4_scope": "partial_skips_deltanet_qkv_g_proj" if has_deltanet else "full_linear_layers",
+        "real_serving_paths": real_paths,
+    }
+
+
+def assess_growth_compatibility(cfg: OrreryConfig) -> dict[str, Any]:
+    """Document exact S4 growth compatibility matching ``grow_dense_core.py``."""
+    reasons: list[str] = []
+    if set(cfg.trunk_layer_types) != {"gqa"}:
+        reasons.append("trunk_layer_types must be pure ['gqa'] (hybrid lossless growth not implemented)")
+    if int(cfg.num_experts) != 1:
+        reasons.append("num_experts != 1")
+    if bool(cfg.use_engram):
+        reasons.append("use_engram=True")
+    if int(cfg.mtp_steps) > 0:
+        reasons.append("mtp_steps > 0")
+    if int(cfg.num_recursions) != 1:
+        reasons.append("num_recursions != 1")
+    if not bool(cfg.tie_word_embeddings):
+        reasons.append("tie_word_embeddings=False")
+
+    return {
+        "dense_core_growth_compatible": len(reasons) == 0,
+        "hybrid_lossless_growth_supported": False,
+        "blockers": reasons,
+    }
+
+
+def verify_dense_gqa_growth_preservation(
+    *,
+    src_hidden: int = 128,
+    src_intermediate: int = 256,
+    src_layers: int = 2,
+    dst_hidden: int = 256,
+    dst_intermediate: int = 512,
+    dst_layers: int = 4,
+    seed: int = 91,
+) -> dict[str, Any]:
+    """Run real dense-GQA width/depth transfer via ``grow_dense_core.expand`` and verify logit diff < 1e-4 (S4)."""
+    from orrery.grow_dense_core import expand, expanded_config
+
+    base_cfg = OrreryConfig(
+        vocab_size=256,
+        hidden_size=src_hidden,
+        intermediate_size=src_intermediate,
+        num_prelude_layers=0,
+        num_trunk_layers=src_layers,
+        num_coda_layers=0,
+        num_recursions=1,
+        max_recursions=1,
+        use_loop_cond=False,
+        loop_lora_rank=0,
+        use_prelude_injection=False,
+        use_mor_gating=False,
+        use_engram=False,
+        num_experts=1,
+        use_value_residual=False,
+        embed_norm=False,
+        kv_short_conv=0,
+        attn_output_gate=False,
+        logit_softcap=0.0,
+        mtp_steps=0,
+        tie_word_embeddings=True,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        trunk_layer_types=["gqa"] * src_layers,
+        max_position_embeddings=64,
+    )
+    torch.manual_seed(seed)
+    src_model = OrreryForCausalLM(base_cfg).float().eval()
+    batch = torch.randint(4, 250, (2, 16), dtype=torch.long)
+
+    with tempfile.TemporaryDirectory(prefix="orrery_s4_growth_") as tmp_s:
+        tmp = Path(tmp_s)
+        src_dir = tmp / "src_ckpt"
+        dst_dir = tmp / "dst_ckpt"
+        src_model.save_pretrained(src_dir, safe_serialization=True)
+        report = expand(
+            src_dir,
+            dst_dir,
+            width=dst_hidden,
+            intermediate=dst_intermediate,
+            layers=dst_layers,
+            seed=seed,
+        )
+        grown_model = OrreryForCausalLM.from_pretrained(dst_dir, local_files_only=True).float().eval()
+        with torch.no_grad():
+            logits_before = src_model(input_ids=batch, use_cache=False).logits
+            logits_after = grown_model(input_ids=batch, use_cache=False).logits
+        max_logit_diff = float((logits_before - logits_after).abs().max().item())
+
+    # Verify hybrid config is cleanly refused by grow_dense_core.expanded_config
+    hyb_cfg = OrreryConfig(
+        vocab_size=256,
+        hidden_size=src_hidden,
+        intermediate_size=src_intermediate,
+        num_trunk_layers=4,
+        num_recursions=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        deltanet_heads=4,
+        deltanet_head_dim=src_hidden // 4,
+        trunk_layer_types=["deltanet", "deltanet", "deltanet", "gqa"],
+        tie_word_embeddings=True,
+    )
+    hybrid_refused = False
+    try:
+        expanded_config(hyb_cfg, dst_hidden, dst_intermediate, 4)
+    except ValueError:
+        hybrid_refused = True
+
+    return {
+        "max_abs_logit_diff": max_logit_diff,
+        "preserved_within_1e4": max_logit_diff < 1e-4,
+        "source_params": report["source_params"],
+        "grown_params": report["grown_params"],
+        "hybrid_refused_by_grow_dense_core": hybrid_refused,
+    }
+
+
+def size_model_from_budget(
+    tok_s: float,
+    hours: float,
+    min_ratio: float = 20.0,
+    *,
+    hourly_usd: float = 2.75,
+) -> dict[str, Any]:
+    """Compute Chinchilla-bounded parameter ceiling (`tokens / params >= min_ratio`) from measured tok/s & hours."""
+    if tok_s <= 0 or hours <= 0 or min_ratio <= 0:
+        raise ValueError("tok_s, hours, and min_ratio must all be > 0")
+    total_tokens = int(round(float(tok_s) * float(hours) * 3600.0))
+    max_active_params = int(total_tokens / float(min_ratio))
+    total_cost_usd = round(float(hours) * float(hourly_usd), 2)
+
+    candidates = [
+        ("zero-core-smoke-60m", 39_331_328),
+        ("zero-core-150m-gqa", 149_449_472),
+        ("zero-core-350m-gqa", 351_326_208),
+    ]
+    recommended = None
+    for name, params in candidates:
+        if params <= max_active_params:
+            recommended = {"preset": name, "active_params": params, "tokens_per_param": round(total_tokens / params, 2)}
+
+    return {
+        "tok_s": float(tok_s),
+        "hours": float(hours),
+        "hourly_usd": float(hourly_usd),
+        "estimated_cost_usd": total_cost_usd,
+        "min_tokens_per_param_ratio": float(min_ratio),
+        "total_tokens": total_tokens,
+        "max_active_params": max_active_params,
+        "recommended_preset": recommended,
     }
 
 
 def build_dual_node_sizing_plan() -> dict[str, Any]:
-    """Construct and verify all 4 Main + Node1 Orrery-Zero deployment presets."""
+    """Build honest S1-S7 sizing plan backed by ``meta`` parameter + optimizer-group counts."""
     presets: dict[str, Any] = {}
 
-    # 1. main-sweetspot-bf16 (~4.5B GPU core, ~7.1B total w/ CPU PKM/Engram)
-    cfg_sweet = _build_v3_hybrid_config(
-        hidden_size=2048,
-        intermediate_size=5376,
-        num_trunk_layers=24,
-        num_attention_heads=16,
-        num_key_value_heads=4,
-        deltanet_heads=16,
-        deltanet_head_dim=128,
-        num_experts=4,
-        num_experts_per_tok=2,
-        engram_num_buckets=15728640,  # ~2.01B CPU Engram
-        pkm_subkeys=1024,
-        pkm_dim=512,  # ~0.54B CPU PKM
-    )
-    m_sweet = measure_meta_model(cfg_sweet)
-    s_sweet = m_sweet["meta_summary"]
-    vram_sweet = _single_node_vram_budget(cfg_sweet, s_sweet["core_vram_params"], precision="bf16")
-    presets["main-sweetspot-bf16"] = {
-        "description": (
-            "Primary RTX 5070 Ti BF16 sweetspot (~4.53B GPU core, ~7.08B total w/ CPU PKM+Engram); "
-            "locally trainable across Main + Node1 via orrery/sparseloco.py."
+    preset_specs = [
+        (
+            "zero-core-smoke-60m",
+            _zero_core_preset_config("zero-core-smoke-60m"),
+            "39.33M tied dense-GQA core (8L d=512 i=1408 8h/2kv); HF Pro smoke target, GGUF-native & growable.",
         ),
-        "deployment_mode": "single_node_bf16_or_sparseloco_2node",
-        "config": cfg_sweet.to_dict(),
-        "parameter_summary": s_sweet,
-        "core_vram_by_precision": _weight_bytes_by_precision(s_sweet["core_vram_params"]),
-        "cpu_host_ram": _host_ram_for_offloads(s_sweet),
-        "main_vram_budget": vram_sweet,
-        "node1_role": "Optional SparseLoCo training worker over 10.77.0.0/30 (orrery/sparseloco.py)",
-        "trainable_via_sparseloco": True,
-    }
-
-    # 2. main-max-fp8 (~9.1B GPU core in FP8/Q8, ~13.0B total w/ CPU PKM/Engram)
-    cfg_max = _build_v3_hybrid_config(
-        hidden_size=2304,
-        intermediate_size=6144,
-        num_trunk_layers=28,
-        num_attention_heads=18,
-        num_key_value_heads=3,
-        deltanet_heads=18,
-        deltanet_head_dim=128,
-        num_experts=6,
-        num_experts_per_tok=2,
-        engram_num_buckets=26214400,  # ~3.36B CPU Engram
-        pkm_subkeys=1024,
-        pkm_dim=512,  # ~0.54B CPU PKM
-    )
-    m_max = measure_meta_model(cfg_max)
-    s_max = m_max["meta_summary"]
-    vram_max = _single_node_vram_budget(cfg_max, s_max["core_vram_params"], precision="fp8_q8")
-    presets["main-max-fp8"] = {
-        "description": (
-            "Max single-GPU RTX 5070 Ti FP8/Q8 preset (~9.12B GPU core, ~13.01B total w/ CPU PKM+Engram) "
-            "at 32k 3:1 hybrid context with >=4.5 GiB VRAM free."
+        (
+            "zero-core-150m-gqa",
+            _zero_core_preset_config("zero-core-150m-gqa"),
+            "149.45M matched dense-GQA Gate-1 Arm 1 (16L d=768 i=2688 12h/4kv); locally trainable & GGUF-native.",
         ),
-        "deployment_mode": "single_node_fp8_q8",
-        "config": cfg_max.to_dict(),
-        "parameter_summary": s_max,
-        "core_vram_by_precision": _weight_bytes_by_precision(s_max["core_vram_params"]),
-        "cpu_host_ram": _host_ram_for_offloads(s_max),
-        "main_vram_budget": vram_max,
-        "node1_role": "Free / dedicated to Sonder models",
-        "trainable_via_sparseloco": False,
-    }
-
-    # 3. dual-replica-sonder (Main primary BF16 ~10.4 GiB + Node1 FP8/Q8 replica ~6.0 GiB + ~10.0 GiB Sonder reserve)
-    vram_replica_node1 = _single_node_vram_budget(cfg_sweet, s_sweet["core_vram_params"], precision="fp8_q8")
-    presets["dual-replica-sonder"] = {
-        "description": (
-            "Zero-hop dual-replica serving: Main runs ~4.53B BF16 primary while Node1 runs a quantized "
-            "FP8/Q8 replica leaving ~10.0 GiB on Node1 for Sonder models; 2x K=8 tree-search throughput."
+        (
+            "zero-core-150m-hybrid",
+            _zero_core_preset_config("zero-core-150m-hybrid"),
+            "149.81M matched 3:1 GatedDeltaNet:GQA Gate-1 Arm 2 (0.24% diff vs 150m-gqa); PyTorch BF16 serving only.",
         ),
-        "deployment_mode": "dual_replica_parallel_search",
-        "config": cfg_sweet.to_dict(),
-        "parameter_summary": s_sweet,
-        "core_vram_by_precision": _weight_bytes_by_precision(s_sweet["core_vram_params"]),
-        "cpu_host_ram": _host_ram_for_offloads(s_sweet),
-        "main_vram_budget": vram_sweet,
-        "node1_vram_budget": vram_replica_node1,
-        "node1_sonder_reserved_gib": vram_replica_node1["free_vram_32k_gib"],
-        "network_hops_per_token": 0,
-        "tree_search_parallel_width": 8,
-        "tree_search_throughput_multiplier": 2.0,
-    }
-
-    # 4. asymmetric-pooled-vram (60/40 pipeline split: 24L Main / 16L Node1)
-    cfg_pool = _build_v3_hybrid_config(
-        hidden_size=2560,
-        intermediate_size=7168,
-        num_trunk_layers=40,
-        num_attention_heads=20,
-        num_key_value_heads=4,
-        deltanet_heads=20,
-        deltanet_head_dim=128,
-        num_experts=6,
-        num_experts_per_tok=2,
-        engram_num_buckets=26214400,  # ~3.36B CPU Engram
-        pkm_subkeys=1024,
-        pkm_dim=512,  # ~0.54B CPU PKM
-    )
-    m_pool = measure_meta_model(cfg_pool)
-    model_pool = m_pool["model"]
-    s_pool = m_pool["meta_summary"]
-
-    split_layer = 24  # Exact 60/40 split of 40 layers; trunk[23] == "gqa", trunk[39] == "gqa"
-    embed_p = sum(p.numel() for p in model_pool.model.embed_tokens.parameters())
-    engram_non_tbl = sum(
-        p.numel() for n, p in model_pool.model.engram.named_parameters() if not n.startswith("table.")
-    )
-    pkm_non_tbl = sum(
-        p.numel() for n, p in model_pool.model.pkm.named_parameters() if not n.startswith("value_embed.")
-    )
-    loop_p = sum(p.numel() for p in model_pool.model.adaptive_loop.parameters())
-    loop_cond_p = sum(p.numel() for p in model_pool.model.loop_cond.parameters()) if model_pool.model.loop_cond else 0
-    stage0_layers_p = sum(sum(p.numel() for p in blk.parameters()) for blk in model_pool.model.trunk[:split_layer])
-    stage1_layers_p = sum(sum(p.numel() for p in blk.parameters()) for blk in model_pool.model.trunk[split_layer:])
-    tail_p = (
-        sum(p.numel() for p in model_pool.model.norm.parameters())
-        + (0 if cfg_pool.tie_word_embeddings else sum(p.numel() for p in model_pool.lm_head.parameters()))
-        + sum(p.numel() for p in model_pool.delta_head.parameters())
-        + sum(p.numel() for p in model_pool.mental_compiler_head.parameters())
-        + sum(p.numel() for p in model_pool.mtp_heads.parameters())
-    )
-    stage0_params = embed_p + engram_non_tbl + pkm_non_tbl + loop_p + loop_cond_p + stage0_layers_p
-    stage1_params = stage1_layers_p + tail_p
-    assert stage0_params + stage1_params == s_pool["core_vram_params"]
-
-    stage0_types = cfg_pool.trunk_layer_types[:split_layer]
-    stage1_types = cfg_pool.trunk_layer_types[split_layer:]
-    assert stage0_types[-1] == "gqa" and stage1_types[-1] == "gqa"
-
-    main_pool_budget = _single_node_vram_budget(
-        cfg_pool,
-        stage0_params,
-        precision="fp8_q8",
-        num_gqa_layers=sum(1 for t in stage0_types if t == "gqa"),
-        num_deltanet_layers=sum(1 for t in stage0_types if t == "deltanet"),
-        include_ce_head=False,
-    )
-    node1_pool_budget = _single_node_vram_budget(
-        cfg_pool,
-        stage1_params,
-        precision="fp8_q8",
-        num_gqa_layers=sum(1 for t in stage1_types if t == "gqa"),
-        num_deltanet_layers=sum(1 for t in stage1_types if t == "deltanet"),
-        include_ce_head=True,
-    )
-
-    # Also compute exact 9.1B BF16 asymmetric pooled reference (reusing 28L 9.12B core split 17/11 -> 60.7%/39.3%)
-    m_bf16_ref = m_max["model"]
-    bf16_split = 17
-    bf16_s0_p = (
-        sum(p.numel() for p in m_bf16_ref.model.embed_tokens.parameters())
-        + sum(p.numel() for n, p in m_bf16_ref.model.engram.named_parameters() if not n.startswith("table."))
-        + sum(p.numel() for n, p in m_bf16_ref.model.pkm.named_parameters() if not n.startswith("value_embed."))
-        + sum(p.numel() for p in m_bf16_ref.model.adaptive_loop.parameters())
-        + (sum(p.numel() for p in m_bf16_ref.model.loop_cond.parameters()) if m_bf16_ref.model.loop_cond else 0)
-        + sum(sum(p.numel() for p in blk.parameters()) for blk in m_bf16_ref.model.trunk[:bf16_split])
-    )
-    bf16_s1_p = s_max["core_vram_params"] - bf16_s0_p
-    bf16_s0_types = cfg_max.trunk_layer_types[:bf16_split]
-    bf16_s1_types = cfg_max.trunk_layer_types[bf16_split:]
-    bf16_main_budget = _single_node_vram_budget(
-        cfg_max,
-        bf16_s0_p,
-        precision="bf16",
-        num_gqa_layers=sum(1 for t in bf16_s0_types if t == "gqa"),
-        num_deltanet_layers=sum(1 for t in bf16_s0_types if t == "deltanet"),
-        include_ce_head=False,
-    )
-    bf16_node1_budget = _single_node_vram_budget(
-        cfg_max,
-        bf16_s1_p,
-        precision="bf16",
-        num_gqa_layers=sum(1 for t in bf16_s1_types if t == "gqa"),
-        num_deltanet_layers=sum(1 for t in bf16_s1_types if t == "deltanet"),
-        include_ce_head=True,
-    )
-
-    # Single-hop 10.77.0.0/30 activation transfer math
-    h_pool = int(cfg_pool.hidden_size)
-    eff_bw_bytes = HARDWARE_SPEC["interconnect"]["effective_payload_mb_per_sec"] * 1e6
-    rtt_ms = HARDWARE_SPEC["interconnect"]["base_rtt_ms"]
-    decode_1tok_bytes = 1 * 1 * h_pool * 2  # [B=1, T=1, H] BF16
-    mtp_tokens_per_pass = 1 + int(cfg_pool.mtp_steps)  # 3 tokens via mtp_steps=2
-    decode_mtp_bytes = 1 * mtp_tokens_per_pass * h_pool * 2  # [B=1, T=3, H] BF16
-    prefill_2k_bytes = 1 * 2048 * h_pool * 2  # [B=1, T=2048, H] BF16
-
-    hop_1tok_ms = (decode_1tok_bytes / eff_bw_bytes) * 1000.0 + rtt_ms
-    hop_mtp_ms = (decode_mtp_bytes / eff_bw_bytes) * 1000.0 + rtt_ms
-    prefill_2k_ms = (prefill_2k_bytes / eff_bw_bytes) * 1000.0 + rtt_ms
-
-    pooled_32k_gib = round(main_pool_budget["total_vram_32k_gib"] + node1_pool_budget["total_vram_32k_gib"], 3)
-    presets["asymmetric-pooled-vram"] = {
-        "description": (
-            "Asymmetric 60/40 layer-pipeline split over 10.77.0.0/30: ~16.7B FP8/Q8 GPU core "
-            "(~20.6B total w/ CPU PKM+Engram) pooling ~19 GiB active VRAM while leaving >=4.5 GiB "
-            "free on Main and >=7.5 GiB free on Node1 for Sonder; 3x hop amortization via mtp_steps=2."
+        (
+            "zero-core-350m-gqa",
+            _zero_core_preset_config("zero-core-350m-gqa"),
+            "351.33M dense-GQA HF Pro budget core (24L d=1024 i=3456 16h/4kv); locally trainable & GGUF-native.",
         ),
-        "deployment_mode": "asymmetric_pipeline_60_40",
-        "config": cfg_pool.to_dict(),
-        "parameter_summary": s_pool,
-        "core_vram_by_precision": _weight_bytes_by_precision(s_pool["core_vram_params"]),
-        "cpu_host_ram": _host_ram_for_offloads(s_pool),
-        "split_layer": split_layer,
-        "stage0_layers": split_layer,
-        "stage1_layers": cfg_pool.num_trunk_layers - split_layer,
-        "split_ratio": [round(split_layer / cfg_pool.num_trunk_layers, 3), round(1.0 - split_layer / cfg_pool.num_trunk_layers, 3)],
-        "stage0_params": stage0_params,
-        "stage1_params": stage1_params,
-        "main_vram_budget": main_pool_budget,
-        "node1_vram_budget": node1_pool_budget,
-        "pooled_active_vram_32k_gib": pooled_32k_gib,
-        "node1_sonder_reserved_gib": node1_pool_budget["free_vram_32k_gib"],
-        "bf16_capacity_reference": {
-            "core_vram_params": s_max["core_vram_params"],
-            "split_layer": bf16_split,
-            "num_trunk_layers": cfg_max.num_trunk_layers,
-            "main_vram_budget": bf16_main_budget,
-            "node1_vram_budget": bf16_node1_budget,
-            "pooled_active_vram_32k_gib": round(
-                bf16_main_budget["total_vram_32k_gib"] + bf16_node1_budget["total_vram_32k_gib"], 3
+        (
+            "main-sweetspot-bf16",
+            _build_v3_hybrid_config(
+                hidden_size=2048,
+                intermediate_size=5376,
+                num_trunk_layers=24,
+                num_attention_heads=16,
+                num_key_value_heads=4,
+                deltanet_heads=16,
+                deltanet_head_dim=128,
+                num_experts=4,
+                num_experts_per_tok=2,
+                engram_num_buckets=15728640,  # ~2.01B dense CPU Engram
+                pkm_subkeys=1024,
+                pkm_dim=512,  # ~0.54B dense CPU PKM
             ),
-        },
-        "network_transfer": {
-            "link": "10.77.0.0/30 (2.5 GbE)",
-            "effective_mb_per_sec": HARDWARE_SPEC["interconnect"]["effective_payload_mb_per_sec"],
-            "base_rtt_ms": rtt_ms,
-            "decode_1tok_tensor_shape": [1, 1, h_pool],
-            "decode_1tok_bytes": decode_1tok_bytes,
-            "decode_1tok_transfer_ms": round(hop_1tok_ms, 4),
-            "mtp_steps": int(cfg_pool.mtp_steps),
-            "mtp_amortization_factor": mtp_tokens_per_pass,
-            "decode_mtp_tensor_shape": [1, mtp_tokens_per_pass, h_pool],
-            "decode_mtp_bytes": decode_mtp_bytes,
-            "decode_mtp_transfer_ms": round(hop_mtp_ms, 4),
-            "amortized_hop_ms_per_token": round(hop_mtp_ms / mtp_tokens_per_pass, 4),
-            "prefill_2k_chunk_bytes": prefill_2k_bytes,
-            "prefill_2k_chunk_transfer_ms": round(prefill_2k_ms, 3),
-        },
+            "SERVING-ONLY REFERENCE (4.53B GPU core / 7.08B total): ~72 GB GPU state + ~38.7 GB CPU table RAM; cannot train on Main/Node1/SparseLoCo.",
+        ),
+    ]
+
+    for name, cfg, desc in preset_specs:
+        budgets = compute_training_and_serving_budgets(cfg)
+        export_info = assess_export_and_serving_compatibility(cfg)
+        growth_info = assess_growth_compatibility(cfg)
+        opt_grp = budgets["optimizer_groups"]
+        presets[name] = {
+            "description": desc,
+            "config": cfg.to_dict(),
+            "parameter_summary": opt_grp["parameter_summary"],
+            "optimizer_groups": {
+                "muon_params": opt_grp["muon_params"],
+                "adam_gpu_params": opt_grp["adam_gpu_params"],
+                "engram_sparse_table_params": opt_grp["engram_sparse_table_params"],
+                "pkm_cpu_table_params": opt_grp["pkm_cpu_table_params"],
+                "gpu_total_params": opt_grp["gpu_total_params"],
+            },
+            "training_vram": budgets["training_vram"],
+            "cpu_host_ram": budgets["cpu_host_ram"],
+            "serving": budgets["serving"],
+            "export_compatibility": export_info,
+            "growth_compatibility": growth_info,
+            "serving_only": budgets["serving_only"],
+            "trainable_locally": budgets["trainable_locally"],
+            "trainable_via_sparseloco": budgets["trainable_via_sparseloco"],
+        }
+
+    budget_examples = {
+        "rtx_pro_6000_10h_projected_mid": size_model_from_budget(13500.0, 10.0, min_ratio=20.0, hourly_usd=2.75),
+        "rtx_pro_6000_60h_smoke_budget": size_model_from_budget(25000.0, 60.0, min_ratio=20.0, hourly_usd=2.75),
     }
 
     return json.loads(
         json.dumps(
             {
-                "schema": "orrery-zero-dual-node-sizing-v1",
+                "schema": "orrery-zero-dual-node-sizing-v2",
                 "hardware": HARDWARE_SPEC,
+                "precision_bytes": PRECISION_BYTES,
+                "removed_unimplemented_presets": ["main-max-fp8", "asymmetric-pooled-vram"],
+                "budget_examples_projected": budget_examples,
                 "presets": presets,
             }
         )
@@ -756,12 +647,15 @@ def main(out_path: Path | None = None) -> dict[str, Any]:
     target.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8", newline="\n")
     summary = {
         name: {
-            "core_vram_params": p["parameter_summary"]["core_vram_params"],
             "total_params": p["parameter_summary"]["total_params"],
-            "main_32k_gib": p["main_vram_budget"]["total_vram_32k_gib"],
-            "main_free_gib": p["main_vram_budget"]["free_vram_32k_gib"],
-            "node1_32k_gib": p.get("node1_vram_budget", {}).get("total_vram_32k_gib"),
-            "node1_sonder_free_gib": p.get("node1_sonder_reserved_gib"),
+            "gpu_total_params": p["optimizer_groups"]["gpu_total_params"],
+            "full_fp32_master_train_gib": p["training_vram"]["full_fp32_master_total_gib"],
+            "cpu_4copy_table_gb": p["cpu_host_ram"]["total_cpu_table_training_gb"],
+            "trainable_locally": p["trainable_locally"],
+            "trainable_via_sparseloco": p["trainable_via_sparseloco"],
+            "serving_only": p["serving_only"],
+            "gguf_exportable": p["export_compatibility"]["gguf_exportable"],
+            "dense_growth": p["growth_compatibility"]["dense_core_growth_compatible"],
         }
         for name, p in plan["presets"].items()
     }

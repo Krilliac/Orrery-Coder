@@ -104,6 +104,7 @@ import json
 import math
 import os
 from pathlib import Path
+import statistics
 import sys
 import time
 import traceback
@@ -288,7 +289,7 @@ def eval_v3_tree_and_critic(model: OrreryForCausalLM, tok, data: dict, nl_ids: l
     }
 
 
-def benchmark_16k_scaling(data: dict, nl_ids: list[int], device: torch.device) -> list[dict]:
+def benchmark_16k_scaling(data: dict, nl_ids: list[int], device: torch.device, *, warmup: int = 2, iters: int = 5) -> list[dict]:
     results = []
     vocab = int(data["vocab_size"])
     pad_id = int(data["pad_token_id"])
@@ -332,19 +333,29 @@ def benchmark_16k_scaling(data: dict, nl_ids: list[int], device: torch.device) -
             for slen in seqs:
                 gc.collect()
                 torch.cuda.empty_cache()
-                torch.cuda.reset_peak_memory_stats()
                 x = torch.randint(3, vocab - 1, (1, slen), device=device)
-                t0 = time.monotonic()
                 status = "ok"
                 kv_mb = 0.0
                 delta_mb = 0.0
                 peak_gb = 0.0
                 dt_ms = 0.0
+                min_ms = 0.0
+                times_ms: list[float] = []
                 try:
                     with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
-                        out = model(input_ids=x, use_cache=True, logits_to_keep=1, return_dict=True)
-                    torch.cuda.synchronize()
-                    dt_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                        for _ in range(max(1, int(warmup))):
+                            _ = model(input_ids=x, use_cache=True, logits_to_keep=1, return_dict=True)
+                        torch.cuda.synchronize()
+                        torch.cuda.reset_peak_memory_stats()
+                        out = None
+                        for _ in range(max(5, int(iters))):
+                            torch.cuda.synchronize()
+                            t0 = time.perf_counter()
+                            out = model(input_ids=x, use_cache=True, logits_to_keep=1, return_dict=True)
+                            torch.cuda.synchronize()
+                            times_ms.append(round((time.perf_counter() - t0) * 1000.0, 2))
+                    dt_ms = round(float(statistics.median(times_ms)), 2)
+                    min_ms = round(float(min(times_ms)), 2)
                     c = out.past_key_values
                     kv_bytes = sum(k.numel() * k.element_size() + v.numel() * v.element_size() for k, v in c.kv_cache.values())
                     dn_bytes = sum(s.numel() * s.element_size() for s in c.delta_state.values()) + sum(cv.numel() * cv.element_size() for cv in c.conv_state.values())
@@ -358,7 +369,12 @@ def benchmark_16k_scaling(data: dict, nl_ids: list[int], device: torch.device) -
                     "arm": arm,
                     "seq_len": slen,
                     "status": status,
+                    "iters": len(times_ms),
+                    "warmup": int(warmup),
                     "prefill_ms": dt_ms,
+                    "prefill_median_ms": dt_ms,
+                    "prefill_min_ms": min_ms,
+                    "prefill_times_ms": times_ms,
                     "kv_cache_mb": kv_mb,
                     "deltanet_state_mb": delta_mb,
                     "total_cache_mb": round(kv_mb + delta_mb, 2),
@@ -370,6 +386,62 @@ def benchmark_16k_scaling(data: dict, nl_ids: list[int], device: torch.device) -
     finally:
         torch.cuda.set_per_process_memory_fraction(0.98, 0)
     return results
+
+
+class SparsePkmCpuAdam:
+    """Sparse-COO and dense row-only Adam optimizer for CPU-resident PKM value table."""
+
+    def __init__(self, param: torch.nn.Parameter, pkm_module, lr: float, betas=(0.9, 0.95), eps: float = 1e-8):
+        self.param = param
+        self.pkm = pkm_module
+        self.lr = float(lr)
+        self.beta1, self.beta2 = float(betas[0]), float(betas[1])
+        self.eps = float(eps)
+        self.step_count = 0
+        self.exp_avg = torch.zeros_like(param.data, device="cpu", dtype=torch.float32)
+        self.exp_avg_sq = torch.zeros_like(param.data, device="cpu", dtype=torch.float32)
+
+    def zero_grad(self) -> None:
+        self.param.grad = None
+
+    def set_lr(self, lr: float) -> None:
+        self.lr = float(lr)
+
+    @torch.no_grad()
+    def step(self) -> int:
+        grad = self.param.grad
+        touched = self.pkm.pop_touched_slots()
+        if grad is None:
+            return 0
+        if grad.is_sparse:
+            c = grad.coalesce()
+            idx = c.indices()[0].to(device="cpu", dtype=torch.long)
+            if idx.numel() == 0:
+                return 0
+            g = c.values().to(device="cpu", dtype=torch.float32)
+        else:
+            if touched is None or touched.numel() == 0:
+                return 0
+            idx = touched.to(device="cpu", dtype=torch.long)
+            g = grad.index_select(0, idx).float()
+        if not bool(torch.isfinite(g).all()):
+            raise RuntimeError("Non-finite gradient in CPU PKM value_embed")
+
+        self.step_count += 1
+        b1, b2 = self.beta1, self.beta2
+        m = self.exp_avg.index_select(0, idx).mul_(b1).add_(g, alpha=1.0 - b1)
+        v = self.exp_avg_sq.index_select(0, idx).mul_(b2).addcmul_(g, g, value=1.0 - b2)
+        self.exp_avg.index_copy_(0, idx, m)
+        self.exp_avg_sq.index_copy_(0, idx, v)
+
+        bc1 = 1.0 - b1 ** self.step_count
+        bc2 = 1.0 - b2 ** self.step_count
+        step_size = self.lr * math.sqrt(bc2) / bc1
+        denom = v.sqrt().add_(self.eps)
+        upd = m.div(denom).mul_(step_size).to(self.param.data.dtype)
+        updated_w = self.param.data.index_select(0, idx) - upd
+        self.param.data.index_copy_(0, idx, updated_w)
+        return int(idx.numel())
 
 
 def run_v3_arm(arm: str, data: dict, tok, nl_ids: list[int], steps: int, lr: float, seed: int, device: torch.device) -> dict:
@@ -389,7 +461,7 @@ def run_v3_arm(arm: str, data: dict, tok, nl_ids: list[int], steps: int, lr: flo
     gpu_params = [p for p in model.parameters() if p.requires_grad and p.device.type != "cpu"]
     cpu_params = [p for p in model.parameters() if p.requires_grad and p.device.type == "cpu"]
     opt = torch.optim.AdamW(gpu_params, lr=lr, betas=(0.9, 0.95), weight_decay=0.05)
-    cpu_opt = r12_mod.SparseCpuAdam(cpu_params[0], model.model.pkm, lr=lr * 2.0, betas=(0.9, 0.95))
+    cpu_opt = SparsePkmCpuAdam(cpu_params[0], model.model.pkm, lr=lr * 2.0, betas=(0.9, 0.95))
 
     train_rows = data["train_rows"]
     schedule = data["schedule"][:steps]
@@ -490,8 +562,11 @@ def run_v3_arm(arm: str, data: dict, tok, nl_ids: list[int], steps: int, lr: flo
 
             if step_idx in (1, 2, 10, 50, steps):
                 for n, p in model.named_parameters():
-                    if p.grad is not None and float(p.grad.detach().abs().sum().item()) > 0.0:
-                        grad_seen_tensors.add(n)
+                    if p.grad is not None:
+                        gd = p.grad.detach()
+                        g_abs = gd.coalesce().values().abs().sum().item() if gd.is_sparse else gd.abs().sum().item()
+                        if float(g_abs) > 0.0:
+                            grad_seen_tensors.add(n)
 
             grad_norm = float(torch.nn.utils.clip_grad_norm_(gpu_params, 1.0, error_if_nonfinite=True))
             opt.step()
@@ -634,6 +709,10 @@ def main() -> int:
     }
     save_json(HERE / "ABLATION-ZERO-HYBRID-RESULT.json", out_payload)
     print(json.dumps({"completed": out_payload["completed"], "comparison": comp, "context_16k_scaling": scaling}, indent=2), flush=True)
+    gc.collect()
+    torch.cuda.empty_cache()
+    sys.stdout.flush()
+    sys.stderr.flush()
     return 0 if out_payload["completed"] else 1
 
 

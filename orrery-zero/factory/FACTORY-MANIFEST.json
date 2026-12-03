@@ -1,129 +1,190 @@
 {
-  "schema": "orrery-zero-factory-manifest-v1",
+  "schema": "orrery-zero-factory-manifest-v2",
+  "headline_metric_name": "edit_stage_wasi_verified_episodes",
+  "headline_metrics": {
+    "edit_stage_wasi_verified_episodes": 2122,
+    "edit_stage_wasi_verified_train": 1789,
+    "edit_stage_wasi_verified_dev": 180,
+    "total_verified_workspaces": 2518,
+    "mt_trajectories_total": 2334,
+    "mt_action_steps_total": 20307,
+    "se_views_total": 2213,
+    "critic_views_total": 4317,
+    "critic_positive_views": 2090,
+    "critic_wasi_negative_views": 2227
+  },
+  "allow_llm_generated_seeds": false,
+  "sources_configured": {
+    "foundation_dir": "D:\\CodexScratch\\orrery-coder-20261201\\data\\foundation-03\\release-004",
+    "cpt_dir": "D:\\CodexScratch\\orrery-coder-20261201\\data\\cpt-v2",
+    "curriculum_dir": "D:\\CodexScratch\\orrery-coder-20261201\\data\\curriculum",
+    "runtime_dir": "D:\\CodexScratch\\orrery-coder-20261201\\eval\\wasm\\runtime",
+    "excluded_llm_sources_by_default": [
+      "nvidia/OpenCodeInstruct (tools-03, instruct-03, program-foundation-03)",
+      "bigcode/self-oss-instruct-sc2-exec-filter-50k (verified-functions-02, bigcode-code-blocks)"
+    ],
+    "seed_origin_raw_counts": {
+      "release-004": 39,
+      "cpt-v2-permissive": 41,
+      "curriculum-train": 1106,
+      "curriculum-dev": 117,
+      "authored-domain-train": 88,
+      "authored-domain-dev": 48,
+      "authored-domain-rl_pool": 48
+    }
+  },
   "data_dir": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\data",
   "decontamination_proof": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\publish-orrery\\repository\\orrery-zero\\factory\\DECONTAMINATION-PROOF-ZERO.json",
   "blocked_hits": 0,
   "eval_sources_checked_count": 38,
-  "wall_seconds": 551.56,
+  "wall_seconds": 571.41,
   "workspaces": {
-    "total_verified": 2879,
-    "train": 2521,
-    "dev": 179,
-    "rl_pool": 179,
-    "skipped_nonfailing_or_filtered": 704
+    "total_verified": 2518,
+    "train": 2121,
+    "dev": 213,
+    "rl_pool": 184,
+    "discarded_total": 1448,
+    "wasi_discard_reasons": {
+      "buggy_non_assertion:AttributeError": 3,
+      "buggy_non_assertion:IndexError": 99,
+      "buggy_non_assertion:KeyError": 12,
+      "buggy_non_assertion:NameError": 110,
+      "buggy_non_assertion:TypeError": 228,
+      "buggy_non_assertion:UnboundLocalError": 81,
+      "buggy_non_assertion:ValueError": 48,
+      "buggy_non_assertion:ZeroDivisionError": 96,
+      "buggy_non_assertion:resource_limit:fuel": 12,
+      "buggy_unexpected_pass": 614,
+      "decon_filtered": 112,
+      "intermediate_buggy_non_assertion:KeyError": 2,
+      "intermediate_buggy_unexpected_pass": 23,
+      "repair_shell_failed": 8
+    }
   },
   "rows": {
-    "mt_train": 18918,
-    "mt_dev": 1251,
-    "mt_total": 20169,
-    "se_train": 2390,
-    "se_dev": 158,
-    "se_total": 2548,
-    "critic_train": 6648,
-    "critic_dev": 476,
-    "critic_total": 7124,
-    "rl_mt_pool": 179,
-    "rl_se_pool": 152
+    "mt_train_trajectories": 2121,
+    "mt_dev_trajectories": 213,
+    "mt_trajectories_total": 2334,
+    "mt_action_steps_total": 20307,
+    "se_train_views": 2011,
+    "se_dev_views": 202,
+    "se_views_total": 2213,
+    "critic_train_views": 3930,
+    "critic_dev_views": 387,
+    "critic_views_total": 4317,
+    "rl_mt_pool": 184,
+    "rl_se_pool": 153
+  },
+  "split_disjointness": {
+    "train_dev_8gram_response_overlap_rate": 0.0,
+    "train_families": 196,
+    "dev_families": 29,
+    "rl_families": 12
   },
   "mode_breakdown": {
-    "already_working": 149,
-    "ambiguous_policy": 149,
-    "config_only": 197,
-    "direct_repair": 745,
-    "readonly_inspection": 149,
-    "self_correction": 447,
-    "unprompted_discovery": 1043
+    "already_working": 130,
+    "ambiguous_policy": 134,
+    "config_only": 159,
+    "direct_repair": 649,
+    "readonly_inspection": 132,
+    "self_correction": 398,
+    "unprompted_discovery": 916,
+    "mode_5_already_working_and_readonly": 262
   },
   "defect_category_breakdown": {
-    "case_or_whitespace_norm_drop": 138,
-    "comprehension_dict_bug": 182,
-    "config_constant_mismatch": 197,
-    "dict_overwrite_vs_accumulate": 184,
-    "early_break_vs_continue": 51,
-    "falsy_or_default_trap": 104,
-    "inverted_condition": 190,
-    "lexicographic_vs_numeric_key": 42,
-    "missing_edge_guard": 183,
-    "off_by_one": 155,
-    "regex_string_arg_order": 166,
-    "shallow_alias_input_mutation": 19,
-    "slice_endpoint_step": 121,
-    "two_line_coupled_bug": 189,
-    "wrong_accumulator_init": 133,
-    "wrong_operator": 184,
-    "wrong_return_var": 194
+    "case_or_whitespace_norm_drop": 61,
+    "comprehension_dict_bug": 175,
+    "config_constant_mismatch": 159,
+    "dict_overwrite_vs_accumulate": 141,
+    "early_break_vs_continue": 60,
+    "falsy_or_default_trap": 23,
+    "inverted_condition": 149,
+    "lexicographic_vs_numeric_key": 35,
+    "missing_edge_guard": 134,
+    "off_by_one": 212,
+    "regex_string_arg_order": 25,
+    "shallow_alias_input_mutation": 26,
+    "slice_endpoint_step": 224,
+    "two_line_coupled_bug": 161,
+    "wrong_accumulator_init": 150,
+    "wrong_operator": 227,
+    "wrong_return_var": 160
   },
   "tool_action_breakdown": {
-    "edit": 2926,
-    "final": 2688,
-    "read": 7096,
-    "shell": 2416,
-    "tests": 5043
+    "edit": 2347,
+    "final": 2334,
+    "read": 8958,
+    "shell": 2297,
+    "tests": 4371
   },
   "test_output_format_breakdown": {
-    "json_receipt": 2655,
-    "wasi_text": 2388
+    "json_receipt": 1123,
+    "wasi_text": 1090
   },
   "critic_kind_breakdown": {
-    "noop_copy": 2280,
-    "positive_passing": 2420,
-    "wasi_intermediate_incomplete": 227,
-    "wasi_wrong_line_edit": 2197
+    "positive_passing": 2090,
+    "wasi_incomplete_coupled_edit": 189,
+    "wasi_spurious_buggy_edit": 117,
+    "wasi_wrong_ast_mutation_on_ref": 5,
+    "wasi_wrong_ast_mutation_on_source": 1803,
+    "wasi_wrong_config_value": 111,
+    "wasi_wrong_semantic_constant": 1,
+    "wasi_wrong_semantic_operator": 1
   },
   "files": {
     "sft/mt_train.jsonl": {
       "path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\data\\sft\\mt_train.jsonl",
-      "rows": 18918,
-      "bytes": 76001626,
-      "sha256": "75f5695a24b4b4638016e0c16d86d2b95885c4cdc3bc45718b9c55131c9da9c5"
+      "rows": 2121,
+      "bytes": 22631763,
+      "sha256": "c1fa6bf533ce2ea4f439f9580cd90d31a36ec9c50986189e00bfe9a5f852e4e5"
     },
     "sft/mt_dev.jsonl": {
       "path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\data\\sft\\mt_dev.jsonl",
-      "rows": 1251,
-      "bytes": 5073508,
-      "sha256": "dc0ce2d998e3630f86c4ed055ff5151f265814f465b14dcf57768b01f723c02b"
+      "rows": 213,
+      "bytes": 2210634,
+      "sha256": "049918c978a0639e3da0bd4c0d7293eaebdd0fef9dc12ce2e329007dddbcb42c"
     },
     "sft/se_train.jsonl": {
       "path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\data\\sft\\se_train.jsonl",
-      "rows": 2390,
-      "bytes": 14452529,
-      "sha256": "f4d076e7c529bd5c4d1c654e9bee2141fd4cebea882302bb631366649615deb8"
+      "rows": 2011,
+      "bytes": 3238351,
+      "sha256": "740801bf3432de11a0613c04432c280c152812cbad562805a1cb18684dd6cc5a"
     },
     "sft/se_dev.jsonl": {
       "path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\data\\sft\\se_dev.jsonl",
-      "rows": 158,
-      "bytes": 966755,
-      "sha256": "a0bb3c8c864ac004d56b194d754caaceb5cc2deb04832f9e0b9baf855a552164"
+      "rows": 202,
+      "bytes": 313749,
+      "sha256": "77ceedd5f98d5ec66f7b7262e907333251849389a67b2f21f8bb1b92206a75ba"
     },
     "critic/critic_train.jsonl": {
       "path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\data\\critic\\critic_train.jsonl",
-      "rows": 6648,
-      "bytes": 34463013,
-      "sha256": "89c5b50bf65213777edbb60c342d5412297d38bde4e520a6a6a37df82bfc1d01"
+      "rows": 3930,
+      "bytes": 4312508,
+      "sha256": "de04237dca2692ae376ee8f5db8417fd19e28f1e5e8065f137f080ce961b5ff5"
     },
     "critic/critic_dev.jsonl": {
       "path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\data\\critic\\critic_dev.jsonl",
-      "rows": 476,
-      "bytes": 2457484,
-      "sha256": "03221106c96480826e8d4f5d77cdec39c5fae731912df722e12611f82aa5c093"
+      "rows": 387,
+      "bytes": 412033,
+      "sha256": "9e9b14041e4010109d7c0c880890ce05fc8bed4b47b44b1c940732b2b2ce82e6"
     },
     "rl_pools/mt_pool.jsonl": {
       "path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\data\\rl_pools\\mt_pool.jsonl",
-      "rows": 179,
-      "bytes": 781161,
-      "sha256": "3e164fa9f8e685800bc3cd8acc6e7bdeebe67236bf55de25d58cccbc2b7a3174"
+      "rows": 184,
+      "bytes": 762372,
+      "sha256": "e263061ff1d3389201992d160270f1eda001cf31888866abb42288730ee48b2c"
     },
     "rl_pools/se_pool.jsonl": {
       "path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\data\\rl_pools\\se_pool.jsonl",
-      "rows": 152,
-      "bytes": 643391,
-      "sha256": "4475c7bff27a9848543b0986458e34886a6da9114f8ea4ea39e213aa41fe4543"
+      "rows": 153,
+      "bytes": 540630,
+      "sha256": "b978824166c35b2bd1c7eb207ca33dbb3456d84a6b1a8285aba4c7f608383633"
     },
     "workspace_summary_receipts.jsonl": {
       "path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\data\\workspace_summary_receipts.jsonl",
-      "rows": 2879,
-      "bytes": 867794,
-      "sha256": "cd80ceb86af0d2c5f44972b259eedb4e0b936189a13a22459bd48a2e5e54513d"
+      "rows": 2518,
+      "bytes": 954670,
+      "sha256": "ea56047fb4ce1869e9112d7b34b8bfa3a8b9f861100c91b2b4c2ca150a76a810"
     }
   }
 }

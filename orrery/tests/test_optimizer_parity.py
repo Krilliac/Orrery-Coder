@@ -334,8 +334,8 @@ def test_optimizer_state_dict_exact_resume_parity(opt_kind: str, tmp_path: Path)
             if g.get("use_muon", False):
                 for p in g["params"]:
                     if "momentum_buffer" in opt_res2.state[p]:
-                        expected_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
-                        assert opt_res2.state[p]["momentum_buffer"].dtype == expected_dtype
+                        # T7: Muon keeps momentum_buffer in FP32 on both CUDA and CPU
+                        assert opt_res2.state[p]["momentum_buffer"].dtype == torch.float32
     assert opt_res2.engram_stats()["occupied_buckets"] == saved_occ
 
     for x in batches[3:]:

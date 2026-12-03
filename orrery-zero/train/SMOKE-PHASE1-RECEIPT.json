@@ -1,181 +1,54 @@
 {
-  "schema": "orrery-zero-phase1-smoke-receipt-v1",
+  "schema": "orrery-zero-phase1-smoke-receipt-v2",
+  "timestamp_utc": "2026-12-03T18:20:59.596316+00:00",
+  "trainer_entrypoint": "orrery.train_lm.main",
+  "preset": "zero-core-smoke-60m",
+  "optimizer": "muon",
+  "schedule": "wsd",
   "device": "NVIDIA GeForce RTX 5070 Ti",
-  "fused_deltanet_backend": "triton",
-  "deltanet_blocks_resolved": [
-    "auto",
-    "auto",
-    "auto",
-    "auto",
-    "auto",
-    "auto"
-  ],
-  "step_0_fused_deltanet_calls": 324,
-  "random_init_from_scratch": true,
-  "config": {
-    "trunk_layers": 8,
-    "trunk_layer_types": [
-      "deltanet",
-      "deltanet",
-      "deltanet",
-      "gqa",
-      "deltanet",
-      "deltanet",
-      "deltanet",
-      "gqa"
-    ],
-    "hidden_size": 512,
-    "intermediate_size": 1536,
-    "num_attention_heads": 8,
-    "num_key_value_heads": 2,
-    "head_dim": 64,
-    "deltanet_heads": 8,
-    "deltanet_head_dim": 64,
-    "deltanet_chunk_size": 64,
-    "mtp_steps": 2,
-    "logit_softcap": 30.0,
-    "use_span_delta": true,
-    "use_boundary_deliberation": true,
-    "deliberation_boundary_ids": [
-      262
-    ],
-    "use_line_critic": true,
-    "use_key_ridge_vault": true,
-    "pkm_device": "cpu",
-    "vocab_size": 32768
-  },
+  "device_backend": "cuda",
+  "deltanet_backend": "auto",
   "param_summary": {
-    "total_params": 57429407,
-    "core_vram_params": 49040799,
-    "pkm_table_params": 8388608,
+    "total_params": 39331328,
+    "active_params_per_token": 39331328,
+    "core_vram_params": 39331328,
+    "engram_table_params": 0,
+    "unique_trunk_params": 22553600,
+    "effective_unrolled_core_params": 39331328,
     "effective_depth_layers": 8
   },
-  "steps": 60,
-  "tokens_seen": 368134,
-  "wall_seconds": 41.75,
-  "tokens_per_sec": 8816.91,
-  "peak_vram_allocated_mb": 4428.37,
-  "peak_vram_reserved_mb": 4898.0,
-  "boundary_hits_in_sample": 120,
-  "key_ridge_vault_writes": 1,
-  "train_loss": {
-    "step_0": 10.0315,
-    "step_59": 1.581083,
-    "early_avg_5": 8.015212,
-    "late_avg_5": 1.553532
+  "steps_completed": 60,
+  "tokens_seen": 122880,
+  "non_pad_tokens": 122880,
+  "tokens_per_sec": 15042.1,
+  "warm_tokens_per_sec": 15042.6,
+  "peak_vram_allocated_mb": 1015.6,
+  "initial_val": {
+    "val_loss": 10.4933,
+    "val_ppl": 36074.29,
+    "val_batches": 2048,
+    "val_tokens": 2093056
   },
-  "dev_loss": {
-    "pre": {
-      "mt_ce_loss": 10.493083,
-      "se_total_loss": 14.318705,
-      "critic_loss": 1.253587,
-      "combined_loss": 26.065375
-    },
-    "post": {
-      "mt_ce_loss": 0.608613,
-      "se_total_loss": 3.271707,
-      "critic_loss": 0.889915,
-      "combined_loss": 4.770235
-    }
+  "final_val": {
+    "step": 60,
+    "elapsed_seconds": 6.77,
+    "wall_seconds": 64.47,
+    "tokens": 122880,
+    "non_pad_tokens": 122880,
+    "train_loss": 5.8064,
+    "train_ce_loss": 5.8064,
+    "val_loss": 6.7405,
+    "val_ppl": 845.94,
+    "val_batches": 2048,
+    "val_tokens": 2093056
   },
-  "gradient_audit": {
-    "nonfinite_grad_count": 0,
-    "total_nonzero_grad_params": 184,
-    "buckets": {
-      "embed_tokens": {
-        "total": 1,
-        "nonzero": 1,
-        "missing": []
-      },
-      "deltanet_blocks": {
-        "total": 96,
-        "nonzero": 96,
-        "missing": []
-      },
-      "gqa_blocks": {
-        "total": 22,
-        "nonzero": 22,
-        "missing": []
-      },
-      "loop_cond": {
-        "total": 2,
-        "nonzero": 2,
-        "missing": []
-      },
-      "adaptive_loop": {
-        "total": 10,
-        "nonzero": 10,
-        "missing": []
-      },
-      "pkm_and_vault": {
-        "total": 9,
-        "nonzero": 9,
-        "missing": []
-      },
-      "span_delta_head": {
-        "total": 18,
-        "nonzero": 18,
-        "missing": []
-      },
-      "line_critic_head": {
-        "total": 9,
-        "nonzero": 9,
-        "missing": []
-      },
-      "mtp_heads": {
-        "total": 16,
-        "nonzero": 16,
-        "missing": []
-      },
-      "final_norm": {
-        "total": 1,
-        "nonzero": 1,
-        "missing": []
-      }
-    }
-  },
-  "checkpoint": {
-    "dir": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\checkpoints\\smoke-hybrid",
-    "bundled_files": [
-      "LICENSE",
-      "README.md",
-      "chat_template.jinja",
-      "config.json",
-      "configuration_orrery.py",
-      "delta_core.py",
-      "episodic_vault.pt",
-      "fused_deltanet.py",
-      "fused_deltanet_hip.py",
-      "generation_config.json",
-      "model.safetensors",
-      "modeling_orrery.py",
-      "tokenizer.json",
-      "tokenizer_config.json",
-      "training_metrics.json",
-      "v3_core.py"
-    ],
-    "scrub_report": null,
-    "audit_release_json_findings": [],
-    "model_card_tags": [
-      "orrery",
-      "gated-deltanet",
-      "orrery-v3",
-      "span-delta",
-      "boundary-deliberation",
-      "line-critic",
-      "key-ridge-vault",
-      "custom_code"
-    ],
-    "cpu_fp32_reload_max_abs_logit_diff": 0.0,
-    "greedy_24_match": "24/24",
-    "cuda_reloaded_gen_len": 24
-  },
-  "hf_pro_dry_run": {
-    "push_to_hf_returncode": 0,
-    "push_to_hf_stdout": "",
-    "dataset_dry_run_repo_id": "orrery-test/orrery-zero-data",
-    "dataset_dry_run_blocked_hits": 0,
-    "dataset_dry_run_files_count": 12,
-    "dataset_dry_run_total_bytes": 135721423
-  }
+  "reload_max_abs_logit_diff": 0.0,
+  "release_hygiene_findings": [],
+  "model_card_tags": [
+    "orrery",
+    "muon",
+    "custom_code"
+  ],
+  "push_to_hf_dry_run_returncode": 0,
+  "dataset_dry_run_blocked_hits": 0
 }

@@ -222,8 +222,9 @@ def test_v3_span_delta_markov_and_span_loss_and_chunked_parity():
     div = torch.zeros_like(ids, dtype=torch.bool)
     div[:, 14] = True
 
-    out_f = m_full(input_ids=ids, labels=labels, diverging_mask=div)
-    out_c = m_chunk(input_ids=ids, labels=labels, diverging_mask=div)
+    mc_targets = torch.tensor([1.0, 0.0], dtype=torch.float32, device=ids.device)
+    out_f = m_full(input_ids=ids, labels=labels, diverging_mask=div, mental_compiler_targets=mc_targets)
+    out_c = m_chunk(input_ids=ids, labels=labels, diverging_mask=div, mental_compiler_targets=mc_targets)
     assert out_f.span_loss is not None and out_f.span_loss.item() > 0.0
     assert out_f.ponder_loss is not None and out_f.ponder_loss.item() > 0.0
     assert out_f.mtp_loss is not None and out_f.mtp_loss.item() > 0.0
@@ -368,3 +369,197 @@ print('MAX_ABS_DIFF:', float((logits - torch.tensor({json.dumps(ref_l.tolist())}
     )
     assert "MAX_ABS_DIFF:" in proc.stdout
     assert float(proc.stdout.strip().split("MAX_ABS_DIFF:")[-1]) < 1e-5
+
+
+def test_a2_minimal_pretrain_core_and_no_item_sync_in_forward():
+    import ast
+    import inspect
+
+    cfg = OrreryConfig.minimal_pretrain_core(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_trunk_layers=4,
+        num_prelude_layers=0,
+        num_coda_layers=0,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=128,
+    )
+    assert cfg.trunk_layer_types == ["gqa"] * 4
+    assert "deltanet" not in cfg.trunk_layer_types
+    assert "deltanet" not in cfg.prelude_layer_types
+    assert "deltanet" not in cfg.coda_layer_types
+    assert not cfg.has_v3_pillars
+    assert not cfg.has_delta_pillars
+    assert cfg.use_engram is False
+    assert cfg.num_experts == 1
+    assert cfg.logit_softcap == pytest.approx(0.0)
+    assert cfg.use_chunked_ce is True
+
+    src = inspect.getsource(OrreryForCausalLM.forward)
+    tree = ast.parse(src.lstrip())
+    item_calls = [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "item"
+    ]
+    assert item_calls == [], f"Found .item() host sync calls in OrreryForCausalLM.forward: {item_calls}"
+
+    torch.manual_seed(7)
+    m = OrreryForCausalLM(cfg)
+    ids = torch.randint(3, 120, (2, 16))
+    out = m(input_ids=ids, labels=ids)
+    assert torch.isfinite(out.loss)
+    out.loss.backward()
+
+
+def test_a4_boundary_deliberation_train_eval_parity_and_bsz_gt1_skip():
+    torch.manual_seed(101)
+    hyb_cfg = make_v3_cfg(
+        trunk_layer_types=build_v3_hybrid_layer_types(8, ratio=3),
+        adaptive_threshold=0.5,
+        adaptive_loop_range=(2, 6),
+        deliberation_max_steps=3,
+    )
+    m_hyb = OrreryForCausalLM(hyb_cfg)
+    randomize_v3_weights(m_hyb, seed=101)
+
+    ids = torch.randint(3, 120, (2, 16))
+    m_hyb.train()
+    with torch.no_grad():
+        logits_hyb_train = m_hyb(input_ids=ids).logits
+    assert m_hyb.model.adaptive_loop.hybrid_adaptive_skip_disabled is True
+    m_hyb.eval()
+    with torch.no_grad():
+        logits_hyb_eval = m_hyb(input_ids=ids).logits
+    assert (logits_hyb_train - logits_hyb_eval).abs().max().item() == pytest.approx(0.0, abs=1e-6)
+
+    gqa_cfg = make_v3_cfg(
+        trunk_layer_types=["gqa"] * 8,
+        adaptive_threshold=0.5,
+        adaptive_loop_range=(2, 6),
+        deliberation_max_steps=3,
+    )
+    m_gqa = OrreryForCausalLM(gqa_cfg)
+    randomize_v3_weights(m_gqa, seed=103)
+    with torch.no_grad():
+        # Bias halt_proj slightly positive so part of the bsz=2 batch halts on step 0 while active tokens continue
+        m_gqa.model.adaptive_loop.halt_proj.bias.fill_(0.25)
+
+    seen_token_counts: list[int] = []
+
+    def _capture_tokens(_mod, inputs):
+        if inputs and isinstance(inputs[0], torch.Tensor):
+            x = inputs[0]
+            seen_token_counts.append(int(x.numel() // gqa_cfg.hidden_size))
+
+    hook = m_gqa.model.trunk[3].register_forward_pre_hook(_capture_tokens)
+    try:
+        m_gqa.train()
+        with torch.no_grad():
+            logits_gqa_train = m_gqa(input_ids=ids).logits
+        seen_train = list(seen_token_counts)
+        seen_token_counts.clear()
+        m_gqa.eval()
+        with torch.no_grad():
+            logits_gqa_eval = m_gqa(input_ids=ids).logits
+        seen_eval = list(seen_token_counts)
+    finally:
+        hook.remove()
+
+    assert (logits_gqa_train - logits_gqa_eval).abs().max().item() == pytest.approx(0.0, abs=1e-6)
+    assert seen_train == seen_eval
+    total_tokens = ids.numel()
+    # After pass 0, either packed active tokens < total_tokens or all tokens halted (< 3 passes)
+    assert (min(seen_eval) < total_tokens) or (len(seen_eval) < 3)
+
+
+def test_a9_mental_compiler_and_line_critic_no_synthetic_labels_and_detach():
+    torch.manual_seed(109)
+    cfg = make_v3_cfg(use_line_critic=True)
+    m = OrreryForCausalLM(cfg)
+    randomize_v3_weights(m, seed=109)
+    assert m.mental_compiler_head.fault_head is None
+    assert m.mental_compiler_head.noop_head is None
+    assert m.mental_compiler_head.detach_trunk is True
+
+    ids = torch.randint(3, 120, (2, 16))
+    labels = ids.clone()
+    out_none = m(input_ids=ids, labels=labels)
+    assert out_none.mental_compiler_loss is None
+    out_none.loss.backward()
+    assert m.mental_compiler_head.fc1.weight.grad is None
+    m.zero_grad(set_to_none=True)
+
+    mc_targets = torch.tensor([1.0, 0.0], dtype=torch.float32)
+    out_mc = m(input_ids=ids, labels=labels, mental_compiler_targets=mc_targets)
+    assert out_mc.mental_compiler_loss is not None
+    out_mc.mental_compiler_loss.backward()
+    fc1_grad = m.mental_compiler_head.fc1.weight.grad
+    assert fc1_grad is not None and fc1_grad.abs().sum().item() > 0.0
+    assert m.model.embed_tokens.weight.grad is None
+
+    cfg_opt = make_v3_cfg(use_line_critic=True, use_line_critic_fault_heads=True)
+    m_opt = OrreryForCausalLM(cfg_opt)
+    randomize_v3_weights(m_opt, seed=110)
+    assert m_opt.mental_compiler_head.fault_head is not None
+    assert m_opt.mental_compiler_head.noop_head is not None
+    h = m_opt.model(input_ids=ids, use_cache=False).last_hidden_state
+    critic_loss = compute_line_critic_loss(m_opt.mental_compiler_head, h, prompt_len=8, passed=0.0, fault_token_pos=3, is_noop=True)
+    critic_loss.backward()
+    assert m_opt.mental_compiler_head.fault_head.weight.grad.abs().sum().item() > 0.0
+    assert m_opt.mental_compiler_head.noop_head.weight.grad.abs().sum().item() > 0.0
+
+
+def test_a10_speculative_mtp_uses_kv_cache_and_verifies_only_draft_tokens():
+    torch.manual_seed(111)
+    cfg = make_v3_cfg(trunk_layer_types=build_v3_hybrid_layer_types(8, ratio=3))
+    m = OrreryForCausalLM(cfg).eval()
+    randomize_v3_weights(m, seed=111)
+    prompt = torch.randint(3, 120, (1, 10))
+
+    backbone_calls: list[tuple[int, bool, bool]] = []
+    verify_calls: list[tuple[int, bool, bool]] = []
+    orig_model_forward = m.model.forward
+    orig_forward = m.forward
+
+    def _spy_model_forward(*args, **kwargs):
+        inp = kwargs.get("input_ids", args[0] if args else None)
+        backbone_calls.append(
+            (
+                int(inp.shape[1]),
+                bool(kwargs.get("use_cache", False)),
+                kwargs.get("past_key_values") is not None,
+            )
+        )
+        return orig_model_forward(*args, **kwargs)
+
+    def _spy_forward(*args, **kwargs):
+        inp = kwargs.get("input_ids", args[0] if args else None)
+        verify_calls.append(
+            (
+                int(inp.shape[1]),
+                bool(kwargs.get("use_cache", False)),
+                kwargs.get("past_key_values") is not None,
+            )
+        )
+        return orig_forward(*args, **kwargs)
+
+    try:
+        with torch.no_grad():
+            ref_logits = orig_forward(input_ids=prompt, use_cache=False).logits
+            ref_tok1 = int(torch.argmax(ref_logits[:, -1, :], dim=-1).item())
+            m.model.forward = _spy_model_forward  # type: ignore[method-assign]
+            m.forward = _spy_forward  # type: ignore[method-assign]
+            mtp_out, _ = speculative_mtp_step(m, prompt)
+    finally:
+        m.model.forward = orig_model_forward  # type: ignore[method-assign]
+        m.forward = orig_forward  # type: ignore[method-assign]
+
+    assert backbone_calls[0] == (10, True, False)
+    assert verify_calls == [(2, True, True)]
+    assert mtp_out.shape[1] in (11, 12)
+    assert int(mtp_out[0, 10].item()) == ref_tok1

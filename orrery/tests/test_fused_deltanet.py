@@ -1,11 +1,16 @@
 """Tests for Orrery-Zero fused chunkwise-WY GatedDeltaNet kernels and modeling integration."""
 from __future__ import annotations
 
+import gc
+import inspect
 import json
+import logging
+import math
 import os
 from pathlib import Path
 import subprocess
 import sys
+import types
 
 import pytest
 import torch
@@ -33,6 +38,19 @@ from orrery.v3_core import build_v3_hybrid_layer_types  # noqa: E402
 
 CUDA = torch.cuda.is_available()
 needs_cuda = pytest.mark.skipif(not CUDA, reason="CUDA required")
+
+
+@pytest.fixture(autouse=True)
+def _disable_tf32_for_strict_fp32_parity():
+    prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
+    prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
+        torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
 
 
 def _make_hybrid_cfg(**overrides) -> OrreryConfig:
@@ -145,8 +163,10 @@ def test_fused_kernel_parity_and_all_6_grads(
         assert fused_deltanet_backend(device) == "torch_fallback"
 
     B, H = 2, 3
+    seed_base = chunk_size * 100 + head_dim + seq_len + (10000 if correlated else 0)
+    torch.manual_seed(seed_base)
     q, k, v, la, beta, s0 = _make_gdn_inputs(
-        B, H, seq_len, head_dim, device, correlated=correlated, with_initial_state=True, seed=chunk_size * 100 + head_dim + seq_len
+        B, H, seq_len, head_dim, device, correlated=correlated, with_initial_state=True, seed=seed_base
     )
     g_out = torch.randn_like(q)
     g_sf = torch.randn_like(s0)
@@ -171,7 +191,7 @@ def test_fused_kernel_parity_and_all_6_grads(
     assert sf_f is not None
     ((out_f * g_out).sum() + (sf_f * g_sf).sum()).backward()
 
-    tol = 5e-4
+    tol = 5e-5
     for name, got, ref_r, ref_c in [
         ("out", out_f, out_rec, out_cp),
         ("final_state", sf_f, sf_rec, sf_cp),
@@ -185,8 +205,12 @@ def test_fused_kernel_parity_and_all_6_grads(
         assert got is not None and torch.isfinite(got).all(), f"Non-finite/None {name}"
         diff_r = float((got - ref_r).abs().max().item())
         diff_c = float((got - ref_c).abs().max().item())
-        assert diff_r < tol, f"{device.type} C={chunk_size} D={head_dim} T={seq_len} corr={correlated} {name} vs recurrent: {diff_r}"
-        assert diff_c < tol, f"{device.type} C={chunk_size} D={head_dim} T={seq_len} corr={correlated} {name} vs chunkwise: {diff_c}"
+        assert torch.allclose(got, ref_r, atol=tol, rtol=tol), (
+            f"{device.type} C={chunk_size} D={head_dim} T={seq_len} corr={correlated} {name} vs recurrent: {diff_r}"
+        )
+        assert torch.allclose(got, ref_c, atol=tol, rtol=tol), (
+            f"{device.type} C={chunk_size} D={head_dim} T={seq_len} corr={correlated} {name} vs chunkwise: {diff_c}"
+        )
 
     # Verify output_final_state=False returns None and still backprops all 6 grads
     qf2, kf2, vf2, laf2, bf2, s0f2 = _clone_grad_inputs(q, k, v, la, beta, s0)
@@ -205,6 +229,7 @@ def test_fused_kernel_parity_and_all_6_grads(
 def test_cuda_head_dim_128_and_zero_initial_state_parity(chunk_size: int):
     """Verify D=128 with initial_state=None matches _step_recurrent in FP32 on CUDA."""
     dev = torch.device("cuda")
+    torch.manual_seed(77 + chunk_size)
     q, k, v, la, beta, _ = _make_gdn_inputs(2, 2, 77, 128, dev, correlated=True, with_initial_state=False, seed=77)
     g_out = torch.randn_like(q)
     g_sf = torch.randn(2, 2, 128, 128, device=dev, dtype=torch.float32)
@@ -230,7 +255,7 @@ def test_cuda_head_dim_128_and_zero_initial_state_parity(chunk_size: int):
         ("db", bf.grad, br.grad),
     ]:
         diff = float((got - ref).abs().max().item())
-        assert diff < 5e-4, f"D=128 C={chunk_size} {name} diff={diff}"
+        assert torch.allclose(got, ref, atol=5e-5, rtol=5e-5), f"D=128 C={chunk_size} {name} diff={diff}"
 
 
 def test_input_validation_and_empty_sequences():
@@ -300,7 +325,7 @@ def test_layer_dispatch_masks_decay_modes_and_grads_cuda(decay_mode: str, use_ma
 
 @needs_cuda
 def test_backend_selection_and_single_token_decode_routing(monkeypatch):
-    """Verify auto -> orrery_fused for seq>1, _FLA_RECURRENT_GDN for seq=1, eager -> native."""
+    """Verify auto -> fla (or orrery_fused if fla absent), explicit orrery_fused, seq=1 -> _FLA_RECURRENT_GDN, eager -> native."""
     cfg = _make_hybrid_cfg(deltanet_chunk_size=16, deltanet_head_dim=16)
     model = OrreryForCausalLM(cfg).cuda().eval()
 
@@ -326,6 +351,16 @@ def test_backend_selection_and_single_token_decode_routing(monkeypatch):
 
     monkeypatch.setattr(fused_mod, "fused_chunkwise_gated_deltanet", _spy_fused)
 
+    fla_chunk_calls = []
+    if modeling._FLA_CHUNK_GDN is not None:
+        real_fla_chunk = modeling._FLA_CHUNK_GDN
+
+        def _spy_fla_chunk(*args, **kwargs):
+            fla_chunk_calls.append(tuple(args[0].shape))
+            return real_fla_chunk(*args, **kwargs)
+
+        monkeypatch.setattr(modeling, "_FLA_CHUNK_GDN", _spy_fla_chunk)
+
     rec_calls = []
     if modeling._FLA_RECURRENT_GDN is not None:
         real_rec = modeling._FLA_RECURRENT_GDN
@@ -340,18 +375,51 @@ def test_backend_selection_and_single_token_decode_routing(monkeypatch):
     x_pre = torch.randn(2, 25, cfg.hidden_size, device="cuda")
     x_tok = torch.randn(2, 1, cfg.hidden_size, device="cuda")
     cache = OrreryCache()
+    # FP32 auto preserves exact IEEE FP32 precision via orrery_fused (avoids fla TF32 drift)
     with torch.no_grad():
         _ = layer(x_pre, cache=cache, slot_idx=0, use_cache=True)
         _ = layer(x_tok, cache=cache, slot_idx=0, use_cache=True)
     assert fused_calls == [(2, 4, 25, 16)]
+    assert fla_chunk_calls == []
     if modeling._FLA_RECURRENT_GDN is not None:
         assert rec_calls == [(2, 1, 4, 16)]
 
+    # BF16 auto routes to K1-winner fla on CUDA (falling back to orrery_fused if fla absent)
     fused_calls.clear()
+    fla_chunk_calls.clear()
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        _ = layer(x_pre)
+    if modeling._FLA_CHUNK_GDN is not None and not fused_mod._is_hip_runtime():
+        assert fla_chunk_calls == [(2, 25, 4, 16)]
+        assert fused_calls == []
+    else:
+        assert fused_calls == [(2, 4, 25, 16)]
+
+    # Explicit orrery_fused always dispatches to first-party fused_chunkwise_gated_deltanet even in BF16
+    fused_calls.clear()
+    fla_chunk_calls.clear()
+    set_deltanet_backend(model, "orrery_fused")
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        _ = layer(x_pre)
+    assert fused_calls == [(2, 4, 25, 16)]
+    assert fla_chunk_calls == []
+
+    # Without fla available on CUDA, BF16 auto falls back to orrery_fused
+    if modeling._FLA_CHUNK_GDN is not None:
+        fused_calls.clear()
+        monkeypatch.setattr(modeling, "_FLA_CHUNK_GDN", None)
+        set_deltanet_backend(model, "auto")
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            _ = layer(x_pre)
+        assert fused_calls == [(2, 4, 25, 16)]
+
+    fused_calls.clear()
+    fla_chunk_calls.clear()
     set_deltanet_backend(model, "eager")
     with torch.no_grad():
         _ = layer(x_pre)
     assert fused_calls == []
+    assert fla_chunk_calls == []
 
 
 @pytest.mark.parametrize("device", _devices_to_test(), ids=lambda d: d.type)
@@ -410,14 +478,15 @@ def test_boundary_deliberation_and_gradient_checkpointing_parity(device: torch.d
     p_e = dict(m_eager.named_parameters())
     for name, p in m_fused.named_parameters():
         if p.grad is not None and p_e[name].grad is not None:
-            diff = float((p.grad - p_e[name].grad).abs().max().item())
+            pg = p.grad.coalesce().to_dense() if p.grad.is_sparse else p.grad
+            eg = p_e[name].grad.coalesce().to_dense() if p_e[name].grad.is_sparse else p_e[name].grad
+            diff = float((pg - eg).abs().max().item())
             assert diff < 2e-3, f"{device.type} grad mismatch on {name}: {diff}"
 
     if device.type == "cuda":
-        # Also verify torch.compile + BF16 autocast forward/backward on a hybrid block
-        # (ROCm Windows lacks Triton and torch 2.9.1 AOTAutograd hits a transpose view issue
-        # across graph breaks, so use "eager" when _HAS_TRITON is False).
-        compile_backend = "inductor" if fused_mod._HAS_TRITON else "eager"
+        # Verify torch.compile + BF16 autocast forward/backward on a hybrid block:
+        # inductor on CUDA/Triton, aot_eager on ROCm/HIP via custom_op + register_fake.
+        compile_backend = "inductor" if fused_mod._HAS_TRITON else "aot_eager"
         m_comp = OrreryForCausalLM(_make_hybrid_cfg(num_trunk_layers=4, deltanet_chunk_size=16)).cuda().train()
         set_deltanet_backend(m_comp, "orrery_fused")
         for i in range(len(m_comp.model.trunk)):
@@ -521,3 +590,386 @@ def test_windows_msvc_sanitization_survives_polluted_cc(monkeypatch):
     q, k, v, la, beta, s0 = _make_gdn_inputs(1, 2, 32, 16, torch.device("cuda"), seed=55)
     out, sf = fused_chunkwise_gated_deltanet(q, k, v, la, beta, initial_state=s0, chunk_size=16, output_final_state=True)
     assert torch.isfinite(out).all() and torch.isfinite(sf).all()
+
+
+def test_k2_explicit_orrery_fused_raises_without_triton_and_logs_auto_once(monkeypatch, caplog):
+    """K2: Explicit orrery_fused raises RuntimeError with _TRITON_IMPORT_ERROR; auto logs once per run."""
+    monkeypatch.setattr(fused_mod, "_HAS_TRITON", False)
+    monkeypatch.setattr(fused_mod, "_TRITON_IMPORT_ERROR", "ImportError: simulated triton unavailable")
+    monkeypatch.setattr(fused_mod, "_is_hip_runtime", lambda: False)
+    assert fused_deltanet_backend("cuda") == "torch_fallback"
+    with pytest.raises(RuntimeError, match="simulated triton unavailable"):
+        fused_mod.require_accelerated_backend("cuda")
+
+    if CUDA:
+        cfg = _make_hybrid_cfg(num_trunk_layers=1, trunk_layer_types=["deltanet"], deltanet_chunk_size=16, deltanet_head_dim=16)
+        layer = GatedDeltaNetAttention(cfg).cuda()
+        layer.deltanet_backend = "orrery_fused"
+        x = torch.randn(1, 24, cfg.hidden_size, device="cuda")
+        with pytest.raises(RuntimeError, match="simulated triton unavailable"):
+            _ = layer(x)
+
+    modeling._LOGGED_AUTO_BACKENDS.clear()
+    with caplog.at_level(logging.INFO, logger="orrery.modeling_orrery"):
+        cfg_cpu = _make_hybrid_cfg(num_trunk_layers=1, trunk_layer_types=["deltanet"], deltanet_chunk_size=16, deltanet_head_dim=16)
+        layer_cpu = GatedDeltaNetAttention(cfg_cpu).eval()
+        assert layer_cpu._fused_deltanet_mod is not None
+        x_cpu = torch.randn(1, 20, cfg_cpu.hidden_size)
+        with torch.no_grad():
+            _ = layer_cpu(x_cpu)
+            _ = layer_cpu(x_cpu)
+    auto_msgs = [r.message for r in caplog.records if "resolved to" in r.message]
+    assert len(auto_msgs) == 1
+
+
+def test_k3_int64_index_guard_and_kernel_sources():
+    """K3: Host offset guard detects >2^31 boundary and all 6 Triton kernels widen indices to tl.int64."""
+    small = fused_mod.compute_state_index_stats(1, 12, 16, 64, 64)
+    assert small["exceeds_int32"] is False and small["index_dtype"] == "int64"
+    large = fused_mod.compute_state_index_stats(1, 16, 32768, 64, 64)
+    assert large["max_s_all_elems"] == 2**31
+    assert large["exceeds_int32"] is True and large["index_dtype"] == "int64"
+
+    if fused_mod._HAS_TRITON:
+        for k_name in (
+            "_precompute_vec_kernel",
+            "_precompute_m_qk_kernel",
+            "_wy_solve_fwd_kernel",
+            "_wy_solve_bwd_kernel",
+            "_inter_chunk_scan_fwd_kernel",
+            "_inter_chunk_scan_bwd_kernel",
+        ):
+            src = inspect.getsource(getattr(fused_mod, k_name).fn)
+            assert "tl.int64" in src, f"{k_name} missing tl.int64 widening"
+
+
+@needs_cuda
+def test_k3_cuda_state_offset_over_2e31_no_wraparound():
+    """K3: Real RTX 5070 Ti CUDA test with S_all > 2^31 float32 elems (>8.00 GiB) matches PyTorch ref cleanly."""
+    gc.collect()
+    torch.cuda.empty_cache()
+    free_bytes, _ = torch.cuda.mem_get_info()
+    # Need ~12.4 GiB: S_all=8.008 GiB + W/U0/K_end/U_all = 4 * 1.001 GiB + workspace
+    if free_bytes < 13 * (1024**3):
+        pytest.skip(f"Need >=13 GiB free VRAM for >2^31 state test, have {free_bytes / (1024**3):.2f} GiB")
+
+    # BH * N * D * D = 65600 * 2 * 128 * 128 = 2,149,580,800 > 2^31 (2,147,483,648)
+    BH, N, C, D = 65600, 2, 16, 128
+    assert BH * N * D * D > (1 << 31)
+    dev = torch.device("cuda")
+    S_all = U_all = W = U0 = K_end = S0 = S_final = gamma_end = None
+    try:
+        W = torch.randn((BH, N, C, D), device=dev, dtype=torch.float32) * 0.05
+        U0 = torch.randn((BH, N, C, D), device=dev, dtype=torch.float32) * 0.2
+        K_end = torch.randn((BH, N, C, D), device=dev, dtype=torch.float32) * 0.05
+        gamma_end = torch.full((BH, N), 0.9, device=dev, dtype=torch.float32)
+        S0 = torch.randn((BH, D, D), device=dev, dtype=torch.float32) * 0.05
+
+        if fused_mod._HAS_TRITON:
+            S_all = torch.empty((BH, N, D, D), device=dev, dtype=torch.float32)
+            U_all = torch.empty((BH, N, C, D), device=dev, dtype=torch.float32)
+            S_final = torch.empty((BH, D, D), device=dev, dtype=torch.float32)
+            BV, num_v_tiles, num_warps, num_stages = fused_mod._triton_scan_launch_params(C, D)
+            fused_mod._inter_chunk_scan_fwd_kernel[(BH, num_v_tiles)](
+                W, U0, K_end, gamma_end, S0, S_all, U_all, S_final,
+                N=N, C=C, D=D, BV=BV, num_warps=num_warps, num_stages=num_stages,
+            )
+            torch.cuda.synchronize()
+        elif fused_mod._is_hip_runtime():
+            hip_mod = fused_mod._load_hip_backend(optional=False)
+            S_all, U_all, S_final = hip_mod.inter_chunk_scan_fwd_hip(W, U0, K_end, gamma_end, S0)
+            torch.cuda.synchronize()
+        else:
+            pytest.skip("Requires Triton or HIP kernel backend for >2^31 state offset test")
+
+        # Compare high-index tail chunks strictly past element offset 2^31 against PyTorch reference
+        tail = slice(BH - 4, BH)
+        assert (BH - 4) * N * D * D > (1 << 31)
+        s_ref, u_ref, sf_ref = fused_mod._inter_chunk_scan_fwd_torch(
+            W[tail], U0[tail], K_end[tail], gamma_end[tail], S0[tail]
+        )
+        s_diff = float((S_all[tail] - s_ref).abs().max().item())
+        u_diff = float((U_all[tail] - u_ref).abs().max().item())
+        sf_diff = float((S_final[tail] - sf_ref).abs().max().item())
+        assert max(s_diff, u_diff, sf_diff) < 1e-4, f">2^31 offset mismatch: S={s_diff}, U={u_diff}, Sf={sf_diff}"
+    finally:
+        del S_all, U_all, W, U0, K_end, S0, S_final, gamma_end
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+@needs_cuda
+@pytest.mark.parametrize("seq_len", [4096, 16384])
+def test_k4_bf16_long_context_no_drift_vs_fp64(seq_len: int):
+    """K4: BF16 fused kernel keeps kk in FP32 so mean relative error vs FP64 is <=1e-2 and flat with T."""
+    dev = torch.device("cuda")
+    g = torch.Generator(device="cpu").manual_seed(404 + seq_len)
+    B, H, D, C = 1, 2, 64, 64
+    base_k = F.normalize(torch.randn(B, H, 1, D, generator=g), p=2, dim=-1)
+    k32 = F.normalize(base_k + 0.08 * torch.randn(B, H, seq_len, D, generator=g), p=2, dim=-1).to(dev)
+    q32 = F.normalize(torch.randn(B, H, seq_len, D, generator=g), p=2, dim=-1).to(dev)
+    v32 = torch.randn(B, H, seq_len, D, generator=g).to(dev)
+    la32 = torch.full((B, H, seq_len), -0.0005 if seq_len >= 16384 else -0.001, device=dev, dtype=torch.float32)
+    beta32 = (0.1 + 1.8 * torch.rand(B, H, seq_len, generator=g)).to(device=dev, dtype=torch.float32)
+
+    with torch.no_grad():
+        out_bf16, sf_bf16 = fused_chunkwise_gated_deltanet(
+            q32.bfloat16(), k32.bfloat16(), v32.bfloat16(), la32, beta32, chunk_size=C, output_final_state=True
+        )
+        # Exact FP64 recurrence
+        S = torch.zeros(B, H, D, D, device=dev, dtype=torch.float64)
+        qf, kf, vf = q32.bfloat16().double(), k32.bfloat16().double(), v32.bfloat16().double()
+        af, bf = torch.exp(la32.double()), beta32.double()
+        outs = []
+        for t in range(seq_len):
+            S_d = af[:, :, t, None, None] * S
+            pred = torch.einsum("bhdk,bhd->bhk", S_d, kf[:, :, t, :])
+            u_t = bf[:, :, t, None] * (vf[:, :, t, :] - pred)
+            S = S_d + torch.einsum("bhd,bhk->bhdk", kf[:, :, t, :], u_t)
+            outs.append(torch.einsum("bhdk,bhd->bhk", S, qf[:, :, t, :]))
+        out_64 = torch.stack(outs, dim=2)
+    diff = (out_bf16.double() - out_64).abs()
+    mean_rel = float((diff.mean() / out_64.abs().mean().clamp(min=1e-6)).item())
+    sf_rel = float(((sf_bf16.double() - S).abs().mean() / S.abs().mean().clamp(min=1e-6)).item())
+    assert torch.isfinite(diff).all()
+    assert mean_rel <= 1e-2, f"T={seq_len} BF16 mean_rel={mean_rel}"
+    assert sf_rel <= 1e-2, f"T={seq_len} BF16 sf_rel={sf_rel}"
+
+
+@needs_cuda
+@pytest.mark.parametrize("seq_len", [1000, 4097])
+def test_k5_long_non_multiple_strict_5e5_parity_cuda(seq_len: int):
+    """K5: Strict <=5e-5 FP32 parity across all 6 grads at non-multiple T in {1000, 4097}."""
+    dev = torch.device("cuda")
+    q, k, v, la, beta, s0 = _make_gdn_inputs(1, 2, seq_len, 32, dev, correlated=True, with_initial_state=True, seed=seq_len)
+    gen = torch.Generator(device=dev).manual_seed(seq_len + 17)
+    g_out = torch.randn(q.shape, generator=gen, device=dev, dtype=q.dtype)
+    g_sf = torch.randn(s0.shape, generator=gen, device=dev, dtype=s0.dtype)
+    ref_layer = _reference_layer_for(32, 64, dev)
+
+    qr, kr, vr, lar, br, s0r = _clone_grad_inputs(q, k, v, la, beta, s0)
+    out_r, sf_r = ref_layer._step_recurrent(qr, kr, vr, torch.exp(lar), br, s0r)
+    ((out_r * g_out).sum() + (sf_r * g_sf).sum()).backward()
+
+    qf, kf, vf, laf, bf, s0f = _clone_grad_inputs(q, k, v, la, beta, s0)
+    out_f, sf_f = fused_chunkwise_gated_deltanet(qf, kf, vf, laf, bf, initial_state=s0f, chunk_size=64, output_final_state=True)
+    ((out_f * g_out).sum() + (sf_f * g_sf).sum()).backward()
+
+    for name, got, ref in [
+        ("out", out_f, out_r),
+        ("sf", sf_f, sf_r),
+        ("dq", qf.grad, qr.grad),
+        ("dk", kf.grad, kr.grad),
+        ("dv", vf.grad, vr.grad),
+        ("dla", laf.grad, lar.grad),
+        ("db", bf.grad, br.grad),
+        ("ds0", s0f.grad, s0r.grad),
+    ]:
+        diff = float((got - ref).abs().max().item())
+        assert torch.allclose(got, ref, atol=5e-5, rtol=5e-5), f"T={seq_len} {name} diff={diff}"
+
+
+def test_k5_cpu_triton_interpret_exercises_all_6_kernels():
+    """K5: Run all 6 Triton kernels on CPU with TRITON_INTERPRET=1 and check <5e-5 parity across all 6 grads."""
+    if not fused_mod._HAS_TRITON:
+        pytest.skip("Triton required for TRITON_INTERPRET=1 CPU parity test")
+    probe = f"""
+import os, sys
+os.environ['CUDA_VISIBLE_DEVICES'] = '-1'
+os.environ['TRITON_INTERPRET'] = '1'
+sys.path.insert(0, r'{ROOT}')
+import torch, torch.nn.functional as F
+import orrery.fused_deltanet as fd
+from orrery.configuration_orrery import OrreryConfig
+from orrery.modeling_orrery import GatedDeltaNetAttention
+
+assert not torch.cuda.is_available()
+assert fd._HAS_TRITON
+fd.fused_deltanet_backend = lambda _d=None: 'triton'
+
+B, H, T, C, D = 1, 2, 77, 32, 16
+g = torch.Generator().manual_seed(505)
+q = F.normalize(torch.randn(B, H, T, D, generator=g), p=2, dim=-1)
+k = F.normalize(torch.randn(B, H, 1, D, generator=g) + 0.08 * torch.randn(B, H, T, D, generator=g), p=2, dim=-1)
+v = torch.randn(B, H, T, D, generator=g)
+la = -F.softplus(torch.randn(B, H, T, generator=g))
+beta = torch.rand(B, H, T, generator=g) * 1.9
+s0 = torch.randn(B, H, D, D, generator=g) * 0.1
+g_out = torch.randn_like(q)
+g_sf = torch.randn_like(s0)
+
+cfg = OrreryConfig(vocab_size=128, hidden_size=32, intermediate_size=64, num_trunk_layers=1,
+    num_attention_heads=2, num_key_value_heads=1, head_dim=16, deltanet_heads=2,
+    deltanet_head_dim=16, deltanet_chunk_size=C, trunk_layer_types=['deltanet'], use_engram=False, num_experts=1)
+ref_layer = GatedDeltaNetAttention(cfg)
+qr, kr, vr, lar, br, s0r = [x.detach().clone().requires_grad_(True) for x in (q, k, v, la, beta, s0)]
+out_r, sf_r = ref_layer._step_recurrent(qr, kr, vr, torch.exp(lar), br, s0r)
+((out_r * g_out).sum() + (sf_r * g_sf).sum()).backward()
+
+qf, kf, vf, laf, bf, s0f = [x.detach().clone().requires_grad_(True) for x in (q, k, v, la, beta, s0)]
+out_f, sf_f = fd.fused_chunkwise_gated_deltanet(qf, kf, vf, laf, bf, initial_state=s0f, chunk_size=C, output_final_state=True)
+((out_f * g_out).sum() + (sf_f * g_sf).sum()).backward()
+
+diffs = {{n: float((a - b).abs().max()) for n, a, b in [
+    ('out', out_f, out_r), ('sf', sf_f, sf_r), ('dq', qf.grad, qr.grad), ('dk', kf.grad, kr.grad),
+    ('dv', vf.grad, vr.grad), ('dla', laf.grad, lar.grad), ('db', bf.grad, br.grad), ('ds0', s0f.grad, s0r.grad),
+]}}
+print('INTERP_DIFFS:', diffs)
+assert max(diffs.values()) < 5e-5, diffs
+"""
+    env = dict(os.environ)
+    env["CUDA_VISIBLE_DEVICES"] = "-1"
+    env["TRITON_INTERPRET"] = "1"
+    proc = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, check=True)
+    assert "INTERP_DIFFS:" in proc.stdout
+
+
+@needs_cuda
+def test_k6_dynamo_explain_zero_graph_breaks_and_compile_parity():
+    """K6: Hybrid OrreryBlock on CUDA achieves graph_break_count==0 and compile fwd/bwd parity."""
+    cfg = _make_hybrid_cfg(num_trunk_layers=2, trunk_layer_types=["deltanet", "gqa"], deltanet_chunk_size=16, deltanet_head_dim=32, hidden_size=64, intermediate_size=128, deltanet_heads=2, num_attention_heads=2, num_key_value_heads=1, head_dim=32)
+    m = OrreryForCausalLM(cfg).cuda().train()
+    set_deltanet_backend(m, "orrery_fused")
+    blk = m.model.trunk[0]
+    assert isinstance(blk.mixer._fused_deltanet_mod, types.ModuleType)
+
+    x = torch.randn(2, 32, cfg.hidden_size, device="cuda", dtype=torch.float32, requires_grad=True)
+    cos = torch.ones(1, 32, 32, device="cuda", dtype=torch.float32)
+    sin = torch.zeros(1, 32, 32, device="cuda", dtype=torch.float32)
+    exp = torch._dynamo.explain(blk)(x, cos, sin)
+    assert exp.graph_break_count == 0, f"Expected 0 graph breaks, got {exp.graph_break_count}: {exp.break_reasons}"
+
+    compile_backend = "inductor" if fused_mod._HAS_TRITON else "aot_eager"
+    blk_opt = torch.compile(blk, backend=compile_backend)
+    x_e = x.detach().clone().requires_grad_(True)
+    x_c = x.detach().clone().requires_grad_(True)
+    y_e, _ = blk(x_e, cos, sin)
+    y_c, _ = blk_opt(x_c, cos, sin)
+    assert float((y_e.detach() - y_c.detach()).abs().max()) < 5e-5
+    y_e.square().sum().backward()
+    e_grads = {n: p.grad.detach().clone() for n, p in blk.named_parameters() if p.grad is not None}
+    blk.zero_grad(set_to_none=True)
+    y_c.square().sum().backward()
+    c_grads = {n: p.grad.detach().clone() for n, p in blk.named_parameters() if p.grad is not None}
+    assert float((x_e.grad - x_c.grad).abs().max()) < 1e-4
+    for n, eg in e_grads.items():
+        assert float((eg - c_grads[n]).abs().max()) < 1e-4, f"Compiled grad mismatch on {n}"
+
+
+@pytest.mark.parametrize("device", _devices_to_test(), ids=lambda d: d.type)
+def test_k7_extreme_negative_log_alpha_inf_finite_and_accurate(device: torch.device):
+    """K7: log_alpha=-inf at interior position remains finite and matches FP32/FP64 reset recurrence."""
+    torch.manual_seed(707)
+    B, H, T, C, D = 1, 2, 24, 16, 16
+    q = F.normalize(torch.randn(B, H, T, D, device=device), p=2, dim=-1)
+    k = F.normalize(torch.randn(B, H, T, D, device=device), p=2, dim=-1)
+    v = torch.randn(B, H, T, D, device=device)
+    la = -0.1 * torch.ones(B, H, T, device=device, dtype=torch.float32)
+    la[:, :, 5] = float("-inf")
+    la[:, :, 11] = -60.0
+    beta = torch.full((B, H, T), 0.7, device=device, dtype=torch.float32)
+    s0 = torch.randn(B, H, D, D, device=device, dtype=torch.float32) * 0.2
+
+    qf, kf, vf, laf, bf, s0f = _clone_grad_inputs(q, k, v, la, beta, s0)
+    out_f, sf_f = fused_chunkwise_gated_deltanet(qf, kf, vf, laf, bf, initial_state=s0f, chunk_size=C, output_final_state=True)
+    loss_f = out_f.square().sum() + sf_f.square().sum()
+    loss_f.backward()
+    for t in (out_f, sf_f, qf.grad, kf.grad, vf.grad, laf.grad, bf.grad, s0f.grad):
+        assert t is not None and torch.isfinite(t).all()
+
+    ref_layer = _reference_layer_for(D, C, device)
+    qr, kr, vr, lar, br, s0r = _clone_grad_inputs(q, k, v, la, beta, s0)
+    out_r, sf_r = ref_layer._step_recurrent(qr, kr, vr, torch.exp(lar.clamp(min=-1.0e4, max=0.0)), br, s0r)
+    (out_r.square().sum() + sf_r.square().sum()).backward()
+    assert float((out_f[:, :, :5] - out_r[:, :, :5]).abs().max().item()) < 5e-5
+    assert float((out_f - out_r).abs().max().item()) < 3e-3
+    assert float((sf_f - sf_r).abs().max().item()) < 3e-3
+
+
+@needs_cuda
+def test_a11_teacher_forced_4k_vs_step_decode_parity_cuda():
+    """A11: Teacher-forced chunkwise prefill at T=4096 matches step-by-step cached decode logits."""
+    torch.manual_seed(1111)
+    dev = torch.device("cuda")
+    cfg = _make_hybrid_cfg(
+        vocab_size=256,
+        hidden_size=128,
+        intermediate_size=256,
+        num_trunk_layers=4,
+        trunk_layer_types=build_v3_hybrid_layer_types(4, ratio=3),
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        deltanet_heads=4,
+        deltanet_head_dim=32,
+        deltanet_chunk_size=64,
+        max_position_embeddings=4096,
+    )
+    model = OrreryForCausalLM(cfg).to(dev).eval()
+    set_deltanet_backend(model, "orrery_fused")
+    ids = torch.randint(3, 250, (1, 4096), device=dev)
+    with torch.no_grad():
+        full_tail = model(input_ids=ids, use_cache=False, logits_to_keep=16).logits
+        pre = model(input_ids=ids[:, :4080], use_cache=True, logits_to_keep=1)
+        cache = pre.past_key_values
+        dec_parts = []
+        for t in range(4080, 4096):
+            st = model(input_ids=ids[:, t : t + 1], past_key_values=cache, use_cache=True, logits_to_keep=1)
+            cache = st.past_key_values
+            dec_parts.append(st.logits)
+        dec_tail = torch.cat(dec_parts, dim=1)
+    diff = float((full_tail - dec_tail).abs().max().item())
+    assert diff < 1e-3, f"T=4096 teacher-forced vs step-decode max diff={diff}"
+
+
+def test_k6_hip_custom_ops_registered_and_aot_eager_ready():
+    """K6/P5: All 4 HIP ops are registered as torch.library.custom_op with fake kernels and compile via aot_eager."""
+    import orrery.fused_deltanet_hip as hip_mod
+
+    assert hip_mod._HAS_CUSTOM_OP is True
+    for op_name in (
+        "wy_solve_fwd_hip",
+        "wy_solve_bwd_hip",
+        "inter_chunk_scan_fwd_hip",
+        "inter_chunk_scan_bwd_hip",
+    ):
+        assert hasattr(torch.ops.orrery, op_name), f"Missing torch.ops.orrery.{op_name}"
+
+    if CUDA and fused_mod._is_hip_runtime():
+        dev = torch.device("cuda")
+        torch.manual_seed(606)
+        cfg = _make_hybrid_cfg(
+            num_trunk_layers=2,
+            trunk_layer_types=["deltanet", "gqa"],
+            deltanet_chunk_size=16,
+            deltanet_head_dim=32,
+            hidden_size=64,
+            intermediate_size=128,
+            deltanet_heads=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=32,
+        )
+        m = OrreryForCausalLM(cfg).to(dev).train()
+        set_deltanet_backend(m, "orrery_fused")
+        blk = m.model.trunk[0]
+        x = torch.randn(2, 32, cfg.hidden_size, device=dev, dtype=torch.float32, requires_grad=True)
+        cos = torch.ones(1, 32, 32, device=dev, dtype=torch.float32)
+        sin = torch.zeros(1, 32, 32, device=dev, dtype=torch.float32)
+        exp = torch._dynamo.explain(blk)(x, cos, sin)
+        assert exp.graph_break_count == 0, exp.break_reasons
+
+        blk_aot = torch.compile(blk, backend="aot_eager")
+        x_e = x.detach().clone().requires_grad_(True)
+        x_c = x.detach().clone().requires_grad_(True)
+        y_e, _ = blk(x_e, cos, sin)
+        y_c, _ = blk_aot(x_c, cos, sin)
+        assert float((y_e.detach() - y_c.detach()).abs().max()) < 5e-5
+        y_e.square().sum().backward()
+        e_grads = {n: p.grad.detach().clone() for n, p in blk.named_parameters() if p.grad is not None}
+        blk.zero_grad(set_to_none=True)
+        y_c.square().sum().backward()
+        c_grads = {n: p.grad.detach().clone() for n, p in blk.named_parameters() if p.grad is not None}
+        assert float((x_e.grad - x_c.grad).abs().max()) < 1e-4
+        for n, eg in e_grads.items():
+            assert float((eg - c_grads[n]).abs().max()) < 1e-4, f"HIP aot_eager grad mismatch on {n}"

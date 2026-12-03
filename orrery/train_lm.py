@@ -49,7 +49,9 @@ import platform
 import re
 import random
 import shutil
+import signal
 import sys
+import threading
 import time
 import types
 from datetime import datetime, timezone
@@ -57,6 +59,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
 import torch
+import torch.distributed as dist
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, processors, trainers
 from transformers import PreTrainedTokenizerFast
 
@@ -98,7 +101,13 @@ from orrery.data_pipeline import (  # noqa: E402
     row_group_stride_order,
     verify_manifest,
 )
-from orrery.modeling_orrery import ATTENTION_BACKENDS, OrreryForCausalLM, set_attention_backend  # noqa: E402
+from orrery.modeling_orrery import (  # noqa: E402
+    ATTENTION_BACKENDS,
+    DELTANET_BACKENDS,
+    OrreryForCausalLM,
+    set_attention_backend,
+    set_deltanet_backend,
+)
 from orrery.release_hygiene import scrub_release_files  # noqa: E402
 from orrery.muon import (  # noqa: E402
     HybridMuonAdamW,
@@ -533,6 +542,94 @@ PRESETS = {
         max_position_embeddings=2048,
     ),
 }
+
+_ZERO_CORE_COMMON: dict[str, Any] = dict(
+    num_prelude_layers=0,
+    num_coda_layers=0,
+    num_recursions=1,
+    max_recursions=1,
+    prelude_layer_types=[],
+    coda_layer_types=[],
+    use_loop_cond=False,
+    loop_lora_rank=0,
+    use_prelude_injection=False,
+    use_mor_gating=False,
+    use_engram=False,
+    num_experts=1,
+    logit_softcap=0.0,
+    use_chunked_ce=True,
+    use_value_residual=False,
+    use_pkm_memory=False,
+    use_adaptive_loop=False,
+    use_boundary_deliberation=False,
+    use_delta_head=False,
+    use_span_delta=False,
+    use_mental_compiler=False,
+    use_line_critic=False,
+    use_key_ridge_vault=False,
+    mtp_steps=0,
+    deltanet_decay_mode="mamba2",
+    deltanet_chunk_size=64,
+    tie_word_embeddings=True,
+)
+
+# Clean minimal Orrery-Zero core presets (zero add-on pillars, GGUF-compatible for pure GQA).
+PRESETS.update(
+    {
+        # 39.33M tied dense-GQA core (8L d=512 i=1408 8h/2kv; ~56M untied equiv; free-credit smoke target)
+        "zero-core-smoke-60m": {
+            **_ZERO_CORE_COMMON,
+            "hidden_size": 512,
+            "intermediate_size": 1408,
+            "num_trunk_layers": 8,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 2,
+            "deltanet_heads": 8,
+            "deltanet_head_dim": 64,
+            "trunk_layer_types": ["gqa"] * 8,
+            "max_position_embeddings": 8192,
+        },
+        # 149.45M matched dense-GQA ablation Arm 1 (16L d=768 i=2688 12h/4kv)
+        "zero-core-150m-gqa": {
+            **_ZERO_CORE_COMMON,
+            "hidden_size": 768,
+            "intermediate_size": 2688,
+            "num_trunk_layers": 16,
+            "num_attention_heads": 12,
+            "num_key_value_heads": 4,
+            "deltanet_heads": 12,
+            "deltanet_head_dim": 64,
+            "trunk_layer_types": ["gqa"] * 16,
+            "max_position_embeddings": 32768,
+        },
+        # 149.81M matched 3:1 GatedDeltaNet:GQA ablation Arm 2 (0.24% diff from 150m-gqa; i=2240)
+        "zero-core-150m-hybrid": {
+            **_ZERO_CORE_COMMON,
+            "hidden_size": 768,
+            "intermediate_size": 2240,
+            "num_trunk_layers": 16,
+            "num_attention_heads": 12,
+            "num_key_value_heads": 4,
+            "deltanet_heads": 12,
+            "deltanet_head_dim": 64,
+            "trunk_layer_types": ["deltanet", "deltanet", "deltanet", "gqa"] * 4,
+            "max_position_embeddings": 32768,
+        },
+        # 351.33M dense-GQA core sized for ~$27.50-$50 HF Pro token-budget runs (24L d=1024 i=3456 16h/4kv)
+        "zero-core-350m-gqa": {
+            **_ZERO_CORE_COMMON,
+            "hidden_size": 1024,
+            "intermediate_size": 3456,
+            "num_trunk_layers": 24,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 4,
+            "deltanet_heads": 16,
+            "deltanet_head_dim": 64,
+            "trunk_layer_types": ["gqa"] * 24,
+            "max_position_embeddings": 32768,
+        },
+    }
+)
 
 
 def _pkg_version(module_or_dist: str) -> str | None:
@@ -1167,17 +1264,22 @@ def _fp8_module_filter(mod: torch.nn.Module, fqn: str) -> bool:
     return mod.in_features % 16 == 0 and mod.out_features % 16 == 0 and min(mod.in_features, mod.out_features) >= 256
 
 
-def maybe_enable_fp8(model: OrreryForCausalLM) -> int:
+def maybe_enable_fp8(model: OrreryForCausalLM, *, strict: bool = False) -> int:
     """Convert large 2D hidden Linear layers to TorchAO FP8 training on Blackwell/RDNA4.
 
-    Returns the number of converted modules (0: TorchAO is unavailable or declined before touching the model, and
-    the run continues in BF16). Raises ``RuntimeError`` when FP8 was requested but cannot be honoured safely:
-    no module is eligible, or the conversion failed after some modules had already been swapped (the model would
-    be partly FP8 while reported as BF16).
+    When ``strict=True`` (the default for ``main() --fp8`` on CUDA unless ``--allow-fp8-fallback`` is passed),
+    any missing/failing TorchAO conversion raises ``RuntimeError`` instead of silently falling back to BF16.
+    Raises ``RuntimeError`` unconditionally if no module is eligible, conversion changes 0 modules, or partial
+    conversion occurred before an error.
     """
     try:
         from torchao.float8 import Float8LinearConfig, convert_to_float8_training
     except Exception as exc:  # noqa: BLE001 - TorchAO missing or broken: nothing was converted
+        if strict:
+            raise RuntimeError(
+                f"--fp8 was requested but TorchAO FP8 is unavailable ({type(exc).__name__}: {exc}); "
+                f"refusing silent BF16 fallback."
+            ) from exc
         print(f"WARNING: FP8 training unavailable ({exc}); continuing in BF16.", flush=True)
         return 0
 
@@ -1196,6 +1298,11 @@ def maybe_enable_fp8(model: OrreryForCausalLM) -> int:
             raise RuntimeError(
                 f"FP8 conversion failed after {swapped} of {len(eligible)} modules were already converted "
                 f"({type(exc).__name__}: {exc}); the model is partly FP8, so the run is aborted."
+            ) from exc
+        if strict:
+            raise RuntimeError(
+                f"--fp8 was requested but TorchAO conversion failed before swapping any modules "
+                f"({type(exc).__name__}: {exc}); refusing silent BF16 fallback."
             ) from exc
         print(f"WARNING: FP8 training unavailable ({exc}); continuing in BF16.", flush=True)
         return 0
@@ -1785,7 +1892,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Train for this many tokens and key the LR schedule on tokens seen instead of steps",
     )
-    parser.add_argument("--max-seconds", type=float, default=None, help="Optional wall-clock training cap (equal-clock experiments)")
+    parser.add_argument("--max-seconds", type=float, default=None, help="Optional total wall-clock cap (including startup, model build, eval)")
+    parser.add_argument("--wall-deadline-epoch", type=float, default=None, help="Controller launch-based UNIX epoch hard stop deadline")
+    parser.add_argument("--wall-margin-seconds", type=float, default=0.0, help="Stop this many seconds before --wall-deadline-epoch")
+    parser.add_argument("--wall-deadline-file", type=Path, default=None, help="Optional file with dynamic stop_before_epoch timestamp")
     parser.add_argument("--warmup", type=int, default=60)
     parser.add_argument("--schedule", choices=["wsd", "cosine"], default="wsd")
     parser.add_argument("--decay-frac", type=float, default=0.15, help="Fraction of the WSD schedule spent in the final decay")
@@ -1833,7 +1943,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="SDPA kernel family (runtime only; never saved in the config): auto = PyTorch's dispatch; "
         "cudnn = cuDNN attention, falling back to mem-efficient then math; efficient; math.",
     )
+    parser.add_argument(
+        "--deltanet-backend",
+        choices=DELTANET_BACKENDS,
+        default="auto",
+        help="Runtime GatedDeltaNet backend selection (not saved in config)",
+    )
+    parser.add_argument("--max-params", type=int, default=None, help="Fail hard if built model exceeds this total parameter count")
     parser.add_argument("--fp8", action="store_true", help="Enable TorchAO FP8 training for Blackwell/RDNA4")
+    parser.add_argument("--allow-fp8-fallback", action="store_true", help="Allow BF16 fallback if TorchAO FP8 fails before swapping")
+    parser.add_argument("--ddp", action="store_true", help="Enable PyTorch DistributedDataParallel (also auto-enabled when WORLD_SIZE > 1)")
     parser.add_argument("--train-expert", type=int, default=None, help="FlexOlmo mode: freeze all except expert IDX")
 
     # Eval, sharding, logging & resume options
@@ -1986,8 +2105,12 @@ def _validate_run_args(args: argparse.Namespace) -> None:
     at_least("--prelude-layers", args.prelude_layers, 0)
     at_least("--trunk-layers", args.trunk_layers, 0)
     at_least("--coda-layers", args.coda_layers, 0)
+    at_least("--max-params", args.max_params, 1)
+    at_least("--wall-margin-seconds", args.wall_margin_seconds, 0)
     if args.max_seconds is not None and not args.max_seconds > 0:
         problems.append(f"--max-seconds must be > 0, got {args.max_seconds}")
+    if args.wall_deadline_epoch is not None and (not math.isfinite(args.wall_deadline_epoch) or args.wall_deadline_epoch <= 0):
+        problems.append(f"--wall-deadline-epoch must be > 0 and finite, got {args.wall_deadline_epoch}")
     if not 0 <= args.worker_rank < max(1, args.world_size):
         problems.append(f"--worker-rank must satisfy 0 <= rank < --world-size, got {args.worker_rank} of {args.world_size}")
     if args.release_name:
@@ -2088,7 +2211,39 @@ def verify_data_manifest(
     return manifest
 
 
+class _GracefulTermSignal(BaseException):
+    """Raised on SIGTERM outside critical update/save sections to flush checkpoint state cleanly."""
+
+    def __init__(self, signum: int) -> None:
+        self.signum = int(signum)
+        super().__init__(f"Received termination signal {signum}")
+
+
+def _read_wall_deadline_epoch(args: argparse.Namespace) -> float | None:
+    """Return earliest active stop epoch from ``--wall-deadline-epoch`` and ``--wall-deadline-file``."""
+    candidates: list[float] = []
+    if args.wall_deadline_epoch is not None:
+        candidates.append(float(args.wall_deadline_epoch) - float(args.wall_margin_seconds))
+    dl_file = getattr(args, "wall_deadline_file", None)
+    if dl_file is not None:
+        try:
+            raw = Path(dl_file).read_text(encoding="utf-8").strip()
+            if raw.startswith("{"):
+                obj = json.loads(raw)
+                val = obj.get("stop_before_epoch")
+                if isinstance(val, (int, float)) and math.isfinite(float(val)):
+                    candidates.append(float(val))
+            elif raw:
+                val_f = float(raw)
+                if math.isfinite(val_f):
+                    candidates.append(val_f)
+        except (OSError, ValueError, TypeError):
+            pass
+    return min(candidates) if candidates else None
+
+
 def main(argv: list[str] | None = None) -> dict[str, Any]:
+    run_t0 = time.perf_counter()
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     _validate_run_args(args)
@@ -2097,13 +2252,62 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     if not args.build_tokenizer_only:
         validate_device_options(args, device)
 
+    env_world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    env_rank = int(os.environ.get("RANK", "0"))
+    env_local_rank = int(os.environ.get("LOCAL_RANK", str(env_rank)))
+    ddp_active = bool(args.ddp or env_world_size > 1)
+    world_size = env_world_size if ddp_active else int(args.world_size)
+    worker_rank = env_rank if ddp_active else int(args.worker_rank)
+    if ddp_active:
+        if world_size < 1 or not (0 <= worker_rank < world_size):
+            raise ValueError(f"Invalid DDP RANK={worker_rank} / WORLD_SIZE={world_size}")
+        args.worker_rank = worker_rank
+        args.world_size = world_size
+        if not dist.is_available():
+            raise RuntimeError("DDP requested (--ddp / WORLD_SIZE>1) but torch.distributed is unavailable.")
+        if not dist.is_initialized():
+            pg_backend = "nccl" if device.type == "cuda" else "gloo"
+            dist.init_process_group(backend=pg_backend)
+            ddp_initialized_here = True
+        else:
+            ddp_initialized_here = False
+        if device.type == "cuda":
+            torch.cuda.set_device(env_local_rank)
+            device = torch.device(f"cuda:{env_local_rank}")
+    else:
+        ddp_initialized_here = False
+
+    prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
+    prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
+    try:
+        return _main_body(args, device=device, run_t0=run_t0, ddp_active=ddp_active, argv=argv)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
+        torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
+        if ddp_initialized_here and dist.is_available() and dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def _main_body(
+    args: argparse.Namespace,
+    *,
+    device: torch.device,
+    run_t0: float,
+    ddp_active: bool,
+    argv: list[str] | None,
+) -> dict[str, Any]:
+    world_size = int(args.world_size)
+    worker_rank = int(args.worker_rank)
+    is_main_process = (not ddp_active) or (worker_rank == 0)
+
     if (args.resume_state is not None or args.save_state_every > 0 or args.milestone_every > 0) and args.data_dir is None:
         raise ValueError(
             "--resume-state, --save-state-every, and --milestone-every require --data-dir (with manifest.json) for exact reproducible resume."
         )
 
     # Run length: --steps, or --total-tokens (which also keys the LR schedule on tokens seen).
-    tokens_per_step = args.batch_size * args.seq_len * args.grad_accum
+    dp_factor = world_size if ddp_active else 1
+    tokens_per_step = args.batch_size * args.seq_len * args.grad_accum * dp_factor
     explicit_steps = args.steps
     token_keyed = args.total_tokens is not None
     if token_keyed:
@@ -2120,10 +2324,10 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     planned_steps = args.steps
 
     # Training-state saves need the shard manifest; the streaming fallback cannot be resumed exactly.
-    can_save_state = args.data_dir is not None
+    can_save_state = (args.data_dir is not None) and is_main_process
     save_every_s = max(0.0, float(args.save_every_minutes) * 60.0)
     saving_enabled = can_save_state and (args.save_state_every > 0 or save_every_s > 0 or args.milestone_every > 0)
-    if not can_save_state and save_every_s > 0:
+    if is_main_process and args.data_dir is None and save_every_s > 0:
         print(
             "NOTE: no --data-dir, so no training state is saved (--save-every-minutes needs pretokenized shards).",
             flush=True,
@@ -2234,6 +2438,13 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     if device.type == "privateuseone" and model.model.engram is not None:
         cfg.engram_device = engram_mode  # Portable placement preference, independent of the local adapter index.
 
+    if args.max_params is not None:
+        built_total = int(model.parameter_summary()["total_params"])
+        if built_total > int(args.max_params):
+            raise ValueError(
+                f"Model total_params={built_total:,} exceeds --max-params={int(args.max_params):,}; refusing to launch."
+            )
+
     if args.grad_checkpoint:
         if hasattr(model, "activation_checkpointing_enable"):
             model.activation_checkpointing_enable()
@@ -2242,13 +2453,22 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
 
     fp8_converted = 0
     if args.fp8 and device.type == "cuda":
-        fp8_converted = maybe_enable_fp8(model)
+        fp8_converted = maybe_enable_fp8(model, strict=not args.allow_fp8_fallback)
     fp8_active = fp8_converted > 0
     if args.fp8:
         print(f"TorchAO FP8 active: {fp8_active} ({fp8_converted} modules converted)", flush=True)
 
     n_attn = set_attention_backend(model, args.attn_backend)
-    print(f"SDPA backend: {args.attn_backend} ({n_attn} attention modules)", flush=True)
+    n_dn = set_deltanet_backend(model, args.deltanet_backend)
+    print(f"SDPA backend: {args.attn_backend} ({n_attn} attention modules) | DeltaNet backend: {args.deltanet_backend} ({n_dn} modules)", flush=True)
+
+    if ddp_active and device.type == "cuda":
+        cpu_trainable = [n for n, p in model.named_parameters() if p.requires_grad and p.device.type != "cuda"]
+        if cpu_trainable:
+            raise ValueError(
+                f"CUDA DDP forbids CPU-pinned trainable parameters ({cpu_trainable[:5]}); "
+                f"pass --engram-mode gpu/off and GPU-resident PKM or disable DDP."
+            )
 
     if args.compile and device.type == "cuda":
         # Compile individual transformer blocks cleanly so CPU-offloaded Engram stays graph-break-free
@@ -2258,7 +2478,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         print("torch.compile enabled on GPU blocks", flush=True)
 
     p_summary = model.parameter_summary()
-    print(f"Device: {device} ({training_device_name(device)})")
+    print(f"Device: {device} ({training_device_name(device)}) | rank={worker_rank}/{world_size} ddp={ddp_active}")
     print(f"Orrery ({args.preset}) | opt={args.optimizer} | engram={engram_mode} | params: {json.dumps(p_summary)}", flush=True)
 
     if args.optimizer == "muon":
@@ -2287,6 +2507,15 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     # Per-group decay as built from this run's arguments (embeddings, norms and the Engram table stay at 0.0).
     # Restoring an optimizer state reinstates the saved values, so these are re-applied after a resume.
     base_wds = [g["weight_decay"] for g in optimizer.param_groups]
+
+    train_model: torch.nn.Module = model
+    if ddp_active:
+        ddp_device_ids = [device.index] if device.type == "cuda" else None
+        train_model = torch.nn.parallel.DistributedDataParallel(
+            model,
+            device_ids=ddp_device_ids,
+            find_unused_parameters=False,
+        )
 
     worker = None
     if args.coordinator:
@@ -2446,9 +2675,9 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     log_context: dict[str, Any] = {"run_id": None}
 
     def _log_event(event: str, **fields: Any) -> None:
-        """Append one record to metrics.jsonl. Never raises: a failed write is counted and reported at most
-        once a minute, so a full disk or a locked log file cannot stop training or hide another error.
-        The report itself is best effort: if stdout is closed or broken too, it is dropped."""
+        """Append one record to metrics.jsonl on main process. Never raises."""
+        if not is_main_process:
+            return
         try:
             append_jsonl(
                 metrics_jsonl,
@@ -2629,13 +2858,14 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             )
 
         # Fail before training, not hours in: a fixed-length run must fit in the unread data.
-        if shard_loader is not None and not args.allow_epochs and args.max_seconds is None:
-            planned_tokens = max(0, args.steps - start_step) * tokens_per_step
+        if shard_loader is not None and not args.allow_epochs and args.max_seconds is None and args.wall_deadline_epoch is None and args.wall_deadline_file is None:
+            per_worker_tokens = args.batch_size * args.seq_len * args.grad_accum
+            planned_tokens = max(0, args.steps - start_step) * per_worker_tokens
             unread_tokens = shard_loader.shard_len - shard_loader.cursor
             if planned_tokens > unread_tokens:
                 raise ValueError(
-                    f"This run needs {planned_tokens:,} more training tokens but only {unread_tokens:,} are unread "
-                    f"(worker slice of {shard_loader.shard_len:,} tokens, epoch {shard_loader.epoch}). "
+                    f"This run needs {planned_tokens:,} more training tokens on worker {args.worker_rank}/{args.world_size} "
+                    f"but only {unread_tokens:,} are unread (worker slice of {shard_loader.shard_len:,} tokens, epoch {shard_loader.epoch}). "
                     f"Prepare more shards, shorten the run, or pass --allow-epochs to train over the data again."
                 )
 
@@ -2643,7 +2873,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         # does this trajectory get its identity and write anything next to the states.
         # The run id is decided here, before anything is written, so the release-clash check below knows it.
         planned_run_id = new_run_id()
-        if args.release_name:
+        if is_main_process and args.release_name:
             # Before begin_run(): a refused launch must not leave an orphan runs/<run_id>/run.json behind.
             _check_release_dir_free(
                 args.out / args.release_name, planned_run_id, run_parent.get("run_id") if run_parent is not None else None
@@ -2734,77 +2964,125 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         last_train_loss: float | None = None
         last_train_ce: float | None = None
         stopped_by_clock = False
+        stopped_by_signal: str | None = None
 
         # Throughput counts this session only: a resumed run did not produce the earlier tokens.
         session_start_tokens = tokens_seen
         last_saved_step = -1
         last_save_wall = time.perf_counter()
         in_optimizer_step = False
+        in_save_critical = False
         # Last completed step boundary, for a consistent save if a step is cut short.
         boundary_tokens = tokens_seen
         boundary_non_pad = non_pad_tokens
         boundary_loader_state = shard_loader.state_dict() if shard_loader is not None else None
+        signal_state: dict[str, Any] = {"received": None, "deferred": None}
 
         def _save_state(reason: str, milestone: str | None = None) -> None:
             """Save the state of the last completed step through the rotator (no-op without --data-dir)."""
-            nonlocal last_saved_step, last_save_wall
-            if rotator is None:
+            nonlocal last_saved_step, last_save_wall, in_save_critical
+            if rotator is None or not is_main_process:
                 return
             assert manifest_path is not None
-            if steps_completed == last_saved_step:
-                if milestone is None:
+            in_save_critical = True
+            try:
+                if steps_completed == last_saved_step:
+                    if milestone is None:
+                        return
+                    try:
+                        rotator.mark_milestone(steps_completed, milestone)
+                        return
+                    except OSError as ms_exc:
+                        safe_print(
+                            f"WARNING: could not mark the saved state of step {steps_completed} as milestone "
+                            f"{milestone!r} ({type(ms_exc).__name__}: {ms_exc}); saving the state again."
+                        )
+                info = rotator.save(
+                    step=steps_completed,
+                    milestone=milestone,
+                    model=model,
+                    optimizer=optimizer,
+                    tokens_seen=tokens_seen,
+                    loader=shard_loader,
+                    tokenizer_dir=tok_dir,
+                    manifest_path=manifest_path,
+                    extra={
+                        "non_pad_tokens": non_pad_tokens,
+                        "base_lrs": base_lrs,
+                        "history": history,
+                        "preset": args.preset,
+                        "optimizer": args.optimizer,
+                        "engram_mode": engram_mode,
+                        "run_config": run_config,
+                        "save_reason": reason,
+                    },
+                )
+                last_saved_step = steps_completed
+                last_save_wall = time.perf_counter()
+                tag = f" [milestone {milestone}]" if milestone is not None else ""
+                safe_print(
+                    f"  Saved training state at step {steps_completed} ({reason}){tag} -> {info['path']}"
+                )
+                save_fields: dict[str, Any] = {}
+                for problem in ("latest_error", "milestone_error"):
+                    if problem in info:
+                        save_fields[problem] = info[problem]
+                _log_event(
+                    "save",
+                    step=steps_completed,
+                    tokens=tokens_seen,
+                    reason=reason,
+                    milestone=milestone,
+                    path=info["path"],
+                    **save_fields,
+                )
+            finally:
+                in_save_critical = False
+
+        installed_signals: list[tuple[int, Any]] = []
+        if threading.current_thread() is threading.main_thread():
+            def _handle_proc_signal(signum: int, _frame: Any) -> None:
+                sig_name = signal.Signals(signum).name if hasattr(signal, "Signals") else str(signum)
+                signal_state["received"] = sig_name
+                if in_optimizer_step or in_save_critical:
+                    signal_state["deferred"] = signum
                     return
-                try:
-                    rotator.mark_milestone(steps_completed, milestone)
-                    return
-                except OSError as ms_exc:
-                    # Bookkeeping only: the weights are fine, so write the state again instead of stopping.
-                    safe_print(
-                        f"WARNING: could not mark the saved state of step {steps_completed} as milestone "
-                        f"{milestone!r} ({type(ms_exc).__name__}: {ms_exc}); saving the state again."
-                    )
-            info = rotator.save(
-                step=steps_completed,
-                milestone=milestone,
-                model=model,
-                optimizer=optimizer,
-                tokens_seen=tokens_seen,
-                loader=shard_loader,
-                tokenizer_dir=tok_dir,
-                manifest_path=manifest_path,
-                extra={
-                    "non_pad_tokens": non_pad_tokens,
-                    "base_lrs": base_lrs,
-                    "history": history,
-                    "preset": args.preset,
-                    "optimizer": args.optimizer,
-                    "engram_mode": engram_mode,
-                    "run_config": run_config,
-                    "save_reason": reason,
-                },
-            )
-            last_saved_step = steps_completed
-            last_save_wall = time.perf_counter()
-            tag = f" [milestone {milestone}]" if milestone is not None else ""
-            safe_print(
-                f"  Saved training state at step {steps_completed} ({reason}){tag} -> {info['path']}"
-            )
-            save_fields: dict[str, Any] = {}
-            for problem in ("latest_error", "milestone_error"):
-                if problem in info:
-                    save_fields[problem] = info[problem]
-            _log_event(
-                "save",
-                step=steps_completed,
-                tokens=tokens_seen,
-                reason=reason,
-                milestone=milestone,
-                path=info["path"],
-                **save_fields,
-            )
+                if signum == getattr(signal, "SIGINT", 2):
+                    raise KeyboardInterrupt
+                raise _GracefulTermSignal(signum)
+
+            for sig_attr in ("SIGTERM", "SIGINT"):
+                sig_num = getattr(signal, sig_attr, None)
+                if sig_num is not None:
+                    try:
+                        prev_h = signal.getsignal(sig_num)
+                        signal.signal(sig_num, _handle_proc_signal)
+                        installed_signals.append((sig_num, prev_h))
+                    except (ValueError, OSError):
+                        pass
+
+        def _flush_deferred_signal() -> None:
+            if signal_state["deferred"] is not None and not in_optimizer_step and not in_save_critical:
+                def_sig = int(signal_state["deferred"])
+                signal_state["deferred"] = None
+                if def_sig == getattr(signal, "SIGINT", 2):
+                    raise KeyboardInterrupt
+                raise _GracefulTermSignal(def_sig)
 
         try:
             for step in range(start_step, args.steps):
+                _flush_deferred_signal()
+                dl_epoch_pre = _read_wall_deadline_epoch(args)
+                if signal_state["received"] == "SIGTERM" or (dl_epoch_pre is not None and time.time() >= dl_epoch_pre):
+                    stopped_by_clock = True
+                    if can_save_state and steps_completed > last_saved_step:
+                        _save_state("clock-cap")
+                    print(
+                        f"Reached wall deadline before step {step + 1} (completed step={steps_completed}, tok={tokens_seen:,}).",
+                        flush=True,
+                    )
+                    break
+
                 if step == warm_start_idx and warm_t0 is None:
                     if device.type == "cuda":
                         torch.cuda.synchronize(device)
@@ -2815,8 +3093,6 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                 step_t0 = time.perf_counter() if step == start_step else 0.0
 
                 sched_pos = tokens_seen if token_keyed else step
-                # First step of the WSD decay phase: keep the flat-LR state as a permanent milestone
-                # (the branching point for growth / expert training).
                 if (
                     saving_enabled
                     and steps_completed > 0
@@ -2824,6 +3100,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                     and not schedule.in_decay(sched_pos - schedule.unit)
                 ):
                     _save_state("pre-decay", milestone="pre-decay")
+                    _flush_deferred_signal()
 
                 mult = schedule(sched_pos)
                 for g, blr in zip(optimizer.param_groups, base_lrs):
@@ -2842,25 +3119,56 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                 optimizer.zero_grad(set_to_none=True)
                 step_loss_t = torch.zeros((), device=device, dtype=torch.float32)
                 step_ce_t = torch.zeros((), device=device, dtype=torch.float32)
-                for _ in range(args.grad_accum):
+                local_step_non_pad_t = torch.zeros((), device=device, dtype=torch.float32)
+                local_step_tokens = 0
+                for micro_idx in range(args.grad_accum):
                     if shard_loader is not None:
                         x, y = shard_loader.next_batch(device)
                     else:
                         assert packer is not None
                         x, y = packer.next_batch(cur_bsz, cur_seq, device)
                     n_tok = int(x.numel())
-                    tokens_seen += n_tok
-                    # Zero-padding packed token stream: 100% of tokens are non-padding
-                    non_pad_tokens += n_tok
-                    with training_autocast(device):
-                        out = model(input_ids=x, labels=y)
-                        loss = out.loss / args.grad_accum
-                    loss.backward()
+                    local_step_tokens += n_tok
+                    local_step_non_pad_t = local_step_non_pad_t + (y != -100).sum().to(dtype=torch.float32)
+                    sync_ctx = (
+                        train_model.no_sync()
+                        if (ddp_active and micro_idx < args.grad_accum - 1 and hasattr(train_model, "no_sync"))
+                        else contextlib.nullcontext()
+                    )
+                    with sync_ctx:
+                        with training_autocast(device):
+                            out = train_model(input_ids=x, labels=y)
+                            loss = out.loss / args.grad_accum
+                        loss.backward()
                     step_loss_t = step_loss_t + loss.detach().float()
                     # Pure next-token CE, apart from any auxiliary terms folded into ``loss``.
                     ce = getattr(out, "ce_loss", None)
                     ce_t = ce if ce is not None else out.loss
                     step_ce_t = step_ce_t + ce_t.detach().float() / args.grad_accum
+
+                if ddp_active:
+                    missing_grads = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
+                    if missing_grads:
+                        raise RuntimeError(
+                            f"DDP backward produced grad=None on {len(missing_grads)} trainable parameter(s): "
+                            f"{missing_grads[:10]}"
+                        )
+                    reduce_vec = torch.stack(
+                        [
+                            step_loss_t.reshape(()),
+                            step_ce_t.reshape(()),
+                            torch.tensor(float(local_step_tokens), device=step_loss_t.device, dtype=torch.float32),
+                            local_step_non_pad_t.reshape(()),
+                        ]
+                    )
+                    dist.all_reduce(reduce_vec, op=dist.ReduceOp.SUM)
+                    step_loss_t = reduce_vec[0] / float(world_size)
+                    step_ce_t = reduce_vec[1] / float(world_size)
+                    step_tokens_added = int(round(reduce_vec[2].item()))
+                    step_non_pad_added = int(round(reduce_vec[3].item()))
+                else:
+                    step_tokens_added = local_step_tokens
+                    step_non_pad_added = None  # folded into the single step transfer below (zero extra sync)
 
                 # Clip first (on the device, no sync), then ONE device-to-host transfer per optimizer step
                 # (not per microbatch) that carries both the loss and the gradient norm. Neither a NaN loss
@@ -2870,12 +3178,25 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                 else:
                     grad_norm_t = torch.zeros((), device=step_loss_t.device, dtype=torch.float32)
                 step_ce_value: float | None = None
-                if args.combine_step_stats:
+                if step_non_pad_added is None:
+                    # Piggyback non_pad_tokens onto the single per-step host transfer when single-rank.
+                    if args.combine_step_stats:
+                        last_train_loss, grad_norm, step_ce_value, _np_f = torch.stack([
+                            step_loss_t.reshape(()), grad_norm_t.to(step_loss_t.device), step_ce_t.reshape(()), local_step_non_pad_t.to(step_loss_t.device),
+                        ]).cpu().tolist()
+                    else:
+                        last_train_loss, grad_norm, _np_f = torch.stack([
+                            step_loss_t.reshape(()), grad_norm_t.to(step_loss_t.device), local_step_non_pad_t.to(step_loss_t.device),
+                        ]).cpu().tolist()
+                    step_non_pad_added = int(round(_np_f))
+                elif args.combine_step_stats:
                     last_train_loss, grad_norm, step_ce_value = torch.stack([
                         step_loss_t.reshape(()), grad_norm_t.to(step_loss_t.device), step_ce_t.reshape(()),
                     ]).cpu().tolist()
                 else:
                     last_train_loss, grad_norm = torch.stack([step_loss_t.reshape(()), grad_norm_t.to(step_loss_t.device)]).cpu().tolist()
+                tokens_seen += step_tokens_added
+                non_pad_tokens += step_non_pad_added
                 last_saved_txt = last_saved_step if last_saved_step >= 0 else "none"
                 if not math.isfinite(last_train_loss):
                     raise NonFiniteStateError(
@@ -2908,6 +3229,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                 if shard_loader is not None:
                     boundary_loader_state = new_loader_state
                 in_optimizer_step = False
+                _flush_deferred_signal()
+
                 if step == start_step:
                     if device.type == "cuda" and args.compile:
                         torch.cuda.synchronize(device)
@@ -2921,9 +3244,14 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                         unwrap_model(model).model.engram.place_table_on_cpu()
                     print(f"  [SparseLoCo] {sync_rec}", flush=True)
 
-                wall_now = time.perf_counter() - t0
-                train_now = max(0.0, wall_now - eval_seconds_total)
-                hit_clock_cap = args.max_seconds is not None and train_now >= args.max_seconds
+                total_wall_now = time.perf_counter() - run_t0
+                loop_wall_now = time.perf_counter() - t0
+                train_now = max(0.0, loop_wall_now - eval_seconds_total)
+                dl_epoch_post = _read_wall_deadline_epoch(args)
+                hit_clock_cap = (
+                    (args.max_seconds is not None and total_wall_now >= args.max_seconds)
+                    or (dl_epoch_post is not None and time.time() >= dl_epoch_post)
+                )
                 is_last = (steps_completed == args.steps) or hit_clock_cap
 
                 need_log = (steps_completed % max(1, args.log_every) == 0) or (step == start_step) or is_last
@@ -2938,13 +3266,13 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                 if need_log or need_eval:
                     last_train_ce = step_ce_value if step_ce_value is not None else float(step_ce_t.item())
 
-                if need_log:
+                if need_log and is_main_process:
                     session_tps = (tokens_seen - session_start_tokens) / max(train_now, 1e-6)
                     epoch_now = shard_loader.epoch if shard_loader is not None else 0
                     print(
                         f"step {steps_completed:5d}/{args.steps} | seq={cur_seq} | loss={last_train_loss:.4f} | "
                         f"ce={last_train_ce:.4f} | lr_mult={mult:.4f} | ep={epoch_now} | "
-                        f"tok={tokens_seen:,} | {session_tps:,.0f} tok/s | {train_now:.1f}s",
+                        f"tok={tokens_seen:,} | {session_tps:,.0f} tok/s | wall={total_wall_now:.1f}s",
                         flush=True,
                     )
                     _log_event(
@@ -2957,6 +3285,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                         session_tokens=tokens_seen - session_start_tokens,
                         tokens_per_sec=round(session_tps, 1),
                         train_seconds=round(train_now, 2),
+                        wall_seconds=round(total_wall_now, 2),
                         epoch=epoch_now,
                         seq_len=cur_seq,
                     )
@@ -2966,12 +3295,12 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                     eval_seconds_total += ev_seconds
                     last_eval_train_s = train_now
                     last_eval_step = steps_completed
-                    wall_after_ev = time.perf_counter() - t0
+                    total_wall_after_ev = time.perf_counter() - run_t0
                     history.append(
                         {
                             "step": steps_completed,
                             "elapsed_seconds": round(train_now, 2),
-                            "wall_seconds": round(wall_after_ev, 2),
+                            "wall_seconds": round(total_wall_after_ev, 2),
                             "tokens": tokens_seen,
                             "non_pad_tokens": non_pad_tokens,
                             "train_loss": round(last_train_loss, 4),
@@ -2979,8 +3308,9 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                             **val_res,
                         }
                     )
-                    print(f"  EVAL step {steps_completed} ({train_now:.1f}s): {val_res}", flush=True)
-                    _log_event("eval", step=steps_completed, tokens=tokens_seen, train_seconds=round(train_now, 2), **val_res)
+                    if is_main_process:
+                        print(f"  EVAL step {steps_completed} (wall={total_wall_after_ev:.1f}s): {val_res}", flush=True)
+                        _log_event("eval", step=steps_completed, tokens=tokens_seen, train_seconds=round(train_now, 2), **val_res)
 
                 if saving_enabled:
                     finished_all_steps = steps_completed == args.steps
@@ -2994,17 +3324,38 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                     elif due_by_steps or due_by_time or is_last:
                         _save_state("steps" if due_by_steps else ("time" if due_by_time else "clock-cap"))
 
+                _flush_deferred_signal()
+
                 if hit_clock_cap:
                     stopped_by_clock = True
-                    print(
-                        f"Reached --max-seconds={args.max_seconds:.1f}s at step {steps_completed} "
-                        f"(train={train_now:.2f}s, tok={tokens_seen:,}).",
-                        flush=True,
+                    cap_desc = (
+                        f"--max-seconds={args.max_seconds:.1f}s"
+                        if args.max_seconds is not None and total_wall_now >= args.max_seconds
+                        else "wall deadline"
                     )
+                    if is_main_process:
+                        print(
+                            f"Reached {cap_desc} at step {steps_completed} "
+                            f"(wall={total_wall_now:.2f}s, train={train_now:.2f}s, tok={tokens_seen:,}).",
+                            flush=True,
+                        )
                     break
+        except _GracefulTermSignal as sig_exc:
+            stopped_by_clock = True
+            stopped_by_signal = signal.Signals(sig_exc.signum).name if hasattr(signal, "Signals") else str(sig_exc.signum)
+            if can_save_state and is_main_process and not in_optimizer_step:
+                try:
+                    tokens_seen = boundary_tokens
+                    non_pad_tokens = boundary_non_pad
+                    if shard_loader is not None and boundary_loader_state is not None:
+                        shard_loader.load_state_dict(boundary_loader_state)
+                    if steps_completed > last_saved_step:
+                        _save_state(f"signal-{stopped_by_signal}")
+                except BaseException as save_exc:  # noqa: BLE001
+                    safe_print(f"WARNING: could not save state after {stopped_by_signal}: {type(save_exc).__name__}: {save_exc}")
+            _log_event("signal_stop", step=steps_completed, tokens=boundary_tokens, signal=stopped_by_signal)
         except BaseException as exc:
             # Ctrl-C or any error: keep the work done so far, unless the state itself is the problem.
-            # The state is saved first; the log record comes after it and cannot raise.
             reason = "interrupt" if isinstance(exc, KeyboardInterrupt) else "exception"
             if isinstance(exc, NonFiniteStateError):
                 safe_print(f"ABORT: {exc}")
@@ -3013,20 +3364,25 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                     "ABORT inside the optimizer step or while publishing its step boundary: weights may be partly "
                     "or newly updated without a matching step label, so no state was saved."
                 )
-            elif saving_enabled and steps_completed > start_step and steps_completed != last_saved_step:
+            elif saving_enabled and is_main_process and steps_completed > start_step and steps_completed != last_saved_step:
                 try:
-                    # Roll the data cursor and counters back to the last completed step.
                     tokens_seen = boundary_tokens
                     non_pad_tokens = boundary_non_pad
                     if shard_loader is not None and boundary_loader_state is not None:
                         shard_loader.load_state_dict(boundary_loader_state)
                     _save_state(reason)
-                except BaseException as save_exc:  # noqa: BLE001 - report, then re-raise the original error
+                except BaseException as save_exc:  # noqa: BLE001
                     safe_print(f"WARNING: could not save state after {reason}: {type(save_exc).__name__}: {save_exc}")
             _log_event(
                 "abort", step=steps_completed, tokens=boundary_tokens, reason=reason, error=f"{type(exc).__name__}: {exc}"
             )
             raise
+        finally:
+            for sig_num, prev_h in reversed(installed_signals):
+                try:
+                    signal.signal(sig_num, prev_h)
+                except (ValueError, OSError):
+                    pass
 
         if device.type == "cuda":
             torch.cuda.synchronize(device)
@@ -3037,8 +3393,9 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         else:
             peak_alloc_mb, peak_res_mb = 0.0, 0.0
 
-        wall_s = time.perf_counter() - t0
-        train_s = max(1e-6, wall_s - eval_seconds_total)
+        loop_wall_s = time.perf_counter() - t0
+        wall_s = time.perf_counter() - run_t0
+        train_s = max(1e-6, loop_wall_s - eval_seconds_total)
 
         if warm_t0 is not None and warm_steps > 0:
             warm_eval_delta = eval_seconds_total - warm_eval_s_at_start
@@ -3104,7 +3461,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
 
         # Generate live qualitative samples from the trained model (optional)
         samples: list[dict[str, str]] = []
-        if not args.skip_samples:
+        if is_main_process and not args.skip_samples:
             model.eval()
             prompts = [
                 "The solar system consists of",
@@ -3202,7 +3559,15 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             "steps": args.steps,
             "steps_completed": steps_completed,
             "stopped_by_clock": stopped_by_clock,
+            "stopped_by_signal": stopped_by_signal,
             "max_seconds": args.max_seconds,
+            "wall_deadline_epoch": args.wall_deadline_epoch,
+            "ddp": ddp_active,
+            "worker_rank": worker_rank,
+            "world_size": world_size,
+            "deltanet_backend": args.deltanet_backend,
+            "state_path": str(state_path),
+            "release_dir": str(release_dir),
             "tokens_seen": tokens_seen,
             "non_pad_tokens": non_pad_tokens,
             "resumed_from_step": start_step,
@@ -3233,32 +3598,36 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             "history": history,
         }
 
-        package_hf_release(model, tokenizer, release_dir, metrics, samples)
-        _log_event(
-            "run_end",
-            step=steps_completed,
-            tokens=tokens_seen,
-            session_tokens=tokens_seen - session_start_tokens,
-            tokens_per_sec=metrics["tokens_per_sec"],
-            stopped_by_clock=stopped_by_clock,
-            release_dir=str(release_dir),
-            final_val_linear=final_val_linear,
-            **{k: v for k, v in final_record.items() if k.startswith("val_")},
-        )
-        if args.export_gguf is not None:
-            from orrery.export_gguf import export_orrery_to_gguf
+        if is_main_process:
+            package_hf_release(model, tokenizer, release_dir, metrics, samples)
+            _log_event(
+                "run_end",
+                step=steps_completed,
+                tokens=tokens_seen,
+                session_tokens=tokens_seen - session_start_tokens,
+                tokens_per_sec=metrics["tokens_per_sec"],
+                stopped_by_clock=stopped_by_clock,
+                stopped_by_signal=stopped_by_signal,
+                release_dir=str(release_dir),
+                final_val_linear=final_val_linear,
+                **{k: v for k, v in final_record.items() if k.startswith("val_")},
+            )
+            if args.export_gguf is not None:
+                from orrery.export_gguf import export_orrery_to_gguf
 
-            gguf_path = release_dir / f"{release_dir.name}-{args.export_gguf}.gguf"
-            gguf_info = export_orrery_to_gguf(
-                release_dir,
-                gguf_path,
-                outtype=args.export_gguf,
-            )
-            metrics["gguf_export"] = gguf_info
-            (release_dir / "training_metrics.json").write_text(
-                json.dumps(publishable_metrics(metrics), indent=2) + "\n", encoding="utf-8"
-            )
-            print(f"Exported GGUF -> {gguf_path} ({gguf_info['architecture']}, {gguf_info['file_size_mb']} MB)", flush=True)
+                gguf_path = release_dir / f"{release_dir.name}-{args.export_gguf}.gguf"
+                gguf_info = export_orrery_to_gguf(
+                    release_dir,
+                    gguf_path,
+                    outtype=args.export_gguf,
+                )
+                metrics["gguf_export"] = gguf_info
+                (release_dir / "training_metrics.json").write_text(
+                    json.dumps(publishable_metrics(metrics), indent=2) + "\n", encoding="utf-8"
+                )
+                print(f"Exported GGUF -> {gguf_path} ({gguf_info['architecture']}, {gguf_info['file_size_mb']} MB)", flush=True)
+        if ddp_active and dist.is_available() and dist.is_initialized():
+            dist.barrier()
         return metrics
     finally:
         if shard_loader is not None:

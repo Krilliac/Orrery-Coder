@@ -538,10 +538,11 @@ class DeltaOutputHead(nn.Module):
         ids_all: torch.Tensor,
         kv_mask: torch.Tensor,
         vocab_size: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        include_repeat_boost: bool | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
         """Causal pointer attention over `0..t` scattered into vocab space.
 
-        Returns `(attn [B, T_q, KV], copy_vocab [B, T_q, V], repeat_boost [B, T_q, V], causal_mask)`.
+        Returns `(attn [B, T_q, KV], copy_vocab [B, T_q, V], repeat_boost | None, causal_mask)`.
         """
         bsz, t_q, _ = h_norm_q.shape
         kv_len = k_all.shape[1]
@@ -563,9 +564,12 @@ class DeltaOutputHead(nn.Module):
         copy_vocab = torch.zeros(bsz, t_q, vocab_size, device=h_norm_q.device, dtype=torch.float32)
         copy_vocab.scatter_add_(dim=-1, index=scatter_idx, src=attn)
 
-        ctx_counts = torch.zeros(bsz, t_q, vocab_size, device=h_norm_q.device, dtype=torch.float32)
-        ctx_counts.scatter_add_(dim=-1, index=scatter_idx, src=valid_mask.to(torch.float32))
-        repeat_boost = torch.clamp(ctx_counts - 1.0, min=0.0, max=1.0)
+        want_repeat = self.suppress_context_repeats if include_repeat_boost is None else bool(include_repeat_boost)
+        repeat_boost: torch.Tensor | None = None
+        if want_repeat:
+            ctx_counts = torch.zeros(bsz, t_q, vocab_size, device=h_norm_q.device, dtype=torch.float32)
+            ctx_counts.scatter_add_(dim=-1, index=scatter_idx, src=valid_mask.to(torch.float32))
+            repeat_boost = torch.clamp(ctx_counts - 1.0, min=0.0, max=1.0)
         return attn, copy_vocab, repeat_boost, valid_mask
 
     def forward_logits(
@@ -607,7 +611,9 @@ class DeltaOutputHead(nn.Module):
             )
             copy_term = copy_scale * (1.0 - alpha) * torch.log1p(8.0 * copy_vocab)
             suppr_gate = F.relu(alpha - 0.5) * 2.0
-            suppr_vocab = copy_vocab + (0.1 * repeat_boost if self.suppress_context_repeats else 0.0)
+            suppr_vocab = copy_vocab + (
+                0.1 * repeat_boost if (self.suppress_context_repeats and repeat_boost is not None) else 0.0
+            )
             suppr_term = suppr_scale * suppr_gate * suppr_vocab
             delta_bias = (copy_term - suppr_term).to(raw_logits.dtype)
             raw_logits = raw_logits + delta_bias
@@ -633,12 +639,19 @@ class DeltaOutputHead(nn.Module):
 
 
 class EpisodicVault:
-    """Host-CPU associative memory for verified discoveries and repairs (zero grad updates)."""
+    """Inference-only CPU associative memory verified by provenance and checkpoint SHA-256."""
 
-    def __init__(self, hidden_size: int, min_similarity: float = 0.72, temperature: float = 16.0):
+    def __init__(
+        self,
+        hidden_size: int,
+        min_similarity: float = 0.72,
+        temperature: float = 16.0,
+        checkpoint_sha256: str | None = None,
+    ):
         self.hidden_size = int(hidden_size)
         self.min_similarity = float(min_similarity)
         self.temperature = float(temperature)
+        self.checkpoint_sha256 = str(checkpoint_sha256) if checkpoint_sha256 else None
         self.keys: list[torch.Tensor] = []  # unit-norm FP32 tensors on CPU [hidden_size]
         self.values: list[torch.Tensor] = []  # FP32 tensors on CPU [hidden_size]
         self.receipts: list[str] = []
@@ -646,6 +659,15 @@ class EpisodicVault:
         self._receipt_to_idx: dict[str, int] = {}
         self._key_mat: torch.Tensor | None = None
         self._val_mat: torch.Tensor | None = None
+
+    def _compute_vault_sha256(self) -> str:
+        h = hashlib.sha256()
+        h.update(f"{self.hidden_size}:{self.min_similarity:.8g}:{self.temperature:.8g}".encode("utf-8"))
+        for r, k, v in zip(self.receipts, self.keys, self.values):
+            h.update(r.encode("utf-8"))
+            h.update(k.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy().tobytes())
+            h.update(v.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy().tobytes())
+        return h.hexdigest()
 
     def __len__(self) -> int:
         return len(self.keys)
@@ -730,26 +752,48 @@ class EpisodicVault:
         out = gate * torch.matmul(attn, self._val_mat)  # [N, D]
         return out.view(bsz, seq_len, dim).to(device=hidden_states.device, dtype=hidden_states.dtype)
 
-    def state_dict(self) -> dict[str, Any]:
+    def state_dict(self, *, checkpoint_sha256: str | None = None) -> dict[str, Any]:
+        ckpt_sha = checkpoint_sha256 if checkpoint_sha256 is not None else self.checkpoint_sha256
         return {
             "hidden_size": self.hidden_size,
             "min_similarity": self.min_similarity,
             "temperature": self.temperature,
+            "checkpoint_sha256": str(ckpt_sha) if ckpt_sha else None,
+            "vault_sha256": self._compute_vault_sha256(),
             "keys": [k.clone() for k in self.keys],
             "values": [v.clone() for v in self.values],
             "receipts": list(self.receipts),
             "metadata": list(self.metadata),
         }
 
-    def load_state_dict(self, state: dict[str, Any]) -> None:
+    def load_state_dict(
+        self,
+        state: dict[str, Any],
+        *,
+        expected_checkpoint_sha256: str | None = None,
+    ) -> None:
+        saved_ckpt = state.get("checkpoint_sha256")
+        req_ckpt = expected_checkpoint_sha256 if expected_checkpoint_sha256 is not None else self.checkpoint_sha256
+        if req_ckpt is not None and saved_ckpt is not None and str(saved_ckpt) != str(req_ckpt):
+            raise ValueError(
+                f"EpisodicVault checkpoint_sha256 mismatch: vault={saved_ckpt!r}, model={req_ckpt!r}"
+            )
+        if req_ckpt is not None and not saved_ckpt:
+            raise ValueError(
+                f"EpisodicVault missing checkpoint_sha256 while model requires {req_ckpt!r}"
+            )
         self.hidden_size = int(state.get("hidden_size", self.hidden_size))
         self.min_similarity = float(state.get("min_similarity", self.min_similarity))
         self.temperature = float(state.get("temperature", self.temperature))
+        self.checkpoint_sha256 = str(saved_ckpt) if saved_ckpt else req_ckpt
         self.keys = [k.detach().to(device="cpu", dtype=torch.float32) for k in state.get("keys", [])]
         self.values = [v.detach().to(device="cpu", dtype=torch.float32) for v in state.get("values", [])]
         self.receipts = list(state.get("receipts", []))
         self.metadata = list(state.get("metadata", [{} for _ in self.receipts]))
         self._receipt_to_idx = {r: i for i, r in enumerate(self.receipts)}
+        expected_vault_sha = state.get("vault_sha256")
+        if expected_vault_sha and self._compute_vault_sha256() != str(expected_vault_sha):
+            raise ValueError("EpisodicVault vault_sha256 integrity check failed")
         self._rebuild_cache()
 
 
@@ -771,6 +815,7 @@ class ProductKeyMicroMemory(nn.Module):
         pkm_dim: int = 128,
         pkm_device: str = "cpu",
         rms_norm_eps: float = 1e-6,
+        sparse: bool = True,
     ):
         super().__init__()
         self.hidden_size = int(hidden_size)
@@ -782,6 +827,7 @@ class ProductKeyMicroMemory(nn.Module):
         self.sub_dim = self.pkm_dim // 2
         self.num_slots = self.subkeys * self.subkeys
         self.pkm_device = str(pkm_device)
+        self.sparse = bool(sparse)
 
         self.h_norm = DeltaRMSNorm(self.hidden_size, eps=rms_norm_eps)
         self.q_proj = nn.Linear(self.hidden_size, self.pkm_dim, bias=False)
@@ -790,10 +836,12 @@ class ProductKeyMicroMemory(nn.Module):
         self.sub_keys_a = nn.Parameter(torch.randn(self.subkeys, self.sub_dim) / math.sqrt(self.sub_dim))
         self.sub_keys_b = nn.Parameter(torch.randn(self.subkeys, self.sub_dim) / math.sqrt(self.sub_dim))
 
-        # Named `value_embed` so HybridMuonAdamW routes it to AdamW rather than Muon.
-        self.value_embed = nn.Embedding(self.num_slots, self.pkm_dim)
+        # Support sparse=True row gradients + dead-slot utilization tracking (A6).
+        self.value_embed = nn.Embedding(self.num_slots, self.pkm_dim, sparse=self.sparse)
+        self.value_embed.weight._orrery_sparse_embed = self.sparse
         self.val_proj = ZeroInitLinear(self.pkm_dim, self.hidden_size, bias=False)
-        self.vault_scale = nn.Parameter(torch.tensor(1.0))
+        self.register_buffer("vault_scale", torch.tensor(1.0, dtype=torch.float32))
+        self.register_buffer("slot_hit_counts", torch.zeros(self.num_slots, dtype=torch.int64), persistent=False)
 
         self.episodic_vault = EpisodicVault(self.hidden_size)
         self._touched_slot_chunks: list[torch.Tensor] = []
@@ -809,12 +857,35 @@ class ProductKeyMicroMemory(nn.Module):
         if self.vault_scale.device.type != "meta":
             with torch.no_grad():
                 self.vault_scale.fill_(1.0)
+        if self.slot_hit_counts.device.type != "meta":
+            with torch.no_grad():
+                self.slot_hit_counts.zero_()
         self.val_proj.reset_parameters()
 
+    def dead_slot_stats(self) -> dict[str, int | float]:
+        """Report touched vs untouched PKM slot counts and dead-slot fraction."""
+        if self.slot_hit_counts.device.type == "meta":
+            return {
+                "total_slots": self.num_slots,
+                "active_slots": 0,
+                "dead_slots": self.num_slots,
+                "dead_slot_pct": 100.0,
+            }
+        active = int((self.slot_hit_counts > 0).sum().item())
+        dead = max(0, self.num_slots - active)
+        return {
+            "total_slots": self.num_slots,
+            "active_slots": active,
+            "dead_slots": dead,
+            "dead_slot_pct": round(100.0 * dead / max(1, self.num_slots), 2),
+        }
+
     def place_table_on_cpu(self) -> None:
-        """Pin the 65,536-slot value table on Host System RAM (`cpu`) without disturbing meta tensors."""
+        """Pin the value table and slot counter on Host System RAM (`cpu`) without disturbing meta tensors."""
         if self.value_embed.weight.device.type not in ("meta", "cpu"):
             self.value_embed = self.value_embed.to(device="cpu")
+        if self.slot_hit_counts.device.type not in ("meta", "cpu"):
+            self.slot_hit_counts = self.slot_hit_counts.to(device="cpu")
 
     def pop_touched_slots(self) -> torch.Tensor | None:
         if not self._touched_slot_chunks:
@@ -827,11 +898,16 @@ class ProductKeyMicroMemory(nn.Module):
         if self.pkm_device != "cpu":
             return super()._apply(fn, recurse=recurse)
         saved_ve = self.value_embed
+        saved_hits = self._buffers.get("slot_hit_counts")
         self._modules["value_embed"] = None
+        if "slot_hit_counts" in self._buffers:
+            self._buffers["slot_hit_counts"] = None
         try:
             ret = super()._apply(fn, recurse=recurse)
         finally:
             self._modules["value_embed"] = saved_ve
+            if saved_hits is not None:
+                self._buffers["slot_hit_counts"] = saved_hits
 
         if recurse and saved_ve is not None:
             w = saved_ve.weight
@@ -841,19 +917,28 @@ class ProductKeyMicroMemory(nn.Module):
                     torch.empty_like(w, device="meta", dtype=probe.dtype),
                     requires_grad=w.requires_grad,
                 )
+                saved_ve._parameters["weight"]._orrery_sparse_embed = self.sparse
+                if saved_hits is not None:
+                    self._buffers["slot_hit_counts"] = torch.empty_like(saved_hits, device="meta")
             elif w.device.type == "meta":
                 saved_ve._parameters["weight"] = nn.Parameter(
                     torch.empty(w.shape, device="cpu", dtype=probe.dtype),
                     requires_grad=w.requires_grad,
                 )
+                saved_ve._parameters["weight"]._orrery_sparse_embed = self.sparse
+                if saved_hits is not None:
+                    self._buffers["slot_hit_counts"] = torch.zeros(self.num_slots, device="cpu", dtype=torch.int64)
             else:
                 if w.dtype != probe.dtype or w.device.type != "cpu":
                     saved_ve._parameters["weight"] = nn.Parameter(
                         w.data.to(device="cpu", dtype=probe.dtype),
                         requires_grad=w.requires_grad,
                     )
+                saved_ve._parameters["weight"]._orrery_sparse_embed = self.sparse
                 if w.grad is not None:
                     saved_ve._parameters["weight"].grad = w.grad.to(device="cpu", dtype=probe.dtype)
+                if saved_hits is not None and saved_hits.device.type != "cpu":
+                    self._buffers["slot_hit_counts"] = saved_hits.to(device="cpu")
         return ret
 
     def _query_subkeys(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -892,6 +977,10 @@ class ProductKeyMicroMemory(nn.Module):
         meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Fast-write a verified discovery/repair into both the CPU Episodic Vault and top-1 PKM slot."""
+        if self.training:
+            raise RuntimeError(
+                "EpisodicVault is inference-only; switch module to eval() before calling write_verified_episode."
+            )
         vault_info = self.episodic_vault.write(hidden_key, value_vec, receipt_sha256, meta=meta)
 
         # Also project key onto sub-keys and blend compressed signal into the nearest Host-RAM PKM slot.
@@ -923,13 +1012,20 @@ class ProductKeyMicroMemory(nn.Module):
         slot_ids, weights = self._query_subkeys(hidden_states)
         table_dev = self.value_embed.weight.device
 
-        if self.training and table_dev.type == "cpu" and self.value_embed.weight.requires_grad:
+        if self.training and self.value_embed.weight.requires_grad:
             if attention_mask is not None:
                 valid = slot_ids.detach()[attention_mask.to(slot_ids.device).bool()]
-                if valid.numel() > 0:
-                    self._touched_slot_chunks.append(valid.to(table_dev).reshape(-1))
+                touched = valid.to(table_dev).reshape(-1)
             else:
-                self._touched_slot_chunks.append(slot_ids.detach().to(table_dev).reshape(-1))
+                touched = slot_ids.detach().to(table_dev).reshape(-1)
+            if touched.numel() > 0:
+                if table_dev.type == "cpu":
+                    self._touched_slot_chunks.append(touched)
+                if self.slot_hit_counts.device == table_dev and self.slot_hit_counts.device.type != "meta":
+                    with torch.no_grad():
+                        self.slot_hit_counts.index_add_(
+                            0, touched.long(), torch.ones(touched.numel(), device=table_dev, dtype=torch.int64)
+                        )
 
         fetched = self.value_embed(slot_ids.to(table_dev))  # [B, T, K, pkm_dim]
         if fetched.device != hidden_states.device:
@@ -940,10 +1036,11 @@ class ProductKeyMicroMemory(nn.Module):
         mem_vec = (weights.unsqueeze(-1) * fetched.float()).sum(dim=-2).to(hidden_states.dtype)
         delta = self.val_proj(mem_vec)
 
-        if len(self.episodic_vault) > 0:
+        # EpisodicVault is strictly inference-only (never alters training graph or activations).
+        if (not self.training) and len(self.episodic_vault) > 0:
             vault_delta = self.episodic_vault.retrieve_delta(hidden_states)
             if vault_delta is not None:
-                delta = delta + self.vault_scale.to(delta.dtype) * vault_delta
+                delta = delta + self.vault_scale.to(device=delta.device, dtype=delta.dtype) * vault_delta
 
         if attention_mask is not None:
             delta = delta * attention_mask.to(dtype=delta.dtype).unsqueeze(-1)
@@ -956,18 +1053,32 @@ class ProductKeyMicroMemory(nn.Module):
 
 
 class MentalCompilerHead(nn.Module):
-    """Lightweight value head trained with BCE against WASI execution outcomes."""
+    """Lightweight value head trained on detached trunk hidden states with real execution targets."""
 
-    def __init__(self, hidden_size: int, hidden_dim: int = 256, rms_norm_eps: float = 1e-6):
+    def __init__(
+        self,
+        hidden_size: int,
+        hidden_dim: int = 256,
+        rms_norm_eps: float = 1e-6,
+        detach_trunk: bool = True,
+    ):
         super().__init__()
         self.hidden_size = int(hidden_size)
         self.hidden_dim = int(hidden_dim)
+        self.detach_trunk = bool(detach_trunk)
         self.norm = DeltaRMSNorm(self.hidden_size, eps=rms_norm_eps)
         self.fc1 = nn.Linear(self.hidden_size, self.hidden_dim, bias=True)
         self.fc2 = nn.Linear(self.hidden_dim, 1, bias=True)
 
-    def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        h = self.norm(hidden_states)
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        detach_trunk: bool | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        use_detach = self.detach_trunk if detach_trunk is None else bool(detach_trunk)
+        h_in = hidden_states.detach() if use_detach else hidden_states
+        h = self.norm(h_in)
         logits = self.fc2(F.silu(self.fc1(h)))  # [B, T, 1]
         probs = torch.sigmoid(logits.float()).to(hidden_states.dtype)
         return logits, probs

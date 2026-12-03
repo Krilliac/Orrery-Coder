@@ -1,0 +1,764 @@
+{
+  "schema": "orrery-zero-e1-eval-v1",
+  "device_used": "cuda:0",
+  "cuda_available": true,
+  "humaneval_total": 164,
+  "mbpp_sanitized_total": 257,
+  "prompt_formats": {
+    "humaneval": "raw_humaneval_prompt_continuation (signature + docstring prompt -> Python body/function continuation, stopped at top-level def/class/if __name__/assert/fence)",
+    "mbpp_sanitized": "module_header_docstring_and_signature (imports + triple-quoted task prompt + sorted tested function signatures -> Python body/function continuation, stopped at top-level def/class/if __name__/assert/fence)"
+  },
+  "stop_markers": [
+    "\ndef ",
+    "\nclass ",
+    "\nif __name__",
+    "\nassert ",
+    "\nprint(",
+    "\n```",
+    "\n<|endoftext|>",
+    "\n<|im_end|>"
+  ],
+  "e2_published_references": [
+    {
+      "model": "DeepSeek-Coder 1.3B",
+      "params": "1.3B",
+      "training_tokens": "~2T",
+      "status": "PUBLISHED",
+      "notes": "Published code-pretrained baseline budget; contrast with consumer GPU budget."
+    },
+    {
+      "model": "Qwen2.5-Coder 1.5B",
+      "params": "1.5B",
+      "training_tokens": "~5.5T",
+      "status": "PUBLISHED",
+      "notes": "Published Qwen2.5-Coder training corpus scale."
+    },
+    {
+      "model": "StarCoder2-3B",
+      "params": "3B",
+      "training_tokens": ">3T",
+      "status": "PUBLISHED",
+      "notes": "Published StarCoder2-3B training token budget."
+    },
+    {
+      "model": "phi-1",
+      "params": "1.3B",
+      "training_tokens": "~7B unique / >50B seen",
+      "status": "PUBLISHED",
+      "humaneval_published": "50.6%",
+      "notes": "Published curated textbook-quality synthetic/filtered code scale."
+    }
+  ],
+  "models": [
+    {
+      "model": "HuggingFaceTB/SmolLM2-135M",
+      "status": "MEASURED",
+      "meta": {
+        "model_spec": "HuggingFaceTB/SmolLM2-135M",
+        "source_kind": "hf_hub",
+        "device": "cuda:0",
+        "dtype": "torch.bfloat16",
+        "param_count": 134515008,
+        "vocab_size": 49152
+      },
+      "is_subset_smoke": false,
+      "heldout_bpb": {
+        "dataset": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\pretrain_shards\\heldout_repo_split.jsonl",
+        "docs_scored": 738,
+        "total_scored_tokens": 2633551,
+        "total_utf8_bytes": 8814545,
+        "mean_ce_nats": 1.232262,
+        "bpb": 0.531153,
+        "elapsed_seconds": 58.46,
+        "max_seq_len": 2048,
+        "bos_prepended": true
+      },
+      "wasi_provenance": {
+        "engine": "wasmtime",
+        "engine_version": "51.0.0",
+        "python": "CPython 3.12.0 wasm32-wasi",
+        "runtime_files_sha256": {
+          "bin/python-3.12.0.wasm": "5ce0cbeb843e6e5abf2d50c7158002e8333c26a40fbe27a7a52e66ee48cf64a8",
+          "usr/local/lib/python312.zip": "74130c400ba5b818bf58bfc2f41fc075f4350cbb13e53099c84e9c0494ec5444",
+          "usr/local/lib/python3.12/os.py": "e36b0a6d4feefa0ec1f15b84abd87f61da6f5db434586467869ff0e5f5e1dc24",
+          "usr/local/lib/python3.12/lib-dynload/.empty": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "fuel_per_task": 30000000000,
+        "memory_mib_per_task": 192,
+        "seconds_per_task": 5.0,
+        "output_bytes_per_task": 8192,
+        "preopens": [
+          "/usr/local/lib (read only)"
+        ],
+        "inherited_environment": false,
+        "inherited_stdin": false,
+        "inherited_network_sockets": false,
+        "guest_environment": {
+          "PYTHONHOME": "/usr/local",
+          "PYTHONDONTWRITEBYTECODE": "1",
+          "PYTHONHASHSEED": "0"
+        },
+        "guest_python_flags": [
+          "-B",
+          "-s",
+          "-P",
+          "-S"
+        ],
+        "candidate_execution": "CPython inside WebAssembly only",
+        "parent_wall_deadline_seconds": 5.25,
+        "worker_process": "Dedicated spawned worker, terminated at deadline",
+        "pool_workers": 8
+      },
+      "humaneval": {
+        "benchmark": "humaneval",
+        "num_problems": 164,
+        "greedy_pass_at_1": {
+          "passed": 0,
+          "n": 164,
+          "rate": 0.0,
+          "ci_lo": 0.0,
+          "ci_hi": 0.022887
+        },
+        "max_new_tokens": 256,
+        "prompt_format": "raw_humaneval_prompt_continuation (signature + docstring prompt -> Python body/function continuation, stopped at top-level def/class/if __name__/assert/fence)",
+        "stop_markers": [
+          "\ndef ",
+          "\nclass ",
+          "\nif __name__",
+          "\nassert ",
+          "\nprint(",
+          "\n```",
+          "\n<|endoftext|>",
+          "\n<|im_end|>"
+        ],
+        "sampling": {
+          "n_samples": 20,
+          "temperature": 0.8,
+          "top_p": 0.95,
+          "raw_candidates_total": 3280,
+          "unique_wasi_executed_total": 974,
+          "dedup_savings_ratio": 0.703,
+          "pass_at_1_unbiased": 0.0,
+          "pass_at_10_unbiased": 0.0,
+          "any_pass_at_n": {
+            "passed": 0,
+            "n": 164,
+            "rate": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.022887
+          }
+        },
+        "elapsed_seconds": 677.86
+      },
+      "mbpp_sanitized": {
+        "benchmark": "mbpp_sanitized",
+        "num_problems": 257,
+        "greedy_pass_at_1": {
+          "passed": 14,
+          "n": 257,
+          "rate": 0.054475,
+          "ci_lo": 0.032723,
+          "ci_hi": 0.089349
+        },
+        "max_new_tokens": 256,
+        "prompt_format": "module_header_docstring_and_signature (imports + triple-quoted task prompt + sorted tested function signatures -> Python body/function continuation, stopped at top-level def/class/if __name__/assert/fence)",
+        "stop_markers": [
+          "\ndef ",
+          "\nclass ",
+          "\nif __name__",
+          "\nassert ",
+          "\nprint(",
+          "\n```",
+          "\n<|endoftext|>",
+          "\n<|im_end|>"
+        ],
+        "sampling": {
+          "n_samples": 20,
+          "temperature": 0.8,
+          "top_p": 0.95,
+          "raw_candidates_total": 5140,
+          "unique_wasi_executed_total": 5114,
+          "dedup_savings_ratio": 0.0051,
+          "pass_at_1_unbiased": 0.026654,
+          "pass_at_10_unbiased": 0.144982,
+          "any_pass_at_n": {
+            "passed": 53,
+            "n": 257,
+            "rate": 0.206226,
+            "ci_lo": 0.161262,
+            "ci_hi": 0.259842
+          }
+        },
+        "elapsed_seconds": 1598.81
+      }
+    },
+    {
+      "model": "HuggingFaceTB/SmolLM2-360M",
+      "status": "MEASURED",
+      "meta": {
+        "model_spec": "HuggingFaceTB/SmolLM2-360M",
+        "source_kind": "hf_hub",
+        "device": "cuda:0",
+        "dtype": "torch.bfloat16",
+        "param_count": 361821120,
+        "vocab_size": 49152
+      },
+      "is_subset_smoke": false,
+      "heldout_bpb": {
+        "dataset": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\pretrain_shards\\heldout_repo_split.jsonl",
+        "docs_scored": 738,
+        "total_scored_tokens": 2633551,
+        "total_utf8_bytes": 8814545,
+        "mean_ce_nats": 1.028693,
+        "bpb": 0.443406,
+        "elapsed_seconds": 92.25,
+        "max_seq_len": 2048,
+        "bos_prepended": true
+      },
+      "wasi_provenance": {
+        "engine": "wasmtime",
+        "engine_version": "51.0.0",
+        "python": "CPython 3.12.0 wasm32-wasi",
+        "runtime_files_sha256": {
+          "bin/python-3.12.0.wasm": "5ce0cbeb843e6e5abf2d50c7158002e8333c26a40fbe27a7a52e66ee48cf64a8",
+          "usr/local/lib/python312.zip": "74130c400ba5b818bf58bfc2f41fc075f4350cbb13e53099c84e9c0494ec5444",
+          "usr/local/lib/python3.12/os.py": "e36b0a6d4feefa0ec1f15b84abd87f61da6f5db434586467869ff0e5f5e1dc24",
+          "usr/local/lib/python3.12/lib-dynload/.empty": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "fuel_per_task": 30000000000,
+        "memory_mib_per_task": 192,
+        "seconds_per_task": 5.0,
+        "output_bytes_per_task": 8192,
+        "preopens": [
+          "/usr/local/lib (read only)"
+        ],
+        "inherited_environment": false,
+        "inherited_stdin": false,
+        "inherited_network_sockets": false,
+        "guest_environment": {
+          "PYTHONHOME": "/usr/local",
+          "PYTHONDONTWRITEBYTECODE": "1",
+          "PYTHONHASHSEED": "0"
+        },
+        "guest_python_flags": [
+          "-B",
+          "-s",
+          "-P",
+          "-S"
+        ],
+        "candidate_execution": "CPython inside WebAssembly only",
+        "parent_wall_deadline_seconds": 5.25,
+        "worker_process": "Dedicated spawned worker, terminated at deadline",
+        "pool_workers": 8
+      },
+      "humaneval": {
+        "benchmark": "humaneval",
+        "num_problems": 164,
+        "greedy_pass_at_1": {
+          "passed": 0,
+          "n": 164,
+          "rate": 0.0,
+          "ci_lo": 0.0,
+          "ci_hi": 0.022887
+        },
+        "max_new_tokens": 256,
+        "prompt_format": "raw_humaneval_prompt_continuation (signature + docstring prompt -> Python body/function continuation, stopped at top-level def/class/if __name__/assert/fence)",
+        "stop_markers": [
+          "\ndef ",
+          "\nclass ",
+          "\nif __name__",
+          "\nassert ",
+          "\nprint(",
+          "\n```",
+          "\n<|endoftext|>",
+          "\n<|im_end|>"
+        ],
+        "sampling": {
+          "n_samples": 20,
+          "temperature": 0.8,
+          "top_p": 0.95,
+          "raw_candidates_total": 3280,
+          "unique_wasi_executed_total": 1000,
+          "dedup_savings_ratio": 0.6951,
+          "pass_at_1_unbiased": 0.000305,
+          "pass_at_10_unbiased": 0.003049,
+          "any_pass_at_n": {
+            "passed": 1,
+            "n": 164,
+            "rate": 0.006098,
+            "ci_lo": 0.001077,
+            "ci_hi": 0.033726
+          }
+        },
+        "elapsed_seconds": 742.14
+      },
+      "mbpp_sanitized": {
+        "benchmark": "mbpp_sanitized",
+        "num_problems": 257,
+        "greedy_pass_at_1": {
+          "passed": 48,
+          "n": 257,
+          "rate": 0.18677,
+          "ci_lo": 0.143863,
+          "ci_hi": 0.238903
+        },
+        "max_new_tokens": 256,
+        "prompt_format": "module_header_docstring_and_signature (imports + triple-quoted task prompt + sorted tested function signatures -> Python body/function continuation, stopped at top-level def/class/if __name__/assert/fence)",
+        "stop_markers": [
+          "\ndef ",
+          "\nclass ",
+          "\nif __name__",
+          "\nassert ",
+          "\nprint(",
+          "\n```",
+          "\n<|endoftext|>",
+          "\n<|im_end|>"
+        ],
+        "sampling": {
+          "n_samples": 20,
+          "temperature": 0.8,
+          "top_p": 0.95,
+          "raw_candidates_total": 5140,
+          "unique_wasi_executed_total": 5100,
+          "dedup_savings_ratio": 0.0078,
+          "pass_at_1_unbiased": 0.094942,
+          "pass_at_10_unbiased": 0.359584,
+          "any_pass_at_n": {
+            "passed": 113,
+            "n": 257,
+            "rate": 0.439689,
+            "ci_lo": 0.380336,
+            "ci_hi": 0.500818
+          }
+        },
+        "elapsed_seconds": 1689.95
+      }
+    },
+    {
+      "model": "Qwen/Qwen2.5-Coder-0.5B",
+      "status": "MEASURED",
+      "meta": {
+        "model_spec": "Qwen/Qwen2.5-Coder-0.5B",
+        "source_kind": "hf_hub",
+        "device": "cuda:0",
+        "dtype": "torch.bfloat16",
+        "param_count": 494032768,
+        "vocab_size": 151665
+      },
+      "is_subset_smoke": false,
+      "heldout_bpb": {
+        "dataset": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\pretrain_shards\\heldout_repo_split.jsonl",
+        "docs_scored": 738,
+        "total_scored_tokens": 2263649,
+        "total_utf8_bytes": 8812397,
+        "mean_ce_nats": 0.998401,
+        "bpb": 0.369994,
+        "elapsed_seconds": 95.58,
+        "max_seq_len": 2048,
+        "bos_prepended": false
+      },
+      "wasi_provenance": {
+        "engine": "wasmtime",
+        "engine_version": "51.0.0",
+        "python": "CPython 3.12.0 wasm32-wasi",
+        "runtime_files_sha256": {
+          "bin/python-3.12.0.wasm": "5ce0cbeb843e6e5abf2d50c7158002e8333c26a40fbe27a7a52e66ee48cf64a8",
+          "usr/local/lib/python312.zip": "74130c400ba5b818bf58bfc2f41fc075f4350cbb13e53099c84e9c0494ec5444",
+          "usr/local/lib/python3.12/os.py": "e36b0a6d4feefa0ec1f15b84abd87f61da6f5db434586467869ff0e5f5e1dc24",
+          "usr/local/lib/python3.12/lib-dynload/.empty": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "fuel_per_task": 30000000000,
+        "memory_mib_per_task": 192,
+        "seconds_per_task": 5.0,
+        "output_bytes_per_task": 8192,
+        "preopens": [
+          "/usr/local/lib (read only)"
+        ],
+        "inherited_environment": false,
+        "inherited_stdin": false,
+        "inherited_network_sockets": false,
+        "guest_environment": {
+          "PYTHONHOME": "/usr/local",
+          "PYTHONDONTWRITEBYTECODE": "1",
+          "PYTHONHASHSEED": "0"
+        },
+        "guest_python_flags": [
+          "-B",
+          "-s",
+          "-P",
+          "-S"
+        ],
+        "candidate_execution": "CPython inside WebAssembly only",
+        "parent_wall_deadline_seconds": 5.25,
+        "worker_process": "Dedicated spawned worker, terminated at deadline",
+        "pool_workers": 8
+      },
+      "humaneval": {
+        "benchmark": "humaneval",
+        "num_problems": 164,
+        "greedy_pass_at_1": {
+          "passed": 45,
+          "n": 164,
+          "rate": 0.27439,
+          "ci_lo": 0.211852,
+          "ci_hi": 0.347256
+        },
+        "max_new_tokens": 256,
+        "prompt_format": "raw_humaneval_prompt_continuation (signature + docstring prompt -> Python body/function continuation, stopped at top-level def/class/if __name__/assert/fence)",
+        "stop_markers": [
+          "\ndef ",
+          "\nclass ",
+          "\nif __name__",
+          "\nassert ",
+          "\nprint(",
+          "\n```",
+          "\n<|endoftext|>",
+          "\n<|im_end|>"
+        ],
+        "sampling": {
+          "n_samples": 20,
+          "temperature": 0.8,
+          "top_p": 0.95,
+          "raw_candidates_total": 3280,
+          "unique_wasi_executed_total": 3070,
+          "dedup_savings_ratio": 0.064,
+          "pass_at_1_unbiased": 0.219512,
+          "pass_at_10_unbiased": 0.535601,
+          "any_pass_at_n": {
+            "passed": 103,
+            "n": 164,
+            "rate": 0.628049,
+            "ci_lo": 0.551939,
+            "ci_hi": 0.698297
+          }
+        },
+        "elapsed_seconds": 676.36
+      },
+      "mbpp_sanitized": {
+        "benchmark": "mbpp_sanitized",
+        "num_problems": 257,
+        "greedy_pass_at_1": {
+          "passed": 118,
+          "n": 257,
+          "rate": 0.459144,
+          "ci_lo": 0.399268,
+          "ci_hi": 0.520224
+        },
+        "max_new_tokens": 256,
+        "prompt_format": "module_header_docstring_and_signature (imports + triple-quoted task prompt + sorted tested function signatures -> Python body/function continuation, stopped at top-level def/class/if __name__/assert/fence)",
+        "stop_markers": [
+          "\ndef ",
+          "\nclass ",
+          "\nif __name__",
+          "\nassert ",
+          "\nprint(",
+          "\n```",
+          "\n<|endoftext|>",
+          "\n<|im_end|>"
+        ],
+        "sampling": {
+          "n_samples": 20,
+          "temperature": 0.8,
+          "top_p": 0.95,
+          "raw_candidates_total": 5140,
+          "unique_wasi_executed_total": 5011,
+          "dedup_savings_ratio": 0.0251,
+          "pass_at_1_unbiased": 0.338521,
+          "pass_at_10_unbiased": 0.671246,
+          "any_pass_at_n": {
+            "passed": 187,
+            "n": 257,
+            "rate": 0.727626,
+            "ci_lo": 0.670145,
+            "ci_hi": 0.778403
+          }
+        },
+        "elapsed_seconds": 981.59
+      }
+    },
+    {
+      "model": "Qwen/Qwen2.5-Coder-1.5B",
+      "status": "MEASURED",
+      "meta": {
+        "model_spec": "Qwen/Qwen2.5-Coder-1.5B",
+        "source_kind": "hf_hub",
+        "device": "cuda:0",
+        "dtype": "torch.bfloat16",
+        "param_count": 1543714304,
+        "vocab_size": 151665
+      },
+      "is_subset_smoke": false,
+      "heldout_bpb": {
+        "dataset": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\pretrain_shards\\heldout_repo_split.jsonl",
+        "docs_scored": 738,
+        "total_scored_tokens": 2263649,
+        "total_utf8_bytes": 8812397,
+        "mean_ce_nats": 0.802544,
+        "bpb": 0.297412,
+        "elapsed_seconds": 208.03,
+        "max_seq_len": 2048,
+        "bos_prepended": false
+      },
+      "wasi_provenance": {
+        "engine": "wasmtime",
+        "engine_version": "51.0.0",
+        "python": "CPython 3.12.0 wasm32-wasi",
+        "runtime_files_sha256": {
+          "bin/python-3.12.0.wasm": "5ce0cbeb843e6e5abf2d50c7158002e8333c26a40fbe27a7a52e66ee48cf64a8",
+          "usr/local/lib/python312.zip": "74130c400ba5b818bf58bfc2f41fc075f4350cbb13e53099c84e9c0494ec5444",
+          "usr/local/lib/python3.12/os.py": "e36b0a6d4feefa0ec1f15b84abd87f61da6f5db434586467869ff0e5f5e1dc24",
+          "usr/local/lib/python3.12/lib-dynload/.empty": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "fuel_per_task": 30000000000,
+        "memory_mib_per_task": 192,
+        "seconds_per_task": 5.0,
+        "output_bytes_per_task": 8192,
+        "preopens": [
+          "/usr/local/lib (read only)"
+        ],
+        "inherited_environment": false,
+        "inherited_stdin": false,
+        "inherited_network_sockets": false,
+        "guest_environment": {
+          "PYTHONHOME": "/usr/local",
+          "PYTHONDONTWRITEBYTECODE": "1",
+          "PYTHONHASHSEED": "0"
+        },
+        "guest_python_flags": [
+          "-B",
+          "-s",
+          "-P",
+          "-S"
+        ],
+        "candidate_execution": "CPython inside WebAssembly only",
+        "parent_wall_deadline_seconds": 5.25,
+        "worker_process": "Dedicated spawned worker, terminated at deadline",
+        "pool_workers": 8
+      },
+      "humaneval": {
+        "benchmark": "humaneval",
+        "num_problems": 164,
+        "greedy_pass_at_1": {
+          "passed": 68,
+          "n": 164,
+          "rate": 0.414634,
+          "ci_lo": 0.34203,
+          "ci_hi": 0.491146
+        },
+        "max_new_tokens": 256,
+        "prompt_format": "raw_humaneval_prompt_continuation (signature + docstring prompt -> Python body/function continuation, stopped at top-level def/class/if __name__/assert/fence)",
+        "stop_markers": [
+          "\ndef ",
+          "\nclass ",
+          "\nif __name__",
+          "\nassert ",
+          "\nprint(",
+          "\n```",
+          "\n<|endoftext|>",
+          "\n<|im_end|>"
+        ],
+        "sampling": {
+          "n_samples": 20,
+          "temperature": 0.8,
+          "top_p": 0.95,
+          "raw_candidates_total": 3280,
+          "unique_wasi_executed_total": 2781,
+          "dedup_savings_ratio": 0.1521,
+          "pass_at_1_unbiased": 0.369817,
+          "pass_at_10_unbiased": 0.751457,
+          "any_pass_at_n": {
+            "passed": 133,
+            "n": 164,
+            "rate": 0.810976,
+            "ci_lo": 0.744199,
+            "ci_hi": 0.863517
+          }
+        },
+        "elapsed_seconds": 660.56
+      },
+      "mbpp_sanitized": {
+        "benchmark": "mbpp_sanitized",
+        "num_problems": 257,
+        "greedy_pass_at_1": {
+          "passed": 139,
+          "n": 257,
+          "rate": 0.540856,
+          "ci_lo": 0.479776,
+          "ci_hi": 0.600732
+        },
+        "max_new_tokens": 256,
+        "prompt_format": "module_header_docstring_and_signature (imports + triple-quoted task prompt + sorted tested function signatures -> Python body/function continuation, stopped at top-level def/class/if __name__/assert/fence)",
+        "stop_markers": [
+          "\ndef ",
+          "\nclass ",
+          "\nif __name__",
+          "\nassert ",
+          "\nprint(",
+          "\n```",
+          "\n<|endoftext|>",
+          "\n<|im_end|>"
+        ],
+        "sampling": {
+          "n_samples": 20,
+          "temperature": 0.8,
+          "top_p": 0.95,
+          "raw_candidates_total": 5140,
+          "unique_wasi_executed_total": 5026,
+          "dedup_savings_ratio": 0.0222,
+          "pass_at_1_unbiased": 0.466342,
+          "pass_at_10_unbiased": 0.785185,
+          "any_pass_at_n": {
+            "passed": 212,
+            "n": 257,
+            "rate": 0.824903,
+            "ci_lo": 0.773749,
+            "ci_hi": 0.866487
+          }
+        },
+        "elapsed_seconds": 1182.87
+      }
+    },
+    {
+      "model": "D:\\CodexScratch\\orrery-coder-20261201\\runs\\foundation-03\\github-consumer\\checkout\\checkpoints\\dense-214m",
+      "status": "MEASURED",
+      "meta": {
+        "model_spec": "D:\\CodexScratch\\orrery-coder-20261201\\runs\\foundation-03\\github-consumer\\checkout\\checkpoints\\dense-214m",
+        "source_kind": "orrery_release_dir",
+        "device": "cuda:0",
+        "dtype": "torch.bfloat16",
+        "param_count": 213953536,
+        "vocab_size": 32768
+      },
+      "is_subset_smoke": false,
+      "heldout_bpb": {
+        "dataset": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\pretrain_shards\\heldout_repo_split.jsonl",
+        "docs_scored": 738,
+        "total_scored_tokens": 4133639,
+        "total_utf8_bytes": 8814545,
+        "mean_ce_nats": 1.36294,
+        "bpb": 0.922113,
+        "elapsed_seconds": 96.64,
+        "max_seq_len": 2048,
+        "bos_prepended": true
+      },
+      "wasi_provenance": {
+        "engine": "wasmtime",
+        "engine_version": "51.0.0",
+        "python": "CPython 3.12.0 wasm32-wasi",
+        "runtime_files_sha256": {
+          "bin/python-3.12.0.wasm": "5ce0cbeb843e6e5abf2d50c7158002e8333c26a40fbe27a7a52e66ee48cf64a8",
+          "usr/local/lib/python312.zip": "74130c400ba5b818bf58bfc2f41fc075f4350cbb13e53099c84e9c0494ec5444",
+          "usr/local/lib/python3.12/os.py": "e36b0a6d4feefa0ec1f15b84abd87f61da6f5db434586467869ff0e5f5e1dc24",
+          "usr/local/lib/python3.12/lib-dynload/.empty": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "fuel_per_task": 30000000000,
+        "memory_mib_per_task": 192,
+        "seconds_per_task": 5.0,
+        "output_bytes_per_task": 8192,
+        "preopens": [
+          "/usr/local/lib (read only)"
+        ],
+        "inherited_environment": false,
+        "inherited_stdin": false,
+        "inherited_network_sockets": false,
+        "guest_environment": {
+          "PYTHONHOME": "/usr/local",
+          "PYTHONDONTWRITEBYTECODE": "1",
+          "PYTHONHASHSEED": "0"
+        },
+        "guest_python_flags": [
+          "-B",
+          "-s",
+          "-P",
+          "-S"
+        ],
+        "candidate_execution": "CPython inside WebAssembly only",
+        "parent_wall_deadline_seconds": 5.25,
+        "worker_process": "Dedicated spawned worker, terminated at deadline",
+        "pool_workers": 8
+      },
+      "humaneval": {
+        "benchmark": "humaneval",
+        "num_problems": 164,
+        "greedy_pass_at_1": {
+          "passed": 3,
+          "n": 164,
+          "rate": 0.018293,
+          "ci_lo": 0.00624,
+          "ci_hi": 0.052395
+        },
+        "max_new_tokens": 256,
+        "prompt_format": "raw_humaneval_prompt_continuation (signature + docstring prompt -> Python body/function continuation, stopped at top-level def/class/if __name__/assert/fence)",
+        "stop_markers": [
+          "\ndef ",
+          "\nclass ",
+          "\nif __name__",
+          "\nassert ",
+          "\nprint(",
+          "\n```",
+          "\n<|endoftext|>",
+          "\n<|im_end|>"
+        ],
+        "sampling": {
+          "n_samples": 20,
+          "temperature": 0.8,
+          "top_p": 0.95,
+          "raw_candidates_total": 3280,
+          "unique_wasi_executed_total": 3032,
+          "dedup_savings_ratio": 0.0756,
+          "pass_at_1_unbiased": 0.017378,
+          "pass_at_10_unbiased": 0.064943,
+          "any_pass_at_n": {
+            "passed": 13,
+            "n": 164,
+            "rate": 0.079268,
+            "ci_lo": 0.046908,
+            "ci_hi": 0.130888
+          }
+        },
+        "elapsed_seconds": 673.23
+      },
+      "mbpp_sanitized": {
+        "benchmark": "mbpp_sanitized",
+        "num_problems": 257,
+        "greedy_pass_at_1": {
+          "passed": 14,
+          "n": 257,
+          "rate": 0.054475,
+          "ci_lo": 0.032723,
+          "ci_hi": 0.089349
+        },
+        "max_new_tokens": 256,
+        "prompt_format": "module_header_docstring_and_signature (imports + triple-quoted task prompt + sorted tested function signatures -> Python body/function continuation, stopped at top-level def/class/if __name__/assert/fence)",
+        "stop_markers": [
+          "\ndef ",
+          "\nclass ",
+          "\nif __name__",
+          "\nassert ",
+          "\nprint(",
+          "\n```",
+          "\n<|endoftext|>",
+          "\n<|im_end|>"
+        ],
+        "sampling": {
+          "n_samples": 20,
+          "temperature": 0.8,
+          "top_p": 0.95,
+          "raw_candidates_total": 5140,
+          "unique_wasi_executed_total": 4663,
+          "dedup_savings_ratio": 0.0928,
+          "pass_at_1_unbiased": 0.046109,
+          "pass_at_10_unbiased": 0.190358,
+          "any_pass_at_n": {
+            "passed": 63,
+            "n": 257,
+            "rate": 0.245136,
+            "ci_lo": 0.196552,
+            "ci_hi": 0.301228
+          }
+        },
+        "elapsed_seconds": 909.94
+      }
+    }
+  ]
+}

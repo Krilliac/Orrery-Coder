@@ -12,7 +12,7 @@ def test_combined_step_stats_preserve_weights_and_losses(run_env, monkeypatch):
 
     def counted_item(value, *args, **kwargs):
         import sys
-        if sys._getframe(1).f_code is train_lm.main.__code__:
+        if sys._getframe(1).f_code in (train_lm.main.__code__, train_lm._main_body.__code__):
             main_item_calls["count"] += 1
         return original_item(value, *args, **kwargs)
 

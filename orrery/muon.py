@@ -220,6 +220,35 @@ def _step_sparse_engram_params(
     for p in params:
         if p.grad is None:
             continue
+        if p.grad.is_sparse:
+            g_sp = p.grad.coalesce()
+            if g_sp._nnz() == 0:
+                continue
+            idx = g_sp.indices()[0]
+            g_rows = g_sp.values().float()
+            st = state[p]
+            if "exp_avg" not in st:
+                st["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
+                st["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+                st["row_step"] = torch.zeros(p.size(0), dtype=torch.int64, device=p.device)
+            unique_rows += int(idx.numel())
+            m_rows = st["exp_avg"].index_select(0, idx)
+            v_rows = st["exp_avg_sq"].index_select(0, idx)
+            prev_steps = st["row_step"].index_select(0, idx)
+            newly_occupied += int((prev_steps == 0).sum().item())
+            r_steps = prev_steps + 1
+            m_rows.mul_(beta1).add_(g_rows, alpha=1.0 - beta1)
+            v_rows.mul_(beta2).addcmul_(g_rows, g_rows, value=1.0 - beta2)
+            r_f = r_steps.float().unsqueeze(-1)
+            bc1 = 1.0 - (beta1 ** r_f)
+            bc2 = 1.0 - (beta2 ** r_f)
+            denom = (v_rows.sqrt() / bc2.sqrt()).add_(eps)
+            delta = (m_rows / denom) * (-lr / bc1)
+            st["exp_avg"].index_copy_(0, idx, m_rows)
+            st["exp_avg_sq"].index_copy_(0, idx, v_rows)
+            st["row_step"].index_copy_(0, idx, r_steps)
+            p.index_add_(0, idx, delta.to(p.dtype))
+            continue
         if p.device.type == "cpu" and touched_idx is not None and touched_idx.numel() > 0:
             st = state[p]
             if "exp_avg" not in st:
@@ -488,21 +517,22 @@ class HybridMuonAdamW(Optimizer):
                 continue
             seen.add(id(p))
             lname = name.lower()
-            if "engram.table" in lname:
+            if "engram.table" in lname or getattr(p, "_orrery_sparse_embed", False):
                 engram_params.append(p)
-            elif "kv_conv" in lname:
-                # Depthwise K/V short-conv taps (3-D, identity-initialised): never Muon, and no decay
-                # (decay would pull the identity tap toward zero)
+            elif "kv_conv" in lname or "short_conv" in lname or "router" in lname:
+                # Identity-initialised conv taps & routing gates never go to Muon and are exempt from weight decay.
                 adam_nodecay.append(p)
             elif (
                 p.ndim == 2
                 and "embed" not in lname
                 and "lm_head" not in lname
-                and "router" not in lname
+                and "sub_keys" not in lname
                 and "alpha_proj" not in lname
                 and "beta_proj" not in lname
                 and min(p.shape) >= 32
             ):
+                if "qkv_proj" in lname and p.shape[0] % 3 == 0:
+                    p._muon_split_dim0 = 3
                 muon_params.append(p)
             elif p.ndim >= 2 and "embed" not in lname and "lm_head" not in lname:
                 adam_decay.append(p)
@@ -580,8 +610,7 @@ class HybridMuonAdamW(Optimizer):
                     continue
                 kept = raw.get((g_idx, p_idx), {})
                 if is_muon and "momentum_buffer" in kept:
-                    buf_dtype = torch.bfloat16 if p.device.type == "cuda" else torch.float32
-                    st["momentum_buffer"] = kept["momentum_buffer"].to(device=p.device, dtype=buf_dtype).clone()
+                    st["momentum_buffer"] = kept["momentum_buffer"].to(device=p.device, dtype=torch.float32).clone()
                 if "exp_avg" in kept:
                     st["exp_avg"] = kept["exp_avg"].to(device=p.device, dtype=torch.float32).clone()
                 if "exp_avg_sq" in kept:
@@ -643,52 +672,95 @@ class HybridMuonAdamW(Optimizer):
                 g = p.grad
                 st = self.state[p]
                 if "momentum_buffer" not in st:
-                    buf_dtype = torch.bfloat16 if p.device.type == "cuda" else torch.float32
-                    st["momentum_buffer"] = torch.zeros_like(p, dtype=buf_dtype)
+                    st["momentum_buffer"] = torch.zeros_like(p, dtype=torch.float32)
                 buf = st["momentum_buffer"]
                 buf.mul_(mom).add_(g.to(buf.dtype))
                 update = g.to(buf.dtype).add(buf, alpha=mom) if nesterov else buf
-                orth = newton_schulz_5(update, steps=ns_steps, compiled=self.compile_ns)
-                scale = 0.2 * math.sqrt(max(p.shape[0], p.shape[1]))
+                split_n = int(getattr(p, "_muon_split_dim0", group.get("split_dim0", 1)))
+                if split_n > 1 and p.ndim == 2 and p.shape[0] % split_n == 0:
+                    sub_rows = p.shape[0] // split_n
+                    orth = torch.cat(
+                        [
+                            newton_schulz_5(chunk, steps=ns_steps, compiled=self.compile_ns)
+                            for chunk in update.chunk(split_n, dim=0)
+                        ],
+                        dim=0,
+                    )
+                    scale = 0.2 * math.sqrt(max(sub_rows, p.shape[1]))
+                else:
+                    orth = newton_schulz_5(update, steps=ns_steps, compiled=self.compile_ns)
+                    scale = 0.2 * math.sqrt(max(p.shape[0], p.shape[1]))
                 if wd != 0.0:
                     p.mul_(1.0 - lr * wd)
                 p.add_(orth.to(p.dtype), alpha=-lr * scale)
             return
 
-        # Shape-batched Muon: group by (device, param_dtype, buf_dtype, rows, cols)
-        buckets: dict[tuple[torch.device, torch.dtype, torch.dtype, int, int], list[tuple[torch.nn.Parameter, torch.Tensor]]] = defaultdict(list)
+        # Shape-batched Muon: split fused projections (e.g. qkv_proj -> Q, K, V) and batch NS5 by chunk shape.
+        buckets: dict[tuple[torch.device, torch.dtype, torch.dtype, int, int], list[tuple[int, int, torch.Tensor]]] = defaultdict(list)
+        param_meta: dict[int, tuple[torch.nn.Parameter, torch.dtype, float, int]] = {}
+        orth_parts: dict[int, list[torch.Tensor | None]] = {}
+
         for p in group["params"]:
             if p.grad is None:
                 continue
             g = p.grad
             st = self.state[p]
             if "momentum_buffer" not in st:
-                buf_dtype = torch.bfloat16 if p.device.type == "cuda" else torch.float32
-                st["momentum_buffer"] = torch.zeros_like(p, dtype=buf_dtype)
+                st["momentum_buffer"] = torch.zeros_like(p, dtype=torch.float32)
             buf = st["momentum_buffer"]
             g_buf = g.to(buf.dtype)
             buf.mul_(mom).add_(g_buf)
             update = g_buf.add(buf, alpha=mom) if nesterov else buf
-            key = (p.device, p.dtype, buf.dtype, p.shape[0], p.shape[1])
-            buckets[key].append((p, update))
 
-        for (_, p_dtype, _, rows, cols), items in buckets.items():
-            scale = 0.2 * math.sqrt(max(rows, cols))
-            if len(items) == 1:
-                p, update = items[0]
-                orth = newton_schulz_5_batched(
-                    update.unsqueeze(0), steps=ns_steps, compiled=self.compile_ns
-                ).squeeze(0)
-                if wd != 0.0:
-                    p.mul_(1.0 - lr * wd)
-                p.add_(orth.to(p_dtype), alpha=-lr * scale)
+            pid = id(p)
+            split_n = int(getattr(p, "_muon_split_dim0", group.get("split_dim0", 1)))
+            if split_n > 1 and p.ndim == 2 and p.shape[0] % split_n == 0:
+                sub_rows = p.shape[0] // split_n
+                scale = 0.2 * math.sqrt(max(sub_rows, p.shape[1]))
+                param_meta[pid] = (p, p.dtype, scale, split_n)
+                orth_parts[pid] = [None] * split_n
+                for part_idx, chunk in enumerate(update.chunk(split_n, dim=0)):
+                    key = (p.device, p.dtype, buf.dtype, sub_rows, p.shape[1])
+                    buckets[key].append((pid, part_idx, chunk))
             else:
-                ps = [p for p, _ in items]
-                stacked = torch.stack([u for _, u in items], dim=0)
+                scale = 0.2 * math.sqrt(max(p.shape[0], p.shape[1]))
+                param_meta[pid] = (p, p.dtype, scale, 1)
+                orth_parts[pid] = [None]
+                key = (p.device, p.dtype, buf.dtype, p.shape[0], p.shape[1])
+                buckets[key].append((pid, 0, update))
+
+        for (_, p_dtype, _, _, _), items in buckets.items():
+            if len(items) == 1:
+                pid, part_idx, u_chunk = items[0]
+                orth = newton_schulz_5_batched(
+                    u_chunk.unsqueeze(0), steps=ns_steps, compiled=self.compile_ns
+                ).squeeze(0).to(p_dtype)
+                orth_parts[pid][part_idx] = orth
+            else:
+                stacked = torch.stack([u_c for _, _, u_c in items], dim=0)
                 orth_batch = newton_schulz_5_batched(
                     stacked, steps=ns_steps, compiled=self.compile_ns
                 ).to(p_dtype)
-                orth_list = list(orth_batch.unbind(0))
+                for (pid, part_idx, _), o_chunk in zip(items, orth_batch.unbind(0)):
+                    orth_parts[pid][part_idx] = o_chunk
+
+        apply_buckets: dict[tuple[torch.device, torch.dtype, float], tuple[list[torch.nn.Parameter], list[torch.Tensor]]] = {}
+        for pid, (p, p_dtype, scale, split_n) in param_meta.items():
+            parts = orth_parts[pid]
+            orth_full = parts[0] if split_n == 1 else torch.cat(parts, dim=0)  # type: ignore[arg-type]
+            assert orth_full is not None
+            ak = (p.device, p_dtype, scale)
+            if ak not in apply_buckets:
+                apply_buckets[ak] = ([], [])
+            apply_buckets[ak][0].append(p)
+            apply_buckets[ak][1].append(orth_full)
+
+        for (_, _, scale), (ps, orth_list) in apply_buckets.items():
+            if len(ps) == 1:
+                if wd != 0.0:
+                    ps[0].mul_(1.0 - lr * wd)
+                ps[0].add_(orth_list[0], alpha=-lr * scale)
+            else:
                 if wd != 0.0:
                     torch._foreach_mul_(ps, 1.0 - lr * wd)
                 torch._foreach_add_(ps, orth_list, alpha=-lr * scale)
@@ -707,6 +779,34 @@ class HybridMuonAdamW(Optimizer):
             if p.grad is None:
                 continue
             st = self.state[p]
+            if p.grad.is_sparse:
+                g_sp = p.grad.coalesce()
+                if g_sp._nnz() == 0:
+                    continue
+                idx = g_sp.indices()[0]
+                g_rows = g_sp.values().float()
+                if "exp_avg" not in st:
+                    st["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
+                    st["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+                    st["row_step"] = torch.zeros(p.size(0), dtype=torch.int64, device=p.device)
+                m_rows = st["exp_avg"].index_select(0, idx)
+                v_rows = st["exp_avg_sq"].index_select(0, idx)
+                r_steps = st["row_step"].index_select(0, idx) + 1
+                m_rows.mul_(beta1).add_(g_rows, alpha=1.0 - beta1)
+                v_rows.mul_(beta2).addcmul_(g_rows, g_rows, value=1.0 - beta2)
+                r_f = r_steps.float().unsqueeze(-1)
+                bc1 = 1.0 - (beta1 ** r_f)
+                bc2 = 1.0 - (beta2 ** r_f)
+                denom = (v_rows.sqrt() / bc2.sqrt()).add_(eps)
+                delta = (m_rows / denom) * (-lr / bc1)
+                if wd != 0.0:
+                    delta = delta - (lr * wd) * p.index_select(0, idx).float()
+                st["exp_avg"].index_copy_(0, idx, m_rows)
+                st["exp_avg_sq"].index_copy_(0, idx, v_rows)
+                st["row_step"].index_copy_(0, idx, r_steps)
+                p.index_add_(0, idx, delta.to(p.dtype))
+                continue
+
             if "step" not in st:
                 st["step"] = 0
                 st["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
@@ -1116,10 +1216,10 @@ def build_fused_adamw_with_sparse_engram(
             continue
         seen.add(id(p))
         lname = name.lower()
-        if "engram.table" in lname:
+        if "engram.table" in lname or getattr(p, "_orrery_sparse_embed", False):
             engram_params.append(p)
-        elif "kv_conv" in lname:
-            adam_nodecay.append(p)  # identity-initialised depthwise taps: no decay (see HybridMuonAdamW.from_model)
+        elif "kv_conv" in lname or "short_conv" in lname or "router" in lname:
+            adam_nodecay.append(p)  # conv taps & routing weights: exempt from weight decay
         elif p.ndim >= 2 and "embed" not in lname and "lm_head" not in lname:
             adam_decay.append(p)
         else:
@@ -1166,7 +1266,7 @@ def build_fused_adamw_with_sparse_engram(
     eng_lr = engram_lr if engram_lr is not None else lr * 2.0
     engram_opt: Optimizer | None = None
     if engram_params:
-        if any(p.device.type == "cpu" for p in engram_params):
+        if any(p.device.type == "cpu" or getattr(p, "_orrery_sparse_embed", False) for p in engram_params):
             engram_opt = SparseEngramAdamW(
                 [{"params": engram_params, "lr": eng_lr, "weight_decay": 0.0}],
                 lr=eng_lr,

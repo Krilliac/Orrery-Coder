@@ -1,21 +1,29 @@
 """Build Orrery-Zero Phase 1 WASI-verified multi-file bug-fix & tool-use corpus.
 
 Generates under WORK/orrery-zero/data/ (outside REPO):
-  - sft/mt_train.jsonl, sft/mt_dev.jsonl       (>= 15,000 multi-turn action rows)
-  - sft/se_train.jsonl, sft/se_dev.jsonl       (single-edit + SpanDeltaHead rows)
-  - critic/critic_train.jsonl, critic_dev.jsonl (LineExecutionCritic pos + WASI-executed negs)
+  - sft/mt_train.jsonl, sft/mt_dev.jsonl       (1 trajectory per episode + assistant_spans loss masks, >= 15,000 action steps)
+  - sft/se_train.jsonl, sft/se_dev.jsonl       (compact single-edit view records referencing mt_id + turn_index)
+  - critic/critic_train.jsonl, critic_dev.jsonl (WASI-executed AssertionError negatives + passing positives)
   - rl_pools/mt_pool.jsonl, rl_pools/se_pool.jsonl
   - workspace_summary_receipts.jsonl
 
+Default provenance (--allow-llm-generated-seeds False):
+  STRICTLY permissive human-authored sources only:
+    - foundation-03/release-004 + permissive cpt-v2 doctest closures
+    - authored local Python curriculum (curriculum/{train,development}.jsonl)
+    - authored permissive multi-file caller+callee SE domain packages & config scenarios
+  Excludes OpenCodeInstruct and SC2 LLM-generated seeds unless explicitly opted in.
+
 Writes compact (< 250 KB) provenance artifacts under REPO/orrery-zero/factory/:
   - FACTORY-MANIFEST.json
-  - DECONTAMINATION-PROOF-ZERO.json (hard-asserts blocked_hits == 0 across all 36+ eval sources)
+  - DECONTAMINATION-PROOF-ZERO.json (hard-asserts blocked_hits == 0 across all 38 eval sources)
 """
 from __future__ import annotations
 
 import argparse
 import ast
 from collections import Counter
+import doctest
 import hashlib
 import json
 from pathlib import Path
@@ -26,22 +34,22 @@ import time
 from typing import Any
 import warnings
 
-import pyarrow.parquet as pq
-
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 WORK = REPO.parent.parent
 WASM_SITE = Path(r"D:\CodexScratch\orrery-coder-20261201\eval\wasm\runtime-env\Lib\site-packages")
-WASI_RUNTIME = Path(r"D:\CodexScratch\orrery-coder-20261201\eval\wasm\runtime")
+DEFAULT_WASI_RUNTIME = Path(r"D:\CodexScratch\orrery-coder-20261201\eval\wasm\runtime")
 SCRATCH_DATA = Path(r"D:\CodexScratch\orrery-coder-20261201\data")
+DEFAULT_FOUNDATION_DIR = SCRATCH_DATA / "foundation-03" / "release-004"
+DEFAULT_CPT_DIR = SCRATCH_DATA / "cpt-v2"
+DEFAULT_CURRICULUM_DIR = SCRATCH_DATA / "curriculum"
 DEFAULT_OUT_DIR = WORK / "orrery-zero" / "data"
 
-for p in (str(REPO), str(WASM_SITE)):
-    if p not in sys.path:
-        sys.path.insert(0, p)
+for _p in (str(REPO), str(WASM_SITE)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from orrery import ast_mutator_v2 as am2  # noqa: E402
-from orrery.tool_protocol import parse_action  # noqa: E402
 from orrery.wasi_factory import (  # noqa: E402
     OrreryZeroDecontaminator,
     WasiJudgePool,
@@ -51,55 +59,134 @@ from orrery.wasi_factory import (  # noqa: E402
     generate_ambiguous_policy_specs,
     generate_readonly_inspection_specs,
     norm_ws,
+    strict_ast_family_hashes,
 )
 
-# Multi-file workspace layout variations (kept generic & free of reserved R12 stems)
-LAYOUTS = (
-    ("src", "app_runner.py"),
-    ("src/core", "service.py"),
-    ("lib", "pipeline.py"),
-    ("pkg", "facade.py"),
-    ("services", "handler.py"),
-    ("app", "dispatcher.py"),
-)
+SAFE_CLOSURE_MODULES = frozenset({
+    "math", "itertools", "functools", "collections", "re", "json",
+    "heapq", "bisect", "string", "operator", "copy", "typing",
+    "dataclasses", "fractions", "decimal", "statistics", "textwrap",
+})
 
-SYMPTOM_TEMPLATES = (
-    "Integration checks are failing for our {topic} helper. Locate the relevant module, inspect local docs, run tests, apply a minimal repair, and re-verify before finishing.",
-    "A recent regression broke edge-case behavior in the {topic} subsystem. Discover the files in this workspace, read the spec, test, repair, and confirm tests pass.",
-    "Behavior for {topic} diverges from the workspace specification. Explore the repository layout without assuming file paths, reproduce the failure, fix it, and verify.",
-    "Automated checks report incorrect outputs in the {topic} package. Inspect the repo structure and docs, verify the failing case, fix the root cause, and re-run tests.",
-)
-
-DIRECT_TEMPLATES = (
-    "Repair `{path}`. {desc} Read the file, run tests, apply a minimal literal edit, and verify tests pass.",
-    "Debug `{path}` using the workspace tools. {desc} Run tests before and after your edit.",
-    "Fix the defect in `{path}`. {desc} Confirm all CPython/WASI checks pass before finishing.",
-)
-
-SELF_CORRECTION_TEMPLATES = (
-    "Investigate and fix `{path}`. {desc} Re-read the file carefully if an edit does not match or tests continue failing.",
-    "The {topic} routine has failing cases. Inspect the workspace, verify failures in tests, fix all defects cleanly, and confirm passing tests.",
-)
-
-CONFIG_SYMPTOM_TEMPLATES = (
-    "Runtime behavior for {topic} violates the configuration specification. Inspect the repository files and docs, identify the misconfigured parameter, edit only the configuration file, and verify tests pass.",
-    "Checks for {topic} are failing due to a configuration mismatch. Read the docs and config files without altering the Python loader, fix the config value, and re-run tests.",
-)
-
-WORKING_TEMPLATES = (
-    "Check whether `{path}` satisfies its tests and specification. Inspect it, run tests, and edit only if a failure is observed.",
-    "Audit `{path}` against the local checks. If everything already passes in WASI, report completion without modifying files.",
-)
-
-SAFE_FENCE_RE = re.compile(r"```(?:python)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 RESERVED_FN_NAME_TOKENS = frozenset({
     "posix", "subpath", "semicolon", "postfix", "rpn", "varint", "leb128",
     "reconcile", "ledger", "deltas", "histogram", "sparse", "offsets", "backoff",
     "zigzag", "zig_zag", "kahn", "spiral", "levenshtein", "radix", "cidr",
     "bsearch", "leftmost", "base32", "crockford", "cron", "gray_code", "dijkstra",
     "kmp", "roman", "cobalt", "amber", "daemon", "gateway", "oracle", "interleav",
-    "transpos", "compress", "dedup", "flatten", "chunk", "rotate",
+    "transpos", "compress", "dedup", "flatten", "chunk", "rotate", "solve",
 })
+
+LAYOUTS = (
+    ("src/engine", "service.py", "helpers.py"),
+    ("src/core", "workflow.py", "primitives.py"),
+    ("lib/ops", "pipeline.py", "transforms.py"),
+    ("pkg/rules", "facade.py", "support.py"),
+    ("services/billing", "handler.py", "parsers.py"),
+    ("app/routing", "dispatcher.py", "codecs.py"),
+)
+
+# ---------------------------------------------------------------------------
+# Strictly split-disjoint prompt & final-answer template pools (D9)
+# ---------------------------------------------------------------------------
+
+SYMPTOM_TEMPLATES_TRAIN = (
+    "Integration suite failures surfaced in the {topic} subsystem. Discover the repo files, review local markdown notes, run the test suite, patch the flaw, and re-verify.",
+    "Edge-case regressions were flagged across {topic} routines. Explore directory layout first, consult docs, verify the broken check, repair it cleanly, and re-check.",
+    "Observed runtime results for {topic} drift from our documented specification. Inspect the project tree without assuming paths, reproduce the error, fix it, and re-test.",
+    "CI reported wrong output behavior under {topic}. List workspace paths, read the written contract, reproduce the test failure, edit the defect, and confirm tests pass.",
+)
+SYMPTOM_TEMPLATES_DEV = (
+    "Held-out QA alerts indicate faulty calculation for {topic}. Enumerate files in the workspace, study the design note, observe the assertion failure, apply the patch, and validate.",
+    "Validation checks inside the {topic} component broke during verification. Locate modules dynamically, open the requirement markdown, confirm the bug, repair source, and re-validate.",
+)
+SYMPTOM_TEMPLATES_RL = (
+    "Staging tests fail for {topic}. Survey workspace directories, read documentation, reproduce failure in tests, fix underlying bug, and pass all checks.",
+)
+
+DIRECT_TEMPLATES_TRAIN = (
+    "Update `{path}` to resolve its defect. {desc} Read the code, run WASI checks, make an exact literal edit, and verify passing tests.",
+    "Debug `{path}` via tool calls. {desc} Observe failing assertions before editing and confirm passing assertions afterward.",
+    "Patch `{path}` cleanly. {desc} Run verification both pre-edit and post-edit before concluding.",
+)
+DIRECT_TEMPLATES_DEV = (
+    "Inspect and mend `{path}`. {desc} Confirm the failure via test execution, apply a focused literal fix, and re-confirm tests succeed.",
+    "Resolve the implementation issue in `{path}`. {desc} Execute test suite prior to patching and again post-patch.",
+)
+DIRECT_TEMPLATES_RL = (
+    "Fix `{path}` accurately. {desc} Test before modifying, apply patch, and prove checks green.",
+)
+
+SELF_CORRECTION_TEMPLATES_TRAIN = (
+    "Troubleshoot `{path}` carefully. {desc} Re-open files whenever an edit is rejected or follow-up tests continue failing.",
+    "The {topic} component triggers failed assertions. Read workspace context, verify failures, handle any incomplete edit cleanly, and confirm green checks.",
+)
+SELF_CORRECTION_TEMPLATES_DEV = (
+    "Diagnose and repair `{path}` carefully. {desc} Recover cleanly from stale snippets or multi-step assertion failures until tests succeed.",
+    "Checks fail on {topic}. Inspect relevant modules, confirm WASI failures, revise patches iteratively if needed, and verify completion.",
+)
+SELF_CORRECTION_TEMPLATES_RL = (
+    "Repair `{path}` with careful verification. {desc} Recover from stale edits or partial fixes until tests pass.",
+)
+
+CONFIG_SYMPTOM_TEMPLATES_TRAIN = (
+    "Runtime behavior for {topic} violates configuration specs. Explore files and docs, spot the misconfigured setting, modify ONLY the config artifact, and re-verify tests.",
+    "Checks for {topic} fail due to a parameter value mismatch. Read docs and settings without editing Python loader code, fix the config value, and re-run checks.",
+)
+CONFIG_SYMPTOM_TEMPLATES_DEV = (
+    "Environment validation for {topic} disagrees with written thresholds. Inspect workspace layout, read specs and config file, adjust ONLY configuration, and prove tests pass.",
+)
+CONFIG_SYMPTOM_TEMPLATES_RL = (
+    "Setting mismatch breaks {topic}. Locate docs and config files, repair config entry without changing Python loader, and verify tests.",
+)
+
+WORKING_TEMPLATES_TRAIN = (
+    "Audit `{path}` against its spec and checks. Inspect the module, execute tests, and edit only if a failure occurs.",
+    "Verify whether `{path}` already satisfies every assertion. Read source, run checks, and report completion with zero edits if green.",
+)
+WORKING_TEMPLATES_DEV = (
+    "Validate `{path}` behavior against workspace requirements. Run verification tests after inspecting and leave files intact when passing.",
+)
+WORKING_TEMPLATES_RL = (
+    "Check `{path}` against existing assertions; modify nothing if all checks succeed.",
+)
+
+FINAL_ANSWER_TEMPLATES_TRAIN = (
+    "Patched `{path}` for `{fn}` across {n_tests} WASI test cases; deterministic post-edit verification succeeded.",
+    "Completed repair in `{path}` (`{fn}`): confirmed initial assertion failures, applied minimal patch, and verified all {n_tests} checks green.",
+    "Resolved defect inside `{path}` covering `{fn}`; repeated WASI verification confirmed {n_tests} assertions pass cleanly.",
+)
+FINAL_ANSWER_TEMPLATES_DEV = (
+    "Remediation validated on held-out `{path}` (`{fn}`): {n_tests} automated WASI assertions transitioned cleanly from failing to green.",
+    "Applied targeted patch to `{path}` fixing `{fn}`; two consecutive WASI runs confirmed all {n_tests} assertions hold.",
+)
+FINAL_ANSWER_TEMPLATES_RL = (
+    "Fixed `{path}` (`{fn}`) and verified {n_tests} WASI test cases pass twice cleanly.",
+)
+
+WORKING_ANSWER_TEMPLATES_TRAIN = (
+    "Inspection complete for `{path}` (`{fn}`): zero defects observed; all {n_tests} WASI checks succeeded untouched.",
+)
+WORKING_ANSWER_TEMPLATES_DEV = (
+    "Held-out audit of `{path}` (`{fn}`) confirmed healthy execution across all {n_tests} checks with no file modifications.",
+)
+WORKING_ANSWER_TEMPLATES_RL = (
+    "No changes applied to `{path}` (`{fn}`); {n_tests} WASI checks already pass deterministically.",
+)
+
+CONFIG_DOMAINS_DEV = frozenset({"retry_budget"})
+CONFIG_DOMAINS_RL = frozenset({"cache_eviction"})
+
+SAFE_FENCE_RE = re.compile(r"```(?:python)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_CUR_SAFE_NAME_MAP = {
+    "histogram": "bucket_tallies",
+    "transpos": "matrix_flip",
+    "rotate": "cycle_shift",
+    "chunk": "slice_groups",
+    "dedup": "unique_keep",
+    "flatten": "unroll_rows",
+    "compress": "pack_runs",
+}
 
 
 def sha256_file(path: Path) -> str:
@@ -108,6 +195,13 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _seed_ast_hash(code: str) -> str:
+    all_h, _ = strict_ast_family_hashes(code)
+    if all_h:
+        return min(all_h)
+    return hashlib.sha256(code.encode("utf-8")).hexdigest()
 
 
 def write_json(path: Path, obj: Any) -> None:
@@ -123,61 +217,38 @@ def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> str:
     return sha256_file(path)
 
 
-def _extract_entry_fn(code: str) -> str | None:
-    try:
-        tree = ast.parse(code)
-    except SyntaxError:
-        return None
-    fns = [n.name for n in tree.body if isinstance(n, ast.FunctionDef)]
-    if not fns:
-        return None
-    return fns[-1]
-
-
-def _extract_tests_list(raw_tests: Any, fn_name: str) -> list[str]:
-    if isinstance(raw_tests, str):
-        try:
-            raw_tests = json.loads(raw_tests)
-        except ValueError:
-            return []
-    if not isinstance(raw_tests, list):
-        return []
-    out: list[str] = []
-    for item in raw_tests:
-        if not isinstance(item, str):
-            continue
-        t = item.strip()
-        if not t or len(t) > 1200 or "assert " not in t:
-            continue
-        if any(bad in t for bad in ("pytest", "unittest", "open(", "__import__", "subprocess", "os.system")):
-            continue
-        if fn_name not in t:
-            continue
-        try:
-            ast.parse(t)
-        except SyntaxError:
-            continue
-        out.append(t)
-    return out[:12]
+def _canon_module_family(source: str, doc_id: str, group: str) -> str:
+    base_src = re.sub(r"-\d+(?:\.\d+)*$", "", (source or "unknown").lower())
+    raw = str(group or doc_id or "unknown").lower().replace("\\", "/")
+    parts = [p for p in raw.split("/") if p]
+    if parts and base_src and parts[0].startswith(base_src.split("-")[0]):
+        parts = parts[1:]
+    if parts and re.search(r"-\d+\.\d+", parts[0]):
+        parts = parts[1:]
+    if len(parts) >= 2 and parts[-1].endswith((".py", ".rst", ".md")):
+        parts = parts[:-1]
+    stem = "/".join(parts[:3]) if parts else "root"
+    return f"{base_src}:{stem}"
 
 
 def _clean_desc(prompt_text: str, fn_name: str, target_path: str | None = None) -> str:
-    txt = re.split(r"\n\s*```|\n\s*Expected interface:|\n\s*Use this exact Python|\n\s*Your code should pass", prompt_text)[0].strip()
+    """Clean specification prompt WITHOUT truncating at 360 chars (D5)."""
+    txt = re.split(
+        r"\n\s*```|\n\s*Examples\s*\(all must hold\):|\n\s*Expected interface:|\n\s*Use this exact Python|\n\s*Your code should pass",
+        prompt_text,
+    )[0].strip()
     txt = " ".join(txt.split())
-    if len(txt) > 360:
-        txt = txt[:360].rsplit(" ", 1)[0].strip()
+    if len(txt) > 2200:
+        cut = txt[:2200]
+        if "." in cut[600:]:
+            cut = cut.rsplit(".", 1)[0] + "."
+        txt = cut.strip()
     if not txt:
-        txt = f"Implements the `{fn_name}` processing rule."
-    # Strip accidental filename mentions when building unprompted specs
+        txt = f"Implements the `{fn_name}` processing rule cleanly."
     if target_path:
         base = Path(target_path).name
         txt = txt.replace(target_path, "the target module").replace(base, "the target module")
     return txt
-
-
-def _ast_family_hash(code: str) -> str:
-    from orrery.wasi_factory import _ast_family_hash as _r13_afh
-    return _r13_afh(code)
 
 
 def _safe_module_stem(fn_name: str, idx: int) -> str:
@@ -186,371 +257,916 @@ def _safe_module_stem(fn_name: str, idx: int) -> str:
         clean = f"mod_{idx}"
     if clean in ("main", "test", "tests", "config", "docs", "init"):
         clean = f"{clean}_impl"
-    return f"{clean}_m"
+    return f"{clean[:36]}_m"
 
 
-def _load_clean_seed_pool(
+def _make_test_file_content(entry_import: str, fn_names: list[str], tests: list[str]) -> str:
+    imp_names = ", ".join(dict.fromkeys(fn_names))
+    lines = [f"from {entry_import} import {imp_names}", "", "", "def test_suite():"]
+    for t in tests:
+        for sub in t.strip().splitlines():
+            lines.append("    " + sub)
+    lines.extend(["", "", 'if __name__ == "__main__":', "    test_suite()"])
+    return "\n".join(lines) + "\n"
+
+
+def _is_clean_identifier(name: str, decon: OrreryZeroDecontaminator) -> bool:
+    low = name.lower()
+    if low in decon.blocked_entry_points:
+        return False
+    return not any(tok in low for tok in RESERVED_FN_NAME_TOKENS)
+
+
+# ---------------------------------------------------------------------------
+# Stream A: Permissive library doctest closures (release-004 + cpt-v2)
+# ---------------------------------------------------------------------------
+
+
+def _doctest_to_assertions(doc: str, fn_name: str) -> list[str]:
+    dp = doctest.DocTestParser()
+    try:
+        exs = dp.get_examples(doc)
+    except ValueError:
+        return []
+    out: list[str] = []
+    for ex in exs:
+        if ex.exc_msg or ex.options:
+            continue
+        src = ex.source.strip()
+        want = ex.want.strip()
+        if not src or not want or "\n" in src or "\n" in want:
+            continue
+        if fn_name not in src or src.startswith(("print(", "from ", "import ")):
+            continue
+        if any(bad in want for bad in ("<function", "<class", "object at 0x", "...")):
+            continue
+        # Handle bare tuple/list/string/scalar expected literal
+        cand = f"assert ({src}) == ({want})"
+        try:
+            ast.parse(cand)
+        except SyntaxError:
+            continue
+        out.append(cand)
+        if len(out) >= 8:
+            break
+    return out
+
+
+def _extract_closure_from_module(txt: str) -> list[tuple[str, str, str | None, str | None, list[str], str]]:
+    """Return [(fn_name, full_src, helper_src, caller_src, tests, docstring)] preserving formatting/comments."""
+    if ">>>" not in txt or "def " not in txt:
+        return []
+    try:
+        tree = ast.parse(txt)
+    except SyntaxError:
+        return []
+
+    top_fns = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    if not top_fns:
+        return []
+    imports: dict[str, tuple[str, str]] = {}
+    for n in tree.body:
+        if isinstance(n, ast.Import):
+            seg = ast.get_source_segment(txt, n)
+            for a in n.names:
+                if seg:
+                    imports[a.asname or a.name.split(".")[0]] = (a.name.split(".")[0], seg)
+        elif isinstance(n, ast.ImportFrom) and n.level == 0 and n.module:
+            top_m = n.module.split(".")[0]
+            seg = ast.get_source_segment(txt, n)
+            for a in n.names:
+                if a.name != "*" and seg:
+                    imports[a.asname or a.name] = (top_m, seg)
+
+    lines = txt.splitlines(keepends=True)
+    builtins_set = set(dir(__builtins__)) | {"True", "False", "None"}
+    out: list[tuple[str, str, str | None, str | None, list[str], str]] = []
+
+    for fn_name, fn_node in top_fns.items():
+        if fn_name.startswith("_"):
+            continue
+        doc = ast.get_docstring(fn_node)
+        if not doc or ">>>" not in doc:
+            continue
+        tests = _doctest_to_assertions(doc, fn_name)
+        if len(tests) < 2:
+            continue
+
+        closure = [fn_node]
+        queue = [fn_node]
+        seen_c = {fn_name}
+        imp_lines: list[str] = []
+        bad = False
+        while queue:
+            cur = queue.pop()
+            local_bound = {a.arg for a in cur.args.args + cur.args.posonlyargs + cur.args.kwonlyargs}
+            if cur.args.vararg:
+                local_bound.add(cur.args.vararg.arg)
+            if cur.args.kwarg:
+                local_bound.add(cur.args.kwarg.arg)
+            for sub in ast.walk(cur):
+                if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                    local_bound.add(sub.id)
+                elif isinstance(sub, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                    for gen in sub.generators:
+                        for tsub in ast.walk(gen.target):
+                            if isinstance(tsub, ast.Name):
+                                local_bound.add(tsub.id)
+            for sub in ast.walk(cur):
+                if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                    nm = sub.id
+                    if nm in local_bound or nm in seen_c or nm in builtins_set:
+                        continue
+                    if nm in top_fns:
+                        seen_c.add(nm)
+                        closure.append(top_fns[nm])
+                        queue.append(top_fns[nm])
+                    elif nm in imports and imports[nm][0] in SAFE_CLOSURE_MODULES:
+                        if imports[nm][1] not in imp_lines:
+                            imp_lines.append(imports[nm][1])
+                    else:
+                        bad = True
+                        break
+            if bad:
+                break
+        if bad or len(closure) > 16:
+            continue
+
+        ordered = sorted(closure, key=lambda n: n.lineno)
+        # Include any leading comments immediately above each function
+        chunks: list[str] = []
+        for cl in ordered:
+            start_i = cl.lineno - 1
+            while start_i > 0 and lines[start_i - 1].lstrip().startswith("#"):
+                start_i -= 1
+            chunks.append("".join(lines[start_i : cl.end_lineno]).rstrip("\n"))
+
+        header = "\n".join(imp_lines) + ("\n\n" if imp_lines else "")
+        full_src = am2.compact_v2(header + "\n\n".join(chunks) + "\n", max_chars=8000, max_funcs=16, max_ast_nodes=1800)
+        if not full_src:
+            continue
+
+        helper_src: str | None = None
+        caller_src: str | None = None
+        if len(ordered) >= 2:
+            # Split helpers vs entry caller so genuine caller+callee 2-file layout works cleanly
+            helper_nodes = [n for n in ordered if n.name != fn_name]
+            helper_names = [n.name for n in helper_nodes]
+            h_chunks = [chunks[i] for i, n in enumerate(ordered) if n.name != fn_name]
+            c_chunks = [chunks[i] for i, n in enumerate(ordered) if n.name == fn_name]
+            if h_chunks and c_chunks:
+                helper_src = header + "\n\n".join(h_chunks) + "\n"
+                caller_imp = f"from __PKG_IMPORT__.__HELPER_STEM__ import {', '.join(helper_names)}\n"
+                caller_src = header + caller_imp + "\n" + "\n\n".join(c_chunks) + "\n"
+
+        out.append((fn_name, full_src, helper_src, caller_src, tests, doc.strip()))
+    return out
+
+
+def _load_release_doctest_closures(
+    foundation_dir: Path,
+    cpt_dir: Path,
     decon: OrreryZeroDecontaminator,
-    *,
-    max_seeds: int = 8500,
-    seed: int = 20261203,
 ) -> list[dict[str, Any]]:
-    """Gather decontaminated, parseable Python seed programs with unit tests from all 4 local sources."""
-    rng = random.Random(seed)
     seeds: list[dict[str, Any]] = []
     seen_ast: set[str] = set()
-    seen_prompt: set[str] = set()
-    seen_fn: set[str] = set()
-
-    def try_add(
-        origin: str,
-        seed_id: str,
-        prompt_text: str,
-        raw_code: str,
-        raw_tests: Any,
-        source_meta: dict | None = None,
-    ) -> bool:
-        if len(seeds) >= max_seeds:
-            return False
-        m = SAFE_FENCE_RE.search(raw_code)
-        code_body = m.group(1) if m else raw_code
-        compacted = am2.compact_v2(code_body, max_chars=2400)
-        if not compacted:
-            return False
-        fn_name = _extract_entry_fn(compacted)
-        if not fn_name or fn_name in seen_fn:
-            return False
-        if any(tok in fn_name.lower() for tok in RESERVED_FN_NAME_TOKENS):
-            return False
-        tests = _extract_tests_list(raw_tests, fn_name)
-        if len(tests) < 2:
-            return False
-        # Verify test assertions actually call fn_name with positional/normal syntax
-        if decon.check_coding_item(
-            prompt=prompt_text,
-            code=compacted,
-            entry_point=fn_name,
-            source_meta=source_meta,
-            strict_stems=True,
-        ):
-            return False
-        if any(decon.check_coding_item(prompt="", code=t, strict_stems=True) for t in tests):
-            return False
-        ah = _ast_family_hash(compacted)
-        pk = norm_ws(prompt_text)
-        if ah in seen_ast or (pk and pk in seen_prompt):
-            return False
-        seen_ast.add(ah)
-        if pk:
-            seen_prompt.add(pk)
-        seen_fn.add(fn_name)
-        seeds.append({
-            "origin": origin,
-            "seed_id": seed_id,
-            "fn_name": fn_name,
-            "prompt": prompt_text,
-            "code": compacted,
-            "tests": tests,
-            "ast_hash": ah,
-        })
-        return True
-
-    # 1. tools-03/outcomes/debug-*.json
-    dbg_paths = sorted((SCRATCH_DATA / "tools-03" / "outcomes").glob("debug-*.json"))
-    rng.shuffle(dbg_paths)
-    for p in dbg_paths:
-        d = json.loads(p.read_text(encoding="utf-8"))
-        ref = str(d.get("reference") or "")
-        user_msg = next((str(m.get("content") or "") for m in d.get("base_messages", []) if m.get("role") == "user"), "")
-        readme = str((d.get("before_files") or {}).get("README.md") or "")
-        try_add("tools-03", str(d.get("id") or p.stem), (user_msg or readme), ref, d.get("upstream_tests"), d.get("source"))
-
-    # 2. verified-functions-02/train.jsonl
-    vf_path = SCRATCH_DATA / "verified-functions-02" / "train.jsonl"
-    if vf_path.is_file():
-        vf_rows = [json.loads(ln) for ln in vf_path.open("r", encoding="utf-8") if ln.strip()]
-        rng.shuffle(vf_rows)
-        for idx, r in enumerate(vf_rows):
-            pr = str(r.get("prompt") or "")
-            asserts = [ln.strip() for ln in pr.splitlines() if ln.strip().startswith("assert ")]
-            try_add("verified-functions-02", f"vf02_{idx:04d}", pr, str(r.get("response") or ""), asserts, r.get("source"))
-
-    # 3. instruct-03/train.jsonl + receipts.jsonl
-    ins_train = SCRATCH_DATA / "instruct-03" / "train.jsonl"
-    ins_receipts = SCRATCH_DATA / "instruct-03" / "receipts.jsonl"
-    if ins_train.is_file() and ins_receipts.is_file():
-        tests_by_sha: dict[str, list[str]] = {}
-        with ins_receipts.open("r", encoding="utf-8") as f:
-            for ln in f:
+    sources = [
+        ("release-004", foundation_dir / "train_documents.jsonl"),
+        ("cpt-v2-permissive", cpt_dir / "train_documents.jsonl"),
+    ]
+    for origin_label, jp in sources:
+        if not jp.is_file():
+            continue
+        with jp.open("r", encoding="utf-8") as f:
+            for doc_idx, ln in enumerate(f):
                 if not ln.strip():
                     continue
-                rec = json.loads(ln).get("receipt") or {}
-                tlist = rec.get("tests") or []
-                for k in ("source_row_sha256", "code_sha256"):
-                    v = rec.get(k)
-                    if isinstance(v, str) and v and tlist:
-                        tests_by_sha[v] = tlist
-        ins_rows = [json.loads(ln) for ln in ins_train.open("r", encoding="utf-8") if ln.strip()]
-        rng.shuffle(ins_rows)
-        for idx, r in enumerate(ins_rows):
-            src = r.get("source") or {}
-            tlist = tests_by_sha.get(src.get("source_row_sha256") or "") or tests_by_sha.get(src.get("code_sha256") or "")
-            if not tlist:
-                continue
-            try_add("instruct-03", f"ins03_{idx:05d}", str(r.get("prompt") or ""), str(r.get("response") or ""), tlist, src)
-
-    # 4. Stream 5 official OpenCodeInstruct parquet shards under program-foundation-03/raw/
-    shards = sorted((SCRATCH_DATA / "program-foundation-03" / "raw").glob("train-000*-of-00050.parquet"))
-    if shards:
-        shard_iters = [
-            pq.ParquetFile(sp).iter_batches(batch_size=1024, columns=["id", "input", "output", "unit_tests", "average_test_score"])
-            for sp in shards
-        ]
-        active = list(range(len(shard_iters)))
-        scanned_pq = 0
-        rare_markers = (
-            "break", "continue", "key=", ".copy(", "copy.", "list(", "[:]",
-            "is None", "is not None", ".lower(", ".strip(", ".casefold(",
-        )
-        rare_phase_cutoff = int(max_seeds * 0.45)
-        while active and len(seeds) < max_seeds and scanned_pq < 500_000:
-            next_active: list[int] = []
-            for s_idx in active:
-                if len(seeds) >= max_seeds:
-                    break
-                try:
-                    batch = next(shard_iters[s_idx])
-                except StopIteration:
+                d = json.loads(ln)
+                if d.get("source") == "bigcode-code-blocks":
                     continue
-                next_active.append(s_idx)
-                rows = batch.to_pylist()
-                rng.shuffle(rows)
-                for r in rows:
-                    scanned_pq += 1
-                    if r.get("average_test_score") != 1.0:
+                grp = str(d.get("group") or "")
+                if grp.endswith((".h", ".hpp", ".c", ".cpp", ".cc", ".md", ".rst", ".txt")):
+                    continue
+                txt = str(d.get("text") or "")
+                fam = _canon_module_family(str(d.get("source") or origin_label), str(d.get("id") or ""), grp)
+                for fn_name, full_src, helper_src, caller_src, tests, docstring in _extract_closure_from_module(txt):
+                    if not _is_clean_identifier(fn_name, decon):
                         continue
-                    raw_out = str(r.get("output") or "")
-                    if len(seeds) >= rare_phase_cutoff and not any(m in raw_out for m in rare_markers):
+                    if decon.check_coding_item(prompt=docstring, code=full_src, entry_point=fn_name, tests=tests, strict_stems=True):
                         continue
-                    try_add(
-                        f"opencodeinstruct/{shards[s_idx].name}",
-                        str(r.get("id") or f"pq_{scanned_pq}"),
-                        str(r.get("input") or ""),
-                        raw_out,
-                        r.get("unit_tests"),
-                        None,
-                    )
-                    if len(seeds) >= max_seeds:
-                        break
-            active = next_active
-
+                    ah = _seed_ast_hash(full_src) or str(hash(full_src))
+                    if ah in seen_ast:
+                        continue
+                    seen_ast.add(ah)
+                    seeds.append({
+                        "origin": origin_label,
+                        "seed_id": f"doc_{origin_label[:4]}_{doc_idx}_{fn_name[:18]}",
+                        "family": fam,
+                        "fixed_split": None,
+                        "fn_name": fn_name,
+                        "prompt": docstring,
+                        "code": full_src,
+                        "helper_code": helper_src,
+                        "caller_code": caller_src,
+                        "tests": tests,
+                        "ast_hash": ah,
+                    })
     return seeds
+
+
+# ---------------------------------------------------------------------------
+# Stream B: Authored Python curriculum (curriculum/{train,development}.jsonl)
+# ---------------------------------------------------------------------------
+
+
+def _safe_curriculum_fn_name(family: str, idx: int) -> str:
+    stem = family.split("/")[-1]
+    for bad, rep in _CUR_SAFE_NAME_MAP.items():
+        stem = stem.replace(bad, rep)
+    stem = re.sub(r"[^a-zA-Z0-9_]", "_", stem).strip("_").lower()
+    return f"eval_{stem[:28]}_{idx}"
+
+
+def _load_curriculum_seeds(
+    curriculum_dir: Path,
+    decon: OrreryZeroDecontaminator,
+) -> list[dict[str, Any]]:
+    seeds: list[dict[str, Any]] = []
+    seen_ast: set[str] = set()
+    for split_file, fixed_split in (("train.jsonl", "train"), ("development.jsonl", "dev")):
+        jp = curriculum_dir / split_file
+        if not jp.is_file():
+            continue
+        with jp.open("r", encoding="utf-8") as f:
+            for idx, ln in enumerate(f):
+                if not ln.strip():
+                    continue
+                row = json.loads(ln)
+                source_tag = str(row.get("source") or f"curriculum/{fixed_split}/misc")
+                family = "curr:" + source_tag.split("/", 2)[-1]
+                raw_code = str(row.get("response") or "")
+                m = SAFE_FENCE_RE.search(raw_code)
+                code_body = m.group(1) if m else raw_code
+                compacted = am2.compact_v2(code_body, max_chars=8000, max_funcs=16, max_ast_nodes=1800)
+                if not compacted:
+                    continue
+                prompt_text = str(row.get("prompt") or "")
+                ex_lines = []
+                if "Examples (all must hold):" in prompt_text:
+                    tail = prompt_text.split("Examples (all must hold):", 1)[1]
+                    for line in tail.splitlines():
+                        line = line.strip()
+                        if line.startswith("solve(") and " == " in line:
+                            ex_lines.append("assert " + line)
+                if len(ex_lines) < 2:
+                    continue
+
+                fn_name = _safe_curriculum_fn_name(family, idx)
+                if not _is_clean_identifier(fn_name, decon):
+                    continue
+                renamed_code = re.sub(r"\bdef\s+solve\b", f"def {fn_name}", compacted, count=1)
+                if f"def {fn_name}(" not in renamed_code:
+                    continue
+                renamed_tests = [re.sub(r"\bsolve\(", f"{fn_name}(", t) for t in ex_lines[:6]]
+                renamed_prompt = re.sub(r"\bsolve\(", f"{fn_name}(", prompt_text)
+                renamed_prompt = re.sub(r"\bfunction solve\b", f"function {fn_name}", renamed_prompt)
+                renamed_prompt = re.sub(r"\bnamed solve\b", f"named {fn_name}", renamed_prompt)
+                renamed_prompt = re.sub(r"\bImplement solve\b", f"Implement {fn_name}", renamed_prompt)
+
+                if decon.check_coding_item(prompt=renamed_prompt, code=renamed_code, entry_point=fn_name, tests=renamed_tests, strict_stems=True):
+                    continue
+                ah = _seed_ast_hash(renamed_code) or str(hash(renamed_code))
+                # Keep distinct numeric variants within the same curriculum family as unique seeds
+                uniq_key = f"{ah}:{hash(renamed_code)}"
+                if uniq_key in seen_ast:
+                    continue
+                seen_ast.add(uniq_key)
+
+                seeds.append({
+                    "origin": f"curriculum-{fixed_split}",
+                    "seed_id": f"cur_{fixed_split[:3]}_{idx:04d}",
+                    "family": family,
+                    "fixed_split": fixed_split,
+                    "fn_name": fn_name,
+                    "prompt": renamed_prompt,
+                    "code": renamed_code,
+                    "helper_code": None,
+                    "caller_code": None,
+                    "tests": renamed_tests,
+                    "ast_hash": ah,
+                })
+    return seeds
+
+
+# ---------------------------------------------------------------------------
+# Stream C: Hand-authored multi-file SE domain packages (D2 + all 16 categories)
+# ---------------------------------------------------------------------------
+
+
+def _generate_domain_package_seeds(
+    decon: OrreryZeroDecontaminator,
+    *,
+    variants_per_train_domain: int = 22,
+    variants_per_dev_domain: int = 12,
+    variants_per_rl_domain: int = 12,
+) -> list[dict[str, Any]]:
+    """Generate genuine caller+callee Python domain packages partitioned disjointly by split."""
+    specs_out: list[dict[str, Any]] = []
+
+    def _register(
+        fixed_split: str,
+        domain_family: str,
+        idx: int,
+        fn_name: str,
+        desc: str,
+        helper_code: str,
+        caller_code: str,
+        tests: list[str],
+    ) -> None:
+        caller_body = re.sub(r"^from\s+__PKG_IMPORT__\.__HELPER_STEM__\s+import\s+[^\n]+\n+", "", caller_code, count=1)
+        combined = helper_code + "\n" + caller_body
+        if not _is_clean_identifier(fn_name, decon):
+            return
+        if decon.check_coding_item(prompt=desc, code=combined, entry_point=fn_name, tests=tests, strict_stems=True):
+            return
+        specs_out.append({
+            "origin": f"authored-domain-{fixed_split}",
+            "seed_id": f"dom_{domain_family[:12]}_{idx:02d}",
+            "family": f"dom:{domain_family}",
+            "fixed_split": fixed_split,
+            "fn_name": fn_name,
+            "prompt": desc,
+            "code": combined,
+            "helper_code": helper_code,
+            "caller_code": caller_code,
+            "tests": tests,
+            "ast_hash": _seed_ast_hash(combined) or f"{domain_family}_{idx}",
+        })
+
+    def _emit_family_pack(
+        fixed_split: str,
+        prefix: str,
+        v_count: int,
+        salt: int,
+    ) -> None:
+        for v in range(v_count):
+            min_len = 2 + (v % 3)
+            cap = 3 + (v % 4)
+            default_lim = 2 + ((v + salt) % 4)
+            offset = 1 + ((v * 3 + salt) % 5)
+            delim = ("_", "-", ":", "|")[v % 4]
+            bonus = 5 + (v % 4) * 5
+
+            # 1. Normalization + regex cleanup + dict accumulation + falsy trap
+            fn1 = f"{prefix}_aggregate_labels_{v}"
+            h1 = (
+                "import re\n\n"
+                f"def clean_tag_{v}(raw, fallback=None):\n"
+                f"    # Strip outer whitespace, lowercase, and replace punctuation with '{delim}'\n"
+                f"    fallback_val = fallback if fallback is not None else 0\n"
+                f"    text = raw.strip().lower()\n"
+                f"    if not text:\n"
+                f"        return '', fallback_val\n"
+                f"    norm = re.sub(r'[^a-z0-9]+', '{delim}', text)\n"
+                f"    return norm.strip('{delim}'), fallback_val\n"
+            )
+            c1 = (
+                "from __PKG_IMPORT__.__HELPER_STEM__ import clean_tag_" + str(v) + "\n\n"
+                f"def {fn1}(records, default_weight=None):\n"
+                f"    base_w = default_weight if default_weight is not None else {default_lim}\n"
+                f"    copied = records.copy()\n"
+                f"    totals = {{}}\n"
+                f"    for item in copied:\n"
+                f"        label, w_zero = clean_tag_{v}(item.get('name', ''), item.get('weight'))\n"
+                f"        if not label:\n"
+                f"            continue\n"
+                f"        use_w = w_zero if item.get('weight') is not None else base_w\n"
+                f"        if len(label) >= {min_len}:\n"
+                f"            totals[label] = totals.get(label, 0) + use_w\n"
+                f"    return totals\n"
+            )
+            t1 = [
+                f"assert {fn1}([{{'name': '  Alpha! ', 'weight': 0}}, {{'name': 'alpha', 'weight': 2}}, {{'name': '  ', 'weight': 9}}, {{'name': 'Beta-9', 'weight': None}}], default_weight=0) == {{'alpha': 2, 'beta{delim}9': 0}}",
+                f"assert {fn1}([{{'name': 'Gamma', 'weight': 3}}, {{'name': 'gamma', 'weight': 4}}]) == {{'gamma': 7}}",
+            ]
+            _register(
+                fixed_split,
+                f"{prefix}_norm_agg",
+                v,
+                fn1,
+                f"Normalize label strings (trim, lowercase, replace non-alphanumeric chars with '{delim}'), skip blank names while preserving explicit zero weights, accumulate weights per cleaned label, and never mutate caller records.",
+                h1,
+                c1,
+                t1,
+            )
+
+            # 2. Numeric key sort + input preservation + slice cap (pure AssertionError on BOTH key & alias!)
+            fn2 = f"{prefix}_rank_entries_{v}"
+            h2 = (
+                f"def parse_score_code_{v}(token):\n"
+                f"    # Numeric sort key: sort numeric tokens cleanly\n"
+                f"    return int(token.split(':', 1)[1]) + {offset}\n"
+            )
+            c2 = (
+                "from __PKG_IMPORT__.__HELPER_STEM__ import parse_score_code_" + str(v) + "\n\n"
+                f"def {fn2}(codes, limit=None):\n"
+                f"    eff_limit = limit if limit is not None else {cap}\n"
+                f"    if not codes or eff_limit <= 0:\n"
+                f"        return []\n"
+                f"    working = list(codes)\n"
+                f"    working.sort(key=parse_score_code_{v})\n"
+                f"    picked = working[:eff_limit]\n"
+                f"    return [c.split(':', 1)[0] for c in picked]\n"
+            )
+            t2 = [
+                f"assert {fn2}(['b:10', 'a:2', 'c:9'], 2) == ['a', 'c']",
+                f"assert {fn2}(['x:10', 'y:2', 'z:3']) == ['y', 'z', 'x']",
+                f"assert {fn2}(['x:3'], 0) == []",
+                f"assert {fn2}([]) == []",
+            ]
+            _register(
+                fixed_split,
+                f"{prefix}_numeric_rank",
+                v,
+                fn2,
+                f"Sort 'name:num' tokens numerically by num ascending without mutating the caller list, returning up to limit item names (returning [] when limit is 0).",
+                h2,
+                c2,
+                t2,
+            )
+
+            # 3. Line scanner: early_break_vs_continue + inverted_condition + wrong_accumulator_init + comprehension
+            fn3 = f"{prefix}_scan_metrics_{v}"
+            h3 = (
+                f"def parse_metric_line_{v}(line):\n"
+                f"    cleaned = line.strip()\n"
+                f"    if not cleaned or cleaned.startswith('#'):\n"
+                f"        return None\n"
+                f"    key, raw_num = cleaned.split('=', 1)\n"
+                f"    return key.strip().lower(), int(raw_num.strip())\n"
+            )
+            c3 = (
+                "from __PKG_IMPORT__.__HELPER_STEM__ import parse_metric_line_" + str(v) + "\n\n"
+                f"def {fn3}(lines, min_val={offset}):\n"
+                f"    total = 0\n"
+                f"    accepted = {{}}\n"
+                f"    for line in lines:\n"
+                f"        parsed = parse_metric_line_{v}(line)\n"
+                f"        if parsed is None:\n"
+                f"            continue\n"
+                f"        k, val = parsed\n"
+                f"        if val >= min_val:\n"
+                f"            accepted[k] = accepted.get(k, 0) + val\n"
+                f"            total += val\n"
+                f"    scaled = {{k: v + {bonus} for k, v in accepted.items()}}\n"
+                f"    return total, scaled\n"
+            )
+            t3 = [
+                f"assert {fn3}(['', ' # comment ', f'CPU = {offset + 3}', f'cpu = {offset}', 'mem = -5']) == ({2 * offset + 3}, {{'cpu': {2 * offset + 3 + bonus}}})",
+                f"assert {fn3}(['# skip', '']) == (0, {{}})",
+            ]
+            _register(
+                fixed_split,
+                f"{prefix}_metric_scan",
+                v,
+                fn3,
+                f"Parse non-blank, non-comment key=int lines, accumulate values >= min_val per lowercase key, and return (total_raw, scaled_totals) with +{bonus} applied per kept key.",
+                h3,
+                c3,
+                t3,
+            )
+
+            # 4. Interval / batch trimmer: off_by_one + slice_endpoint_step + wrong_operator + min/max numeric key
+            fn4 = f"{prefix}_window_summary_{v}"
+            h4 = (
+                f"def compute_window_peak_{v}(values, width):\n"
+                f"    if len(values) < width or width <= 0:\n"
+                f"        return []\n"
+                f"    out = []\n"
+                f"    for idx in range(0, len(values) - width + 1):\n"
+                f"        seg = values[idx : idx + width]\n"
+                f"        out.append(sum(seg))\n"
+                f"    return out\n"
+            )
+            c4 = (
+                "from __PKG_IMPORT__.__HELPER_STEM__ import compute_window_peak_" + str(v) + "\n\n"
+                f"def {fn4}(pairs, width={min_len}):\n"
+                f"    if not pairs:\n"
+                f"        return None\n"
+                f"    work = pairs.copy()\n"
+                f"    work.sort(key=lambda p: int(p[0]))\n"
+                f"    vals = [int(p[1]) for p in work]\n"
+                f"    sums = compute_window_peak_{v}(vals, width)\n"
+                f"    if not sums:\n"
+                f"        return 0\n"
+                f"    best = sums[0]\n"
+                f"    for s in sums[1:]:\n"
+                f"        if s > best:\n"
+                f"            best = s\n"
+                f"    return best\n"
+            )
+            t4 = [
+                f"assert {fn4}([('10', '4'), ('2', '1'), ('3', '9'), ('4', '5')]) == {14 if min_len == 2 else (15 if min_len == 3 else 19)}",
+                f"assert {fn4}([]) is None",
+            ]
+            _register(
+                fixed_split,
+                f"{prefix}_window_peak",
+                v,
+                fn4,
+                f"Sort (id, value) pairs numerically by id without mutating caller input, evaluate sliding windows of width {min_len}, and return the maximum window sum (None if empty).",
+                h4,
+                c4,
+                t4,
+            )
+
+    _emit_family_pack("train", "trn", variants_per_train_domain, salt=1)
+    _emit_family_pack("dev", "dev", variants_per_dev_domain, salt=7)
+    _emit_family_pack("rl_pool", "rlx", variants_per_rl_domain, salt=13)
+    return specs_out
+
+
+# ---------------------------------------------------------------------------
+# Workspace & Mutation Builders
+# ---------------------------------------------------------------------------
 
 
 def _make_multifile_files(
     *,
     pkg_dir: str,
     mod_stem: str,
-    facade_name: str,
-    mod_code: str,
+    entry_name: str,
+    helper_name: str,
     fn_name: str,
     doc_text: str,
     topic: str,
-    with_facade: bool,
-    extra_facade_bug: bool = False,
+    tests: list[str],
+    mod_code: str,
+    helper_code: str | None = None,
+    caller_code: str | None = None,
     config_file: tuple[str, str] | None = None,
-) -> tuple[dict[str, str], str, str, list[str], dict[str, Any] | None]:
-    """Assemble realistic multi-file directory layout + optional facade / 2-file bug."""
+) -> tuple[dict[str, str], str, str, str, list[str], str]:
+    """Assemble realistic multi-file repository layout with real helper + caller & test file (D2, D5)."""
     pkg_parts = pkg_dir.split("/")
-    mod_path = f"{pkg_dir}/{mod_stem}.py"
-    facade_path = f"{pkg_dir}/{facade_name}"
+    pkg_import = ".".join(pkg_parts)
+    helper_stem = Path(helper_name).stem
     doc_path = "docs/spec.md"
-    mod_import = ".".join([*pkg_parts, mod_stem])
+    test_file_path = f"tests/test_{mod_stem}.py"
 
     files: dict[str, str] = {
         "README.md": (
             f"# {topic.title()} Service\n\n"
-            f"Workspace layout:\n"
-            f"- `docs/`: module specifications\n"
-            f"- `{pkg_parts[0]}/`: Python implementation modules\n"
+            f"Repository components:\n"
+            f"- `docs/`: functional specifications\n"
+            f"- `{pkg_parts[0]}/`: runtime modules\n"
+            f"- `tests/`: CPython assertion suite\n"
         ),
         doc_path: doc_text,
-        mod_path: mod_code,
     }
-    # Add __init__.py markers for clean package imports
     for depth in range(1, len(pkg_parts) + 1):
-        init_p = "/".join(pkg_parts[:depth]) + "/__init__.py"
-        files[init_p] = ""
+        files["/".join(pkg_parts[:depth]) + "/__init__.py"] = ""
 
     read_paths: list[str] = []
-    second_edit: dict[str, Any] | None = None
-
-    if with_facade:
-        if extra_facade_bug:
-            good_facade = (
-                f"from {mod_import} import *\n"
-                f"from {mod_import} import {fn_name} as _impl\n\n"
-                f"def {fn_name}(*args, **kwargs):\n"
-                f"    _guard_ok = True\n"
-                f"    if not _guard_ok:\n"
-                f"        return None\n"
-                f"    return _impl(*args, **kwargs)\n"
-            )
-            bad_facade = good_facade.replace("    _guard_ok = True\n", "    _guard_ok = False\n")
-            p_fac = am2.line_patch(bad_facade, good_facade)
-            assert p_fac is not None
-            files[facade_path] = bad_facade
-            second_edit = {
-                "path": facade_path,
-                "old": p_fac[0],
-                "new": p_fac[1],
-                "diverging_substring": am2.diverging_substring(p_fac[0], p_fac[1]),
-                "line_range": (p_fac[2], p_fac[3]),
-                "reference_source": good_facade,
-            }
-        else:
-            files[facade_path] = (
-                f"from {mod_import} import *\n"
-                f"from {mod_import} import {fn_name} as _impl\n\n"
-                f"def {fn_name}(*args, **kwargs):\n"
-                f"    return _impl(*args, **kwargs)\n"
-            )
-        entry_file = facade_path
-        read_paths.append(facade_path)
+    if helper_code is not None and caller_code is not None:
+        helper_path = f"{pkg_dir}/{helper_name}"
+        caller_path = f"{pkg_dir}/{entry_name}"
+        rendered_caller = caller_code.replace("__PKG_IMPORT__", pkg_import).replace("__HELPER_STEM__", helper_stem)
+        files[helper_path] = helper_code
+        files[caller_path] = rendered_caller
+        target_path = helper_path
+        entry_file = caller_path
+        entry_import = f"{pkg_import}.{Path(entry_name).stem}"
+        read_paths.extend([helper_path, caller_path])
     else:
-        entry_file = mod_path
+        mod_path = f"{pkg_dir}/{mod_stem}.py"
+        caller_path = f"{pkg_dir}/{entry_name}"
+        files[mod_path] = mod_code
+        files[caller_path] = (
+            f"from {pkg_import}.{mod_stem} import {fn_name} as _delegate\n\n"
+            f"def {fn_name}(*args, **kwargs):\n"
+            f"    \"\"\"Public entrypoint delegating to `{mod_stem}.{fn_name}`.\"\"\"\n"
+            f"    return _delegate(*args, **kwargs)\n"
+        )
+        target_path = mod_path
+        entry_file = caller_path
+        entry_import = f"{pkg_import}.{Path(entry_name).stem}"
+        read_paths.extend([caller_path, mod_path])
+
+    files[test_file_path] = _make_test_file_content(entry_import, [fn_name], tests)
+    read_paths.append(test_file_path)
 
     if config_file is not None:
-        cfg_p, cfg_txt = config_file
-        files[cfg_p] = cfg_txt
+        files[config_file[0]] = config_file[1]
 
-    return files, mod_path, entry_file, read_paths, second_edit
+    return files, target_path, entry_file, doc_path, read_paths, test_file_path
+
+
+def _select_coupled_pair(ref_code: str, cands: list[dict[str, Any]]) -> dict[str, Any] | None:
+    singles = [
+        c for c in cands
+        if c.get("span") is not None and c.get("is_single_line") and c["category"] != "two_line_coupled_bug"
+    ]
+    for i, m1 in enumerate(singles[:15]):
+        for m2 in singles[i + 1 : 22]:
+            comp = am2.compose_two_mutations(ref_code, m1, m2)
+            if comp is not None:
+                return comp
+    return None
+
+
+def _pick_template(pool_map: dict[str, tuple[str, ...]], split_name: str, idx: int) -> str:
+    pool = pool_map[split_name]
+    return pool[idx % len(pool)]
 
 
 def _build_seed_repair_spec(
     seed_rec: dict[str, Any],
-    cand: dict[str, Any],
     *,
+    split_name: str,
     ws_id: str,
     mode: str,
     idx: int,
     tests: list[str],
-    two_file_mode1: bool = False,
+    cand: dict[str, Any] | None = None,
+    helper_cand: dict[str, Any] | None = None,
+    caller_cand: dict[str, Any] | None = None,
     coupled_pair: dict[str, Any] | None = None,
 ) -> WorkspaceEpisodeSpec:
     fn_name = seed_rec["fn_name"]
-    ref_code = seed_rec["code"]
-    pkg_dir, facade_name = LAYOUTS[idx % len(LAYOUTS)]
+    pkg_dir, entry_name, helper_name = LAYOUTS[idx % len(LAYOUTS)]
     mod_stem = _safe_module_stem(fn_name, idx)
-    topic = fn_name.replace("_", " ")
-    dialects = ("bash", "sh", "powershell")
-    dialect = dialects[idx % 3]
+    topic = re.sub(r"^(eval|trn|dev|rlx)_", "", fn_name).replace("_", " ")
+    dialect = ("bash", "sh", "powershell")[idx % 3]
     out_fmt = "wasi_text" if idx % 2 == 0 else "json_receipt"
 
-    target_rel = f"{pkg_dir}/{mod_stem}.py"
-    desc = _clean_desc(seed_rec["prompt"], fn_name, target_path=(target_rel if mode == "unprompted_discovery" else None))
-    alias_note = "\nFunctions must not mutate caller-supplied inputs in place." if cand["category"] == "shallow_alias_input_mutation" else ""
+    desc = _clean_desc(seed_rec["prompt"], fn_name)
+    cat_name = (
+        helper_cand["category"] if helper_cand is not None
+        else (cand["category"] if cand is not None else "none")
+    )
+    alias_note = "\nCallers rely on input arguments remaining unmodified." if cat_name == "shallow_alias_input_mutation" else ""
     doc_text = (
         f"# Specification: {topic.title()}\n\n"
         f"- Entry function: `{fn_name}`\n"
         f"- Behavioral requirement: {desc}{alias_note}\n"
     )
 
-    with_facade = mode in ("unprompted_discovery", "direct_repair") and (idx % 2 == 0 or two_file_mode1)
-    before_src = coupled_pair["broken_both"] if coupled_pair is not None else cand["source"]
+    pkg_import = ".".join(pkg_dir.split("/"))
+    helper_stem = Path(helper_name).stem
 
-    before_files, mod_path, entry_file, read_paths, second_edit = _make_multifile_files(
-        pkg_dir=pkg_dir,
-        mod_stem=mod_stem,
-        facade_name=facade_name,
-        mod_code=before_src,
-        fn_name=fn_name,
-        doc_text=doc_text,
-        topic=topic,
-        with_facade=with_facade,
-        extra_facade_bug=(mode == "unprompted_discovery" and two_file_mode1),
-    )
-    ref_files = dict(before_files)
-    ref_files[mod_path] = ref_code
-    if second_edit is not None:
-        ref_files[second_edit["path"]] = second_edit["reference_source"]
+    if helper_cand is not None and caller_cand is not None and seed_rec.get("helper_code") and seed_rec.get("caller_code"):
+        # True 2-file caller+callee bug (D2)
+        h_ref = seed_rec["helper_code"]
+        c_ref_raw = seed_rec["caller_code"].replace("__PKG_IMPORT__", pkg_import).replace("__HELPER_STEM__", helper_stem)
+        h_bad = helper_cand["source"]
+        c_bad = caller_cand["source"].replace("__PKG_IMPORT__", pkg_import).replace("__HELPER_STEM__", helper_stem)
 
-    if mode == "unprompted_discovery":
-        prompt = SYMPTOM_TEMPLATES[idx % len(SYMPTOM_TEMPLATES)].format(topic=topic) + f" Requirement summary: {desc}"
-    elif mode == "direct_repair":
-        prompt = DIRECT_TEMPLATES[idx % len(DIRECT_TEMPLATES)].format(path=mod_path, desc=desc)
-    elif mode == "self_correction":
-        if coupled_pair is not None or idx % 2 == 0:
-            prompt = SELF_CORRECTION_TEMPLATES[0].format(path=mod_path, desc=desc, topic=topic)
-        else:
-            prompt = SELF_CORRECTION_TEMPLATES[1].format(path=mod_path, desc=desc, topic=topic)
-    elif mode == "already_working":
-        before_files[mod_path] = ref_code
-        ref_files[mod_path] = ref_code
-        prompt = WORKING_TEMPLATES[idx % len(WORKING_TEMPLATES)].format(path=mod_path)
-    else:
-        raise ValueError(f"Unsupported seed mode: {mode}")
-
-    if mode == "already_working":
-        edits: list[dict[str, Any]] = []
-    elif coupled_pair is not None:
-        e1, e2 = coupled_pair["edit1"], coupled_pair["edit2"]
-        edits = [
-            {"path": mod_path, "old": e1["old"], "new": e1["new"], "diverging_substring": e1["diverging_substring"], "line_range": e1["line_range"]},
-            {"path": mod_path, "old": e2["old"], "new": e2["new"], "diverging_substring": e2["diverging_substring"], "line_range": e2["line_range"]},
-        ]
-    else:
+        before_files, helper_path, entry_file, doc_path, read_paths, test_file_path = _make_multifile_files(
+            pkg_dir=pkg_dir,
+            mod_stem=mod_stem,
+            entry_name=entry_name,
+            helper_name=helper_name,
+            fn_name=fn_name,
+            doc_text=doc_text,
+            topic=topic,
+            tests=tests,
+            mod_code=seed_rec["code"],
+            helper_code=h_bad,
+            caller_code=c_bad,
+        )
+        ref_files = dict(before_files)
+        ref_files[helper_path] = h_ref
+        ref_files[entry_file] = c_ref_raw
+        target_path = helper_path
         edits = [
             {
-                "path": mod_path,
+                "path": helper_path,
+                "old": helper_cand["old"],
+                "new": helper_cand["new"],
+                "diverging_substring": helper_cand["diverging_substring"],
+                "line_range": helper_cand["line_range"],
+            },
+            {
+                "path": entry_file,
+                "old": caller_cand["old"].replace("__PKG_IMPORT__", pkg_import).replace("__HELPER_STEM__", helper_stem),
+                "new": caller_cand["new"].replace("__PKG_IMPORT__", pkg_import).replace("__HELPER_STEM__", helper_stem),
+                "diverging_substring": caller_cand["diverging_substring"],
+                "line_range": caller_cand["line_range"],
+            },
+        ]
+        subkind = "two_file_caller_callee"
+    elif seed_rec.get("helper_code") and seed_rec.get("caller_code") and cand is not None and cand.get("file_role") in ("helper", "caller"):
+        h_ref = seed_rec["helper_code"]
+        c_ref = seed_rec["caller_code"].replace("__PKG_IMPORT__", pkg_import).replace("__HELPER_STEM__", helper_stem)
+        if cand["file_role"] == "helper":
+            h_bad = cand["source"]
+            c_bad = c_ref
+        else:
+            h_bad = h_ref
+            c_bad = cand["source"].replace("__PKG_IMPORT__", pkg_import).replace("__HELPER_STEM__", helper_stem)
+
+        before_files, helper_path, entry_file, doc_path, read_paths, test_file_path = _make_multifile_files(
+            pkg_dir=pkg_dir,
+            mod_stem=mod_stem,
+            entry_name=entry_name,
+            helper_name=helper_name,
+            fn_name=fn_name,
+            doc_text=doc_text,
+            topic=topic,
+            tests=tests,
+            mod_code=seed_rec["code"],
+            helper_code=h_bad,
+            caller_code=c_bad,
+        )
+        ref_files = dict(before_files)
+        ref_files[helper_path] = h_ref
+        ref_files[entry_file] = c_ref
+        target_path = helper_path if cand["file_role"] == "helper" else entry_file
+        edits = [{
+            "path": target_path,
+            "old": cand["old"].replace("__PKG_IMPORT__", pkg_import).replace("__HELPER_STEM__", helper_stem),
+            "new": cand["new"].replace("__PKG_IMPORT__", pkg_import).replace("__HELPER_STEM__", helper_stem),
+            "diverging_substring": cand["diverging_substring"],
+            "line_range": cand["line_range"],
+        }]
+        subkind = f"{cand['file_role']}_{cand['subkind']}"
+    else:
+        before_src = (
+            coupled_pair["broken_both"] if coupled_pair is not None
+            else (seed_rec["code"] if mode == "already_working" else cand["source"])
+        )
+        before_files, target_path, entry_file, doc_path, read_paths, test_file_path = _make_multifile_files(
+            pkg_dir=pkg_dir,
+            mod_stem=mod_stem,
+            entry_name=entry_name,
+            helper_name=helper_name,
+            fn_name=fn_name,
+            doc_text=doc_text,
+            topic=topic,
+            tests=tests,
+            mod_code=before_src,
+            helper_code=(seed_rec.get("helper_code") if mode == "already_working" else None),
+            caller_code=(seed_rec.get("caller_code") if mode == "already_working" else None),
+        )
+        ref_files = dict(before_files)
+        if mode == "already_working" and seed_rec.get("helper_code") and seed_rec.get("caller_code"):
+            ref_files[target_path] = seed_rec["helper_code"]
+            ref_files[entry_file] = seed_rec["caller_code"].replace("__PKG_IMPORT__", pkg_import).replace("__HELPER_STEM__", helper_stem)
+        else:
+            ref_files[target_path] = seed_rec["code"]
+
+        if mode == "already_working":
+            edits = []
+            subkind = "working"
+        elif coupled_pair is not None:
+            e1, e2 = coupled_pair["edit1"], coupled_pair["edit2"]
+            edits = [
+                {"path": target_path, "old": e1["old"], "new": e1["new"], "diverging_substring": e1["diverging_substring"], "line_range": e1["line_range"]},
+                {"path": target_path, "old": e2["old"], "new": e2["new"], "diverging_substring": e2["diverging_substring"], "line_range": e2["line_range"]},
+            ]
+            subkind = "two_step_wasi_retry"
+        else:
+            assert cand is not None
+            edits = [{
+                "path": target_path,
                 "old": cand["old"],
                 "new": cand["new"],
                 "diverging_substring": cand["diverging_substring"],
                 "line_range": cand["line_range"],
-            }
-        ]
-        if second_edit is not None:
-            edits.append({
-                "path": second_edit["path"],
-                "old": second_edit["old"],
-                "new": second_edit["new"],
-                "diverging_substring": second_edit["diverging_substring"],
-                "line_range": second_edit["line_range"],
-            })
+            }]
+            subkind = cand["subkind"]
+
+    if mode == "unprompted_discovery":
+        clean_desc = _clean_desc(seed_rec["prompt"], fn_name, target_path=target_path)
+        for p_hide in (target_path, entry_file, test_file_path):
+            clean_desc = clean_desc.replace(p_hide, "the module").replace(Path(p_hide).name, "the module")
+        tmpl = _pick_template({"train": SYMPTOM_TEMPLATES_TRAIN, "dev": SYMPTOM_TEMPLATES_DEV, "rl_pool": SYMPTOM_TEMPLATES_RL}, split_name, idx)
+        prompt = tmpl.format(topic=topic) + f" Behavioral details: {clean_desc}"
+    elif mode == "direct_repair":
+        tmpl = _pick_template({"train": DIRECT_TEMPLATES_TRAIN, "dev": DIRECT_TEMPLATES_DEV, "rl_pool": DIRECT_TEMPLATES_RL}, split_name, idx)
+        prompt = tmpl.format(path=target_path, desc=desc)
+    elif mode == "self_correction":
+        tmpl = _pick_template({"train": SELF_CORRECTION_TEMPLATES_TRAIN, "dev": SELF_CORRECTION_TEMPLATES_DEV, "rl_pool": SELF_CORRECTION_TEMPLATES_RL}, split_name, idx)
+        prompt = tmpl.format(path=target_path, desc=desc, topic=topic)
+    elif mode == "already_working":
+        tmpl = _pick_template({"train": WORKING_TEMPLATES_TRAIN, "dev": WORKING_TEMPLATES_DEV, "rl_pool": WORKING_TEMPLATES_RL}, split_name, idx)
+        prompt = tmpl.format(path=target_path)
+    else:
+        raise ValueError(f"Unsupported seed mode: {mode}")
+
+    if mode == "already_working":
+        ans_tmpl = _pick_template({"train": WORKING_ANSWER_TEMPLATES_TRAIN, "dev": WORKING_ANSWER_TEMPLATES_DEV, "rl_pool": WORKING_ANSWER_TEMPLATES_RL}, split_name, idx)
+    else:
+        ans_tmpl = _pick_template({"train": FINAL_ANSWER_TEMPLATES_TRAIN, "dev": FINAL_ANSWER_TEMPLATES_DEV, "rl_pool": FINAL_ANSWER_TEMPLATES_RL}, split_name, idx)
+    answer_summary = ans_tmpl.format(path=(edits[-1]["path"] if edits else target_path), fn=fn_name, n_tests=len(tests))
 
     return WorkspaceEpisodeSpec(
         workspace_id=ws_id,
         mode=mode,
-        defect_category="none" if mode == "already_working" else cand["category"],
-        subkind="working" if mode == "already_working" else (
-            "two_step_wasi_retry" if coupled_pair is not None else (
-                "two_file_repair" if second_edit is not None else cand["subkind"]
-            )
-        ),
+        defect_category="none" if mode == "already_working" else cat_name,
+        subkind=subkind,
         prompt=prompt,
         entry_point=fn_name,
         entry_file=entry_file,
-        target_path=mod_path,
+        target_path=target_path,
         read_paths=read_paths,
-        doc_path="docs/spec.md",
+        doc_path=doc_path,
         before_files=before_files,
         reference_files=ref_files,
         tests=tests,
         edits=edits,
+        answer_summary=answer_summary,
         dialect=dialect,
         test_output_format=out_fmt,
-        provenance={"origin": seed_rec["origin"], "seed_id": seed_rec["seed_id"], "ast_hash": seed_rec["ast_hash"]},
+        template_family=f"{split_name}:{seed_rec['family']}",
+        test_file_path=test_file_path,
+        provenance={"origin": seed_rec["origin"], "seed_id": seed_rec["seed_id"], "family": seed_rec["family"], "ast_hash": seed_rec["ast_hash"]},
     )
 
 
-def _select_coupled_pair(ref_code: str, cands: list[dict[str, Any]]) -> dict[str, Any] | None:
-    singles = [c for c in cands if c.get("span") is not None and c.get("is_single_line") and c["category"] != "two_line_coupled_bug"]
-    for i, m1 in enumerate(singles[:15]):
-        for m2 in singles[i + 1 : 20]:
-            comp = am2.compose_two_mutations(ref_code, m1, m2)
-            if comp is not None:
-                return comp
-    return None
+# ---------------------------------------------------------------------------
+# Family Split & Main Corpus Factory
+# ---------------------------------------------------------------------------
+
+
+def _assign_family_splits(
+    seeds: list[dict[str, Any]],
+    *,
+    rng: random.Random,
+    dev_ratio: float = 0.08,
+    rl_ratio: float = 0.08,
+) -> dict[str, list[dict[str, Any]]]:
+    """Partition verified seeds strictly by `family` BEFORE building specs/prompts."""
+    buckets: dict[str, list[dict[str, Any]]] = {"train": [], "dev": [], "rl_pool": []}
+    unfixed_by_fam: dict[str, list[dict[str, Any]]] = {}
+
+    for s in seeds:
+        fx = s.get("fixed_split")
+        if fx in ("train", "dev", "rl_pool"):
+            buckets[fx].append(s)
+        else:
+            unfixed_by_fam.setdefault(str(s["family"]), []).append(s)
+
+    fams = sorted(unfixed_by_fam.keys())
+    rng.shuffle(fams)
+    n_total_fams = len(fams)
+    dev_tgt = max(2, round(n_total_fams * dev_ratio)) if n_total_fams >= 6 else 0
+    rl_tgt = max(2, round(n_total_fams * rl_ratio)) if n_total_fams >= 6 else 0
+    for idx, fam in enumerate(fams):
+        if idx < dev_tgt:
+            buckets["dev"].extend(unfixed_by_fam[fam])
+        elif idx < dev_tgt + rl_tgt:
+            buckets["rl_pool"].extend(unfixed_by_fam[fam])
+        else:
+            buckets["train"].extend(unfixed_by_fam[fam])
+    return buckets
+
+
+def _candidate_pool_for_seed(seed_rec: dict[str, Any], decon: OrreryZeroDecontaminator) -> list[dict[str, Any]]:
+    """Collect AST mutations cleanly across helper/caller files OR standalone code."""
+    del decon  # Checked on chosen candidates and again on full executed episodes
+    out: list[dict[str, Any]] = []
+    if seed_rec.get("helper_code") and seed_rec.get("caller_code"):
+        for role, src_txt in (("helper", seed_rec["helper_code"]), ("caller", seed_rec["caller_code"])):
+            cands = am2.generate_mutations(src_txt, max_candidates=40, include_coupled=True)
+            for c in cands:
+                item = dict(c)
+                item["file_role"] = role
+                out.append(item)
+    else:
+        for c in am2.generate_mutations(seed_rec["code"], max_candidates=48, include_coupled=True):
+            item = dict(c)
+            item["file_role"] = "module"
+            out.append(item)
+    return out
+
+
+def _assert_zero_ngram_overlap(
+    train_rows: list[dict[str, Any]],
+    dev_rows: list[dict[str, Any]],
+    *,
+    n: int = 8,
+) -> float:
+    def _grams(s: str) -> set[tuple[str, ...]]:
+        words = re.findall(r"[A-Za-z0-9_]+", s.lower())
+        if len(words) < n:
+            return set()
+        return {tuple(words[i : i + n]) for i in range(len(words) - n + 1)}
+
+    train_resp_grams: set[tuple[str, ...]] = set()
+    for r in train_rows:
+        train_resp_grams.update(_grams(str(r.get("response") or "")))
+
+    hits = 0
+    total = 0
+    for r in dev_rows:
+        resp_g = _grams(str(r.get("response") or ""))
+        total += 1
+        if resp_g & train_resp_grams:
+            hits += 1
+    rate = (hits / total) if total else 0.0
+    assert hits == 0, f"Detected train/dev {n}-gram response overlap: {hits}/{total} rows"
+    return rate
 
 
 def build_corpus(
@@ -561,19 +1177,34 @@ def build_corpus(
     total_target: int = 2980,
     workers: int = 8,
     seed: int = 20261203,
+    foundation_dir: Path = DEFAULT_FOUNDATION_DIR,
+    cpt_dir: Path = DEFAULT_CPT_DIR,
+    curriculum_dir: Path = DEFAULT_CURRICULUM_DIR,
+    runtime_dir: Path = DEFAULT_WASI_RUNTIME,
+    allow_llm_generated_seeds: bool = False,
+    tools03_dir: Path | None = None,
+    verified_funcs_dir: Path | None = None,
+    instruct03_dir: Path | None = None,
+    opencodeinstruct_dir: Path | None = None,
 ) -> dict[str, Any]:
     warnings.filterwarnings("ignore", category=SyntaxWarning)
     t0 = time.monotonic()
     rng = random.Random(seed)
+
+    # Hard rejection of older broken foundation releases (B8 / D6)
+    f_norm = str(foundation_dir).lower()
+    if any(bad in f_norm for bad in ("release-001", "release-002", "release-003")):
+        raise ValueError(f"Refusing banned legacy release directory: {foundation_dir}")
+
     decon = OrreryZeroDecontaminator()
     print(
         f"[OrreryZero-Factory] Decontaminator ready: sources={len(decon.sources_loaded)}, "
-        f"entry_points={len(decon.blocked_entry_points)}, ast={len(decon.blocked_ast_hashes)}, "
-        f"15grams={len(decon.blocked_15grams)}",
+        f"strict_ast={len(decon.blocked_strict_ast_all)}, io_sigs={len(decon.blocked_test_io_medium)}, "
+        f"allow_llm_generated_seeds={allow_llm_generated_seeds}",
         flush=True,
     )
 
-    # Target mode counts summing to total_target (35 / 25 / 15 / 10 / 5+5 / 5)
+    # Mode quotas (35 / 25 / 15 / 10 / 5+5 / 5 = 100%)
     n_m1 = round(total_target * 0.35)
     n_m2 = round(total_target * 0.25)
     n_m3 = round(total_target * 0.15)
@@ -590,279 +1221,323 @@ def build_corpus(
         "readonly_inspection": n_m5b,
         "ambiguous_policy": n_m6,
     }
-    print(f"[OrreryZero-Factory] Mode targets (total={total_target}): {mode_targets}", flush=True)
 
-    # Step 1: Gather clean decontaminated seeds
-    seeds = _load_clean_seed_pool(decon, max_seeds=min(8500, max(800, total_target * 2 + 1200)), seed=seed)
-    rng.shuffle(seeds)
-    print(f"[OrreryZero-Factory] Loaded {len(seeds)} unique decontaminated seed programs", flush=True)
+    # Step 1: Load ONLY permissive human-authored/curated seeds by default (D6)
+    stream_a = _load_release_doctest_closures(foundation_dir, cpt_dir, decon)
+    stream_b = _load_curriculum_seeds(curriculum_dir, decon)
+    stream_c = _generate_domain_package_seeds(decon)
+    raw_seeds = stream_a + stream_b + stream_c
 
-    with WasiJudgePool(WASI_RUNTIME, workers=workers, seconds=1.5, fuel=3_000_000_000, memory_mib=192, output_bytes=4096) as pool:
-        # Step 2: Pre-verify reference seed programs in parallel WASI batches
-        ref_checks = [(s["code"], s["tests"]) for s in seeds]
-        ref_results = pool.check_batch(ref_checks)
-        verified_seeds = [s for s, res in zip(seeds, ref_results) if res.get("passed") is True]
-        print(f"[OrreryZero-Factory] WASI reference-verified seeds: {len(verified_seeds)}/{len(seeds)}", flush=True)
-
-        # Partition verified seeds proportionally into 3 disjoint AST-family pools: config lifting, working, and AST repair
-        cfg_slice_n = min(len(verified_seeds) // 5, max(24, n_m4 * 4))
-        work_slice_n = min(len(verified_seeds) // 10, max(10, n_m5a + 32))
-        cfg_lifted_pool_seeds = verified_seeds[:cfg_slice_n]
-        working_pool_seeds = verified_seeds[cfg_slice_n : cfg_slice_n + work_slice_n]
-        repair_pool_seeds = verified_seeds[cfg_slice_n + work_slice_n :]
-
-        # Step 3: Build Config-Only specs (Mode 4: templates + AST-lifted seeds) and verify broken fails + ref passes
-        cfg_specs: list[WorkspaceEpisodeSpec] = []
-        raw_cfg_cands = am2.generate_config_mismatch_scenarios(seed=seed, count=144)
-        for s_idx, s in enumerate(cfg_lifted_pool_seeds):
-            if len(raw_cfg_cands) >= n_m4 * 3:
-                break
-            lifted = am2.lift_constant_to_config(
-                s["code"], s["fn_name"], s["tests"], use_toml=(s_idx % 2 == 1), variant=s_idx
-            )
-            if lifted is not None:
-                raw_cfg_cands.append(lifted)
-
-        for idx, c in enumerate(raw_cfg_cands):
-            if len(cfg_specs) >= n_m4 * 2 + 30:
-                break
-            if decon.check_workspace_item({
-                "entry_point": c["entry_point"],
-                "before_files": c["before_files"],
-                "reference_files": c["reference_files"],
-                "tests": c["tests"],
-            }, strict_stems=True):
+    if allow_llm_generated_seeds:
+        import pyarrow.parquet as pq  # noqa: F401
+        opt_tools = tools03_dir or (SCRATCH_DATA / "tools-03" / "outcomes")
+        for p in sorted(opt_tools.glob("debug-*.json"))[:600]:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            ref = str(d.get("reference") or "")
+            comp = am2.compact_v2(ref, max_chars=8000, max_funcs=16, max_ast_nodes=1800)
+            if not comp:
                 continue
-            topic = c["domain"].replace("_", " ")
-            spec = WorkspaceEpisodeSpec(
-                workspace_id=f"oz_m4_{idx:04d}_{c['id']}",
-                mode="config_only",
-                defect_category="config_constant_mismatch",
-                subkind=c["subkind"],
-                prompt=CONFIG_SYMPTOM_TEMPLATES[idx % len(CONFIG_SYMPTOM_TEMPLATES)].format(topic=topic),
-                entry_point=c["entry_point"],
-                entry_file=c["entry_file"],
-                target_path=c["target_path"],
-                read_paths=[c["entry_file"]],
-                doc_path=c["doc_path"],
-                before_files=c["before_files"],
-                reference_files=c["reference_files"],
-                tests=c["tests"],
-                edits=[{
-                    "path": c["target_path"],
-                    "old": c["old"],
-                    "new": c["new"],
-                    "diverging_substring": c["diverging_substring"],
-                    "line_range": c["line_range"],
-                }],
-                dialect=("bash", "sh", "powershell")[idx % 3],
-                test_output_format="wasi_text" if idx % 2 == 0 else "json_receipt",
-            )
-            cfg_specs.append(spec)
+            try:
+                tree = ast.parse(comp)
+            except SyntaxError:
+                continue
+            fns = [n.name for n in tree.body if isinstance(n, ast.FunctionDef)]
+            if not fns or not _is_clean_identifier(fns[-1], decon):
+                continue
+            ts = [str(t).strip() for t in (d.get("upstream_tests") or []) if isinstance(t, str) and "assert " in t][:6]
+            if len(ts) < 2:
+                continue
+            raw_seeds.append({
+                "origin": "optin-tools-03",
+                "seed_id": str(d.get("id") or p.stem),
+                "family": f"optin_tools:{p.stem}",
+                "fixed_split": "train",
+                "fn_name": fns[-1],
+                "prompt": str((d.get("before_files") or {}).get("README.md") or f"Implement {fns[-1]}"),
+                "code": comp,
+                "helper_code": None,
+                "caller_code": None,
+                "tests": ts,
+                "ast_hash": _seed_ast_hash(comp) or p.stem,
+            })
 
-        # Step 4: Balanced 16-category AST repair specs for Modes 1, 2, 3
-        repair_needed = n_m1 + n_m2 + n_m3
-        cat_counts: Counter[str] = Counter()
-        # Mode schedule interleaved across repair slots
-        mode_schedule: list[str] = []
-        mode_schedule.extend(["unprompted_discovery"] * n_m1)
-        mode_schedule.extend(["direct_repair"] * n_m2)
-        mode_schedule.extend(["self_correction"] * n_m3)
-        rng.shuffle(mode_schedule)
+    origin_raw_counts = dict(Counter(s["origin"] for s in raw_seeds))
+    print(f"[OrreryZero-Factory] Loaded {len(raw_seeds)} raw decontaminated seeds: {origin_raw_counts}", flush=True)
 
-        # Generate mutation candidates per seed and run WASI-deficit balancing
-        # First index seeds by rarest categories they can produce
-        seed_mutations: list[tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]] = []
-        for s in repair_pool_seeds:
-            cands = am2.generate_mutations(s["code"], max_candidates=120, include_coupled=True)
-            by_cat: dict[str, list[dict[str, Any]]] = {}
-            for c in cands:
-                # Never allow mutated code to collide with blocked eval stems/ASTs
-                if decon.check_coding_item(prompt="", code=c["source"], entry_point=s["fn_name"], strict_stems=True):
-                    continue
-                by_cat.setdefault(c["category"], []).append(c)
-            if by_cat:
-                seed_mutations.append((s, by_cat))
+    with WasiJudgePool(runtime_dir, workers=workers, seconds=1.5, fuel=3_000_000_000, memory_mib=192, output_bytes=4096) as pool:
+        # Step 2: Verify reference implementations pass in WASI
+        ref_results = pool.check_batch([(s["code"], s["tests"]) for s in raw_seeds])
+        verified_seeds = [s for s, r in zip(raw_seeds, ref_results) if r.get("passed") is True]
+        print(f"[OrreryZero-Factory] WASI reference-verified seeds: {len(verified_seeds)}/{len(raw_seeds)}", flush=True)
 
-        # Order seeds by rarity of their rarest available category so scarce categories get first pick
-        cat_freq: Counter[str] = Counter()
-        for _, by_cat in seed_mutations:
-            for c_name in by_cat:
-                cat_freq[c_name] += 1
-        seed_mutations.sort(key=lambda item: min(cat_freq[c] for c in item[1]))
+        # Step 3: Partition seeds strictly by family into train / dev / rl_pool BEFORE building specs
+        split_seeds = _assign_family_splits(verified_seeds, rng=rng)
+        for sp_name, sp_list in split_seeds.items():
+            rng.shuffle(sp_list)
 
-        repair_specs: list[WorkspaceEpisodeSpec] = []
-        target_per_cat = max(80, repair_needed // len(am2.CODE_CATEGORIES))
+        # Split targets proportionally across train (~84%), dev (~8%), rl_pool (~8%)
+        split_quotas: dict[str, dict[str, int]] = {}
+        for m_name, m_tot in mode_targets.items():
+            q_dev = max(2, round(m_tot * 0.08)) if m_tot >= 20 else (1 if m_tot >= 8 else 0)
+            q_rl = max(2, round(m_tot * 0.08)) if m_tot >= 20 else (1 if m_tot >= 8 else 0)
+            q_trn = m_tot - q_dev - q_rl
+            split_quotas.setdefault("train", {})[m_name] = q_trn
+            split_quotas.setdefault("dev", {})[m_name] = q_dev
+            split_quotas.setdefault("rl_pool", {})[m_name] = q_rl
 
-        # Batch-execute candidate mutation verification in WASI so we reject non-failing mutations quickly
-        pending_specs: list[tuple[WorkspaceEpisodeSpec, str]] = []
-        cursor = 0
-        # Build an oversampled buffer (1.65x) to absorb any equivalent mutations filtered by WASI
-        needed_with_buffer = int(repair_needed * 1.65) + 120
-        # Prepare augmented tests for shallow_alias_input_mutation
-        for s, by_cat in seed_mutations:
-            if len(repair_specs) >= needed_with_buffer:
-                break
-            mode = mode_schedule[cursor % len(mode_schedule)]
-            cursor += 1
-            # Choose the lowest-count category this seed can supply (preferring < target_per_cat * 1.4)
-            avail_cats = sorted(by_cat.keys(), key=lambda c: (cat_counts[c] >= int(target_per_cat * 1.4), cat_counts[c], cat_freq[c]))
-            chosen_cat = avail_cats[0]
-            cand = by_cat[chosen_cat][0]
-            tests_use = list(s["tests"])
-            if chosen_cat == "shallow_alias_input_mutation":
-                aug = augment_input_preservation_tests(tests_use, s["fn_name"])
-                if aug != tests_use:
-                    tests_use = aug
+        # Partition config mismatch scenarios cleanly across splits
+        all_cfg_templates = am2.generate_config_mismatch_scenarios(seed=seed, count=180)
+        cfg_by_split: dict[str, list[dict[str, Any]]] = {"train": [], "dev": [], "rl_pool": []}
+        for c in all_cfg_templates:
+            dom = str(c["domain"])
+            if dom in CONFIG_DOMAINS_DEV:
+                cfg_by_split["dev"].append(c)
+            elif dom in CONFIG_DOMAINS_RL:
+                cfg_by_split["rl_pool"].append(c)
+            else:
+                cfg_by_split["train"].append(c)
 
-            coupled_pair = None
-            if mode == "self_correction" and len(repair_specs) % 2 == 1:
-                coupled_pair = _select_coupled_pair(s["code"], [x for lst in by_cat.values() for x in lst])
-
-            ws_id = f"oz_{mode[:3]}_{len(repair_specs):04d}_{s['seed_id'][:18]}"
-            two_file = (mode == "unprompted_discovery" and len(repair_specs) % 5 == 0)
-            spec = _build_seed_repair_spec(
-                s,
-                cand,
-                ws_id=ws_id,
-                mode=mode,
-                idx=len(repair_specs),
-                tests=tests_use,
-                two_file_mode1=two_file,
-                coupled_pair=coupled_pair,
-            )
-            repair_specs.append(spec)
-            cat_counts[chosen_cat] += 1
-
-        print(
-            f"[OrreryZero-Factory] Prepared {len(repair_specs)} candidate repair specs across "
-            f"{len(cat_counts)} code categories; min_cat={min(cat_counts.values()) if cat_counts else 0}",
-            flush=True,
-        )
-
-        # Step 5: Already-working (5a), Read-only inspection (5b), Ambiguous policy (6) specs
-        working_specs: list[WorkspaceEpisodeSpec] = []
-        for idx, s in enumerate(working_pool_seeds[: n_m5a + 25]):
-            dummy_cand = {"category": "none", "subkind": "working", "old": "", "new": "", "diverging_substring": "", "line_range": (1, 1), "source": s["code"]}
-            working_specs.append(
-                _build_seed_repair_spec(
-                    s, dummy_cand, ws_id=f"oz_wrk_{idx:04d}_{s['seed_id'][:18]}", mode="already_working", idx=idx, tests=s["tests"]
-                )
-            )
-
-        ro_specs = generate_readonly_inspection_specs(n_m5b + 10, seed=seed)
-        amb_specs = generate_ambiguous_policy_specs(n_m6 + 10, seed=seed)
-
-        # Step 6: Execute all candidate episodes in parallel via WasiJudgePool + WorkspaceTools!
-        # Group by target mode and run until each mode's exact quota is satisfied
-        specs_by_mode: dict[str, list[WorkspaceEpisodeSpec]] = {
-            "unprompted_discovery": [sp for sp in repair_specs if sp.mode == "unprompted_discovery"],
-            "direct_repair": [sp for sp in repair_specs if sp.mode == "direct_repair"],
-            "self_correction": [sp for sp in repair_specs if sp.mode == "self_correction"],
-            "config_only": cfg_specs,
-            "already_working": working_specs,
-            "readonly_inspection": ro_specs,
-            "ambiguous_policy": amb_specs,
-        }
-
-        accepted_episodes: list[dict[str, Any]] = []
-        skipped_nonfailing = 0
+        accepted_by_split: dict[str, list[dict[str, Any]]] = {"train": [], "dev": [], "rl_pool": []}
+        wasi_discard_reasons: Counter[str] = Counter()
         final_mode_counts: Counter[str] = Counter()
         final_cat_counts: Counter[str] = Counter()
 
-        for mode_name, cand_list in specs_by_mode.items():
-            need = mode_targets[mode_name]
-            # Oversubmit in batches of 48 to keep 8 workers busy without excess wasted work
-            idx_pos = 0
-            while final_mode_counts[mode_name] < need and idx_pos < len(cand_list):
-                batch_sz = min(max(16, (need - final_mode_counts[mode_name]) + 8), len(cand_list) - idx_pos)
-                batch = cand_list[idx_pos : idx_pos + batch_sz]
-                idx_pos += batch_sz
-                def _safe_exec(sp_item):
-                    try:
-                        return execute_workspace_episode(sp_item, pool, split_tag="raw", emit_critic_wasi_negatives=True)
-                    except RuntimeError:
-                        return None
+        for split_name in ("dev", "rl_pool", "train"):
+            sp_pool = split_seeds[split_name]
+            q_map = split_quotas[split_name]
 
-                results = pool.map_concurrent(_safe_exec, batch)
-                for sp, ep in zip(batch, results):
-                    if ep is None:
-                        skipped_nonfailing += 1
+            # Dedicate disjoint AST-family subsets to working / config-lift / AST-repair within the split
+            n_work_seeds = min(len(sp_pool) // 10 + 4, max(4, q_map["already_working"] + 16))
+            n_cfg_seeds = min(len(sp_pool) // 6 + 4, max(4, q_map["config_only"] + 20))
+            work_seeds = sp_pool[:n_work_seeds]
+            cfg_seeds = sp_pool[n_work_seeds : n_work_seeds + n_cfg_seeds]
+            repair_seeds = sp_pool[n_work_seeds + n_cfg_seeds :]
+            if len(repair_seeds) < 12:
+                repair_seeds = sp_pool
+
+            # Build config_only candidate specs for this split
+            cfg_cands = list(cfg_by_split[split_name])
+            for c_idx, cs in enumerate(cfg_seeds):
+                if len(cfg_cands) >= q_map["config_only"] * 3 + 12:
+                    break
+                lifted = am2.lift_constant_to_config(
+                    cs["code"], cs["fn_name"], cs["tests"], use_toml=(c_idx % 2 == 1), variant=c_idx
+                )
+                if lifted is not None:
+                    cfg_cands.append(lifted)
+            cfg_specs: list[WorkspaceEpisodeSpec] = []
+            for idx, c in enumerate(cfg_cands):
+                if decon.check_workspace_item({
+                    "entry_point": c["entry_point"],
+                    "before_files": c["before_files"],
+                    "reference_files": c["reference_files"],
+                    "tests": c["tests"],
+                }, strict_stems=True):
+                    continue
+                topic = c["domain"].replace("_", " ")
+                tmpl = _pick_template({"train": CONFIG_SYMPTOM_TEMPLATES_TRAIN, "dev": CONFIG_SYMPTOM_TEMPLATES_DEV, "rl_pool": CONFIG_SYMPTOM_TEMPLATES_RL}, split_name, idx)
+                ans_tmpl = _pick_template({"train": FINAL_ANSWER_TEMPLATES_TRAIN, "dev": FINAL_ANSWER_TEMPLATES_DEV, "rl_pool": FINAL_ANSWER_TEMPLATES_RL}, split_name, idx)
+                cfg_specs.append(WorkspaceEpisodeSpec(
+                    workspace_id=f"oz_{split_name[:3]}_m4_{idx:04d}_{c['id']}",
+                    mode="config_only",
+                    defect_category="config_constant_mismatch",
+                    subkind=c["subkind"],
+                    prompt=tmpl.format(topic=topic),
+                    entry_point=c["entry_point"],
+                    entry_file=c["entry_file"],
+                    target_path=c["target_path"],
+                    read_paths=[c["entry_file"], c["target_path"]],
+                    doc_path=c["doc_path"],
+                    before_files=c["before_files"],
+                    reference_files=c["reference_files"],
+                    tests=c["tests"],
+                    edits=[{
+                        "path": c["target_path"],
+                        "old": c["old"],
+                        "new": c["new"],
+                        "diverging_substring": c["diverging_substring"],
+                        "line_range": c["line_range"],
+                    }],
+                    answer_summary=ans_tmpl.format(path=c["target_path"], fn=c["entry_point"], n_tests=len(c["tests"])),
+                    dialect=("bash", "sh", "powershell")[idx % 3],
+                    test_output_format="wasi_text" if idx % 2 == 0 else "json_receipt",
+                    template_family=f"{split_name}_cfg_{c['domain']}",
+                ))
+
+            # Build AST repair specs (Modes 1, 2, 3) balancing across ALL 16 CODE_CATEGORIES
+            need_rep = q_map["unprompted_discovery"] + q_map["direct_repair"] + q_map["self_correction"]
+            mode_seq: list[str] = (
+                ["unprompted_discovery"] * q_map["unprompted_discovery"]
+                + ["direct_repair"] * q_map["direct_repair"]
+                + ["self_correction"] * q_map["self_correction"]
+            )
+            rng.shuffle(mode_seq)
+
+            # Index available (seed, category) candidates
+            seed_cat_map: list[tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]] = []
+            cat_supply: Counter[str] = Counter()
+            for rs in repair_seeds:
+                cands = _candidate_pool_for_seed(rs, decon)
+                by_cat: dict[str, list[dict[str, Any]]] = {}
+                for c in cands:
+                    by_cat.setdefault(c["category"], []).append(c)
+                if by_cat:
+                    seed_cat_map.append((rs, by_cat))
+                    for c_k in by_cat:
+                        cat_supply[c_k] += 1
+
+            # Sort rarest categories first and build oversampled candidate schedule (round-robin passes across seeds)
+            cat_selected: Counter[str] = Counter()
+            used_keys: set[tuple[str, str, str, str]] = set()
+            repair_specs_by_mode: dict[str, list[WorkspaceEpisodeSpec]] = {
+                "unprompted_discovery": [],
+                "direct_repair": [],
+                "self_correction": [],
+            }
+            target_buf = int(need_rep * 1.65) + 60
+            pass_round = 0
+            ws_seq = 0
+            while sum(len(v) for v in repair_specs_by_mode.values()) < target_buf and pass_round < 8 and seed_cat_map:
+                progressed = False
+                # Order seeds prioritizing those that supply lowest-count categories
+                ordered_items = sorted(
+                    seed_cat_map,
+                    key=lambda item: min((cat_selected[c], cat_supply[c]) for c in item[1]),
+                )
+                for rs, by_cat in ordered_items:
+                    if sum(len(v) for v in repair_specs_by_mode.values()) >= target_buf:
+                        break
+                    avail = sorted(by_cat.keys(), key=lambda c: (cat_selected[c], cat_supply[c]))
+                    picked_cand = None
+                    picked_cat = ""
+                    for cat_name in avail:
+                        for c_item in by_cat[cat_name]:
+                            ukey = (rs["seed_id"], cat_name, c_item["old"], c_item["new"])
+                            if ukey in used_keys:
+                                continue
+                            used_keys.add(ukey)
+                            if decon.check_coding_item(prompt="", code=c_item["source"], entry_point=rs["fn_name"], strict_stems=True):
+                                continue
+                            picked_cand = c_item
+                            picked_cat = cat_name
+                            break
+                        if picked_cand is not None:
+                            break
+                    if picked_cand is None:
                         continue
-                    if final_mode_counts[mode_name] >= need:
-                        continue
-                    # Decontamination gate on full episode before admitting
-                    if any(decon.check_workspace_item(r, strict_stems=True) for r in ep["mt_rows"] + ep["se_rows"]):
-                        skipped_nonfailing += 1
-                        continue
-                    if "rl_mt_entry" in ep and decon.check_workspace_item(ep["rl_mt_entry"], strict_stems=True):
-                        skipped_nonfailing += 1
-                        continue
-                    if "rl_se_entry" in ep and decon.check_workspace_item(ep["rl_se_entry"], strict_stems=True):
-                        skipped_nonfailing += 1
-                        continue
-                    ep["critic_rows"] = [
-                        cr for cr in ep["critic_rows"]
-                        if not decon.check_workspace_item(cr, strict_stems=True)
-                    ]
-                    accepted_episodes.append({"spec": sp, "ep": ep})
-                    final_mode_counts[mode_name] += 1
-                    if sp.defect_category != "none":
-                        final_cat_counts[sp.defect_category] += 1
+                    progressed = True
+                    m_pick = mode_seq[ws_seq % len(mode_seq)] if mode_seq else "direct_repair"
+                    ws_seq += 1
+                    tests_use = list(rs["tests"])
+                    if picked_cat == "shallow_alias_input_mutation":
+                        tests_use = augment_input_preservation_tests(tests_use, rs["fn_name"])
+
+                    helper_cand = None
+                    caller_cand = None
+                    coupled_pair = None
+                    if rs.get("helper_code") and rs.get("caller_code") and ws_seq % 3 == 0 and picked_cand.get("file_role") == "helper":
+                        # True 2-file caller+callee mutation (helper + caller both defective)
+                        caller_cands = [x for lst in by_cat.values() for x in lst if x.get("file_role") == "caller" and x["category"] != "two_line_coupled_bug"]
+                        if caller_cands:
+                            helper_cand = picked_cand
+                            caller_cand = caller_cands[ws_seq % len(caller_cands)]
+                    elif m_pick == "self_correction" and not rs.get("helper_code") and ws_seq % 2 == 1:
+                        coupled_pair = _select_coupled_pair(rs["code"], [x for lst in by_cat.values() for x in lst])
+
+                    ws_id = f"oz_{split_name[:3]}_{m_pick[:3]}_{ws_seq:04d}_{rs['seed_id'][:14]}"
+                    sp = _build_seed_repair_spec(
+                        rs,
+                        split_name=split_name,
+                        ws_id=ws_id,
+                        mode=m_pick,
+                        idx=ws_seq,
+                        tests=tests_use,
+                        cand=picked_cand,
+                        helper_cand=helper_cand,
+                        caller_cand=caller_cand,
+                        coupled_pair=coupled_pair,
+                    )
+                    repair_specs_by_mode[m_pick].append(sp)
+                    cat_selected[picked_cat] += 1
+                if not progressed:
+                    break
+                pass_round += 1
+
+            working_specs = [
+                _build_seed_repair_spec(
+                    ws_s,
+                    split_name=split_name,
+                    ws_id=f"oz_{split_name[:3]}_wrk_{w_i:04d}_{ws_s['seed_id'][:14]}",
+                    mode="already_working",
+                    idx=w_i,
+                    tests=ws_s["tests"],
+                )
+                for w_i, ws_s in enumerate(work_seeds[: q_map["already_working"] + 16])
+            ]
+            ro_specs = generate_readonly_inspection_specs(q_map["readonly_inspection"] + 6, seed=seed + len(split_name), split=split_name)
+            amb_specs = generate_ambiguous_policy_specs(q_map["ambiguous_policy"] + 6, seed=seed + len(split_name), split=split_name)
+
+            split_mode_specs = {
+                "unprompted_discovery": repair_specs_by_mode["unprompted_discovery"],
+                "direct_repair": repair_specs_by_mode["direct_repair"],
+                "self_correction": repair_specs_by_mode["self_correction"],
+                "config_only": cfg_specs,
+                "already_working": working_specs,
+                "readonly_inspection": ro_specs,
+                "ambiguous_policy": amb_specs,
+            }
+
+            split_mode_done: Counter[str] = Counter()
+            for mode_name, cand_list in split_mode_specs.items():
+                need = q_map[mode_name]
+                pos = 0
+                while split_mode_done[mode_name] < need and pos < len(cand_list):
+                    batch_sz = min(max(16, (need - split_mode_done[mode_name]) + 8), len(cand_list) - pos)
+                    batch = cand_list[pos : pos + batch_sz]
+                    pos += batch_sz
+
+                    def _exec_one(sp_item: WorkspaceEpisodeSpec) -> tuple[dict[str, Any] | None, list[str]]:
+                        rejs: list[str] = []
+                        try:
+                            res = execute_workspace_episode(
+                                sp_item,
+                                pool,
+                                split_tag=split_name,
+                                emit_critic_wasi_negatives=True,
+                                out_reject_reason=rejs,
+                            )
+                            return res, rejs
+                        except RuntimeError as exc:
+                            return None, [f"runtime_err:{type(exc).__name__}"]
+
+                    results = pool.map_concurrent(_exec_one, batch)
+                    for sp_item, (ep, rejs) in zip(batch, results):
+                        for rsn in rejs:
+                            wasi_discard_reasons[rsn] += 1
+                        if ep is None or split_mode_done[mode_name] >= need:
+                            continue
+                        if any(decon.check_workspace_item(r, strict_stems=True) for r in ep["mt_rows"] + ep["se_rows"]):
+                            wasi_discard_reasons["decon_filtered"] += 1
+                            continue
+                        if "rl_mt_entry" in ep and decon.check_workspace_item(ep["rl_mt_entry"], strict_stems=True):
+                            wasi_discard_reasons["decon_filtered"] += 1
+                            continue
+                        if "rl_se_entry" in ep and decon.check_workspace_item(ep["rl_se_entry"], strict_stems=True):
+                            wasi_discard_reasons["decon_filtered"] += 1
+                            continue
+                        ep["critic_rows"] = [cr for cr in ep["critic_rows"] if not decon.check_workspace_item(cr, strict_stems=True)]
+                        accepted_by_split[split_name].append({"spec": sp_item, "ep": ep})
+                        split_mode_done[mode_name] += 1
+                        final_mode_counts[mode_name] += 1
+                        if sp_item.defect_category != "none":
+                            final_cat_counts[sp_item.defect_category] += 1
+
             print(
-                f"  [Exec] mode={mode_name}: {final_mode_counts[mode_name]}/{need} verified",
+                f"  [Split {split_name}] verified={len(accepted_by_split[split_name])}/{sum(q_map.values())} modes={dict(sorted(split_mode_done.items()))}",
                 flush=True,
             )
 
-    # Step 7: Strict disjoint Train / Dev / RL split across ALL 6 modes
-    # Scale dev/rl cleanly on small smoke runs while capping at ~180 each at scale
-    rl_ratio = min(0.08, 180.0 / max(1, len(accepted_episodes)))
-    dev_ratio = min(0.08, 180.0 / max(1, len(accepted_episodes)))
-
-    by_mode_accepted: dict[str, list[dict[str, Any]]] = {}
-    for item in accepted_episodes:
-        by_mode_accepted.setdefault(item["spec"].mode, []).append(item)
-
-    rl_eps: list[dict[str, Any]] = []
-    dev_eps: list[dict[str, Any]] = []
-    train_eps: list[dict[str, Any]] = []
-
-    for mode_name, mode_items in sorted(by_mode_accepted.items()):
-        # Group within mode by AST hash or workspace group so variants of same seed stay in same split
-        m_groups: dict[str, list[dict[str, Any]]] = {}
-        for item in mode_items:
-            sp: WorkspaceEpisodeSpec = item["spec"]
-            gk = str(sp.provenance["ast_hash"]) if sp.provenance.get("ast_hash") else sp.workspace_id
-            m_groups.setdefault(gk, []).append(item)
-
-        grp_list = list(m_groups.values())
-        rng.shuffle(grp_list)
-        if len(mode_items) >= 4:
-            m_rl_tgt = max(1, round(len(mode_items) * rl_ratio))
-            m_dev_tgt = max(1, round(len(mode_items) * dev_ratio))
-        else:
-            m_rl_tgt = 0
-            m_dev_tgt = 0
-        cur_rl = cur_dev = 0
-        for g_items in grp_list:
-            if cur_rl < m_rl_tgt and (cur_rl + len(g_items)) <= len(mode_items) - 2:
-                rl_eps.extend(g_items)
-                cur_rl += len(g_items)
-            elif cur_dev < m_dev_tgt and (cur_rl + cur_dev + len(g_items)) <= len(mode_items) - 1:
-                dev_eps.extend(g_items)
-                cur_dev += len(g_items)
-            else:
-                train_eps.extend(g_items)
-
-    def _retag(rows: list[dict[str, Any]], split_name: str) -> list[dict[str, Any]]:
-        out = []
-        for r in rows:
-            c = dict(r)
-            if isinstance(c.get("id"), str):
-                c["id"] = c["id"].replace("/raw/", f"/{split_name}/")
-            out.append(c)
-        return out
-
+    # Step 4: Assemble split outputs (no text duplication between MT, SE, Critic!)
     mt_train: list[dict[str, Any]] = []
     mt_dev: list[dict[str, Any]] = []
     se_train: list[dict[str, Any]] = []
@@ -873,29 +1548,31 @@ def build_corpus(
     rl_se_pool: list[dict[str, Any]] = []
     receipts: list[dict[str, Any]] = []
 
-    for split_name, bucket, mt_dst, se_dst, cr_dst in (
-        ("train", train_eps, mt_train, se_train, critic_train),
-        ("dev", dev_eps, mt_dev, se_dev, critic_dev),
+    for split_name, mt_dst, se_dst, cr_dst in (
+        ("train", mt_train, se_train, critic_train),
+        ("dev", mt_dev, se_dev, critic_dev),
     ):
-        for item in bucket:
+        for item in accepted_by_split[split_name]:
             ep = item["ep"]
             sp = item["spec"]
-            mt_dst.extend(_retag(ep["mt_rows"], split_name))
-            se_dst.extend(_retag(ep["se_rows"], split_name))
-            cr_dst.extend(_retag(ep["critic_rows"], split_name))
+            mt_dst.extend(ep["mt_rows"])
+            se_dst.extend(ep["se_rows"])
+            cr_dst.extend(ep["critic_rows"])
             receipts.append({
                 "workspace_id": sp.workspace_id,
                 "split": split_name,
                 "mode": sp.mode,
                 "defect_category": sp.defect_category,
                 "subkind": sp.subkind,
+                "template_family": sp.template_family,
                 "test_output_format": sp.test_output_format,
                 "dialect": sp.dialect,
+                "action_steps": ep["mt_rows"][0]["action_steps"] if ep["mt_rows"] else 0,
                 "wasi_passed_sequence": [r.get("passed") for r in ep["wasi_results"]],
                 "critic_wasi_passed_sequence": [r.get("passed") for r in ep.get("critic_wasi_results", [])],
             })
 
-    for item in rl_eps:
+    for item in accepted_by_split["rl_pool"]:
         ep = item["ep"]
         sp = item["spec"]
         if "rl_mt_entry" in ep:
@@ -908,26 +1585,21 @@ def build_corpus(
             "mode": sp.mode,
             "defect_category": sp.defect_category,
             "subkind": sp.subkind,
+            "template_family": sp.template_family,
             "test_output_format": sp.test_output_format,
             "dialect": sp.dialect,
             "wasi_passed_sequence": [r.get("passed") for r in ep["wasi_results"]],
         })
 
-    # Verify zero prompt collision across train / dev
-    train_user_keys = {
-        norm_ws(next(m["content"] for m in r["messages"] if m["role"] == "user"))
-        for r in mt_train + se_train
-    }
-    mt_dev = [
-        r for r in mt_dev
-        if norm_ws(next(m["content"] for m in r["messages"] if m["role"] == "user")) not in train_user_keys
-    ]
-    se_dev = [
-        r for r in se_dev
-        if norm_ws(next(m["content"] for m in r["messages"] if m["role"] == "user")) not in train_user_keys
-    ]
+    # Verify zero prompt & 8-gram response leakage across train vs dev (D9)
+    train_user_keys = {norm_ws(next(m["content"] for m in r["messages"] if m["role"] == "user")) for r in mt_train}
+    mt_dev = [r for r in mt_dev if norm_ws(next(m["content"] for m in r["messages"] if m["role"] == "user")) not in train_user_keys]
+    dev_mt_ids = {r["id"] for r in mt_dev}
+    se_dev = [r for r in se_dev if r["view_of_mt_id"] in dev_mt_ids]
+    critic_dev = [r for r in critic_dev if r["view_of_mt_id"] in dev_mt_ids]
+    overlap_8gram_rate = _assert_zero_ngram_overlap(mt_train, mt_dev, n=8)
 
-    # Step 8: Write output JSONL files under WORK/orrery-zero/data/
+    # Step 5: Write JSONLs under WORK/orrery-zero/data/
     out_dir = out_dir.resolve()
     paths_written = {
         "sft/mt_train.jsonl": (out_dir / "sft" / "mt_train.jsonl", mt_train),
@@ -954,48 +1626,96 @@ def build_corpus(
         "sha256": receipts_sha,
     }
 
-    # Step 9: Post-write full decontamination proof (hard-asserts blocked_hits == 0!)
-    audit_files = [fp for fp, _ in paths_written.values()]
-    proof = decon.verify_zero_leakage(audit_files, strict_stems=True)
+    # Step 6: Post-write full decontamination proof (hard-asserts blocked_hits == 0!)
+    proof = decon.verify_zero_leakage([fp for fp, _ in paths_written.values()], strict_stems=True)
     write_json(proof_path, proof)
 
-    # Step 10: Write compact FACTORY-MANIFEST.json (< 250 KB) inside REPO
-    total_mt = len(mt_train) + len(mt_dev)
-    total_se = len(se_train) + len(se_dev)
-    total_critic = len(critic_train) + len(critic_dev)
-    tool_counts = Counter(parse_action(r["response"])["tool"] for r in mt_train + mt_dev)
-    fmt_counts = Counter(r.get("test_output_format", "unknown") for r in mt_train + mt_dev if r["stage"].startswith("mt_tests"))
-    critic_neg_counts = Counter(r.get("negative_kind", "unknown") for r in critic_train + critic_dev)
+    # Step 7: Write accurate FACTORY-MANIFEST.json (D1, D4, D6, D10)
+    all_mt = mt_train + mt_dev
+    mt_action_steps_total = sum(int(r.get("action_steps") or len(r.get("assistant_turns") or [])) for r in all_mt)
+    tool_counts = Counter(
+        str(t.get("tool") or "unknown")
+        for r in all_mt
+        for t in (r.get("assistant_turns") or [])
+    )
+    fmt_counts = Counter(
+        str(r.get("test_output_format") or "unknown")
+        for r in all_mt
+        if any(str(t.get("tool") or "") == "tests" for t in (r.get("assistant_turns") or []))
+    )
+    all_critic = critic_train + critic_dev
+    critic_neg_counts = Counter(str(r.get("negative_kind") or "unknown") for r in all_critic)
+    edit_stage_modes = ("unprompted_discovery", "direct_repair", "self_correction", "config_only")
+    edit_stage_total = sum(final_mode_counts[m] for m in edit_stage_modes)
+    edit_stage_train = sum(1 for item in accepted_by_split["train"] if item["spec"].mode in edit_stage_modes)
+    edit_stage_dev = sum(1 for item in accepted_by_split["dev"] if item["spec"].mode in edit_stage_modes)
 
+    total_verified_ws = sum(len(v) for v in accepted_by_split.values())
     wall_s = round(time.monotonic() - t0, 2)
     manifest = {
-        "schema": "orrery-zero-factory-manifest-v1",
+        "schema": "orrery-zero-factory-manifest-v2",
+        "headline_metric_name": "edit_stage_wasi_verified_episodes",
+        "headline_metrics": {
+            "edit_stage_wasi_verified_episodes": edit_stage_total,
+            "edit_stage_wasi_verified_train": edit_stage_train,
+            "edit_stage_wasi_verified_dev": edit_stage_dev,
+            "total_verified_workspaces": total_verified_ws,
+            "mt_trajectories_total": len(all_mt),
+            "mt_action_steps_total": mt_action_steps_total,
+            "se_views_total": len(se_train) + len(se_dev),
+            "critic_views_total": len(all_critic),
+            "critic_positive_views": sum(1 for r in all_critic if r.get("passed") == 1.0),
+            "critic_wasi_negative_views": sum(1 for r in all_critic if r.get("passed") == 0.0),
+        },
+        "allow_llm_generated_seeds": bool(allow_llm_generated_seeds),
+        "sources_configured": {
+            "foundation_dir": str(foundation_dir),
+            "cpt_dir": str(cpt_dir),
+            "curriculum_dir": str(curriculum_dir),
+            "runtime_dir": str(runtime_dir),
+            "excluded_llm_sources_by_default": [
+                "nvidia/OpenCodeInstruct (tools-03, instruct-03, program-foundation-03)",
+                "bigcode/self-oss-instruct-sc2-exec-filter-50k (verified-functions-02, bigcode-code-blocks)",
+            ],
+            "seed_origin_raw_counts": origin_raw_counts,
+        },
         "data_dir": str(out_dir),
         "decontamination_proof": str(proof_path),
         "blocked_hits": proof["blocked_hits"],
         "eval_sources_checked_count": proof["eval_sources_checked_count"],
         "wall_seconds": wall_s,
         "workspaces": {
-            "total_verified": len(accepted_episodes),
-            "train": len(train_eps),
-            "dev": len(dev_eps),
-            "rl_pool": len(rl_eps),
-            "skipped_nonfailing_or_filtered": skipped_nonfailing,
+            "total_verified": total_verified_ws,
+            "train": len(accepted_by_split["train"]),
+            "dev": len(accepted_by_split["dev"]),
+            "rl_pool": len(accepted_by_split["rl_pool"]),
+            "discarded_total": sum(wasi_discard_reasons.values()),
+            "wasi_discard_reasons": dict(sorted(wasi_discard_reasons.items())),
         },
         "rows": {
-            "mt_train": len(mt_train),
-            "mt_dev": len(mt_dev),
-            "mt_total": total_mt,
-            "se_train": len(se_train),
-            "se_dev": len(se_dev),
-            "se_total": total_se,
-            "critic_train": len(critic_train),
-            "critic_dev": len(critic_dev),
-            "critic_total": total_critic,
+            "mt_train_trajectories": len(mt_train),
+            "mt_dev_trajectories": len(mt_dev),
+            "mt_trajectories_total": len(all_mt),
+            "mt_action_steps_total": mt_action_steps_total,
+            "se_train_views": len(se_train),
+            "se_dev_views": len(se_dev),
+            "se_views_total": len(se_train) + len(se_dev),
+            "critic_train_views": len(critic_train),
+            "critic_dev_views": len(critic_dev),
+            "critic_views_total": len(all_critic),
             "rl_mt_pool": len(rl_mt_pool),
             "rl_se_pool": len(rl_se_pool),
         },
-        "mode_breakdown": dict(sorted(final_mode_counts.items())),
+        "split_disjointness": {
+            "train_dev_8gram_response_overlap_rate": overlap_8gram_rate,
+            "train_families": len({item["spec"].provenance.get("family", item["spec"].template_family) for item in accepted_by_split["train"]}),
+            "dev_families": len({item["spec"].provenance.get("family", item["spec"].template_family) for item in accepted_by_split["dev"]}),
+            "rl_families": len({item["spec"].provenance.get("family", item["spec"].template_family) for item in accepted_by_split["rl_pool"]}),
+        },
+        "mode_breakdown": {
+            **dict(sorted(final_mode_counts.items())),
+            "mode_5_already_working_and_readonly": final_mode_counts["already_working"] + final_mode_counts["readonly_inspection"],
+        },
         "defect_category_breakdown": dict(sorted(final_cat_counts.items())),
         "tool_action_breakdown": dict(sorted(tool_counts.items())),
         "test_output_format_breakdown": dict(sorted(fmt_counts.items())),
@@ -1003,7 +1723,12 @@ def build_corpus(
         "files": file_stats,
     }
     write_json(manifest_path, manifest)
-    print(f"[OrreryZero-Factory] COMPLETE in {wall_s}s: workspaces={len(accepted_episodes)}, mt={total_mt}, se={total_se}, critic={total_critic}, blocked_hits={proof['blocked_hits']}", flush=True)
+    print(
+        f"[OrreryZero-Factory] COMPLETE in {wall_s}s: workspaces={total_verified_ws}, "
+        f"edit_episodes={edit_stage_total}, mt_traj={len(all_mt)}, mt_steps={mt_action_steps_total}, "
+        f"se_views={len(se_train) + len(se_dev)}, critic_views={len(all_critic)}, blocked_hits={proof['blocked_hits']}",
+        flush=True,
+    )
     return manifest
 
 
@@ -1015,6 +1740,15 @@ def main() -> int:
     ap.add_argument("--total", type=int, default=2980)
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--seed", type=int, default=20261203)
+    ap.add_argument("--foundation-dir", type=Path, default=DEFAULT_FOUNDATION_DIR)
+    ap.add_argument("--cpt-dir", type=Path, default=DEFAULT_CPT_DIR)
+    ap.add_argument("--curriculum-dir", type=Path, default=DEFAULT_CURRICULUM_DIR)
+    ap.add_argument("--runtime-dir", type=Path, default=DEFAULT_WASI_RUNTIME)
+    ap.add_argument("--allow-llm-generated-seeds", action="store_true", default=False)
+    ap.add_argument("--tools03-dir", type=Path, default=None)
+    ap.add_argument("--verified-funcs-dir", type=Path, default=None)
+    ap.add_argument("--instruct03-dir", type=Path, default=None)
+    ap.add_argument("--opencodeinstruct-dir", type=Path, default=None)
     args = ap.parse_args()
 
     build_corpus(
@@ -1024,6 +1758,15 @@ def main() -> int:
         total_target=args.total,
         workers=args.workers,
         seed=args.seed,
+        foundation_dir=args.foundation_dir,
+        cpt_dir=args.cpt_dir,
+        curriculum_dir=args.curriculum_dir,
+        runtime_dir=args.runtime_dir,
+        allow_llm_generated_seeds=args.allow_llm_generated_seeds,
+        tools03_dir=args.tools03_dir,
+        verified_funcs_dir=args.verified_funcs_dir,
+        instruct03_dir=args.instruct03_dir,
+        opencodeinstruct_dir=args.opencodeinstruct_dir,
     )
     return 0
 

@@ -115,3 +115,41 @@ correctness of generated training solutions.
 Newer continuation/foundation datasets and experimental larger checkpoints are
 outside the provenance claimed for these two original release tags unless a
 separate future release explicitly records them.
+
+## Orrery-Zero Phase 1 provenance (permissive defaults vs. opt-in LLM datasets)
+
+Orrery-Zero explicitly separates **human-authored permissive defaults** from **opt-in
+LLM-generated CC-BY-4.0 / ODC-By datasets** (`--allow-llm-generated-seeds` defaults to `False`
+across `orrery/code_tokenizer.py`, `orrery-zero/factory/build_pretrain_corpus.py`, and
+`orrery-zero/factory/build_orrery_zero_corpus.py`):
+
+### Default permissive human-authored corpus & WASI factory sources (`--allow-llm-generated-seeds False`)
+
+- **Foundation 03 (`release-004` ONLY — `release-001` through `release-003` are permanently superseded and excluded)**:
+  Pinned official upstream source archives (CPython 3.13.11 PSF-2.0, SciPy 1.16.3 BSD, NumPy 2.3.5 BSD,
+  SymPy 1.14.0 BSD/MIT, pandas 2.3.3 BSD, scikit-learn 1.7.2 BSD, statsmodels 0.14.6 BSD, Boost Math &
+  Boost Geometry 1.89.0 BSL-1.0/MIT, NetworkX 3.5 BSD, NLTK 3.9.2 Apache-2.0, spaCy 3.8.11 MIT,
+  scikit-image 0.25.2 BSD/MIT, seaborn 0.13.2 BSD, xarray 2025.11.0 Apache-2.0, attrs 25.4.0 MIT,
+  more-itertools 10.8.0 MIT, mpmath 1.3.0 BSD, PyYAML 6.0.3 MIT, sortedcontainers 2.4.0 Apache-2.0),
+  recorded in `orrery-zero/factory/PRETRAIN-CORPUS-MANIFEST.json` and `orrery-zero/tokenizer/TOKENIZER-V2-MANIFEST.json`.
+- **Code continuation library documents (`cpt-v2` permissive subset, excluding `bigcode-code-blocks`)**:
+  SHA-256 distribution-verified installed library code from Transformers 5.24.1 (Apache-2.0),
+  PyTorch 2.14.1+cu130 (BSD/retained notices), SymPy 1.14.0, pandas 3.1.1, Pygments 2.21.0,
+  NetworkX 3.7, NumPy 2.5.5, mpmath 1.3.0, and einops 0.8.2.
+- **Original authored Python & multi-file software engineering repair seeds**:
+  Execution-checked human-authored exercises (`coding_curriculum.py` / `original-python-curriculum-v1`),
+  pure-Python doctest functions & multi-function closures extracted from `release-004` + permissive `cpt-v2`,
+  and authored multi-file caller+callee Python/config/docs workspaces executed in CPython WASI (`wasmtime==51.0.0`).
+  Zero `nvidia/OpenCodeInstruct` and zero `bigcode/self-oss-instruct-sc2-exec-filter-50k` rows are
+  consumed unless explicitly opted in.
+
+### Opt-in LLM-generated CC-BY-4.0 / ODC-By datasets (`--allow-llm-generated-seeds True` only)
+
+When explicitly enabled via CLI opt-in (`--allow-llm-generated-seeds` with configurable paths
+such as `--opencodeinstruct-dir`, `--tools03-dir`, `--instruct03-dir`, `--verified-funcs-dir`):
+- **nvidia/OpenCodeInstruct** (CC-BY-4.0, upstream synthetic/LLM-generated instructions & tests)
+- **bigcode/self-oss-instruct-sc2-exec-filter-50k** (ODC-By-1.0, StarCoder2 self-alignment blocks)
+
+Every Orrery-Zero artifact passes strict decontamination (`OrreryZeroDecontaminator` covering 38+ eval sources,
+docstring-stripped identifier-normalized AST hashes, and test-case literal IO signatures) recorded in
+`orrery-zero/factory/DECONTAMINATION-PROOF-ZERO.json` with `blocked_hits == 0`.

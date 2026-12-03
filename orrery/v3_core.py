@@ -627,8 +627,12 @@ class BoundaryDeliberationLoop(nn.Module):
         h_accum = h0
         hp_prev = h0
         has_deltanet = any(getattr(b, "layer_type", "gqa") == "deltanet" for b in middle_blocks)
+        self.hybrid_adaptive_skip_disabled = bool(has_deltanet)
         ponder_terms: list[torch.Tensor] = [s_probs.float().squeeze(-1)]
-        sparse_route = (not self.training) and (self.threshold > 0.0)
+        # A4: Train and eval MUST evaluate the identical forward function.
+        # Hybrid (DeltaNet+GQA) blocks require full-sequence coherence and never adaptively skip;
+        # pure-GQA blocks skip inactive tokens uniformly in train and eval for any bsz >= 1.
+        sparse_route = (not has_deltanet) and (self.threshold > 0.0)
 
         for p_idx in range(extra_passes):
             pass_slot_start = slot
@@ -643,12 +647,10 @@ class BoundaryDeliberationLoop(nn.Module):
                 step_probs = torch.sigmoid(h_l.float()).to(h0.dtype)
                 ponder_terms.append(step_probs.float().squeeze(-1))
 
-            active_full = step_probs.squeeze(-1) >= self.threshold
-            if cur_mask is not None:
-                active_full = active_full & cur_mask.bool()
-
-            # Packed sparse skip is strictly safe ONLY for pure-GQA middle blocks (Conv1d/DeltaNet need sequence order)
-            if sparse_route and not has_deltanet:
+            if sparse_route:
+                active_full = step_probs.squeeze(-1) >= self.threshold
+                if cur_mask is not None:
+                    active_full = active_full & cur_mask.bool()
                 if not bool(active_full.any()):
                     continue
 
@@ -690,42 +692,112 @@ class BoundaryDeliberationLoop(nn.Module):
                     hp_next[:, act_idx, :] = hp
                     hp_prev = hp_next
                 else:
-                    act_cur = active_full.to(dtype=torch.long)
-                    prev_p_mask = (
-                        cache.adaptive_kv_mask.get(pass_key)
-                        if cache is not None and hasattr(cache, "adaptive_kv_mask")
-                        else None
-                    )
-                    act_kv = (
-                        torch.cat([prev_p_mask.to(device=act_cur.device, dtype=act_cur.dtype), act_cur], dim=1)
-                        if prev_p_mask is not None
-                        else act_cur
-                    )
-                    if use_cache and cache is not None and hasattr(cache, "adaptive_kv_mask"):
-                        cache.adaptive_kv_mask[pass_key] = act_kv.detach()
-                    hp = hp_prev
-                    for b_offset, block in enumerate(middle_blocks):
-                        hp, aux = run_block_fn(
-                            block,
-                            hp,
-                            cos,
-                            sin,
-                            cache,
-                            pass_slot_start + b_offset,
-                            use_cache,
-                            force_recurrent,
-                            cur_mask=act_cur,
-                            kv_mask=act_kv,
+                    counts = active_full.sum(dim=1)
+                    max_act = int(counts.max().item())
+                    if max_act < seq_len:
+                        # Packed token skip across bsz > 1: run only max_act tokens instead of full seq_len.
+                        act_mask = (
+                            torch.arange(max_act, device=hp_prev.device).unsqueeze(0) < counts.unsqueeze(1)
                         )
-                        if aux is not None:
-                            total_aux = aux if total_aux is None else total_aux + aux
-                            aux_layers += 1
-                    delta = self.inject_message(h0, hp, step_probs, p_idx)
-                    act_f = active_full.unsqueeze(-1).to(delta.dtype)
-                    h_accum = h_accum + delta * act_f
-                    hp_prev = torch.where(active_full.unsqueeze(-1), hp, hp_prev)
+                        row_pos = torch.zeros((bsz, max_act), device=hp_prev.device, dtype=torch.long)
+                        row_slices: list[torch.Tensor] = []
+                        for b in range(bsz):
+                            idx_b = active_full[b].nonzero(as_tuple=True)[0]
+                            row_slices.append(idx_b)
+                            if idx_b.numel() > 0:
+                                row_pos[b, : idx_b.numel()] = idx_b
+                        pos_h = row_pos.unsqueeze(-1).expand(-1, -1, hp_prev.shape[-1])
+                        hp = torch.gather(hp_prev, 1, pos_h)
+                        cos_src = cos.expand(bsz, -1, -1) if cos.shape[0] == 1 else cos
+                        sin_src = sin.expand(bsz, -1, -1) if sin.shape[0] == 1 else sin
+                        if cos_src.shape[1] == seq_len:
+                            pos_r = row_pos.unsqueeze(-1).expand(-1, -1, cos_src.shape[-1])
+                            cos_p = torch.gather(cos_src, 1, pos_r)
+                            sin_p = torch.gather(sin_src, 1, pos_r)
+                        else:
+                            cos_p, sin_p = cos_src, sin_src
+
+                        act_cur = act_mask.to(dtype=torch.long)
+                        prev_p_mask = (
+                            cache.adaptive_kv_mask.get(pass_key)
+                            if cache is not None and hasattr(cache, "adaptive_kv_mask")
+                            else None
+                        )
+                        act_kv = (
+                            torch.cat([prev_p_mask.to(device=act_cur.device, dtype=act_cur.dtype), act_cur], dim=1)
+                            if prev_p_mask is not None
+                            else act_cur
+                        )
+                        if use_cache and cache is not None and hasattr(cache, "adaptive_kv_mask"):
+                            cache.adaptive_kv_mask[pass_key] = act_kv.detach()
+
+                        for b_offset, block in enumerate(middle_blocks):
+                            hp, aux = run_block_fn(
+                                block,
+                                hp,
+                                cos_p,
+                                sin_p,
+                                cache,
+                                pass_slot_start + b_offset,
+                                use_cache,
+                                force_recurrent,
+                                cur_mask=act_cur,
+                                kv_mask=act_kv,
+                            )
+                            if aux is not None:
+                                total_aux = aux if total_aux is None else total_aux + aux
+                                aux_layers += 1
+
+                        h0_pack = torch.gather(h0, 1, pos_h)
+                        sp_pack = torch.gather(step_probs, 1, row_pos.unsqueeze(-1))
+                        delta_pack = self.inject_message(h0_pack, hp, sp_pack, p_idx)
+                        delta_pack = delta_pack * act_mask.unsqueeze(-1).to(delta_pack.dtype)
+                        h_accum = h_accum.clone()
+                        h_accum.scatter_add_(1, pos_h, delta_pack)
+                        hp_next = hp_prev.clone()
+                        for b in range(bsz):
+                            idx_b = row_slices[b]
+                            if idx_b.numel() > 0:
+                                hp_next[b, idx_b, :] = hp[b, : idx_b.numel(), :]
+                        hp_prev = hp_next
+                    else:
+                        act_cur = active_full.to(dtype=torch.long)
+                        prev_p_mask = (
+                            cache.adaptive_kv_mask.get(pass_key)
+                            if cache is not None and hasattr(cache, "adaptive_kv_mask")
+                            else None
+                        )
+                        act_kv = (
+                            torch.cat([prev_p_mask.to(device=act_cur.device, dtype=act_cur.dtype), act_cur], dim=1)
+                            if prev_p_mask is not None
+                            else act_cur
+                        )
+                        if use_cache and cache is not None and hasattr(cache, "adaptive_kv_mask"):
+                            cache.adaptive_kv_mask[pass_key] = act_kv.detach()
+                        hp = hp_prev
+                        for b_offset, block in enumerate(middle_blocks):
+                            hp, aux = run_block_fn(
+                                block,
+                                hp,
+                                cos,
+                                sin,
+                                cache,
+                                pass_slot_start + b_offset,
+                                use_cache,
+                                force_recurrent,
+                                cur_mask=act_cur,
+                                kv_mask=act_kv,
+                            )
+                            if aux is not None:
+                                total_aux = aux if total_aux is None else total_aux + aux
+                                aux_layers += 1
+                        delta = self.inject_message(h0, hp, step_probs, p_idx)
+                        act_f = active_full.unsqueeze(-1).to(delta.dtype)
+                        h_accum = h_accum + delta * act_f
+                        hp_prev = torch.where(active_full.unsqueeze(-1), hp, hp_prev)
             else:
-                # Sequence-coherent pass (training, continuous threshold<=0, OR hybrid DeltaNet+GQA)
+                # Sequence-coherent pass (hybrid DeltaNet+GQA OR threshold<=0):
+                # Identical continuous evaluation in both train and eval modes (no adaptive skipping).
                 hp = hp_prev
                 for b_offset, block in enumerate(middle_blocks):
                     hp, aux = run_block_fn(
@@ -746,13 +818,8 @@ class BoundaryDeliberationLoop(nn.Module):
                 delta = self.inject_message(h0, hp, step_probs, p_idx)
                 if cur_mask is not None:
                     delta = delta * cur_mask.to(dtype=delta.dtype).unsqueeze(-1)
-                if sparse_route:
-                    act_f = active_full.unsqueeze(-1).to(delta.dtype)
-                    h_accum = h_accum + delta * act_f
-                    hp_prev = torch.where(active_full.unsqueeze(-1), hp, hp_prev)
-                else:
-                    h_accum = h_accum + delta
-                    hp_prev = hp
+                h_accum = h_accum + delta
+                hp_prev = hp
 
         stacked_p = torch.stack(ponder_terms, dim=0).mean(dim=0)  # [B, T]
         if cur_mask is not None:
@@ -770,27 +837,61 @@ class BoundaryDeliberationLoop(nn.Module):
 
 
 class LineExecutionCritic(_dc.MentalCompilerHead):
-    """Per-token / per-statement execution critic predicting pass, fault, and noop risk."""
+    """Per-token / per-statement execution critic predicting pass risk (detached trunk by default)."""
 
     is_line_critic: bool = True
 
-    def __init__(self, hidden_size: int, hidden_dim: int = 256, rms_norm_eps: float = 1e-6):
-        super().__init__(hidden_size=hidden_size, hidden_dim=hidden_dim, rms_norm_eps=rms_norm_eps)
-        self.fault_head = nn.Linear(self.hidden_dim, 1, bias=True)
-        self.noop_head = nn.Linear(self.hidden_dim, 1, bias=True)
-        with torch.no_grad():
-            nn.init.constant_(self.fault_head.bias, -1.0)
-            nn.init.constant_(self.noop_head.bias, -1.0)
+    def __init__(
+        self,
+        hidden_size: int,
+        hidden_dim: int = 256,
+        rms_norm_eps: float = 1e-6,
+        *,
+        enable_fault_noop_heads: bool = False,
+        detach_trunk: bool = True,
+    ):
+        super().__init__(
+            hidden_size=hidden_size,
+            hidden_dim=hidden_dim,
+            rms_norm_eps=rms_norm_eps,
+            detach_trunk=detach_trunk,
+        )
+        self.enable_fault_noop_heads = bool(enable_fault_noop_heads)
+        if self.enable_fault_noop_heads:
+            self.fault_head = nn.Linear(self.hidden_dim, 1, bias=True)
+            self.noop_head = nn.Linear(self.hidden_dim, 1, bias=True)
+            with torch.no_grad():
+                nn.init.constant_(self.fault_head.bias, -1.0)
+                nn.init.constant_(self.noop_head.bias, -1.0)
+        else:
+            self.fault_head = None
+            self.noop_head = None
 
-    def forward_critic(self, hidden_states: torch.Tensor) -> dict[str, torch.Tensor]:
-        h = F.silu(self.fc1(self.norm(hidden_states)))
+    def forward_critic(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        detach_trunk: bool | None = None,
+    ) -> dict[str, torch.Tensor]:
+        use_detach = self.detach_trunk if detach_trunk is None else bool(detach_trunk)
+        h_in = hidden_states.detach() if use_detach else hidden_states
+        h = F.silu(self.fc1(self.norm(h_in)))
         pass_logits = self.fc2(h)
-        fault_logits = self.fault_head(h)
-        noop_logits = self.noop_head(h)
         pass_probs = torch.sigmoid(pass_logits.float()).to(hidden_states.dtype)
-        fault_probs = torch.sigmoid(fault_logits.float()).to(hidden_states.dtype)
-        noop_probs = torch.sigmoid(noop_logits.float()).to(hidden_states.dtype)
-        survival = (pass_probs.float() * (1.0 - 0.5 * fault_probs.float()) * (1.0 - 0.5 * noop_probs.float())).clamp(0.0, 1.0)
+        if self.fault_head is not None and self.noop_head is not None:
+            fault_logits = self.fault_head(h)
+            noop_logits = self.noop_head(h)
+            fault_probs = torch.sigmoid(fault_logits.float()).to(hidden_states.dtype)
+            noop_probs = torch.sigmoid(noop_logits.float()).to(hidden_states.dtype)
+            survival = (
+                pass_probs.float() * (1.0 - 0.5 * fault_probs.float()) * (1.0 - 0.5 * noop_probs.float())
+            ).clamp(0.0, 1.0)
+        else:
+            fault_logits = pass_logits.new_full(pass_logits.shape, -10.0)
+            noop_logits = pass_logits.new_full(pass_logits.shape, -10.0)
+            fault_probs = torch.zeros_like(pass_probs)
+            noop_probs = torch.zeros_like(pass_probs)
+            survival = pass_probs.float().clamp(0.0, 1.0)
         return {
             "pass_logits": pass_logits,
             "pass_probs": pass_probs,
@@ -811,11 +912,9 @@ def compute_line_critic_loss(
     fault_token_pos: int | None = None,
     is_noop: bool = False,
 ) -> torch.Tensor:
-    """Supervise `pass_head`, localized `fault_head` (at traceback line), and `noop_head`."""
+    """Supervise `pass_head`, plus `fault_head` & `noop_head` when opted in."""
     c_out = critic.forward_critic(hidden_states[:, prompt_len - 1 : -1, :])
     pass_l = c_out["pass_logits"][0, :, 0].float()
-    fault_l = c_out["fault_logits"][0, :, 0].float()
-    noop_l = c_out["noop_logits"][0, :, 0].float()
     if pass_l.numel() == 0:
         return hidden_states.new_zeros((), dtype=torch.float32)
 
@@ -824,6 +923,11 @@ def compute_line_critic_loss(
         pass_l[-min(4, pass_l.numel()) :], p_tgt[-min(4, pass_l.numel()) :]
     )
 
+    if critic.fault_head is None or critic.noop_head is None:
+        return loss_pass
+
+    fault_l = c_out["fault_logits"][0, :, 0].float()
+    noop_l = c_out["noop_logits"][0, :, 0].float()
     f_tgt = torch.zeros_like(fault_l)
     if float(passed) < 0.5:
         if fault_token_pos is not None:
@@ -902,20 +1006,72 @@ def _score_segment_critic(
 
 
 @torch.no_grad()
-def speculative_mtp_step(model: Any, prefix_ids: torch.LongTensor) -> tuple[torch.Tensor, int]:
-    """Perform a lossless 2-token MTP speculative greedy step (requires `model.mtp_heads`)."""
+def speculative_mtp_step(
+    model: Any,
+    prefix_ids: torch.LongTensor,
+    past_key_values: Any | None = None,
+    *,
+    return_cache: bool = False,
+) -> tuple[torch.Tensor, int] | tuple[torch.Tensor, int, Any]:
+    """Perform a lossless 2-token MTP speculative greedy step with KV/DeltaNet caching enabled (`use_cache=True`)."""
     mtp_heads = getattr(model, "mtp_heads", None)
     if mtp_heads is None or len(mtp_heads) == 0:
-        logits = model(input_ids=prefix_ids, logits_to_keep=1, use_cache=False).logits
-        tok1 = logits[:, -1, :].argmax(dim=-1, keepdim=True)
-        return torch.cat([prefix_ids, tok1], dim=1), 0
+        past_len = (
+            past_key_values.get_seq_length()
+            if (past_key_values is not None and hasattr(past_key_values, "get_seq_length"))
+            else 0
+        )
+        in_ids = prefix_ids[:, past_len:] if past_len < prefix_ids.shape[1] else prefix_ids[:, -1:]
+        out = model(input_ids=in_ids, past_key_values=past_key_values, logits_to_keep=1, use_cache=True)
+        tok1 = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
+        next_ids = torch.cat([prefix_ids, tok1], dim=1)
+        out_cache = getattr(out, "cache", None) if getattr(out, "cache", None) is not None else out.past_key_values
+        return (next_ids, 0, out_cache) if return_cache else (next_ids, 0)
 
-    m_out = model.model(input_ids=prefix_ids, use_cache=False, return_dict=True)
-    h_last = m_out.last_hidden_state[:, -1:, :]
+    past_len = (
+        past_key_values.get_seq_length()
+        if (past_key_values is not None and hasattr(past_key_values, "get_seq_length"))
+        else 0
+    )
+    in_ids = prefix_ids[:, past_len:] if past_len < prefix_ids.shape[1] else prefix_ids[:, -1:]
+    m_out = model.model(
+        input_ids=in_ids,
+        past_key_values=past_key_values,
+        use_cache=True,
+        return_dict=True,
+    )
+    cache = getattr(m_out, "cache", None) if getattr(m_out, "cache", None) is not None else m_out.past_key_values
+    h_all = m_out.last_hidden_state
+    h_last = h_all[:, -1:, :]
     cap = float(getattr(model.config, "logit_softcap", 0.0))
-    l1 = F.linear(h_last, model.lm_head.weight).float()
-    if cap > 0.0:
-        l1 = cap * torch.tanh(l1 / cap)
+
+    delta_head = getattr(model, "delta_head", None)
+    if delta_head is not None:
+        h_norm, k_all, ids_all, kv_mask, delta_past = delta_head.prepare_copy_context(
+            h_all, in_ids, cache=cache, use_cache=True
+        )
+        q_abs = torch.tensor([delta_past + in_ids.shape[1] - 1], device=h_last.device, dtype=torch.long)
+        span_kw = (
+            {"k_cont_all": getattr(delta_head, "_last_k_cont_all", None)}
+            if getattr(delta_head, "is_span_delta", False)
+            else {}
+        )
+        l1, *_ = delta_head.forward_logits(
+            h_last,
+            h_norm[:, -1:, :],
+            model.lm_head.weight,
+            q_abs_positions=q_abs,
+            k_all=k_all,
+            ids_all=ids_all,
+            kv_mask=kv_mask,
+            softcap=cap,
+            fp32_softcap=True,
+            **span_kw,
+        )
+    else:
+        l1 = F.linear(h_last, model.lm_head.weight).float()
+        if cap > 0.0:
+            l1 = cap * torch.tanh(l1 / cap)
     tok1 = l1[:, -1, :].argmax(dim=-1, keepdim=True)
 
     e1 = model.model.embed_tokens(tok1)
@@ -925,16 +1081,20 @@ def speculative_mtp_step(model: Any, prefix_ids: torch.LongTensor) -> tuple[torc
         l2 = cap * torch.tanh(l2 / cap)
     tok2_draft = l2[:, -1, :].argmax(dim=-1, keepdim=True)
 
-    # Verify both tokens in a single batched pass
-    trial = torch.cat([prefix_ids, tok1, tok2_draft], dim=1)
-    ver_logits = model(input_ids=trial, logits_to_keep=3, use_cache=False).logits
-    v1 = ver_logits[:, 0, :].argmax(dim=-1, keepdim=True)
-    v2 = ver_logits[:, 1, :].argmax(dim=-1, keepdim=True)
-    # Use verified greedy tok1 (matches full DeltaOutputHead if enabled!), accept tok2_draft iff v2 == tok2_draft
-    if torch.equal(v1, tok1) and torch.equal(v2, tok2_draft):
-        return trial, 1
-    next_tok = v1
-    return torch.cat([prefix_ids, next_tok], dim=1), 0
+    # Verify draft tokens in one 2-token cached step against prefix KV/DeltaNet state
+    draft_2 = torch.cat([tok1, tok2_draft], dim=1)
+    ver_out = model(input_ids=draft_2, past_key_values=cache, logits_to_keep=2, use_cache=True)
+    v2 = ver_out.logits[:, 0, :].argmax(dim=-1, keepdim=True)
+    out_cache = (
+        getattr(ver_out, "cache", None)
+        if getattr(ver_out, "cache", None) is not None
+        else ver_out.past_key_values
+    )
+    if torch.equal(v2, tok2_draft):
+        trial = torch.cat([prefix_ids, tok1, tok2_draft], dim=1)
+        return (trial, 1, out_cache) if return_cache else (trial, 1)
+    next_ids = torch.cat([prefix_ids, tok1], dim=1)
+    return (next_ids, 0, out_cache) if return_cache else (next_ids, 0)
 
 
 def generate_v3_tree_search(

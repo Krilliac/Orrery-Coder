@@ -1,0 +1,335 @@
+{
+  "schema_version": 1,
+  "allow_llm_generated_seeds": false,
+  "sources_configured": {
+    "foundation_dir": "D:\\CodexScratch\\orrery-coder-20261201\\data\\foundation-03\\release-004",
+    "cpt_dir": "D:\\CodexScratch\\orrery-coder-20261201\\data\\cpt-v2",
+    "excluded_releases": [
+      "release-001",
+      "release-002",
+      "release-003"
+    ],
+    "excluded_llm_sources_by_default": [
+      "bigcode/self-oss-instruct-sc2-exec-filter-50k (bigcode-code-blocks)",
+      "nvidia/OpenCodeInstruct"
+    ]
+  },
+  "tokenizer_dir": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\tokenizer\\tok32k_code_v2",
+  "tokenizer_json_sha256": "5d1b9e1d842720e3638fcd7a5302e8fd0feb99dae5f645ec4a5b8fab183d9768",
+  "shards_dir": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\pretrain_shards",
+  "shard_manifest_sha256": "c87c19fa3edb40221b22181edaa79515cbaebd6cb38baa8c87d20b837cfc992f",
+  "heldout_repo_split_jsonl": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\pretrain_shards\\heldout_repo_split.jsonl",
+  "heldout_repo_split_sha256": "02299a65a6edf1e20e31b92e374e155ccc8bc7fda5d919b958e0f310a55cc755",
+  "format_version": 2,
+  "num_train_shards": 8,
+  "unique_train_docs": 16758,
+  "unique_train_chars": 208367249,
+  "unique_train_tokens": 57766009,
+  "unique_val_docs": 738,
+  "unique_val_chars": 8795133,
+  "unique_val_tokens": 2381593,
+  "max_recommended_budget_tokens": 231064036,
+  "dedup_method": [
+    "exact_sha256",
+    "python_docstring_stripped_ast_sha256"
+  ],
+  "dedup_stats": {
+    "raw_val_candidates": 742,
+    "raw_train_candidates": 16850,
+    "cross_split_family_moves": 14,
+    "exact_sha256_dups_dropped": 0,
+    "ast_dups_dropped": 38,
+    "eval_decon_dropped": 58
+  },
+  "split_policy": "disjoint_normalized_repo_module_family",
+  "split_disjointness": {
+    "train_families": 2678,
+    "val_families": 133,
+    "family_overlap": 0,
+    "sha256_overlap": 0,
+    "ast_overlap": 0
+  },
+  "eval_decontamination_enabled": true,
+  "per_source": {
+    "SymPy-1.14.0": {
+      "repo": "sympy",
+      "license": "BSD-3-Clause / MIT",
+      "train_unique_docs": 429,
+      "train_unique_chars": 9617728,
+      "train_unique_tokens": 2621667,
+      "val_unique_docs": 20,
+      "val_unique_chars": 394983,
+      "val_unique_tokens": 103131
+    },
+    "attrs-25.4.0": {
+      "repo": "attrs",
+      "license": "MIT",
+      "train_unique_docs": 48,
+      "train_unique_chars": 407469,
+      "train_unique_tokens": 106425,
+      "val_unique_docs": 1,
+      "val_unique_chars": 3857,
+      "val_unique_tokens": 1269
+    },
+    "boost-geometry-boost-1.89.0": {
+      "repo": "boost-geometry",
+      "license": "BSL-1.0 / MIT",
+      "train_unique_docs": 1626,
+      "train_unique_chars": 10605186,
+      "train_unique_tokens": 3008164,
+      "val_unique_docs": 122,
+      "val_unique_chars": 847995,
+      "val_unique_tokens": 220461
+    },
+    "boost-math-boost-1.89.0": {
+      "repo": "boost-math",
+      "license": "BSL-1.0 / MIT",
+      "train_unique_docs": 1316,
+      "train_unique_chars": 10158528,
+      "train_unique_tokens": 3129021,
+      "val_unique_docs": 60,
+      "val_unique_chars": 538068,
+      "val_unique_tokens": 171366
+    },
+    "cpython-v3.13.11": {
+      "repo": "cpython",
+      "license": "PSF-2.0",
+      "train_unique_docs": 83,
+      "train_unique_chars": 1530219,
+      "train_unique_tokens": 396446,
+      "val_unique_docs": 0,
+      "val_unique_chars": 0,
+      "val_unique_tokens": 0
+    },
+    "einops-0.8.2": {
+      "repo": "einops",
+      "license": "MIT",
+      "train_unique_docs": 13,
+      "train_unique_chars": 43940,
+      "train_unique_tokens": 10804,
+      "val_unique_docs": 1,
+      "val_unique_chars": 22528,
+      "val_unique_tokens": 5896
+    },
+    "more-itertools-10.8.0": {
+      "repo": "more-itertools",
+      "license": "MIT",
+      "train_unique_docs": 4,
+      "train_unique_chars": 79994,
+      "train_unique_tokens": 19276,
+      "val_unique_docs": 0,
+      "val_unique_chars": 0,
+      "val_unique_tokens": 0
+    },
+    "mpmath-1.3.0": {
+      "repo": "mpmath",
+      "license": "BSD-3-Clause",
+      "train_unique_docs": 65,
+      "train_unique_chars": 1382677,
+      "train_unique_tokens": 465799,
+      "val_unique_docs": 1,
+      "val_unique_chars": 5090,
+      "val_unique_tokens": 1847
+    },
+    "networkx-3.5": {
+      "repo": "networkx",
+      "license": "BSD-3-Clause",
+      "train_unique_docs": 488,
+      "train_unique_chars": 4839035,
+      "train_unique_tokens": 1359628,
+      "val_unique_docs": 18,
+      "val_unique_chars": 429896,
+      "val_unique_tokens": 117146
+    },
+    "networkx-3.7": {
+      "repo": "networkx",
+      "license": "BSD-3-Clause",
+      "train_unique_docs": 219,
+      "train_unique_chars": 2604086,
+      "train_unique_tokens": 670961,
+      "val_unique_docs": 10,
+      "val_unique_chars": 328830,
+      "val_unique_tokens": 82738
+    },
+    "nltk-3.9.2": {
+      "repo": "nltk",
+      "license": "Apache-2.0",
+      "train_unique_docs": 279,
+      "train_unique_chars": 3355781,
+      "train_unique_tokens": 858256,
+      "val_unique_docs": 19,
+      "val_unique_chars": 331307,
+      "val_unique_tokens": 84226
+    },
+    "numpy-2.3.5": {
+      "repo": "numpy",
+      "license": "BSD-3-Clause (with retained 0BSD/MIT/Zlib/CC0 notices)",
+      "train_unique_docs": 1383,
+      "train_unique_chars": 11786577,
+      "train_unique_tokens": 3475388,
+      "val_unique_docs": 138,
+      "val_unique_chars": 370548,
+      "val_unique_tokens": 108918
+    },
+    "numpy-2.5.5": {
+      "repo": "numpy",
+      "license": "BSD-3-Clause (with retained 0BSD/MIT/Zlib/CC0 notices)",
+      "train_unique_docs": 53,
+      "train_unique_chars": 1230609,
+      "train_unique_tokens": 315365,
+      "val_unique_docs": 0,
+      "val_unique_chars": 0,
+      "val_unique_tokens": 0
+    },
+    "pandas-2.3.3": {
+      "repo": "pandas",
+      "license": "BSD-3-Clause",
+      "train_unique_docs": 1249,
+      "train_unique_chars": 17897193,
+      "train_unique_tokens": 4909387,
+      "val_unique_docs": 10,
+      "val_unique_chars": 41229,
+      "val_unique_tokens": 10900
+    },
+    "pandas-3.1.1": {
+      "repo": "pandas",
+      "license": "BSD-3-Clause",
+      "train_unique_docs": 165,
+      "train_unique_chars": 4998955,
+      "train_unique_tokens": 1183210,
+      "val_unique_docs": 5,
+      "val_unique_chars": 64417,
+      "val_unique_tokens": 16305
+    },
+    "pygments-2.21.0": {
+      "repo": "pygments",
+      "license": "BSD-2-Clause",
+      "train_unique_docs": 301,
+      "train_unique_chars": 3714685,
+      "train_unique_tokens": 1084980,
+      "val_unique_docs": 0,
+      "val_unique_chars": 0,
+      "val_unique_tokens": 0
+    },
+    "pyyaml-6.0.3": {
+      "repo": "pyyaml",
+      "license": "MIT",
+      "train_unique_docs": 35,
+      "train_unique_chars": 262427,
+      "train_unique_tokens": 67256,
+      "val_unique_docs": 0,
+      "val_unique_chars": 0,
+      "val_unique_tokens": 0
+    },
+    "scikit-image-0.25.2": {
+      "repo": "scikit-image",
+      "license": "BSD-3-Clause / MIT",
+      "train_unique_docs": 425,
+      "train_unique_chars": 2810405,
+      "train_unique_tokens": 794724,
+      "val_unique_docs": 53,
+      "val_unique_chars": 527474,
+      "val_unique_tokens": 152304
+    },
+    "scikit-learn-1.7.2": {
+      "repo": "scikit-learn",
+      "license": "BSD-3-Clause",
+      "train_unique_docs": 705,
+      "train_unique_chars": 10547557,
+      "train_unique_tokens": 2811639,
+      "val_unique_docs": 77,
+      "val_unique_chars": 1700734,
+      "val_unique_tokens": 458921
+    },
+    "scipy-1.16.3": {
+      "repo": "scipy",
+      "license": "BSD-3-Clause",
+      "train_unique_docs": 2410,
+      "train_unique_chars": 31173845,
+      "train_unique_tokens": 8895715,
+      "val_unique_docs": 11,
+      "val_unique_chars": 67811,
+      "val_unique_tokens": 16380
+    },
+    "seaborn-0.13.2": {
+      "repo": "seaborn",
+      "license": "BSD-3-Clause",
+      "train_unique_docs": 120,
+      "train_unique_chars": 1644985,
+      "train_unique_tokens": 453594,
+      "val_unique_docs": 4,
+      "val_unique_chars": 2949,
+      "val_unique_tokens": 969
+    },
+    "sortedcontainers-2.4.0": {
+      "repo": "sortedcontainers",
+      "license": "Apache-2.0",
+      "train_unique_docs": 5,
+      "train_unique_chars": 130547,
+      "train_unique_tokens": 31899,
+      "val_unique_docs": 0,
+      "val_unique_chars": 0,
+      "val_unique_tokens": 0
+    },
+    "spacy-3.8.11": {
+      "repo": "spacy",
+      "license": "MIT",
+      "train_unique_docs": 716,
+      "train_unique_chars": 3317107,
+      "train_unique_tokens": 1198366,
+      "val_unique_docs": 50,
+      "val_unique_chars": 510153,
+      "val_unique_tokens": 135526
+    },
+    "statsmodels-0.14.6": {
+      "repo": "statsmodels",
+      "license": "BSD-3-Clause",
+      "train_unique_docs": 929,
+      "train_unique_chars": 14623600,
+      "train_unique_tokens": 4137658,
+      "val_unique_docs": 0,
+      "val_unique_chars": 0,
+      "val_unique_tokens": 0
+    },
+    "sympy-1.14.0": {
+      "repo": "sympy",
+      "license": "BSD-3-Clause / MIT",
+      "train_unique_docs": 893,
+      "train_unique_chars": 11338734,
+      "train_unique_tokens": 3734749,
+      "val_unique_docs": 17,
+      "val_unique_chars": 272875,
+      "val_unique_tokens": 102271
+    },
+    "torch-2.14.1+cu130": {
+      "repo": "torch",
+      "license": "BSD-3-Clause (with retained Apache-2.0/BSL-1.0/MIT notices)",
+      "train_unique_docs": 216,
+      "train_unique_chars": 2989622,
+      "train_unique_tokens": 744791,
+      "val_unique_docs": 0,
+      "val_unique_chars": 0,
+      "val_unique_tokens": 0
+    },
+    "transformers-5.24.1": {
+      "repo": "transformers",
+      "license": "Apache-2.0",
+      "train_unique_docs": 2414,
+      "train_unique_chars": 41131472,
+      "train_unique_tokens": 10196860,
+      "val_unique_docs": 116,
+      "val_unique_chars": 2223734,
+      "val_unique_tokens": 558378
+    },
+    "xarray-2025.11.0": {
+      "repo": "xarray",
+      "license": "Apache-2.0",
+      "train_unique_docs": 169,
+      "train_unique_chars": 4144286,
+      "train_unique_tokens": 1083981,
+      "val_unique_docs": 5,
+      "val_unique_chars": 110655,
+      "val_unique_tokens": 32641
+    }
+  }
+}

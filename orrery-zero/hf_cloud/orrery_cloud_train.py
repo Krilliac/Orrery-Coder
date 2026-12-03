@@ -1,82 +1,117 @@
-"""Turnkey local controller & remote GPU container worker for Orrery-Zero HF Jobs.
+"""Pure-stdlib bootstrap controller & HF Jobs remote training worker for Orrery-Zero.
 
-Subcommands (local controller):
-  - ``preflight``: Inspect HF auth/Pro/hf_xet and verify ``DECONTAMINATION-PROOF-ZERO.json``.
-  - ``stage``: Dry-run-by-default (``--execute`` to upload) staging of clean code,
-    tokenizer, sizing plan, and decontamination-verified data into a private HF repo.
-  - ``launch``: Dry-run-by-default (``--execute`` to submit) launch of an HF Jobs
-    GPU burst running ``orrery_cloud_train.py --remote-worker ...``.
-  - ``status`` / ``logs`` / ``cancel`` / ``pull``: Inspect, tail logs, cancel jobs,
-    or download trained checkpoints to ``WORK/orrery-zero/checkpoints/<run>/`` (outside REPO).
+Controller subcommands (run locally inside REPO; controller-only imports happen inside functions):
+  - ``preflight``: Inspect HF auth/Pro/hf_xet, proof, pricing, OR run full 6-gate ``--run-checks``.
+  - ``stage``: Dry-run-by-default (``--execute`` to upload) staging of clean code, required verified
+    tokenizer (``--tokenizer`` SHA-256 checked against manifest), sizing plan, and shards/proof.
+  - ``launch``: Single validated launch path via ``hf_jobs_burst.py`` (dry-run default, ``$1.77``
+    remaining Pro credit cap, single-GPU core presets, ``--max-params``, ``--calibrate-minutes``,
+    ``--lr-sweep``, ``--launch-epoch``).
+  - ``status`` / ``logs`` / ``cancel`` / ``pull``: Inspect/manage jobs or download checkpoints
+    outside REPO under ``WORK/orrery-zero/checkpoints/``.
 
 Remote container worker (``--remote-worker``):
-  - Downloads staged bundle via ``snapshot_download``, re-verifies ``blocked_hits == 0``,
-    auto-spawns ``torchrun`` when ``torch.cuda.device_count() > 1``, trains
-    ``Orrery-Zero`` ``3:1`` hybrid (``orrery_fused`` on CUDA), saves pre-timeout
-    checkpoint at ``max_minutes - safety_margin_minutes``, and uploads ``.safetensors``
-    + ``CLOUD-TRAIN-RECEIPT.json`` to the private checkpoint repo.
+  - Top-level module imports ONLY Python stdlib (no ``HERE.parents[...]``, no ``torch``, no
+    ``hf_jobs_burst``, no ``orrery.*``, no eager ``huggingface_hub``) so copying this single script
+    into an isolated UV job container starts cleanly.
+  - Downloads staged bundle -> checks ``DECONTAMINATION-PROOF-ZERO.json`` (``blocked_hits == 0``)
+    -> inserts staged dir into ``sys.path`` -> runs ``verify_manifest`` (tokenizer SHA-256 + shards)
+    -> pulls ``latest.json`` + remote state (``B3``) -> launches real ``orrery.train_lm`` on
+    ``PinnedShardLoader`` shards with ``--wall-deadline-epoch`` + dynamic upload-margin tracking +
+    ``SIGTERM``/``SIGINT`` flush + background ``state/step_XXXXXX/training_state.pt`` -> ``latest.json``
+    pointer upload.
 """
 from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 
-HERE = Path(__file__).resolve().parent
-REPO_ROOT = HERE.parents[1]
-WORK_ROOT = REPO_ROOT.parents[1] if REPO_ROOT.parent.name == "publish-orrery" else REPO_ROOT.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-if str(HERE) not in sys.path:
-    sys.path.insert(0, str(HERE))
 
-from hf_jobs_burst import (  # noqa: E402
-    BURST_PROFILES,
-    DEFAULT_CREDIT_CAP_USD,
-    DEFAULT_FLAVOR,
-    GPU_BURST_CATALOG,
-    PRO_MONTHLY_CREDITS_USD,
-    build_burst_job_spec,
-    pricing_table,
-    resolve_flavor,
-    submit_hf_burst_job,
-)
-from orrery.hf_pro_stream import (  # noqa: E402
-    DATASET_UPLOAD_EXACT_NAMES,
-    DATASET_UPLOAD_EXTENSIONS,
-    _verify_decontamination_proof,
-    probe_hf_pro_status,
+def _find_repo_root(start: Path | None = None) -> Path | None:
+    """Safely locate REPO root without indexing out-of-range parents when standalone."""
+    target = Path(start if start is not None else __file__).resolve()
+    for cand in (target, *target.parents):
+        if (cand / "orrery" / "train_lm.py").is_file() and (cand / "orrery-zero").is_dir():
+            return cand
+    return None
+
+
+REPO_ROOT: Path | None = _find_repo_root()
+WORK_ROOT: Path | None = (
+    (REPO_ROOT.parents[1] if len(REPO_ROOT.parents) > 1 and REPO_ROOT.parent.name == "publish-orrery" else REPO_ROOT.parent)
+    if REPO_ROOT is not None
+    else None
 )
 
-DEFAULT_PROOF_PATH = REPO_ROOT / "orrery-zero" / "factory" / "DECONTAMINATION-PROOF-ZERO.json"
-DEFAULT_MANIFEST_PATH = REPO_ROOT / "orrery-zero" / "factory" / "FACTORY-MANIFEST.json"
-DEFAULT_SIZING_PLAN_PATH = REPO_ROOT / "orrery-zero" / "sizing" / "DUAL-NODE-SIZING-PLAN.json"
-DEFAULT_CHECKPOINT_OUT_ROOT = WORK_ROOT / "orrery-zero" / "checkpoints"
+DEFAULT_PROOF_REL = Path("orrery-zero/factory/DECONTAMINATION-PROOF-ZERO.json")
+DEFAULT_MANIFEST_REL = Path("orrery-zero/factory/FACTORY-MANIFEST.json")
+DEFAULT_SIZING_PLAN_REL = Path("orrery-zero/sizing/DUAL-NODE-SIZING-PLAN.json")
 
-WORKER_DEPENDENCIES = (
-    "torch>=2.5",
-    "transformers>=5.24",
-    "safetensors>=0.4",
-    "huggingface_hub>=2.5",
-    "tokenizers>=0.20",
-    "pyarrow>=18.0",
-    "triton>=3.0",
+WORKER_DEPENDENCIES: tuple[str, ...] = (
+    "torch==2.14.1",
+    'triton-windows==3.9.0.post30; sys_platform == "win32"',
+    'triton==3.9.0; sys_platform == "linux"',
+    "torchao==0.18.0",
+    "flash-linear-attention==0.6.0",
+    "transformers==5.24.1",
+    "safetensors==0.8.0",
+    "tokenizers==0.23.3",
+    "huggingface_hub==2.5.0",
+    "pyarrow==26.0.1",
+    "datasets==5.2.0",
 )
 
 _TOKEN_REDACT_RE = re.compile(r"hf_[A-Za-z0-9]{6,}")
+_CONFINED_REL_RE = re.compile(r"^(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+$")
 
 
 def _redact(text: str) -> str:
     return _TOKEN_REDACT_RE.sub("[REDACTED]", text)
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _require_repo_root(repo_root: Path | None = None) -> Path:
+    root = Path(repo_root) if repo_root is not None else (_find_repo_root() or REPO_ROOT)
+    if root is None or not (root / "orrery" / "train_lm.py").is_file():
+        raise RuntimeError(
+            "Controller command requires a repository checkout containing orrery/train_lm.py; "
+            "standalone mode supports `--remote-worker` only."
+        )
+    return root
+
+
+def _import_controller_deps(repo_root: Path | None = None) -> tuple[Any, Any]:
+    root = _require_repo_root(repo_root)
+    hf_cloud_dir = root / "orrery-zero" / "hf_cloud"
+    for p_str in (str(hf_cloud_dir), str(root)):
+        if p_str not in sys.path:
+            sys.path.insert(0, p_str)
+    import hf_jobs_burst  # type: ignore[import-not-found]
+    import orrery.hf_pro_stream as hf_pro_stream  # type: ignore[import-not-found]
+
+    return hf_jobs_burst, hf_pro_stream
 
 
 def _make_hf_api(token: str | None = None, api: Any | None = None) -> Any:
@@ -92,12 +127,26 @@ def _make_hf_api(token: str | None = None, api: Any | None = None) -> Any:
     return HfApi()
 
 
+def _verify_decontamination_proof_file(proof_path: Path) -> dict[str, Any]:
+    """Pure-stdlib proof check so worker validates blocked_hits==0 before loading bundle modules."""
+    p = Path(proof_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Missing decontamination proof: {p}")
+    proof = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(proof, dict) or "blocked_hits" not in proof:
+        raise ValueError(f"Malformed decontamination proof at {p}: missing 'blocked_hits'")
+    hits = int(proof["blocked_hits"])
+    if hits != 0:
+        raise ValueError(f"Decontamination gate failed ({p}): blocked_hits={hits} != 0")
+    return proof
+
+
 def _verify_proof_or_report(proof_path: Path) -> tuple[bool, dict[str, Any]]:
     p = Path(proof_path)
     if not p.is_file():
         return False, {"error": f"Missing decontamination proof: {p}", "blocked_hits": None}
     try:
-        proof = _verify_decontamination_proof(p)
+        proof = _verify_decontamination_proof_file(p)
     except Exception as exc:
         return False, {"error": str(exc), "blocked_hits": None}
     return True, {
@@ -105,39 +154,6 @@ def _verify_proof_or_report(proof_path: Path) -> tuple[bool, dict[str, Any]]:
         "blocked_hits": int(proof["blocked_hits"]),
         "eval_sources_checked_count": proof.get("eval_sources_checked_count"),
         "schema": proof.get("schema"),
-    }
-
-
-def run_preflight(
-    *,
-    proof_path: Path | None = None,
-    credit_cap_usd: float = DEFAULT_CREDIT_CAP_USD,
-    token: str | None = None,
-    api: Any | None = None,
-) -> dict[str, Any]:
-    """Check HF auth/Pro/hf_xet and decontamination proof readiness without exposing tokens."""
-    auth_status = probe_hf_pro_status(token=token, api=api)
-    target_proof = Path(proof_path) if proof_path is not None else DEFAULT_PROOF_PATH
-    proof_ok, proof_info = _verify_proof_or_report(target_proof)
-    table = pricing_table(credit_cap_usd=credit_cap_usd)
-    return {
-        "ready": bool(auth_status.get("authenticated")) and proof_ok,
-        "authenticated": bool(auth_status.get("authenticated")),
-        "is_pro": bool(auth_status.get("is_pro")),
-        "account": auth_status.get("account"),
-        "hf_xet_available": bool(auth_status.get("hf_xet_available")),
-        "xet_enabled": bool(auth_status.get("xet_enabled")),
-        "token_source": auth_status.get("token_source"),
-        "guidance": auth_status.get("guidance"),
-        "next_steps": auth_status.get("next_steps"),
-        "proof_verified": proof_ok,
-        "proof": proof_info,
-        "credit_cap_usd": float(credit_cap_usd),
-        "pro_monthly_credits_usd": PRO_MONTHLY_CREDITS_USD,
-        "recommended_flavor": DEFAULT_FLAVOR,
-        "recommended_flavor_info": GPU_BURST_CATALOG[DEFAULT_FLAVOR],
-        "free_credit_smoke_profile": dict(BURST_PROFILES["free-credit-smoke"]),
-        "pricing_table": table,
     }
 
 
@@ -149,6 +165,7 @@ def _collect_staging_files(
     tokenizer_path: Path | None,
     data_dir: Path | None,
 ) -> dict[str, Path]:
+    _, hf_pro_stream = _import_controller_deps(repo_root)
     files: dict[str, Path] = {}
 
     orrery_dir = repo_root / "orrery"
@@ -158,7 +175,7 @@ def _collect_staging_files(
         if p.is_file() and not p.name.startswith("."):
             files[f"orrery/{p.name}"] = p
 
-    sizing_json = repo_root / "orrery-zero" / "sizing" / "DUAL-NODE-SIZING-PLAN.json"
+    sizing_json = repo_root / DEFAULT_SIZING_PLAN_REL
     if sizing_json.is_file():
         files["orrery-zero/sizing/DUAL-NODE-SIZING-PLAN.json"] = sizing_json
 
@@ -175,12 +192,16 @@ def _collect_staging_files(
     if tokenizer_path is not None:
         tp = Path(tokenizer_path)
         if tp.is_dir():
-            for fname in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"):
+            for fname in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "tokenizer_build.json"):
                 cand = tp / fname
                 if cand.is_file():
                     files[f"tokenizer/{fname}"] = cand
         elif tp.is_file():
             files[f"tokenizer/{tp.name}"] = tp
+            for fname in ("tokenizer_config.json", "special_tokens_map.json", "tokenizer_build.json"):
+                cand = tp.parent / fname
+                if cand.is_file() and f"tokenizer/{fname}" not in files:
+                    files[f"tokenizer/{fname}"] = cand
         else:
             raise FileNotFoundError(f"Tokenizer path does not exist: {tp}")
 
@@ -188,16 +209,441 @@ def _collect_staging_files(
         dd = Path(data_dir)
         if not dd.is_dir():
             raise FileNotFoundError(f"Staging data_dir does not exist: {dd}")
+        allowed_exts = set(hf_pro_stream.DATASET_UPLOAD_EXTENSIONS) | {".bin"}
+        allowed_names = set(hf_pro_stream.DATASET_UPLOAD_EXACT_NAMES) | {"manifest.json"}
         for p in sorted(dd.rglob("*")):
             if not p.is_file():
                 continue
             rel = p.relative_to(dd)
             if any(part.startswith(".") or part == "__pycache__" or part.startswith(("tmp", "work-")) for part in rel.parts):
                 continue
-            if rel.name in DATASET_UPLOAD_EXACT_NAMES or p.suffix.lower() in DATASET_UPLOAD_EXTENSIONS:
+            if rel.name in allowed_names or p.suffix.lower() in allowed_exts:
                 files[f"data/{rel.as_posix()}"] = p
 
     return files
+
+
+def _build_synthetic_preflight_shards(
+    base_dir: Path,
+    *,
+    vocab_size: int = 512,
+    seq_len: int = 32,
+    num_train_docs: int = 64,
+    num_val_docs: int = 8,
+    seed: int = 1337,
+) -> tuple[Path, Path, Path, list[str], list[str]]:
+    """Build deterministic code tokenizer + format-2 train/val shards for T3 preflight."""
+    from orrery.data_pipeline import prepare_shards
+    from orrery.train_lm import build_or_load_tokenizer
+
+    base_dir.mkdir(parents=True, exist_ok=True)
+    tok_dir = base_dir / "tokenizer"
+    data_dir = base_dir / "data"
+    tok_corpus: list[dict[str, str]] = []
+    val_texts: list[str] = []
+    train_texts: list[str] = []
+
+    for i in range(120):
+        fn = f"tok_helper_{i}"
+        tok_corpus.append({"text": f"def {fn}(x_{i}):\n    y_{i} = x_{i} * {(i % 7) + 2}\n    return y_{i} + {i}\n"})
+    for i in range(num_val_docs):
+        # Held-out functions use completely distinct module/template names from training rows.
+        txt = f"# heldout verification module {i}\nclass HeldoutEvaluator{i}:\n    def score_{i}(self, arr_{i}):\n        return sum(v for v in arr_{i} if v > {i + 1})\n"
+        val_texts.append(txt)
+    for i in range(num_train_docs):
+        txt = f"def compute_shard_{i}(val_{i}):\n    acc_{i} = val_{i} + {(i % 13) + 3}\n    for step_{i} in range(4):\n        acc_{i} ^= (step_{i} + {i})\n    return acc_{i}\n"
+        train_texts.append(txt)
+
+    tok_jsonl = base_dir / "tok_samples.jsonl"
+    tok_jsonl.write_text("\n".join(json.dumps(r) for r in tok_corpus) + "\n", encoding="utf-8")
+
+    # Save parquet or feed dataset_iter directly for fast offline tokenizer + shard build
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    tok_parquet = base_dir / "tok.parquet"
+    pq.write_table(pa.table({"text": [r["text"] for r in tok_corpus]}), tok_parquet)
+    build_or_load_tokenizer(
+        tok_dir,
+        dataset_name="synthetic/preflight",
+        dataset_config="t3",
+        vocab_size=vocab_size,
+        sample_bytes=65536,
+        seed=seed,
+        data_files=str(tok_parquet),
+    )
+    stream_docs = [{"text": t} for t in (val_texts + train_texts)]
+    prepare_shards(
+        out_dir=data_dir,
+        tokenizer_dir=tok_dir,
+        dataset="synthetic/preflight",
+        config="t3",
+        skip_tokenizer_docs=0,
+        val_docs=len(val_texts),
+        train_tokens=max(seq_len * 24, 1024),
+        shard_tokens=max(seq_len * 12, 512),
+        dataset_iter=stream_docs,
+    )
+    return tok_dir, data_dir, base_dir, train_texts, val_texts
+
+
+def _char_ngram_set(text: str, n: int = 24) -> set[str]:
+    norm = re.sub(r"\s+", " ", text).strip()
+    if len(norm) < n:
+        return {norm} if norm else set()
+    return {norm[i : i + n] for i in range(len(norm) - n + 1)}
+
+
+def run_training_preflight_checks(
+    *,
+    preset: str = "tiny",
+    data_dir: Path | None = None,
+    tokenizer_dir: Path | None = None,
+    device_spec: str = "cpu",
+    seq_len: int = 32,
+    batch_size: int = 2,
+    overfit_max_steps: int = 120,
+    receipt_out: Path | None = None,
+    seed: int = 1337,
+    use_micro_for_tests: bool = False,
+) -> dict[str, Any]:
+    """Execute all 6 T3 preflight checks and return + persist one JSON receipt."""
+    import torch
+    from orrery import train_lm
+    from orrery.configuration_orrery import OrreryConfig
+    from orrery.data_pipeline import PinnedShardLoader, load_val_tokens, manifest_train_shards, verify_manifest
+    from orrery.modeling_orrery import OrreryForCausalLM
+    from orrery.muon import HybridMuonAdamW
+
+    device = train_lm.resolve_training_device(device_spec)
+    with tempfile.TemporaryDirectory(prefix="orrery_t3_pre_") as tmp_s:
+        tmp = Path(tmp_s)
+        orig_preset = dict(train_lm.PRESETS.get(preset, {}))
+        micro_cfg = dict(
+            hidden_size=48,
+            intermediate_size=96,
+            num_prelude_layers=0,
+            num_trunk_layers=2,
+            num_coda_layers=0,
+            num_recursions=1,
+            max_recursions=1,
+            num_attention_heads=3,
+            num_key_value_heads=1,
+            deltanet_heads=3,
+            deltanet_head_dim=16,
+            deltanet_chunk_size=8,
+            deltanet_decay_mode="mamba2",
+            prelude_layer_types=[],
+            trunk_layer_types=["gqa", "gqa"],
+            coda_layer_types=[],
+            loop_lora_rank=0,
+            use_loop_cond=False,
+            use_prelude_injection=False,
+            use_mor_gating=False,
+            use_engram=False,
+            num_experts=1,
+            logit_softcap=0.0,
+            use_chunked_ce=True,
+            use_value_residual=False,
+            max_position_embeddings=max(64, seq_len),
+        )
+        if data_dir is None or tokenizer_dir is None:
+            eff_tok, eff_data, _, train_texts, val_texts = _build_synthetic_preflight_shards(
+                tmp / "synth",
+                vocab_size=512 if use_micro_for_tests else 1024,
+                seq_len=seq_len,
+                seed=seed,
+            )
+        else:
+            eff_tok = Path(tokenizer_dir)
+            eff_data = Path(data_dir)
+            train_texts, val_texts = [], []
+
+        manifest = verify_manifest(eff_data, tokenizer_dir=eff_tok)
+        tok = train_lm.build_or_load_tokenizer(
+            eff_tok,
+            dataset_name="synthetic/preflight",
+            dataset_config="t3",
+            allow_legacy=True,
+        )
+        eff_preset_name = preset
+        if use_micro_for_tests:
+            train_lm.PRESETS[preset] = dict(micro_cfg)
+
+        try:
+            preset_kwargs = dict(train_lm.PRESETS[eff_preset_name])
+            preset_kwargs["vocab_size"] = len(tok)
+            preset_kwargs["bos_token_id"] = tok.bos_token_id
+            preset_kwargs["eos_token_id"] = tok.eos_token_id
+            preset_kwargs["pad_token_id"] = tok.pad_token_id
+            cfg = OrreryConfig(**preset_kwargs)
+            expected_ln_v = math.log(float(len(tok)))
+
+            # Check 1: Init CE within ln(V) +/- 0.3 on clean val batch
+            torch.manual_seed(seed)
+            model = OrreryForCausalLM(cfg).to(device)
+            val_bin = eff_data / manifest["shards"]["val"]["filename"]
+            val_batches = load_val_tokens(val_bin, seq_len=seq_len, batch_size=batch_size, val_tokens=max(seq_len * batch_size * 2, 128))
+            init_eval = train_lm.evaluate_val(model, val_batches, device)
+            init_ce = float(init_eval["val_loss"])
+            init_ce_ok = abs(init_ce - expected_ln_v) <= 0.3
+
+            # Check 2 & 3: 1-batch overfit to CE < 0.05 + finite nonzero grad norms across ALL optimizer groups
+            train_infos = manifest_train_shards(manifest)
+            with PinnedShardLoader(
+                [eff_data / info["filename"] for info in train_infos],
+                seq_len=seq_len,
+                batch_size=batch_size,
+                pin_memory=(device.type == "cuda"),
+                allow_epochs=True,
+            ) as loader:
+                xb, yb = loader.next_batch(device)
+
+            opt = HybridMuonAdamW.from_model(model, adam_lr=3e-3, muon_lr=1.5e-2, weight_decay=0.0)
+            names = {id(p): n for n, p in model.named_parameters()}
+            group_audit: list[dict[str, Any]] = []
+            overfit_losses: list[float] = []
+            model.train()
+            for ostep in range(1, max(10, int(overfit_max_steps)) + 1):
+                opt.zero_grad(set_to_none=True)
+                with train_lm.training_autocast(device):
+                    out = model(input_ids=xb, labels=xb, return_pure_ce=True)
+                    loss = getattr(out, "ce_loss", None)
+                    if loss is None:
+                        loss = out.loss
+                loss.backward()
+                if ostep == 1:
+                    for gi, grp in enumerate(opt.param_groups):
+                        sq_sum = 0.0
+                        nonzero_tensors = 0
+                        nonfinite_tensors = 0
+                        for p in grp["params"]:
+                            if p.grad is None:
+                                continue
+                            g = p.grad.detach()
+                            if not torch.isfinite(g).all():
+                                nonfinite_tensors += 1
+                            gn = float(g.float().norm().item())
+                            if gn > 0.0:
+                                nonzero_tensors += 1
+                            sq_sum += gn * gn
+                        kind = "muon" if grp.get("use_muon") else ("engram" if grp.get("sparse_engram") else "adamw")
+                        group_audit.append(
+                            {
+                                "group_index": gi,
+                                "kind": kind,
+                                "param_count": len(grp["params"]),
+                                "grad_norm": round(math.sqrt(sq_sum), 6),
+                                "nonzero_tensors": nonzero_tensors,
+                                "nonfinite_tensors": nonfinite_tensors,
+                                "ok": (nonfinite_tensors == 0) and (sq_sum > 0.0),
+                            }
+                        )
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt.step()
+                cur_ce = float(loss.detach().item())
+                overfit_losses.append(cur_ce)
+                if cur_ce < 0.05:
+                    break
+            grad_groups_ok = bool(group_audit) and all(g["ok"] for g in group_audit)
+            final_overfit_ce = overfit_losses[-1]
+            overfit_ok = final_overfit_ce < 0.05
+
+            # Check 4 & 5: Resume equivalence <= 1e-5 + throughput via real train_lm
+            out_straight = tmp / "out_straight"
+            out_resume = tmp / "out_resume"
+            common_argv = [
+                "--preset", eff_preset_name,
+                "--device", device_spec,
+                "--data-dir", str(eff_data),
+                "--tokenizer-dir", str(eff_tok),
+                "--allow-legacy-tokenizer",
+                "--optimizer", "muon",
+                "--seq-len", str(seq_len),
+                "--batch-size", str(batch_size),
+                "--grad-accum", "1",
+                "--warmup", "1",
+                "--eval-every", "0",
+                "--log-every", "1",
+                "--save-state-every", "2",
+                "--skip-samples",
+                "--allow-epochs",
+                "--seed", str(seed),
+            ]
+            m_straight = train_lm.main(common_argv + ["--steps", "4", "--out", str(out_straight)])
+            orig_fwd = OrreryForCausalLM.forward
+            fwd_calls = {"n": 0}
+
+            def _interrupt_at_step3(mod_self: Any, *args_f: Any, **kwargs_f: Any) -> Any:
+                out_f = orig_fwd(mod_self, *args_f, **kwargs_f)
+                if mod_self.training:
+                    fwd_calls["n"] += 1
+                    if fwd_calls["n"] == 3:
+                        raise KeyboardInterrupt("T3 synthetic interruption at step 3")
+                return out_f
+
+            OrreryForCausalLM.forward = _interrupt_at_step3  # type: ignore[method-assign]
+            try:
+                try:
+                    train_lm.main(common_argv + ["--steps", "4", "--out", str(out_resume)])
+                except KeyboardInterrupt:
+                    pass
+            finally:
+                OrreryForCausalLM.forward = orig_fwd  # type: ignore[method-assign]
+
+            state_pt = out_resume / "training_state.pt"
+            m_resumed = train_lm.main(
+                common_argv + ["--steps", "4", "--out", str(out_resume), "--resume-state", str(state_pt)]
+            )
+            straight_losses = [
+                json.loads(line)["loss"]
+                for line in (out_straight / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip() and json.loads(line).get("event") == "train"
+            ]
+            resumed_losses = [
+                json.loads(line)["loss"]
+                for line in (out_resume / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip() and json.loads(line).get("event") == "train"
+            ]
+            max_loss_diff = (
+                max(abs(a - b) for a, b in zip(straight_losses, resumed_losses))
+                if len(straight_losses) == len(resumed_losses) == 4
+                else float("inf")
+            )
+            resume_equiv_ok = max_loss_diff <= 1e-5
+            throughput_tok_s = float(m_straight.get("tokens_per_sec") or 0.0)
+
+            # Check 6: Held-out eval + train/val zero template overlap check
+            ngram_overlap_hits = 0
+            if train_texts and val_texts:
+                train_grams = set().union(*(_char_ngram_set(t, 24) for t in train_texts))
+                for vt in val_texts:
+                    if _char_ngram_set(vt, 24) & train_grams:
+                        ngram_overlap_hits += 1
+            heldout_eval_ok = math.isfinite(float(m_resumed["final_val"]["val_loss"])) and ngram_overlap_hits == 0
+
+            checks = {
+                "init_ce": {
+                    "ok": init_ce_ok,
+                    "measured": round(init_ce, 4),
+                    "expected_ln_v": round(expected_ln_v, 4),
+                    "abs_diff": round(abs(init_ce - expected_ln_v), 4),
+                },
+                "single_batch_overfit": {
+                    "ok": overfit_ok,
+                    "steps_taken": len(overfit_losses),
+                    "initial_ce": round(overfit_losses[0], 4),
+                    "final_ce": round(final_overfit_ce, 6),
+                },
+                "optimizer_group_grads": {
+                    "ok": grad_groups_ok,
+                    "groups": group_audit,
+                },
+                "resume_equivalence": {
+                    "ok": resume_equiv_ok,
+                    "max_step_loss_diff": max_loss_diff,
+                    "threshold": 1e-5,
+                },
+                "throughput": {
+                    "ok": throughput_tok_s > 0.0,
+                    "tokens_per_sec": throughput_tok_s,
+                    "device": m_straight.get("device"),
+                },
+                "heldout_eval": {
+                    "ok": heldout_eval_ok,
+                    "val_loss": m_resumed["final_val"]["val_loss"],
+                    "val_ppl": m_resumed["final_val"]["val_ppl"],
+                    "template_overlap_hits": ngram_overlap_hits,
+                },
+            }
+            payload = {
+                "schema": "orrery-zero-cloud-preflight-receipt-v1",
+                "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                "preset": eff_preset_name,
+                "device": str(device),
+                "passed": all(c["ok"] for c in checks.values()),
+                "checks": checks,
+            }
+        finally:
+            if use_micro_for_tests:
+                if orig_preset:
+                    train_lm.PRESETS[preset] = orig_preset
+                else:
+                    train_lm.PRESETS.pop(preset, None)
+
+    if receipt_out is not None:
+        rp = Path(receipt_out)
+        rp.parent.mkdir(parents=True, exist_ok=True)
+        rp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        payload["receipt_path"] = str(rp)
+    return payload
+
+
+def run_preflight(
+    *,
+    proof_path: Path | None = None,
+    credit_cap_usd: float | None = None,
+    token: str | None = None,
+    api: Any | None = None,
+    run_checks: bool = False,
+    preset: str = "tiny",
+    data_dir: Path | None = None,
+    tokenizer_dir: Path | None = None,
+    device_spec: str = "cpu",
+    seq_len: int = 32,
+    batch_size: int = 2,
+    overfit_max_steps: int = 120,
+    receipt_out: Path | None = None,
+    use_micro_for_tests: bool = False,
+) -> dict[str, Any]:
+    """Check HF auth/Pro/hf_xet, decontamination proof, and optionally run all 6 T3 training checks."""
+    hf_jobs_burst, hf_pro_stream = _import_controller_deps()
+    root = _require_repo_root()
+    eff_cap = hf_jobs_burst.DEFAULT_CREDIT_CAP_USD if credit_cap_usd is None else float(credit_cap_usd)
+    auth_status = hf_pro_stream.probe_hf_pro_status(token=token, api=api)
+    target_proof = Path(proof_path) if proof_path is not None else (root / DEFAULT_PROOF_REL)
+    proof_ok, proof_info = _verify_proof_or_report(target_proof)
+    table = hf_jobs_burst.pricing_table(credit_cap_usd=eff_cap)
+
+    t3_report: dict[str, Any] | None = None
+    t3_ok = True
+    if run_checks:
+        eff_receipt_out = receipt_out
+        if eff_receipt_out is None and WORK_ROOT is not None:
+            eff_receipt_out = WORK_ROOT / "orrery-zero" / "hf_cloud_state" / "CLOUD-PREFLIGHT-RECEIPT.json"
+        t3_report = run_training_preflight_checks(
+            preset=preset,
+            data_dir=data_dir,
+            tokenizer_dir=tokenizer_dir,
+            device_spec=device_spec,
+            seq_len=seq_len,
+            batch_size=batch_size,
+            overfit_max_steps=overfit_max_steps,
+            receipt_out=eff_receipt_out,
+            use_micro_for_tests=use_micro_for_tests,
+        )
+        t3_ok = bool(t3_report["passed"])
+
+    return {
+        "ready": bool(auth_status.get("authenticated")) and proof_ok and t3_ok,
+        "authenticated": bool(auth_status.get("authenticated")),
+        "is_pro": bool(auth_status.get("is_pro")),
+        "account": auth_status.get("account"),
+        "hf_xet_available": bool(auth_status.get("hf_xet_available")),
+        "xet_enabled": bool(auth_status.get("xet_enabled")),
+        "token_source": auth_status.get("token_source"),
+        "guidance": auth_status.get("guidance"),
+        "next_steps": auth_status.get("next_steps"),
+        "proof_verified": proof_ok,
+        "proof": proof_info,
+        "credit_cap_usd": eff_cap,
+        "pro_monthly_credits_usd": hf_jobs_burst.PRO_MONTHLY_CREDITS_USD,
+        "recommended_flavor": hf_jobs_burst.DEFAULT_FLAVOR,
+        "recommended_flavor_info": hf_jobs_burst.GPU_BURST_CATALOG[hf_jobs_burst.DEFAULT_FLAVOR],
+        "free_credit_smoke_profile": dict(hf_jobs_burst.BURST_PROFILES["free-credit-smoke"]),
+        "pricing_table": table,
+        "training_preflight": t3_report,
+    }
 
 
 def stage_training_bundle(
@@ -214,14 +660,20 @@ def stage_training_bundle(
     api: Any | None = None,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Validate decontamination proof and stage clean Orrery-Zero bundle to private HF repo."""
+    """Validate decontamination proof + required tokenizer/manifest SHA-256 and stage bundle."""
+    _, hf_pro_stream = _import_controller_deps(repo_root)
     if not isinstance(staging_repo, str) or not staging_repo.strip():
         raise ValueError("staging_repo must be a non-empty Hub repo id like 'user/orrery-zero-staging'")
-    root = Path(repo_root) if repo_root is not None else REPO_ROOT
-    eff_proof = Path(proof_path) if proof_path is not None else (root / "orrery-zero" / "factory" / "DECONTAMINATION-PROOF-ZERO.json")
+    if tokenizer_path is None:
+        raise ValueError(
+            "tokenizer_path (--tokenizer) is required for staging so the worker verifies tokenizer SHA-256 against manifest.json (T2)."
+        )
+
+    root = _require_repo_root(repo_root)
+    eff_proof = Path(proof_path) if proof_path is not None else (root / DEFAULT_PROOF_REL)
     if not eff_proof.is_file():
         raise FileNotFoundError(f"Missing decontamination proof: {eff_proof}")
-    proof = _verify_decontamination_proof(eff_proof)
+    proof = hf_pro_stream._verify_decontamination_proof(eff_proof)
 
     eff_manifest: Path | None
     if manifest_path is not None:
@@ -229,7 +681,7 @@ def stage_training_bundle(
         if not eff_manifest.is_file():
             raise FileNotFoundError(f"Missing factory manifest: {eff_manifest}")
     else:
-        cand = root / "orrery-zero" / "factory" / "FACTORY-MANIFEST.json"
+        cand = root / DEFAULT_MANIFEST_REL
         eff_manifest = cand if cand.is_file() else None
 
     file_map = _collect_staging_files(
@@ -239,6 +691,20 @@ def stage_training_bundle(
         tokenizer_path=tokenizer_path,
         data_dir=data_dir,
     )
+    if "tokenizer/tokenizer.json" not in file_map:
+        raise FileNotFoundError(
+            f"Missing tokenizer.json in tokenizer_path={tokenizer_path!r}; staging requires tokenizer/tokenizer.json (T2)."
+        )
+    tok_sha = _sha256_file(file_map["tokenizer/tokenizer.json"])
+
+    if "data/manifest.json" in file_map:
+        data_manifest = json.loads(file_map["data/manifest.json"].read_text(encoding="utf-8"))
+        expected_tok_sha = data_manifest.get("tokenizer_json_sha256")
+        if expected_tok_sha != tok_sha:
+            raise ValueError(
+                f"Staged tokenizer.json SHA-256 mismatch vs data/manifest.json: expected {expected_tok_sha}, got {tok_sha}"
+            )
+
     ordered_names = sorted(file_map)
     total_bytes = sum(file_map[k].stat().st_size for k in ordered_names)
 
@@ -250,6 +716,7 @@ def stage_training_bundle(
         "private": bool(private),
         "blocked_hits": int(proof["blocked_hits"]),
         "eval_sources_checked_count": proof.get("eval_sources_checked_count"),
+        "tokenizer_json_sha256": tok_sha,
         "file_count": len(ordered_names),
         "files": ordered_names,
         "total_bytes": total_bytes,
@@ -261,15 +728,15 @@ def stage_training_bundle(
     from huggingface_hub import CommitOperationAdd
 
     api_obj = _make_hf_api(token=token, api=api)
-    repo_kw: dict[str, Any] = {
+    create_kw: dict[str, Any] = {
         "repo_id": staging_repo,
         "repo_type": "dataset",
         "private": bool(private),
         "exist_ok": True,
     }
     if token is not None:
-        repo_kw["token"] = token
-    api_obj.create_repo(**repo_kw)
+        create_kw["token"] = token
+    api_obj.create_repo(**create_kw)
 
     if checkpoint_repo:
         ckpt_kw: dict[str, Any] = {
@@ -282,20 +749,19 @@ def stage_training_bundle(
             ckpt_kw["token"] = token
         api_obj.create_repo(**ckpt_kw)
 
-    operations = [
-        CommitOperationAdd(path_in_repo=rel, path_or_fileobj=str(file_map[rel]))
-        for rel in ordered_names
+    ops = [
+        CommitOperationAdd(path_in_repo=rel_name, path_or_fileobj=str(file_map[rel_name]))
+        for rel_name in ordered_names
     ]
     commit_kw: dict[str, Any] = {
         "repo_id": staging_repo,
         "repo_type": "dataset",
-        "operations": operations,
-        "commit_message": "Stage Orrery-Zero cloud training bundle",
+        "operations": ops,
+        "commit_message": f"Stage Orrery-Zero bundle ({len(ordered_names)} files, blocked_hits=0)",
     }
     if token is not None:
         commit_kw["token"] = token
     info = api_obj.create_commit(**commit_kw)
-
     result["executed"] = True
     result["commit_url"] = getattr(info, "commit_url", info)
     return result
@@ -306,41 +772,59 @@ def launch_cloud_training(
     staging_repo: str | None = None,
     checkpoint_repo: str | None = None,
     profile: str = "free-credit-smoke",
+    preset: str | None = None,
     flavor: str | None = None,
     max_minutes: int | None = None,
+    max_params: int | None = None,
     steps: int = 200,
+    total_tokens: int | None = None,
     seq_len: int = 2048,
     batch_size: int = 1,
     grad_accum: int = 4,
-    lr: float = 3e-4,
-    sizing_preset: str | None = None,
-    safety_margin_minutes: int = 3,
-    credit_cap_usd: float = DEFAULT_CREDIT_CAP_USD,
+    optimizer: str = "muon",
+    lr: float = 6e-4,
+    muon_lr: float = 4e-3,
+    deltanet_backend: str = "auto",
+    safety_margin_minutes: float = 3.0,
+    save_every_minutes: float = 5.0,
+    upload_every_minutes: float = 2.0,
+    calibrate_minutes: float | None = None,
+    min_tokens_per_usd: float | None = None,
+    lr_sweep: bool = False,
+    fp8: bool = False,
+    allow_epochs: bool = False,
+    credit_cap_usd: float | None = None,
     force_high_cost: bool = False,
+    allow_multi_gpu: bool = False,
     name: str | None = None,
     namespace: str | None = None,
     execute: bool = False,
     token: str | None = None,
     api: Any | None = None,
+    launch_epoch: float | None = None,
 ) -> dict[str, Any]:
-    """Build and optionally submit an HF Jobs GPU burst running ``--remote-worker``."""
+    """Single launch path via hf_jobs_burst enforcing credit cap, single-GPU & max_params."""
+    hf_jobs_burst, _ = _import_controller_deps()
     if staging_repo is not None and (not isinstance(staging_repo, str) or not staging_repo.strip()):
         raise ValueError("staging_repo must be non-empty")
     if checkpoint_repo is not None and (not isinstance(checkpoint_repo, str) or not checkpoint_repo.strip()):
         raise ValueError("checkpoint_repo must be non-empty")
     if execute and (staging_repo is None or checkpoint_repo is None):
         raise ValueError("--staging-repo and --checkpoint-repo are required when execute=True / --execute")
-    if profile not in BURST_PROFILES:
-        raise ValueError(f"Unknown profile {profile!r}; valid choices: {sorted(BURST_PROFILES)}")
+    if profile not in hf_jobs_burst.BURST_PROFILES:
+        raise ValueError(f"Unknown profile {profile!r}; valid choices: {sorted(hf_jobs_burst.BURST_PROFILES)}")
 
     dry_ns = namespace.strip() if isinstance(namespace, str) and namespace.strip() else "YOUR_HF_USERNAME"
     eff_staging = staging_repo if staging_repo is not None else f"{dry_ns}/orrery-zero-staging"
     eff_checkpoint = checkpoint_repo if checkpoint_repo is not None else f"{dry_ns}/orrery-zero-checkpoints"
 
-    prof = BURST_PROFILES[profile]
-    chosen_flavor = flavor or str(prof.get("recommended_flavor", DEFAULT_FLAVOR))
+    prof = hf_jobs_burst.BURST_PROFILES[profile]
+    chosen_flavor = flavor or str(prof.get("recommended_flavor", hf_jobs_burst.DEFAULT_FLAVOR))
     chosen_minutes = max_minutes if max_minutes is not None else int(prof.get("default_max_minutes", 35))
-    chosen_sizing = sizing_preset if sizing_preset is not None else prof.get("sizing_preset")
+    chosen_preset = preset or str(prof.get("preset") or "zero-core-smoke-60m")
+    chosen_max_params = max_params if max_params is not None else prof.get("default_max_params")
+    eff_cap = hf_jobs_burst.DEFAULT_CREDIT_CAP_USD if credit_cap_usd is None else float(credit_cap_usd)
+    eff_launch_ts = float(launch_epoch) if launch_epoch is not None else time.time()
 
     worker_args = [
         "--remote-worker",
@@ -350,10 +834,18 @@ def launch_cloud_training(
         eff_checkpoint,
         "--profile",
         profile,
+        "--preset",
+        chosen_preset,
         "--max-minutes",
         str(int(chosen_minutes)),
         "--safety-margin-minutes",
-        str(int(safety_margin_minutes)),
+        str(float(safety_margin_minutes)),
+        "--save-every-minutes",
+        str(float(save_every_minutes)),
+        "--upload-every-minutes",
+        str(float(upload_every_minutes)),
+        "--launch-epoch",
+        f"{eff_launch_ts:.3f}",
         "--steps",
         str(int(steps)),
         "--seq-len",
@@ -362,13 +854,31 @@ def launch_cloud_training(
         str(int(batch_size)),
         "--grad-accum",
         str(int(grad_accum)),
+        "--optimizer",
+        optimizer,
         "--lr",
         str(float(lr)),
+        "--muon-lr",
+        str(float(muon_lr)),
+        "--deltanet-backend",
+        deltanet_backend,
     ]
-    if chosen_sizing:
-        worker_args.extend(["--sizing-preset", str(chosen_sizing)])
+    if total_tokens is not None:
+        worker_args.extend(["--total-tokens", str(int(total_tokens))])
+    if chosen_max_params is not None:
+        worker_args.extend(["--max-params", str(int(chosen_max_params))])
+    if calibrate_minutes is not None:
+        worker_args.extend(["--calibrate-minutes", str(float(calibrate_minutes))])
+    if min_tokens_per_usd is not None:
+        worker_args.extend(["--min-tokens-per-usd", str(float(min_tokens_per_usd))])
+    if lr_sweep:
+        worker_args.append("--lr-sweep")
+    if fp8:
+        worker_args.append("--fp8")
+    if allow_epochs:
+        worker_args.append("--allow-epochs")
 
-    spec = build_burst_job_spec(
+    spec = hf_jobs_burst.build_burst_job_spec(
         flavor=chosen_flavor,
         max_minutes=int(chosen_minutes),
         script=str(Path(__file__).resolve()),
@@ -378,15 +888,19 @@ def launch_cloud_training(
         secret_names=(),  # HF_TOKEN passed transiently via secrets dict at execute time
         name=name,
         namespace=namespace,
-        credit_cap_usd=credit_cap_usd,
+        credit_cap_usd=eff_cap,
         force_high_cost=force_high_cost,
         profile=profile,
+        preset=chosen_preset,
+        max_params=int(chosen_max_params) if chosen_max_params is not None else None,
+        allow_multi_gpu=allow_multi_gpu,
     )
 
     if not execute:
-        dry = submit_hf_burst_job(spec, execute=False, mode="uv")
+        dry = hf_jobs_burst.submit_hf_burst_job(spec, execute=False, mode="uv")
         dry["profile"] = profile
-        dry["sizing_preset"] = chosen_sizing
+        dry["preset"] = chosen_preset
+        dry["max_params"] = chosen_max_params
         dry["staging_repo"] = eff_staging
         dry["checkpoint_repo"] = eff_checkpoint
         dry["run_uv_job_kwargs"] = spec["run_uv_job_kwargs"]
@@ -410,7 +924,9 @@ def launch_cloud_training(
         "dry_run": False,
         "mode": "uv",
         "profile": profile,
-        "sizing_preset": chosen_sizing,
+        "preset": chosen_preset,
+        "max_params": chosen_max_params,
+        "model_param_summary": spec.get("model_param_summary"),
         "staging_repo": eff_staging,
         "checkpoint_repo": eff_checkpoint,
         "flavor": spec["hf_flavor"],
@@ -469,8 +985,7 @@ def job_logs(
     kw: dict[str, Any] = {"job_id": job_id, "namespace": namespace, "follow": follow}
     if tail is not None:
         kw["tail"] = int(tail)
-    lines = [_redact(str(line)) for line in api_obj.fetch_job_logs(**kw)]
-    return lines
+    return [_redact(str(line)) for line in api_obj.fetch_job_logs(**kw)]
 
 
 def cancel_cloud_job(
@@ -509,9 +1024,16 @@ def pull_cloud_checkpoint(
     if not clean_run or clean_run in (".", ".."):
         raise ValueError(f"Invalid run_name: {run_name!r}")
 
-    base = Path(out_root) if out_root is not None else DEFAULT_CHECKPOINT_OUT_ROOT
+    if out_root is not None:
+        base = Path(out_root)
+    elif WORK_ROOT is not None:
+        base = WORK_ROOT / "orrery-zero" / "checkpoints"
+    else:
+        raise ValueError("out_root must be specified when pulling outside a repository checkout.")
+
     target = base / clean_run
-    if _is_within(target, REPO_ROOT):
+    repo_root = _find_repo_root()
+    if repo_root is not None and _is_within(target, repo_root):
         raise ValueError(
             f"Refusing to pull checkpoint into REPO ({target}); store downloaded weights outside REPO under WORK."
         )
@@ -536,127 +1058,379 @@ def pull_cloud_checkpoint(
     }
 
 
-def _load_staged_training_texts(staged_dir: Path, max_samples: int = 512) -> list[str]:
-    texts: list[str] = []
-    data_dir = staged_dir / "data"
-    if data_dir.is_dir():
-        for fp in sorted(data_dir.rglob("*.jsonl")):
-            with fp.open("r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    if not line.strip():
+def _upload_training_state_snapshot(
+    *,
+    api_obj: Any,
+    checkpoint_repo: str,
+    local_state_file: Path,
+    step: int,
+    run_id: str | None,
+    work_dir: Path,
+    token: str | None,
+) -> dict[str, Any]:
+    """Upload ``state/step_XXXXXX/training_state.pt`` FIRST, then commit ``latest.json`` pointer LAST (B3)."""
+    from huggingface_hub import CommitOperationAdd
+
+    t0 = time.perf_counter()
+    remote_state_path = f"state/step_{int(step):06d}/training_state.pt"
+    size_bytes = int(local_state_file.stat().st_size)
+
+    # Commit 1: state payload first so pointer can never dangle on interrupted commit.
+    commit1_kw: dict[str, Any] = {
+        "repo_id": checkpoint_repo,
+        "repo_type": "model",
+        "operations": [CommitOperationAdd(path_in_repo=remote_state_path, path_or_fileobj=str(local_state_file))],
+        "commit_message": f"Upload Orrery-Zero training state step={int(step)}",
+    }
+    if token is not None:
+        commit1_kw["token"] = token
+    api_obj.create_commit(**commit1_kw)
+
+    # Commit 2: write remote latest.json LAST (atomic pointer advance).
+    pointer_file = work_dir / f"remote_latest_{int(step):06d}.json"
+    pointer_payload = {
+        "step": int(step),
+        "run_id": run_id,
+        "path": remote_state_path,
+        "sha256": _sha256_file(local_state_file),
+        "size_bytes": size_bytes,
+        "updated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    pointer_file.write_text(json.dumps(pointer_payload, indent=2) + "\n", encoding="utf-8")
+    commit2_kw: dict[str, Any] = {
+        "repo_id": checkpoint_repo,
+        "repo_type": "model",
+        "operations": [CommitOperationAdd(path_in_repo="latest.json", path_or_fileobj=str(pointer_file))],
+        "commit_message": f"Update remote latest.json -> {remote_state_path}",
+    }
+    if token is not None:
+        commit2_kw["token"] = token
+    api_obj.create_commit(**commit2_kw)
+
+    elapsed_s = max(1e-6, time.perf_counter() - t0)
+    upload_bps = float(size_bytes) / elapsed_s
+    return {
+        "step": int(step),
+        "remote_state_path": remote_state_path,
+        "size_bytes": size_bytes,
+        "upload_seconds": round(elapsed_s, 4),
+        "upload_bps": upload_bps,
+    }
+
+
+def _pull_latest_remote_state(
+    *,
+    checkpoint_repo: str,
+    dest_dir: Path,
+    token: str | None,
+    file_downloader: Any | None,
+) -> dict[str, Any] | None:
+    """Fetch ``latest.json`` and its referenced ``state/step_XXXXXX/training_state.pt`` from Hub."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    if file_downloader is None:
+        from huggingface_hub import hf_hub_download as _dl
+
+        def _hub_dl(*, repo_id: str, filename: str, local_dir: str, repo_type: str, token: str | None = None) -> str:
+            return str(_dl(repo_id=repo_id, filename=filename, local_dir=local_dir, repo_type=repo_type, token=token))
+
+        file_downloader = _hub_dl
+
+    try:
+        latest_local = Path(
+            file_downloader(
+                repo_id=checkpoint_repo,
+                filename="latest.json",
+                repo_type="model",
+                local_dir=str(dest_dir),
+                token=token,
+            )
+        )
+    except FileNotFoundError:
+        return None
+    except Exception as exc:
+        msg = f"{type(exc).__name__}: {exc}".lower()
+        if "not found" in msg or "404" in msg or "entry not found" in msg:
+            return None
+        raise
+
+    if not latest_local.is_file():
+        return None
+    meta = json.loads(latest_local.read_text(encoding="utf-8"))
+    rel_state = meta.get("path")
+    if not isinstance(rel_state, str) or not _CONFINED_REL_RE.match(rel_state) or ".." in rel_state.split("/"):
+        raise ValueError(f"Unsafe or missing state path inside remote latest.json: {rel_state!r}")
+
+    state_local = Path(
+        file_downloader(
+            repo_id=checkpoint_repo,
+            filename=rel_state,
+            repo_type="model",
+            local_dir=str(dest_dir),
+            token=token,
+        )
+    )
+    if not state_local.is_file():
+        raise FileNotFoundError(f"Remote latest.json points to missing checkpoint file: {rel_state}")
+    expected_sha = meta.get("sha256")
+    if isinstance(expected_sha, str) and expected_sha:
+        actual_sha = _sha256_file(state_local)
+        if actual_sha != expected_sha:
+            raise ValueError(f"Remote state SHA-256 mismatch for {rel_state}: expected {expected_sha}, got {actual_sha}")
+
+    return {
+        "step": int(meta.get("step", 0)),
+        "remote_path": rel_state,
+        "local_state_file": state_local,
+    }
+
+
+class _BackgroundCheckpointUploader:
+    """Watches train_out/latest.json and periodically uploads checkpoints + updates stop deadline (B5)."""
+
+    def __init__(
+        self,
+        *,
+        train_out_dir: Path,
+        work_dir: Path,
+        deadline_file: Path,
+        api_obj: Any,
+        checkpoint_repo: str,
+        token: str | None,
+        launch_epoch: float,
+        total_budget_s: float,
+        base_margin_s: float,
+        upload_interval_s: float,
+    ) -> None:
+        self.train_out_dir = train_out_dir
+        self.work_dir = work_dir
+        self.deadline_file = deadline_file
+        self.api_obj = api_obj
+        self.checkpoint_repo = checkpoint_repo
+        self.token = token
+        self.launch_epoch = float(launch_epoch)
+        self.total_budget_s = float(total_budget_s)
+        self.base_margin_s = float(base_margin_s)
+        self.upload_interval_s = max(0.05, float(upload_interval_s))
+        self._stop_evt = threading.Event()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self.last_uploaded_step: int = -1
+        self.last_upload_info: dict[str, Any] | None = None
+        self.errors: list[str] = []
+        self.upload_count: int = 0
+
+    _STEP_STATE_RE = re.compile(r"^state\.step(\d+)\.pt$")
+
+    def _scan_run_states(self) -> tuple[int, int, str | None, Path] | None:
+        runs_dir = self.train_out_dir / "runs"
+        if not runs_dir.is_dir():
+            return None
+        best: tuple[int, int, str | None, Path] | None = None
+        try:
+            with os.scandir(runs_dir) as run_entries:
+                for run_entry in run_entries:
+                    if not run_entry.is_dir():
                         continue
                     try:
-                        obj = json.loads(line)
-                    except ValueError:
+                        with os.scandir(run_entry.path) as state_entries:
+                            for st_entry in state_entries:
+                                m = self._STEP_STATE_RE.match(st_entry.name)
+                                if not m or not st_entry.is_file():
+                                    continue
+                                step = int(m.group(1))
+                                try:
+                                    mtime_ns = st_entry.stat().st_mtime_ns
+                                except OSError:
+                                    mtime_ns = 0
+                                cand = (step, mtime_ns, run_entry.name, Path(st_entry.path))
+                                if best is None or (cand[0], cand[1]) > (best[0], best[1]):
+                                    best = cand
+                    except OSError:
                         continue
-                    if isinstance(obj, dict):
-                        if isinstance(obj.get("messages"), list):
-                            joined = "\n".join(
-                                f"{m.get('role', 'user')}: {m.get('content', '')}"
-                                for m in obj["messages"]
-                                if isinstance(m, dict)
-                            )
-                            if obj.get("response"):
-                                joined += f"\nassistant: {obj['response']}"
-                            texts.append(joined)
-                        else:
-                            txt = obj.get("text") or obj.get("prompt") or obj.get("input") or ""
-                            if txt:
-                                texts.append(str(txt))
-                    if len(texts) >= max_samples:
-                        return texts
-    if not texts:
-        texts = [
-            "def fix_off_by_one(xs):\n    return xs[:len(xs)]\n",
-            "def normalize_name(s):\n    return s.strip().lower()\n",
-        ]
-    return texts
+        except OSError:
+            return None
+        return best
 
+    def _read_local_latest(
+        self,
+        *,
+        check_latest_json: bool = False,
+        extra_candidate: tuple[int, str | None, Path] | None = None,
+    ) -> tuple[int, str | None, Path] | None:
+        candidates: list[tuple[int, int, str | None, Path]] = []
+        run_best = self._scan_run_states()
+        if run_best is not None:
+            candidates.append(run_best)
 
-def _encode_batch(texts: Sequence[str], *, seq_len: int, vocab_size: int, tokenizer: Any | None) -> Any:
-    import torch
+        if extra_candidate is not None and extra_candidate[2].is_file():
+            try:
+                ex_mtime = extra_candidate[2].stat().st_mtime_ns
+            except OSError:
+                ex_mtime = 0
+            candidates.append((int(extra_candidate[0]), ex_mtime, extra_candidate[1], extra_candidate[2]))
 
-    rows: list[list[int]] = []
-    for txt in texts:
-        if tokenizer is not None:
-            ids = tokenizer.encode(txt).ids
-        else:
-            ids = [3 + (b % max(4, vocab_size - 4)) for b in txt.encode("utf-8")]
-        if len(ids) < 2:
-            ids = [1, 3, 2]
-        if len(ids) >= seq_len:
-            ids = ids[:seq_len]
-        else:
-            ids = ids + [0] * (seq_len - len(ids))
-        rows.append(ids)
-    return torch.tensor(rows, dtype=torch.long)
+        # Avoid opening train_out/latest.json while CheckpointRotator is actively replacing it on Windows
+        # whenever rolling state files in runs/ are already visible; still inspect on final flush or fallback.
+        if check_latest_json or not candidates:
+            latest_json = self.train_out_dir / "latest.json"
+            if latest_json.is_file():
+                try:
+                    meta = json.loads(latest_json.read_text(encoding="utf-8"))
+                    step = int(meta.get("step", -1))
+                    rel_p = meta.get("path")
+                    if isinstance(rel_p, str) and rel_p:
+                        cand = self.train_out_dir / rel_p
+                        if cand.is_file():
+                            try:
+                                c_mtime = cand.stat().st_mtime_ns
+                            except OSError:
+                                c_mtime = 0
+                            candidates.append((step, c_mtime, meta.get("run_id"), cand))
+                except (OSError, ValueError, TypeError):
+                    pass
 
+        if candidates:
+            best = max(candidates, key=lambda c: (c[0], c[1]))
+            return best[0], best[2], best[3]
 
-def _select_worker_config(
-    *,
-    staged_dir: Path,
-    sizing_preset: str | None,
-    tiny_smoke: bool,
-    seq_len: int,
-    vocab_size: int,
-):
-    from orrery.configuration_orrery import OrreryConfig
-    from orrery.v3_core import build_v3_hybrid_layer_types
+        if check_latest_json:
+            plain = self.train_out_dir / "training_state.pt"
+            if plain.is_file():
+                return 0, None, plain
+        return None
 
-    if tiny_smoke:
-        return OrreryConfig(
-            vocab_size=vocab_size,
-            hidden_size=256,
-            intermediate_size=640,
-            num_trunk_layers=4,
-            num_attention_heads=4,
-            num_key_value_heads=2,
-            deltanet_heads=4,
-            deltanet_head_dim=64,
-            deltanet_chunk_size=16,
-            trunk_layer_types=build_v3_hybrid_layer_types(4, ratio=3),
-            use_span_delta=True,
-            use_boundary_deliberation=True,
-            use_line_critic=True,
-            use_key_ridge_vault=True,
-            pkm_subkeys=32,
-            pkm_dim=64,
-            pkm_device="cpu",
-            mtp_steps=2,
-            max_position_embeddings=max(256, seq_len),
+    def _update_deadline_from_upload(self, info: dict[str, Any]) -> None:
+        # Reserve 3.0x measured upload cycle time (1 in-flight + 1 final flush + eval/release headroom).
+        est_margin = 3.0 * float(info["size_bytes"]) / max(float(info["upload_bps"]), 1.0)
+        needed_margin = max(self.base_margin_s, est_margin)
+        stop_epoch = self.launch_epoch + self.total_budget_s - needed_margin
+        tmp = self.deadline_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"stop_before_epoch": stop_epoch, "needed_margin_s": needed_margin}), encoding="utf-8")
+        os.replace(tmp, self.deadline_file)
+
+    def sync_once(
+        self,
+        *,
+        check_latest_json: bool = False,
+        extra_candidate: tuple[int, str | None, Path] | None = None,
+    ) -> dict[str, Any] | None:
+        found = self._read_local_latest(
+            check_latest_json=check_latest_json,
+            extra_candidate=extra_candidate,
         )
+        if found is None:
+            return None
+        step, run_id, state_file = found
+        with self._lock:
+            if step <= self.last_uploaded_step:
+                return None
+            # Copy checkpoint to staging file before slow Hub commit so CheckpointRotator
+            # cannot unlink the source file mid-upload (B5).
+            self.work_dir.mkdir(parents=True, exist_ok=True)
+            staged_copy = self.work_dir / f"staging_step_{int(step):06d}.pt"
+            try:
+                shutil.copy2(state_file, staged_copy)
+            except (FileNotFoundError, PermissionError):
+                return None
+            try:
+                info = _upload_training_state_snapshot(
+                    api_obj=self.api_obj,
+                    checkpoint_repo=self.checkpoint_repo,
+                    local_state_file=staged_copy,
+                    step=step,
+                    run_id=run_id,
+                    work_dir=self.work_dir,
+                    token=self.token,
+                )
+            finally:
+                try:
+                    staged_copy.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self.last_uploaded_step = step
+            self.last_upload_info = info
+            self.upload_count += 1
+            self._update_deadline_from_upload(info)
+            return info
 
-    plan_file = staged_dir / "orrery-zero" / "sizing" / "DUAL-NODE-SIZING-PLAN.json"
-    if sizing_preset and plan_file.is_file():
-        plan = json.loads(plan_file.read_text(encoding="utf-8"))
-        entry = plan.get("presets", {}).get(sizing_preset)
-        if entry and isinstance(entry.get("config"), dict):
-            cfg_dict = dict(entry["config"])
-            for drop_k in ("num_hidden_layers", "transformers_version", "_name_or_path"):
-                cfg_dict.pop(drop_k, None)
-            cfg_dict["max_position_embeddings"] = max(int(cfg_dict.get("max_position_embeddings", seq_len)), seq_len)
-            return OrreryConfig(**cfg_dict)
+    def _run(self) -> None:
+        next_due = time.monotonic()
+        while not self._stop_evt.is_set():
+            now = time.monotonic()
+            if now >= next_due:
+                try:
+                    self.sync_once(check_latest_json=False)
+                except Exception as exc:  # noqa: BLE001
+                    self.errors.append(f"{type(exc).__name__}: {exc}")
+                next_due = time.monotonic() + self.upload_interval_s
+            self._stop_evt.wait(timeout=min(0.15, self.upload_interval_s))
 
-    # Default 1B-class 3:1 hybrid Orrery-v3 worker config
-    return OrreryConfig(
-        vocab_size=vocab_size,
-        hidden_size=1024,
-        intermediate_size=2816,
-        num_trunk_layers=16,
-        num_attention_heads=16,
-        num_key_value_heads=4,
-        deltanet_heads=16,
-        deltanet_head_dim=64,
-        deltanet_chunk_size=64,
-        trunk_layer_types=build_v3_hybrid_layer_types(16, ratio=3),
-        use_span_delta=True,
-        use_boundary_deliberation=True,
-        use_line_critic=True,
-        use_key_ridge_vault=True,
-        pkm_device="cpu",
-        mtp_steps=2,
-        max_position_embeddings=max(2048, seq_len),
-    )
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, name="orrery-ckpt-uploader", daemon=True)
+        self._thread.start()
+
+    def stop_and_flush(self, *, final_metrics: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        self._stop_evt.set()
+        if self._thread is not None:
+            self._thread.join(timeout=30.0)
+        extra_cand: tuple[int, str | None, Path] | None = None
+        if isinstance(final_metrics, dict) and final_metrics.get("state_path"):
+            sp = Path(str(final_metrics["state_path"]))
+            if sp.is_file():
+                extra_cand = (
+                    int(final_metrics.get("steps_completed", 0)),
+                    final_metrics.get("run_id"),
+                    sp,
+                )
+        return self.sync_once(check_latest_json=True, extra_candidate=extra_cand)
+
+
+def _run_worker_lr_sweep(
+    *,
+    train_lm: Any,
+    base_argv: list[str],
+    work_dir: Path,
+    muon_grid: Sequence[float],
+    adam_grid: Sequence[float],
+    sweep_steps: int,
+) -> tuple[float, float, list[dict[str, Any]]]:
+    """Run short equal-step candidate trials to pick non-divergent (muon_lr, adam_lr) (T6)."""
+    table: list[dict[str, Any]] = []
+    best: tuple[float, float, float] | None = None
+    for idx, (m_lr, a_lr) in enumerate(zip(muon_grid, adam_grid)):
+        out_d = work_dir / f"lr_sweep_{idx}"
+        trial_argv = list(base_argv) + [
+            "--out", str(out_d),
+            "--steps", str(max(2, int(sweep_steps))),
+            "--muon-lr", str(float(m_lr)),
+            "--adam-lr", str(float(a_lr)),
+            "--save-state-every", "0",
+            "--save-every-minutes", "0",
+        ]
+        diverged = False
+        final_val_loss = float("inf")
+        try:
+            m = train_lm.main(trial_argv)
+            final_val_loss = float(m["final_val"]["val_loss"])
+            if not math.isfinite(final_val_loss):
+                diverged = True
+        except Exception:  # noqa: BLE001
+            diverged = True
+        ratio = round(float(m_lr) / max(float(a_lr), 1e-12), 2)
+        row = {
+            "trial": idx,
+            "muon_lr": float(m_lr),
+            "adam_lr": float(a_lr),
+            "muon_to_adam_ratio": ratio,
+            "val_loss": None if diverged else round(final_val_loss, 4),
+            "diverged": diverged,
+        }
+        table.append(row)
+        if not diverged and (best is None or final_val_loss < best[0]):
+            best = (final_val_loss, float(m_lr), float(a_lr))
+    if best is None:
+        return float(muon_grid[0]), float(adam_grid[0]), table
+    return best[1], best[2], table
 
 
 def run_remote_worker(
@@ -664,31 +1438,55 @@ def run_remote_worker(
     staging_repo: str,
     checkpoint_repo: str,
     profile: str = "free-credit-smoke",
-    max_minutes: int = 35,
+    preset: str = "zero-core-smoke-60m",
+    max_minutes: float = 35.0,
     safety_margin_minutes: float = 3.0,
+    save_every_minutes: float = 5.0,
+    upload_every_minutes: float = 2.0,
+    save_state_every: int = 0,
     steps: int = 200,
+    total_tokens: int | None = None,
     seq_len: int = 2048,
     batch_size: int = 1,
     grad_accum: int = 4,
-    lr: float = 3e-4,
-    sizing_preset: str | None = None,
-    tiny_smoke: bool = False,
+    optimizer: str = "muon",
+    lr: float = 6e-4,
+    muon_lr: float = 4e-3,
+    deltanet_backend: str = "auto",
+    max_params: int | None = None,
+    warmup: int = 60,
+    schedule: str = "wsd",
+    decay_frac: float = 0.15,
+    eval_every: int = 200,
+    calibrate_minutes: float | None = None,
+    min_tokens_per_usd: float | None = None,
+    hourly_usd_est: float = 2.75,
+    lr_sweep: bool = False,
+    muon_lr_grid: Sequence[float] = (1e-3, 2e-3, 4e-3),
+    adam_lr_grid: Sequence[float] = (3e-4, 6e-4, 1e-3),
+    fp8: bool = False,
+    allow_epochs: bool = False,
+    allow_legacy_tokenizer: bool = False,
+    seed: int = 1337,
+    device_spec: str = "auto",
+    ddp: bool = False,
     ddp_child: bool = False,
+    launch_epoch: float | None = None,
     work_dir: Path | None = None,
     token: str | None = None,
     api: Any | None = None,
     downloader: Any | None = None,
+    file_downloader: Any | None = None,
     force_single_process: bool = False,
 ) -> dict[str, Any]:
-    """Container entrypoint: download staged bundle, train (1x..8x DDP), save pre-timeout, push."""
-    import torch
-
-    start_mono = time.monotonic()
+    """Bootstrap worker: pull staged bundle -> verify manifest/tokenizer -> resume -> train_lm -> upload."""
+    eff_launch_epoch = float(launch_epoch) if launch_epoch is not None else time.time()
     eff_token = token if token is not None else (os.environ.get("HF_TOKEN") or None)
     eff_work = Path(work_dir) if work_dir is not None else Path(tempfile.mkdtemp(prefix="orrery_cloud_"))
     staged_dir = eff_work / "staged"
     staged_dir.mkdir(parents=True, exist_ok=True)
 
+    # 1. Pull staged bundle before importing any non-stdlib/orrery code (B1).
     if downloader is None:
         from huggingface_hub import snapshot_download as _snap
 
@@ -704,13 +1502,31 @@ def run_remote_worker(
     if str(staged_dir) not in sys.path:
         sys.path.insert(0, str(staged_dir))
 
+    # 2. Pure-stdlib decontamination proof gate BEFORE importing bundle trainer.
     proof_file = staged_dir / "DECONTAMINATION-PROOF-ZERO.json"
-    if not proof_file.is_file():
-        raise FileNotFoundError(f"Staged bundle missing decontamination proof: {proof_file}")
-    proof = _verify_decontamination_proof(proof_file)
+    proof = _verify_decontamination_proof_file(proof_file)
+
+    # 3. Verify staged tokenizer + manifest shards (T2) BEFORE launching training.
+    from orrery import train_lm  # noqa: E402
+    from orrery.data_pipeline import verify_manifest  # noqa: E402
+
+    tok_dir = staged_dir / "tokenizer"
+    data_dir = staged_dir / "data"
+    if not (tok_dir / "tokenizer.json").is_file():
+        raise FileNotFoundError(
+            f"Staged bundle missing required tokenizer/tokenizer.json at {tok_dir} (T2)."
+        )
+    if not (data_dir / "manifest.json").is_file():
+        raise FileNotFoundError(
+            f"Staged bundle missing pretokenized shard manifest at {data_dir / 'manifest.json'} (B2/T2)."
+        )
+    verify_manifest(data_dir, tokenizer_dir=tok_dir)
+
+    # 4. Multi-GPU DDP spawn on CUDA when requested / multi-GPU node (B4).
+    import torch
 
     gpu_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
-    if gpu_count > 1 and not ddp_child and not force_single_process and "LOCAL_RANK" not in os.environ:
+    if (ddp or gpu_count > 1) and gpu_count > 1 and not ddp_child and not force_single_process and "LOCAL_RANK" not in os.environ:
         cmd = [
             "torchrun",
             "--standalone",
@@ -718,267 +1534,437 @@ def run_remote_worker(
             str(Path(__file__).resolve()),
             "--remote-worker",
             "--ddp-child",
-            "--staging-repo",
-            staging_repo,
-            "--checkpoint-repo",
-            checkpoint_repo,
-            "--profile",
-            profile,
-            "--max-minutes",
-            str(max_minutes),
-            "--safety-margin-minutes",
-            str(safety_margin_minutes),
-            "--steps",
-            str(steps),
-            "--seq-len",
-            str(seq_len),
-            "--batch-size",
-            str(batch_size),
-            "--grad-accum",
-            str(grad_accum),
-            "--lr",
-            str(lr),
+            "--ddp",
+            "--staging-repo", staging_repo,
+            "--checkpoint-repo", checkpoint_repo,
+            "--profile", profile,
+            "--preset", preset,
+            "--max-minutes", str(max_minutes),
+            "--safety-margin-minutes", str(safety_margin_minutes),
+            "--save-every-minutes", str(save_every_minutes),
+            "--upload-every-minutes", str(upload_every_minutes),
+            "--save-state-every", str(save_state_every),
+            "--launch-epoch", f"{eff_launch_epoch:.3f}",
+            "--steps", str(steps),
+            "--seq-len", str(seq_len),
+            "--batch-size", str(batch_size),
+            "--grad-accum", str(grad_accum),
+            "--optimizer", optimizer,
+            "--lr", str(lr),
+            "--muon-lr", str(muon_lr),
+            "--deltanet-backend", deltanet_backend,
+            "--warmup", str(warmup),
+            "--schedule", schedule,
+            "--decay-frac", str(decay_frac),
+            "--eval-every", str(eval_every),
+            "--seed", str(seed),
+            "--device", device_spec,
         ]
-        if sizing_preset:
-            cmd.extend(["--sizing-preset", sizing_preset])
-        if tiny_smoke:
-            cmd.append("--tiny-smoke")
+        if total_tokens is not None:
+            cmd.extend(["--total-tokens", str(int(total_tokens))])
+        if max_params is not None:
+            cmd.extend(["--max-params", str(int(max_params))])
+        if calibrate_minutes is not None:
+            cmd.extend(["--calibrate-minutes", str(float(calibrate_minutes))])
+        if fp8:
+            cmd.append("--fp8")
+        if allow_epochs:
+            cmd.append("--allow-epochs")
+        if allow_legacy_tokenizer:
+            cmd.append("--allow-legacy-tokenizer")
         proc = subprocess.run(cmd, check=False)
         if proc.returncode != 0:
             raise RuntimeError(f"torchrun DDP worker exited with code {proc.returncode}")
         return {"ddp_spawned": True, "gpu_count": gpu_count, "returncode": proc.returncode}
 
-    world_size = int(os.environ.get("WORLD_SIZE", "1"))
-    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    is_ddp = world_size > 1
-    if is_ddp and torch.distributed.is_available() and not torch.distributed.is_initialized():
-        backend = "nccl" if torch.cuda.is_available() else "gloo"
-        torch.distributed.init_process_group(backend=backend)
-    try:
-        if torch.cuda.is_available():
-            torch.cuda.set_device(local_rank)
-            device = torch.device(f"cuda:{local_rank}")
-        else:
-            device = torch.device("cpu")
+    env_world = int(os.environ.get("WORLD_SIZE", "1"))
+    env_rank = int(os.environ.get("RANK", "0"))
+    is_main_rank = env_rank == 0
 
-        from orrery.modeling_orrery import OrreryForCausalLM, set_deltanet_backend
+    # 5. Pull remote latest.json + checkpoint state if continuing prior burst (B3).
+    remote_resume_info = _pull_latest_remote_state(
+        checkpoint_repo=checkpoint_repo,
+        dest_dir=eff_work / "remote_resume",
+        token=eff_token,
+        file_downloader=file_downloader,
+    )
 
-        tok_file = staged_dir / "tokenizer" / "tokenizer.json"
-        tok = None
-        vocab_size = 512 if tiny_smoke else 32768
-        if tok_file.is_file():
-            from tokenizers import Tokenizer
+    api_obj = _make_hf_api(token=eff_token, api=api)
+    if is_main_rank:
+        create_kw: dict[str, Any] = {
+            "repo_id": checkpoint_repo,
+            "repo_type": "model",
+            "private": True,
+            "exist_ok": True,
+        }
+        if eff_token is not None:
+            create_kw["token"] = eff_token
+        api_obj.create_repo(**create_kw)
 
-            tok = Tokenizer.from_file(str(tok_file))
-            vocab_size = int(tok.get_vocab_size())
+    train_out_dir = eff_work / "train_out"
+    train_out_dir.mkdir(parents=True, exist_ok=True)
+    deadline_file = eff_work / "wall_deadline_epoch.json"
+    total_budget_s = max(1.0, float(max_minutes) * 60.0)
+    raw_margin_s = max(0.0, float(safety_margin_minutes) * 60.0)
+    base_margin_s = min(raw_margin_s, total_budget_s * 0.45) if raw_margin_s >= total_budget_s else raw_margin_s
+    deadline_file.write_text(
+        json.dumps({"stop_before_epoch": eff_launch_epoch + total_budget_s - base_margin_s}),
+        encoding="utf-8",
+    )
 
-        cfg = _select_worker_config(
-            staged_dir=staged_dir,
-            sizing_preset=sizing_preset,
-            tiny_smoke=tiny_smoke,
-            seq_len=seq_len,
-            vocab_size=vocab_size,
+    # Optional short LR sweep before full run (T6).
+    chosen_muon_lr = float(muon_lr)
+    chosen_adam_lr = float(lr)
+    lr_sweep_table: list[dict[str, Any]] | None = None
+    base_trial_argv = [
+        "--preset", preset,
+        "--device", device_spec,
+        "--data-dir", str(data_dir),
+        "--tokenizer-dir", str(tok_dir),
+        "--seq-len", str(int(seq_len)),
+        "--batch-size", str(int(batch_size)),
+        "--grad-accum", str(int(grad_accum)),
+        "--optimizer", optimizer,
+        "--warmup", str(max(1, min(int(warmup), 4))),
+        "--schedule", schedule,
+        "--decay-frac", str(float(decay_frac)),
+        "--eval-every", "0",
+        "--log-every", "1",
+        "--deltanet-backend", deltanet_backend,
+        "--seed", str(int(seed)),
+        "--skip-samples",
+    ]
+    if allow_epochs:
+        base_trial_argv.append("--allow-epochs")
+    if allow_legacy_tokenizer:
+        base_trial_argv.append("--allow-legacy-tokenizer")
+    if lr_sweep and is_main_rank and remote_resume_info is None:
+        chosen_muon_lr, chosen_adam_lr, lr_sweep_table = _run_worker_lr_sweep(
+            train_lm=train_lm,
+            base_argv=base_trial_argv,
+            work_dir=eff_work / "lr_sweep",
+            muon_grid=muon_lr_grid,
+            adam_grid=adam_lr_grid,
+            sweep_steps=4,
         )
-        model = OrreryForCausalLM(cfg)
-        train_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
-        model = model.to(device=device, dtype=train_dtype)
-        inner = getattr(model, "model", None)
-        if inner is not None:
-            for attr in ("pkm", "engram"):
-                submod = getattr(inner, attr, None)
-                if submod is not None and hasattr(submod, "place_table_on_cpu"):
-                    submod.place_table_on_cpu()
 
-        backend_used = "orrery_fused" if device.type == "cuda" else "auto"
-        set_deltanet_backend(model, backend_used)
-        if is_ddp:
-            model = torch.nn.parallel.DistributedDataParallel(
-                model,
-                device_ids=[local_rank] if device.type == "cuda" else None,
-            )
+    # 6. Build real train_lm arguments (B2, B3, B4, B5, B6).
+    train_argv = [
+        "--preset", preset,
+        "--device", device_spec,
+        "--data-dir", str(data_dir),
+        "--tokenizer-dir", str(tok_dir),
+        "--out", str(train_out_dir),
+        "--seq-len", str(int(seq_len)),
+        "--batch-size", str(int(batch_size)),
+        "--grad-accum", str(int(grad_accum)),
+        "--optimizer", optimizer,
+        "--adam-lr", str(chosen_adam_lr),
+        "--muon-lr", str(chosen_muon_lr),
+        "--warmup", str(int(warmup)),
+        "--schedule", schedule,
+        "--decay-frac", str(float(decay_frac)),
+        "--eval-every", str(int(eval_every)),
+        "--log-every", "1",
+        "--save-every-minutes", str(float(save_every_minutes)),
+        "--save-state-every", str(int(save_state_every)),
+        "--deltanet-backend", deltanet_backend,
+        "--wall-deadline-file", str(deadline_file),
+        "--seed", str(int(seed)),
+        "--skip-samples",
+    ]
+    if total_tokens is not None:
+        train_argv.extend(["--total-tokens", str(int(total_tokens))])
+    else:
+        train_argv.extend(["--steps", str(int(steps))])
+    if max_params is not None:
+        train_argv.extend(["--max-params", str(int(max_params))])
+    if calibrate_minutes is not None:
+        train_argv.extend(["--max-seconds", str(max(0.5, float(calibrate_minutes) * 60.0))])
+    if fp8:
+        train_argv.append("--fp8")
+    if allow_epochs:
+        train_argv.append("--allow-epochs")
+    if allow_legacy_tokenizer:
+        train_argv.append("--allow-legacy-tokenizer")
+    if ddp or env_world > 1:
+        train_argv.append("--ddp")
+    if remote_resume_info is not None:
+        train_argv.extend(["--resume-state", str(remote_resume_info["local_state_file"])])
 
-        texts = _load_staged_training_texts(staged_dir)
-        batch_ids = _encode_batch(texts[: max(1, batch_size)], seq_len=seq_len, vocab_size=vocab_size, tokenizer=tok).to(device)
-        opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr)
+    uploader: _BackgroundCheckpointUploader | None = None
+    if is_main_rank:
+        uploader = _BackgroundCheckpointUploader(
+            train_out_dir=train_out_dir,
+            work_dir=eff_work / "upload_stage",
+            deadline_file=deadline_file,
+            api_obj=api_obj,
+            checkpoint_repo=checkpoint_repo,
+            token=eff_token,
+            launch_epoch=eff_launch_epoch,
+            total_budget_s=total_budget_s,
+            base_margin_s=base_margin_s,
+            upload_interval_s=max(0.05, float(upload_every_minutes) * 60.0),
+        )
+        (eff_work / "upload_stage").mkdir(parents=True, exist_ok=True)
+        uploader.start()
 
-        eff_margin_sec = max(0.0, float(safety_margin_minutes) * 60.0)
-        if max_minutes * 60.0 <= eff_margin_sec:
-            eff_margin_sec = max(1.0, (max_minutes * 60.0) * 0.25)
-        deadline_mono = start_mono + max(1.0, max_minutes * 60.0 - eff_margin_sec)
+    metrics: dict[str, Any] | None = None
+    try:
+        metrics = train_lm.main(train_argv)
+    finally:
+        final_upload_info = uploader.stop_and_flush(final_metrics=metrics) if uploader is not None else None
 
-        model.train()
-        losses: list[float] = []
-        stopped_early = False
-        tokens_seen = 0
-        steps_done = 0
+    finish_epoch = time.time()
+    release_dir = Path(metrics["release_dir"]) if is_main_rank else None
+    steps_done = int(metrics.get("steps_completed", 0))
+    tok_per_s = float(metrics.get("tokens_per_sec") or 0.0)
+    active_params = int((metrics.get("param_summary") or {}).get("active_params_per_token") or 0)
+    tok_per_usd = (tok_per_s * 3600.0 / float(hourly_usd_est)) if hourly_usd_est > 0 else 0.0
+    implied_tflops = (6.0 * active_params * tok_per_s) / 1e12
 
-        for step in range(1, max(1, int(steps)) + 1):
-            if step > 1 and time.monotonic() >= deadline_mono:
-                stopped_early = True
-                break
-            opt.zero_grad(set_to_none=True)
-            step_loss = 0.0
-            for _ in range(max(1, int(grad_accum))):
-                out = model(input_ids=batch_ids, labels=batch_ids, use_cache=False)
-                loss = out.loss / max(1, int(grad_accum))
-                loss.backward()
-                step_loss += float(loss.detach().item())
-                tokens_seen += int(batch_ids.numel()) * world_size
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
-            losses.append(step_loss)
-            steps_done = step
-
-        receipt: dict[str, Any] = {
-            "schema": "orrery-zero-cloud-train-receipt-v1",
+    calibration_receipt: dict[str, Any] | None = None
+    if calibrate_minutes is not None:
+        calibration_receipt = {
+            "schema": "orrery-zero-cloud-calibration-receipt-v1",
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-            "staging_repo": staging_repo,
-            "checkpoint_repo": checkpoint_repo,
-            "profile": profile,
-            "gpu_count": gpu_count,
-            "world_size": world_size,
-            "device": str(device),
-            "deltanet_backend": backend_used,
-            "steps_requested": int(steps),
-            "steps_completed": steps_done,
-            "stopped_early_for_deadline": stopped_early,
-            "safety_margin_minutes": safety_margin_minutes,
-            "loss_start": losses[0] if losses else None,
-            "loss_end": losses[-1] if losses else None,
-            "tokens_seen": tokens_seen,
-            "staged_proof_blocked_hits": int(proof["blocked_hits"]),
-            "uploaded": False,
-            "commit_url": None,
+            "preset": preset,
+            "device": metrics.get("device"),
+            "hourly_usd_est": float(hourly_usd_est),
+            "calibrate_minutes": float(calibrate_minutes),
+            "measured_tok_s": tok_per_s,
+            "tokens_per_usd": round(tok_per_usd, 2),
+            "implied_tflops": round(implied_tflops, 4),
+            "active_params_per_token": active_params,
+            "min_tokens_per_usd": min_tokens_per_usd,
+            "aborted_below_plan": bool(min_tokens_per_usd is not None and tok_per_usd < float(min_tokens_per_usd)),
         }
 
-        if local_rank == 0:
-            ckpt_dir = eff_work / "checkpoint_out"
-            ckpt_dir.mkdir(parents=True, exist_ok=True)
-            raw_model = model.module if hasattr(model, "module") else model
-            raw_model.save_pretrained(ckpt_dir, safe_serialization=True)
-            if tok_file.is_file():
-                (ckpt_dir / "tokenizer.json").write_bytes(tok_file.read_bytes())
+    receipt: dict[str, Any] = {
+        "schema": "orrery-zero-cloud-train-receipt-v2",
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "staging_repo": staging_repo,
+        "checkpoint_repo": checkpoint_repo,
+        "profile": profile,
+        "preset": preset,
+        "gpu_count": gpu_count,
+        "world_size": int(metrics.get("world_size", env_world)),
+        "device": metrics.get("device"),
+        "deltanet_backend": deltanet_backend,
+        "steps_requested": int(metrics.get("steps", steps)),
+        "steps_completed": steps_done,
+        "stopped_by_clock": bool(metrics.get("stopped_by_clock", False)),
+        "stopped_by_signal": metrics.get("stopped_by_signal"),
+        "resumed_from_remote": (
+            {"step": remote_resume_info["step"], "path": remote_resume_info["remote_path"]}
+            if remote_resume_info is not None
+            else None
+        ),
+        "tokens_seen": int(metrics.get("tokens_seen", 0)),
+        "non_pad_tokens": int(metrics.get("non_pad_tokens", 0)),
+        "tokens_per_sec": tok_per_s,
+        "final_val": metrics.get("final_val"),
+        "staged_proof_blocked_hits": int(proof["blocked_hits"]),
+        "lr_sweep_table": lr_sweep_table,
+        "calibration": calibration_receipt,
+        "background_upload_count": uploader.upload_count if uploader is not None else 0,
+        "last_state_upload": final_upload_info or (uploader.last_upload_info if uploader is not None else None),
+        "upload_errors": list(uploader.errors) if uploader is not None else [],
+        "finished_before_deadline": finish_epoch <= (eff_launch_epoch + total_budget_s),
+        "elapsed_from_launch_seconds": round(finish_epoch - eff_launch_epoch, 4),
+        "uploaded": False,
+        "commit_url": None,
+    }
 
-            receipt_path = ckpt_dir / "CLOUD-TRAIN-RECEIPT.json"
-            receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    if is_main_rank:
+        upload_dir = release_dir if (release_dir is not None and release_dir.is_dir()) else (eff_work / "release_out")
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        receipt_path = upload_dir / "CLOUD-TRAIN-RECEIPT.json"
+        receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        if calibration_receipt is not None:
+            (upload_dir / "CLOUD-CALIBRATION-RECEIPT.json").write_text(
+                json.dumps(calibration_receipt, indent=2) + "\n", encoding="utf-8"
+            )
 
-            from huggingface_hub import CommitOperationAdd
+        from huggingface_hub import CommitOperationAdd
 
-            api_obj = _make_hf_api(token=eff_token, api=api)
-            create_kw: dict[str, Any] = {
-                "repo_id": checkpoint_repo,
-                "repo_type": "model",
-                "private": True,
-                "exist_ok": True,
-            }
-            if eff_token is not None:
-                create_kw["token"] = eff_token
-            api_obj.create_repo(**create_kw)
+        upload_candidates = [
+            p
+            for p in sorted(upload_dir.iterdir())
+            if p.is_file() and (p.suffix in (".safetensors", ".json", ".py", ".pt", ".md") or p.name == "LICENSE")
+        ]
+        ops = [CommitOperationAdd(path_in_repo=p.name, path_or_fileobj=str(p)) for p in upload_candidates]
+        commit_kw: dict[str, Any] = {
+            "repo_id": checkpoint_repo,
+            "repo_type": "model",
+            "operations": ops,
+            "commit_message": f"Upload Orrery-Zero cloud release (step={steps_done})",
+        }
+        if eff_token is not None:
+            commit_kw["token"] = eff_token
+        info = api_obj.create_commit(**commit_kw)
+        receipt["uploaded"] = True
+        receipt["uploaded_files"] = [p.name for p in upload_candidates]
+        receipt["commit_url"] = getattr(info, "commit_url", info)
+        receipt["elapsed_from_launch_seconds"] = round(time.time() - eff_launch_epoch, 4)
+        receipt["finished_before_deadline"] = time.time() <= (eff_launch_epoch + total_budget_s)
+        receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
-            upload_candidates = [
-                p for p in sorted(ckpt_dir.iterdir())
-                if p.is_file() and (
-                    p.suffix in (".safetensors", ".json", ".py", ".pt", ".md")
-                    or p.name == "LICENSE"
-                )
-            ]
-            ops = [
-                CommitOperationAdd(path_in_repo=p.name, path_or_fileobj=str(p))
-                for p in upload_candidates
-            ]
-            commit_kw: dict[str, Any] = {
-                "repo_id": checkpoint_repo,
-                "repo_type": "model",
-                "operations": ops,
-                "commit_message": f"Upload Orrery-Zero cloud checkpoint (step={steps_done})",
-            }
-            if eff_token is not None:
-                commit_kw["token"] = eff_token
-            info = api_obj.create_commit(**commit_kw)
-            receipt["uploaded"] = True
-            receipt["uploaded_files"] = [p.name for p in upload_candidates]
-            receipt["commit_url"] = getattr(info, "commit_url", info)
-            receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    if calibration_receipt is not None and calibration_receipt["aborted_below_plan"]:
+        raise RuntimeError(
+            f"Calibration failed budget gate: measured {tok_per_usd:.0f} tokens/$ "
+            f"({tok_per_s:.1f} tok/s @ ${hourly_usd_est:.2f}/hr) < min_tokens_per_usd={min_tokens_per_usd:.0f}."
+        )
+    return receipt
 
-        return receipt
-    finally:
-        if is_ddp and torch.distributed.is_available() and torch.distributed.is_initialized():
-            torch.distributed.destroy_process_group()
+
+def _build_remote_worker_parser() -> argparse.ArgumentParser:
+    wp = argparse.ArgumentParser(description="Orrery-Zero HF Jobs remote GPU worker")
+    wp.add_argument("--remote-worker", action="store_true")
+    wp.add_argument("--ddp", action="store_true")
+    wp.add_argument("--ddp-child", action="store_true")
+    wp.add_argument("--staging-repo", type=str, required=True)
+    wp.add_argument("--checkpoint-repo", type=str, required=True)
+    wp.add_argument("--profile", type=str, default="free-credit-smoke")
+    wp.add_argument("--preset", type=str, default="zero-core-smoke-60m")
+    wp.add_argument("--sizing-preset", type=str, default=None)
+    wp.add_argument("--max-params", type=int, default=None)
+    wp.add_argument("--max-minutes", type=float, default=35.0)
+    wp.add_argument("--safety-margin-minutes", type=float, default=3.0)
+    wp.add_argument("--save-every-minutes", type=float, default=5.0)
+    wp.add_argument("--upload-every-minutes", type=float, default=2.0)
+    wp.add_argument("--save-state-every", type=int, default=0)
+    wp.add_argument("--launch-epoch", type=float, default=None)
+    wp.add_argument("--steps", type=int, default=200)
+    wp.add_argument("--total-tokens", type=int, default=None)
+    wp.add_argument("--seq-len", type=int, default=2048)
+    wp.add_argument("--batch-size", type=int, default=1)
+    wp.add_argument("--grad-accum", type=int, default=4)
+    wp.add_argument("--optimizer", choices=("muon", "adamw"), default="muon")
+    wp.add_argument("--lr", "--adam-lr", dest="lr", type=float, default=6e-4)
+    wp.add_argument("--muon-lr", type=float, default=4e-3)
+    wp.add_argument("--deltanet-backend", type=str, default="auto")
+    wp.add_argument("--warmup", type=int, default=60)
+    wp.add_argument("--schedule", choices=("wsd", "cosine"), default="wsd")
+    wp.add_argument("--decay-frac", type=float, default=0.15)
+    wp.add_argument("--eval-every", type=int, default=200)
+    wp.add_argument("--calibrate-minutes", type=float, default=None)
+    wp.add_argument("--min-tokens-per-usd", type=float, default=None)
+    wp.add_argument("--hourly-usd-est", type=float, default=2.75)
+    wp.add_argument("--lr-sweep", action="store_true")
+    wp.add_argument("--fp8", action="store_true")
+    wp.add_argument("--allow-epochs", action="store_true")
+    wp.add_argument("--allow-legacy-tokenizer", action="store_true")
+    wp.add_argument("--seed", type=int, default=1337)
+    wp.add_argument("--device", type=str, default="auto")
+    return wp
 
 
 def main(argv: list[str] | None = None) -> Any:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if "--remote-worker" in raw_argv:
-        wp = argparse.ArgumentParser(description="Orrery-Zero HF Jobs remote GPU worker")
-        wp.add_argument("--remote-worker", action="store_true")
-        wp.add_argument("--ddp-child", action="store_true")
-        wp.add_argument("--staging-repo", type=str, required=True)
-        wp.add_argument("--checkpoint-repo", type=str, required=True)
-        wp.add_argument("--profile", type=str, default="free-credit-smoke")
-        wp.add_argument("--max-minutes", type=int, default=35)
-        wp.add_argument("--safety-margin-minutes", type=float, default=3.0)
-        wp.add_argument("--steps", type=int, default=200)
-        wp.add_argument("--seq-len", type=int, default=2048)
-        wp.add_argument("--batch-size", type=int, default=1)
-        wp.add_argument("--grad-accum", type=int, default=4)
-        wp.add_argument("--lr", type=float, default=3e-4)
-        wp.add_argument("--sizing-preset", type=str, default=None)
-        wp.add_argument("--tiny-smoke", action="store_true")
+        wp = _build_remote_worker_parser()
         wargs = wp.parse_args(raw_argv)
+        eff_preset = wargs.preset or wargs.sizing_preset or "zero-core-smoke-60m"
         res = run_remote_worker(
             staging_repo=wargs.staging_repo,
             checkpoint_repo=wargs.checkpoint_repo,
             profile=wargs.profile,
+            preset=eff_preset,
+            max_params=wargs.max_params,
             max_minutes=wargs.max_minutes,
             safety_margin_minutes=wargs.safety_margin_minutes,
+            save_every_minutes=wargs.save_every_minutes,
+            upload_every_minutes=wargs.upload_every_minutes,
+            save_state_every=wargs.save_state_every,
+            launch_epoch=wargs.launch_epoch,
             steps=wargs.steps,
+            total_tokens=wargs.total_tokens,
             seq_len=wargs.seq_len,
             batch_size=wargs.batch_size,
             grad_accum=wargs.grad_accum,
+            optimizer=wargs.optimizer,
             lr=wargs.lr,
-            sizing_preset=wargs.sizing_preset,
-            tiny_smoke=wargs.tiny_smoke,
+            muon_lr=wargs.muon_lr,
+            deltanet_backend=wargs.deltanet_backend,
+            warmup=wargs.warmup,
+            schedule=wargs.schedule,
+            decay_frac=wargs.decay_frac,
+            eval_every=wargs.eval_every,
+            calibrate_minutes=wargs.calibrate_minutes,
+            min_tokens_per_usd=wargs.min_tokens_per_usd,
+            hourly_usd_est=wargs.hourly_usd_est,
+            lr_sweep=wargs.lr_sweep,
+            fp8=wargs.fp8,
+            allow_epochs=wargs.allow_epochs,
+            allow_legacy_tokenizer=wargs.allow_legacy_tokenizer,
+            seed=wargs.seed,
+            device_spec=wargs.device,
+            ddp=wargs.ddp,
             ddp_child=wargs.ddp_child,
         )
         print(json.dumps(res, indent=2))
         return res
 
+    hf_jobs_burst, _ = _import_controller_deps()
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sp_pre = sub.add_parser("preflight", help="Inspect HF auth, hf_xet, proof, and pricing")
+    sp_pre = sub.add_parser("preflight", help="Inspect HF auth/Pro/pricing or run full T3 training checks")
     sp_pre.add_argument("--proof", type=Path, default=None)
-    sp_pre.add_argument("--credit-cap-usd", type=float, default=DEFAULT_CREDIT_CAP_USD)
+    sp_pre.add_argument("--credit-cap-usd", type=float, default=hf_jobs_burst.DEFAULT_CREDIT_CAP_USD)
+    sp_pre.add_argument("--run-checks", action="store_true", help="Run all 6 T3 training preflight checks")
+    sp_pre.add_argument("--preset", type=str, default="tiny")
+    sp_pre.add_argument("--data-dir", type=Path, default=None)
+    sp_pre.add_argument("--tokenizer", type=Path, default=None)
+    sp_pre.add_argument("--device", type=str, default="cpu")
+    sp_pre.add_argument("--seq-len", type=int, default=32)
+    sp_pre.add_argument("--batch-size", type=int, default=2)
+    sp_pre.add_argument("--overfit-max-steps", type=int, default=120)
+    sp_pre.add_argument("--receipt-out", type=Path, default=None)
     sp_pre.add_argument("--strict", action="store_true")
 
-    sp_stage = sub.add_parser("stage", help="Stage clean code, tokenizer, and verified data")
+    sp_stage = sub.add_parser("stage", help="Stage clean code, required verified tokenizer, and shards")
     sp_stage.add_argument("--staging-repo", type=str, required=True)
     sp_stage.add_argument("--checkpoint-repo", type=str, default=None)
     sp_stage.add_argument("--data-dir", type=Path, default=None)
     sp_stage.add_argument("--proof", type=Path, default=None)
     sp_stage.add_argument("--manifest", type=Path, default=None)
-    sp_stage.add_argument("--tokenizer", type=Path, default=None)
+    sp_stage.add_argument("--tokenizer", type=Path, required=True, help="Required tokenizer dir/file verified against manifest.json (T2)")
     sp_stage.add_argument("--public", action="store_true")
     sp_stage.add_argument("--execute", action="store_true", help="Upload staged bundle (dry-run by default)")
 
-    sp_launch = sub.add_parser("launch", help="Build and optionally submit an HF Jobs GPU training burst")
-    sp_launch.add_argument("--staging-repo", type=str, default=None, help="Private staged data/code repo (required with --execute)")
+    sp_launch = sub.add_parser("launch", help="Single hf_jobs_burst launch path for Orrery-Zero HF Jobs")
+    sp_launch.add_argument("--staging-repo", type=str, default=None, help="Private staged bundle repo (required with --execute)")
     sp_launch.add_argument("--checkpoint-repo", type=str, default=None, help="Private output checkpoint repo (required with --execute)")
-    sp_launch.add_argument("--profile", type=str, choices=tuple(BURST_PROFILES), default="free-credit-smoke")
+    sp_launch.add_argument("--profile", type=str, choices=tuple(hf_jobs_burst.BURST_PROFILES), default="free-credit-smoke")
+    sp_launch.add_argument("--preset", type=str, default=None)
     sp_launch.add_argument("--flavor", type=str, default=None)
     sp_launch.add_argument("--max-minutes", type=int, default=None)
+    sp_launch.add_argument("--max-params", type=int, default=None)
     sp_launch.add_argument("--steps", type=int, default=200)
+    sp_launch.add_argument("--total-tokens", type=int, default=None)
     sp_launch.add_argument("--seq-len", type=int, default=2048)
     sp_launch.add_argument("--batch-size", type=int, default=1)
     sp_launch.add_argument("--grad-accum", type=int, default=4)
-    sp_launch.add_argument("--lr", type=float, default=3e-4)
-    sp_launch.add_argument("--sizing-preset", type=str, default=None)
-    sp_launch.add_argument("--safety-margin-minutes", type=int, default=3)
+    sp_launch.add_argument("--optimizer", choices=("muon", "adamw"), default="muon")
+    sp_launch.add_argument("--lr", "--adam-lr", dest="lr", type=float, default=6e-4)
+    sp_launch.add_argument("--muon-lr", type=float, default=4e-3)
+    sp_launch.add_argument("--deltanet-backend", type=str, default="auto")
+    sp_launch.add_argument("--safety-margin-minutes", type=float, default=3.0)
+    sp_launch.add_argument("--save-every-minutes", type=float, default=5.0)
+    sp_launch.add_argument("--upload-every-minutes", type=float, default=2.0)
+    sp_launch.add_argument("--calibrate-minutes", type=float, default=None)
+    sp_launch.add_argument("--min-tokens-per-usd", type=float, default=None)
+    sp_launch.add_argument("--lr-sweep", action="store_true")
+    sp_launch.add_argument("--fp8", action="store_true")
+    sp_launch.add_argument("--allow-epochs", action="store_true")
+    sp_launch.add_argument("--allow-multi-gpu", action="store_true")
     sp_launch.add_argument(
         "--credit-cap-usd",
         type=float,
-        default=DEFAULT_CREDIT_CAP_USD,
-        help=f"Active credit cap in USD (default: {DEFAULT_CREDIT_CAP_USD:.2f} remaining of ${PRO_MONTHLY_CREDITS_USD:.2f}/mo Pro credit)",
+        default=hf_jobs_burst.DEFAULT_CREDIT_CAP_USD,
+        help=f"Active credit cap in USD (default: {hf_jobs_burst.DEFAULT_CREDIT_CAP_USD:.2f})",
     )
     sp_launch.add_argument("--force-high-cost", action="store_true")
     sp_launch.add_argument("--name", type=str, default=None)
@@ -999,7 +1985,7 @@ def main(argv: list[str] | None = None) -> Any:
     sp_cancel.add_argument("--job-id", type=str, required=True)
     sp_cancel.add_argument("--namespace", type=str, default=None)
 
-    sp_pull = sub.add_parser("pull", help="Pull trained checkpoint to WORK/orrery-zero/checkpoints/<run>/")
+    sp_pull = sub.add_parser("pull", help="Pull trained checkpoint outside REPO under WORK/orrery-zero/checkpoints/")
     sp_pull.add_argument("--checkpoint-repo", type=str, required=True)
     sp_pull.add_argument("--run-name", type=str, default="latest")
     sp_pull.add_argument("--out-root", type=Path, default=None)
@@ -1007,7 +1993,19 @@ def main(argv: list[str] | None = None) -> Any:
     args = parser.parse_args(raw_argv)
 
     if args.command == "preflight":
-        res = run_preflight(proof_path=args.proof, credit_cap_usd=args.credit_cap_usd)
+        res = run_preflight(
+            proof_path=args.proof,
+            credit_cap_usd=args.credit_cap_usd,
+            run_checks=args.run_checks,
+            preset=args.preset,
+            data_dir=args.data_dir,
+            tokenizer_dir=args.tokenizer,
+            device_spec=args.device,
+            seq_len=args.seq_len,
+            batch_size=args.batch_size,
+            overfit_max_steps=args.overfit_max_steps,
+            receipt_out=args.receipt_out,
+        )
         print(json.dumps(res, indent=2))
         if args.strict and not res["ready"]:
             raise SystemExit(1)
@@ -1032,15 +2030,28 @@ def main(argv: list[str] | None = None) -> Any:
             staging_repo=args.staging_repo,
             checkpoint_repo=args.checkpoint_repo,
             profile=args.profile,
+            preset=args.preset,
             flavor=args.flavor,
             max_minutes=args.max_minutes,
+            max_params=args.max_params,
             steps=args.steps,
+            total_tokens=args.total_tokens,
             seq_len=args.seq_len,
             batch_size=args.batch_size,
             grad_accum=args.grad_accum,
+            optimizer=args.optimizer,
             lr=args.lr,
-            sizing_preset=args.sizing_preset,
+            muon_lr=args.muon_lr,
+            deltanet_backend=args.deltanet_backend,
             safety_margin_minutes=args.safety_margin_minutes,
+            save_every_minutes=args.save_every_minutes,
+            upload_every_minutes=args.upload_every_minutes,
+            calibrate_minutes=args.calibrate_minutes,
+            min_tokens_per_usd=args.min_tokens_per_usd,
+            lr_sweep=args.lr_sweep,
+            fp8=args.fp8,
+            allow_epochs=args.allow_epochs,
+            allow_multi_gpu=args.allow_multi_gpu,
             credit_cap_usd=args.credit_cap_usd,
             force_high_cost=args.force_high_cost,
             name=args.name,
