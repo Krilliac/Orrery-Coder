@@ -1,18 +1,25 @@
 """Upload a packaged Orrery Hugging Face directory cleanly to the Hugging Face Hub.
 
-Never runs automatically; requires explicit `--repo-id` and `HF_TOKEN` (or `huggingface-cli login`).
+Never runs automatically; requires explicit `--repo-id` and `HF_TOKEN` (or `hf auth login`).
 
-Before uploading, the model card is checked against the checkpoint's own `config.json`: a card whose
-tags claim a feature the checkpoint does not have (`engram`, `flexolmo`, `gated-deltanet`) is refused.
+Before uploading a model release:
+  - Required self-contained files (plus `delta_core.py` / `v3_core.py` when Delta or v3 pillars are enabled)
+    are verified present, and `fused_deltanet.py` / `fused_deltanet_hip.py` are included when present.
+  - Release JSON files are audited against external remote-code pointers.
+  - The model card is checked against the checkpoint's own `config.json`: a card whose tags claim a
+    feature the checkpoint does not have (`engram`, `flexolmo`, `gated-deltanet`, `orrery-v3`,
+    `span-delta`, `boundary-deliberation`, `line-critic`, `key-ridge-vault`) is refused.
 
 Usage:
   python orrery/push_to_hf.py --dir orrery/hf_release/orrery-tiny --repo-id YOUR_USER/orrery-tiny
+  python orrery/push_to_hf.py --dir WORK/orrery-zero/data --repo-id YOUR_USER/orrery-zero-data --repo-type dataset --dry-run
 """
 from __future__ import annotations
 
 import argparse
 import json
 from pathlib import Path
+import struct
 from typing import Any
 
 import sys
@@ -22,10 +29,60 @@ if __package__ in (None, ""):
 from orrery.release_hygiene import audit_release_json
 
 # Feature tags a card may carry only when the checkpoint really has the feature.
-CONFIG_FEATURE_TAGS = ("flexolmo", "engram", "gated-deltanet")
+CONFIG_FEATURE_TAGS = (
+    "flexolmo",
+    "engram",
+    "gated-deltanet",
+    "orrery-v3",
+    "span-delta",
+    "boundary-deliberation",
+    "line-critic",
+    "key-ridge-vault",
+)
 # Feature tags that depend on how the checkpoint was trained (recorded in training_metrics.json).
 TRAINING_FEATURE_TAGS = ("muon", "sparseloco")
 TRANSFORMERS_REQUIREMENT = "transformers>=5.24"
+
+DELTA_PILLAR_KEYS = (
+    "use_adaptive_loop",
+    "use_delta_head",
+    "use_pkm_memory",
+    "use_mental_compiler",
+)
+V3_PILLAR_KEYS = (
+    "use_span_delta",
+    "use_boundary_deliberation",
+    "use_line_critic",
+    "use_key_ridge_vault",
+)
+GGUF_MAGIC = b"GGUF"
+
+
+def _cfg_bool(config: Any, key: str) -> bool:
+    if isinstance(config, dict):
+        return bool(config.get(key, False))
+    return bool(getattr(config, key, False))
+
+
+def has_any_delta_pillar(config: Any) -> bool:
+    """Return True when any Orrery-Delta pillar flag is enabled in `config`."""
+    return any(_cfg_bool(config, key) for key in DELTA_PILLAR_KEYS)
+
+
+def has_any_v3_pillar(config: Any) -> bool:
+    """Return True when any Orrery-v3 pillar flag is enabled in `config`."""
+    return any(_cfg_bool(config, key) for key in V3_PILLAR_KEYS)
+
+
+def required_sibling_files(config: dict[str, Any]) -> list[str]:
+    """Return required remote-code sibling files implied by enabled config pillars."""
+    required: list[str] = []
+    v3_enabled = has_any_v3_pillar(config)
+    if has_any_delta_pillar(config) or v3_enabled:
+        required.append("delta_core.py")
+    if v3_enabled:
+        required.append("v3_core.py")
+    return required
 
 
 def config_layer_types(config: dict[str, Any]) -> list[str]:
@@ -43,6 +100,11 @@ def card_feature_tags(config: dict[str, Any], optimizer: str | None, sparseloco:
     - ``flexolmo``: more than one FlexOlmo expert in the config.
     - ``engram``: the Engram memory is enabled in the config.
     - ``gated-deltanet``: at least one DeltaNet mixer layer in the config.
+    - ``orrery-v3``: any explicit Orrery-v3 pillar boolean is enabled.
+    - ``span-delta``: ``use_span_delta`` is ``True``.
+    - ``boundary-deliberation``: ``use_boundary_deliberation`` is ``True``.
+    - ``line-critic``: ``use_line_critic`` is ``True``.
+    - ``key-ridge-vault``: ``use_key_ridge_vault`` is ``True``.
     - ``sparseloco``: trained against a SparseLoCo coordinator.
     """
     tags: list[str] = []
@@ -54,6 +116,22 @@ def card_feature_tags(config: dict[str, Any], optimizer: str | None, sparseloco:
         tags.append("engram")
     if "deltanet" in config_layer_types(config):
         tags.append("gated-deltanet")
+
+    use_span_delta = bool(config.get("use_span_delta", False))
+    use_boundary_deliberation = bool(config.get("use_boundary_deliberation", False))
+    use_line_critic = bool(config.get("use_line_critic", False))
+    use_key_ridge_vault = bool(config.get("use_key_ridge_vault", False))
+    if use_span_delta or use_boundary_deliberation or use_line_critic or use_key_ridge_vault:
+        tags.append("orrery-v3")
+    if use_span_delta:
+        tags.append("span-delta")
+    if use_boundary_deliberation:
+        tags.append("boundary-deliberation")
+    if use_line_critic:
+        tags.append("line-critic")
+    if use_key_ridge_vault:
+        tags.append("key-ridge-vault")
+
     if sparseloco:
         tags.append("sparseloco")
     return tags
@@ -147,6 +225,12 @@ UPLOAD_ALLOWLIST = (
     "generation_config.json",
     "configuration_orrery.py",
     "modeling_orrery.py",
+    "delta_core.py",
+    "v3_core.py",
+    "fused_deltanet.py",
+    "fused_deltanet_hip.py",
+    "LICENSE",
+    "episodic_vault.pt",
     "tokenizer.json",
     "tokenizer_config.json",
     "special_tokens_map.json",
@@ -156,6 +240,87 @@ UPLOAD_ALLOWLIST = (
     "model.safetensors",
     "model.safetensors.index.json",
 )
+
+
+def verify_gguf_artifact(gguf_path: Path) -> dict[str, Any]:
+    """Validate that `gguf_path` is an existing, non-truncated GGUF v2/v3 file."""
+    path = Path(gguf_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"GGUF artifact does not exist: {path}")
+    if path.suffix.lower() != ".gguf":
+        raise ValueError(f"Expected a .gguf artifact path, got {path.name!r}")
+    size = path.stat().st_size
+    if size < 24:
+        raise ValueError(f"Invalid or truncated GGUF artifact ({size} bytes): {path}")
+
+    scalar_sizes = {
+        0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8,
+    }
+
+    with path.open("rb") as f:
+        magic = f.read(4)
+        if magic != GGUF_MAGIC:
+            raise ValueError(f"Invalid GGUF magic {magic!r} in {path}")
+        version, n_tensors, n_kv = struct.unpack("<IQQ", f.read(20))
+        if version not in (2, 3):
+            raise ValueError(f"Unsupported GGUF version {version} in {path} (expected 2 or 3)")
+
+        def _read_exact(n: int) -> bytes:
+            data = f.read(n)
+            if len(data) != n:
+                raise ValueError(f"Truncated GGUF metadata in {path}")
+            return data
+
+        def _skip_str() -> None:
+            (slen,) = struct.unpack("<Q", _read_exact(8))
+            if slen > size or f.tell() + slen > size:
+                raise ValueError(f"Corrupt GGUF string length ({slen}) in {path}")
+            f.seek(slen, 1)
+
+        def _skip_value(vt: int) -> None:
+            if vt == 8:
+                _skip_str()
+            elif vt == 9:
+                item_vt, count = struct.unpack("<IQ", _read_exact(12))
+                if item_vt == 8:
+                    for _ in range(count):
+                        _skip_str()
+                elif item_vt in scalar_sizes:
+                    step = scalar_sizes[item_vt] * count
+                    if f.tell() + step > size:
+                        raise ValueError(f"Truncated GGUF array in {path}")
+                    f.seek(step, 1)
+                else:
+                    raise ValueError(f"Unsupported GGUF array item type {item_vt} in {path}")
+            elif vt in scalar_sizes:
+                step = scalar_sizes[vt]
+                if f.tell() + step > size:
+                    raise ValueError(f"Truncated GGUF scalar in {path}")
+                f.seek(step, 1)
+            else:
+                raise ValueError(f"Unsupported GGUF value type {vt} in {path}")
+
+        for _ in range(n_kv):
+            _skip_str()
+            (vt,) = struct.unpack("<I", _read_exact(4))
+            _skip_value(vt)
+
+        for _ in range(n_tensors):
+            _skip_str()
+            (n_dims,) = struct.unpack("<I", _read_exact(4))
+            if n_dims > 8:
+                raise ValueError(f"Suspicious GGUF tensor rank {n_dims} in {path}")
+            _read_exact(8 * n_dims)
+            _read_exact(12)  # ggml_type + offset
+
+    return {
+        "path": str(path),
+        "name": path.name,
+        "version": version,
+        "tensor_count": n_tensors,
+        "kv_count": n_kv,
+        "bytes": size,
+    }
 
 
 def release_upload_files(release_dir: Path) -> list[str]:
@@ -174,12 +339,71 @@ def release_upload_files(release_dir: Path) -> list[str]:
 
 def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dir", type=Path, required=True, help="Packaged HF release directory")
+    parser.add_argument("--dir", type=Path, required=True, help="Packaged HF release or dataset directory")
     parser.add_argument("--repo-id", type=str, required=True, help="Target HF Hub repo (user/name)")
-    parser.add_argument("--private", action="store_true", help="Create repo as private")
+    parser.add_argument(
+        "--repo-type",
+        choices=("model", "dataset"),
+        default="model",
+        help="Target HF Hub repo type (model or dataset)",
+    )
+    parser.add_argument("--private", action="store_true", help="Create repo as private (default for dataset)")
+    parser.add_argument(
+        "--public",
+        action="store_true",
+        help="For --repo-type dataset, override private default and target a public dataset repo",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Verify files without uploading")
     parser.add_argument("--skip-card-check", action="store_true", help="Upload even if the card tags over-claim")
+    parser.add_argument(
+        "--include-gguf",
+        type=Path,
+        default=None,
+        help="Optional verified .gguf artifact to bundle in a model release commit",
+    )
+    parser.add_argument(
+        "--proof",
+        type=Path,
+        default=None,
+        help="Optional path to DECONTAMINATION-PROOF-ZERO.json when --repo-type dataset",
+    )
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="Optional path to FACTORY-MANIFEST.json when --repo-type dataset",
+    )
     args = parser.parse_args(argv)
+
+    if args.private and args.public:
+        raise ValueError("Cannot pass both --private and --public")
+
+    if args.repo_type == "dataset":
+        if args.include_gguf is not None:
+            raise ValueError("--include-gguf is only supported for --repo-type model")
+        from orrery.hf_pro_stream import publish_factory_dataset_to_hf
+
+        result = publish_factory_dataset_to_hf(
+            args.dir,
+            args.repo_id,
+            proof_path=args.proof,
+            manifest_path=args.manifest,
+            private=not args.public,
+            dry_run=args.dry_run,
+        )
+        files = result["files"]
+        print(
+            f"Verified HF dataset folder ({'private' if result['private'] else 'public'}, "
+            f"blocked_hits={result['blocked_hits']}). Will upload exactly {len(files)} files: {files}"
+        )
+        if result.get("skipped_files"):
+            print(f"Not uploaded (not on the dataset allowlist): {result['skipped_files']}")
+        if args.dry_run:
+            print("Dry run complete; nothing uploaded.")
+            return result
+        print(f"Uploaded {len(files)} dataset files: {files}")
+        print(f"Uploaded successfully: {result.get('commit_url')}")
+        return result
 
     if not args.dir.is_dir():
         raise FileNotFoundError(f"Release directory does not exist: {args.dir}")
@@ -192,6 +416,12 @@ def main(argv: list[str] | None = None):
         "README.md",
     ]
     missing = [f for f in required if not (args.dir / f).is_file()]
+    config_path = args.dir / "config.json"
+    if config_path.is_file():
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        for sibling in required_sibling_files(config):
+            if sibling not in missing and not (args.dir / sibling).is_file():
+                missing.append(sibling)
     missing.extend(_verify_safetensors_weights(args.dir))
     if missing:
         raise FileNotFoundError(f"Release dir {args.dir} is missing required HF files: {missing}")
@@ -208,6 +438,19 @@ def main(argv: list[str] | None = None):
         print(f"Model card tags match the checkpoint config: {tags}")
 
     files = release_upload_files(args.dir)
+    upload_entries: list[tuple[str, str]] = [(name, str(args.dir / name)) for name in files]
+    if args.include_gguf is not None:
+        gguf_info = verify_gguf_artifact(args.include_gguf)
+        gguf_name = gguf_info["name"]
+        if gguf_name in files:
+            raise ValueError(f"GGUF filename {gguf_name!r} collides with release file in {args.dir}")
+        files.append(gguf_name)
+        upload_entries.append((gguf_name, str(args.include_gguf.resolve())))
+        print(
+            f"Verified GGUF artifact {gguf_name} "
+            f"(v{gguf_info['version']}, tensors={gguf_info['tensor_count']}, bytes={gguf_info['bytes']})"
+        )
+
     skipped = sorted(p.name for p in args.dir.iterdir() if p.name not in files)
     print(f"Verified HF release folder. Will upload exactly {len(files)} files: {files}")
     if skipped:
@@ -220,7 +463,7 @@ def main(argv: list[str] | None = None):
 
     api = HfApi()
     api.create_repo(repo_id=args.repo_id, repo_type="model", private=args.private, exist_ok=True)
-    operations = [CommitOperationAdd(path_in_repo=name, path_or_fileobj=str(args.dir / name)) for name in files]
+    operations = [CommitOperationAdd(path_in_repo=name, path_or_fileobj=src) for name, src in upload_entries]
     info = api.create_commit(
         repo_id=args.repo_id,
         repo_type="model",
@@ -229,7 +472,3 @@ def main(argv: list[str] | None = None):
     )
     print(f"Uploaded {len(files)} files: {files}")
     print(f"Uploaded successfully: {getattr(info, 'commit_url', info)}")
-
-
-if __name__ == "__main__":
-    main()

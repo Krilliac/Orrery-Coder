@@ -139,6 +139,59 @@ def _load_delta_core(config: Any = None):
         "Orrery-Delta features require delta_core.py alongside modeling_orrery.py or on sys.path."
     )
 
+
+def _load_fused_deltanet(config: Any = None, *, optional: bool = False):
+    """Load `fused_deltanet` lazily without breaking non-deltanet remote-code bundles."""
+    if __package__:
+        try:
+            return importlib.import_module(".fused_deltanet", __package__)
+        except ImportError:
+            pass
+
+    local_file = Path(__file__).with_name("fused_deltanet.py")
+    candidates: list[Path] = []
+    if local_file.is_file():
+        candidates.append(local_file)
+
+    model_path = config if isinstance(config, str) else (getattr(config, "_name_or_path", None) if config is not None else None)
+    if isinstance(model_path, str) and model_path:
+        cfg_file = Path(model_path) / "fused_deltanet.py"
+        if cfg_file.is_file():
+            candidates.append(cfg_file)
+        else:
+            try:
+                from transformers.utils import cached_file
+
+                hub_file = cached_file(model_path, "fused_deltanet.py", _raise_exceptions_for_missing_entries=False)
+                if hub_file is not None and Path(hub_file).is_file():
+                    candidates.append(Path(hub_file))
+            except Exception:
+                pass
+
+    for path in candidates:
+        mod_name = f"{__package__}.fused_deltanet" if __package__ else "_orrery_fused_deltanet"
+        cached_mod = sys.modules.get(mod_name)
+        if cached_mod is not None and getattr(cached_mod, "__file__", None) == str(path):
+            return cached_mod
+        spec = importlib.util.spec_from_file_location(mod_name, path)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = mod
+            spec.loader.exec_module(mod)
+            return mod
+
+    for name in ("orrery.fused_deltanet", "fused_deltanet"):
+        try:
+            return importlib.import_module(name)
+        except ImportError:
+            pass
+
+    if optional:
+        return None
+    raise ImportError(
+        "Orrery fused DeltaNet requires fused_deltanet.py alongside modeling_orrery.py or on sys.path."
+    )
+
 try:
     from transformers.cache_utils import Cache
 except Exception:  # pragma: no cover
@@ -552,6 +605,21 @@ class KVShortConv(nn.Module):
         return k_out, v_out, (k_tail, v_tail)
 
 
+DELTANET_BACKENDS = ("auto", "orrery_fused", "fla", "eager")
+
+
+def set_deltanet_backend(model: nn.Module, name: str) -> int:
+    """Select the chunkwise GatedDeltaNet backend on every ``GatedDeltaNetAttention`` under ``model``."""
+    if name not in DELTANET_BACKENDS:
+        raise ValueError(f"Unknown deltanet backend {name!r}; expected one of {DELTANET_BACKENDS}")
+    count = 0
+    for module in model.modules():
+        if isinstance(module, GatedDeltaNetAttention):
+            module.deltanet_backend = name
+            count += 1
+    return count
+
+
 class GatedDeltaNetAttention(nn.Module):
     """Exact Gated DeltaNet with chunkwise WY parallel training & O(1) recurrent decode.
 
@@ -569,6 +637,8 @@ class GatedDeltaNetAttention(nn.Module):
         S_next = gamma_{C-1} S_init + (diag(gamma_{C-1} / gamma) K)^T U
     """
 
+    deltanet_backend: str = "auto"  # runtime-only, see set_deltanet_backend
+
     def __init__(self, config: OrreryConfig):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -576,6 +646,7 @@ class GatedDeltaNetAttention(nn.Module):
         self.head_dim = config.deltanet_head_dim
         self.inner_dim = self.num_heads * self.head_dim
         self.chunk_size = config.deltanet_chunk_size
+        self._config_name_or_path = getattr(config, "_name_or_path", None)
         # Default to legacy 'logsigmoid' only if an older config omits the attribute; new configs default to 'mamba2'.
         self.decay_mode = str(getattr(config, "deltanet_decay_mode", "logsigmoid"))
 
@@ -790,17 +861,44 @@ class GatedDeltaNetAttention(nn.Module):
         q, k, v = qkv.chunk(3, dim=-1)
 
         prev_state = cache.delta_state.get(slot_idx) if cache is not None else None
+        deltanet_backend = getattr(self, "deltanet_backend", "auto")
+        if deltanet_backend not in DELTANET_BACKENDS:
+            raise ValueError(
+                f"Unknown deltanet backend {deltanet_backend!r}; expected one of {DELTANET_BACKENDS}"
+            )
+
+        is_cuda = hidden_states.device.type == "cuda"
+        can_orrery_fused = (
+            is_cuda
+            and not force_recurrent
+            and seq_len > 1
+            and self.chunk_size in (16, 32, 64)
+            and self.head_dim in (16, 32, 64, 128)
+        )
+        fd_mod = None
+        use_orrery_fused = False
+        if deltanet_backend == "orrery_fused" and can_orrery_fused:
+            fd_mod = _load_fused_deltanet(getattr(self, "_config_name_or_path", None), optional=False)
+            use_orrery_fused = True
+        elif deltanet_backend == "auto" and can_orrery_fused:
+            fd_mod = _load_fused_deltanet(getattr(self, "_config_name_or_path", None), optional=True)
+            if fd_mod is not None and fd_mod.fused_deltanet_available(hidden_states.device):
+                use_orrery_fused = True
+
         use_fla_chunk = (
-            _FLA_CHUNK_GDN is not None
-            and hidden_states.device.type == "cuda"
+            not use_orrery_fused
+            and deltanet_backend in ("auto", "fla")
+            and _FLA_CHUNK_GDN is not None
+            and is_cuda
             and not force_recurrent
             and seq_len > 1
             and self.chunk_size in (16, 32, 64)
             and self.head_dim >= 16
         )
         use_fla_recurrent = (
-            _FLA_RECURRENT_GDN is not None
-            and hidden_states.device.type == "cuda"
+            deltanet_backend != "eager"
+            and _FLA_RECURRENT_GDN is not None
+            and is_cuda
             and not force_recurrent
             and seq_len == 1
             and self.head_dim >= 16
@@ -887,15 +985,16 @@ class GatedDeltaNetAttention(nn.Module):
         v = v.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
 
         # L2-normalize Q and K per head for eigenvalue stability of (I - beta k k^T)
-        q = F.normalize(q.float(), p=2, dim=-1, eps=1e-6).to(hidden_states.dtype)
-        k = F.normalize(k.float(), p=2, dim=-1, eps=1e-6).to(hidden_states.dtype)
+        norm_dtype = v.dtype if use_orrery_fused else hidden_states.dtype
+        q = F.normalize(q.float(), p=2, dim=-1, eps=1e-6).to(norm_dtype)
+        k = F.normalize(k.float(), p=2, dim=-1, eps=1e-6).to(norm_dtype)
 
         alpha_raw = self.alpha_proj(hidden_states).float()
         if self.decay_mode == "mamba2":
             log_alpha = (-self.A_log.float().exp() * F.softplus(alpha_raw + self.dt_bias.float())).transpose(1, 2)
         else:
             log_alpha = F.logsigmoid(alpha_raw).transpose(1, 2)  # [B, H, T]
-        beta = torch.sigmoid(self.beta_proj(hidden_states)).transpose(1, 2)  # [B, H, T]
+        beta = torch.sigmoid(self.beta_proj(hidden_states).float()).transpose(1, 2)  # [B, H, T]
         if attention_mask is not None:
             m_bh = attention_mask.unsqueeze(1).to(dtype=log_alpha.dtype)  # [B, 1, T]
             log_alpha = log_alpha * m_bh  # exp(0) = 1.0 on pad
@@ -903,6 +1002,17 @@ class GatedDeltaNetAttention(nn.Module):
 
         if force_recurrent or seq_len == 1:
             o, new_state = self._step_recurrent(q, k, v, torch.exp(log_alpha), beta, prev_state)
+        elif use_orrery_fused:
+            o, new_state = fd_mod.fused_chunkwise_gated_deltanet(
+                q,
+                k,
+                v,
+                log_alpha,
+                beta,
+                initial_state=prev_state,
+                chunk_size=self.chunk_size,
+                output_final_state=use_cache,
+            )
         else:
             o, new_state = self._chunkwise_parallel(q, k, v, log_alpha, beta, prev_state)
 
@@ -1474,19 +1584,38 @@ class OrreryPreTrainedModel(PreTrainedModel):
                 }
                 kwargs["state_dict"] = clean_sd
         res = super().save_pretrained(save_directory, *args, **kwargs)
-        if has_any_delta_pillar(self.config) or has_any_v3_pillar(self.config):
+        has_deltanet = "deltanet" in (
+            list(getattr(self.config, "prelude_layer_types", []) or [])
+            + list(getattr(self.config, "trunk_layer_types", []) or [])
+            + list(getattr(self.config, "coda_layer_types", []) or [])
+        )
+        if has_deltanet or has_any_delta_pillar(self.config) or has_any_v3_pillar(self.config):
             out_dir = Path(save_directory)
             if out_dir.is_dir():
                 src_dir = Path(__file__).resolve().parent
-                dc_mod = _load_delta_core(self.config)
                 file_map = {
                     "configuration_orrery.py": src_dir / "configuration_orrery.py",
                     "modeling_orrery.py": Path(__file__).resolve(),
-                    "delta_core.py": Path(getattr(dc_mod, "__file__", src_dir / "delta_core.py")).resolve(),
                 }
+                if has_any_delta_pillar(self.config) or has_any_v3_pillar(self.config):
+                    dc_mod = _load_delta_core(self.config)
+                    file_map["delta_core.py"] = Path(getattr(dc_mod, "__file__", src_dir / "delta_core.py")).resolve()
                 if has_any_v3_pillar(self.config):
                     v3_mod = _load_v3_core(self.config)
                     file_map["v3_core.py"] = Path(getattr(v3_mod, "__file__", src_dir / "v3_core.py")).resolve()
+                fd_mod = _load_fused_deltanet(self.config, optional=True)
+                fd_path = (
+                    Path(getattr(fd_mod, "__file__", src_dir / "fused_deltanet.py")).resolve()
+                    if fd_mod is not None
+                    else (src_dir / "fused_deltanet.py")
+                )
+                if fd_path.is_file():
+                    file_map["fused_deltanet.py"] = fd_path
+                    fd_hip_path = fd_path.with_name("fused_deltanet_hip.py")
+                else:
+                    fd_hip_path = src_dir / "fused_deltanet_hip.py"
+                if fd_hip_path.is_file():
+                    file_map["fused_deltanet_hip.py"] = fd_hip_path
                 for fname, src_f in file_map.items():
                     dst_f = out_dir / fname
                     if src_f.is_file() and (not dst_f.exists() or src_f.resolve() != dst_f.resolve()):
