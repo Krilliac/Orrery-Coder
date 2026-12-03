@@ -20,6 +20,23 @@ The F16 GGUF loaded and generated four tokens in the pinned CPU runtime. Live So
 
 [Private GitHub release](https://github.com/Krilliac/Orrery-Coder/releases/tag/dense-1b-round11)
 
+## Download a model
+
+Use Python 3.12 or newer and a GitHub CLI login with read access to the private repository. From the checkout, run one of the following commands. The helper downloads the parts needed for that choice, verifies their SHA256 digests, and restores the original files under `restored`.
+
+```powershell
+# Ready-to-run Windows kit
+python releases/dense-1b-round11/fetch.py --set final-kit --out restored
+
+# Standalone F16 GGUF
+python releases/dense-1b-round11/fetch.py --set final-gguf --out restored
+
+# Native checkpoint and training configuration
+python releases/dense-1b-round11/fetch.py --set selected-native --out restored
+```
+
+Use `--list` to see all available checkpoints and experiments. Use `--all --out restored` to recover the whole archive, including the original 538M base from its earlier private release. Each operation reuses verified downloads in `orrery-download-cache`. Add `--verify-only` to reconstruct and check each file without keeping the restored model. The [artifact manifest](artifacts.json) records the original paths, byte lengths, and SHA256 digests.
+
 ## Repository layout
 
 The canonical model implementation is in [orrery](../../orrery/). The experiment directories at the repository root preserve the workspace layout used by rounds four through eleven. The [round-eleven training report](../../orrery-round11/RESULTS.md), [checkpoint selection](../../orrery-round11/FINAL-SELECTION.json) and [fresh evaluation](../../orrery-round11/final-evaluation/RESULT.json) document the selected artifact. Historical desktop and AG variants are preserved under the repository's existing `sources/*` branches.

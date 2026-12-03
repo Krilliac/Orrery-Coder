@@ -82,6 +82,11 @@
       "sha256": "02a7d89d2d9aa2f30c88c021825c4a966c86c988d5c9e47382f925e4c5ca2164"
     },
     {
+      "path": "source_pack/extra-checks/run_checks.py",
+      "bytes": 8982,
+      "sha256": "b72d32701d11b43be26cab5c2c0f44db8f63cba658cd4ab4cec7a56a0d122000"
+    },
+    {
       "path": "compute-lab05/REPORT.md",
       "bytes": 7593,
       "sha256": "3dba3de19c29665a716282ca7097397d70910ec7caa54e3fbd8fc8647fb21bbd"
@@ -2174,6 +2179,66 @@
       "path": "repair-round06/VERIFIED_TIMING.json",
       "bytes": 2341,
       "sha256": "3ae2b9968b141e85f05578b0927571fe43cead44df2f57dfad69b8bdfee04fd7"
+    },
+    {
+      "path": "repair-round06/base-release/configuration_orrery.py",
+      "bytes": 11466,
+      "sha256": "bb98cb1ec44c9c2eec445598304d46b7d76c4d622c146bc4fa0b1a021f634d05"
+    },
+    {
+      "path": "repair-round06/base-release/final_receipt.py",
+      "bytes": 2613,
+      "sha256": "d9b770f6104cf6fd732ff10b558ea1b1e2c4e48498b88799b894c46a093d67b4"
+    },
+    {
+      "path": "repair-round06/base-release/LICENSE",
+      "bytes": 1102,
+      "sha256": "b93b69e6c772fa1fa6d1e23562dd76b39b46664890bfdbaefedf57f5e5f7be38"
+    },
+    {
+      "path": "repair-round06/base-release/manifest.json",
+      "bytes": 5025,
+      "sha256": "e377d3a1f77d3f117aada66c95731de9064d7943a86f140d03e79fd8155003aa"
+    },
+    {
+      "path": "repair-round06/base-release/modeling_orrery.py",
+      "bytes": 91636,
+      "sha256": "7effddcb6c992872edff239748eceaf114da2e79cee6eaf801355d3055fe2cc0"
+    },
+    {
+      "path": "repair-round06/base-release/README.md",
+      "bytes": 1839,
+      "sha256": "a98d2a05f232296c49f490b07a7cb03189ad59308be8557ac15a1464e791560f"
+    },
+    {
+      "path": "repair-round06/base-release/RELEASE_STATUS.md",
+      "bytes": 1951,
+      "sha256": "b574b5b5219e9e8e67c5ce8cd9ac1304d792dd3ed832f300b268b5bb450d81b8"
+    },
+    {
+      "path": "repair-round06/base-release/restore_model.py",
+      "bytes": 3345,
+      "sha256": "eb65e910bbb5d47045eb9933642fd997755a4368157a7bc4e16fc7db5730f28b"
+    },
+    {
+      "path": "repair-round06/base-release/stage_bundle.py",
+      "bytes": 2643,
+      "sha256": "57b4d2a3a8d0bbf166fd9b9519b103ddaf7b61a774ecd22d107feead70ea3a8d"
+    },
+    {
+      "path": "repair-round06/base-release/stage_v2.py",
+      "bytes": 3016,
+      "sha256": "9ff822ad8016f42dfd011e69ae247e37211c33b1d254cb172760578ef90763bc"
+    },
+    {
+      "path": "repair-round06/base-release/upload_v2.py",
+      "bytes": 4778,
+      "sha256": "2c8a8295082101956b427cc6145f63de80835b0e4a93e3cfd16d8419f632aa42"
+    },
+    {
+      "path": "repair-round06/base-release/verify_remote_assets.py",
+      "bytes": 1991,
+      "sha256": "3addcd6e694a7bcb798cd45d02a240fe8ff4cca85e9b5e14116b44763932d75b"
     },
     {
       "path": "repair-round06/data/audit.json",
@@ -15509,13 +15574,13 @@
   ],
   "category_counts": {
     "reconciliation copies already represented by source branches": 11,
-    "source and evidence": 3081,
+    "source and evidence": 3094,
     "generated checkout/runtime or existing source ref": 3108,
     "binary or execution log": 518,
-    "local source verification runtime": 6,
+    "local source verification runtime": 5,
     "private assertions or original provider corpus": 26,
     "non-UTF8 diagnostic": 1,
-    "existing dense-538m-round04-base release": 52,
+    "existing dense-538m-round04-base release": 40,
     "machine run state": 26,
     "machine or identity state": 5,
     "temporary state": 1
