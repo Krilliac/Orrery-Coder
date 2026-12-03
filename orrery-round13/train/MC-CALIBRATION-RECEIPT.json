@@ -1,0 +1,14 @@
+{
+  "schema": "orrery-r13-mc-calibration-v1",
+  "mc_train_count": 221,
+  "mc_train_pos": 78,
+  "mc_train_neg": 143,
+  "mc_val_count": 56,
+  "val_pos_mean": 0.1202,
+  "val_neg_mean": 0.0667,
+  "k1_mbpp_dev_pass": 0,
+  "k4_calibrated_mbpp_dev_pass": 0,
+  "k4_early_exits": 0,
+  "calibrated_mc_min_margin": 0.1,
+  "calibrated_mc_uncertainty_threshold": 0.65
+}

@@ -1,0 +1,15 @@
+{
+  "schema": "orrery-r13-fidelity-v1",
+  "gguf_path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round13\\runtime\\orrery-1b-r13-f16.gguf",
+  "gguf_sha256": "67550fdcb19aeb0b349626b9c77def476781ec1cc0f747948fd73d061266a3d8",
+  "file_size_bytes": 2020995488,
+  "logit_softcap": 30.0,
+  "header_verified": {
+    "general.architecture": "qwen3",
+    "qwen3.block_count": 20,
+    "orrery.required_final_logit_softcap": 30.0,
+    "tensor_count": 222
+  },
+  "fp32_vs_f16_last_logit_max_diff": 0.02223,
+  "fp32_vs_f16_top1_matches": "4/4"
+}

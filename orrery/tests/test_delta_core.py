@@ -23,6 +23,7 @@ from orrery.delta_core import (  # noqa: E402
     DeltaOutputHead,
     MentalCompilerHead,
     ProductKeyMicroMemory,
+    _score_candidate_sequence,
     upgrade_checkpoint_to_orrery_delta,
     upgrade_model_to_orrery_delta,
 )
@@ -455,10 +456,10 @@ def test_mental_compiler_internal_lookahead_and_trust_remote_code_subprocess(tmp
     with torch.no_grad():
         ref_logits = upgraded(input_ids=prompt).logits
         best_seq, details = upgraded.generate_with_mental_compiler(
-            prompt, k=4, max_new_tokens=8, eos_token_id=None, pad_token_id=0, return_details=True
+            prompt, k=4, max_new_tokens=8, min_margin=0.0, eos_token_id=None, pad_token_id=0, return_details=True
         )
         best_seq_2 = upgraded.generate_with_mental_compiler(
-            prompt, k=4, max_new_tokens=8, eos_token_id=None, pad_token_id=0, return_details=False
+            prompt, k=4, max_new_tokens=8, min_margin=0.0, eos_token_id=None, pad_token_id=0, return_details=False
         )
     assert best_seq.shape == (1, 13)
     assert torch.equal(best_seq, best_seq_2)
@@ -542,4 +543,142 @@ def test_orrery_adaptive_only_ablation_arm_trains_cleanly():
     # return_pure_ce must equal ce_loss exactly
     out_pure = m(input_ids=ids, labels=ids, return_pure_ce=True)
     assert torch.allclose(out_pure.loss, out_pure.ce_loss, atol=1e-6)
+
+
+def test_delta_v2_repeat_suppression_off_by_default_and_non_negative_scale_clamp():
+    torch.manual_seed(101)
+    head_off = DeltaOutputHead(hidden_size=32, delta_rank=8, suppress_context_repeats=False)
+    head_on = DeltaOutputHead(hidden_size=32, delta_rank=8, suppress_context_repeats=True)
+    head_on.load_state_dict(head_off.state_dict())
+
+    lm_w = torch.randn(64, 32)
+    h = torch.randn(1, 5, 32)
+    ids = torch.tensor([[10, 11, 10, 12, 10]])  # token 10 repeated 3x; token 11 once
+
+    # Negative learned scales must clamp cleanly to 0 (no sign flip)
+    with torch.no_grad():
+        head_off.mutation_gate.weight.zero_()
+        head_off.mutation_gate.bias.fill_(4.0)
+        head_off.copy_logit_scale.fill_(-2.5)
+        head_off.copy_suppress_scale.fill_(-3.5)
+    h_norm, k_all, ids_all, kv_mask, _ = head_off.prepare_copy_context(h, ids)
+    q_abs = torch.arange(5)
+    logits_neg, _, _, _, _, _ = head_off.forward_logits(
+        h, h_norm, lm_w, q_abs_positions=q_abs, k_all=k_all, ids_all=ids_all, kv_mask=kv_mask
+    )
+    assert torch.allclose(logits_neg, F.linear(h, lm_w), atol=1e-6)
+
+    # At exact 0.0 initialization, torch.where(p >= 0.0, p, 0) preserves non-zero finite step-0 gradients
+    head_grad = DeltaOutputHead(hidden_size=32, delta_rank=8)
+    with torch.no_grad():
+        head_grad.mutation_gate.weight.zero_()
+        head_grad.mutation_gate.bias.fill_(0.0)  # alpha=0.5 (copy active), wait make bias=2.0 so suppr_gate > 0 too
+        head_grad.mutation_gate.bias.fill_(2.0)  # 1-alpha > 0 AND suppr_gate > 0
+    hg_norm, kg_all, idsg_all, kvg_mask, _ = head_grad.prepare_copy_context(h, ids)
+    logits_g, _, _, _, _, _ = head_grad.forward_logits(
+        h, hg_norm, lm_w, q_abs_positions=q_abs, k_all=kg_all, ids_all=idsg_all, kv_mask=kvg_mask
+    )
+    loss_g = (logits_g[:, -1, 10] - logits_g[:, -1, 11]).sum()
+    loss_g.backward()
+    assert head_grad.copy_logit_scale.grad is not None and torch.isfinite(head_grad.copy_logit_scale.grad).all()
+    assert head_grad.copy_suppress_scale.grad is not None and torch.isfinite(head_grad.copy_suppress_scale.grad).all()
+    assert head_grad.copy_logit_scale.grad.abs().item() > 0.0
+    assert head_grad.copy_suppress_scale.grad.abs().item() > 0.0
+
+    # Isolate repeat_boost from copy_vocab by putting pointer mass only on token 11 (idx 1)
+    for hd in (head_off, head_on):
+        with torch.no_grad():
+            hd.mutation_gate.weight.zero_()
+            hd.mutation_gate.bias.fill_(4.0)  # suppr_gate ~ 0.964
+            hd.copy_logit_scale.fill_(0.0)
+            hd.copy_suppress_scale.fill_(5.0)
+            hd.q_copy.weight.zero_()
+            hd.k_copy.weight.zero_()
+
+    # Craft k_all so only position 1 (token 11) gets large dot product with positive q_norm
+    h_custom = torch.ones(1, 5, 32)
+    h_n, k_c, ids_c, mask_c, _ = head_off.prepare_copy_context(h_custom, ids)
+    with torch.no_grad():
+        k_c.zero_()
+        k_c[:, 1, :] = 100.0
+        q_val = torch.ones(1, 5, 8)
+        head_off.q_copy.weight.fill_(1.0)
+        head_on.q_copy.weight.fill_(1.0)
+    _ = q_val
+    logits_off, _, _, _, cv_off, _ = head_off.forward_logits(
+        h_custom, h_n, lm_w, q_abs_positions=q_abs, k_all=k_c, ids_all=ids_c, kv_mask=mask_c
+    )
+    logits_on, _, _, _, cv_on, _ = head_on.forward_logits(
+        h_custom, h_n, lm_w, q_abs_positions=q_abs, k_all=k_c, ids_all=ids_c, kv_mask=mask_c
+    )
+    assert cv_off[0, -1, 10].item() < 1e-6 and cv_on[0, -1, 10].item() < 1e-6
+    base_l = F.linear(h_custom, lm_w)
+    # Token 10 is repeated 3x in context: untouched when suppress_context_repeats=False, suppressed when True
+    assert torch.allclose(logits_off[0, -1, 10], base_l[0, -1, 10], atol=1e-6)
+    assert logits_on[0, -1, 10].item() < base_l[0, -1, 10].item() - 0.1
+
+
+def test_delta_v2_step0_parity_and_mc_lookahead_controls():
+    torch.manual_seed(111)
+    base = OrreryForCausalLM(make_base_cfg()).eval()
+    upgraded = upgrade_model_to_orrery_delta(
+        base,
+        adaptive_loop_range=(1, 4),
+        adaptive_max_passes=2,
+        adaptive_msg_rank=16,
+        delta_rank=16,
+        pkm_subkeys=16,
+        pkm_top_k=4,
+        pkm_dim=32,
+        pkm_device="cpu",
+        mental_compiler_hidden_dim=32,
+    ).eval()
+    assert upgraded.config.delta_suppress_context_repeats is False
+    assert upgraded.config.mc_min_margin == pytest.approx(0.03)
+    assert upgraded.config.mc_uncertainty_threshold == pytest.approx(1.01)
+
+    prompt = torch.tensor([[1, 9, 14, 21, 5]])
+    with torch.no_grad():
+        diff = (base(input_ids=prompt).logits - upgraded(input_ids=prompt).logits).abs().max().item()
+    assert diff == pytest.approx(0.0, abs=1e-6)
+
+    randomize_delta_weights(upgraded, seed=112)
+    upgraded.eval()
+    with torch.no_grad():
+        seq_1, det_default = upgraded.generate_with_mental_compiler(
+            prompt, k=4, max_new_tokens=6, eos_token_id=None, pad_token_id=0, return_details=True
+        )
+        seq_2, det_default_2 = upgraded.generate_with_mental_compiler(
+            prompt, k=4, max_new_tokens=6, eos_token_id=None, pad_token_id=0, return_details=True
+        )
+        assert torch.equal(seq_1, seq_2)
+        assert det_default["early_exit"] is False
+        assert len(det_default["candidates"]) == 4
+        assert all(c["mut_bonus"] == pytest.approx(0.0) for c in det_default["candidates"])
+        c0 = det_default["candidates"][0]
+        assert c0["mc_score"] == pytest.approx(0.4 * c0["mc_mean"] + 0.6 * c0["mc_tail"], abs=1e-6)
+
+        # include_mutation_bonus=True re-enables mut_bonus when alpha > 0.5
+        upgraded.delta_head.mutation_gate.bias.fill_(3.0)
+        scored_mut = _score_candidate_sequence(
+            upgraded, seq_1, prompt.shape[1], pad_token_id=0, eos_token_id=None, include_mutation_bonus=True
+        )
+        assert scored_mut["mut_bonus"] > 0.0
+
+        # Large min_margin protects greedy Candidate 0 even when alternatives vary
+        _, det_margin = upgraded.generate_with_mental_compiler(
+            prompt, k=4, max_new_tokens=6, min_margin=0.99, eos_token_id=None, pad_token_id=0, return_details=True
+        )
+        assert det_margin["selected_index"] == 0
+
+        # Early exit skips sampling when Candidate 0 mc_score >= uncertainty_threshold
+        seq_early, det_early = upgraded.generate_with_mental_compiler(
+            prompt, k=4, max_new_tokens=6, uncertainty_threshold=0.0, eos_token_id=None, pad_token_id=0, return_details=True
+        )
+        assert det_early["early_exit"] is True
+        assert det_early["selected_index"] == 0
+        assert len(det_early["candidates"]) == 1
+        assert det_early == det_early and det_default_2["selected_index"] == det_default["selected_index"]
+        assert seq_early.shape == (1, prompt.shape[1] + 6)
+
 

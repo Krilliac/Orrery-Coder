@@ -1,0 +1,227 @@
+{
+  "identity": {
+    "model": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round13\\checkpoints\\orrery-v3-1b",
+    "mode": "v3",
+    "lookahead_k": 4,
+    "model_sha256": "b9bde600cde3a64b1e047a91d0278b087a54f9af99155ae102ac0d47413178ae",
+    "config_sha256": "075807472fd98bcb4b23f94314197698f5b0cacd0fbf14b78b30aeaafdc6fb8b",
+    "parameters": 1072372367,
+    "logit_softcap": 30.0,
+    "mc_min_margin": 0.1,
+    "mc_uncertainty_threshold": 0.65,
+    "critic_min_margin": 0.05,
+    "critic_uncertainty_threshold": 0.45,
+    "critic_fault_ceiling": 0.55,
+    "host_filled_queries": false,
+    "constrained_generation": false
+  },
+  "r11_r12_source": "fresh_executed",
+  "r11_historical": {
+    "grounded_facts": 14,
+    "fact_cases": 14,
+    "researched_abstentions": 4,
+    "absent_cases": 4,
+    "direct_correct": 2,
+    "direct_cases": 2,
+    "frozen_repairs": 1,
+    "frozen_cases": 4,
+    "working_preserved": 2,
+    "working_completed": 2,
+    "working_cases": 4,
+    "harder_repairs": 2,
+    "harder_cases": 8
+  },
+  "r11_fresh": {
+    "complete": true,
+    "model_identity": {
+      "model": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round13\\checkpoints\\orrery-v3-1b",
+      "mode": "v3",
+      "lookahead_k": 4,
+      "model_sha256": "b9bde600cde3a64b1e047a91d0278b087a54f9af99155ae102ac0d47413178ae",
+      "config_sha256": "075807472fd98bcb4b23f94314197698f5b0cacd0fbf14b78b30aeaafdc6fb8b",
+      "parameters": 1072372367,
+      "logit_softcap": 30.0,
+      "mc_min_margin": 0.1,
+      "mc_uncertainty_threshold": 0.65,
+      "critic_min_margin": 0.05,
+      "critic_uncertainty_threshold": 0.45,
+      "critic_fault_ceiling": 0.55,
+      "host_filled_queries": false,
+      "constrained_generation": false
+    },
+    "fresh_qa": {
+      "cases": 20,
+      "positive_cases": 14,
+      "grounded_correct": 12,
+      "answer_correct": 17,
+      "model_docs_calls": 18,
+      "researched_abstentions": 4,
+      "absent_cases": 4,
+      "absent_false_answers": 0,
+      "direct_without_lookup": 1,
+      "direct_cases": 2
+    },
+    "fresh_coding": {
+      "repairs": 4,
+      "functional_repairs": 0,
+      "working_cases": 4,
+      "working_preserved": 4,
+      "working_completed": 4
+    },
+    "seconds": 68.28199999999197,
+    "evaluation_freeze_sha256": "607dd05a4becc6be088c67290a66db2ce6b13a77603f45375ff4efa61c91cfee",
+    "question_receipt_sha256": "275884c9810705bf6df2680f285e6f591759a7bb1852989e4e9f3fb58b7bbb18",
+    "coding_receipt_sha256": "fe2e240203fa4099ff426ef96955795cf4d6bd08f95c12210775a648bae1ad1f",
+    "training_performed": false,
+    "strict_schema": true,
+    "host_filled_queries": false,
+    "constrained_generation": false,
+    "harness_answer_fallback": false
+  },
+  "r11_confirmation": {
+    "complete": true,
+    "model_identity": {
+      "model": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round13\\checkpoints\\orrery-v3-1b",
+      "mode": "v3",
+      "lookahead_k": 4,
+      "model_sha256": "b9bde600cde3a64b1e047a91d0278b087a54f9af99155ae102ac0d47413178ae",
+      "config_sha256": "075807472fd98bcb4b23f94314197698f5b0cacd0fbf14b78b30aeaafdc6fb8b",
+      "parameters": 1072372367,
+      "logit_softcap": 30.0,
+      "mc_min_margin": 0.1,
+      "mc_uncertainty_threshold": 0.65,
+      "critic_min_margin": 0.05,
+      "critic_uncertainty_threshold": 0.45,
+      "critic_fault_ceiling": 0.55,
+      "host_filled_queries": false,
+      "constrained_generation": false
+    },
+    "fresh_qa": {
+      "cases": 8,
+      "positive_cases": 6,
+      "grounded_correct": 6,
+      "answer_correct": 6,
+      "model_docs_calls": 6,
+      "researched_abstentions": 0,
+      "absent_cases": 2,
+      "absent_false_answers": 0,
+      "direct_without_lookup": 0,
+      "direct_cases": 0
+    },
+    "fresh_coding": {
+      "repairs": 2,
+      "functional_repairs": 0,
+      "working_cases": 2,
+      "working_preserved": 2,
+      "working_completed": 2
+    },
+    "seconds": 33.25,
+    "evaluation_freeze_sha256": "aa8692a266c968873236eb1c97bfa1f7d196b67305f8a0f3c81eaf108c1c21c8",
+    "question_receipt_sha256": "df85b44d9e87a18b38eeae0ea3cf32e2e79f9d3ce03b44e114b0bb6e902dec02",
+    "coding_receipt_sha256": "e97e88dca86e116f6c2eb95235aeeb94d63eca4e86bd1be36f72266bb2ea7f9d",
+    "training_performed": false,
+    "strict_schema": true,
+    "host_filled_queries": false,
+    "constrained_generation": false,
+    "harness_answer_fallback": false
+  },
+  "r12_fresh": {
+    "complete": true,
+    "model_identity": {
+      "model": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round13\\checkpoints\\orrery-v3-1b",
+      "mode": "v3",
+      "lookahead_k": 4,
+      "model_sha256": "b9bde600cde3a64b1e047a91d0278b087a54f9af99155ae102ac0d47413178ae",
+      "config_sha256": "075807472fd98bcb4b23f94314197698f5b0cacd0fbf14b78b30aeaafdc6fb8b",
+      "parameters": 1072372367,
+      "logit_softcap": 30.0,
+      "mc_min_margin": 0.1,
+      "mc_uncertainty_threshold": 0.65,
+      "critic_min_margin": 0.05,
+      "critic_uncertainty_threshold": 0.45,
+      "critic_fault_ceiling": 0.55,
+      "host_filled_queries": false,
+      "constrained_generation": false
+    },
+    "fresh_qa": {
+      "cases": 20,
+      "positive_cases": 14,
+      "grounded_correct": 6,
+      "answer_correct": 11,
+      "model_docs_calls": 16,
+      "researched_abstentions": 4,
+      "absent_cases": 4,
+      "absent_false_answers": 0,
+      "direct_without_lookup": 1,
+      "direct_cases": 2
+    },
+    "fresh_coding": {
+      "repairs": 8,
+      "functional_repairs": 0,
+      "working_cases": 4,
+      "working_preserved": 4,
+      "working_completed": 4
+    },
+    "fresh_multiturn": {
+      "cases": 8,
+      "functional_repairs": 0,
+      "strict_workflow_repairs": 0,
+      "read_before_edit": 0,
+      "failed_test_observed": 0,
+      "edit_applied": 0,
+      "tested_after_edit_passed": 0,
+      "final_completed": 0,
+      "immutable_preserved": 8,
+      "total_turns": 48
+    },
+    "fresh_synthesis": {
+      "cases": 16,
+      "passed": 0,
+      "pass_at_1": 0.0,
+      "json_envelope_leaks": 0
+    },
+    "seconds": 557.8439999999973,
+    "evaluation_freeze_sha256": "9b937f5a38e988dbdea3e1b8e47012f291210d1f9ff200dedb76fb89c4cde47b",
+    "question_receipt_sha256": "3f2189d95095a13b5ee787c210ef4db196906c02a709a52dee354c7a89e0439a",
+    "coding_receipt_sha256": "0877cffcca1e5b60f178b6a2d19e182be07bad56588912fa002cd5f7fffd3a78",
+    "multiturn_receipt_sha256": "a2c3c643627ac3661ea27568a90c393f7e912c7f8dc292acadfa0a91cdb32fcb",
+    "synthesis_receipt_sha256": "1c758ac94a38add11e007880e31df00dda9259ba4910f547427f519e4bef44f2",
+    "training_performed": false,
+    "strict_schema": true,
+    "host_filled_queries": false,
+    "constrained_generation": false,
+    "harness_answer_fallback": false
+  },
+  "audits": {
+    "r11_fresh": {
+      "returncode": 0,
+      "passed": true,
+      "tail": "rect\": 17, \"model_docs_calls\": 18, \"researched_abstentions\": 4, \"absent_false_answers\": 0, \"direct_without_lookup\": 1}, \"coding\": {\"functional_repairs\": 0, \"working_preserved\": 4, \"working_completed\": 4}, \"evaluation_freeze_sha256\": \"607dd05a4becc6be088c67290a66db2ce6b13a77603f45375ff4efa61c91cfee\"}"
+    },
+    "r11_confirmation": {
+      "returncode": 0,
+      "passed": true,
+      "tail": "orrect\": 6, \"model_docs_calls\": 6, \"researched_abstentions\": 0, \"absent_false_answers\": 0, \"direct_without_lookup\": 0}, \"coding\": {\"functional_repairs\": 0, \"working_preserved\": 2, \"working_completed\": 2}, \"evaluation_freeze_sha256\": \"aa8692a266c968873236eb1c97bfa1f7d196b67305f8a0f3c81eaf108c1c21c8\"}"
+    },
+    "r12_fresh": {
+      "returncode": 0,
+      "passed": true,
+      "tail": ", \"edit_applied\": 0, \"tested_after_edit_passed\": 0, \"final_completed\": 0, \"immutable_preserved\": 8, \"total_turns\": 48}, \"synthesis\": {\"cases\": 16, \"passed\": 0, \"json_envelope_leaks\": 0, \"pass_at_1\": 0.0}, \"evaluation_freeze_sha256\": \"9b937f5a38e988dbdea3e1b8e47012f291210d1f9ff200dedb76fb89c4cde47b\"}"
+    }
+  },
+  "f03_mbpp_24": {
+    "total": 24,
+    "passed": 0,
+    "leaks": 0
+  },
+  "f03_humaneval_64": {
+    "total": 64,
+    "passed": 6,
+    "leaks": 0
+  },
+  "f03_workspace_10": {
+    "total": 10,
+    "passed": 0
+  },
+  "elapsed_seconds": 2050.76
+}

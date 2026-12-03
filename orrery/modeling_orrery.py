@@ -30,10 +30,63 @@ _USE_CACHE_FIELD = "cache" in getattr(BaseModelOutputWithPast, "__dataclass_fiel
 from .configuration_orrery import (
     OrreryConfig,
     has_any_delta_pillar,
+    has_any_v3_pillar,
     normalize_attn_output_gate,
     normalize_delta_config,
+    normalize_v3_config,
     validate_kv_short_conv,
 )
+
+
+def _load_v3_core(config: Any = None):
+    """Load `v3_core` lazily without breaking non-v3 remote-code bundles."""
+    if __package__:
+        try:
+            return importlib.import_module(".v3_core", __package__)
+        except ImportError:
+            pass
+
+    local_file = Path(__file__).with_name("v3_core.py")
+    candidates: list[Path] = []
+    if local_file.is_file():
+        candidates.append(local_file)
+
+    model_path = getattr(config, "_name_or_path", None) if config is not None else None
+    if isinstance(model_path, str) and model_path:
+        cfg_file = Path(model_path) / "v3_core.py"
+        if cfg_file.is_file():
+            candidates.append(cfg_file)
+        else:
+            try:
+                from transformers.utils import cached_file
+
+                hub_file = cached_file(model_path, "v3_core.py", _raise_exceptions_for_missing_entries=False)
+                if hub_file is not None and Path(hub_file).is_file():
+                    candidates.append(Path(hub_file))
+            except Exception:
+                pass
+
+    for path in candidates:
+        mod_name = f"{__package__}.v3_core" if __package__ else "_orrery_v3_core"
+        cached_mod = sys.modules.get(mod_name)
+        if cached_mod is not None and getattr(cached_mod, "__file__", None) == str(path):
+            return cached_mod
+        spec = importlib.util.spec_from_file_location(mod_name, path)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = mod
+            spec.loader.exec_module(mod)
+            return mod
+
+    for name in ("orrery.v3_core", "v3_core"):
+        try:
+            return importlib.import_module(name)
+        except ImportError:
+            pass
+
+    raise ImportError(
+        "Orrery-v3 features require v3_core.py alongside modeling_orrery.py or on sys.path."
+    )
 
 
 def _load_delta_core(config: Any = None):
@@ -237,6 +290,7 @@ class OrreryCache(Cache):
         self.delta_copy_keys: torch.Tensor | None = None
         self.delta_copy_ids: torch.Tensor | None = None
         self.delta_copy_mask: torch.Tensor | None = None
+        self.v3_cont_keys: torch.Tensor | None = None
         self._adaptive_packed: bool = False
         self._seen_tokens: int = 0
         # Number of block executions (prelude + trunk * recursions + coda) that filled this cache
@@ -301,6 +355,7 @@ class OrreryCache(Cache):
         self.delta_copy_keys = None
         self.delta_copy_ids = None
         self.delta_copy_mask = None
+        self.v3_cont_keys = None
         self._adaptive_packed = False
         self._seen_tokens = 0
         self._num_slots = None
@@ -335,6 +390,8 @@ class OrreryCache(Cache):
             self.delta_copy_ids = self.delta_copy_ids[:, :max_length]
         if self.delta_copy_mask is not None:
             self.delta_copy_mask = self.delta_copy_mask[:, :max_length]
+        if self.v3_cont_keys is not None:
+            self.v3_cont_keys = self.v3_cont_keys[:, :max_length, :]
         if self._seen_tokens == 0:
             self._num_slots = None
 
@@ -362,6 +419,8 @@ class OrreryCache(Cache):
             self.delta_copy_ids = self.delta_copy_ids.repeat_interleave(repeats, dim=0)
         if self.delta_copy_mask is not None:
             self.delta_copy_mask = self.delta_copy_mask.repeat_interleave(repeats, dim=0)
+        if self.v3_cont_keys is not None:
+            self.v3_cont_keys = self.v3_cont_keys.repeat_interleave(repeats, dim=0)
 
     def batch_select_indices(self, indices: torch.Tensor):
         for k, (ks, vs) in list(self.kv_cache.items()):
@@ -390,6 +449,8 @@ class OrreryCache(Cache):
             self.delta_copy_ids = self.delta_copy_ids[indices.to(device=self.delta_copy_ids.device)]
         if self.delta_copy_mask is not None:
             self.delta_copy_mask = self.delta_copy_mask[indices.to(device=self.delta_copy_mask.device)]
+        if self.v3_cont_keys is not None:
+            self.v3_cont_keys = self.v3_cont_keys[indices.to(device=self.v3_cont_keys.device)]
 
     def reorder_cache(self, beam_idx: torch.LongTensor):
         """Reorder every cached KV, DeltaNet, Conv1d, and Engram state for beam search."""
@@ -1413,7 +1474,7 @@ class OrreryPreTrainedModel(PreTrainedModel):
                 }
                 kwargs["state_dict"] = clean_sd
         res = super().save_pretrained(save_directory, *args, **kwargs)
-        if has_any_delta_pillar(self.config):
+        if has_any_delta_pillar(self.config) or has_any_v3_pillar(self.config):
             out_dir = Path(save_directory)
             if out_dir.is_dir():
                 src_dir = Path(__file__).resolve().parent
@@ -1423,6 +1484,9 @@ class OrreryPreTrainedModel(PreTrainedModel):
                     "modeling_orrery.py": Path(__file__).resolve(),
                     "delta_core.py": Path(getattr(dc_mod, "__file__", src_dir / "delta_core.py")).resolve(),
                 }
+                if has_any_v3_pillar(self.config):
+                    v3_mod = _load_v3_core(self.config)
+                    file_map["v3_core.py"] = Path(getattr(v3_mod, "__file__", src_dir / "v3_core.py")).resolve()
                 for fname, src_f in file_map.items():
                     dst_f = out_dir / fname
                     if src_f.is_file() and (not dst_f.exists() or src_f.resolve() != dst_f.resolve()):
@@ -1436,6 +1500,7 @@ class OrreryPreTrainedModel(PreTrainedModel):
 
 class OrreryModel(OrreryPreTrainedModel):
     def __init__(self, config: OrreryConfig):
+        normalize_v3_config(config)
         normalize_delta_config(config)
         super().__init__(config)
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
@@ -1487,7 +1552,20 @@ class OrreryModel(OrreryPreTrainedModel):
             self.value_res_gate = None
 
         dc = _load_delta_core(config) if has_any_delta_pillar(config) else None
-        if getattr(config, "use_adaptive_loop", False):
+        v3c = _load_v3_core(config) if has_any_v3_pillar(config) else None
+        if getattr(config, "use_boundary_deliberation", False) and v3c is not None:
+            start, end = config.adaptive_loop_range
+            self.adaptive_loop = v3c.BoundaryDeliberationLoop(
+                config.hidden_size,
+                start,
+                end,
+                max_passes=config.adaptive_max_passes,
+                msg_rank=config.adaptive_msg_rank,
+                threshold=config.adaptive_threshold,
+                rms_norm_eps=config.rms_norm_eps,
+                boundary_token_ids=getattr(config, "deliberation_boundary_ids", None),
+            )
+        elif getattr(config, "use_adaptive_loop", False):
             start, end = config.adaptive_loop_range
             self.adaptive_loop = dc.AdaptiveMiddleLoop(
                 config.hidden_size,
@@ -1510,6 +1588,11 @@ class OrreryModel(OrreryPreTrainedModel):
                 pkm_device=config.pkm_device,
                 rms_norm_eps=config.rms_norm_eps,
             )
+            if getattr(config, "use_key_ridge_vault", False) and v3c is not None:
+                self.pkm.episodic_vault = v3c.KeyRidgeEpisodicVault(
+                    config.hidden_size,
+                    ridge_lambda=float(getattr(config, "key_ridge_lambda", 0.05)),
+                )
             if config.pkm_layer_idx is not None:
                 pkm_idx = int(config.pkm_layer_idx)
                 if pkm_idx < 0 or pkm_idx > len(self.trunk):
@@ -1770,6 +1853,11 @@ class OrreryModel(OrreryPreTrainedModel):
                 if self.pkm is not None and self._pkm_layer_idx == start_idx:
                     x = self.pkm(x, attention_mask=cur_mask)
 
+                extra_mid_kw = (
+                    {"input_ids": input_ids}
+                    if getattr(self.adaptive_loop, "accepts_input_ids", False)
+                    else {}
+                )
                 x, mid_aux, mid_aux_cnt, s_logits, s_probs = self.adaptive_loop.forward_middle(
                     x,
                     self.trunk[start_idx:end_idx],
@@ -1783,6 +1871,7 @@ class OrreryModel(OrreryPreTrainedModel):
                     cur_mask,
                     kv_mask,
                     extra_pass_mask_base=r * max(1, self.adaptive_loop.max_passes - 1),
+                    **extra_mid_kw,
                 )
                 last_surprise_logits = s_logits
                 last_surprise_scores = s_probs
@@ -1840,6 +1929,7 @@ class OrreryModel(OrreryPreTrainedModel):
         out.aux_loss = total_aux / aux_layers if total_aux is not None else None
         out.surprise_logits = last_surprise_logits
         out.surprise_scores = last_surprise_scores
+        out.ponder_loss = getattr(self.adaptive_loop, "last_ponder_cost", None) if self.adaptive_loop is not None else None
         return out
 
 
@@ -2007,6 +2097,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
 
     def __init__(self, config: OrreryConfig):
+        normalize_v3_config(config)
         normalize_delta_config(config)
         super().__init__(config)
         self.model = OrreryModel(config)
@@ -2017,24 +2108,39 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
             else None
         )
         dc = _load_delta_core(config) if has_any_delta_pillar(config) else None
-        self.delta_head = (
-            dc.DeltaOutputHead(
+        v3c = _load_v3_core(config) if has_any_v3_pillar(config) else None
+        if getattr(config, "use_span_delta", False) and v3c is not None:
+            self.delta_head = v3c.SpanDeltaHead(
                 config.hidden_size,
                 delta_rank=config.delta_rank,
                 rms_norm_eps=config.rms_norm_eps,
+                suppress_context_repeats=bool(getattr(config, "delta_suppress_context_repeats", False)),
+                span_max_len=int(getattr(config, "span_max_len", 64)),
             )
-            if getattr(config, "use_delta_head", False)
-            else None
-        )
-        self.mental_compiler_head = (
-            dc.MentalCompilerHead(
+        elif getattr(config, "use_delta_head", False):
+            self.delta_head = dc.DeltaOutputHead(
+                config.hidden_size,
+                delta_rank=config.delta_rank,
+                rms_norm_eps=config.rms_norm_eps,
+                suppress_context_repeats=bool(getattr(config, "delta_suppress_context_repeats", False)),
+            )
+        else:
+            self.delta_head = None
+
+        if getattr(config, "use_line_critic", False) and v3c is not None:
+            self.mental_compiler_head = v3c.LineExecutionCritic(
                 config.hidden_size,
                 hidden_dim=config.mental_compiler_hidden_dim,
                 rms_norm_eps=config.rms_norm_eps,
             )
-            if getattr(config, "use_mental_compiler", False)
-            else None
-        )
+        elif getattr(config, "use_mental_compiler", False):
+            self.mental_compiler_head = dc.MentalCompilerHead(
+                config.hidden_size,
+                hidden_dim=config.mental_compiler_hidden_dim,
+                rms_norm_eps=config.rms_norm_eps,
+            )
+        else:
+            self.mental_compiler_head = None
         self.post_init()
         if self.delta_head is not None:
             self.delta_head.reset_delta_parameters()
@@ -2077,6 +2183,23 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
     ):
         dc = _load_delta_core(self.config)
         return dc.generate_with_mental_compiler_lookahead(
+            self,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            k=k,
+            **kwargs,
+        )
+
+    def generate_v3(
+        self,
+        input_ids: torch.LongTensor,
+        attention_mask: torch.Tensor | None = None,
+        *,
+        k: int = 4,
+        **kwargs,
+    ):
+        v3c = _load_v3_core(self.config)
+        return v3c.generate_v3_tree_search(
             self,
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -2299,6 +2422,9 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                 cache=delta_cache,
                 use_cache=bool(use_cache),
             )
+            is_span_delta = bool(getattr(self.delta_head, "is_span_delta", False))
+            k_cont_all = getattr(self.delta_head, "_last_k_cont_all", None) if is_span_delta else None
+            span_kw = {"k_cont_all": k_cont_all} if is_span_delta else {}
             if labels is None:
                 if isinstance(logits_to_keep, int):
                     start_pos = max(0, seq_len - logits_to_keep) if logits_to_keep > 0 else 0
@@ -2316,6 +2442,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                     kv_mask=kv_mask,
                     softcap=softcap,
                     fp32_softcap=(not torch.is_grad_enabled()),
+                    **span_kw,
                 )
             elif not use_chunked:
                 q_abs_pos = delta_past_len + torch.arange(seq_len, device=h.device, dtype=torch.long)
@@ -2329,6 +2456,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                     kv_mask=kv_mask,
                     softcap=softcap,
                     fp32_softcap=(not torch.is_grad_enabled()),
+                    **span_kw,
                 )
                 mutation_gate_logits = alpha_logits
                 mutation_gate = alpha
@@ -2381,7 +2509,9 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                         kvm_a: torch.Tensor | None,
                         lm_w: torch.Tensor,
                         div_c: torch.Tensor | None,
+                        kc_a: torch.Tensor | None = None,
                     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+                        c_kw = {"k_cont_all": kc_a} if is_span_delta else {}
                         logits_c, al_c, _, attn_c, _, vm_c = self.delta_head.forward_logits(
                             h_c,
                             hn_c,
@@ -2392,6 +2522,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                             kv_mask=kvm_a,
                             softcap=softcap,
                             fp32_softcap=fwd_only,
+                            **c_kw,
                         )
                         pt_c = F.cross_entropy(
                             logits_c.float().reshape(-1, logits_c.size(-1)),
@@ -2426,6 +2557,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                             kv_mask,
                             self.lm_head.weight,
                             div_c,
+                            k_cont_all,
                         )
                         if use_ckpt:
                             ce_s, pt_c, cs, cc, ms, mc, al_c = torch.utils.checkpoint.checkpoint(
@@ -2450,6 +2582,18 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                             delta_copy_loss = copy_sum_tot / copy_cnt_tot.clamp(min=1.0)
                         delta_mut_loss = mut_sum_tot / mut_cnt_tot.clamp(min=1.0)
                         delta_ortho_loss = self.delta_head.subspace_orthogonality_loss()
+
+        span_loss: torch.Tensor | None = None
+        if (
+            labels is not None
+            and not return_pure_ce
+            and self.delta_head is not None
+            and getattr(self.delta_head, "is_span_delta", False)
+            and seq_len > 1
+        ):
+            span_loss = self.delta_head.compute_span_supervision_loss(
+                h_norm, ids_all, kv_mask, labels, diverging_mask=diverging_mask
+            )
 
         # Optional Pillar 4 Mental Compiler value head
         mc_logits: torch.Tensor | None = None
@@ -2534,6 +2678,8 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                     ) * m_mask
                     mc_loss = mc_bce.sum() / m_mask.sum().clamp(min=1.0)
 
+        ponder_loss: torch.Tensor | None = getattr(outputs, "ponder_loss", None)
+
         if ce_loss is None:
             loss = None
         elif return_pure_ce:
@@ -2557,6 +2703,12 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                 loss = loss + float(w_cfg.get("orthogonality", 0.01)) * delta_ortho_loss
             if mc_loss is not None:
                 loss = loss + float(w_cfg.get("mental_compiler", 0.10)) * mc_loss
+            if span_loss is not None:
+                loss = loss + float(w_cfg.get("span_ptr", 0.08)) * span_loss
+            if ponder_loss is not None:
+                ponder_w = float(w_cfg.get("ponder", getattr(self.config, "deliberation_ponder_weight", 0.02)))
+                if ponder_w > 0.0:
+                    loss = loss + ponder_w * ponder_loss
 
         out_cache = getattr(outputs, "cache", None) if _USE_CACHE_FIELD else outputs.past_key_values
         cache_kwarg = {"cache": out_cache} if _USE_CACHE_FIELD else {"past_key_values": out_cache}
@@ -2575,6 +2727,8 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         out.mental_compiler_logits = mc_logits
         out.mental_compiler_scores = mc_scores
         out.surprise_loss = surprise_loss
+        out.span_loss = span_loss
+        out.ponder_loss = ponder_loss
         out.delta_copy_loss = delta_copy_loss
         out.delta_mut_loss = delta_mut_loss
         out.delta_ortho_loss = delta_ortho_loss

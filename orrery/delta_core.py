@@ -117,6 +117,7 @@ def normalize_delta_config(config: Any) -> None:
             raise ValueError(f"delta_rank must be >= 1 when use_delta_head=True, got {config.delta_rank}")
     else:
         config.delta_rank = int(getattr(config, "delta_rank", 0) or 0)
+    config.delta_suppress_context_repeats = bool(getattr(config, "delta_suppress_context_repeats", False))
 
     use_pkm = bool(getattr(config, "use_pkm_memory", False))
     config.use_pkm_memory = use_pkm
@@ -153,6 +154,14 @@ def normalize_delta_config(config: Any) -> None:
         config.mental_compiler_hidden_dim = mc_dim
     else:
         config.mental_compiler_hidden_dim = int(getattr(config, "mental_compiler_hidden_dim", 0) or 0)
+    min_margin = float(getattr(config, "mc_min_margin", 0.03))
+    if min_margin < 0.0:
+        raise ValueError(f"mc_min_margin must be >= 0.0, got {min_margin}")
+    config.mc_min_margin = min_margin
+    unc_thr = float(getattr(config, "mc_uncertainty_threshold", 1.01))
+    if unc_thr < 0.0:
+        raise ValueError(f"mc_uncertainty_threshold must be >= 0.0, got {unc_thr}")
+    config.mc_uncertainty_threshold = unc_thr
 
 
 def has_any_delta_pillar(config: Any) -> bool:
@@ -427,10 +436,17 @@ class DeltaOutputHead(nn.Module):
       -> Exact `0.0` max logit diff vs base `lm_head(h)`!
     """
 
-    def __init__(self, hidden_size: int, delta_rank: int = 64, rms_norm_eps: float = 1e-6):
+    def __init__(
+        self,
+        hidden_size: int,
+        delta_rank: int = 64,
+        rms_norm_eps: float = 1e-6,
+        suppress_context_repeats: bool = False,
+    ):
         super().__init__()
         self.hidden_size = int(hidden_size)
         self.delta_rank = int(delta_rank)
+        self.suppress_context_repeats = bool(suppress_context_repeats)
 
         self.mut_norm = DeltaRMSNorm(self.hidden_size, eps=rms_norm_eps)
         self.q_copy = nn.Linear(self.hidden_size, self.delta_rank, bias=False)
@@ -579,9 +595,20 @@ class DeltaOutputHead(nn.Module):
             attn, copy_vocab, repeat_boost, valid_mask = self.compute_copy_distribution(
                 h_norm_sel, q_abs_positions, k_all, ids_all, kv_mask, vocab_size
             )
-            copy_term = self.copy_logit_scale.float() * (1.0 - alpha) * torch.log1p(8.0 * copy_vocab)
+            copy_scale = torch.where(
+                self.copy_logit_scale.float() >= 0.0,
+                self.copy_logit_scale.float(),
+                torch.zeros_like(self.copy_logit_scale.float()),
+            )
+            suppr_scale = torch.where(
+                self.copy_suppress_scale.float() >= 0.0,
+                self.copy_suppress_scale.float(),
+                torch.zeros_like(self.copy_suppress_scale.float()),
+            )
+            copy_term = copy_scale * (1.0 - alpha) * torch.log1p(8.0 * copy_vocab)
             suppr_gate = F.relu(alpha - 0.5) * 2.0
-            suppr_term = self.copy_suppress_scale.float() * suppr_gate * (copy_vocab + 0.1 * repeat_boost)
+            suppr_vocab = copy_vocab + (0.1 * repeat_boost if self.suppress_context_repeats else 0.0)
+            suppr_term = suppr_scale * suppr_gate * suppr_vocab
             delta_bias = (copy_term - suppr_term).to(raw_logits.dtype)
             raw_logits = raw_logits + delta_bias
 
@@ -953,8 +980,9 @@ def _score_candidate_sequence(
     prompt_len: int,
     pad_token_id: int | None = None,
     eos_token_id: int | None = None,
+    include_mutation_bonus: bool = False,
 ) -> dict[str, float]:
-    """Score a generated sequence purely internally with `MentalCompilerHead` + `mutation_gate`."""
+    """Score a generated sequence purely internally with `MentalCompilerHead` (+ optional `mutation_gate`)."""
     out = model(input_ids=full_ids, use_cache=False, return_logits=False, return_dict=True)
     resp_ids = full_ids[:, prompt_len:]
     valid = torch.ones_like(resp_ids, dtype=torch.bool)
@@ -979,10 +1007,10 @@ def _score_candidate_sequence(
         resp_mc_v = resp_mc[valid[0]]
         mc_mean = float(resp_mc_v.mean().item())
         mc_tail = float(resp_mc_v[-min(4, resp_mc_v.numel()) :].mean().item())
-    mc_score = 0.5 * mc_mean + 0.5 * mc_tail
+    mc_score = 0.4 * mc_mean + 0.6 * mc_tail
 
     mut_bonus = 0.0
-    if mut_scores is not None and n_valid > 0:
+    if include_mutation_bonus and mut_scores is not None and n_valid > 0:
         resp_alpha = mut_scores[0, prompt_len - 1 : prompt_len - 1 + resp_ids.shape[1], 0].float()
         resp_alpha_v = resp_alpha[valid[0]]
         active = resp_alpha_v > 0.5
@@ -1011,14 +1039,18 @@ def generate_with_mental_compiler_lookahead(
     k: int = 4,
     max_new_tokens: int = 256,
     temperature: float = 0.7,
+    temperatures: tuple[float, ...] | list[float] | None = None,
     top_p: float = 0.9,
+    min_margin: float | None = None,
+    uncertainty_threshold: float | None = None,
+    include_mutation_bonus: bool = False,
     eos_token_id: Any = _UNSET,
     pad_token_id: Any = _UNSET,
     seed: int = 42,
     return_details: bool = False,
     **generate_kwargs,
 ) -> torch.LongTensor | tuple[torch.LongTensor, dict[str, Any]]:
-    """100% unassisted K-draft internal lookahead using `MentalCompilerHead` + `mutation_gate`.
+    """100% unassisted K-draft internal lookahead using `MentalCompilerHead`.
 
     Never calls any external compiler, WASI runtime, or test harness during generation.
     Always runs under `torch.no_grad()` (never `torch.inference_mode()`).
@@ -1031,6 +1063,16 @@ def generate_with_mental_compiler_lookahead(
         eos_token_id = getattr(model.config, "eos_token_id", 2)
     primary_eos = eos_token_id[0] if isinstance(eos_token_id, (list, tuple)) else eos_token_id
     pad_fill = 0 if pad_token_id is None else int(pad_token_id)
+    eff_min_margin = (
+        float(getattr(model.config, "mc_min_margin", 0.03))
+        if min_margin is None
+        else float(min_margin)
+    )
+    eff_unc_threshold = (
+        float(getattr(model.config, "mc_uncertainty_threshold", 1.01))
+        if uncertainty_threshold is None
+        else float(uncertainty_threshold)
+    )
 
     was_training = model.training
     model.eval()
@@ -1065,57 +1107,102 @@ def generate_with_mental_compiler_lookahead(
                 mask_b = attention_mask[b : b + 1] if attention_mask is not None else None
                 prompt_len = int(ids_b.shape[1])
 
-                # Candidate 0: deterministic greedy baseline
+                # Candidate 0: deterministic greedy baseline (evaluated first for early-exit gating)
                 greedy_seq = model.generate(
                     input_ids=ids_b,
                     attention_mask=mask_b,
                     do_sample=False,
                     **gen_common,
                 )
+                cand0_info = _score_candidate_sequence(
+                    model,
+                    greedy_seq,
+                    prompt_len,
+                    pad_token_id=pad_token_id,
+                    eos_token_id=primary_eos,
+                    include_mutation_bonus=include_mutation_bonus,
+                )
+                cand0_info["draft_index"] = 0
+                if cand0_info["mc_score"] >= eff_unc_threshold:
+                    selected_rows.append(greedy_seq[0])
+                    row_details.append({"selected_index": 0, "early_exit": True, "candidates": [cand0_info]})
+                    continue
+
                 candidates: list[torch.Tensor] = [greedy_seq]
 
-                # Candidates 1..k-1: batched deterministic-seed stochastic lookahead drafts
+                # Candidates 1..k-1: deterministic-seed stochastic lookahead drafts
                 if k > 1:
-                    batch_ids = ids_b.expand(k - 1, -1).contiguous()
-                    batch_mask = mask_b.expand(k - 1, -1).contiguous() if mask_b is not None else None
-                    gen_state = torch.random.get_rng_state()
-                    cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
-                    try:
-                        torch.manual_seed(int(seed) + b * 1009)
-                        if torch.cuda.is_available():
-                            torch.cuda.manual_seed_all(int(seed) + b * 1009)
-                        sampled_batch = model.generate(
-                            input_ids=batch_ids,
-                            attention_mask=batch_mask,
-                            do_sample=True,
-                            temperature=max(1e-3, float(temperature)),
-                            top_p=float(top_p),
-                            **gen_common,
-                        )
-                    finally:
-                        torch.random.set_rng_state(gen_state)
-                        if cuda_states is not None:
-                            torch.cuda.set_rng_state_all(cuda_states)
+                    if temperatures is not None:
+                        temp_list = [max(1e-3, float(t)) for t in temperatures]
+                        if not temp_list:
+                            temp_list = [max(1e-3, float(temperature))]
+                        while len(temp_list) < k - 1:
+                            temp_list.append(temp_list[-1])
+                        temp_list = temp_list[: k - 1]
+                    elif k == 4 and abs(float(temperature) - 0.7) < 1e-6:
+                        temp_list = [0.25, 0.45, 0.65]
+                    else:
+                        temp_list = [max(1e-3, float(temperature))] * (k - 1)
 
                     eos_list = (
                         [int(e) for e in eos_token_id]
                         if isinstance(eos_token_id, (list, tuple))
                         else ([int(eos_token_id)] if eos_token_id is not None else [])
                     )
-                    for d_i in range(k - 1):
-                        row_t = sampled_batch[d_i : d_i + 1]
+
+                    def _trim_eos(row_t: torch.Tensor) -> torch.Tensor:
                         if eos_list:
                             resp_part = row_t[0, prompt_len:]
                             eos_t = torch.tensor(eos_list, device=resp_part.device, dtype=resp_part.dtype)
                             eos_hits = torch.isin(resp_part, eos_t).nonzero(as_tuple=True)[0]
                             if eos_hits.numel() > 0:
                                 row_t = row_t[:, : prompt_len + int(eos_hits[0].item()) + 1]
-                        candidates.append(row_t)
+                        return row_t
 
-                # Deduplicate exact token sequences before scoring
-                scored: list[dict[str, Any]] = []
-                seen_keys: dict[tuple[int, ...], dict[str, Any]] = {}
-                for idx_c, cand in enumerate(candidates):
+                    gen_state = torch.random.get_rng_state()
+                    cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+                    try:
+                        if len(set(temp_list)) == 1:
+                            batch_ids = ids_b.expand(k - 1, -1).contiguous()
+                            batch_mask = mask_b.expand(k - 1, -1).contiguous() if mask_b is not None else None
+                            torch.manual_seed(int(seed) + b * 1009)
+                            if torch.cuda.is_available():
+                                torch.cuda.manual_seed_all(int(seed) + b * 1009)
+                            sampled_batch = model.generate(
+                                input_ids=batch_ids,
+                                attention_mask=batch_mask,
+                                do_sample=True,
+                                temperature=temp_list[0],
+                                top_p=float(top_p),
+                                **gen_common,
+                            )
+                            for d_i in range(k - 1):
+                                candidates.append(_trim_eos(sampled_batch[d_i : d_i + 1]))
+                        else:
+                            for d_i, temp_d in enumerate(temp_list):
+                                torch.manual_seed(int(seed) + b * 1009 + d_i)
+                                if torch.cuda.is_available():
+                                    torch.cuda.manual_seed_all(int(seed) + b * 1009 + d_i)
+                                sampled_one = model.generate(
+                                    input_ids=ids_b,
+                                    attention_mask=mask_b,
+                                    do_sample=True,
+                                    temperature=temp_d,
+                                    top_p=float(top_p),
+                                    **gen_common,
+                                )
+                                candidates.append(_trim_eos(sampled_one))
+                    finally:
+                        torch.random.set_rng_state(gen_state)
+                        if cuda_states is not None:
+                            torch.cuda.set_rng_state_all(cuda_states)
+
+                # Deduplicate exact token sequences before scoring (cand0 already scored above)
+                scored: list[dict[str, Any]] = [cand0_info]
+                cand0_key = tuple(int(t) for t in greedy_seq[0].tolist())
+                seen_keys: dict[tuple[int, ...], dict[str, Any]] = {cand0_key: cand0_info}
+                for idx_c in range(1, len(candidates)):
+                    cand = candidates[idx_c]
                     key = tuple(int(t) for t in cand[0].tolist())
                     if key in seen_keys:
                         info = dict(seen_keys[key])
@@ -1124,15 +1211,26 @@ def generate_with_mental_compiler_lookahead(
                         scored.append(info)
                         continue
                     info = _score_candidate_sequence(
-                        model, cand, prompt_len, pad_token_id=pad_token_id, eos_token_id=primary_eos
+                        model,
+                        cand,
+                        prompt_len,
+                        pad_token_id=pad_token_id,
+                        eos_token_id=primary_eos,
+                        include_mutation_bonus=include_mutation_bonus,
                     )
                     info["draft_index"] = idx_c
                     seen_keys[key] = info
                     scored.append(info)
 
-                best_i = max(range(len(scored)), key=lambda i: (scored[i]["score"], -i))
+                # Margin-protected selection: keep greedy Candidate 0 unless an alternative beats it by min_margin
+                best_i = 0
+                if len(scored) > 1:
+                    best_alt_i = max(range(1, len(scored)), key=lambda i: (scored[i]["score"], -i))
+                    diff = scored[best_alt_i]["score"] - scored[0]["score"]
+                    if (eff_min_margin > 0.0 and diff >= eff_min_margin) or (eff_min_margin == 0.0 and diff > 0.0):
+                        best_i = best_alt_i
                 selected_rows.append(candidates[best_i][0])
-                row_details.append({"selected_index": best_i, "candidates": scored})
+                row_details.append({"selected_index": best_i, "early_exit": False, "candidates": scored})
 
             max_len = max(r.shape[0] for r in selected_rows)
             out_batch = input_ids.new_full((bsz, max_len), pad_fill)
@@ -1163,6 +1261,7 @@ def upgrade_model_to_orrery_delta(
     adaptive_threshold: float = 0.5,
     use_delta_head: bool = True,
     delta_rank: int = 64,
+    delta_suppress_context_repeats: bool = False,
     use_pkm_memory: bool = True,
     pkm_subkeys: int = 256,
     pkm_top_k: int = 8,
@@ -1171,6 +1270,8 @@ def upgrade_model_to_orrery_delta(
     pkm_layer_idx: int | None = None,
     use_mental_compiler: bool = True,
     mental_compiler_hidden_dim: int = 0,
+    mc_min_margin: float = 0.03,
+    mc_uncertainty_threshold: float = 1.01,
 ) -> nn.Module:
     """Losslessly upgrade a base `OrreryForCausalLM` to `Orrery-Delta` (`0.0` step-0 logit diff)."""
     cfg_cls = base_model.config.__class__
@@ -1188,6 +1289,7 @@ def upgrade_model_to_orrery_delta(
         adaptive_threshold=adaptive_threshold,
         use_delta_head=use_delta_head,
         delta_rank=delta_rank,
+        delta_suppress_context_repeats=bool(delta_suppress_context_repeats),
         use_pkm_memory=use_pkm_memory,
         pkm_subkeys=pkm_subkeys,
         pkm_top_k=pkm_top_k,
@@ -1196,6 +1298,8 @@ def upgrade_model_to_orrery_delta(
         pkm_layer_idx=pkm_layer_idx,
         use_mental_compiler=use_mental_compiler,
         mental_compiler_hidden_dim=mental_compiler_hidden_dim,
+        mc_min_margin=float(mc_min_margin),
+        mc_uncertainty_threshold=float(mc_uncertainty_threshold),
     )
     new_cfg = cfg_cls(**cfg_dict)
     upgraded = model_cls(new_cfg)

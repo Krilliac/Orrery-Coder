@@ -1,0 +1,90 @@
+{
+  "stage": "orrery-v3-1b",
+  "source_v2": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round13\\checkpoints\\orrery-delta-v2-1b",
+  "out_dir": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round13\\checkpoints\\orrery-v3-1b",
+  "step0_parity": {
+    "max_logit_diff": 0.0,
+    "greedy_matches": "24/24"
+  },
+  "data_stats": {
+    "train_lines_read": 8876,
+    "sft_encoded": 8025,
+    "sft_skipped_too_long": 851,
+    "synth_candidates": 3537,
+    "span_patch_encoded": 3317
+  },
+  "midtrain": {
+    "steps_done": 200,
+    "grad_accum": 4,
+    "final_avg_loss": 0.980561,
+    "pre_dev": {
+      "mbpp": {
+        "passed": 0,
+        "total": 24
+      },
+      "tool": {
+        "mt_read_ok": 12,
+        "mt_read_total": 12,
+        "se_old_changed_ok": 10,
+        "se_edit_total": 12
+      }
+    },
+    "post_dev": {
+      "mbpp": {
+        "passed": 0,
+        "total": 24
+      },
+      "tool": {
+        "mt_read_ok": 12,
+        "mt_read_total": 12,
+        "se_old_changed_ok": 10,
+        "se_edit_total": 12
+      }
+    },
+    "gate_decision": "folded",
+    "elapsed_s": 190.96
+  },
+  "line_critic": {
+    "rollouts": {
+      "tasks_attempted": 36,
+      "trajectories": 86,
+      "passed": 22,
+      "failed": 64,
+      "noops": 4,
+      "fault_localized": 17,
+      "elapsed_s": 142.2
+    },
+    "steps_done": 220,
+    "final_avg_loss": 0.685163,
+    "greedy_mbpp_dev": {
+      "passed": 0,
+      "total": 24
+    },
+    "grid_results": [
+      {
+        "min_margin": 0.05,
+        "uncertainty_threshold": 0.45,
+        "fault_ceiling": 0.55,
+        "passed": 0,
+        "total": 24
+      },
+      {
+        "min_margin": 0.04,
+        "uncertainty_threshold": 0.55,
+        "fault_ceiling": 0.45,
+        "passed": 0,
+        "total": 24
+      }
+    ],
+    "selected_thresholds": {
+      "critic_min_margin": 0.05,
+      "critic_uncertainty_threshold": 0.45,
+      "critic_fault_ceiling": 0.55,
+      "best_v3_mbpp_dev": 0
+    },
+    "elapsed_s": 1020.9
+  },
+  "release_hygiene": [],
+  "reload_parity_max_diff": 0.0,
+  "total_elapsed_s": 1487.6
+}

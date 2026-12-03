@@ -1,0 +1,42 @@
+{
+  "schema": "orrery-r13-cpt-v1",
+  "tokenizer_path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round12\\rtx\\selected-1b\\tokenizer.json",
+  "tokenizer_sha256": "9498f599037d6b880c0642bcde617e1336133b362ceacef15a5ac6a9bf065da8",
+  "vocab_size": 32768,
+  "dtype": "uint16",
+  "train_tokens": 42737577,
+  "val_tokens": 1103027,
+  "train_bin_sha256": "f8466c5c15328a09b3f19174dbe687c28ee1d68b93392413c20c0bed7e5547a2",
+  "val_bin_sha256": "17cab906439ff09dda3327140620b82d6c6080629528750f9763b3f99e36acd1",
+  "sources": {
+    "release-004": {
+      "kept_docs": 6056,
+      "kept_tokens": 19999992,
+      "blocked": {
+        "length_bounds": 762,
+        "blocked_fn": 1135
+      }
+    },
+    "program-foundation-03": {
+      "kept_docs": 20856,
+      "kept_tokens": 13204744,
+      "blocked": {
+        "blocked_fn": 6780,
+        "blocked_15gram_overlap": 101,
+        "reserved_family_name": 3
+      }
+    },
+    "cpt-v2": {
+      "kept_docs": 36079,
+      "kept_tokens": 10635868,
+      "blocked": {
+        "blocked_fn": 4817,
+        "blocked_ast_family": 274,
+        "length_bounds": 1208,
+        "chat_marker": 24,
+        "reserved_family_name": 2
+      }
+    }
+  },
+  "audit_sample_count": 451
+}

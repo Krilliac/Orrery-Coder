@@ -98,6 +98,7 @@ def normalize_delta_config(config: Any) -> None:
             raise ValueError(f"delta_rank must be >= 1 when use_delta_head=True, got {config.delta_rank}")
     else:
         config.delta_rank = int(getattr(config, "delta_rank", 0) or 0)
+    config.delta_suppress_context_repeats = bool(getattr(config, "delta_suppress_context_repeats", False))
 
     use_pkm = bool(getattr(config, "use_pkm_memory", False))
     config.use_pkm_memory = use_pkm
@@ -134,6 +135,14 @@ def normalize_delta_config(config: Any) -> None:
         config.mental_compiler_hidden_dim = mc_dim
     else:
         config.mental_compiler_hidden_dim = int(getattr(config, "mental_compiler_hidden_dim", 0) or 0)
+    min_margin = float(getattr(config, "mc_min_margin", 0.03))
+    if min_margin < 0.0:
+        raise ValueError(f"mc_min_margin must be >= 0.0, got {min_margin}")
+    config.mc_min_margin = min_margin
+    unc_thr = float(getattr(config, "mc_uncertainty_threshold", 1.01))
+    if unc_thr < 0.0:
+        raise ValueError(f"mc_uncertainty_threshold must be >= 0.0, got {unc_thr}")
+    config.mc_uncertainty_threshold = unc_thr
 
 
 def has_any_delta_pillar(config: Any) -> bool:
@@ -143,6 +152,78 @@ def has_any_delta_pillar(config: Any) -> bool:
         or getattr(config, "use_pkm_memory", False)
         or getattr(config, "use_mental_compiler", False)
     )
+
+
+def has_any_v3_pillar(config: Any) -> bool:
+    return bool(
+        getattr(config, "use_span_delta", False)
+        or getattr(config, "use_boundary_deliberation", False)
+        or getattr(config, "use_line_critic", False)
+        or getattr(config, "use_key_ridge_vault", False)
+    )
+
+
+def normalize_v3_config(config: Any) -> None:
+    """Normalize and validate all 5 Orrery-v3 opt-in config attributes in-place."""
+    use_span = bool(getattr(config, "use_span_delta", False))
+    config.use_span_delta = use_span
+    span_max_len = int(getattr(config, "span_max_len", 64) or 64)
+    if span_max_len < 2:
+        raise ValueError(f"span_max_len must be >= 2, got {span_max_len}")
+    config.span_max_len = span_max_len
+    if use_span:
+        config.use_delta_head = True
+        if int(getattr(config, "delta_rank", 0) or 0) == 0:
+            config.delta_rank = 64
+
+    use_delib = bool(getattr(config, "use_boundary_deliberation", False))
+    config.use_boundary_deliberation = use_delib
+    if use_delib:
+        config.use_adaptive_loop = True
+        steps = int(getattr(config, "deliberation_max_steps", 0) or 0)
+        config.deliberation_max_steps = 3 if steps == 0 else max(2, steps)
+        if int(getattr(config, "adaptive_msg_rank", 0) or 0) == 0:
+            config.adaptive_msg_rank = 64
+        if int(getattr(config, "adaptive_max_passes", 0) or 0) < config.deliberation_max_steps:
+            config.adaptive_max_passes = int(config.deliberation_max_steps)
+    else:
+        config.deliberation_max_steps = int(getattr(config, "deliberation_max_steps", 0) or 0)
+
+    raw_bids = getattr(config, "deliberation_boundary_ids", None)
+    config.deliberation_boundary_ids = [int(x) for x in raw_bids] if raw_bids is not None else None
+    ponder_w = float(getattr(config, "deliberation_ponder_weight", 0.02))
+    if ponder_w < 0.0:
+        raise ValueError(f"deliberation_ponder_weight must be >= 0.0, got {ponder_w}")
+    config.deliberation_ponder_weight = ponder_w
+
+    use_critic = bool(getattr(config, "use_line_critic", False))
+    config.use_line_critic = use_critic
+    if use_critic:
+        config.use_mental_compiler = True
+
+    c_margin = float(getattr(config, "critic_min_margin", 0.025))
+    if c_margin < 0.0:
+        raise ValueError(f"critic_min_margin must be >= 0.0, got {c_margin}")
+    config.critic_min_margin = c_margin
+
+    c_unc = float(getattr(config, "critic_uncertainty_threshold", 0.88))
+    if c_unc < 0.0:
+        raise ValueError(f"critic_uncertainty_threshold must be >= 0.0, got {c_unc}")
+    config.critic_uncertainty_threshold = c_unc
+
+    c_flt = float(getattr(config, "critic_fault_ceiling", 0.35))
+    if c_flt < 0.0:
+        raise ValueError(f"critic_fault_ceiling must be >= 0.0, got {c_flt}")
+    config.critic_fault_ceiling = c_flt
+
+    use_kr = bool(getattr(config, "use_key_ridge_vault", False))
+    config.use_key_ridge_vault = use_kr
+    if use_kr:
+        config.use_pkm_memory = True
+    ridge_lam = float(getattr(config, "key_ridge_lambda", 0.05))
+    if ridge_lam <= 0.0:
+        raise ValueError(f"key_ridge_lambda must be > 0.0, got {ridge_lam}")
+    config.key_ridge_lambda = ridge_lam
 
 
 class OrreryConfig(PretrainedConfig):
@@ -223,6 +304,7 @@ class OrreryConfig(PretrainedConfig):
         adaptive_threshold: float = 0.5,
         use_delta_head: bool = False,
         delta_rank: int = 0,
+        delta_suppress_context_repeats: bool = False,
         use_pkm_memory: bool = False,
         pkm_subkeys: int = 0,
         pkm_top_k: int = 0,
@@ -231,6 +313,21 @@ class OrreryConfig(PretrainedConfig):
         pkm_layer_idx: int | None = None,
         use_mental_compiler: bool = False,
         mental_compiler_hidden_dim: int = 0,
+        mc_min_margin: float = 0.03,
+        mc_uncertainty_threshold: float = 1.01,
+        # Opt-in Orrery-v3 5-pillar flags (all default False so Dense/v1/v2 & GGUF stay identical)
+        use_span_delta: bool = False,
+        span_max_len: int = 64,
+        use_boundary_deliberation: bool = False,
+        deliberation_max_steps: int = 0,
+        deliberation_boundary_ids: list[int] | None = None,
+        deliberation_ponder_weight: float = 0.02,
+        use_line_critic: bool = False,
+        critic_min_margin: float = 0.025,
+        critic_uncertainty_threshold: float = 0.88,
+        critic_fault_ceiling: float = 0.35,
+        use_key_ridge_vault: bool = False,
+        key_ridge_lambda: float = 0.05,
         tie_word_embeddings: bool = True,
         bos_token_id: int = 1,
         eos_token_id: int = 2,
@@ -329,6 +426,7 @@ class OrreryConfig(PretrainedConfig):
         self.adaptive_threshold = adaptive_threshold
         self.use_delta_head = use_delta_head
         self.delta_rank = delta_rank
+        self.delta_suppress_context_repeats = bool(delta_suppress_context_repeats)
         self.use_pkm_memory = use_pkm_memory
         self.pkm_subkeys = pkm_subkeys
         self.pkm_top_k = pkm_top_k
@@ -337,6 +435,21 @@ class OrreryConfig(PretrainedConfig):
         self.pkm_layer_idx = pkm_layer_idx
         self.use_mental_compiler = use_mental_compiler
         self.mental_compiler_hidden_dim = mental_compiler_hidden_dim
+        self.mc_min_margin = float(mc_min_margin)
+        self.mc_uncertainty_threshold = float(mc_uncertainty_threshold)
+        self.use_span_delta = bool(use_span_delta)
+        self.span_max_len = span_max_len
+        self.use_boundary_deliberation = bool(use_boundary_deliberation)
+        self.deliberation_max_steps = deliberation_max_steps
+        self.deliberation_boundary_ids = deliberation_boundary_ids
+        self.deliberation_ponder_weight = float(deliberation_ponder_weight)
+        self.use_line_critic = bool(use_line_critic)
+        self.critic_min_margin = float(critic_min_margin)
+        self.critic_uncertainty_threshold = float(critic_uncertainty_threshold)
+        self.critic_fault_ceiling = float(critic_fault_ceiling)
+        self.use_key_ridge_vault = bool(use_key_ridge_vault)
+        self.key_ridge_lambda = float(key_ridge_lambda)
+        normalize_v3_config(self)
         normalize_delta_config(self)
 
         # Effective total layer count exposed for HF tooling introspection
@@ -370,6 +483,10 @@ class OrreryConfig(PretrainedConfig):
     @property
     def has_delta_pillars(self) -> bool:
         return has_any_delta_pillar(self)
+
+    @property
+    def has_v3_pillars(self) -> bool:
+        return has_any_v3_pillar(self)
 
 
 OrreryConfig.register_for_auto_class()
