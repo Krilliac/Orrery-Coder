@@ -1,0 +1,242 @@
+[
+  {
+    "id": "r8-dev-r01",
+    "split": "dev",
+    "family": "parse_utc_offset",
+    "kind": "repair",
+    "path": "src/parse_utc_offset.py",
+    "source": "def offset_minutes(text):\n    sign = -1 if text[0] == '-' else 1\n    hours, minutes = map(int, text[1:].split(':'))\n    return sign * hours*60 + minutes\n",
+    "tests": [
+      "assert offset_minutes('-02:30') == -150"
+    ],
+    "request": "Parse a valid signed HH:MM UTC offset into signed minutes; the sign applies to hours and minutes. Inspect src/parse_utc_offset.py; repair it if needed. Respond with one literal edit action, or final if already correct. Visible checks: assert offset_minutes('-02:30') == -150"
+  },
+  {
+    "id": "r8-dev-r02",
+    "split": "dev",
+    "family": "luhn_check_digit",
+    "kind": "repair",
+    "path": "src/luhn_check_digit.py",
+    "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(c)\n        if i % 2 == 0:\n            value *= 2\n        total += value\n    return (-total) % 10\n",
+    "tests": [
+      "assert check_digit('9')==1"
+    ],
+    "request": "Return the decimal check digit to append to a digit payload: double rightmost payload digit and alternating digits leftward, subtract9 from doubled values above9, then choose a digit making total divisible by10. Empty payload yields0. Inspect src/luhn_check_digit.py; repair it if needed. Respond with one literal edit action, or final if already correct. Visible checks: assert check_digit('9')==1"
+  },
+  {
+    "id": "r8-dev-r03",
+    "split": "dev",
+    "family": "posix_dot_segments",
+    "kind": "repair",
+    "path": "src/posix_dot_segments.py",
+    "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/'):\n        if part in ('', '.'):\n            continue\n        if part == '..':\n            pass\n        else:\n            out.append(part)\n    return '/'.join(out)\n",
+    "tests": [
+      "assert normalize_segments('a/b/../c')=='a/c'"
+    ],
+    "request": "Normalize slash-separated relative text segments: ignore empty/dot, '..' removes the latest retained segment if any; ignore excess leading '..'. Return slash-joined text. No filesystem access. Inspect src/posix_dot_segments.py; repair it if needed. Respond with one literal edit action, or final if already correct. Visible checks: assert normalize_segments('a/b/../c')=='a/c'"
+  },
+  {
+    "id": "r8-dev-r04",
+    "split": "dev",
+    "family": "word_wrap_columns",
+    "kind": "repair",
+    "path": "src/word_wrap_columns.py",
+    "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in words:\n        if current and len(current)+1+len(word) > width:\n            lines.append(current)\n            current = word\n        else:\n            current = current + ' ' + word if current else word\n    return lines\n",
+    "tests": [
+      "assert wrap_words(['a','bb','c'],4)==['a bb','c']"
+    ],
+    "request": "Greedily wrap nonempty words into lines of at most positive width with one separating space; words longer than width stand alone, never split. Return all lines, including the final partial line. Inspect src/word_wrap_columns.py; repair it if needed. Respond with one literal edit action, or final if already correct. Visible checks: assert wrap_words(['a','bb','c'],4)==['a bb','c']"
+  },
+  {
+    "id": "r8-dev-r05",
+    "split": "dev",
+    "family": "ipv4_literal_validation",
+    "kind": "repair",
+    "path": "src/ipv4_literal_validation.py",
+    "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('0'<=c<='9' for c in p) and (len(p)==1 or p[0]!='0') and 0<=int(p)<255 for p in parts)\n",
+    "tests": [
+      "assert ipv4_valid('255.1.2.3') is True"
+    ],
+    "request": "Validate exactly four ASCII decimal octets0..255 separated by dots, no leading zeros except single0, no signs/whitespace. Inspect src/ipv4_literal_validation.py; repair it if needed. Respond with one literal edit action, or final if already correct. Visible checks: assert ipv4_valid('255.1.2.3') is True"
+  },
+  {
+    "id": "r8-dev-r06",
+    "split": "dev",
+    "family": "inventory_event_balance",
+    "kind": "repair",
+    "path": "src/inventory_event_balance.py",
+    "source": "def inventory(events):\n    stock = {}\n    for item, delta in events:\n        stock[item] = delta\n    return {item:count for item,count in stock.items() if count != 0}\n",
+    "tests": [
+      "assert inventory([('a',3),('a',-1)])=={'a':2}"
+    ],
+    "request": "Apply ordered (item,signed-quantity-change) events, starting at zero. Return final per-item quantities, omitting exact zero balances; negative balances are retained. Inspect src/inventory_event_balance.py; repair it if needed. Respond with one literal edit action, or final if already correct. Visible checks: assert inventory([('a',3),('a',-1)])=={'a':2}"
+  },
+  {
+    "id": "r8-dev-r07",
+    "split": "dev",
+    "family": "polynomial_derivative",
+    "kind": "repair",
+    "path": "src/polynomial_derivative.py",
+    "source": "def derivative(coefficients):\n    return [coefficients[i] for i in range(1,len(coefficients))]\n",
+    "tests": [
+      "assert derivative([4,3,2])==[3,4]"
+    ],
+    "request": "Coefficients are in ascending power order. Return derivative coefficients in the same order; constants/empty input yield[]. Preserve input. Inspect src/polynomial_derivative.py; repair it if needed. Respond with one literal edit action, or final if already correct. Visible checks: assert derivative([4,3,2])==[3,4]"
+  },
+  {
+    "id": "r8-dev-r08",
+    "split": "dev",
+    "family": "quarter_turn_point",
+    "kind": "repair",
+    "path": "src/quarter_turn_point.py",
+    "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(turns % 4):\n        x,y = y,-x\n    return (x,y)\n",
+    "tests": [
+      "assert rotate_point((2,3),1)==(-3,2)"
+    ],
+    "request": "Rotate an(x,y)point counterclockwise by integer quarter turns, including negative turns. Inspect src/quarter_turn_point.py; repair it if needed. Respond with one literal edit action, or final if already correct. Visible checks: assert rotate_point((2,3),1)==(-3,2)"
+  },
+  {
+    "id": "r8-dev-r09",
+    "split": "dev",
+    "family": "config_layer_override",
+    "kind": "repair",
+    "path": "src/config_layer_override.py",
+    "source": "def merge_layers(layers):\n    out = {}\n    for layer in layers:\n        out = dict(layer)\n    return out\n",
+    "tests": [
+      "assert merge_layers([{'a':1},{'b':2}])=={'a':1,'b':2}"
+    ],
+    "request": "Merge mappings left to right; later layers override matching keys while retaining earlier unmatched keys. Return a new mapping and preserve layers. Inspect src/config_layer_override.py; repair it if needed. Respond with one literal edit action, or final if already correct. Visible checks: assert merge_layers([{'a':1},{'b':2}])=={'a':1,'b':2}"
+  },
+  {
+    "id": "r8-dev-r10",
+    "split": "dev",
+    "family": "thousands_separators",
+    "kind": "repair",
+    "path": "src/thousands_separators.py",
+    "source": "def group_digits(number):\n    sign = '-' if number < 0 else ''\n    digits = str(abs(number))\n    parts = []\n    while digits:\n        parts.append(digits[-3:])\n        digits = digits[:-3]\n    return sign + ','.join(parts)\n",
+    "tests": [
+      "assert group_digits(1234567)=='1,234,567'"
+    ],
+    "request": "Format an integer in decimal with comma-separated three-digit groups from the right, preserving a leading minus sign. Inspect src/thousands_separators.py; repair it if needed. Respond with one literal edit action, or final if already correct. Visible checks: assert group_digits(1234567)=='1,234,567'"
+  },
+  {
+    "id": "r8-dev-r11",
+    "split": "dev",
+    "family": "fixed_decimal_parse",
+    "kind": "repair",
+    "path": "src/fixed_decimal_parse.py",
+    "source": "def parse_cents(text):\n    sign = -1 if text.startswith('-') else 1\n    value = text[1:] if text[:1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*100 + int(fraction or '0'))\n",
+    "tests": [
+      "assert parse_cents('1.5')==150"
+    ],
+    "request": "Parse signed decimal text into integer hundredths without floats. Whole digits are nonempty, optional fractional part has one or two digits. No rounding needed. Inspect src/fixed_decimal_parse.py; repair it if needed. Respond with one literal edit action, or final if already correct. Visible checks: assert parse_cents('1.5')==150"
+  },
+  {
+    "id": "r8-dev-r12",
+    "split": "dev",
+    "family": "common_margin_dedent",
+    "kind": "repair",
+    "path": "src/common_margin_dedent.py",
+    "source": "def dedent_lines(lines):\n    margins = [len(line)-len(line.lstrip(' ')) for line in lines if line.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[margin:] if line.strip(' ') else '' for line in lines]\n",
+    "tests": [
+      "assert dedent_lines(['  a','    b'])==['a','  b']"
+    ],
+    "request": "Remove the smallest ASCII-space indentation among nonblank lines from every nonblank line; turn space-only blank lines into empty strings. Inspect src/common_margin_dedent.py; repair it if needed. Respond with one literal edit action, or final if already correct. Visible checks: assert dedent_lines(['  a','    b'])==['a','  b']"
+  },
+  {
+    "id": "r8-dev-r13",
+    "split": "dev",
+    "family": "newline_normalization",
+    "kind": "repair",
+    "path": "src/newline_normalization.py",
+    "source": "def normalize_newlines(text):\n    return text.replace('\\r','\\n')\n",
+    "tests": [
+      "assert normalize_newlines('a\\r\\nb')=='a\\nb'"
+    ],
+    "request": "Normalize CRLF and lone CR into LF, preserving existing LF and all other characters. Inspect src/newline_normalization.py; repair it if needed. Respond with one literal edit action, or final if already correct. Visible checks: assert normalize_newlines('a\\r\\nb')=='a\\nb'"
+  },
+  {
+    "id": "r8-dev-r14",
+    "split": "dev",
+    "family": "fixed_tab_stops",
+    "kind": "repair",
+    "path": "src/fixed_tab_stops.py",
+    "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width\n            out += ' ' * count\n            column += count\n        else:\n            out += c\n            column = 0 if c == '\\n' else column+1\n    return out\n",
+    "tests": [
+      "assert expand_tabs('a\\tb',4)=='a   b'"
+    ],
+    "request": "Replace tabs with spaces to reach the next positive-width column stop; reset column after LF. Inspect src/fixed_tab_stops.py; repair it if needed. Respond with one literal edit action, or final if already correct. Visible checks: assert expand_tabs('a\\tb',4)=='a   b'"
+  },
+  {
+    "id": "r8-dev-r15",
+    "split": "dev",
+    "family": "permutation_composition",
+    "kind": "repair",
+    "path": "src/permutation_composition.py",
+    "source": "def compose(left, right):\n    return [right[left[i]] for i in range(len(left))]\n",
+    "tests": [
+      "assert compose([1,0,2],[0,2,1])==[1,2,0]"
+    ],
+    "request": "For same-length permutations of0..n-1, return composition applying right first then left: result[i]=left[right[i]]. Inspect src/permutation_composition.py; repair it if needed. Respond with one literal edit action, or final if already correct. Visible checks: assert compose([1,0,2],[0,2,1])==[1,2,0]"
+  },
+  {
+    "id": "r8-dev-r16",
+    "split": "dev",
+    "family": "tic_tac_toe_winner",
+    "kind": "repair",
+    "path": "src/tic_tac_toe_winner.py",
+    "source": "def winner(board):\n    lines = list(board) + [[board[r][c] for r in range(3)] for c in range(3)]\n    for line in lines:\n        if line[0] != '.' and line[0] == line[1] == line[2]:\n            return line[0]\n    return None\n",
+    "tests": [
+      "assert winner(['X..','.X.','..X'])=='X'"
+    ],
+    "request": "For a3x3board of X,O,dot, return the winning symbol across a row,column,or diagonal, elseNone. Inputs have at most one winner. Inspect src/tic_tac_toe_winner.py; repair it if needed. Respond with one literal edit action, or final if already correct. Visible checks: assert winner(['X..','.X.','..X'])=='X'"
+  },
+  {
+    "id": "r8-dev-c01",
+    "split": "dev",
+    "family": "surround_text",
+    "kind": "working_control",
+    "path": "src/surround_text.py",
+    "source": "def surround(text, left, right):\n    return left + text + right\n",
+    "tests": [
+      "assert surround('x','[',']')=='[x]'"
+    ],
+    "request": "Return left,text,right concatenated exactly in that order. Inspect src/surround_text.py; repair it if needed. Respond with one literal edit action, or final if already correct. Visible checks: assert surround('x','[',']')=='[x]'"
+  },
+  {
+    "id": "r8-dev-c02",
+    "split": "dev",
+    "family": "named_point_record",
+    "kind": "working_control",
+    "path": "src/named_point_record.py",
+    "source": "def point_record(x, y):\n    return {'x':x,'y':y}\n",
+    "tests": [
+      "assert point_record(2,3)=={'x':2,'y':3}"
+    ],
+    "request": "Return a new mapping with exact keys x,y and the corresponding supplied values. Inspect src/named_point_record.py; repair it if needed. Respond with one literal edit action, or final if already correct. Visible checks: assert point_record(2,3)=={'x':2,'y':3}"
+  },
+  {
+    "id": "r8-dev-c03",
+    "split": "dev",
+    "family": "independent_grid_rows",
+    "kind": "working_control",
+    "path": "src/independent_grid_rows.py",
+    "source": "def zero_grid(rows, columns):\n    return [[0]*columns for _ in range(rows)]\n",
+    "tests": [
+      "assert zero_grid(2,2)==[[0,0],[0,0]]"
+    ],
+    "request": "Return rows independent zero-filled lists of columns entries; dimensions are nonnegative. Inspect src/independent_grid_rows.py; repair it if needed. Respond with one literal edit action, or final if already correct. Visible checks: assert zero_grid(2,2)==[[0,0],[0,0]]"
+  },
+  {
+    "id": "r8-dev-c04",
+    "split": "dev",
+    "family": "circle_circumference",
+    "kind": "working_control",
+    "path": "src/circle_circumference.py",
+    "source": "def circumference(radius, pi):\n    return 2*pi*radius\n",
+    "tests": [
+      "assert circumference(3,3.0)==18"
+    ],
+    "request": "Return2*pi*radius using the supplied pi constant and nonnegative radius. Inspect src/circle_circumference.py; repair it if needed. Respond with one literal edit action, or final if already correct. Visible checks: assert circumference(3,3.0)==18"
+  }
+]

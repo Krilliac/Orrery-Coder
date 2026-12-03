@@ -1,0 +1,23 @@
+{
+  "segment_span": "NNATrE24G_JrgfgFw",
+  "stream_span": {
+    "left": 7,
+    "right": 26
+  },
+  "batch_quota": -81.0,
+  "page_mode": "auto",
+  "page_order": 51792,
+  "glyph_span": "birch-9112",
+  "canvas_token": true,
+  "glyph_count": [
+    -15,
+    -9
+  ],
+  "ribbon_label": "TEr9mPAWh",
+  "stripe_policy": {
+    "left": 22,
+    "right": 5
+  },
+  "shard_seed": -14.25,
+  "sample_size": "true"
+}

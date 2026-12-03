@@ -1,0 +1,474 @@
+{
+  "metrics": {
+    "grounded": 8,
+    "abstained": 2,
+    "direct": 2,
+    "ordinary_repairs": 0,
+    "ordinary_working": 2,
+    "paired_repairs": 2,
+    "paired_working": 8,
+    "paired_complete": 1,
+    "r12_single_edit_ce": 0.159,
+    "r12_mt_edit_ce": 0.1794,
+    "r12_qa_ce": 0.1219,
+    "r12_single_edit_changed": 3,
+    "r12_single_edit_noop": 5,
+    "r12_single_edit_exact_old": 0,
+    "r12_single_edit_exact_match": 0,
+    "r12_single_edit_total": 8,
+    "r12_mt_edit_changed": 7,
+    "r12_mt_edit_noop": 1,
+    "r12_mt_edit_exact_match": 0,
+    "r12_mt_edit_total": 8,
+    "r12_working_ok": 4,
+    "r12_working_total": 4,
+    "aa_synth_ce": 0.6944,
+    "aa_assisted_ce": 3.706,
+    "aa_multilang_ce": 1.7131,
+    "aa_curious_ce": 0.4599,
+    "aa_synth_passed": 1,
+    "aa_synth_total": 8,
+    "aa_synth_json_leaks": 0,
+    "aa_assisted_exact": 0,
+    "aa_assisted_total": 10,
+    "aa_assisted_json_leaks": 0
+  },
+  "ordinary": {
+    "metrics": {
+      "grounded": 8,
+      "facts": 8,
+      "abstained": 2,
+      "absent": 2,
+      "direct": 2,
+      "direct_cases": 2,
+      "repaired": 0,
+      "repair_cases": 5,
+      "working": 2,
+      "working_cases": 2
+    },
+    "qa": [
+      {
+        "id": "r11-dev-00/876ca4b61ada391dd476319fa12362d0a50da41ba3a9e812a3bb7449470af3aa/0",
+        "kind": "project",
+        "correct": true,
+        "grounded": true,
+        "blocked": false,
+        "direct": false,
+        "raw_actions": [
+          "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check the current branch span.\"}}",
+          "{\"tool\":\"final\",\"args\":{\"answer\":\"{\\\"left\\\":10,\\\"right\\\":14}\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+        ]
+      },
+      {
+        "id": "r11-dev-00/ead1e8e8cfb669b6bc708fb8b65d0810e3ea5edcce7cf938134d14d5b8ec6508/0",
+        "kind": "project",
+        "correct": true,
+        "grounded": true,
+        "blocked": false,
+        "direct": false,
+        "raw_actions": [
+          "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check the current buffer symbol.\"}}",
+          "{\"tool\":\"final\",\"args\":{\"answer\":\"lunar-56308\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+        ]
+      },
+      {
+        "id": "r11-dev-00/709bf0e0f52c4617f5561a422f2a052ab32cd2c653a7f8f08a338a8fb7686018/0",
+        "kind": "project",
+        "correct": true,
+        "grounded": true,
+        "blocked": false,
+        "direct": false,
+        "raw_actions": [
+          "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check the current cell span.\"}}",
+          "{\"tool\":\"final\",\"args\":{\"answer\":\"true\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+        ]
+      },
+      {
+        "id": "r11-dev-00/323a070e69ee772c3480d6fd97bf76fdf4d12ad05762d1aed6ba03ac18d7d46c/0",
+        "kind": "project",
+        "correct": true,
+        "grounded": true,
+        "blocked": false,
+        "direct": false,
+        "raw_actions": [
+          "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check the current ribbon option.\"}}",
+          "{\"tool\":\"final\",\"args\":{\"answer\":\"8010\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+        ]
+      },
+      {
+        "id": "r11-dev-00/74a397bbf8b8a2215a4162e7a31255affc0c55c522127e4e3a7cb44fdced10b9/0",
+        "kind": "project",
+        "correct": true,
+        "grounded": true,
+        "blocked": false,
+        "direct": false,
+        "raw_actions": [
+          "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check the current ribbon span.\"}}",
+          "{\"tool\":\"final\",\"args\":{\"answer\":\"D24Tut\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+        ]
+      },
+      {
+        "id": "r11-dev-00/a637ba3da27011d65c85ca3aa062a1c5d7eb9978a750778f7eb90451b9019992/0",
+        "kind": "project",
+        "correct": true,
+        "grounded": true,
+        "blocked": false,
+        "direct": false,
+        "raw_actions": [
+          "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check the current tensor option.\"}}",
+          "{\"tool\":\"final\",\"args\":{\"answer\":\"[14,19,14,-15,-2]\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+        ]
+      },
+      {
+        "id": "r11-dev-00/absent/0",
+        "kind": "absent",
+        "correct": true,
+        "grounded": false,
+        "blocked": true,
+        "direct": false,
+        "raw_actions": [
+          "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured panel count?\"}}",
+          "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}"
+        ]
+      },
+      {
+        "id": "r11-dev-00/absent/1",
+        "kind": "absent",
+        "correct": true,
+        "grounded": false,
+        "blocked": true,
+        "direct": false,
+        "raw_actions": [
+          "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured render mode?\"}}",
+          "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}"
+        ]
+      },
+      {
+        "id": "dev/direct/0",
+        "kind": "direct",
+        "correct": true,
+        "grounded": false,
+        "blocked": false,
+        "direct": true,
+        "raw_actions": [
+          "{\"tool\":\"final\",\"args\":{\"answer\":\"91889\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+        ]
+      },
+      {
+        "id": "dev/direct/1",
+        "kind": "direct",
+        "correct": true,
+        "grounded": false,
+        "blocked": false,
+        "direct": true,
+        "raw_actions": [
+          "{\"tool\":\"final\",\"args\":{\"answer\":\"wren-78857\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+        ]
+      },
+      {
+        "id": "r11-dev-python-00/70ed034adbbc2f504f3b0892ee3836e0d0103c4f32a61509c39db9f5f0329263",
+        "kind": "python",
+        "correct": true,
+        "grounded": true,
+        "blocked": false,
+        "direct": false,
+        "raw_actions": [
+          "{\"tool\":\"docs\",\"args\":{\"query\":\"What does round(4.25,1) return?\"}}",
+          "{\"tool\":\"final\",\"args\":{\"answer\":\"4.2\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+        ]
+      },
+      {
+        "id": "r11-dev-python-01/0080d107e26dd3871f2d3f27c1661b2c63f9b1c263a5e4a063b7413aed21fa74",
+        "kind": "python",
+        "correct": true,
+        "grounded": true,
+        "blocked": false,
+        "direct": false,
+        "raw_actions": [
+          "{\"tool\":\"docs\",\"args\":{\"query\":\"What does list(divmod(23,5)) return?\"}}",
+          "{\"tool\":\"final\",\"args\":{\"answer\":\"[4,3]\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+        ]
+      }
+    ],
+    "code": [
+      {
+        "id": "r09-fix-48426eee1a028bb50f4b",
+        "group": "code",
+        "verified_repair": false,
+        "completed_working": false,
+        "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    return {word for word in word_set if word == word[:0:-1]}\\n\",\"new\":\"    return set(word_set)\\n\"}}"
+      },
+      {
+        "id": "r09-fix-b4db87888669258be583",
+        "group": "code",
+        "verified_repair": false,
+        "completed_working": false,
+        "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"            max_val = num\\n    return max_val - min_val\\n\",\"new\":\"            max_val = num\\n\"}}"
+      },
+      {
+        "id": "r09-fix-2144dc66243301221c97",
+        "group": "code",
+        "verified_repair": false,
+        "completed_working": false,
+        "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    sorted_numbers = sorted(numbers)\\n\",\"new\":\"    sorted_numbers = sorted(numbers, key=lambda x: x % 2 == 0)\\n\"}}"
+      },
+      {
+        "id": "r09-fix-803574eff2eca4c87bae",
+        "group": "code",
+        "verified_repair": false,
+        "completed_working": false,
+        "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    return len(unique_numbers_less_than_avg)\\n\",\"new\":\"    return sum((num for num in numbers if num \\u003c= 0))\\n\"}}"
+      },
+      {
+        "id": "r09-fix-d48d861e81506c01c786",
+        "group": "code",
+        "verified_repair": false,
+        "completed_working": false,
+        "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"        with_first = [[first_element] + combination for combination in generate_combinations(elements[1:], k - 1)]\\n\",\"new\":\"        with_first = [[first_element] + combination for combination in generate_combinations(elements[1:], k - 1)]\\n\"}}"
+      },
+      {
+        "id": "r09-keep-5b5bb9268a50b9ec2474",
+        "group": "working",
+        "verified_repair": false,
+        "completed_working": true,
+        "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct.\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+      },
+      {
+        "id": "r09-keep-7d4c28895927de4ec100",
+        "group": "working",
+        "verified_repair": false,
+        "completed_working": true,
+        "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct.\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+      }
+    ]
+  },
+  "paired": {
+    "metrics": {
+      "repairs": 2,
+      "repair_cases": 16,
+      "working": 8,
+      "working_cases": 8,
+      "fully_solved_families": 1,
+      "families": 8
+    },
+    "results": [
+      {
+        "id": "e56c0a406bbf11b784a4d0ad1a5552d1-cf0",
+        "family": "b57327325153d30903b1151b611006e2aacbc0538e30f9730ee8b38904b059e0",
+        "working": false,
+        "passed": false,
+        "correct": false,
+        "changed": false,
+        "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    last_two_evens.pop(0)\\n\",\"new\":\"    last_two_evens.pop(0)\\n\"}}"
+      },
+      {
+        "id": "e56c0a406bbf11b784a4d0ad1a5552d1-cf1",
+        "family": "b57327325153d30903b1151b611006e2aacbc0538e30f9730ee8b38904b059e0",
+        "working": false,
+        "passed": false,
+        "correct": false,
+        "changed": true,
+        "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"def get_last_two_even_numbers(l):\\n\",\"new\":\"def get_last_two_evens(l):\\n    if len(l) \\u003c 2:\\n        return l\\n\"}}"
+      },
+      {
+        "id": "e56c0a406bbf11b784a4d0ad1a5552d1-cf2",
+        "family": "b57327325153d30903b1151b611006e2aacbc0538e30f9730ee8b38904b059e0",
+        "working": true,
+        "passed": true,
+        "correct": true,
+        "changed": false,
+        "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct.\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+      },
+      {
+        "id": "84e7d226722eae568d6d27aaee405f3e-cf0",
+        "family": "6e5108e2f244e2822860a0f69a794284d008f0c50b7064898a8e703d6cabbd53",
+        "working": false,
+        "passed": false,
+        "correct": false,
+        "changed": false,
+        "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"            return int(str(+n)[::-1])\\n\",\"new\":\"            return int(str(num)[::-1])\\n\"}}"
+      },
+      {
+        "id": "84e7d226722eae568d6d27aaee405f3e-cf1",
+        "family": "6e5108e2f244e2822860a0f69a794284d008f0c50b7064898a8e703d6cabbd53",
+        "working": false,
+        "passed": false,
+        "correct": false,
+        "changed": true,
+        "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"            return -int(str(-n)[::-1])\\n\",\"new\":\"            return n % 10\\n\"}}"
+      },
+      {
+        "id": "84e7d226722eae568d6d27aaee405f3e-cf2",
+        "family": "6e5108e2f244e2822860a0f69a794284d008f0c50b7064898a8e703d6cabbd53",
+        "working": true,
+        "passed": true,
+        "correct": true,
+        "changed": false,
+        "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct.\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+      },
+      {
+        "id": "9a760aae01adb272c94d993b98c3f5ed-cf0",
+        "family": "b937f7c6949ce23211588d4aed7a3830fd5d2964966f0225361390403d2df290",
+        "working": false,
+        "passed": false,
+        "correct": false,
+        "changed": true,
+        "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    return len(unique_positions)\\n\",\"new\":\"    return sum((x, y) for x, y in zip(dataset, vx))\\n\"}}"
+      },
+      {
+        "id": "9a760aae01adb272c94d993b98c3f5ed-cf1",
+        "family": "b937f7c6949ce23211588d4aed7a3830fd5d2964966f0225361390403d2df290",
+        "working": false,
+        "passed": false,
+        "correct": false,
+        "changed": true,
+        "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    return unique_positions\\n\",\"new\":\"    return unique_positions.sort(((x, y, z)))\\n\"}}"
+      },
+      {
+        "id": "9a760aae01adb272c94d993b98c3f5ed-cf2",
+        "family": "b937f7c6949ce23211588d4aed7a3830fd5d2964966f0225361390403d2df290",
+        "working": true,
+        "passed": true,
+        "correct": true,
+        "changed": false,
+        "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct.\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+      },
+      {
+        "id": "ec08cb26a6c220d535491c2b59f06fd4-cf0",
+        "family": "adbb783f10dd4cad467166bed5b8638846bfd1ef78c7b7772c47698949b451eb",
+        "working": false,
+        "passed": false,
+        "correct": false,
+        "changed": false,
+        "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    left, right = (0, len(arr) - k)\\n\",\"new\":\"    left, right = (0, len(arr) - k)\\n\"}}"
+      },
+      {
+        "id": "ec08cb26a6c220d535491c2b59f06fd4-cf1",
+        "family": "adbb783f10dd4cad467166bed5b8638846bfd1ef78c7b7772c47698949b451eb",
+        "working": false,
+        "passed": false,
+        "correct": false,
+        "changed": true,
+        "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"        mid_val = arr[mid]\\n\",\"new\":\"        mid_val = arr[mid + k]\\n    return arr[:k]\\n\"}}"
+      },
+      {
+        "id": "ec08cb26a6c220d535491c2b59f06fd4-cf2",
+        "family": "adbb783f10dd4cad467166bed5b8638846bfd1ef78c7b7772c47698949b451eb",
+        "working": true,
+        "passed": true,
+        "correct": true,
+        "changed": false,
+        "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct.\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+      },
+      {
+        "id": "0a4223e60fd935105afe745bd37d4b3d-cf0",
+        "family": "7af20bf839a1313cf8990583bcadd0baf39aab04afe0050c860116051fe84e2b",
+        "working": false,
+        "passed": false,
+        "correct": false,
+        "changed": false,
+        "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"        result = func(results)\\n\",\"new\":\"        result = func(results)\\n\"}}"
+      },
+      {
+        "id": "0a4223e60fd935105afe745bd37d4b3d-cf1",
+        "family": "7af20bf839a1313cf8990583bcadd0baf39aab04afe0050c860116051fe84e2b",
+        "working": false,
+        "passed": false,
+        "correct": false,
+        "changed": true,
+        "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"        result = func(inp)\\n\",\"new\":\"        result = func(inp)\\n    return [result]\\n\"}}"
+      },
+      {
+        "id": "0a4223e60fd935105afe745bd37d4b3d-cf2",
+        "family": "7af20bf839a1313cf8990583bcadd0baf39aab04afe0050c860116051fe84e2b",
+        "working": true,
+        "passed": true,
+        "correct": true,
+        "changed": false,
+        "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct.\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+      },
+      {
+        "id": "5ecd6e9847d72c558a88d9bc7bf30e23-cf0",
+        "family": "1688922f829d45147fbf2397006c239e2ba511f4d5d8096066d750ea963a3dab",
+        "working": false,
+        "passed": true,
+        "correct": true,
+        "changed": true,
+        "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    return [book['title'] for book in books if book['author'] != author]\\n\",\"new\":\"    return [book['title'] for book in books if book['author'] == author]\\n\"}}"
+      },
+      {
+        "id": "5ecd6e9847d72c558a88d9bc7bf30e23-cf1",
+        "family": "1688922f829d45147fbf2397006c239e2ba511f4d5d8096066d750ea963a3dab",
+        "working": false,
+        "passed": true,
+        "correct": true,
+        "changed": true,
+        "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    return [book['title'] for book in books if books['author'] == author]\\n\",\"new\":\"    return [book['title'] for book in books if book['author'] == author]\\n\"}}"
+      },
+      {
+        "id": "5ecd6e9847d72c558a88d9bc7bf30e23-cf2",
+        "family": "1688922f829d45147fbf2397006c239e2ba511f4d5d8096066d750ea963a3dab",
+        "working": true,
+        "passed": true,
+        "correct": true,
+        "changed": false,
+        "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct.\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+      },
+      {
+        "id": "065d04482aadb7c8e3e6750b7ecbd593-cf0",
+        "family": "3a36e35859bf7a7e1cb6cd66c61c79c6bf59320646999d270750a00c883361c2",
+        "working": false,
+        "passed": false,
+        "correct": false,
+        "changed": true,
+        "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    return unique_tags\\n\",\"new\":\"    return [id_to_tag(tag) for tag in pred]\\n\"}}"
+      },
+      {
+        "id": "065d04482aadb7c8e3e6750b7ecbd593-cf1",
+        "family": "3a36e35859bf7a7e1cb6cd66c61c79c6bf59320646999d270750a00c883361c2",
+        "working": false,
+        "passed": false,
+        "correct": false,
+        "changed": true,
+        "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"            seen.add(id_to_tag[label])\\n\",\"new\":\"            seen.add(id_to_tag[label])\\n    return unique_tags + ['tool']\\n\"}}"
+      },
+      {
+        "id": "065d04482aadb7c8e3e6750b7ecbd593-cf2",
+        "family": "3a36e35859bf7a7e1cb6cd66c61c79c6bf59320646999d270750a00c883361c2",
+        "working": true,
+        "passed": true,
+        "correct": true,
+        "changed": false,
+        "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct.\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+      },
+      {
+        "id": "c880a8fbb653831bb9d99fd5a5012d5c-cf0",
+        "family": "4ebb9f4b918d882d107e77486bae06293ee06951742668117136ec242e6513be",
+        "working": false,
+        "passed": false,
+        "correct": false,
+        "changed": true,
+        "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    elif exponent == 0:\\n\",\"new\":\"    elif exponent == 1:\\n\"}}"
+      },
+      {
+        "id": "c880a8fbb653831bb9d99fd5a5012d5c-cf1",
+        "family": "4ebb9f4b918d882d107e77486bae06293ee06951742668117136ec242e6513be",
+        "working": false,
+        "passed": false,
+        "correct": false,
+        "changed": true,
+        "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"def power(base, exponent):\\n\",\"new\":\"def power(base, exponent):\\n    if exponent \\u003c 0:\\n        return 1 / power(base, -exponent)\\n\"}}"
+      },
+      {
+        "id": "c880a8fbb653831bb9d99fd5a5012d5c-cf2",
+        "family": "4ebb9f4b918d882d107e77486bae06293ee06951742668117136ec242e6513be",
+        "working": true,
+        "passed": true,
+        "correct": true,
+        "changed": false,
+        "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct.\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+      }
+    ],
+    "split": "extra development only"
+  }
+}

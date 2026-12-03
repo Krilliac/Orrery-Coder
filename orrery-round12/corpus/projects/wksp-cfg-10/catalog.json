@@ -1,0 +1,87 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "wksp-cfg-10",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "r12-cfg-v1",
+      "tag": "synthetic_project_settings",
+      "facts": [
+        {
+          "id": "vault_stride",
+          "question": "What is the configured vault stride?",
+          "pointer": [
+            "vault_stride"
+          ]
+        },
+        {
+          "id": "latch_delay",
+          "question": "What is the configured latch delay?",
+          "pointer": [
+            "latch_delay"
+          ]
+        },
+        {
+          "id": "beacon_slot_count",
+          "question": "What is the configured beacon slot_count?",
+          "pointer": [
+            "beacon_slot_count"
+          ]
+        },
+        {
+          "id": "archive_safety_cap",
+          "question": "What is the configured archive safety_cap?",
+          "pointer": [
+            "archive_safety_cap"
+          ]
+        },
+        {
+          "id": "meter_budget",
+          "question": "What is the configured meter budget?",
+          "pointer": [
+            "meter_budget"
+          ]
+        },
+        {
+          "id": "proxy_ceiling",
+          "question": "What is the configured proxy ceiling?",
+          "pointer": [
+            "proxy_ceiling"
+          ]
+        },
+        {
+          "id": "monitor_limit",
+          "question": "What is the configured monitor limit?",
+          "pointer": [
+            "monitor_limit"
+          ]
+        },
+        {
+          "id": "dispatch_factor",
+          "question": "What is the configured dispatch factor?",
+          "pointer": [
+            "dispatch_factor"
+          ]
+        },
+        {
+          "id": "encoder_retries",
+          "question": "What is the configured encoder retries?",
+          "pointer": [
+            "encoder_retries"
+          ]
+        },
+        {
+          "id": "profile_quota",
+          "question": "What is the configured profile quota?",
+          "pointer": [
+            "profile_quota"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

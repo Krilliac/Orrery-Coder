@@ -1,0 +1,28 @@
+{
+  "frozen_before_model_runs": true,
+  "cases": 18,
+  "new_project_scopes": 2,
+  "new_fields": [
+    "cluster offset",
+    "packet span",
+    "array symbol",
+    "frame tag",
+    "array quota",
+    "phase symbol"
+  ],
+  "rule_sha256": "df1177dcd1c34c3d24cb0ec4e28f3d0d27980589a62912da801eafa4e695748d",
+  "cases_sha256": "d63cae43e2c95819bcae22dd4ca632ba413160bc44074dca2f8507238e5b0681",
+  "source_bindings": {
+    "projects\\r10-client-jade\\catalog.json": "57031651c925dc51f96ddc22d2caa5dac21558e9d9afcdb7d34d7db87d09d9b6",
+    "projects\\r10-client-jade\\settings.json": "249dc67f553be65c1498da32487ca19185650ec81de50ecd9b9790c0b6897c4d",
+    "projects\\r10-client-jade\\verified.jsonl": "baae01690c3435070644fc010e2d298b8cef7da7e9171fce936c36e04f9bfa4a",
+    "projects\\r10-client-ruby\\catalog.json": "ccadd3384438bd96bcb43706d4d8fd3b61c54ecc9b32b1351556a266ca20f270",
+    "projects\\r10-client-ruby\\settings.json": "edcfdff080487fc0d1e5768725157f8c265773113e49e7c4a92ad1399f92cab2",
+    "projects\\r10-client-ruby\\verified.jsonl": "57a6fa9d28c835771a9a1ab18bc2cc7b191fddbc151961f2e5735b0ecdb82f17"
+  },
+  "adapter_B_sha256": "37b77eb3496f3c5b5fd7ad0984e88bd4bc35c21e2b280e14781f5df3ad168779",
+  "policy_sha256": "c22a3284bc95e0337e3027196cb7e8c72b499a60939c3c6c982b086310dfcfc4",
+  "comparison": "SameB greedy actor/messages in strict vs narrow metadata compatibility. Original generated action retained in history; query bytes untouched. No grammar constraints or answer fallback.",
+  "normalizer": "Only extra confidence in low/medium/high and/or status exactlycomplete may be removed from docs args with bounded existingquery. Otherkeys/invalidvalues remainstrict.",
+  "promotion": "Diagnostic only; no general or specialist promotion from this experiment."
+}

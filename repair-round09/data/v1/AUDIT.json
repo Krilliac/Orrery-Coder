@@ -1,0 +1,54 @@
+{
+  "passed": true,
+  "case_counts": {
+    "train/repair": 500,
+    "train/working_control": 50,
+    "dev/repair": 40,
+    "dev/working_control": 8
+  },
+  "patch_shapes": {
+    "insertions": 118,
+    "EOF_insertions": 24,
+    "replacements": 344,
+    "deletions": 78
+  },
+  "fault_kinds": {
+    "dropped_return": 39,
+    "missing_wrapper_call": 40,
+    "misplaced_assignment": 39,
+    "misplaced_return": 39,
+    "comparison": 13,
+    "dropped_guard": 39,
+    "integer_constant": 14,
+    "binary_operator": 14,
+    "dropped_assignment": 40,
+    "none": 58,
+    "extra_early_return": 39,
+    "missing_term": 40,
+    "argument_order": 13,
+    "dropped_condition": 39,
+    "collection_method": 13,
+    "conditional_branch": 13,
+    "condition_negation": 14,
+    "boolean_negation": 13,
+    "unary_sign": 13,
+    "boolean_operator": 13,
+    "boolean_constant": 13,
+    "wrong_variable": 14,
+    "missing_argument": 13,
+    "slice_endpoint": 13
+  },
+  "all_splices_utf8_byte_exact": true,
+  "strict_locator_first_line_or_boundary": true,
+  "source_family_split_disjoint": true,
+  "reserved_holdout_excluded": true,
+  "dev_excludes_entire_R08_train_dev_anchor": true,
+  "independent_WASI_cases": 598,
+  "distinct_guest_checks": 1640,
+  "invalid_labels": [],
+  "files": {
+    "train.jsonl": "548cc0cdbe30c67e0bfda1d3190982619ac15273a5cdaabf6144deda269248d4",
+    "dev.jsonl": "9b13a4603b1d5f81b3b7272ee2c8ff18dda33a1dbd52b5bcbcb80a3732762206",
+    "manifest.json": "33c5fbd863488a549bd31846d4387d6f782dee2035c5f8c87f4079730b58e522"
+  }
+}

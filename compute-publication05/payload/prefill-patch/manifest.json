@@ -1,0 +1,13 @@
+{
+  "base_source_sha256": "7effddcb6c992872edff239748eceaf114da2e79cee6eaf801355d3055fe2cc0",
+  "base_source_lf_sha256": "2d96a7bcde46f6465520d54ff11f72de665bd082e7592ddc9a23a7a5dba33888",
+  "patched_source_sha256": "e7314aac33ce1cdd5b87fe07d851520ac6dfeecd330162495edf9dcecf4316a5",
+  "patch_sha256": "debdaaedc4cf053eb1d6f4aa4f81bd22d5c44dcf12a64791bf4727f2549f7e53",
+  "source_commit": "05c97e289ea0bc2f67ad52534b1249820b186d94",
+  "production_files_modified": false,
+  "tests_passed": 17,
+  "cpu_only": true,
+  "unified_patch_apply_check": true,
+  "test_log_sha256": "57e3fe9a01940e9a24cd88b47a538768a2887197f8952cd829c450f8d07d6de2",
+  "test_source_sha256": "81dc11a5a82e9bd36e512521d09cbc4d87fc1e9a65b567fff3aef7b32a55931f"
+}

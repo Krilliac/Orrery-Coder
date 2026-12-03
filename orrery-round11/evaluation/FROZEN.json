@@ -1,0 +1,29 @@
+{
+  "schema": "orrery-independent-final-v1",
+  "files": {
+    "final/coding.jsonl": "2e8ed0c45e5ae1aa16e6b3b1264f027f4fe793e2b9d1896f9d2be09e94e0cdf4",
+    "final/projects/r11-glade-export/catalog.json": "9aa0f61bf104d65aa2e98bb94a2c152879a8dbcb1325e50f106f8f7adddc9039",
+    "final/projects/r11-glade-export/settings.json": "61e5b40bdf95e4f2fedb9355b2ad7d710467bd943972e33ccb2f5de2187be793",
+    "final/projects/r11-glade-export/verified.jsonl": "73b604eca4f18158667c180d519018c6fae8b4e8ffec1c97a10ce649b0f492da",
+    "final/projects/r11-meridian-build/catalog.json": "08c30d9c652e321df92882a13854ea9663a3af01e9b0fd862d160957295c1765",
+    "final/projects/r11-meridian-build/settings.json": "adb6b2b3fff1a6d4aeb5433e8032f879ddb995ad26a248407225d68236b7ba69",
+    "final/projects/r11-meridian-build/verified.jsonl": "376f598e196072fabfeb5fd26102d2f48b3f25f039749a1ed632adad290b349d",
+    "final/projects/r11-python-reference-0/catalog.json": "7e3b1ae104ae18fcc03577fb325d9ce2e2f663ffa3910ed3f1d06e785da923b8",
+    "final/projects/r11-python-reference-0/notes.json": "fda9db9d1ee1dc2f5a2b0b4c5cc1fde12ffc6c1c6e4fc259a0988a368f048b33",
+    "final/projects/r11-python-reference-0/verified.jsonl": "d492dda57dbffb3b60ad5a82fd804d599444788699b789387d3af9b2ec074030",
+    "final/projects/r11-python-reference-1/catalog.json": "b4085525b75469c1643340ecedb3821e0cc5d6a77cac8d4ae2952c4d5bf52086",
+    "final/projects/r11-python-reference-1/notes.json": "9d16342c3484e0d55b74d0f6f0fa8f77ec6d351c214d0d0e6ca1ee66d0803de1",
+    "final/projects/r11-python-reference-1/verified.jsonl": "85cd8526f89547998bbbec39c13fedf1a8a44902295ac9a120b21ff75937c7f6",
+    "final/questions.jsonl": "f1fa6240d03518a8363c1ba803247a9c1dcd51fd636a79624a4e6901d5960377"
+  },
+  "coding_families": [
+    "compress_adjacent_runs",
+    "chunk_full_groups",
+    "lookup_pairs_last_wins",
+    "rotate_right_modulo"
+  ],
+  "policy_sha256": "c22a3284bc95e0337e3027196cb7e8c72b499a60939c3c6c982b086310dfcfc4",
+  "memory_sha256": "4f39e53f62559acc4b674e9c46ef4c7510828c9d01acf5b0ab59b356c8efc93a",
+  "ranker_sha256": "eb1ec0568af846e95f16920b9a080ce20c99a36f692ddbebeb51074aecdcb950",
+  "selection_rule": "Held back until checkpoint selection. Report this fresh set separately from historical regression."
+}

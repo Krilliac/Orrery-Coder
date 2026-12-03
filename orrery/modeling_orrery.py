@@ -11,7 +11,12 @@ Self-contained for `AutoModelForCausalLM.from_pretrained(..., trust_remote_code=
 """
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import math
+from pathlib import Path
+import shutil
+import sys
 from typing import Any
 
 import torch
@@ -22,7 +27,64 @@ from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutpu
 
 _USE_CACHE_FIELD = "cache" in getattr(BaseModelOutputWithPast, "__dataclass_fields__", {})
 
-from .configuration_orrery import OrreryConfig, normalize_attn_output_gate, validate_kv_short_conv
+from .configuration_orrery import (
+    OrreryConfig,
+    has_any_delta_pillar,
+    normalize_attn_output_gate,
+    normalize_delta_config,
+    validate_kv_short_conv,
+)
+
+
+def _load_delta_core(config: Any = None):
+    """Load `delta_core` lazily without breaking non-delta remote-code bundles."""
+    if __package__:
+        try:
+            return importlib.import_module(".delta_core", __package__)
+        except ImportError:
+            pass
+
+    local_file = Path(__file__).with_name("delta_core.py")
+    candidates: list[Path] = []
+    if local_file.is_file():
+        candidates.append(local_file)
+
+    model_path = getattr(config, "_name_or_path", None) if config is not None else None
+    if isinstance(model_path, str) and model_path:
+        cfg_file = Path(model_path) / "delta_core.py"
+        if cfg_file.is_file():
+            candidates.append(cfg_file)
+        else:
+            try:
+                from transformers.utils import cached_file
+
+                hub_file = cached_file(model_path, "delta_core.py", _raise_exceptions_for_missing_entries=False)
+                if hub_file is not None and Path(hub_file).is_file():
+                    candidates.append(Path(hub_file))
+            except Exception:
+                pass
+
+    for path in candidates:
+        mod_name = (f"{__package__}.delta_core" if __package__ else "_orrery_delta_core")
+        cached_mod = sys.modules.get(mod_name)
+        if cached_mod is not None and getattr(cached_mod, "__file__", None) == str(path):
+            return cached_mod
+        spec = importlib.util.spec_from_file_location(mod_name, path)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = mod
+            spec.loader.exec_module(mod)
+            return mod
+
+    for name in ("orrery.delta_core", "delta_core"):
+        try:
+            return importlib.import_module(name)
+        except ImportError:
+            pass
+
+    raise ImportError(
+        "Orrery-Delta features require delta_core.py alongside modeling_orrery.py or on sys.path."
+    )
 
 try:
     from transformers.cache_utils import Cache
@@ -171,6 +233,11 @@ class OrreryCache(Cache):
         self.kvconv_state: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self.engram_last_tokens: torch.Tensor | None = None
         self.engram_conv_state: torch.Tensor | None = None
+        self.adaptive_kv_mask: dict[int, torch.Tensor] = {}
+        self.delta_copy_keys: torch.Tensor | None = None
+        self.delta_copy_ids: torch.Tensor | None = None
+        self.delta_copy_mask: torch.Tensor | None = None
+        self._adaptive_packed: bool = False
         self._seen_tokens: int = 0
         # Number of block executions (prelude + trunk * recursions + coda) that filled this cache
         self._num_slots: int | None = None
@@ -191,13 +258,14 @@ class OrreryCache(Cache):
 
     @property
     def is_croppable(self) -> bool:
-        """True only when no recurrent DeltaNet/Conv/Engram states are present."""
+        """True only when no recurrent DeltaNet/Conv/Engram or packed adaptive states are present."""
         return not (
             bool(self.delta_state)
             or bool(self.conv_state)
             or bool(self.kvconv_state)
             or self.engram_conv_state is not None
             or self.engram_last_tokens is not None
+            or self._adaptive_packed
         )
 
     @property
@@ -215,16 +283,25 @@ class OrreryCache(Cache):
             return int(self.engram_last_tokens.shape[0])
         if self.engram_conv_state is not None:
             return int(self.engram_conv_state.shape[0])
+        if self.delta_copy_keys is not None:
+            return int(self.delta_copy_keys.shape[0])
+        if self.adaptive_kv_mask:
+            return int(next(iter(self.adaptive_kv_mask.values())).shape[0])
         return -1
 
     def reset(self) -> None:
-        """Clear all cached KV, recurrent, conv, and Engram states."""
+        """Clear all cached KV, recurrent, conv, Engram, and Orrery-Delta states."""
         self.kv_cache.clear()
         self.delta_state.clear()
         self.conv_state.clear()
         self.kvconv_state.clear()
         self.engram_last_tokens = None
         self.engram_conv_state = None
+        self.adaptive_kv_mask.clear()
+        self.delta_copy_keys = None
+        self.delta_copy_ids = None
+        self.delta_copy_mask = None
+        self._adaptive_packed = False
         self._seen_tokens = 0
         self._num_slots = None
 
@@ -250,6 +327,14 @@ class OrreryCache(Cache):
         self._seen_tokens = min(self._seen_tokens, max_length)
         for k, (ks, vs) in list(self.kv_cache.items()):
             self.kv_cache[k] = (ks[:, :, :max_length, :], vs[:, :, :max_length, :])
+        for k, m in list(self.adaptive_kv_mask.items()):
+            self.adaptive_kv_mask[k] = m[:, :max_length]
+        if self.delta_copy_keys is not None:
+            self.delta_copy_keys = self.delta_copy_keys[:, :max_length, :]
+        if self.delta_copy_ids is not None:
+            self.delta_copy_ids = self.delta_copy_ids[:, :max_length]
+        if self.delta_copy_mask is not None:
+            self.delta_copy_mask = self.delta_copy_mask[:, :max_length]
         if self._seen_tokens == 0:
             self._num_slots = None
 
@@ -269,6 +354,14 @@ class OrreryCache(Cache):
             self.engram_last_tokens = self.engram_last_tokens.repeat_interleave(repeats, dim=0)
         if self.engram_conv_state is not None:
             self.engram_conv_state = self.engram_conv_state.repeat_interleave(repeats, dim=0)
+        for k, m in list(self.adaptive_kv_mask.items()):
+            self.adaptive_kv_mask[k] = m.repeat_interleave(repeats, dim=0)
+        if self.delta_copy_keys is not None:
+            self.delta_copy_keys = self.delta_copy_keys.repeat_interleave(repeats, dim=0)
+        if self.delta_copy_ids is not None:
+            self.delta_copy_ids = self.delta_copy_ids.repeat_interleave(repeats, dim=0)
+        if self.delta_copy_mask is not None:
+            self.delta_copy_mask = self.delta_copy_mask.repeat_interleave(repeats, dim=0)
 
     def batch_select_indices(self, indices: torch.Tensor):
         for k, (ks, vs) in list(self.kv_cache.items()):
@@ -289,6 +382,14 @@ class OrreryCache(Cache):
             self.engram_conv_state = self.engram_conv_state[
                 indices.to(device=self.engram_conv_state.device)
             ]
+        for k, m in list(self.adaptive_kv_mask.items()):
+            self.adaptive_kv_mask[k] = m[indices.to(device=m.device)]
+        if self.delta_copy_keys is not None:
+            self.delta_copy_keys = self.delta_copy_keys[indices.to(device=self.delta_copy_keys.device)]
+        if self.delta_copy_ids is not None:
+            self.delta_copy_ids = self.delta_copy_ids[indices.to(device=self.delta_copy_ids.device)]
+        if self.delta_copy_mask is not None:
+            self.delta_copy_mask = self.delta_copy_mask[indices.to(device=self.delta_copy_mask.device)]
 
     def reorder_cache(self, beam_idx: torch.LongTensor):
         """Reorder every cached KV, DeltaNet, Conv1d, and Engram state for beam search."""
@@ -1311,11 +1412,31 @@ class OrreryPreTrainedModel(PreTrainedModel):
                     for k, v in sd.items()
                 }
                 kwargs["state_dict"] = clean_sd
-        return super().save_pretrained(save_directory, *args, **kwargs)
+        res = super().save_pretrained(save_directory, *args, **kwargs)
+        if has_any_delta_pillar(self.config):
+            out_dir = Path(save_directory)
+            if out_dir.is_dir():
+                src_dir = Path(__file__).resolve().parent
+                dc_mod = _load_delta_core(self.config)
+                file_map = {
+                    "configuration_orrery.py": src_dir / "configuration_orrery.py",
+                    "modeling_orrery.py": Path(__file__).resolve(),
+                    "delta_core.py": Path(getattr(dc_mod, "__file__", src_dir / "delta_core.py")).resolve(),
+                }
+                for fname, src_f in file_map.items():
+                    dst_f = out_dir / fname
+                    if src_f.is_file() and (not dst_f.exists() or src_f.resolve() != dst_f.resolve()):
+                        shutil.copy2(src_f, dst_f)
+                inner = getattr(self, "model", self)
+                pkm = getattr(inner, "pkm", None)
+                if pkm is not None and len(pkm.episodic_vault) > 0:
+                    torch.save(pkm.episodic_vault.state_dict(), out_dir / "episodic_vault.pt")
+        return res
 
 
 class OrreryModel(OrreryPreTrainedModel):
     def __init__(self, config: OrreryConfig):
+        normalize_delta_config(config)
         super().__init__(config)
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.embed_norm = (
@@ -1365,6 +1486,48 @@ class OrreryModel(OrreryPreTrainedModel):
         else:
             self.value_res_gate = None
 
+        dc = _load_delta_core(config) if has_any_delta_pillar(config) else None
+        if getattr(config, "use_adaptive_loop", False):
+            start, end = config.adaptive_loop_range
+            self.adaptive_loop = dc.AdaptiveMiddleLoop(
+                config.hidden_size,
+                start,
+                end,
+                max_passes=config.adaptive_max_passes,
+                msg_rank=config.adaptive_msg_rank,
+                threshold=config.adaptive_threshold,
+                rms_norm_eps=config.rms_norm_eps,
+            )
+        else:
+            self.adaptive_loop = None
+
+        if getattr(config, "use_pkm_memory", False):
+            self.pkm = dc.ProductKeyMicroMemory(
+                config.hidden_size,
+                subkeys=config.pkm_subkeys,
+                top_k=config.pkm_top_k,
+                pkm_dim=config.pkm_dim,
+                pkm_device=config.pkm_device,
+                rms_norm_eps=config.rms_norm_eps,
+            )
+            if config.pkm_layer_idx is not None:
+                pkm_idx = int(config.pkm_layer_idx)
+                if pkm_idx < 0 or pkm_idx > len(self.trunk):
+                    raise ValueError(f"pkm_layer_idx={pkm_idx} out of bounds [0, {len(self.trunk)}]")
+                if self.adaptive_loop is not None and self.adaptive_loop.start_idx < pkm_idx < self.adaptive_loop.end_idx:
+                    raise ValueError(
+                        f"pkm_layer_idx={pkm_idx} cannot lie strictly inside adaptive_loop_range="
+                        f"{tuple(config.adaptive_loop_range)}"
+                    )
+                self._pkm_layer_idx = pkm_idx
+            elif self.adaptive_loop is not None:
+                self._pkm_layer_idx = self.adaptive_loop.end_idx
+            else:
+                self._pkm_layer_idx = max(1, len(self.trunk) // 2) if len(self.trunk) > 0 else 0
+        else:
+            self.pkm = None
+            self._pkm_layer_idx = -1
+
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.gradient_checkpointing = False
 
@@ -1381,9 +1544,31 @@ class OrreryModel(OrreryPreTrainedModel):
         if self.mor_router is not None:
             nn.init.zeros_(self.mor_router.weight)
             nn.init.constant_(self.mor_router.bias, 1.5)
+        if self.adaptive_loop is not None:
+            self.adaptive_loop.reset_delta_parameters()
+        if self.pkm is not None:
+            self.pkm.reset_delta_parameters()
+            if config.pkm_device == "cpu":
+                self.pkm.place_table_on_cpu()
 
         if self.engram is not None and config.engram_device == "cpu":
             self.engram.place_table_on_cpu()
+
+    def write_verified_episode(
+        self,
+        hidden_key: torch.Tensor,
+        value_vec: torch.Tensor,
+        receipt_sha256: str,
+        **kwargs,
+    ) -> dict[str, Any]:
+        if self.pkm is None:
+            raise ValueError("write_verified_episode requires use_pkm_memory=True")
+        return self.pkm.write_verified_episode(hidden_key, value_vec, receipt_sha256, **kwargs)
+
+    def query_episodic_vault(self, hidden_key: torch.Tensor, top_k: int = 3) -> list[dict[str, Any]]:
+        if self.pkm is None:
+            raise ValueError("query_episodic_vault requires use_pkm_memory=True")
+        return self.pkm.query_episodic_vault(hidden_key, top_k=top_k)
 
     def router_requires_grad(self) -> bool:
         """True when at least one MoE router is trainable (the only case the aux loss can act on)."""
@@ -1473,7 +1658,12 @@ class OrreryModel(OrreryPreTrainedModel):
         past_len = cache.get_seq_length() if cache is not None else 0
 
         recursions = self.config.num_recursions if num_recursions is None else int(num_recursions)
-        num_slots = len(self.prelude) + len(self.trunk) * recursions + len(self.coda)
+        extra_mid_slots = (
+            (self.adaptive_loop.max_passes - 1) * (self.adaptive_loop.end_idx - self.adaptive_loop.start_idx)
+            if self.adaptive_loop is not None
+            else 0
+        )
+        num_slots = len(self.prelude) + (len(self.trunk) + extra_mid_slots) * recursions + len(self.coda)
         cached_slots = getattr(cache, "_num_slots", None) if cache is not None else None
         if cached_slots is not None and cached_slots != num_slots:
             raise ValueError(
@@ -1539,6 +1729,8 @@ class OrreryModel(OrreryPreTrainedModel):
 
         # 2. Weight-Tied Recursive Hybrid Trunk
         prelude_anchor = x
+        last_surprise_logits: torch.Tensor | None = None
+        last_surprise_scores: torch.Tensor | None = None
         for r in range(recursions):
             if r > 0 and self.inject_gate is not None:
                 g = torch.sigmoid(self.inject_gate(torch.cat([x, prelude_anchor], dim=-1)))
@@ -1547,15 +1739,73 @@ class OrreryModel(OrreryPreTrainedModel):
             x_before_loop = x
             if self.loop_cond is not None:
                 x = self.loop_cond(x, r)
-            for block in self.trunk:
-                x, aux = self._run_block(
-                    block, x, cos, sin, cache, slot, use_cache, force_recurrent,
-                    cur_mask=cur_mask, kv_mask=kv_mask,
+
+            if self.adaptive_loop is None:
+                for b_idx, block in enumerate(self.trunk):
+                    if self.pkm is not None and b_idx == self._pkm_layer_idx:
+                        x = self.pkm(x, attention_mask=cur_mask)
+                    x, aux = self._run_block(
+                        block, x, cos, sin, cache, slot, use_cache, force_recurrent,
+                        cur_mask=cur_mask, kv_mask=kv_mask,
+                    )
+                    if aux is not None:
+                        total_aux = aux if total_aux is None else total_aux + aux
+                        aux_layers += 1
+                    slot += 1
+                if self.pkm is not None and self._pkm_layer_idx == len(self.trunk):
+                    x = self.pkm(x, attention_mask=cur_mask)
+            else:
+                start_idx, end_idx = self.adaptive_loop.start_idx, self.adaptive_loop.end_idx
+                for b_idx in range(start_idx):
+                    if self.pkm is not None and b_idx == self._pkm_layer_idx:
+                        x = self.pkm(x, attention_mask=cur_mask)
+                    x, aux = self._run_block(
+                        self.trunk[b_idx], x, cos, sin, cache, slot, use_cache, force_recurrent,
+                        cur_mask=cur_mask, kv_mask=kv_mask,
+                    )
+                    if aux is not None:
+                        total_aux = aux if total_aux is None else total_aux + aux
+                        aux_layers += 1
+                    slot += 1
+                if self.pkm is not None and self._pkm_layer_idx == start_idx:
+                    x = self.pkm(x, attention_mask=cur_mask)
+
+                x, mid_aux, mid_aux_cnt, s_logits, s_probs = self.adaptive_loop.forward_middle(
+                    x,
+                    self.trunk[start_idx:end_idx],
+                    self._run_block,
+                    cos,
+                    sin,
+                    cache,
+                    slot,
+                    use_cache,
+                    force_recurrent,
+                    cur_mask,
+                    kv_mask,
+                    extra_pass_mask_base=r * max(1, self.adaptive_loop.max_passes - 1),
                 )
-                if aux is not None:
-                    total_aux = aux if total_aux is None else total_aux + aux
-                    aux_layers += 1
-                slot += 1
+                last_surprise_logits = s_logits
+                last_surprise_scores = s_probs
+                if mid_aux is not None:
+                    total_aux = mid_aux if total_aux is None else total_aux + mid_aux
+                    aux_layers += mid_aux_cnt
+                slot += self.adaptive_loop.max_passes * (end_idx - start_idx)
+
+                if self.pkm is not None and self._pkm_layer_idx == end_idx:
+                    x = self.pkm(x, attention_mask=cur_mask)
+                for b_idx in range(end_idx, len(self.trunk)):
+                    if self.pkm is not None and b_idx == self._pkm_layer_idx and b_idx > end_idx:
+                        x = self.pkm(x, attention_mask=cur_mask)
+                    x, aux = self._run_block(
+                        self.trunk[b_idx], x, cos, sin, cache, slot, use_cache, force_recurrent,
+                        cur_mask=cur_mask, kv_mask=kv_mask,
+                    )
+                    if aux is not None:
+                        total_aux = aux if total_aux is None else total_aux + aux
+                        aux_layers += 1
+                    slot += 1
+                if self.pkm is not None and self._pkm_layer_idx == len(self.trunk) and self._pkm_layer_idx > end_idx:
+                    x = self.pkm(x, attention_mask=cur_mask)
 
             if self.mor_router is not None:
                 # Token-level soft adaptive recursion gate (allows easy tokens to bypass deep edits)
@@ -1588,6 +1838,8 @@ class OrreryModel(OrreryPreTrainedModel):
         )
         # Mean over the MoE layer executions, so the balancing term does not scale with depth
         out.aux_loss = total_aux / aux_layers if total_aux is not None else None
+        out.surprise_logits = last_surprise_logits
+        out.surprise_scores = last_surprise_scores
         return out
 
 
@@ -1687,11 +1939,75 @@ class MultiTokenPredictionHead(nn.Module):
         return self.out_norm(x)
 
 
+def _chunked_per_token_ce_detached(
+    hidden_states: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    target_ids: torch.Tensor,
+    chunk_size: int = 1024,
+    softcap: float = 0.0,
+) -> torch.Tensor:
+    """Compute detached `[B, T]` per-token CE chunkwise without materializing `[B, T, V]`."""
+    bsz, seq_len, dim = hidden_states.shape
+    flat_h = hidden_states.reshape(-1, dim)
+    flat_y = target_ids.reshape(-1)
+    n = flat_h.size(0)
+    parts: list[torch.Tensor] = []
+    with torch.no_grad():
+        for start in range(0, n, chunk_size):
+            end = min(start + chunk_size, n)
+            logits = F.linear(flat_h[start:end], lm_head_weight).float()
+            if softcap > 0.0:
+                logits = softcap * torch.tanh(logits / softcap)
+            parts.append(F.cross_entropy(logits, flat_y[start:end], ignore_index=-100, reduction="none"))
+    return torch.cat(parts, dim=0).reshape(bsz, seq_len)
+
+
+def _delta_aux_terms_from_chunk(
+    y_c: torch.Tensor,
+    alpha_logits_c: torch.Tensor,
+    attn_c: torch.Tensor | None,
+    valid_mask_c: torch.Tensor | None,
+    ids_all: torch.Tensor | None,
+    div_c: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute `(copy_sum, copy_cnt, mut_sum, mut_cnt)` for a chunk of `shift_labels`."""
+    valid_tok = y_c != -100  # [B, C]
+    y_safe = y_c.clamp(min=0)
+    zero = y_c.new_zeros((), dtype=torch.float32)
+
+    if attn_c is not None and valid_mask_c is not None and ids_all is not None:
+        match_mask = (ids_all.unsqueeze(1) == y_safe.unsqueeze(-1)) & valid_mask_c  # [B, C, KV]
+        has_match = match_mask.any(dim=-1) & valid_tok  # [B, C]
+        if div_c is not None:
+            copy_elig = has_match & (~div_c.bool())
+        else:
+            copy_elig = has_match
+        copy_mass = (attn_c.float() * match_mask.to(torch.float32)).sum(dim=-1)
+        copy_nll = -torch.log(copy_mass.clamp(min=1e-6)) * copy_elig.to(torch.float32)
+        copy_sum = copy_nll.sum()
+        copy_cnt = copy_elig.to(torch.float32).sum()
+        mut_tgt = div_c.to(torch.float32) if div_c is not None else (~has_match).to(torch.float32)
+    else:
+        copy_sum = zero
+        copy_cnt = zero
+        mut_tgt = div_c.to(torch.float32) if div_c is not None else torch.zeros_like(y_c, dtype=torch.float32)
+
+    mut_bce = F.binary_cross_entropy_with_logits(
+        alpha_logits_c.squeeze(-1).float(),
+        mut_tgt,
+        reduction="none",
+    ) * valid_tok.to(torch.float32)
+    mut_sum = mut_bce.sum()
+    mut_cnt = valid_tok.to(torch.float32).sum()
+    return copy_sum, copy_cnt, mut_sum, mut_cnt
+
+
 class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
     config_class = OrreryConfig
     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
 
     def __init__(self, config: OrreryConfig):
+        normalize_delta_config(config)
         super().__init__(config)
         self.model = OrreryModel(config)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
@@ -1700,7 +2016,73 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
             if config.mtp_steps > 0
             else None
         )
+        dc = _load_delta_core(config) if has_any_delta_pillar(config) else None
+        self.delta_head = (
+            dc.DeltaOutputHead(
+                config.hidden_size,
+                delta_rank=config.delta_rank,
+                rms_norm_eps=config.rms_norm_eps,
+            )
+            if getattr(config, "use_delta_head", False)
+            else None
+        )
+        self.mental_compiler_head = (
+            dc.MentalCompilerHead(
+                config.hidden_size,
+                hidden_dim=config.mental_compiler_hidden_dim,
+                rms_norm_eps=config.rms_norm_eps,
+            )
+            if getattr(config, "use_mental_compiler", False)
+            else None
+        )
         self.post_init()
+        if self.delta_head is not None:
+            self.delta_head.reset_delta_parameters()
+
+    @classmethod
+    def from_pretrained(cls, pretrained_model_name_or_path, *model_args, **kwargs):
+        model = super().from_pretrained(pretrained_model_name_or_path, *model_args, **kwargs)
+        inner = getattr(model, "model", model)
+        pkm = getattr(inner, "pkm", None)
+        if pkm is not None:
+            if getattr(model.config, "pkm_device", "cpu") == "cpu":
+                pkm.place_table_on_cpu()
+            if pretrained_model_name_or_path is not None:
+                vault_path = Path(str(pretrained_model_name_or_path)) / "episodic_vault.pt"
+                if vault_path.is_file():
+                    pkm.episodic_vault.load_state_dict(
+                        torch.load(vault_path, map_location="cpu", weights_only=True)
+                    )
+        return model
+
+    def write_verified_episode(
+        self,
+        hidden_key: torch.Tensor,
+        value_vec: torch.Tensor,
+        receipt_sha256: str,
+        **kwargs,
+    ) -> dict[str, Any]:
+        return self.model.write_verified_episode(hidden_key, value_vec, receipt_sha256, **kwargs)
+
+    def query_episodic_vault(self, hidden_key: torch.Tensor, top_k: int = 3) -> list[dict[str, Any]]:
+        return self.model.query_episodic_vault(hidden_key, top_k=top_k)
+
+    def generate_with_mental_compiler(
+        self,
+        input_ids: torch.LongTensor,
+        attention_mask: torch.Tensor | None = None,
+        *,
+        k: int = 4,
+        **kwargs,
+    ):
+        dc = _load_delta_core(self.config)
+        return dc.generate_with_mental_compiler_lookahead(
+            self,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            k=k,
+            **kwargs,
+        )
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.model.embed_tokens
@@ -1756,11 +2138,14 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
             if self.model.engram is not None
             else 0
         )
-        core = total - engram
+        pkm_mod = getattr(self.model, "pkm", None)
+        pkm_table = sum(p.numel() for p in pkm_mod.value_embed.parameters()) if pkm_mod is not None else 0
+        pkm_cpu = pkm_table if (pkm_mod is not None and getattr(self.config, "pkm_device", "cpu") == "cpu") else 0
+        core = total - engram - pkm_cpu
         trunk = sum(p.numel() for p in self.model.trunk.parameters())
         effective_unrolled = core + trunk * max(0, self.config.num_recursions - 1)
         # Parameters one token actually reads: every routed expert outside the top-k is skipped, and
-        # the Engram table contributes one row per hash head instead of the whole table.
+        # the Engram/PKM tables contribute only the selected slots per token instead of the whole table.
         inactive_experts = 0
         for m in self.modules():
             if isinstance(m, FlexOlmoMoEFFN) and m.num_experts > 1:
@@ -1769,8 +2154,9 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         engram_rows_read = (
             self.model.engram.num_heads * self.model.engram.head_dim if self.model.engram is not None else 0
         )
-        active = total - inactive_experts - engram + engram_rows_read
-        return {
+        pkm_rows_read = (pkm_mod.top_k * pkm_mod.pkm_dim) if pkm_mod is not None else 0
+        active = total - inactive_experts - engram + engram_rows_read - pkm_table + pkm_rows_read
+        summary = {
             "total_params": total,
             "active_params_per_token": active,
             "core_vram_params": core,
@@ -1779,6 +2165,9 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
             "effective_unrolled_core_params": effective_unrolled,
             "effective_depth_layers": self.config.effective_depth(),
         }
+        if has_any_delta_pillar(self.config):
+            summary["pkm_table_params"] = pkm_table
+        return summary
 
     def forward(
         self,
@@ -1794,8 +2183,26 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         return_logits: bool | None = None,
         return_pure_ce: bool = False,
         return_dict: bool | None = True,
+        logits_to_keep: int | torch.Tensor = 0,
+        diverging_mask: torch.Tensor | None = None,
+        surprise_targets: torch.Tensor | None = None,
+        mental_compiler_targets: torch.Tensor | None = None,
+        delta_aux_weights: dict[str, float] | None = None,
         **kwargs,
     ) -> CausalLMOutputWithPast:
+        # Keep full-sequence logits/loss when labels are present. Inference may
+        # project the last N positions, or a one-dimensional LongTensor index.
+        if isinstance(logits_to_keep, torch.Tensor):
+            if logits_to_keep.ndim != 1 or logits_to_keep.dtype != torch.long:
+                raise ValueError("logits_to_keep indices must be a one-dimensional LongTensor")
+        elif type(logits_to_keep) is not int or logits_to_keep < 0:
+            raise ValueError("logits_to_keep must be a nonnegative integer or LongTensor")
+
+        in_cache = (
+            past_key_values
+            if isinstance(past_key_values, OrreryCache)
+            else (kwargs.get("cache") if isinstance(kwargs.get("cache"), OrreryCache) else None)
+        )
         outputs = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -1809,6 +2216,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
             **kwargs,
         )
         h = outputs.last_hidden_state
+        bsz, seq_len, _ = h.shape
         softcap = float(getattr(self.config, "logit_softcap", 0.0))
         use_chunked = (
             labels is not None
@@ -1818,29 +2226,236 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
 
         ce_loss: torch.Tensor | None = None
         logits = None
-        if use_chunked:
-            ce_loss = _chunked_lm_loss(
-                h[:, :-1, :].contiguous(),
-                self.lm_head.weight,
-                labels[:, 1:].contiguous(),
-                chunk_size=int(getattr(self.config, "chunked_ce_size", 1024)),
-                softcap=softcap,
+        per_tok_ce_detached: torch.Tensor | None = None
+        delta_copy_loss: torch.Tensor | None = None
+        delta_mut_loss: torch.Tensor | None = None
+        delta_ortho_loss: torch.Tensor | None = None
+        mutation_gate_logits: torch.Tensor | None = None
+        mutation_gate: torch.Tensor | None = None
+
+        need_aux_signals = (
+            labels is not None
+            and not return_pure_ce
+            and (
+                self.model.adaptive_loop is not None
+                or self.mental_compiler_head is not None
+                or self.delta_head is not None
             )
-        else:
-            logits = self.lm_head(h)
-            if softcap > 0.0:
-                logits = softcap * torch.tanh(logits / softcap)
-            if labels is not None:
-                shift_logits = logits[:, :-1, :].contiguous()
-                shift_labels = labels[:, 1:].contiguous()
-                valid = (shift_labels != -100).sum()
-                loss_sum = F.cross_entropy(
-                    shift_logits.float().view(-1, shift_logits.size(-1)),
-                    shift_labels.view(-1),
-                    ignore_index=-100,
-                    reduction="sum",
+        )
+
+        if self.delta_head is None:
+            if use_chunked:
+                chunk_sz = int(getattr(self.config, "chunked_ce_size", 1024))
+                ce_loss = _chunked_lm_loss(
+                    h[:, :-1, :].contiguous(),
+                    self.lm_head.weight,
+                    labels[:, 1:].contiguous(),
+                    chunk_size=chunk_sz,
+                    softcap=softcap,
                 )
-                ce_loss = loss_sum / valid.clamp(min=1)
+                if need_aux_signals and seq_len > 1:
+                    per_tok_ce_detached = _chunked_per_token_ce_detached(
+                        h[:, :-1, :].contiguous(),
+                        self.lm_head.weight,
+                        labels[:, 1:].contiguous(),
+                        chunk_size=chunk_sz,
+                        softcap=softcap,
+                    )
+            else:
+                positions = slice(None)
+                if labels is None:
+                    positions = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
+                logits = self.lm_head(h[:, positions, :])
+                if softcap > 0.0:
+                    logits = softcap * torch.tanh(logits / softcap)
+                if labels is not None:
+                    shift_logits = logits[:, :-1, :].contiguous()
+                    shift_labels = labels[:, 1:].contiguous()
+                    valid = (shift_labels != -100).sum()
+                    per_tok = F.cross_entropy(
+                        shift_logits.float().view(-1, shift_logits.size(-1)),
+                        shift_labels.view(-1),
+                        ignore_index=-100,
+                        reduction="none",
+                    ).reshape(bsz, max(0, seq_len - 1))
+                    ce_loss = per_tok.sum() / valid.clamp(min=1)
+                    if need_aux_signals and seq_len > 1:
+                        per_tok_ce_detached = per_tok.detach()
+        else:
+            delta_cache = (
+                in_cache
+                if in_cache is not None
+                else (getattr(outputs, "cache", None) if _USE_CACHE_FIELD else outputs.past_key_values)
+            )
+            cur_mask_in = (
+                attention_mask[:, -seq_len:].to(device=h.device)
+                if (attention_mask is not None and input_ids is not None)
+                else None
+            )
+            h_norm, k_all, ids_all, kv_mask, delta_past_len = self.delta_head.prepare_copy_context(
+                h,
+                input_ids,
+                cur_mask=cur_mask_in,
+                cache=delta_cache,
+                use_cache=bool(use_cache),
+            )
+            if labels is None:
+                if isinstance(logits_to_keep, int):
+                    start_pos = max(0, seq_len - logits_to_keep) if logits_to_keep > 0 else 0
+                    q_rel_idx = torch.arange(start_pos, seq_len, device=h.device, dtype=torch.long)
+                else:
+                    q_rel_idx = torch.remainder(logits_to_keep.to(device=h.device, dtype=torch.long), seq_len)
+                q_abs_pos = delta_past_len + q_rel_idx
+                logits, mutation_gate_logits, mutation_gate, _, _, _ = self.delta_head.forward_logits(
+                    h[:, q_rel_idx, :],
+                    h_norm[:, q_rel_idx, :],
+                    self.lm_head.weight,
+                    q_abs_positions=q_abs_pos,
+                    k_all=k_all,
+                    ids_all=ids_all,
+                    kv_mask=kv_mask,
+                    softcap=softcap,
+                    fp32_softcap=(not torch.is_grad_enabled()),
+                )
+            elif not use_chunked:
+                q_abs_pos = delta_past_len + torch.arange(seq_len, device=h.device, dtype=torch.long)
+                logits, alpha_logits, alpha, attn, _, valid_mask = self.delta_head.forward_logits(
+                    h,
+                    h_norm,
+                    self.lm_head.weight,
+                    q_abs_positions=q_abs_pos,
+                    k_all=k_all,
+                    ids_all=ids_all,
+                    kv_mask=kv_mask,
+                    softcap=softcap,
+                    fp32_softcap=(not torch.is_grad_enabled()),
+                )
+                mutation_gate_logits = alpha_logits
+                mutation_gate = alpha
+                if seq_len <= 1:
+                    ce_loss = h.new_zeros((), dtype=torch.float32)
+                else:
+                    shift_logits = logits[:, :-1, :].contiguous()
+                    shift_labels = labels[:, 1:].contiguous()
+                    valid = (shift_labels != -100).sum()
+                    per_tok = F.cross_entropy(
+                        shift_logits.float().view(-1, shift_logits.size(-1)),
+                        shift_labels.view(-1),
+                        ignore_index=-100,
+                        reduction="none",
+                    ).reshape(bsz, seq_len - 1)
+                    ce_loss = per_tok.sum() / valid.clamp(min=1)
+                    per_tok_ce_detached = per_tok.detach()
+                    if not return_pure_ce:
+                        div_shift = diverging_mask[:, 1:].to(device=h.device) if diverging_mask is not None else None
+                        c_sum, c_cnt, m_sum, m_cnt = _delta_aux_terms_from_chunk(
+                            shift_labels,
+                            alpha_logits[:, :-1, :],
+                            attn[:, :-1, :] if attn is not None else None,
+                            valid_mask[:, :-1, :] if valid_mask is not None else None,
+                            ids_all,
+                            div_shift,
+                        )
+                        if float(c_cnt.detach().item()) > 0.0:
+                            delta_copy_loss = c_sum / c_cnt.clamp(min=1.0)
+                        delta_mut_loss = m_sum / m_cnt.clamp(min=1.0)
+                        delta_ortho_loss = self.delta_head.subspace_orthogonality_loss()
+            else:
+                if seq_len <= 1:
+                    ce_loss = h.new_zeros((), dtype=torch.float32)
+                else:
+                    shift_labels = labels[:, 1:].contiguous()
+                    valid = (shift_labels != -100).sum()
+                    chunk_sz = min(int(getattr(self.config, "chunked_ce_size", 1024)), 512)
+                    div_shift = diverging_mask[:, 1:].to(device=h.device) if diverging_mask is not None else None
+                    fwd_only = not torch.is_grad_enabled()
+                    use_ckpt = torch.is_grad_enabled() and (h.requires_grad or self.lm_head.weight.requires_grad)
+
+                    def _delta_chunk_step(
+                        h_c: torch.Tensor,
+                        hn_c: torch.Tensor,
+                        y_c: torch.Tensor,
+                        q_abs_c: torch.Tensor,
+                        k_a: torch.Tensor | None,
+                        ids_a: torch.Tensor | None,
+                        kvm_a: torch.Tensor | None,
+                        lm_w: torch.Tensor,
+                        div_c: torch.Tensor | None,
+                    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+                        logits_c, al_c, _, attn_c, _, vm_c = self.delta_head.forward_logits(
+                            h_c,
+                            hn_c,
+                            lm_w,
+                            q_abs_positions=q_abs_c,
+                            k_all=k_a,
+                            ids_all=ids_a,
+                            kv_mask=kvm_a,
+                            softcap=softcap,
+                            fp32_softcap=fwd_only,
+                        )
+                        pt_c = F.cross_entropy(
+                            logits_c.float().reshape(-1, logits_c.size(-1)),
+                            y_c.reshape(-1),
+                            ignore_index=-100,
+                            reduction="none",
+                        ).reshape(y_c.shape[0], y_c.shape[1])
+                        c_sum, c_cnt, m_sum, m_cnt = _delta_aux_terms_from_chunk(
+                            y_c, al_c, attn_c, vm_c, ids_a, div_c
+                        )
+                        return pt_c.sum(), pt_c.detach(), c_sum, c_cnt.detach(), m_sum, m_cnt.detach(), al_c
+
+                    ce_total = h.new_zeros((), dtype=torch.float32)
+                    copy_sum_tot = h.new_zeros((), dtype=torch.float32)
+                    copy_cnt_tot = h.new_zeros((), dtype=torch.float32)
+                    mut_sum_tot = h.new_zeros((), dtype=torch.float32)
+                    mut_cnt_tot = h.new_zeros((), dtype=torch.float32)
+                    pt_parts: list[torch.Tensor] = []
+                    al_parts: list[torch.Tensor] = []
+
+                    for start in range(0, seq_len - 1, chunk_sz):
+                        end = min(start + chunk_sz, seq_len - 1)
+                        q_abs_c = delta_past_len + torch.arange(start, end, device=h.device, dtype=torch.long)
+                        div_c = div_shift[:, start:end] if div_shift is not None else None
+                        args_c = (
+                            h[:, start:end, :],
+                            h_norm[:, start:end, :],
+                            shift_labels[:, start:end],
+                            q_abs_c,
+                            k_all,
+                            ids_all,
+                            kv_mask,
+                            self.lm_head.weight,
+                            div_c,
+                        )
+                        if use_ckpt:
+                            ce_s, pt_c, cs, cc, ms, mc, al_c = torch.utils.checkpoint.checkpoint(
+                                _delta_chunk_step, *args_c, use_reentrant=False
+                            )
+                        else:
+                            ce_s, pt_c, cs, cc, ms, mc, al_c = _delta_chunk_step(*args_c)
+                        ce_total = ce_total + ce_s
+                        pt_parts.append(pt_c)
+                        copy_sum_tot = copy_sum_tot + cs
+                        copy_cnt_tot = copy_cnt_tot + cc
+                        mut_sum_tot = mut_sum_tot + ms
+                        mut_cnt_tot = mut_cnt_tot + mc
+                        al_parts.append(al_c)
+
+                    ce_loss = ce_total / valid.clamp(min=1)
+                    per_tok_ce_detached = torch.cat(pt_parts, dim=1)
+                    mutation_gate_logits = torch.cat(al_parts, dim=1)
+                    mutation_gate = torch.sigmoid(mutation_gate_logits.float())
+                    if not return_pure_ce:
+                        if float(copy_cnt_tot.item()) > 0.0:
+                            delta_copy_loss = copy_sum_tot / copy_cnt_tot.clamp(min=1.0)
+                        delta_mut_loss = mut_sum_tot / mut_cnt_tot.clamp(min=1.0)
+                        delta_ortho_loss = self.delta_head.subspace_orthogonality_loss()
+
+        # Optional Pillar 4 Mental Compiler value head
+        mc_logits: torch.Tensor | None = None
+        mc_scores: torch.Tensor | None = None
+        if self.mental_compiler_head is not None:
+            mc_logits, mc_scores = self.mental_compiler_head(h)
 
         # Optional Multi-Token Prediction (DeepSeek-V3 style) during training
         mtp_loss: torch.Tensor | None = None
@@ -1875,12 +2490,56 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                 mtp_loss = mtp_loss_sum / mtp_count
 
         aux_loss: torch.Tensor | None = getattr(outputs, "aux_loss", None)
+        surprise_logits: torch.Tensor | None = getattr(outputs, "surprise_logits", None)
+        surprise_scores: torch.Tensor | None = getattr(outputs, "surprise_scores", None)
+
+        surprise_loss: torch.Tensor | None = None
+        mc_loss: torch.Tensor | None = None
+        if labels is not None and not return_pure_ce and seq_len > 1:
+            shift_labels = labels[:, 1:]
+            valid_shift = (shift_labels != -100).to(torch.float32)
+            valid_denom = valid_shift.sum().clamp(min=1.0)
+            w_cfg = delta_aux_weights or {}
+
+            if surprise_logits is not None and per_tok_ce_detached is not None:
+                if surprise_targets is not None:
+                    s_tgt = surprise_targets[:, 1:].to(device=h.device, dtype=torch.float32)
+                else:
+                    s_tgt = (per_tok_ce_detached / 3.0).clamp(0.0, 1.0)
+                    if diverging_mask is not None:
+                        s_tgt = torch.maximum(s_tgt, diverging_mask[:, 1:].to(device=h.device, dtype=torch.float32))
+                s_bce = F.binary_cross_entropy_with_logits(
+                    surprise_logits[:, :-1, 0].float(), s_tgt, reduction="none"
+                ) * valid_shift
+                surprise_loss = s_bce.sum() / valid_denom
+
+            if mc_logits is not None:
+                if mental_compiler_targets is not None:
+                    mct = mental_compiler_targets.to(device=h.device, dtype=torch.float32)
+                    if mct.ndim == 1:
+                        mct = mct.unsqueeze(1).expand(bsz, seq_len - 1)
+                    else:
+                        mct = mct[:, 1:] if mct.shape[1] == seq_len else mct
+                    m_mask = (mct >= 0.0).to(torch.float32) * valid_shift
+                    m_tgt = mct.clamp(0.0, 1.0)
+                elif per_tok_ce_detached is not None:
+                    m_tgt = torch.exp(-per_tok_ce_detached.clamp(max=10.0))
+                    m_mask = valid_shift
+                else:
+                    m_tgt = None
+                    m_mask = None
+                if m_tgt is not None and m_mask is not None and float(m_mask.sum().detach().item()) > 0.0:
+                    mc_bce = F.binary_cross_entropy_with_logits(
+                        mc_logits[:, :-1, 0].float(), m_tgt, reduction="none"
+                    ) * m_mask
+                    mc_loss = mc_bce.sum() / m_mask.sum().clamp(min=1.0)
 
         if ce_loss is None:
             loss = None
         elif return_pure_ce:
             loss = ce_loss
         else:
+            w_cfg = delta_aux_weights or {}
             loss = ce_loss
             if mtp_loss is not None:
                 loss = loss + float(getattr(self.config, "mtp_loss_weight", 0.3)) * mtp_loss
@@ -1888,6 +2547,16 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
             # offset the reported loss and push gradient into upstream weights through the router input.
             if aux_loss is not None and self.model.router_requires_grad():
                 loss = loss + aux_loss
+            if surprise_loss is not None:
+                loss = loss + float(w_cfg.get("surprise", 0.05)) * surprise_loss
+            if delta_copy_loss is not None:
+                loss = loss + float(w_cfg.get("copy_ptr", 0.05)) * delta_copy_loss
+            if delta_mut_loss is not None:
+                loss = loss + float(w_cfg.get("mutation_gate", 0.10)) * delta_mut_loss
+            if delta_ortho_loss is not None:
+                loss = loss + float(w_cfg.get("orthogonality", 0.01)) * delta_ortho_loss
+            if mc_loss is not None:
+                loss = loss + float(w_cfg.get("mental_compiler", 0.10)) * mc_loss
 
         out_cache = getattr(outputs, "cache", None) if _USE_CACHE_FIELD else outputs.past_key_values
         cache_kwarg = {"cache": out_cache} if _USE_CACHE_FIELD else {"past_key_values": out_cache}
@@ -1899,6 +2568,17 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         out.ce_loss = ce_loss
         out.aux_loss = aux_loss
         out.mtp_loss = mtp_loss
+        out.surprise_logits = surprise_logits
+        out.surprise_scores = surprise_scores
+        out.mutation_gate_logits = mutation_gate_logits
+        out.mutation_gate = mutation_gate
+        out.mental_compiler_logits = mc_logits
+        out.mental_compiler_scores = mc_scores
+        out.surprise_loss = surprise_loss
+        out.delta_copy_loss = delta_copy_loss
+        out.delta_mut_loss = delta_mut_loss
+        out.delta_ortho_loss = delta_ortho_loss
+        out.mental_compiler_loss = mc_loss
         return out
 
     def prepare_inputs_for_generation(
@@ -1976,6 +2656,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
             "position_ids": position_ids,
             "use_cache": use_cache,
             "num_recursions": kwargs.get("num_recursions", None),
+            "logits_to_keep": kwargs.get("logits_to_keep", 0),
         }
         if model_inputs_embeds is not None:
             out["inputs_embeds"] = model_inputs_embeds

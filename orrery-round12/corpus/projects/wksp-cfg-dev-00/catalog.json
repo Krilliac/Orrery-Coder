@@ -1,0 +1,73 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "wksp-cfg-dev-00",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "r12-cfg-v1",
+      "tag": "synthetic_project_settings",
+      "facts": [
+        {
+          "id": "circuit_target",
+          "question": "What is the configured circuit target?",
+          "pointer": [
+            "circuit_target"
+          ]
+        },
+        {
+          "id": "node_delay",
+          "question": "What is the configured node delay?",
+          "pointer": [
+            "node_delay"
+          ]
+        },
+        {
+          "id": "monitor_safety_cap",
+          "question": "What is the configured monitor safety_cap?",
+          "pointer": [
+            "monitor_safety_cap"
+          ]
+        },
+        {
+          "id": "compass_weight",
+          "question": "What is the configured compass weight?",
+          "pointer": [
+            "compass_weight"
+          ]
+        },
+        {
+          "id": "session_ceiling",
+          "question": "What is the configured session ceiling?",
+          "pointer": [
+            "session_ceiling"
+          ]
+        },
+        {
+          "id": "compass_period",
+          "question": "What is the configured compass period?",
+          "pointer": [
+            "compass_period"
+          ]
+        },
+        {
+          "id": "throttle_period",
+          "question": "What is the configured throttle period?",
+          "pointer": [
+            "throttle_period"
+          ]
+        },
+        {
+          "id": "monitor_delay",
+          "question": "What is the configured monitor delay?",
+          "pointer": [
+            "monitor_delay"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

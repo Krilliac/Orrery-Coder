@@ -1,0 +1,13 @@
+{
+  "version": "anchor-confirmation-v1",
+  "seed": "round08-anchor-confirmation-20261202-v1",
+  "source_population": "Original provider DEV rows retained by the already-approved round07 broad-screened/dev.jsonl; no source from provider TRAIN",
+  "exclude": "Every source identity and normalized compact-reference AST family in all original round08 v1 train and dev cases, not just primary fit views",
+  "static_eligibility": "Ordinary standalone compact function with the existing closed safe-import policy; <=2200 compacted characters and <=300 AST nodes; exact frozen 32k-tokenizer read/test context using full original specification, reference source and first provider test <=1632 prefix tokens, leaving space for mutation/failure evidence and160 generated tokens",
+  "selection_order": "Sort eligible source identities by SHA256(seed + source_identity); keep the first28 distinct normalized reference AST families BEFORE any reference/candidate execution or anchor analysis",
+  "roles": "First24 selected identities are repair cases; final4 are already-correct controls. No replacement identities after selection, including execution, mutation or context failure",
+  "mutations": "For each selected repair, hash-order source-only frozen proposer variants with kind balancing. Choose first mutation that fails ONLY the fixed first provider assertion while reference passes all provider checks. If necessary use predeclared simple wrong-return-constant fallbacks (None, False, True, 0) from prior approved repair style. Never inspect inverse literal-anchor uniqueness, model responses or proposal coverage to select identities or faults",
+  "visible_tests": "Only the FIRST original provider test, preserving its original order; all remaining original assertions stay in local private CPU file",
+  "formatting": "Canonical LF source and real WorkspaceTools read/test observations. Same neutral inspect/change-only-if-necessary request prefix for repairs and controls. Full original public task specification. Public failure trace tail may be deterministically shortened to fit1888 prefix tokens; never drop a selected identity because of anchors",
+  "scope": "Exactly one post-selection confirmation probe; no new training data, model fitting, GPU calls, model-success selection or changes to any sealed round08 outcome. Report cohort shortages/failures rather than silently replace them"
+}

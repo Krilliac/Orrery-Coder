@@ -1,0 +1,11 @@
+{
+  "scope": "orrery-local-experience",
+  "facts_rebuilt": 5,
+  "all_row_source_evidence_fingerprints_valid": true,
+  "lookup_fact_id": "33804d278356fd0792dadadf5d15a7009a2e72c53cbe40d5eb5cb6df090c42d8",
+  "lookup_answer": "29",
+  "bundle_manifest_sha256": "63b5497022b790531b86c5d765e057e03e0ff0d7f509d44d1beb3a108cb6df8e",
+  "new_database": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\repair-round09\\portable-memory\\restored-orrery\\state.sqlite",
+  "raw_sqlite_copied": false,
+  "model_weights_touched": false
+}

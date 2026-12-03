@@ -1,0 +1,46 @@
+{
+  "facts": [
+    {
+      "id": "nat_00",
+      "question": "Which hash algorithm verifies bundle integrity during restore?",
+      "value": "sha256",
+      "excerpt": "Technical project specification note."
+    },
+    {
+      "id": "nat_01",
+      "question": "What default polling milliseconds govern the queue watcher?",
+      "value": 250,
+      "excerpt": "Technical project specification note."
+    },
+    {
+      "id": "nat_02",
+      "question": "How many concurrent readers can share one memory database?",
+      "value": 8,
+      "excerpt": "Technical project specification note."
+    },
+    {
+      "id": "nat_03",
+      "question": "Which protocol version is required by the internal proxy handshake?",
+      "value": "v3-strict",
+      "excerpt": "Technical project specification note."
+    },
+    {
+      "id": "nat_04",
+      "question": "What maximum retries are allowed after a transient socket reset?",
+      "value": 3,
+      "excerpt": "Technical project specification note."
+    },
+    {
+      "id": "nat_05",
+      "question": "How many warmup calls run before recording latency percentiles?",
+      "value": 16,
+      "excerpt": "Technical project specification note."
+    },
+    {
+      "id": "nat_06",
+      "question": "Which separator joins multi-part labels in audit exports?",
+      "value": "/",
+      "excerpt": "Technical project specification note."
+    }
+  ]
+}

@@ -1,0 +1,58 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "r11-meridian-build",
+  "sources": [
+    {
+      "id": "build-report-settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "independent-final-v1",
+      "facts": [
+        {
+          "id": "report_locale",
+          "question": "What is the configured report locale?",
+          "pointer": [
+            "report_locale"
+          ]
+        },
+        {
+          "id": "concurrency_width",
+          "question": "What is the configured concurrency width?",
+          "pointer": [
+            "concurrency_width"
+          ]
+        },
+        {
+          "id": "page_margin",
+          "question": "What is the configured page margin?",
+          "pointer": [
+            "page_margin"
+          ]
+        },
+        {
+          "id": "artifact_prefix",
+          "question": "What is the configured artifact prefix?",
+          "pointer": [
+            "artifact_prefix"
+          ]
+        },
+        {
+          "id": "queue_capacity",
+          "question": "What is the configured queue capacity?",
+          "pointer": [
+            "queue_capacity"
+          ]
+        },
+        {
+          "id": "timestamp_format",
+          "question": "What is the configured timestamp format?",
+          "pointer": [
+            "timestamp_format"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

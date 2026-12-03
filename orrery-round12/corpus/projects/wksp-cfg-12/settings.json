@@ -1,0 +1,21 @@
+{
+  "stage_max_items": 96802,
+  "relay_min_items": "ochre-21739",
+  "replica_horizon": true,
+  "ingress_target": [
+    -14,
+    40,
+    15,
+    -8,
+    -22
+  ],
+  "vault_weight": "gyY2U58ka-vngk",
+  "proxy_max_items": {
+    "min": 10,
+    "max": 89
+  },
+  "conduit_margin": -33.25,
+  "relay_cutoff": "enabled",
+  "spool_retries": 40716,
+  "profile_max_items": "linen-79332"
+}

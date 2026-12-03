@@ -1,0 +1,7 @@
+{
+  "tasks": 30,
+  "distinct_repair_families": 24,
+  "working_controls": 6,
+  "hidden_assertion_leaks": 0,
+  "protocol_sha256": "5225afcecd00fa239a71854e2fb0e099f122f9e009b6c5f0f1ab96c0befb170f"
+}

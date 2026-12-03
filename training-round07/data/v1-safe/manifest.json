@@ -1,0 +1,171 @@
+{
+  "sealed": true,
+  "tag": "v1-safe",
+  "format": "supervised JSONL {id,family,messages,response}; response is one raw tool JSON action, never DPO",
+  "functions": {
+    "train": 1166,
+    "dev": 98
+  },
+  "episodes": {
+    "train": 2332,
+    "dev": 196
+  },
+  "rows": {
+    "train": 6995,
+    "dev": 588
+  },
+  "counts_by_origin": {
+    "train": {
+      "fresh_verified_instruct03_mutation": 5829,
+      "fresh_verified_correct_final": 1166
+    },
+    "dev": {
+      "fresh_verified_instruct03_mutation": 490,
+      "fresh_verified_correct_final": 98
+    }
+  },
+  "counts_by_action": {
+    "train": {
+      "read": 1165,
+      "tests": 2332,
+      "final": 2332,
+      "edit": 1166
+    },
+    "dev": {
+      "final": 196,
+      "tests": 196,
+      "read": 98,
+      "edit": 98
+    }
+  },
+  "split_policy": "Original instruct03 train->train and dev->dev only; normalized AST and source identities disjoint across splits. No newly generated train-only examples in dev. Dev was historically used by prior training and is not blind evaluation.",
+  "variants": "One killed semantic AST mutation and one already-correct final episode per distinct normalized function family; no renamed copies.",
+  "source_files": {
+    "D:\\CodexScratch\\orrery-coder-20261201\\data\\instruct-03\\train.jsonl": "621f9832f0051e72d8470f99b7445e7f42b312aed92cee7f45715de9c5946177",
+    "D:\\CodexScratch\\orrery-coder-20261201\\data\\instruct-03\\dev.jsonl": "00f8584ddcd6e0a61fb1c64982a66c4652853c4fb8c69cbdcbe5d832a564b0e5",
+    "D:\\CodexScratch\\orrery-coder-20261201\\data\\instruct-03\\receipts.jsonl": "7abf7202c90423e19e54c544a40d735b927973a78d82f57f071aa32df74e00fe",
+    "D:\\CodexScratch\\orrery-coder-20261201\\data\\instruct-03\\manifest.json": "e5c36e945399f9f33b49b28773ba45040c8171e7f4e93d0350f6ebf60d25e388",
+    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\model-round04\\mutations\\build.py": "edfc6b136bd486fe9b336c39d0e136582d4ff378be4d5602546f6dde11877eb2"
+  },
+  "files": {
+    "train.jsonl": "f5fb5e1e097568382f18045feb20a7724a2a7443031024b1015492583dcf9bc9",
+    "dev.jsonl": "a45a54206dfda115ad1282267c407e5a96ad23d799953afb33ac1fa09e2d0ef9",
+    "proof.jsonl": "5d67f5d1d377bef647963ac94826eda6780f2a41b44d90f91a1dd993ee1505de",
+    "families.json": "a96f46d82a36acb5c29873a14f53e569eac86630012a2f853a298bca7ca495d8",
+    "exclusions.json": "129238c0b6d325dc955bba31d33652ea16336cb93ab37c3aaa2be8a6501f8d87",
+    "removed.json": "3da6ab3a11bc2460d065eda9d64f92b91af47313c40109a9b71a2a2ea5979fd1"
+  },
+  "builder_sha256": "c14bb3b55fd50f7526a784d74855f6e9779ab12fb1068ecdc0629dc2acfff473",
+  "judge": {
+    "engine": "wasmtime",
+    "engine_version": "51.0.0",
+    "python": "CPython 3.12.0 wasm32-wasi",
+    "runtime_files_sha256": {
+      "bin/python-3.12.0.wasm": "5ce0cbeb843e6e5abf2d50c7158002e8333c26a40fbe27a7a52e66ee48cf64a8",
+      "usr/local/lib/python312.zip": "74130c400ba5b818bf58bfc2f41fc075f4350cbb13e53099c84e9c0494ec5444",
+      "usr/local/lib/python3.12/os.py": "e36b0a6d4feefa0ec1f15b84abd87f61da6f5db434586467869ff0e5f5e1dc24",
+      "usr/local/lib/python3.12/lib-dynload/.empty": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "fuel_per_task": 3000000000,
+    "memory_mib_per_task": 192,
+    "seconds_per_task": 1.5,
+    "output_bytes_per_task": 1800,
+    "preopens": [
+      "/usr/local/lib (read only)"
+    ],
+    "inherited_environment": false,
+    "inherited_stdin": false,
+    "inherited_network_sockets": false,
+    "guest_environment": {
+      "PYTHONHOME": "/usr/local",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTHONHASHSEED": "0"
+    },
+    "guest_python_flags": [
+      "-B",
+      "-s",
+      "-P",
+      "-S"
+    ],
+    "candidate_execution": "CPython inside WebAssembly only",
+    "parent_wall_deadline_seconds": 1.75,
+    "worker_process": "Dedicated spawned worker, terminated at deadline"
+  },
+  "statistics": {
+    "dev/scanned": 395,
+    "not_compact_standalone": 2104,
+    "reserved_domain": 1499,
+    "mutation/constant": 407,
+    "tests_not_compact": 19,
+    "no_killed_mutation": 119,
+    "mutation/condition": 418,
+    "mutation/compare": 327,
+    "mutation/binary": 148,
+    "duplicate_ast_family": 42,
+    "train/scanned": 4689,
+    "visible_too_long": 1
+  },
+  "seconds": 468.594,
+  "limits": "Provider tests share their generating model with solutions. Fresh host WASI execution verifies agreement, not independent mathematical correctness. No benchmark or private evaluation fixtures read; conservative semantic screening cannot prove zero conceptual overlap.",
+  "prior_slice": null,
+  "prompt_finalization": {
+    "complete_problem_statements": true,
+    "expanded_rows": 7799,
+    "whole_oversized_families_removed": 0,
+    "rows_before": 7799,
+    "rows_after": 7583,
+    "max_context_tokens_with_target": 2005,
+    "tokenizer_sha256": "9498f599037d6b880c0642bcde617e1336133b362ceacef15a5ac6a9bf065da8",
+    "script_sha256": "3242ff307e6de35afdac5ae6251968fb72dc7eee2f489b4ae4a02be280c90ea5"
+  },
+  "consolidated_screen": {
+    "source_screen_sha256": "e36dac6a60b3333095e6a66935b0ed3a2c18d2355f57f8bf85cad65330de2a64",
+    "parent_files_sha256": {
+      "train.jsonl": "6fce6f3130475169819b6855884b7233216be746700051204244717bba79a310",
+      "dev.jsonl": "ed518ff8a618b57d2385719ed63cebbbdf6aa21bed46c4c6101e7caa4cc4872c",
+      "proof.jsonl": "544fc6d4c398469e66cd8f1f3c89da3400f07cfaa4cfbcea5abcc4dd19afef18",
+      "manifest.json": "97fe82e19f72072ea4a20f5035e255d6484a1e6e2a829374e307898a921f4c6d"
+    },
+    "removed_functions": 36,
+    "removed_families": [
+      "015df0373733f547d2ff0d55ef9307dfd04980df28f4e49b8aa94e521e73bd03",
+      "05f3e01f135418b30a5ff12de9814325f423297bc4157f319e6cb38d86904458",
+      "06749057cc5b0fc7f87eb00ec715f561686b4e130adc8064b90bf2ae1b401007",
+      "0c4fd4d763eb6e2f2dde91648c93caaeea7186122896f984f70c99e9bca140ce",
+      "0eb78d6fa8a65f23ec5d9369babaee48d0743b13bcd96008e5bff6a71194ec04",
+      "1417e23ea91e4001bce66c1371fde3abd086355076bb8b768f19c018d74cc7bc",
+      "1913ed5b25da6ab6114e4779924203cf2455a0afbb9b7be383a99ca0c772e5f8",
+      "1bd19ee16d34b0c71c3f3970eacf747d1228b91db3f218aadf867ced66976406",
+      "1e3f27debd025c5db44aa82ec8cb26337b4c26354c5962f7996516f1cd95a9b0",
+      "1f8277f2996d8669cb4662dfed8efbe5db1385e65938061a060324a52ca0058e",
+      "25f4a5d0367f4aee0cf2ef3f73522fad94e682e406798b75b6b3510f48434145",
+      "36c2032d4ab1aed05f5b1ea85d8c97bc8aea65d83938cbef7d29b1af5668da68",
+      "38b706fb560173ff3736681c6660cc60ad34a5048715fac2f09616e9636620e0",
+      "4896613fe186f9e9a9d08b205fe292c7953ef7c026a2312548868363032a5df1",
+      "5247316e574bdec27d5b09b21594bc3f1ce12cf05f9f1086a9089e99a1f76059",
+      "60dbf431b62f9fac01b4f448e21a672cf0e3b684bf6f768d224a97298f41a4d3",
+      "62b7ca587b8236a6dec456ca7885aa85859870b7bb9108845e97dd93542810e8",
+      "67e91dfbccb913b365d91f66c9b852151d3e05f44a0c0ad18bc2fd433d8fc2d7",
+      "6b377f0ed265f1e2ae7ce55f1b6e03d7ec2404ffc2e1c5e6d78250a10991fa59",
+      "6bf54b037e93ba060710c3ad0f3762e162e4407b9286e2ef5da6d86bba910d3a",
+      "75ffad199471a1b63f13c25b29e168115da06a5e033c8f60c1e4fe87452ebdf4",
+      "76b4ba18e5c57c4b30bccc80b4d319b29655a6a6e3f5fbfefa7083ca260597f6",
+      "7e42bacc46ce3ca33e576466924e5adf4b4787315ccc6032c8e69f538ef71ed0",
+      "7fa5feefa24caf4b266f099b4494cf032df053c93247a883972b42a4d36e596b",
+      "85d37757a98f698b9c76493c5650f42cfd0094520af93f13cfef2294f3ab9eb4",
+      "8f5661b35d4c25823b7ea48c25d780b20a5ffd3f0945e7bfa880840695612d1d",
+      "900481af52fa3ed4b8508997734a2ae72521e4ce83fe5c8d3f8a8d259a7d957b",
+      "9ddb295f8c6489f484262edbe01019d8d7a2c46f8b54f0e5eb75a3e302144c60",
+      "ae8fb62596a442e49396f9c6beab650f1a26a0ed58b255acb08480c7c5fb3e0b",
+      "bc3b608f447e8ae7081a309d50efb7079a5eca7cec3ed02d972da34fe309a8d5",
+      "c0c7f33d4e965f8182961cbcd1fa2b794bd825fc632d0ba832dcf5315abaeb7d",
+      "c785ff3b53dbc2c3faa575baabda066af872d73bc4938076660ba0d8ce62bd2c",
+      "d7647864bab49694998e7ca9e94b18002439efe7fc53c5e5d7da5c9699f774d2",
+      "e9095cbc22295567c3c3b41216bfbdbcca4ee453535bb2f9a9a3b68917eff339",
+      "f8f23e6a3b0d9aad804c56e1e54ab2ce6f359f38f3aa8fc701fb479af10188b4",
+      "fadf55b3c1ce4bd3c3fb818c034dffd7ad5094d7aecf3b29c7a4ab2278286bb4"
+    ],
+    "removed_ids_file": "removed.json",
+    "row_policy": "Retained rows are byte-identical; no source semantics or labels changed."
+  }
+}

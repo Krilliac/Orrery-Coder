@@ -1,0 +1,44 @@
+{
+  "identity": {
+    "checkpoint": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round11\\full-training\\step-1536",
+    "parameters": 1009856512,
+    "device": "cuda",
+    "precision": "FP32, BF16 autocast",
+    "checkpoint_sha256": "d304a05a59c5f9f3c2d7d71782fad4fd2f6aa701643267ee8d00be5c0d10e27a",
+    "sampling": "greedy, free generation, maximum 240 tokens"
+  },
+  "historical": {
+    "grounded_facts": 14,
+    "fact_cases": 14,
+    "researched_abstentions": 4,
+    "absent_cases": 4,
+    "direct_correct": 2,
+    "direct_cases": 2,
+    "frozen_repairs": 1,
+    "frozen_cases": 4,
+    "working_preserved": 4,
+    "working_completed": 4,
+    "working_cases": 4,
+    "harder_repairs": 1,
+    "harder_cases": 8
+  },
+  "fresh_qa": {
+    "cases": 20,
+    "positive_cases": 14,
+    "grounded_correct": 13,
+    "answer_correct": 18,
+    "model_docs_calls": 18,
+    "researched_abstentions": 4,
+    "absent_cases": 4,
+    "absent_false_answers": 0,
+    "direct_without_lookup": 1,
+    "direct_cases": 2
+  },
+  "fresh_code": {
+    "repairs": 4,
+    "functional_repairs": 0,
+    "working_cases": 4,
+    "working_preserved": 4,
+    "working_completed": 4
+  }
+}

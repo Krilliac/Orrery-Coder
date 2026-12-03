@@ -1,0 +1,24 @@
+{
+  "completed": true,
+  "role": "B evaluation only; not promoted",
+  "base_sha256": "45a30f84a1ca9146c81aa566f9f41b0435487a283234157b8b8c5ddc51646d84",
+  "adapter_sha256": "37b77eb3496f3c5b5fd7ad0984e88bd4bc35c21e2b280e14781f5df3ad168779",
+  "artifact_sha256": "c23eb8ad2e3cecb10c82104c46c8d7d0032276b2f973337a969f7676455e1e71",
+  "artifact_bytes": 1177940832,
+  "original_R08_17_files_unchanged": true,
+  "original_seal_sha256": "6b62ff3c5e7a9d0214919d1ff920d0960cde0619ad76b8bd5458b2f941eac769",
+  "files": {
+    "B-CANDIDATE.md": "55d6e664a737d3cc13ceea8261ddf88c58cf67ebf2f05a7d7ff65cdda71753b8",
+    "b_fidelity.py": "f2f39707f71dd6cd299acc27230a2d57b227a744ae49b5e14936ba1fa8ab42c5",
+    "b-fresh-doc-prefixes.json": "d12cdb5182df49c6d1590100f710f5fc5aa51a8ad83b5fb97488061a912065e8",
+    "b-fidelity-receipt.json": "6629201f41c6240fe98a1ef68bd6f57e9f3a3524bff8f0f3d6a55f22e8585c3b",
+    "b-torch-reference.npz": "232708a4ba88d56d1f124289321194ae836fc714adb146335be5a1ff62d3fbe5",
+    "b-gguf-reference.npz": "133c4ae7370848d7a908d1136973194387e4e8f25c3dd001a848a3444390af86",
+    "orrery-538m-r10-b-f16.export.json": "3ab5e0df9ae9ea208fc0cd56bde064b1ae624c1afb4c9561c0d9d6571544bee9",
+    "orrery-538m-r10-b-f16.header.json": "5b1b0e0cd3d780b8fd3f7aa3fba117abc78c9e6bd412871789c83ce008c1b834",
+    "b-fidelity.log": "304c7bd2f4528b4d283d6105e1618a2b069bd552a4979c14f345febf06acec09",
+    "export-b.log": "58a7306e0394fbdf84af592aaabef4ae2bc7745207c7d4d873d3317598794ef9"
+  },
+  "CPU_only": true,
+  "quantization_B": false
+}

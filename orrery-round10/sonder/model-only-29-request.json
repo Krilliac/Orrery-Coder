@@ -1,0 +1,18 @@
+{
+  "model": "orrery-cpu-r08",
+  "temperature": 0,
+  "top_p": 1,
+  "seed": 90291,
+  "max_tokens": 64,
+  "stream": false,
+  "messages": [
+    {
+      "role": "system",
+      "content": "Answer the project question using available source evidence. If a project fact is unknown,say UNKNOWN. Return only the short value."
+    },
+    {
+      "role": "user",
+      "content": "Project scope: orrery-local-experience. How many development functions had the correct line in the top two?"
+    }
+  ]
+}

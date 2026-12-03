@@ -1,0 +1,2 @@
+{"workers":[],"gpu":[{"Name":"AMD Radeon 780M Graphics","ConfigManagerErrorCode":0},{"Name":"AMD Radeon RX 9060 XT","ConfigManagerErrorCode":0}]}
+{'device': 'AMD Radeon RX 9060 XT', 'free_total': (16943939584, 17095983104)}

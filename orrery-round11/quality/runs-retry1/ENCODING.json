@@ -1,0 +1,9 @@
+{
+  "encoded": 3751,
+  "skipped": [],
+  "new_edit_token_weight": 5,
+  "other_new_value_weight": 1.5,
+  "answer_literal_weight": 2,
+  "padded_batch_tokens": 3072,
+  "max_rows": 4
+}

@@ -1,0 +1,1236 @@
+{
+  "passed": true,
+  "workspaces_replayed": 150,
+  "native_tool_actions": {
+    "shell": 60,
+    "read": 330,
+    "tests": 300,
+    "edit": 180,
+    "final": 150
+  },
+  "samples": {
+    "train": 816,
+    "dev": 204
+  },
+  "context_dropped_pairs_distribution": {
+    "0": 1020
+  },
+  "wasi_checks_replayed": 300,
+  "failed_before_passed_after": 150,
+  "family_disjoint": true,
+  "group_counts": {
+    "train": 12,
+    "dev": 3
+  },
+  "actual_rejected_edit_recoveries": 30,
+  "file_sha256": {
+    "build.py": "1377ee68f456ee77e37e4879aa3c6a15c6e7f9ec42ee9602d95f7b7a69319a15",
+    "train.jsonl": "3a9f180b1fe6ec95269a34d665b838d34cba4d50db10e66b1182d7c7f6ff5b1f",
+    "dev.jsonl": "9327699bf66fa4cdca4f0cfce1cb6d4775d9f8ab5f9aa96eaed7496a5b57b542",
+    "outcomes.jsonl": "f0a6cf419bff52a8c23ea8d3cbd579cee974f87b6cb246de27f4cdf127e77f48",
+    "manifest.json": "09a27bbad4f9584821a54811559b2fec15c0760beeb32c9ef2889b3a28209c5f"
+  },
+  "seconds": 74.766,
+  "replays": [
+    {
+      "scenario": "positive_total-00",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "positive_total-01",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "positive_total-02",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "positive_total-03",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "positive_total-04",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "positive_total-05",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "positive_total-06",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "positive_total-07",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "positive_total-08",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "positive_total-09",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "batch_count-00",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "batch_count-01",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "batch_count-02",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "batch_count-03",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "batch_count-04",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "batch_count-05",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "batch_count-06",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "batch_count-07",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "batch_count-08",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "batch_count-09",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "fallback_value-00",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "fallback_value-01",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "fallback_value-02",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "fallback_value-03",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "fallback_value-04",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "fallback_value-05",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "fallback_value-06",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "fallback_value-07",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "fallback_value-08",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "fallback_value-09",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "stable_unique-00",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "stable_unique-01",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "stable_unique-02",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "stable_unique-03",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "stable_unique-04",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "stable_unique-05",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "stable_unique-06",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "stable_unique-07",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "stable_unique-08",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "stable_unique-09",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "rotate_right-00",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "rotate_right-01",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "rotate_right-02",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "rotate_right-03",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "rotate_right-04",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "rotate_right-05",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "rotate_right-06",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "rotate_right-07",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "rotate_right-08",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "rotate_right-09",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "pairwise_sum-00",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "pairwise_sum-01",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "pairwise_sum-02",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "pairwise_sum-03",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "pairwise_sum-04",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "pairwise_sum-05",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "pairwise_sum-06",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "pairwise_sum-07",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "pairwise_sum-08",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "pairwise_sum-09",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "word_frequencies-00",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "word_frequencies-01",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "word_frequencies-02",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "word_frequencies-03",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "word_frequencies-04",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "word_frequencies-05",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "word_frequencies-06",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "word_frequencies-07",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "word_frequencies-08",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "word_frequencies-09",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "keep_suffix-00",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "keep_suffix-01",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "keep_suffix-02",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "keep_suffix-03",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "keep_suffix-04",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "keep_suffix-05",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "keep_suffix-06",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "keep_suffix-07",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "keep_suffix-08",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "keep_suffix-09",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "digit_sum-00",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "digit_sum-01",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "digit_sum-02",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "digit_sum-03",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "digit_sum-04",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "digit_sum-05",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "digit_sum-06",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "digit_sum-07",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "digit_sum-08",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "digit_sum-09",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "overlap_interval-00",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "overlap_interval-01",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "overlap_interval-02",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "overlap_interval-03",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "overlap_interval-04",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "overlap_interval-05",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "overlap_interval-06",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "overlap_interval-07",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "overlap_interval-08",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "overlap_interval-09",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "interleave-00",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "interleave-01",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "interleave-02",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "interleave-03",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "interleave-04",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "interleave-05",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "interleave-06",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "interleave-07",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "interleave-08",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "interleave-09",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "running_sum-00",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "running_sum-01",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "running_sum-02",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "running_sum-03",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "running_sum-04",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "running_sum-05",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "running_sum-06",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "running_sum-07",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "running_sum-08",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "running_sum-09",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "weighted_checksum-00",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "weighted_checksum-01",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "weighted_checksum-02",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "weighted_checksum-03",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "weighted_checksum-04",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "weighted_checksum-05",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "weighted_checksum-06",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "weighted_checksum-07",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "weighted_checksum-08",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "weighted_checksum-09",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "run_lengths-00",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "run_lengths-01",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "run_lengths-02",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "run_lengths-03",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "run_lengths-04",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "run_lengths-05",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "run_lengths-06",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "run_lengths-07",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "run_lengths-08",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "run_lengths-09",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "transpose-00",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "transpose-01",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "transpose-02",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "transpose-03",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "transpose-04",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "transpose-05",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 1
+    },
+    {
+      "scenario": "transpose-06",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "transpose-07",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "transpose-08",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    },
+    {
+      "scenario": "transpose-09",
+      "test_returncodes": [
+        1,
+        0
+      ],
+      "rejected_edits": 0
+    }
+  ]
+}

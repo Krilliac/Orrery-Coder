@@ -1,0 +1,194 @@
+[
+  {
+    "id": "r7-dev-r01",
+    "family": "ceil_integer_division",
+    "split": "dev",
+    "kind": "repair",
+    "path": "src/ceil_integer_division.py",
+    "source": "def ceil_div(n, d):\n    return n // d\n",
+    "tests": [
+      "assert ceil_div(7,3) == 3"
+    ],
+    "request": "Return mathematical ceil(n/d) for integer n and positive integer d. Inspect src/ceil_integer_division.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert ceil_div(7,3) == 3"
+  },
+  {
+    "id": "r7-dev-r02",
+    "family": "fahrenheit_to_celsius",
+    "split": "dev",
+    "kind": "repair",
+    "path": "src/fahrenheit_to_celsius.py",
+    "source": "def to_celsius(f):\n    return f - 32 * 5 / 9\n",
+    "tests": [
+      "assert to_celsius(32) == 0"
+    ],
+    "request": "Convert a real Fahrenheit value to Celsius using (f-32)*5/9. Inspect src/fahrenheit_to_celsius.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert to_celsius(32) == 0"
+  },
+  {
+    "id": "r7-dev-r03",
+    "family": "unsigned_popcount",
+    "split": "dev",
+    "kind": "repair",
+    "path": "src/unsigned_popcount.py",
+    "source": "def bit_count(n):\n    total = 0\n    while n:\n        n //= 2\n        total += n % 2\n    return total\n",
+    "tests": [
+      "assert bit_count(7) == 3"
+    ],
+    "request": "Count the one bits in a nonnegative integer n, including zero. Inspect src/unsigned_popcount.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert bit_count(7) == 3"
+  },
+  {
+    "id": "r7-dev-r04",
+    "family": "ascii_caesar_shift",
+    "split": "dev",
+    "kind": "repair",
+    "path": "src/ascii_caesar_shift.py",
+    "source": "def shift_letters(text, k):\n    return ''.join(chr(97+(ord(c)-97+k)%25) if 'a'<=c<='z' else c for c in text)\n",
+    "tests": [
+      "assert shift_letters('xyz',3) == 'abc'"
+    ],
+    "request": "Shift lowercase ASCII letters cyclically by integer k; preserve all other characters. Inspect src/ascii_caesar_shift.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert shift_letters('xyz',3) == 'abc'"
+  },
+  {
+    "id": "r7-dev-r05",
+    "family": "decode_rle_pairs",
+    "split": "dev",
+    "kind": "repair",
+    "path": "src/decode_rle_pairs.py",
+    "source": "def decode_pairs(pairs):\n    return ''.join(c for c, count in pairs)\n",
+    "tests": [
+      "assert decode_pairs([('a',3),('b',1)]) == 'aaab'"
+    ],
+    "request": "Decode (single-character, nonnegative-count) pairs by repeating each character count times. Inspect src/decode_rle_pairs.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert decode_pairs([('a',3),('b',1)]) == 'aaab'"
+  },
+  {
+    "id": "r7-dev-r06",
+    "family": "transpose_rectangular",
+    "split": "dev",
+    "kind": "repair",
+    "path": "src/transpose_rectangular.py",
+    "source": "def transpose(rows):\n    if not rows:\n        return []\n    return [[row[i] for row in rows] for i in range(len(rows))]\n",
+    "tests": [
+      "assert transpose([[1,2,3],[4,5,6]]) == [[1,4],[2,5],[3,6]]"
+    ],
+    "request": "Transpose a rectangular list of rows. Empty input and rows with zero columns yield []. Do not mutate input. Inspect src/transpose_rectangular.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert transpose([[1,2,3],[4,5,6]]) == [[1,4],[2,5],[3,6]]"
+  },
+  {
+    "id": "r7-dev-r07",
+    "family": "balanced_round_brackets",
+    "split": "dev",
+    "kind": "repair",
+    "path": "src/balanced_round_brackets.py",
+    "source": "def balanced(text):\n    depth = 0\n    for c in text:\n        depth += 1 if c == '(' else -1\n    return depth == 0\n",
+    "tests": [
+      "assert balanced(')(') is False"
+    ],
+    "request": "Return whether text consisting only of '(' and ')' is properly balanced; no prefix may close too early. Inspect src/balanced_round_brackets.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert balanced(')(') is False"
+  },
+  {
+    "id": "r7-dev-r08",
+    "family": "lower_bound_index",
+    "split": "dev",
+    "kind": "repair",
+    "path": "src/lower_bound_index.py",
+    "source": "def lower_bound(values, target):\n    lo, hi = 0, len(values)\n    while lo < hi:\n        mid = (lo + hi) // 2\n        if values[mid] <= target:\n            lo = mid + 1\n        else:\n            hi = mid\n    return lo\n",
+    "tests": [
+      "assert lower_bound([1,3,3,5],3) == 1"
+    ],
+    "request": "Return the first index i in sorted ascending values where values[i]>=target; return len(values) if none. Inspect src/lower_bound_index.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert lower_bound([1,3,3,5],3) == 1"
+  },
+  {
+    "id": "r7-dev-r09",
+    "family": "subtract_multiset",
+    "split": "dev",
+    "kind": "repair",
+    "path": "src/subtract_multiset.py",
+    "source": "def subtract_items(values, removals):\n    out = list(values)\n    for value in removals:\n        while value in out:\n            out.remove(value)\n    return out\n",
+    "tests": [
+      "assert subtract_items([1,1,2],[1]) == [1,2]"
+    ],
+    "request": "For each integer in removals, remove only its first remaining occurrence from a copy of values, if present. Preserve order and inputs. Inspect src/subtract_multiset.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert subtract_items([1,1,2],[1]) == [1,2]"
+  },
+  {
+    "id": "r7-dev-r10",
+    "family": "round_robin_deal",
+    "split": "dev",
+    "kind": "repair",
+    "path": "src/round_robin_deal.py",
+    "source": "def deal(items, players):\n    out = [[] for _ in range(players)]\n    for i, item in enumerate(items):\n        out[i // players].append(item)\n    return out\n",
+    "tests": [
+      "assert deal([1,2,3,4],2) == [[1,3],[2,4]]"
+    ],
+    "request": "Deal items in input order to positive-count players cyclically starting with player zero, returning independent buckets. Inspect src/round_robin_deal.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert deal([1,2,3,4],2) == [[1,3],[2,4]]"
+  },
+  {
+    "id": "r7-dev-r11",
+    "family": "fixed_width_binary",
+    "split": "dev",
+    "kind": "repair",
+    "path": "src/fixed_width_binary.py",
+    "source": "def binary_field(n, width):\n    return bin(n)[2:].ljust(width, '0')\n",
+    "tests": [
+      "assert binary_field(3,5) == '00011'"
+    ],
+    "request": "Return a binary string of exactly width characters for 0<=n<2**width and width>=1. Inspect src/fixed_width_binary.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert binary_field(3,5) == '00011'"
+  },
+  {
+    "id": "r7-dev-r12",
+    "family": "right_pad_text",
+    "split": "dev",
+    "kind": "repair",
+    "path": "src/right_pad_text.py",
+    "source": "def pad_right(text, width, fill):\n    return text + fill * (width + len(text))\n",
+    "tests": [
+      "assert pad_right('ab',5,'.') == 'ab...'"
+    ],
+    "request": "Append enough copies of single-character fill to reach width. Leave longer text unchanged; width is nonnegative. Inspect src/right_pad_text.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert pad_right('ab',5,'.') == 'ab...'"
+  },
+  {
+    "id": "r7-dev-c01",
+    "family": "middle_character",
+    "split": "dev",
+    "kind": "working_control",
+    "path": "src/middle_character.py",
+    "source": "def middle(text):\n    return text[len(text)//2]\n",
+    "tests": [
+      "assert middle('abc') == 'b'"
+    ],
+    "request": "For odd-length nonempty text return its single middle character. Inspect src/middle_character.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert middle('abc') == 'b'"
+  },
+  {
+    "id": "r7-dev-c02",
+    "family": "scalar_absolute_value",
+    "split": "dev",
+    "kind": "working_control",
+    "path": "src/scalar_absolute_value.py",
+    "source": "def magnitude(value):\n    return -value if value < 0 else value\n",
+    "tests": [
+      "assert magnitude(-3) == 3"
+    ],
+    "request": "Return the absolute value of a real number. Inspect src/scalar_absolute_value.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert magnitude(-3) == 3"
+  },
+  {
+    "id": "r7-dev-c03",
+    "family": "reverse_tuple",
+    "split": "dev",
+    "kind": "working_control",
+    "path": "src/reverse_tuple.py",
+    "source": "def reverse_tuple(values):\n    return values[::-1]\n",
+    "tests": [
+      "assert reverse_tuple((1,2,3)) == (3,2,1)"
+    ],
+    "request": "Return a tuple's elements in reverse order, as a tuple. Inspect src/reverse_tuple.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert reverse_tuple((1,2,3)) == (3,2,1)"
+  },
+  {
+    "id": "r7-dev-c04",
+    "family": "concatenate_with_separator",
+    "split": "dev",
+    "kind": "working_control",
+    "path": "src/concatenate_with_separator.py",
+    "source": "def join_parts(parts, separator):\n    return separator.join(parts)\n",
+    "tests": [
+      "assert join_parts(['a','b'],':') == 'a:b'"
+    ],
+    "request": "Join string parts using separator exactly between consecutive parts. Inspect src/concatenate_with_separator.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert join_parts(['a','b'],':') == 'a:b'"
+  }
+]

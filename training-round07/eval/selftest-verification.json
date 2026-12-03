@@ -1,0 +1,15 @@
+{
+  "synthetic_only": true,
+  "harm_guard": true,
+  "earlier_checkpoint_tiebreak": true,
+  "public_selection_precedes_hidden": true,
+  "once_only_final_gate": true,
+  "exact_denominators": {
+    "dev_repairs": 12,
+    "dev_controls": 4,
+    "final_repairs": 20,
+    "final_controls": 4
+  },
+  "actual_final_consumed": false,
+  "artifact_directory": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round07\\eval\\plumbing-b72t0m7h"
+}

@@ -1,0 +1,11 @@
+{
+  "facts": [
+    {
+      "id": "expression",
+      "question": "What does str(8).zfill(4) return?",
+      "value": "0008",
+      "excerpt": "Ordinary Python API behavior verified in pinned WASI.",
+      "probe_id": "expression"
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "client_import_from_fresh_extraction": true,
+  "isolated_python": true,
+  "model_loaded": false,
+  "probe_bytes_unchanged": true,
+  "probe_sha256": "efaf8c69b8dc8f7d98283a3bb0fe2a35122f8b1848863644f96a0a2fb59103cf",
+  "probe_help_returncode": 0,
+  "release_AST_valid": true,
+  "smoke_code_sha256": "f12b26472ee2e5198cf366ff12370ce6f6e4fc21bc411b0668d5bbf2cafcb6cb",
+  "deadline_reject_preflight": true,
+  "CPU_only_pinned_loader": true,
+  "production_changes": false
+}

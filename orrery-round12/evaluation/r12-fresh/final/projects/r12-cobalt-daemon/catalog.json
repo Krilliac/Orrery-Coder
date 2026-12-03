@@ -1,0 +1,58 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "r12-cobalt-daemon",
+  "sources": [
+    {
+      "id": "service-runtime-settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "r12-fresh-v1",
+      "facts": [
+        {
+          "id": "heartbeat_deadline",
+          "question": "What is the configured heartbeat deadline?",
+          "pointer": [
+            "heartbeat_deadline"
+          ]
+        },
+        {
+          "id": "checkpoint_threshold",
+          "question": "What is the configured checkpoint threshold?",
+          "pointer": [
+            "checkpoint_threshold"
+          ]
+        },
+        {
+          "id": "socket_backlog",
+          "question": "What is the configured socket backlog?",
+          "pointer": [
+            "socket_backlog"
+          ]
+        },
+        {
+          "id": "handshake_timeout",
+          "question": "What is the configured handshake timeout?",
+          "pointer": [
+            "handshake_timeout"
+          ]
+        },
+        {
+          "id": "circuit_cooldown",
+          "question": "What is the configured circuit cooldown?",
+          "pointer": [
+            "circuit_cooldown"
+          ]
+        },
+        {
+          "id": "shutdown_grace",
+          "question": "What is the configured shutdown grace?",
+          "pointer": [
+            "shutdown_grace"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

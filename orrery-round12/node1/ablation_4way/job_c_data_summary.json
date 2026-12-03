@@ -1,0 +1,43 @@
+{
+  "out": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round12\\node1\\ablation_4way\\job_c_data.json",
+  "bytes": 21568113,
+  "sha256": "45eb858081a7b53c629e6c6e52a14f2d983dee864769b1c9b96f2c21a0b7533d",
+  "counts": {
+    "train_total": 5294,
+    "train_r12": 4886,
+    "train_aa": 408,
+    "dev_total": 493,
+    "dev_r12": 434,
+    "dev_aa": 59,
+    "gen_edit_prompts": 32,
+    "gen_working_prompts": 12
+  },
+  "schedule_stage_mix": {
+    "aa_train:abstain": 8,
+    "aa_train:answer": 14,
+    "aa_train:assisted_qa": 82,
+    "aa_train:code": 160,
+    "aa_train:docs": 19,
+    "aa_train:final": 8,
+    "aa_train:plain_qa": 18,
+    "aa_train:read": 34,
+    "aa_train:shell": 2,
+    "aa_train:tests": 16,
+    "aa_train:working": 3,
+    "r12_train:abstain": 12,
+    "r12_train:answer": 69,
+    "r12_train:direct": 15,
+    "r12_train:docs": 90,
+    "r12_train:mt_clarify": 1,
+    "r12_train:mt_edit1": 191,
+    "r12_train:mt_edit2": 43,
+    "r12_train:mt_final": 26,
+    "r12_train:mt_read": 16,
+    "r12_train:mt_read_doc": 2,
+    "r12_train:mt_tests_fail1": 14,
+    "r12_train:mt_tests_fail2": 5,
+    "r12_train:mt_tests_pass": 18,
+    "r12_train:single_edit": 278,
+    "r12_train:single_final": 56
+  }
+}

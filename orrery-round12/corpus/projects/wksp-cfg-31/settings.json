@@ -1,0 +1,19 @@
+{
+  "sensor_delay": 23329,
+  "sensor_period": "linen-73345",
+  "profile_limit": true,
+  "fleet_min_items": [
+    5,
+    24,
+    27
+  ],
+  "conduit_retries": "T3TG6VaC",
+  "planner_timeout_ms": {
+    "min": 0,
+    "max": 69
+  },
+  "encoder_margin": 49.125,
+  "tunnel_delay": "disabled",
+  "monitor_interval": -5290,
+  "valve_floor": "ochre-59625"
+}

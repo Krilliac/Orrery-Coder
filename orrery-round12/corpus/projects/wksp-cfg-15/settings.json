@@ -1,0 +1,19 @@
+{
+  "latch_cutoff": 18781,
+  "latch_quota": "basalt-40010",
+  "router_margin": false,
+  "tunnel_target": [
+    -15,
+    7,
+    36
+  ],
+  "gauge_horizon": "vT58MHwtYb9",
+  "beacon_floor": {
+    "min": 9,
+    "max": 63
+  },
+  "monitor_limit": -32.875,
+  "engine_weight": "auto",
+  "profile_cutoff": 83114,
+  "balancer_safety_cap": "linen-62505"
+}

@@ -1,0 +1,21 @@
+{
+  "journal_weight": 8570,
+  "ingress_quota": "slate-46671",
+  "monitor_interval": true,
+  "store_delay": [
+    13,
+    2,
+    -16,
+    -24,
+    11
+  ],
+  "circuit_budget": "Q6E9d",
+  "manifest_cutoff": {
+    "min": 19,
+    "max": 45
+  },
+  "replica_horizon": 38.625,
+  "vault_interval": "no",
+  "ingress_safety_cap": 19573,
+  "ingress_max_items": "slate-24275"
+}

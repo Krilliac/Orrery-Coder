@@ -1,0 +1,37 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "r11-confirm-cedar-metrics",
+  "sources": [
+    {
+      "id": "export-observability-settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "independent-confirmation-v1",
+      "facts": [
+        {
+          "id": "manifest_compression",
+          "question": "What is the configured manifest compression?",
+          "pointer": [
+            "manifest_compression"
+          ]
+        },
+        {
+          "id": "metric_interval",
+          "question": "What is the configured metric interval?",
+          "pointer": [
+            "metric_interval"
+          ]
+        },
+        {
+          "id": "column_ordering",
+          "question": "What is the configured column ordering?",
+          "pointer": [
+            "column_ordering"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

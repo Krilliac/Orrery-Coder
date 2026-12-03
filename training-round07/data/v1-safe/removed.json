@@ -1,0 +1,218 @@
+[
+  {
+    "source_identity": "ab42cd69f5de38bafff2ea73e3d9b987",
+    "family": "9ddb295f8c6489f484262edbe01019d8d7a2c46f8b54f0e5eb75a3e302144c60",
+    "episode_id": "repair07-737ca153cd9c613f786d",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "2b91caa65d314c61d2f3bf9fb7412fc9",
+    "family": "7e42bacc46ce3ca33e576466924e5adf4b4787315ccc6032c8e69f538ef71ed0",
+    "episode_id": "repair07-6d3dd79cf78cc8592c62",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "2a9dbae12d18339e2c327a0d10902011",
+    "family": "bc3b608f447e8ae7081a309d50efb7079a5eca7cec3ed02d972da34fe309a8d5",
+    "episode_id": "repair07-c8e24c97f6b967eb828d",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "85f4bcdb1f13072ea688bd7076eb84a5",
+    "family": "05f3e01f135418b30a5ff12de9814325f423297bc4157f319e6cb38d86904458",
+    "episode_id": "repair07-ac6ac3cb8978f05659a0",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "a1dadfed3d186d159ab4c44bed4381c6",
+    "family": "7fa5feefa24caf4b266f099b4494cf032df053c93247a883972b42a4d36e596b",
+    "episode_id": "repair07-af07f2a52094dfbc00fc",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "131b8cb7c7bbe3724052e6a047f8a5b3",
+    "family": "6b377f0ed265f1e2ae7ce55f1b6e03d7ec2404ffc2e1c5e6d78250a10991fa59",
+    "episode_id": "repair07-5a03783f83dcbb8161c2",
+    "domain": "same-source-group-or-problem-as-flagged-example"
+  },
+  {
+    "source_identity": "30f50e1c93583c1dc45e959c3205fcaf",
+    "family": "1f8277f2996d8669cb4662dfed8efbe5db1385e65938061a060324a52ca0058e",
+    "episode_id": "repair07-cfae5df03e8a2b331db5",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "ea04e64a5198390ea46f7d3b6521c477",
+    "family": "c785ff3b53dbc2c3faa575baabda066af872d73bc4938076660ba0d8ce62bd2c",
+    "episode_id": "repair07-be18e54002425334613f",
+    "domain": "same-source-group-or-problem-as-flagged-example"
+  },
+  {
+    "source_identity": "c6915a92f77d669d5ee69916842da488",
+    "family": "60dbf431b62f9fac01b4f448e21a672cf0e3b684bf6f768d224a97298f41a4d3",
+    "episode_id": "repair07-0273d45abd2dc12176a5",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "2d6109a6ffcb4858cae3deaaa0bcb7d0",
+    "family": "25f4a5d0367f4aee0cf2ef3f73522fad94e682e406798b75b6b3510f48434145",
+    "episode_id": "repair07-9d542e213c3d11b490d1",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "71e51c165679bc88d596d0adbc948123",
+    "family": "38b706fb560173ff3736681c6660cc60ad34a5048715fac2f09616e9636620e0",
+    "episode_id": "repair07-90dba4fc4ad3ff978602",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "c1983ba7abc3d1a202ad2caca019182b",
+    "family": "67e91dfbccb913b365d91f66c9b852151d3e05f44a0c0ad18bc2fd433d8fc2d7",
+    "episode_id": "repair07-67c2f4c61c6dd7253f72",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "9670942c8f5fb951ff73ab8fdaee0c0d",
+    "family": "62b7ca587b8236a6dec456ca7885aa85859870b7bb9108845e97dd93542810e8",
+    "episode_id": "repair07-32ca240e9daa361271c9",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "1705298a0193c95100717df05f8c65a7",
+    "family": "0eb78d6fa8a65f23ec5d9369babaee48d0743b13bcd96008e5bff6a71194ec04",
+    "episode_id": "repair07-ab31cb028b6a0c55e066",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "47b494b2df981ada1598b2313367002f",
+    "family": "4896613fe186f9e9a9d08b205fe292c7953ef7c026a2312548868363032a5df1",
+    "episode_id": "repair07-8182b2488e5131589beb",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "63a7a8ed35eec7be16f3ce3c31133aa6",
+    "family": "06749057cc5b0fc7f87eb00ec715f561686b4e130adc8064b90bf2ae1b401007",
+    "episode_id": "repair07-170d3fa7b84fb4534808",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "08b114c97ee1447d796c13b8ecd92136",
+    "family": "1417e23ea91e4001bce66c1371fde3abd086355076bb8b768f19c018d74cc7bc",
+    "episode_id": "repair07-cbfc48cad89e05eaeabc",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "638d83d4bcae036dbbc20488517780d7",
+    "family": "0c4fd4d763eb6e2f2dde91648c93caaeea7186122896f984f70c99e9bca140ce",
+    "episode_id": "repair07-5399a7020998c5ca0eac",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "45f4f067a0d7b3cd4e3789713e4a10d8",
+    "family": "85d37757a98f698b9c76493c5650f42cfd0094520af93f13cfef2294f3ab9eb4",
+    "episode_id": "repair07-d7f22aa245a0290e1512",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "d21a7ad1f16753a369083d5df427043b",
+    "family": "015df0373733f547d2ff0d55ef9307dfd04980df28f4e49b8aa94e521e73bd03",
+    "episode_id": "repair07-f316411194564351fd55",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "5eb5e46f4ea730b6b6c96c67b01a8be1",
+    "family": "6bf54b037e93ba060710c3ad0f3762e162e4407b9286e2ef5da6d86bba910d3a",
+    "episode_id": "repair07-639fac59ac996cca3382",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "f61e1a379e39f60df15d03195073adf0",
+    "family": "c0c7f33d4e965f8182961cbcd1fa2b794bd825fc632d0ba832dcf5315abaeb7d",
+    "episode_id": "repair07-4aff7edec907e77ab102",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "ea73ebd9d4d40705473441a9dbfff342",
+    "family": "fadf55b3c1ce4bd3c3fb818c034dffd7ad5094d7aecf3b29c7a4ab2278286bb4",
+    "episode_id": "repair07-0fdf04b79e7db6bce6fc",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "7044db5f9a0a20dfca7fc0b8524ea106",
+    "family": "1913ed5b25da6ab6114e4779924203cf2455a0afbb9b7be383a99ca0c772e5f8",
+    "episode_id": "repair07-f847a9d0aee9fabd1f0e",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "dfbb0a3366469a7a34e7073c56dcdc0d",
+    "family": "1e3f27debd025c5db44aa82ec8cb26337b4c26354c5962f7996516f1cd95a9b0",
+    "episode_id": "repair07-f279515df89fdc129bd3",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "be67ec0fe60b8e466dcfdcf058077c41",
+    "family": "ae8fb62596a442e49396f9c6beab650f1a26a0ed58b255acb08480c7c5fb3e0b",
+    "episode_id": "repair07-a22cfe94c983a6641955",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "a2197a10c14fb1ba07a60cf6f02b724a",
+    "family": "76b4ba18e5c57c4b30bccc80b4d319b29655a6a6e3f5fbfefa7083ca260597f6",
+    "episode_id": "repair07-1fdced74817f502a64e3",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "aa1cad6a5976ab496d86a660362501c1",
+    "family": "1bd19ee16d34b0c71c3f3970eacf747d1228b91db3f218aadf867ced66976406",
+    "episode_id": "repair07-192eb03e3317201f5c6f",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "f361efcc8f1c87afa14c0c9799ea68f1",
+    "family": "36c2032d4ab1aed05f5b1ea85d8c97bc8aea65d83938cbef7d29b1af5668da68",
+    "episode_id": "repair07-9743d59febf584f4cf48",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "222f1f88e1437ae9b97ebe4400943d84",
+    "family": "f8f23e6a3b0d9aad804c56e1e54ab2ce6f359f38f3aa8fc701fb479af10188b4",
+    "episode_id": "repair07-ccba0a6e3c9df6dc40bc",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "e7518ff910278a6af89b621ff82eb5ed",
+    "family": "d7647864bab49694998e7ca9e94b18002439efe7fc53c5e5d7da5c9699f774d2",
+    "episode_id": "repair07-24dbf0463ca158abe051",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "5b2c73d9bfbca9f742c86fe4d15b475d",
+    "family": "8f5661b35d4c25823b7ea48c25d780b20a5ffd3f0945e7bfa880840695612d1d",
+    "episode_id": "repair07-276c6353e688e9611e55",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "4bc1382ac91d7ef2e3c328783de7a400",
+    "family": "75ffad199471a1b63f13c25b29e168115da06a5e033c8f60c1e4fe87452ebdf4",
+    "episode_id": "repair07-8a40361e933c9f6f495f",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "cb32da7f05d52a6b1199a8f920c7e109",
+    "family": "900481af52fa3ed4b8508997734a2ae72521e4ce83fe5c8d3f8a8d259a7d957b",
+    "episode_id": "repair07-67da188d0cbb36af738b",
+    "domain": "reserved-or-prior-domain:zfill"
+  },
+  {
+    "source_identity": "bcbfd226a9d2f7c2028c7a9db9747866",
+    "family": "5247316e574bdec27d5b09b21594bc3f1ce12cf05f9f1086a9089e99a1f76059",
+    "episode_id": "repair07-e69a4cb623ca638305f6",
+    "domain": "reserved-depth-height-neighbor"
+  },
+  {
+    "source_identity": "409ac62706bff95829c48e9aff54b7ba",
+    "family": "e9095cbc22295567c3c3b41216bfbdbcca4ee453535bb2f9a9a3b68917eff339",
+    "episode_id": "repair07-22fc149ff72dbd940132",
+    "domain": "reserved-depth-height-neighbor"
+  }
+]

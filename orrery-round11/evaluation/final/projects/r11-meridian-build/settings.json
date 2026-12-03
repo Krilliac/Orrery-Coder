@@ -1,0 +1,8 @@
+{
+  "report_locale": "sv-SE",
+  "concurrency_width": 17,
+  "page_margin": 28,
+  "artifact_prefix": "meridian-build-",
+  "queue_capacity": 43,
+  "timestamp_format": "%d.%m.%Y"
+}

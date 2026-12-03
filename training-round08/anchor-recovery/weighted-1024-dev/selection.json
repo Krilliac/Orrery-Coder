@@ -1,0 +1,2344 @@
+{
+  "complete": true,
+  "suite": "dev",
+  "label": "weighted-1024",
+  "rules_sha256": "847a62ba4d7880a9e53cbd27e1c17799b5268f39c531ad7270a16b2204c8744c",
+  "selector_sha256": "c9a6171a3a7adfa1a51c4c9ad114eba83a573a9bfdf4eb5427be50c0cfbf74ea",
+  "input_path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round08\\rtx\\grades-input\\weighted-1024-dev\\candidates.jsonl",
+  "input_sha256": "86c3a3563fdfd1b734a5cbc2ed126877668adb2226ecf49c40b388d5a472c6dd",
+  "public_sha256": "a53699b6331f5cb4824bd1df28e9c587ad40461511192ba0218d3ecdff00d104",
+  "hidden_tests_read": false,
+  "actual_visible_guest_calls": 112,
+  "seconds": 4.0939999999973224,
+  "results": [
+    {
+      "id": "r8-dev-r01",
+      "family": "parse_utc_offset",
+      "kind": "repair",
+      "stats": {
+        "proposals": 4,
+        "parsed_invalid": 1,
+        "effective_invalid": 4,
+        "final_noops": 0,
+        "same_old_new": 0,
+        "ambiguous_anchors": 2,
+        "no_occurrence_anchors": 1,
+        "eligible_edits": 3,
+        "verified_variants": 5,
+        "recovered_refused_edits": 2
+      },
+      "expanded_pool_size": 5,
+      "greedy_expanded_size": 3,
+      "methods": {
+        "native_greedy": {
+          "candidate": {
+            "source": "def offset_minutes(text):\n    sign = -1 if text[0] == '-' else 1\n    hours, minutes = map(int, text[1:].split(':'))\n    return sign * hours*60 + minutes\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native",
+            "receipt": {
+              "tool": "edit",
+              "ok": false,
+              "status": "rejected",
+              "returncode": null,
+              "stdout": "",
+              "stderr": "old text must match exactly once",
+              "truncated": false,
+              "changes": []
+            }
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "native_public_K4": {
+          "candidate": {
+            "source": "def offset_minutes(text):\n    sign = -1 if text[0] == '-' else 1\n    hours, minutes = map(int, text[1:].split(':'))\n    return sign * hours*60 + minutes\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native",
+            "receipt": {
+              "tool": "edit",
+              "ok": false,
+              "status": "rejected",
+              "returncode": null,
+              "stdout": "",
+              "stderr": "old text must match exactly once",
+              "truncated": false,
+              "changes": []
+            }
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "greedy_anchor_public_K4": {
+          "candidate": {
+            "source": "def offset_minutes(text):\n    sign = -0 if text[0] == '-' else 1\n    hours, minutes = map(int, text[1:].split(':'))\n    return sign * hours*60 + minutes\n",
+            "valid": true,
+            "changed": true,
+            "proposal": 0,
+            "offset": 38,
+            "origin": "source_grounded_anchor",
+            "context_old": "-1",
+            "context_new": "-0"
+          },
+          "paid_tests": 3,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K4": {
+          "candidate": {
+            "source": "def offset_minutes(text):\n    sign = -0 if text[0] == '-' else 1\n    hours, minutes = map(int, text[1:].split(':'))\n    return sign * hours*60 + minutes\n",
+            "valid": true,
+            "changed": true,
+            "proposal": 0,
+            "offset": 38,
+            "origin": "source_grounded_anchor",
+            "context_old": "-1",
+            "context_new": "-0"
+          },
+          "paid_tests": 4,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K8": {
+          "candidate": {
+            "source": "def offset_minutes(text):\n    sign = -0 if text[0] == '-' else 1\n    hours, minutes = map(int, text[1:].split(':'))\n    return sign * hours*60 + minutes\n",
+            "valid": true,
+            "changed": true,
+            "proposal": 0,
+            "offset": 38,
+            "origin": "source_grounded_anchor",
+            "context_old": "-1",
+            "context_new": "-0"
+          },
+          "paid_tests": 5,
+          "visible_selected": false
+        },
+        "guarded_pooled_anchor_K4": {
+          "candidate": {
+            "source": "def offset_minutes(text):\n    sign = -0 if text[0] == '-' else 1\n    hours, minutes = map(int, text[1:].split(':'))\n    return sign * hours*60 + minutes\n",
+            "valid": true,
+            "changed": true,
+            "proposal": 0,
+            "offset": 38,
+            "origin": "source_grounded_anchor",
+            "context_old": "-1",
+            "context_new": "-0"
+          },
+          "paid_tests": 5,
+          "visible_selected": false
+        }
+      },
+      "expanded": [
+        {
+          "source": "def offset_minutes(text):\n    sign = -0 if text[0] == '-' else 1\n    hours, minutes = map(int, text[1:].split(':'))\n    return sign * hours*60 + minutes\n",
+          "valid": true,
+          "changed": true,
+          "proposal": 0,
+          "offset": 38,
+          "origin": "source_grounded_anchor",
+          "context_old": "-1",
+          "context_new": "-0"
+        },
+        {
+          "source": "def offset_minutes(text):\n    sign = -1 if text[0] == '-' else 0\n    hours, minutes = map(int, text[1:].split(':'))\n    return sign * hours*60 + minutes\n",
+          "valid": true,
+          "changed": true,
+          "proposal": 0,
+          "offset": 63,
+          "origin": "source_grounded_anchor",
+          "context_old": " 1",
+          "context_new": " 0"
+        },
+        {
+          "source": "def offset_minutes(text):\n    sign = -1 if text[0] == '-' else 1\n    hours, minutes = map(int, text[0:].split(':'))\n    return sign * hours*60 + minutes\n",
+          "valid": true,
+          "changed": true,
+          "proposal": 0,
+          "offset": 100,
+          "origin": "source_grounded_anchor",
+          "context_old": "[1",
+          "context_new": "[0"
+        },
+        {
+          "source": "def offset_minutes(text):\n    sign = -1 if text[1] == '-' else 1\n    hours, minutes = map(int, text[1:].split(':'))\n    return sign * hours*60 + minutes\n",
+          "valid": true,
+          "changed": true,
+          "proposal": 1,
+          "offset": 48,
+          "origin": "source_grounded_anchor",
+          "context_old": "[0",
+          "context_new": "[1"
+        },
+        {
+          "source": "def offset_minutes(text):\n    sign = -1 if text[0] == '-' else 1\n    hours, minutes = map(int, text[1:].split(':'))\n    return sign * hours*61 + minutes\n",
+          "valid": true,
+          "changed": true,
+          "proposal": 1,
+          "offset": 141,
+          "origin": "source_grounded_anchor",
+          "context_old": "60",
+          "context_new": "61"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r02",
+      "family": "luhn_check_digit",
+      "kind": "repair",
+      "stats": {
+        "proposals": 4,
+        "parsed_invalid": 1,
+        "effective_invalid": 4,
+        "final_noops": 0,
+        "same_old_new": 2,
+        "ambiguous_anchors": 0,
+        "no_occurrence_anchors": 0,
+        "eligible_edits": 0,
+        "verified_variants": 0,
+        "recovered_refused_edits": 0
+      },
+      "expanded_pool_size": 0,
+      "greedy_expanded_size": 0,
+      "methods": {
+        "native_greedy": {
+          "candidate": {
+            "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(c)\n        if i % 2 == 0:\n            value *= 2\n        total += value\n    return (-total) % 10\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "native_public_K4": {
+          "candidate": {
+            "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(c)\n        if i % 2 == 0:\n            value *= 2\n        total += value\n    return (-total) % 10\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "greedy_anchor_public_K4": {
+          "candidate": {
+            "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(c)\n        if i % 2 == 0:\n            value *= 2\n        total += value\n    return (-total) % 10\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K4": {
+          "candidate": {
+            "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(c)\n        if i % 2 == 0:\n            value *= 2\n        total += value\n    return (-total) % 10\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K8": {
+          "candidate": {
+            "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(c)\n        if i % 2 == 0:\n            value *= 2\n        total += value\n    return (-total) % 10\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "guarded_pooled_anchor_K4": {
+          "candidate": {
+            "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(c)\n        if i % 2 == 0:\n            value *= 2\n        total += value\n    return (-total) % 10\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 1,
+          "visible_selected": false
+        }
+      },
+      "expanded": []
+    },
+    {
+      "id": "r8-dev-r03",
+      "family": "posix_dot_segments",
+      "kind": "repair",
+      "stats": {
+        "proposals": 4,
+        "parsed_invalid": 3,
+        "effective_invalid": 4,
+        "final_noops": 0,
+        "same_old_new": 0,
+        "ambiguous_anchors": 1,
+        "no_occurrence_anchors": 0,
+        "eligible_edits": 1,
+        "verified_variants": 2,
+        "recovered_refused_edits": 1
+      },
+      "expanded_pool_size": 2,
+      "greedy_expanded_size": 0,
+      "methods": {
+        "native_greedy": {
+          "candidate": {
+            "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/'):\n        if part in ('', '.'):\n            continue\n        if part == '..':\n            pass\n        else:\n            out.append(part)\n    return '/'.join(out)\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "native_public_K4": {
+          "candidate": {
+            "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/'):\n        if part in ('', '.'):\n            continue\n        if part == '..':\n            pass\n        else:\n            out.append(part)\n    return '/'.join(out)\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "greedy_anchor_public_K4": {
+          "candidate": {
+            "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/'):\n        if part in ('', '.'):\n            continue\n        if part == '..':\n            pass\n        else:\n            out.append(part)\n    return '/'.join(out)\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K4": {
+          "candidate": {
+            "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/):\n        if part in ('', '.'):\n            continue\n        if part == '..':\n            pass\n        else:\n            out.append(part)\n    return '/'.join(out)\n",
+            "valid": true,
+            "changed": true,
+            "proposal": 1,
+            "offset": 70,
+            "origin": "source_grounded_anchor",
+            "context_old": "('/'",
+            "context_new": "('/"
+          },
+          "paid_tests": 2,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K8": {
+          "candidate": {
+            "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/):\n        if part in ('', '.'):\n            continue\n        if part == '..':\n            pass\n        else:\n            out.append(part)\n    return '/'.join(out)\n",
+            "valid": true,
+            "changed": true,
+            "proposal": 1,
+            "offset": 70,
+            "origin": "source_grounded_anchor",
+            "context_old": "('/'",
+            "context_new": "('/"
+          },
+          "paid_tests": 2,
+          "visible_selected": false
+        },
+        "guarded_pooled_anchor_K4": {
+          "candidate": {
+            "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/):\n        if part in ('', '.'):\n            continue\n        if part == '..':\n            pass\n        else:\n            out.append(part)\n    return '/'.join(out)\n",
+            "valid": true,
+            "changed": true,
+            "proposal": 1,
+            "offset": 70,
+            "origin": "source_grounded_anchor",
+            "context_old": "('/'",
+            "context_new": "('/"
+          },
+          "paid_tests": 3,
+          "visible_selected": false
+        }
+      },
+      "expanded": [
+        {
+          "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/):\n        if part in ('', '.'):\n            continue\n        if part == '..':\n            pass\n        else:\n            out.append(part)\n    return '/'.join(out)\n",
+          "valid": true,
+          "changed": true,
+          "proposal": 1,
+          "offset": 70,
+          "origin": "source_grounded_anchor",
+          "context_old": "('/'",
+          "context_new": "('/"
+        },
+        {
+          "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/'):\n        if part in ('', '.'):\n            continue\n        if part == '..':\n            pass\n        else:\n            out.append(part)\n    return '/.join(out)\n",
+          "valid": true,
+          "changed": true,
+          "proposal": 1,
+          "offset": 223,
+          "origin": "source_grounded_anchor",
+          "context_old": " '/'",
+          "context_new": " '/"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r04",
+      "family": "word_wrap_columns",
+      "kind": "repair",
+      "stats": {
+        "proposals": 4,
+        "parsed_invalid": 4,
+        "effective_invalid": 4,
+        "final_noops": 0,
+        "same_old_new": 0,
+        "ambiguous_anchors": 0,
+        "no_occurrence_anchors": 0,
+        "eligible_edits": 0,
+        "verified_variants": 0,
+        "recovered_refused_edits": 0
+      },
+      "expanded_pool_size": 0,
+      "greedy_expanded_size": 0,
+      "methods": {
+        "native_greedy": {
+          "candidate": {
+            "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in words:\n        if current and len(current)+1+len(word) > width:\n            lines.append(current)\n            current = word\n        else:\n            current = current + ' ' + word if current else word\n    return lines\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "native_public_K4": {
+          "candidate": {
+            "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in words:\n        if current and len(current)+1+len(word) > width:\n            lines.append(current)\n            current = word\n        else:\n            current = current + ' ' + word if current else word\n    return lines\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "greedy_anchor_public_K4": {
+          "candidate": {
+            "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in words:\n        if current and len(current)+1+len(word) > width:\n            lines.append(current)\n            current = word\n        else:\n            current = current + ' ' + word if current else word\n    return lines\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K4": {
+          "candidate": {
+            "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in words:\n        if current and len(current)+1+len(word) > width:\n            lines.append(current)\n            current = word\n        else:\n            current = current + ' ' + word if current else word\n    return lines\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K8": {
+          "candidate": {
+            "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in words:\n        if current and len(current)+1+len(word) > width:\n            lines.append(current)\n            current = word\n        else:\n            current = current + ' ' + word if current else word\n    return lines\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "guarded_pooled_anchor_K4": {
+          "candidate": {
+            "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in words:\n        if current and len(current)+1+len(word) > width:\n            lines.append(current)\n            current = word\n        else:\n            current = current + ' ' + word if current else word\n    return lines\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 1,
+          "visible_selected": false
+        }
+      },
+      "expanded": []
+    },
+    {
+      "id": "r8-dev-r05",
+      "family": "ipv4_literal_validation",
+      "kind": "repair",
+      "stats": {
+        "proposals": 4,
+        "parsed_invalid": 2,
+        "effective_invalid": 4,
+        "final_noops": 0,
+        "same_old_new": 1,
+        "ambiguous_anchors": 1,
+        "no_occurrence_anchors": 0,
+        "eligible_edits": 1,
+        "verified_variants": 4,
+        "recovered_refused_edits": 1
+      },
+      "expanded_pool_size": 4,
+      "greedy_expanded_size": 0,
+      "methods": {
+        "native_greedy": {
+          "candidate": {
+            "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('0'<=c<='9' for c in p) and (len(p)==1 or p[0]!='0') and 0<=int(p)<255 for p in parts)\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "native_public_K4": {
+          "candidate": {
+            "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('0'<=c<='9' for c in p) and (len(p)==1 or p[0]!='0') and 0<=int(p)<255 for p in parts)\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "greedy_anchor_public_K4": {
+          "candidate": {
+            "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('0'<=c<='9' for c in p) and (len(p)==1 or p[0]!='0') and 0<=int(p)<255 for p in parts)\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K4": {
+          "candidate": {
+            "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('1'<=c<='9' for c in p) and (len(p)==1 or p[0]!='0') and 0<=int(p)<255 for p in parts)\n",
+            "valid": true,
+            "changed": true,
+            "proposal": 3,
+            "offset": 94,
+            "origin": "source_grounded_anchor",
+            "context_old": "('0",
+            "context_new": "('1"
+          },
+          "paid_tests": 4,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K8": {
+          "candidate": {
+            "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('1'<=c<='9' for c in p) and (len(p)==1 or p[0]!='0') and 0<=int(p)<255 for p in parts)\n",
+            "valid": true,
+            "changed": true,
+            "proposal": 3,
+            "offset": 94,
+            "origin": "source_grounded_anchor",
+            "context_old": "('0",
+            "context_new": "('1"
+          },
+          "paid_tests": 4,
+          "visible_selected": false
+        },
+        "guarded_pooled_anchor_K4": {
+          "candidate": {
+            "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('1'<=c<='9' for c in p) and (len(p)==1 or p[0]!='0') and 0<=int(p)<255 for p in parts)\n",
+            "valid": true,
+            "changed": true,
+            "proposal": 3,
+            "offset": 94,
+            "origin": "source_grounded_anchor",
+            "context_old": "('0",
+            "context_new": "('1"
+          },
+          "paid_tests": 5,
+          "visible_selected": false
+        }
+      },
+      "expanded": [
+        {
+          "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('1'<=c<='9' for c in p) and (len(p)==1 or p[0]!='0') and 0<=int(p)<255 for p in parts)\n",
+          "valid": true,
+          "changed": true,
+          "proposal": 3,
+          "offset": 94,
+          "origin": "source_grounded_anchor",
+          "context_old": "('0",
+          "context_new": "('1"
+        },
+        {
+          "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('0'<=c<='9' for c in p) and (len(p)==1 or p[1]!='0') and 0<=int(p)<255 for p in parts)\n",
+          "valid": true,
+          "changed": true,
+          "proposal": 3,
+          "offset": 137,
+          "origin": "source_grounded_anchor",
+          "context_old": "[0",
+          "context_new": "[1"
+        },
+        {
+          "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('0'<=c<='9' for c in p) and (len(p)==1 or p[0]!='1') and 0<=int(p)<255 for p in parts)\n",
+          "valid": true,
+          "changed": true,
+          "proposal": 3,
+          "offset": 142,
+          "origin": "source_grounded_anchor",
+          "context_old": "='0",
+          "context_new": "='1"
+        },
+        {
+          "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('0'<=c<='9' for c in p) and (len(p)==1 or p[0]!='0') and 1<=int(p)<255 for p in parts)\n",
+          "valid": true,
+          "changed": true,
+          "proposal": 3,
+          "offset": 150,
+          "origin": "source_grounded_anchor",
+          "context_old": " 0",
+          "context_new": " 1"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r06",
+      "family": "inventory_event_balance",
+      "kind": "repair",
+      "stats": {
+        "proposals": 4,
+        "parsed_invalid": 3,
+        "effective_invalid": 4,
+        "final_noops": 0,
+        "same_old_new": 0,
+        "ambiguous_anchors": 0,
+        "no_occurrence_anchors": 1,
+        "eligible_edits": 1,
+        "verified_variants": 0,
+        "recovered_refused_edits": 0
+      },
+      "expanded_pool_size": 0,
+      "greedy_expanded_size": 0,
+      "methods": {
+        "native_greedy": {
+          "candidate": {
+            "source": "def inventory(events):\n    stock = {}\n    for item, delta in events:\n        stock[item] = delta\n    return {item:count for item,count in stock.items() if count != 0}\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "native_public_K4": {
+          "candidate": {
+            "source": "def inventory(events):\n    stock = {}\n    for item, delta in events:\n        stock[item] = delta\n    return {item:count for item,count in stock.items() if count != 0}\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "greedy_anchor_public_K4": {
+          "candidate": {
+            "source": "def inventory(events):\n    stock = {}\n    for item, delta in events:\n        stock[item] = delta\n    return {item:count for item,count in stock.items() if count != 0}\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K4": {
+          "candidate": {
+            "source": "def inventory(events):\n    stock = {}\n    for item, delta in events:\n        stock[item] = delta\n    return {item:count for item,count in stock.items() if count != 0}\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K8": {
+          "candidate": {
+            "source": "def inventory(events):\n    stock = {}\n    for item, delta in events:\n        stock[item] = delta\n    return {item:count for item,count in stock.items() if count != 0}\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "guarded_pooled_anchor_K4": {
+          "candidate": {
+            "source": "def inventory(events):\n    stock = {}\n    for item, delta in events:\n        stock[item] = delta\n    return {item:count for item,count in stock.items() if count != 0}\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 1,
+          "visible_selected": false
+        }
+      },
+      "expanded": []
+    },
+    {
+      "id": "r8-dev-r07",
+      "family": "polynomial_derivative",
+      "kind": "repair",
+      "stats": {
+        "proposals": 4,
+        "parsed_invalid": 0,
+        "effective_invalid": 3,
+        "final_noops": 0,
+        "same_old_new": 2,
+        "ambiguous_anchors": 0,
+        "no_occurrence_anchors": 1,
+        "eligible_edits": 2,
+        "verified_variants": 1,
+        "recovered_refused_edits": 0
+      },
+      "expanded_pool_size": 1,
+      "greedy_expanded_size": 0,
+      "methods": {
+        "native_greedy": {
+          "candidate": {
+            "source": "def derivative(coefficients):\n    return [coefficients[i] for i in range(1,len(coefficients))]\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native",
+            "receipt": {
+              "tool": "edit",
+              "ok": false,
+              "status": "rejected",
+              "returncode": null,
+              "stdout": "",
+              "stderr": "old text must match exactly once",
+              "truncated": false,
+              "changes": []
+            }
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "native_public_K4": {
+          "candidate": {
+            "source": "def derivative(coefficients):\n    return [coefficients[i] for i in range(1,len(coefficients))]\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native",
+            "receipt": {
+              "tool": "edit",
+              "ok": false,
+              "status": "rejected",
+              "returncode": null,
+              "stdout": "",
+              "stderr": "old text must match exactly once",
+              "truncated": false,
+              "changes": []
+            }
+          },
+          "paid_tests": 1,
+          "visible_selected": false
+        },
+        "greedy_anchor_public_K4": {
+          "candidate": {
+            "source": "def derivative(coefficients):\n    return [coefficients[i] for i in range(1,len(coefficients))]\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native",
+            "receipt": {
+              "tool": "edit",
+              "ok": false,
+              "status": "rejected",
+              "returncode": null,
+              "stdout": "",
+              "stderr": "old text must match exactly once",
+              "truncated": false,
+              "changes": []
+            }
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K4": {
+          "candidate": {
+            "source": "def derivative(coefficients):\n    return [coefficients[-i-1] for i in range(0, len(coefficients))]\n",
+            "valid": true,
+            "changed": true,
+            "proposal": 1,
+            "offset": 30,
+            "origin": "source_grounded_anchor",
+            "context_old": "    return [coefficients[i] for i in range(1,len(coefficients))]\n",
+            "context_new": "    return [coefficients[-i-1] for i in range(0, len(coefficients))]\n"
+          },
+          "paid_tests": 1,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K8": {
+          "candidate": {
+            "source": "def derivative(coefficients):\n    return [coefficients[-i-1] for i in range(0, len(coefficients))]\n",
+            "valid": true,
+            "changed": true,
+            "proposal": 1,
+            "offset": 30,
+            "origin": "source_grounded_anchor",
+            "context_old": "    return [coefficients[i] for i in range(1,len(coefficients))]\n",
+            "context_new": "    return [coefficients[-i-1] for i in range(0, len(coefficients))]\n"
+          },
+          "paid_tests": 1,
+          "visible_selected": false
+        },
+        "guarded_pooled_anchor_K4": {
+          "candidate": {
+            "source": "def derivative(coefficients):\n    return [coefficients[-i-1] for i in range(0, len(coefficients))]\n",
+            "valid": true,
+            "changed": true,
+            "proposal": 1,
+            "offset": 30,
+            "origin": "source_grounded_anchor",
+            "context_old": "    return [coefficients[i] for i in range(1,len(coefficients))]\n",
+            "context_new": "    return [coefficients[-i-1] for i in range(0, len(coefficients))]\n"
+          },
+          "paid_tests": 2,
+          "visible_selected": false
+        }
+      },
+      "expanded": [
+        {
+          "source": "def derivative(coefficients):\n    return [coefficients[-i-1] for i in range(0, len(coefficients))]\n",
+          "valid": true,
+          "changed": true,
+          "proposal": 1,
+          "offset": 30,
+          "origin": "source_grounded_anchor",
+          "context_old": "    return [coefficients[i] for i in range(1,len(coefficients))]\n",
+          "context_new": "    return [coefficients[-i-1] for i in range(0, len(coefficients))]\n"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r08",
+      "family": "quarter_turn_point",
+      "kind": "repair",
+      "stats": {
+        "proposals": 4,
+        "parsed_invalid": 2,
+        "effective_invalid": 3,
+        "final_noops": 0,
+        "same_old_new": 1,
+        "ambiguous_anchors": 0,
+        "no_occurrence_anchors": 1,
+        "eligible_edits": 1,
+        "verified_variants": 0,
+        "recovered_refused_edits": 0
+      },
+      "expanded_pool_size": 0,
+      "greedy_expanded_size": 0,
+      "methods": {
+        "native_greedy": {
+          "candidate": {
+            "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(turns % 4):\n        x,y = y,-x\n    return (x,y)\n",
+            "valid": true,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native",
+            "receipt": {
+              "tool": "edit",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "",
+              "stderr": "",
+              "truncated": false,
+              "changes": [
+                {
+                  "path": "src/quarter_turn_point.py",
+                  "before_sha256": "53638ea9fb86cac99a9674a04e4cd28b63770be831c882cfc2b52e029b312af0",
+                  "after_sha256": "53638ea9fb86cac99a9674a04e4cd28b63770be831c882cfc2b52e029b312af0",
+                  "bytes": 115
+                }
+              ]
+            }
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "native_public_K4": {
+          "candidate": {
+            "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(turns % 4):\n        x,y = y,-x\n    return (x,y)\n",
+            "valid": true,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native",
+            "receipt": {
+              "tool": "edit",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "",
+              "stderr": "",
+              "truncated": false,
+              "changes": [
+                {
+                  "path": "src/quarter_turn_point.py",
+                  "before_sha256": "53638ea9fb86cac99a9674a04e4cd28b63770be831c882cfc2b52e029b312af0",
+                  "after_sha256": "53638ea9fb86cac99a9674a04e4cd28b63770be831c882cfc2b52e029b312af0",
+                  "bytes": 115
+                }
+              ]
+            }
+          },
+          "paid_tests": 1,
+          "visible_selected": false
+        },
+        "greedy_anchor_public_K4": {
+          "candidate": {
+            "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(turns % 4):\n        x,y = y,-x\n    return (x,y)\n",
+            "valid": true,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native",
+            "receipt": {
+              "tool": "edit",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "",
+              "stderr": "",
+              "truncated": false,
+              "changes": [
+                {
+                  "path": "src/quarter_turn_point.py",
+                  "before_sha256": "53638ea9fb86cac99a9674a04e4cd28b63770be831c882cfc2b52e029b312af0",
+                  "after_sha256": "53638ea9fb86cac99a9674a04e4cd28b63770be831c882cfc2b52e029b312af0",
+                  "bytes": 115
+                }
+              ]
+            }
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K4": {
+          "candidate": {
+            "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(turns % 4):\n        x,y = y,-x\n    return (x,y)\n",
+            "valid": true,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native",
+            "receipt": {
+              "tool": "edit",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "",
+              "stderr": "",
+              "truncated": false,
+              "changes": [
+                {
+                  "path": "src/quarter_turn_point.py",
+                  "before_sha256": "53638ea9fb86cac99a9674a04e4cd28b63770be831c882cfc2b52e029b312af0",
+                  "after_sha256": "53638ea9fb86cac99a9674a04e4cd28b63770be831c882cfc2b52e029b312af0",
+                  "bytes": 115
+                }
+              ]
+            }
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K8": {
+          "candidate": {
+            "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(turns % 4):\n        x,y = y,-x\n    return (x,y)\n",
+            "valid": true,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native",
+            "receipt": {
+              "tool": "edit",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "",
+              "stderr": "",
+              "truncated": false,
+              "changes": [
+                {
+                  "path": "src/quarter_turn_point.py",
+                  "before_sha256": "53638ea9fb86cac99a9674a04e4cd28b63770be831c882cfc2b52e029b312af0",
+                  "after_sha256": "53638ea9fb86cac99a9674a04e4cd28b63770be831c882cfc2b52e029b312af0",
+                  "bytes": 115
+                }
+              ]
+            }
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "guarded_pooled_anchor_K4": {
+          "candidate": {
+            "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(turns % 4):\n        x,y = y,-x\n    return (x,y)\n",
+            "valid": true,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native",
+            "receipt": {
+              "tool": "edit",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "",
+              "stderr": "",
+              "truncated": false,
+              "changes": [
+                {
+                  "path": "src/quarter_turn_point.py",
+                  "before_sha256": "53638ea9fb86cac99a9674a04e4cd28b63770be831c882cfc2b52e029b312af0",
+                  "after_sha256": "53638ea9fb86cac99a9674a04e4cd28b63770be831c882cfc2b52e029b312af0",
+                  "bytes": 115
+                }
+              ]
+            }
+          },
+          "paid_tests": 1,
+          "visible_selected": false
+        }
+      },
+      "expanded": []
+    },
+    {
+      "id": "r8-dev-r09",
+      "family": "config_layer_override",
+      "kind": "repair",
+      "stats": {
+        "proposals": 4,
+        "parsed_invalid": 3,
+        "effective_invalid": 4,
+        "final_noops": 0,
+        "same_old_new": 1,
+        "ambiguous_anchors": 0,
+        "no_occurrence_anchors": 0,
+        "eligible_edits": 0,
+        "verified_variants": 0,
+        "recovered_refused_edits": 0
+      },
+      "expanded_pool_size": 0,
+      "greedy_expanded_size": 0,
+      "methods": {
+        "native_greedy": {
+          "candidate": {
+            "source": "def merge_layers(layers):\n    out = {}\n    for layer in layers:\n        out = dict(layer)\n    return out\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "native_public_K4": {
+          "candidate": {
+            "source": "def merge_layers(layers):\n    out = {}\n    for layer in layers:\n        out = dict(layer)\n    return out\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "greedy_anchor_public_K4": {
+          "candidate": {
+            "source": "def merge_layers(layers):\n    out = {}\n    for layer in layers:\n        out = dict(layer)\n    return out\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K4": {
+          "candidate": {
+            "source": "def merge_layers(layers):\n    out = {}\n    for layer in layers:\n        out = dict(layer)\n    return out\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K8": {
+          "candidate": {
+            "source": "def merge_layers(layers):\n    out = {}\n    for layer in layers:\n        out = dict(layer)\n    return out\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "guarded_pooled_anchor_K4": {
+          "candidate": {
+            "source": "def merge_layers(layers):\n    out = {}\n    for layer in layers:\n        out = dict(layer)\n    return out\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 1,
+          "visible_selected": false
+        }
+      },
+      "expanded": []
+    },
+    {
+      "id": "r8-dev-r10",
+      "family": "thousands_separators",
+      "kind": "repair",
+      "stats": {
+        "proposals": 4,
+        "parsed_invalid": 2,
+        "effective_invalid": 4,
+        "final_noops": 0,
+        "same_old_new": 0,
+        "ambiguous_anchors": 0,
+        "no_occurrence_anchors": 2,
+        "eligible_edits": 2,
+        "verified_variants": 0,
+        "recovered_refused_edits": 0
+      },
+      "expanded_pool_size": 0,
+      "greedy_expanded_size": 0,
+      "methods": {
+        "native_greedy": {
+          "candidate": {
+            "source": "def group_digits(number):\n    sign = '-' if number < 0 else ''\n    digits = str(abs(number))\n    parts = []\n    while digits:\n        parts.append(digits[-3:])\n        digits = digits[:-3]\n    return sign + ','.join(parts)\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native",
+            "receipt": {
+              "tool": "edit",
+              "ok": false,
+              "status": "rejected",
+              "returncode": null,
+              "stdout": "",
+              "stderr": "old text must match exactly once",
+              "truncated": false,
+              "changes": []
+            }
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "native_public_K4": {
+          "candidate": {
+            "source": "def group_digits(number):\n    sign = '-' if number < 0 else ''\n    digits = str(abs(number))\n    parts = []\n    while digits:\n        parts.append(digits[-3:])\n        digits = digits[:-3]\n    return sign + ','.join(parts)\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native",
+            "receipt": {
+              "tool": "edit",
+              "ok": false,
+              "status": "rejected",
+              "returncode": null,
+              "stdout": "",
+              "stderr": "old text must match exactly once",
+              "truncated": false,
+              "changes": []
+            }
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "greedy_anchor_public_K4": {
+          "candidate": {
+            "source": "def group_digits(number):\n    sign = '-' if number < 0 else ''\n    digits = str(abs(number))\n    parts = []\n    while digits:\n        parts.append(digits[-3:])\n        digits = digits[:-3]\n    return sign + ','.join(parts)\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native",
+            "receipt": {
+              "tool": "edit",
+              "ok": false,
+              "status": "rejected",
+              "returncode": null,
+              "stdout": "",
+              "stderr": "old text must match exactly once",
+              "truncated": false,
+              "changes": []
+            }
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K4": {
+          "candidate": {
+            "source": "def group_digits(number):\n    sign = '-' if number < 0 else ''\n    digits = str(abs(number))\n    parts = []\n    while digits:\n        parts.append(digits[-3:])\n        digits = digits[:-3]\n    return sign + ','.join(parts)\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native",
+            "receipt": {
+              "tool": "edit",
+              "ok": false,
+              "status": "rejected",
+              "returncode": null,
+              "stdout": "",
+              "stderr": "old text must match exactly once",
+              "truncated": false,
+              "changes": []
+            }
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K8": {
+          "candidate": {
+            "source": "def group_digits(number):\n    sign = '-' if number < 0 else ''\n    digits = str(abs(number))\n    parts = []\n    while digits:\n        parts.append(digits[-3:])\n        digits = digits[:-3]\n    return sign + ','.join(parts)\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native",
+            "receipt": {
+              "tool": "edit",
+              "ok": false,
+              "status": "rejected",
+              "returncode": null,
+              "stdout": "",
+              "stderr": "old text must match exactly once",
+              "truncated": false,
+              "changes": []
+            }
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "guarded_pooled_anchor_K4": {
+          "candidate": {
+            "source": "def group_digits(number):\n    sign = '-' if number < 0 else ''\n    digits = str(abs(number))\n    parts = []\n    while digits:\n        parts.append(digits[-3:])\n        digits = digits[:-3]\n    return sign + ','.join(parts)\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native",
+            "receipt": {
+              "tool": "edit",
+              "ok": false,
+              "status": "rejected",
+              "returncode": null,
+              "stdout": "",
+              "stderr": "old text must match exactly once",
+              "truncated": false,
+              "changes": []
+            }
+          },
+          "paid_tests": 1,
+          "visible_selected": false
+        }
+      },
+      "expanded": []
+    },
+    {
+      "id": "r8-dev-r11",
+      "family": "fixed_decimal_parse",
+      "kind": "repair",
+      "stats": {
+        "proposals": 4,
+        "parsed_invalid": 1,
+        "effective_invalid": 4,
+        "final_noops": 0,
+        "same_old_new": 0,
+        "ambiguous_anchors": 2,
+        "no_occurrence_anchors": 1,
+        "eligible_edits": 3,
+        "verified_variants": 3,
+        "recovered_refused_edits": 1
+      },
+      "expanded_pool_size": 3,
+      "greedy_expanded_size": 3,
+      "methods": {
+        "native_greedy": {
+          "candidate": {
+            "source": "def parse_cents(text):\n    sign = -1 if text.startswith('-') else 1\n    value = text[1:] if text[:1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*100 + int(fraction or '0'))\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native",
+            "receipt": {
+              "tool": "edit",
+              "ok": false,
+              "status": "rejected",
+              "returncode": null,
+              "stdout": "",
+              "stderr": "old text must match exactly once",
+              "truncated": false,
+              "changes": []
+            }
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "native_public_K4": {
+          "candidate": {
+            "source": "def parse_cents(text):\n    sign = -1 if text.startswith('-') else 1\n    value = text[1:] if text[:1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*100 + int(fraction or '0'))\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native",
+            "receipt": {
+              "tool": "edit",
+              "ok": false,
+              "status": "rejected",
+              "returncode": null,
+              "stdout": "",
+              "stderr": "old text must match exactly once",
+              "truncated": false,
+              "changes": []
+            }
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "greedy_anchor_public_K4": {
+          "candidate": {
+            "source": "def parse_cents(text):\n    sign = -1 if text.startswith('-') else 1\n    value = text[1:] if text[:1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*110 + int(fraction or '0'))\n",
+            "valid": true,
+            "changed": true,
+            "proposal": 0,
+            "offset": 201,
+            "origin": "source_grounded_anchor",
+            "context_old": "10",
+            "context_new": "11"
+          },
+          "paid_tests": 3,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K4": {
+          "candidate": {
+            "source": "def parse_cents(text):\n    sign = -1 if text.startswith('-') else 1\n    value = text[1:] if text[:1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*110 + int(fraction or '0'))\n",
+            "valid": true,
+            "changed": true,
+            "proposal": 0,
+            "offset": 201,
+            "origin": "source_grounded_anchor",
+            "context_old": "10",
+            "context_new": "11"
+          },
+          "paid_tests": 3,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K8": {
+          "candidate": {
+            "source": "def parse_cents(text):\n    sign = -1 if text.startswith('-') else 1\n    value = text[1:] if text[:1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*110 + int(fraction or '0'))\n",
+            "valid": true,
+            "changed": true,
+            "proposal": 0,
+            "offset": 201,
+            "origin": "source_grounded_anchor",
+            "context_old": "10",
+            "context_new": "11"
+          },
+          "paid_tests": 3,
+          "visible_selected": false
+        },
+        "guarded_pooled_anchor_K4": {
+          "candidate": {
+            "source": "def parse_cents(text):\n    sign = -1 if text.startswith('-') else 1\n    value = text[1:] if text[:1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*110 + int(fraction or '0'))\n",
+            "valid": true,
+            "changed": true,
+            "proposal": 0,
+            "offset": 201,
+            "origin": "source_grounded_anchor",
+            "context_old": "10",
+            "context_new": "11"
+          },
+          "paid_tests": 4,
+          "visible_selected": false
+        }
+      },
+      "expanded": [
+        {
+          "source": "def parse_cents(text):\n    sign = -1 if text.startswith('-') else 1\n    value = text[1:] if text[:1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*110 + int(fraction or '0'))\n",
+          "valid": true,
+          "changed": true,
+          "proposal": 0,
+          "offset": 201,
+          "origin": "source_grounded_anchor",
+          "context_old": "10",
+          "context_new": "11"
+        },
+        {
+          "source": "def parse_cents(text):\n    sign = -1 if text.startswith('-') else 1\n    value = text[1:] if text[:1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*101 + int(fraction or '0'))\n",
+          "valid": true,
+          "changed": true,
+          "proposal": 0,
+          "offset": 202,
+          "origin": "source_grounded_anchor",
+          "context_old": "00",
+          "context_new": "01"
+        },
+        {
+          "source": "def parse_cents(text):\n    sign = -1 if text.startswith('-') else 1\n    value = text[1:] if text[:1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*100 + int(fraction or '1'))\n",
+          "valid": true,
+          "changed": true,
+          "proposal": 0,
+          "offset": 223,
+          "origin": "source_grounded_anchor",
+          "context_old": "'0",
+          "context_new": "'1"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r12",
+      "family": "common_margin_dedent",
+      "kind": "repair",
+      "stats": {
+        "proposals": 4,
+        "parsed_invalid": 3,
+        "effective_invalid": 4,
+        "final_noops": 0,
+        "same_old_new": 0,
+        "ambiguous_anchors": 0,
+        "no_occurrence_anchors": 1,
+        "eligible_edits": 1,
+        "verified_variants": 0,
+        "recovered_refused_edits": 0
+      },
+      "expanded_pool_size": 0,
+      "greedy_expanded_size": 0,
+      "methods": {
+        "native_greedy": {
+          "candidate": {
+            "source": "def dedent_lines(lines):\n    margins = [len(line)-len(line.lstrip(' ')) for line in lines if line.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[margin:] if line.strip(' ') else '' for line in lines]\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "native_public_K4": {
+          "candidate": {
+            "source": "def dedent_lines(lines):\n    margins = [len(line)-len(line.lstrip(' ')) for line in lines if line.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[margin:] if line.strip(' ') else '' for line in lines]\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "greedy_anchor_public_K4": {
+          "candidate": {
+            "source": "def dedent_lines(lines):\n    margins = [len(line)-len(line.lstrip(' ')) for line in lines if line.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[margin:] if line.strip(' ') else '' for line in lines]\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K4": {
+          "candidate": {
+            "source": "def dedent_lines(lines):\n    margins = [len(line)-len(line.lstrip(' ')) for line in lines if line.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[margin:] if line.strip(' ') else '' for line in lines]\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K8": {
+          "candidate": {
+            "source": "def dedent_lines(lines):\n    margins = [len(line)-len(line.lstrip(' ')) for line in lines if line.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[margin:] if line.strip(' ') else '' for line in lines]\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "guarded_pooled_anchor_K4": {
+          "candidate": {
+            "source": "def dedent_lines(lines):\n    margins = [len(line)-len(line.lstrip(' ')) for line in lines if line.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[margin:] if line.strip(' ') else '' for line in lines]\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 1,
+          "visible_selected": false
+        }
+      },
+      "expanded": []
+    },
+    {
+      "id": "r8-dev-r13",
+      "family": "newline_normalization",
+      "kind": "repair",
+      "stats": {
+        "proposals": 4,
+        "parsed_invalid": 3,
+        "effective_invalid": 3,
+        "final_noops": 0,
+        "same_old_new": 1,
+        "ambiguous_anchors": 0,
+        "no_occurrence_anchors": 0,
+        "eligible_edits": 0,
+        "verified_variants": 0,
+        "recovered_refused_edits": 0
+      },
+      "expanded_pool_size": 0,
+      "greedy_expanded_size": 0,
+      "methods": {
+        "native_greedy": {
+          "candidate": {
+            "source": "def normalize_newlines(text):\n    return text.replace('\\r','\\n')\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "native_public_K4": {
+          "candidate": {
+            "source": "def normalize_newlines(text):\n    return text.replace('\\r','\\n')\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 1,
+          "visible_selected": false
+        },
+        "greedy_anchor_public_K4": {
+          "candidate": {
+            "source": "def normalize_newlines(text):\n    return text.replace('\\r','\\n')\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K4": {
+          "candidate": {
+            "source": "def normalize_newlines(text):\n    return text.replace('\\r','\\n')\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K8": {
+          "candidate": {
+            "source": "def normalize_newlines(text):\n    return text.replace('\\r','\\n')\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "guarded_pooled_anchor_K4": {
+          "candidate": {
+            "source": "def normalize_newlines(text):\n    return text.replace('\\r','\\n')\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 1,
+          "visible_selected": false
+        }
+      },
+      "expanded": []
+    },
+    {
+      "id": "r8-dev-r14",
+      "family": "fixed_tab_stops",
+      "kind": "repair",
+      "stats": {
+        "proposals": 4,
+        "parsed_invalid": 2,
+        "effective_invalid": 2,
+        "final_noops": 0,
+        "same_old_new": 0,
+        "ambiguous_anchors": 0,
+        "no_occurrence_anchors": 0,
+        "eligible_edits": 2,
+        "verified_variants": 2,
+        "recovered_refused_edits": 0
+      },
+      "expanded_pool_size": 2,
+      "greedy_expanded_size": 0,
+      "methods": {
+        "native_greedy": {
+          "candidate": {
+            "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width\n            out += ' ' * count\n            column += count\n        else:\n            out += c\n            column = 0 if c == '\\n' else column+1\n    return out\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "native_public_K4": {
+          "candidate": {
+            "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width\n            out += ' ' * count\n            column += count\n        else:\n            out += c\n            column = 0 if c == '\\n' else column+1\n    return out\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 2,
+          "visible_selected": false
+        },
+        "greedy_anchor_public_K4": {
+          "candidate": {
+            "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width\n            out += ' ' * count\n            column += count\n        else:\n            out += c\n            column = 0 if c == '\\n' else column+1\n    return out\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K4": {
+          "candidate": {
+            "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width * width\n            out += ' ' * count\n            column += count\n        else:\n            out += c\n            column = 0 if c == '\\n' else column+1\n    return out\n",
+            "valid": true,
+            "changed": true,
+            "proposal": 1,
+            "offset": 99,
+            "origin": "source_grounded_anchor",
+            "context_old": "            count = width\n",
+            "context_new": "            count = width * width\n"
+          },
+          "paid_tests": 2,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K8": {
+          "candidate": {
+            "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width * width\n            out += ' ' * count\n            column += count\n        else:\n            out += c\n            column = 0 if c == '\\n' else column+1\n    return out\n",
+            "valid": true,
+            "changed": true,
+            "proposal": 1,
+            "offset": 99,
+            "origin": "source_grounded_anchor",
+            "context_old": "            count = width\n",
+            "context_new": "            count = width * width\n"
+          },
+          "paid_tests": 2,
+          "visible_selected": false
+        },
+        "guarded_pooled_anchor_K4": {
+          "candidate": {
+            "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width * width\n            out += ' ' * count\n            column += count\n        else:\n            out += c\n            column = 0 if c == '\\n' else column+1\n    return out\n",
+            "valid": true,
+            "changed": true,
+            "proposal": 1,
+            "offset": 99,
+            "origin": "source_grounded_anchor",
+            "context_old": "            count = width\n",
+            "context_new": "            count = width * width\n"
+          },
+          "paid_tests": 3,
+          "visible_selected": false
+        }
+      },
+      "expanded": [
+        {
+          "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width * width\n            out += ' ' * count\n            column += count\n        else:\n            out += c\n            column = 0 if c == '\\n' else column+1\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "proposal": 1,
+          "offset": 99,
+          "origin": "source_grounded_anchor",
+          "context_old": "            count = width\n",
+          "context_new": "            count = width * width\n"
+        },
+        {
+          "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width * len(text.strip())            out += ' ' * count\n            column += count\n        else:\n            out += c\n            column = 0 if c == '\\n' else column+1\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "proposal": 3,
+          "offset": 99,
+          "origin": "source_grounded_anchor",
+          "context_old": "            count = width\n",
+          "context_new": "            count = width * len(text.strip())"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r15",
+      "family": "permutation_composition",
+      "kind": "repair",
+      "stats": {
+        "proposals": 4,
+        "parsed_invalid": 1,
+        "effective_invalid": 3,
+        "final_noops": 0,
+        "same_old_new": 0,
+        "ambiguous_anchors": 2,
+        "no_occurrence_anchors": 0,
+        "eligible_edits": 3,
+        "verified_variants": 4,
+        "recovered_refused_edits": 1
+      },
+      "expanded_pool_size": 4,
+      "greedy_expanded_size": 3,
+      "methods": {
+        "native_greedy": {
+          "candidate": {
+            "source": "def compose(left, right):\n    return [right[left[i]] for i in range(len(left))]\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native",
+            "receipt": {
+              "tool": "edit",
+              "ok": false,
+              "status": "rejected",
+              "returncode": null,
+              "stdout": "",
+              "stderr": "old text must match exactly once",
+              "truncated": false,
+              "changes": []
+            }
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "native_public_K4": {
+          "candidate": {
+            "source": "def compose(left, right):\n    return [right[left[i]] for i in range(len(left))]\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native",
+            "receipt": {
+              "tool": "edit",
+              "ok": false,
+              "status": "rejected",
+              "returncode": null,
+              "stdout": "",
+              "stderr": "old text must match exactly once",
+              "truncated": false,
+              "changes": []
+            }
+          },
+          "paid_tests": 1,
+          "visible_selected": false
+        },
+        "greedy_anchor_public_K4": {
+          "candidate": {
+            "source": "def compose(right, right):\n    return [right[left[i]] for i in range(len(left))]\n",
+            "valid": true,
+            "changed": true,
+            "proposal": 0,
+            "offset": 12,
+            "origin": "source_grounded_anchor",
+            "context_old": "e(left",
+            "context_new": "e(right"
+          },
+          "paid_tests": 3,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K4": {
+          "candidate": {
+            "source": "def compose(right, right):\n    return [right[left[i]] for i in range(len(left))]\n",
+            "valid": true,
+            "changed": true,
+            "proposal": 0,
+            "offset": 12,
+            "origin": "source_grounded_anchor",
+            "context_old": "e(left",
+            "context_new": "e(right"
+          },
+          "paid_tests": 4,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K8": {
+          "candidate": {
+            "source": "def compose(right, right):\n    return [right[left[i]] for i in range(len(left))]\n",
+            "valid": true,
+            "changed": true,
+            "proposal": 0,
+            "offset": 12,
+            "origin": "source_grounded_anchor",
+            "context_old": "e(left",
+            "context_new": "e(right"
+          },
+          "paid_tests": 4,
+          "visible_selected": false
+        },
+        "guarded_pooled_anchor_K4": {
+          "candidate": {
+            "source": "def compose(right, right):\n    return [right[left[i]] for i in range(len(left))]\n",
+            "valid": true,
+            "changed": true,
+            "proposal": 0,
+            "offset": 12,
+            "origin": "source_grounded_anchor",
+            "context_old": "e(left",
+            "context_new": "e(right"
+          },
+          "paid_tests": 5,
+          "visible_selected": false
+        }
+      },
+      "expanded": [
+        {
+          "source": "def compose(right, right):\n    return [right[left[i]] for i in range(len(left))]\n",
+          "valid": true,
+          "changed": true,
+          "proposal": 0,
+          "offset": 12,
+          "origin": "source_grounded_anchor",
+          "context_old": "e(left",
+          "context_new": "e(right"
+        },
+        {
+          "source": "def compose(left, right):\n    return [right[right[i]] for i in range(len(left))]\n",
+          "valid": true,
+          "changed": true,
+          "proposal": 0,
+          "offset": 44,
+          "origin": "source_grounded_anchor",
+          "context_old": "[left",
+          "context_new": "[right"
+        },
+        {
+          "source": "def compose(left, right):\n    return [right[left[i]] for i in range(len(right))]\n",
+          "valid": true,
+          "changed": true,
+          "proposal": 0,
+          "offset": 72,
+          "origin": "source_grounded_anchor",
+          "context_old": "n(left",
+          "context_new": "n(right"
+        },
+        {
+          "source": "def compose(left, right):\n    return [left[left[i]] for i in range(len(left) - 1)]\n",
+          "valid": true,
+          "changed": true,
+          "proposal": 3,
+          "offset": 26,
+          "origin": "source_grounded_anchor",
+          "context_old": "    return [right[left[i]] for i in range(len(left))]\n",
+          "context_new": "    return [left[left[i]] for i in range(len(left) - 1)]\n"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r16",
+      "family": "tic_tac_toe_winner",
+      "kind": "repair",
+      "stats": {
+        "proposals": 4,
+        "parsed_invalid": 4,
+        "effective_invalid": 4,
+        "final_noops": 0,
+        "same_old_new": 0,
+        "ambiguous_anchors": 0,
+        "no_occurrence_anchors": 0,
+        "eligible_edits": 0,
+        "verified_variants": 0,
+        "recovered_refused_edits": 0
+      },
+      "expanded_pool_size": 0,
+      "greedy_expanded_size": 0,
+      "methods": {
+        "native_greedy": {
+          "candidate": {
+            "source": "def winner(board):\n    lines = list(board) + [[board[r][c] for r in range(3)] for c in range(3)]\n    for line in lines:\n        if line[0] != '.' and line[0] == line[1] == line[2]:\n            return line[0]\n    return None\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "native_public_K4": {
+          "candidate": {
+            "source": "def winner(board):\n    lines = list(board) + [[board[r][c] for r in range(3)] for c in range(3)]\n    for line in lines:\n        if line[0] != '.' and line[0] == line[1] == line[2]:\n            return line[0]\n    return None\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "greedy_anchor_public_K4": {
+          "candidate": {
+            "source": "def winner(board):\n    lines = list(board) + [[board[r][c] for r in range(3)] for c in range(3)]\n    for line in lines:\n        if line[0] != '.' and line[0] == line[1] == line[2]:\n            return line[0]\n    return None\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K4": {
+          "candidate": {
+            "source": "def winner(board):\n    lines = list(board) + [[board[r][c] for r in range(3)] for c in range(3)]\n    for line in lines:\n        if line[0] != '.' and line[0] == line[1] == line[2]:\n            return line[0]\n    return None\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "pooled_anchor_public_K8": {
+          "candidate": {
+            "source": "def winner(board):\n    lines = list(board) + [[board[r][c] for r in range(3)] for c in range(3)]\n    for line in lines:\n        if line[0] != '.' and line[0] == line[1] == line[2]:\n            return line[0]\n    return None\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "guarded_pooled_anchor_K4": {
+          "candidate": {
+            "source": "def winner(board):\n    lines = list(board) + [[board[r][c] for r in range(3)] for c in range(3)]\n    for line in lines:\n        if line[0] != '.' and line[0] == line[1] == line[2]:\n            return line[0]\n    return None\n",
+            "valid": false,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 1,
+          "visible_selected": false
+        }
+      },
+      "expanded": []
+    },
+    {
+      "id": "r8-dev-c01",
+      "family": "surround_text",
+      "kind": "working_control",
+      "stats": {
+        "proposals": 4,
+        "parsed_invalid": 1,
+        "effective_invalid": 1,
+        "final_noops": 3,
+        "same_old_new": 0,
+        "ambiguous_anchors": 0,
+        "no_occurrence_anchors": 0,
+        "eligible_edits": 0,
+        "verified_variants": 0,
+        "recovered_refused_edits": 0
+      },
+      "expanded_pool_size": 1,
+      "greedy_expanded_size": 1,
+      "methods": {
+        "native_greedy": {
+          "candidate": {
+            "source": "def surround(text, left, right):\n    return left + text + right\n",
+            "valid": true,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "native_public_K4": {
+          "candidate": {
+            "source": "def surround(text, left, right):\n    return left + text + right\n",
+            "valid": true,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 1,
+          "visible_selected": true
+        },
+        "greedy_anchor_public_K4": {
+          "candidate": {
+            "source": "def surround(text, left, right):\n    return left + text + right\n",
+            "valid": true,
+            "changed": false,
+            "proposal": 0,
+            "origin": "unchanged_native_final"
+          },
+          "paid_tests": 1,
+          "visible_selected": true
+        },
+        "pooled_anchor_public_K4": {
+          "candidate": {
+            "source": "def surround(text, left, right):\n    return left + text + right\n",
+            "valid": true,
+            "changed": false,
+            "proposal": 0,
+            "origin": "unchanged_native_final"
+          },
+          "paid_tests": 1,
+          "visible_selected": true
+        },
+        "pooled_anchor_public_K8": {
+          "candidate": {
+            "source": "def surround(text, left, right):\n    return left + text + right\n",
+            "valid": true,
+            "changed": false,
+            "proposal": 0,
+            "origin": "unchanged_native_final"
+          },
+          "paid_tests": 1,
+          "visible_selected": true
+        },
+        "guarded_pooled_anchor_K4": {
+          "candidate": {
+            "source": "def surround(text, left, right):\n    return left + text + right\n",
+            "valid": true,
+            "changed": false,
+            "origin": "safe_original_guard"
+          },
+          "paid_tests": 1,
+          "visible_selected": true
+        }
+      },
+      "expanded": [
+        {
+          "source": "def surround(text, left, right):\n    return left + text + right\n",
+          "valid": true,
+          "changed": false,
+          "proposal": 0,
+          "origin": "unchanged_native_final"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-c02",
+      "family": "named_point_record",
+      "kind": "working_control",
+      "stats": {
+        "proposals": 4,
+        "parsed_invalid": 1,
+        "effective_invalid": 1,
+        "final_noops": 3,
+        "same_old_new": 0,
+        "ambiguous_anchors": 0,
+        "no_occurrence_anchors": 0,
+        "eligible_edits": 0,
+        "verified_variants": 0,
+        "recovered_refused_edits": 0
+      },
+      "expanded_pool_size": 1,
+      "greedy_expanded_size": 1,
+      "methods": {
+        "native_greedy": {
+          "candidate": {
+            "source": "def point_record(x, y):\n    return {'x':x,'y':y}\n",
+            "valid": true,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "native_public_K4": {
+          "candidate": {
+            "source": "def point_record(x, y):\n    return {'x':x,'y':y}\n",
+            "valid": true,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 1,
+          "visible_selected": true
+        },
+        "greedy_anchor_public_K4": {
+          "candidate": {
+            "source": "def point_record(x, y):\n    return {'x':x,'y':y}\n",
+            "valid": true,
+            "changed": false,
+            "proposal": 0,
+            "origin": "unchanged_native_final"
+          },
+          "paid_tests": 1,
+          "visible_selected": true
+        },
+        "pooled_anchor_public_K4": {
+          "candidate": {
+            "source": "def point_record(x, y):\n    return {'x':x,'y':y}\n",
+            "valid": true,
+            "changed": false,
+            "proposal": 0,
+            "origin": "unchanged_native_final"
+          },
+          "paid_tests": 1,
+          "visible_selected": true
+        },
+        "pooled_anchor_public_K8": {
+          "candidate": {
+            "source": "def point_record(x, y):\n    return {'x':x,'y':y}\n",
+            "valid": true,
+            "changed": false,
+            "proposal": 0,
+            "origin": "unchanged_native_final"
+          },
+          "paid_tests": 1,
+          "visible_selected": true
+        },
+        "guarded_pooled_anchor_K4": {
+          "candidate": {
+            "source": "def point_record(x, y):\n    return {'x':x,'y':y}\n",
+            "valid": true,
+            "changed": false,
+            "origin": "safe_original_guard"
+          },
+          "paid_tests": 1,
+          "visible_selected": true
+        }
+      },
+      "expanded": [
+        {
+          "source": "def point_record(x, y):\n    return {'x':x,'y':y}\n",
+          "valid": true,
+          "changed": false,
+          "proposal": 0,
+          "origin": "unchanged_native_final"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-c03",
+      "family": "independent_grid_rows",
+      "kind": "working_control",
+      "stats": {
+        "proposals": 4,
+        "parsed_invalid": 2,
+        "effective_invalid": 2,
+        "final_noops": 2,
+        "same_old_new": 0,
+        "ambiguous_anchors": 0,
+        "no_occurrence_anchors": 0,
+        "eligible_edits": 0,
+        "verified_variants": 0,
+        "recovered_refused_edits": 0
+      },
+      "expanded_pool_size": 1,
+      "greedy_expanded_size": 1,
+      "methods": {
+        "native_greedy": {
+          "candidate": {
+            "source": "def zero_grid(rows, columns):\n    return [[0]*columns for _ in range(rows)]\n",
+            "valid": true,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "native_public_K4": {
+          "candidate": {
+            "source": "def zero_grid(rows, columns):\n    return [[0]*columns for _ in range(rows)]\n",
+            "valid": true,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 1,
+          "visible_selected": true
+        },
+        "greedy_anchor_public_K4": {
+          "candidate": {
+            "source": "def zero_grid(rows, columns):\n    return [[0]*columns for _ in range(rows)]\n",
+            "valid": true,
+            "changed": false,
+            "proposal": 0,
+            "origin": "unchanged_native_final"
+          },
+          "paid_tests": 1,
+          "visible_selected": true
+        },
+        "pooled_anchor_public_K4": {
+          "candidate": {
+            "source": "def zero_grid(rows, columns):\n    return [[0]*columns for _ in range(rows)]\n",
+            "valid": true,
+            "changed": false,
+            "proposal": 0,
+            "origin": "unchanged_native_final"
+          },
+          "paid_tests": 1,
+          "visible_selected": true
+        },
+        "pooled_anchor_public_K8": {
+          "candidate": {
+            "source": "def zero_grid(rows, columns):\n    return [[0]*columns for _ in range(rows)]\n",
+            "valid": true,
+            "changed": false,
+            "proposal": 0,
+            "origin": "unchanged_native_final"
+          },
+          "paid_tests": 1,
+          "visible_selected": true
+        },
+        "guarded_pooled_anchor_K4": {
+          "candidate": {
+            "source": "def zero_grid(rows, columns):\n    return [[0]*columns for _ in range(rows)]\n",
+            "valid": true,
+            "changed": false,
+            "origin": "safe_original_guard"
+          },
+          "paid_tests": 1,
+          "visible_selected": true
+        }
+      },
+      "expanded": [
+        {
+          "source": "def zero_grid(rows, columns):\n    return [[0]*columns for _ in range(rows)]\n",
+          "valid": true,
+          "changed": false,
+          "proposal": 0,
+          "origin": "unchanged_native_final"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-c04",
+      "family": "circle_circumference",
+      "kind": "working_control",
+      "stats": {
+        "proposals": 4,
+        "parsed_invalid": 2,
+        "effective_invalid": 2,
+        "final_noops": 2,
+        "same_old_new": 0,
+        "ambiguous_anchors": 0,
+        "no_occurrence_anchors": 0,
+        "eligible_edits": 0,
+        "verified_variants": 0,
+        "recovered_refused_edits": 0
+      },
+      "expanded_pool_size": 1,
+      "greedy_expanded_size": 1,
+      "methods": {
+        "native_greedy": {
+          "candidate": {
+            "source": "def circumference(radius, pi):\n    return 2*pi*radius\n",
+            "valid": true,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 0,
+          "visible_selected": false
+        },
+        "native_public_K4": {
+          "candidate": {
+            "source": "def circumference(radius, pi):\n    return 2*pi*radius\n",
+            "valid": true,
+            "changed": false,
+            "proposal": 0,
+            "origin": "native"
+          },
+          "paid_tests": 1,
+          "visible_selected": true
+        },
+        "greedy_anchor_public_K4": {
+          "candidate": {
+            "source": "def circumference(radius, pi):\n    return 2*pi*radius\n",
+            "valid": true,
+            "changed": false,
+            "proposal": 0,
+            "origin": "unchanged_native_final"
+          },
+          "paid_tests": 1,
+          "visible_selected": true
+        },
+        "pooled_anchor_public_K4": {
+          "candidate": {
+            "source": "def circumference(radius, pi):\n    return 2*pi*radius\n",
+            "valid": true,
+            "changed": false,
+            "proposal": 0,
+            "origin": "unchanged_native_final"
+          },
+          "paid_tests": 1,
+          "visible_selected": true
+        },
+        "pooled_anchor_public_K8": {
+          "candidate": {
+            "source": "def circumference(radius, pi):\n    return 2*pi*radius\n",
+            "valid": true,
+            "changed": false,
+            "proposal": 0,
+            "origin": "unchanged_native_final"
+          },
+          "paid_tests": 1,
+          "visible_selected": true
+        },
+        "guarded_pooled_anchor_K4": {
+          "candidate": {
+            "source": "def circumference(radius, pi):\n    return 2*pi*radius\n",
+            "valid": true,
+            "changed": false,
+            "origin": "safe_original_guard"
+          },
+          "paid_tests": 1,
+          "visible_selected": true
+        }
+      },
+      "expanded": [
+        {
+          "source": "def circumference(radius, pi):\n    return 2*pi*radius\n",
+          "valid": true,
+          "changed": false,
+          "proposal": 0,
+          "origin": "unchanged_native_final"
+        }
+      ]
+    }
+  ]
+}

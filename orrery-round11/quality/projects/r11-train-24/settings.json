@@ -1,0 +1,24 @@
+{
+  "panel_count": 13074,
+  "page_count": "ember-23339",
+  "cluster_depth": false,
+  "record_span": [
+    22,
+    21,
+    31
+  ],
+  "matrix_stride": "v3N_AHvtc2",
+  "payload_scale": {
+    "left": 9,
+    "right": 0
+  },
+  "payload_stride": 69.25,
+  "payload_offset": "true",
+  "numeric_limit": 37720,
+  "fragment_mode": "opal-69059",
+  "display_offset": false,
+  "signal_flag": [
+    -5,
+    32
+  ]
+}

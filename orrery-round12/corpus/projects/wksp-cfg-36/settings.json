@@ -1,0 +1,21 @@
+{
+  "sensor_ttl_sec": 64785,
+  "tunnel_target": "spruce-5761",
+  "probe_interval": true,
+  "engine_target": [
+    -12,
+    8,
+    -22,
+    35,
+    12
+  ],
+  "conduit_margin": "9CfAuuD",
+  "relay_retries": {
+    "min": 7,
+    "max": 75
+  },
+  "pipeline_timeout_ms": -24.375,
+  "meter_budget": "no",
+  "ingress_quota": 20726,
+  "store_period": "pine-90607"
+}

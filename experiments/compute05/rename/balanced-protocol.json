@@ -1,0 +1,16 @@
+{
+  "posthoc": true,
+  "why": "Initial confirmation targets favored declaration position0 in60/80; this check flips declarations on half each family. Same recipes and spellings, further diagnostic only.",
+  "target_declaration_position_counts": [
+    40,
+    40
+  ],
+  "cases": 80,
+  "methods": [
+    "plain fullvocab",
+    "plain candidate",
+    "fiveview arithmetic fullvocab",
+    "fiveview candidate"
+  ],
+  "no_tuning": true
+}

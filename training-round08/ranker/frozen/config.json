@@ -1,0 +1,17 @@
+{
+  "format": "orrery-repair-ranker-v1",
+  "serializer": "source-diff-budget-v1",
+  "feature_dim": 3072,
+  "hidden_dim": 128,
+  "base_sha256": "45a30f84a1ca9146c81aa566f9f41b0435487a283234157b8b8c5ddc51646d84",
+  "adapter_sha256": "21bfc956b3872c50f634a9d43c82f6a592ffe6d58a4c298a4d9cf8d2776dd1ba",
+  "model_code_sha256": "18cd8132f8d183aa474f4921d3df59896b04afe4aa277ccf306d44621fffb976",
+  "head_sha256": "4bbad5eb3f68c1fceccbff969288a8b7040c5cfcd4e6c09790f8b96b17e8d6bc",
+  "seed": 808313,
+  "snapshot_epoch": 14,
+  "snapshot_rule": "trained epochs only; dev top1, then pair accuracy, then lower pair loss; earliest exact tie",
+  "input_hashes": {
+    "train": "ae4e3dcd56ff18efc7c4c0c950c85f017030f481a197cddf43cfe00cadcb6c0b",
+    "dev": "5f941ae016f29ab02ef5a54152828d2fa9719bf0bc91d01e2f3b81b1c256906d"
+  }
+}

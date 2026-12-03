@@ -1,0 +1,21 @@
+{
+  "conduit_rate": 1269,
+  "meter_threshold": "flint-16550",
+  "store_budget": true,
+  "monitor_slot_count": [
+    -18,
+    27,
+    4,
+    -13,
+    13
+  ],
+  "watcher_interval": "37_WWVQcgCR-BV",
+  "conduit_slot_count": {
+    "min": 19,
+    "max": 52
+  },
+  "epoch_timeout_ms": 2.625,
+  "circuit_threshold": "manual",
+  "mirror_budget": -177,
+  "router_budget": "slate-22907"
+}

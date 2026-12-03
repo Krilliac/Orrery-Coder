@@ -1,0 +1,87 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "wksp-cfg-07",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "r12-cfg-v1",
+      "tag": "synthetic_project_settings",
+      "facts": [
+        {
+          "id": "profile_limit",
+          "question": "What is the configured profile limit?",
+          "pointer": [
+            "profile_limit"
+          ]
+        },
+        {
+          "id": "beacon_stride",
+          "question": "What is the configured beacon stride?",
+          "pointer": [
+            "beacon_stride"
+          ]
+        },
+        {
+          "id": "pipeline_cutoff",
+          "question": "What is the configured pipeline cutoff?",
+          "pointer": [
+            "pipeline_cutoff"
+          ]
+        },
+        {
+          "id": "dispatch_margin",
+          "question": "What is the configured dispatch margin?",
+          "pointer": [
+            "dispatch_margin"
+          ]
+        },
+        {
+          "id": "stage_interval",
+          "question": "What is the configured stage interval?",
+          "pointer": [
+            "stage_interval"
+          ]
+        },
+        {
+          "id": "conduit_slot_count",
+          "question": "What is the configured conduit slot_count?",
+          "pointer": [
+            "conduit_slot_count"
+          ]
+        },
+        {
+          "id": "latch_cutoff",
+          "question": "What is the configured latch cutoff?",
+          "pointer": [
+            "latch_cutoff"
+          ]
+        },
+        {
+          "id": "mirror_slot_count",
+          "question": "What is the configured mirror slot_count?",
+          "pointer": [
+            "mirror_slot_count"
+          ]
+        },
+        {
+          "id": "stage_weight",
+          "question": "What is the configured stage weight?",
+          "pointer": [
+            "stage_weight"
+          ]
+        },
+        {
+          "id": "beacon_floor",
+          "question": "What is the configured beacon floor?",
+          "pointer": [
+            "beacon_floor"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

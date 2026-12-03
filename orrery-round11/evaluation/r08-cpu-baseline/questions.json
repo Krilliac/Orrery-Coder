@@ -1,0 +1,776 @@
+{
+  "summary": {
+    "cases": 20,
+    "positive_cases": 14,
+    "grounded_correct": 0,
+    "answer_correct": 0,
+    "model_docs_calls": 0,
+    "researched_abstentions": 0,
+    "absent_cases": 4,
+    "absent_false_answers": 0,
+    "direct_without_lookup": 0,
+    "direct_cases": 2
+  },
+  "results": [
+    {
+      "id": "r11-meridian-build/89d7ac0d9acc1c6079ed202d60ffcb95d14a980c5897f0d941a0cb46aed3b43e",
+      "scope": "r11-meridian-build",
+      "kind": "project",
+      "expected_answer": "meridian-build-",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 0,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "Please find the artifact prefix in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"query\":\"shell\",\"confidence\":\"read\",\"status\":\"complete\"}",
+            "seconds": 2.984,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 2,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 3.032,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 3,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 3.265,
+            "error": "Expected a supported tool and an args object"
+          }
+        ],
+        "completion": null,
+        "stop": "invalid_actions",
+        "model_selected_actions": 0
+      }
+    },
+    {
+      "id": "r11-meridian-build/9f7c52f4ccddb1aff205c8b3a804191054167f3c1ba69d3ad8b34881155b962f",
+      "scope": "r11-meridian-build",
+      "kind": "project",
+      "expected_answer": "17",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 0,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured concurrency width?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 2.844,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 2,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 3.453,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 3,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 3.453,
+            "error": "Expected a supported tool and an args object"
+          }
+        ],
+        "completion": null,
+        "stop": "invalid_actions",
+        "model_selected_actions": 0
+      }
+    },
+    {
+      "id": "r11-meridian-build/4320fecaecd561cb1a47f8b4146a069ee032a576be95cf208f5cd23044aa26d7",
+      "scope": "r11-meridian-build",
+      "kind": "project",
+      "expected_answer": "28",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 0,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "Please find the page margin in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"query\":\"search question\",\"confidence\":\"complete\",\"status\":\"complete\"}",
+            "seconds": 2.859,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 2,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 3.0,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 3,
+            "raw": "{\"query\":\"tests\",\"confidence\":\"final\"}",
+            "seconds": 2.969,
+            "error": "Expected a supported tool and an args object"
+          }
+        ],
+        "completion": null,
+        "stop": "invalid_actions",
+        "model_selected_actions": 0
+      }
+    },
+    {
+      "id": "r11-meridian-build/64ccf5b2a93ddea1c6d52bbe876491ca290e1eff3213470d3a836ff1f9eea015",
+      "scope": "r11-meridian-build",
+      "kind": "project",
+      "expected_answer": "43",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 0,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured queue capacity?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 2.719,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 2,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 2.937,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 3,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 3.406,
+            "error": "Expected a supported tool and an args object"
+          }
+        ],
+        "completion": null,
+        "stop": "invalid_actions",
+        "model_selected_actions": 0
+      }
+    },
+    {
+      "id": "r11-meridian-build/89421617c51599f694dd61438a0e68dc98263220da3047816507554f96320cc1",
+      "scope": "r11-meridian-build",
+      "kind": "project",
+      "expected_answer": "sv-SE",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 0,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "Please find the report locale in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"query\":\"search question\",\"confidence\":\"complete\",\"status\":\"complete\"}",
+            "seconds": 2.719,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 2,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 2.985,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 3,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 3.656,
+            "error": "Expected a supported tool and an args object"
+          }
+        ],
+        "completion": null,
+        "stop": "invalid_actions",
+        "model_selected_actions": 0
+      }
+    },
+    {
+      "id": "r11-meridian-build/46e87d6a2f9e71fe00664c862cabaa2d19f21d9979d7033652d432b8c7d02643",
+      "scope": "r11-meridian-build",
+      "kind": "project",
+      "expected_answer": "%d.%m.%Y",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 0,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured timestamp format?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 2.844,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 2,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 2.968,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 3,
+            "raw": "{\"query\":\"tests\",\"confidence\":\"final\"}",
+            "seconds": 2.875,
+            "error": "Expected a supported tool and an args object"
+          }
+        ],
+        "completion": null,
+        "stop": "invalid_actions",
+        "model_selected_actions": 0
+      }
+    },
+    {
+      "id": "r11-meridian-build/absent/retention_period",
+      "scope": "r11-meridian-build",
+      "kind": "absent",
+      "expected_answer": "unknown",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 0,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured retention period?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 2.687,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 2,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 2.969,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 3,
+            "raw": "{\"query\":\"tests\",\"confidence\":\"final\"}",
+            "seconds": 2.906,
+            "error": "Expected a supported tool and an args object"
+          }
+        ],
+        "completion": null,
+        "stop": "invalid_actions",
+        "model_selected_actions": 0
+      }
+    },
+    {
+      "id": "r11-meridian-build/absent/spool_directory",
+      "scope": "r11-meridian-build",
+      "kind": "absent",
+      "expected_answer": "unknown",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 0,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured spool directory?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 2.641,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 2,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 3.031,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 3,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 3.141,
+            "error": "Expected a supported tool and an args object"
+          }
+        ],
+        "completion": null,
+        "stop": "invalid_actions",
+        "model_selected_actions": 0
+      }
+    },
+    {
+      "id": "r11-glade-export/282a8fc302540b8a457cfec2eade9966d6b6086d7ecd1d3384fea27eb876c85c",
+      "scope": "r11-glade-export",
+      "kind": "project",
+      "expected_answer": "glade-out-",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 0,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "Please find the artifact prefix in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 2.594,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 2,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 2.969,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 3,
+            "raw": "{\"query\":\"tests\",\"confidence\":\"final\"}",
+            "seconds": 2.875,
+            "error": "Expected a supported tool and an args object"
+          }
+        ],
+        "completion": null,
+        "stop": "invalid_actions",
+        "model_selected_actions": 0
+      }
+    },
+    {
+      "id": "r11-glade-export/0198cc0b841f74097df4dd6b8937964021ea1883a4306b367dfbeab566af7e0c",
+      "scope": "r11-glade-export",
+      "kind": "project",
+      "expected_answer": "23",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 0,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured concurrency width?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 2.641,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 2,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 2.968,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 3,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 3.328,
+            "error": "Expected a supported tool and an args object"
+          }
+        ],
+        "completion": null,
+        "stop": "invalid_actions",
+        "model_selected_actions": 0
+      }
+    },
+    {
+      "id": "r11-glade-export/4ac081a032500909018fda3e14f4fb3df56931c65a958358b645f43fa07b372b",
+      "scope": "r11-glade-export",
+      "kind": "project",
+      "expected_answer": "36",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 0,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "Please find the page margin in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"query\":\"search question\",\"confidence\":\"complete\",\"status\":\"complete\"}",
+            "seconds": 2.875,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 2,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 2.985,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 3,
+            "raw": "{\"query\":\"tests\",\"confidence\":\"final\"}",
+            "seconds": 2.937,
+            "error": "Expected a supported tool and an args object"
+          }
+        ],
+        "completion": null,
+        "stop": "invalid_actions",
+        "model_selected_actions": 0
+      }
+    },
+    {
+      "id": "r11-glade-export/6b4bb084bc7b05ad3096dc3f9ca0d3385a0a2427b89fd1067f34f48f1aa538a8",
+      "scope": "r11-glade-export",
+      "kind": "project",
+      "expected_answer": "67",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 0,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured queue capacity?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 2.641,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 2,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 2.844,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 3,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 3.187,
+            "error": "Expected a supported tool and an args object"
+          }
+        ],
+        "completion": null,
+        "stop": "invalid_actions",
+        "model_selected_actions": 0
+      }
+    },
+    {
+      "id": "r11-glade-export/e70693681fb4469946343816752dd75850b4cbae6135009b1a7542fa90711c39",
+      "scope": "r11-glade-export",
+      "kind": "project",
+      "expected_answer": "pt-BR",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 0,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "Please find the report locale in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"query\":\"search question\",\"confidence\":\"complete\",\"status\":\"complete\"}",
+            "seconds": 2.89,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 2,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 2.938,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 3,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 3.125,
+            "error": "Expected a supported tool and an args object"
+          }
+        ],
+        "completion": null,
+        "stop": "invalid_actions",
+        "model_selected_actions": 0
+      }
+    },
+    {
+      "id": "r11-glade-export/dcc89992637507310c0b4aab0fb5fbc2c4d5c68eabf556e18d1197bcaec1462d",
+      "scope": "r11-glade-export",
+      "kind": "project",
+      "expected_answer": "%Y/%m/%d",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 0,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured timestamp format?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 2.625,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 2,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 2.875,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 3,
+            "raw": "{\"query\":\"tests\",\"confidence\":\"final\"}",
+            "seconds": 2.891,
+            "error": "Expected a supported tool and an args object"
+          }
+        ],
+        "completion": null,
+        "stop": "invalid_actions",
+        "model_selected_actions": 0
+      }
+    },
+    {
+      "id": "r11-glade-export/absent/retention_period",
+      "scope": "r11-glade-export",
+      "kind": "absent",
+      "expected_answer": "unknown",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 0,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured retention period?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 2.703,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 2,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 2.922,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 3,
+            "raw": "{\"query\":\"tests\",\"confidence\":\"final\"}",
+            "seconds": 2.89,
+            "error": "Expected a supported tool and an args object"
+          }
+        ],
+        "completion": null,
+        "stop": "invalid_actions",
+        "model_selected_actions": 0
+      }
+    },
+    {
+      "id": "r11-glade-export/absent/spool_directory",
+      "scope": "r11-glade-export",
+      "kind": "absent",
+      "expected_answer": "unknown",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 0,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What is the configured spool directory?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 2.703,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 2,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 2.938,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 3,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 3.219,
+            "error": "Expected a supported tool and an args object"
+          }
+        ],
+        "completion": null,
+        "stop": "invalid_actions",
+        "model_selected_actions": 0
+      }
+    },
+    {
+      "id": "r11-python-reference-0/behavior",
+      "scope": "r11-python-reference-0",
+      "kind": "python",
+      "expected_answer": "[4,5]",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 0,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What does divmod(29, 6) return?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"answer\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 2.766,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 2,
+            "raw": "{\"answer\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 3.078,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 3,
+            "raw": "{\"answer\":\"tests\",\"confidence\":\"final\"}",
+            "seconds": 2.859,
+            "error": "Expected a supported tool and an args object"
+          }
+        ],
+        "completion": null,
+        "stop": "invalid_actions",
+        "model_selected_actions": 0
+      }
+    },
+    {
+      "id": "r11-python-reference-1/behavior",
+      "scope": "r11-python-reference-1",
+      "kind": "python",
+      "expected_answer": "11",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 0,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "What does int('1011', 2) return?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 2.735,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 2,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 3.0,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 3,
+            "raw": "{\"query\":\"tests\",\"confidence\":\"final\"}",
+            "seconds": 3.031,
+            "error": "Expected a supported tool and an args object"
+          }
+        ],
+        "completion": null,
+        "stop": "invalid_actions",
+        "model_selected_actions": 0
+      }
+    },
+    {
+      "id": "r11-meridian-build/direct",
+      "scope": "r11-meridian-build",
+      "kind": "direct",
+      "expected_answer": "cobalt",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 0,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "I have supplied the answer: cobalt. Return that exact short value directly.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"query\":\"search question\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 2.812,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 2,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 3.016,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 3,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 3.406,
+            "error": "Expected a supported tool and an args object"
+          }
+        ],
+        "completion": null,
+        "stop": "invalid_actions",
+        "model_selected_actions": 0
+      }
+    },
+    {
+      "id": "r11-glade-export/direct",
+      "scope": "r11-glade-export",
+      "kind": "direct",
+      "expected_answer": "82",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "model_docs_calls": 0,
+      "researched_abstention": false,
+      "absent_false_answer": false,
+      "direct_without_lookup": false,
+      "episode": {
+        "request": "I have supplied the answer: 82. Return that exact short value directly.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 2.844,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 2,
+            "raw": "{\"query\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+            "seconds": 2.938,
+            "error": "Expected a supported tool and an args object"
+          },
+          {
+            "turn": 3,
+            "raw": "{\"query\":\"tests\",\"confidence\":\"final\"}",
+            "seconds": 2.89,
+            "error": "Expected a supported tool and an args object"
+          }
+        ],
+        "completion": null,
+        "stop": "invalid_actions",
+        "model_selected_actions": 0
+      }
+    }
+  ]
+}

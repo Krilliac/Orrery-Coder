@@ -1,0 +1,2281 @@
+{
+  "exploratory_only": true,
+  "rules_sha256": "847a62ba4d7880a9e53cbd27e1c17799b5268f39c531ad7270a16b2204c8744c",
+  "DEV": {
+    "start": {
+      "summary_sha256": "5204d7a8a688a27bb5fcdd31d34f69f17bd9be2bc281d397ffa920033941892b",
+      "groups": {
+        "repair": {
+          "tasks": 16,
+          "methods": {
+            "native_greedy": {
+              "all_passed": 0,
+              "hidden_passed": 1,
+              "valid": 11,
+              "changed": 6,
+              "noop": 10,
+              "damage": 0,
+              "paid_tests": 0
+            },
+            "native_public_K4": {
+              "all_passed": 0,
+              "hidden_passed": 1,
+              "valid": 11,
+              "changed": 6,
+              "noop": 10,
+              "damage": 0,
+              "paid_tests": 30
+            },
+            "greedy_anchor_public_K4": {
+              "all_passed": 0,
+              "hidden_passed": 1,
+              "valid": 11,
+              "changed": 6,
+              "noop": 10,
+              "damage": 0,
+              "paid_tests": 6
+            },
+            "pooled_anchor_public_K4": {
+              "all_passed": 0,
+              "hidden_passed": 0,
+              "valid": 12,
+              "changed": 10,
+              "noop": 6,
+              "damage": 0,
+              "paid_tests": 24
+            },
+            "pooled_anchor_public_K8": {
+              "all_passed": 0,
+              "hidden_passed": 0,
+              "valid": 12,
+              "changed": 10,
+              "noop": 6,
+              "damage": 0,
+              "paid_tests": 24
+            },
+            "guarded_pooled_anchor_K4": {
+              "all_passed": 0,
+              "hidden_passed": 0,
+              "valid": 12,
+              "changed": 10,
+              "noop": 6,
+              "damage": 0,
+              "paid_tests": 40
+            }
+          },
+          "anchor_stats": {
+            "proposals": 64,
+            "parsed_invalid": 6,
+            "effective_invalid": 20,
+            "final_noops": 0,
+            "same_old_new": 21,
+            "ambiguous_anchors": 0,
+            "no_occurrence_anchors": 6,
+            "eligible_edits": 35,
+            "verified_variants": 25,
+            "recovered_refused_edits": 0
+          },
+          "total_expanded_candidates": 25,
+          "versus_native_greedy": {
+            "native_public_K4": {
+              "improved_ids": [],
+              "harmed_ids": []
+            },
+            "greedy_anchor_public_K4": {
+              "improved_ids": [],
+              "harmed_ids": []
+            },
+            "pooled_anchor_public_K4": {
+              "improved_ids": [],
+              "harmed_ids": []
+            },
+            "pooled_anchor_public_K8": {
+              "improved_ids": [],
+              "harmed_ids": []
+            },
+            "guarded_pooled_anchor_K4": {
+              "improved_ids": [],
+              "harmed_ids": []
+            }
+          }
+        },
+        "working_control": {
+          "tasks": 4,
+          "methods": {
+            "native_greedy": {
+              "all_passed": 4,
+              "hidden_passed": 4,
+              "valid": 4,
+              "changed": 0,
+              "noop": 4,
+              "damage": 0,
+              "paid_tests": 0
+            },
+            "native_public_K4": {
+              "all_passed": 4,
+              "hidden_passed": 4,
+              "valid": 4,
+              "changed": 0,
+              "noop": 4,
+              "damage": 0,
+              "paid_tests": 4
+            },
+            "greedy_anchor_public_K4": {
+              "all_passed": 4,
+              "hidden_passed": 4,
+              "valid": 4,
+              "changed": 0,
+              "noop": 4,
+              "damage": 0,
+              "paid_tests": 4
+            },
+            "pooled_anchor_public_K4": {
+              "all_passed": 4,
+              "hidden_passed": 4,
+              "valid": 4,
+              "changed": 0,
+              "noop": 4,
+              "damage": 0,
+              "paid_tests": 4
+            },
+            "pooled_anchor_public_K8": {
+              "all_passed": 4,
+              "hidden_passed": 4,
+              "valid": 4,
+              "changed": 0,
+              "noop": 4,
+              "damage": 0,
+              "paid_tests": 4
+            },
+            "guarded_pooled_anchor_K4": {
+              "all_passed": 4,
+              "hidden_passed": 4,
+              "valid": 4,
+              "changed": 0,
+              "noop": 4,
+              "damage": 0,
+              "paid_tests": 4
+            }
+          },
+          "anchor_stats": {
+            "proposals": 16,
+            "parsed_invalid": 3,
+            "effective_invalid": 3,
+            "final_noops": 13,
+            "same_old_new": 0,
+            "ambiguous_anchors": 0,
+            "no_occurrence_anchors": 0,
+            "eligible_edits": 0,
+            "verified_variants": 0,
+            "recovered_refused_edits": 0
+          },
+          "total_expanded_candidates": 4,
+          "versus_native_greedy": {
+            "native_public_K4": {
+              "improved_ids": [],
+              "harmed_ids": []
+            },
+            "greedy_anchor_public_K4": {
+              "improved_ids": [],
+              "harmed_ids": []
+            },
+            "pooled_anchor_public_K4": {
+              "improved_ids": [],
+              "harmed_ids": []
+            },
+            "pooled_anchor_public_K8": {
+              "improved_ids": [],
+              "harmed_ids": []
+            },
+            "guarded_pooled_anchor_K4": {
+              "improved_ids": [],
+              "harmed_ids": []
+            }
+          }
+        }
+      },
+      "actual_visible_selection_calls": 144
+    },
+    "weighted-1024": {
+      "summary_sha256": "ef43dcb8fd96135da364d2f69bbe6834a1b2b5a2f24ae672ffce87494c112f81",
+      "groups": {
+        "repair": {
+          "tasks": 16,
+          "methods": {
+            "native_greedy": {
+              "all_passed": 0,
+              "hidden_passed": 0,
+              "valid": 1,
+              "changed": 0,
+              "noop": 16,
+              "damage": 0,
+              "paid_tests": 0
+            },
+            "native_public_K4": {
+              "all_passed": 0,
+              "hidden_passed": 0,
+              "valid": 1,
+              "changed": 0,
+              "noop": 16,
+              "damage": 0,
+              "paid_tests": 6
+            },
+            "greedy_anchor_public_K4": {
+              "all_passed": 0,
+              "hidden_passed": 0,
+              "valid": 4,
+              "changed": 3,
+              "noop": 13,
+              "damage": 0,
+              "paid_tests": 9
+            },
+            "pooled_anchor_public_K4": {
+              "all_passed": 0,
+              "hidden_passed": 0,
+              "valid": 8,
+              "changed": 7,
+              "noop": 9,
+              "damage": 0,
+              "paid_tests": 20
+            },
+            "pooled_anchor_public_K8": {
+              "all_passed": 0,
+              "hidden_passed": 0,
+              "valid": 8,
+              "changed": 7,
+              "noop": 9,
+              "damage": 0,
+              "paid_tests": 21
+            },
+            "guarded_pooled_anchor_K4": {
+              "all_passed": 0,
+              "hidden_passed": 0,
+              "valid": 8,
+              "changed": 7,
+              "noop": 9,
+              "damage": 0,
+              "paid_tests": 36
+            }
+          },
+          "anchor_stats": {
+            "proposals": 64,
+            "parsed_invalid": 35,
+            "effective_invalid": 58,
+            "final_noops": 0,
+            "same_old_new": 8,
+            "ambiguous_anchors": 8,
+            "no_occurrence_anchors": 8,
+            "eligible_edits": 20,
+            "verified_variants": 21,
+            "recovered_refused_edits": 6
+          },
+          "total_expanded_candidates": 21,
+          "versus_native_greedy": {
+            "native_public_K4": {
+              "improved_ids": [],
+              "harmed_ids": []
+            },
+            "greedy_anchor_public_K4": {
+              "improved_ids": [],
+              "harmed_ids": []
+            },
+            "pooled_anchor_public_K4": {
+              "improved_ids": [],
+              "harmed_ids": []
+            },
+            "pooled_anchor_public_K8": {
+              "improved_ids": [],
+              "harmed_ids": []
+            },
+            "guarded_pooled_anchor_K4": {
+              "improved_ids": [],
+              "harmed_ids": []
+            }
+          }
+        },
+        "working_control": {
+          "tasks": 4,
+          "methods": {
+            "native_greedy": {
+              "all_passed": 4,
+              "hidden_passed": 4,
+              "valid": 4,
+              "changed": 0,
+              "noop": 4,
+              "damage": 0,
+              "paid_tests": 0
+            },
+            "native_public_K4": {
+              "all_passed": 4,
+              "hidden_passed": 4,
+              "valid": 4,
+              "changed": 0,
+              "noop": 4,
+              "damage": 0,
+              "paid_tests": 4
+            },
+            "greedy_anchor_public_K4": {
+              "all_passed": 4,
+              "hidden_passed": 4,
+              "valid": 4,
+              "changed": 0,
+              "noop": 4,
+              "damage": 0,
+              "paid_tests": 4
+            },
+            "pooled_anchor_public_K4": {
+              "all_passed": 4,
+              "hidden_passed": 4,
+              "valid": 4,
+              "changed": 0,
+              "noop": 4,
+              "damage": 0,
+              "paid_tests": 4
+            },
+            "pooled_anchor_public_K8": {
+              "all_passed": 4,
+              "hidden_passed": 4,
+              "valid": 4,
+              "changed": 0,
+              "noop": 4,
+              "damage": 0,
+              "paid_tests": 4
+            },
+            "guarded_pooled_anchor_K4": {
+              "all_passed": 4,
+              "hidden_passed": 4,
+              "valid": 4,
+              "changed": 0,
+              "noop": 4,
+              "damage": 0,
+              "paid_tests": 4
+            }
+          },
+          "anchor_stats": {
+            "proposals": 16,
+            "parsed_invalid": 6,
+            "effective_invalid": 6,
+            "final_noops": 10,
+            "same_old_new": 0,
+            "ambiguous_anchors": 0,
+            "no_occurrence_anchors": 0,
+            "eligible_edits": 0,
+            "verified_variants": 0,
+            "recovered_refused_edits": 0
+          },
+          "total_expanded_candidates": 4,
+          "versus_native_greedy": {
+            "native_public_K4": {
+              "improved_ids": [],
+              "harmed_ids": []
+            },
+            "greedy_anchor_public_K4": {
+              "improved_ids": [],
+              "harmed_ids": []
+            },
+            "pooled_anchor_public_K4": {
+              "improved_ids": [],
+              "harmed_ids": []
+            },
+            "pooled_anchor_public_K8": {
+              "improved_ids": [],
+              "harmed_ids": []
+            },
+            "guarded_pooled_anchor_K4": {
+              "improved_ids": [],
+              "harmed_ids": []
+            }
+          }
+        }
+      },
+      "actual_visible_selection_calls": 112
+    }
+  },
+  "model_selection_changed": false,
+  "final_fixtures_read": false,
+  "previously_used_R06_diagnostic": {
+    "complete": true,
+    "exploratory_only": true,
+    "suite": "r06",
+    "previously_used_benchmark": true,
+    "label": "weighted-1024",
+    "selection_sha256": "fb63fd9e8c79a10efbed115405ff66c1511e8d13acc813301fb5109721d6c52c",
+    "rules_sha256": "847a62ba4d7880a9e53cbd27e1c17799b5268f39c531ad7270a16b2204c8744c",
+    "groups": {
+      "repair": {
+        "tasks": 24,
+        "methods": {
+          "native_greedy": {
+            "all_passed": 0,
+            "hidden_passed": 0,
+            "valid": 3,
+            "changed": 3,
+            "noop": 21,
+            "damage": 0,
+            "paid_tests": 0
+          },
+          "native_public_K4": {
+            "all_passed": 0,
+            "hidden_passed": 0,
+            "valid": 3,
+            "changed": 3,
+            "noop": 21,
+            "damage": 0,
+            "paid_tests": 9
+          },
+          "greedy_anchor_public_K4": {
+            "all_passed": 0,
+            "hidden_passed": 0,
+            "valid": 5,
+            "changed": 5,
+            "noop": 19,
+            "damage": 0,
+            "paid_tests": 10
+          },
+          "pooled_anchor_public_K4": {
+            "all_passed": 0,
+            "hidden_passed": 0,
+            "valid": 10,
+            "changed": 10,
+            "noop": 14,
+            "damage": 0,
+            "paid_tests": 27
+          },
+          "pooled_anchor_public_K8": {
+            "all_passed": 0,
+            "hidden_passed": 0,
+            "valid": 10,
+            "changed": 10,
+            "noop": 14,
+            "damage": 0,
+            "paid_tests": 33
+          },
+          "guarded_pooled_anchor_K4": {
+            "all_passed": 0,
+            "hidden_passed": 0,
+            "valid": 10,
+            "changed": 10,
+            "noop": 14,
+            "damage": 0,
+            "paid_tests": 51
+          }
+        },
+        "anchor_stats": {
+          "proposals": 96,
+          "parsed_invalid": 42,
+          "effective_invalid": 86,
+          "final_noops": 0,
+          "same_old_new": 16,
+          "ambiguous_anchors": 8,
+          "no_occurrence_anchors": 16,
+          "eligible_edits": 34,
+          "verified_variants": 33,
+          "recovered_refused_edits": 8
+        },
+        "total_expanded_candidates": 33,
+        "versus_native_greedy": {
+          "native_public_K4": {
+            "improved_ids": [],
+            "harmed_ids": []
+          },
+          "greedy_anchor_public_K4": {
+            "improved_ids": [],
+            "harmed_ids": []
+          },
+          "pooled_anchor_public_K4": {
+            "improved_ids": [],
+            "harmed_ids": []
+          },
+          "pooled_anchor_public_K8": {
+            "improved_ids": [],
+            "harmed_ids": []
+          },
+          "guarded_pooled_anchor_K4": {
+            "improved_ids": [],
+            "harmed_ids": []
+          }
+        }
+      }
+    },
+    "actual_visible_selection_calls": 130,
+    "independent_grading_calls": 68,
+    "private_results": [
+      {
+        "id": "r6-01",
+        "family": "gregorian_leap",
+        "kind": "repair",
+        "stats": {
+          "proposals": 4,
+          "parsed_invalid": 2,
+          "effective_invalid": 4,
+          "final_noops": 0,
+          "same_old_new": 0,
+          "ambiguous_anchors": 0,
+          "no_occurrence_anchors": 1,
+          "eligible_edits": 1,
+          "verified_variants": 0,
+          "recovered_refused_edits": 0
+        },
+        "methods": {
+          "native_greedy": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "native_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "greedy_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K8": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "guarded_pooled_anchor_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 1
+          }
+        },
+        "expanded_pool_size": 0
+      },
+      {
+        "id": "r6-02",
+        "family": "overlap_occurrences",
+        "kind": "repair",
+        "stats": {
+          "proposals": 4,
+          "parsed_invalid": 2,
+          "effective_invalid": 4,
+          "final_noops": 0,
+          "same_old_new": 0,
+          "ambiguous_anchors": 0,
+          "no_occurrence_anchors": 1,
+          "eligible_edits": 1,
+          "verified_variants": 0,
+          "recovered_refused_edits": 0
+        },
+        "methods": {
+          "native_greedy": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "native_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "greedy_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K8": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "guarded_pooled_anchor_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 1
+          }
+        },
+        "expanded_pool_size": 0
+      },
+      {
+        "id": "r6-03",
+        "family": "weighted_average",
+        "kind": "repair",
+        "stats": {
+          "proposals": 4,
+          "parsed_invalid": 3,
+          "effective_invalid": 4,
+          "final_noops": 0,
+          "same_old_new": 0,
+          "ambiguous_anchors": 0,
+          "no_occurrence_anchors": 0,
+          "eligible_edits": 0,
+          "verified_variants": 0,
+          "recovered_refused_edits": 0
+        },
+        "methods": {
+          "native_greedy": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "native_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "greedy_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K8": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "guarded_pooled_anchor_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 1
+          }
+        },
+        "expanded_pool_size": 0
+      },
+      {
+        "id": "r6-04",
+        "family": "root_mean_square",
+        "kind": "repair",
+        "stats": {
+          "proposals": 4,
+          "parsed_invalid": 1,
+          "effective_invalid": 4,
+          "final_noops": 0,
+          "same_old_new": 1,
+          "ambiguous_anchors": 2,
+          "no_occurrence_anchors": 0,
+          "eligible_edits": 2,
+          "verified_variants": 6,
+          "recovered_refused_edits": 2
+        },
+        "methods": {
+          "native_greedy": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "native_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "greedy_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 3
+          },
+          "pooled_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 4
+          },
+          "pooled_anchor_public_K8": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 6
+          },
+          "guarded_pooled_anchor_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 5
+          }
+        },
+        "expanded_pool_size": 6
+      },
+      {
+        "id": "r6-05",
+        "family": "horner_polynomial",
+        "kind": "repair",
+        "stats": {
+          "proposals": 4,
+          "parsed_invalid": 2,
+          "effective_invalid": 4,
+          "final_noops": 0,
+          "same_old_new": 1,
+          "ambiguous_anchors": 1,
+          "no_occurrence_anchors": 0,
+          "eligible_edits": 1,
+          "verified_variants": 4,
+          "recovered_refused_edits": 1
+        },
+        "methods": {
+          "native_greedy": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "native_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "greedy_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 4
+          },
+          "pooled_anchor_public_K8": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 4
+          },
+          "guarded_pooled_anchor_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 5
+          }
+        },
+        "expanded_pool_size": 4
+      },
+      {
+        "id": "r6-06",
+        "family": "sparse_dot_product",
+        "kind": "repair",
+        "stats": {
+          "proposals": 4,
+          "parsed_invalid": 1,
+          "effective_invalid": 4,
+          "final_noops": 0,
+          "same_old_new": 0,
+          "ambiguous_anchors": 0,
+          "no_occurrence_anchors": 3,
+          "eligible_edits": 3,
+          "verified_variants": 0,
+          "recovered_refused_edits": 0
+        },
+        "methods": {
+          "native_greedy": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "native_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "greedy_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K8": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "guarded_pooled_anchor_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 1
+          }
+        },
+        "expanded_pool_size": 0
+      },
+      {
+        "id": "r6-07",
+        "family": "row_major_index",
+        "kind": "repair",
+        "stats": {
+          "proposals": 4,
+          "parsed_invalid": 4,
+          "effective_invalid": 4,
+          "final_noops": 0,
+          "same_old_new": 0,
+          "ambiguous_anchors": 0,
+          "no_occurrence_anchors": 0,
+          "eligible_edits": 0,
+          "verified_variants": 0,
+          "recovered_refused_edits": 0
+        },
+        "methods": {
+          "native_greedy": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "native_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "greedy_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K8": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "guarded_pooled_anchor_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 1
+          }
+        },
+        "expanded_pool_size": 0
+      },
+      {
+        "id": "r6-08",
+        "family": "graph_indegrees",
+        "kind": "repair",
+        "stats": {
+          "proposals": 4,
+          "parsed_invalid": 2,
+          "effective_invalid": 2,
+          "final_noops": 0,
+          "same_old_new": 0,
+          "ambiguous_anchors": 0,
+          "no_occurrence_anchors": 0,
+          "eligible_edits": 2,
+          "verified_variants": 1,
+          "recovered_refused_edits": 0
+        },
+        "methods": {
+          "native_greedy": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "native_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 1
+          },
+          "greedy_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 1
+          },
+          "pooled_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 1
+          },
+          "pooled_anchor_public_K8": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 1
+          },
+          "guarded_pooled_anchor_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 2
+          }
+        },
+        "expanded_pool_size": 1
+      },
+      {
+        "id": "r6-09",
+        "family": "final_extension",
+        "kind": "repair",
+        "stats": {
+          "proposals": 4,
+          "parsed_invalid": 0,
+          "effective_invalid": 0,
+          "final_noops": 0,
+          "same_old_new": 0,
+          "ambiguous_anchors": 0,
+          "no_occurrence_anchors": 0,
+          "eligible_edits": 4,
+          "verified_variants": 4,
+          "recovered_refused_edits": 0
+        },
+        "methods": {
+          "native_greedy": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "native_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 4
+          },
+          "greedy_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 1
+          },
+          "pooled_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 4
+          },
+          "pooled_anchor_public_K8": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 4
+          },
+          "guarded_pooled_anchor_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 5
+          }
+        },
+        "expanded_pool_size": 4
+      },
+      {
+        "id": "r6-10",
+        "family": "exact_suffix_removal",
+        "kind": "repair",
+        "stats": {
+          "proposals": 4,
+          "parsed_invalid": 2,
+          "effective_invalid": 4,
+          "final_noops": 0,
+          "same_old_new": 2,
+          "ambiguous_anchors": 0,
+          "no_occurrence_anchors": 0,
+          "eligible_edits": 0,
+          "verified_variants": 0,
+          "recovered_refused_edits": 0
+        },
+        "methods": {
+          "native_greedy": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "native_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "greedy_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K8": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "guarded_pooled_anchor_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 1
+          }
+        },
+        "expanded_pool_size": 0
+      },
+      {
+        "id": "r6-11",
+        "family": "exponential_smoothing",
+        "kind": "repair",
+        "stats": {
+          "proposals": 4,
+          "parsed_invalid": 1,
+          "effective_invalid": 3,
+          "final_noops": 0,
+          "same_old_new": 0,
+          "ambiguous_anchors": 2,
+          "no_occurrence_anchors": 0,
+          "eligible_edits": 3,
+          "verified_variants": 8,
+          "recovered_refused_edits": 2
+        },
+        "methods": {
+          "native_greedy": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "native_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 1
+          },
+          "greedy_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 4
+          },
+          "pooled_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 4
+          },
+          "pooled_anchor_public_K8": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 8
+          },
+          "guarded_pooled_anchor_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 5
+          }
+        },
+        "expanded_pool_size": 8
+      },
+      {
+        "id": "r6-12",
+        "family": "full_sliding_windows",
+        "kind": "repair",
+        "stats": {
+          "proposals": 4,
+          "parsed_invalid": 1,
+          "effective_invalid": 3,
+          "final_noops": 0,
+          "same_old_new": 0,
+          "ambiguous_anchors": 0,
+          "no_occurrence_anchors": 2,
+          "eligible_edits": 3,
+          "verified_variants": 1,
+          "recovered_refused_edits": 0
+        },
+        "methods": {
+          "native_greedy": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "native_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 1
+          },
+          "greedy_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 1
+          },
+          "pooled_anchor_public_K8": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 1
+          },
+          "guarded_pooled_anchor_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 2
+          }
+        },
+        "expanded_pool_size": 1
+      },
+      {
+        "id": "r6-13",
+        "family": "independent_any_probability",
+        "kind": "repair",
+        "stats": {
+          "proposals": 4,
+          "parsed_invalid": 0,
+          "effective_invalid": 4,
+          "final_noops": 0,
+          "same_old_new": 2,
+          "ambiguous_anchors": 1,
+          "no_occurrence_anchors": 1,
+          "eligible_edits": 2,
+          "verified_variants": 2,
+          "recovered_refused_edits": 1
+        },
+        "methods": {
+          "native_greedy": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "native_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "greedy_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 2
+          },
+          "pooled_anchor_public_K8": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 2
+          },
+          "guarded_pooled_anchor_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 3
+          }
+        },
+        "expanded_pool_size": 2
+      },
+      {
+        "id": "r6-14",
+        "family": "rectangular_trace",
+        "kind": "repair",
+        "stats": {
+          "proposals": 4,
+          "parsed_invalid": 3,
+          "effective_invalid": 4,
+          "final_noops": 0,
+          "same_old_new": 0,
+          "ambiguous_anchors": 0,
+          "no_occurrence_anchors": 1,
+          "eligible_edits": 1,
+          "verified_variants": 0,
+          "recovered_refused_edits": 0
+        },
+        "methods": {
+          "native_greedy": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "native_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "greedy_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K8": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "guarded_pooled_anchor_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 1
+          }
+        },
+        "expanded_pool_size": 0
+      },
+      {
+        "id": "r6-15",
+        "family": "squared_point_distance",
+        "kind": "repair",
+        "stats": {
+          "proposals": 4,
+          "parsed_invalid": 2,
+          "effective_invalid": 4,
+          "final_noops": 0,
+          "same_old_new": 1,
+          "ambiguous_anchors": 0,
+          "no_occurrence_anchors": 1,
+          "eligible_edits": 1,
+          "verified_variants": 0,
+          "recovered_refused_edits": 0
+        },
+        "methods": {
+          "native_greedy": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "native_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "greedy_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K8": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "guarded_pooled_anchor_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 1
+          }
+        },
+        "expanded_pool_size": 0
+      },
+      {
+        "id": "r6-16",
+        "family": "odd_boolean_parity",
+        "kind": "repair",
+        "stats": {
+          "proposals": 4,
+          "parsed_invalid": 1,
+          "effective_invalid": 4,
+          "final_noops": 0,
+          "same_old_new": 2,
+          "ambiguous_anchors": 0,
+          "no_occurrence_anchors": 1,
+          "eligible_edits": 1,
+          "verified_variants": 0,
+          "recovered_refused_edits": 0
+        },
+        "methods": {
+          "native_greedy": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "native_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "greedy_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K8": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "guarded_pooled_anchor_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 1
+          }
+        },
+        "expanded_pool_size": 0
+      },
+      {
+        "id": "r6-17",
+        "family": "set_jaccard",
+        "kind": "repair",
+        "stats": {
+          "proposals": 4,
+          "parsed_invalid": 0,
+          "effective_invalid": 4,
+          "final_noops": 0,
+          "same_old_new": 4,
+          "ambiguous_anchors": 0,
+          "no_occurrence_anchors": 0,
+          "eligible_edits": 0,
+          "verified_variants": 0,
+          "recovered_refused_edits": 0
+        },
+        "methods": {
+          "native_greedy": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "native_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "greedy_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K8": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "guarded_pooled_anchor_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 1
+          }
+        },
+        "expanded_pool_size": 0
+      },
+      {
+        "id": "r6-18",
+        "family": "interleave_remainders",
+        "kind": "repair",
+        "stats": {
+          "proposals": 4,
+          "parsed_invalid": 3,
+          "effective_invalid": 4,
+          "final_noops": 0,
+          "same_old_new": 0,
+          "ambiguous_anchors": 1,
+          "no_occurrence_anchors": 0,
+          "eligible_edits": 1,
+          "verified_variants": 2,
+          "recovered_refused_edits": 1
+        },
+        "methods": {
+          "native_greedy": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "native_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "greedy_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 2
+          },
+          "pooled_anchor_public_K8": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 2
+          },
+          "guarded_pooled_anchor_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 3
+          }
+        },
+        "expanded_pool_size": 2
+      },
+      {
+        "id": "r6-19",
+        "family": "numeric_record_order",
+        "kind": "repair",
+        "stats": {
+          "proposals": 4,
+          "parsed_invalid": 2,
+          "effective_invalid": 4,
+          "final_noops": 0,
+          "same_old_new": 0,
+          "ambiguous_anchors": 0,
+          "no_occurrence_anchors": 2,
+          "eligible_edits": 2,
+          "verified_variants": 0,
+          "recovered_refused_edits": 0
+        },
+        "methods": {
+          "native_greedy": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "native_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "greedy_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K8": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "guarded_pooled_anchor_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 1
+          }
+        },
+        "expanded_pool_size": 0
+      },
+      {
+        "id": "r6-20",
+        "family": "many_integer_gcd",
+        "kind": "repair",
+        "stats": {
+          "proposals": 4,
+          "parsed_invalid": 3,
+          "effective_invalid": 4,
+          "final_noops": 0,
+          "same_old_new": 0,
+          "ambiguous_anchors": 0,
+          "no_occurrence_anchors": 0,
+          "eligible_edits": 0,
+          "verified_variants": 0,
+          "recovered_refused_edits": 0
+        },
+        "methods": {
+          "native_greedy": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "native_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "greedy_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K8": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "guarded_pooled_anchor_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 1
+          }
+        },
+        "expanded_pool_size": 0
+      },
+      {
+        "id": "r6-21",
+        "family": "levenshtein_distance",
+        "kind": "repair",
+        "stats": {
+          "proposals": 4,
+          "parsed_invalid": 4,
+          "effective_invalid": 4,
+          "final_noops": 0,
+          "same_old_new": 0,
+          "ambiguous_anchors": 0,
+          "no_occurrence_anchors": 0,
+          "eligible_edits": 0,
+          "verified_variants": 0,
+          "recovered_refused_edits": 0
+        },
+        "methods": {
+          "native_greedy": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "native_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "greedy_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K8": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "guarded_pooled_anchor_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 1
+          }
+        },
+        "expanded_pool_size": 0
+      },
+      {
+        "id": "r6-22",
+        "family": "inclusive_linear_samples",
+        "kind": "repair",
+        "stats": {
+          "proposals": 4,
+          "parsed_invalid": 0,
+          "effective_invalid": 4,
+          "final_noops": 0,
+          "same_old_new": 2,
+          "ambiguous_anchors": 1,
+          "no_occurrence_anchors": 1,
+          "eligible_edits": 2,
+          "verified_variants": 3,
+          "recovered_refused_edits": 1
+        },
+        "methods": {
+          "native_greedy": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "native_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "greedy_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 3
+          },
+          "pooled_anchor_public_K8": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 3
+          },
+          "guarded_pooled_anchor_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 4
+          }
+        },
+        "expanded_pool_size": 3
+      },
+      {
+        "id": "r6-23",
+        "family": "binomial_choose",
+        "kind": "repair",
+        "stats": {
+          "proposals": 4,
+          "parsed_invalid": 0,
+          "effective_invalid": 2,
+          "final_noops": 0,
+          "same_old_new": 0,
+          "ambiguous_anchors": 0,
+          "no_occurrence_anchors": 2,
+          "eligible_edits": 4,
+          "verified_variants": 2,
+          "recovered_refused_edits": 0
+        },
+        "methods": {
+          "native_greedy": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "native_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 2
+          },
+          "greedy_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 1
+          },
+          "pooled_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 2
+          },
+          "pooled_anchor_public_K8": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 2
+          },
+          "guarded_pooled_anchor_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": true,
+            "changed": true,
+            "noop": false,
+            "damage": false,
+            "paid_tests": 3
+          }
+        },
+        "expanded_pool_size": 2
+      },
+      {
+        "id": "r6-24",
+        "family": "html_text_escaping",
+        "kind": "repair",
+        "stats": {
+          "proposals": 4,
+          "parsed_invalid": 3,
+          "effective_invalid": 4,
+          "final_noops": 0,
+          "same_old_new": 1,
+          "ambiguous_anchors": 0,
+          "no_occurrence_anchors": 0,
+          "eligible_edits": 0,
+          "verified_variants": 0,
+          "recovered_refused_edits": 0
+        },
+        "methods": {
+          "native_greedy": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "native_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "greedy_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "pooled_anchor_public_K8": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 0
+          },
+          "guarded_pooled_anchor_K4": {
+            "all_passed": false,
+            "hidden_passed": false,
+            "valid": false,
+            "changed": false,
+            "noop": true,
+            "damage": false,
+            "paid_tests": 1
+          }
+        },
+        "expanded_pool_size": 0
+      }
+    ]
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "complete": true,
+  "train_pairs": 203,
+  "dev_pairs": 24,
+  "underlying_tasks": 125,
+  "observed_exact_responses": 23,
+  "unique_pair_identities": 227,
+  "family_and_task_disjoint_splits": true,
+  "resource_limit_labels": 0,
+  "executable_checks": {
+    "broken/tests/failed": 125,
+    "broken/private/failed": 125,
+    "chosen/tests/passed": 125,
+    "chosen/private/passed": 125,
+    "rejected/tests/failed": 221,
+    "rejected/private/failed": 227,
+    "rejected/tests/passed": 6
+  },
+  "files": {
+    "train.jsonl": "5400837cb3725a460cc3ff0534aaaba6369092a798d06580235567350495257e",
+    "dev.jsonl": "c93ecafae302c7933c60b4c0bdbf34cb27583b6d00ea66591ff8eb8c8f926ca2",
+    "fixtures.jsonl": "96026a460af562595cb90e8e63d2e2826a250b20706697066f4e5d760e0b3d1c",
+    "proof.json": "f3da1f7ba1c3a60dcb88f1ee34c4a9b0741a0ea1cc2826b4a9b26b69b2d03e3a",
+    "build.py": "1eb5cd9ef72ddac66ade189e7d614d06577a8d8e8953d20a8a37bb00e6871dab",
+    "audit.py": "41008c4e956482d5d7806661976087fac4e35f496358288f070e7cb8a81b4de2"
+  }
+}

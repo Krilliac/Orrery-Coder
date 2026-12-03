@@ -1,0 +1,10 @@
+{
+  "cases": 80,
+  "posthoc": true,
+  "seconds": 6.7442133000004105,
+  "plain": 30,
+  "scope_plain": 54,
+  "ensemble_full": 28,
+  "ensemble_scope": 59,
+  "first_parameter_heuristic": 40
+}

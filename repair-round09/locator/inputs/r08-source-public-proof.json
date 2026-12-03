@@ -1,0 +1,15 @@
+{
+  "complete": true,
+  "source_public_sha256": "267d5ed03deaf0d759d79d99195c445a210b077972679d3d162775b036dd69db",
+  "input_sha256": "4edeafd99d1feb3c061252e9d96fe744082a9b38c868127e02499cb510de1c09",
+  "cases": 24,
+  "fields": [
+    "id",
+    "request",
+    "source",
+    "tests"
+  ],
+  "prior_benchmark_reuse": true,
+  "candidate_or_reference_fields_used_as_features": false,
+  "prior_outcome_files_accessed": false
+}

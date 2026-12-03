@@ -1,0 +1,14 @@
+{
+  "facts": [
+    {
+      "id": "behavior",
+      "question": "What does divmod(29, 6) return?",
+      "value": [
+        4,
+        5
+      ],
+      "excerpt": "Observed using the pinned CPython/WASI evaluator.",
+      "probe_id": "behavior"
+    }
+  ]
+}

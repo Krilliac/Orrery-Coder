@@ -1,0 +1,2268 @@
+{
+  "complete": true,
+  "split": "final",
+  "label": "ref08",
+  "benchmark_label": "hand-authored",
+  "hidden_tests_read": false,
+  "public_path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\repair-round09\\eval\\final\\prepared-public.json",
+  "public_sha256": "22a34a52f9d1d22fdc60a7c6df853d2555ca58439f2f56627698c6a3ed23c7d6",
+  "expected_private_sha256": "0ac5cb13d0c57c70ddd2e1b53dd438a0fd4f1134c14de5b6dab9a68dbf170e20",
+  "input_path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\repair-round09\\rtx\\ref08-final\\candidates.jsonl",
+  "input_sha256": "c84ab39972d3789d767b68862df888709d07958cd8a8e873b59e9e0e1352dfdb",
+  "selector_sha256": "50f0576e4693fafb75cd9f9596330056fa4e143b44fd7c7c1caf1f18345cd64c",
+  "protocol_sha256": "a04eae1426fa40ff3f7d5a06ee91c5835ab29f9c87dedfb287a239e9a15ae3af",
+  "seconds": 1.7810000000026776,
+  "paid_public_tests": 38,
+  "results": [
+    {
+      "id": "r9-final-r01",
+      "family": "shortest_weighted_path_edges",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def shortest_path(nodes, edges, start, goal):\n    distance = [float('inf')]*nodes\n    distance[start] = 0\n    for _ in range(nodes-1):\n        for u,v,weight in edges:\n            distance[v] = min(distance[v],weight)\n    return None if distance[goal]==float('inf') else distance[goal]\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 80,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "index": 1,
+          "source": "def shortest_path(nodes, edges, start, goal):\n    distance = [float('inf')]*nodes\n    distance[start] = 0\n    for _ in range(nodes-1):\n        for u,v,weight in edges:\n            distance[v] = min(distance[v],weight)\n    return None if distance[goal]==float('inf') else distance[goal]\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 89,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "file is not declared for this session",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "index": 2,
+          "source": "def shortest_path(nodes, edges, start, goal):\n    distance = [float('inf')]*nodes\n    distance[start] = 0\n    for _ in range(nodes-1):\n        for u,v,weight in edges:\n            distance[v] = min(distance[v],weight)\n    return None if distance[goal]==float('inf') else distance[goal]\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 89,
+          "error": "Expected one JSON action"
+        },
+        {
+          "index": 3,
+          "source": "def shortest_path(nodes, edges, start, goal):\n    distance = [float('inf')]*nodes\n    distance[start] = 0\n    for _ in range(nodes-1):\n        for u,v,weight in edges:\n            distance[v] = min(distance[v],weight)\n    return None if distance[goal]==float('inf') else distance[goal]\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 101,
+          "error": "Expected one JSON action"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 0
+    },
+    {
+      "id": "r9-final-r02",
+      "family": "bipartite_matching_size",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def matching_size(adjacency, right_count):\n    matched = [-1]*right_count\n    def augment(left,seen):\n        for right in adjacency[left]:\n            if not matched[right]:\n                continue\n            seen.add(right)\n            if matched[right]==-1:\n                matched[right] = left\n                return True\n        return False\n    return sum(augment(left,set()) for left in range(len(adjacency)))\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 83,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/bipartite_matching_size.py",
+                "before_sha256": "aea1f145586dfd17b1d9d88805c9961538ddd861a9c36b46c3dd6bd0d168ce39",
+                "after_sha256": "60510d4e19cac83a2196d780efed59a69bb69b9f205b5f4c0f7a72d62e9f6b8d",
+                "bytes": 420
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def matching_size(adjacency, right_count):\n    matched = [-1]*right_count\n    def augment(left,seen):\n        for right in adjacency[left]:\n            if not in seen:\n                continue\n            seen.add(right)\n            if matched[right]==-1:\n                matched[right] = left\n                return True\n        return False\n    return sum(augment(left,set()) for left in range(len(adjacency)))\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 81,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/bipartite_matching_size.py",
+                "before_sha256": "aea1f145586dfd17b1d9d88805c9961538ddd861a9c36b46c3dd6bd0d168ce39",
+                "after_sha256": "8c946573c014cf842cc943c7ca0e54dbaa48e75423619add595855cdd9a1ce92",
+                "bytes": 413
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def matching_size(adjacency, right_count):\n    matched = [-1]*right_count\n    def augment(left,seen):\n        for right in adjacency[left]:\n            if not seen.add(right)\n                continue\n            seen.add(right)\n            if matched[right]==-1:\n                matched[right] = left\n                return True\n        return False\n    return sum(augment(left,set()) for left in range(len(adjacency)))\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 84,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/bipartite_matching_size.py",
+                "before_sha256": "aea1f145586dfd17b1d9d88805c9961538ddd861a9c36b46c3dd6bd0d168ce39",
+                "after_sha256": "2c883cc9eb1a12438453591020c41d39d804eafc94e8e27d4b953e9267a2e6c6",
+                "bytes": 420
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def matching_size(adjacency, right_count):\n    matched = [-1]*right_count\n    def augment(left,seen):\n        for right in adjacency[left]:\n            if not matched[right]:\n                continue\n            seen.add(right)\n            if matched[right]==-1:\n                matched[right] = left\n                return True\n        return False\n    return sum(augment(left,set()) for left in range(len(adjacency)))\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 83,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/bipartite_matching_size.py",
+                "before_sha256": "aea1f145586dfd17b1d9d88805c9961538ddd861a9c36b46c3dd6bd0d168ce39",
+                "after_sha256": "60510d4e19cac83a2196d780efed59a69bb69b9f205b5f4c0f7a72d62e9f6b8d",
+                "bytes": 420
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 3
+    },
+    {
+      "id": "r9-final-r03",
+      "family": "string_period_length",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def period_length(text):\n    if not text:\n        return 0\n    for period in range(1,len(text)+1):\n        if all(c==text[i%period] for i,c in enumerate(text)):\n            return period\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 59,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/string_period_length.py",
+                "before_sha256": "158e7cc73ecd086f4ba5e0d881ec5a7a8a6d5105ca92d1c2323fdc48a5c599c3",
+                "after_sha256": "158e7cc73ecd086f4ba5e0d881ec5a7a8a6d5105ca92d1c2323fdc48a5c599c3",
+                "bytes": 187
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def period_length(text):\n    if not text:\n        return 0\n    for period in range(1,len(text)+1):\n        if all(c==text[i%period] for i,c in enumerate(text)):\n            return period\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 59,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/string_period_length.py",
+                "before_sha256": "158e7cc73ecd086f4ba5e0d881ec5a7a8a6d5105ca92d1c2323fdc48a5c599c3",
+                "after_sha256": "158e7cc73ecd086f4ba5e0d881ec5a7a8a6d5105ca92d1c2323fdc48a5c599c3",
+                "bytes": 187
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def period_length(text):\n    if not text:\n        return 0\n    for period in range(1,len(text)+1):\n        if all(c==text[i%period] for i,c in enumerate(text)):\n            return period_length(text)\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 60,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/string_period_length.py",
+                "before_sha256": "158e7cc73ecd086f4ba5e0d881ec5a7a8a6d5105ca92d1c2323fdc48a5c599c3",
+                "after_sha256": "d1f5afac7e9d8bc312812c017ddc4a8f2137796d1b9635069d63e7865fb4b02f",
+                "bytes": 200
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def period_length(text):\n    if not text:\n        return 0\n    for period in range(1,len(text)+1):\n        if all(c==text[i%period] for i,c in enumerate(text)):\n            return period + 1",
+          "valid": true,
+          "changed": true,
+          "tokens": 63,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/string_period_length.py",
+                "before_sha256": "158e7cc73ecd086f4ba5e0d881ec5a7a8a6d5105ca92d1c2323fdc48a5c599c3",
+                "after_sha256": "0f68eef062e02f7c0262b4ab84380c32cd91bb46831f634310c28d2ca623841d",
+                "bytes": 190
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 3
+    },
+    {
+      "id": "r9-final-r04",
+      "family": "decimal_long_division",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def divide_decimal(digits, divisor):\n    out = []\n    remainder = 0\n    for c in digits:\n        quotient,remainder = divmod(quotient,remainder)\n        out.append(str(quotient))\n    return (''.join(out).lstrip('0'),remainder)\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 103,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/decimal_long_division.py",
+                "before_sha256": "44cfbb3575f7165bfd45ef9caef00b57d20a73c79300f9affdfd5a6bea27ec8a",
+                "after_sha256": "a898e0c2fbf4a124dde3d168c95d937691059ca02bf7ebba6987a43dc74991c7",
+                "bytes": 227
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def divide_decimal(digits, divisor):\n    out = []\n    remainder = 0\n    for c in digits:\n        quotient,remainder = divmod(quotient,remainder*10+int(c),prime)\n        out.append(str(quotient))\n    return (''.join(out).lstrip('0'),remainder)\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 112,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/decimal_long_division.py",
+                "before_sha256": "44cfbb3575f7165bfd45ef9caef00b57d20a73c79300f9affdfd5a6bea27ec8a",
+                "after_sha256": "0c1eda29096c2e47762ace3a1f32f1370c085084c2b3794c994b6f748c0861b2",
+                "bytes": 243
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def divide_decimal(digits, divisor):\n    out = []\n    remainder = 0\n    for c in digits:\n        quotient,remainder = divmod(quotient,divisor)\n        out.append(str(quotient))\n    return (''.join(out).lstrip('0'),remainder)\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 103,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/decimal_long_division.py",
+                "before_sha256": "44cfbb3575f7165bfd45ef9caef00b57d20a73c79300f9affdfd5a6bea27ec8a",
+                "after_sha256": "9e4b1778eb7e58f00a3a40f2cc7822db7866d02707797cdbc76670e2a4844c34",
+                "bytes": 225
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def divide_decimal(digits, divisor):\n    out = []\n    remainder = 0\n    for c in digits:\n        quotient,remainder = divmod(remainder*10+int(c), divisor)\n        out.append(str(quotient))\n    return (''.join(out).lstrip('0'),remainder)\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 109,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/decimal_long_division.py",
+                "before_sha256": "44cfbb3575f7165bfd45ef9caef00b57d20a73c79300f9affdfd5a6bea27ec8a",
+                "after_sha256": "451ee176ab636b612f239892a5b60ae9e679f454686ea206965762dc26e2a48d",
+                "bytes": 237
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 4
+    },
+    {
+      "id": "r9-final-r05",
+      "family": "fractional_knapsack_value",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def knapsack_value(items, capacity):\n    total = 0.0\n    for value,weight in sorted(items,key=lambda item:item[0],reverse=True):\n        take = max(capacity,weight)\n        total += take*value/weight\n        capacity -= take\n    return total\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 81,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/fractional_knapsack_value.py",
+                "before_sha256": "4752a63a510b5b33869cacff46dbfec7e31b2903035ad5dab052a1b028a662a5",
+                "after_sha256": "64b98df36110c6b7798bca37d83b27ef0f4960c24f0aa746ab0722e4cc742036",
+                "bytes": 242
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def knapsack_value(items, capacity):\n    total = 0.0\n    for value,weight in sorted(items,key=lambda item:item[0],reverse=True):\n        take = max(capacity,weight)\n        total += take*value/weight\n        capacity -= take\n    return total\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 81,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/fractional_knapsack_value.py",
+                "before_sha256": "4752a63a510b5b33869cacff46dbfec7e31b2903035ad5dab052a1b028a662a5",
+                "after_sha256": "64b98df36110c6b7798bca37d83b27ef0f4960c24f0aa746ab0722e4cc742036",
+                "bytes": 242
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def knapsack_value(items, capacity):\n    total = 0.0\n    for value,weight in sorted(items,key=lambda item:item[0],reverse=True):\n        take = min(capacity,weight)\n        total += take*value/weight\n        capacity -= take\n    return total\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 94,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "index": 3,
+          "source": "def knapsack_value(items, capacity):\n    total = 1.0\n    for value,weight in sorted(items,key=lambda item:item[0],reverse=True):\n        take = min(capacity,weight)\n        total += take*value/weight\n        capacity -= take\n    return total\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 65,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/fractional_knapsack_value.py",
+                "before_sha256": "4752a63a510b5b33869cacff46dbfec7e31b2903035ad5dab052a1b028a662a5",
+                "after_sha256": "dd72784f0ba52b9b52b1fc10b0f3993f995fcf2daf038a761ee9686b9ecd19f5",
+                "bytes": 242
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 2
+    },
+    {
+      "id": "r9-final-r06",
+      "family": "permutation_lex_rank",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def permutation_rank(values):\n    from math import factorial\n    rank = 0\n    for i,value in enumerate(values):\n        rank += sum(other<value for other in values[i+1:])*factorial(len(values)-i)\n    return rank\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 125,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/permutation_lex_rank.py",
+                "before_sha256": "4c49e1240a9d6e84ffdec717565ae3989c30aeb1d76d7cd61d9f06186cd3c9b6",
+                "after_sha256": "4c49e1240a9d6e84ffdec717565ae3989c30aeb1d76d7cd61d9f06186cd3c9b6",
+                "bytes": 212
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def permutation_rank(values):\n    from math import factorial\n    rank = 0\n    for i,value in enumerate(values):\n        rank += sum(other<value for other in values[i+1:])*factorial(len(values)-i)\n    return rank\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 125,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/permutation_lex_rank.py",
+                "before_sha256": "4c49e1240a9d6e84ffdec717565ae3989c30aeb1d76d7cd61d9f06186cd3c9b6",
+                "after_sha256": "4c49e1240a9d6e84ffdec717565ae3989c30aeb1d76d7cd61d9f06186cd3c9b6",
+                "bytes": 212
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def permutation_rank(values):\n    from math import factorial\n    rank = 0\n    for i,value in enumerate(values):\n        rank += sum(other<value for other in values[i+1:])*factorial(len(values)-i)\n    return rank\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 125,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/permutation_lex_rank.py",
+                "before_sha256": "4c49e1240a9d6e84ffdec717565ae3989c30aeb1d76d7cd61d9f06186cd3c9b6",
+                "after_sha256": "4c49e1240a9d6e84ffdec717565ae3989c30aeb1d76d7cd61d9f06186cd3c9b6",
+                "bytes": 212
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def permutation_rank(values):\n    from math import factorial\n    rank = 0\n    for i,value in enumerate(values):\n        rank += sum(other<value for other in values[i+1:])*factorial(len(values)-i)\n    return rank\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 125,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/permutation_lex_rank.py",
+                "before_sha256": "4c49e1240a9d6e84ffdec717565ae3989c30aeb1d76d7cd61d9f06186cd3c9b6",
+                "after_sha256": "4c49e1240a9d6e84ffdec717565ae3989c30aeb1d76d7cd61d9f06186cd3c9b6",
+                "bytes": 212
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 1
+    },
+    {
+      "id": "r9-final-r07",
+      "family": "bresenham_grid_line",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def grid_line(x0, y0, x1, y1):\n    dx,sx = abs(x1-x0),1 if x0<x1 else -1\n    dy,sy = -abs(y1-y0),1 if y0<y1 else -1\n    error = dx+dy\n    out = []\n    while True:\n        if x0==x1 and y0==y1:\n            break\n        out.append((x0,y0))\n        twice = 2*error\n        if twice>=dy:\n            error += dy\n            x0 += sx\n        if twice<=dx:\n            error += dx\n            y0 += sy\n    return out\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 73,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "file is not declared for this session",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "index": 1,
+          "source": "def grid_line(x0, y0, x1, y1):\n    dx,sx = abs(x1-x0),1 if x0<x1 else -1\n    dy,sy = -abs(y1-y0),1 if y0<y1 else -1\n    error = dx+dy\n    out = []\n    while True:\n        if x0==x1 and y0==y1:\n            break\n        out.append((x0,y0))\n        twice = 2*error\n        if twice>=dy:\n            error += dy\n            x0 += sx\n        if twice<=dx:\n            error += dx\n            y0 += sy\n    return out\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 88,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "file is not declared for this session",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "index": 2,
+          "source": "def grid_line(x0, y0, x1, y1):\n    dx,sx = abs(x1-x0),1 if x0<x1 else -1\n    dy,sy = -abs(y1-y0),1 if y0<y1 else -1\n    error = dx+dy\n    out = []\n    while True:\n        if x0==x1 and y0==y1:\n            break\n        out.append((x0,y0))\n        twice = 2*error\n        if twice>=dy:\n            error += dy\n            x0 += sx\n        if twice<=dx:\n            error += dx\n            y0 += sy\n    return out\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 75,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "file is not declared for this session",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "index": 3,
+          "source": "def grid_line(x0, y0, x1, y1):\n    dx,sx = abs(x1-x0),1 if x0<x1 else -1\n    dy,sy = -abs(y1-y0),1 if y0<y1 else -1\n    error = dx+dy\n    out = []\n    while True:\n        if x0==x1 and y0==y1:\n            break\n        out.append((x0,y0))\n        twice = 2*error\n        if twice>=dy:\n            error += dy\n            x0 += sx\n        if twice<=dx:\n            error += dx\n            y0 += sy\n    return out\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 67,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "file is not declared for this session",
+            "truncated": false,
+            "changes": []
+          }
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 0
+    },
+    {
+      "id": "r9-final-r08",
+      "family": "prefix_code_decode",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def decode_prefix(bits, code):\n    out = []\n    buffer = ''\n    for bit in bits:\n        buffer += bit\n        if buffer in code:\n            out.append(code[buffer])\n    return out\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 70,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/prefix_code_decode.py",
+                "before_sha256": "62eab453a4169bcae0d165ce3c9e2a0149284552b795c1d55fcbc7c45c8db781",
+                "after_sha256": "62eab453a4169bcae0d165ce3c9e2a0149284552b795c1d55fcbc7c45c8db781",
+                "bytes": 182
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def decode_prefix(bits, code):\n    out = []\n    buffer = ''\n    for bit in bits:\n        buffer = bit\n        if buffer in code:\n            out.append(code[buffer])\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 69,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/prefix_code_decode.py",
+                "before_sha256": "62eab453a4169bcae0d165ce3c9e2a0149284552b795c1d55fcbc7c45c8db781",
+                "after_sha256": "dc26971fc9f457c56c1455523e34f2233b08eeffc8c9196b3bf043f639ec0076",
+                "bytes": 181
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def decode_prefix(bits, code):\n    out = []\n    buffer = ''\n    for bit in bits:\n        buffer += bit\n        if buffer in code:\n            out.append(code[buffer])\n    return out\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 70,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/prefix_code_decode.py",
+                "before_sha256": "62eab453a4169bcae0d165ce3c9e2a0149284552b795c1d55fcbc7c45c8db781",
+                "after_sha256": "62eab453a4169bcae0d165ce3c9e2a0149284552b795c1d55fcbc7c45c8db781",
+                "bytes": 182
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def decode_prefix(bits, code):\n    out = []\n    buffer = ''\n    for bit in bits:\n        buffer += bit\n        if buffer in code:\n            out.append(code[buffer])\n    return out\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 94,
+          "error": "Expected one JSON action"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 2
+    },
+    {
+      "id": "r9-final-r09",
+      "family": "union_closed_intervals",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def union_intervals(intervals):\n    out = []\n    for start,end in sorted(intervals):\n        if not out or start>out[-1][0]:\n            out.append([start,end])\n        else:\n            out[-1][1] = min(out[-1][1],end)\n    return [tuple(pair) for pair in out]\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 98,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/union_closed_intervals.py",
+                "before_sha256": "151e6456873da4437a1c765da57bab257706a6b881c69214277186231084b9f5",
+                "after_sha256": "ccf61c8fb01e45921ad296b3948b72143eaaa7f1c3caa21cbe3161ec2fbc05e5",
+                "bytes": 261
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def union_intervals(intervals):\n    out = []\n    for start,end in sorted(intervals):\n        if not out or start>out[-1][1]:\n            out.append([start,end])\n        else:\n            out[-1][1] = min(out[-1][1],end)\n    return [tuple(pair) for pair in out]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 88,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/union_closed_intervals.py",
+                "before_sha256": "151e6456873da4437a1c765da57bab257706a6b881c69214277186231084b9f5",
+                "after_sha256": "151e6456873da4437a1c765da57bab257706a6b881c69214277186231084b9f5",
+                "bytes": 261
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def union_intervals(intervals):\n    out = []\n    for start,end in sorted(intervals):\n        if not out or start>out[-1][1]:\n            out.append([start,end])\n        else:\n            out[-1][1] = min(out[-1][1],end)\n    return [tuple(pair) for pair in out]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 88,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/union_closed_intervals.py",
+                "before_sha256": "151e6456873da4437a1c765da57bab257706a6b881c69214277186231084b9f5",
+                "after_sha256": "151e6456873da4437a1c765da57bab257706a6b881c69214277186231084b9f5",
+                "bytes": 261
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def union_intervals(intervals):\n    out = []\n    for start,end in sorted(intervals):\n        if not out or start> out.append(start)\n            out.append([start,end])\n        else:\n            out[-1][1] = min(out[-1][1],end)\n    return [tuple(pair) for pair in out]\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 96,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/union_closed_intervals.py",
+                "before_sha256": "151e6456873da4437a1c765da57bab257706a6b881c69214277186231084b9f5",
+                "after_sha256": "4036dc3cd1b3c49798ab977c9e2386664f63a46407f5def52e7576b8b502c5ca",
+                "bytes": 268
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 3
+    },
+    {
+      "id": "r9-final-r10",
+      "family": "transaction_commit_rollback",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def transactions(initial, commands):\n    state = dict(initial)\n    snapshots = []\n    for command in commands:\n        if command[0]=='begin':\n            snapshots.append(state)\n        elif command[0]=='set':\n            state[command[1]] = command[2]\n        elif command[0]=='rollback':\n            state = snapshots.pop()\n        elif command[0]=='commit':\n            snapshots.pop()\n    return state\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 86,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/transaction_commit_rollback.py",
+                "before_sha256": "f4c3f2fe68cf5536bb50b3054949a5b95a31168676ab0b115c41c67571760352",
+                "after_sha256": "f4c3f2fe68cf5536bb50b3054949a5b95a31168676ab0b115c41c67571760352",
+                "bytes": 407
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def transactions(initial, commands):\n    state = dict(initial)\n    snapshots = []\n    for command in commands:\n        if command[0]=='count':\n            snapshots.append(state)\n        elif command[0]=='set':\n            state[command[1]] = command[2]\n        elif command[0]=='rollback':\n            state = snapshots.pop()\n        elif command[0]=='commit':\n            snapshots.pop()\n    return state\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 83,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/transaction_commit_rollback.py",
+                "before_sha256": "f4c3f2fe68cf5536bb50b3054949a5b95a31168676ab0b115c41c67571760352",
+                "after_sha256": "ea8d8fbbdd8afdfa6c794950ccdd4db3a1ba47a01248efe908750479bc3c9bb7",
+                "bytes": 407
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def transactions(initial, commands):\n    state = dict(initial)\n    snapshots = []\n    for command in commands:\n        if command[0]=='begin':\n            snapshots.append(state)\n        elif command[0]=='set':\n            state[command[1]] = command[2]\n        elif command[0]=='rollback':\n            state = snapshots.pop()\n        elif command[0]=='commit':\n            snapshots.pop()\n    return state\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 86,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/transaction_commit_rollback.py",
+                "before_sha256": "f4c3f2fe68cf5536bb50b3054949a5b95a31168676ab0b115c41c67571760352",
+                "after_sha256": "f4c3f2fe68cf5536bb50b3054949a5b95a31168676ab0b115c41c67571760352",
+                "bytes": 407
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def transactions(initial, commands):\n    state = dict(initial)\n    snapshots = []\n    for command in commands:\n        if command[0]=='begin':\n            snapshots.append(state)\n        elif command[0]=='set':\n            state[command[1]] = command[2]\n        elif command[0]=='rollback':\n            state = snapshots.pop()\n        elif command[0]=='commit':\n            snapshots.pop()\n    return state\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 86,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/transaction_commit_rollback.py",
+                "before_sha256": "f4c3f2fe68cf5536bb50b3054949a5b95a31168676ab0b115c41c67571760352",
+                "after_sha256": "f4c3f2fe68cf5536bb50b3054949a5b95a31168676ab0b115c41c67571760352",
+                "bytes": 407
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 2
+    },
+    {
+      "id": "r9-final-r11",
+      "family": "natural_sort_chunks",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def natural_sorted(values):\n    import re\n    def key(text):\n        return tuple((0,part) if part.isdigit() else (1,part) for part in re.split(r'([0-9]+)',text))\n    return sorted(values,key=key)\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 154,
+          "error": "Expected one JSON action"
+        },
+        {
+          "index": 1,
+          "source": "def natural_sorted(values):\n    import re\n    def key(text):\n        return tuple((0,part) if part.isdigit() else (1,part) for part in re.split(r'([0-9]+)',text))\n    return sorted(values,key=key)\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        },
+        {
+          "index": 2,
+          "source": "def natural_sorted(values):\n    import re\n    def key(text):\n        return tuple((0,part) if part.isdigit() else (1,part) for part in re.split(r'([0-9]+)',text))\n    return sorted(values,key=key)\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 152,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "index": 3,
+          "source": "def natural_sorted(values):\n    import re\n    def key(text):\n        return tuple((0,part) if part.isdigit() else (1,part) for part in re.split(r'([0-9]+)',text))\n    return sorted(values,key=key)\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 132,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 0
+    },
+    {
+      "id": "r9-final-r12",
+      "family": "bracketed_binary_root",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def bisect_root(function, low, high, steps):\n    for _ in range(steps):\n        mid = (high+low)/2\n        if function(mid)<0:\n            high = mid\n        else:\n            low = mid\n    return (low+high)/2\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 78,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/bracketed_binary_root.py",
+                "before_sha256": "ee6ad898117f9192c424476449cd11b183019a508d2a657ef26a2e23d6f412ff",
+                "after_sha256": "6d62330bef8a12b34c62500307578e577330009931dcb3cf8bd04a4a9415ae38",
+                "bytes": 210
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def bisect_root(function, low, high, steps):\n    for _ in range(steps):\n        mid = (low+high)/2\n        if function(mid)<0:\n            high = mid\n        else:\n            low = mid\n    return (high - low)/2",
+          "valid": true,
+          "changed": true,
+          "tokens": 66,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/bracketed_binary_root.py",
+                "before_sha256": "ee6ad898117f9192c424476449cd11b183019a508d2a657ef26a2e23d6f412ff",
+                "after_sha256": "a7121626febfb796b5b1a1f6d827dffddd9c00e5dc5bc84c20e056766fcadd39",
+                "bytes": 211
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def bisect_root(function, low, high, steps):\n    for _ in range(steps):\n        mid = (high+low)/2\n        if function(mid)<0:\n            high = mid\n        else:\n            low = mid\n    return (low+high)/2\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 78,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/bracketed_binary_root.py",
+                "before_sha256": "ee6ad898117f9192c424476449cd11b183019a508d2a657ef26a2e23d6f412ff",
+                "after_sha256": "6d62330bef8a12b34c62500307578e577330009931dcb3cf8bd04a4a9415ae38",
+                "bytes": 210
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def bisect_root(function, low, high, steps):\n    for _ in range(steps):\n        mid = (low+high)/2\n        if function(mid)<0:\n            low = mid\n        else:\n            low = mid\n    return (low+high)/2\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 76,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/bracketed_binary_root.py",
+                "before_sha256": "ee6ad898117f9192c424476449cd11b183019a508d2a657ef26a2e23d6f412ff",
+                "after_sha256": "14279ec66160bd11ab02a2178e19364bae5194ce891d402c8da1b1d5dd9a4a8a",
+                "bytes": 209
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 3
+    },
+    {
+      "id": "r9-final-r13",
+      "family": "interleave_bits_morton",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def morton(x, y, bits):\n    value = 0\n    for i in range(bits):\n        value |= ((x>>i)&1)<<(2*i)\n        value |= ((y>>i)&1)<<(2*i)\n    return value\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 134,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "file is not declared for this session",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "index": 1,
+          "source": "def morton(x, y, bits):\n    value = 0\n    for i in range(bits):\n        value |= ((x>>i)&1)<<(2*i)\n        value |= ((y>>i)&1)<<(2*i)\n    return value\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 131,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "file is not declared for this session",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "index": 2,
+          "source": "def morton(x, y, bits):\n    value = 0\n    for i in range(bits):\n        value |= ((x>>i)&1)<<(2*i)\n        value |= ((y>>i)&1)<<(2*i)\n    return value\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 134,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "file is not declared for this session",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "index": 3,
+          "source": "def morton(x, y, bits):\n    value = 0\n    for i in range(bits):\n        value |= ((x>>i)&1)<<(2*i)\n        value |= ((y>>i)&1)<<(2*i)\n    return value\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 133,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "file is not declared for this session",
+            "truncated": false,
+            "changes": []
+          }
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 0
+    },
+    {
+      "id": "r9-final-r14",
+      "family": "bit_mask_field_update",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def set_field(value, offset, width, replacement):\n    mask = ((1<<width)-1)<<offset\n    return value | (replacement<<offset)\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        },
+        {
+          "index": 1,
+          "source": "def set_field(value, offset, width, replacement):\n    mask = ((1<<width)-1)<<offset\n    return value | (replacement<<offset)\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        },
+        {
+          "index": 2,
+          "source": "def set_field(value, offset, width, replacement):\n    mask = ((0<=<=null)<=<=null)    return value | (replacement<<offset)\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 119,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/bit_mask_field_update.py",
+                "before_sha256": "f6373b4929e30e61cff8338fee065d89e9df86e60a83f124e467f2556f8b6bf4",
+                "after_sha256": "d2fad14e958299fb090ceb8bef7562b33a15c0566ca7686d38b853757784e1e6",
+                "bytes": 123
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def set_field(value, offset, width, replacement):\n    mask = ((0 << mask) - 1)\n    return value | (replacement<<offset)\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 98,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/bit_mask_field_update.py",
+                "before_sha256": "f6373b4929e30e61cff8338fee065d89e9df86e60a83f124e467f2556f8b6bf4",
+                "after_sha256": "2bf03b348ccf28bc40f55db68dce3983422c2368b43ead0f35e6f13a2b04a126",
+                "bytes": 120
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 2
+    },
+    {
+      "id": "r9-final-r15",
+      "family": "parse_nested_number_list",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def parse_numbers(text):\n    text = ''.join(text.split())\n    position = 0\n    def value():\n        nonlocal position\n        if text[position]=='[':\n            position += 1\n            out = []\n            if text[position]==']':\n                position += 1\n                return out\n            while True:\n                out.append(value())\n                token = text[position]\n                position += 1\n                if token==']':\n                    return out\n        start = position\n        while position<len(text) and text[position].isdigit():\n            position += 1\n        return int(text[start:position])\n    return value()\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 76,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "file is not declared for this session",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "index": 1,
+          "source": "def parse_numbers(text):\n    text = ''.join(text.split())\n    position = 0\n    def value():\n        nonlocal position\n        if text[position]=='[':\n            position += 1\n            out = []\n            if text[position]==']':\n                position += 1\n                return out\n            while True:\n                out.append(value())\n                token = text[position]\n                position += 1\n                if token==']':\n                    return out\n        start = position\n        while position<len(text) and text[position].isdigit():\n            position += 1\n        return int(text[start:position])\n    return value()\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 89,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "index": 2,
+          "source": "def parse_numbers(text):\n    text = ''.join(text.split())\n    position = 0\n    def value():\n        nonlocal position\n        if text[position]=='[':\n            position += 1\n            out = []\n            if text[position]==']':\n                position += 1\n                return out\n            while True:\n                out.append(value())\n                token = text[position]\n                position += 1\n                if token==']':\n                    return out\n        start = position\n        while position<len(text) and text[position].isdigit():\n            position += 1\n        return int(text[start:position])\n    return value()\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        },
+        {
+          "index": 3,
+          "source": "def parse_numbers(text):\n    text = ''.join(text.split())\n    position = 0\n    def value():\n        nonlocal position\n        if text[position]=='[':\n            position += 1\n            out = []\n            if text[position]==']':\n                position += 1\n                return out\n            while True:\n                out.append(value())\n                token = text[position]\n                position += 1\n                if token==']':\n                    return out\n        start = position\n        while position<len(text) and text[position].isdigit():\n            position += 1\n        return int(text[start:position])\n    return value()\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 79,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 0
+    },
+    {
+      "id": "r9-final-r16",
+      "family": "integer_partition_count",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def partition_count(n):\n    counts = [0]*(n+1)\n    counts[0] = 1\n    for part in range(1,n+1):\n        for subtotal in range(n,part-1,-1):\n            counts[subtotal] += counts[subtotal-part]\n    return counts[n]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 98,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/integer_partition_count.py",
+                "before_sha256": "e2cf488892640162aac17e9e3e54f295887375568a053a5ea4f6a6a3ea20b4c2",
+                "after_sha256": "e2cf488892640162aac17e9e3e54f295887375568a053a5ea4f6a6a3ea20b4c2",
+                "bytes": 214
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def partition_count(n):\n    counts = [0]*(n+1)\n    counts[0] = 1\n    for part in range(1,n+1):\n        for subtotal in range(n,part-1,-1):\n            counts[subtotal] += counts[subtotal-part]\n    return counts[n]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 98,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/integer_partition_count.py",
+                "before_sha256": "e2cf488892640162aac17e9e3e54f295887375568a053a5ea4f6a6a3ea20b4c2",
+                "after_sha256": "e2cf488892640162aac17e9e3e54f295887375568a053a5ea4f6a6a3ea20b4c2",
+                "bytes": 214
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def partition_count(n):\n    counts = [0]*(n+1)\n    counts[0] = 1\n    for part in range(1,n+1):\n        for subtotal in range(n,part-1,-1):\n            counts[subtotal] += counts[subtotal-part]\n    return counts[n]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 98,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/integer_partition_count.py",
+                "before_sha256": "e2cf488892640162aac17e9e3e54f295887375568a053a5ea4f6a6a3ea20b4c2",
+                "after_sha256": "e2cf488892640162aac17e9e3e54f295887375568a053a5ea4f6a6a3ea20b4c2",
+                "bytes": 214
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def partition_count(n):\n    counts = [0]*(n+1)\n    counts[0] = 1\n    for part in range(1,n+1):\n        for subtotal in range(n,part-1,-1):\n            counts[subtotal] += counts[subtotal-part]\n    return counts[n]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 98,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/integer_partition_count.py",
+                "before_sha256": "e2cf488892640162aac17e9e3e54f295887375568a053a5ea4f6a6a3ea20b4c2",
+                "after_sha256": "e2cf488892640162aac17e9e3e54f295887375568a053a5ea4f6a6a3ea20b4c2",
+                "bytes": 214
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 1
+    },
+    {
+      "id": "r9-final-r17",
+      "family": "binary_heap_operations",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def heap_pops(commands):\n    import heapq\n    heap = []\n    out = []\n    for command in commands:\n        if command[0]=='push':\n            heapq.heappush(heap,command[0])\n        else:\n            out.append(heap.pop())\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 100,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/binary_heap_operations.py",
+                "before_sha256": "ef35651a8a5a7cd61be9a00843f9c46bc9ed1b3031852982ff523af8194ba253",
+                "after_sha256": "94c8051dbc4def5704c42f79819dcf915c54fceee62f5d240869d6235fa25c8e",
+                "bytes": 237
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def heap_pops(commands):\n    import heapq\n    heap = []\n    out = []\n    for command in commands:\n        if command[1]=='push':\n            heapq.heappush(heap,command[1])\n        else:\n            out.append(heap.pop())\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 84,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/binary_heap_operations.py",
+                "before_sha256": "ef35651a8a5a7cd61be9a00843f9c46bc9ed1b3031852982ff523af8194ba253",
+                "after_sha256": "5283767e25ef114b5d4e69344eddd2f4f39aa88c75fe9170321f0617343a258f",
+                "bytes": 237
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def heap_pops(commands):\n    import heapq\n    heap = []\n    out = []\n    for command in commands:\n        if command[0]=='push':\n            heapq.heappush(heap,command[0])\n        else:\n            out.append(heap.pop())\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 100,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/binary_heap_operations.py",
+                "before_sha256": "ef35651a8a5a7cd61be9a00843f9c46bc9ed1b3031852982ff523af8194ba253",
+                "after_sha256": "94c8051dbc4def5704c42f79819dcf915c54fceee62f5d240869d6235fa25c8e",
+                "bytes": 237
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def heap_pops(commands):\n    import heapq\n    heap = []\n    out = []\n    for command in commands:\n        if command[0]=='push':\n            heapq.heappush(heap,command[0])\n        else:\n            out.append(heap.pop())\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 100,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/binary_heap_operations.py",
+                "before_sha256": "ef35651a8a5a7cd61be9a00843f9c46bc9ed1b3031852982ff523af8194ba253",
+                "after_sha256": "94c8051dbc4def5704c42f79819dcf915c54fceee62f5d240869d6235fa25c8e",
+                "bytes": 237
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 2
+    },
+    {
+      "id": "r9-final-r18",
+      "family": "monotonic_next_greater",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def next_greater(values):\n    out = [None]*len(values)\n    stack = []\n    for i,value in enumerate(values):\n        while stack and values[stack[-1]]<=value:\n            out[stack.pop()] = value\n        stack.append(i)\n    return out\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 103,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/monotonic_next_greater.py",
+                "before_sha256": "ef301c947c2ac8919bca1c80b6cf3303dcef14ee20bfc4b918437917fb8172b9",
+                "after_sha256": "ef301c947c2ac8919bca1c80b6cf3303dcef14ee20bfc4b918437917fb8172b9",
+                "bytes": 234
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def next_greater(values):\n    out = [None]*len(values)\n    stack = []\n    for i,value in enumerate(values):\n        while stack and values[stack[-1]]<=value:\n            out[stack.pop()] = value\n        stack.append(i)\n    return out\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 91,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/monotonic_next_greater.py",
+                "before_sha256": "ef301c947c2ac8919bca1c80b6cf3303dcef14ee20bfc4b918437917fb8172b9",
+                "after_sha256": "ef301c947c2ac8919bca1c80b6cf3303dcef14ee20bfc4b918437917fb8172b9",
+                "bytes": 234
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def next_greater(values):\n    out = [None]*len(values)\n    stack = []\n    for i,value in enumerate(values):\n        while stack and values[stack[-1]]<=value:\n            out[stack.pop()] = value\n        stack.append(i)\n    return out\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 103,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/monotonic_next_greater.py",
+                "before_sha256": "ef301c947c2ac8919bca1c80b6cf3303dcef14ee20bfc4b918437917fb8172b9",
+                "after_sha256": "ef301c947c2ac8919bca1c80b6cf3303dcef14ee20bfc4b918437917fb8172b9",
+                "bytes": 234
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def next_greater(values):\n    out = [None]*len(values)\n    stack = []\n    for i,value in enumerate(values):\n        while stack and values[stack[-1]]<=value:\n            out[stack.pop()] = value\n        stack.append(i)\n    return out\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 91,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 1
+    },
+    {
+      "id": "r9-final-r19",
+      "family": "lattice_paths_blocked",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def path_count(height, width, blocked):\n    counts = [[0]*width for _ in range(height)]\n    counts[0][0] = 1\n    for r in range(height):\n        for c in range(width):\n            if (r,c) in blocked:\n                continue\n            if r:\n                counts[r][c] += counts[r-1][c]\n            if c:\n                counts[r][c] += counts[r][c-1]\n    return counts[-1][-1]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 89,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/lattice_paths_blocked.py",
+                "before_sha256": "89afdcfbc103c498741eeb0ad08fb807d5958e78eb79492ce8cbf8436e777d84",
+                "after_sha256": "89afdcfbc103c498741eeb0ad08fb807d5958e78eb79492ce8cbf8436e777d84",
+                "bytes": 382
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def path_count(height, width, blocked):\n    counts = [[0]*width for _ in range(height)]\n    counts[0][0] = 1\n    for r in range(height):\n        for c in range(width):\n            if (r,c) in blocked:\n                continue\n            if r:\n                counts[r][c] += counts[r-1][c]\n            if c:\n                counts[r][c] += counts[r][c-1]\n    return counts[-1][-1]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 89,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/lattice_paths_blocked.py",
+                "before_sha256": "89afdcfbc103c498741eeb0ad08fb807d5958e78eb79492ce8cbf8436e777d84",
+                "after_sha256": "89afdcfbc103c498741eeb0ad08fb807d5958e78eb79492ce8cbf8436e777d84",
+                "bytes": 382
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def path_count(height, width, blocked):\n    counts = [[1]*width for _ in range(height)]\n    counts[0][0] = 1\n    for r in range(height):\n        for c in range(width):\n            if (r,c) in blocked:\n                continue\n            if r:\n                counts[r][c] += counts[r-1][c]\n            if c:\n                counts[r][c] += counts[r][c-1]\n    return counts[-1][-1]\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 89,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/lattice_paths_blocked.py",
+                "before_sha256": "89afdcfbc103c498741eeb0ad08fb807d5958e78eb79492ce8cbf8436e777d84",
+                "after_sha256": "bbf94a052b2e2d4509f9664b291f3d30c71772d5868894729497a5cd567ee7b7",
+                "bytes": 382
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def path_count(height, width, blocked):\n    counts = [[0]*width for _ in range(height)]\n    counts[0][0] = 1\n    for r in range(height):\n        for c in range(width):\n            if (r,c) in blocked:\n                continue\n            if r:\n                counts[r][c] += counts[r-1][c]\n            if c:\n                counts[r][c] += counts[r][c-1]\n    return counts[-1][-1]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 115,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/lattice_paths_blocked.py",
+                "before_sha256": "89afdcfbc103c498741eeb0ad08fb807d5958e78eb79492ce8cbf8436e777d84",
+                "after_sha256": "89afdcfbc103c498741eeb0ad08fb807d5958e78eb79492ce8cbf8436e777d84",
+                "bytes": 382
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 2
+    },
+    {
+      "id": "r9-final-r20",
+      "family": "terminal_backspace_render",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def render_backspaces(text):\n    out = []\n    for c in text:\n        if c==chr(8):\n            out.pop()\n        else:\n            out.append(c)\n    return ''.join(out)\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 78,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/terminal_backspace_render.py",
+                "before_sha256": "3b844809fee1e5e7f6afef9e679f92c82829b26db09625cdc04ec6a29450f969",
+                "after_sha256": "3b844809fee1e5e7f6afef9e679f92c82829b26db09625cdc04ec6a29450f969",
+                "bytes": 169
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def render_backspaces(text):\n    out = []\n    for c in text:\n        if c==chr(8):\n            out.pop()\n        else:\n            out.append(c)\n    return ''.join(out)\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 78,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/terminal_backspace_render.py",
+                "before_sha256": "3b844809fee1e5e7f6afef9e679f92c82829b26db09625cdc04ec6a29450f969",
+                "after_sha256": "3b844809fee1e5e7f6afef9e679f92c82829b26db09625cdc04ec6a29450f969",
+                "bytes": 169
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def render_backspaces(text):\n    out = []\n    for c in text:\n        if c==chr(8):\n            out.pop()\n        else:\n            out.append(c)\n    return ''.join(out)\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 84,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/terminal_backspace_render.py",
+                "before_sha256": "3b844809fee1e5e7f6afef9e679f92c82829b26db09625cdc04ec6a29450f969",
+                "after_sha256": "3b844809fee1e5e7f6afef9e679f92c82829b26db09625cdc04ec6a29450f969",
+                "bytes": 169
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def render_backspaces(text):\n    out = []\n    for c in text:\n        if c==chr(8):\n            out.pop()\n        else:\n            out.append(c)\n    return ''.join(out)\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 78,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/terminal_backspace_render.py",
+                "before_sha256": "3b844809fee1e5e7f6afef9e679f92c82829b26db09625cdc04ec6a29450f969",
+                "after_sha256": "3b844809fee1e5e7f6afef9e679f92c82829b26db09625cdc04ec6a29450f969",
+                "bytes": 169
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 1
+    },
+    {
+      "id": "r9-final-r21",
+      "family": "deep_dict_diff",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def dictionary_diff(left, right):\n    out = set()\n    def visit(a,b,path):\n        for key in a.keys() & b.keys():\n            here = path+(key,)\n            if key not in a or key not in b:\n                out.add(here)\n            elif isinstance(a[key],dict) and isinstance(b[key],dict):\n                visit(a[key],b[key],here)\n            elif a[key]!=b[key]:\n                out.add(here)\n    visit(left,right,())\n    return out\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 111,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "index": 1,
+          "source": "def dictionary_diff(left, right):\n    out = set()\n    def visit(a,b,path):\n        for key in a.keys() & b.keys():\n            here = path+(key,)\n            if key not in a or key not in b:\n                out.add(here)\n            elif isinstance(a[key],dict) and isinstance(b[key],dict):\n                visit(a[key],b[key],here)\n            elif a[key]!=b[key]:\n                out.add(here)\n    visit(left,right,())\n    return out\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 111,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "index": 2,
+          "source": "def dictionary_diff(left, right):\n    out = set()\n    def visit(a,b,path):\n        for key in a.keys() & b.keys():\n            here = path+(key,)\n            if key not in a or key not in b:\n                out.add(here)\n            elif isinstance(a[key],dict) and isinstance(b[key],dict):\n                visit(a[key],b[key],here)\n            elif a[key]!=b[key]:\n                out.add(here)\n    visit(left,right,())\n    return out\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 127,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "index": 3,
+          "source": "def dictionary_diff(left, right):\n    out = set()\n    def visit(a,b,path):\n        for key in a.keys() & b.keys():\n            here = path+(key,)\n            if key not in a or key not in b:\n                out.add(here)\n            elif isinstance(a[key],dict) and isinstance(b[key],dict):\n                visit(a[key],b[key],here)\n            elif a[key]!=b[key]:\n                out.add(here)\n    visit(left,right,())\n    return out\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 111,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 0
+    },
+    {
+      "id": "r9-final-r22",
+      "family": "compensated_sum",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def accurate_sum(values):\n    total = correction = 0.0\n    for value in values:\n        combined = total+value\n        if abs(total)>=abs(value:\n            correction += (total-combined)+value\n        else:\n            correction += (value-combined)+total\n        total = combined\n    return total\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 89,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/compensated_sum.py",
+                "before_sha256": "666bf34103650ab0df23fe5e0308c90795385ded04b2a1471eefbe5266e7c46e",
+                "after_sha256": "59f33e87d546d5ef94e6e0fe3f81e8e530451a77f36afc11c394fa819211e2be",
+                "bytes": 299
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def accurate_sum(values):\n    total = correction = 0.0\n    for value in values:\n        combined = total+value\n        if abs(total)>=abs(value):\n            correction += (total-combined)+value\n        else:\n            correction += (value-combined)+total\n        total = combined\n    return total\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 86,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "index": 2,
+          "source": "def accurate_sum(values):\n    total = correction = 0.0\n    for value in values:\n        combined = total+value\n        if abs(total)>=abs(value:\n            correction += (total-combined)+value\n        else:\n            correction += (value-combined)+total\n        total = combined\n    return total\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 89,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/compensated_sum.py",
+                "before_sha256": "666bf34103650ab0df23fe5e0308c90795385ded04b2a1471eefbe5266e7c46e",
+                "after_sha256": "59f33e87d546d5ef94e6e0fe3f81e8e530451a77f36afc11c394fa819211e2be",
+                "bytes": 299
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def accurate_sum(values):\n    total = correction = 0.0\n    for value in values:\n        combined = total+value\n        if abs(total)>=abs(value):\n            correction += (total-combined)+value\n        else:\n            correction += (value-combined)+total\n        total = combined\n    return total\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 89,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/compensated_sum.py",
+                "before_sha256": "666bf34103650ab0df23fe5e0308c90795385ded04b2a1471eefbe5266e7c46e",
+                "after_sha256": "666bf34103650ab0df23fe5e0308c90795385ded04b2a1471eefbe5266e7c46e",
+                "bytes": 300
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 2
+    },
+    {
+      "id": "r9-final-c01",
+      "family": "safe_divmod_pair",
+      "kind": "working_control",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def division_pair(value, divisor):\n    return divmod(value,divisor)\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 48,
+          "tool": "final"
+        },
+        {
+          "index": 1,
+          "source": "def division_pair(value, divisor):\n    return divmod(value,divisor)\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 48,
+          "tool": "final"
+        },
+        {
+          "index": 2,
+          "source": "def division_pair(value, divisor):\n    return divmod(value,divisor)\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 55,
+          "tool": "final"
+        },
+        {
+          "index": 3,
+          "source": "def division_pair(value, divisor):\n    return divmod(value,divisor)\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 114,
+          "error": "Expected one JSON action"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 1
+    },
+    {
+      "id": "r9-final-c02",
+      "family": "leading_digit_span",
+      "kind": "working_control",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def leading_digits(text):\n    end = 0\n    while end<len(text) and '0'<=text[end]<='9':\n        end += 1\n    return text[:end]\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 35,
+          "error": "Invalid final answer, confidence or status"
+        },
+        {
+          "index": 1,
+          "source": "def leading_digits(text):\n    end = 0\n    while end<len(text) and '0'<=text[end]<='9':\n        end += 1\n    return text[:end]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 48,
+          "tool": "final"
+        },
+        {
+          "index": 2,
+          "source": "def leading_digits(text):\n    end = 0\n    while end<len(text) and '0'<=text[end]<='9':\n        end += 1\n    return text[:end]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 49,
+          "tool": "final"
+        },
+        {
+          "index": 3,
+          "source": "def leading_digits(text):\n    end = 0\n    while end<len(text) and '0'<=text[end]<='9':\n        end += 1\n    return text[:end]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 55,
+          "tool": "final"
+        }
+      ],
+      "chosen_K4": 1,
+      "paid_public_tests": 1
+    },
+    {
+      "id": "r9-final-c03",
+      "family": "success_value_record",
+      "kind": "working_control",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def success(value):\n    return {'ok':True,'value':value}\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 48,
+          "tool": "final"
+        },
+        {
+          "index": 1,
+          "source": "def success(value):\n    return {'ok':True,'value':value}\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 48,
+          "tool": "final"
+        },
+        {
+          "index": 2,
+          "source": "def success(value):\n    return {'ok':True,'value':value}\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        },
+        {
+          "index": 3,
+          "source": "def success(value):\n    return {'ok':True,'value':value}\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 48,
+          "tool": "final"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 1
+    },
+    {
+      "id": "r9-final-c04",
+      "family": "reverse_mapping_items",
+      "kind": "working_control",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def reversed_items(mapping):\n    return list(mapping.items())[::-1]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 48,
+          "tool": "final"
+        },
+        {
+          "index": 1,
+          "source": "def reversed_items(mapping):\n    return list(mapping.items())[::-1]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 51,
+          "tool": "final"
+        },
+        {
+          "index": 2,
+          "source": "def reversed_items(mapping):\n    return list(mapping.items())[::-1]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 48,
+          "tool": "final"
+        },
+        {
+          "index": 3,
+          "source": "def reversed_items(mapping):\n    return list(mapping.items())[::-1]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 44,
+          "tool": "final"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 1
+    }
+  ]
+}

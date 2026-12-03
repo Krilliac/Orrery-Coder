@@ -1,0 +1,17 @@
+{
+  "complete": true,
+  "tasks": 12,
+  "seconds": 42.93699999999808,
+  "model": "D:\\CodexScratch\\orrery-coder-20261201\\runs\\coding-round-04\\sft-new-clean\\best",
+  "protocol_sha256": "51b98bf8571c3a89dc6608294ddb6caafe2565c1fccc238b5b46ddd94fc1f116",
+  "prepared_public_sha256": "9db1815087cd8decaf53ab1e244e07376beb3bda2373202280c223dd580e1f3a",
+  "candidates_sha256": "de387cf7aafb240b3498289baa01c08495252df46be1330136c1cb8119532c0b",
+  "seed": 50291,
+  "sampling_seed": 90291,
+  "max_new_tokens": 160,
+  "samples": 5,
+  "temperature": 0.8,
+  "top_p": 0.95,
+  "torch": "2.14.1+cu130",
+  "peak_allocated_bytes": 2885746688
+}

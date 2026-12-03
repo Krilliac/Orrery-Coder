@@ -1,0 +1,19 @@
+{
+  "dispatch_max_items": 58356,
+  "beacon_stride": "spruce-15645",
+  "planner_safety_cap": true,
+  "switch_threshold": [
+    14,
+    -3,
+    38
+  ],
+  "kernel_min_items": "TRvJ8Xcp",
+  "manifest_rate": {
+    "min": 8,
+    "max": 27
+  },
+  "store_margin": -24.5,
+  "conduit_margin": "manual",
+  "latch_cutoff": 51081,
+  "worker_period": "spruce-44535"
+}

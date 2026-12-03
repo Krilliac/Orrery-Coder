@@ -1,0 +1,87 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "wksp-cfg-27",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "r12-cfg-v1",
+      "tag": "synthetic_project_settings",
+      "facts": [
+        {
+          "id": "conduit_rate",
+          "question": "What is the configured conduit rate?",
+          "pointer": [
+            "conduit_rate"
+          ]
+        },
+        {
+          "id": "meter_threshold",
+          "question": "What is the configured meter threshold?",
+          "pointer": [
+            "meter_threshold"
+          ]
+        },
+        {
+          "id": "store_budget",
+          "question": "What is the configured store budget?",
+          "pointer": [
+            "store_budget"
+          ]
+        },
+        {
+          "id": "monitor_slot_count",
+          "question": "What is the configured monitor slot_count?",
+          "pointer": [
+            "monitor_slot_count"
+          ]
+        },
+        {
+          "id": "watcher_interval",
+          "question": "What is the configured watcher interval?",
+          "pointer": [
+            "watcher_interval"
+          ]
+        },
+        {
+          "id": "conduit_slot_count",
+          "question": "What is the configured conduit slot_count?",
+          "pointer": [
+            "conduit_slot_count"
+          ]
+        },
+        {
+          "id": "epoch_timeout_ms",
+          "question": "What is the configured epoch timeout_ms?",
+          "pointer": [
+            "epoch_timeout_ms"
+          ]
+        },
+        {
+          "id": "circuit_threshold",
+          "question": "What is the configured circuit threshold?",
+          "pointer": [
+            "circuit_threshold"
+          ]
+        },
+        {
+          "id": "mirror_budget",
+          "question": "What is the configured mirror budget?",
+          "pointer": [
+            "mirror_budget"
+          ]
+        },
+        {
+          "id": "router_budget",
+          "question": "What is the configured router budget?",
+          "pointer": [
+            "router_budget"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

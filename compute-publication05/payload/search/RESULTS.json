@@ -1,0 +1,92 @@
+{
+  "tasks": 24,
+  "families": 8,
+  "method_hidden_passes": {
+    "greedy": 0,
+    "sample_first": 1,
+    "likelihood_best_of_six": 0,
+    "execution_first_public_pass": 2
+  },
+  "family_passes": {
+    "bounded_count": {
+      "greedy": 0,
+      "sample_first": 1,
+      "likelihood_best_of_six": 0,
+      "execution_first_public_pass": 2,
+      "oracle_any_hidden_pass": 2
+    },
+    "neighbor_drop": {
+      "greedy": 0,
+      "sample_first": 0,
+      "likelihood_best_of_six": 0,
+      "execution_first_public_pass": 0,
+      "oracle_any_hidden_pass": 0
+    },
+    "prefix_exclusive": {
+      "greedy": 0,
+      "sample_first": 0,
+      "likelihood_best_of_six": 0,
+      "execution_first_public_pass": 0,
+      "oracle_any_hidden_pass": 0
+    },
+    "suffix_shift": {
+      "greedy": 0,
+      "sample_first": 0,
+      "likelihood_best_of_six": 0,
+      "execution_first_public_pass": 0,
+      "oracle_any_hidden_pass": 0
+    },
+    "argmin_last": {
+      "greedy": 0,
+      "sample_first": 0,
+      "likelihood_best_of_six": 0,
+      "execution_first_public_pass": 0,
+      "oracle_any_hidden_pass": 0
+    },
+    "alternating_total": {
+      "greedy": 0,
+      "sample_first": 0,
+      "likelihood_best_of_six": 0,
+      "execution_first_public_pass": 0,
+      "oracle_any_hidden_pass": 0
+    },
+    "merge_counts": {
+      "greedy": 0,
+      "sample_first": 0,
+      "likelihood_best_of_six": 0,
+      "execution_first_public_pass": 0,
+      "oracle_any_hidden_pass": 0
+    },
+    "unique_tail": {
+      "greedy": 0,
+      "sample_first": 0,
+      "likelihood_best_of_six": 0,
+      "execution_first_public_pass": 0,
+      "oracle_any_hidden_pass": 0
+    }
+  },
+  "oracle_hidden_passes": 2,
+  "sample_pool_distinct_texts": 52,
+  "selected_actual_changes": {
+    "greedy": 3,
+    "sample_first": 6,
+    "likelihood_best_of_six": 3,
+    "execution_first_public_pass": 7
+  },
+  "unchanged_candidates": 106,
+  "fixed_candidates": 144,
+  "adaptive_candidates": 128,
+  "greedy_generated_tokens": 2142,
+  "fixed_generated_tokens": 12724,
+  "adaptive_generated_tokens": 11227,
+  "generation_seconds": 90.98400000000038,
+  "greedy_seconds": 42.30360980000296,
+  "sample_batch_seconds": 44.88474789999964,
+  "likelihood_rescoring_seconds": 3.7155500999997457,
+  "peak_gpu_allocated_gib": 2.7294740676879883,
+  "public_false_accept_candidates": 3,
+  "selection_sha256": "f13a20b6bf44098e2642088d03417bb786a43b0a322df7b2a789f712978ea349",
+  "protocol_sha256": "3cf03ac0dfee71c41b1652b669d10c624cadc8253dd00e7063eebbaafb5865af",
+  "adaptive_cost_measured_as": "counterfactual serial decoded-token work; no measured adaptive wall-time claim",
+  "scope": "Conditional patch tasks with teacher-provided read/failing-test history. Eight authored algorithms with three naming variants each; variants are correlated. No claim of broad unseen-coding generalization."
+}

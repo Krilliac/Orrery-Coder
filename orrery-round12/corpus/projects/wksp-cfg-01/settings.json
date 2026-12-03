@@ -1,0 +1,19 @@
+{
+  "manifest_rate": 51700,
+  "queue_limit": "spruce-38039",
+  "gauge_horizon": true,
+  "archive_slot_count": [
+    0,
+    40,
+    -2
+  ],
+  "fleet_target": "dteygKT9AYUbqaQ",
+  "dispatch_margin": {
+    "min": 4,
+    "max": 72
+  },
+  "manifest_period": -25.0,
+  "planner_margin": "enabled",
+  "scheduler_min_items": 58663,
+  "probe_interval": "ochre-18201"
+}

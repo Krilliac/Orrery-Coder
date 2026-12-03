@@ -1,0 +1,30 @@
+{
+  "code": {
+    "common.py": "74aa5151047e11be97f197d6c1f02d6a4b370fbdd9e5952b7d8d8678095680f8",
+    "prepare.py": "a34951e48d6fd0ec7d938e15780a7da1814aae0ff995d9e295eecdc6d86d4a17",
+    "trial.py": "c2544ba4dbb8e8699e35269891308899c6dad90cee101cb134513db4413cb6a6"
+  },
+  "data_manifest_sha256": "13c617950003f7de499fb70bba3f9bfa93ff67e3350ce60b575fd65044424b89",
+  "policy_sha256": "c22a3284bc95e0337e3027196cb7e8c72b499a60939c3c6c982b086310dfcfc4",
+  "planned_settings": [
+    {
+      "name": "A",
+      "steps": 512,
+      "lr": 8e-05,
+      "coding_probability": 0.3
+    },
+    {
+      "name": "B",
+      "steps": 1024,
+      "lr": 4e-05,
+      "coding_probability": 0.4
+    }
+  ],
+  "padded_batch_token_cap": 3072,
+  "max_batch_rows": 4,
+  "no_constrained_decoding": true,
+  "host_query_filling": false,
+  "answer_fallback": false,
+  "coding_gate": "No loss in4frozen+8heldout repairs,4workingpreservation/completion, anchor/frozenNLL drift<=.20; final unused for selection.",
+  "time_ceiling": "Original task50min; worker36min inclusive baseline/train/dev/final"
+}

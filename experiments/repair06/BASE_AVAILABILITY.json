@@ -1,0 +1,14 @@
+{
+  "repository": "Krilliac/Orrery-Coder",
+  "private": true,
+  "release_url": "https://github.com/Krilliac/Orrery-Coder/releases/tag/dense-538m-round04-base",
+  "tag": "dense-538m-round04-base",
+  "source_commit": "e0e3f1cd90f5178e36218ce8b9dbe71bc4e8364c",
+  "published_at": "2026-12-02T14:52:56Z",
+  "remote_retrievable_verified": true,
+  "verified_remote_assets": 28,
+  "parts": 17,
+  "restored_weights_sha256": "45a30f84a1ca9146c81aa566f9f41b0435487a283234157b8b8c5ddc51646d84",
+  "bytes": 2152013608,
+  "manifest_sha256": "e377d3a1f77d3f117aada66c95731de9064d7943a86f140d03e79fd8155003aa"
+}

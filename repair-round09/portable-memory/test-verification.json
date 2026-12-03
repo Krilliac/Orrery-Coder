@@ -1,0 +1,11 @@
+{
+  "tests_run": 9,
+  "passed": true,
+  "failures": 0,
+  "errors": 0,
+  "seconds": 19.421000000002095,
+  "portable_source_sha256": "aae5234a40392cb94ecf330aadacb71cddfcef731f6b148ef2d2535a9281a0c6",
+  "offline_probe_source_sha256": "5ae89e22e0bf185a13ac900f26afea87f274bf6afa92acd01a998bcac64402e6",
+  "gpu_or_model_inference": false,
+  "network_requests_in_tests": 0
+}

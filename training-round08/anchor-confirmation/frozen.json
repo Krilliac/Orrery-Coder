@@ -1,0 +1,32 @@
+{
+  "public_sha256": "c361b06de9e89496bdf71a921c7e0c77ad6d3d797fbf491a28a0a1fc8382693d",
+  "id_schedule_sha256": "8f80c291fc6e235dea02c4b0e08993eca98ca5382fdebf5c7a0f58ac6bb36f8b",
+  "adapters": {
+    "start": "21bfc956b3872c50f634a9d43c82f6a592ffe6d58a4c298a4d9cf8d2776dd1ba",
+    "short": "b9ed44aaaf580d317213e2903cee626e607f5f3a7190779839fbfc0703431ac1",
+    "line": "4bf0a6efe9880401d3958306efb839a88c6256c60f65de23f1832dd9d08f9d4a"
+  },
+  "paired_cases": {
+    "train": {
+      "counts": {
+        "paired": 497,
+        "excluded_either_over_budget": 3
+      },
+      "mean_target_tokens": {
+        "short": 47.643863179074444,
+        "line": 80.30382293762575
+      },
+      "ordered_id_sha256": "c2bc2b5588e60bdd03294f15409d1e15fe3f501e1be002cb10af50c5a80d7009"
+    },
+    "dev": {
+      "counts": {
+        "paired": 16
+      },
+      "mean_target_tokens": {
+        "short": 44.125,
+        "line": 75.75
+      },
+      "ordered_id_sha256": "956a5e8efeebd7ddbcb4ee80857c692c441f41b46287c833d3bf06c007d24b15"
+    }
+  }
+}

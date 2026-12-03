@@ -1,0 +1,40 @@
+diff --git a/orrery/modeling_orrery.py b/orrery/modeling_orrery.py
+index bf9aba16..d66d192b 100644
+--- a/orrery/modeling_orrery.py
++++ b/orrery/modeling_orrery.py
+@@ -45,6 +45,26 @@ except Exception:  # pragma: no cover
+     _FLA_FLCE = None
+ 
+ 
++class _DirectMLRMSNorm(torch.autograd.Function):
++    """Analytic FP32 derivative using the normalized activations from the forward pass."""
++
++    @staticmethod
++    def forward(ctx, x, weight, eps):
++        inv = (x.square().mean(dim=-1, keepdim=True) + eps).rsqrt()
++        normalized = x * inv
++        ctx.save_for_backward(normalized, inv, weight)
++        return normalized * weight
++
++    @staticmethod
++    def backward(ctx, grad):
++        normalized, inv, weight = ctx.saved_tensors
++        weighted = grad * weight
++        projection = (weighted * normalized).mean(dim=-1, keepdim=True)
++        dx = torch.addcmul(weighted, normalized, projection, value=-1) * inv
++        dw = (grad * normalized).sum_to_size(weight.shape)
++        return dx, dw, None
++
++
+ class RMSNorm(nn.Module):
+     def __init__(self, dim: int, eps: float = 1e-6):
+         super().__init__()
+@@ -52,6 +72,8 @@ class RMSNorm(nn.Module):
+         self.weight = nn.Parameter(torch.ones(dim))
+ 
+     def forward(self, x: torch.Tensor) -> torch.Tensor:
++        if x.device.type == "privateuseone" and x.dtype == self.weight.dtype == torch.float32 and torch.is_grad_enabled():
++            return _DirectMLRMSNorm.apply(x, self.weight, self.eps)
+         orig_dtype = x.dtype
+         xf = x.float()
+         inv_rms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)

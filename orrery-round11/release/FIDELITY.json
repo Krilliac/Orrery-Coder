@@ -1,0 +1,28 @@
+{
+  "status": "header_source_identity_verified_numeric_parity_not_measured",
+  "gguf_sha256": "7b8085fc3566db15dbd90e708cd8a1c569b714fcee6d78d846a0df55447bb498",
+  "artifact_bytes": 2121659136,
+  "parameters": 1009856512,
+  "source": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round11\\full-training\\step-1536",
+  "selected_receipt_sha256": "1ca336b179c345a09d202cfca53c7fdbe3c4afa65e79b4129c9039b5942bb01b",
+  "selection_sha256": "bbacd3551c5297046402477d2be4f3245ab8847cb7058bbc7799dd72a7240f84",
+  "dense_checkpoint_manifest_sha256": "99c68d2cfd3c44c81dee0ba11000f6e9d95346ee5a8d1e1d94011db9ce4c56e8",
+  "header": {
+    "general.architecture": "qwen3",
+    "qwen3.feed_forward_length": 9216,
+    "qwen3.block_count": 20,
+    "qwen3.embedding_length": 1536,
+    "qwen3.context_length": 2048,
+    "orrery.required_final_logit_softcap": 30.0,
+    "orrery.base_sha256": "45a30f84a1ca9146c81aa566f9f41b0435487a283234157b8b8c5ddc51646d84",
+    "orrery.adapter_sha256": "e0d2c200f26f4cd7f756d98511d2dcb35c262936bf6a672c2e282b6663189a50"
+  },
+  "tensor_count": 223,
+  "native_vs_gguf_logits_measured": false,
+  "greedy_parity_measured": false,
+  "runtime_tokenizer_agreement_measured": false,
+  "scope": "Finalized artifact and selected source/header identities verified; full native-vs-GGUF numerical parity NOT measured this wave.",
+  "reason": "Controller prioritized finalized artifact and isolated real Sonder smoke before the overall ceiling; no second CPU model or RTX confirmation interruption.",
+  "runtime_contract": "Corrected runtime must apply FP32 30*tanh(raw_logits/30) before sampling; F16 weights remain a numerical approximation.",
+  "export_restart_note": "Original healthy partial writer was mistakenly interrupted after a monitoring suffix error; its frozen partial is unused. CPU-only retry finalized this exact artifact. No partial is served."
+}

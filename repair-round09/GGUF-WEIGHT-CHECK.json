@@ -1,0 +1,18 @@
+{
+  "cases": 18,
+  "dense_projections_merged": 80,
+  "base_sha256": "45a30f84a1ca9146c81aa566f9f41b0435487a283234157b8b8c5ddc51646d84",
+  "adapter_sha256": "4bf0a6efe9880401d3958306efb839a88c6256c60f65de23f1832dd9d08f9d4a",
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "merged_vs_wrapped_BF16": {
+    "top1_same": 18,
+    "mean_KL_nats": 7.768091592197379e-08,
+    "maximum_probability_difference": 6.67572021484375e-06
+  },
+  "softcap30_vs_uncapped_after_merge": {
+    "top1_same": 18,
+    "mean_KL_nats": 6.902270858214858e-05,
+    "maximum_probability_difference": 9.21487808227539e-05
+  },
+  "scope": "PyTorch last-prompt-position probes. No GGUF quantization, loader parity or Sonder generation was measured."
+}

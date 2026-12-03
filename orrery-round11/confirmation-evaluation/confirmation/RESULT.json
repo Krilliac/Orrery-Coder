@@ -1,0 +1,39 @@
+{
+  "complete": true,
+  "model_identity": {
+    "checkpoint": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round11\\full-training\\step-1536",
+    "parameters": 1009856512,
+    "device": "cuda",
+    "precision": "FP32, BF16 autocast",
+    "checkpoint_sha256": "d304a05a59c5f9f3c2d7d71782fad4fd2f6aa701643267ee8d00be5c0d10e27a",
+    "sampling": "greedy, free generation, maximum 240 tokens"
+  },
+  "fresh_qa": {
+    "cases": 8,
+    "positive_cases": 6,
+    "grounded_correct": 4,
+    "answer_correct": 6,
+    "model_docs_calls": 8,
+    "researched_abstentions": 2,
+    "absent_cases": 2,
+    "absent_false_answers": 0,
+    "direct_without_lookup": 0,
+    "direct_cases": 0
+  },
+  "fresh_coding": {
+    "repairs": 2,
+    "functional_repairs": 0,
+    "working_cases": 2,
+    "working_preserved": 2,
+    "working_completed": 2
+  },
+  "seconds": 134.96800000000803,
+  "evaluation_freeze_sha256": "aa8692a266c968873236eb1c97bfa1f7d196b67305f8a0f3c81eaf108c1c21c8",
+  "question_receipt_sha256": "20bfdebe28057c9e33bbb14f133af6a4e6035223b774851c1eb1af1ea37b621b",
+  "coding_receipt_sha256": "d57b451cfb7fcd07fc1c2c955ce8d0f467cc261310fb9817f07c1281fff6fb42",
+  "training_performed": false,
+  "strict_schema": true,
+  "host_filled_queries": false,
+  "constrained_generation": false,
+  "harness_answer_fallback": false
+}

@@ -1,0 +1,73 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "wksp-cfg-dev-03",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "r12-cfg-v1",
+      "tag": "synthetic_project_settings",
+      "facts": [
+        {
+          "id": "epoch_budget",
+          "question": "What is the configured epoch budget?",
+          "pointer": [
+            "epoch_budget"
+          ]
+        },
+        {
+          "id": "meter_ceiling",
+          "question": "What is the configured meter ceiling?",
+          "pointer": [
+            "meter_ceiling"
+          ]
+        },
+        {
+          "id": "latch_rate",
+          "question": "What is the configured latch rate?",
+          "pointer": [
+            "latch_rate"
+          ]
+        },
+        {
+          "id": "proxy_rate",
+          "question": "What is the configured proxy rate?",
+          "pointer": [
+            "proxy_rate"
+          ]
+        },
+        {
+          "id": "spool_min_items",
+          "question": "What is the configured spool min_items?",
+          "pointer": [
+            "spool_min_items"
+          ]
+        },
+        {
+          "id": "proxy_delay",
+          "question": "What is the configured proxy delay?",
+          "pointer": [
+            "proxy_delay"
+          ]
+        },
+        {
+          "id": "filter_quota",
+          "question": "What is the configured filter quota?",
+          "pointer": [
+            "filter_quota"
+          ]
+        },
+        {
+          "id": "scheduler_delay",
+          "question": "What is the configured scheduler delay?",
+          "pointer": [
+            "scheduler_delay"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

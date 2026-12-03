@@ -1,0 +1,8 @@
+{
+  "heartbeat_deadline": 19,
+  "checkpoint_threshold": 2500,
+  "socket_backlog": 96,
+  "handshake_timeout": "14s",
+  "circuit_cooldown": "cobalt-cd-",
+  "shutdown_grace": true
+}

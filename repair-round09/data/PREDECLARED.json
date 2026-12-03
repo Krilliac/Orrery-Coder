@@ -1,0 +1,11 @@
+{
+  "version": "round09-structural-repairs-v1",
+  "seed": "round09-source-family-reservation-20261202-v1",
+  "sources": "Already-approved screened pure-Python provider train/dev lineages; preserve original source split. Bootstrap reuse is allowed in TRAIN only and explicitly flagged.",
+  "identity": "Bound-name/constant-erased AST of canonical compacted reference module; source row identity retained. Exclude prior reserved R08 dev40 and anchor28 identities/families everywhere, and all R08 train500 from new DEV and source HOLDOUT.",
+  "static_scope": "Closed pure-computation standard-library imports, no class/async/IO/dynamic execution, <=2800 source characters and <=500 AST nodes. Inherit prior domain screen and exclude all announced R08/R09 evaluation domains.",
+  "holdout": "Before source execution/scoring, sort static-eligible original-provider-DEV identities by SHA256(seed+identity), keep first28 distinct normalized reference families. First24 are repairs, final4 correct controls. No replacement identities based on model success, proposal coverage, anchors or test outcome. All remaining eligible DEV identities are selection-dev candidates.",
+  "fault_mix": "Prioritize missing wrapper/call/term, dropped assignment/guard/return, misplaced return or guard, variable/argument/slice/loop errors, with operator mutations retained. Faults must be syntactically valid and fail an actual public source-provider assertion. Reference must pass all supplied assertions.",
+  "patch": "Canonical LF and terminal newline. 1-based target_line is first changed original source line/boundary; take complete lines and put raw replacement. EOF insertion uses N+1/take0; deletion may use empty put. Exact byte equality required. Controls keep=True,target_lines=[], identity splice line1/take0/put empty; no faulty-line label for controls.",
+  "audit": "All admitted reference/bug/patch labels checked WASI; no native execution of provider programs. Public histories contain only genuine visible check evidence, private extra checks/references never enter holdout inputs. No GPU or external transfer. One source-derived24+4 holdout plus independently authored evaluation families; no semantic-novelty claim."
+}

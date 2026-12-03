@@ -1,0 +1,18 @@
+{
+  "actual_sonder_request_builder_used": true,
+  "actual_gateway_generate_used": true,
+  "provenance_binding_validated": true,
+  "mode": "OFFLINE_TRANSPORT_STUB_ONLY",
+  "network_requests": 0,
+  "models_loaded": 0,
+  "gguf_inference_performed": false,
+  "caller_messages_preserved": true,
+  "source_evidence_in_post_payload": true,
+  "scope": "demo-alpha",
+  "evidence_bytes": 801,
+  "context_packet_digest": "e8c12f637fc3ca183ac04aec00e5fd46d0a00aba043df75bea500d7ba306f2fd",
+  "post_url": "http://127.0.0.1:11437/v1/chat/completions",
+  "gateway_source_sha256": "a18ad7b46a59683783f96ebc9606c6eb4c2aeeacec01fe923fa91b9d9269f287",
+  "request_builder_source_sha256": "dd899105766225826d7803a3df54bbafeb10d10f9c6c7744c79bdcf555197f9b",
+  "model_request_source_sha256": "88920b3512dce7f4522e36894765142ff8b8ff4be20f78441896e0157c775f87"
+}

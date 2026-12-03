@@ -1,0 +1,59 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "r11-dev-01",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "round11-v1",
+      "tag": "synthetic_benign_settings",
+      "facts": [
+        {
+          "id": "vector_span",
+          "question": "What is the configured vector span?",
+          "pointer": [
+            "vector_span"
+          ]
+        },
+        {
+          "id": "ribbon_width",
+          "question": "What is the configured ribbon width?",
+          "pointer": [
+            "ribbon_width"
+          ]
+        },
+        {
+          "id": "matrix_order",
+          "question": "What is the configured matrix order?",
+          "pointer": [
+            "matrix_order"
+          ]
+        },
+        {
+          "id": "buffer_marker",
+          "question": "What is the configured buffer marker?",
+          "pointer": [
+            "buffer_marker"
+          ]
+        },
+        {
+          "id": "page_policy",
+          "question": "What is the configured page policy?",
+          "pointer": [
+            "page_policy"
+          ]
+        },
+        {
+          "id": "cluster_step",
+          "question": "What is the configured cluster step?",
+          "pointer": [
+            "cluster_step"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

@@ -1,0 +1,155 @@
+{
+  "schema": "orrery.local-serving.lifecycle.v1",
+  "created_utc": "2026-12-02T23:59:53.551363+00:00",
+  "actual_si": true,
+  "cpu_only": true,
+  "production_changed": false,
+  "external_transfers": false,
+  "active_lane_owned_servers": 0,
+  "B": {
+    "model_sha256": "c23eb8ad2e3cecb10c82104c46c8d7d0032276b2f973337a969f7676455e1e71",
+    "alias": "orrery-r10-b",
+    "run_dir": "orrery-round10/sonder/softcap-b/run-20261202T235348Z-25c4b561",
+    "status": "stopped",
+    "stop_reason": "owner_stop",
+    "owned_pids_checked": [
+      3444,
+      39736
+    ],
+    "owned_pids_remaining": [],
+    "endpoint_checks": {
+      "si": {
+        "responding": false,
+        "port": 18447,
+        "port_available": true
+      },
+      "upstream": {
+        "responding": false,
+        "port": 18448,
+        "port_available": true
+      }
+    },
+    "default_chat_capture": false,
+    "output_capture_file_exists": false
+  },
+  "behavioral_outcomes": {
+    "scored_by": "parent client lane; not independently rescored here",
+    "strict_synthetic_model_directed": {
+      "passed": 3,
+      "total": 3
+    },
+    "assisted": {
+      "passed": 0,
+      "total": 3
+    },
+    "real_project_compatibility": "malformed action retained as failure",
+    "promotion_claim": false
+  },
+  "artifacts": [
+    {
+      "path": "orrery-round10/sonder/corrected_supervisor.py",
+      "sha256": "24175cc2c6773821d276003f468aae036a660e3755a7702e3e3b4fb0929f164a",
+      "bytes": 141
+    },
+    {
+      "path": "orrery-round10/sonder/service_control.py",
+      "sha256": "fd3e3c422a8a4431c6cf813d522c3195fbf248f618f4a3667fa4d7631601ed32",
+      "bytes": 8383
+    },
+    {
+      "path": "orrery-round10/sonder/softcap_server.py",
+      "sha256": "4bf7d4da4e94824aa7748ee103c37142459a755da6d1d0720653b684078ff4d0",
+      "bytes": 10254
+    },
+    {
+      "path": "orrery-round10/sonder/README.md",
+      "sha256": "3c40b9f23dbbe7096f5f87f4bb0a3c70b3d8ed6cbf1a47eabda04653082ef13f",
+      "bytes": 7656
+    },
+    {
+      "path": "orrery-round10/sonder/GENERATION_PROOF.json",
+      "sha256": "53c087593a11a667bd5734b832391f2079bc8ab046cc6269dfa96aa86388c5ac",
+      "bytes": 2902
+    },
+    {
+      "path": "orrery-round10/sonder/FALLBACK_24_29.json",
+      "sha256": "22b1739bf11ebc3616d65216d2a98398f0af3943b496f17205f164651d3b45ec",
+      "bytes": 4650
+    },
+    {
+      "path": "orrery-round10/sonder/corrected-evaluation-sse/GENERATION_PROOF.json",
+      "sha256": "cdb4c72744a93554d84fdb9cc1f528d934c6efa6af6915647ab82efc46761a94",
+      "bytes": 4700
+    },
+    {
+      "path": "orrery-round10/sonder/cleanup.json",
+      "sha256": "8f0f35bd1afe7ef90b7359b8eb4c812e02f1d3d72d64131f2692d157716bbeb7",
+      "bytes": 369
+    },
+    {
+      "path": "orrery-round10/sonder/corrected/cleanup.json",
+      "sha256": "35c206b912baeab8c9a2c7ea6971664f82f6273ff5e811bc926533659471cc3a",
+      "bytes": 308
+    },
+    {
+      "path": "orrery-round10/sonder/softcap-r08/run-20261202T234612Z-92d1b665/cleanup.json",
+      "sha256": "b8a1dc37fc6441241a2b42606bf238a3971bb156ee04391a3ea5861529777d59",
+      "bytes": 307
+    },
+    {
+      "path": "orrery-round10/sonder/softcap-r08/run-20261202T235022Z-f0f7371a/cleanup.json",
+      "sha256": "96b777d8bef7639bec4d683e9fa469176b647ccc3bc0629b3af64e9531ab59d2",
+      "bytes": 308
+    },
+    {
+      "path": "orrery-round10/sonder/softcap-b/current.json",
+      "sha256": "7869c24c2bb4c31e797fcc8b439cb172a5f90800fde428cfca10625c9d240fab",
+      "bytes": 203
+    },
+    {
+      "path": "orrery-round10/sonder/softcap-b/run-20261202T235348Z-25c4b561/state.json",
+      "sha256": "19cb63bf0cbc49ba981cc208ad2eedb9776a56cf36c71b5638540c2f6431c45e",
+      "bytes": 20599
+    },
+    {
+      "path": "orrery-round10/sonder/softcap-b/run-20261202T235348Z-25c4b561/cleanup.json",
+      "sha256": "52f50770f34b3745fc7d988045f864ded17823565a16dc6ddeba413fc7aeb020",
+      "bytes": 307
+    },
+    {
+      "path": "orrery-round10/sonder/softcap-b/run-20261202T235348Z-25c4b561/upstream-contract.json",
+      "sha256": "94105ad9b4f1427846ce9e0b795638e309a67c07abe34ca94a126129d1ff89e0",
+      "bytes": 1054
+    },
+    {
+      "path": "orrery-round10/export/llama_cpu.py",
+      "sha256": "845c78a3ebe3453a040595d226c7003b08495f7629d2289234b71acde6087337",
+      "bytes": 10312
+    },
+    {
+      "path": "orrery-round10/export/llama-release.h",
+      "sha256": "7c68c52f676651b8590d9af3436b88d1de644d2d10f92a60bcda79af4a17a2a8",
+      "bytes": 92188
+    },
+    {
+      "path": "orrery-round10/export/fidelity-receipt.json",
+      "sha256": "e853abd38f0f74ce0d5ab446865be914183cddccb4b1df8d1ada7c0c58df87d9",
+      "bytes": 5964
+    },
+    {
+      "path": "orrery-round10/export/chat-parity-receipt.json",
+      "sha256": "c33f5f291a5314a043b7a960022fa79d3793d759fba9f3311d2342f4fbc426e1",
+      "bytes": 53164
+    },
+    {
+      "path": "orrery-round10/export/b-fidelity-receipt.json",
+      "sha256": "6629201f41c6240fe98a1ef68bd6f57e9f3a3524bff8f0f3d6a55f22e8585c3b",
+      "bytes": 2649
+    },
+    {
+      "path": "orrery-round10/export/orrery-538m-r10-b-f16.export.json",
+      "sha256": "3ab5e0df9ae9ea208fc0cd56bde064b1ae624c1afb4c9561c0d9d6571544bee9",
+      "bytes": 1971
+    }
+  ]
+}

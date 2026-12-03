@@ -1,0 +1,11 @@
+{
+  "native_selected": "start",
+  "native_lock": "2ff505b63bf4168b977577d0e6c44f0cf0d8b3318046331d01bbb471b0442396",
+  "adapter_sha256": {
+    "start": "21bfc956b3872c50f634a9d43c82f6a592ffe6d58a4c298a4d9cf8d2776dd1ba"
+  },
+  "xt_head_sha256": "4bbad5eb3f68c1fceccbff969288a8b7040c5cfcd4e6c09790f8b96b17e8d6bc",
+  "lexical_weights_sha256": "0677fb8b46724997444be91c0639b9e375ce4a72289ca095f1d8ebd0eb48315b",
+  "in_domain_split_sha256": "576d71cf18b3d08643e99a3b1328151a19735ad81ee95dfc596edd2f235e3e11",
+  "train_groups_sha256": "ae4e3dcd56ff18efc7c4c0c950c85f017030f481a197cddf43cfe00cadcb6c0b"
+}

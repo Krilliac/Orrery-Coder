@@ -1,0 +1,85 @@
+{
+  "CPU_only": true,
+  "model_loaded": false,
+  "result_sha256": "e50ef6729b71d71757446e356f667899a869f25c197e41608a74e436567f89f8",
+  "episode_replay": {
+    "A-dev-episodes.json": {
+      "cases": 20,
+      "grounded_correct": 12,
+      "actual_model_docs_calls": 16,
+      "answer_correct": 18,
+      "researched_abstentions": 4,
+      "absent_false_answers": 0,
+      "direct_without_lookup": 2
+    },
+    "B-dev-episodes.json": {
+      "cases": 20,
+      "grounded_correct": 14,
+      "actual_model_docs_calls": 18,
+      "answer_correct": 20,
+      "researched_abstentions": 4,
+      "absent_false_answers": 0,
+      "direct_without_lookup": 2
+    },
+    "baseline-dev-episodes.json": {
+      "cases": 20,
+      "grounded_correct": 0,
+      "actual_model_docs_calls": 0,
+      "answer_correct": 0,
+      "researched_abstentions": 0,
+      "absent_false_answers": 0,
+      "direct_without_lookup": 0
+    },
+    "baseline-final-episodes.json": {
+      "cases": 20,
+      "grounded_correct": 0,
+      "actual_model_docs_calls": 0,
+      "answer_correct": 0,
+      "researched_abstentions": 0,
+      "absent_false_answers": 0,
+      "direct_without_lookup": 0
+    },
+    "specialist-final-episodes.json": {
+      "cases": 20,
+      "grounded_correct": 7,
+      "actual_model_docs_calls": 18,
+      "answer_correct": 13,
+      "researched_abstentions": 4,
+      "absent_false_answers": 0,
+      "direct_without_lookup": 2
+    }
+  },
+  "coding_executable_replay": {
+    "A-coding.json": {
+      "frozen_functional": 2,
+      "heldout_functional": 0,
+      "working_preserved": 4,
+      "NLL": "Artifact-bound GPU measurement; not recomputed by this CPU audit."
+    },
+    "B-coding.json": {
+      "frozen_functional": 2,
+      "heldout_functional": 0,
+      "working_preserved": 4,
+      "NLL": "Artifact-bound GPU measurement; not recomputed by this CPU audit."
+    },
+    "baseline-coding.json": {
+      "frozen_functional": 3,
+      "heldout_functional": 0,
+      "working_preserved": 4,
+      "NLL": "Artifact-bound GPU measurement; not recomputed by this CPU audit."
+    }
+  },
+  "artifacts": {
+    "A-dev-episodes.json": "214e83b8581cc560cce867a71ce93c11c3f9a3812f65080379fc52607e7388d9",
+    "B-dev-episodes.json": "24e1f838a4cd60150a93bab0c378f6e983f3d19cf0d95be5709c166b686c1b15",
+    "baseline-dev-episodes.json": "ed13f614a0ba6ec9cce7d03781afd164ff1f3108b09cc34c100e386db743074c",
+    "baseline-final-episodes.json": "3bf20295ff220ff45f274fb20bb51498d1b0edd6c9e6c7d8c5d9854a29521dd7",
+    "specialist-final-episodes.json": "0c01c5a54374bbe1390c90fb992b56314a5826f266848a11c0a402ee41a6fd03",
+    "A-coding.json": "4cd44948e6dddf8d991ae18032b7d1c18753c3a16dc234573fdd6a60cbbe5a89",
+    "B-coding.json": "ac961b2d2b497774092a3d8e46929b46f3d7e163ddc79ba8ebafe35cd1d691d3",
+    "baseline-coding.json": "3ba116cc678fd3cfc9d1e64621d0048b65b1773f025488edf737fafd9b3f7f2d"
+  },
+  "sources_current": true,
+  "final_selection_sha256": "73717bd030790c5299ad9a0b5ca417f78ddc63e0782df042efeed118a8b52586",
+  "claims": "Actual recorded raw JSON independently reparsed and current docs receipts re-looked-up; actual coding edits re-applied and executed in pinned WASI. Model logits/NLL are not recomputed."
+}

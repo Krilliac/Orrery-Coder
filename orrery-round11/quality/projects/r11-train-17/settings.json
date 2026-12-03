@@ -1,0 +1,25 @@
+{
+  "vector_symbol": "rtkuQrArEpKhS",
+  "panel_limit": {
+    "left": 22,
+    "right": 0
+  },
+  "page_limit": -13.0,
+  "frame_ceiling": "no",
+  "glyph_limit": 4615,
+  "record_order": "opal-71397",
+  "page_mode": true,
+  "fragment_seed": [
+    36,
+    36,
+    -12,
+    33
+  ],
+  "stream_count": "CrvVVNcydj",
+  "signal_step": {
+    "left": 17,
+    "right": 12
+  },
+  "cell_limit": 96.75,
+  "payload_stride": "disabled"
+}

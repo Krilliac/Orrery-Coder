@@ -1,0 +1,16 @@
+{
+  "recipe": "build.py followed by finalize.py and frozen screen.py --in-place",
+  "generation_arguments": {
+    "tag": "v2",
+    "prior": "v1",
+    "train_functions_target": 1000,
+    "dev_functions_target": 60,
+    "generation_ceiling_minutes": 12,
+    "maximum_compacted_code_characters": 1100,
+    "safe_imports": true
+  },
+  "allowed_import_modules": ["math", "collections", "itertools", "functools", "heapq", "statistics", "string", "decimal", "fractions"],
+  "context_policy": "Keep complete natural problem statements and complete tool targets. Remove an entire function family if any row exceeds 2048 tokens.",
+  "prior_policy": "Exclude all v1 source IDs and normalized-AST families, including rows later excluded by its safe view.",
+  "domain_policy": "Apply the same frozen SOURCE_SCREEN.json used by broad-screened and v1-safe. No further conceptual screening beyond this consolidated version."
+}

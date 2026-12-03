@@ -1,0 +1,101 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "r11-train-04",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "round11-v1",
+      "tag": "synthetic_benign_settings",
+      "facts": [
+        {
+          "id": "stripe_symbol",
+          "question": "What is the configured stripe symbol?",
+          "pointer": [
+            "stripe_symbol"
+          ]
+        },
+        {
+          "id": "signal_order",
+          "question": "What is the configured signal order?",
+          "pointer": [
+            "signal_order"
+          ]
+        },
+        {
+          "id": "vector_count",
+          "question": "What is the configured vector count?",
+          "pointer": [
+            "vector_count"
+          ]
+        },
+        {
+          "id": "branch_limit",
+          "question": "What is the configured branch limit?",
+          "pointer": [
+            "branch_limit"
+          ]
+        },
+        {
+          "id": "ribbon_label",
+          "question": "What is the configured ribbon label?",
+          "pointer": [
+            "ribbon_label"
+          ]
+        },
+        {
+          "id": "module_offset",
+          "question": "What is the configured module offset?",
+          "pointer": [
+            "module_offset"
+          ]
+        },
+        {
+          "id": "render_flag",
+          "question": "What is the configured render flag?",
+          "pointer": [
+            "render_flag"
+          ]
+        },
+        {
+          "id": "segment_ceiling",
+          "question": "What is the configured segment ceiling?",
+          "pointer": [
+            "segment_ceiling"
+          ]
+        },
+        {
+          "id": "cluster_ceiling",
+          "question": "What is the configured cluster ceiling?",
+          "pointer": [
+            "cluster_ceiling"
+          ]
+        },
+        {
+          "id": "cluster_label",
+          "question": "What is the configured cluster label?",
+          "pointer": [
+            "cluster_label"
+          ]
+        },
+        {
+          "id": "page_limit",
+          "question": "What is the configured page limit?",
+          "pointer": [
+            "page_limit"
+          ]
+        },
+        {
+          "id": "batch_symbol",
+          "question": "What is the configured batch symbol?",
+          "pointer": [
+            "batch_symbol"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

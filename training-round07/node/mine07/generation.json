@@ -1,0 +1,22 @@
+{
+  "complete": true,
+  "bounded_stop": false,
+  "tasks": 32,
+  "requested_tasks": 32,
+  "input_sha256": "f49159e3d87a098f101538eb861fb5f9d2fdb700c872f9199d3955fd1b7c53d1",
+  "candidate_sha256": "3b3022b66826ae4ebdb07dda5dc99cc5a18a0cb608dc9e98d07450db4c1e43b0",
+  "adapter_sha256": "7c458ea565ee7b20b9434274562d24a343ba701f0f02e5b5778cb89e673ed966",
+  "weights_sha256": "45a30f84a1ca9146c81aa566f9f41b0435487a283234157b8b8c5ddc51646d84",
+  "worker_sha256": "828e7ebcea4b198824ecdbe47caf62893c6623e92c01d1b1d89fb8733ae1e12d",
+  "start_utc": "2026-12-02T16:39:01.567771+00:00",
+  "end_utc": "2026-12-02T16:41:56.091852+00:00",
+  "load_verify_seconds": 8.860000000000582,
+  "generation_seconds": 165.6710000000021,
+  "worker_seconds": 174.53100000000268,
+  "tokens": 9805,
+  "master_dtype": "float32",
+  "autocast_dtype": "bfloat16",
+  "attention_blocks": 20,
+  "peak_allocated_bytes": 4078669824,
+  "split": "train"
+}

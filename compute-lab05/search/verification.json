@@ -1,0 +1,175 @@
+{
+  "tasks": 24,
+  "proof": [
+    {
+      "id": "bounded_count-0",
+      "bad_public_failed": true,
+      "reference_all_passed": true,
+      "public_overfit_failed_hidden": true,
+      "messages_sha256": "b2b2daabae560809c5e29bdf9f8cce2393fc843ecfeb2cf65886ea6e9ca9f81d"
+    },
+    {
+      "id": "bounded_count-1",
+      "bad_public_failed": true,
+      "reference_all_passed": true,
+      "public_overfit_failed_hidden": true,
+      "messages_sha256": "735ffea634cd151e35b2766054d27b0b888da1042cc4dc05ad39cf0cc1b91850"
+    },
+    {
+      "id": "bounded_count-2",
+      "bad_public_failed": true,
+      "reference_all_passed": true,
+      "public_overfit_failed_hidden": true,
+      "messages_sha256": "9386d7ba3a3280237eb995f5dff25db97741309b01e8e1410d76ef8408e519d4"
+    },
+    {
+      "id": "neighbor_drop-0",
+      "bad_public_failed": true,
+      "reference_all_passed": true,
+      "public_overfit_failed_hidden": true,
+      "messages_sha256": "95ed1ceb8e6121012a46e151dc6b30b64a5d2c1166809828ce122c9ee086ea3c"
+    },
+    {
+      "id": "neighbor_drop-1",
+      "bad_public_failed": true,
+      "reference_all_passed": true,
+      "public_overfit_failed_hidden": true,
+      "messages_sha256": "1dc77ba69eac93185b75126fa88686db2af74bd79835a1587bcbce9e13e5b0cc"
+    },
+    {
+      "id": "neighbor_drop-2",
+      "bad_public_failed": true,
+      "reference_all_passed": true,
+      "public_overfit_failed_hidden": true,
+      "messages_sha256": "7385d5734aa5c6e1c12665e712a68eaef59c90f9f44552b5a38ea5f8773bcbdf"
+    },
+    {
+      "id": "prefix_exclusive-0",
+      "bad_public_failed": true,
+      "reference_all_passed": true,
+      "public_overfit_failed_hidden": true,
+      "messages_sha256": "1e61a4142e8a16a2e7f9c259e3577f2e0bd609ac41bc0f8c223c410c496120a3"
+    },
+    {
+      "id": "prefix_exclusive-1",
+      "bad_public_failed": true,
+      "reference_all_passed": true,
+      "public_overfit_failed_hidden": true,
+      "messages_sha256": "e45f57c1af6ea3f2a53d29b9bdf5eb4e7dd3bac893a3826b12825364cc88cb54"
+    },
+    {
+      "id": "prefix_exclusive-2",
+      "bad_public_failed": true,
+      "reference_all_passed": true,
+      "public_overfit_failed_hidden": true,
+      "messages_sha256": "21057f4b57fbfd15640957c8b238115beecf19f8ed31e6bdd009d6da28423cd8"
+    },
+    {
+      "id": "suffix_shift-0",
+      "bad_public_failed": true,
+      "reference_all_passed": true,
+      "public_overfit_failed_hidden": true,
+      "messages_sha256": "d4937d2c5b0068d374ccd2f641bb83da125b5a4f1a7e7fca0f50a2d525ee65c0"
+    },
+    {
+      "id": "suffix_shift-1",
+      "bad_public_failed": true,
+      "reference_all_passed": true,
+      "public_overfit_failed_hidden": true,
+      "messages_sha256": "3da84e6c03a1b544a137bdc8a3be628d0b903243f272164d6799dfa326942c1b"
+    },
+    {
+      "id": "suffix_shift-2",
+      "bad_public_failed": true,
+      "reference_all_passed": true,
+      "public_overfit_failed_hidden": true,
+      "messages_sha256": "c0179108510c1ebb53e2788557c0ff582448cb865509097287ace95f0e7f5025"
+    },
+    {
+      "id": "argmin_last-0",
+      "bad_public_failed": true,
+      "reference_all_passed": true,
+      "public_overfit_failed_hidden": true,
+      "messages_sha256": "20d3975a6ebb389960547a54ae7f0e9f33df9cf974b5cbbaef68ea15bca8efe3"
+    },
+    {
+      "id": "argmin_last-1",
+      "bad_public_failed": true,
+      "reference_all_passed": true,
+      "public_overfit_failed_hidden": true,
+      "messages_sha256": "f732c9ee9abaad3e6aab3bd9b231bcfc1b1cd18dc16aa0326de7881f54ec0ad6"
+    },
+    {
+      "id": "argmin_last-2",
+      "bad_public_failed": true,
+      "reference_all_passed": true,
+      "public_overfit_failed_hidden": true,
+      "messages_sha256": "1137a329221a71a1d734654a3809bf93ddb786797a559d0b94a100badd72b6f4"
+    },
+    {
+      "id": "alternating_total-0",
+      "bad_public_failed": true,
+      "reference_all_passed": true,
+      "public_overfit_failed_hidden": true,
+      "messages_sha256": "57297128d2246d8c933dfee11315b92eb95c3cbab376a6981a2e8679dc8700d6"
+    },
+    {
+      "id": "alternating_total-1",
+      "bad_public_failed": true,
+      "reference_all_passed": true,
+      "public_overfit_failed_hidden": true,
+      "messages_sha256": "e7d238ab89307b128aeb06d181df8c847f4a3a04071ad61bc5cb001537223b43"
+    },
+    {
+      "id": "alternating_total-2",
+      "bad_public_failed": true,
+      "reference_all_passed": true,
+      "public_overfit_failed_hidden": true,
+      "messages_sha256": "d9576fcc6f8d970f0b6af048bd22c55bef96d91b8e1204ece71923a0ada86ecc"
+    },
+    {
+      "id": "merge_counts-0",
+      "bad_public_failed": true,
+      "reference_all_passed": true,
+      "public_overfit_failed_hidden": true,
+      "messages_sha256": "9cbbfb2b145d2a11bb3d9443e4c405b219a64f134e92c09fd4859c9aa93c1349"
+    },
+    {
+      "id": "merge_counts-1",
+      "bad_public_failed": true,
+      "reference_all_passed": true,
+      "public_overfit_failed_hidden": true,
+      "messages_sha256": "956c34b7fd0c24a1b4639ae4d817bc7b7a99da47ace6abafcad22cb4e68afd73"
+    },
+    {
+      "id": "merge_counts-2",
+      "bad_public_failed": true,
+      "reference_all_passed": true,
+      "public_overfit_failed_hidden": true,
+      "messages_sha256": "766988be57f56d5450045d65c95d15d28e242db4180ed36a1a2cff6b39cb0fde"
+    },
+    {
+      "id": "unique_tail-0",
+      "bad_public_failed": true,
+      "reference_all_passed": true,
+      "public_overfit_failed_hidden": true,
+      "messages_sha256": "38002e64c99f0b45eb4dc98e0ce666db0e05b858539ad542cd24d293579dcc80"
+    },
+    {
+      "id": "unique_tail-1",
+      "bad_public_failed": true,
+      "reference_all_passed": true,
+      "public_overfit_failed_hidden": true,
+      "messages_sha256": "1e40d65cfb3393b5dfcd77d89ede274dfe1168484dcc014f601f7c1be93fb9e2"
+    },
+    {
+      "id": "unique_tail-2",
+      "bad_public_failed": true,
+      "reference_all_passed": true,
+      "public_overfit_failed_hidden": true,
+      "messages_sha256": "874c61e467b7629bb038e0d439b63b61fd8dfb04c6f668406e11b1a739d33131"
+    }
+  ],
+  "public_sha256": "409271346c842190cd0fae0ed5c6b219f972fe7136b1ed84f7190df7d3836656",
+  "private_sha256": "ad2f302947a4b7749dbd84cde1670495b518b91b90d563a9df2465133e71245e"
+}

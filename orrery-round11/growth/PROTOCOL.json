@@ -1,0 +1,26 @@
+{
+  "files": {
+    "growth/train_dense.py": "1424ef4e2cff6bc26c5d53ac4423240e97f7d3a0aadfedb3c579a834777f21c3",
+    "growth/assess.py": "f35d88f110381b881fe0e1f0c76f16e0b15044b7000fe09f9f7791fe3703f55d",
+    "growth/widen.py": "da1207e130b01f61ccbb300423400cbdabaf17fc5007531a700abd78289ad2d5",
+    "growth/prepare_mix.py": "796c12c7595cbe4d69041d9527a0a995b7b9020b32f262aff89f4595296f5ea4",
+    "growth/TRAINING-PLAN.md": "ceb177cbf3ed886d439668b1bf2a2b53491a1d8ac0155ad50785bf4611359384",
+    "growth/verified_preferences.py": "473c5a5c428ebb07ac519472aedfc22c22f81777415fcce5f7a35a29dad37694",
+    "growth/preferences/inputs.json": "6531ee8677ce190fa79aacd6f9c6e2eed71e7031f1d1bca4e0fe9598aa2c4501",
+    "growth/data/manifest.json": "62020b2e87b469af9445df7ec61850573de4ec8a58411f9d916e1e09e9a00b94",
+    "quality/admitted/manifest.json": "4848b542c1ee2cca1d35c12276665d71895a8f49f19a31e248c7c0b29f384723",
+    "node/physical01/root-update.json": "bdd62e25008f612c05332ec7a079aeccef816da90dfca7d7c43f640ee5ef1b0b",
+    "evaluation/FROZEN.json": "607dd05a4becc6be088c67290a66db2ce6b13a77603f45375ff4efa61c91cfee",
+    "evaluation/confirmation/FROZEN.json": "aa8692a266c968873236eb1c97bfa1f7d196b67305f8a0f3c81eaf108c1c21c8"
+  },
+  "absent_optional_files": [],
+  "maximum_steps": 1536,
+  "minutes": 30,
+  "padded_token_cap": 1536,
+  "learning_rate": 0.00035,
+  "weight_precision": "FP32",
+  "mixed_precision": "BF16",
+  "peer": "physical01",
+  "older_quality_parent_fallback": "R10B",
+  "decision": "quality development choice, then grown-checkpoint development selection before scoring finals"
+}

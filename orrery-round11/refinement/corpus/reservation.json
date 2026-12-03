@@ -1,0 +1,16 @@
+{
+  "available": 1106,
+  "reserved_old_families": 1824,
+  "source_sha256": "4895392c454c585397c474f360428a19c44ad0d5ab6c4c0946f22beba6dd75b6",
+  "target": {
+    "train": 240,
+    "dev": 24
+  },
+  "max_minutes": 10,
+  "split": "whole source families by SHA, additional training-source development only",
+  "new_confirmation_family_exclusions": [
+    "interleave_strings_with_tail",
+    "transpose_rectangular_rows"
+  ],
+  "generator_sha256": "0bcaa3b09b114744b7cc84cc16827455148c1e433314e19f0d6df2d940843755"
+}

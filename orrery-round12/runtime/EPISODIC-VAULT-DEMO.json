@@ -1,0 +1,159 @@
+{
+  "status": "passed_cpu_episodic_kv_vault_demo",
+  "model_dir": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round12\\rtx\\selected-1b",
+  "pkm_config": {
+    "subkeys": 256,
+    "num_slots": 65536,
+    "top_k": 8,
+    "pkm_dim": 128,
+    "pkm_device": "cpu",
+    "pkm_layer_idx": 10
+  },
+  "step0_lossless_parity": {
+    "ep1_max_abs_diff": 0.0,
+    "control_max_abs_diff": 0.0,
+    "exact_zero_diff": true
+  },
+  "wasi_verified_episodes": [
+    {
+      "id": "ep_01_chunk_sum",
+      "question": "What does sum(range(1, 10)) return in Python?",
+      "answer": "45",
+      "receipt_sha256": "7590c8a5197a56a418f010e6df0df4ae3c77309ed9466bb9003b1ea7090bbf0a",
+      "wasi_passed": true,
+      "fuel_used": 266789549
+    },
+    {
+      "id": "ep_02_bisect_pos",
+      "question": "What index does bisect.bisect_left([10, 20, 20, 30], 20) return?",
+      "answer": "1",
+      "receipt_sha256": "bc336e43e5c1d19d6f84290c488032db6dfaf02fb9935dc1e6c7c457921b5747",
+      "wasi_passed": true,
+      "fuel_used": 270070125
+    }
+  ],
+  "vault_writes": {
+    "fail_closed_empty_receipt_rejected": true,
+    "write1": {
+      "index": 0,
+      "vault_size": 1,
+      "receipt_sha256": "7590c8a5197a56a418f010e6df0df4ae3c77309ed9466bb9003b1ea7090bbf0a",
+      "pkm_slot_id": 216
+    },
+    "write2": {
+      "index": 1,
+      "vault_size": 2,
+      "receipt_sha256": "bc336e43e5c1d19d6f84290c488032db6dfaf02fb9935dc1e6c7c457921b5747",
+      "pkm_slot_id": 216
+    },
+    "write1_idempotent_repeat": {
+      "index": 0,
+      "vault_size": 2,
+      "receipt_sha256": "7590c8a5197a56a418f010e6df0df4ae3c77309ed9466bb9003b1ea7090bbf0a",
+      "pkm_slot_id": 216
+    },
+    "pkm_slot1_table_delta": 1.1044002771377563,
+    "pkm_slot2_table_delta": 1.1044002771377563,
+    "untouched_slot_id": 0,
+    "untouched_slot_delta": 0.0
+  },
+  "vault_queries": {
+    "query1_top": [
+      {
+        "receipt_sha256": "7590c8a5197a56a418f010e6df0df4ae3c77309ed9466bb9003b1ea7090bbf0a",
+        "similarity": 0.9999998807907104,
+        "meta": {
+          "id": "ep_01_chunk_sum",
+          "answer": "45",
+          "fuel_used": 266789549
+        }
+      },
+      {
+        "receipt_sha256": "bc336e43e5c1d19d6f84290c488032db6dfaf02fb9935dc1e6c7c457921b5747",
+        "similarity": 0.9687436819076538,
+        "meta": {
+          "id": "ep_02_bisect_pos",
+          "answer": "1",
+          "fuel_used": 270070125
+        }
+      }
+    ],
+    "query2_top": [
+      {
+        "receipt_sha256": "bc336e43e5c1d19d6f84290c488032db6dfaf02fb9935dc1e6c7c457921b5747",
+        "similarity": 1.0,
+        "meta": {
+          "id": "ep_02_bisect_pos",
+          "answer": "1",
+          "fuel_used": 270070125
+        }
+      },
+      {
+        "receipt_sha256": "7590c8a5197a56a418f010e6df0df4ae3c77309ed9466bb9003b1ea7090bbf0a",
+        "similarity": 0.9687436819076538,
+        "meta": {
+          "id": "ep_01_chunk_sum",
+          "answer": "45",
+          "fuel_used": 266789549
+        }
+      }
+    ],
+    "key_cosine_ep1_vs_control": 0.09687403589487076,
+    "key_cosine_ep1_vs_ep2": 0.968743622303009
+  },
+  "live_forward_effects": {
+    "gradient_updates_performed": false,
+    "ep1_max_logit_shift": 0.16571277379989624,
+    "ep1_before": {
+      "top1_token_id": 2424,
+      "top1_text": "Al",
+      "target_token_id": 4436,
+      "target_text": "45",
+      "target_prob": 5.398530265665613e-05,
+      "target_logit": -0.6648367643356323,
+      "target_is_top1": false
+    },
+    "ep1_after": {
+      "top1_token_id": 2424,
+      "top1_text": "Al",
+      "target_token_id": 4436,
+      "target_text": "45",
+      "target_prob": 6.194229354150593e-05,
+      "target_logit": -0.4991239905357361,
+      "target_is_top1": false
+    },
+    "ep2_max_logit_shift": 0.1484847068786621,
+    "ep2_before": {
+      "top1_token_id": 2424,
+      "top1_text": "Al",
+      "target_token_id": 80,
+      "target_text": "1",
+      "target_prob": 0.006225230172276497,
+      "target_logit": 4.375360012054443,
+      "target_is_top1": false
+    },
+    "ep2_after": {
+      "top1_token_id": 2424,
+      "top1_text": "Al",
+      "target_token_id": 80,
+      "target_text": "1",
+      "target_prob": 0.007115047425031662,
+      "target_logit": 4.5238447189331055,
+      "target_is_top1": false
+    },
+    "control_max_logit_shift": 0.0,
+    "control_uncontaminated": true
+  },
+  "persistence_roundtrip": {
+    "episodic_vault_pt_saved": true,
+    "episodic_vault_pt_bytes": 27363,
+    "reloaded_pkm_device": "cpu",
+    "reloaded_vault_len": 2,
+    "vault_tensors_bit_exact": true,
+    "reload_ep1_max_abs_diff": 1.1920928955078125e-05,
+    "reload_control_max_abs_diff": 1.2874603271484375e-05,
+    "reload_allclose_1e5": false,
+    "exact_persistence": false
+  },
+  "seconds": 240.62
+}

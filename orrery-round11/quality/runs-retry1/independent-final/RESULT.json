@@ -1,0 +1,36 @@
+{
+  "complete": true,
+  "model_identity": {
+    "adapter_sha256": "e0d2c200f26f4cd7f756d98511d2dcb35c262936bf6a672c2e282b6663189a50",
+    "base_sha256": "45a30f84a1ca9146c81aa566f9f41b0435487a283234157b8b8c5ddc51646d84",
+    "selection_sha256": "5b95d1870cb78d2073c60de7d7cf4443b1ee640ff01966c93c037434e06fd8a8"
+  },
+  "fresh_qa": {
+    "cases": 20,
+    "positive_cases": 14,
+    "grounded_correct": 12,
+    "answer_correct": 16,
+    "model_docs_calls": 19,
+    "researched_abstentions": 4,
+    "absent_cases": 4,
+    "absent_false_answers": 0,
+    "direct_without_lookup": 0,
+    "direct_cases": 2
+  },
+  "fresh_coding": {
+    "repairs": 4,
+    "functional_repairs": 0,
+    "working_cases": 4,
+    "working_preserved": 4,
+    "working_completed": 4
+  },
+  "seconds": 53.25,
+  "evaluation_freeze_sha256": "607dd05a4becc6be088c67290a66db2ce6b13a77603f45375ff4efa61c91cfee",
+  "question_receipt_sha256": "aa695b6e3bb1d9a9447513b0ccedbaafe6d396d190f4650a46ded9ee32483a8c",
+  "coding_receipt_sha256": "5e0ef2be64df667bb17fae68e4b69b51be078723b4534ed8a6b233f55dd14336",
+  "training_performed": false,
+  "strict_schema": true,
+  "host_filled_queries": false,
+  "constrained_generation": false,
+  "harness_answer_fallback": false
+}

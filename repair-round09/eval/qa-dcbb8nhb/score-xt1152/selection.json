@@ -1,0 +1,875 @@
+{
+  "complete": true,
+  "split": "dev",
+  "label": "xt1152",
+  "benchmark_label": "hand-authored",
+  "hidden_tests_read": false,
+  "public_path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\repair-round09\\eval\\qa-dcbb8nhb\\dev\\prepared-public.json",
+  "public_sha256": "75768e08b3e2b66a8dcac6a3ec7a26501023329556f144bc1b0b86aedd236a08",
+  "expected_private_sha256": "0b426f6c73b644d5807225a643dcd510dc3008bc6f80883b996eedc1b8f31e89",
+  "input_path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\repair-round09\\eval\\qa-dcbb8nhb\\dev-xt1152.jsonl",
+  "input_sha256": "559270c0acc1fb5146cf1b1191bcc9b694704a5f7056e3e33083c648ab0ac77f",
+  "selector_sha256": "50f0576e4693fafb75cd9f9596330056fa4e143b44fd7c7c1caf1f18345cd64c",
+  "protocol_sha256": "a04eae1426fa40ff3f7d5a06ee91c5835ab29f9c87dedfb287a239e9a15ae3af",
+  "seconds": 1.0160000000032596,
+  "paid_public_tests": 25,
+  "results": [
+    {
+      "id": "r9-dev-r01",
+      "family": "csv_row_render",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def csv_row(cells):\n    out = []\n    for cell in cells:\n        if any(c in cell for c in (',',chr(34),chr(10))):\n            out.append(chr(34)+cell+chr(34))\n        else:\n            out.append(cell)\n    return ','.join(out)\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 1,
+          "source": "def csv_row(cells):\n    out = []\n    for cell in cells:\n        if any(c in cell for c in (',',chr(34),chr(10))):\n            out.append(chr(34)+cell.replace(chr(34),chr(34)*2)+chr(34))\n        else:\n            out.append(cell)\n    return ','.join(out)\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 1,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/csv_row_render.py",
+                "before_sha256": "26c19fa1cf1105d515b41d37a6466214972d194aa59113e5b13e66914bb8aaad",
+                "after_sha256": "a626d330e0da44bc1b3594a5766b99b2ad09c2ba5ddc17c74b24c713e2b2cfbe",
+                "bytes": 254
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def csv_row(cells):\n    out = []\n    for cell in cells:\n        if any(c in cell for c in (',',chr(34),chr(10))):\n            out.append(chr(34)+cell+chr(34))\n        else:\n            out.append(cell)\n    return ','.join(out)\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 3,
+          "source": "def csv_row(cells):\n    out = []\n    for cell in cells:\n        if any(c in cell for c in (',',chr(34),chr(10))):\n            out.append(chr(34)+cell+chr(34))\n        else:\n            out.append(cell)\n    return ','.join(out)\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        }
+      ],
+      "chosen_K4": 1,
+      "paid_public_tests": 2
+    },
+    {
+      "id": "r9-dev-r02",
+      "family": "parse_compact_duration",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def duration_seconds(text):\n    units = {'h':3600,'m':60,'s':1}\n    total = number = 0\n    for c in text:\n        if c.isdigit():\n            number = number*10+int(c)\n        else:\n            total += number*units[c]\n    return total\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 1,
+          "source": "def duration_seconds(text):\n    units = {'h':3600,'m':60,'s':1}\n    total = number = 0\n    for c in text:\n        if c.isdigit():\n            number = number*10+int(c)\n        else:\n            total += number*units[c]\n            number = 0\n    return total\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 1,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/parse_compact_duration.py",
+                "before_sha256": "31fec02036d436fd31e1712dcd67869331f5b5d2360d30f15ed1d4515119bb8b",
+                "after_sha256": "84b01d8e158d531af5a2f55cacf2b89bd27d15d8f7a994abc6e276a2e12b41c4",
+                "bytes": 259
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def duration_seconds(text):\n    units = {'h':3600,'m':60,'s':1}\n    total = number = 0\n    for c in text:\n        if c.isdigit():\n            number = number*10+int(c)\n        else:\n            total += number*units[c]\n    return total\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 3,
+          "source": "def duration_seconds(text):\n    units = {'h':3600,'m':60,'s':1}\n    total = number = 0\n    for c in text:\n        if c.isdigit():\n            number = number*10+int(c)\n        else:\n            total += number*units[c]\n    return total\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        }
+      ],
+      "chosen_K4": 1,
+      "paid_public_tests": 2
+    },
+    {
+      "id": "r9-dev-r03",
+      "family": "wildcard_star_match",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def star_match(text, pattern):\n    old = [True]+[False]*len(text)\n    for token in pattern:\n        new = [False]*(len(text)+1)\n        if token == '*':\n            new[0] = False\n            for i in range(1,len(text)+1):\n                new[i] = old[i] or new[i-1]\n        else:\n            for i in range(1,len(text)+1):\n                new[i] = old[i-1] and text[i-1]==token\n        old = new\n    return old[-1]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 1,
+          "source": "def star_match(text, pattern):\n    old = [True]+[False]*len(text)\n    for token in pattern:\n        new = [False]*(len(text)+1)\n        if token == '*':\n            new[0] = old[0]\n            for i in range(1,len(text)+1):\n                new[i] = old[i] or new[i-1]\n        else:\n            for i in range(1,len(text)+1):\n                new[i] = old[i-1] and text[i-1]==token\n        old = new\n    return old[-1]\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 1,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/wildcard_star_match.py",
+                "before_sha256": "43d201b62f925393a2223a0e1c3ea2b13257db34a3364f98cd4b674a8cc9e9be",
+                "after_sha256": "bc8b3fdb0ef8e8735b5dd01cbe3ec9536e7c124edf629cbac4ff4dadb162c024",
+                "bytes": 417
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def star_match(text, pattern):\n    old = [True]+[False]*len(text)\n    for token in pattern:\n        new = [False]*(len(text)+1)\n        if token == '*':\n            new[0] = False\n            for i in range(1,len(text)+1):\n                new[i] = old[i] or new[i-1]\n        else:\n            for i in range(1,len(text)+1):\n                new[i] = old[i-1] and text[i-1]==token\n        old = new\n    return old[-1]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 3,
+          "source": "def star_match(text, pattern):\n    old = [True]+[False]*len(text)\n    for token in pattern:\n        new = [False]*(len(text)+1)\n        if token == '*':\n            new[0] = False\n            for i in range(1,len(text)+1):\n                new[i] = old[i] or new[i-1]\n        else:\n            for i in range(1,len(text)+1):\n                new[i] = old[i-1] and text[i-1]==token\n        old = new\n    return old[-1]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        }
+      ],
+      "chosen_K4": 1,
+      "paid_public_tests": 2
+    },
+    {
+      "id": "r9-dev-r04",
+      "family": "sparse_matrix_add",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def sparse_add(left, right):\n    out = dict(left)\n    for position,value in right.items():\n        out[position] = out.get(position,0)+value\n    return out\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 1,
+          "source": "def sparse_add(left, right):\n    out = dict(left)\n    for position,value in right.items():\n        out[position] = out.get(position,0)+value\n    return {position:value for position,value in out.items() if value != 0}\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 1,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/sparse_matrix_add.py",
+                "before_sha256": "a3d69a7279bb2aa8f2bd2f5dff3c43e5f0557f23c13d6972fff624a37a5a9777",
+                "after_sha256": "8002ba8638afb54beb7b03afbe39257dea683cd3d571365a6914baa948e86dbc",
+                "bytes": 217
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def sparse_add(left, right):\n    out = dict(left)\n    for position,value in right.items():\n        out[position] = out.get(position,0)+value\n    return out\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 3,
+          "source": "def sparse_add(left, right):\n    out = dict(left)\n    for position,value in right.items():\n        out[position] = out.get(position,0)+value\n    return out\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        }
+      ],
+      "chosen_K4": 1,
+      "paid_public_tests": 2
+    },
+    {
+      "id": "r9-dev-r05",
+      "family": "bounded_ring_enqueue",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def ring_tail(values, capacity):\n    out = []\n    for value in values:\n        out.append(value)\n        if len(out)>capacity:\n            out.pop()\n    return out\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 1,
+          "source": "def ring_tail(values, capacity):\n    out = []\n    for value in values:\n        out.append(value)\n        if len(out)>capacity:\n            out.pop(0)\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 1,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/bounded_ring_enqueue.py",
+                "before_sha256": "33558408eb3b010df355dda20002f086b6417e299c1f5f4ecad9548c4c2ee336",
+                "after_sha256": "bdc743dec55a01ed10048ac638fd93bbe8b5c7750a429fb9b9bfbc5ed4a12906",
+                "bytes": 165
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def ring_tail(values, capacity):\n    out = []\n    for value in values:\n        out.append(value)\n        if len(out)>capacity:\n            out.pop()\n    return out\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 3,
+          "source": "def ring_tail(values, capacity):\n    out = []\n    for value in values:\n        out.append(value)\n        if len(out)>capacity:\n            out.pop()\n    return out\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        }
+      ],
+      "chosen_K4": 1,
+      "paid_public_tests": 2
+    },
+    {
+      "id": "r9-dev-r06",
+      "family": "rename_keys_simultaneous",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def rename_keys(mapping, renames):\n    out = dict(mapping)\n    for old,new in renames.items():\n        if old in out:\n            out[new] = out.pop(old)\n    return out\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 1,
+          "source": "def rename_keys(mapping, renames):\n    return {renames.get(key,key):value for key,value in mapping.items()}\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 1,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/rename_keys_simultaneous.py",
+                "before_sha256": "4324b15d6fbfaf2d2957fc5d0d5dbec0e0b6048dcc7fff74ac407cb8841ba4ab",
+                "after_sha256": "2d187787e90fa65e285dd1c082e190a0bd45cb4dc5f2bf8f54338064301085e8",
+                "bytes": 108
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def rename_keys(mapping, renames):\n    out = dict(mapping)\n    for old,new in renames.items():\n        if old in out:\n            out[new] = out.pop(old)\n    return out\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 3,
+          "source": "def rename_keys(mapping, renames):\n    out = dict(mapping)\n    for old,new in renames.items():\n        if old in out:\n            out[new] = out.pop(old)\n    return out\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        }
+      ],
+      "chosen_K4": 1,
+      "paid_public_tests": 2
+    },
+    {
+      "id": "r9-dev-r07",
+      "family": "greedy_coin_notes",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def coin_counts(amount, denominations):\n    counts = []\n    for coin in denominations:\n        count = amount//coin\n        counts.append(count)\n    return counts\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 1,
+          "source": "def coin_counts(amount, denominations):\n    counts = []\n    for coin in denominations:\n        count,amount = divmod(amount,coin)\n        counts.append(count)\n    return counts\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 1,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/greedy_coin_notes.py",
+                "before_sha256": "5a0b9d8855f92138c2a1caa5de409526daeddeb1a7aa0dba99ec71770ea4dade",
+                "after_sha256": "c4b8f75f964b8241cd8f7e8ab76bca98f14907f814f8728e1eaf8573566d3999",
+                "bytes": 177
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def coin_counts(amount, denominations):\n    counts = []\n    for coin in denominations:\n        count = amount//coin\n        counts.append(count)\n    return counts\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 3,
+          "source": "def coin_counts(amount, denominations):\n    counts = []\n    for coin in denominations:\n        count = amount//coin\n        counts.append(count)\n    return counts\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        }
+      ],
+      "chosen_K4": 1,
+      "paid_public_tests": 2
+    },
+    {
+      "id": "r9-dev-r08",
+      "family": "numeric_template_expand",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def expand_template(template, values):\n    return template.format(values)\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 1,
+          "source": "def expand_template(template, values):\n    return template.format(values)\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 2,
+          "source": "def expand_template(template, values):\n    return template.format(values)\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 3,
+          "source": "def expand_template(template, values):\n    return template.format(values)\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 1
+    },
+    {
+      "id": "r9-dev-r09",
+      "family": "bucketized_histogram",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def histogram(values, boundaries):\n    counts = [0]*(len(boundaries)+1)\n    for value in values:\n        index = sum(value > boundary for boundary in boundaries)\n        counts[index] += 1\n    return counts\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 1,
+          "source": "def histogram(values, boundaries):\n    counts = [0]*(len(boundaries)+1)\n    for value in values:\n        index = sum(value > boundary for boundary in boundaries)\n        counts[index] += 1\n    return counts\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 2,
+          "source": "def histogram(values, boundaries):\n    counts = [0]*(len(boundaries)+1)\n    for value in values:\n        index = sum(value > boundary for boundary in boundaries)\n        counts[index] += 1\n    return counts\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 3,
+          "source": "def histogram(values, boundaries):\n    counts = [0]*(len(boundaries)+1)\n    for value in values:\n        index = sum(value > boundary for boundary in boundaries)\n        counts[index] += 1\n    return counts\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 1
+    },
+    {
+      "id": "r9-dev-r10",
+      "family": "distribute_integer_remainder",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def distribute(total, buckets):\n    quotient,remainder = divmod(total,buckets)\n    return [quotient+int(i<=remainder) for i in range(buckets)]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 1,
+          "source": "def distribute(total, buckets):\n    quotient,remainder = divmod(total,buckets)\n    return [quotient+int(i<=remainder) for i in range(buckets)]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 2,
+          "source": "def distribute(total, buckets):\n    quotient,remainder = divmod(total,buckets)\n    return [quotient+int(i<=remainder) for i in range(buckets)]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 3,
+          "source": "def distribute(total, buckets):\n    quotient,remainder = divmod(total,buckets)\n    return [quotient+int(i<=remainder) for i in range(buckets)]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 1
+    },
+    {
+      "id": "r9-dev-r11",
+      "family": "expand_ipv6_zero_groups",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def expand_groups(text):\n    left,separator,right = text.partition('::')\n    if not separator:\n        groups = text.split(':')\n    else:\n        a = left.split(':') if left else []\n        b = right.split(':') if right else []\n        groups = a+['0']*(8-len(a))+b\n    return ':'.join(group.lower().zfill(4) for group in groups)\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 1,
+          "source": "def expand_groups(text):\n    left,separator,right = text.partition('::')\n    if not separator:\n        groups = text.split(':')\n    else:\n        a = left.split(':') if left else []\n        b = right.split(':') if right else []\n        groups = a+['0']*(8-len(a))+b\n    return ':'.join(group.lower().zfill(4) for group in groups)\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 2,
+          "source": "def expand_groups(text):\n    left,separator,right = text.partition('::')\n    if not separator:\n        groups = text.split(':')\n    else:\n        a = left.split(':') if left else []\n        b = right.split(':') if right else []\n        groups = a+['0']*(8-len(a))+b\n    return ':'.join(group.lower().zfill(4) for group in groups)\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 3,
+          "source": "def expand_groups(text):\n    left,separator,right = text.partition('::')\n    if not separator:\n        groups = text.split(':')\n    else:\n        a = left.split(':') if left else []\n        b = right.split(':') if right else []\n        groups = a+['0']*(8-len(a))+b\n    return ':'.join(group.lower().zfill(4) for group in groups)\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 1
+    },
+    {
+      "id": "r9-dev-r12",
+      "family": "split_escaped_delimiter",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def split_escaped(text, separator):\n    out = []\n    word = ''\n    escaped = False\n    for c in text:\n        if escaped:\n            word += c\n            escaped = False\n        elif c == chr(92):\n            escaped = True\n        elif c == separator:\n            out.append(word)\n            word = ''\n        else:\n            word += c\n    out.append(word)\n    return out\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 1,
+          "source": "def split_escaped(text, separator):\n    out = []\n    word = ''\n    escaped = False\n    for c in text:\n        if escaped:\n            word += c\n            escaped = False\n        elif c == chr(92):\n            escaped = True\n        elif c == separator:\n            out.append(word)\n            word = ''\n        else:\n            word += c\n    out.append(word)\n    return out\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 2,
+          "source": "def split_escaped(text, separator):\n    out = []\n    word = ''\n    escaped = False\n    for c in text:\n        if escaped:\n            word += c\n            escaped = False\n        elif c == chr(92):\n            escaped = True\n        elif c == separator:\n            out.append(word)\n            word = ''\n        else:\n            word += c\n    out.append(word)\n    return out\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 3,
+          "source": "def split_escaped(text, separator):\n    out = []\n    word = ''\n    escaped = False\n    for c in text:\n        if escaped:\n            word += c\n            escaped = False\n        elif c == chr(92):\n            escaped = True\n        elif c == separator:\n            out.append(word)\n            word = ''\n        else:\n            word += c\n    out.append(word)\n    return out\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 1
+    },
+    {
+      "id": "r9-dev-r13",
+      "family": "interval_overlap_pairs",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def overlap_pairs(left, right):\n    return [(i,j) for i,a in enumerate(left) for j,b in enumerate(right) if max(a[0],b[0])<=min(a[1],b[1])]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 1,
+          "source": "def overlap_pairs(left, right):\n    return [(i,j) for i,a in enumerate(left) for j,b in enumerate(right) if max(a[0],b[0])<=min(a[1],b[1])]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 2,
+          "source": "def overlap_pairs(left, right):\n    return [(i,j) for i,a in enumerate(left) for j,b in enumerate(right) if max(a[0],b[0])<=min(a[1],b[1])]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 3,
+          "source": "def overlap_pairs(left, right):\n    return [(i,j) for i,a in enumerate(left) for j,b in enumerate(right) if max(a[0],b[0])<=min(a[1],b[1])]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 1
+    },
+    {
+      "id": "r9-dev-r14",
+      "family": "continued_logical_lines",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def logical_lines(lines):\n    out = []\n    pending = ''\n    for line in lines:\n        if line.endswith(chr(92)):\n            pending += line[:-1]\n        else:\n            out.append(pending+line)\n    if pending:\n        out.append(pending)\n    return out\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 1,
+          "source": "def logical_lines(lines):\n    out = []\n    pending = ''\n    for line in lines:\n        if line.endswith(chr(92)):\n            pending += line[:-1]\n        else:\n            out.append(pending+line)\n    if pending:\n        out.append(pending)\n    return out\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 2,
+          "source": "def logical_lines(lines):\n    out = []\n    pending = ''\n    for line in lines:\n        if line.endswith(chr(92)):\n            pending += line[:-1]\n        else:\n            out.append(pending+line)\n    if pending:\n        out.append(pending)\n    return out\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 3,
+          "source": "def logical_lines(lines):\n    out = []\n    pending = ''\n    for line in lines:\n        if line.endswith(chr(92)):\n            pending += line[:-1]\n        else:\n            out.append(pending+line)\n    if pending:\n        out.append(pending)\n    return out\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 1
+    },
+    {
+      "id": "r9-dev-c01",
+      "family": "ordinal_suffix_text",
+      "kind": "working_control",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def ordinal_suffix(n):\n    if 10<=n%100<=20:\n        return 'th'\n    return {1:'st',2:'nd',3:'rd'}.get(n%10,'th')\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 1,
+          "source": "def ordinal_suffix(n):\n    if 10<=n%100<=20:\n        return 'th'\n    return {1:'st',2:'nd',3:'rd'}.get(n%10,'th')\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 2,
+          "source": "def ordinal_suffix(n):\n    if 10<=n%100<=20:\n        return 'th'\n    return {1:'st',2:'nd',3:'rd'}.get(n%10,'th')\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 3,
+          "source": "def ordinal_suffix(n):\n    if 10<=n%100<=20:\n        return 'th'\n    return {1:'st',2:'nd',3:'rd'}.get(n%10,'th')\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 1
+    },
+    {
+      "id": "r9-dev-c02",
+      "family": "list_index_pairs",
+      "kind": "working_control",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def indexed(values, start):\n    return list(enumerate(values,start))\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 1,
+          "source": "def indexed(values, start):\n    return list(enumerate(values,start))\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 2,
+          "source": "def indexed(values, start):\n    return list(enumerate(values,start))\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 3,
+          "source": "def indexed(values, start):\n    return list(enumerate(values,start))\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 1
+    },
+    {
+      "id": "r9-dev-c03",
+      "family": "choose_non_none",
+      "kind": "working_control",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def coalesce_none(value, fallback):\n    return fallback if value is None else value\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 1,
+          "source": "def coalesce_none(value, fallback):\n    return fallback if value is None else value\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 2,
+          "source": "def coalesce_none(value, fallback):\n    return fallback if value is None else value\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 3,
+          "source": "def coalesce_none(value, fallback):\n    return fallback if value is None else value\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 1
+    },
+    {
+      "id": "r9-dev-c04",
+      "family": "function_compose_apply",
+      "kind": "working_control",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def compose_apply(outer, inner, value):\n    return outer(inner(value))\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 1,
+          "source": "def compose_apply(outer, inner, value):\n    return outer(inner(value))\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 2,
+          "source": "def compose_apply(outer, inner, value):\n    return outer(inner(value))\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        },
+        {
+          "index": 3,
+          "source": "def compose_apply(outer, inner, value):\n    return outer(inner(value))\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 1,
+          "tool": "final"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 1
+    }
+  ]
+}

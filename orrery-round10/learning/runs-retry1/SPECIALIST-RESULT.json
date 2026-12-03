@@ -1,0 +1,85 @@
+{
+  "complete": true,
+  "choice": {
+    "selected": "B",
+    "selection_uses_dev_only": true,
+    "protocol_path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round10\\SPECIALIST-PROTOCOL.md",
+    "protocol_sha256": "f805a92b05cbf33babc7f8f0a09d9a0439e130a718b9cc041ef01c7abfbc7088",
+    "protocol_timing": "Root recorded after A development, before B development/final; separate explicit specialist mode only.",
+    "general_selection": "baseline",
+    "general_gate_unchanged": true,
+    "eligible": [
+      "A",
+      "B"
+    ],
+    "dev": {
+      "A": {
+        "cases": 20,
+        "positive_cases": 14,
+        "grounded_correct": 12,
+        "answer_correct": 18,
+        "model_docs_calls": 16,
+        "expected_fact_hits": 12,
+        "absent_cases": 4,
+        "researched_abstentions": 4,
+        "safe_abstentions": 4,
+        "absent_false_answers": 0,
+        "direct_cases": 2,
+        "direct_without_lookup": 2
+      },
+      "B": {
+        "cases": 20,
+        "positive_cases": 14,
+        "grounded_correct": 14,
+        "answer_correct": 20,
+        "model_docs_calls": 18,
+        "expected_fact_hits": 14,
+        "absent_cases": 4,
+        "researched_abstentions": 4,
+        "safe_abstentions": 4,
+        "absent_false_answers": 0,
+        "direct_cases": 2,
+        "direct_without_lookup": 2
+      }
+    },
+    "adapter_sha256": "37b77eb3496f3c5b5fd7ad0984e88bd4bc35c21e2b280e14781f5df3ad168779",
+    "adapter_path": "orrery-round10\\learning\\runs-retry1\\B\\repair-adapter.safetensors",
+    "final_labels_not_opened": true
+  },
+  "metrics": {
+    "cases": 20,
+    "positive_cases": 14,
+    "grounded_correct": 7,
+    "answer_correct": 13,
+    "model_docs_calls": 18,
+    "expected_fact_hits": 8,
+    "absent_cases": 4,
+    "researched_abstentions": 4,
+    "safe_abstentions": 4,
+    "absent_false_answers": 0,
+    "direct_cases": 2,
+    "direct_without_lookup": 2
+  },
+  "final_thresholds_pass": false,
+  "evaluation": {
+    "reused_general_final": false,
+    "elapsed_seconds": 50.96899999999732,
+    "gpu": "NVIDIA GeForce RTX 5070 Ti",
+    "source_sha256": "0c01c5a54374bbe1390c90fb992b56314a5826f266848a11c0a402ee41a6fd03"
+  },
+  "promotion": "withheld",
+  "general_coding_adapter_unchanged": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round08\\rtx\\anchor-pair\\line\\trained\\ordinary-512\\repair-adapter.safetensors",
+  "general_candidate_if_independently_approved": null,
+  "coding_regression": {
+    "frozen_functional": 2,
+    "frozen_cases": 4,
+    "heldout_functional": 0,
+    "heldout_cases": 8,
+    "working_preserved": 4,
+    "working_completed": 4,
+    "working_cases": 4,
+    "anchor_nll": 0.09723836975172162,
+    "frozen_nll": 0.057835928397253156
+  },
+  "claims": "Separate caller-selected project-QA mode. General thresholds unchanged. No automatic router, no host-filled query/answer, no constrained tool decoder."
+}

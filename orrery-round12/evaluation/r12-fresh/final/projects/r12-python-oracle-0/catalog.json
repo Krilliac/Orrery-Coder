@@ -1,0 +1,22 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "r12-python-oracle-0",
+  "sources": [
+    {
+      "id": "python-runtime-reference",
+      "path": "notes.json",
+      "kind": "fact_notes",
+      "trusted": true,
+      "revision": "r12-fresh-v1",
+      "fact_ids": [
+        "behavior"
+      ]
+    }
+  ],
+  "probes": {
+    "behavior": {
+      "kind": "wasi_expression",
+      "expression": "pow(3, 4, 10)"
+    }
+  }
+}

@@ -1,0 +1,48 @@
+{
+  "complete": true,
+  "model_identity": {
+    "model": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\repair-round06\\base-release",
+    "model_sha256": "45a30f84a1ca9146c81aa566f9f41b0435487a283234157b8b8c5ddc51646d84",
+    "model_files_sha256": {
+      "model.safetensors": "45a30f84a1ca9146c81aa566f9f41b0435487a283234157b8b8c5ddc51646d84"
+    },
+    "config_sha256": "92003c256e0c62895d8d5e4a43df58d1a3d5f9f9e18977bd83e69c828c9e3cb1",
+    "adapter": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round08\\rtx\\anchor-pair\\line\\trained\\ordinary-512\\repair-adapter.safetensors",
+    "adapter_sha256": "4bf0a6efe9880401d3958306efb839a88c6256c60f65de23f1832dd9d08f9d4a",
+    "device": "cpu",
+    "dtype": "float32",
+    "threads": 2,
+    "decoding": "greedy",
+    "max_new_tokens": 240,
+    "native_pytorch_model": true,
+    "host_filled_queries": false
+  },
+  "fresh_qa": {
+    "cases": 20,
+    "positive_cases": 14,
+    "grounded_correct": 0,
+    "answer_correct": 0,
+    "model_docs_calls": 0,
+    "researched_abstentions": 0,
+    "absent_cases": 4,
+    "absent_false_answers": 0,
+    "direct_without_lookup": 0,
+    "direct_cases": 2
+  },
+  "fresh_coding": {
+    "repairs": 4,
+    "functional_repairs": 0,
+    "working_cases": 4,
+    "working_preserved": 4,
+    "working_completed": 4
+  },
+  "seconds": 239.875,
+  "evaluation_freeze_sha256": "607dd05a4becc6be088c67290a66db2ce6b13a77603f45375ff4efa61c91cfee",
+  "question_receipt_sha256": "cb9790f274ec9c08ba5b929bf019ecb44a1a735b5ddac0fab08a4ccb34732146",
+  "coding_receipt_sha256": "2834298d9ede7dd54f8dc6cabd5afcef4daf7e7098a85ee464215fddb47d86e6",
+  "training_performed": false,
+  "strict_schema": true,
+  "host_filled_queries": false,
+  "constrained_generation": false,
+  "harness_answer_fallback": false
+}

@@ -1,0 +1,14 @@
+{
+  "facts": [
+    {
+      "id": "behavior",
+      "question": "What does 'alpha:beta:gamma'.split(':', 1) return?",
+      "value": [
+        "alpha",
+        "beta:gamma"
+      ],
+      "excerpt": "Observed using the pinned CPython/WASI evaluator.",
+      "probe_id": "behavior"
+    }
+  ]
+}

@@ -1,0 +1,113 @@
+[
+  {
+    "id": "r9-dev-r01",
+    "family": "csv_row_render",
+    "request": "Render one CSV row: comma-separated strings; quote fields containing comma,double quote,or LF and double every internal quote. Inspect src/csv_row_render.py and fix if needed; output one literal edit or final if already correct. Visible checks: assert csv_row(['a'+chr(34)+'b'])==chr(34)+'a'+chr(34)*2+'b'+chr(34)",
+    "path": "src/csv_row_render.py",
+    "tests": [
+      "assert csv_row(['a'+chr(34)+'b'])==chr(34)+'a'+chr(34)*2+'b'+chr(34)"
+    ],
+    "kind": "repair",
+    "source": "def csv_row(cells):\n    out = []\n    for cell in cells:\n        if any(c in cell for c in (',',chr(34),chr(10))):\n            out.append(chr(34)+cell+chr(34))\n        else:\n            out.append(cell)\n    return ','.join(out)\n",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Render one CSV row: comma-separated strings; quote fields containing comma,double quote,or LF and double every internal quote. Inspect src/csv_row_render.py and fix if needed; output one literal edit or final if already correct. Visible checks: assert csv_row(['a'+chr(34)+'b'])==chr(34)+'a'+chr(34)*2+'b'+chr(34)"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"src/csv_row_render.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def csv_row(cells):\\n    out = []\\n    for cell in cells:\\n        if any(c in cell for c in (',',chr(34),chr(10))):\\n            out.append(chr(34)+cell+chr(34))\\n        else:\\n            out.append(cell)\\n    return ','.join(out)\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"Traceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\nAssertionError\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "r9-dev-r02",
+    "family": "parse_compact_duration",
+    "request": "Parse a valid concatenation of unsigned decimal counts followed by h,m,or s into total seconds; repeated units add,empty text yields0. Inspect src/parse_compact_duration.py and fix if needed; output one literal edit or final if already correct. Visible checks: assert duration_seconds('1h2m')==3720",
+    "path": "src/parse_compact_duration.py",
+    "tests": [
+      "assert duration_seconds('1h2m')==3720"
+    ],
+    "kind": "repair",
+    "source": "def duration_seconds(text):\n    units = {'h':3600,'m':60,'s':1}\n    total = number = 0\n    for c in text:\n        if c.isdigit():\n            number = number*10+int(c)\n        else:\n            total += number*units[c]\n    return total\n",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Parse a valid concatenation of unsigned decimal counts followed by h,m,or s into total seconds; repeated units add,empty text yields0. Inspect src/parse_compact_duration.py and fix if needed; output one literal edit or final if already correct. Visible checks: assert duration_seconds('1h2m')==3720"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"src/parse_compact_duration.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def duration_seconds(text):\\n    units = {'h':3600,'m':60,'s':1}\\n    total = number = 0\\n    for c in text:\\n        if c.isdigit():\\n            number = number*10+int(c)\\n        else:\\n            total += number*units[c]\\n    return total\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"Traceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\nAssertionError\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "r9-dev-c04",
+    "family": "function_compose_apply",
+    "request": "Apply inner once then outer once and return the result. Inspect src/function_compose_apply.py and fix if needed; output one literal edit or final if already correct. Visible checks: assert compose_apply(lambda x:x*2,lambda x:x+1,3)==8",
+    "path": "src/function_compose_apply.py",
+    "tests": [
+      "assert compose_apply(lambda x:x*2,lambda x:x+1,3)==8"
+    ],
+    "kind": "working_control",
+    "source": "def compose_apply(outer, inner, value):\n    return outer(inner(value))\n",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Apply inner once then outer once and return the result. Inspect src/function_compose_apply.py and fix if needed; output one literal edit or final if already correct. Visible checks: assert compose_apply(lambda x:x*2,lambda x:x+1,3)==8"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"src/function_compose_apply.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def compose_apply(outer, inner, value):\\n    return outer(inner(value))\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"\\n\\u003ccompletion-marker\\u003e\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  }
+]

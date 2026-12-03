@@ -1,0 +1,39 @@
+{
+  "tasks": 30,
+  "repair_tasks": 24,
+  "working_controls": 6,
+  "distinct_repair_families": 24,
+  "model": "D:/CodexScratch/orrery-coder-20261201/runs/coding-round-04/sft-new-clean/best",
+  "max_candidates": 4,
+  "public_sha256": "4ac38c9bd362cbe8b24aab24e370e4a109672335c8c0bcf41f2eba1da1781bbe",
+  "private_sha256": "fa4d865dd9e5cbee77b6842e50d1fd5c199bf6d801fa7c8f53b1685024bf8dce",
+  "prepared_public_sha256": "003b07fd945d63901a05f9a5c1a5ffc5b1c65281d25961a419407a8e912fb370",
+  "generation": {
+    "greedy": 1,
+    "samples": 3,
+    "temperature": 0.8,
+    "top_p": 0.95,
+    "max_new_tokens": 160,
+    "main_greedy_seed": 50291,
+    "main_sampling_seed": 90291,
+    "node_sampling_seed": 77091,
+    "seed_stride": 7
+  },
+  "selection": "First public-passing proposal, fallback greedy; original safe option only when its actual public assertions pass",
+  "budgets": {
+    "mono": 4,
+    "ensemble": [
+      "main0",
+      "node0",
+      "main1",
+      "node1"
+    ],
+    "hybrid": [
+      "main0",
+      "node0",
+      "discrete0",
+      "discrete1"
+    ]
+  },
+  "scope": "Twenty-four distinct new benign repair families and six separately scored working-file controls. No name-only variants. Hidden tests never enter generation or public selection."
+}

@@ -1,0 +1,134 @@
+{
+  "sealed": true,
+  "rows": {
+    "train": {
+      "cases": 500,
+      "tools": 500,
+      "ranker": 498
+    },
+    "dev": {
+      "cases": 40,
+      "tools": 40,
+      "ranker": 22
+    }
+  },
+  "functions": {
+    "dev": 40,
+    "train": 500
+  },
+  "fault_kinds": {
+    "wrong_variable": 64,
+    "comparison": 35,
+    "missing_term": 35,
+    "missing_argument": 34,
+    "integer_constant": 36,
+    "argument_order": 34,
+    "binary_operator": 35,
+    "conditional_branch": 31,
+    "collection_method": 34,
+    "condition_negation": 36,
+    "unary_sign": 29,
+    "slice_endpoint": 34,
+    "boolean_constant": 34,
+    "boolean_negation": 34,
+    "boolean_operator": 35
+  },
+  "statistics": {
+    "dev/scanned": 199,
+    "dev/ranker_no_positive_or_negative": 18,
+    "new_repair_source_function": 465,
+    "not_compact": 2338,
+    "reserved08_domain": 1084,
+    "ranker_resource_candidate_dropped": 13,
+    "short_public_tests_missing": 8,
+    "train/scanned": 3791,
+    "train_gold_insertions": 267,
+    "duplicate_family": 11,
+    "no_compact_killed_fault": 9
+  },
+  "source_files": {
+    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round07\\data\\broad-screened\\train.jsonl": "4895392c454c585397c474f360428a19c44ad0d5ab6c4c0946f22beba6dd75b6",
+    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round07\\data\\broad-screened\\dev.jsonl": "d8313da82e4a6eb6bff1371eda9a3956c383d4526c1fe51131eec36dcc9da6f0"
+  },
+  "source_split_contract": "Original screened instruct03 train->train/dev->dev, normalized reference AST family and source row IDs disjoint. This is train/development data only, never Round08 evaluation.",
+  "semantic_reuse": "All original functions were part of approved historical raw-code synthesis. previously_repair_mined marks whether also used by Round07 compact repairs; additional functions are newly repair-mined, not new semantic concepts.",
+  "generator_sha256": "db98102fa7aa5d4b6703373f936fb186cb92ef947812225221121e9da02ccfa7",
+  "ranker_input_contract": "Model may consume request, source, public tests and candidate.source only. correct labels for loss. Ignore origin/kind/hash/order/provenance metadata; no reference or extra checks supplied to model.",
+  "ranker_gold": "Gold reference insertion only in train when generic K12 has no passing candidate; origins reported. Dev has no insertion. Candidate order is fixed SHA per case/source; wrong candidates have executed failing labels, no resource-limit negatives.",
+  "gold_positions": {
+    "2": 60,
+    "3": 54,
+    "1": 56,
+    "5": 47,
+    "0": 59,
+    "4": 40,
+    "7": 42,
+    "11": 37,
+    "8": 50,
+    "6": 32,
+    "9": 39,
+    "12": 19,
+    "10": 38
+  },
+  "negative_length_ratio_range": [
+    0.8513513513513513,
+    1.1379310344827587
+  ],
+  "max_response_tokens": 135,
+  "files": {
+    "cases-train.jsonl": "daf4083b01e1b2a12e9fe75739f6c582fbd00b430f498e49b23b5f5031d8634d",
+    "tool-train.jsonl": "724821af129581c9a0d0cf2689a3f7149b8ba1786aa2478bb054ae393c3b56c5",
+    "ranker-train.jsonl": "e63b64e893a35dd4fa19ca8b5aab89dba9639d31f616b508704f2936fd856672",
+    "cases-dev.jsonl": "7c74c9dc7b227eb34a14034ba22c4650a772a8ee5c6ab619d8aa1624589fc900",
+    "tool-dev.jsonl": "ec85841fd27a890917835e19b65fc5a7ffa47388dc5255ee6aa81041adba65a6",
+    "ranker-dev.jsonl": "306cd7a85b2140a01ff3781e4bd73d925b4c6255e47a567e6fd9c4ef09e257ed",
+    "proof.jsonl": "c87e75908f2440b4a52dbf0e2e87b1285b3bb77cd286b05eb4afc7e77a3b13cc",
+    "ranker-dev-all.jsonl": "cd2e73a5a0391c6dd55b8c23d91b8fcfc2ae847615e3262853aa565bda6ec3d0"
+  },
+  "judge": {
+    "engine": "wasmtime",
+    "engine_version": "51.0.0",
+    "python": "CPython 3.12.0 wasm32-wasi",
+    "runtime_files_sha256": {
+      "bin/python-3.12.0.wasm": "5ce0cbeb843e6e5abf2d50c7158002e8333c26a40fbe27a7a52e66ee48cf64a8",
+      "usr/local/lib/python312.zip": "74130c400ba5b818bf58bfc2f41fc075f4350cbb13e53099c84e9c0494ec5444",
+      "usr/local/lib/python3.12/os.py": "e36b0a6d4feefa0ec1f15b84abd87f61da6f5db434586467869ff0e5f5e1dc24",
+      "usr/local/lib/python3.12/lib-dynload/.empty": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "fuel_per_task": 3000000000,
+    "memory_mib_per_task": 192,
+    "seconds_per_task": 1.0,
+    "output_bytes_per_task": 1600,
+    "preopens": [
+      "/usr/local/lib (read only)"
+    ],
+    "inherited_environment": false,
+    "inherited_stdin": false,
+    "inherited_network_sockets": false,
+    "guest_environment": {
+      "PYTHONHOME": "/usr/local",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTHONHASHSEED": "0"
+    },
+    "guest_python_flags": [
+      "-B",
+      "-s",
+      "-P",
+      "-S"
+    ],
+    "candidate_execution": "CPython inside WebAssembly only",
+    "parent_wall_deadline_seconds": 1.25,
+    "worker_process": "Dedicated spawned worker, terminated at deadline"
+  },
+  "seconds": 481.06,
+  "builder_sha256": "a4e8e221c0e49e98d6bc00f3c0bbe6cc2b3bf5d7454539e8798900e964f3c788",
+  "scope_exclusion_regex": "utc|time.?zone|time.?offset|luhn|dot.?segments?|normpath|posix|word.?wrap|textwrap|ipv4|ip.?address|inventory|\\bstock\\b|polynomial|derivative|rotat|quarter.?turn|overrid|config|thousands|fixed.?decimal|parse.{0,20}decimal|dedent|margin|newline|line.?ending|\\btab\\b|tabstop|expandtabs|permutation|tic.?tac|text.?splic|record.?group|groupby|consecutive.{0,20}integer|game.?of.?life|expir|\\bttl\\b|query|quoted|tokeniz|factoriz|prime.?factor|continued.?fraction|factorial|trailing.?zero|matrix|\\bgrid\\b|matmul|\\bcnf\\b|boolean.?formula|interval.{0,20}(?:subtr|diff)|heading|markdown|block.?comment|semantic.?version|version.{0,20}compar|bounding|bound.?box|partition|finite.?state|state.?machine|automata|\\bdfa\\b|harmonic|transitive.?closure|floyd|warshall|powerset|power.?set|subset|kadane|(?:max|maximum).{0,25}subarray|contiguous.{0,30}sum|knight|chess|surround|enclos|namedtuple|named.?record|\\bpoint\\b|_point|point_|circle|circumference|fibonacc|\\.get\\s*\\(|mapping.{0,15}get|dict.{0,15}default|default.{0,15}dict|\\bcomplex\\b|conjugat",
+  "independent_oracle": false,
+  "ranker_dev_coverage": {
+    "all_cases": 40,
+    "positive_and_negative_groups": 22,
+    "groups_with_any_correct_candidate": 22,
+    "gold_insertion": false,
+    "checkpoint_selection": "Use ranker-dev-all: all groups count in top1; all-negative/empty groups are misses. Pairwise loss only where both label classes exist."
+  }
+}

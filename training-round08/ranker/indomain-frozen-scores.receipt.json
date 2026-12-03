@@ -1,0 +1,22 @@
+{
+  "complete": true,
+  "groups": 24,
+  "candidates": 259,
+  "unique_serialized_candidates": 259,
+  "input_sha256": "267d5ed03deaf0d759d79d99195c445a210b077972679d3d162775b036dd69db",
+  "output_sha256": "9b92ecda69ded4344da12eccc448fd7eb1248b4cae2d22b4e1e45e01dd9f1daa",
+  "head_sha256": "4bbad5eb3f68c1fceccbff969288a8b7040c5cfcd4e6c09790f8b96b17e8d6bc",
+  "config_sha256": "7787850f1c28a505a1c18b09b99903b01244cc51e1b20d24a20168bfd5486005",
+  "score_code_sha256": "6131cc4f385fcc9ef305a2635ac8f6d6df3309effd669bad4c58a482d005ca4d",
+  "seconds": 32.60899999999674,
+  "device": "cuda",
+  "attention_blocks": 20,
+  "execution_results_used": false,
+  "training_labels_used": false,
+  "format_adapter_only": true,
+  "normalized_groups_sha256": "c6ef644a384dd7593a785b164380a5f9107302a7ff195c8620d7c779492161d4",
+  "core_seconds": 31.906999999999243,
+  "wrapper_sha256": "843c20bc81c2ce45b9ca76ee8859397274041cad485877c6577591a533262531",
+  "frozen_scorer_sha256": "6131cc4f385fcc9ef305a2635ac8f6d6df3309effd669bad4c58a482d005ca4d",
+  "group_content_and_order_unchanged": true
+}

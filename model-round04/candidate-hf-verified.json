@@ -1,0 +1,93 @@
+{
+  "kind": "independent-standard-huggingface-cpu-package-smoke",
+  "started_utc": "2026-12-02T07:34:48.904072+00:00",
+  "model": "D:\\CodexScratch\\orrery-coder-20261201\\runs\\coding-round-04\\sft-new-clean\\best",
+  "python": "C:\\Users\\Nathan\\Desktop\\astra_construct0\\.venv-cuda\\Scripts\\python.exe",
+  "pid": 37880,
+  "passed": true,
+  "local_files_only": true,
+  "trust_remote_code": true,
+  "requested_dtype": "bfloat16",
+  "source_class_imports": false,
+  "heldout_inputs": false,
+  "input": "Harmless synthetic check: write OK.",
+  "environment": {
+    "CUDA_VISIBLE_DEVICES": "-1",
+    "OMP_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "HF_HUB_OFFLINE": "1",
+    "TRANSFORMERS_OFFLINE": null,
+    "HF_MODULES_CACHE": "C:/Users/Nathan/Documents/Codex/2026-12-01/https-chatgpt-com-share-6b0f0f01-e980/model-round04/hf-smoke-cache"
+  },
+  "stage": "complete",
+  "versions": {
+    "torch": "2.14.1+cu130",
+    "transformers": "5.24.1"
+  },
+  "threads": {
+    "intraop": 1,
+    "interop": 1
+  },
+  "package_metadata_sha256": {
+    "config.json": "92003c256e0c62895d8d5e4a43df58d1a3d5f9f9e18977bd83e69c828c9e3cb1",
+    "tokenizer.json": "9498f599037d6b880c0642bcde617e1336133b362ceacef15a5ac6a9bf065da8",
+    "tokenizer_config.json": "4acb93edc891f143367fcbd3fd604db3f7561523dee4c1023adc0812b1f11b3e",
+    "export_integrity.json": "d945283e4f2dec21807d0656cae609e766d27fd523984dc8b74cb97e8ba0f7de",
+    "posttraining.json": "dd9be2dc1e9ac1c069a31931e1a9243bb4868016cda601c6d18d97ac36733f87"
+  },
+  "weights": [
+    {
+      "name": "model.safetensors",
+      "bytes": 2152013608,
+      "sha256": "45a30f84a1ca9146c81aa566f9f41b0435487a283234157b8b8c5ddc51646d84"
+    }
+  ],
+  "tokenizer": {
+    "class": "TokenizersBackend",
+    "vocabulary": 32768,
+    "native_chat_template_sha256": "e75d257c6b21c378a2beec8b9299226dce1466cc4457b549e60160a8e3e309fb",
+    "native_template_renders_user_and_assistant": true,
+    "rendered": "<bos><|im_start|><|user|>\nHarmless synthetic check: write OK.<|im_end|>\n<|im_start|><|assistant|>\n"
+  },
+  "load_seconds": 3.954,
+  "model_checks": {
+    "class": "OrreryForCausalLM",
+    "class_module": "transformers_modules.best.11677b550bf867f3.modeling_orrery",
+    "config_vocabulary": 32768,
+    "input_rows": 32768,
+    "output_rows": 32768,
+    "configured_tied": true,
+    "tied_same_parameter": true,
+    "tied_same_storage": true,
+    "all_parameters_cpu": true,
+    "all_buffers_cpu": true,
+    "parameter_dtypes": {
+      "torch.bfloat16": 224
+    },
+    "parameters": 537997312
+  },
+  "forward": {
+    "seconds": 0.203,
+    "shape": [
+      1,
+      18,
+      32768
+    ],
+    "dtype": "torch.bfloat16",
+    "finite": true,
+    "max_abs": 15.9375
+  },
+  "generation": {
+    "seconds": 0.188,
+    "new_tokens": 2,
+    "token_ids": [
+      519,
+      777
+    ],
+    "decoded": "The new",
+    "decode": "greedy"
+  },
+  "cuda_initialized": false,
+  "seconds": 7.86,
+  "finished_utc": "2026-12-02T07:34:56.766334+00:00"
+}

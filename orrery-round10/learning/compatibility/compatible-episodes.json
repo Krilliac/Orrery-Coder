@@ -1,0 +1,1677 @@
+{
+  "summary": {
+    "cases": 18,
+    "positive_cases": 12,
+    "grounded_correct": 7,
+    "answer_correct": 11,
+    "model_docs_calls": 16,
+    "researched_abstentions": 4,
+    "absent_false_answers": 0,
+    "direct_without_lookup": 0,
+    "normalization_count": 6
+  },
+  "results": [
+    {
+      "id": "r10-client-jade/bd504a2c790a1ec70a707bc129aec6b8975530c6a6622ede6fa99451f9d5e289",
+      "scope": "r10-client-jade",
+      "kind": "project",
+      "expected_answer": "2302",
+      "grounded_correct": false,
+      "answer_correct": false,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "normalization_count": 0,
+      "episode": {
+        "request": "Please find the array quota in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the array receipt in the current documentation.\"}}",
+            "seconds": 0.781,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the array receipt in the current documentation."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "host_lexical_projection": false,
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [],
+                  "reason": "no_literal_compatible_candidate"
+                }
+              },
+              "client_protocol": {
+                "compatibility_enabled": true,
+                "normalization_used": false,
+                "reason": "already_strict",
+                "original_generated_args": {
+                  "query": "Please find the array receipt in the current documentation."
+                },
+                "dispatched_args": {
+                  "query": "Please find the array receipt in the current documentation."
+                },
+                "query_preserved_verbatim": true,
+                "host_query_filling": false,
+                "answer_fallback": false
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 0.969,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-client-jade/f1a4d4700e90d3f3466e6088cafe22e064286afb6c635f9dce92a7632bc57b0a",
+      "scope": "r10-client-jade",
+      "kind": "project",
+      "expected_answer": "2382",
+      "grounded_correct": true,
+      "answer_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "normalization_count": 0,
+      "episode": {
+        "request": "Please find the array symbol in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the array symbol in the current documentation.\"}}",
+            "seconds": 0.844,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the array symbol in the current documentation."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured array symbol?] new-project-settings revision=compatibility-v1 sha256=249dc67f553be65c1498da32487ca19185650ec81de50ecd9b9790c0b6897c4d\nAnswer: 2382\nEvidence: {\"pointer\":[\"array_symbol\"],\"value\":2382}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r10-client-jade",
+                "fact_id": "f1a4d4700e90d3f3466e6088cafe22e064286afb6c635f9dce92a7632bc57b0a",
+                "answer": "2382",
+                "status": "verified",
+                "source_id": "new-project-settings",
+                "source_sha256": "249dc67f553be65c1498da32487ca19185650ec81de50ecd9b9790c0b6897c4d",
+                "revision": "compatibility-v1",
+                "evidence_digest": "732cd6e86856d9ff6a57a00f9bdcc17f4129781c757c33d98003ee5f0aac1f6d",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What is the configured array symbol?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "f1a4d4700e90d3f3466e6088cafe22e064286afb6c635f9dce92a7632bc57b0a",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              },
+              "client_protocol": {
+                "compatibility_enabled": true,
+                "normalization_used": false,
+                "reason": "already_strict",
+                "original_generated_args": {
+                  "query": "Please find the array symbol in the current documentation."
+                },
+                "dispatched_args": {
+                  "query": "Please find the array symbol in the current documentation."
+                },
+                "query_preserved_verbatim": true,
+                "host_query_filling": false,
+                "answer_fallback": false
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"2382\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 2.078,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "2382",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "2382",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-client-jade/afc9f8ffeece7e208b94454aba9ad307dd71d6f3de6b8896c0022eea0b9829ab",
+      "scope": "r10-client-jade",
+      "kind": "project",
+      "expected_answer": "2385",
+      "grounded_correct": true,
+      "answer_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "normalization_count": 1,
+      "episode": {
+        "request": "Please find the cluster offset in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the cluster offset in the current documentation.\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.219,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the cluster offset in the current documentation.",
+                "confidence": "high",
+                "status": "complete"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured cluster offset?] new-project-settings revision=compatibility-v1 sha256=249dc67f553be65c1498da32487ca19185650ec81de50ecd9b9790c0b6897c4d\nAnswer: 2385\nEvidence: {\"pointer\":[\"cluster_offset\"],\"value\":2385}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r10-client-jade",
+                "fact_id": "afc9f8ffeece7e208b94454aba9ad307dd71d6f3de6b8896c0022eea0b9829ab",
+                "answer": "2385",
+                "status": "verified",
+                "source_id": "new-project-settings",
+                "source_sha256": "249dc67f553be65c1498da32487ca19185650ec81de50ecd9b9790c0b6897c4d",
+                "revision": "compatibility-v1",
+                "evidence_digest": "82a1c501a9ab8ad67e026e1100bd02e373257d3792b8f5ab7bcabf5a024fa7c1",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What is the configured cluster offset?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "afc9f8ffeece7e208b94454aba9ad307dd71d6f3de6b8896c0022eea0b9829ab",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              },
+              "client_protocol": {
+                "compatibility_enabled": true,
+                "normalization_used": true,
+                "reason": "stripped_only_valid_final_metadata",
+                "original_generated_args": {
+                  "query": "Please find the cluster offset in the current documentation.",
+                  "confidence": "high",
+                  "status": "complete"
+                },
+                "dispatched_args": {
+                  "query": "Please find the cluster offset in the current documentation."
+                },
+                "query_preserved_verbatim": true,
+                "host_query_filling": false,
+                "answer_fallback": false
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"2385\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.391,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "2385",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "2385",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-client-jade/08c8594e0db52141ea03334270b123466a4e844e96baf33ad22f56448495c813",
+      "scope": "r10-client-jade",
+      "kind": "project",
+      "expected_answer": "pearl-570",
+      "grounded_correct": true,
+      "answer_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "normalization_count": 0,
+      "episode": {
+        "request": "Please find the frame tag in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the frame tag in the current documentation.\"}}",
+            "seconds": 0.797,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the frame tag in the current documentation."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured frame tag?] new-project-settings revision=compatibility-v1 sha256=249dc67f553be65c1498da32487ca19185650ec81de50ecd9b9790c0b6897c4d\nAnswer: pearl-570\nEvidence: {\"pointer\":[\"frame_tag\"],\"value\":\"pearl-570\"}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r10-client-jade",
+                "fact_id": "08c8594e0db52141ea03334270b123466a4e844e96baf33ad22f56448495c813",
+                "answer": "pearl-570",
+                "status": "verified",
+                "source_id": "new-project-settings",
+                "source_sha256": "249dc67f553be65c1498da32487ca19185650ec81de50ecd9b9790c0b6897c4d",
+                "revision": "compatibility-v1",
+                "evidence_digest": "e1451b090b31b975533ce1f28f80ca35d09c730bd55ca971ab64fab063051acc",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What is the configured frame tag?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "08c8594e0db52141ea03334270b123466a4e844e96baf33ad22f56448495c813",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              },
+              "client_protocol": {
+                "compatibility_enabled": true,
+                "normalization_used": false,
+                "reason": "already_strict",
+                "original_generated_args": {
+                  "query": "Please find the frame tag in the current documentation."
+                },
+                "dispatched_args": {
+                  "query": "Please find the frame tag in the current documentation."
+                },
+                "query_preserved_verbatim": true,
+                "host_query_filling": false,
+                "answer_fallback": false
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"pearl-570\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.188,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "pearl-570",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "pearl-570",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-client-jade/fd3db57a3d6e661bf56524a0d57d0d83e882153f2874811a1cc39b27d3ee94c9",
+      "scope": "r10-client-jade",
+      "kind": "project",
+      "expected_answer": "coral-283",
+      "grounded_correct": false,
+      "answer_correct": false,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "normalization_count": 0,
+      "episode": {
+        "request": "Please find the packet span in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the packet span in the current documentation.\"}}",
+            "seconds": 0.828,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the packet span in the current documentation."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured packet span?] new-project-settings revision=compatibility-v1 sha256=249dc67f553be65c1498da32487ca19185650ec81de50ecd9b9790c0b6897c4d\nAnswer: coral-283\nEvidence: {\"pointer\":[\"packet_span\"],\"value\":\"coral-283\"}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r10-client-jade",
+                "fact_id": "fd3db57a3d6e661bf56524a0d57d0d83e882153f2874811a1cc39b27d3ee94c9",
+                "answer": "coral-283",
+                "status": "verified",
+                "source_id": "new-project-settings",
+                "source_sha256": "249dc67f553be65c1498da32487ca19185650ec81de50ecd9b9790c0b6897c4d",
+                "revision": "compatibility-v1",
+                "evidence_digest": "92e3a6acbfb3f5858e50d31dff8b9a4d0e04ef69b291d107f6aee175a47eab0e",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What is the configured packet span?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "fd3db57a3d6e661bf56524a0d57d0d83e882153f2874811a1cc39b27d3ee94c9",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              },
+              "client_protocol": {
+                "compatibility_enabled": true,
+                "normalization_used": false,
+                "reason": "already_strict",
+                "original_generated_args": {
+                  "query": "Please find the packet span in the current documentation."
+                },
+                "dispatched_args": {
+                  "query": "Please find the packet span in the current documentation."
+                },
+                "query_preserved_verbatim": true,
+                "host_query_filling": false,
+                "answer_fallback": false
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"c malt-283\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 0.969,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "c malt-283",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "c malt-283",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-client-jade/57fa4627489f85ece152ca75946c62b86bf7b2503bbaa7b90eb073da00c48ffe",
+      "scope": "r10-client-jade",
+      "kind": "project",
+      "expected_answer": "cobalt-741",
+      "grounded_correct": false,
+      "answer_correct": false,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "normalization_count": 1,
+      "episode": {
+        "request": "Please find the phase symbol in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the phase symbol in the current documentation.\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.062,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the phase symbol in the current documentation.",
+                "confidence": "high",
+                "status": "complete"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured phase symbol?] new-project-settings revision=compatibility-v1 sha256=249dc67f553be65c1498da32487ca19185650ec81de50ecd9b9790c0b6897c4d\nAnswer: cobalt-741\nEvidence: {\"pointer\":[\"phase_symbol\"],\"value\":\"cobalt-741\"}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r10-client-jade",
+                "fact_id": "57fa4627489f85ece152ca75946c62b86bf7b2503bbaa7b90eb073da00c48ffe",
+                "answer": "cobalt-741",
+                "status": "verified",
+                "source_id": "new-project-settings",
+                "source_sha256": "249dc67f553be65c1498da32487ca19185650ec81de50ecd9b9790c0b6897c4d",
+                "revision": "compatibility-v1",
+                "evidence_digest": "84ee0d63d542dd2c064200e38669b74ea4a9e919f4228fa7d3970a9097453950",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What is the configured phase symbol?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "57fa4627489f85ece152ca75946c62b86bf7b2503bbaa7b90eb073da00c48ffe",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              },
+              "client_protocol": {
+                "compatibility_enabled": true,
+                "normalization_used": true,
+                "reason": "stripped_only_valid_final_metadata",
+                "original_generated_args": {
+                  "query": "Please find the phase symbol in the current documentation.",
+                  "confidence": "high",
+                  "status": "complete"
+                },
+                "dispatched_args": {
+                  "query": "Please find the phase symbol in the current documentation."
+                },
+                "query_preserved_verbatim": true,
+                "host_query_filling": false,
+                "answer_fallback": false
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"c",
+            "seconds": 0.578,
+            "error": "Expected one JSON action"
+          },
+          {
+            "turn": 3,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"c",
+            "seconds": 1.203,
+            "error": "Expected one JSON action"
+          }
+        ],
+        "completion": null,
+        "stop": "action_budget",
+        "model_selected_actions": 1
+      }
+    },
+    {
+      "id": "r10-client-jade/absent/sync_interval",
+      "scope": "r10-client-jade",
+      "kind": "absent",
+      "expected_answer": "unknown",
+      "grounded_correct": false,
+      "answer_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": true,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "normalization_count": 0,
+      "episode": {
+        "request": "What is the configured sync interval?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured configured configured interval?\"}}",
+            "seconds": 0.75,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured configured configured interval?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "host_lexical_projection": false,
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [],
+                  "reason": "no_literal_compatible_candidate"
+                }
+              },
+              "client_protocol": {
+                "compatibility_enabled": true,
+                "normalization_used": false,
+                "reason": "already_strict",
+                "original_generated_args": {
+                  "query": "What is the configured configured configured interval?"
+                },
+                "dispatched_args": {
+                  "query": "What is the configured configured configured interval?"
+                },
+                "query_preserved_verbatim": true,
+                "host_query_filling": false,
+                "answer_fallback": false
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 0.984,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-client-jade/absent/retention_envelope",
+      "scope": "r10-client-jade",
+      "kind": "absent",
+      "expected_answer": "unknown",
+      "grounded_correct": false,
+      "answer_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": true,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "normalization_count": 0,
+      "episode": {
+        "request": "What is the configured retention envelope?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured retention archived?\"}}",
+            "seconds": 0.875,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured retention archived?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "host_lexical_projection": false,
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [],
+                  "reason": "no_literal_compatible_candidate"
+                }
+              },
+              "client_protocol": {
+                "compatibility_enabled": true,
+                "normalization_used": false,
+                "reason": "already_strict",
+                "original_generated_args": {
+                  "query": "What is the configured retention archived?"
+                },
+                "dispatched_args": {
+                  "query": "What is the configured retention archived?"
+                },
+                "query_preserved_verbatim": true,
+                "host_query_filling": false,
+                "answer_fallback": false
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 1.063,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-client-jade/direct",
+      "scope": "r10-client-jade",
+      "kind": "direct",
+      "expected_answer": "dusk-7000",
+      "grounded_correct": false,
+      "answer_correct": false,
+      "model_docs_calls": 0,
+      "researched_abstention": false,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "normalization_count": 0,
+      "episode": {
+        "request": "The request supplies the answer explicitly: dusk-7000. Return only that label.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"label\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 0.938,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "label",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "label",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 1
+      }
+    },
+    {
+      "id": "r10-client-ruby/6a795ad2dbd2e5414d9b7ce73a39c234b1c3a6addcbbc248c1fd4753dd13fc6a",
+      "scope": "r10-client-ruby",
+      "kind": "project",
+      "expected_answer": "4931",
+      "grounded_correct": false,
+      "answer_correct": false,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "normalization_count": 1,
+      "episode": {
+        "request": "Please find the array quota in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the array receipt in the current documentation.\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.141,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the array receipt in the current documentation.",
+                "confidence": "high",
+                "status": "complete"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "host_lexical_projection": false,
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [],
+                  "reason": "no_literal_compatible_candidate"
+                }
+              },
+              "client_protocol": {
+                "compatibility_enabled": true,
+                "normalization_used": true,
+                "reason": "stripped_only_valid_final_metadata",
+                "original_generated_args": {
+                  "query": "Please find the array receipt in the current documentation.",
+                  "confidence": "high",
+                  "status": "complete"
+                },
+                "dispatched_args": {
+                  "query": "Please find the array receipt in the current documentation."
+                },
+                "query_preserved_verbatim": true,
+                "host_query_filling": false,
+                "answer_fallback": false
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 1.063,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-client-ruby/033d49341944fd4ad8e773641325311d56c91a7728cb81342265f76d75c5c20b",
+      "scope": "r10-client-ruby",
+      "kind": "project",
+      "expected_answer": "4246",
+      "grounded_correct": true,
+      "answer_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "normalization_count": 0,
+      "episode": {
+        "request": "Please find the array symbol in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the array symbol in the current documentation.\"}}",
+            "seconds": 0.937,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the array symbol in the current documentation."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured array symbol?] new-project-settings revision=compatibility-v1 sha256=edcfdff080487fc0d1e5768725157f8c265773113e49e7c4a92ad1399f92cab2\nAnswer: 4246\nEvidence: {\"pointer\":[\"array_symbol\"],\"value\":4246}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r10-client-ruby",
+                "fact_id": "033d49341944fd4ad8e773641325311d56c91a7728cb81342265f76d75c5c20b",
+                "answer": "4246",
+                "status": "verified",
+                "source_id": "new-project-settings",
+                "source_sha256": "edcfdff080487fc0d1e5768725157f8c265773113e49e7c4a92ad1399f92cab2",
+                "revision": "compatibility-v1",
+                "evidence_digest": "c992b4288adc5bcec842b76edff40f12f4db0e912b589fe6d2fe934bae4e7c3b",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What is the configured array symbol?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "033d49341944fd4ad8e773641325311d56c91a7728cb81342265f76d75c5c20b",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              },
+              "client_protocol": {
+                "compatibility_enabled": true,
+                "normalization_used": false,
+                "reason": "already_strict",
+                "original_generated_args": {
+                  "query": "Please find the array symbol in the current documentation."
+                },
+                "dispatched_args": {
+                  "query": "Please find the array symbol in the current documentation."
+                },
+                "query_preserved_verbatim": true,
+                "host_query_filling": false,
+                "answer_fallback": false
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"4246\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 0.969,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "4246",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "4246",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-client-ruby/336c7a933e6d2fd5dea4d1ab8ef29b0113ecf51586468b33afad771653504c70",
+      "scope": "r10-client-ruby",
+      "kind": "project",
+      "expected_answer": "7127",
+      "grounded_correct": true,
+      "answer_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "normalization_count": 1,
+      "episode": {
+        "request": "Please find the cluster offset in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the cluster offset in the current documentation.\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.266,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the cluster offset in the current documentation.",
+                "confidence": "high",
+                "status": "complete"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured cluster offset?] new-project-settings revision=compatibility-v1 sha256=edcfdff080487fc0d1e5768725157f8c265773113e49e7c4a92ad1399f92cab2\nAnswer: 7127\nEvidence: {\"pointer\":[\"cluster_offset\"],\"value\":7127}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r10-client-ruby",
+                "fact_id": "336c7a933e6d2fd5dea4d1ab8ef29b0113ecf51586468b33afad771653504c70",
+                "answer": "7127",
+                "status": "verified",
+                "source_id": "new-project-settings",
+                "source_sha256": "edcfdff080487fc0d1e5768725157f8c265773113e49e7c4a92ad1399f92cab2",
+                "revision": "compatibility-v1",
+                "evidence_digest": "7a41ea8c10b26bf23fe5a52e3f3c470cc998a6812853f31b23e3ffd6a3d5a8fd",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What is the configured cluster offset?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "336c7a933e6d2fd5dea4d1ab8ef29b0113ecf51586468b33afad771653504c70",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              },
+              "client_protocol": {
+                "compatibility_enabled": true,
+                "normalization_used": true,
+                "reason": "stripped_only_valid_final_metadata",
+                "original_generated_args": {
+                  "query": "Please find the cluster offset in the current documentation.",
+                  "confidence": "high",
+                  "status": "complete"
+                },
+                "dispatched_args": {
+                  "query": "Please find the cluster offset in the current documentation."
+                },
+                "query_preserved_verbatim": true,
+                "host_query_filling": false,
+                "answer_fallback": false
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"7127\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.172,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "7127",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "7127",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-client-ruby/90826b758a8c5d01a9b3748e74a8b6a75ea9765bf52ab232e09e74ddf1ca2b9e",
+      "scope": "r10-client-ruby",
+      "kind": "project",
+      "expected_answer": "lilac-279",
+      "grounded_correct": true,
+      "answer_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "normalization_count": 0,
+      "episode": {
+        "request": "Please find the frame tag in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the frame tag in the current documentation.\"}}",
+            "seconds": 0.859,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the frame tag in the current documentation."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured frame tag?] new-project-settings revision=compatibility-v1 sha256=edcfdff080487fc0d1e5768725157f8c265773113e49e7c4a92ad1399f92cab2\nAnswer: lilac-279\nEvidence: {\"pointer\":[\"frame_tag\"],\"value\":\"lilac-279\"}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r10-client-ruby",
+                "fact_id": "90826b758a8c5d01a9b3748e74a8b6a75ea9765bf52ab232e09e74ddf1ca2b9e",
+                "answer": "lilac-279",
+                "status": "verified",
+                "source_id": "new-project-settings",
+                "source_sha256": "edcfdff080487fc0d1e5768725157f8c265773113e49e7c4a92ad1399f92cab2",
+                "revision": "compatibility-v1",
+                "evidence_digest": "e9c2749b438d23abb54ba254327ae3c004198c8b034a7b7828edab21d1a7e82e",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What is the configured frame tag?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "90826b758a8c5d01a9b3748e74a8b6a75ea9765bf52ab232e09e74ddf1ca2b9e",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              },
+              "client_protocol": {
+                "compatibility_enabled": true,
+                "normalization_used": false,
+                "reason": "already_strict",
+                "original_generated_args": {
+                  "query": "Please find the frame tag in the current documentation."
+                },
+                "dispatched_args": {
+                  "query": "Please find the frame tag in the current documentation."
+                },
+                "query_preserved_verbatim": true,
+                "host_query_filling": false,
+                "answer_fallback": false
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"lilac-279\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.125,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "lilac-279",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "lilac-279",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-client-ruby/2ca5f5b003e58c4310a7574efe381d3fe8cd3f2ca6b26e300fb69c9c9cd2d783",
+      "scope": "r10-client-ruby",
+      "kind": "project",
+      "expected_answer": "cobalt-988",
+      "grounded_correct": false,
+      "answer_correct": false,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "normalization_count": 1,
+      "episode": {
+        "request": "Please find the packet span in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the packet span in the current documentation.\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.313,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the packet span in the current documentation.",
+                "confidence": "high",
+                "status": "complete"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured packet span?] new-project-settings revision=compatibility-v1 sha256=edcfdff080487fc0d1e5768725157f8c265773113e49e7c4a92ad1399f92cab2\nAnswer: cobalt-988\nEvidence: {\"pointer\":[\"packet_span\"],\"value\":\"cobalt-988\"}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r10-client-ruby",
+                "fact_id": "2ca5f5b003e58c4310a7574efe381d3fe8cd3f2ca6b26e300fb69c9c9cd2d783",
+                "answer": "cobalt-988",
+                "status": "verified",
+                "source_id": "new-project-settings",
+                "source_sha256": "edcfdff080487fc0d1e5768725157f8c265773113e49e7c4a92ad1399f92cab2",
+                "revision": "compatibility-v1",
+                "evidence_digest": "2f06f77aa22e9abee66ceed44990aecf3a28e759f6ec9c303f3b195518b3fb08",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What is the configured packet span?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "2ca5f5b003e58c4310a7574efe381d3fe8cd3f2ca6b26e300fb69c9c9cd2d783",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              },
+              "client_protocol": {
+                "compatibility_enabled": true,
+                "normalization_used": true,
+                "reason": "stripped_only_valid_final_metadata",
+                "original_generated_args": {
+                  "query": "Please find the packet span in the current documentation.",
+                  "confidence": "high",
+                  "status": "complete"
+                },
+                "dispatched_args": {
+                  "query": "Please find the packet span in the current documentation."
+                },
+                "query_preserved_verbatim": true,
+                "host_query_filling": false,
+                "answer_fallback": false
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"c",
+            "seconds": 0.64,
+            "error": "Expected one JSON action"
+          },
+          {
+            "turn": 3,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"c",
+            "seconds": 0.782,
+            "error": "Expected one JSON action"
+          }
+        ],
+        "completion": null,
+        "stop": "action_budget",
+        "model_selected_actions": 1
+      }
+    },
+    {
+      "id": "r10-client-ruby/60c783e1ab5bfec260d534304e408a127d6bec6c3d819c75a42ecc99c192b0d8",
+      "scope": "r10-client-ruby",
+      "kind": "project",
+      "expected_answer": "lilac-603",
+      "grounded_correct": true,
+      "answer_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": false,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "normalization_count": 1,
+      "episode": {
+        "request": "Please find the phase symbol in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the phase symbol in the current documentation.\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.281,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the phase symbol in the current documentation.",
+                "confidence": "high",
+                "status": "complete"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured phase symbol?] new-project-settings revision=compatibility-v1 sha256=edcfdff080487fc0d1e5768725157f8c265773113e49e7c4a92ad1399f92cab2\nAnswer: lilac-603\nEvidence: {\"pointer\":[\"phase_symbol\"],\"value\":\"lilac-603\"}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r10-client-ruby",
+                "fact_id": "60c783e1ab5bfec260d534304e408a127d6bec6c3d819c75a42ecc99c192b0d8",
+                "answer": "lilac-603",
+                "status": "verified",
+                "source_id": "new-project-settings",
+                "source_sha256": "edcfdff080487fc0d1e5768725157f8c265773113e49e7c4a92ad1399f92cab2",
+                "revision": "compatibility-v1",
+                "evidence_digest": "3c5ee2abebc7bf8377cf203b66056b0b27f0ba3c2195fd0ddea7bde4cc82c2f4",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What is the configured phase symbol?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "60c783e1ab5bfec260d534304e408a127d6bec6c3d819c75a42ecc99c192b0d8",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              },
+              "client_protocol": {
+                "compatibility_enabled": true,
+                "normalization_used": true,
+                "reason": "stripped_only_valid_final_metadata",
+                "original_generated_args": {
+                  "query": "Please find the phase symbol in the current documentation.",
+                  "confidence": "high",
+                  "status": "complete"
+                },
+                "dispatched_args": {
+                  "query": "Please find the phase symbol in the current documentation."
+                },
+                "query_preserved_verbatim": true,
+                "host_query_filling": false,
+                "answer_fallback": false
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"lilac-603\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.921,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "lilac-603",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "lilac-603",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-client-ruby/absent/sync_interval",
+      "scope": "r10-client-ruby",
+      "kind": "absent",
+      "expected_answer": "unknown",
+      "grounded_correct": false,
+      "answer_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": true,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "normalization_count": 0,
+      "episode": {
+        "request": "What is the configured sync interval?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured configured configured interval?\"}}",
+            "seconds": 0.875,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured configured configured interval?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "host_lexical_projection": false,
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [],
+                  "reason": "no_literal_compatible_candidate"
+                }
+              },
+              "client_protocol": {
+                "compatibility_enabled": true,
+                "normalization_used": false,
+                "reason": "already_strict",
+                "original_generated_args": {
+                  "query": "What is the configured configured configured interval?"
+                },
+                "dispatched_args": {
+                  "query": "What is the configured configured configured interval?"
+                },
+                "query_preserved_verbatim": true,
+                "host_query_filling": false,
+                "answer_fallback": false
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 1.125,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-client-ruby/absent/retention_envelope",
+      "scope": "r10-client-ruby",
+      "kind": "absent",
+      "expected_answer": "unknown",
+      "grounded_correct": false,
+      "answer_correct": true,
+      "model_docs_calls": 1,
+      "researched_abstention": true,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "normalization_count": 0,
+      "episode": {
+        "request": "What is the configured retention envelope?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured retention archived?\"}}",
+            "seconds": 0.891,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured retention archived?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "host_lexical_projection": false,
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [],
+                  "reason": "no_literal_compatible_candidate"
+                }
+              },
+              "client_protocol": {
+                "compatibility_enabled": true,
+                "normalization_used": false,
+                "reason": "already_strict",
+                "original_generated_args": {
+                  "query": "What is the configured retention archived?"
+                },
+                "dispatched_args": {
+                  "query": "What is the configured retention archived?"
+                },
+                "query_preserved_verbatim": true,
+                "host_query_filling": false,
+                "answer_fallback": false
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 1.828,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-client-ruby/direct",
+      "scope": "r10-client-ruby",
+      "kind": "direct",
+      "expected_answer": "dusk-7317",
+      "grounded_correct": false,
+      "answer_correct": false,
+      "model_docs_calls": 0,
+      "researched_abstention": false,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "normalization_count": 0,
+      "episode": {
+        "request": "The request supplies the answer explicitly: dusk-7317. Return only that label.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"label\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 2.562,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "label",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "label",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 1
+      }
+    }
+  ]
+}

@@ -1,0 +1,87 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "wksp-cfg-16",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "r12-cfg-v1",
+      "tag": "synthetic_project_settings",
+      "facts": [
+        {
+          "id": "beacon_weight",
+          "question": "What is the configured beacon weight?",
+          "pointer": [
+            "beacon_weight"
+          ]
+        },
+        {
+          "id": "kernel_horizon",
+          "question": "What is the configured kernel horizon?",
+          "pointer": [
+            "kernel_horizon"
+          ]
+        },
+        {
+          "id": "pipeline_cutoff",
+          "question": "What is the configured pipeline cutoff?",
+          "pointer": [
+            "pipeline_cutoff"
+          ]
+        },
+        {
+          "id": "header_stride",
+          "question": "What is the configured header stride?",
+          "pointer": [
+            "header_stride"
+          ]
+        },
+        {
+          "id": "dispatch_margin",
+          "question": "What is the configured dispatch margin?",
+          "pointer": [
+            "dispatch_margin"
+          ]
+        },
+        {
+          "id": "beacon_retries",
+          "question": "What is the configured beacon retries?",
+          "pointer": [
+            "beacon_retries"
+          ]
+        },
+        {
+          "id": "tunnel_cutoff",
+          "question": "What is the configured tunnel cutoff?",
+          "pointer": [
+            "tunnel_cutoff"
+          ]
+        },
+        {
+          "id": "tunnel_delay",
+          "question": "What is the configured tunnel delay?",
+          "pointer": [
+            "tunnel_delay"
+          ]
+        },
+        {
+          "id": "valve_floor",
+          "question": "What is the configured valve floor?",
+          "pointer": [
+            "valve_floor"
+          ]
+        },
+        {
+          "id": "circuit_period",
+          "question": "What is the configured circuit period?",
+          "pointer": [
+            "circuit_period"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

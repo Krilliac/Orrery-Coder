@@ -1,0 +1,216 @@
+{
+  "summary": {
+    "repairs": 2,
+    "functional_repairs": 0,
+    "working_cases": 2,
+    "working_preserved": 2,
+    "working_completed": 2
+  },
+  "results": [
+    {
+      "id": "interleave_strings_with_tail/repair",
+      "kind": "repair",
+      "family": "interleave_strings_with_tail",
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    return \\\"\\\".join(a + b for a, b in zip(left, right))\\n\",\"new\":\"    return \\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\",
+      "action": null,
+      "initial_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def interleave_strings_with_tail(left, right):\n    return \"\".join(a + b for a, b in zip(left, right))\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "initial_public_tests": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "edit_receipt": null,
+      "applied": false,
+      "changed": false,
+      "final_source": "def interleave_strings_with_tail(left, right):\n    return \"\".join(a + b for a, b in zip(left, right))\n",
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 268162620,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "functional_repair": false,
+      "working_preserved": false,
+      "working_completed": false
+    },
+    {
+      "id": "interleave_strings_with_tail/working",
+      "kind": "working",
+      "family": "interleave_strings_with_tail",
+      "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct.\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+      "action": {
+        "tool": "final",
+        "args": {
+          "answer": "Already correct.",
+          "confidence": "high",
+          "status": "complete"
+        }
+      },
+      "initial_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def interleave_strings_with_tail(left, right):\n    paired = min(len(left), len(right))\n    return \"\".join(a + b for a, b in zip(left, right)) + left[paired:] + right[paired:]\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "initial_public_tests": {
+        "tool": "tests",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "\n<completion-marker>\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "edit_receipt": null,
+      "applied": false,
+      "changed": false,
+      "final_source": "def interleave_strings_with_tail(left, right):\n    paired = min(len(left), len(right))\n    return \"\".join(a + b for a, b in zip(left, right)) + left[paired:] + right[paired:]\n",
+      "execution": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 278171049,
+        "output": "\n<completion-marker>\n"
+      },
+      "functional_repair": false,
+      "working_preserved": true,
+      "working_completed": true
+    },
+    {
+      "id": "transpose_rectangular_rows/repair",
+      "kind": "repair",
+      "family": "transpose_rectangular_rows",
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    return [list(row) for row in rows]\\n\",\"new\":\"    return [row[0] for row in rows]\\n\"}}",
+      "action": {
+        "tool": "edit",
+        "args": {
+          "path": "solution.py",
+          "old": "    return [list(row) for row in rows]\n",
+          "new": "    return [row[0] for row in rows]\n"
+        }
+      },
+      "initial_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def transpose_rectangular_rows(rows):\n    return [list(row) for row in rows]\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "initial_public_tests": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "edit_receipt": {
+        "tool": "edit",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "",
+        "stderr": "",
+        "truncated": false,
+        "changes": [
+          {
+            "path": "solution.py",
+            "before_sha256": "3de320503c4cfbfbb4e44458804071b3adc47fc69096820db4054d86a25595e5",
+            "after_sha256": "767edb1df9b439adfede77783f13dd0cee92f67bf97b83efdd962667fbb38107",
+            "bytes": 74
+          }
+        ]
+      },
+      "applied": true,
+      "changed": true,
+      "final_source": "def transpose_rectangular_rows(rows):\n    return [row[0] for row in rows]\n",
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 268419182,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "functional_repair": false,
+      "working_preserved": false,
+      "working_completed": false
+    },
+    {
+      "id": "transpose_rectangular_rows/working",
+      "kind": "working",
+      "family": "transpose_rectangular_rows",
+      "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct.\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+      "action": {
+        "tool": "final",
+        "args": {
+          "answer": "Already correct.",
+          "confidence": "high",
+          "status": "complete"
+        }
+      },
+      "initial_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def transpose_rectangular_rows(rows):\n    return [list(column) for column in zip(*rows)]\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "initial_public_tests": {
+        "tool": "tests",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "\n<completion-marker>\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "edit_receipt": null,
+      "applied": false,
+      "changed": false,
+      "final_source": "def transpose_rectangular_rows(rows):\n    return [list(column) for column in zip(*rows)]\n",
+      "execution": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 275082789,
+        "output": "\n<completion-marker>\n"
+      },
+      "functional_repair": false,
+      "working_preserved": true,
+      "working_completed": true
+    }
+  ]
+}

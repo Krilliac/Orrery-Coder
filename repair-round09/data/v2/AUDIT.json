@@ -1,0 +1,52 @@
+{
+  "passed": true,
+  "case_counts": {
+    "train/repair": 700,
+    "train/working_control": 70
+  },
+  "patch_shapes": {
+    "replacements": 443,
+    "insertions": 155,
+    "EOF_insertions": 33,
+    "deletions": 102
+  },
+  "fault_kinds": {
+    "dropped_condition": 51,
+    "dropped_guard": 52,
+    "misplaced_assignment": 51,
+    "comparison": 18,
+    "missing_argument": 18,
+    "extra_early_return": 51,
+    "collection_method": 17,
+    "dropped_return": 52,
+    "misplaced_return": 52,
+    "none": 70,
+    "slice_endpoint": 17,
+    "boolean_constant": 17,
+    "conditional_branch": 17,
+    "dropped_assignment": 51,
+    "boolean_operator": 16,
+    "missing_term": 51,
+    "boolean_negation": 17,
+    "missing_wrapper_call": 50,
+    "unary_sign": 17,
+    "wrong_variable": 17,
+    "argument_order": 18,
+    "binary_operator": 16,
+    "integer_constant": 17,
+    "condition_negation": 17
+  },
+  "all_splices_utf8_byte_exact": true,
+  "strict_locator_first_line_or_boundary": true,
+  "source_family_split_disjoint": true,
+  "reserved_holdout_excluded": true,
+  "dev_excludes_entire_R08_train_dev_anchor": true,
+  "independent_WASI_cases": 770,
+  "distinct_guest_checks": 2120,
+  "invalid_labels": [],
+  "files": {
+    "train.jsonl": "d15ba2b6579cc465de515282779e12d59aed5b3493f269ad969b47c7e7749dae",
+    "dev.jsonl": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "manifest.json": "cdc669097291cf0faa205bdbd180d7f14bc6932f35502ff2dd054a17b59e7059"
+  }
+}

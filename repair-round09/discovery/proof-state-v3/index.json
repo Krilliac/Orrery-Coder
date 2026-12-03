@@ -1,0 +1,156 @@
+{
+  "records": [
+    {
+      "id": "discovery-09aa3eb80d76d3966728",
+      "kind": "stdlib_doc",
+      "module": "statistics",
+      "symbol": "quantiles",
+      "canonical": "statistics.quantiles",
+      "fingerprint": "c7fb25242e781ae3cba4872ccba7dcf84e433934c7f3787f12023d948bd96638",
+      "active": true,
+      "question": "Documentation: statistics.quantiles record_09aa3eb80d76d396",
+      "attestation": {
+        "kind": "stdlib_doc",
+        "module": "statistics",
+        "symbol": "quantiles",
+        "implementation": "cpython",
+        "python": "3.12.10",
+        "doc_sha256": "2023fbbdccadaab319832f4730d83b4feacdaa6a38c367b230907224fbcbc704",
+        "module_content_sha256": "c9c338ebe856c3eac401d1a92cf50431e8b6cbf99ff2976cf8eb47e1fca5d86f",
+        "implementation_module": "statistics",
+        "implementation_content_sha256": "c9c338ebe856c3eac401d1a92cf50431e8b6cbf99ff2976cf8eb47e1fca5d86f",
+        "interpreter_content": {
+          "executable": "4d6f5f81a4bca11191c4c7c6b43632694d0a4ce74e068619d8fdc161d469859a"
+        },
+        "policy_sha256": "0495578ff63b5ab6dcbc29cf8727d0345d86a9862fa61539f8f48bcf0483979b"
+      },
+      "evidence": {
+        "kind": "stdlib_doc",
+        "source": "installed stdlib introspection",
+        "excerpt": "Divide *data* into *n* continuous intervals with equal probability.\n\nReturns a list of (n - 1) cut points separating the intervals.\n\nSet *n* to 4 for quartiles (the default).  Set *n* to 10 for deciles.\nSet *n* to 100 for percentiles which gives the 99 cuts points that\nseparate *data* in to 100 equal sized groups.\n\nThe",
+        "full_doc_sha256": "2023fbbdccadaab319832f4730d83b4feacdaa6a38c367b230907224fbcbc704"
+      },
+      "note_sha256": "b665c27b38c78f75c2d826c8c57062093bfdad405f1c1db416dd7a8998385d4e"
+    },
+    {
+      "id": "discovery-cf4a4dc9cde9476597e5",
+      "kind": "wasi_probe",
+      "module": "bisect",
+      "symbol": "bisect_right",
+      "canonical": "bisect.bisect_right([0, 5, 5, 9], 5)",
+      "fingerprint": "144a88e110c36c319e67aac7610c60fbd3aed44e5ea534588ee8c0bc8540adec",
+      "active": true,
+      "question": "Probe: bisect.bisect_right([0, 5, 5, 9], 5) record_cf4a4dc9cde94765",
+      "attestation": {
+        "kind": "wasi_probe",
+        "module": "bisect",
+        "symbol": "bisect_right",
+        "implementation": "cpython",
+        "python": "3.12.10",
+        "doc_sha256": "f6442e29bb49796434187b8d84131b07b9eef45bd42438feb849edbc9c33d74c",
+        "module_content_sha256": "085dad54dd1a00d68aaa5361031c0c4bff5efbd281d1a02ddc8f317c519e540b",
+        "implementation_module": "_bisect",
+        "implementation_content_sha256": "8d4c26136500ac93250ef6c4da64cbef5ef68f9862700da3c5098ead82567756",
+        "interpreter_content": {
+          "executable": "4d6f5f81a4bca11191c4c7c6b43632694d0a4ce74e068619d8fdc161d469859a"
+        },
+        "policy_sha256": "0495578ff63b5ab6dcbc29cf8727d0345d86a9862fa61539f8f48bcf0483979b",
+        "guest_runtime_sha256": "0d255975c513fe65132952cae3aabb1feea954a14924a76ff6c56a7bf6f42e42"
+      },
+      "evidence": {
+        "kind": "wasi_probe",
+        "repeat_count": 2,
+        "outputs_match": true,
+        "engine": "pinned CPython3.12 WASI",
+        "program_sha256": "e35c0e86bd908ec2afc8398dc109706fc814a40a7efdf439c74aa41e7c56974a",
+        "test_sha256": "9957295dcc9ca6af8b7a9b4d2bb164a0b5aaddd35aaf349ed8bf8d1831f46f7d",
+        "output_sha256": "4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce",
+        "fuel_used": [
+          519080460,
+          519080514
+        ]
+      },
+      "note_sha256": "628af74fbaf8ca3ee6f1d381c154a2ad3f909da4477f5daa34fbbc1e780e793f"
+    },
+    {
+      "id": "discovery-bde9cd57cc2455c7397d",
+      "kind": "wasi_probe",
+      "module": "heapq",
+      "symbol": "nlargest",
+      "canonical": "heapq.nlargest(2, [4, 1, 8, 3])",
+      "fingerprint": "065deb404def91aac1ca6a3069ff2b16e11db0698fed2f96b13b7732a08980e7",
+      "active": true,
+      "question": "Probe: heapq.nlargest(2, [4, 1, 8, 3]) record_bde9cd57cc2455c7",
+      "attestation": {
+        "kind": "wasi_probe",
+        "module": "heapq",
+        "symbol": "nlargest",
+        "implementation": "cpython",
+        "python": "3.12.10",
+        "doc_sha256": "74bee95506c13d80c98d60b5b5fb01abb1a9cd9f1b0743ab1f7e552f98d2b834",
+        "module_content_sha256": "5bdbf0450b6721f00fb0508fce97625c9560a87ccae8d551d94a3e220c8195e6",
+        "implementation_module": "heapq",
+        "implementation_content_sha256": "5bdbf0450b6721f00fb0508fce97625c9560a87ccae8d551d94a3e220c8195e6",
+        "interpreter_content": {
+          "executable": "4d6f5f81a4bca11191c4c7c6b43632694d0a4ce74e068619d8fdc161d469859a"
+        },
+        "policy_sha256": "0495578ff63b5ab6dcbc29cf8727d0345d86a9862fa61539f8f48bcf0483979b",
+        "guest_runtime_sha256": "0d255975c513fe65132952cae3aabb1feea954a14924a76ff6c56a7bf6f42e42"
+      },
+      "evidence": {
+        "kind": "wasi_probe",
+        "repeat_count": 2,
+        "outputs_match": true,
+        "engine": "pinned CPython3.12 WASI",
+        "program_sha256": "d262cec87afda1fbb98cb2ddf503784c88409ee612bc7637fcbfda449d82f3fe",
+        "test_sha256": "9957295dcc9ca6af8b7a9b4d2bb164a0b5aaddd35aaf349ed8bf8d1831f46f7d",
+        "output_sha256": "cc5347c493fa23680592a9aa39c6be91061c77516f13706b7dd3b5964238ffce",
+        "fuel_used": [
+          523307959,
+          523307438
+        ]
+      },
+      "note_sha256": "8e8b71b822ea903f30f6e1d1edbf38b4e778e511c42330f7395517346cc42bf3"
+    },
+    {
+      "id": "discovery-f2bca62d31a5c787de54",
+      "kind": "wasi_probe",
+      "module": "itertools",
+      "symbol": "islice",
+      "canonical": "itertools.islice([2, 4, 6, 8, 10], 1, 5, 2)",
+      "fingerprint": "d365ab07b263baac17fe4921fd3bae9e6ce5b5e1a4d576dfbd8a2151b411de4c",
+      "active": true,
+      "question": "Probe: itertools.islice([2, 4, 6, 8, 10], 1, 5, 2) record_f2bca62d31a5c787",
+      "attestation": {
+        "kind": "wasi_probe",
+        "module": "itertools",
+        "symbol": "islice",
+        "implementation": "cpython",
+        "python": "3.12.10",
+        "doc_sha256": "a96939b176610e3d33c1b7184108d911e0d19a31149f139882b334530308ba52",
+        "module_content_sha256": "6ae39af3d99c76572cf06085d06d3c233382234dd28dff89dd89ee38872b6f62",
+        "implementation_module": "itertools",
+        "implementation_content_sha256": "8d4c26136500ac93250ef6c4da64cbef5ef68f9862700da3c5098ead82567756",
+        "interpreter_content": {
+          "executable": "4d6f5f81a4bca11191c4c7c6b43632694d0a4ce74e068619d8fdc161d469859a"
+        },
+        "policy_sha256": "0495578ff63b5ab6dcbc29cf8727d0345d86a9862fa61539f8f48bcf0483979b",
+        "guest_runtime_sha256": "0d255975c513fe65132952cae3aabb1feea954a14924a76ff6c56a7bf6f42e42"
+      },
+      "evidence": {
+        "kind": "wasi_probe",
+        "repeat_count": 2,
+        "outputs_match": true,
+        "engine": "pinned CPython3.12 WASI",
+        "program_sha256": "f0d13c316b980a9d529d2dd4ae7c6e041e12c8b0848ac061645f3ae97baa35a3",
+        "test_sha256": "9957295dcc9ca6af8b7a9b4d2bb164a0b5aaddd35aaf349ed8bf8d1831f46f7d",
+        "output_sha256": "a61cfc0f6797b1c6af8f81870d9420982b0e13ce705798012f2b75bddbf8fa3b",
+        "fuel_used": [
+          516235033,
+          516235802
+        ]
+      },
+      "note_sha256": "142eb23047c24a4bee71ccc56b4b86dafd8346fb976320cbca58ea54230d3edb"
+    }
+  ]
+}

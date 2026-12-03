@@ -1,0 +1,101 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "r11-train-28",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "round11-v1",
+      "tag": "synthetic_benign_settings",
+      "facts": [
+        {
+          "id": "page_weight",
+          "question": "What is the configured page weight?",
+          "pointer": [
+            "page_weight"
+          ]
+        },
+        {
+          "id": "stream_flag",
+          "question": "What is the configured stream flag?",
+          "pointer": [
+            "stream_flag"
+          ]
+        },
+        {
+          "id": "cluster_policy",
+          "question": "What is the configured cluster policy?",
+          "pointer": [
+            "cluster_policy"
+          ]
+        },
+        {
+          "id": "cursor_step",
+          "question": "What is the configured cursor step?",
+          "pointer": [
+            "cursor_step"
+          ]
+        },
+        {
+          "id": "sample_quota",
+          "question": "What is the configured sample quota?",
+          "pointer": [
+            "sample_quota"
+          ]
+        },
+        {
+          "id": "segment_policy",
+          "question": "What is the configured segment policy?",
+          "pointer": [
+            "segment_policy"
+          ]
+        },
+        {
+          "id": "sample_stride",
+          "question": "What is the configured sample stride?",
+          "pointer": [
+            "sample_stride"
+          ]
+        },
+        {
+          "id": "glyph_limit",
+          "question": "What is the configured glyph limit?",
+          "pointer": [
+            "glyph_limit"
+          ]
+        },
+        {
+          "id": "cell_symbol",
+          "question": "What is the configured cell symbol?",
+          "pointer": [
+            "cell_symbol"
+          ]
+        },
+        {
+          "id": "lattice_quota",
+          "question": "What is the configured lattice quota?",
+          "pointer": [
+            "lattice_quota"
+          ]
+        },
+        {
+          "id": "render_flag",
+          "question": "What is the configured render flag?",
+          "pointer": [
+            "render_flag"
+          ]
+        },
+        {
+          "id": "signal_step",
+          "question": "What is the configured signal step?",
+          "pointer": [
+            "signal_step"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

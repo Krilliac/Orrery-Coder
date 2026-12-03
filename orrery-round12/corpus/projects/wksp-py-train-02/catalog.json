@@ -1,0 +1,68 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "wksp-py-train-02",
+  "sources": [
+    {
+      "id": "python-behavior",
+      "path": "notes.json",
+      "kind": "fact_notes",
+      "trusted": true,
+      "revision": "r12-py-v1",
+      "tag": "WASI_verified_python_behavior",
+      "fact_ids": [
+        "py_expr_00",
+        "py_expr_01",
+        "py_expr_02",
+        "py_expr_03",
+        "py_expr_04",
+        "py_expr_05",
+        "py_expr_06",
+        "py_expr_07",
+        "py_expr_08",
+        "py_expr_09"
+      ]
+    }
+  ],
+  "probes": {
+    "py_expr_00": {
+      "kind": "wasi_expression",
+      "expression": "list('key=val=2'.partition('='))"
+    },
+    "py_expr_01": {
+      "kind": "wasi_expression",
+      "expression": "list('m:n:p'.partition(':'))"
+    },
+    "py_expr_02": {
+      "kind": "wasi_expression",
+      "expression": "list('prefix-item'.partition('-'))"
+    },
+    "py_expr_03": {
+      "kind": "wasi_expression",
+      "expression": "list('no_sep'.partition('/'))"
+    },
+    "py_expr_04": {
+      "kind": "wasi_expression",
+      "expression": "'tag_alpha'.removeprefix('tag_')"
+    },
+    "py_expr_05": {
+      "kind": "wasi_expression",
+      "expression": "'core_api'.removeprefix('core_')"
+    },
+    "py_expr_06": {
+      "kind": "wasi_expression",
+      "expression": "'plain_v1'.removeprefix('pre_')"
+    },
+    "py_expr_07": {
+      "kind": "wasi_expression",
+      "expression": "'v2_item'.removeprefix('v2_')"
+    },
+    "py_expr_08": {
+      "kind": "wasi_expression",
+      "expression": "sum(x * x for x in [1, 2, 3])"
+    },
+    "py_expr_09": {
+      "kind": "wasi_expression",
+      "expression": "sum(x * x for x in [4, 5])"
+    }
+  }
+}

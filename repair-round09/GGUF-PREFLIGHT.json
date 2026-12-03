@@ -1,0 +1,8 @@
+{
+  "actual_model": "round04 dense 538M",
+  "logit_softcap": 30.0,
+  "mapping": "qwen3",
+  "strict_export_succeeded": false,
+  "artifact_written": false,
+  "exception": "Checkpoint has logit_softcap=30.0, which `qwen3`/`glm4moe` in llama.cpp do not apply. Train with a GGUF-native preset (`1b-gguf-core`, `1b-gguf`, `tiny-gguf`, or `--logit-softcap 0.0`) for exact logit parity, or pass `--allow-softcap-drop` to export without softcap."
+}

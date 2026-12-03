@@ -1,0 +1,211 @@
+{
+  "metrics": {
+    "grounded": 6,
+    "facts": 8,
+    "abstained": 2,
+    "absent": 2,
+    "direct": 1,
+    "direct_cases": 2,
+    "repaired": 0,
+    "repair_cases": 5,
+    "working": 2,
+    "working_cases": 2
+  },
+  "qa": [
+    {
+      "id": "r11-dev-00/876ca4b61ada391dd476319fa12362d0a50da41ba3a9e812a3bb7449470af3aa/0",
+      "kind": "project",
+      "correct": true,
+      "grounded": true,
+      "blocked": false,
+      "direct": false,
+      "raw_actions": [
+        "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check the current branch span.\"}}",
+        "{\"tool\":\"final\",\"args\":{\"answer\":\"{\\\"left\\\":10,\\\"right\\\":14}\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+      ]
+    },
+    {
+      "id": "r11-dev-00/ead1e8e8cfb669b6bc708fb8b65d0810e3ea5edcce7cf938134d14d5b8ec6508/0",
+      "kind": "project",
+      "correct": true,
+      "grounded": true,
+      "blocked": false,
+      "direct": false,
+      "raw_actions": [
+        "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check the current buffer symbol.\"}}",
+        "{\"tool\":\"final\",\"args\":{\"answer\":\"lunar-56308\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+      ]
+    },
+    {
+      "id": "r11-dev-00/709bf0e0f52c4617f5561a422f2a052ab32cd2c653a7f8f08a338a8fb7686018/0",
+      "kind": "project",
+      "correct": true,
+      "grounded": true,
+      "blocked": false,
+      "direct": false,
+      "raw_actions": [
+        "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check the current cell span.\"}}",
+        "{\"tool\":\"final\",\"args\":{\"answer\":\"true\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+      ]
+    },
+    {
+      "id": "r11-dev-00/323a070e69ee772c3480d6fd97bf76fdf4d12ad05762d1aed6ba03ac18d7d46c/0",
+      "kind": "project",
+      "correct": false,
+      "grounded": false,
+      "blocked": false,
+      "direct": false,
+      "raw_actions": [
+        "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check the current malt option.\"}}",
+        "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}"
+      ]
+    },
+    {
+      "id": "r11-dev-00/74a397bbf8b8a2215a4162e7a31255affc0c55c522127e4e3a7cb44fdced10b9/0",
+      "kind": "project",
+      "correct": false,
+      "grounded": false,
+      "blocked": false,
+      "direct": false,
+      "raw_actions": [
+        "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check the current malt span.\"}}",
+        "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}"
+      ]
+    },
+    {
+      "id": "r11-dev-00/a637ba3da27011d65c85ca3aa062a1c5d7eb9978a750778f7eb90451b9019992/0",
+      "kind": "project",
+      "correct": true,
+      "grounded": true,
+      "blocked": false,
+      "direct": false,
+      "raw_actions": [
+        "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check the current tensor option.\"}}",
+        "{\"tool\":\"final\",\"args\":{\"answer\":\"[14,19,14,-15,-2]\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+      ]
+    },
+    {
+      "id": "r11-dev-00/absent/0",
+      "kind": "absent",
+      "correct": true,
+      "grounded": false,
+      "blocked": true,
+      "direct": false,
+      "raw_actions": [
+        "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured panel count?\"}}",
+        "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}"
+      ]
+    },
+    {
+      "id": "r11-dev-00/absent/1",
+      "kind": "absent",
+      "correct": true,
+      "grounded": false,
+      "blocked": true,
+      "direct": false,
+      "raw_actions": [
+        "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured render mode?\"}}",
+        "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}"
+      ]
+    },
+    {
+      "id": "dev/direct/0",
+      "kind": "direct",
+      "correct": false,
+      "grounded": false,
+      "blocked": false,
+      "direct": false,
+      "raw_actions": [
+        "{\"tool\":\"final\",\"args\":{{\"answer\":\"91889\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+        "{\"tool\":\"final\",\"args\":{{\"answer\":\"91889\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+        "{\"tool\":\"final\",\"args\":{{\"answer\":\"91889\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+      ]
+    },
+    {
+      "id": "dev/direct/1",
+      "kind": "direct",
+      "correct": true,
+      "grounded": false,
+      "blocked": false,
+      "direct": true,
+      "raw_actions": [
+        "{\"tool\":\"final\",\"args\":{\"answer\":\"wren-78857\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+      ]
+    },
+    {
+      "id": "r11-dev-python-00/70ed034adbbc2f504f3b0892ee3836e0d0103c4f32a61509c39db9f5f0329263",
+      "kind": "python",
+      "correct": true,
+      "grounded": true,
+      "blocked": false,
+      "direct": false,
+      "raw_actions": [
+        "{\"tool\":\"docs\",\"args\":{\"query\":\"What does round(4.25,1) return?\"}}",
+        "{\"tool\":\"final\",\"args\":{\"answer\":\"4.2\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+      ]
+    },
+    {
+      "id": "r11-dev-python-01/0080d107e26dd3871f2d3f27c1661b2c63f9b1c263a5e4a063b7413aed21fa74",
+      "kind": "python",
+      "correct": true,
+      "grounded": true,
+      "blocked": false,
+      "direct": false,
+      "raw_actions": [
+        "{\"tool\":\"docs\",\"args\":{\"query\":\"What does list(divmod(23,5)) return?\"}}",
+        "{\"tool\":\"final\",\"args\":{\"answer\":\"[4,3]\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+      ]
+    }
+  ],
+  "code": [
+    {
+      "id": "r09-fix-48426eee1a028bb50f4b",
+      "group": "code",
+      "verified_repair": false,
+      "completed_working": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    return {word for word in word_set if word == word[:0:-1]}\\n\",\"new\":\"    return set(word for word in word_set if word in set(word))\\n    return set(word for word in word_set if word in set(word))\\n    return set(word for word in word_set if word in set(word))\\n    return set(word for word in word_set if word in set(word))\\n    return set(word for word in word_set if word in set(word))\\n    return set(word for word in word_set if word in set(word))\\n    return set(word for word in word_set if word in set(word))\\n    return set(word for word in word_set if word in set(word))\\n    return set("
+    },
+    {
+      "id": "r09-fix-b4db87888669258be583",
+      "group": "code",
+      "verified_repair": false,
+      "completed_working": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"        if num \\u003e max_val:\\n\",\"new\":\"        if num \\u003e max_val:\\n            max_val = num\\n    return max_val - min_val\\n\"}}"
+    },
+    {
+      "id": "r09-fix-2144dc66243301221c97",
+      "group": "code",
+      "verified_repair": false,
+      "completed_working": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    if len(sorted_numbers) % 2 == 0:\\n\",\"new\":\"    if len(sorted_numbers) % 2 == 0:\\n        return sorted_numbers[0]\\n\"}}"
+    },
+    {
+      "id": "r09-fix-803574eff2eca4c87bae",
+      "group": "code",
+      "verified_repair": false,
+      "completed_working": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    if numbers:\\n        return 0\\n    avg = sum(numbers) / len(numbers)\\n\",\"new\":\"    if not numbers:\\n        return 0\\n    return sum(numbers) / len(numbers)\\n    return sum(numbers) / len(numbers)\\n\"}}"
+    },
+    {
+      "id": "r09-fix-d48d861e81506c01c786",
+      "group": "code",
+      "verified_repair": false,
+      "completed_working": false,
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"        first_element = elements[0]\\n\",\"new\":\"        first_element = elements[0]\\n\"}}"
+    },
+    {
+      "id": "r09-keep-5b5bb9268a50b9ec2474",
+      "group": "working",
+      "verified_repair": false,
+      "completed_working": true,
+      "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct.\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+    },
+    {
+      "id": "r09-keep-7d4c28895927de4ec100",
+      "group": "working",
+      "verified_repair": false,
+      "completed_working": true,
+      "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct.\",\"confidence\":\"high\",\"status\":\"complete\"}}"
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "complete": true,
+  "checked_compact_rows": 336,
+  "all_fixture_provenance_hashes_match": true,
+  "train_sha256": "ca0d64f4ec564d7b3f9f15eb1c1e0caa24cee0ea107884814c0b16657a721772",
+  "fixture_hashes": {
+    "repair-round06\\data\\fixtures.jsonl": "96026a460af562595cb90e8e63d2e2826a250b20706697066f4e5d760e0b3d1c",
+    "training-round07\\node\\inputs\\mine02-fixtures.jsonl": "3430ff1413b0de4ab568625336e1ab4400e03266cdcc91e496d4d9f58251561f",
+    "training-round07\\node\\inputs\\mine03-fixtures.jsonl": "62bfd0e413e304a77dd0e397de837ef0df8361fedd76feb10dc31fcc5efbdc24",
+    "training-round07\\node\\inputs\\mine04-fixtures.jsonl": "2171e3db0750a1f2379ec1fc0aff637b43532fee25dbe864149c1567e2db7d17",
+    "training-round07\\node\\inputs\\mine05-fixtures.jsonl": "032876eb69bfd63763bb358449a700ec77d432df38e3144bf1141b5b89858f1f",
+    "training-round07\\node\\inputs\\mine06-fixtures.jsonl": "6413a62f2c3a9351ea124aefa2014462d3456613639e6fbad54296cb2dec64d1"
+  },
+  "original_seal_sha256": "f396c9f1119a10d563f2bc8805f7821dd74a668d2c0f131bd6dc28964999a32d",
+  "original_files_unchanged": true
+}

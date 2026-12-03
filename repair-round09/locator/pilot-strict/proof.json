@@ -1,0 +1,19 @@
+{
+  "files": {
+    "train": {
+      "source": "daf4083b01e1b2a12e9fe75739f6c582fbd00b430f498e49b23b5f5031d8634d",
+      "derived": "cd5c457b34b13df6d66d4ef63b3e379c9171f9c6e6b4e251e6013ac5bfa33267"
+    },
+    "dev": {
+      "source": "817122b37a51d77a61838812d44bc5f995e1047675402dfe411f22f85f00b38a",
+      "derived": "1adce3b652137c5d652cde8299462872d7b47e95324f40bf85cbb96913ce1d5a"
+    }
+  },
+  "groups": {
+    "train": 550,
+    "dev": 16
+  },
+  "reference_used_only_for_supervised_labels": true,
+  "primary_target": "strict first changed original line or insertion boundary",
+  "complete": true
+}

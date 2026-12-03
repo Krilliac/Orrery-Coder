@@ -1,0 +1,26 @@
+{
+  "panel_limit": "e8QkfwQahT",
+  "render_policy": {
+    "left": 16,
+    "right": 29
+  },
+  "numeric_count": 88.25,
+  "page_weight": "no",
+  "ribbon_stride": 25478,
+  "fragment_mode": "wren-69495",
+  "ribbon_policy": false,
+  "channel_width": [
+    31,
+    -14,
+    3,
+    31,
+    -16
+  ],
+  "stripe_step": "G3kh89m",
+  "batch_symbol": {
+    "left": 10,
+    "right": 10
+  },
+  "payload_count": -77.0,
+  "layer_option": "auto"
+}

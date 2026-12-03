@@ -1,0 +1,23 @@
+{
+  "tensor_width": -4802,
+  "record_order": "birch-30313",
+  "panel_limit": true,
+  "vector_ceiling": [
+    -10,
+    25,
+    11
+  ],
+  "numeric_limit": "_4fw-6CngtSd",
+  "bucket_span": {
+    "left": 10,
+    "right": 7
+  },
+  "signal_flag": -60.75,
+  "render_label": "enabled",
+  "batch_policy": 83608,
+  "lattice_scale": "ember-19245",
+  "batch_quota": false,
+  "vector_option": [
+    12
+  ]
+}

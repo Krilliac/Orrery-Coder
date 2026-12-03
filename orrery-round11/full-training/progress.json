@@ -1,0 +1,557 @@
+[
+  {
+    "step": 1,
+    "mean_train_loss": 0.22654695808887482,
+    "gradient_norm": 2.843716621398926,
+    "input_tokens": 1074,
+    "target_tokens": 122,
+    "seconds": 3.7969999999913853,
+    "allocated_peak_gib": 7.8035101890563965
+  },
+  {
+    "step": 32,
+    "mean_train_loss": 0.9221325949465315,
+    "gradient_norm": 3.0648505687713623,
+    "input_tokens": 31876,
+    "target_tokens": 7303,
+    "seconds": 33.405999999988126,
+    "allocated_peak_gib": 7.822018146514893
+  },
+  {
+    "step": 64,
+    "mean_train_loss": 0.6264248332545321,
+    "gradient_norm": 0.5227680802345276,
+    "input_tokens": 63287,
+    "target_tokens": 15399,
+    "seconds": 53.296999999991385,
+    "allocated_peak_gib": 7.822678565979004
+  },
+  {
+    "step": 96,
+    "mean_train_loss": 0.4243073880134034,
+    "gradient_norm": 1.9043036699295044,
+    "input_tokens": 94413,
+    "target_tokens": 24373,
+    "seconds": 71.82799999999406,
+    "allocated_peak_gib": 7.822678565979004,
+    "dev": {
+      "qa": 0.020637338163396635,
+      "code": 0.1344719985499978,
+      "python": 1.629812240600586,
+      "preference_dev_correct": 2,
+      "preference_dev_cases": 7
+    },
+    "weighted_relative_nll": 0.8347429595744039,
+    "behavior": {
+      "grounded": 6,
+      "facts": 8,
+      "abstained": 2,
+      "absent": 2,
+      "direct": 2,
+      "direct_cases": 2,
+      "repaired": 0,
+      "repair_cases": 5,
+      "working": 2,
+      "working_cases": 2
+    },
+    "export": {
+      "step": 96,
+      "initial_checkpoint": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round11\\joint-1b",
+      "initial_growth_sha256": "d73fbd1ca59084882053fc48c1181623fe8ae9310984d715d24c42b32ce6def4",
+      "parameters_changed": 1009829817,
+      "tensors_changed": 224,
+      "parameters_compared": 1009856512,
+      "new_input_weights_distinct_from_original_copy": 314458390,
+      "max_divergence_from_duplicate_input_weight": 0.01385859027504921,
+      "dev": {
+        "qa": 0.020637338163396635,
+        "code": 0.1344719985499978,
+        "python": 1.629812240600586,
+        "preference_dev_correct": 2,
+        "preference_dev_cases": 7
+      },
+      "optimizer": "Adafactor full-model, FP32 weights and gradients, BF16 autocast"
+    }
+  },
+  {
+    "step": 128,
+    "mean_train_loss": 0.2256137643234979,
+    "gradient_norm": 1.9642530679702759,
+    "input_tokens": 126400,
+    "target_tokens": 30165,
+    "seconds": 212.67199999999139,
+    "allocated_peak_gib": 7.822678565979004
+  },
+  {
+    "step": 160,
+    "mean_train_loss": 0.5929932391511556,
+    "gradient_norm": 0.2724144458770752,
+    "input_tokens": 159581,
+    "target_tokens": 40222,
+    "seconds": 231.7659999999887,
+    "allocated_peak_gib": 7.822678565979004
+  },
+  {
+    "step": 192,
+    "mean_train_loss": 0.5743421071128978,
+    "gradient_norm": 0.01159356627613306,
+    "input_tokens": 191124,
+    "target_tokens": 45499,
+    "seconds": 253.6409999999887,
+    "allocated_peak_gib": 7.822678565979004
+  },
+  {
+    "step": 224,
+    "mean_train_loss": 0.4845688069335665,
+    "gradient_norm": 1.9599275588989258,
+    "input_tokens": 221066,
+    "target_tokens": 54448,
+    "seconds": 267.2189999999973,
+    "allocated_peak_gib": 7.822678565979004
+  },
+  {
+    "step": 256,
+    "mean_train_loss": 0.4643169234556126,
+    "gradient_norm": 0.0022478254977613688,
+    "input_tokens": 251591,
+    "target_tokens": 62289,
+    "seconds": 287.85899999999674,
+    "allocated_peak_gib": 7.822678565979004
+  },
+  {
+    "step": 288,
+    "mean_train_loss": 0.3691903198557611,
+    "gradient_norm": 1.6711769104003906,
+    "input_tokens": 283855,
+    "target_tokens": 66044,
+    "seconds": 303.5,
+    "allocated_peak_gib": 7.822678565979004
+  },
+  {
+    "step": 320,
+    "mean_train_loss": 0.4608702920461383,
+    "gradient_norm": 3.2026867866516113,
+    "input_tokens": 315876,
+    "target_tokens": 73421,
+    "seconds": 317.0159999999887,
+    "allocated_peak_gib": 7.822678565979004
+  },
+  {
+    "step": 352,
+    "mean_train_loss": 0.6053145559490076,
+    "gradient_norm": 0.0034005194902420044,
+    "input_tokens": 347637,
+    "target_tokens": 80607,
+    "seconds": 332.7969999999914,
+    "allocated_peak_gib": 7.822678565979004
+  },
+  {
+    "step": 384,
+    "mean_train_loss": 0.7221716866342831,
+    "gradient_norm": 1.915341854095459,
+    "input_tokens": 379834,
+    "target_tokens": 90498,
+    "seconds": 347.43799999999464,
+    "allocated_peak_gib": 7.822678565979004,
+    "dev": {
+      "qa": 0.0030217184367984373,
+      "code": 0.15028256620280445,
+      "python": 1.5872877389192581,
+      "preference_dev_correct": 3,
+      "preference_dev_cases": 7
+    },
+    "weighted_relative_nll": 0.6608494068223273,
+    "behavior": {
+      "grounded": 8,
+      "facts": 8,
+      "abstained": 2,
+      "absent": 2,
+      "direct": 2,
+      "direct_cases": 2,
+      "repaired": 1,
+      "repair_cases": 5,
+      "working": 2,
+      "working_cases": 2
+    },
+    "export": {
+      "step": 384,
+      "initial_checkpoint": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round11\\joint-1b",
+      "initial_growth_sha256": "d73fbd1ca59084882053fc48c1181623fe8ae9310984d715d24c42b32ce6def4",
+      "parameters_changed": 1009837971,
+      "tensors_changed": 224,
+      "parameters_compared": 1009856512,
+      "new_input_weights_distinct_from_original_copy": 314529083,
+      "max_divergence_from_duplicate_input_weight": 0.01384146511554718,
+      "dev": {
+        "qa": 0.0030217184367984373,
+        "code": 0.15028256620280445,
+        "python": 1.5872877389192581,
+        "preference_dev_correct": 3,
+        "preference_dev_cases": 7
+      },
+      "optimizer": "Adafactor full-model, FP32 weights and gradients, BF16 autocast"
+    }
+  },
+  {
+    "step": 416,
+    "mean_train_loss": 0.2104664673533989,
+    "gradient_norm": 0.0033891082275658846,
+    "input_tokens": 411436,
+    "target_tokens": 96149,
+    "seconds": 39.296999999991385,
+    "allocated_peak_gib": 7.817635536193848
+  },
+  {
+    "step": 448,
+    "mean_train_loss": 0.1622076133455721,
+    "gradient_norm": 3.1785666942596436,
+    "input_tokens": 444230,
+    "target_tokens": 100878,
+    "seconds": 70.25,
+    "allocated_peak_gib": 7.817635536193848
+  },
+  {
+    "step": 480,
+    "mean_train_loss": 0.2808806601438505,
+    "gradient_norm": 0.198970228433609,
+    "input_tokens": 476695,
+    "target_tokens": 109041,
+    "seconds": 88.17199999999139,
+    "allocated_peak_gib": 7.817635536193848
+  },
+  {
+    "step": 512,
+    "mean_train_loss": 0.8451997301214078,
+    "gradient_norm": 2.7984752655029297,
+    "input_tokens": 508850,
+    "target_tokens": 117188,
+    "seconds": 106.20299999999406,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 544,
+    "mean_train_loss": 0.39314491258869566,
+    "gradient_norm": 0.07102078199386597,
+    "input_tokens": 540494,
+    "target_tokens": 124236,
+    "seconds": 122.67199999999139,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 576,
+    "mean_train_loss": 0.22464244518263854,
+    "gradient_norm": 1.8630090951919556,
+    "input_tokens": 571683,
+    "target_tokens": 130625,
+    "seconds": 139.42199999999139,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 608,
+    "mean_train_loss": 0.49475288820585206,
+    "gradient_norm": 1.531941294670105,
+    "input_tokens": 602405,
+    "target_tokens": 142303,
+    "seconds": 151.68799999999464,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 640,
+    "mean_train_loss": 0.4615344103175696,
+    "gradient_norm": 0.0010350290685892105,
+    "input_tokens": 635137,
+    "target_tokens": 151180,
+    "seconds": 164.67199999999139,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 672,
+    "mean_train_loss": 0.2540922487261241,
+    "gradient_norm": 1.1254358291625977,
+    "input_tokens": 667016,
+    "target_tokens": 158618,
+    "seconds": 179.23399999999674,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 704,
+    "mean_train_loss": 0.48089950058476916,
+    "gradient_norm": 1.8482255935668945,
+    "input_tokens": 698772,
+    "target_tokens": 170599,
+    "seconds": 191.5,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 736,
+    "mean_train_loss": 0.21495967909777391,
+    "gradient_norm": 1.479117751121521,
+    "input_tokens": 730478,
+    "target_tokens": 175264,
+    "seconds": 204.81299999999464,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 768,
+    "mean_train_loss": 0.49906623410220163,
+    "gradient_norm": 0.04737522080540657,
+    "input_tokens": 762176,
+    "target_tokens": 187070,
+    "seconds": 217.0159999999887,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 800,
+    "mean_train_loss": 0.4881506832961885,
+    "gradient_norm": 0.8715442419052124,
+    "input_tokens": 793774,
+    "target_tokens": 199401,
+    "seconds": 229.46899999999732,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 832,
+    "mean_train_loss": 0.3813436055239072,
+    "gradient_norm": 2.2118887901306152,
+    "input_tokens": 824843,
+    "target_tokens": 209105,
+    "seconds": 241.10899999999674,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 864,
+    "mean_train_loss": 0.1915446016157034,
+    "gradient_norm": 2.110856533050537,
+    "input_tokens": 855517,
+    "target_tokens": 214346,
+    "seconds": 252.84399999999732,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 896,
+    "mean_train_loss": 0.3453903274821357,
+    "gradient_norm": 1.6975184679031372,
+    "input_tokens": 886976,
+    "target_tokens": 223392,
+    "seconds": 264.98399999999674,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 928,
+    "mean_train_loss": 0.4549952014997416,
+    "gradient_norm": 0.0009412939543835819,
+    "input_tokens": 918246,
+    "target_tokens": 235855,
+    "seconds": 275.4059999999881,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 960,
+    "mean_train_loss": 0.5441375805614541,
+    "gradient_norm": 0.03560267761349678,
+    "input_tokens": 949092,
+    "target_tokens": 245347,
+    "seconds": 287.2969999999914,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 992,
+    "mean_train_loss": 0.2799105851526027,
+    "gradient_norm": 1.8757669925689697,
+    "input_tokens": 979542,
+    "target_tokens": 253119,
+    "seconds": 298.5,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 1024,
+    "mean_train_loss": 0.4868939412156408,
+    "gradient_norm": 0.0027755671180784702,
+    "input_tokens": 1011764,
+    "target_tokens": 264856,
+    "seconds": 309.32799999999406,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 1056,
+    "mean_train_loss": 0.25764334114488463,
+    "gradient_norm": 0.001078703091479838,
+    "input_tokens": 1042621,
+    "target_tokens": 272899,
+    "seconds": 320.5309999999881,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 1088,
+    "mean_train_loss": 0.1729913581166389,
+    "gradient_norm": 0.007687335833907127,
+    "input_tokens": 1072949,
+    "target_tokens": 278384,
+    "seconds": 332.1719999999914,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 1120,
+    "mean_train_loss": 0.21589783529136497,
+    "gradient_norm": 1.2451051473617554,
+    "input_tokens": 1104504,
+    "target_tokens": 285419,
+    "seconds": 342.5,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 1152,
+    "mean_train_loss": 0.3519245720193567,
+    "gradient_norm": 0.0014597370754927397,
+    "input_tokens": 1136233,
+    "target_tokens": 295049,
+    "seconds": 354.57799999999406,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 1184,
+    "mean_train_loss": 0.3137762528631356,
+    "gradient_norm": 0.0010517146438360214,
+    "input_tokens": 1168430,
+    "target_tokens": 304343,
+    "seconds": 367.9219999999914,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 1216,
+    "mean_train_loss": 0.1674625633785416,
+    "gradient_norm": 1.5346776247024536,
+    "input_tokens": 1199023,
+    "target_tokens": 310452,
+    "seconds": 379.125,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 1248,
+    "mean_train_loss": 0.26930791807148324,
+    "gradient_norm": 1.8925317525863647,
+    "input_tokens": 1231511,
+    "target_tokens": 319601,
+    "seconds": 390.2969999999914,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 1280,
+    "mean_train_loss": 0.1567405293544164,
+    "gradient_norm": 0.0005712618003599346,
+    "input_tokens": 1263499,
+    "target_tokens": 325858,
+    "seconds": 402.125,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 1312,
+    "mean_train_loss": 0.1717832595445259,
+    "gradient_norm": 1.8124254941940308,
+    "input_tokens": 1294837,
+    "target_tokens": 332252,
+    "seconds": 415.125,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 1344,
+    "mean_train_loss": 0.299324423497886,
+    "gradient_norm": 1.3302520513534546,
+    "input_tokens": 1327967,
+    "target_tokens": 342320,
+    "seconds": 426.25,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 1376,
+    "mean_train_loss": 0.35601208756479985,
+    "gradient_norm": 0.0012886361218988895,
+    "input_tokens": 1358946,
+    "target_tokens": 350920,
+    "seconds": 438.0159999999887,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 1408,
+    "mean_train_loss": 0.2344712509630824,
+    "gradient_norm": 1.6857620477676392,
+    "input_tokens": 1389288,
+    "target_tokens": 357852,
+    "seconds": 448.375,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 1440,
+    "mean_train_loss": 0.4707166781242833,
+    "gradient_norm": 1.4631471633911133,
+    "input_tokens": 1420882,
+    "target_tokens": 370182,
+    "seconds": 459.81299999999464,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 1472,
+    "mean_train_loss": 0.22615821529984714,
+    "gradient_norm": 0.0013517405604943633,
+    "input_tokens": 1452214,
+    "target_tokens": 376537,
+    "seconds": 471.82799999999406,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 1504,
+    "mean_train_loss": 0.19483462147481911,
+    "gradient_norm": 2.1490938663482666,
+    "input_tokens": 1483077,
+    "target_tokens": 382640,
+    "seconds": 483.7659999999887,
+    "allocated_peak_gib": 7.819504737854004
+  },
+  {
+    "step": 1536,
+    "mean_train_loss": 0.14560204474729233,
+    "gradient_norm": 0.0013469754485413432,
+    "input_tokens": 1514892,
+    "target_tokens": 387949,
+    "seconds": 495.6409999999887,
+    "allocated_peak_gib": 7.819504737854004,
+    "dev": {
+      "qa": 0.00012866477101169949,
+      "code": 0.13837198878172785,
+      "python": 1.5826601833105087,
+      "preference_dev_correct": 6,
+      "preference_dev_cases": 7
+    },
+    "weighted_relative_nll": 0.5854899351107367,
+    "export": {
+      "step": 1536,
+      "initial_checkpoint": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round11\\joint-1b",
+      "initial_growth_sha256": "d73fbd1ca59084882053fc48c1181623fe8ae9310984d715d24c42b32ce6def4",
+      "parameters_changed": 1009840461,
+      "tensors_changed": 224,
+      "parameters_compared": 1009856512,
+      "new_input_weights_distinct_from_original_copy": 314548675,
+      "max_divergence_from_duplicate_input_weight": 0.013872554525732994,
+      "dev": {
+        "qa": 0.00012866477101169949,
+        "code": 0.13837198878172785,
+        "python": 1.5826601833105087,
+        "preference_dev_correct": 6,
+        "preference_dev_cases": 7
+      },
+      "optimizer": "Adafactor full-model, FP32 weights and gradients, BF16 autocast"
+    },
+    "behavior": {
+      "grounded": 8,
+      "facts": 8,
+      "abstained": 2,
+      "absent": 2,
+      "direct": 2,
+      "direct_cases": 2,
+      "repaired": 1,
+      "repair_cases": 5,
+      "working": 2,
+      "working_cases": 2
+    }
+  }
+]

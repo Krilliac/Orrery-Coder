@@ -1,0 +1,59 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "r10-client-jade",
+  "sources": [
+    {
+      "id": "new-project-settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "tag": "new_synthetic_client_project",
+      "revision": "compatibility-v1",
+      "facts": [
+        {
+          "id": "cluster_offset",
+          "question": "What is the configured cluster offset?",
+          "pointer": [
+            "cluster_offset"
+          ]
+        },
+        {
+          "id": "packet_span",
+          "question": "What is the configured packet span?",
+          "pointer": [
+            "packet_span"
+          ]
+        },
+        {
+          "id": "array_symbol",
+          "question": "What is the configured array symbol?",
+          "pointer": [
+            "array_symbol"
+          ]
+        },
+        {
+          "id": "frame_tag",
+          "question": "What is the configured frame tag?",
+          "pointer": [
+            "frame_tag"
+          ]
+        },
+        {
+          "id": "array_quota",
+          "question": "What is the configured array quota?",
+          "pointer": [
+            "array_quota"
+          ]
+        },
+        {
+          "id": "phase_symbol",
+          "question": "What is the configured phase symbol?",
+          "pointer": [
+            "phase_symbol"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

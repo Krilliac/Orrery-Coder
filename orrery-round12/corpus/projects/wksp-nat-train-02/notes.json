@@ -1,0 +1,46 @@
+{
+  "facts": [
+    {
+      "id": "nat_00",
+      "question": "What maximum queue depth pauses upstream spool ingestion?",
+      "value": 4096,
+      "excerpt": "Technical project specification note."
+    },
+    {
+      "id": "nat_01",
+      "question": "How many decimal digits are kept when rounding gauge readings?",
+      "value": 2,
+      "excerpt": "Technical project specification note."
+    },
+    {
+      "id": "nat_02",
+      "question": "Which isolation flag prevents child workers from inheriting env?",
+      "value": "clean-env",
+      "excerpt": "Technical project specification note."
+    },
+    {
+      "id": "nat_03",
+      "question": "What minimum free gigabytes are required before starting a batch?",
+      "value": 6,
+      "excerpt": "Technical project specification note."
+    },
+    {
+      "id": "nat_04",
+      "question": "How many seconds before an idle session handle is closed?",
+      "value": 45,
+      "excerpt": "Technical project specification note."
+    },
+    {
+      "id": "nat_05",
+      "question": "Which target precision format is saved in checkpoint shards?",
+      "value": "fp32",
+      "excerpt": "Technical project specification note."
+    },
+    {
+      "id": "nat_06",
+      "question": "How many parameters does the widened model checkpoint contain after expansion?",
+      "value": 1009856512,
+      "excerpt": "Technical project specification note."
+    }
+  ]
+}

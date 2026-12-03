@@ -1,0 +1,34 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "orrery-local-experience",
+  "sources": [
+    {
+      "id": "discovery-df95325eb312c4c3a0ee",
+      "path": "records/discovery-df95325eb312c4c3a0ee.json",
+      "kind": "fact_notes",
+      "trusted": true,
+      "fact_ids": [
+        "answer"
+      ],
+      "revision": "c0159de2b142e532329440d62a02c7d179a976c3fec505223723f4b5ebfd77f7",
+      "tag": "discovered_wasi_probe"
+    },
+    {
+      "id": "discovery-09aa3eb80d76d3966728",
+      "path": "records/discovery-09aa3eb80d76d3966728.json",
+      "kind": "fact_notes",
+      "trusted": true,
+      "fact_ids": [
+        "answer"
+      ],
+      "revision": "87c7566c758353d353f90b55249e3958fa3796a2b91c2ddbf118ab75a460a5e6",
+      "tag": "discovered_stdlib_doc"
+    }
+  ],
+  "probes": {
+    "discovery-df95325eb312c4c3a0ee": {
+      "kind": "wasi_expression",
+      "expression": "__import__('statistics').median([5, 8, 12, 20])"
+    }
+  }
+}

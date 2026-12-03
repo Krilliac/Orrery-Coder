@@ -1,0 +1,15 @@
+{
+  "complete": true,
+  "files": 356,
+  "finish": "bounded-small-only; previously verified base/model closures retained",
+  "manifest_sha256": "7a2847a97e93cd245b89da5247ab8e5473dd6c64b3d57fda047b85d2a37d277e",
+  "part_bytes": 23449104044,
+  "parts": 417,
+  "portable_final_catalog": true,
+  "raw_file_bytes": 41183247433,
+  "ready_closure_missing_parts": 2,
+  "seconds": 11.155999999988126,
+  "sets": 20,
+  "verified_every_file": true,
+  "earlier_snapshot_parts": {}
+}

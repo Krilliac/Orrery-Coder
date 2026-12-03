@@ -1,0 +1,172 @@
+{
+  "split": "dev",
+  "tasks": 20,
+  "repairs": 16,
+  "controls": 4,
+  "protocol_sha256": "cb51da24c6c8fbbd8dd046b6b7cb68005f98204a4e5ffdb93034281d1ae31751",
+  "public_sha256": "a53699b6331f5cb4824bd1df28e9c587ad40461511192ba0218d3ecdff00d104",
+  "private_sha256": "fa410b356e4cf11e95d32a58eb2f8411dcafe7036dd7e163566c7f49e2382a77",
+  "prepared_public_sha256": "500d5343588950963d85cf5067b5f984435d46b976b91884a5f6fd76e08c7deb",
+  "proof": [
+    {
+      "id": "r8-dev-r01",
+      "family": "parse_utc_offset",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-dev-r02",
+      "family": "luhn_check_digit",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-dev-r03",
+      "family": "posix_dot_segments",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-dev-r04",
+      "family": "word_wrap_columns",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-dev-r05",
+      "family": "ipv4_literal_validation",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-dev-r06",
+      "family": "inventory_event_balance",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-dev-r07",
+      "family": "polynomial_derivative",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-dev-r08",
+      "family": "quarter_turn_point",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-dev-r09",
+      "family": "config_layer_override",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-dev-r10",
+      "family": "thousands_separators",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-dev-r11",
+      "family": "fixed_decimal_parse",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-dev-r12",
+      "family": "common_margin_dedent",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-dev-r13",
+      "family": "newline_normalization",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-dev-r14",
+      "family": "fixed_tab_stops",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-dev-r15",
+      "family": "permutation_composition",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-dev-r16",
+      "family": "tic_tac_toe_winner",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-dev-c01",
+      "family": "surround_text",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-dev-c02",
+      "family": "named_point_record",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-dev-c03",
+      "family": "independent_grid_rows",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-dev-c04",
+      "family": "circle_circumference",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    }
+  ]
+}

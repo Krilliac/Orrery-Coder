@@ -1,0 +1,11 @@
+{
+  "facts": [
+    {
+      "id": "behavior",
+      "question": "What does int('1011', 2) return?",
+      "value": 11,
+      "excerpt": "Observed using the pinned CPython/WASI evaluator.",
+      "probe_id": "behavior"
+    }
+  ]
+}

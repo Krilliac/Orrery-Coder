@@ -1,0 +1,24 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "wksp-nat-train-00",
+  "sources": [
+    {
+      "id": "project-notes",
+      "path": "notes.json",
+      "kind": "fact_notes",
+      "trusted": true,
+      "revision": "r12-nat-v1",
+      "tag": "synthetic_project_note",
+      "fact_ids": [
+        "nat_00",
+        "nat_01",
+        "nat_02",
+        "nat_03",
+        "nat_04",
+        "nat_05",
+        "nat_06"
+      ]
+    }
+  ],
+  "probes": {}
+}

@@ -1,0 +1,30 @@
+{
+  "split": "external",
+  "benchmark_label": "synthetic-api-proof",
+  "tasks": 3,
+  "protocol_sha256": "a04eae1426fa40ff3f7d5a06ee91c5835ab29f9c87dedfb287a239e9a15ae3af",
+  "public_sha256": "db239c88577fcf5bd498c8e2d5bf91d9cb265820b27fdb9c82be9be17c04aed8",
+  "private_sha256": "324c7e58c300b147e6b0c22514bf3f41cfaed0ad39d9bd441f1ee787615ac2a5",
+  "prepared_public_sha256": "a576e59a3b128626cc45d24b320814d3ef34446fb2dbf23d8bd8a9e67d1594ae",
+  "provenance_note": "WASI validates supplied source/assertion consistency;it does not itself establish independent oracle authorship or source novelty.",
+  "proof": [
+    {
+      "id": "r9-dev-r01",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r9-dev-r02",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r9-dev-c04",
+      "original_public_passed": true,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    }
+  ]
+}

@@ -1,0 +1,50 @@
+[
+  {
+    "id": "compress_adjacent_runs/repair",
+    "selected": "def compress_adjacent_runs(values):\n    return [value for index, value in enumerate(values) if index == 0 or value != values[index - 1]]\n",
+    "from": "lexical_proposal",
+    "checks": 5
+  },
+  {
+    "id": "compress_adjacent_runs/working",
+    "selected": "def compress_adjacent_runs(values):\n    return [value for index, value in enumerate(values) if index == 0 or value != values[index - 1]]\n",
+    "from": "already_passing",
+    "checks": 0
+  },
+  {
+    "id": "chunk_full_groups/repair",
+    "selected": "def chunk_full_groups(values, width):\n    if width <= 0:\n        return []\n    return [values[start:start + width] for start in range(0, len(values), width)]\n",
+    "from": "no_public_pass",
+    "checks": 16
+  },
+  {
+    "id": "chunk_full_groups/working",
+    "selected": "def chunk_full_groups(values, width):\n    if width <= 0:\n        return []\n    return [values[start:start + width] for start in range(0, len(values) - width + 1, width)]\n",
+    "from": "already_passing",
+    "checks": 0
+  },
+  {
+    "id": "lookup_pairs_last_wins/repair",
+    "selected": "def lookup_pairs_last_wins(pairs):\n    found = {}\n    for key, value in pairs:\n        found.setdefault(key, value)\n    return found\n",
+    "from": "no_public_pass",
+    "checks": 16
+  },
+  {
+    "id": "lookup_pairs_last_wins/working",
+    "selected": "def lookup_pairs_last_wins(pairs):\n    found = {}\n    for key, value in pairs:\n        found[key] = value\n    return found\n",
+    "from": "already_passing",
+    "checks": 0
+  },
+  {
+    "id": "rotate_right_modulo/repair",
+    "selected": "def rotate_right_modulo(values, steps):\n    if not values:\n        return []\n    cut = steps % len(values)\n    return values[cut:] + values[:cut]\n",
+    "from": "no_public_pass",
+    "checks": 16
+  },
+  {
+    "id": "rotate_right_modulo/working",
+    "selected": "def rotate_right_modulo(values, steps):\n    if not values:\n        return []\n    cut = steps % len(values)\n    return values[-cut:] + values[:-cut]\n",
+    "from": "already_passing",
+    "checks": 0
+  }
+]

@@ -1,0 +1,26 @@
+{
+  "tool": "docs",
+  "ok": true,
+  "status": "ok",
+  "returncode": 0,
+  "stdout": "[What is the configured worker count?] project-settings revision=demo-v1 sha256=96917548462fb08f51dd6c47bdd22e8279f9d0317793788203d922d91d1a6be3\nAnswer: 3\nEvidence: {\"pointer\":[\"worker_count\"],\"value\":3}",
+  "stderr": "",
+  "changes": [],
+  "truncated": false,
+  "knowledge": {
+    "scope": "demo-alpha",
+    "fact_id": "7eb4b1006c0de4d97cb7020030feb40b74ddbaf5af113299aea59587b052e3f4",
+    "answer": "3",
+    "status": "verified",
+    "source_id": "project-settings",
+    "source_sha256": "96917548462fb08f51dd6c47bdd22e8279f9d0317793788203d922d91d1a6be3",
+    "revision": "demo-v1",
+    "evidence_digest": "1ae46e27a07bb7fb7293eebd273194a3e093b0dc25ab37dde9413b0205239eb8",
+    "verification": {
+      "kind": "registered_local_source",
+      "source_verified": true
+    },
+    "confidence": 0.95,
+    "raw_query_stored": false
+  }
+}

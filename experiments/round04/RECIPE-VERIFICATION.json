@@ -1,0 +1,99 @@
+{
+  "passed": true,
+  "target_directory": "experiments/round04",
+  "files": {
+    "README.md": {
+      "bytes": 7340,
+      "sha256": "c338d7d51c9dcf7917995856bb7a1c8b211f16ab958203735b78f3028a275966"
+    },
+    "ATTRIBUTION.md": {
+      "bytes": 1864,
+      "sha256": "cbb4561365fafd9bc716a1704243e260306ba344faa0746d7b9c0552ded69c37"
+    },
+    "PROTOCOL.md": {
+      "bytes": 2520,
+      "sha256": "85421091b74ea5f7bd356713eee1465fe365cb154d72eb4b6d0624e300496863"
+    },
+    "AUDIT-ADDENDUM.md": {
+      "bytes": 840,
+      "sha256": "adf34e84fb94872e856f4f0aa2dd7e7f33975402fd8840bf0539bb3d5d0a0495"
+    },
+    "FINGERPRINTS.json": {
+      "bytes": 10540,
+      "sha256": "4ba543677ec499c239b57ed1f1de6abc7283aec15ff74ae839c5095122805be1"
+    },
+    "curriculum_build.py": {
+      "bytes": 15004,
+      "sha256": "ae1ea0ebe5105298960c4cdd202410dc9292d5bc0960cc932bc2a3b1201936d1"
+    },
+    "curriculum_verify.py": {
+      "bytes": 5454,
+      "sha256": "5a8925808bf70ee9967a414a80128ed77c3ccab65298c26d1cd7cb48450a6843"
+    },
+    "curriculum_seal.py": {
+      "bytes": 2774,
+      "sha256": "ac826538d54e56f3a3f77cfbdc2bda0f1ce5f53a256423136c5b75d04a6ed409"
+    },
+    "mutation_build.py": {
+      "bytes": 12726,
+      "sha256": "fe344ae3470e574fe7530b923bbfea3f2e761fdec902f11381055a85e96991fc"
+    },
+    "mixture_build.py": {
+      "bytes": 8089,
+      "sha256": "56af2469afb6e87c2e4392eddffafa162f936b937d7caf65bf6957b58592d963"
+    },
+    "train.py": {
+      "bytes": 5304,
+      "sha256": "bbd118b0ca473b6ff5b776a8988ca709635c6e4a06de35d2b4b338988a30fc42"
+    }
+  },
+  "checks": [
+    {
+      "check": "standalone help",
+      "file": "curriculum_build.py",
+      "passed": true
+    },
+    {
+      "check": "standalone help",
+      "file": "curriculum_verify.py",
+      "passed": true
+    },
+    {
+      "check": "standalone help",
+      "file": "curriculum_seal.py",
+      "passed": true
+    },
+    {
+      "check": "standalone help",
+      "file": "mutation_build.py",
+      "passed": true
+    },
+    {
+      "check": "standalone help",
+      "file": "mixture_build.py",
+      "passed": true
+    },
+    {
+      "check": "standalone help",
+      "file": "train.py",
+      "passed": true
+    },
+    {
+      "check": "fixture, mixture, compacting/grouping/mutation AST identities",
+      "passed": true
+    },
+    {
+      "check": "both stage train/dev hashes match actual inputs",
+      "passed": true
+    },
+    {
+      "check": "verified-parent dry run reproduces recorded bounded trainer flags without GPU execution",
+      "passed": true
+    }
+  ],
+  "source_only": true,
+  "model_inference_or_training_executed": false,
+  "full_task_datasets_or_traces_included": false,
+  "contains_measured_outcomes": false,
+  "publication_owner": "root"
+}

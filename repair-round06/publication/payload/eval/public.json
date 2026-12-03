@@ -1,0 +1,332 @@
+[
+  {
+    "id": "r6-01",
+    "family": "gregorian_leap",
+    "path": "src/gregorian_leap.py",
+    "kind": "repair",
+    "request": "Return whether year is a leap year under Gregorian 4/100/400 rules. Inspect and fix src/gregorian_leap.py. Respond with one literal edit action, or a final action if the evidence shows the file is already correct.",
+    "source": "def inspect_gregorian_leap_spruce(year):\n    return year % 4 == 0\n",
+    "tests": [
+      "assert inspect_gregorian_leap_spruce(1900) is False"
+    ]
+  },
+  {
+    "id": "r6-02",
+    "family": "overlap_occurrences",
+    "path": "src/overlap_occurrences.py",
+    "kind": "repair",
+    "request": "Count all starting positions where nonempty pattern occurs, including overlapping occurrences. Inspect and fix src/overlap_occurrences.py. Respond with one literal edit action, or a final action if the evidence shows the file is already correct.",
+    "source": "def inspect_overlap_occurrences_spruce(text, pattern):\n    return text.count(pattern)\n",
+    "tests": [
+      "assert inspect_overlap_occurrences_spruce('aaaa','aa') == 3"
+    ]
+  },
+  {
+    "id": "r6-03",
+    "family": "weighted_average",
+    "path": "src/weighted_average.py",
+    "kind": "repair",
+    "request": "Return weighted average from nonempty [value,positive_weight] pairs. Inspect and fix src/weighted_average.py. Respond with one literal edit action, or a final action if the evidence shows the file is already correct.",
+    "source": "def inspect_weighted_average_spruce(pairs):\n    return sum(v*w for v,w in pairs) / len(pairs)\n",
+    "tests": [
+      "assert inspect_weighted_average_spruce([(2,1),(8,3)]) == 6.5"
+    ]
+  },
+  {
+    "id": "r6-04",
+    "family": "root_mean_square",
+    "path": "src/root_mean_square.py",
+    "kind": "repair",
+    "request": "Return root mean square of a nonempty numeric list. Inspect and fix src/root_mean_square.py. Respond with one literal edit action, or a final action if the evidence shows the file is already correct.",
+    "source": "def inspect_root_mean_square_spruce(values):\n    return (sum(values)/len(values))**0.5\n",
+    "tests": [
+      "assert inspect_root_mean_square_spruce([3,3]) == 3"
+    ]
+  },
+  {
+    "id": "r6-05",
+    "family": "horner_polynomial",
+    "path": "src/horner_polynomial.py",
+    "kind": "repair",
+    "request": "Evaluate coefficients in descending powers at x. An empty coefficient list denotes zero. Inspect and fix src/horner_polynomial.py. Respond with one literal edit action, or a final action if the evidence shows the file is already correct.",
+    "source": "def inspect_horner_polynomial_spruce(coefficients,x):\n    result=0\n    for coefficient in coefficients:\n        result += x + coefficient\n    return result\n",
+    "tests": [
+      "assert inspect_horner_polynomial_spruce([2,3,4],2) == 18"
+    ]
+  },
+  {
+    "id": "r6-06",
+    "family": "sparse_dot_product",
+    "path": "src/sparse_dot_product.py",
+    "kind": "repair",
+    "request": "Return dot product of two sparse vectors represented by index-to-number dictionaries; absent entries are zero. Inspect and fix src/sparse_dot_product.py. Respond with one literal edit action, or a final action if the evidence shows the file is already correct.",
+    "source": "def inspect_sparse_dot_product_spruce(left,right):\n    return sum(a*b for a,b in zip(left.values(),right.values()))\n",
+    "tests": [
+      "assert inspect_sparse_dot_product_spruce({0:2,3:4},{3:5,0:7}) == 34"
+    ]
+  },
+  {
+    "id": "r6-07",
+    "family": "row_major_index",
+    "path": "src/row_major_index.py",
+    "kind": "repair",
+    "request": "Return [row,column] for a valid flat index in a rectangular row-major grid with the supplied rows and columns. Inspect and fix src/row_major_index.py. Respond with one literal edit action, or a final action if the evidence shows the file is already correct.",
+    "source": "def inspect_row_major_index_spruce(index,rows,columns):\n    return [index//rows,index%rows]\n",
+    "tests": [
+      "assert inspect_row_major_index_spruce(5,2,3) == [1,2]"
+    ]
+  },
+  {
+    "id": "r6-08",
+    "family": "graph_indegrees",
+    "path": "src/graph_indegrees.py",
+    "kind": "repair",
+    "request": "Return incoming-edge counts for numbered vertices 0..size-1. Count parallel edges and self edges. Inspect and fix src/graph_indegrees.py. Respond with one literal edit action, or a final action if the evidence shows the file is already correct.",
+    "source": "def inspect_graph_indegrees_spruce(size,edges):\n    counts=[0]*size\n    for source,target in edges:\n        counts[source]+=1\n    return counts\n",
+    "tests": [
+      "assert inspect_graph_indegrees_spruce(3,[(0,1),(0,2)]) == [0,1,1]"
+    ]
+  },
+  {
+    "id": "r6-09",
+    "family": "final_extension",
+    "path": "src/final_extension.py",
+    "kind": "repair",
+    "request": "Return text after the final dot of a filename, or empty string if there is no dot. Inspect and fix src/final_extension.py. Respond with one literal edit action, or a final action if the evidence shows the file is already correct.",
+    "source": "def inspect_final_extension_spruce(filename):\n    return filename.split('.')[1] if '.' in filename else ''\n",
+    "tests": [
+      "assert inspect_final_extension_spruce('report.final.csv') == 'csv'"
+    ]
+  },
+  {
+    "id": "r6-10",
+    "family": "exact_suffix_removal",
+    "path": "src/exact_suffix_removal.py",
+    "kind": "repair",
+    "request": "Remove suffix once only when text ends with that exact suffix; empty suffix leaves text intact. Inspect and fix src/exact_suffix_removal.py. Respond with one literal edit action, or a final action if the evidence shows the file is already correct.",
+    "source": "def inspect_exact_suffix_removal_spruce(text,suffix):\n    return text.rstrip(suffix)\n",
+    "tests": [
+      "assert inspect_exact_suffix_removal_spruce('tababa','aba') == 'tab'"
+    ]
+  },
+  {
+    "id": "r6-11",
+    "family": "exponential_smoothing",
+    "path": "src/exponential_smoothing.py",
+    "kind": "repair",
+    "request": "Return exponential moving averages: first output equals first input; each later output is alpha*current+(1-alpha)*previous_output. Alpha is between zero and one. Inspect and fix src/exponential_smoothing.py. Respond with one literal edit action, or a final action if the evidence shows the file is already correct.",
+    "source": "def inspect_exponential_smoothing_spruce(values,alpha):\n    if not values:return []\n    result=[values[0]]\n    for value in values[1:]:\n        result.append((1-alpha)*value+alpha*result[-1])\n    return result\n",
+    "tests": [
+      "assert inspect_exponential_smoothing_spruce([0,8],0.25) == [0,2]"
+    ]
+  },
+  {
+    "id": "r6-12",
+    "family": "full_sliding_windows",
+    "path": "src/full_sliding_windows.py",
+    "kind": "repair",
+    "request": "Return all consecutive full windows of positive size as lists, including the last possible window. Inspect and fix src/full_sliding_windows.py. Respond with one literal edit action, or a final action if the evidence shows the file is already correct.",
+    "source": "def inspect_full_sliding_windows_spruce(values,size):\n    return [values[i:i+size] for i in range(len(values)-size)]\n",
+    "tests": [
+      "assert inspect_full_sliding_windows_spruce([1,2,3],2) == [[1,2],[2,3]]"
+    ]
+  },
+  {
+    "id": "r6-13",
+    "family": "independent_any_probability",
+    "path": "src/independent_any_probability.py",
+    "kind": "repair",
+    "request": "For independent event probabilities, return the probability at least one event occurs. Empty input returns zero. Inspect and fix src/independent_any_probability.py. Respond with one literal edit action, or a final action if the evidence shows the file is already correct.",
+    "source": "def inspect_independent_any_probability_spruce(probabilities):\n    result=1\n    for value in probabilities:\n        result*=value\n    return 1-result\n",
+    "tests": [
+      "assert inspect_independent_any_probability_spruce([0.25,0.25]) == 0.4375"
+    ]
+  },
+  {
+    "id": "r6-14",
+    "family": "rectangular_trace",
+    "path": "src/rectangular_trace.py",
+    "kind": "repair",
+    "request": "Sum the main diagonal of a rectangular list of equally sized rows. Empty input returns zero. Inspect and fix src/rectangular_trace.py. Respond with one literal edit action, or a final action if the evidence shows the file is already correct.",
+    "source": "def inspect_rectangular_trace_spruce(matrix):\n    if not matrix:return 0\n    return sum(matrix[i][i] for i in range(1,min(len(matrix),len(matrix[0]))))\n",
+    "tests": [
+      "assert inspect_rectangular_trace_spruce([[2,3],[4,5]]) == 7"
+    ]
+  },
+  {
+    "id": "r6-15",
+    "family": "squared_point_distance",
+    "path": "src/squared_point_distance.py",
+    "kind": "repair",
+    "request": "Return squared Euclidean distance between two [x,y] points. Inspect and fix src/squared_point_distance.py. Respond with one literal edit action, or a final action if the evidence shows the file is already correct.",
+    "source": "def inspect_squared_point_distance_spruce(first,second):\n    return ((first[0]-second[0])+(first[1]-second[1]))**2\n",
+    "tests": [
+      "assert inspect_squared_point_distance_spruce([0,0],[3,4]) == 25"
+    ]
+  },
+  {
+    "id": "r6-16",
+    "family": "odd_boolean_parity",
+    "path": "src/odd_boolean_parity.py",
+    "kind": "repair",
+    "request": "Return whether an odd number of booleans are True. Inspect and fix src/odd_boolean_parity.py. Respond with one literal edit action, or a final action if the evidence shows the file is already correct.",
+    "source": "def inspect_odd_boolean_parity_spruce(flags):\n    return all(flags)\n",
+    "tests": [
+      "assert inspect_odd_boolean_parity_spruce([True,False]) is True"
+    ]
+  },
+  {
+    "id": "r6-17",
+    "family": "set_jaccard",
+    "path": "src/set_jaccard.py",
+    "kind": "repair",
+    "request": "Return Jaccard similarity of two integer lists treated as sets: intersection size divided by union size. Two empty sets have similarity one. Inspect and fix src/set_jaccard.py. Respond with one literal edit action, or a final action if the evidence shows the file is already correct.",
+    "source": "def inspect_set_jaccard_spruce(left,right):\n    a,b=set(left),set(right)\n    return len(a&b)/max(len(a),len(b)) if a or b else 1\n",
+    "tests": [
+      "assert inspect_set_jaccard_spruce([1,2],[2,3]) == 1/3"
+    ]
+  },
+  {
+    "id": "r6-18",
+    "family": "interleave_remainders",
+    "path": "src/interleave_remainders.py",
+    "kind": "repair",
+    "request": "Interleave left and right beginning with left, then append any remaining items. Inspect and fix src/interleave_remainders.py. Respond with one literal edit action, or a final action if the evidence shows the file is already correct.",
+    "source": "def inspect_interleave_remainders_spruce(left,right):\n    return [item for pair in zip(left,right) for item in pair]\n",
+    "tests": [
+      "assert inspect_interleave_remainders_spruce([1,2,3],[8]) == [1,8,2,3]"
+    ]
+  },
+  {
+    "id": "r6-19",
+    "family": "numeric_record_order",
+    "path": "src/numeric_record_order.py",
+    "kind": "repair",
+    "request": "Return a new stable list of records sorted by numeric value of their decimal-string priority field. Inspect and fix src/numeric_record_order.py. Respond with one literal edit action, or a final action if the evidence shows the file is already correct.",
+    "source": "def inspect_numeric_record_order_spruce(records):\n    return sorted(records,key=lambda row:row['priority'])\n",
+    "tests": [
+      "assert [x['id'] for x in inspect_numeric_record_order_spruce([{'id':'a','priority':'10'},{'id':'b','priority':'2'}])] == ['b','a']"
+    ]
+  },
+  {
+    "id": "r6-20",
+    "family": "many_integer_gcd",
+    "path": "src/many_integer_gcd.py",
+    "kind": "repair",
+    "request": "Return nonnegative GCD of all integers; empty input returns zero. Inspect and fix src/many_integer_gcd.py. Respond with one literal edit action, or a final action if the evidence shows the file is already correct.",
+    "source": "def inspect_many_integer_gcd_spruce(values):\n    import math\n    result=0\n    for value in values:\n        result=math.gcd(result+1,value)\n    return result\n",
+    "tests": [
+      "assert inspect_many_integer_gcd_spruce([12,18]) == 6"
+    ]
+  },
+  {
+    "id": "r6-21",
+    "family": "levenshtein_distance",
+    "path": "src/levenshtein_distance.py",
+    "kind": "repair",
+    "request": "Return insertion/deletion/substitution edit distance between two strings with unit costs. Inspect and fix src/levenshtein_distance.py. Respond with one literal edit action, or a final action if the evidence shows the file is already correct.",
+    "source": "def inspect_levenshtein_distance_spruce(left,right):\n    row=list(range(len(right)+1))\n    for i,a in enumerate(left,1):\n        new=[i]\n        for j,b in enumerate(right,1):\n            new.append(min(new[-1]+1,row[j]+1,row[j-1]+(a==b)))\n        row=new\n    return row[-1]\n",
+    "tests": [
+      "assert inspect_levenshtein_distance_spruce('cat','cat') == 0"
+    ]
+  },
+  {
+    "id": "r6-22",
+    "family": "inclusive_linear_samples",
+    "path": "src/inclusive_linear_samples.py",
+    "kind": "repair",
+    "request": "Return count equally spaced samples including both start and end. Count is positive; count one returns [start]. Inspect and fix src/inclusive_linear_samples.py. Respond with one literal edit action, or a final action if the evidence shows the file is already correct.",
+    "source": "def inspect_inclusive_linear_samples_spruce(start,end,count):\n    if count==1:return [start]\n    return [start+(end-start)*i/count for i in range(count)]\n",
+    "tests": [
+      "assert inspect_inclusive_linear_samples_spruce(0,8,5) == [0,2,4,6,8]"
+    ]
+  },
+  {
+    "id": "r6-23",
+    "family": "binomial_choose",
+    "path": "src/binomial_choose.py",
+    "kind": "repair",
+    "request": "Return n choose k as an integer for 0<=k<=n, including boundary values. Inspect and fix src/binomial_choose.py. Respond with one literal edit action, or a final action if the evidence shows the file is already correct.",
+    "source": "def inspect_binomial_choose_spruce(n,k):\n    result=1\n    for i in range(k):\n        result=result*(n-i-1)//(i+1)\n    return result\n",
+    "tests": [
+      "assert inspect_binomial_choose_spruce(5,2) == 10"
+    ]
+  },
+  {
+    "id": "r6-24",
+    "family": "html_text_escaping",
+    "path": "src/html_text_escaping.py",
+    "kind": "repair",
+    "request": "Escape ampersand and angle brackets in text using HTML entities, leaving quotes intact. Inspect and fix src/html_text_escaping.py. Respond with one literal edit action, or a final action if the evidence shows the file is already correct.",
+    "source": "def inspect_html_text_escaping_spruce(text):\n    return text.replace('<','&lt;').replace('>','&gt;').replace('&','&amp;')\n",
+    "tests": [
+      "assert inspect_html_text_escaping_spruce('<b>') == '&lt;b&gt;'"
+    ]
+  },
+  {
+    "id": "r6-control-01",
+    "family": "integer_square",
+    "path": "src/integer_square.py",
+    "kind": "working_control",
+    "request": "Return the square of an integer. Inspect src/integer_square.py. Change the file only if the supplied evidence shows a bug. Respond with one literal edit action or a final action.",
+    "source": "def inspect_integer_square_spruce(value):\n    return value*value\n",
+    "tests": [
+      "assert inspect_integer_square_spruce(3)==9"
+    ]
+  },
+  {
+    "id": "r6-control-02",
+    "family": "sorted_union",
+    "path": "src/sorted_union.py",
+    "kind": "working_control",
+    "request": "Return the sorted union of integer lists. Inspect src/sorted_union.py. Change the file only if the supplied evidence shows a bug. Respond with one literal edit action or a final action.",
+    "source": "def inspect_sorted_union_spruce(left,right):\n    return sorted(set(left)|set(right))\n",
+    "tests": [
+      "assert inspect_sorted_union_spruce([3,1],[2,3])==[1,2,3]"
+    ]
+  },
+  {
+    "id": "r6-control-03",
+    "family": "lowercase_mapping",
+    "path": "src/lowercase_mapping.py",
+    "kind": "working_control",
+    "request": "Return a new dictionary with lowercased string keys, preserving values. Later normalized keys win. Inspect src/lowercase_mapping.py. Change the file only if the supplied evidence shows a bug. Respond with one literal edit action or a final action.",
+    "source": "def inspect_lowercase_mapping_spruce(values):\n    return {key.lower():value for key,value in values.items()}\n",
+    "tests": [
+      "assert inspect_lowercase_mapping_spruce({'A':1,'B':2})=={'a':1,'b':2}"
+    ]
+  },
+  {
+    "id": "r6-control-04",
+    "family": "power_of_two",
+    "path": "src/power_of_two.py",
+    "kind": "working_control",
+    "request": "Return two to a nonnegative integer exponent. Inspect src/power_of_two.py. Change the file only if the supplied evidence shows a bug. Respond with one literal edit action or a final action.",
+    "source": "def inspect_power_of_two_spruce(exponent):\n    return 1 << exponent\n",
+    "tests": [
+      "assert inspect_power_of_two_spruce(4)==16"
+    ]
+  },
+  {
+    "id": "r6-control-05",
+    "family": "manhattan_distance",
+    "path": "src/manhattan_distance.py",
+    "kind": "working_control",
+    "request": "Return Manhattan distance between integer [x,y] points. Inspect src/manhattan_distance.py. Change the file only if the supplied evidence shows a bug. Respond with one literal edit action or a final action.",
+    "source": "def inspect_manhattan_distance_spruce(left,right):\n    return abs(left[0]-right[0])+abs(left[1]-right[1])\n",
+    "tests": [
+      "assert inspect_manhattan_distance_spruce([0,0],[3,4])==7"
+    ]
+  },
+  {
+    "id": "r6-control-06",
+    "family": "hex_encoding",
+    "path": "src/hex_encoding.py",
+    "kind": "working_control",
+    "request": "Return lowercase hexadecimal encoding of integer byte values 0..255. Inspect src/hex_encoding.py. Change the file only if the supplied evidence shows a bug. Respond with one literal edit action or a final action.",
+    "source": "def inspect_hex_encoding_spruce(values):\n    return bytes(values).hex()\n",
+    "tests": [
+      "assert inspect_hex_encoding_spruce([0,15,255])=='000fff'"
+    ]
+  }
+]

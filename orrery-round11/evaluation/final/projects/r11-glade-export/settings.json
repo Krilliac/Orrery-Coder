@@ -1,0 +1,8 @@
+{
+  "report_locale": "pt-BR",
+  "concurrency_width": 23,
+  "page_margin": 36,
+  "artifact_prefix": "glade-out-",
+  "queue_capacity": 67,
+  "timestamp_format": "%Y/%m/%d"
+}

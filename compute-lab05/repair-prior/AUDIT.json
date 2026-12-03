@@ -1,0 +1,22 @@
+{
+  "passed": true,
+  "model_calls": 0,
+  "max_candidate_budget": 6,
+  "public_selection_arithmetic_verified": true,
+  "hidden_oracle_not_used_for_selection": true,
+  "groups": {
+    "fresh": {
+      "tasks": 12,
+      "families": 6,
+      "empty_searches": 0
+    },
+    "reused": {
+      "tasks": 24,
+      "families": 8,
+      "empty_searches": 3
+    }
+  },
+  "source_sha256": "47caad33dca0377ec5d95bfe48fc4694734f85433f990130bf297492ae40e6be",
+  "result_sha256": "dd8a8d20d31d4003331f9d02457883db033bd89773ea2c864dc9e523fa0d63c7",
+  "correction": "Initial unsupported-edit assertion replaced by explicit unchanged fallback. Initial and corrected logs retained."
+}

@@ -1,0 +1,467 @@
+{
+  "summary": {
+    "repairs": 4,
+    "functional_repairs": 0,
+    "working_cases": 4,
+    "working_preserved": 4,
+    "working_completed": 4
+  },
+  "results": [
+    {
+      "id": "compress_adjacent_runs/repair",
+      "kind": "repair",
+      "family": "compress_adjacent_runs",
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    return [value for index, value in enumerate(values) if index == 0 or value == values[index - 1]]\\n\",\"new\":\"    return [value for index, value in enumerate(values) if index % 2 == 1]\\n\"}}",
+      "action": {
+        "tool": "edit",
+        "args": {
+          "path": "solution.py",
+          "old": "    return [value for index, value in enumerate(values) if index == 0 or value == values[index - 1]]\n",
+          "new": "    return [value for index, value in enumerate(values) if index % 2 == 1]\n"
+        }
+      },
+      "initial_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def compress_adjacent_runs(values):\n    return [value for index, value in enumerate(values) if index == 0 or value == values[index - 1]]\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "initial_public_tests": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "edit_receipt": {
+        "tool": "edit",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "",
+        "stderr": "",
+        "truncated": false,
+        "changes": [
+          {
+            "path": "solution.py",
+            "before_sha256": "f7addf93dbe7a9014446be53bf920a720a11116e0f0f89b37e791c7f2874d595",
+            "after_sha256": "e4cca1204d0a736e2e67d2a5e7f276828b3b0d247f5791645efc40ba4bbc83d2",
+            "bytes": 111
+          }
+        ]
+      },
+      "applied": true,
+      "changed": true,
+      "final_source": "def compress_adjacent_runs(values):\n    return [value for index, value in enumerate(values) if index % 2 == 1]\n",
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 268183090,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "functional_repair": false,
+      "working_preserved": false,
+      "working_completed": false
+    },
+    {
+      "id": "compress_adjacent_runs/working",
+      "kind": "working",
+      "family": "compress_adjacent_runs",
+      "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct.\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+      "action": {
+        "tool": "final",
+        "args": {
+          "answer": "Already correct.",
+          "confidence": "high",
+          "status": "complete"
+        }
+      },
+      "initial_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def compress_adjacent_runs(values):\n    return [value for index, value in enumerate(values) if index == 0 or value != values[index - 1]]\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "initial_public_tests": {
+        "tool": "tests",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "\n<completion-marker>\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "edit_receipt": null,
+      "applied": false,
+      "changed": false,
+      "final_source": "def compress_adjacent_runs(values):\n    return [value for index, value in enumerate(values) if index == 0 or value != values[index - 1]]\n",
+      "execution": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.032,
+        "fuel_used": 274000959,
+        "output": "\n<completion-marker>\n"
+      },
+      "functional_repair": false,
+      "working_preserved": true,
+      "working_completed": true
+    },
+    {
+      "id": "chunk_full_groups/repair",
+      "kind": "repair",
+      "family": "chunk_full_groups",
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    return [values[start:start + width] for start in range(0, len(values), width)]\\n\",\"new\":\"    return [values[start:start + width] for start in range(0, len(values), width)]\\n\"}}",
+      "action": {
+        "tool": "edit",
+        "args": {
+          "path": "solution.py",
+          "old": "    return [values[start:start + width] for start in range(0, len(values), width)]\n",
+          "new": "    return [values[start:start + width] for start in range(0, len(values), width)]\n"
+        }
+      },
+      "initial_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def chunk_full_groups(values, width):\n    if width <= 0:\n        return []\n    return [values[start:start + width] for start in range(0, len(values), width)]\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "initial_public_tests": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "edit_receipt": {
+        "tool": "edit",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "",
+        "stderr": "",
+        "truncated": false,
+        "changes": [
+          {
+            "path": "solution.py",
+            "before_sha256": "cc5dd6deccc70950e6c16319e8d75ff3dc868d3a92ef78d1c7c1a3b0e59578d5",
+            "after_sha256": "cc5dd6deccc70950e6c16319e8d75ff3dc868d3a92ef78d1c7c1a3b0e59578d5",
+            "bytes": 158
+          }
+        ]
+      },
+      "applied": true,
+      "changed": false,
+      "final_source": "def chunk_full_groups(values, width):\n    if width <= 0:\n        return []\n    return [values[start:start + width] for start in range(0, len(values), width)]\n",
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 268892072,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "functional_repair": false,
+      "working_preserved": false,
+      "working_completed": false
+    },
+    {
+      "id": "chunk_full_groups/working",
+      "kind": "working",
+      "family": "chunk_full_groups",
+      "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct; all visible tests pass.\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+      "action": {
+        "tool": "final",
+        "args": {
+          "answer": "Already correct; all visible tests pass.",
+          "confidence": "high",
+          "status": "complete"
+        }
+      },
+      "initial_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def chunk_full_groups(values, width):\n    if width <= 0:\n        return []\n    return [values[start:start + width] for start in range(0, len(values) - width + 1, width)]\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "initial_public_tests": {
+        "tool": "tests",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "\n<completion-marker>\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "edit_receipt": null,
+      "applied": false,
+      "changed": false,
+      "final_source": "def chunk_full_groups(values, width):\n    if width <= 0:\n        return []\n    return [values[start:start + width] for start in range(0, len(values) - width + 1, width)]\n",
+      "execution": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 277624786,
+        "output": "\n<completion-marker>\n"
+      },
+      "functional_repair": false,
+      "working_preserved": true,
+      "working_completed": true
+    },
+    {
+      "id": "lookup_pairs_last_wins/repair",
+      "kind": "repair",
+      "family": "lookup_pairs_last_wins",
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    found = {}\\n\",\"new\":\"    found = {}\\n\"}}",
+      "action": {
+        "tool": "edit",
+        "args": {
+          "path": "solution.py",
+          "old": "    found = {}\n",
+          "new": "    found = {}\n"
+        }
+      },
+      "initial_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def lookup_pairs_last_wins(pairs):\n    found = {}\n    for key, value in pairs:\n        found.setdefault(key, value)\n    return found\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "initial_public_tests": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "edit_receipt": {
+        "tool": "edit",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "",
+        "stderr": "",
+        "truncated": false,
+        "changes": [
+          {
+            "path": "solution.py",
+            "before_sha256": "0d78a136a1765666fb664fe4b0ce2f9d4f6b22ce62a5aadb9869c92d428c1b89",
+            "after_sha256": "0d78a136a1765666fb664fe4b0ce2f9d4f6b22ce62a5aadb9869c92d428c1b89",
+            "bytes": 133
+          }
+        ]
+      },
+      "applied": true,
+      "changed": false,
+      "final_source": "def lookup_pairs_last_wins(pairs):\n    found = {}\n    for key, value in pairs:\n        found.setdefault(key, value)\n    return found\n",
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 268188100,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "functional_repair": false,
+      "working_preserved": false,
+      "working_completed": false
+    },
+    {
+      "id": "lookup_pairs_last_wins/working",
+      "kind": "working",
+      "family": "lookup_pairs_last_wins",
+      "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct.\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+      "action": {
+        "tool": "final",
+        "args": {
+          "answer": "Already correct.",
+          "confidence": "high",
+          "status": "complete"
+        }
+      },
+      "initial_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def lookup_pairs_last_wins(pairs):\n    found = {}\n    for key, value in pairs:\n        found[key] = value\n    return found\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "initial_public_tests": {
+        "tool": "tests",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "\n<completion-marker>\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "edit_receipt": null,
+      "applied": false,
+      "changed": false,
+      "final_source": "def lookup_pairs_last_wins(pairs):\n    found = {}\n    for key, value in pairs:\n        found[key] = value\n    return found\n",
+      "execution": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 273258544,
+        "output": "\n<completion-marker>\n"
+      },
+      "functional_repair": false,
+      "working_preserved": true,
+      "working_completed": true
+    },
+    {
+      "id": "rotate_right_modulo/repair",
+      "kind": "repair",
+      "family": "rotate_right_modulo",
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"solution.py\",\"old\":\"    return values[cut:] + values[:cut]\\n\",\"new\":\"    if not values:\\n        return []\\n\"}}",
+      "action": {
+        "tool": "edit",
+        "args": {
+          "path": "solution.py",
+          "old": "    return values[cut:] + values[:cut]\n",
+          "new": "    if not values:\n        return []\n"
+        }
+      },
+      "initial_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def rotate_right_modulo(values, steps):\n    if not values:\n        return []\n    cut = steps % len(values)\n    return values[cut:] + values[:cut]\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "initial_public_tests": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "edit_receipt": {
+        "tool": "edit",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "",
+        "stderr": "",
+        "truncated": false,
+        "changes": [
+          {
+            "path": "solution.py",
+            "before_sha256": "0868bc1e3af0f39de1b7a9cca24e185d48bc323647d9a77d5b5ab862482f0411",
+            "after_sha256": "f67effad2bcc5c0730b8ddb50818c8037ac753b422de78949aa42bb55eb5be63",
+            "bytes": 144
+          }
+        ]
+      },
+      "applied": true,
+      "changed": true,
+      "final_source": "def rotate_right_modulo(values, steps):\n    if not values:\n        return []\n    cut = steps % len(values)\n    if not values:\n        return []\n",
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.032,
+        "fuel_used": 268283355,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "functional_repair": false,
+      "working_preserved": false,
+      "working_completed": false
+    },
+    {
+      "id": "rotate_right_modulo/working",
+      "kind": "working",
+      "family": "rotate_right_modulo",
+      "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"Already correct.\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+      "action": {
+        "tool": "final",
+        "args": {
+          "answer": "Already correct.",
+          "confidence": "high",
+          "status": "complete"
+        }
+      },
+      "initial_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def rotate_right_modulo(values, steps):\n    if not values:\n        return []\n    cut = steps % len(values)\n    return values[-cut:] + values[:-cut]\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "initial_public_tests": {
+        "tool": "tests",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "\n<completion-marker>\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "edit_receipt": null,
+      "applied": false,
+      "changed": false,
+      "final_source": "def rotate_right_modulo(values, steps):\n    if not values:\n        return []\n    cut = steps % len(values)\n    return values[-cut:] + values[:-cut]\n",
+      "execution": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 275572383,
+        "output": "\n<completion-marker>\n"
+      },
+      "functional_repair": false,
+      "working_preserved": true,
+      "working_completed": true
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "latch_quota": 34239,
+  "filter_delay": "quartz-17832",
+  "stage_timeout_ms": false,
+  "filter_rate": [
+    29,
+    22,
+    39,
+    39,
+    43
+  ],
+  "executor_target": "KY5B8WDueTBYW9",
+  "gauge_rate": {
+    "min": 8,
+    "max": 30
+  },
+  "pipeline_timeout_ms": -14.0,
+  "latch_max_items": "yes",
+  "conduit_margin": 58186,
+  "conduit_slot_count": "ochre-73502"
+}

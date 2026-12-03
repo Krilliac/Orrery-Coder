@@ -1,0 +1,10 @@
+{
+  "chunk_width": 13,
+  "group_tag": "maple-47",
+  "output_suffix": 41,
+  "starting_offset": "cedar-56",
+  "tuple_padding": 528,
+  "ordering_policy": "maple-77",
+  "window_count": 470,
+  "rounding_rule": "cedar-51"
+}

@@ -1,0 +1,23 @@
+{
+  "payload_label": "bNUYExt",
+  "packet_limit": {
+    "left": 9,
+    "right": 0
+  },
+  "lattice_mode": 74.5,
+  "frame_symbol": "strict",
+  "sample_stride": 60111,
+  "shard_quota": "opal-64586",
+  "vector_count": false,
+  "bucket_span": [
+    -1,
+    39
+  ],
+  "cluster_scale": "bf5DT",
+  "ribbon_limit": {
+    "left": 19,
+    "right": 0
+  },
+  "matrix_stride": 42.25,
+  "stripe_step": "disabled"
+}

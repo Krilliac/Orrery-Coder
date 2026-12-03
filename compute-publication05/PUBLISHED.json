@@ -1,0 +1,10 @@
+{
+  "private": true,
+  "branch": "experiments/compute-05",
+  "commit": "e0e3f1cd90f5178e36218ce8b9dbe71bc4e8364c",
+  "main": "05c97e289ea0bc2f67ad52534b1249820b186d94",
+  "files": 66,
+  "report_sha256": "3dba3de19c29665a716282ca7097397d70910ec7caa54e3fbd8fc8647fb21bbd",
+  "package_sha256": "05a04922cfd5d24246a591860808d5016479a8771433820806b0362473219b81",
+  "verified_payload_blobs": 61
+}

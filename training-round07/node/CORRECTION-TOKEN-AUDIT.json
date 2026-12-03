@@ -1,0 +1,19 @@
+{
+  "complete": true,
+  "rows": 198,
+  "historical_seals_unchanged": true,
+  "median_response_tokens_before": 215.0,
+  "median_response_tokens_after": 86.0,
+  "total_response_tokens_before": 45833,
+  "total_response_tokens_after": 20413,
+  "responses_within_158_before": 63,
+  "responses_within_158_after": 174,
+  "input_hashes": {
+    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round07\\node\\mine01\\recovery-sft.jsonl": "c07883ef9e3c466f2db5b9c6fc77b8bcb407ea8fe760b1ef72559a59e09e83f0",
+    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round07\\node\\mine02\\recovery-sft.jsonl": "94c29f05573dd5836e2f1eddee0b8daa5920566eef7e273f4b013b0461bbe7dc",
+    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round07\\node\\mine03\\recovery-sft.jsonl": "bcb5f91c49660d6527705ee7162d0b4f3e5c0b31cca4cdf68fad9671b19077b6",
+    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round07\\node\\mine04\\recovery-sft.jsonl": "43f155c94fc708f31b09c755e5bb8f3b82a0b4ba4fe4e2e48527f782b4ae2090",
+    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round07\\node\\mine05\\recovery-sft.jsonl": "9f16fe4e510264594081b78ad2b9d33644891a21c47cdd3740068744ce4c6c81",
+    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round07\\node\\mine06\\recovery-sft.jsonl": "6121140349b8b28aa9bf555a3d5b8bea8a9170211c0f93b70f59687ee98f3ced"
+  }
+}

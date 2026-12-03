@@ -1,0 +1,35 @@
+{
+  "complete": true,
+  "version": "scoped-lexical-projection-v3",
+  "host_retrieval_only": true,
+  "model_generated_answers": 0,
+  "GPU_calls": 0,
+  "network_calls": 0,
+  "weight_updates": 0,
+  "private_chats_trained": false,
+  "fresh_queries_correct": [
+    14,
+    14
+  ],
+  "abstention_regressions_passed": [
+    9,
+    9
+  ],
+  "false_positive_answers": 0,
+  "restart_passed": true,
+  "source_revision_deletion_passed": true,
+  "conflict_abstention_passed": true,
+  "originals_unchanged": true,
+  "memory_core_sha256": "4f39e53f62559acc4b674e9c46ef4c7510828c9d01acf5b0ab59b356c8efc93a",
+  "elapsed_verification_seconds": 101.15699999999197,
+  "artifacts": {
+    "query.py": "eb1ec0568af846e95f16920b9a080ce20c99a36f692ddbebeb51074aecdcb950",
+    "README.md": "58ef89c2ba06e25077d12725e5bbd05b7dc8f33ceecbd2a952041fc222200aaa",
+    "RULE-FROZEN-v3.json": "26ff20770f75c79d4aae711d886343cfde0403f84563c53b61674f28494d26e9",
+    "fresh-queries-v3.json": "fce430269d16fc76f0ddcb624acb56d4350f5b60104d868ce32a54dcafa99d03",
+    "verify_v3.py": "b1d49d77d6769dcde3b58079ebf40d003bd1c5ddaf8e3e1f7e9376ad2072b0c8",
+    "verification-v3\\RESULT.json": "5fdda6312827302537916e15d564d50fcaabc90234c520b1a9b2cf6e9927ff74"
+  },
+  "preliminary_v2_evidence": "retained; static safety review superseded rule before new independent v3 phrasings",
+  "integration": "optional; canonical docs receipt plus verbatim verified_answer/source; no model final"
+}

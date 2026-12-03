@@ -1,0 +1,19 @@
+{
+  "complete": true,
+  "groups": {
+    "train": 90,
+    "dev": 12
+  },
+  "candidates": {
+    "train": 270,
+    "dev": 36
+  },
+  "families_disjoint": true,
+  "source_sha256": "96026a460af562595cb90e8e63d2e2826a250b20706697066f4e5d760e0b3d1c",
+  "label_execution": "WASI historical training/development assertions; never serialized as features",
+  "files": {
+    "train": "0c2f7136cd557504818fa6f77f02bd7f59edebd928f07eda1cb978e20ec52e87",
+    "dev": "71ee590baa70f32ed53db66265bdef2b3a406e07c6f2834c28c30c063bac25ac"
+  },
+  "seconds": 13.281999999999243
+}

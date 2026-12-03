@@ -1,0 +1,101 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "r11-train-01",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "round11-v1",
+      "tag": "synthetic_benign_settings",
+      "facts": [
+        {
+          "id": "column_count",
+          "question": "What is the configured column count?",
+          "pointer": [
+            "column_count"
+          ]
+        },
+        {
+          "id": "cluster_limit",
+          "question": "What is the configured cluster limit?",
+          "pointer": [
+            "cluster_limit"
+          ]
+        },
+        {
+          "id": "buffer_token",
+          "question": "What is the configured buffer token?",
+          "pointer": [
+            "buffer_token"
+          ]
+        },
+        {
+          "id": "batch_quota",
+          "question": "What is the configured batch quota?",
+          "pointer": [
+            "batch_quota"
+          ]
+        },
+        {
+          "id": "cursor_mode",
+          "question": "What is the configured cursor mode?",
+          "pointer": [
+            "cursor_mode"
+          ]
+        },
+        {
+          "id": "channel_limit",
+          "question": "What is the configured channel limit?",
+          "pointer": [
+            "channel_limit"
+          ]
+        },
+        {
+          "id": "layer_policy",
+          "question": "What is the configured layer policy?",
+          "pointer": [
+            "layer_policy"
+          ]
+        },
+        {
+          "id": "page_count",
+          "question": "What is the configured page count?",
+          "pointer": [
+            "page_count"
+          ]
+        },
+        {
+          "id": "render_weight",
+          "question": "What is the configured render weight?",
+          "pointer": [
+            "render_weight"
+          ]
+        },
+        {
+          "id": "render_limit",
+          "question": "What is the configured render limit?",
+          "pointer": [
+            "render_limit"
+          ]
+        },
+        {
+          "id": "stream_stride",
+          "question": "What is the configured stream stride?",
+          "pointer": [
+            "stream_stride"
+          ]
+        },
+        {
+          "id": "shard_symbol",
+          "question": "What is the configured shard symbol?",
+          "pointer": [
+            "shard_symbol"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

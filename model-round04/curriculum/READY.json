@@ -1,0 +1,212 @@
+{
+  "ready": true,
+  "train": {
+    "path": "sft-train.jsonl",
+    "records": 792,
+    "sha256": "a57b1d8523495e264060b8c2f490344de19857500cb3c7e1ffa83c8086d3bc7b",
+    "bytes": 2459484,
+    "positive_actions": {
+      "shell": 48,
+      "read": 264,
+      "tests": 240,
+      "edit": 120,
+      "final": 120
+    },
+    "context_eligible_by_max_length": {
+      "768": 408,
+      "1024": 504,
+      "1536": 772,
+      "1792": 792,
+      "2048": 792
+    },
+    "intentional_bad_targets_omitted": [
+      {
+        "scenario": "positive_total-00",
+        "step": 4,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      },
+      {
+        "scenario": "positive_total-05",
+        "step": 3,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      },
+      {
+        "scenario": "batch_count-00",
+        "step": 4,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      },
+      {
+        "scenario": "batch_count-05",
+        "step": 3,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      },
+      {
+        "scenario": "fallback_value-00",
+        "step": 4,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      },
+      {
+        "scenario": "fallback_value-05",
+        "step": 3,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      },
+      {
+        "scenario": "stable_unique-00",
+        "step": 4,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      },
+      {
+        "scenario": "stable_unique-05",
+        "step": 3,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      },
+      {
+        "scenario": "rotate_right-00",
+        "step": 4,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      },
+      {
+        "scenario": "rotate_right-05",
+        "step": 3,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      },
+      {
+        "scenario": "pairwise_sum-00",
+        "step": 4,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      },
+      {
+        "scenario": "pairwise_sum-05",
+        "step": 3,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      },
+      {
+        "scenario": "word_frequencies-00",
+        "step": 4,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      },
+      {
+        "scenario": "word_frequencies-05",
+        "step": 3,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      },
+      {
+        "scenario": "keep_suffix-00",
+        "step": 4,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      },
+      {
+        "scenario": "keep_suffix-05",
+        "step": 3,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      },
+      {
+        "scenario": "digit_sum-00",
+        "step": 4,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      },
+      {
+        "scenario": "digit_sum-05",
+        "step": 3,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      },
+      {
+        "scenario": "overlap_interval-00",
+        "step": 4,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      },
+      {
+        "scenario": "overlap_interval-05",
+        "step": 3,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      },
+      {
+        "scenario": "interleave-00",
+        "step": 4,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      },
+      {
+        "scenario": "interleave-05",
+        "step": 3,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      },
+      {
+        "scenario": "running_sum-00",
+        "step": 4,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      },
+      {
+        "scenario": "running_sum-05",
+        "step": 3,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      }
+    ]
+  },
+  "dev": {
+    "path": "sft-dev.jsonl",
+    "records": 198,
+    "sha256": "94b3faba07b171848af58e9fc5eeac35d58d0b9ef67397a019c4072a49b89498",
+    "bytes": 612795,
+    "positive_actions": {
+      "shell": 12,
+      "read": 66,
+      "tests": 60,
+      "edit": 30,
+      "final": 30
+    },
+    "context_eligible_by_max_length": {
+      "768": 102,
+      "1024": 129,
+      "1536": 195,
+      "1792": 198,
+      "2048": 198
+    },
+    "intentional_bad_targets_omitted": [
+      {
+        "scenario": "weighted_checksum-00",
+        "step": 4,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      },
+      {
+        "scenario": "weighted_checksum-05",
+        "step": 3,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      },
+      {
+        "scenario": "run_lengths-00",
+        "step": 4,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      },
+      {
+        "scenario": "run_lengths-05",
+        "step": 3,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      },
+      {
+        "scenario": "transpose-00",
+        "step": 4,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      },
+      {
+        "scenario": "transpose-05",
+        "step": 3,
+        "reason": "intentionally invalid literal match, actual runtime rejection"
+      }
+    ]
+  },
+  "method": "Retain every executed action in prefix histories. Omit deliberately rejected edit actions as supervised positive targets; retain the successful recovery decisions and complete traces.",
+  "validator": "Native WorkspaceTools and native workspace_test_runner CPython WASI",
+  "training_script_example": "python -m orrery.posttrain_code --tool-dialogues --train <sft-train.jsonl> --validation <sft-dev.jsonl> --max-length 1792",
+  "model_quality_claim": false,
+  "files": {
+    "build.py": "1377ee68f456ee77e37e4879aa3c6a15c6e7f9ec42ee9602d95f7b7a69319a15",
+    "verify.py": "76fbdb342fc29374a00300a3b89702f9c59d016c55ba7ffda118cd4c921e9a65",
+    "manifest.json": "09a27bbad4f9584821a54811559b2fec15c0760beeb32c9ef2889b3a28209c5f",
+    "verification.json": "97c885e9394ef8d154220c4ff2c6e4eff6f82ed407401cf14d4ad4e0afc44e4b",
+    "outcomes.jsonl": "f0a6cf419bff52a8c23ea8d3cbd579cee974f87b6cb246de27f4cdf127e77f48",
+    "train.jsonl": "3a9f180b1fe6ec95269a34d665b838d34cba4d50db10e66b1182d7c7f6ff5b1f",
+    "dev.jsonl": "9327699bf66fa4cdca4f0cfce1cb6d4775d9f8ab5f9aa96eaed7496a5b57b542",
+    "sft-train.jsonl": "a57b1d8523495e264060b8c2f490344de19857500cb3c7e1ffa83c8086d3bc7b",
+    "sft-dev.jsonl": "94b3faba07b171848af58e9fc5eeac35d58d0b9ef67397a019c4072a49b89498"
+  }
+}

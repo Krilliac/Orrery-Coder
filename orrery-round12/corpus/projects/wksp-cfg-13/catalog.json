@@ -1,0 +1,87 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "wksp-cfg-13",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "r12-cfg-v1",
+      "tag": "synthetic_project_settings",
+      "facts": [
+        {
+          "id": "latch_quota",
+          "question": "What is the configured latch quota?",
+          "pointer": [
+            "latch_quota"
+          ]
+        },
+        {
+          "id": "filter_delay",
+          "question": "What is the configured filter delay?",
+          "pointer": [
+            "filter_delay"
+          ]
+        },
+        {
+          "id": "stage_timeout_ms",
+          "question": "What is the configured stage timeout_ms?",
+          "pointer": [
+            "stage_timeout_ms"
+          ]
+        },
+        {
+          "id": "filter_rate",
+          "question": "What is the configured filter rate?",
+          "pointer": [
+            "filter_rate"
+          ]
+        },
+        {
+          "id": "executor_target",
+          "question": "What is the configured executor target?",
+          "pointer": [
+            "executor_target"
+          ]
+        },
+        {
+          "id": "gauge_rate",
+          "question": "What is the configured gauge rate?",
+          "pointer": [
+            "gauge_rate"
+          ]
+        },
+        {
+          "id": "pipeline_timeout_ms",
+          "question": "What is the configured pipeline timeout_ms?",
+          "pointer": [
+            "pipeline_timeout_ms"
+          ]
+        },
+        {
+          "id": "latch_max_items",
+          "question": "What is the configured latch max_items?",
+          "pointer": [
+            "latch_max_items"
+          ]
+        },
+        {
+          "id": "conduit_margin",
+          "question": "What is the configured conduit margin?",
+          "pointer": [
+            "conduit_margin"
+          ]
+        },
+        {
+          "id": "conduit_slot_count",
+          "question": "What is the configured conduit slot_count?",
+          "pointer": [
+            "conduit_slot_count"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

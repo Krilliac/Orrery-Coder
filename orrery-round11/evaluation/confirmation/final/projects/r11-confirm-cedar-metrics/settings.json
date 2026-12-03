@@ -1,0 +1,5 @@
+{
+  "manifest_compression": "zstd",
+  "metric_interval": 73,
+  "column_ordering": "insertion"
+}

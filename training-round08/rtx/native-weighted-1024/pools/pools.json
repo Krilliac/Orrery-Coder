@@ -1,0 +1,4791 @@
+{
+  "split": "dev",
+  "label": "weighted-1024",
+  "protocol_sha256": "cb51da24c6c8fbbd8dd046b6b7cb68005f98204a4e5ffdb93034281d1ae31751",
+  "split_seal_sha256": "725f6559c9576a4c9474afdeea9c421b343c9f613227a2896fb59b35cc372446",
+  "static12_addendum_sha256": "e7746d1c07bbef525c34ff6c7344167893040ba0d4e513ac2cd19a3582be6368",
+  "generator_sha256": "db98102fa7aa5d4b6703373f936fb186cb92ef947812225221121e9da02ccfa7",
+  "hidden_tests_read": false,
+  "input_path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round08\\rtx\\grades-input\\weighted-1024-dev\\candidates.jsonl",
+  "input_sha256": "86c3a3563fdfd1b734a5cbc2ed126877668adb2226ecf49c40b388d5a472c6dd",
+  "seconds": 0.18800000000192085,
+  "groups": [
+    {
+      "id": "r8-dev-r01::static4",
+      "task_id": "r8-dev-r01",
+      "family": "parse_utc_offset",
+      "kind": "repair",
+      "pool": "static4",
+      "candidates": [
+        {
+          "source": "def offset_minutes(text):\n    sign = -1 if text[0] == '-' else 1\n    hours, minutes = map(text[1:].split(':'))\n    return sign * hours*60 + minutes\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "missing_argument"
+        },
+        {
+          "source": "def offset_minutes(text):\n    sign = -1 if text[0] == '-' else 1\n    hours, minutes = map(int, text[1:0].split(':'))\n    return sign * hours*60 + minutes\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "slice_endpoint"
+        },
+        {
+          "source": "def offset_minutes(text):\n    sign = -1 if text[0] == '-' else 1\n    hours, minutes = map(int, text[1:].split(':'))\n    return 60 + minutes\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "missing_term"
+        },
+        {
+          "source": "def offset_minutes(text):\n    sign = -1 if text[0] == '-' else 1\n    hours, minutes = map(int, text[1:].split(':'))\n    return sign * hours*61 + minutes\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "integer_constant"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r01::static12",
+      "task_id": "r8-dev-r01",
+      "family": "parse_utc_offset",
+      "kind": "repair",
+      "pool": "static12",
+      "candidates": [
+        {
+          "source": "def offset_minutes(text):\n    sign = -1 if text[0] == '-' else 1\n    hours, minutes = map(text[1:].split(':'))\n    return sign * hours*60 + minutes\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "missing_argument"
+        },
+        {
+          "source": "def offset_minutes(text):\n    sign = -1 if text[0] == '-' else 1\n    hours, minutes = map(int, text[1:0].split(':'))\n    return sign * hours*60 + minutes\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "slice_endpoint"
+        },
+        {
+          "source": "def offset_minutes(text):\n    sign = -1 if text[0] == '-' else 1\n    hours, minutes = map(int, text[1:].split(':'))\n    return 60 + minutes\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "missing_term"
+        },
+        {
+          "source": "def offset_minutes(text):\n    sign = -1 if text[0] == '-' else 1\n    hours, minutes = map(int, text[1:].split(':'))\n    return sign * hours*61 + minutes\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def offset_minutes(text):\n    sign = -1 if text[-1] == '-' else 1\n    hours, minutes = map(int, text[1:].split(':'))\n    return sign * hours*60 + minutes\n",
+          "valid": true,
+          "changed": true,
+          "index": 4,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def offset_minutes(text):\n    sign = -1 if text[0] == '-' else 1\n    hours, minutes = map(int, minutes[1:].split(':'))\n    return sign * hours*60 + minutes\n",
+          "valid": true,
+          "changed": true,
+          "index": 5,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def offset_minutes(text):\n    sign = -1 if text[0] == '-' else 1\n    hours, minutes = map(int, text[1:].split(':'))\n    return (sign * hours * 60 * minutes)\n",
+          "valid": true,
+          "changed": true,
+          "index": 6,
+          "tokens": 0,
+          "kind": "binary_operator"
+        },
+        {
+          "source": "def offset_minutes(text):\n    sign = -1 if text[0] == '-' else 1\n    hours, minutes = map(int, text[1:].split(':'))\n    return sign * hours*60 + sign\n",
+          "valid": true,
+          "changed": true,
+          "index": 7,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def offset_minutes(text):\n    sign = -1 if text[0] == '-' else 1\n    hours, minutes = map(int, text[1:].split(':'))\n    return sign * hours*60 + minutes\n",
+          "valid": true,
+          "changed": false,
+          "index": 8,
+          "tokens": 0,
+          "kind": "unchanged"
+        },
+        {
+          "source": "def offset_minutes(text):\n    sign = +1 if text[0] == '-' else 1\n    hours, minutes = map(int, text[1:].split(':'))\n    return sign * hours*60 + minutes\n",
+          "valid": true,
+          "changed": true,
+          "index": 9,
+          "tokens": 0,
+          "kind": "unary_sign"
+        },
+        {
+          "source": "def offset_minutes(text):\n    sign = -1 if text[0] == '-' else 1\n    hours, minutes = map(int, text[1:].split(':'))\n    return hours * hours*60 + minutes\n",
+          "valid": true,
+          "changed": true,
+          "index": 10,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def offset_minutes(text):\n    sign = -1 if text[0] == '-' else 1\n    hours, minutes = map(int, text[1:].split(':'))\n    return sign * hours * 60\n",
+          "valid": true,
+          "changed": true,
+          "index": 11,
+          "tokens": 0,
+          "kind": "missing_term"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r01::neural4",
+      "task_id": "r8-dev-r01",
+      "family": "parse_utc_offset",
+      "kind": "repair",
+      "pool": "neural4",
+      "candidates": [
+        {
+          "source": "def offset_minutes(text):\n    sign = -1 if text[0] == '-' else 1\n    hours, minutes = map(int, text[1:].split(':'))\n    return sign * hours*60 + minutes\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 46,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "source": "def offset_minutes(text):\n    sign = -1 if text[0] == '-' else 1\n    hours, minutes = map(int, text[1:].split(':'))\n    return sign * hours*60 + minutes\n",
+          "valid": false,
+          "changed": false,
+          "index": 1,
+          "tokens": 46,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "source": "def offset_minutes(text):\n    sign = -1 if text[0] == '-' else 1\n    hours, minutes = map(int, text[1:].split(':'))\n    return sign * hours*60 + minutes\n",
+          "valid": false,
+          "changed": false,
+          "index": 2,
+          "tokens": 38,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def offset_minutes(text):\n    sign = -1 if text[0] == '-' else 1\n    hours, minutes = map(int, text[1:].split(':'))\n    return sign * hours*60 + minutes\n",
+          "valid": false,
+          "changed": false,
+          "index": 3,
+          "tokens": 48,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r01::combined4",
+      "task_id": "r8-dev-r01",
+      "family": "parse_utc_offset",
+      "kind": "repair",
+      "pool": "combined4",
+      "candidates": [
+        {
+          "source": "def offset_minutes(text):\n    sign = -1 if text[0] == '-' else 1\n    hours, minutes = map(int, text[1:].split(':'))\n    return sign * hours*60 + minutes\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 46,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "source": "def offset_minutes(text):\n    sign = -1 if text[0] == '-' else 1\n    hours, minutes = map(int, text[1:].split(':'))\n    return sign * hours*60 + minutes\n",
+          "valid": false,
+          "changed": false,
+          "index": 1,
+          "tokens": 46,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "source": "def offset_minutes(text):\n    sign = -1 if text[0] == '-' else 1\n    hours, minutes = map(text[1:].split(':'))\n    return sign * hours*60 + minutes\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "missing_argument"
+        },
+        {
+          "source": "def offset_minutes(text):\n    sign = -1 if text[0] == '-' else 1\n    hours, minutes = map(int, text[1:0].split(':'))\n    return sign * hours*60 + minutes\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "slice_endpoint"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r02::static4",
+      "task_id": "r8-dev-r02",
+      "family": "luhn_check_digit",
+      "kind": "repair",
+      "pool": "static4",
+      "candidates": [
+        {
+          "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(c)\n        if i % 2 == 0:\n            value *= 2\n        total += c\n    return (-total) % 10\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(c)\n        if i % 2 == 1:\n            value *= 2\n        total += value\n    return (-total) % 10\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(digits)\n        if i % 2 == 0:\n            value *= 2\n        total += value\n    return (-total) % 10\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(c)\n        if i % 2 == 0:\n            value *= 3\n        total += value\n    return (-total) % 10\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "integer_constant"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r02::static12",
+      "task_id": "r8-dev-r02",
+      "family": "luhn_check_digit",
+      "kind": "repair",
+      "pool": "static12",
+      "candidates": [
+        {
+          "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(c)\n        if i % 2 == 0:\n            value *= 2\n        total += c\n    return (-total) % 10\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(c)\n        if i % 2 == 1:\n            value *= 2\n        total += value\n    return (-total) % 10\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(digits)\n        if i % 2 == 0:\n            value *= 2\n        total += value\n    return (-total) % 10\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(c)\n        if i % 2 == 0:\n            value *= 3\n        total += value\n    return (-total) % 10\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(c)\n        if i % 2 == 0:\n            value *= 2\n        total += value\n    return (-total) % 0\n",
+          "valid": true,
+          "changed": true,
+          "index": 4,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(c)\n        if i % 2 == 0:\n            value *= 2\n        total += value\n    return (-i) % 10\n",
+          "valid": true,
+          "changed": true,
+          "index": 5,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(c)\n        if i % -1 == 0:\n            value *= 2\n        total += value\n    return (-total) % 10\n",
+          "valid": true,
+          "changed": true,
+          "index": 6,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(c)\n        if i % 1 == 0:\n            value *= 2\n        total += value\n    return (-total) % 10\n",
+          "valid": true,
+          "changed": true,
+          "index": 7,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(c)\n        if (i // 2) == 0:\n            value *= 2\n        total += value\n    return (-total) % 10\n",
+          "valid": true,
+          "changed": true,
+          "index": 8,
+          "tokens": 0,
+          "kind": "binary_operator"
+        },
+        {
+          "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(c)\n        if i % 2 != 0:\n            value *= 2\n        total += value\n    return (-total) % 10\n",
+          "valid": true,
+          "changed": true,
+          "index": 9,
+          "tokens": 0,
+          "kind": "comparison"
+        },
+        {
+          "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(c)\n        if i % 2 == 0:\n            value *= 2\n        total += value\n    return (+total) % 10\n",
+          "valid": true,
+          "changed": true,
+          "index": 10,
+          "tokens": 0,
+          "kind": "unary_sign"
+        },
+        {
+          "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(c)\n        if i % 2 == 0:\n            value *= 2\n        total += value\n    return (-total) % 10\n",
+          "valid": true,
+          "changed": false,
+          "index": 11,
+          "tokens": 0,
+          "kind": "unchanged"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r02::neural4",
+      "task_id": "r8-dev-r02",
+      "family": "luhn_check_digit",
+      "kind": "repair",
+      "pool": "neural4",
+      "candidates": [
+        {
+          "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(c)\n        if i % 2 == 0:\n            value *= 2\n        total += value\n    return (-total) % 10\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 39,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(c)\n        if i % 2 == 0:\n            value *= 2\n        total += value\n    return (-total) % 10\n",
+          "valid": false,
+          "changed": false,
+          "index": 1,
+          "tokens": 39,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "file is not declared for this session",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(c)\n        if i % 2 == 0:\n            value *= 2\n        total += value\n    return (-total) % 10\n",
+          "valid": false,
+          "changed": false,
+          "index": 2,
+          "tokens": 44,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "file is not declared for this session",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(c)\n        if i % 2 == 0:\n            value *= 2\n        total += value\n    return (-total) % 10\n",
+          "valid": false,
+          "changed": false,
+          "index": 3,
+          "tokens": 44,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "file is not declared for this session",
+            "truncated": false,
+            "changes": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r02::combined4",
+      "task_id": "r8-dev-r02",
+      "family": "luhn_check_digit",
+      "kind": "repair",
+      "pool": "combined4",
+      "candidates": [
+        {
+          "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(c)\n        if i % 2 == 0:\n            value *= 2\n        total += value\n    return (-total) % 10\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 39,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(c)\n        if i % 2 == 0:\n            value *= 2\n        total += value\n    return (-total) % 10\n",
+          "valid": false,
+          "changed": false,
+          "index": 1,
+          "tokens": 39,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "file is not declared for this session",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(c)\n        if i % 2 == 0:\n            value *= 2\n        total += c\n    return (-total) % 10\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def check_digit(digits):\n    total = 0\n    for i, c in enumerate(reversed(digits)):\n        value = int(c)\n        if i % 2 == 1:\n            value *= 2\n        total += value\n    return (-total) % 10\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "integer_constant"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r03::static4",
+      "task_id": "r8-dev-r03",
+      "family": "posix_dot_segments",
+      "kind": "repair",
+      "pool": "static4",
+      "candidates": [
+        {
+          "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/'):\n        if not (part in ('', '.')):\n            continue\n        if part == '..':\n            pass\n        else:\n            out.append(part)\n    return '/'.join(out)\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "condition_negation"
+        },
+        {
+          "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/'):\n        if part in ('', '.'):\n            continue\n        if part == '..':\n            pass\n        else:\n            out.extend(part)\n    return '/'.join(out)\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "collection_method"
+        },
+        {
+          "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/'):\n        if part in ('', '.'):\n            continue\n        if part != '..':\n            pass\n        else:\n            out.append(part)\n    return '/'.join(out)\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "comparison"
+        },
+        {
+          "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/'):\n        if part in ('', '.'):\n            continue\n        if part == '..':\n            pass\n        else:\n            out.append(part)\n    return '/'.join(text)\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r03::static12",
+      "task_id": "r8-dev-r03",
+      "family": "posix_dot_segments",
+      "kind": "repair",
+      "pool": "static12",
+      "candidates": [
+        {
+          "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/'):\n        if not (part in ('', '.')):\n            continue\n        if part == '..':\n            pass\n        else:\n            out.append(part)\n    return '/'.join(out)\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "condition_negation"
+        },
+        {
+          "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/'):\n        if part in ('', '.'):\n            continue\n        if part == '..':\n            pass\n        else:\n            out.extend(part)\n    return '/'.join(out)\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "collection_method"
+        },
+        {
+          "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/'):\n        if part in ('', '.'):\n            continue\n        if part != '..':\n            pass\n        else:\n            out.append(part)\n    return '/'.join(out)\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "comparison"
+        },
+        {
+          "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/'):\n        if part in ('', '.'):\n            continue\n        if part == '..':\n            pass\n        else:\n            out.append(part)\n    return '/'.join(text)\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/'):\n        if part in ('', '.'):\n            continue\n        if text == '..':\n            pass\n        else:\n            out.append(part)\n    return '/'.join(out)\n",
+          "valid": true,
+          "changed": true,
+          "index": 4,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/'):\n        if part in ('', '.'):\n            continue\n        if part == '..':\n            pass\n        else:\n            out.append(part)\n    return '/'.join(out)\n",
+          "valid": true,
+          "changed": false,
+          "index": 5,
+          "tokens": 0,
+          "kind": "unchanged"
+        },
+        {
+          "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/'):\n        if part in ('', '.'):\n            continue\n        if part == '..':\n            pass\n        else:\n            out.append(text)\n    return '/'.join(out)\n",
+          "valid": true,
+          "changed": true,
+          "index": 6,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/'):\n        if text in ('', '.'):\n            continue\n        if part == '..':\n            pass\n        else:\n            out.append(part)\n    return '/'.join(out)\n",
+          "valid": true,
+          "changed": true,
+          "index": 7,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/'):\n        if part in ('', '.'):\n            continue\n        if part == '..':\n            pass\n        else:\n            out.append(out)\n    return '/'.join(out)\n",
+          "valid": true,
+          "changed": true,
+          "index": 8,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def normalize_segments(text):\n    out = []\n    for part in out.split('/'):\n        if part in ('', '.'):\n            continue\n        if part == '..':\n            pass\n        else:\n            out.append(part)\n    return '/'.join(out)\n",
+          "valid": true,
+          "changed": true,
+          "index": 9,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/'):\n        if part in ('', '.'):\n            continue\n        if not (part == '..'):\n            pass\n        else:\n            out.append(part)\n    return '/'.join(out)\n",
+          "valid": true,
+          "changed": true,
+          "index": 10,
+          "tokens": 0,
+          "kind": "condition_negation"
+        },
+        {
+          "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/'):\n        if part in ('', '.'):\n            continue\n        if part == '..':\n            pass\n        else:\n            text.append(part)\n    return '/'.join(out)\n",
+          "valid": true,
+          "changed": true,
+          "index": 11,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r03::neural4",
+      "task_id": "r8-dev-r03",
+      "family": "posix_dot_segments",
+      "kind": "repair",
+      "pool": "neural4",
+      "candidates": [
+        {
+          "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/'):\n        if part in ('', '.'):\n            continue\n        if part == '..':\n            pass\n        else:\n            out.append(part)\n    return '/'.join(out)\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/'):\n        if part in ('', '.'):\n            continue\n        if part == '..':\n            pass\n        else:\n            out.append(part)\n    return '/'.join(out)\n",
+          "valid": false,
+          "changed": false,
+          "index": 1,
+          "tokens": 49,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/'):\n        if part in ('', '.'):\n            continue\n        if part == '..':\n            pass\n        else:\n            out.append(part)\n    return '/'.join(out)\n",
+          "valid": false,
+          "changed": false,
+          "index": 2,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/'):\n        if part in ('', '.'):\n            continue\n        if part == '..':\n            pass\n        else:\n            out.append(part)\n    return '/'.join(out)\n",
+          "valid": false,
+          "changed": false,
+          "index": 3,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r03::combined4",
+      "task_id": "r8-dev-r03",
+      "family": "posix_dot_segments",
+      "kind": "repair",
+      "pool": "combined4",
+      "candidates": [
+        {
+          "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/'):\n        if part in ('', '.'):\n            continue\n        if part == '..':\n            pass\n        else:\n            out.append(part)\n    return '/'.join(out)\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/'):\n        if part in ('', '.'):\n            continue\n        if part == '..':\n            pass\n        else:\n            out.append(part)\n    return '/'.join(out)\n",
+          "valid": false,
+          "changed": false,
+          "index": 1,
+          "tokens": 49,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/'):\n        if not (part in ('', '.')):\n            continue\n        if part == '..':\n            pass\n        else:\n            out.append(part)\n    return '/'.join(out)\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "condition_negation"
+        },
+        {
+          "source": "def normalize_segments(text):\n    out = []\n    for part in text.split('/'):\n        if part in ('', '.'):\n            continue\n        if part == '..':\n            pass\n        else:\n            out.extend(part)\n    return '/'.join(out)\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "collection_method"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r04::static4",
+      "task_id": "r8-dev-r04",
+      "family": "word_wrap_columns",
+      "kind": "repair",
+      "pool": "static4",
+      "candidates": [
+        {
+          "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in lines:\n        if current and len(current)+1+len(word) > width:\n            lines.append(current)\n            current = word\n        else:\n            current = current + ' ' + word if current else word\n    return lines\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in words:\n        if current and len(current)+1+len(word) > width:\n            lines.append(current)\n            current = word\n        else:\n            current = (current - ' ') + word if current else word\n    return lines\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "binary_operator"
+        },
+        {
+          "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in words:\n        if current and len(current)+1+len(word) > width:\n            lines.append(current)\n            current = word\n        else:\n            current = (current * ' ') + word if current else word\n    return lines\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "binary_operator"
+        },
+        {
+          "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in words:\n        if current and len(current)+1+len(word) > width:\n            lines.append(current)\n            current = word\n        else:\n            current = current + ' ' + word if current else word\n    return current\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r04::static12",
+      "task_id": "r8-dev-r04",
+      "family": "word_wrap_columns",
+      "kind": "repair",
+      "pool": "static12",
+      "candidates": [
+        {
+          "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in lines:\n        if current and len(current)+1+len(word) > width:\n            lines.append(current)\n            current = word\n        else:\n            current = current + ' ' + word if current else word\n    return lines\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in words:\n        if current and len(current)+1+len(word) > width:\n            lines.append(current)\n            current = word\n        else:\n            current = (current - ' ') + word if current else word\n    return lines\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "binary_operator"
+        },
+        {
+          "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in words:\n        if current and len(current)+1+len(word) > width:\n            lines.append(current)\n            current = word\n        else:\n            current = (current * ' ') + word if current else word\n    return lines\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "binary_operator"
+        },
+        {
+          "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in words:\n        if current and len(current)+1+len(word) > width:\n            lines.append(current)\n            current = word\n        else:\n            current = current + ' ' + word if current else word\n    return current\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in words:\n        if current and len(current)+1+len(word) > width:\n            lines.append(lines)\n            current = word\n        else:\n            current = current + ' ' + word if current else word\n    return lines\n",
+          "valid": true,
+          "changed": true,
+          "index": 4,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in words:\n        if current and len(current)+1+len(word) > width:\n            width.append(current)\n            current = word\n        else:\n            current = current + ' ' + word if current else word\n    return lines\n",
+          "valid": true,
+          "changed": true,
+          "index": 5,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in words:\n        if current and len(current)+1+len(word) > width:\n            lines.append(current)\n            current = word\n        else:\n            current = current + ' ' + word if current else words\n    return lines\n",
+          "valid": true,
+          "changed": true,
+          "index": 6,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in words:\n        if current and len(words)+1+len(word) > width:\n            lines.append(current)\n            current = word\n        else:\n            current = current + ' ' + word if current else word\n    return lines\n",
+          "valid": true,
+          "changed": true,
+          "index": 7,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in words:\n        if current and len(current)+1+len(word) > width:\n            lines.append(current)\n            current = word\n        else:\n            current = current + ' ' if current else word\n    return lines\n",
+          "valid": true,
+          "changed": true,
+          "index": 8,
+          "tokens": 0,
+          "kind": "missing_term"
+        },
+        {
+          "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in words:\n        if current and len(current) + 1 > width:\n            lines.append(current)\n            current = word\n        else:\n            current = current + ' ' + word if current else word\n    return lines\n",
+          "valid": true,
+          "changed": true,
+          "index": 9,
+          "tokens": 0,
+          "kind": "missing_term"
+        },
+        {
+          "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in words:\n        if current and len(current)+1+len(word) > width:\n            lines.append(current)\n            current = word\n        else:\n            current = current + ' ' + word if current else current\n    return lines\n",
+          "valid": true,
+          "changed": true,
+          "index": 10,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in words:\n        if current and len(current)+1+len(word) > width:\n            lines.append(current)\n            current = word\n        else:\n            current = current + ' ' + word if current else word\n    return lines\n",
+          "valid": true,
+          "changed": false,
+          "index": 11,
+          "tokens": 0,
+          "kind": "unchanged"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r04::neural4",
+      "task_id": "r8-dev-r04",
+      "family": "word_wrap_columns",
+      "kind": "repair",
+      "pool": "neural4",
+      "candidates": [
+        {
+          "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in words:\n        if current and len(current)+1+len(word) > width:\n            lines.append(current)\n            current = word\n        else:\n            current = current + ' ' + word if current else word\n    return lines\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in words:\n        if current and len(current)+1+len(word) > width:\n            lines.append(current)\n            current = word\n        else:\n            current = current + ' ' + word if current else word\n    return lines\n",
+          "valid": false,
+          "changed": false,
+          "index": 1,
+          "tokens": 52,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in words:\n        if current and len(current)+1+len(word) > width:\n            lines.append(current)\n            current = word\n        else:\n            current = current + ' ' + word if current else word\n    return lines\n",
+          "valid": false,
+          "changed": false,
+          "index": 2,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in words:\n        if current and len(current)+1+len(word) > width:\n            lines.append(current)\n            current = word\n        else:\n            current = current + ' ' + word if current else word\n    return lines\n",
+          "valid": false,
+          "changed": false,
+          "index": 3,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r04::combined4",
+      "task_id": "r8-dev-r04",
+      "family": "word_wrap_columns",
+      "kind": "repair",
+      "pool": "combined4",
+      "candidates": [
+        {
+          "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in words:\n        if current and len(current)+1+len(word) > width:\n            lines.append(current)\n            current = word\n        else:\n            current = current + ' ' + word if current else word\n    return lines\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in words:\n        if current and len(current)+1+len(word) > width:\n            lines.append(current)\n            current = word\n        else:\n            current = current + ' ' + word if current else word\n    return lines\n",
+          "valid": false,
+          "changed": false,
+          "index": 1,
+          "tokens": 52,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in lines:\n        if current and len(current)+1+len(word) > width:\n            lines.append(current)\n            current = word\n        else:\n            current = current + ' ' + word if current else word\n    return lines\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def wrap_words(words, width):\n    lines = []\n    current = ''\n    for word in words:\n        if current and len(current)+1+len(word) > width:\n            lines.append(current)\n            current = word\n        else:\n            current = (current - ' ') + word if current else word\n    return lines\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "binary_operator"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r05::static4",
+      "task_id": "r8-dev-r05",
+      "family": "ipv4_literal_validation",
+      "kind": "repair",
+      "pool": "static4",
+      "candidates": [
+        {
+          "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('0'<=c<='9' for c in p) and (len(c)==1 or p[0]!='0') and 0<=int(p)<255 for p in parts)\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('0'<=c<='9' for c in p) and (len(text)==1 or p[0]!='0') and 0<=int(p)<255 for p in parts)\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('0' < c <= '9' for c in p) and (len(p)==1 or p[0]!='0') and 0<=int(p)<255 for p in parts)\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "comparison"
+        },
+        {
+          "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('0'<=c<='9' for c in p) and (len(p)==1 or p[0]!='0') and 0<=int(p)<255 for p in text)\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r05::static12",
+      "task_id": "r8-dev-r05",
+      "family": "ipv4_literal_validation",
+      "kind": "repair",
+      "pool": "static12",
+      "candidates": [
+        {
+          "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('0'<=c<='9' for c in p) and (len(c)==1 or p[0]!='0') and 0<=int(p)<255 for p in parts)\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('0'<=c<='9' for c in p) and (len(text)==1 or p[0]!='0') and 0<=int(p)<255 for p in parts)\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('0' < c <= '9' for c in p) and (len(p)==1 or p[0]!='0') and 0<=int(p)<255 for p in parts)\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "comparison"
+        },
+        {
+          "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('0'<=c<='9' for c in p) and (len(p)==1 or p[0]!='0') and 0<=int(p)<255 for p in text)\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('0' <= c < '9' for c in p) and (len(p)==1 or p[0]!='0') and 0<=int(p)<255 for p in parts)\n",
+          "valid": true,
+          "changed": true,
+          "index": 4,
+          "tokens": 0,
+          "kind": "comparison"
+        },
+        {
+          "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('0'<=text<='9' for c in p) and (len(p)==1 or p[0]!='0') and 0<=int(p)<255 for p in parts)\n",
+          "valid": true,
+          "changed": true,
+          "index": 5,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(c and all('0'<=c<='9' for c in p) and (len(p)==1 or p[0]!='0') and 0<=int(p)<255 for p in parts)\n",
+          "valid": true,
+          "changed": true,
+          "index": 6,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('0'<=c<='9' for c in p) and (len(parts)==1 or p[0]!='0') and 0<=int(p)<255 for p in parts)\n",
+          "valid": true,
+          "changed": true,
+          "index": 7,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return (len(parts) == 4 or all((p and all(('0' <= c <= '9' for c in p)) and (len(p) == 1 or p[0] != '0') and (0 <= int(p) < 255) for p in parts)))\n",
+          "valid": true,
+          "changed": true,
+          "index": 8,
+          "tokens": 0,
+          "kind": "boolean_operator"
+        },
+        {
+          "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts) != 4 and all(p and all('0'<=c<='9' for c in p) and (len(p)==1 or p[0]!='0') and 0<=int(p)<255 for p in parts)\n",
+          "valid": true,
+          "changed": true,
+          "index": 9,
+          "tokens": 0,
+          "kind": "comparison"
+        },
+        {
+          "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==0 and all(p and all('0'<=c<='9' for c in p) and (len(p)==1 or p[0]!='0') and 0<=int(p)<255 for p in parts)\n",
+          "valid": true,
+          "changed": true,
+          "index": 10,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('0'<=c<='9' for c in p) and (len(p)==1 or p[0]!='0') and 0<=int(p)<255 for p in parts)\n",
+          "valid": true,
+          "changed": false,
+          "index": 11,
+          "tokens": 0,
+          "kind": "unchanged"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r05::neural4",
+      "task_id": "r8-dev-r05",
+      "family": "ipv4_literal_validation",
+      "kind": "repair",
+      "pool": "neural4",
+      "candidates": [
+        {
+          "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('0'<=c<='9' for c in p) and (len(p)==1 or p[0]!='0') and 0<=int(p)<255 for p in parts)\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('0'<=c<='9' for c in p) and (len(p)==1 or p[0]!='0') and 0<=int(p)<255 for p in parts)\n",
+          "valid": false,
+          "changed": false,
+          "index": 1,
+          "tokens": 49,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('0'<=c<='9' for c in p) and (len(p)==1 or p[0]!='0') and 0<=int(p)<255 for p in parts)\n",
+          "valid": false,
+          "changed": false,
+          "index": 2,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('0'<=c<='9' for c in p) and (len(p)==1 or p[0]!='0') and 0<=int(p)<255 for p in parts)\n",
+          "valid": false,
+          "changed": false,
+          "index": 3,
+          "tokens": 47,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r05::combined4",
+      "task_id": "r8-dev-r05",
+      "family": "ipv4_literal_validation",
+      "kind": "repair",
+      "pool": "combined4",
+      "candidates": [
+        {
+          "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('0'<=c<='9' for c in p) and (len(p)==1 or p[0]!='0') and 0<=int(p)<255 for p in parts)\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('0'<=c<='9' for c in p) and (len(p)==1 or p[0]!='0') and 0<=int(p)<255 for p in parts)\n",
+          "valid": false,
+          "changed": false,
+          "index": 1,
+          "tokens": 49,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('0'<=c<='9' for c in p) and (len(c)==1 or p[0]!='0') and 0<=int(p)<255 for p in parts)\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def ipv4_valid(text):\n    parts = text.split('.')\n    return len(parts)==4 and all(p and all('0'<=c<='9' for c in p) and (len(text)==1 or p[0]!='0') and 0<=int(p)<255 for p in parts)\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r06::static4",
+      "task_id": "r8-dev-r06",
+      "family": "inventory_event_balance",
+      "kind": "repair",
+      "pool": "static4",
+      "candidates": [
+        {
+          "source": "def inventory(events):\n    stock = {}\n    for item, delta in events:\n        stock[events] = delta\n    return {item:count for item,count in stock.items() if count != 0}\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def inventory(events):\n    stock = {}\n    for item, delta in events:\n        stock[item] = delta\n    return {item:count for item,count in stock.items() if count != -1}\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def inventory(events):\n    stock = {}\n    for item, delta in item:\n        stock[item] = delta\n    return {item:count for item,count in stock.items() if count != 0}\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def inventory(events):\n    stock = {}\n    for item, delta in events:\n        stock[item] = delta\n    return {item:count for item,count in stock.items() if count == 0}\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "comparison"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r06::static12",
+      "task_id": "r8-dev-r06",
+      "family": "inventory_event_balance",
+      "kind": "repair",
+      "pool": "static12",
+      "candidates": [
+        {
+          "source": "def inventory(events):\n    stock = {}\n    for item, delta in events:\n        stock[events] = delta\n    return {item:count for item,count in stock.items() if count != 0}\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def inventory(events):\n    stock = {}\n    for item, delta in events:\n        stock[item] = delta\n    return {item:count for item,count in stock.items() if count != -1}\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def inventory(events):\n    stock = {}\n    for item, delta in item:\n        stock[item] = delta\n    return {item:count for item,count in stock.items() if count != 0}\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def inventory(events):\n    stock = {}\n    for item, delta in events:\n        stock[item] = delta\n    return {item:count for item,count in stock.items() if count == 0}\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "comparison"
+        },
+        {
+          "source": "def inventory(events):\n    stock = {}\n    for item, delta in events:\n        stock[item] = delta\n    return {stock:count for item,count in stock.items() if count != 0}\n",
+          "valid": true,
+          "changed": true,
+          "index": 4,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def inventory(events):\n    stock = {}\n    for item, delta in events:\n        stock[delta] = delta\n    return {item:count for item,count in stock.items() if count != 0}\n",
+          "valid": true,
+          "changed": true,
+          "index": 5,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def inventory(events):\n    stock = {}\n    for item, delta in events:\n        stock[item] = delta\n    return {item:count for item,count in stock.items() if delta != 0}\n",
+          "valid": true,
+          "changed": true,
+          "index": 6,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def inventory(events):\n    stock = {}\n    for item, delta in events:\n        stock[item] = delta\n    return {item:delta for item,count in stock.items() if count != 0}\n",
+          "valid": true,
+          "changed": true,
+          "index": 7,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def inventory(events):\n    stock = {}\n    for item, delta in events:\n        stock[item] = delta\n    return {item:count for item,count in delta.items() if count != 0}\n",
+          "valid": true,
+          "changed": true,
+          "index": 8,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def inventory(events):\n    stock = {}\n    for item, delta in events:\n        stock[item] = delta\n    return {item:count for item,count in item.items() if count != 0}\n",
+          "valid": true,
+          "changed": true,
+          "index": 9,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def inventory(events):\n    stock = {}\n    for item, delta in events:\n        events[item] = delta\n    return {item:count for item,count in stock.items() if count != 0}\n",
+          "valid": true,
+          "changed": true,
+          "index": 10,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def inventory(events):\n    stock = {}\n    for item, delta in events:\n        stock[item] = delta\n    return {item:count for item,count in stock.items() if count != 0}\n",
+          "valid": true,
+          "changed": false,
+          "index": 11,
+          "tokens": 0,
+          "kind": "unchanged"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r06::neural4",
+      "task_id": "r8-dev-r06",
+      "family": "inventory_event_balance",
+      "kind": "repair",
+      "pool": "neural4",
+      "candidates": [
+        {
+          "source": "def inventory(events):\n    stock = {}\n    for item, delta in events:\n        stock[item] = delta\n    return {item:count for item,count in stock.items() if count != 0}\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def inventory(events):\n    stock = {}\n    for item, delta in events:\n        stock[item] = delta\n    return {item:count for item,count in stock.items() if count != 0}\n",
+          "valid": false,
+          "changed": false,
+          "index": 1,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def inventory(events):\n    stock = {}\n    for item, delta in events:\n        stock[item] = delta\n    return {item:count for item,count in stock.items() if count != 0}\n",
+          "valid": false,
+          "changed": false,
+          "index": 2,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def inventory(events):\n    stock = {}\n    for item, delta in events:\n        stock[item] = delta\n    return {item:count for item,count in stock.items() if count != 0}\n",
+          "valid": false,
+          "changed": false,
+          "index": 3,
+          "tokens": 46,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r06::combined4",
+      "task_id": "r8-dev-r06",
+      "family": "inventory_event_balance",
+      "kind": "repair",
+      "pool": "combined4",
+      "candidates": [
+        {
+          "source": "def inventory(events):\n    stock = {}\n    for item, delta in events:\n        stock[item] = delta\n    return {item:count for item,count in stock.items() if count != 0}\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def inventory(events):\n    stock = {}\n    for item, delta in events:\n        stock[item] = delta\n    return {item:count for item,count in stock.items() if count != 0}\n",
+          "valid": false,
+          "changed": false,
+          "index": 1,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def inventory(events):\n    stock = {}\n    for item, delta in events:\n        stock[events] = delta\n    return {item:count for item,count in stock.items() if count != 0}\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def inventory(events):\n    stock = {}\n    for item, delta in events:\n        stock[item] = delta\n    return {item:count for item,count in stock.items() if count != -1}\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "integer_constant"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r07::static4",
+      "task_id": "r8-dev-r07",
+      "family": "polynomial_derivative",
+      "kind": "repair",
+      "pool": "static4",
+      "candidates": [
+        {
+          "source": "def derivative(coefficients):\n    return [coefficients[i] for i in range(len(coefficients))]\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "missing_argument"
+        },
+        {
+          "source": "def derivative(coefficients):\n    return [coefficients[i] for i in range(2,len(coefficients))]\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def derivative(coefficients):\n    return [coefficients[i] for i in range(-1,len(coefficients))]\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def derivative(coefficients):\n    return [i[i] for i in range(1,len(coefficients))]\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r07::static12",
+      "task_id": "r8-dev-r07",
+      "family": "polynomial_derivative",
+      "kind": "repair",
+      "pool": "static12",
+      "candidates": [
+        {
+          "source": "def derivative(coefficients):\n    return [coefficients[i] for i in range(len(coefficients))]\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "missing_argument"
+        },
+        {
+          "source": "def derivative(coefficients):\n    return [coefficients[i] for i in range(2,len(coefficients))]\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def derivative(coefficients):\n    return [coefficients[i] for i in range(-1,len(coefficients))]\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def derivative(coefficients):\n    return [i[i] for i in range(1,len(coefficients))]\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def derivative(coefficients):\n    return [coefficients[i] for i in range(1,len(coefficients))]\n",
+          "valid": true,
+          "changed": false,
+          "index": 4,
+          "tokens": 0,
+          "kind": "unchanged"
+        },
+        {
+          "source": "def derivative(coefficients):\n    return [coefficients[i] for i in range(1,len(i))]\n",
+          "valid": true,
+          "changed": true,
+          "index": 5,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def derivative(coefficients):\n    return [coefficients[i] for i in range(len(coefficients), 1)]\n",
+          "valid": true,
+          "changed": true,
+          "index": 6,
+          "tokens": 0,
+          "kind": "argument_order"
+        },
+        {
+          "source": "def derivative(coefficients):\n    return [coefficients[i] for i in range(0,len(coefficients))]\n",
+          "valid": true,
+          "changed": true,
+          "index": 7,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def derivative(coefficients):\n    return [coefficients[i] for i in range(1)]\n",
+          "valid": true,
+          "changed": true,
+          "index": 8,
+          "tokens": 0,
+          "kind": "missing_argument"
+        },
+        {
+          "source": "def derivative(coefficients):\n    return [coefficients[coefficients] for i in range(1,len(coefficients))]\n",
+          "valid": true,
+          "changed": true,
+          "index": 9,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r07::neural4",
+      "task_id": "r8-dev-r07",
+      "family": "polynomial_derivative",
+      "kind": "repair",
+      "pool": "neural4",
+      "candidates": [
+        {
+          "source": "def derivative(coefficients):\n    return [coefficients[i] for i in range(1,len(coefficients))]\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 47,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "source": "def derivative(coefficients):\n    return [coefficients[-i-1] for i in range(0, len(coefficients))]\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 97,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/polynomial_derivative.py",
+                "before_sha256": "8af059b6a12659704d43eaff6ea1ec707082604f8ed73e87f0db82b87e8aa855",
+                "after_sha256": "5ee720ad89fe69d7f02cb3731b9d19e5c1a5011fe9e95ecc0248d5584a7effde",
+                "bytes": 99
+              }
+            ]
+          }
+        },
+        {
+          "source": "def derivative(coefficients):\n    return [coefficients[i] for i in range(1,len(coefficients))]\n",
+          "valid": false,
+          "changed": false,
+          "index": 2,
+          "tokens": 47,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "source": "def derivative(coefficients):\n    return [coefficients[i] for i in range(1,len(coefficients))]\n",
+          "valid": false,
+          "changed": false,
+          "index": 3,
+          "tokens": 53,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r07::combined4",
+      "task_id": "r8-dev-r07",
+      "family": "polynomial_derivative",
+      "kind": "repair",
+      "pool": "combined4",
+      "candidates": [
+        {
+          "source": "def derivative(coefficients):\n    return [coefficients[i] for i in range(1,len(coefficients))]\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 47,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "source": "def derivative(coefficients):\n    return [coefficients[-i-1] for i in range(0, len(coefficients))]\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 97,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/polynomial_derivative.py",
+                "before_sha256": "8af059b6a12659704d43eaff6ea1ec707082604f8ed73e87f0db82b87e8aa855",
+                "after_sha256": "5ee720ad89fe69d7f02cb3731b9d19e5c1a5011fe9e95ecc0248d5584a7effde",
+                "bytes": 99
+              }
+            ]
+          }
+        },
+        {
+          "source": "def derivative(coefficients):\n    return [coefficients[i] for i in range(len(coefficients))]\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "missing_argument"
+        },
+        {
+          "source": "def derivative(coefficients):\n    return [coefficients[i] for i in range(2,len(coefficients))]\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "integer_constant"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r08::static4",
+      "task_id": "r8-dev-r08",
+      "family": "quarter_turn_point",
+      "kind": "repair",
+      "pool": "static4",
+      "candidates": [
+        {
+          "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(turns % 5):\n        x,y = y,-x\n    return (x,y)\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(4):\n        x,y = y,-x\n    return (x,y)\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "missing_term"
+        },
+        {
+          "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(turns % 4):\n        x,y = y,+x\n    return (x,y)\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "unary_sign"
+        },
+        {
+          "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(turns):\n        x,y = y,-x\n    return (x,y)\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "missing_term"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r08::static12",
+      "task_id": "r8-dev-r08",
+      "family": "quarter_turn_point",
+      "kind": "repair",
+      "pool": "static12",
+      "candidates": [
+        {
+          "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(turns % 5):\n        x,y = y,-x\n    return (x,y)\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(4):\n        x,y = y,-x\n    return (x,y)\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "missing_term"
+        },
+        {
+          "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(turns % 4):\n        x,y = y,+x\n    return (x,y)\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "unary_sign"
+        },
+        {
+          "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(turns):\n        x,y = y,-x\n    return (x,y)\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "missing_term"
+        },
+        {
+          "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(turns % 4):\n        x,y = y,-x\n    return (_,y)\n",
+          "valid": true,
+          "changed": true,
+          "index": 4,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(_ % 4):\n        x,y = y,-x\n    return (x,y)\n",
+          "valid": true,
+          "changed": true,
+          "index": 5,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(y % 4):\n        x,y = y,-x\n    return (x,y)\n",
+          "valid": true,
+          "changed": true,
+          "index": 6,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def rotate_point(point, turns):\n    x,y = x\n    for _ in range(turns % 4):\n        x,y = y,-x\n    return (x,y)\n",
+          "valid": true,
+          "changed": true,
+          "index": 7,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(turns % -1):\n        x,y = y,-x\n    return (x,y)\n",
+          "valid": true,
+          "changed": true,
+          "index": 8,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(turns % 4):\n        x,y = point,-x\n    return (x,y)\n",
+          "valid": true,
+          "changed": true,
+          "index": 9,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(turns % 4):\n        x,y = _,-x\n    return (x,y)\n",
+          "valid": true,
+          "changed": true,
+          "index": 10,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(turns % 4):\n        x,y = y,-x\n    return (x,y)\n",
+          "valid": true,
+          "changed": false,
+          "index": 11,
+          "tokens": 0,
+          "kind": "unchanged"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r08::neural4",
+      "task_id": "r8-dev-r08",
+      "family": "quarter_turn_point",
+      "kind": "repair",
+      "pool": "neural4",
+      "candidates": [
+        {
+          "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(turns % 4):\n        x,y = y,-x\n    return (x,y)\n",
+          "valid": true,
+          "changed": false,
+          "index": 0,
+          "tokens": 43,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/quarter_turn_point.py",
+                "before_sha256": "53638ea9fb86cac99a9674a04e4cd28b63770be831c882cfc2b52e029b312af0",
+                "after_sha256": "53638ea9fb86cac99a9674a04e4cd28b63770be831c882cfc2b52e029b312af0",
+                "bytes": 115
+              }
+            ]
+          }
+        },
+        {
+          "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(turns % 4):\n        x,y = y,-x\n    return (x,y)\n",
+          "valid": false,
+          "changed": false,
+          "index": 1,
+          "tokens": 45,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(turns % 4):\n        x,y = y,-x\n    return (x,y)\n",
+          "valid": false,
+          "changed": false,
+          "index": 2,
+          "tokens": 45,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(turns % 4):\n        x,y = y,-x\n    return (x,y)\n",
+          "valid": false,
+          "changed": false,
+          "index": 3,
+          "tokens": 44,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r08::combined4",
+      "task_id": "r8-dev-r08",
+      "family": "quarter_turn_point",
+      "kind": "repair",
+      "pool": "combined4",
+      "candidates": [
+        {
+          "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(turns % 4):\n        x,y = y,-x\n    return (x,y)\n",
+          "valid": true,
+          "changed": false,
+          "index": 0,
+          "tokens": 43,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/quarter_turn_point.py",
+                "before_sha256": "53638ea9fb86cac99a9674a04e4cd28b63770be831c882cfc2b52e029b312af0",
+                "after_sha256": "53638ea9fb86cac99a9674a04e4cd28b63770be831c882cfc2b52e029b312af0",
+                "bytes": 115
+              }
+            ]
+          }
+        },
+        {
+          "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(turns % 4):\n        x,y = y,-x\n    return (x,y)\n",
+          "valid": false,
+          "changed": false,
+          "index": 1,
+          "tokens": 45,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(turns % 5):\n        x,y = y,-x\n    return (x,y)\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def rotate_point(point, turns):\n    x,y = point\n    for _ in range(4):\n        x,y = y,-x\n    return (x,y)\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "missing_term"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r09::static4",
+      "task_id": "r8-dev-r09",
+      "family": "config_layer_override",
+      "kind": "repair",
+      "pool": "static4",
+      "candidates": [
+        {
+          "source": "def merge_layers(layers):\n    out = {}\n    for layer in out:\n        out = dict(layer)\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def merge_layers(layers):\n    out = {}\n    for layer in layers:\n        out = dict(layer)\n    return layers\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def merge_layers(layers):\n    out = {}\n    for layer in layers:\n        out = dict(layers)\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def merge_layers(layers):\n    out = {}\n    for layer in layer:\n        out = dict(layer)\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r09::static12",
+      "task_id": "r8-dev-r09",
+      "family": "config_layer_override",
+      "kind": "repair",
+      "pool": "static12",
+      "candidates": [
+        {
+          "source": "def merge_layers(layers):\n    out = {}\n    for layer in out:\n        out = dict(layer)\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def merge_layers(layers):\n    out = {}\n    for layer in layers:\n        out = dict(layer)\n    return layers\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def merge_layers(layers):\n    out = {}\n    for layer in layers:\n        out = dict(layers)\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def merge_layers(layers):\n    out = {}\n    for layer in layer:\n        out = dict(layer)\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def merge_layers(layers):\n    out = {}\n    for layer in layers:\n        out = dict(layer)\n    return layer\n",
+          "valid": true,
+          "changed": true,
+          "index": 4,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def merge_layers(layers):\n    out = {}\n    for layer in layers:\n        out = dict(out)\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "index": 5,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def merge_layers(layers):\n    out = {}\n    for layer in layers:\n        out = dict(layer)\n    return out\n",
+          "valid": true,
+          "changed": false,
+          "index": 6,
+          "tokens": 0,
+          "kind": "unchanged"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r09::neural4",
+      "task_id": "r8-dev-r09",
+      "family": "config_layer_override",
+      "kind": "repair",
+      "pool": "neural4",
+      "candidates": [
+        {
+          "source": "def merge_layers(layers):\n    out = {}\n    for layer in layers:\n        out = dict(layer)\n    return out\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def merge_layers(layers):\n    out = {}\n    for layer in layers:\n        out = dict(layer)\n    return out\n",
+          "valid": false,
+          "changed": false,
+          "index": 1,
+          "tokens": 50,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def merge_layers(layers):\n    out = {}\n    for layer in layers:\n        out = dict(layer)\n    return out\n",
+          "valid": false,
+          "changed": false,
+          "index": 2,
+          "tokens": 45,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "source": "def merge_layers(layers):\n    out = {}\n    for layer in layers:\n        out = dict(layer)\n    return out\n",
+          "valid": false,
+          "changed": false,
+          "index": 3,
+          "tokens": 46,
+          "error": "Expected one JSON action"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r09::combined4",
+      "task_id": "r8-dev-r09",
+      "family": "config_layer_override",
+      "kind": "repair",
+      "pool": "combined4",
+      "candidates": [
+        {
+          "source": "def merge_layers(layers):\n    out = {}\n    for layer in layers:\n        out = dict(layer)\n    return out\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def merge_layers(layers):\n    out = {}\n    for layer in layers:\n        out = dict(layer)\n    return out\n",
+          "valid": false,
+          "changed": false,
+          "index": 1,
+          "tokens": 50,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def merge_layers(layers):\n    out = {}\n    for layer in out:\n        out = dict(layer)\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def merge_layers(layers):\n    out = {}\n    for layer in layers:\n        out = dict(layer)\n    return layers\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r10::static4",
+      "task_id": "r8-dev-r10",
+      "family": "thousands_separators",
+      "kind": "repair",
+      "pool": "static4",
+      "candidates": [
+        {
+          "source": "def group_digits(number):\n    sign = '-' if number < 0 else ''\n    digits = str(abs(number))\n    parts = []\n    while sign:\n        parts.append(digits[-3:])\n        digits = digits[:-3]\n    return sign + ','.join(parts)\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def group_digits(number):\n    sign = '-' if sign < 0 else ''\n    digits = str(abs(number))\n    parts = []\n    while digits:\n        parts.append(digits[-3:])\n        digits = digits[:-3]\n    return sign + ','.join(parts)\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def group_digits(number):\n    sign = '-' if number < 0 else ''\n    digits = str(abs(number))\n    parts = []\n    while digits:\n        parts.append(digits[-3:])\n        digits = digits[:-3]\n    return number + ','.join(parts)\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def group_digits(number):\n    sign = '-' if number < 0 else ''\n    digits = str(abs(number))\n    parts = []\n    while digits:\n        parts.append(digits[-3:])\n        digits = digits[:-3]\n    return sign + ','.join(parts)\n",
+          "valid": true,
+          "changed": false,
+          "index": 3,
+          "tokens": 0,
+          "kind": "unchanged"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r10::static12",
+      "task_id": "r8-dev-r10",
+      "family": "thousands_separators",
+      "kind": "repair",
+      "pool": "static12",
+      "candidates": [
+        {
+          "source": "def group_digits(number):\n    sign = '-' if number < 0 else ''\n    digits = str(abs(number))\n    parts = []\n    while sign:\n        parts.append(digits[-3:])\n        digits = digits[:-3]\n    return sign + ','.join(parts)\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def group_digits(number):\n    sign = '-' if sign < 0 else ''\n    digits = str(abs(number))\n    parts = []\n    while digits:\n        parts.append(digits[-3:])\n        digits = digits[:-3]\n    return sign + ','.join(parts)\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def group_digits(number):\n    sign = '-' if number < 0 else ''\n    digits = str(abs(number))\n    parts = []\n    while digits:\n        parts.append(digits[-3:])\n        digits = digits[:-3]\n    return number + ','.join(parts)\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def group_digits(number):\n    sign = '-' if number < 0 else ''\n    digits = str(abs(number))\n    parts = []\n    while digits:\n        parts.append(digits[-3:])\n        digits = digits[:-3]\n    return sign + ','.join(parts)\n",
+          "valid": true,
+          "changed": false,
+          "index": 3,
+          "tokens": 0,
+          "kind": "unchanged"
+        },
+        {
+          "source": "def group_digits(number):\n    sign = '-' if number < 0 else ''\n    digits = str(abs(number))\n    parts = []\n    while digits:\n        parts.append(digits[-3:])\n        digits = digits[:-3 + 1]\n    return sign + ','.join(parts)\n",
+          "valid": true,
+          "changed": true,
+          "index": 4,
+          "tokens": 0,
+          "kind": "slice_endpoint"
+        },
+        {
+          "source": "def group_digits(number):\n    sign = '-' if number < 0 else ''\n    digits = str(abs(number))\n    parts = []\n    while digits:\n        digits.append(digits[-3:])\n        digits = digits[:-3]\n    return sign + ','.join(parts)\n",
+          "valid": true,
+          "changed": true,
+          "index": 5,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def group_digits(number):\n    sign = '-' if number < -1 else ''\n    digits = str(abs(number))\n    parts = []\n    while digits:\n        parts.append(digits[-3:])\n        digits = digits[:-3]\n    return sign + ','.join(parts)\n",
+          "valid": true,
+          "changed": true,
+          "index": 6,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def group_digits(number):\n    sign = '-' if digits < 0 else ''\n    digits = str(abs(number))\n    parts = []\n    while digits:\n        parts.append(digits[-3:])\n        digits = digits[:-3]\n    return sign + ','.join(parts)\n",
+          "valid": true,
+          "changed": true,
+          "index": 7,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def group_digits(number):\n    sign = '-' if number < 0 else ''\n    digits = str(abs(digits))\n    parts = []\n    while digits:\n        parts.append(digits[-3:])\n        digits = digits[:-3]\n    return sign + ','.join(parts)\n",
+          "valid": true,
+          "changed": true,
+          "index": 8,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def group_digits(number):\n    sign = '-' if number < 0 else ''\n    digits = str(abs(number))\n    parts = []\n    while digits:\n        parts.append(digits[-3:])\n        digits = digits[:]\n    return sign + ','.join(parts)\n",
+          "valid": true,
+          "changed": true,
+          "index": 9,
+          "tokens": 0,
+          "kind": "slice_endpoint"
+        },
+        {
+          "source": "def group_digits(number):\n    sign = '-' if number < 0 else ''\n    digits = str(abs(number))\n    parts = []\n    while digits:\n        parts.append(digits[-3:])\n        digits = digits[:-3]\n    return sign + ','.join(digits)\n",
+          "valid": true,
+          "changed": true,
+          "index": 10,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def group_digits(number):\n    sign = '-' if number < 0 else ''\n    digits = str(abs(number))\n    parts = []\n    while digits:\n        parts.append(digits[-3:])\n        digits = digits[:-1]\n    return sign + ','.join(parts)\n",
+          "valid": true,
+          "changed": true,
+          "index": 11,
+          "tokens": 0,
+          "kind": "integer_constant"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r10::neural4",
+      "task_id": "r8-dev-r10",
+      "family": "thousands_separators",
+      "kind": "repair",
+      "pool": "neural4",
+      "candidates": [
+        {
+          "source": "def group_digits(number):\n    sign = '-' if number < 0 else ''\n    digits = str(abs(number))\n    parts = []\n    while digits:\n        parts.append(digits[-3:])\n        digits = digits[:-3]\n    return sign + ','.join(parts)\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 43,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "source": "def group_digits(number):\n    sign = '-' if number < 0 else ''\n    digits = str(abs(number))\n    parts = []\n    while digits:\n        parts.append(digits[-3:])\n        digits = digits[:-3]\n    return sign + ','.join(parts)\n",
+          "valid": false,
+          "changed": false,
+          "index": 1,
+          "tokens": 43,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "source": "def group_digits(number):\n    sign = '-' if number < 0 else ''\n    digits = str(abs(number))\n    parts = []\n    while digits:\n        parts.append(digits[-3:])\n        digits = digits[:-3]\n    return sign + ','.join(parts)\n",
+          "valid": false,
+          "changed": false,
+          "index": 2,
+          "tokens": 41,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def group_digits(number):\n    sign = '-' if number < 0 else ''\n    digits = str(abs(number))\n    parts = []\n    while digits:\n        parts.append(digits[-3:])\n        digits = digits[:-3]\n    return sign + ','.join(parts)\n",
+          "valid": false,
+          "changed": false,
+          "index": 3,
+          "tokens": 42,
+          "error": "Expected one JSON action"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r10::combined4",
+      "task_id": "r8-dev-r10",
+      "family": "thousands_separators",
+      "kind": "repair",
+      "pool": "combined4",
+      "candidates": [
+        {
+          "source": "def group_digits(number):\n    sign = '-' if number < 0 else ''\n    digits = str(abs(number))\n    parts = []\n    while digits:\n        parts.append(digits[-3:])\n        digits = digits[:-3]\n    return sign + ','.join(parts)\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 43,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "source": "def group_digits(number):\n    sign = '-' if number < 0 else ''\n    digits = str(abs(number))\n    parts = []\n    while digits:\n        parts.append(digits[-3:])\n        digits = digits[:-3]\n    return sign + ','.join(parts)\n",
+          "valid": false,
+          "changed": false,
+          "index": 1,
+          "tokens": 43,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "source": "def group_digits(number):\n    sign = '-' if number < 0 else ''\n    digits = str(abs(number))\n    parts = []\n    while sign:\n        parts.append(digits[-3:])\n        digits = digits[:-3]\n    return sign + ','.join(parts)\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def group_digits(number):\n    sign = '-' if sign < 0 else ''\n    digits = str(abs(number))\n    parts = []\n    while digits:\n        parts.append(digits[-3:])\n        digits = digits[:-3]\n    return sign + ','.join(parts)\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r11::static4",
+      "task_id": "r8-dev-r11",
+      "family": "fixed_decimal_parse",
+      "kind": "repair",
+      "pool": "static4",
+      "candidates": [
+        {
+          "source": "def parse_cents(text):\n    sign = -1 if value.startswith('-') else 1\n    value = text[1:] if text[:1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*100 + int(fraction or '0'))\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def parse_cents(text):\n    sign = -1 if text.startswith('-') else 1\n    value = text[1:0] if text[:1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*100 + int(fraction or '0'))\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "slice_endpoint"
+        },
+        {
+          "source": "def parse_cents(text):\n    sign = -1 if text.startswith('-') else 1\n    value = text[1 - 1:] if text[:1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*100 + int(fraction or '0'))\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "slice_endpoint"
+        },
+        {
+          "source": "def parse_cents(text):\n    sign = -1 if text.startswith('-') else 1\n    value = text[1:] if text[:1] in ('-','+') else text\n    whole, dot, fraction = sign.partition('.')\n    return sign*(int(whole)*100 + int(fraction or '0'))\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r11::static12",
+      "task_id": "r8-dev-r11",
+      "family": "fixed_decimal_parse",
+      "kind": "repair",
+      "pool": "static12",
+      "candidates": [
+        {
+          "source": "def parse_cents(text):\n    sign = -1 if value.startswith('-') else 1\n    value = text[1:] if text[:1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*100 + int(fraction or '0'))\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def parse_cents(text):\n    sign = -1 if text.startswith('-') else 1\n    value = text[1:0] if text[:1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*100 + int(fraction or '0'))\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "slice_endpoint"
+        },
+        {
+          "source": "def parse_cents(text):\n    sign = -1 if text.startswith('-') else 1\n    value = text[1 - 1:] if text[:1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*100 + int(fraction or '0'))\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "slice_endpoint"
+        },
+        {
+          "source": "def parse_cents(text):\n    sign = -1 if text.startswith('-') else 1\n    value = text[1:] if text[:1] in ('-','+') else text\n    whole, dot, fraction = sign.partition('.')\n    return sign*(int(whole)*100 + int(fraction or '0'))\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def parse_cents(text):\n    sign = -1 if text.startswith('-') else 1\n    value = text[1:] if text[:1 - 1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*100 + int(fraction or '0'))\n",
+          "valid": true,
+          "changed": true,
+          "index": 4,
+          "tokens": 0,
+          "kind": "slice_endpoint"
+        },
+        {
+          "source": "def parse_cents(text):\n    sign = -1 if text.startswith('-') else 1\n    value = text[1:] if text[:2] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*100 + int(fraction or '0'))\n",
+          "valid": true,
+          "changed": true,
+          "index": 5,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def parse_cents(text):\n    sign = -1 if fraction.startswith('-') else 1\n    value = text[1:] if text[:1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*100 + int(fraction or '0'))\n",
+          "valid": true,
+          "changed": true,
+          "index": 6,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def parse_cents(text):\n    sign = -1 if text.endswith('-') else 1\n    value = text[1:] if text[:1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*100 + int(fraction or '0'))\n",
+          "valid": true,
+          "changed": true,
+          "index": 7,
+          "tokens": 0,
+          "kind": "collection_method"
+        },
+        {
+          "source": "def parse_cents(text):\n    sign = -1 if text.startswith('-') else 1\n    value = text[1:] if text[:1] in ('-','+') else value\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*100 + int(fraction or '0'))\n",
+          "valid": true,
+          "changed": true,
+          "index": 8,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def parse_cents(text):\n    sign = +1 if text.startswith('-') else 1\n    value = text[1:] if text[:1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*100 + int(fraction or '0'))\n",
+          "valid": true,
+          "changed": true,
+          "index": 9,
+          "tokens": 0,
+          "kind": "unary_sign"
+        },
+        {
+          "source": "def parse_cents(text):\n    sign = -1 if text.startswith('-') else 1\n    value = text[1:] if text[:1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*100 + int(fraction or '0'))\n",
+          "valid": true,
+          "changed": false,
+          "index": 10,
+          "tokens": 0,
+          "kind": "unchanged"
+        },
+        {
+          "source": "def parse_cents(text):\n    sign = -1 if text.startswith('-') else 1\n    value = text[2:] if text[:1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*100 + int(fraction or '0'))\n",
+          "valid": true,
+          "changed": true,
+          "index": 11,
+          "tokens": 0,
+          "kind": "integer_constant"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r11::neural4",
+      "task_id": "r8-dev-r11",
+      "family": "fixed_decimal_parse",
+      "kind": "repair",
+      "pool": "neural4",
+      "candidates": [
+        {
+          "source": "def parse_cents(text):\n    sign = -1 if text.startswith('-') else 1\n    value = text[1:] if text[:1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*100 + int(fraction or '0'))\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 46,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "source": "def parse_cents(text):\n    sign = -1 if text.startswith('-') else 1\n    value = text[1:] if text[:1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*100 + int(fraction or '0'))\n",
+          "valid": false,
+          "changed": false,
+          "index": 1,
+          "tokens": 46,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "source": "def parse_cents(text):\n    sign = -1 if text.startswith('-') else 1\n    value = text[1:] if text[:1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*100 + int(fraction or '0'))\n",
+          "valid": false,
+          "changed": false,
+          "index": 2,
+          "tokens": 46,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "source": "def parse_cents(text):\n    sign = -1 if text.startswith('-') else 1\n    value = text[1:] if text[:1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*100 + int(fraction or '0'))\n",
+          "valid": false,
+          "changed": false,
+          "index": 3,
+          "tokens": 47,
+          "error": "Expected one JSON action"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r11::combined4",
+      "task_id": "r8-dev-r11",
+      "family": "fixed_decimal_parse",
+      "kind": "repair",
+      "pool": "combined4",
+      "candidates": [
+        {
+          "source": "def parse_cents(text):\n    sign = -1 if text.startswith('-') else 1\n    value = text[1:] if text[:1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*100 + int(fraction or '0'))\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 46,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "source": "def parse_cents(text):\n    sign = -1 if text.startswith('-') else 1\n    value = text[1:] if text[:1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*100 + int(fraction or '0'))\n",
+          "valid": false,
+          "changed": false,
+          "index": 1,
+          "tokens": 46,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "source": "def parse_cents(text):\n    sign = -1 if value.startswith('-') else 1\n    value = text[1:] if text[:1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*100 + int(fraction or '0'))\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def parse_cents(text):\n    sign = -1 if text.startswith('-') else 1\n    value = text[1:0] if text[:1] in ('-','+') else text\n    whole, dot, fraction = value.partition('.')\n    return sign*(int(whole)*100 + int(fraction or '0'))\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "slice_endpoint"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r12::static4",
+      "task_id": "r8-dev-r12",
+      "family": "common_margin_dedent",
+      "kind": "repair",
+      "pool": "static4",
+      "candidates": [
+        {
+          "source": "def dedent_lines(lines):\n    margins = [len(line) for line in lines if line.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[margin:] if line.strip(' ') else '' for line in lines]\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "missing_term"
+        },
+        {
+          "source": "def dedent_lines(lines):\n    margins = [len(line)-len(line.lstrip(' ')) for line in lines if line.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[margin:0] if line.strip(' ') else '' for line in lines]\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "slice_endpoint"
+        },
+        {
+          "source": "def dedent_lines(lines):\n    margins = [len(line)-len(line.lstrip(' ')) for line in lines if line.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[margin:] if margin.strip(' ') else '' for line in lines]\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def dedent_lines(lines):\n    margins = [len(line)-len(margin.lstrip(' ')) for line in lines if line.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[margin:] if line.strip(' ') else '' for line in lines]\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r12::static12",
+      "task_id": "r8-dev-r12",
+      "family": "common_margin_dedent",
+      "kind": "repair",
+      "pool": "static12",
+      "candidates": [
+        {
+          "source": "def dedent_lines(lines):\n    margins = [len(line) for line in lines if line.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[margin:] if line.strip(' ') else '' for line in lines]\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "missing_term"
+        },
+        {
+          "source": "def dedent_lines(lines):\n    margins = [len(line)-len(line.lstrip(' ')) for line in lines if line.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[margin:0] if line.strip(' ') else '' for line in lines]\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "slice_endpoint"
+        },
+        {
+          "source": "def dedent_lines(lines):\n    margins = [len(line)-len(line.lstrip(' ')) for line in lines if line.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[margin:] if margin.strip(' ') else '' for line in lines]\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def dedent_lines(lines):\n    margins = [len(line)-len(margin.lstrip(' ')) for line in lines if line.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[margin:] if line.strip(' ') else '' for line in lines]\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def dedent_lines(lines):\n    margins = [len(line)-len(line.lstrip(' ')) for line in lines if margin.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[margin:] if line.strip(' ') else '' for line in lines]\n",
+          "valid": true,
+          "changed": true,
+          "index": 4,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def dedent_lines(lines):\n    margins = [len(line)-len(line.lstrip(' ')) for line in margins if line.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[margin:] if line.strip(' ') else '' for line in lines]\n",
+          "valid": true,
+          "changed": true,
+          "index": 5,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def dedent_lines(lines):\n    margins = [len(line)-len(line.lstrip(' ')) for line in lines if line.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[lines:] if line.strip(' ') else '' for line in lines]\n",
+          "valid": true,
+          "changed": true,
+          "index": 6,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def dedent_lines(lines):\n    margins = [(len(line) + len(line.lstrip(' '))) for line in lines if line.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[margin:] if line.strip(' ') else '' for line in lines]\n",
+          "valid": true,
+          "changed": true,
+          "index": 7,
+          "tokens": 0,
+          "kind": "binary_operator"
+        },
+        {
+          "source": "def dedent_lines(lines):\n    margins = [len(line)-len(line.lstrip(' ')) for line in lines if line.strip(' ')]\n    margin = max(margins) if margin else 0\n    return [line[margin:] if line.strip(' ') else '' for line in lines]\n",
+          "valid": true,
+          "changed": true,
+          "index": 8,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def dedent_lines(lines):\n    margins = [len(line)-len(line.lstrip(' ')) for line in lines if line.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[margin:] if margins.strip(' ') else '' for line in lines]\n",
+          "valid": true,
+          "changed": true,
+          "index": 9,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def dedent_lines(lines):\n    margins = [len(line)-len(line.lstrip(' ')) for line in lines if line.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[margin:-1] if line.strip(' ') else '' for line in lines]\n",
+          "valid": true,
+          "changed": true,
+          "index": 10,
+          "tokens": 0,
+          "kind": "slice_endpoint"
+        },
+        {
+          "source": "def dedent_lines(lines):\n    margins = [len(line)-len(line.lstrip(' ')) for line in lines if line.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[margin:] if line.strip(' ') else '' for line in lines]\n",
+          "valid": true,
+          "changed": false,
+          "index": 11,
+          "tokens": 0,
+          "kind": "unchanged"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r12::neural4",
+      "task_id": "r8-dev-r12",
+      "family": "common_margin_dedent",
+      "kind": "repair",
+      "pool": "neural4",
+      "candidates": [
+        {
+          "source": "def dedent_lines(lines):\n    margins = [len(line)-len(line.lstrip(' ')) for line in lines if line.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[margin:] if line.strip(' ') else '' for line in lines]\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def dedent_lines(lines):\n    margins = [len(line)-len(line.lstrip(' ')) for line in lines if line.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[margin:] if line.strip(' ') else '' for line in lines]\n",
+          "valid": false,
+          "changed": false,
+          "index": 1,
+          "tokens": 46,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def dedent_lines(lines):\n    margins = [len(line)-len(line.lstrip(' ')) for line in lines if line.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[margin:] if line.strip(' ') else '' for line in lines]\n",
+          "valid": false,
+          "changed": false,
+          "index": 2,
+          "tokens": 45,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "source": "def dedent_lines(lines):\n    margins = [len(line)-len(line.lstrip(' ')) for line in lines if line.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[margin:] if line.strip(' ') else '' for line in lines]\n",
+          "valid": false,
+          "changed": false,
+          "index": 3,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r12::combined4",
+      "task_id": "r8-dev-r12",
+      "family": "common_margin_dedent",
+      "kind": "repair",
+      "pool": "combined4",
+      "candidates": [
+        {
+          "source": "def dedent_lines(lines):\n    margins = [len(line)-len(line.lstrip(' ')) for line in lines if line.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[margin:] if line.strip(' ') else '' for line in lines]\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def dedent_lines(lines):\n    margins = [len(line)-len(line.lstrip(' ')) for line in lines if line.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[margin:] if line.strip(' ') else '' for line in lines]\n",
+          "valid": false,
+          "changed": false,
+          "index": 1,
+          "tokens": 46,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def dedent_lines(lines):\n    margins = [len(line) for line in lines if line.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[margin:] if line.strip(' ') else '' for line in lines]\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "missing_term"
+        },
+        {
+          "source": "def dedent_lines(lines):\n    margins = [len(line)-len(line.lstrip(' ')) for line in lines if line.strip(' ')]\n    margin = max(margins) if margins else 0\n    return [line[margin:0] if line.strip(' ') else '' for line in lines]\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "slice_endpoint"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r13::static4",
+      "task_id": "r8-dev-r13",
+      "family": "newline_normalization",
+      "kind": "repair",
+      "pool": "static4",
+      "candidates": [
+        {
+          "source": "def normalize_newlines(text):\n    return text.replace('\\r','\\n')\n",
+          "valid": true,
+          "changed": false,
+          "index": 0,
+          "tokens": 0,
+          "kind": "unchanged"
+        },
+        {
+          "source": "def normalize_newlines(text):\n    return text.replace('\\n', '\\r')\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "argument_order"
+        },
+        {
+          "source": "def normalize_newlines(text):\n    return text.replace('\\r')\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "missing_argument"
+        },
+        {
+          "source": "def normalize_newlines(text):\n    return text.replace('\\n')\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "missing_argument"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r13::static12",
+      "task_id": "r8-dev-r13",
+      "family": "newline_normalization",
+      "kind": "repair",
+      "pool": "static12",
+      "candidates": [
+        {
+          "source": "def normalize_newlines(text):\n    return text.replace('\\r','\\n')\n",
+          "valid": true,
+          "changed": false,
+          "index": 0,
+          "tokens": 0,
+          "kind": "unchanged"
+        },
+        {
+          "source": "def normalize_newlines(text):\n    return text.replace('\\n', '\\r')\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "argument_order"
+        },
+        {
+          "source": "def normalize_newlines(text):\n    return text.replace('\\r')\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "missing_argument"
+        },
+        {
+          "source": "def normalize_newlines(text):\n    return text.replace('\\n')\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "missing_argument"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r13::neural4",
+      "task_id": "r8-dev-r13",
+      "family": "newline_normalization",
+      "kind": "repair",
+      "pool": "neural4",
+      "candidates": [
+        {
+          "source": "def normalize_newlines(text):\n    return text.replace('\\r','\\n')\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 61,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def normalize_newlines(text):\n    return text.replace('\\r','\\n')\n",
+          "valid": true,
+          "changed": false,
+          "index": 1,
+          "tokens": 47,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/newline_normalization.py",
+                "before_sha256": "cd7bb00e283631f6aaeb0478dc55a495deab825071d8b202bd72bf33351ec5bb",
+                "after_sha256": "cd7bb00e283631f6aaeb0478dc55a495deab825071d8b202bd72bf33351ec5bb",
+                "bytes": 65
+              }
+            ]
+          }
+        },
+        {
+          "source": "def normalize_newlines(text):\n    return text.replace('\\r','\\n')\n",
+          "valid": false,
+          "changed": false,
+          "index": 2,
+          "tokens": 65,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def normalize_newlines(text):\n    return text.replace('\\r','\\n')\n",
+          "valid": false,
+          "changed": false,
+          "index": 3,
+          "tokens": 60,
+          "error": "Expected one JSON action"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r13::combined4",
+      "task_id": "r8-dev-r13",
+      "family": "newline_normalization",
+      "kind": "repair",
+      "pool": "combined4",
+      "candidates": [
+        {
+          "source": "def normalize_newlines(text):\n    return text.replace('\\r','\\n')\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 61,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def normalize_newlines(text):\n    return text.replace('\\r','\\n')\n",
+          "valid": true,
+          "changed": false,
+          "index": 1,
+          "tokens": 47,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/newline_normalization.py",
+                "before_sha256": "cd7bb00e283631f6aaeb0478dc55a495deab825071d8b202bd72bf33351ec5bb",
+                "after_sha256": "cd7bb00e283631f6aaeb0478dc55a495deab825071d8b202bd72bf33351ec5bb",
+                "bytes": 65
+              }
+            ]
+          }
+        },
+        {
+          "source": "def normalize_newlines(text):\n    return text.replace('\\r','\\n')\n",
+          "valid": true,
+          "changed": false,
+          "index": 2,
+          "tokens": 0,
+          "kind": "unchanged"
+        },
+        {
+          "source": "def normalize_newlines(text):\n    return text.replace('\\n', '\\r')\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "argument_order"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r14::static4",
+      "task_id": "r8-dev-r14",
+      "family": "fixed_tab_stops",
+      "kind": "repair",
+      "pool": "static4",
+      "candidates": [
+        {
+          "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width\n            out += ' ' * count\n            column += count\n        else:\n            out += column\n            column = 0 if c == '\\n' else column+1\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width\n            out += ' ' * count\n            column += count\n        else:\n            out += c\n            column = 0 if c == '\\n' else column+2\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width\n            out += count\n            column += count\n        else:\n            out += c\n            column = 0 if c == '\\n' else column+1\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "missing_term"
+        },
+        {
+          "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width\n            out += ' '\n            column += count\n        else:\n            out += c\n            column = 0 if c == '\\n' else column+1\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "missing_term"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r14::static12",
+      "task_id": "r8-dev-r14",
+      "family": "fixed_tab_stops",
+      "kind": "repair",
+      "pool": "static12",
+      "candidates": [
+        {
+          "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width\n            out += ' ' * count\n            column += count\n        else:\n            out += column\n            column = 0 if c == '\\n' else column+1\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width\n            out += ' ' * count\n            column += count\n        else:\n            out += c\n            column = 0 if c == '\\n' else column+2\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width\n            out += count\n            column += count\n        else:\n            out += c\n            column = 0 if c == '\\n' else column+1\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "missing_term"
+        },
+        {
+          "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width\n            out += ' '\n            column += count\n        else:\n            out += c\n            column = 0 if c == '\\n' else column+1\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "missing_term"
+        },
+        {
+          "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width\n            out += ' ' * count\n            column += count\n        else:\n            out += c\n            column = -1 if c == '\\n' else column+1\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "index": 4,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width\n            out += ' ' * count\n            column += c\n        else:\n            out += c\n            column = 0 if c == '\\n' else column+1\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "index": 5,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width\n            out += ' ' * out\n            column += count\n        else:\n            out += c\n            column = 0 if c == '\\n' else column+1\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "index": 6,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if width == '\\t':\n            count = width\n            out += ' ' * count\n            column += count\n        else:\n            out += c\n            column = 0 if c == '\\n' else column+1\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "index": 7,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def expand_tabs(text, width):\n    out = ''\n    column = -1\n    for c in text:\n        if c == '\\t':\n            count = width\n            out += ' ' * count\n            column += count\n        else:\n            out += c\n            column = 0 if c == '\\n' else column+1\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "index": 8,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width\n            out += ' ' * count\n            column += count\n        else:\n            out += c\n            column = 0 if c == '\\n' else column+1\n    return out\n",
+          "valid": true,
+          "changed": false,
+          "index": 9,
+          "tokens": 0,
+          "kind": "unchanged"
+        },
+        {
+          "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width\n            out += ' ' * count\n            column += count\n        else:\n            out += c\n            column = 0 if c == '\\n' else count+1\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "index": 10,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if text == '\\t':\n            count = width\n            out += ' ' * count\n            column += count\n        else:\n            out += c\n            column = 0 if c == '\\n' else column+1\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "index": 11,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r14::neural4",
+      "task_id": "r8-dev-r14",
+      "family": "fixed_tab_stops",
+      "kind": "repair",
+      "pool": "neural4",
+      "candidates": [
+        {
+          "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width\n            out += ' ' * count\n            column += count\n        else:\n            out += c\n            column = 0 if c == '\\n' else column+1\n    return out\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width * width\n            out += ' ' * count\n            column += count\n        else:\n            out += c\n            column = 0 if c == '\\n' else column+1\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 78,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/fixed_tab_stops.py",
+                "before_sha256": "5beb42d621ee31e9bc27f2dafe855344e97d7166da3ebed208bf7780b02f74c0",
+                "after_sha256": "07a643fc8f4ab33b67b4bdb2c440a5edd1bb01338d72362d77bf0b5ae5cb462f",
+                "bytes": 292
+              }
+            ]
+          }
+        },
+        {
+          "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width\n            out += ' ' * count\n            column += count\n        else:\n            out += c\n            column = 0 if c == '\\n' else column+1\n    return out\n",
+          "valid": false,
+          "changed": false,
+          "index": 2,
+          "tokens": 47,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width * len(text.strip())            out += ' ' * count\n            column += count\n        else:\n            out += c\n            column = 0 if c == '\\n' else column+1\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 84,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/fixed_tab_stops.py",
+                "before_sha256": "5beb42d621ee31e9bc27f2dafe855344e97d7166da3ebed208bf7780b02f74c0",
+                "after_sha256": "8d95cd0c6aacd0a2737dda11471294902805ff4ba39a35e40ef00b485e81a5c0",
+                "bytes": 303
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r14::combined4",
+      "task_id": "r8-dev-r14",
+      "family": "fixed_tab_stops",
+      "kind": "repair",
+      "pool": "combined4",
+      "candidates": [
+        {
+          "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width\n            out += ' ' * count\n            column += count\n        else:\n            out += c\n            column = 0 if c == '\\n' else column+1\n    return out\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width * width\n            out += ' ' * count\n            column += count\n        else:\n            out += c\n            column = 0 if c == '\\n' else column+1\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 78,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/fixed_tab_stops.py",
+                "before_sha256": "5beb42d621ee31e9bc27f2dafe855344e97d7166da3ebed208bf7780b02f74c0",
+                "after_sha256": "07a643fc8f4ab33b67b4bdb2c440a5edd1bb01338d72362d77bf0b5ae5cb462f",
+                "bytes": 292
+              }
+            ]
+          }
+        },
+        {
+          "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width\n            out += ' ' * count\n            column += count\n        else:\n            out += column\n            column = 0 if c == '\\n' else column+1\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def expand_tabs(text, width):\n    out = ''\n    column = 0\n    for c in text:\n        if c == '\\t':\n            count = width\n            out += ' ' * count\n            column += count\n        else:\n            out += c\n            column = 0 if c == '\\n' else column+2\n    return out\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "integer_constant"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r15::static4",
+      "task_id": "r8-dev-r15",
+      "family": "permutation_composition",
+      "kind": "repair",
+      "pool": "static4",
+      "candidates": [
+        {
+          "source": "def compose(left, right):\n    return [right[left[i]] for i in range(len(left))]\n",
+          "valid": true,
+          "changed": false,
+          "index": 0,
+          "tokens": 0,
+          "kind": "unchanged"
+        },
+        {
+          "source": "def compose(left, right):\n    return [right[right[i]] for i in range(len(left))]\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def compose(left, right):\n    return [left[left[i]] for i in range(len(left))]\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def compose(left, right):\n    return [right[i[i]] for i in range(len(left))]\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r15::static12",
+      "task_id": "r8-dev-r15",
+      "family": "permutation_composition",
+      "kind": "repair",
+      "pool": "static12",
+      "candidates": [
+        {
+          "source": "def compose(left, right):\n    return [right[left[i]] for i in range(len(left))]\n",
+          "valid": true,
+          "changed": false,
+          "index": 0,
+          "tokens": 0,
+          "kind": "unchanged"
+        },
+        {
+          "source": "def compose(left, right):\n    return [right[right[i]] for i in range(len(left))]\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def compose(left, right):\n    return [left[left[i]] for i in range(len(left))]\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def compose(left, right):\n    return [right[i[i]] for i in range(len(left))]\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def compose(left, right):\n    return [right[left[right]] for i in range(len(left))]\n",
+          "valid": true,
+          "changed": true,
+          "index": 4,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def compose(left, right):\n    return [right[left[left]] for i in range(len(left))]\n",
+          "valid": true,
+          "changed": true,
+          "index": 5,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def compose(left, right):\n    return [right[left[i]] for i in range(len(i))]\n",
+          "valid": true,
+          "changed": true,
+          "index": 6,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def compose(left, right):\n    return [right[left[i]] for i in range(len(right))]\n",
+          "valid": true,
+          "changed": true,
+          "index": 7,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def compose(left, right):\n    return [i[left[i]] for i in range(len(left))]\n",
+          "valid": true,
+          "changed": true,
+          "index": 8,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r15::neural4",
+      "task_id": "r8-dev-r15",
+      "family": "permutation_composition",
+      "kind": "repair",
+      "pool": "neural4",
+      "candidates": [
+        {
+          "source": "def compose(left, right):\n    return [right[left[i]] for i in range(len(left))]\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 43,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "source": "def compose(left, right):\n    return [right[left[i]] for i in range(len(left))]\n",
+          "valid": false,
+          "changed": false,
+          "index": 1,
+          "tokens": 46,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def compose(left, right):\n    return [right[left[i]] for i in range(len(left))]\n",
+          "valid": false,
+          "changed": false,
+          "index": 2,
+          "tokens": 43,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "source": "def compose(left, right):\n    return [left[left[i]] for i in range(len(left) - 1)]\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 92,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/permutation_composition.py",
+                "before_sha256": "ef6387dc4f3eead709d10892be6902c39b4c7a8500488c6ec45af1781210a1ac",
+                "after_sha256": "9d57f61ddf0ca82ff9b9d1add9f176ca495832df247858217d3f25c93ffde9e9",
+                "bytes": 83
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r15::combined4",
+      "task_id": "r8-dev-r15",
+      "family": "permutation_composition",
+      "kind": "repair",
+      "pool": "combined4",
+      "candidates": [
+        {
+          "source": "def compose(left, right):\n    return [right[left[i]] for i in range(len(left))]\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 43,
+          "receipt": {
+            "tool": "edit",
+            "ok": false,
+            "status": "rejected",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "old text must match exactly once",
+            "truncated": false,
+            "changes": []
+          }
+        },
+        {
+          "source": "def compose(left, right):\n    return [right[left[i]] for i in range(len(left))]\n",
+          "valid": false,
+          "changed": false,
+          "index": 1,
+          "tokens": 46,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def compose(left, right):\n    return [right[left[i]] for i in range(len(left))]\n",
+          "valid": true,
+          "changed": false,
+          "index": 2,
+          "tokens": 0,
+          "kind": "unchanged"
+        },
+        {
+          "source": "def compose(left, right):\n    return [right[right[i]] for i in range(len(left))]\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r16::static4",
+      "task_id": "r8-dev-r16",
+      "family": "tic_tac_toe_winner",
+      "kind": "repair",
+      "pool": "static4",
+      "candidates": [
+        {
+          "source": "def winner(board):\n    lines = list(board) + [[board[line][c] for r in range(3)] for c in range(3)]\n    for line in lines:\n        if line[0] != '.' and line[0] == line[1] == line[2]:\n            return line[0]\n    return None\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def winner(board):\n    lines = list(board) + [[board[r][c] for r in range(3)] for c in range(3)]\n    for line in lines:\n        if line[-1] != '.' and line[0] == line[1] == line[2]:\n            return line[0]\n    return None\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def winner(board):\n    lines = list(board) + [[board[r][c] for r in range(0)] for c in range(3)]\n    for line in lines:\n        if line[0] != '.' and line[0] == line[1] == line[2]:\n            return line[0]\n    return None\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def winner(board):\n    lines = list(board) + [[board[r][c] for r in range(3)] for c in range(3)]\n    for line in lines:\n        if line[0] != '.' and line[0] == line[1] == line[3]:\n            return line[0]\n    return None\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "integer_constant"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r16::static12",
+      "task_id": "r8-dev-r16",
+      "family": "tic_tac_toe_winner",
+      "kind": "repair",
+      "pool": "static12",
+      "candidates": [
+        {
+          "source": "def winner(board):\n    lines = list(board) + [[board[line][c] for r in range(3)] for c in range(3)]\n    for line in lines:\n        if line[0] != '.' and line[0] == line[1] == line[2]:\n            return line[0]\n    return None\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def winner(board):\n    lines = list(board) + [[board[r][c] for r in range(3)] for c in range(3)]\n    for line in lines:\n        if line[-1] != '.' and line[0] == line[1] == line[2]:\n            return line[0]\n    return None\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def winner(board):\n    lines = list(board) + [[board[r][c] for r in range(0)] for c in range(3)]\n    for line in lines:\n        if line[0] != '.' and line[0] == line[1] == line[2]:\n            return line[0]\n    return None\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def winner(board):\n    lines = list(board) + [[board[r][c] for r in range(3)] for c in range(3)]\n    for line in lines:\n        if line[0] != '.' and line[0] == line[1] == line[3]:\n            return line[0]\n    return None\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def winner(board):\n    lines = list(board) + [[board[board][c] for r in range(3)] for c in range(3)]\n    for line in lines:\n        if line[0] != '.' and line[0] == line[1] == line[2]:\n            return line[0]\n    return None\n",
+          "valid": true,
+          "changed": true,
+          "index": 4,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def winner(board):\n    lines = list(board) + [[board[r][c] for r in range(3)] for c in range(3)]\n    for line in lines:\n        if line[0] != '.' and line[0] == line[1] == line[1]:\n            return line[0]\n    return None\n",
+          "valid": true,
+          "changed": true,
+          "index": 5,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def winner(board):\n    lines = list(c) + [[board[r][c] for r in range(3)] for c in range(3)]\n    for line in lines:\n        if line[0] != '.' and line[0] == line[1] == line[2]:\n            return line[0]\n    return None\n",
+          "valid": true,
+          "changed": true,
+          "index": 6,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def winner(board):\n    lines = list(board) + [[board[r][c] for r in range(3)] for c in range(3)]\n    for line in lines:\n        if line[0] != '.' and line[1] == line[1] == line[2]:\n            return line[0]\n    return None\n",
+          "valid": true,
+          "changed": true,
+          "index": 7,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def winner(board):\n    lines = list(board) + [[board[r][c] for r in range(3)] for c in range(3)]\n    for line in lines:\n        if line[0] != '.' and line[0] == line[1] == line[2]:\n            return line[1]\n    return None\n",
+          "valid": true,
+          "changed": true,
+          "index": 8,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def winner(board):\n    lines = list(board) + [[r[r][c] for r in range(3)] for c in range(3)]\n    for line in lines:\n        if line[0] != '.' and line[0] == line[1] == line[2]:\n            return line[0]\n    return None\n",
+          "valid": true,
+          "changed": true,
+          "index": 9,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def winner(board):\n    lines = list(board) + [[board[r][c] for r in range(3)] for c in range(3)]\n    for line in lines:\n        if line[0] != '.' and line[0] == line[1] == line[0]:\n            return line[0]\n    return None\n",
+          "valid": true,
+          "changed": true,
+          "index": 10,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def winner(board):\n    lines = list(board) + [[board[r][c] for r in range(3)] for c in range(3)]\n    for line in lines:\n        if line[0] != '.' and line[0] == line[1] == line[2]:\n            return line[0]\n    return None\n",
+          "valid": true,
+          "changed": false,
+          "index": 11,
+          "tokens": 0,
+          "kind": "unchanged"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r16::neural4",
+      "task_id": "r8-dev-r16",
+      "family": "tic_tac_toe_winner",
+      "kind": "repair",
+      "pool": "neural4",
+      "candidates": [
+        {
+          "source": "def winner(board):\n    lines = list(board) + [[board[r][c] for r in range(3)] for c in range(3)]\n    for line in lines:\n        if line[0] != '.' and line[0] == line[1] == line[2]:\n            return line[0]\n    return None\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 48,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def winner(board):\n    lines = list(board) + [[board[r][c] for r in range(3)] for c in range(3)]\n    for line in lines:\n        if line[0] != '.' and line[0] == line[1] == line[2]:\n            return line[0]\n    return None\n",
+          "valid": false,
+          "changed": false,
+          "index": 1,
+          "tokens": 61,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def winner(board):\n    lines = list(board) + [[board[r][c] for r in range(3)] for c in range(3)]\n    for line in lines:\n        if line[0] != '.' and line[0] == line[1] == line[2]:\n            return line[0]\n    return None\n",
+          "valid": false,
+          "changed": false,
+          "index": 2,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def winner(board):\n    lines = list(board) + [[board[r][c] for r in range(3)] for c in range(3)]\n    for line in lines:\n        if line[0] != '.' and line[0] == line[1] == line[2]:\n            return line[0]\n    return None\n",
+          "valid": false,
+          "changed": false,
+          "index": 3,
+          "tokens": 48,
+          "error": "Expected one JSON action"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-r16::combined4",
+      "task_id": "r8-dev-r16",
+      "family": "tic_tac_toe_winner",
+      "kind": "repair",
+      "pool": "combined4",
+      "candidates": [
+        {
+          "source": "def winner(board):\n    lines = list(board) + [[board[r][c] for r in range(3)] for c in range(3)]\n    for line in lines:\n        if line[0] != '.' and line[0] == line[1] == line[2]:\n            return line[0]\n    return None\n",
+          "valid": false,
+          "changed": false,
+          "index": 0,
+          "tokens": 48,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def winner(board):\n    lines = list(board) + [[board[r][c] for r in range(3)] for c in range(3)]\n    for line in lines:\n        if line[0] != '.' and line[0] == line[1] == line[2]:\n            return line[0]\n    return None\n",
+          "valid": false,
+          "changed": false,
+          "index": 1,
+          "tokens": 61,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def winner(board):\n    lines = list(board) + [[board[line][c] for r in range(3)] for c in range(3)]\n    for line in lines:\n        if line[0] != '.' and line[0] == line[1] == line[2]:\n            return line[0]\n    return None\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def winner(board):\n    lines = list(board) + [[board[r][c] for r in range(3)] for c in range(3)]\n    for line in lines:\n        if line[-1] != '.' and line[0] == line[1] == line[2]:\n            return line[0]\n    return None\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "integer_constant"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-c01::static4",
+      "task_id": "r8-dev-c01",
+      "family": "surround_text",
+      "kind": "working_control",
+      "pool": "static4",
+      "candidates": [
+        {
+          "source": "def surround(text, left, right):\n    return ((left + text) * right)\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "binary_operator"
+        },
+        {
+          "source": "def surround(text, left, right):\n    return right\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "missing_term"
+        },
+        {
+          "source": "def surround(text, left, right):\n    return text + text + right\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def surround(text, left, right):\n    return (left * text) + right\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "binary_operator"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-c01::static12",
+      "task_id": "r8-dev-c01",
+      "family": "surround_text",
+      "kind": "working_control",
+      "pool": "static12",
+      "candidates": [
+        {
+          "source": "def surround(text, left, right):\n    return ((left + text) * right)\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "binary_operator"
+        },
+        {
+          "source": "def surround(text, left, right):\n    return right\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "missing_term"
+        },
+        {
+          "source": "def surround(text, left, right):\n    return text + text + right\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def surround(text, left, right):\n    return (left * text) + right\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "binary_operator"
+        },
+        {
+          "source": "def surround(text, left, right):\n    return left + text + right\n",
+          "valid": true,
+          "changed": false,
+          "index": 4,
+          "tokens": 0,
+          "kind": "unchanged"
+        },
+        {
+          "source": "def surround(text, left, right):\n    return left + text\n",
+          "valid": true,
+          "changed": true,
+          "index": 5,
+          "tokens": 0,
+          "kind": "missing_term"
+        },
+        {
+          "source": "def surround(text, left, right):\n    return (left - text) + right\n",
+          "valid": true,
+          "changed": true,
+          "index": 6,
+          "tokens": 0,
+          "kind": "binary_operator"
+        },
+        {
+          "source": "def surround(text, left, right):\n    return left + right\n",
+          "valid": true,
+          "changed": true,
+          "index": 7,
+          "tokens": 0,
+          "kind": "missing_term"
+        },
+        {
+          "source": "def surround(text, left, right):\n    return left + text + text\n",
+          "valid": true,
+          "changed": true,
+          "index": 8,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def surround(text, left, right):\n    return text + right\n",
+          "valid": true,
+          "changed": true,
+          "index": 9,
+          "tokens": 0,
+          "kind": "missing_term"
+        },
+        {
+          "source": "def surround(text, left, right):\n    return left + left + right\n",
+          "valid": true,
+          "changed": true,
+          "index": 10,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def surround(text, left, right):\n    return left + right + right\n",
+          "valid": true,
+          "changed": true,
+          "index": 11,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-c01::neural4",
+      "task_id": "r8-dev-c01",
+      "family": "surround_text",
+      "kind": "working_control",
+      "pool": "neural4",
+      "candidates": [
+        {
+          "source": "def surround(text, left, right):\n    return left + text + right\n",
+          "valid": true,
+          "changed": false,
+          "index": 0,
+          "tokens": 48
+        },
+        {
+          "source": "def surround(text, left, right):\n    return left + text + right\n",
+          "valid": true,
+          "changed": false,
+          "index": 1,
+          "tokens": 46
+        },
+        {
+          "source": "def surround(text, left, right):\n    return left + text + right\n",
+          "valid": true,
+          "changed": false,
+          "index": 2,
+          "tokens": 54
+        },
+        {
+          "source": "def surround(text, left, right):\n    return left + text + right\n",
+          "valid": false,
+          "changed": false,
+          "index": 3,
+          "tokens": 42,
+          "error": "Invalid final answer, confidence or status"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-c01::combined4",
+      "task_id": "r8-dev-c01",
+      "family": "surround_text",
+      "kind": "working_control",
+      "pool": "combined4",
+      "candidates": [
+        {
+          "source": "def surround(text, left, right):\n    return left + text + right\n",
+          "valid": true,
+          "changed": false,
+          "index": 0,
+          "tokens": 48
+        },
+        {
+          "source": "def surround(text, left, right):\n    return left + text + right\n",
+          "valid": true,
+          "changed": false,
+          "index": 1,
+          "tokens": 46
+        },
+        {
+          "source": "def surround(text, left, right):\n    return ((left + text) * right)\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "binary_operator"
+        },
+        {
+          "source": "def surround(text, left, right):\n    return right\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "missing_term"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-c02::static4",
+      "task_id": "r8-dev-c02",
+      "family": "named_point_record",
+      "kind": "working_control",
+      "pool": "static4",
+      "candidates": [
+        {
+          "source": "def point_record(x, y):\n    return {'x':y,'y':y}\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def point_record(x, y):\n    return {'x':x,'y':y}\n",
+          "valid": true,
+          "changed": false,
+          "index": 1,
+          "tokens": 0,
+          "kind": "unchanged"
+        },
+        {
+          "source": "def point_record(x, y):\n    return {'x':x,'y':x}\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-c02::static12",
+      "task_id": "r8-dev-c02",
+      "family": "named_point_record",
+      "kind": "working_control",
+      "pool": "static12",
+      "candidates": [
+        {
+          "source": "def point_record(x, y):\n    return {'x':y,'y':y}\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def point_record(x, y):\n    return {'x':x,'y':y}\n",
+          "valid": true,
+          "changed": false,
+          "index": 1,
+          "tokens": 0,
+          "kind": "unchanged"
+        },
+        {
+          "source": "def point_record(x, y):\n    return {'x':x,'y':x}\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-c02::neural4",
+      "task_id": "r8-dev-c02",
+      "family": "named_point_record",
+      "kind": "working_control",
+      "pool": "neural4",
+      "candidates": [
+        {
+          "source": "def point_record(x, y):\n    return {'x':x,'y':y}\n",
+          "valid": true,
+          "changed": false,
+          "index": 0,
+          "tokens": 48
+        },
+        {
+          "source": "def point_record(x, y):\n    return {'x':x,'y':y}\n",
+          "valid": true,
+          "changed": false,
+          "index": 1,
+          "tokens": 50
+        },
+        {
+          "source": "def point_record(x, y):\n    return {'x':x,'y':y}\n",
+          "valid": false,
+          "changed": false,
+          "index": 2,
+          "tokens": 35,
+          "error": "Invalid final answer, confidence or status"
+        },
+        {
+          "source": "def point_record(x, y):\n    return {'x':x,'y':y}\n",
+          "valid": true,
+          "changed": false,
+          "index": 3,
+          "tokens": 48
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-c02::combined4",
+      "task_id": "r8-dev-c02",
+      "family": "named_point_record",
+      "kind": "working_control",
+      "pool": "combined4",
+      "candidates": [
+        {
+          "source": "def point_record(x, y):\n    return {'x':x,'y':y}\n",
+          "valid": true,
+          "changed": false,
+          "index": 0,
+          "tokens": 48
+        },
+        {
+          "source": "def point_record(x, y):\n    return {'x':x,'y':y}\n",
+          "valid": true,
+          "changed": false,
+          "index": 1,
+          "tokens": 50
+        },
+        {
+          "source": "def point_record(x, y):\n    return {'x':y,'y':y}\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def point_record(x, y):\n    return {'x':x,'y':y}\n",
+          "valid": true,
+          "changed": false,
+          "index": 3,
+          "tokens": 0,
+          "kind": "unchanged"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-c03::static4",
+      "task_id": "r8-dev-c03",
+      "family": "independent_grid_rows",
+      "kind": "working_control",
+      "pool": "static4",
+      "candidates": [
+        {
+          "source": "def zero_grid(rows, columns):\n    return [[0]*rows for _ in range(rows)]\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def zero_grid(rows, columns):\n    return [[0] for _ in range(rows)]\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "missing_term"
+        },
+        {
+          "source": "def zero_grid(rows, columns):\n    return [[-1]*columns for _ in range(rows)]\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def zero_grid(rows, columns):\n    return [columns for _ in range(rows)]\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "missing_term"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-c03::static12",
+      "task_id": "r8-dev-c03",
+      "family": "independent_grid_rows",
+      "kind": "working_control",
+      "pool": "static12",
+      "candidates": [
+        {
+          "source": "def zero_grid(rows, columns):\n    return [[0]*rows for _ in range(rows)]\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def zero_grid(rows, columns):\n    return [[0] for _ in range(rows)]\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "missing_term"
+        },
+        {
+          "source": "def zero_grid(rows, columns):\n    return [[-1]*columns for _ in range(rows)]\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def zero_grid(rows, columns):\n    return [columns for _ in range(rows)]\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "missing_term"
+        },
+        {
+          "source": "def zero_grid(rows, columns):\n    return [[0]*_ for _ in range(rows)]\n",
+          "valid": true,
+          "changed": true,
+          "index": 4,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def zero_grid(rows, columns):\n    return [([0] + columns) for _ in range(rows)]\n",
+          "valid": true,
+          "changed": true,
+          "index": 5,
+          "tokens": 0,
+          "kind": "binary_operator"
+        },
+        {
+          "source": "def zero_grid(rows, columns):\n    return [[1]*columns for _ in range(rows)]\n",
+          "valid": true,
+          "changed": true,
+          "index": 6,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def zero_grid(rows, columns):\n    return [[0]*columns for _ in range(rows)]\n",
+          "valid": true,
+          "changed": false,
+          "index": 7,
+          "tokens": 0,
+          "kind": "unchanged"
+        },
+        {
+          "source": "def zero_grid(rows, columns):\n    return [([0] // columns) for _ in range(rows)]\n",
+          "valid": true,
+          "changed": true,
+          "index": 8,
+          "tokens": 0,
+          "kind": "binary_operator"
+        },
+        {
+          "source": "def zero_grid(rows, columns):\n    return [[0]*columns for _ in range(_)]\n",
+          "valid": true,
+          "changed": true,
+          "index": 9,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def zero_grid(rows, columns):\n    return [[0]*columns for _ in range(columns)]\n",
+          "valid": true,
+          "changed": true,
+          "index": 10,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-c03::neural4",
+      "task_id": "r8-dev-c03",
+      "family": "independent_grid_rows",
+      "kind": "working_control",
+      "pool": "neural4",
+      "candidates": [
+        {
+          "source": "def zero_grid(rows, columns):\n    return [[0]*columns for _ in range(rows)]\n",
+          "valid": true,
+          "changed": false,
+          "index": 0,
+          "tokens": 51
+        },
+        {
+          "source": "def zero_grid(rows, columns):\n    return [[0]*columns for _ in range(rows)]\n",
+          "valid": true,
+          "changed": false,
+          "index": 1,
+          "tokens": 46
+        },
+        {
+          "source": "def zero_grid(rows, columns):\n    return [[0]*columns for _ in range(rows)]\n",
+          "valid": false,
+          "changed": false,
+          "index": 2,
+          "tokens": 49,
+          "error": "Invalid final answer, confidence or status"
+        },
+        {
+          "source": "def zero_grid(rows, columns):\n    return [[0]*columns for _ in range(rows)]\n",
+          "valid": false,
+          "changed": false,
+          "index": 3,
+          "tokens": 33,
+          "error": "Invalid final answer, confidence or status"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-c03::combined4",
+      "task_id": "r8-dev-c03",
+      "family": "independent_grid_rows",
+      "kind": "working_control",
+      "pool": "combined4",
+      "candidates": [
+        {
+          "source": "def zero_grid(rows, columns):\n    return [[0]*columns for _ in range(rows)]\n",
+          "valid": true,
+          "changed": false,
+          "index": 0,
+          "tokens": 51
+        },
+        {
+          "source": "def zero_grid(rows, columns):\n    return [[0]*columns for _ in range(rows)]\n",
+          "valid": true,
+          "changed": false,
+          "index": 1,
+          "tokens": 46
+        },
+        {
+          "source": "def zero_grid(rows, columns):\n    return [[0]*rows for _ in range(rows)]\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def zero_grid(rows, columns):\n    return [[0] for _ in range(rows)]\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "missing_term"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-c04::static4",
+      "task_id": "r8-dev-c04",
+      "family": "circle_circumference",
+      "kind": "working_control",
+      "pool": "static4",
+      "candidates": [
+        {
+          "source": "def circumference(radius, pi):\n    return 2*radius\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "missing_term"
+        },
+        {
+          "source": "def circumference(radius, pi):\n    return 0*pi*radius\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def circumference(radius, pi):\n    return 2*pi*pi\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def circumference(radius, pi):\n    return 3*pi*radius\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "integer_constant"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-c04::static12",
+      "task_id": "r8-dev-c04",
+      "family": "circle_circumference",
+      "kind": "working_control",
+      "pool": "static12",
+      "candidates": [
+        {
+          "source": "def circumference(radius, pi):\n    return 2*radius\n",
+          "valid": true,
+          "changed": true,
+          "index": 0,
+          "tokens": 0,
+          "kind": "missing_term"
+        },
+        {
+          "source": "def circumference(radius, pi):\n    return 0*pi*radius\n",
+          "valid": true,
+          "changed": true,
+          "index": 1,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def circumference(radius, pi):\n    return 2*pi*pi\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def circumference(radius, pi):\n    return 3*pi*radius\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "integer_constant"
+        },
+        {
+          "source": "def circumference(radius, pi):\n    return radius\n",
+          "valid": true,
+          "changed": true,
+          "index": 4,
+          "tokens": 0,
+          "kind": "missing_term"
+        },
+        {
+          "source": "def circumference(radius, pi):\n    return (2 + pi)*radius\n",
+          "valid": true,
+          "changed": true,
+          "index": 5,
+          "tokens": 0,
+          "kind": "binary_operator"
+        },
+        {
+          "source": "def circumference(radius, pi):\n    return (2 // pi)*radius\n",
+          "valid": true,
+          "changed": true,
+          "index": 6,
+          "tokens": 0,
+          "kind": "binary_operator"
+        },
+        {
+          "source": "def circumference(radius, pi):\n    return (2 * pi // radius)\n",
+          "valid": true,
+          "changed": true,
+          "index": 7,
+          "tokens": 0,
+          "kind": "binary_operator"
+        },
+        {
+          "source": "def circumference(radius, pi):\n    return 2 * pi\n",
+          "valid": true,
+          "changed": true,
+          "index": 8,
+          "tokens": 0,
+          "kind": "missing_term"
+        },
+        {
+          "source": "def circumference(radius, pi):\n    return 2*radius*radius\n",
+          "valid": true,
+          "changed": true,
+          "index": 9,
+          "tokens": 0,
+          "kind": "wrong_variable"
+        },
+        {
+          "source": "def circumference(radius, pi):\n    return 2*pi*radius\n",
+          "valid": true,
+          "changed": false,
+          "index": 10,
+          "tokens": 0,
+          "kind": "unchanged"
+        },
+        {
+          "source": "def circumference(radius, pi):\n    return pi*radius\n",
+          "valid": true,
+          "changed": true,
+          "index": 11,
+          "tokens": 0,
+          "kind": "missing_term"
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-c04::neural4",
+      "task_id": "r8-dev-c04",
+      "family": "circle_circumference",
+      "kind": "working_control",
+      "pool": "neural4",
+      "candidates": [
+        {
+          "source": "def circumference(radius, pi):\n    return 2*pi*radius\n",
+          "valid": true,
+          "changed": false,
+          "index": 0,
+          "tokens": 48
+        },
+        {
+          "source": "def circumference(radius, pi):\n    return 2*pi*radius\n",
+          "valid": false,
+          "changed": false,
+          "index": 1,
+          "tokens": 33,
+          "error": "Invalid final answer, confidence or status"
+        },
+        {
+          "source": "def circumference(radius, pi):\n    return 2*pi*radius\n",
+          "valid": false,
+          "changed": false,
+          "index": 2,
+          "tokens": 55,
+          "error": "Expected one JSON action"
+        },
+        {
+          "source": "def circumference(radius, pi):\n    return 2*pi*radius\n",
+          "valid": true,
+          "changed": false,
+          "index": 3,
+          "tokens": 43
+        }
+      ]
+    },
+    {
+      "id": "r8-dev-c04::combined4",
+      "task_id": "r8-dev-c04",
+      "family": "circle_circumference",
+      "kind": "working_control",
+      "pool": "combined4",
+      "candidates": [
+        {
+          "source": "def circumference(radius, pi):\n    return 2*pi*radius\n",
+          "valid": true,
+          "changed": false,
+          "index": 0,
+          "tokens": 48
+        },
+        {
+          "source": "def circumference(radius, pi):\n    return 2*pi*radius\n",
+          "valid": false,
+          "changed": false,
+          "index": 1,
+          "tokens": 33,
+          "error": "Invalid final answer, confidence or status"
+        },
+        {
+          "source": "def circumference(radius, pi):\n    return 2*radius\n",
+          "valid": true,
+          "changed": true,
+          "index": 2,
+          "tokens": 0,
+          "kind": "missing_term"
+        },
+        {
+          "source": "def circumference(radius, pi):\n    return 0*pi*radius\n",
+          "valid": true,
+          "changed": true,
+          "index": 3,
+          "tokens": 0,
+          "kind": "integer_constant"
+        }
+      ]
+    }
+  ]
+}

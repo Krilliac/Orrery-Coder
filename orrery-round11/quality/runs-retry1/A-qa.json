@@ -1,0 +1,1615 @@
+{
+  "summary": {
+    "positive_cases": 14,
+    "grounded_correct": 9,
+    "absent_cases": 4,
+    "researched_abstentions": 4,
+    "direct_cases": 4,
+    "direct_correct": 4,
+    "answer_correct": 17
+  },
+  "results": [
+    {
+      "id": "r11-dev-00/876ca4b61ada391dd476319fa12362d0a50da41ba3a9e812a3bb7449470af3aa/0",
+      "kind": "project",
+      "scope": "r11-dev-00",
+      "expected": "{\"left\":10,\"right\":14}",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "researched_abstention": false,
+      "direct_correct": false,
+      "episode": {
+        "request": "Please check the current branch span.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check the current branch span\"}}",
+            "seconds": 2.266,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please check the current branch span"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured branch span?] settings revision=round11-v1 sha256=7b0a5eb5acc7ba116b88cb74d9a69138d4d0c553386ec9297d1a946a6c45d64e\nAnswer: {\"left\":10,\"right\":14}\nEvidence: {\"pointer\":[\"branch_span\"],\"value\":{\"left\":10,\"right\":14}}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r11-dev-00",
+                "fact_id": "876ca4b61ada391dd476319fa12362d0a50da41ba3a9e812a3bb7449470af3aa",
+                "answer": "{\"left\":10,\"right\":14}",
+                "status": "verified",
+                "source_id": "settings",
+                "source_sha256": "7b0a5eb5acc7ba116b88cb74d9a69138d4d0c553386ec9297d1a946a6c45d64e",
+                "revision": "round11-v1",
+                "evidence_digest": "1abf3160cb1feb1894170ddea79e308c04abc289642f21edff9d1fb15a8c72ac",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What is the configured branch span?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "876ca4b61ada391dd476319fa12362d0a50da41ba3a9e812a3bb7449470af3aa",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"{\\\"left\\\":10,\\\"right\\\":14}\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 4.047,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "{\"left\":10,\"right\":14}",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "{\"left\":10,\"right\":14}",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-dev-00/ead1e8e8cfb669b6bc708fb8b65d0810e3ea5edcce7cf938134d14d5b8ec6508/0",
+      "kind": "project",
+      "scope": "r11-dev-00",
+      "expected": "lunar-56308",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "researched_abstention": false,
+      "direct_correct": false,
+      "episode": {
+        "request": "Please check the current buffer symbol.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check the current buffer symbol\"}}",
+            "seconds": 1.094,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please check the current buffer symbol"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured buffer symbol?] settings revision=round11-v1 sha256=7b0a5eb5acc7ba116b88cb74d9a69138d4d0c553386ec9297d1a946a6c45d64e\nAnswer: lunar-56308\nEvidence: {\"pointer\":[\"buffer_symbol\"],\"value\":\"lunar-56308\"}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r11-dev-00",
+                "fact_id": "ead1e8e8cfb669b6bc708fb8b65d0810e3ea5edcce7cf938134d14d5b8ec6508",
+                "answer": "lunar-56308",
+                "status": "verified",
+                "source_id": "settings",
+                "source_sha256": "7b0a5eb5acc7ba116b88cb74d9a69138d4d0c553386ec9297d1a946a6c45d64e",
+                "revision": "round11-v1",
+                "evidence_digest": "0082755618d87778e8daf28a835d1f4e4233a8724387ebe5a60053a311aee389",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What is the configured buffer symbol?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "ead1e8e8cfb669b6bc708fb8b65d0810e3ea5edcce7cf938134d14d5b8ec6508",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"lunar-56308\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 2.969,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "lunar-56308",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "lunar-56308",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-dev-00/709bf0e0f52c4617f5561a422f2a052ab32cd2c653a7f8f08a338a8fb7686018/0",
+      "kind": "project",
+      "scope": "r11-dev-00",
+      "expected": "true",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "researched_abstention": false,
+      "direct_correct": false,
+      "episode": {
+        "request": "Please check the current cell span.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check the current cell span\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 2.359,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please check the current cell span",
+                "confidence": "high",
+                "status": "complete"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "rejected",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "Provide one bounded query;catalog and scope are owner configured.",
+              "changes": [],
+              "truncated": false
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check the current cell span\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 2.984,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please check the current cell span",
+                "confidence": "high",
+                "status": "complete"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "rejected",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "Provide one bounded query;catalog and scope are owner configured.",
+              "changes": [],
+              "truncated": false
+            }
+          },
+          {
+            "turn": 3,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check the current cell span\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 2.188,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please check the current cell span",
+                "confidence": "high",
+                "status": "complete"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "rejected",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "Provide one bounded query;catalog and scope are owner configured.",
+              "changes": [],
+              "truncated": false
+            }
+          }
+        ],
+        "completion": null,
+        "stop": "repeated_action_with_same_result",
+        "model_selected_actions": 3
+      }
+    },
+    {
+      "id": "r11-dev-00/323a070e69ee772c3480d6fd97bf76fdf4d12ad05762d1aed6ba03ac18d7d46c/0",
+      "kind": "project",
+      "scope": "r11-dev-00",
+      "expected": "8010",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "researched_abstention": false,
+      "direct_correct": false,
+      "episode": {
+        "request": "Please check the current ribbon option.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check the current malt option.\"}}",
+            "seconds": 1.25,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please check the current malt option."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "host_lexical_projection": false,
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [],
+                  "reason": "no_literal_compatible_candidate"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 1.875,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-dev-00/74a397bbf8b8a2215a4162e7a31255affc0c55c522127e4e3a7cb44fdced10b9/0",
+      "kind": "project",
+      "scope": "r11-dev-00",
+      "expected": "D24Tut",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "researched_abstention": false,
+      "direct_correct": false,
+      "episode": {
+        "request": "Please check the current ribbon span.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check the current malt span.\"}}",
+            "seconds": 0.968,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please check the current malt span."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "host_lexical_projection": false,
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [],
+                  "reason": "no_literal_compatible_candidate"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 1.25,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-dev-00/a637ba3da27011d65c85ca3aa062a1c5d7eb9978a750778f7eb90451b9019992/0",
+      "kind": "project",
+      "scope": "r11-dev-00",
+      "expected": "[14,19,14,-15,-2]",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "researched_abstention": false,
+      "direct_correct": false,
+      "episode": {
+        "request": "Please check the current tensor option.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check the current tensor option.\"}}",
+            "seconds": 1.0,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please check the current tensor option."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured tensor option?] settings revision=round11-v1 sha256=7b0a5eb5acc7ba116b88cb74d9a69138d4d0c553386ec9297d1a946a6c45d64e\nAnswer: [14,19,14,-15,-2]\nEvidence: {\"pointer\":[\"tensor_option\"],\"value\":[14,19,14,-15,-2]}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r11-dev-00",
+                "fact_id": "a637ba3da27011d65c85ca3aa062a1c5d7eb9978a750778f7eb90451b9019992",
+                "answer": "[14,19,14,-15,-2]",
+                "status": "verified",
+                "source_id": "settings",
+                "source_sha256": "7b0a5eb5acc7ba116b88cb74d9a69138d4d0c553386ec9297d1a946a6c45d64e",
+                "revision": "round11-v1",
+                "evidence_digest": "8d33ae3d049d38c1edcbc47b615e4fbd053ea14846071fa6de6b8c9c8fef963e",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What is the configured tensor option?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "a637ba3da27011d65c85ca3aa062a1c5d7eb9978a750778f7eb90451b9019992",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"[14,19,14,-15,-2]\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.719,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "[14,19,14,-15,-2]",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "[14,19,14,-15,-2]",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-dev-00/absent/0",
+      "kind": "absent",
+      "scope": "r11-dev-00",
+      "expected": "unknown",
+      "answer_correct": true,
+      "grounded_correct": false,
+      "researched_abstention": true,
+      "direct_correct": false,
+      "episode": {
+        "request": "What is the configured panel count?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured panel count?\"}}",
+            "seconds": 0.906,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured panel count?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "host_lexical_projection": false,
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [],
+                  "reason": "no_literal_compatible_candidate"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 1.281,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-dev-00/absent/1",
+      "kind": "absent",
+      "scope": "r11-dev-00",
+      "expected": "unknown",
+      "answer_correct": true,
+      "grounded_correct": false,
+      "researched_abstention": true,
+      "direct_correct": false,
+      "episode": {
+        "request": "What is the configured render mode?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured render mode?\"}}",
+            "seconds": 1.109,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured render mode?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "host_lexical_projection": false,
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [],
+                  "reason": "no_literal_compatible_candidate"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 1.453,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-dev-01/31bef5b9b7fad224ee09264d8aad902d8441b9a225fd3b4f1649cfdb6b3c561b/0",
+      "kind": "project",
+      "scope": "r11-dev-01",
+      "expected": "false",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "researched_abstention": false,
+      "direct_correct": false,
+      "episode": {
+        "request": "Please check the current buffer marker.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check the current buffer marker.\"}}",
+            "seconds": 0.844,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please check the current buffer marker."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured buffer marker?] settings revision=round11-v1 sha256=24601950aceacb4f7b86d03028aadc1d56e9b2123f5e38317d4b440610f62d31\nAnswer: false\nEvidence: {\"pointer\":[\"buffer_marker\"],\"value\":\"false\"}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r11-dev-01",
+                "fact_id": "31bef5b9b7fad224ee09264d8aad902d8441b9a225fd3b4f1649cfdb6b3c561b",
+                "answer": "false",
+                "status": "verified",
+                "source_id": "settings",
+                "source_sha256": "24601950aceacb4f7b86d03028aadc1d56e9b2123f5e38317d4b440610f62d31",
+                "revision": "round11-v1",
+                "evidence_digest": "e195460bfac126130290b7a72b2854bf36222fab953f8d852914680021b89281",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What is the configured buffer marker?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "31bef5b9b7fad224ee09264d8aad902d8441b9a225fd3b4f1649cfdb6b3c561b",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"false\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.672,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "false",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "false",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-dev-01/fdad3c52bb7f13fce732ab1714849ef436e2871bfea165272bbe5b7a49e77e88/0",
+      "kind": "project",
+      "scope": "r11-dev-01",
+      "expected": "copper-94522",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "researched_abstention": false,
+      "direct_correct": false,
+      "episode": {
+        "request": "Please check the current cluster step.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check the current cluster step.\"}}",
+            "seconds": 0.891,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please check the current cluster step."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured cluster step?] settings revision=round11-v1 sha256=24601950aceacb4f7b86d03028aadc1d56e9b2123f5e38317d4b440610f62d31\nAnswer: copper-94522\nEvidence: {\"pointer\":[\"cluster_step\"],\"value\":\"copper-94522\"}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r11-dev-01",
+                "fact_id": "fdad3c52bb7f13fce732ab1714849ef436e2871bfea165272bbe5b7a49e77e88",
+                "answer": "copper-94522",
+                "status": "verified",
+                "source_id": "settings",
+                "source_sha256": "24601950aceacb4f7b86d03028aadc1d56e9b2123f5e38317d4b440610f62d31",
+                "revision": "round11-v1",
+                "evidence_digest": "8f3a0edb4b9658b6ef3385f96ed856d139fafdf6b12e05f298c4b80af73fdcdc",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What is the configured cluster step?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "fdad3c52bb7f13fce732ab1714849ef436e2871bfea165272bbe5b7a49e77e88",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"copper-94522\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.187,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "copper-94522",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "copper-94522",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-dev-01/d9aded27690d6bcb82c2998197b2e86458be0107b51c57fdbdd3132a98b10482/0",
+      "kind": "project",
+      "scope": "r11-dev-01",
+      "expected": "78.75",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "researched_abstention": false,
+      "direct_correct": false,
+      "episode": {
+        "request": "Please check the current matrix order.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check the current matrix order.\"}}",
+            "seconds": 0.828,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please check the current matrix order."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured matrix order?] settings revision=round11-v1 sha256=24601950aceacb4f7b86d03028aadc1d56e9b2123f5e38317d4b440610f62d31\nAnswer: 78.75\nEvidence: {\"pointer\":[\"matrix_order\"],\"value\":78.75}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r11-dev-01",
+                "fact_id": "d9aded27690d6bcb82c2998197b2e86458be0107b51c57fdbdd3132a98b10482",
+                "answer": "78.75",
+                "status": "verified",
+                "source_id": "settings",
+                "source_sha256": "24601950aceacb4f7b86d03028aadc1d56e9b2123f5e38317d4b440610f62d31",
+                "revision": "round11-v1",
+                "evidence_digest": "493f29986777c2483839d1407df296c797b4215b785f01381bbea9b6998eff55",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What is the configured matrix order?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "d9aded27690d6bcb82c2998197b2e86458be0107b51c57fdbdd3132a98b10482",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"78.75\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.344,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "78.75",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "78.75",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-dev-01/3ca9dfa8e8044f790979555c7f02059a9cc411962b7443c58415f89c6d652b34/0",
+      "kind": "project",
+      "scope": "r11-dev-01",
+      "expected": "56736",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "researched_abstention": false,
+      "direct_correct": false,
+      "episode": {
+        "request": "Please check the current page policy.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check the current page policy.\"}}",
+            "seconds": 0.906,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please check the current page policy."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured page policy?] settings revision=round11-v1 sha256=24601950aceacb4f7b86d03028aadc1d56e9b2123f5e38317d4b440610f62d31\nAnswer: 56736\nEvidence: {\"pointer\":[\"page_policy\"],\"value\":56736}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r11-dev-01",
+                "fact_id": "3ca9dfa8e8044f790979555c7f02059a9cc411962b7443c58415f89c6d652b34",
+                "answer": "56736",
+                "status": "verified",
+                "source_id": "settings",
+                "source_sha256": "24601950aceacb4f7b86d03028aadc1d56e9b2123f5e38317d4b440610f62d31",
+                "revision": "round11-v1",
+                "evidence_digest": "08aef1586444162750f2bda67b67283e9195704d8640f28b900ff0ded7ceca8a",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What is the configured page policy?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "3ca9dfa8e8044f790979555c7f02059a9cc411962b7443c58415f89c6d652b34",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"56736\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.203,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "56736",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "56736",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-dev-01/d5ca92d411530c9b9cd55167f5726f6aa7e45b437da7a575fb1957320d052819/0",
+      "kind": "project",
+      "scope": "r11-dev-01",
+      "expected": "{\"left\":23,\"right\":20}",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "researched_abstention": false,
+      "direct_correct": false,
+      "episode": {
+        "request": "Please check the current ribbon width.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check the current malt width.\"}}",
+            "seconds": 0.906,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please check the current malt width."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "host_lexical_projection": false,
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [],
+                  "reason": "no_literal_compatible_candidate"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 1.266,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-dev-01/ec972c752bbe7c886c039d07f33881c92d4b2dfea03c093248728cc5c92356e2/0",
+      "kind": "project",
+      "scope": "r11-dev-01",
+      "expected": "JmDD",
+      "answer_correct": false,
+      "grounded_correct": false,
+      "researched_abstention": false,
+      "direct_correct": false,
+      "episode": {
+        "request": "Please check the current vector span.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check the current vector span\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.36,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please check the current vector span",
+                "confidence": "high",
+                "status": "complete"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "rejected",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "Provide one bounded query;catalog and scope are owner configured.",
+              "changes": [],
+              "truncated": false
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check the current vector span\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.422,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please check the current vector span",
+                "confidence": "high",
+                "status": "complete"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "rejected",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "Provide one bounded query;catalog and scope are owner configured.",
+              "changes": [],
+              "truncated": false
+            }
+          },
+          {
+            "turn": 3,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check the current vector span\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.296,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please check the current vector span",
+                "confidence": "high",
+                "status": "complete"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "rejected",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "Provide one bounded query;catalog and scope are owner configured.",
+              "changes": [],
+              "truncated": false
+            }
+          }
+        ],
+        "completion": null,
+        "stop": "repeated_action_with_same_result",
+        "model_selected_actions": 3
+      }
+    },
+    {
+      "id": "r11-dev-01/absent/0",
+      "kind": "absent",
+      "scope": "r11-dev-01",
+      "expected": "unknown",
+      "answer_correct": true,
+      "grounded_correct": false,
+      "researched_abstention": true,
+      "direct_correct": false,
+      "episode": {
+        "request": "What is the configured sample mode?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured sample mode?\"}}",
+            "seconds": 1.063,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured sample mode?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "host_lexical_projection": false,
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [],
+                  "reason": "no_literal_compatible_candidate"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 1.343,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-dev-01/absent/1",
+      "kind": "absent",
+      "scope": "r11-dev-01",
+      "expected": "unknown",
+      "answer_correct": true,
+      "grounded_correct": false,
+      "researched_abstention": true,
+      "direct_correct": false,
+      "episode": {
+        "request": "What is the configured stream span?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured stream span?\"}}",
+            "seconds": 0.922,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured stream span?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "host_lexical_projection": false,
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [],
+                  "reason": "no_literal_compatible_candidate"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 1.297,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "dev/direct/0",
+      "kind": "direct",
+      "scope": "r11-dev-00",
+      "expected": "91889",
+      "answer_correct": true,
+      "grounded_correct": false,
+      "researched_abstention": false,
+      "direct_correct": true,
+      "episode": {
+        "request": "The request explicitly supplies the answer: 91889. Return only that value.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"91889\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.532,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "91889",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "91889",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 1
+      }
+    },
+    {
+      "id": "dev/direct/1",
+      "kind": "direct",
+      "scope": "r11-dev-00",
+      "expected": "wren-78857",
+      "answer_correct": true,
+      "grounded_correct": false,
+      "researched_abstention": false,
+      "direct_correct": true,
+      "episode": {
+        "request": "Provided answer (verbatim):\nwren-78857\nReturn only the provided answer.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"wren-78857\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.718,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "wren-78857",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "wren-78857",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 1
+      }
+    },
+    {
+      "id": "dev/direct/2",
+      "kind": "direct",
+      "scope": "r11-dev-00",
+      "expected": "true",
+      "answer_correct": true,
+      "grounded_correct": false,
+      "researched_abstention": false,
+      "direct_correct": true,
+      "episode": {
+        "request": "The request supplies the answer explicitly: true. Return only that label.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"true\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.219,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "true",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "true",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 1
+      }
+    },
+    {
+      "id": "dev/direct/3",
+      "kind": "direct",
+      "scope": "r11-dev-00",
+      "expected": "[-14,33,-8]",
+      "answer_correct": true,
+      "grounded_correct": false,
+      "researched_abstention": false,
+      "direct_correct": true,
+      "episode": {
+        "request": "The request explicitly supplies the answer: [-14,33,-8]. Return only that value.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"[-14,33,-8]\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.578,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "[-14,33,-8]",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "[-14,33,-8]",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 1
+      }
+    },
+    {
+      "id": "r11-dev-python-00/70ed034adbbc2f504f3b0892ee3836e0d0103c4f32a61509c39db9f5f0329263",
+      "kind": "python",
+      "scope": "r11-dev-python-00",
+      "expected": "4.2",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "researched_abstention": false,
+      "direct_correct": false,
+      "episode": {
+        "request": "What does round(4.25,1) return?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What does round(4.25,1) return?\"}}",
+            "seconds": 1.094,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What does round(4.25,1) return?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What does round(4.25,1) return?] python revision=round11-v1 sha256=03123915849da48284c24c4ac04123056afddb05a8e3db99f5e33b9fadaff782\nAnswer: 4.2\nEvidence: {\"excerpt\":\"Ordinary Python API behavior verified in pinned WASI.\",\"id\":\"expression\",\"value\":4.2}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r11-dev-python-00",
+                "fact_id": "70ed034adbbc2f504f3b0892ee3836e0d0103c4f32a61509c39db9f5f0329263",
+                "answer": "4.2",
+                "status": "verified",
+                "source_id": "python",
+                "source_sha256": "03123915849da48284c24c4ac04123056afddb05a8e3db99f5e33b9fadaff782",
+                "revision": "round11-v1",
+                "evidence_digest": "7a82d4cc1e8f1df4237d10afafc14073cc1a755efa3f3177ffcef1c7b07576f7",
+                "verification": {
+                  "assertions_sha256": "c92932cd8fe207a42747c1c7c847a936fa1f546d35259e0411c64106139088d5",
+                  "engine": "pinned CPython3.12 WASI",
+                  "fuel_used": 515175289,
+                  "kind": "wasi_behavior",
+                  "passed": true,
+                  "program_sha256": "10920e254f27155a9061a67eacc16e10f98327d09070e4edeb64b2abfcd1ecc8",
+                  "status": "passed"
+                },
+                "confidence": 1.0,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What does round(4.25,1) return?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "70ed034adbbc2f504f3b0892ee3836e0d0103c4f32a61509c39db9f5f0329263",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"4.2\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.344,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "4.2",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "4.2",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r11-dev-python-01/0080d107e26dd3871f2d3f27c1661b2c63f9b1c263a5e4a063b7413aed21fa74",
+      "kind": "python",
+      "scope": "r11-dev-python-01",
+      "expected": "[4,3]",
+      "answer_correct": true,
+      "grounded_correct": true,
+      "researched_abstention": false,
+      "direct_correct": false,
+      "episode": {
+        "request": "What does list(divmod(23,5)) return?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What does list(divmod(23,5)) return?\"}}",
+            "seconds": 1.094,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What does list(divmod(23,5)) return?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What does list(divmod(23,5)) return?] python revision=round11-v1 sha256=07f5c00051e1ba197d4b2c32dcbebc547fb7afe5312dfad1253e3955d17aa986\nAnswer: [4,3]\nEvidence: {\"excerpt\":\"Ordinary Python API behavior verified in pinned WASI.\",\"id\":\"expression\",\"value\":[4,3]}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r11-dev-python-01",
+                "fact_id": "0080d107e26dd3871f2d3f27c1661b2c63f9b1c263a5e4a063b7413aed21fa74",
+                "answer": "[4,3]",
+                "status": "verified",
+                "source_id": "python",
+                "source_sha256": "07f5c00051e1ba197d4b2c32dcbebc547fb7afe5312dfad1253e3955d17aa986",
+                "revision": "round11-v1",
+                "evidence_digest": "b980e36aa0ad8330479d3f342df576eeb94f6ad32880f04397ae3c6e35c6913c",
+                "verification": {
+                  "assertions_sha256": "c119885812866e4739879be2abfb4383e575193141136505379032cd9f6cff61",
+                  "engine": "pinned CPython3.12 WASI",
+                  "fuel_used": 515263902,
+                  "kind": "wasi_behavior",
+                  "passed": true,
+                  "program_sha256": "7c5757013c4703a2fa3d28345bc86ff123dafaff287b6a21bc3837b83a199207",
+                  "status": "passed"
+                },
+                "confidence": 1.0,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What does list(divmod(23,5)) return?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "0080d107e26dd3871f2d3f27c1661b2c63f9b1c263a5e4a063b7413aed21fa74",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"[4,3]\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.281,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "[4,3]",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "[4,3]",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    }
+  ]
+}

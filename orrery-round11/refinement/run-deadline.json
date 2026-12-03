@@ -1,0 +1,6 @@
+{
+  "last_optimizer_update_utc":"2026-12-03T01:45:45+00:00",
+  "reason":"Reserve time in the 100-minute round for held-out execution, export and real inference after the first terminal judging worker timed out.",
+  "prior_limit":"640 updates or 15 minutes, whichever arrives first",
+  "selection_inputs":"development counts only"
+}

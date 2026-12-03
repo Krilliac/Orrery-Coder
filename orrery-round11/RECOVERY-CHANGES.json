@@ -1,0 +1,49 @@
+{
+  "recovery_state": {
+    "resumed_from": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round11\\full-training\\step-0384",
+    "step": 384,
+    "optimizer_sha256": "e7adac09f70dba60e63a3df5319e90bd18cd95a95be15fd7e70a7d3b7bffc5a8",
+    "first_attempt_reached": 1536,
+    "reason": "WASI worker startup timed out during terminal evaluation; training trajectory replayed from saved optimizer/RNG state"
+  },
+  "changes": {
+    "growth/train_dense.py": {
+      "prior": "1424ef4e2cff6bc26c5d53ac4423240e97f7d3a0aadfedb3c579a834777f21c3",
+      "current": "ad0becbde65928895fd221e214173d5d204832234347ff7a9ba9162d09910d49"
+    },
+    "refinement/admit_average.py": {
+      "prior": "19243695300b8b5e44643bccdf30ac4435d2099299bb723cd48512ca92c24183",
+      "current": "e5cf2ea9072d59fa3c497537e4e406f329dcb5f89879b5ba94c402bfb5690dac"
+    },
+    "refinement/refine.py": {
+      "prior": "05d12021e212935c2e1acf502558186d866d21fd314134279ac1101fd88b7589",
+      "current": "c71487c626e919c12aa1931331db0bdf2560f1838d191a452da9f9eef1d43a06"
+    }
+  },
+  "bootstrap": "76b928a4bb940fda8659d6a1f12918b429a52cacb1b5e5868cf225740f7f6c0e",
+  "training_settings": {
+    "unchanged": [
+      "data",
+      "model",
+      "optimizer",
+      "scheduler",
+      "batch sampler",
+      "development cases",
+      "selection ordering"
+    ],
+    "changes": [
+      "Resume optimizer and RNG from step 384",
+      "Save terminal weights and optimizer before starting the external evaluation worker",
+      "Avoid eager PyTorch imports in spawned WASI workers",
+      "Reuse the identical hashed zero-adapter development receipt when eligible",
+      "Also persist post-training adapters before external evaluation"
+    ]
+  },
+  "refinement_reserve": {
+    "last_optimizer_update_utc": "2026-12-03T01:45:45+00:00",
+    "reason": "Reserve time in the 100-minute round for held-out execution, export and real inference after the first terminal judging worker timed out.",
+    "prior_limit": "640 updates or 15 minutes, whichever arrives first",
+    "selection_inputs": "development counts only"
+  },
+  "additional_io_behavior": "Reuse hash-bound identical ordinary development results and compare the primary's paired cases while the CPU verifies and builds the average. The eight admission counts, generated queries and test assertions are unchanged."
+}

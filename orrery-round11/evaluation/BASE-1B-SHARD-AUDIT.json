@@ -1,0 +1,143 @@
+{
+  "checkpoint": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round11\\base-1b",
+  "index_sha256": "b2d76e32b8bc0d092586c1f312556381aaead30ddaf95d3da2189a9c21416f97",
+  "lineage_sha256": "97b04b3390d25002e63819a296c1241101b3295e84d4561ed813daa79d527a55",
+  "stored_parameter_elements": 1009856512,
+  "tensor_data_bytes": 4039426048,
+  "stored_tensors": 224,
+  "shards": {
+    "model-00001-of-00021.safetensors": {
+      "sha256": "61bf82dbbebfa596aa512c73b31c5a8fa8eeacbac81e4a752a2aa44c34076363",
+      "tensor_count": 4,
+      "file_bytes": 201382304,
+      "data_bytes": 201381888
+    },
+    "model-00002-of-00021.safetensors": {
+      "sha256": "89d1ee8079e525f90170abc2b1cce33899d96e06fd277af545e324a90bbd866b",
+      "tensor_count": 11,
+      "file_bytes": 191903408,
+      "data_bytes": 191902208
+    },
+    "model-00003-of-00021.safetensors": {
+      "sha256": "3bcd618fc4b34d294e8415dc085c97ed9ebbe4139e8e5e3f0c6cbe15c5ce2ca7",
+      "tensor_count": 11,
+      "file_bytes": 191903408,
+      "data_bytes": 191902208
+    },
+    "model-00004-of-00021.safetensors": {
+      "sha256": "b4cf34e1afda0f516a171d1d5a9b39f9a4d574d5def033b17cc4d01d33850374",
+      "tensor_count": 11,
+      "file_bytes": 191903408,
+      "data_bytes": 191902208
+    },
+    "model-00005-of-00021.safetensors": {
+      "sha256": "6462c1edaaa7ba693dcf4ddecbacf582d5ea84418dbf658d29dd788ff58216f8",
+      "tensor_count": 11,
+      "file_bytes": 191903408,
+      "data_bytes": 191902208
+    },
+    "model-00006-of-00021.safetensors": {
+      "sha256": "634e7df52babaf42f4ad2a383caf40e44e3113a677de9bc0a2513dec31f4d20f",
+      "tensor_count": 11,
+      "file_bytes": 191903408,
+      "data_bytes": 191902208
+    },
+    "model-00007-of-00021.safetensors": {
+      "sha256": "26169e0e78d4bb790612d8c107cd20de1d64b5b33210b5b5864f4c5fc9d42afd",
+      "tensor_count": 11,
+      "file_bytes": 191903408,
+      "data_bytes": 191902208
+    },
+    "model-00008-of-00021.safetensors": {
+      "sha256": "34986415d6b1a8020565388fabccb426da0c2c36c4e312325238d5884835a6c2",
+      "tensor_count": 11,
+      "file_bytes": 191903408,
+      "data_bytes": 191902208
+    },
+    "model-00009-of-00021.safetensors": {
+      "sha256": "43ab9b27970f691d41150116af610591a7523723cfea0125b2b0089ea9c07f55",
+      "tensor_count": 11,
+      "file_bytes": 191903408,
+      "data_bytes": 191902208
+    },
+    "model-00010-of-00021.safetensors": {
+      "sha256": "db522f67186483cd8330bf3fdbefb6dc251e029595f99f7c311803cbd4cf86da",
+      "tensor_count": 11,
+      "file_bytes": 191903408,
+      "data_bytes": 191902208
+    },
+    "model-00011-of-00021.safetensors": {
+      "sha256": "f8437c56847bc6b61b2e6026a41bd377a9ed5b9d5302ca0b2d8f4217dcceb6b5",
+      "tensor_count": 11,
+      "file_bytes": 191903408,
+      "data_bytes": 191902208
+    },
+    "model-00012-of-00021.safetensors": {
+      "sha256": "18def65b7f0a3ba31ce8854db3e47b09afbce46096f3acf6670cb1fe13e910a3",
+      "tensor_count": 11,
+      "file_bytes": 191903424,
+      "data_bytes": 191902208
+    },
+    "model-00013-of-00021.safetensors": {
+      "sha256": "f59945f3460c7677cca05a4d432ec4c1c53f76e13e84887403c4bc958e8f51a6",
+      "tensor_count": 11,
+      "file_bytes": 191903424,
+      "data_bytes": 191902208
+    },
+    "model-00014-of-00021.safetensors": {
+      "sha256": "eebb294fea3acdaaebd66fcab278a6857256c9ffc4396753cea5eeb722fc945b",
+      "tensor_count": 11,
+      "file_bytes": 191903424,
+      "data_bytes": 191902208
+    },
+    "model-00015-of-00021.safetensors": {
+      "sha256": "7e07aabbd58d356c7991644697d86b37f5e276e85e8ab432ad4accd55cadccfa",
+      "tensor_count": 11,
+      "file_bytes": 191903424,
+      "data_bytes": 191902208
+    },
+    "model-00016-of-00021.safetensors": {
+      "sha256": "842e39b40b66796cf6124018b9c554cc58f774e71bf4d1e36f4e22569f8f2464",
+      "tensor_count": 11,
+      "file_bytes": 191903424,
+      "data_bytes": 191902208
+    },
+    "model-00017-of-00021.safetensors": {
+      "sha256": "be4d0e31cc96a8770cfaeecf18b7feffdf825e2ae0daab2f06ad7d55180f1576",
+      "tensor_count": 11,
+      "file_bytes": 191903424,
+      "data_bytes": 191902208
+    },
+    "model-00018-of-00021.safetensors": {
+      "sha256": "89fe6e6319b7cb06df31b9ca77607888daf2ec7212077d9a663d977241bcf371",
+      "tensor_count": 11,
+      "file_bytes": 191903424,
+      "data_bytes": 191902208
+    },
+    "model-00019-of-00021.safetensors": {
+      "sha256": "62c68c06a465a647ed108a5d1358e90a63ab6d420cf21666e1fbb4ed7e488088",
+      "tensor_count": 11,
+      "file_bytes": 191903424,
+      "data_bytes": 191902208
+    },
+    "model-00020-of-00021.safetensors": {
+      "sha256": "bc533336ddc37230863587f181a679048bae3e29d9b4ad2c88b20e26240dfb93",
+      "tensor_count": 11,
+      "file_bytes": 191903424,
+      "data_bytes": 191902208
+    },
+    "model-00021-of-00021.safetensors": {
+      "sha256": "6bcbbcc39dafa12a5d36622bbe48e9ab904bed016f61c84290fe03db793ac2d5",
+      "tensor_count": 11,
+      "file_bytes": 191903424,
+      "data_bytes": 191902208
+    }
+  },
+  "elements_by_dtype": {
+    "F32": 1009856512
+  },
+  "all_header_bounds_valid": true,
+  "all_source_hashes_valid": true,
+  "model_loaded": false,
+  "optimizer_or_activation_memory_measured": false
+}

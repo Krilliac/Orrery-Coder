@@ -1,0 +1,52 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "orrery-local-experience",
+  "sources": [
+    {
+      "id": "measured-orrery-experience",
+      "path": "observations-selected.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "tag": "actual_project_selected_receipts_snapshot",
+      "revision": "observations-sha256:c1a8978e1763215f1a5b9801e26752555ffd50fa3de660231c7e8ffad72d11fa",
+      "facts": [
+        {
+          "id": "strict_hits",
+          "question": "How many development functions had the correct line ranked first?",
+          "pointer": [
+            "strict_hits"
+          ]
+        },
+        {
+          "id": "two_hits",
+          "question": "How many development functions had the correct line in the top two?",
+          "pointer": [
+            "two_hits"
+          ]
+        },
+        {
+          "id": "locator_head",
+          "question": "What is the fingerprint of the evaluated fault locator?",
+          "pointer": [
+            "locator_head"
+          ]
+        },
+        {
+          "id": "repair_lesson",
+          "question": "What literal code change passed the checks in the stored repair example?",
+          "pointer": [
+            "repair_lesson"
+          ]
+        },
+        {
+          "id": "case_id",
+          "question": "Which training case supplied the saved repair example?",
+          "pointer": [
+            "case_id"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

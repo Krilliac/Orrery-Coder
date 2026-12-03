@@ -1,0 +1,16 @@
+{
+  "passed": true,
+  "tasks": 24,
+  "method_arithmetic_checked": true,
+  "public_and_hidden_sha256_verified": true,
+  "actual_sealed_model_files_verified_after_measurement": true,
+  "model_export_receipt_sha256": "d945283e4f2dec21807d0656cae609e766d27fd523984dc8b74cb97e8ba0f7de",
+  "model_identity_timing": "Post-measurement source integrity audit; no separate before-run content hash was stored by this lane.",
+  "no_op_or_rejected_candidates": 106,
+  "all_hidden_pass_candidates_also_pass_public": true,
+  "posthoc_exploratory_adaptive_token_estimate": false,
+  "adaptive_rule_prespecified": true,
+  "adaptive_latency_measured": false,
+  "report_sha256": "fcfa59a02c916056880fdfccd4e04937ade5185cd56d151c319df0f0920b2d9d",
+  "script_sha256": "f739c1cb497880b5618644396d27407634587c813cdd591b252ac8382105563f"
+}

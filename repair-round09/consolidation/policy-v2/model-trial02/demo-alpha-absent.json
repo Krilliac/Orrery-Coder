@@ -1,0 +1,105 @@
+{
+  "id": "demo-alpha/absent",
+  "scope": "demo-alpha",
+  "question": "What is the configured retry delay?",
+  "episode": {
+    "policy": "capability-matched-v1",
+    "tool_choice": {
+      "tool": "docs",
+      "method": "greedy model logits constrained to docs or final tool-name token sequences",
+      "forced_prefix": "{\"tool\":\"",
+      "allowed_name_token_ids": {
+        "docs": [
+          17510,
+          146,
+          65
+        ],
+        "final": [
+          133,
+          1161,
+          65
+        ]
+      },
+      "generated_name_token_ids": [
+        17510,
+        146,
+        65
+      ],
+      "allowed_token_logits": [
+        {
+          "133": 7.625,
+          "17510": 12.8125
+        },
+        {
+          "146": 18.125
+        },
+        {
+          "65": 14.6875
+        },
+        {
+          "5": -10.0
+        }
+      ],
+      "unconstrained": false,
+      "query_generated_by_model": false
+    },
+    "events": [
+      {
+        "action": {
+          "tool": "docs",
+          "args": {
+            "query": "What is the configured retry delay?"
+          }
+        },
+        "action_origin": "constrained_model_selected_tool_name",
+        "query_origin": "host_supplied_user_question",
+        "observation": {
+          "tool": "docs",
+          "ok": false,
+          "status": "not_found",
+          "returncode": 1,
+          "stdout": "",
+          "stderr": "No supported in-catalog fact matches. A hash-only bounded research gap was queued.",
+          "changes": [],
+          "truncated": false,
+          "knowledge": {
+            "scope": "demo-alpha",
+            "queued": true,
+            "raw_query_stored": false
+          }
+        }
+      },
+      {
+        "raw": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}",
+        "action": null,
+        "action_origin": "unconstrained_model_final_generation"
+      }
+    ],
+    "model_chosen_docs_calls": 1,
+    "docs_query_origin": "host_supplied_user_question",
+    "free_query_generation": false,
+    "model_answer": null,
+    "answer": null,
+    "source_grounded_fallback_used": false,
+    "source_grounded_fallback_answer": null,
+    "unconstrained_model_discovery": false,
+    "system_message": "You answer questions using the current approved project documentation. The only available tools are docs and final. Return one JSON object per action.\ndocs schema: {\"tool\":\"docs\",\"args\":{\"query\":\"short search query\"}}. This reads registered source-backed evidence. Use docs for unfamiliar or uncertain project facts.\nfinal schema: {\"tool\":\"final\",\"args\":{\"answer\":\"short answer\",\"confidence\":\"low|medium|high\",\"status\":\"complete|blocked\"}}. Answer from the current observation when provided. If documentation is absent, ambiguous or conflicting, say that the answer is unknown; do not invent a value. No shell, read, edit or test tools are available."
+  },
+  "preflight_expected_receipt": {
+    "tool": "docs",
+    "ok": false,
+    "status": "not_found",
+    "returncode": 1,
+    "stdout": "",
+    "stderr": "No supported in-catalog fact matches. A hash-only bounded research gap was queued.",
+    "changes": [],
+    "truncated": false,
+    "knowledge": {
+      "scope": "demo-alpha",
+      "queued": true,
+      "raw_query_stored": false
+    }
+  },
+  "known_source_answer": false,
+  "model_answer_correct_when_known": false
+}

@@ -1,0 +1,109 @@
+{
+  "complete": true,
+  "final_readonly_probes": [
+    {
+      "controller_before": "2026-12-02T14:18:49.301740+00:00",
+      "controller_after": "2026-12-02T14:18:49.894473+00:00",
+      "rtt_seconds": 0.5930000000007567,
+      "node_utc": "2026-12-02T14:18:52.2756112Z",
+      "node_clock_ahead_lower": 2.381138,
+      "node_clock_ahead_upper": 2.973871,
+      "state": {
+        "utc": "2026-12-02T14:18:52.2756112Z",
+        "gpu": [
+          {
+            "Name": "AMD Radeon 780M Graphics",
+            "ConfigManagerErrorCode": 0
+          },
+          {
+            "Name": "AMD Radeon RX 9060 XT",
+            "ConfigManagerErrorCode": 0
+          }
+        ],
+        "workers": []
+      }
+    },
+    {
+      "controller_before": "2026-12-02T14:18:49.894473+00:00",
+      "controller_after": "2026-12-02T14:18:50.435605+00:00",
+      "rtt_seconds": 0.5319999999992433,
+      "node_utc": "2026-12-02T14:18:52.8150386Z",
+      "node_clock_ahead_lower": 2.379433,
+      "node_clock_ahead_upper": 2.920565,
+      "state": {
+        "utc": "2026-12-02T14:18:52.8150386Z",
+        "gpu": [
+          {
+            "Name": "AMD Radeon 780M Graphics",
+            "ConfigManagerErrorCode": 0
+          },
+          {
+            "Name": "AMD Radeon RX 9060 XT",
+            "ConfigManagerErrorCode": 0
+          }
+        ],
+        "workers": []
+      }
+    },
+    {
+      "controller_before": "2026-12-02T14:18:50.435605+00:00",
+      "controller_after": "2026-12-02T14:18:50.982457+00:00",
+      "rtt_seconds": 0.5469999999986612,
+      "node_utc": "2026-12-02T14:18:53.3848621Z",
+      "node_clock_ahead_lower": 2.402405,
+      "node_clock_ahead_upper": 2.949257,
+      "state": {
+        "utc": "2026-12-02T14:18:53.3848621Z",
+        "gpu": [
+          {
+            "Name": "AMD Radeon 780M Graphics",
+            "ConfigManagerErrorCode": 0
+          },
+          {
+            "Name": "AMD Radeon RX 9060 XT",
+            "ConfigManagerErrorCode": 0
+          }
+        ],
+        "workers": []
+      }
+    }
+  ],
+  "runs": {
+    "eval": {
+      "tasks": 30,
+      "proposals_per_task": 4,
+      "all_candidate_and_model_hashes_verified": true,
+      "prompt_tokens_match_main": true,
+      "generation_seconds": 134.56300000000192,
+      "cold_load_verify_seconds": 8.81199999999808,
+      "node_process_seconds": 143.375,
+      "controller_launch_to_exit_seconds": 146.48399999999674,
+      "controller_fetch_seconds": 2.485000000000582,
+      "both_workers_controller_elapsed_seconds": 155.95300000000134,
+      "workers_controller_overlap_seconds": 149.06300000000192,
+      "raw_cross_host_generation_timestamp_overlap_seconds": 134.54993,
+      "node_end_minus_controller_exit_seconds": 1.796851,
+      "clock_caveat": "Node UTC end is later than the controller observed remote exit; absolute clocks differ. Controller monotonic timing is authoritative. Raw cross-host generation overlap is descriptive only."
+    },
+    "latency": {
+      "tasks": 6,
+      "proposals_per_task": 2,
+      "all_candidate_and_model_hashes_verified": true,
+      "prompt_tokens_match_main": true,
+      "generation_seconds": 24.92199999999866,
+      "cold_load_verify_seconds": 8.7970000000023,
+      "node_process_seconds": 33.71900000000096,
+      "controller_launch_to_exit_seconds": 38.125,
+      "controller_fetch_seconds": 1.5310000000026776,
+      "both_workers_controller_elapsed_seconds": 39.73399999999674,
+      "workers_controller_overlap_seconds": 34.7809999999954,
+      "raw_cross_host_generation_timestamp_overlap_seconds": 18.922549,
+      "node_end_minus_controller_exit_seconds": 1.800193,
+      "clock_caveat": "Node UTC end is later than the controller observed remote exit; absolute clocks differ. Controller monotonic timing is authoritative. Raw cross-host generation overlap is descriptive only."
+    }
+  },
+  "model_transfer_seconds_one_time": 15.203000000001339,
+  "final_gpu_healthy": true,
+  "research_workers_remaining": 0,
+  "no_gpu_work_started_by_verification": true
+}

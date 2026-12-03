@@ -1,0 +1,40 @@
+{
+  "facts": [
+    {
+      "id": "nat_00",
+      "question": "How many standby replicas remain warm in the backup cluster?",
+      "value": 2,
+      "excerpt": "Technical project specification note."
+    },
+    {
+      "id": "nat_01",
+      "question": "Which verification check runs before sealing a bundle export?",
+      "value": "digest-match",
+      "excerpt": "Technical project specification note."
+    },
+    {
+      "id": "nat_02",
+      "question": "What maximum line length triggers truncation in log receipts?",
+      "value": 2400,
+      "excerpt": "Technical project specification note."
+    },
+    {
+      "id": "nat_03",
+      "question": "How many warmup rounds run before measuring steady throughput?",
+      "value": 5,
+      "excerpt": "Technical project specification note."
+    },
+    {
+      "id": "nat_04",
+      "question": "Which dtype is used for master optimizer weights during workstation training?",
+      "value": "fp32",
+      "excerpt": "Technical project specification note."
+    },
+    {
+      "id": "nat_05",
+      "question": "How many fuel units bound each pinned CPython WASI assertion execution?",
+      "value": 3000000000,
+      "excerpt": "Technical project specification note."
+    }
+  ]
+}

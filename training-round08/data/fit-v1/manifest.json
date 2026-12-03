@@ -1,0 +1,22 @@
+{
+  "sealed": true,
+  "native_train_rows": 500,
+  "native_dev_rows": 16,
+  "ranker_train_groups": 498,
+  "ranker_selection_dev_groups": 16,
+  "ranker_pairwise_selection_dev_groups": 11,
+  "ranker_selection_dev_groups_with_correct_candidate": 11,
+  "withheld_test_families": 24,
+  "split_manifest_sha256": "576d71cf18b3d08643e99a3b1328151a19735ad81ee95dfc596edd2f235e3e11",
+  "generator_sha256": "db98102fa7aa5d4b6703373f936fb186cb92ef947812225221121e9da02ccfa7",
+  "files": {
+    "cases-dev.jsonl": "817122b37a51d77a61838812d44bc5f995e1047675402dfe411f22f85f00b38a",
+    "cases-train.jsonl": "daf4083b01e1b2a12e9fe75739f6c582fbd00b430f498e49b23b5f5031d8634d",
+    "dev.jsonl": "44024dd3a374c63286e13c645e738072de4834b389cb44164f14068aee196294",
+    "ranker-dev-all.jsonl": "5f941ae016f29ab02ef5a54152828d2fa9719bf0bc91d01e2f3b81b1c256906d",
+    "ranker-dev.jsonl": "85da5e059eea5b31b8d27e797616522c0a14c8a41019e7c3daca1546d4789961",
+    "ranker-train.jsonl": "e63b64e893a35dd4fa19ca8b5aab89dba9639d31f616b508704f2936fd856672",
+    "train.jsonl": "724821af129581c9a0d0cf2689a3f7149b8ba1786aa2478bb054ae393c3b56c5"
+  },
+  "label_contract": "Train uses verified source-training labels; selection-dev16 only for primary choice. Supplementary in-domain test24 never enters fitting/model selection. All generic dev pools have no gold insertion."
+}

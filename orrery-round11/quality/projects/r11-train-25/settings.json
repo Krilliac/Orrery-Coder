@@ -1,0 +1,23 @@
+{
+  "fragment_option": "vY4-hy-PfePHg",
+  "vector_label": {
+    "left": 15,
+    "right": 19
+  },
+  "ribbon_flag": -2.0,
+  "layer_mode": "yes",
+  "buffer_weight": 11900,
+  "module_token": "opal-83899",
+  "shard_seed": true,
+  "render_weight": [
+    -16,
+    -9
+  ],
+  "ribbon_floor": "yduy6749JwvTR7N_b",
+  "panel_limit": {
+    "left": 1,
+    "right": 25
+  },
+  "render_policy": -63.5,
+  "cell_offset": "enabled"
+}

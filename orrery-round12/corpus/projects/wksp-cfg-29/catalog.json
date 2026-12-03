@@ -1,0 +1,87 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "wksp-cfg-29",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "r12-cfg-v1",
+      "tag": "synthetic_project_settings",
+      "facts": [
+        {
+          "id": "broker_margin",
+          "question": "What is the configured broker margin?",
+          "pointer": [
+            "broker_margin"
+          ]
+        },
+        {
+          "id": "beacon_floor",
+          "question": "What is the configured beacon floor?",
+          "pointer": [
+            "beacon_floor"
+          ]
+        },
+        {
+          "id": "broker_threshold",
+          "question": "What is the configured broker threshold?",
+          "pointer": [
+            "broker_threshold"
+          ]
+        },
+        {
+          "id": "beacon_safety_cap",
+          "question": "What is the configured beacon safety_cap?",
+          "pointer": [
+            "beacon_safety_cap"
+          ]
+        },
+        {
+          "id": "beacon_slot_count",
+          "question": "What is the configured beacon slot_count?",
+          "pointer": [
+            "beacon_slot_count"
+          ]
+        },
+        {
+          "id": "journal_retries",
+          "question": "What is the configured journal retries?",
+          "pointer": [
+            "journal_retries"
+          ]
+        },
+        {
+          "id": "runner_threshold",
+          "question": "What is the configured runner threshold?",
+          "pointer": [
+            "runner_threshold"
+          ]
+        },
+        {
+          "id": "store_limit",
+          "question": "What is the configured store limit?",
+          "pointer": [
+            "store_limit"
+          ]
+        },
+        {
+          "id": "meter_timeout_ms",
+          "question": "What is the configured meter timeout_ms?",
+          "pointer": [
+            "meter_timeout_ms"
+          ]
+        },
+        {
+          "id": "probe_cutoff",
+          "question": "What is the configured probe cutoff?",
+          "pointer": [
+            "probe_cutoff"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

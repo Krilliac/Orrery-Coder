@@ -1,0 +1,38 @@
+{
+  "kind": "independent-standard-huggingface-cpu-package-smoke",
+  "started_utc": "2026-12-02T07:34:06.697456+00:00",
+  "model": "D:\\CodexScratch\\orrery-coder-20261201\\runs\\coding-round-04\\sft-new-clean\\best",
+  "python": "C:\\Users\\Nathan\\Desktop\\astra_construct0\\.venv-cuda\\Scripts\\python.exe",
+  "pid": 16896,
+  "passed": false,
+  "local_files_only": true,
+  "trust_remote_code": true,
+  "requested_dtype": "bfloat16",
+  "source_class_imports": false,
+  "heldout_inputs": false,
+  "input": "Harmless synthetic check: write OK.",
+  "environment": {
+    "CUDA_VISIBLE_DEVICES": "-1",
+    "OMP_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "HF_HUB_OFFLINE": "1",
+    "TRANSFORMERS_OFFLINE": null,
+    "HF_MODULES_CACHE": "C:/Users/Nathan/Documents/Codex/2026-12-01/https-chatgpt-com-share-6b0f0f01-e980/model-round04/hf-smoke-cache"
+  },
+  "stage": "imports",
+  "versions": {
+    "torch": "2.14.1+cu130",
+    "transformers": "5.24.1"
+  },
+  "threads": {
+    "intraop": 1,
+    "interop": 1
+  },
+  "error": {
+    "type": "PermissionError",
+    "message": "[WinError 5] Access is denied: 'D:\\\\CodexScratch\\\\orrery-coder-20261201\\\\runs\\\\coding-round-04\\\\sft-new-clean\\\\best'",
+    "traceback": "Traceback (most recent call last):\n  File \"D:\\CodexScratch\\orrery-coder-20261201\\hf-smoke-scratch\\package_smoke.py\", line 48, in main\n    root = args.model.resolve(strict=True)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"C:\\Users\\Nathan\\AppData\\Local\\Programs\\Python\\Python312\\Lib\\pathlib.py\", line 1240, in resolve\n    s = self._flavour.realpath(self, strict=strict)\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"<frozen ntpath>\", line 727, in realpath\nPermissionError: [WinError 5] Access is denied: 'D:\\\\CodexScratch\\\\orrery-coder-20261201\\\\runs\\\\coding-round-04\\\\sft-new-clean\\\\best'\n"
+  },
+  "seconds": 3.078,
+  "finished_utc": "2026-12-02T07:34:09.782175+00:00"
+}

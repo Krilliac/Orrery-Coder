@@ -1,0 +1,10 @@
+{
+  "no_training_or_selection_changes": true,
+  "historical": {
+    "model_generated_docs_calls": 18
+  },
+  "fresh": {
+    "model_generated_docs_calls": 19
+  },
+  "note": "Postselection trace classification only; no new dataset entries, rescore, or model update."
+}

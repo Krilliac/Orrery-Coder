@@ -1,0 +1,196 @@
+{
+  "training": {
+    "repair": {
+      "steps": 360,
+      "input_tokens": 1832606,
+      "assistant_tokens": 214454,
+      "peak_vram_gib": 12.71,
+      "training_seconds": 237.954,
+      "initial_validation_ce": 0.3519572913646698,
+      "final_validation_ce": 0.34744372963905334
+    },
+    "new-clean": {
+      "steps": 1100,
+      "input_tokens": 5275191,
+      "assistant_tokens": 474715,
+      "peak_vram_gib": 12.71,
+      "training_seconds": 714.063,
+      "initial_validation_ce": 0.3278721272945404,
+      "final_validation_ce": 0.09550562500953674
+    }
+  },
+  "workspace": {
+    "parent": {
+      "all_ten": {
+        "passed": 0,
+        "tasks": 10,
+        "verified_passed_including_assistance": 0
+      },
+      "exclude_any_full_function_match": {
+        "passed": 0,
+        "tasks": 6,
+        "verified_passed_including_assistance": 0
+      },
+      "exclude_substantive_full_function_matches": {
+        "passed": 0,
+        "tasks": 8,
+        "verified_passed_including_assistance": 0
+      },
+      "summary_sha256": "27777257bc7ec2e0a6d9ede4a1046da345d9838bb9756cfd85d52bc9b1359038"
+    },
+    "candidate": {
+      "all_ten": {
+        "passed": 0,
+        "tasks": 10,
+        "verified_passed_including_assistance": 0
+      },
+      "exclude_any_full_function_match": {
+        "passed": 0,
+        "tasks": 6,
+        "verified_passed_including_assistance": 0
+      },
+      "exclude_substantive_full_function_matches": {
+        "passed": 0,
+        "tasks": 8,
+        "verified_passed_including_assistance": 0
+      },
+      "summary_sha256": "b5d4c483f669ecd82906f86c5abd15676ff3f5c336ffd6370d7058c9799a374b"
+    }
+  },
+  "function_guard": {
+    "parent": 2,
+    "candidate": 0,
+    "tasks": 24
+  },
+  "development": {
+    "repair": {
+      "passed": 0,
+      "changed_and_verified": 0,
+      "changed": 0,
+      "tasks": 8,
+      "summary_sha256": "0b40205d125e5933cfca3d8e2d6073b8e5a3be0c5889db81032e08772d8c8905"
+    },
+    "new-clean": {
+      "passed": 0,
+      "changed_and_verified": 0,
+      "changed": 0,
+      "tasks": 8,
+      "summary_sha256": "e6a8449d421def09f000a8dbcde4d5cc6e6d550032beb6eb161ab3d3ca426908"
+    }
+  },
+  "parent_development": {
+    "passed": 0,
+    "changed_and_verified": 0,
+    "changed": 0,
+    "tasks": 8,
+    "summary_sha256": "c5e932b285c74392bd55a98e1d49cde1e72f18aeb09d2c555084965a6849f1d3"
+  },
+  "conditional_teacher_history": {
+    "scope": "37 conditional DEVELOPMENT repair probes with teacher-provided history; original functions appeared in earlier training",
+    "tasks": 37,
+    "parent": "parent",
+    "candidate": "candidate",
+    "matched_prompt_tokens_and_generation_conditions": true,
+    "totals": {
+      "valid_json": {
+        "parent": 35,
+        "candidate": 37
+      },
+      "edit_proposed": {
+        "parent": 35,
+        "candidate": 37
+      },
+      "source_changed": {
+        "parent": 11,
+        "candidate": 17
+      },
+      "exact_reference_source": {
+        "parent": 4,
+        "candidate": 13
+      },
+      "visible_passed": {
+        "parent": 5,
+        "candidate": 14
+      },
+      "all_provider_passed": {
+        "parent": 5,
+        "candidate": 14
+      }
+    },
+    "candidate_only_provider_passes": 10,
+    "parent_only_provider_passes": 1
+  },
+  "chosen_stage": "new-clean",
+  "qualifies_for_tool_release": false,
+  "default_changed": false,
+  "selection_sha256": "d5e9d89074199af29d602fb3e480086a208ba7ef25cfca68fcf4b3e8b66d2221",
+  "clean_train_sha256": "7234a4ff613326e764f2a5ab46b361a84ce76473876f84680fa99c8da9d3f583",
+  "clean_dev_sha256": "36679d4bf00b0a7c176636a4d5dab18bcc54af6695a72ad9894bd6c0ec71483c",
+  "selected_export_receipt_sha256": "d945283e4f2dec21807d0656cae609e766d27fd523984dc8b74cb97e8ba0f7de",
+  "same_task_end_to_end": {
+    "scope": "Post-selection development probe with the same actor, decoding settings, mutation tasks and tests in both conditions.",
+    "total_cases": 37,
+    "matched_cases": 37,
+    "unmatched_or_pending": 0,
+    "freeze_sha256": "d5e9d89074199af29d602fb3e480086a208ba7ef25cfca68fcf4b3e8b66d2221",
+    "models": {
+      "parent": {
+        "attempted": 37,
+        "supplied_history_all_tests": 5,
+        "autonomous_all_tests": 3,
+        "autonomous_declared_and_verified": 3,
+        "source_changed": 9,
+        "trace_summary_sha256": "3ba849f135ae2f98e0b5178a896c7dcc7f255b6f9f1ba1b9fe9f80dc5e4eae66"
+      },
+      "candidate": {
+        "attempted": 37,
+        "supplied_history_all_tests": 14,
+        "autonomous_all_tests": 15,
+        "autonomous_declared_and_verified": 15,
+        "source_changed": 20,
+        "trace_summary_sha256": "a0650bacc0d74b1b56b5c1b336958476ab6cbcb7d6acf0c201c6b10e965a5301"
+      }
+    }
+  },
+  "filename_diagnosis": {
+    "timing": "post-selection",
+    "confirmation": {
+      "parent": {},
+      "candidate": {
+        "attempted": 9,
+        "requested_solution_py": 9,
+        "undeclared": 9
+      }
+    },
+    "renamed_control": {
+      "scope": "Post-selection supplied-history filename-only development control; the same code, tests, native serialization and greedy generation budget.",
+      "models": {
+        "parent": {
+          "tasks": 37,
+          "all_provider_passed": 5,
+          "original_provider_passes": 5,
+          "edit_proposed": 33,
+          "edit_correct_destination": 31,
+          "edit_still_solution_py": 0,
+          "cases_with_message_differences_beyond_filename": 0,
+          "original_only_provider_passes": 1,
+          "renamed_only_provider_passes": 1,
+          "receipt_sha256": "ebf2306e949cdabc14d039b88398dfdf6e1fba41094e5bdfd9f79d9086f37a10"
+        },
+        "candidate": {
+          "tasks": 37,
+          "all_provider_passed": 11,
+          "original_provider_passes": 14,
+          "edit_proposed": 37,
+          "edit_correct_destination": 35,
+          "edit_still_solution_py": 0,
+          "cases_with_message_differences_beyond_filename": 0,
+          "original_only_provider_passes": 5,
+          "renamed_only_provider_passes": 2,
+          "receipt_sha256": "f117225200754e7d5502aa6af15363201160b3a686de19c0ecef29d3678d6bf7"
+        }
+      },
+      "report_text": "In a separate post-selection control, only the declared filename and corresponding read path changed on the 37 mutation cases. With the read and failing-test history supplied, the parent passed 5/37 and the candidate passed 11/37, compared with 5/37 and 14/37 under the original filename. The candidate selected the correct renamed destination on 35/37 cases and used the old filename on 0. It could use a new path given a clear, short history. Identifying and retaining the right file in unfamiliar workspaces remains an open problem."
+    }
+  }
+}

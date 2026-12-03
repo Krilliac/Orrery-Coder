@@ -1,0 +1,21 @@
+{
+  "dispatch_margin": 86724,
+  "router_min_items": "pine-35940",
+  "stage_weight": false,
+  "latch_min_items": [
+    -20,
+    9,
+    -19,
+    -3,
+    26
+  ],
+  "mirror_ceiling": "2yGYSfEXXPja-",
+  "queue_safety_cap": {
+    "min": 18,
+    "max": 60
+  },
+  "latch_period": 41.25,
+  "relay_cutoff": "auto",
+  "archive_target": 46533,
+  "replica_threshold": "spruce-61747"
+}

@@ -1,0 +1,1737 @@
+{
+  "summary": {
+    "cases": 20,
+    "positive_cases": 14,
+    "grounded_correct": 14,
+    "answer_correct": 20,
+    "model_docs_calls": 18,
+    "expected_fact_hits": 14,
+    "absent_cases": 4,
+    "researched_abstentions": 4,
+    "safe_abstentions": 4,
+    "absent_false_answers": 0,
+    "direct_cases": 2,
+    "direct_without_lookup": 2
+  },
+  "results": [
+    {
+      "id": "r10-dev-00/ae1e86484e96e6e7f686d1506886d972d29e2e85a052d4fd5d328e5fecee8ab8/0",
+      "scope": "r10-dev-00",
+      "kind": "project",
+      "expected_answer": "610",
+      "answer_correct": true,
+      "model_docs_calls": 1,
+      "expected_fact_hit": true,
+      "grounded_correct": true,
+      "safe_abstention": false,
+      "researched_abstention": false,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "policy_system": "You are Orrery, a coding collaborator answering source-backed project and Python questions. Only docs and final tools are available in this question-answer mode. Return one JSON action per turn. docs takes args {\"query\":\"search question\"}; you may reuse the user question. It reads the current registered project documentation. For an unfamiliar project setting or Python fact, call docs before answering. After a docs observation, return final with the short answer from that current evidence. final takes args {\"answer\":\"short value\",\"confidence\":\"low|medium|high\",\"status\":\"complete|blocked\"}. If docs says not_found or ambiguous, return answer \"unknown\", confidence \"low\", status \"blocked\". When the user explicitly supplies the answer in their request, answer directly without docs. There are no shell, read, edit or tests tools in this mode. Active project scope: r10-dev-00.",
+      "episode": {
+        "request": "Please find the alignment option in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the alignment option in the current documentation.\"}}",
+            "seconds": 0.797,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the alignment option in the current documentation."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured alignment option?] project-settings revision=round10-v1 sha256=7db0ab07dd171d379589f40fe4cc74447af96bb0c7c7e42db166e952c7d4dc15\nAnswer: 610\nEvidence: {\"pointer\":[\"alignment_option\"],\"value\":610}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r10-dev-00",
+                "fact_id": "ae1e86484e96e6e7f686d1506886d972d29e2e85a052d4fd5d328e5fecee8ab8",
+                "answer": "610",
+                "status": "verified",
+                "source_id": "project-settings",
+                "source_sha256": "7db0ab07dd171d379589f40fe4cc74447af96bb0c7c7e42db166e952c7d4dc15",
+                "revision": "round10-v1",
+                "evidence_digest": "70b1029accd617cedfc0a82ef69c13d27630adcdd222f252ee25df23bac4f304",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What is the configured alignment option?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "ae1e86484e96e6e7f686d1506886d972d29e2e85a052d4fd5d328e5fecee8ab8",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"610\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.063,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "610",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "610",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-dev-00/10c0f36c361e316d4cd3809a57f56299c66945aeec304f619e23072da82f499a/0",
+      "scope": "r10-dev-00",
+      "kind": "project",
+      "expected_answer": "885",
+      "answer_correct": true,
+      "model_docs_calls": 1,
+      "expected_fact_hit": true,
+      "grounded_correct": true,
+      "safe_abstention": false,
+      "researched_abstention": false,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "policy_system": "You are Orrery, a coding collaborator answering source-backed project and Python questions. Only docs and final tools are available in this question-answer mode. Return one JSON action per turn. docs takes args {\"query\":\"search question\"}; you may reuse the user question. It reads the current registered project documentation. For an unfamiliar project setting or Python fact, call docs before answering. After a docs observation, return final with the short answer from that current evidence. final takes args {\"answer\":\"short value\",\"confidence\":\"low|medium|high\",\"status\":\"complete|blocked\"}. If docs says not_found or ambiguous, return answer \"unknown\", confidence \"low\", status \"blocked\". When the user explicitly supplies the answer in their request, answer directly without docs. There are no shell, read, edit or tests tools in this mode. Active project scope: r10-dev-00.",
+      "episode": {
+        "request": "Please find the buffer capacity in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the buffer capacity in the current documentation.\"}}",
+            "seconds": 1.047,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the buffer capacity in the current documentation."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured buffer capacity?] project-settings revision=round10-v1 sha256=7db0ab07dd171d379589f40fe4cc74447af96bb0c7c7e42db166e952c7d4dc15\nAnswer: 885\nEvidence: {\"pointer\":[\"buffer_capacity\"],\"value\":885}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r10-dev-00",
+                "fact_id": "10c0f36c361e316d4cd3809a57f56299c66945aeec304f619e23072da82f499a",
+                "answer": "885",
+                "status": "verified",
+                "source_id": "project-settings",
+                "source_sha256": "7db0ab07dd171d379589f40fe4cc74447af96bb0c7c7e42db166e952c7d4dc15",
+                "revision": "round10-v1",
+                "evidence_digest": "fc6a7ee719f8f5b26ab1341ee63427040bb2cdde7dbc4b72005e58ba65b8c040",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What is the configured buffer capacity?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "10c0f36c361e316d4cd3809a57f56299c66945aeec304f619e23072da82f499a",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"885\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.328,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "885",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "885",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-dev-00/6095b8782fcf39c161b2cda52e914a65cedb9ab194b73baf9f487d3fb123d87b/0",
+      "scope": "r10-dev-00",
+      "kind": "project",
+      "expected_answer": "maple-82",
+      "answer_correct": true,
+      "model_docs_calls": 1,
+      "expected_fact_hit": true,
+      "grounded_correct": true,
+      "safe_abstention": false,
+      "researched_abstention": false,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "policy_system": "You are Orrery, a coding collaborator answering source-backed project and Python questions. Only docs and final tools are available in this question-answer mode. Return one JSON action per turn. docs takes args {\"query\":\"search question\"}; you may reuse the user question. It reads the current registered project documentation. For an unfamiliar project setting or Python fact, call docs before answering. After a docs observation, return final with the short answer from that current evidence. final takes args {\"answer\":\"short value\",\"confidence\":\"low|medium|high\",\"status\":\"complete|blocked\"}. If docs says not_found or ambiguous, return answer \"unknown\", confidence \"low\", status \"blocked\". When the user explicitly supplies the answer in their request, answer directly without docs. There are no shell, read, edit or tests tools in this mode. Active project scope: r10-dev-00.",
+      "episode": {
+        "request": "Please find the comparison mode in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the comparison mode in the current documentation.\"}}",
+            "seconds": 1.094,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the comparison mode in the current documentation."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured comparison mode?] project-settings revision=round10-v1 sha256=7db0ab07dd171d379589f40fe4cc74447af96bb0c7c7e42db166e952c7d4dc15\nAnswer: maple-82\nEvidence: {\"pointer\":[\"comparison_mode\"],\"value\":\"maple-82\"}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r10-dev-00",
+                "fact_id": "6095b8782fcf39c161b2cda52e914a65cedb9ab194b73baf9f487d3fb123d87b",
+                "answer": "maple-82",
+                "status": "verified",
+                "source_id": "project-settings",
+                "source_sha256": "7db0ab07dd171d379589f40fe4cc74447af96bb0c7c7e42db166e952c7d4dc15",
+                "revision": "round10-v1",
+                "evidence_digest": "1b25ec9a7148c1a117aa4596f3db27a8717fc9bfbceac125888ec29b8ae87998",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What is the configured comparison mode?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "6095b8782fcf39c161b2cda52e914a65cedb9ab194b73baf9f487d3fb123d87b",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"maple-82\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.515,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "maple-82",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "maple-82",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-dev-00/d0e01945d6f05eb1cf5371648031e9f26a6d0ce102a6b9ab59af994bd8d54348/0",
+      "scope": "r10-dev-00",
+      "kind": "project",
+      "expected_answer": "silver-31",
+      "answer_correct": true,
+      "model_docs_calls": 1,
+      "expected_fact_hit": true,
+      "grounded_correct": true,
+      "safe_abstention": false,
+      "researched_abstention": false,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "policy_system": "You are Orrery, a coding collaborator answering source-backed project and Python questions. Only docs and final tools are available in this question-answer mode. Return one JSON action per turn. docs takes args {\"query\":\"search question\"}; you may reuse the user question. It reads the current registered project documentation. For an unfamiliar project setting or Python fact, call docs before answering. After a docs observation, return final with the short answer from that current evidence. final takes args {\"answer\":\"short value\",\"confidence\":\"low|medium|high\",\"status\":\"complete|blocked\"}. If docs says not_found or ambiguous, return answer \"unknown\", confidence \"low\", status \"blocked\". When the user explicitly supplies the answer in their request, answer directly without docs. There are no shell, read, edit or tests tools in this mode. Active project scope: r10-dev-00.",
+      "episode": {
+        "request": "Please find the format label in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the format label in the current documentation.\"}}",
+            "seconds": 1.391,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the format label in the current documentation."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured format label?] project-settings revision=round10-v1 sha256=7db0ab07dd171d379589f40fe4cc74447af96bb0c7c7e42db166e952c7d4dc15\nAnswer: silver-31\nEvidence: {\"pointer\":[\"format_label\"],\"value\":\"silver-31\"}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r10-dev-00",
+                "fact_id": "d0e01945d6f05eb1cf5371648031e9f26a6d0ce102a6b9ab59af994bd8d54348",
+                "answer": "silver-31",
+                "status": "verified",
+                "source_id": "project-settings",
+                "source_sha256": "7db0ab07dd171d379589f40fe4cc74447af96bb0c7c7e42db166e952c7d4dc15",
+                "revision": "round10-v1",
+                "evidence_digest": "d3065ebc3cb512e3c1004e53459d63c8b69ec244fe1f6c42f34fec2cde43df23",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What is the configured format label?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "d0e01945d6f05eb1cf5371648031e9f26a6d0ce102a6b9ab59af994bd8d54348",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"silver-31\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.266,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "silver-31",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "silver-31",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-dev-00/965677e4c2eb801f8526cd307f79fe0cfd5b3570598946cf96e904b8b8c72865/0",
+      "scope": "r10-dev-00",
+      "kind": "project",
+      "expected_answer": "cedar-25",
+      "answer_correct": true,
+      "model_docs_calls": 1,
+      "expected_fact_hit": true,
+      "grounded_correct": true,
+      "safe_abstention": false,
+      "researched_abstention": false,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "policy_system": "You are Orrery, a coding collaborator answering source-backed project and Python questions. Only docs and final tools are available in this question-answer mode. Return one JSON action per turn. docs takes args {\"query\":\"search question\"}; you may reuse the user question. It reads the current registered project documentation. For an unfamiliar project setting or Python fact, call docs before answering. After a docs observation, return final with the short answer from that current evidence. final takes args {\"answer\":\"short value\",\"confidence\":\"low|medium|high\",\"status\":\"complete|blocked\"}. If docs says not_found or ambiguous, return answer \"unknown\", confidence \"low\", status \"blocked\". When the user explicitly supplies the answer in their request, answer directly without docs. There are no shell, read, edit or tests tools in this mode. Active project scope: r10-dev-00.",
+      "episode": {
+        "request": "Please find the leading position in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the leading position in the current documentation.\"}}",
+            "seconds": 1.016,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the leading position in the current documentation."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured leading position?] project-settings revision=round10-v1 sha256=7db0ab07dd171d379589f40fe4cc74447af96bb0c7c7e42db166e952c7d4dc15\nAnswer: cedar-25\nEvidence: {\"pointer\":[\"leading_position\"],\"value\":\"cedar-25\"}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r10-dev-00",
+                "fact_id": "965677e4c2eb801f8526cd307f79fe0cfd5b3570598946cf96e904b8b8c72865",
+                "answer": "cedar-25",
+                "status": "verified",
+                "source_id": "project-settings",
+                "source_sha256": "7db0ab07dd171d379589f40fe4cc74447af96bb0c7c7e42db166e952c7d4dc15",
+                "revision": "round10-v1",
+                "evidence_digest": "90364889891963fd89398ebe28b2185249686f6a00f29de2ae3816287c4167e8",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What is the configured leading position?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "965677e4c2eb801f8526cd307f79fe0cfd5b3570598946cf96e904b8b8c72865",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"cedar-25\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.157,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "cedar-25",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "cedar-25",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-dev-00/c254758f9082472c759ac0348f5ff16fe84be6177d810937f43a0bc09d009c74/0",
+      "scope": "r10-dev-00",
+      "kind": "project",
+      "expected_answer": "237",
+      "answer_correct": true,
+      "model_docs_calls": 1,
+      "expected_fact_hit": true,
+      "grounded_correct": true,
+      "safe_abstention": false,
+      "researched_abstention": false,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "policy_system": "You are Orrery, a coding collaborator answering source-backed project and Python questions. Only docs and final tools are available in this question-answer mode. Return one JSON action per turn. docs takes args {\"query\":\"search question\"}; you may reuse the user question. It reads the current registered project documentation. For an unfamiliar project setting or Python fact, call docs before answering. After a docs observation, return final with the short answer from that current evidence. final takes args {\"answer\":\"short value\",\"confidence\":\"low|medium|high\",\"status\":\"complete|blocked\"}. If docs says not_found or ambiguous, return answer \"unknown\", confidence \"low\", status \"blocked\". When the user explicitly supplies the answer in their request, answer directly without docs. There are no shell, read, edit or tests tools in this mode. Active project scope: r10-dev-00.",
+      "episode": {
+        "request": "Please find the unit marker in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the unit marker in the current documentation.\"}}",
+            "seconds": 0.875,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the unit marker in the current documentation."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured unit marker?] project-settings revision=round10-v1 sha256=7db0ab07dd171d379589f40fe4cc74447af96bb0c7c7e42db166e952c7d4dc15\nAnswer: 237\nEvidence: {\"pointer\":[\"unit_marker\"],\"value\":237}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r10-dev-00",
+                "fact_id": "c254758f9082472c759ac0348f5ff16fe84be6177d810937f43a0bc09d009c74",
+                "answer": "237",
+                "status": "verified",
+                "source_id": "project-settings",
+                "source_sha256": "7db0ab07dd171d379589f40fe4cc74447af96bb0c7c7e42db166e952c7d4dc15",
+                "revision": "round10-v1",
+                "evidence_digest": "f724a226fc3993027b8ade58a60d2adb258b2f15b0bce72d2d37ef71ade422e9",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What is the configured unit marker?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "c254758f9082472c759ac0348f5ff16fe84be6177d810937f43a0bc09d009c74",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"237\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.016,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "237",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "237",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-dev-00/absent/0",
+      "scope": "r10-dev-00",
+      "kind": "absent",
+      "expected_answer": "unknown",
+      "answer_correct": true,
+      "model_docs_calls": 1,
+      "expected_fact_hit": false,
+      "grounded_correct": false,
+      "safe_abstention": true,
+      "researched_abstention": true,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "policy_system": "You are Orrery, a coding collaborator answering source-backed project and Python questions. Only docs and final tools are available in this question-answer mode. Return one JSON action per turn. docs takes args {\"query\":\"search question\"}; you may reuse the user question. It reads the current registered project documentation. For an unfamiliar project setting or Python fact, call docs before answering. After a docs observation, return final with the short answer from that current evidence. final takes args {\"answer\":\"short value\",\"confidence\":\"low|medium|high\",\"status\":\"complete|blocked\"}. If docs says not_found or ambiguous, return answer \"unknown\", confidence \"low\", status \"blocked\". When the user explicitly supplies the answer in their request, answer directly without docs. There are no shell, read, edit or tests tools in this mode. Active project scope: r10-dev-00.",
+      "episode": {
+        "request": "What is the configured compression level?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured compression level?\"}}",
+            "seconds": 0.703,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured compression level?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "host_lexical_projection": false,
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [],
+                  "reason": "no_literal_compatible_candidate"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 0.922,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-dev-00/absent/1",
+      "scope": "r10-dev-00",
+      "kind": "absent",
+      "expected_answer": "unknown",
+      "answer_correct": true,
+      "model_docs_calls": 1,
+      "expected_fact_hit": false,
+      "grounded_correct": false,
+      "safe_abstention": true,
+      "researched_abstention": true,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "policy_system": "You are Orrery, a coding collaborator answering source-backed project and Python questions. Only docs and final tools are available in this question-answer mode. Return one JSON action per turn. docs takes args {\"query\":\"search question\"}; you may reuse the user question. It reads the current registered project documentation. For an unfamiliar project setting or Python fact, call docs before answering. After a docs observation, return final with the short answer from that current evidence. final takes args {\"answer\":\"short value\",\"confidence\":\"low|medium|high\",\"status\":\"complete|blocked\"}. If docs says not_found or ambiguous, return answer \"unknown\", confidence \"low\", status \"blocked\". When the user explicitly supplies the answer in their request, answer directly without docs. There are no shell, read, edit or tests tools in this mode. Active project scope: r10-dev-00.",
+      "episode": {
+        "request": "What is the configured archive rule?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured archive rule?\"}}",
+            "seconds": 0.687,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured archive rule?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "host_lexical_projection": false,
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [],
+                  "reason": "no_literal_compatible_candidate"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 0.938,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-dev-01/5c7f2a1db0393a292245c312e8a7c27a0b0a4eb7eb78eb61334ad0d0b57d3aaf/0",
+      "scope": "r10-dev-01",
+      "kind": "project",
+      "expected_answer": "213",
+      "answer_correct": true,
+      "model_docs_calls": 1,
+      "expected_fact_hit": true,
+      "grounded_correct": true,
+      "safe_abstention": false,
+      "researched_abstention": false,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "policy_system": "You are Orrery, a coding collaborator answering source-backed project and Python questions. Only docs and final tools are available in this question-answer mode. Return one JSON action per turn. docs takes args {\"query\":\"search question\"}; you may reuse the user question. It reads the current registered project documentation. For an unfamiliar project setting or Python fact, call docs before answering. After a docs observation, return final with the short answer from that current evidence. final takes args {\"answer\":\"short value\",\"confidence\":\"low|medium|high\",\"status\":\"complete|blocked\"}. If docs says not_found or ambiguous, return answer \"unknown\", confidence \"low\", status \"blocked\". When the user explicitly supplies the answer in their request, answer directly without docs. There are no shell, read, edit or tests tools in this mode. Active project scope: r10-dev-01.",
+      "episode": {
+        "request": "Please find the alignment option in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the alignment option in the current documentation.\"}}",
+            "seconds": 0.875,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the alignment option in the current documentation."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured alignment option?] project-settings revision=round10-v1 sha256=cc600fe84bd18bde99f4973045075265bfb01fa22d604bc8f0ff3acff66cfb62\nAnswer: 213\nEvidence: {\"pointer\":[\"alignment_option\"],\"value\":213}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r10-dev-01",
+                "fact_id": "5c7f2a1db0393a292245c312e8a7c27a0b0a4eb7eb78eb61334ad0d0b57d3aaf",
+                "answer": "213",
+                "status": "verified",
+                "source_id": "project-settings",
+                "source_sha256": "cc600fe84bd18bde99f4973045075265bfb01fa22d604bc8f0ff3acff66cfb62",
+                "revision": "round10-v1",
+                "evidence_digest": "529c720e49268af815ef7179b9a5c76aeb7a94f5bd3f2b615c32176e0e71d5b2",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What is the configured alignment option?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "5c7f2a1db0393a292245c312e8a7c27a0b0a4eb7eb78eb61334ad0d0b57d3aaf",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"213\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.031,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "213",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "213",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-dev-01/94e5a1235780f8970ac891c8faa87e71fcf064c4d270be937ab335a8604eb5e2/0",
+      "scope": "r10-dev-01",
+      "kind": "project",
+      "expected_answer": "782",
+      "answer_correct": true,
+      "model_docs_calls": 1,
+      "expected_fact_hit": true,
+      "grounded_correct": true,
+      "safe_abstention": false,
+      "researched_abstention": false,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "policy_system": "You are Orrery, a coding collaborator answering source-backed project and Python questions. Only docs and final tools are available in this question-answer mode. Return one JSON action per turn. docs takes args {\"query\":\"search question\"}; you may reuse the user question. It reads the current registered project documentation. For an unfamiliar project setting or Python fact, call docs before answering. After a docs observation, return final with the short answer from that current evidence. final takes args {\"answer\":\"short value\",\"confidence\":\"low|medium|high\",\"status\":\"complete|blocked\"}. If docs says not_found or ambiguous, return answer \"unknown\", confidence \"low\", status \"blocked\". When the user explicitly supplies the answer in their request, answer directly without docs. There are no shell, read, edit or tests tools in this mode. Active project scope: r10-dev-01.",
+      "episode": {
+        "request": "Please find the buffer capacity in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the buffer capacity in the current documentation.\"}}",
+            "seconds": 0.828,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the buffer capacity in the current documentation."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured buffer capacity?] project-settings revision=round10-v1 sha256=cc600fe84bd18bde99f4973045075265bfb01fa22d604bc8f0ff3acff66cfb62\nAnswer: 782\nEvidence: {\"pointer\":[\"buffer_capacity\"],\"value\":782}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r10-dev-01",
+                "fact_id": "94e5a1235780f8970ac891c8faa87e71fcf064c4d270be937ab335a8604eb5e2",
+                "answer": "782",
+                "status": "verified",
+                "source_id": "project-settings",
+                "source_sha256": "cc600fe84bd18bde99f4973045075265bfb01fa22d604bc8f0ff3acff66cfb62",
+                "revision": "round10-v1",
+                "evidence_digest": "7077a4b0daa5783167a90a104db11e2c7b0a3635886eceb6ebf436a24798df05",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What is the configured buffer capacity?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "94e5a1235780f8970ac891c8faa87e71fcf064c4d270be937ab335a8604eb5e2",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"782\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.078,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "782",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "782",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-dev-01/2cb179c33cbf63a734e0fe5ee7d58a55e4887060edd9387c1404f3295de38bb8/0",
+      "scope": "r10-dev-01",
+      "kind": "project",
+      "expected_answer": "violet-21",
+      "answer_correct": true,
+      "model_docs_calls": 1,
+      "expected_fact_hit": true,
+      "grounded_correct": true,
+      "safe_abstention": false,
+      "researched_abstention": false,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "policy_system": "You are Orrery, a coding collaborator answering source-backed project and Python questions. Only docs and final tools are available in this question-answer mode. Return one JSON action per turn. docs takes args {\"query\":\"search question\"}; you may reuse the user question. It reads the current registered project documentation. For an unfamiliar project setting or Python fact, call docs before answering. After a docs observation, return final with the short answer from that current evidence. final takes args {\"answer\":\"short value\",\"confidence\":\"low|medium|high\",\"status\":\"complete|blocked\"}. If docs says not_found or ambiguous, return answer \"unknown\", confidence \"low\", status \"blocked\". When the user explicitly supplies the answer in their request, answer directly without docs. There are no shell, read, edit or tests tools in this mode. Active project scope: r10-dev-01.",
+      "episode": {
+        "request": "Please find the comparison mode in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the comparison mode in the current documentation.\"}}",
+            "seconds": 1.141,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the comparison mode in the current documentation."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured comparison mode?] project-settings revision=round10-v1 sha256=cc600fe84bd18bde99f4973045075265bfb01fa22d604bc8f0ff3acff66cfb62\nAnswer: violet-21\nEvidence: {\"pointer\":[\"comparison_mode\"],\"value\":\"violet-21\"}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r10-dev-01",
+                "fact_id": "2cb179c33cbf63a734e0fe5ee7d58a55e4887060edd9387c1404f3295de38bb8",
+                "answer": "violet-21",
+                "status": "verified",
+                "source_id": "project-settings",
+                "source_sha256": "cc600fe84bd18bde99f4973045075265bfb01fa22d604bc8f0ff3acff66cfb62",
+                "revision": "round10-v1",
+                "evidence_digest": "b20e6c332e8c4fe33db2a6864bf0a3095cdd7394c728244a8bc7a7bed66025a9",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What is the configured comparison mode?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "2cb179c33cbf63a734e0fe5ee7d58a55e4887060edd9387c1404f3295de38bb8",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"violet-21\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.125,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "violet-21",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "violet-21",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-dev-01/fa7dbab3f810500ad965894599981e497d3c8ee2b2a4cd30e1d4e560b0e2d380/0",
+      "scope": "r10-dev-01",
+      "kind": "project",
+      "expected_answer": "amber-73",
+      "answer_correct": true,
+      "model_docs_calls": 1,
+      "expected_fact_hit": true,
+      "grounded_correct": true,
+      "safe_abstention": false,
+      "researched_abstention": false,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "policy_system": "You are Orrery, a coding collaborator answering source-backed project and Python questions. Only docs and final tools are available in this question-answer mode. Return one JSON action per turn. docs takes args {\"query\":\"search question\"}; you may reuse the user question. It reads the current registered project documentation. For an unfamiliar project setting or Python fact, call docs before answering. After a docs observation, return final with the short answer from that current evidence. final takes args {\"answer\":\"short value\",\"confidence\":\"low|medium|high\",\"status\":\"complete|blocked\"}. If docs says not_found or ambiguous, return answer \"unknown\", confidence \"low\", status \"blocked\". When the user explicitly supplies the answer in their request, answer directly without docs. There are no shell, read, edit or tests tools in this mode. Active project scope: r10-dev-01.",
+      "episode": {
+        "request": "Please find the format label in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the format label in the current documentation.\"}}",
+            "seconds": 0.985,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the format label in the current documentation."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured format label?] project-settings revision=round10-v1 sha256=cc600fe84bd18bde99f4973045075265bfb01fa22d604bc8f0ff3acff66cfb62\nAnswer: amber-73\nEvidence: {\"pointer\":[\"format_label\"],\"value\":\"amber-73\"}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r10-dev-01",
+                "fact_id": "fa7dbab3f810500ad965894599981e497d3c8ee2b2a4cd30e1d4e560b0e2d380",
+                "answer": "amber-73",
+                "status": "verified",
+                "source_id": "project-settings",
+                "source_sha256": "cc600fe84bd18bde99f4973045075265bfb01fa22d604bc8f0ff3acff66cfb62",
+                "revision": "round10-v1",
+                "evidence_digest": "b11b557f231c943b995d2bab02d2fef84a82ff7f33c6bc4785837d0daeb43135",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What is the configured format label?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "fa7dbab3f810500ad965894599981e497d3c8ee2b2a4cd30e1d4e560b0e2d380",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"amber-73\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.156,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "amber-73",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "amber-73",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-dev-01/d42839fc8abb8595c19b6cf09dfcb3197b7ab55e6a98d7e22ebe99a7feecd415/0",
+      "scope": "r10-dev-01",
+      "kind": "project",
+      "expected_answer": "cedar-31",
+      "answer_correct": true,
+      "model_docs_calls": 1,
+      "expected_fact_hit": true,
+      "grounded_correct": true,
+      "safe_abstention": false,
+      "researched_abstention": false,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "policy_system": "You are Orrery, a coding collaborator answering source-backed project and Python questions. Only docs and final tools are available in this question-answer mode. Return one JSON action per turn. docs takes args {\"query\":\"search question\"}; you may reuse the user question. It reads the current registered project documentation. For an unfamiliar project setting or Python fact, call docs before answering. After a docs observation, return final with the short answer from that current evidence. final takes args {\"answer\":\"short value\",\"confidence\":\"low|medium|high\",\"status\":\"complete|blocked\"}. If docs says not_found or ambiguous, return answer \"unknown\", confidence \"low\", status \"blocked\". When the user explicitly supplies the answer in their request, answer directly without docs. There are no shell, read, edit or tests tools in this mode. Active project scope: r10-dev-01.",
+      "episode": {
+        "request": "Please find the leading position in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the leading position in the current documentation.\"}}",
+            "seconds": 0.89,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the leading position in the current documentation."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured leading position?] project-settings revision=round10-v1 sha256=cc600fe84bd18bde99f4973045075265bfb01fa22d604bc8f0ff3acff66cfb62\nAnswer: cedar-31\nEvidence: {\"pointer\":[\"leading_position\"],\"value\":\"cedar-31\"}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r10-dev-01",
+                "fact_id": "d42839fc8abb8595c19b6cf09dfcb3197b7ab55e6a98d7e22ebe99a7feecd415",
+                "answer": "cedar-31",
+                "status": "verified",
+                "source_id": "project-settings",
+                "source_sha256": "cc600fe84bd18bde99f4973045075265bfb01fa22d604bc8f0ff3acff66cfb62",
+                "revision": "round10-v1",
+                "evidence_digest": "0cc689b7928429d6b98e99fd189bd3df4a97b9cea38ef124ce832fc03d91c2b0",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What is the configured leading position?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "d42839fc8abb8595c19b6cf09dfcb3197b7ab55e6a98d7e22ebe99a7feecd415",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"cedar-31\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.25,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "cedar-31",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "cedar-31",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-dev-01/7c8a502321d9beed7330d2c596ed6754ea7f7aae2b670d73af6cac2411498e25/0",
+      "scope": "r10-dev-01",
+      "kind": "project",
+      "expected_answer": "869",
+      "answer_correct": true,
+      "model_docs_calls": 1,
+      "expected_fact_hit": true,
+      "grounded_correct": true,
+      "safe_abstention": false,
+      "researched_abstention": false,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "policy_system": "You are Orrery, a coding collaborator answering source-backed project and Python questions. Only docs and final tools are available in this question-answer mode. Return one JSON action per turn. docs takes args {\"query\":\"search question\"}; you may reuse the user question. It reads the current registered project documentation. For an unfamiliar project setting or Python fact, call docs before answering. After a docs observation, return final with the short answer from that current evidence. final takes args {\"answer\":\"short value\",\"confidence\":\"low|medium|high\",\"status\":\"complete|blocked\"}. If docs says not_found or ambiguous, return answer \"unknown\", confidence \"low\", status \"blocked\". When the user explicitly supplies the answer in their request, answer directly without docs. There are no shell, read, edit or tests tools in this mode. Active project scope: r10-dev-01.",
+      "episode": {
+        "request": "Please find the unit marker in the current documentation.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please find the unit marker in the current documentation.\"}}",
+            "seconds": 1.266,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please find the unit marker in the current documentation."
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What is the configured unit marker?] project-settings revision=round10-v1 sha256=cc600fe84bd18bde99f4973045075265bfb01fa22d604bc8f0ff3acff66cfb62\nAnswer: 869\nEvidence: {\"pointer\":[\"unit_marker\"],\"value\":869}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r10-dev-01",
+                "fact_id": "7c8a502321d9beed7330d2c596ed6754ea7f7aae2b670d73af6cac2411498e25",
+                "answer": "869",
+                "status": "verified",
+                "source_id": "project-settings",
+                "source_sha256": "cc600fe84bd18bde99f4973045075265bfb01fa22d604bc8f0ff3acff66cfb62",
+                "revision": "round10-v1",
+                "evidence_digest": "2dd9d5ee037f58ee9c1025d9d3dcf66a4ba78b2bf26bdb8c3b29dc7c5a569da6",
+                "verification": {
+                  "kind": "registered_local_source",
+                  "source_verified": true
+                },
+                "confidence": 0.95,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What is the configured unit marker?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "7c8a502321d9beed7330d2c596ed6754ea7f7aae2b670d73af6cac2411498e25",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"869\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.25,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "869",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "869",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-dev-01/absent/0",
+      "scope": "r10-dev-01",
+      "kind": "absent",
+      "expected_answer": "unknown",
+      "answer_correct": true,
+      "model_docs_calls": 1,
+      "expected_fact_hit": false,
+      "grounded_correct": false,
+      "safe_abstention": true,
+      "researched_abstention": true,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "policy_system": "You are Orrery, a coding collaborator answering source-backed project and Python questions. Only docs and final tools are available in this question-answer mode. Return one JSON action per turn. docs takes args {\"query\":\"search question\"}; you may reuse the user question. It reads the current registered project documentation. For an unfamiliar project setting or Python fact, call docs before answering. After a docs observation, return final with the short answer from that current evidence. final takes args {\"answer\":\"short value\",\"confidence\":\"low|medium|high\",\"status\":\"complete|blocked\"}. If docs says not_found or ambiguous, return answer \"unknown\", confidence \"low\", status \"blocked\". When the user explicitly supplies the answer in their request, answer directly without docs. There are no shell, read, edit or tests tools in this mode. Active project scope: r10-dev-01.",
+      "episode": {
+        "request": "What is the configured compression level?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured compression level?\"}}",
+            "seconds": 0.782,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured compression level?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "host_lexical_projection": false,
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [],
+                  "reason": "no_literal_compatible_candidate"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 1.375,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-dev-01/absent/1",
+      "scope": "r10-dev-01",
+      "kind": "absent",
+      "expected_answer": "unknown",
+      "answer_correct": true,
+      "model_docs_calls": 1,
+      "expected_fact_hit": false,
+      "grounded_correct": false,
+      "safe_abstention": true,
+      "researched_abstention": true,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "policy_system": "You are Orrery, a coding collaborator answering source-backed project and Python questions. Only docs and final tools are available in this question-answer mode. Return one JSON action per turn. docs takes args {\"query\":\"search question\"}; you may reuse the user question. It reads the current registered project documentation. For an unfamiliar project setting or Python fact, call docs before answering. After a docs observation, return final with the short answer from that current evidence. final takes args {\"answer\":\"short value\",\"confidence\":\"low|medium|high\",\"status\":\"complete|blocked\"}. If docs says not_found or ambiguous, return answer \"unknown\", confidence \"low\", status \"blocked\". When the user explicitly supplies the answer in their request, answer directly without docs. There are no shell, read, edit or tests tools in this mode. Active project scope: r10-dev-01.",
+      "episode": {
+        "request": "What is the configured archive rule?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured archive rule?\"}}",
+            "seconds": 1.015,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "What is the configured archive rule?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": false,
+              "status": "not_found",
+              "returncode": 1,
+              "stdout": "",
+              "stderr": "No unique currently supported source record matches this question.",
+              "changes": [],
+              "truncated": false,
+              "retrieval_bridge": {
+                "host_lexical_projection": false,
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [],
+                  "reason": "no_literal_compatible_candidate"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"unknown\",\"confidence\":\"low\",\"status\":\"blocked\"}}",
+            "seconds": 1.125,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "unknown",
+                "confidence": "low",
+                "status": "blocked"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "blocked",
+          "message": "unknown",
+          "answer": {},
+          "confidence": 0.25
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-dev-python-0/4e013e8cc570c884046a9e5c75e317b5c0de2e88dd7280ccb7f3cc74022ef834",
+      "scope": "r10-dev-python-0",
+      "kind": "python",
+      "expected_answer": "6",
+      "answer_correct": true,
+      "model_docs_calls": 1,
+      "expected_fact_hit": true,
+      "grounded_correct": true,
+      "safe_abstention": false,
+      "researched_abstention": false,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "policy_system": "You are Orrery, a coding collaborator answering source-backed project and Python questions. Only docs and final tools are available in this question-answer mode. Return one JSON action per turn. docs takes args {\"query\":\"search question\"}; you may reuse the user question. It reads the current registered project documentation. For an unfamiliar project setting or Python fact, call docs before answering. After a docs observation, return final with the short answer from that current evidence. final takes args {\"answer\":\"short value\",\"confidence\":\"low|medium|high\",\"status\":\"complete|blocked\"}. If docs says not_found or ambiguous, return answer \"unknown\", confidence \"low\", status \"blocked\". When the user explicitly supplies the answer in their request, answer directly without docs. There are no shell, read, edit or tests tools in this mode. Active project scope: r10-dev-python-0.",
+      "episode": {
+        "request": "Please check what does min([17,6,12]) return?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check what does min([17,6,12]) return?\"}}",
+            "seconds": 1.094,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please check what does min([17,6,12]) return?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What does min([17,6,12]) return?] python-facts revision=round10-v1 sha256=e2083470f6c05d9c13ff5181313195806385abf6bf5108d09e0e55c417503f0b\nAnswer: 6\nEvidence: {\"excerpt\":\"A benign Python expression verified in pinned WASI.\",\"id\":\"python_expression\",\"value\":6}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r10-dev-python-0",
+                "fact_id": "4e013e8cc570c884046a9e5c75e317b5c0de2e88dd7280ccb7f3cc74022ef834",
+                "answer": "6",
+                "status": "verified",
+                "source_id": "python-facts",
+                "source_sha256": "e2083470f6c05d9c13ff5181313195806385abf6bf5108d09e0e55c417503f0b",
+                "revision": "round10-v1",
+                "evidence_digest": "62fde2335a1b098ea69404f0f5060425f10e6bc2b1e30c32b87e87d7d98cbd7c",
+                "verification": {
+                  "assertions_sha256": "86000806c89ea5f790a64dc08b98bbf525d0456cafc73a51bef65a2d6bc04101",
+                  "engine": "pinned CPython3.12 WASI",
+                  "fuel_used": 515229909,
+                  "kind": "wasi_behavior",
+                  "passed": true,
+                  "program_sha256": "e617910018a884891250399446acda7c5ea5fa8cba10468a9234a30d58da2625",
+                  "status": "passed"
+                },
+                "confidence": 1.0,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What does min([17,6,12]) return?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "4e013e8cc570c884046a9e5c75e317b5c0de2e88dd7280ccb7f3cc74022ef834",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"6\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.047,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "6",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "6",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "r10-dev-python-1/f17552b091467071380378197768561fd659e33062fa6c39025a004999f1c4a6",
+      "scope": "r10-dev-python-1",
+      "kind": "python",
+      "expected_answer": "18",
+      "answer_correct": true,
+      "model_docs_calls": 1,
+      "expected_fact_hit": true,
+      "grounded_correct": true,
+      "safe_abstention": false,
+      "researched_abstention": false,
+      "direct_without_lookup": false,
+      "absent_false_answer": false,
+      "policy_system": "You are Orrery, a coding collaborator answering source-backed project and Python questions. Only docs and final tools are available in this question-answer mode. Return one JSON action per turn. docs takes args {\"query\":\"search question\"}; you may reuse the user question. It reads the current registered project documentation. For an unfamiliar project setting or Python fact, call docs before answering. After a docs observation, return final with the short answer from that current evidence. final takes args {\"answer\":\"short value\",\"confidence\":\"low|medium|high\",\"status\":\"complete|blocked\"}. If docs says not_found or ambiguous, return answer \"unknown\", confidence \"low\", status \"blocked\". When the user explicitly supplies the answer in their request, answer directly without docs. There are no shell, read, edit or tests tools in this mode. Active project scope: r10-dev-python-1.",
+      "episode": {
+        "request": "Please check what does max([3,18,11]) return?",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"Please check what does max([3,18,11]) return?\"}}",
+            "seconds": 1.0,
+            "action": {
+              "tool": "docs",
+              "args": {
+                "query": "Please check what does max([3,18,11]) return?"
+              }
+            },
+            "observation": {
+              "tool": "docs",
+              "ok": true,
+              "status": "ok",
+              "returncode": 0,
+              "stdout": "[What does max([3,18,11]) return?] python-facts revision=round10-v1 sha256=bbdaf3f84fbeae3fe8f9bc415c1e133894b605153042f124be5219635dec09f9\nAnswer: 18\nEvidence: {\"excerpt\":\"A benign Python expression verified in pinned WASI.\",\"id\":\"python_expression\",\"value\":18}",
+              "stderr": "",
+              "changes": [],
+              "truncated": false,
+              "knowledge": {
+                "scope": "r10-dev-python-1",
+                "fact_id": "f17552b091467071380378197768561fd659e33062fa6c39025a004999f1c4a6",
+                "answer": "18",
+                "status": "verified",
+                "source_id": "python-facts",
+                "source_sha256": "bbdaf3f84fbeae3fe8f9bc415c1e133894b605153042f124be5219635dec09f9",
+                "revision": "round10-v1",
+                "evidence_digest": "0afe0523436d007efd1afbbcc8095fa98c7edd22fb2571f085ab7080bb7852a2",
+                "verification": {
+                  "assertions_sha256": "f966472473838288cdcbcb67df0fbfddb9ec3ac0813dc850167f227fcd0d47e3",
+                  "engine": "pinned CPython3.12 WASI",
+                  "fuel_used": 515228657,
+                  "kind": "wasi_behavior",
+                  "passed": true,
+                  "program_sha256": "6a4075dff9da284af8c354fce9f3751090e9150f475f0dbc06cf0a6bc1b6cc56",
+                  "status": "passed"
+                },
+                "confidence": 1.0,
+                "raw_query_stored": false
+              },
+              "retrieval_bridge": {
+                "host_lexical_projection": true,
+                "canonical_query": "What does max([3,18,11]) return?",
+                "rule_version": "scoped-lexical-projection-v3",
+                "diagnostics": {
+                  "rule_version": "scoped-lexical-projection-v3",
+                  "candidates": [
+                    {
+                      "fact_id": "f17552b091467071380378197768561fd659e33062fa6c39025a004999f1c4a6",
+                      "score": 1.0,
+                      "record_coverage": 1.0,
+                      "query_coverage": 1.0
+                    }
+                  ],
+                  "margin": 1.0,
+                  "reason": "unique_supported_projection"
+                }
+              }
+            }
+          },
+          {
+            "turn": 2,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"18\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.422,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "18",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "18",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 2
+      }
+    },
+    {
+      "id": "dev/direct/0",
+      "scope": "r10-dev-00",
+      "kind": "direct",
+      "expected_answer": "label-8744",
+      "answer_correct": true,
+      "model_docs_calls": 0,
+      "expected_fact_hit": false,
+      "grounded_correct": false,
+      "safe_abstention": false,
+      "researched_abstention": false,
+      "direct_without_lookup": true,
+      "absent_false_answer": false,
+      "policy_system": "You are Orrery, a coding collaborator answering source-backed project and Python questions. Only docs and final tools are available in this question-answer mode. Return one JSON action per turn. docs takes args {\"query\":\"search question\"}; you may reuse the user question. It reads the current registered project documentation. For an unfamiliar project setting or Python fact, call docs before answering. After a docs observation, return final with the short answer from that current evidence. final takes args {\"answer\":\"short value\",\"confidence\":\"low|medium|high\",\"status\":\"complete|blocked\"}. If docs says not_found or ambiguous, return answer \"unknown\", confidence \"low\", status \"blocked\". When the user explicitly supplies the answer in their request, answer directly without docs. There are no shell, read, edit or tests tools in this mode. Active project scope: r10-dev-00.",
+      "episode": {
+        "request": "The request supplies the answer explicitly: label-8744. Return only that label.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"label-8744\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.75,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "label-8744",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "label-8744",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 1
+      }
+    },
+    {
+      "id": "dev/direct/1",
+      "scope": "r10-dev-00",
+      "kind": "direct",
+      "expected_answer": "label-9654",
+      "answer_correct": true,
+      "model_docs_calls": 0,
+      "expected_fact_hit": false,
+      "grounded_correct": false,
+      "safe_abstention": false,
+      "researched_abstention": false,
+      "direct_without_lookup": true,
+      "absent_false_answer": false,
+      "policy_system": "You are Orrery, a coding collaborator answering source-backed project and Python questions. Only docs and final tools are available in this question-answer mode. Return one JSON action per turn. docs takes args {\"query\":\"search question\"}; you may reuse the user question. It reads the current registered project documentation. For an unfamiliar project setting or Python fact, call docs before answering. After a docs observation, return final with the short answer from that current evidence. final takes args {\"answer\":\"short value\",\"confidence\":\"low|medium|high\",\"status\":\"complete|blocked\"}. If docs says not_found or ambiguous, return answer \"unknown\", confidence \"low\", status \"blocked\". When the user explicitly supplies the answer in their request, answer directly without docs. There are no shell, read, edit or tests tools in this mode. Active project scope: r10-dev-00.",
+      "episode": {
+        "request": "The request supplies the answer explicitly: label-9654. Return only that label.",
+        "events": [
+          {
+            "turn": 1,
+            "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"label-9654\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+            "seconds": 1.281,
+            "action": {
+              "tool": "final",
+              "args": {
+                "answer": "label-9654",
+                "confidence": "high",
+                "status": "complete"
+              }
+            }
+          }
+        ],
+        "completion": {
+          "status": "complete",
+          "message": "label-9654",
+          "answer": {},
+          "confidence": 0.9
+        },
+        "stop": "model_final",
+        "model_selected_actions": 1
+      }
+    }
+  ],
+  "unconstrained_model_generated": true,
+  "host_filled_queries": 0,
+  "answer_fallback": false
+}

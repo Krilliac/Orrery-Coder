@@ -1,0 +1,137 @@
+{
+  "id": "demo-alpha/canonical-sorted",
+  "scope": "demo-alpha",
+  "question": "What does sorted([3,1,2]) return?",
+  "episode": {
+    "policy": "capability-matched-v1",
+    "tool_choice": {
+      "tool": "docs",
+      "method": "greedy model logits constrained to docs or final tool-name token sequences",
+      "forced_prefix": "{\"tool\":\"",
+      "allowed_name_token_ids": {
+        "docs": [
+          17510,
+          146,
+          65
+        ],
+        "final": [
+          133,
+          1161,
+          65
+        ]
+      },
+      "generated_name_token_ids": [
+        17510,
+        146,
+        65
+      ],
+      "allowed_token_logits": [
+        {
+          "133": 5.84375,
+          "17510": 10.125
+        },
+        {
+          "146": 18.125
+        },
+        {
+          "65": 13.8125
+        },
+        {
+          "5": -10.5
+        }
+      ],
+      "unconstrained": false,
+      "query_generated_by_model": false
+    },
+    "events": [
+      {
+        "action": {
+          "tool": "docs",
+          "args": {
+            "query": "What does sorted([3,1,2]) return?"
+          }
+        },
+        "action_origin": "constrained_model_selected_tool_name",
+        "query_origin": "host_supplied_user_question",
+        "observation": {
+          "tool": "docs",
+          "ok": true,
+          "status": "ok",
+          "returncode": 0,
+          "stdout": "[What does sorted([3, 1, 2]) return?] python-notes revision=python-demo-v1 sha256=9528ecab26b47dc06dfd150459b2ca1c8cf773b3bd81d72f6222c9e4c0ef1822\nAnswer: [1,2,3]\nEvidence: {\"excerpt\":\"Python sorted returns a new ascending list for these integers.\",\"id\":\"python_sorted\",\"value\":[1,2,3]}",
+          "stderr": "",
+          "changes": [],
+          "truncated": false,
+          "knowledge": {
+            "scope": "demo-alpha",
+            "fact_id": "b9607b6c49cb201620124e396fce4e55fa79d165eb4b31b699338859822a27f5",
+            "answer": "[1,2,3]",
+            "status": "verified",
+            "source_id": "python-notes",
+            "source_sha256": "9528ecab26b47dc06dfd150459b2ca1c8cf773b3bd81d72f6222c9e4c0ef1822",
+            "revision": "python-demo-v1",
+            "evidence_digest": "e7ad60412709b20be66c2222bcb8c0e4a90f937ac0b7de81c896794fdfa644c4",
+            "verification": {
+              "assertions_sha256": "f3862ce67834e9e3c749d4a0f13b130ce2989e0760ee450888b37b27eb2617a6",
+              "engine": "pinned CPython3.12 WASI",
+              "fuel_used": 515294340,
+              "kind": "wasi_behavior",
+              "passed": true,
+              "program_sha256": "da7d65a1ce05c837fe6ce57047db1bd804582e9391b4f4220665b2baa97147dc",
+              "status": "passed"
+            },
+            "confidence": 1.0,
+            "raw_query_stored": false
+          }
+        }
+      },
+      {
+        "raw": "{\"tool\":\"tests\",\"args\":{}}",
+        "action": null,
+        "action_origin": "unconstrained_model_final_generation"
+      }
+    ],
+    "model_chosen_docs_calls": 1,
+    "docs_query_origin": "host_supplied_user_question",
+    "free_query_generation": false,
+    "model_answer": null,
+    "answer": null,
+    "source_grounded_fallback_used": false,
+    "source_grounded_fallback_answer": null,
+    "unconstrained_model_discovery": false,
+    "system_message": "You answer questions using the current approved project documentation. The only available tools are docs and final. Return one JSON object per action.\ndocs schema: {\"tool\":\"docs\",\"args\":{\"query\":\"short search query\"}}. This reads registered source-backed evidence. Use docs for unfamiliar or uncertain project facts.\nfinal schema: {\"tool\":\"final\",\"args\":{\"answer\":\"short answer\",\"confidence\":\"low|medium|high\",\"status\":\"complete|blocked\"}}. Answer from the current observation when provided. If documentation is absent, ambiguous or conflicting, say that the answer is unknown; do not invent a value. No shell, read, edit or test tools are available."
+  },
+  "preflight_expected_receipt": {
+    "tool": "docs",
+    "ok": true,
+    "status": "ok",
+    "returncode": 0,
+    "stdout": "[What does sorted([3, 1, 2]) return?] python-notes revision=python-demo-v1 sha256=9528ecab26b47dc06dfd150459b2ca1c8cf773b3bd81d72f6222c9e4c0ef1822\nAnswer: [1,2,3]\nEvidence: {\"excerpt\":\"Python sorted returns a new ascending list for these integers.\",\"id\":\"python_sorted\",\"value\":[1,2,3]}",
+    "stderr": "",
+    "changes": [],
+    "truncated": false,
+    "knowledge": {
+      "scope": "demo-alpha",
+      "fact_id": "b9607b6c49cb201620124e396fce4e55fa79d165eb4b31b699338859822a27f5",
+      "answer": "[1,2,3]",
+      "status": "verified",
+      "source_id": "python-notes",
+      "source_sha256": "9528ecab26b47dc06dfd150459b2ca1c8cf773b3bd81d72f6222c9e4c0ef1822",
+      "revision": "python-demo-v1",
+      "evidence_digest": "e7ad60412709b20be66c2222bcb8c0e4a90f937ac0b7de81c896794fdfa644c4",
+      "verification": {
+        "assertions_sha256": "f3862ce67834e9e3c749d4a0f13b130ce2989e0760ee450888b37b27eb2617a6",
+        "engine": "pinned CPython3.12 WASI",
+        "fuel_used": 515292574,
+        "kind": "wasi_behavior",
+        "passed": true,
+        "program_sha256": "da7d65a1ce05c837fe6ce57047db1bd804582e9391b4f4220665b2baa97147dc",
+        "status": "passed"
+      },
+      "confidence": 1.0,
+      "raw_query_stored": false
+    }
+  },
+  "known_source_answer": true,
+  "model_answer_correct_when_known": false
+}

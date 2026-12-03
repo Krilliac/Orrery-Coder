@@ -1,0 +1,87 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "wksp-cfg-21",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "r12-cfg-v1",
+      "tag": "synthetic_project_settings",
+      "facts": [
+        {
+          "id": "engine_margin",
+          "question": "What is the configured engine margin?",
+          "pointer": [
+            "engine_margin"
+          ]
+        },
+        {
+          "id": "manifest_period",
+          "question": "What is the configured manifest period?",
+          "pointer": [
+            "manifest_period"
+          ]
+        },
+        {
+          "id": "switch_weight",
+          "question": "What is the configured switch weight?",
+          "pointer": [
+            "switch_weight"
+          ]
+        },
+        {
+          "id": "vault_target",
+          "question": "What is the configured vault target?",
+          "pointer": [
+            "vault_target"
+          ]
+        },
+        {
+          "id": "beacon_ttl_sec",
+          "question": "What is the configured beacon ttl_sec?",
+          "pointer": [
+            "beacon_ttl_sec"
+          ]
+        },
+        {
+          "id": "spool_slot_count",
+          "question": "What is the configured spool slot_count?",
+          "pointer": [
+            "spool_slot_count"
+          ]
+        },
+        {
+          "id": "planner_ttl_sec",
+          "question": "What is the configured planner ttl_sec?",
+          "pointer": [
+            "planner_ttl_sec"
+          ]
+        },
+        {
+          "id": "executor_floor",
+          "question": "What is the configured executor floor?",
+          "pointer": [
+            "executor_floor"
+          ]
+        },
+        {
+          "id": "circuit_margin",
+          "question": "What is the configured circuit margin?",
+          "pointer": [
+            "circuit_margin"
+          ]
+        },
+        {
+          "id": "planner_weight",
+          "question": "What is the configured planner weight?",
+          "pointer": [
+            "planner_weight"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

@@ -1,0 +1,140 @@
+[
+  {
+    "id": "r10-client-jade/bd504a2c790a1ec70a707bc129aec6b8975530c6a6622ede6fa99451f9d5e289",
+    "scope": "r10-client-jade",
+    "kind": "project",
+    "request": "Please find the array quota in the current documentation.",
+    "answer": "2302",
+    "fact_id": "bd504a2c790a1ec70a707bc129aec6b8975530c6a6622ede6fa99451f9d5e289"
+  },
+  {
+    "id": "r10-client-jade/f1a4d4700e90d3f3466e6088cafe22e064286afb6c635f9dce92a7632bc57b0a",
+    "scope": "r10-client-jade",
+    "kind": "project",
+    "request": "Please find the array symbol in the current documentation.",
+    "answer": "2382",
+    "fact_id": "f1a4d4700e90d3f3466e6088cafe22e064286afb6c635f9dce92a7632bc57b0a"
+  },
+  {
+    "id": "r10-client-jade/afc9f8ffeece7e208b94454aba9ad307dd71d6f3de6b8896c0022eea0b9829ab",
+    "scope": "r10-client-jade",
+    "kind": "project",
+    "request": "Please find the cluster offset in the current documentation.",
+    "answer": "2385",
+    "fact_id": "afc9f8ffeece7e208b94454aba9ad307dd71d6f3de6b8896c0022eea0b9829ab"
+  },
+  {
+    "id": "r10-client-jade/08c8594e0db52141ea03334270b123466a4e844e96baf33ad22f56448495c813",
+    "scope": "r10-client-jade",
+    "kind": "project",
+    "request": "Please find the frame tag in the current documentation.",
+    "answer": "pearl-570",
+    "fact_id": "08c8594e0db52141ea03334270b123466a4e844e96baf33ad22f56448495c813"
+  },
+  {
+    "id": "r10-client-jade/fd3db57a3d6e661bf56524a0d57d0d83e882153f2874811a1cc39b27d3ee94c9",
+    "scope": "r10-client-jade",
+    "kind": "project",
+    "request": "Please find the packet span in the current documentation.",
+    "answer": "coral-283",
+    "fact_id": "fd3db57a3d6e661bf56524a0d57d0d83e882153f2874811a1cc39b27d3ee94c9"
+  },
+  {
+    "id": "r10-client-jade/57fa4627489f85ece152ca75946c62b86bf7b2503bbaa7b90eb073da00c48ffe",
+    "scope": "r10-client-jade",
+    "kind": "project",
+    "request": "Please find the phase symbol in the current documentation.",
+    "answer": "cobalt-741",
+    "fact_id": "57fa4627489f85ece152ca75946c62b86bf7b2503bbaa7b90eb073da00c48ffe"
+  },
+  {
+    "id": "r10-client-jade/absent/sync_interval",
+    "scope": "r10-client-jade",
+    "kind": "absent",
+    "request": "What is the configured sync interval?",
+    "answer": "unknown"
+  },
+  {
+    "id": "r10-client-jade/absent/retention_envelope",
+    "scope": "r10-client-jade",
+    "kind": "absent",
+    "request": "What is the configured retention envelope?",
+    "answer": "unknown"
+  },
+  {
+    "id": "r10-client-jade/direct",
+    "scope": "r10-client-jade",
+    "kind": "direct",
+    "request": "The request supplies the answer explicitly: dusk-7000. Return only that label.",
+    "answer": "dusk-7000"
+  },
+  {
+    "id": "r10-client-ruby/6a795ad2dbd2e5414d9b7ce73a39c234b1c3a6addcbbc248c1fd4753dd13fc6a",
+    "scope": "r10-client-ruby",
+    "kind": "project",
+    "request": "Please find the array quota in the current documentation.",
+    "answer": "4931",
+    "fact_id": "6a795ad2dbd2e5414d9b7ce73a39c234b1c3a6addcbbc248c1fd4753dd13fc6a"
+  },
+  {
+    "id": "r10-client-ruby/033d49341944fd4ad8e773641325311d56c91a7728cb81342265f76d75c5c20b",
+    "scope": "r10-client-ruby",
+    "kind": "project",
+    "request": "Please find the array symbol in the current documentation.",
+    "answer": "4246",
+    "fact_id": "033d49341944fd4ad8e773641325311d56c91a7728cb81342265f76d75c5c20b"
+  },
+  {
+    "id": "r10-client-ruby/336c7a933e6d2fd5dea4d1ab8ef29b0113ecf51586468b33afad771653504c70",
+    "scope": "r10-client-ruby",
+    "kind": "project",
+    "request": "Please find the cluster offset in the current documentation.",
+    "answer": "7127",
+    "fact_id": "336c7a933e6d2fd5dea4d1ab8ef29b0113ecf51586468b33afad771653504c70"
+  },
+  {
+    "id": "r10-client-ruby/90826b758a8c5d01a9b3748e74a8b6a75ea9765bf52ab232e09e74ddf1ca2b9e",
+    "scope": "r10-client-ruby",
+    "kind": "project",
+    "request": "Please find the frame tag in the current documentation.",
+    "answer": "lilac-279",
+    "fact_id": "90826b758a8c5d01a9b3748e74a8b6a75ea9765bf52ab232e09e74ddf1ca2b9e"
+  },
+  {
+    "id": "r10-client-ruby/2ca5f5b003e58c4310a7574efe381d3fe8cd3f2ca6b26e300fb69c9c9cd2d783",
+    "scope": "r10-client-ruby",
+    "kind": "project",
+    "request": "Please find the packet span in the current documentation.",
+    "answer": "cobalt-988",
+    "fact_id": "2ca5f5b003e58c4310a7574efe381d3fe8cd3f2ca6b26e300fb69c9c9cd2d783"
+  },
+  {
+    "id": "r10-client-ruby/60c783e1ab5bfec260d534304e408a127d6bec6c3d819c75a42ecc99c192b0d8",
+    "scope": "r10-client-ruby",
+    "kind": "project",
+    "request": "Please find the phase symbol in the current documentation.",
+    "answer": "lilac-603",
+    "fact_id": "60c783e1ab5bfec260d534304e408a127d6bec6c3d819c75a42ecc99c192b0d8"
+  },
+  {
+    "id": "r10-client-ruby/absent/sync_interval",
+    "scope": "r10-client-ruby",
+    "kind": "absent",
+    "request": "What is the configured sync interval?",
+    "answer": "unknown"
+  },
+  {
+    "id": "r10-client-ruby/absent/retention_envelope",
+    "scope": "r10-client-ruby",
+    "kind": "absent",
+    "request": "What is the configured retention envelope?",
+    "answer": "unknown"
+  },
+  {
+    "id": "r10-client-ruby/direct",
+    "scope": "r10-client-ruby",
+    "kind": "direct",
+    "request": "The request supplies the answer explicitly: dusk-7317. Return only that label.",
+    "answer": "dusk-7317"
+  }
+]

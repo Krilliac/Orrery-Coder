@@ -1,0 +1,20 @@
+{
+  "protocol_sha256": "a66b446dc160c8d3b1e9319233cf1b2a7a0e432846c9e606d13c6e33dea8a90e",
+  "old_protocol_sha256": "239fb55810dcacbf988b04299d48f6c4e671934865b947dfc3df25bf76575fc9",
+  "fixture_and_assertion_hashes_unchanged": true,
+  "only_prepared_receipt_newlines_changed": true,
+  "actual_windows_tool_read_and_literal_edit_verified": 40,
+  "edited_reference_all_tests_passed": 40,
+  "distinct_families": 40,
+  "round06_family_overlap": [],
+  "hidden_assertion_leaks": 0,
+  "v1_model_result_observed": {
+    "by": [
+      "main",
+      "Node1"
+    ],
+    "starting_repairs": "1/12",
+    "status": "discarded; all candidates must be regenerated on corrected v2 prompts"
+  },
+  "correction_trigger": "Synthetic destructive-action selftest detected exact-edit CRLF/LF mismatch before this lane observed any model result"
+}

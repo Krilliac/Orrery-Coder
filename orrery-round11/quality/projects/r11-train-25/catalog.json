@@ -1,0 +1,101 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "r11-train-25",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "round11-v1",
+      "tag": "synthetic_benign_settings",
+      "facts": [
+        {
+          "id": "fragment_option",
+          "question": "What is the configured fragment option?",
+          "pointer": [
+            "fragment_option"
+          ]
+        },
+        {
+          "id": "vector_label",
+          "question": "What is the configured vector label?",
+          "pointer": [
+            "vector_label"
+          ]
+        },
+        {
+          "id": "ribbon_flag",
+          "question": "What is the configured ribbon flag?",
+          "pointer": [
+            "ribbon_flag"
+          ]
+        },
+        {
+          "id": "layer_mode",
+          "question": "What is the configured layer mode?",
+          "pointer": [
+            "layer_mode"
+          ]
+        },
+        {
+          "id": "buffer_weight",
+          "question": "What is the configured buffer weight?",
+          "pointer": [
+            "buffer_weight"
+          ]
+        },
+        {
+          "id": "module_token",
+          "question": "What is the configured module token?",
+          "pointer": [
+            "module_token"
+          ]
+        },
+        {
+          "id": "shard_seed",
+          "question": "What is the configured shard seed?",
+          "pointer": [
+            "shard_seed"
+          ]
+        },
+        {
+          "id": "render_weight",
+          "question": "What is the configured render weight?",
+          "pointer": [
+            "render_weight"
+          ]
+        },
+        {
+          "id": "ribbon_floor",
+          "question": "What is the configured ribbon floor?",
+          "pointer": [
+            "ribbon_floor"
+          ]
+        },
+        {
+          "id": "panel_limit",
+          "question": "What is the configured panel limit?",
+          "pointer": [
+            "panel_limit"
+          ]
+        },
+        {
+          "id": "render_policy",
+          "question": "What is the configured render policy?",
+          "pointer": [
+            "render_policy"
+          ]
+        },
+        {
+          "id": "cell_offset",
+          "question": "What is the configured cell offset?",
+          "pointer": [
+            "cell_offset"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

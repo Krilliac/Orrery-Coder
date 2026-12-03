@@ -1,0 +1,87 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "wksp-cfg-26",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "r12-cfg-v1",
+      "tag": "synthetic_project_settings",
+      "facts": [
+        {
+          "id": "encoder_safety_cap",
+          "question": "What is the configured encoder safety_cap?",
+          "pointer": [
+            "encoder_safety_cap"
+          ]
+        },
+        {
+          "id": "encoder_retries",
+          "question": "What is the configured encoder retries?",
+          "pointer": [
+            "encoder_retries"
+          ]
+        },
+        {
+          "id": "watcher_margin",
+          "question": "What is the configured watcher margin?",
+          "pointer": [
+            "watcher_margin"
+          ]
+        },
+        {
+          "id": "store_interval",
+          "question": "What is the configured store interval?",
+          "pointer": [
+            "store_interval"
+          ]
+        },
+        {
+          "id": "planner_safety_cap",
+          "question": "What is the configured planner safety_cap?",
+          "pointer": [
+            "planner_safety_cap"
+          ]
+        },
+        {
+          "id": "worker_threshold",
+          "question": "What is the configured worker threshold?",
+          "pointer": [
+            "worker_threshold"
+          ]
+        },
+        {
+          "id": "probe_limit",
+          "question": "What is the configured probe limit?",
+          "pointer": [
+            "probe_limit"
+          ]
+        },
+        {
+          "id": "replica_safety_cap",
+          "question": "What is the configured replica safety_cap?",
+          "pointer": [
+            "replica_safety_cap"
+          ]
+        },
+        {
+          "id": "session_floor",
+          "question": "What is the configured session floor?",
+          "pointer": [
+            "session_floor"
+          ]
+        },
+        {
+          "id": "probe_weight",
+          "question": "What is the configured probe weight?",
+          "pointer": [
+            "probe_weight"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

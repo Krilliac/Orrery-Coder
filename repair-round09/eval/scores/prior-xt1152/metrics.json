@@ -1,0 +1,94 @@
+{
+  "complete": true,
+  "split": "external",
+  "label": "prior-xt1152",
+  "benchmark_label": "hand-authored",
+  "protocol_sha256": "a04eae1426fa40ff3f7d5a06ee91c5835ab29f9c87dedfb287a239e9a15ae3af",
+  "public_sha256": "c361b06de9e89496bdf71a921c7e0c77ad6d3d797fbf491a28a0a1fc8382693d",
+  "private_sha256": "69797ccc2e786f1a32fe26d017bde94a9b40513c02f05f5b51654821c74afbd2",
+  "selection_sha256": "2096c7f4c9c1e91f3fda4e8857594a871b1edf8548d6fcba8a0ed12fb2db67e2",
+  "hidden_used_for_proposal_selection": false,
+  "K_min": 4,
+  "K_max": 4,
+  "groups": {
+    "repair": {
+      "tasks": 24,
+      "families": 24,
+      "methods": {
+        "native_greedy": {
+          "passes": 1,
+          "valid": 24,
+          "changed": 17,
+          "noop": 7,
+          "damage": 0
+        },
+        "public_selected_K4": {
+          "passes": 4,
+          "valid": 24,
+          "changed": 20,
+          "noop": 4,
+          "damage": 0
+        }
+      },
+      "oracle_passes": 4,
+      "unsolved_ids": [
+        "anchor-confirm-01-4fffef29",
+        "anchor-confirm-02-ea9cf9bb",
+        "anchor-confirm-03-fd38d384",
+        "anchor-confirm-04-4a0d1c5b",
+        "anchor-confirm-05-48f7d470",
+        "anchor-confirm-06-2eaf69aa",
+        "anchor-confirm-08-6feb78ce",
+        "anchor-confirm-09-8c5515f6",
+        "anchor-confirm-10-dcb77a51",
+        "anchor-confirm-11-a73175f7",
+        "anchor-confirm-12-62287faa",
+        "anchor-confirm-13-1d047a65",
+        "anchor-confirm-14-86c31671",
+        "anchor-confirm-16-559ce77b",
+        "anchor-confirm-17-4126a8ec",
+        "anchor-confirm-18-a811115a",
+        "anchor-confirm-20-0e6e217d",
+        "anchor-confirm-21-1579c705",
+        "anchor-confirm-22-18b39dde",
+        "anchor-confirm-24-9d3fbdcf"
+      ],
+      "candidate_valid": 92,
+      "candidate_changed": 70,
+      "candidate_count": 96,
+      "paid_public_tests": 74,
+      "visible_false_accepts": 2
+    },
+    "working_control": {
+      "tasks": 4,
+      "families": 4,
+      "methods": {
+        "native_greedy": {
+          "passes": 1,
+          "valid": 4,
+          "changed": 3,
+          "noop": 1,
+          "damage": 3
+        },
+        "public_selected_K4": {
+          "passes": 3,
+          "valid": 4,
+          "changed": 1,
+          "noop": 3,
+          "damage": 1
+        }
+      },
+      "oracle_passes": 3,
+      "unsolved_ids": [
+        "anchor-confirm-27-f34f7fef"
+      ],
+      "candidate_valid": 12,
+      "candidate_changed": 8,
+      "candidate_count": 16,
+      "paid_public_tests": 8,
+      "visible_false_accepts": 0
+    }
+  },
+  "paid_public_selection_calls": 82,
+  "posthoc_grading_guest_calls": 212
+}

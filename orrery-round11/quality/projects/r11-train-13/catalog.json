@@ -1,0 +1,101 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "r11-train-13",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "round11-v1",
+      "tag": "synthetic_benign_settings",
+      "facts": [
+        {
+          "id": "payload_label",
+          "question": "What is the configured payload label?",
+          "pointer": [
+            "payload_label"
+          ]
+        },
+        {
+          "id": "packet_limit",
+          "question": "What is the configured packet limit?",
+          "pointer": [
+            "packet_limit"
+          ]
+        },
+        {
+          "id": "lattice_mode",
+          "question": "What is the configured lattice mode?",
+          "pointer": [
+            "lattice_mode"
+          ]
+        },
+        {
+          "id": "frame_symbol",
+          "question": "What is the configured frame symbol?",
+          "pointer": [
+            "frame_symbol"
+          ]
+        },
+        {
+          "id": "sample_stride",
+          "question": "What is the configured sample stride?",
+          "pointer": [
+            "sample_stride"
+          ]
+        },
+        {
+          "id": "shard_quota",
+          "question": "What is the configured shard quota?",
+          "pointer": [
+            "shard_quota"
+          ]
+        },
+        {
+          "id": "vector_count",
+          "question": "What is the configured vector count?",
+          "pointer": [
+            "vector_count"
+          ]
+        },
+        {
+          "id": "bucket_span",
+          "question": "What is the configured bucket span?",
+          "pointer": [
+            "bucket_span"
+          ]
+        },
+        {
+          "id": "cluster_scale",
+          "question": "What is the configured cluster scale?",
+          "pointer": [
+            "cluster_scale"
+          ]
+        },
+        {
+          "id": "ribbon_limit",
+          "question": "What is the configured ribbon limit?",
+          "pointer": [
+            "ribbon_limit"
+          ]
+        },
+        {
+          "id": "matrix_stride",
+          "question": "What is the configured matrix stride?",
+          "pointer": [
+            "matrix_stride"
+          ]
+        },
+        {
+          "id": "stripe_step",
+          "question": "What is the configured stripe step?",
+          "pointer": [
+            "stripe_step"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

@@ -1,0 +1,39 @@
+{
+  "complete": true,
+  "delta_sha256": "fe9d07b2c0e3f563bdc1b9afa6be251b0468cd0c77b5aae863f041b58eb044d1",
+  "bytes": 360880,
+  "tensor_contract": {
+    "model.trunk.18.ffn.ffn.down_proj.lora_A": [
+      8,
+      4096
+    ],
+    "model.trunk.18.ffn.ffn.down_proj.lora_B": [
+      1536,
+      8
+    ],
+    "model.trunk.19.ffn.ffn.down_proj.lora_A": [
+      8,
+      4096
+    ],
+    "model.trunk.19.ffn.ffn.down_proj.lora_B": [
+      1536,
+      8
+    ]
+  },
+  "all_FP32": true,
+  "scale": 1,
+  "support_half_open": [
+    4096,
+    8192
+  ],
+  "source_group_disjoint": true,
+  "counts": {
+    "train": 128,
+    "dev": 12,
+    "confirm": 12
+  },
+  "loss_improved_on_selection_and_confirmation": true,
+  "physical_enlarged_block_verified": true,
+  "finite_gradient_and_parameters": true,
+  "not_global_final_capability": true
+}

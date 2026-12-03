@@ -1,0 +1,516 @@
+{
+  "completed": true,
+  "setting": {
+    "name": "C",
+    "kind": "effective-matrix A+0.5*(B-R08), best rank8 QR/SVD",
+    "training_steps": 0
+  },
+  "parent_sha256": "45a30f84a1ca9146c81aa566f9f41b0435487a283234157b8b8c5ddc51646d84",
+  "adapter_sha256": "f1a64c44989c000025187d744c353e05b55c2a9f30fe73471c77ffa64df7e25f",
+  "dev_qa": {
+    "positive_cases": 14,
+    "grounded_correct": 8,
+    "absent_cases": 4,
+    "researched_abstentions": 4,
+    "direct_cases": 4,
+    "direct_correct": 4,
+    "answer_correct": 16
+  },
+  "dev_code": {
+    "repairs": 10,
+    "functional": 0,
+    "controls": 4,
+    "preserved": 4,
+    "completed": 0
+  },
+  "composition": {
+    "coefficient": 0.5,
+    "rank": 8,
+    "method": "QR of concatenated rank24 factors; SVD of <=24x24 core; best Frobenius rank8 reconstruction per projection",
+    "total_frobenius_squared": 108.34167623865982,
+    "discarded_frobenius_squared": 0.20378825129683714,
+    "discarded_fraction": 0.0018809774628917814,
+    "projections": [
+      {
+        "projection": "model.trunk.0.ffn.ffn.down_proj",
+        "total_frobenius_squared": 1.879139910566184,
+        "discarded_frobenius_squared": 0.003890388968763314,
+        "discarded_fraction": 0.0020703029864291168
+      },
+      {
+        "projection": "model.trunk.0.mixer.o_proj",
+        "total_frobenius_squared": 1.7133161361166676,
+        "discarded_frobenius_squared": 0.0002088537607457498,
+        "discarded_fraction": 0.00012190030569555552
+      },
+      {
+        "projection": "model.trunk.0.mixer.q_proj",
+        "total_frobenius_squared": 1.9738796832536756,
+        "discarded_frobenius_squared": 0.0013546379888836094,
+        "discarded_fraction": 0.0006862819453365419
+      },
+      {
+        "projection": "model.trunk.0.mixer.v_proj",
+        "total_frobenius_squared": 0.05500326423199536,
+        "discarded_frobenius_squared": 0.00016740931775587986,
+        "discarded_fraction": 0.0030436251392239734
+      },
+      {
+        "projection": "model.trunk.1.ffn.ffn.down_proj",
+        "total_frobenius_squared": 1.2523649976066686,
+        "discarded_frobenius_squared": 0.004994608889008807,
+        "discarded_fraction": 0.003988141555020901
+      },
+      {
+        "projection": "model.trunk.1.mixer.o_proj",
+        "total_frobenius_squared": 1.3817305887062066,
+        "discarded_frobenius_squared": 0.0018221289075684838,
+        "discarded_fraction": 0.001318729513887832
+      },
+      {
+        "projection": "model.trunk.1.mixer.q_proj",
+        "total_frobenius_squared": 1.9202174137903842,
+        "discarded_frobenius_squared": 0.000338784947474643,
+        "discarded_fraction": 0.0001764305151289632
+      },
+      {
+        "projection": "model.trunk.1.mixer.v_proj",
+        "total_frobenius_squared": 0.1594169485528313,
+        "discarded_frobenius_squared": 2.0707323037492406e-05,
+        "discarded_fraction": 0.0001298941124232467
+      },
+      {
+        "projection": "model.trunk.10.ffn.ffn.down_proj",
+        "total_frobenius_squared": 1.1904570774323817,
+        "discarded_frobenius_squared": 0.008558660535883486,
+        "discarded_fraction": 0.007189390275492415
+      },
+      {
+        "projection": "model.trunk.10.mixer.o_proj",
+        "total_frobenius_squared": 1.0589894747120818,
+        "discarded_frobenius_squared": 0.001820225447582628,
+        "discarded_fraction": 0.001718832425674024
+      },
+      {
+        "projection": "model.trunk.10.mixer.q_proj",
+        "total_frobenius_squared": 2.4948002972479486,
+        "discarded_frobenius_squared": 0.001325163538395313,
+        "discarded_fraction": 0.0005311701861897005
+      },
+      {
+        "projection": "model.trunk.10.mixer.v_proj",
+        "total_frobenius_squared": 0.08682581176963762,
+        "discarded_frobenius_squared": 0.00013980555312665774,
+        "discarded_fraction": 0.0016101842329742176
+      },
+      {
+        "projection": "model.trunk.11.ffn.ffn.down_proj",
+        "total_frobenius_squared": 1.1915254979819188,
+        "discarded_frobenius_squared": 0.008915668343224976,
+        "discarded_fraction": 0.00748256613754838
+      },
+      {
+        "projection": "model.trunk.11.mixer.o_proj",
+        "total_frobenius_squared": 1.3343693723734944,
+        "discarded_frobenius_squared": 0.0011101266291562535,
+        "discarded_fraction": 0.0008319485235048736
+      },
+      {
+        "projection": "model.trunk.11.mixer.q_proj",
+        "total_frobenius_squared": 3.428299634237119,
+        "discarded_frobenius_squared": 0.0014175024628182193,
+        "discarded_fraction": 0.0004134709955518951
+      },
+      {
+        "projection": "model.trunk.11.mixer.v_proj",
+        "total_frobenius_squared": 0.10089274515452733,
+        "discarded_frobenius_squared": 0.0002553016984228077,
+        "discarded_fraction": 0.0025304267222760924
+      },
+      {
+        "projection": "model.trunk.12.ffn.ffn.down_proj",
+        "total_frobenius_squared": 1.221657692521203,
+        "discarded_frobenius_squared": 0.007263583169993629,
+        "discarded_fraction": 0.0059456779214506214
+      },
+      {
+        "projection": "model.trunk.12.mixer.o_proj",
+        "total_frobenius_squared": 1.0482842255395137,
+        "discarded_frobenius_squared": 0.0021010319100023024,
+        "discarded_fraction": 0.0020042578709232963
+      },
+      {
+        "projection": "model.trunk.12.mixer.q_proj",
+        "total_frobenius_squared": 2.5294449973477433,
+        "discarded_frobenius_squared": 0.0015589380499256228,
+        "discarded_fraction": 0.0006163162478568428
+      },
+      {
+        "projection": "model.trunk.12.mixer.v_proj",
+        "total_frobenius_squared": 0.12926248106474406,
+        "discarded_frobenius_squared": 0.00023282759700532943,
+        "discarded_fraction": 0.001801200124641832
+      },
+      {
+        "projection": "model.trunk.13.ffn.ffn.down_proj",
+        "total_frobenius_squared": 1.2499268208966015,
+        "discarded_frobenius_squared": 0.0078121179852359375,
+        "discarded_fraction": 0.006250060287235156
+      },
+      {
+        "projection": "model.trunk.13.mixer.o_proj",
+        "total_frobenius_squared": 1.1661870658163975,
+        "discarded_frobenius_squared": 0.0011967218910826443,
+        "discarded_fraction": 0.0010261834710410466
+      },
+      {
+        "projection": "model.trunk.13.mixer.q_proj",
+        "total_frobenius_squared": 2.99181851600269,
+        "discarded_frobenius_squared": 0.0017546477988004854,
+        "discarded_fraction": 0.0005864820307165008
+      },
+      {
+        "projection": "model.trunk.13.mixer.v_proj",
+        "total_frobenius_squared": 0.17230462382519093,
+        "discarded_frobenius_squared": 0.00024144361528112432,
+        "discarded_fraction": 0.0014012602211190648
+      },
+      {
+        "projection": "model.trunk.14.ffn.ffn.down_proj",
+        "total_frobenius_squared": 3.4778852736833787,
+        "discarded_frobenius_squared": 0.012506465462064416,
+        "discarded_fraction": 0.003595997129836027
+      },
+      {
+        "projection": "model.trunk.14.mixer.o_proj",
+        "total_frobenius_squared": 2.5426065909534885,
+        "discarded_frobenius_squared": 4.87449344958881e-05,
+        "discarded_fraction": 1.91712452368058e-05
+      },
+      {
+        "projection": "model.trunk.14.mixer.q_proj",
+        "total_frobenius_squared": 2.1273242979174167,
+        "discarded_frobenius_squared": 0.0018915378961269884,
+        "discarded_fraction": 0.00088916292545464
+      },
+      {
+        "projection": "model.trunk.14.mixer.v_proj",
+        "total_frobenius_squared": 0.18621075769409037,
+        "discarded_frobenius_squared": 3.4302088532131554e-06,
+        "discarded_fraction": 1.842111001367789e-05
+      },
+      {
+        "projection": "model.trunk.15.ffn.ffn.down_proj",
+        "total_frobenius_squared": 1.67338359671973,
+        "discarded_frobenius_squared": 0.010549258764942594,
+        "discarded_fraction": 0.006304148544076746
+      },
+      {
+        "projection": "model.trunk.15.mixer.o_proj",
+        "total_frobenius_squared": 1.448587539807192,
+        "discarded_frobenius_squared": 0.001064369287999303,
+        "discarded_fraction": 0.0007347635256761709
+      },
+      {
+        "projection": "model.trunk.15.mixer.q_proj",
+        "total_frobenius_squared": 2.257187166127353,
+        "discarded_frobenius_squared": 0.0022961894874591604,
+        "discarded_fraction": 0.0010172791702509649
+      },
+      {
+        "projection": "model.trunk.15.mixer.v_proj",
+        "total_frobenius_squared": 0.21331142779384113,
+        "discarded_frobenius_squared": 0.0001420226664495765,
+        "discarded_fraction": 0.0006657996147624917
+      },
+      {
+        "projection": "model.trunk.16.ffn.ffn.down_proj",
+        "total_frobenius_squared": 2.402423114826425,
+        "discarded_frobenius_squared": 0.013467605535385044,
+        "discarded_fraction": 0.005605842473072475
+      },
+      {
+        "projection": "model.trunk.16.mixer.o_proj",
+        "total_frobenius_squared": 1.5432155477250327,
+        "discarded_frobenius_squared": 0.0013998285609592323,
+        "discarded_fraction": 0.0009070855740293845
+      },
+      {
+        "projection": "model.trunk.16.mixer.q_proj",
+        "total_frobenius_squared": 2.757635877647727,
+        "discarded_frobenius_squared": 0.002744491124040388,
+        "discarded_fraction": 0.0009952333251413339
+      },
+      {
+        "projection": "model.trunk.16.mixer.v_proj",
+        "total_frobenius_squared": 0.17938430565756197,
+        "discarded_frobenius_squared": 0.0003021750158305075,
+        "discarded_fraction": 0.0016845120018879939
+      },
+      {
+        "projection": "model.trunk.17.ffn.ffn.down_proj",
+        "total_frobenius_squared": 2.2840307387111554,
+        "discarded_frobenius_squared": 0.008806747380556378,
+        "discarded_fraction": 0.0038557919695625005
+      },
+      {
+        "projection": "model.trunk.17.mixer.o_proj",
+        "total_frobenius_squared": 1.2760169487379434,
+        "discarded_frobenius_squared": 0.0006476863400483034,
+        "discarded_fraction": 0.0005075844334896208
+      },
+      {
+        "projection": "model.trunk.17.mixer.q_proj",
+        "total_frobenius_squared": 2.14685016570638,
+        "discarded_frobenius_squared": 0.003352979811624865,
+        "discarded_fraction": 0.0015618136119535063
+      },
+      {
+        "projection": "model.trunk.17.mixer.v_proj",
+        "total_frobenius_squared": 0.30075424986309623,
+        "discarded_frobenius_squared": 0.00015934107850935488,
+        "discarded_fraction": 0.0005298049107598219
+      },
+      {
+        "projection": "model.trunk.18.ffn.ffn.down_proj",
+        "total_frobenius_squared": 2.2403998169844375,
+        "discarded_frobenius_squared": 0.005137311325306583,
+        "discarded_fraction": 0.0022930332730616665
+      },
+      {
+        "projection": "model.trunk.18.mixer.o_proj",
+        "total_frobenius_squared": 1.8253074565697598,
+        "discarded_frobenius_squared": 0.001317202021804859,
+        "discarded_fraction": 0.0007216329594578184
+      },
+      {
+        "projection": "model.trunk.18.mixer.q_proj",
+        "total_frobenius_squared": 1.973814412972653,
+        "discarded_frobenius_squared": 0.003053045580648609,
+        "discarded_fraction": 0.001546774387998609
+      },
+      {
+        "projection": "model.trunk.18.mixer.v_proj",
+        "total_frobenius_squared": 0.35289265193257885,
+        "discarded_frobenius_squared": 0.00015586299608074444,
+        "discarded_fraction": 0.00044167254610482087
+      },
+      {
+        "projection": "model.trunk.19.ffn.ffn.down_proj",
+        "total_frobenius_squared": 3.103730373073015,
+        "discarded_frobenius_squared": 0.006063947447631341,
+        "discarded_fraction": 0.0019537610290636825
+      },
+      {
+        "projection": "model.trunk.19.mixer.o_proj",
+        "total_frobenius_squared": 1.1772249623150948,
+        "discarded_frobenius_squared": 0.00013305772700020131,
+        "discarded_fraction": 0.00011302659326772517
+      },
+      {
+        "projection": "model.trunk.19.mixer.q_proj",
+        "total_frobenius_squared": 1.15748759756317,
+        "discarded_frobenius_squared": 0.0025669781556723957,
+        "discarded_fraction": 0.0022177154736487815
+      },
+      {
+        "projection": "model.trunk.19.mixer.v_proj",
+        "total_frobenius_squared": 0.0671435865423974,
+        "discarded_frobenius_squared": 7.538945944678772e-06,
+        "discarded_fraction": 0.00011228095389152844
+      },
+      {
+        "projection": "model.trunk.2.ffn.ffn.down_proj",
+        "total_frobenius_squared": 0.7908006452292267,
+        "discarded_frobenius_squared": 0.0035696659885974067,
+        "discarded_fraction": 0.0045139897269085814
+      },
+      {
+        "projection": "model.trunk.2.mixer.o_proj",
+        "total_frobenius_squared": 1.253406836968167,
+        "discarded_frobenius_squared": 0.0014587816063828035,
+        "discarded_fraction": 0.0011638532385154466
+      },
+      {
+        "projection": "model.trunk.2.mixer.q_proj",
+        "total_frobenius_squared": 2.113168405281089,
+        "discarded_frobenius_squared": 0.000384307078363563,
+        "discarded_fraction": 0.00018186296813975093
+      },
+      {
+        "projection": "model.trunk.2.mixer.v_proj",
+        "total_frobenius_squared": 0.07014417680935899,
+        "discarded_frobenius_squared": 4.819215603798542e-05,
+        "discarded_fraction": 0.0006870442883514656
+      },
+      {
+        "projection": "model.trunk.3.ffn.ffn.down_proj",
+        "total_frobenius_squared": 0.8444538269103419,
+        "discarded_frobenius_squared": 0.004937224243066187,
+        "discarded_fraction": 0.005846647958397358
+      },
+      {
+        "projection": "model.trunk.3.mixer.o_proj",
+        "total_frobenius_squared": 1.1619355960766389,
+        "discarded_frobenius_squared": 0.0012969552662390907,
+        "discarded_fraction": 0.0011162023700955162
+      },
+      {
+        "projection": "model.trunk.3.mixer.q_proj",
+        "total_frobenius_squared": 2.0989972787434037,
+        "discarded_frobenius_squared": 0.0009634731325404565,
+        "discarded_fraction": 0.0004590159035924307
+      },
+      {
+        "projection": "model.trunk.3.mixer.v_proj",
+        "total_frobenius_squared": 0.06013738216567893,
+        "discarded_frobenius_squared": 6.88423895052125e-05,
+        "discarded_fraction": 0.0011447520165668535
+      },
+      {
+        "projection": "model.trunk.4.ffn.ffn.down_proj",
+        "total_frobenius_squared": 1.0986923831437487,
+        "discarded_frobenius_squared": 0.0051882515661719,
+        "discarded_fraction": 0.004722205820091763
+      },
+      {
+        "projection": "model.trunk.4.mixer.o_proj",
+        "total_frobenius_squared": 1.212884278156334,
+        "discarded_frobenius_squared": 0.00017180367657573692,
+        "discarded_fraction": 0.00014164886104129414
+      },
+      {
+        "projection": "model.trunk.4.mixer.q_proj",
+        "total_frobenius_squared": 3.245796051872685,
+        "discarded_frobenius_squared": 0.0007999590555368269,
+        "discarded_fraction": 0.0002464600494770104
+      },
+      {
+        "projection": "model.trunk.4.mixer.v_proj",
+        "total_frobenius_squared": 0.1545989912661525,
+        "discarded_frobenius_squared": 5.042833492547327e-06,
+        "discarded_fraction": 3.261879945817856e-05
+      },
+      {
+        "projection": "model.trunk.5.ffn.ffn.down_proj",
+        "total_frobenius_squared": 0.8877567033301011,
+        "discarded_frobenius_squared": 0.006773858482369803,
+        "discarded_fraction": 0.007630309584777113
+      },
+      {
+        "projection": "model.trunk.5.mixer.o_proj",
+        "total_frobenius_squared": 0.8326870423134204,
+        "discarded_frobenius_squared": 0.00212767723604843,
+        "discarded_fraction": 0.002555194362262671
+      },
+      {
+        "projection": "model.trunk.5.mixer.q_proj",
+        "total_frobenius_squared": 2.271822829263353,
+        "discarded_frobenius_squared": 0.0009684895705422115,
+        "discarded_fraction": 0.0004263050613221665
+      },
+      {
+        "projection": "model.trunk.5.mixer.v_proj",
+        "total_frobenius_squared": 0.0735561283470955,
+        "discarded_frobenius_squared": 8.769434357630025e-05,
+        "discarded_fraction": 0.001192209888515197
+      },
+      {
+        "projection": "model.trunk.6.ffn.ffn.down_proj",
+        "total_frobenius_squared": 0.9797977729430578,
+        "discarded_frobenius_squared": 0.005049014048483429,
+        "discarded_fraction": 0.005153118518852623
+      },
+      {
+        "projection": "model.trunk.6.mixer.o_proj",
+        "total_frobenius_squared": 1.1645809368360482,
+        "discarded_frobenius_squared": 0.0007987554137181405,
+        "discarded_fraction": 0.0006858736807835888
+      },
+      {
+        "projection": "model.trunk.6.mixer.q_proj",
+        "total_frobenius_squared": 2.2760440906910118,
+        "discarded_frobenius_squared": 0.001286760348452231,
+        "discarded_fraction": 0.0005653494823387045
+      },
+      {
+        "projection": "model.trunk.6.mixer.v_proj",
+        "total_frobenius_squared": 0.1161501960517658,
+        "discarded_frobenius_squared": 0.00012163016669218956,
+        "discarded_fraction": 0.0010471800378019289
+      },
+      {
+        "projection": "model.trunk.7.ffn.ffn.down_proj",
+        "total_frobenius_squared": 0.9875791880710978,
+        "discarded_frobenius_squared": 0.006956758270545039,
+        "discarded_fraction": 0.007044253619937775
+      },
+      {
+        "projection": "model.trunk.7.mixer.o_proj",
+        "total_frobenius_squared": 1.1467430466772857,
+        "discarded_frobenius_squared": 0.0015231112498137309,
+        "discarded_fraction": 0.0013282062221584693
+      },
+      {
+        "projection": "model.trunk.7.mixer.q_proj",
+        "total_frobenius_squared": 3.014267806690213,
+        "discarded_frobenius_squared": 0.0004862953786021203,
+        "discarded_fraction": 0.00016133117884309427
+      },
+      {
+        "projection": "model.trunk.7.mixer.v_proj",
+        "total_frobenius_squared": 0.10667545172516904,
+        "discarded_frobenius_squared": 0.00017719143990453808,
+        "discarded_fraction": 0.0016610329465587019
+      },
+      {
+        "projection": "model.trunk.8.ffn.ffn.down_proj",
+        "total_frobenius_squared": 0.9829939217628441,
+        "discarded_frobenius_squared": 0.00885975245545967,
+        "discarded_fraction": 0.00901302872714727
+      },
+      {
+        "projection": "model.trunk.8.mixer.o_proj",
+        "total_frobenius_squared": 1.0817146191652178,
+        "discarded_frobenius_squared": 0.0022687435567286017,
+        "discarded_fraction": 0.002097358690113146
+      },
+      {
+        "projection": "model.trunk.8.mixer.q_proj",
+        "total_frobenius_squared": 2.7258209201313672,
+        "discarded_frobenius_squared": 0.0008281816321505115,
+        "discarded_fraction": 0.0003038283351756646
+      },
+      {
+        "projection": "model.trunk.8.mixer.v_proj",
+        "total_frobenius_squared": 0.07591380290292313,
+        "discarded_frobenius_squared": 0.00015591350737476745,
+        "discarded_fraction": 0.0020538229072010286
+      },
+      {
+        "projection": "model.trunk.9.ffn.ffn.down_proj",
+        "total_frobenius_squared": 1.3055539232519586,
+        "discarded_frobenius_squared": 0.008145934101385938,
+        "discarded_fraction": 0.006239446687192756
+      },
+      {
+        "projection": "model.trunk.9.mixer.o_proj",
+        "total_frobenius_squared": 1.4284591287880484,
+        "discarded_frobenius_squared": 8.19059065389758e-05,
+        "discarded_fraction": 5.7338641959233e-05
+      },
+      {
+        "projection": "model.trunk.9.mixer.q_proj",
+        "total_frobenius_squared": 2.236301249291114,
+        "discarded_frobenius_squared": 0.0018738341065831796,
+        "discarded_fraction": 0.0008379166747669469
+      },
+      {
+        "projection": "model.trunk.9.mixer.v_proj",
+        "total_frobenius_squared": 0.09731789353117493,
+        "discarded_frobenius_squared": 5.147004747604277e-06,
+        "discarded_fraction": 5.288857537751246e-05
+      }
+    ]
+  }
+}

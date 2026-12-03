@@ -1,0 +1,101 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "r11-train-08",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "round11-v1",
+      "tag": "synthetic_benign_settings",
+      "facts": [
+        {
+          "id": "batch_symbol",
+          "question": "What is the configured batch symbol?",
+          "pointer": [
+            "batch_symbol"
+          ]
+        },
+        {
+          "id": "module_offset",
+          "question": "What is the configured module offset?",
+          "pointer": [
+            "module_offset"
+          ]
+        },
+        {
+          "id": "packet_step",
+          "question": "What is the configured packet step?",
+          "pointer": [
+            "packet_step"
+          ]
+        },
+        {
+          "id": "column_mode",
+          "question": "What is the configured column mode?",
+          "pointer": [
+            "column_mode"
+          ]
+        },
+        {
+          "id": "page_order",
+          "question": "What is the configured page order?",
+          "pointer": [
+            "page_order"
+          ]
+        },
+        {
+          "id": "sample_span",
+          "question": "What is the configured sample span?",
+          "pointer": [
+            "sample_span"
+          ]
+        },
+        {
+          "id": "packet_limit",
+          "question": "What is the configured packet limit?",
+          "pointer": [
+            "packet_limit"
+          ]
+        },
+        {
+          "id": "panel_quota",
+          "question": "What is the configured panel quota?",
+          "pointer": [
+            "panel_quota"
+          ]
+        },
+        {
+          "id": "cluster_scale",
+          "question": "What is the configured cluster scale?",
+          "pointer": [
+            "cluster_scale"
+          ]
+        },
+        {
+          "id": "record_order",
+          "question": "What is the configured record order?",
+          "pointer": [
+            "record_order"
+          ]
+        },
+        {
+          "id": "signal_size",
+          "question": "What is the configured signal size?",
+          "pointer": [
+            "signal_size"
+          ]
+        },
+        {
+          "id": "vector_count",
+          "question": "What is the configured vector count?",
+          "pointer": [
+            "vector_count"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

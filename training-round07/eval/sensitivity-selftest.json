@@ -1,0 +1,10 @@
+{
+  "synthetic_only": true,
+  "full20_vs19_denominators": true,
+  "controls_unchanged": true,
+  "depth_only_gain_removed": true,
+  "incomplete_pairs_refused": true,
+  "actual_final_unconsumed": true,
+  "plan_sha256": "cdcc9f670f56a17600b5c006bb62f3399cce0ecc3e6f1665105987629ae39aaf",
+  "script_matches_preregistration": true
+}

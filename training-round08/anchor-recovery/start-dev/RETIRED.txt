@@ -1,0 +1,1 @@
+Public-only pre-cap QA selection. Superseded by ../start-dev-verified before hidden grading. Core selector source hash changed after a synthetic hard-cap check; do not grade or report this older artifact. No extra model run or fixture change occurred.

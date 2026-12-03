@@ -1,0 +1,15 @@
+{
+  "complete": true,
+  "tasks": 6,
+  "seconds": 31.204590599998483,
+  "start_utc": "2026-12-02T14:13:00.001398+00:00",
+  "end_utc": "2026-12-02T14:13:31.206447+00:00",
+  "public_sha256": "003b07fd945d63901a05f9a5c1a5ffc5b1c65281d25961a419407a8e912fb370",
+  "candidates_sha256": "d6c1b2d4b82be5aa1fa1319ac26a3f818beb039a003cc007e1152b45fabd826f",
+  "parent_sha256": "45a30f84a1ca9146c81aa566f9f41b0435487a283234157b8b8c5ddc51646d84",
+  "adapter_sha256": "21bfc956b3872c50f634a9d43c82f6a592ffe6d58a4c298a4d9cf8d2776dd1ba",
+  "sampling_seed": 90291,
+  "samples": 3,
+  "peak_allocated_bytes": 2389722112,
+  "gpu": "NVIDIA GeForce RTX 5070 Ti"
+}

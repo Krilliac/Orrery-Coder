@@ -1,0 +1,18 @@
+{
+  "session_floor": 54315,
+  "executor_target": "basalt-73746",
+  "broker_target": false,
+  "mirror_ceiling": [
+    40,
+    44
+  ],
+  "spool_budget": "pXJqFuYA3Ar26G",
+  "vault_weight": {
+    "min": 5,
+    "max": 58
+  },
+  "executor_floor": 4.0,
+  "schema_safety_cap": "readonly",
+  "circuit_slot_count": 36054,
+  "conduit_margin": "spruce-65010"
+}

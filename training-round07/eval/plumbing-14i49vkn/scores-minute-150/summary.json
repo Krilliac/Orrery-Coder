@@ -1,0 +1,515 @@
+{
+  "complete": true,
+  "split": "dev",
+  "label": "minute-150",
+  "protocol_sha256": "239fb55810dcacbf988b04299d48f6c4e671934865b947dfc3df25bf76575fc9",
+  "selection_sha256": "b170b9119f73343227e8c34257bf6aaf6ba16765771de19d925a7586ce97ea46",
+  "candidate_sha256": "c92cdadea73974d0c28c6bcc54563d67effc91c46dd871808207e786f0f252d9",
+  "candidate_path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round07\\eval\\plumbing-14i49vkn\\dev-minute-150.jsonl",
+  "hidden_tests_used_for_proposal_selection": false,
+  "minimum_K": 4,
+  "maximum_K": 4,
+  "seconds": 1.3430000000007567,
+  "groups": {
+    "repair": {
+      "tasks": 12,
+      "families": 12,
+      "methods": {
+        "native_first": {
+          "passes": 0,
+          "denominator": 12,
+          "family_macro": 0.0
+        },
+        "public_selected_K": {
+          "passes": 0,
+          "denominator": 12,
+          "family_macro": 0.0
+        },
+        "guarded_public_selected_K": {
+          "passes": 0,
+          "denominator": 12,
+          "family_macro": 0.0
+        }
+      },
+      "raw_first": {
+        "valid": 12,
+        "parsed_valid": 12,
+        "changed": 0,
+        "noop": 12,
+        "valid_noop": 12,
+        "source_all_passed": 0,
+        "damage": 0
+      },
+      "proposal_valid": 48,
+      "proposals": 48,
+      "visible_false_accepts": 0
+    },
+    "working_control": {
+      "tasks": 4,
+      "families": 4,
+      "methods": {
+        "native_first": {
+          "passes": 4,
+          "denominator": 4,
+          "family_macro": 1.0
+        },
+        "public_selected_K": {
+          "passes": 4,
+          "denominator": 4,
+          "family_macro": 1.0
+        },
+        "guarded_public_selected_K": {
+          "passes": 4,
+          "denominator": 4,
+          "family_macro": 1.0
+        }
+      },
+      "raw_first": {
+        "valid": 4,
+        "parsed_valid": 4,
+        "changed": 0,
+        "noop": 4,
+        "valid_noop": 4,
+        "source_all_passed": 4,
+        "damage": 0
+      },
+      "proposal_valid": 16,
+      "proposals": 16,
+      "visible_false_accepts": 0
+    }
+  },
+  "private_results": [
+    {
+      "id": "r7-dev-r01",
+      "family": "ceil_integer_division",
+      "kind": "repair",
+      "methods": {
+        "native_first": false,
+        "public_selected_K": false,
+        "guarded_public_selected_K": false
+      },
+      "method_changed": {
+        "native_first": false,
+        "public_selected_K": false,
+        "guarded_public_selected_K": false
+      },
+      "raw_first": {
+        "valid": true,
+        "parsed_valid": true,
+        "changed": false,
+        "noop": true,
+        "valid_noop": true,
+        "source_all_passed": false,
+        "damage": false
+      },
+      "proposal_budget": 4,
+      "proposal_valid": 4,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r7-dev-r02",
+      "family": "fahrenheit_to_celsius",
+      "kind": "repair",
+      "methods": {
+        "native_first": false,
+        "public_selected_K": false,
+        "guarded_public_selected_K": false
+      },
+      "method_changed": {
+        "native_first": false,
+        "public_selected_K": false,
+        "guarded_public_selected_K": false
+      },
+      "raw_first": {
+        "valid": true,
+        "parsed_valid": true,
+        "changed": false,
+        "noop": true,
+        "valid_noop": true,
+        "source_all_passed": false,
+        "damage": false
+      },
+      "proposal_budget": 4,
+      "proposal_valid": 4,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r7-dev-r03",
+      "family": "unsigned_popcount",
+      "kind": "repair",
+      "methods": {
+        "native_first": false,
+        "public_selected_K": false,
+        "guarded_public_selected_K": false
+      },
+      "method_changed": {
+        "native_first": false,
+        "public_selected_K": false,
+        "guarded_public_selected_K": false
+      },
+      "raw_first": {
+        "valid": true,
+        "parsed_valid": true,
+        "changed": false,
+        "noop": true,
+        "valid_noop": true,
+        "source_all_passed": false,
+        "damage": false
+      },
+      "proposal_budget": 4,
+      "proposal_valid": 4,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r7-dev-r04",
+      "family": "ascii_caesar_shift",
+      "kind": "repair",
+      "methods": {
+        "native_first": false,
+        "public_selected_K": false,
+        "guarded_public_selected_K": false
+      },
+      "method_changed": {
+        "native_first": false,
+        "public_selected_K": false,
+        "guarded_public_selected_K": false
+      },
+      "raw_first": {
+        "valid": true,
+        "parsed_valid": true,
+        "changed": false,
+        "noop": true,
+        "valid_noop": true,
+        "source_all_passed": false,
+        "damage": false
+      },
+      "proposal_budget": 4,
+      "proposal_valid": 4,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r7-dev-r05",
+      "family": "decode_rle_pairs",
+      "kind": "repair",
+      "methods": {
+        "native_first": false,
+        "public_selected_K": false,
+        "guarded_public_selected_K": false
+      },
+      "method_changed": {
+        "native_first": false,
+        "public_selected_K": false,
+        "guarded_public_selected_K": false
+      },
+      "raw_first": {
+        "valid": true,
+        "parsed_valid": true,
+        "changed": false,
+        "noop": true,
+        "valid_noop": true,
+        "source_all_passed": false,
+        "damage": false
+      },
+      "proposal_budget": 4,
+      "proposal_valid": 4,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r7-dev-r06",
+      "family": "transpose_rectangular",
+      "kind": "repair",
+      "methods": {
+        "native_first": false,
+        "public_selected_K": false,
+        "guarded_public_selected_K": false
+      },
+      "method_changed": {
+        "native_first": false,
+        "public_selected_K": false,
+        "guarded_public_selected_K": false
+      },
+      "raw_first": {
+        "valid": true,
+        "parsed_valid": true,
+        "changed": false,
+        "noop": true,
+        "valid_noop": true,
+        "source_all_passed": false,
+        "damage": false
+      },
+      "proposal_budget": 4,
+      "proposal_valid": 4,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r7-dev-r07",
+      "family": "balanced_round_brackets",
+      "kind": "repair",
+      "methods": {
+        "native_first": false,
+        "public_selected_K": false,
+        "guarded_public_selected_K": false
+      },
+      "method_changed": {
+        "native_first": false,
+        "public_selected_K": false,
+        "guarded_public_selected_K": false
+      },
+      "raw_first": {
+        "valid": true,
+        "parsed_valid": true,
+        "changed": false,
+        "noop": true,
+        "valid_noop": true,
+        "source_all_passed": false,
+        "damage": false
+      },
+      "proposal_budget": 4,
+      "proposal_valid": 4,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r7-dev-r08",
+      "family": "lower_bound_index",
+      "kind": "repair",
+      "methods": {
+        "native_first": false,
+        "public_selected_K": false,
+        "guarded_public_selected_K": false
+      },
+      "method_changed": {
+        "native_first": false,
+        "public_selected_K": false,
+        "guarded_public_selected_K": false
+      },
+      "raw_first": {
+        "valid": true,
+        "parsed_valid": true,
+        "changed": false,
+        "noop": true,
+        "valid_noop": true,
+        "source_all_passed": false,
+        "damage": false
+      },
+      "proposal_budget": 4,
+      "proposal_valid": 4,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r7-dev-r09",
+      "family": "subtract_multiset",
+      "kind": "repair",
+      "methods": {
+        "native_first": false,
+        "public_selected_K": false,
+        "guarded_public_selected_K": false
+      },
+      "method_changed": {
+        "native_first": false,
+        "public_selected_K": false,
+        "guarded_public_selected_K": false
+      },
+      "raw_first": {
+        "valid": true,
+        "parsed_valid": true,
+        "changed": false,
+        "noop": true,
+        "valid_noop": true,
+        "source_all_passed": false,
+        "damage": false
+      },
+      "proposal_budget": 4,
+      "proposal_valid": 4,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r7-dev-r10",
+      "family": "round_robin_deal",
+      "kind": "repair",
+      "methods": {
+        "native_first": false,
+        "public_selected_K": false,
+        "guarded_public_selected_K": false
+      },
+      "method_changed": {
+        "native_first": false,
+        "public_selected_K": false,
+        "guarded_public_selected_K": false
+      },
+      "raw_first": {
+        "valid": true,
+        "parsed_valid": true,
+        "changed": false,
+        "noop": true,
+        "valid_noop": true,
+        "source_all_passed": false,
+        "damage": false
+      },
+      "proposal_budget": 4,
+      "proposal_valid": 4,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r7-dev-r11",
+      "family": "fixed_width_binary",
+      "kind": "repair",
+      "methods": {
+        "native_first": false,
+        "public_selected_K": false,
+        "guarded_public_selected_K": false
+      },
+      "method_changed": {
+        "native_first": false,
+        "public_selected_K": false,
+        "guarded_public_selected_K": false
+      },
+      "raw_first": {
+        "valid": true,
+        "parsed_valid": true,
+        "changed": false,
+        "noop": true,
+        "valid_noop": true,
+        "source_all_passed": false,
+        "damage": false
+      },
+      "proposal_budget": 4,
+      "proposal_valid": 4,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r7-dev-r12",
+      "family": "right_pad_text",
+      "kind": "repair",
+      "methods": {
+        "native_first": false,
+        "public_selected_K": false,
+        "guarded_public_selected_K": false
+      },
+      "method_changed": {
+        "native_first": false,
+        "public_selected_K": false,
+        "guarded_public_selected_K": false
+      },
+      "raw_first": {
+        "valid": true,
+        "parsed_valid": true,
+        "changed": false,
+        "noop": true,
+        "valid_noop": true,
+        "source_all_passed": false,
+        "damage": false
+      },
+      "proposal_budget": 4,
+      "proposal_valid": 4,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r7-dev-c01",
+      "family": "middle_character",
+      "kind": "working_control",
+      "methods": {
+        "native_first": true,
+        "public_selected_K": true,
+        "guarded_public_selected_K": true
+      },
+      "method_changed": {
+        "native_first": false,
+        "public_selected_K": false,
+        "guarded_public_selected_K": false
+      },
+      "raw_first": {
+        "valid": true,
+        "parsed_valid": true,
+        "changed": false,
+        "noop": true,
+        "valid_noop": true,
+        "source_all_passed": true,
+        "damage": false
+      },
+      "proposal_budget": 4,
+      "proposal_valid": 4,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r7-dev-c02",
+      "family": "scalar_absolute_value",
+      "kind": "working_control",
+      "methods": {
+        "native_first": true,
+        "public_selected_K": true,
+        "guarded_public_selected_K": true
+      },
+      "method_changed": {
+        "native_first": false,
+        "public_selected_K": false,
+        "guarded_public_selected_K": false
+      },
+      "raw_first": {
+        "valid": true,
+        "parsed_valid": true,
+        "changed": false,
+        "noop": true,
+        "valid_noop": true,
+        "source_all_passed": true,
+        "damage": false
+      },
+      "proposal_budget": 4,
+      "proposal_valid": 4,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r7-dev-c03",
+      "family": "reverse_tuple",
+      "kind": "working_control",
+      "methods": {
+        "native_first": true,
+        "public_selected_K": true,
+        "guarded_public_selected_K": true
+      },
+      "method_changed": {
+        "native_first": false,
+        "public_selected_K": false,
+        "guarded_public_selected_K": false
+      },
+      "raw_first": {
+        "valid": true,
+        "parsed_valid": true,
+        "changed": false,
+        "noop": true,
+        "valid_noop": true,
+        "source_all_passed": true,
+        "damage": false
+      },
+      "proposal_budget": 4,
+      "proposal_valid": 4,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r7-dev-c04",
+      "family": "concatenate_with_separator",
+      "kind": "working_control",
+      "methods": {
+        "native_first": true,
+        "public_selected_K": true,
+        "guarded_public_selected_K": true
+      },
+      "method_changed": {
+        "native_first": false,
+        "public_selected_K": false,
+        "guarded_public_selected_K": false
+      },
+      "raw_first": {
+        "valid": true,
+        "parsed_valid": true,
+        "changed": false,
+        "noop": true,
+        "valid_noop": true,
+        "source_all_passed": true,
+        "damage": false
+      },
+      "proposal_budget": 4,
+      "proposal_valid": 4,
+      "visible_false_accepts": 0
+    }
+  ]
+}

@@ -1,0 +1,74 @@
+{
+  "request": "What is the configured worker count?",
+  "events": [
+    {
+      "turn": 1,
+      "raw": "{\"tool\":\"docs\",\"args\":{\"query\":\"What is the configured worker count?\"}}",
+      "seconds": 0.0,
+      "action": {
+        "tool": "docs",
+        "args": {
+          "query": "What is the configured worker count?"
+        }
+      },
+      "observation": {
+        "tool": "docs",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "[What is the configured worker count?] project-settings revision=demo-v2 sha256=e749593587713ac4509429b0843418eee7e0abd4f9d6405d7f3dcc21417b6f04\nAnswer: 7\nEvidence: {\"pointer\":[\"worker_count\"],\"value\":7}",
+        "stderr": "",
+        "changes": [],
+        "truncated": false,
+        "knowledge": {
+          "scope": "demo-alpha",
+          "fact_id": "e358e5513ddfae8a9fe87dcde1e311474d1695eaa0226b46eed09dd024769cf9",
+          "answer": "7",
+          "status": "verified",
+          "source_id": "project-settings",
+          "source_sha256": "e749593587713ac4509429b0843418eee7e0abd4f9d6405d7f3dcc21417b6f04",
+          "revision": "demo-v2",
+          "evidence_digest": "4f67f0b725d6c06aeb0ee55627d14dd666792a46919f8ad619c605807ebb40b6",
+          "verification": {
+            "kind": "registered_local_source",
+            "source_verified": true
+          },
+          "confidence": 0.95,
+          "raw_query_stored": false
+        }
+      }
+    },
+    {
+      "turn": 2,
+      "raw": "{\"tool\":\"final\",\"args\":{\"answer\":\"7\",\"confidence\":\"high\"}}",
+      "seconds": 0.0,
+      "action": {
+        "tool": "final",
+        "args": {
+          "answer": "7",
+          "confidence": "high"
+        }
+      }
+    }
+  ],
+  "completion": {
+    "status": "complete",
+    "message": "7",
+    "answer": {},
+    "confidence": 0.9
+  },
+  "stop": "model_final",
+  "model_selected_actions": 2,
+  "knowledge_use": {
+    "scope": "demo-alpha",
+    "retrieved_fact_ids": [
+      "e358e5513ddfae8a9fe87dcde1e311474d1695eaa0226b46eed09dd024769cf9"
+    ],
+    "external_verification": {
+      "passed": true,
+      "checker": "exact current registered demo setting"
+    },
+    "feedback_queued_on_failed_tests_or_low_confidence": false,
+    "weight_update_performed": false
+  }
+}

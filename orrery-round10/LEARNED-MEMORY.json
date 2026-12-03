@@ -1,0 +1,43 @@
+{
+  "snapshot": {
+    "archive": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round10\\orrery-learned-memory.zip",
+    "sha256": "8598cead631f0e9e1256b5ed85a806d14082119c7f5bec574b834232737b3654",
+    "scope": "orrery-local-experience",
+    "project_facts": 10,
+    "discoveries": 1
+  },
+  "restored_new_facts": {
+    "grounded_final": {
+      "answer": "7",
+      "fact_id": "01059e619e1d847765178eb48fbabd1726f6039f5f482271f0ec741fc3dd7d9f",
+      "evidence": "learning/runs-retry1/specialist-final-episodes.json sha256=0c01c5a54374bbe1390c90fb992b56314a5826f266848a11c0a402ee41a6fd03 JSON pointer /summary/grounded_correct"
+    },
+    "missing_final": {
+      "answer": "4",
+      "fact_id": "a46eadc50f059933fa52c6df56d5030ede0d8a88aaa33ea5bacb087e573b3985",
+      "evidence": "learning/runs-retry1/specialist-final-episodes.json sha256=0c01c5a54374bbe1390c90fb992b56314a5826f266848a11c0a402ee41a6fd03 JSON pointer /summary/researched_abstentions"
+    },
+    "coding_final": {
+      "answer": "2",
+      "fact_id": "75d21936b838a422a0138a21c3ea586ce70dad638bc7dbc6a752259295d6ff27",
+      "evidence": "learning/runs-retry1/B-coding.json sha256=ac961b2d2b497774092a3d8e46929b46f3d7e163ddc79ba8ebafe35cd1d691d3 JSON pointer /summary/frozen_functional"
+    },
+    "live_project": {
+      "answer": "3",
+      "fact_id": "fa83de9036005f870439c71230a4aa0ce371ffe69d1ba732b8f533092060d1c2",
+      "evidence": "live-b/RESULT.json sha256=1a99ac96e7e00e3560dd3f3118ec87134f73ed8a95d50faba065c1b7ff359d6d JSON pointer /correct_after_model_lookup"
+    },
+    "annotations": {
+      "answer": "3",
+      "fact_id": "8121e81e13f54d2c28385ccf1f11f7d63a57bc1c85c47dde3398ac62c62ed9ab",
+      "evidence": "learning/compatibility/RESULT.json sha256=8cf7f33e5fb1c59e266e468089c4370591e67f38f459015fe9f58da8609c04cb JSON pointer /incremental_grounded_correct"
+    }
+  },
+  "verified_training_data": {
+    "valid": true,
+    "records_checked": 11,
+    "scope": "orrery-local-experience",
+    "sha256": "18a9b542e80dd3c5f9afbe105e40e8a4955eb4b3c6fa741fe3ee696fc4b86b08"
+  },
+  "weight_update_performed": false
+}

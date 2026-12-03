@@ -1,0 +1,11 @@
+{
+  "facts": [
+    {
+      "id": "expression",
+      "question": "What does '-'.join(['p9','q9']) return?",
+      "value": "p9-q9",
+      "excerpt": "Ordinary Python API behavior verified in pinned WASI.",
+      "probe_id": "expression"
+    }
+  ]
+}
