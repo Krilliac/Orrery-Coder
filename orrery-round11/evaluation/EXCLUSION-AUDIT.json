@@ -1,0 +1,11 @@
+{
+  "train_rows": 949,
+  "dev_rows": 14,
+  "family_intersection_count": 0,
+  "reserved_exact_function_overlap": [],
+  "train_final_field_overlap": 0,
+  "selection_final_field_overlap": 0,
+  "mapping_screen_passed": true,
+  "metadata_sha256": "e0259609181a5259aa3d429411af7669530929b67acf38e1dd8800b0937922da",
+  "caveat": "Metadata proves reported family/name exclusions; compositional primitives may recur."
+}

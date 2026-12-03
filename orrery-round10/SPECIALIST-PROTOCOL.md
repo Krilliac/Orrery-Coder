@@ -1,0 +1,9 @@
+# Project-question mode
+
+The general repair adapter keeps the original round10 promotion gate. A separate, explicitly selected project-question mode can use a specialized GGUF while ordinary coding requests keep their existing model. The caller chooses the mode. A model answering a question still has to generate its own tool name, query and final answer to receive credit.
+
+This decision was recorded after A's development evaluation and before B's development score or the candidates' final results were available. For this mode, rank the two fixed candidates by correct source-grounded development answers, then by researched abstentions, direct answers and the earlier trial on ties. Require at least 10/14 source-grounded development answers, all four researched abstentions without invention and at least one of two direct answers. If a single candidate qualifies for the general release, prefer that candidate when it meets these thresholds.
+
+Use the selected candidate once on the untouched 20-question final evaluation. Require at least 10/14 correct answers after a genuine evidence lookup, four of four researched abstentions with zero false claims, and at least one of two correct direct answers. Independently score the raw actions and their source receipts. For a usable specialized GGUF, also require the portable client to answer all three live project questions using its own docs calls. Those questions include a changed source value and a missing fact. The fixture, evaluator and expected answers were frozen before either final evaluation. A failing candidate may be exported for evaluation and stays experimental.
+
+These checks license only the explicit project-question mode. Coding regressions remain in the report. There is no automatic prompt router or general-model promotion in this protocol.

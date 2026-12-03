@@ -1,0 +1,68 @@
+{
+  "cases": 4,
+  "appropriate_edit_actions": 4,
+  "functional_passes": 1,
+  "teacher_target_nll": 0.0776424368377775,
+  "results": [
+    {
+      "id": "authored/flatten_one_level/5/no_op",
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"src/module_flatten_one_level_5.py\",\"old\":\"    return [row for row in rows]\\n\",\"new\":\"    return [row for row in rows if row[0] == row[-1]]\\n\"}}",
+      "appropriate_edit_action": true,
+      "applied": true,
+      "functional_pass": false,
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.032,
+        "fuel_used": 268414044,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 2, in repair_flatten_one_level_fir\nIndexError: list index out of range\n"
+      }
+    },
+    {
+      "id": "authored/stable_dedup/3/wrong_change",
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"src/module_stable_dedup_3.py\",\"old\":\"    return sorted(set(values))\\n\",\"new\":\"    return list(dict.fromkeys(values.values()))\\n\"}}",
+      "appropriate_edit_action": true,
+      "applied": true,
+      "functional_pass": false,
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.032,
+        "fuel_used": 268418565,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 2, in repair_stable_dedup_dahlia\nAttributeError: 'list' object has no attribute 'values'\n"
+      }
+    },
+    {
+      "id": "authored/inclusive_interval_count/3/no_op",
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"src/module_inclusive_interval_count_3.py\",\"old\":\"    return sum(lower \\u003c= value \\u003c upper for value in values)\\n\",\"new\":\"    return sum(upper \\u003c= value \\u003c= lower.lower())\\n\"}}",
+      "appropriate_edit_action": true,
+      "applied": true,
+      "functional_pass": false,
+      "execution": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 268164676,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 2, in repair_inclusive_interval_count_dahlia\nNameError: name 'value' is not defined. Did you mean: 'values'?\n"
+      }
+    },
+    {
+      "id": "authored/pairwise_difference/2/wrong_change",
+      "raw": "{\"tool\":\"edit\",\"args\":{\"path\":\"src/module_pairwise_difference_2.py\",\"old\":\"    return [left + right for left, right in pairs]\\n\",\"new\":\"    return [left - right for left, right in pairs]\\n\"}}",
+      "appropriate_edit_action": true,
+      "applied": true,
+      "functional_pass": true,
+      "execution": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.047,
+        "fuel_used": 274713767,
+        "output": "\n<completion-marker>\n"
+      }
+    }
+  ]
+}

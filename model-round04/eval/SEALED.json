@@ -1,0 +1,13 @@
+{
+  "sealed": true,
+  "fixture_sha256": "e6d2b1f24c7d0b5c5ba311f546d0ba431bbaae44cb273cc51098db269416c12a",
+  "files": {
+    "suite.json": "e6d2b1f24c7d0b5c5ba311f546d0ba431bbaae44cb273cc51098db269416c12a",
+    "bench.py": "0923749e1996d159e4e0f154f110d0ded83b7fe28a5c6f2b43549e54054a0316",
+    "verify.py": "f43ab603dd425621188adfd8140874e152b4421963d0d03566de37a843d262c4",
+    "verification.json": "36dfe464262ea1b5df2be8ba3f2600d77c94843843b92926a69b63edf994b47d"
+  },
+  "tasks": 10,
+  "split": "confirmation_only",
+  "eligible_for_training": false
+}

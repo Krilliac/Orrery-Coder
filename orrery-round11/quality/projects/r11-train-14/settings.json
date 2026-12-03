@@ -1,0 +1,23 @@
+{
+  "panel_label": 92871,
+  "fragment_option": "ember-67726",
+  "buffer_order": true,
+  "sample_size": [
+    25,
+    22
+  ],
+  "column_token": "xyWKxK",
+  "shard_size": {
+    "left": 14,
+    "right": 25
+  },
+  "vector_weight": -13.5,
+  "stripe_option": "true",
+  "ribbon_flag": 83851,
+  "vector_flag": "opal-29851",
+  "render_marker": false,
+  "signal_size": [
+    37,
+    17
+  ]
+}

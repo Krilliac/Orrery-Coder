@@ -1,0 +1,12 @@
+{
+  "scope": "orrery-local-experience",
+  "strict_hits_24_evidence_transported": true,
+  "literal_repair_evidence_injected": true,
+  "caller_messages_preserved": true,
+  "actual_sonder_builder_offline_only": true,
+  "network_or_gpu_or_model_generation": false,
+  "restored_catalog": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\repair-round09\\portable-memory\\restored-orrery\\catalog.json",
+  "bundle_manifest_sha256": "63b5497022b790531b86c5d765e057e03e0ff0d7f509d44d1beb3a108cb6df8e",
+  "request_sha256": "df55ecee3c1a596663fc458cabdb85ce52f66f7a7b391ed0f29242e76328f62e",
+  "repair_request_sha256": "4cb387fca5c3773ce16a334fa214bfcda7d86f9d67e53ec3936744ee574c6370"
+}

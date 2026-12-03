@@ -1,0 +1,8 @@
+{
+  "start_epoch": 1796225736.3331764,
+  "deadline_epoch": 1796236536.3331764,
+  "duration_seconds": 10800,
+  "start_utc": "2026-12-02T15:35:36.333176+00:00",
+  "gpu": "NVIDIA GeForce RTX 5070 Ti",
+  "starting_adapter_sha256": "21bfc956b3872c50f634a9d43c82f6a592ffe6d58a4c298a4d9cf8d2776dd1ba"
+}

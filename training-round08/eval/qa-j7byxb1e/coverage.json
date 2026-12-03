@@ -1,0 +1,86 @@
+{
+  "split": "dev",
+  "label": "synthetic",
+  "ranker_label": "none",
+  "pools": {
+    "combined4": {
+      "repairs": 16,
+      "oracle_solved": 16,
+      "unsolved_task_ids": [],
+      "structural_reference_outside_grammar": 5,
+      "structural_cases_oracle_solved": 5,
+      "ambiguous_public_passing_tasks": 1,
+      "ranker_ambiguity_status": "ranker_scores_not_supplied",
+      "ambiguous_methods": null
+    },
+    "neural4": {
+      "repairs": 16,
+      "oracle_solved": 16,
+      "unsolved_task_ids": [],
+      "structural_reference_outside_grammar": 5,
+      "structural_cases_oracle_solved": 5,
+      "ambiguous_public_passing_tasks": 0,
+      "ranker_ambiguity_status": "ranker_scores_not_supplied",
+      "ambiguous_methods": null
+    },
+    "static12": {
+      "repairs": 16,
+      "oracle_solved": 0,
+      "unsolved_task_ids": [
+        "r8-dev-r01",
+        "r8-dev-r02",
+        "r8-dev-r03",
+        "r8-dev-r04",
+        "r8-dev-r05",
+        "r8-dev-r06",
+        "r8-dev-r07",
+        "r8-dev-r08",
+        "r8-dev-r09",
+        "r8-dev-r10",
+        "r8-dev-r11",
+        "r8-dev-r12",
+        "r8-dev-r13",
+        "r8-dev-r14",
+        "r8-dev-r15",
+        "r8-dev-r16"
+      ],
+      "structural_reference_outside_grammar": 5,
+      "structural_cases_oracle_solved": 0,
+      "ambiguous_public_passing_tasks": 0,
+      "ranker_ambiguity_status": "ranker_scores_not_supplied",
+      "ambiguous_methods": null
+    },
+    "static4": {
+      "repairs": 16,
+      "oracle_solved": 0,
+      "unsolved_task_ids": [
+        "r8-dev-r01",
+        "r8-dev-r02",
+        "r8-dev-r03",
+        "r8-dev-r04",
+        "r8-dev-r05",
+        "r8-dev-r06",
+        "r8-dev-r07",
+        "r8-dev-r08",
+        "r8-dev-r09",
+        "r8-dev-r10",
+        "r8-dev-r11",
+        "r8-dev-r12",
+        "r8-dev-r13",
+        "r8-dev-r14",
+        "r8-dev-r15",
+        "r8-dev-r16"
+      ],
+      "structural_reference_outside_grammar": 5,
+      "structural_cases_oracle_solved": 0,
+      "ambiguous_public_passing_tasks": 0,
+      "ranker_ambiguity_status": "ranker_scores_not_supplied",
+      "ambiguous_methods": null
+    }
+  },
+  "scoring_overhead_seconds": 0.0,
+  "scores_summary_sha256": "e86b1077a068254d9e6de789e8cb89c2ebc4bca203db4f9488442b15374f1620",
+  "source_pool_sha256": "660c247f1a03985524d16950c2756c8e9f65f332fad5ef49b18b3817512bf10c",
+  "score_scope": "Primaryneural4/static4/combined4 plus named static12 diagnostic; no new model selection or hidden evaluation.",
+  "limitation": "Unsolved means no frozen candidate passed these behavioral tests. Structural counts concern exact reference reachability,not proof of absence of every equivalent solution."
+}

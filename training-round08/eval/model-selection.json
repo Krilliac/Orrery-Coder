@@ -1,0 +1,51 @@
+{
+  "complete": true,
+  "protocol_sha256": "cb51da24c6c8fbbd8dd046b6b7cb68005f98204a4e5ffdb93034281d1ae31751",
+  "selected_label": "start",
+  "starting_label": "start",
+  "eligible": [
+    "start",
+    "ce-256",
+    "weighted-256",
+    "ce-1024",
+    "weighted-1024"
+  ],
+  "records": {
+    "start": {
+      "path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round08\\rtx\\native-start-locked\\metrics.json",
+      "sha256": "8ea3c275e4a69080758818e02b408562e45d0a76c247bd5bd071c756f738e6ac",
+      "K4": 0,
+      "first": 0,
+      "damage": 0
+    },
+    "ce-256": {
+      "path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round08\\rtx\\native-ce-256\\metrics.json",
+      "sha256": "300526fdcc4e8455e836b125a1a140ff9e78434c099e25072d9a55ccd72c43ef",
+      "K4": 0,
+      "first": 0,
+      "damage": 0
+    },
+    "weighted-256": {
+      "path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round08\\rtx\\native-weighted-256\\metrics.json",
+      "sha256": "476fbfe188af7df1237b2fd18c26130c8d0d7b4658d3292a503989e01afed5dc",
+      "K4": 0,
+      "first": 0,
+      "damage": 0
+    },
+    "ce-1024": {
+      "path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round08\\rtx\\native-ce-1024\\metrics.json",
+      "sha256": "af907201ff464fcc7e741cc2deadf085db86d70af563ace9f1b4d812cb4cd033",
+      "K4": 0,
+      "first": 0,
+      "damage": 0
+    },
+    "weighted-1024": {
+      "path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round08\\rtx\\native-weighted-1024\\metrics.json",
+      "sha256": "b7e13fb03e1cc3fa300ecb872f17db8d5bc67746b29e578d58aad0b2dbdd75e1",
+      "K4": 0,
+      "first": 0,
+      "damage": 0
+    }
+  },
+  "final_used_for_selection": false
+}

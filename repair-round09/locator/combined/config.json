@@ -1,0 +1,18 @@
+{
+  "format": "orrery-line-locator-v1",
+  "serializer": "numbered-lines-window-v1",
+  "feature_dim": 3072,
+  "hidden_dim": 128,
+  "base_sha256": "45a30f84a1ca9146c81aa566f9f41b0435487a283234157b8b8c5ddc51646d84",
+  "adapter_sha256": "21bfc956b3872c50f634a9d43c82f6a592ffe6d58a4c298a4d9cf8d2776dd1ba",
+  "model_code_sha256": "dd2af8c51b1bebce05c6861fee8805d3693d7822aad47cfd9ad6e277d2cbff5f",
+  "head_sha256": "87cfbafa8786a3dbb870338cf9cef67a3a1186f69f2095d61ff427e5c75a99e1",
+  "seed": 909313,
+  "selected_epoch": 1,
+  "selection": "dev strict top1, top2, keep correctness, lower list loss, earliest tie",
+  "input_hashes": {
+    "train": "ddad4ca1645a673a8a790fedf265b26a36c5e3dc7dde0d97e5c5b3e25f3e10b7",
+    "dev": "68e13e042e436012beca7ea75e2697ea0d5060bbe1b2b54518dccbda9f59cde0"
+  },
+  "line_semantics": "1..N original lines;N+1EOF;KEEP separate"
+}

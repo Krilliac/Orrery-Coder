@@ -1,0 +1,71 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "demo-beta",
+  "sources": [
+    {
+      "id": "project-settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "tag": "synthetic_project_settings",
+      "revision": "demo-v1",
+      "facts": [
+        {
+          "id": "workers",
+          "question": "What is the configured worker count?",
+          "pointer": [
+            "worker_count"
+          ]
+        },
+        {
+          "id": "batch",
+          "question": "What is the configured batch size?",
+          "pointer": [
+            "batch_size"
+          ]
+        },
+        {
+          "id": "suffix",
+          "question": "What is the configured artifact suffix?",
+          "pointer": [
+            "artifact_suffix"
+          ]
+        },
+        {
+          "id": "cache",
+          "question": "What is the configured cache mode?",
+          "pointer": [
+            "cache_mode"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "python-notes",
+      "path": "python-notes.json",
+      "kind": "fact_notes",
+      "trusted": true,
+      "tag": "real_python_behavior_handwritten_notes",
+      "revision": "python-demo-v1",
+      "fact_ids": [
+        "python_dict_get",
+        "python_sorted",
+        "python_slice"
+      ]
+    }
+  ],
+  "probes": {
+    "dict_get": {
+      "kind": "wasi_expression",
+      "expression": "{'x':0}.get('x',9)"
+    },
+    "sorted": {
+      "kind": "wasi_expression",
+      "expression": "sorted([3,1,2])"
+    },
+    "slice": {
+      "kind": "wasi_expression",
+      "expression": "'abc'[1:]"
+    }
+  }
+}

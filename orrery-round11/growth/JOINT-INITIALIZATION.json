@@ -1,0 +1,10 @@
+{
+  "selected_quality": "A",
+  "quality_selection_sha256": "5b95d1870cb78d2073c60de7d7cf4443b1ee640ff01966c93c037434e06fd8a8",
+  "original_base": "45a30f84a1ca9146c81aa566f9f41b0435487a283234157b8b8c5ddc51646d84",
+  "quality_adapter": "e0d2c200f26f4cd7f756d98511d2dcb35c262936bf6a672c2e282b6663189a50",
+  "amd_update": "61415c44674b551069a9231846dc372b18d79bd7015a946e4889f1992fe57f33",
+  "checkpoint": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round11\\joint-1b",
+  "train_input_growth_sha256": "d73fbd1ca59084882053fc48c1181623fe8ae9310984d715d24c42b32ce6def4",
+  "parameters": 1009856512
+}

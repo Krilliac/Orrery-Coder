@@ -1,0 +1,101 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "r11-train-26",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "round11-v1",
+      "tag": "synthetic_benign_settings",
+      "facts": [
+        {
+          "id": "canvas_order",
+          "question": "What is the configured canvas order?",
+          "pointer": [
+            "canvas_order"
+          ]
+        },
+        {
+          "id": "render_seed",
+          "question": "What is the configured render seed?",
+          "pointer": [
+            "render_seed"
+          ]
+        },
+        {
+          "id": "cursor_flag",
+          "question": "What is the configured cursor flag?",
+          "pointer": [
+            "cursor_flag"
+          ]
+        },
+        {
+          "id": "payload_flag",
+          "question": "What is the configured payload flag?",
+          "pointer": [
+            "payload_flag"
+          ]
+        },
+        {
+          "id": "ribbon_policy",
+          "question": "What is the configured ribbon policy?",
+          "pointer": [
+            "ribbon_policy"
+          ]
+        },
+        {
+          "id": "panel_weight",
+          "question": "What is the configured panel weight?",
+          "pointer": [
+            "panel_weight"
+          ]
+        },
+        {
+          "id": "shard_option",
+          "question": "What is the configured shard option?",
+          "pointer": [
+            "shard_option"
+          ]
+        },
+        {
+          "id": "glyph_limit",
+          "question": "What is the configured glyph limit?",
+          "pointer": [
+            "glyph_limit"
+          ]
+        },
+        {
+          "id": "column_option",
+          "question": "What is the configured column option?",
+          "pointer": [
+            "column_option"
+          ]
+        },
+        {
+          "id": "bucket_marker",
+          "question": "What is the configured bucket marker?",
+          "pointer": [
+            "bucket_marker"
+          ]
+        },
+        {
+          "id": "shard_symbol",
+          "question": "What is the configured shard symbol?",
+          "pointer": [
+            "shard_symbol"
+          ]
+        },
+        {
+          "id": "sample_quota",
+          "question": "What is the configured sample quota?",
+          "pointer": [
+            "sample_quota"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

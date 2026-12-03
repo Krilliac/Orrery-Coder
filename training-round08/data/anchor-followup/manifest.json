@@ -1,0 +1,39 @@
+{
+  "sealed": true,
+  "repairs": 24,
+  "controls": 4,
+  "distinct_source_families": 28,
+  "predeclared_and_committed_before_execution": true,
+  "selection_failures": [],
+  "first_provider_assertion_only_public": true,
+  "canonical_lf": true,
+  "native_context_budget": 2048,
+  "reserved_generation_tokens": 160,
+  "max_prefix_tokens": 1393,
+  "fault_kinds": {
+    "wrong_variable": 4,
+    "boolean_negation": 1,
+    "condition_negation": 3,
+    "missing_argument": 2,
+    "integer_constant": 2,
+    "comparison": 2,
+    "collection_method": 1,
+    "slice_endpoint": 1,
+    "missing_term": 2,
+    "binary_operator": 2,
+    "argument_order": 1,
+    "boolean_constant": 1,
+    "boolean_operator": 2
+  },
+  "role": "One blind source-family confirmation probe only. Never fitting/model selection. Parent owns paired512-update training against unchanged original500 cases.",
+  "semantic_reuse": "Approved historical provider DEV functions, disjoint from every Round08 train/fit-dev/indomain source identity and normalized family. Not a new semantic-novelty benchmark.",
+  "files": {
+    "PREDECLARED.json": "7842bcc06dffc5d9b1832351608519d82f7bf623570b9ecc38cf9741e3b5dbb2",
+    "SELECTED.json": "1da1352e81359e3c73e793e0c27006ebc955fa1849fd68f36c4d41010f496326",
+    "public.json": "c361b06de9e89496bdf71a921c7e0c77ad6d3d797fbf491a28a0a1fc8382693d",
+    "private.jsonl": "95226287b8b71577c84f980178928c18e77deb859b692999613cf071b7abdd1e",
+    "verification.json": "90626326a8d5b2af4650219ee6326b61eedabc47380f34a5c98e5998bee34100",
+    "build.py": "0d1f7c1ccfb3ef0b1779201d2432db77c5b659698a074cb03a5c70ec6aa37741"
+  },
+  "generator_sha256": "db98102fa7aa5d4b6703373f936fb186cb92ef947812225221121e9da02ccfa7"
+}

@@ -1,0 +1,574 @@
+{
+  "complete": true,
+  "split": "dev",
+  "label": "xt1152",
+  "benchmark_label": "hand-authored",
+  "protocol_sha256": "a04eae1426fa40ff3f7d5a06ee91c5835ab29f9c87dedfb287a239e9a15ae3af",
+  "public_sha256": "75768e08b3e2b66a8dcac6a3ec7a26501023329556f144bc1b0b86aedd236a08",
+  "private_sha256": "0b426f6c73b644d5807225a643dcd510dc3008bc6f80883b996eedc1b8f31e89",
+  "selection_sha256": "fb5a839a841b21535b65f6c2e0ec05ffaf2592694dc0c4b3432f564f1efafb55",
+  "hidden_used_for_proposal_selection": false,
+  "K_min": 4,
+  "K_max": 4,
+  "groups": {
+    "repair": {
+      "tasks": 14,
+      "families": 14,
+      "methods": {
+        "native_greedy": {
+          "passes": 0,
+          "valid": 10,
+          "changed": 5,
+          "noop": 9,
+          "damage": 0
+        },
+        "public_selected_K4": {
+          "passes": 0,
+          "valid": 10,
+          "changed": 5,
+          "noop": 9,
+          "damage": 0
+        }
+      },
+      "oracle_passes": 0,
+      "unsolved_ids": [
+        "r9-dev-r01",
+        "r9-dev-r02",
+        "r9-dev-r03",
+        "r9-dev-r04",
+        "r9-dev-r05",
+        "r9-dev-r06",
+        "r9-dev-r07",
+        "r9-dev-r08",
+        "r9-dev-r09",
+        "r9-dev-r10",
+        "r9-dev-r11",
+        "r9-dev-r12",
+        "r9-dev-r13",
+        "r9-dev-r14"
+      ],
+      "candidate_valid": 45,
+      "candidate_changed": 27,
+      "candidate_count": 56,
+      "paid_public_tests": 37,
+      "visible_false_accepts": 0
+    },
+    "working_control": {
+      "tasks": 4,
+      "families": 4,
+      "methods": {
+        "native_greedy": {
+          "passes": 2,
+          "valid": 4,
+          "changed": 2,
+          "noop": 2,
+          "damage": 2
+        },
+        "public_selected_K4": {
+          "passes": 4,
+          "valid": 4,
+          "changed": 0,
+          "noop": 4,
+          "damage": 0
+        }
+      },
+      "oracle_passes": 4,
+      "unsolved_ids": [],
+      "candidate_valid": 11,
+      "candidate_changed": 5,
+      "candidate_count": 16,
+      "paid_public_tests": 6,
+      "visible_false_accepts": 0
+    }
+  },
+  "paid_public_selection_calls": 43,
+  "posthoc_grading_guest_calls": 96,
+  "private_results": [
+    {
+      "id": "r9-dev-r01",
+      "family": "csv_row_render",
+      "kind": "repair",
+      "methods": {
+        "native_greedy": {
+          "passes": false,
+          "valid": false,
+          "changed": false,
+          "noop": true,
+          "damage": false
+        },
+        "public_selected_K4": {
+          "passes": false,
+          "valid": false,
+          "changed": false,
+          "noop": true,
+          "damage": false
+        }
+      },
+      "K": 4,
+      "paid_public_tests": 3,
+      "oracle": false,
+      "candidate_valid": 3,
+      "candidate_changed": 3,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r9-dev-r02",
+      "family": "parse_compact_duration",
+      "kind": "repair",
+      "methods": {
+        "native_greedy": {
+          "passes": false,
+          "valid": true,
+          "changed": false,
+          "noop": true,
+          "damage": false
+        },
+        "public_selected_K4": {
+          "passes": false,
+          "valid": true,
+          "changed": false,
+          "noop": true,
+          "damage": false
+        }
+      },
+      "K": 4,
+      "paid_public_tests": 3,
+      "oracle": false,
+      "candidate_valid": 4,
+      "candidate_changed": 2,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r9-dev-r03",
+      "family": "wildcard_star_match",
+      "kind": "repair",
+      "methods": {
+        "native_greedy": {
+          "passes": false,
+          "valid": false,
+          "changed": false,
+          "noop": true,
+          "damage": false
+        },
+        "public_selected_K4": {
+          "passes": false,
+          "valid": false,
+          "changed": false,
+          "noop": true,
+          "damage": false
+        }
+      },
+      "K": 4,
+      "paid_public_tests": 2,
+      "oracle": false,
+      "candidate_valid": 2,
+      "candidate_changed": 2,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r9-dev-r04",
+      "family": "sparse_matrix_add",
+      "kind": "repair",
+      "methods": {
+        "native_greedy": {
+          "passes": false,
+          "valid": true,
+          "changed": false,
+          "noop": true,
+          "damage": false
+        },
+        "public_selected_K4": {
+          "passes": false,
+          "valid": true,
+          "changed": false,
+          "noop": true,
+          "damage": false
+        }
+      },
+      "K": 4,
+      "paid_public_tests": 3,
+      "oracle": false,
+      "candidate_valid": 4,
+      "candidate_changed": 2,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r9-dev-r05",
+      "family": "bounded_ring_enqueue",
+      "kind": "repair",
+      "methods": {
+        "native_greedy": {
+          "passes": false,
+          "valid": true,
+          "changed": false,
+          "noop": true,
+          "damage": false
+        },
+        "public_selected_K4": {
+          "passes": false,
+          "valid": true,
+          "changed": false,
+          "noop": true,
+          "damage": false
+        }
+      },
+      "K": 4,
+      "paid_public_tests": 3,
+      "oracle": false,
+      "candidate_valid": 4,
+      "candidate_changed": 2,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r9-dev-r06",
+      "family": "rename_keys_simultaneous",
+      "kind": "repair",
+      "methods": {
+        "native_greedy": {
+          "passes": false,
+          "valid": true,
+          "changed": true,
+          "noop": false,
+          "damage": false
+        },
+        "public_selected_K4": {
+          "passes": false,
+          "valid": true,
+          "changed": true,
+          "noop": false,
+          "damage": false
+        }
+      },
+      "K": 4,
+      "paid_public_tests": 4,
+      "oracle": false,
+      "candidate_valid": 4,
+      "candidate_changed": 3,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r9-dev-r07",
+      "family": "greedy_coin_notes",
+      "kind": "repair",
+      "methods": {
+        "native_greedy": {
+          "passes": false,
+          "valid": true,
+          "changed": true,
+          "noop": false,
+          "damage": false
+        },
+        "public_selected_K4": {
+          "passes": false,
+          "valid": true,
+          "changed": true,
+          "noop": false,
+          "damage": false
+        }
+      },
+      "K": 4,
+      "paid_public_tests": 3,
+      "oracle": false,
+      "candidate_valid": 4,
+      "candidate_changed": 2,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r9-dev-r08",
+      "family": "numeric_template_expand",
+      "kind": "repair",
+      "methods": {
+        "native_greedy": {
+          "passes": false,
+          "valid": true,
+          "changed": false,
+          "noop": true,
+          "damage": false
+        },
+        "public_selected_K4": {
+          "passes": false,
+          "valid": true,
+          "changed": false,
+          "noop": true,
+          "damage": false
+        }
+      },
+      "K": 4,
+      "paid_public_tests": 1,
+      "oracle": false,
+      "candidate_valid": 3,
+      "candidate_changed": 0,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r9-dev-r09",
+      "family": "bucketized_histogram",
+      "kind": "repair",
+      "methods": {
+        "native_greedy": {
+          "passes": false,
+          "valid": true,
+          "changed": true,
+          "noop": false,
+          "damage": false
+        },
+        "public_selected_K4": {
+          "passes": false,
+          "valid": true,
+          "changed": true,
+          "noop": false,
+          "damage": false
+        }
+      },
+      "K": 4,
+      "paid_public_tests": 3,
+      "oracle": false,
+      "candidate_valid": 4,
+      "candidate_changed": 2,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r9-dev-r10",
+      "family": "distribute_integer_remainder",
+      "kind": "repair",
+      "methods": {
+        "native_greedy": {
+          "passes": false,
+          "valid": true,
+          "changed": true,
+          "noop": false,
+          "damage": false
+        },
+        "public_selected_K4": {
+          "passes": false,
+          "valid": true,
+          "changed": true,
+          "noop": false,
+          "damage": false
+        }
+      },
+      "K": 4,
+      "paid_public_tests": 2,
+      "oracle": false,
+      "candidate_valid": 3,
+      "candidate_changed": 1,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r9-dev-r11",
+      "family": "expand_ipv6_zero_groups",
+      "kind": "repair",
+      "methods": {
+        "native_greedy": {
+          "passes": false,
+          "valid": true,
+          "changed": true,
+          "noop": false,
+          "damage": false
+        },
+        "public_selected_K4": {
+          "passes": false,
+          "valid": true,
+          "changed": true,
+          "noop": false,
+          "damage": false
+        }
+      },
+      "K": 4,
+      "paid_public_tests": 3,
+      "oracle": false,
+      "candidate_valid": 3,
+      "candidate_changed": 3,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r9-dev-r12",
+      "family": "split_escaped_delimiter",
+      "kind": "repair",
+      "methods": {
+        "native_greedy": {
+          "passes": false,
+          "valid": false,
+          "changed": false,
+          "noop": true,
+          "damage": false
+        },
+        "public_selected_K4": {
+          "passes": false,
+          "valid": false,
+          "changed": false,
+          "noop": true,
+          "damage": false
+        }
+      },
+      "K": 4,
+      "paid_public_tests": 2,
+      "oracle": false,
+      "candidate_valid": 2,
+      "candidate_changed": 2,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r9-dev-r13",
+      "family": "interval_overlap_pairs",
+      "kind": "repair",
+      "methods": {
+        "native_greedy": {
+          "passes": false,
+          "valid": false,
+          "changed": false,
+          "noop": true,
+          "damage": false
+        },
+        "public_selected_K4": {
+          "passes": false,
+          "valid": false,
+          "changed": false,
+          "noop": true,
+          "damage": false
+        }
+      },
+      "K": 4,
+      "paid_public_tests": 1,
+      "oracle": false,
+      "candidate_valid": 1,
+      "candidate_changed": 0,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r9-dev-r14",
+      "family": "continued_logical_lines",
+      "kind": "repair",
+      "methods": {
+        "native_greedy": {
+          "passes": false,
+          "valid": true,
+          "changed": false,
+          "noop": true,
+          "damage": false
+        },
+        "public_selected_K4": {
+          "passes": false,
+          "valid": true,
+          "changed": false,
+          "noop": true,
+          "damage": false
+        }
+      },
+      "K": 4,
+      "paid_public_tests": 4,
+      "oracle": false,
+      "candidate_valid": 4,
+      "candidate_changed": 3,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r9-dev-c01",
+      "family": "ordinal_suffix_text",
+      "kind": "working_control",
+      "methods": {
+        "native_greedy": {
+          "passes": true,
+          "valid": true,
+          "changed": false,
+          "noop": true,
+          "damage": false
+        },
+        "public_selected_K4": {
+          "passes": true,
+          "valid": true,
+          "changed": false,
+          "noop": true,
+          "damage": false
+        }
+      },
+      "K": 4,
+      "paid_public_tests": 1,
+      "oracle": true,
+      "candidate_valid": 2,
+      "candidate_changed": 1,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r9-dev-c02",
+      "family": "list_index_pairs",
+      "kind": "working_control",
+      "methods": {
+        "native_greedy": {
+          "passes": false,
+          "valid": true,
+          "changed": true,
+          "noop": false,
+          "damage": true
+        },
+        "public_selected_K4": {
+          "passes": true,
+          "valid": true,
+          "changed": false,
+          "noop": true,
+          "damage": false
+        }
+      },
+      "K": 4,
+      "paid_public_tests": 2,
+      "oracle": true,
+      "candidate_valid": 3,
+      "candidate_changed": 2,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r9-dev-c03",
+      "family": "choose_non_none",
+      "kind": "working_control",
+      "methods": {
+        "native_greedy": {
+          "passes": true,
+          "valid": true,
+          "changed": false,
+          "noop": true,
+          "damage": false
+        },
+        "public_selected_K4": {
+          "passes": true,
+          "valid": true,
+          "changed": false,
+          "noop": true,
+          "damage": false
+        }
+      },
+      "K": 4,
+      "paid_public_tests": 1,
+      "oracle": true,
+      "candidate_valid": 3,
+      "candidate_changed": 0,
+      "visible_false_accepts": 0
+    },
+    {
+      "id": "r9-dev-c04",
+      "family": "function_compose_apply",
+      "kind": "working_control",
+      "methods": {
+        "native_greedy": {
+          "passes": false,
+          "valid": true,
+          "changed": true,
+          "noop": false,
+          "damage": true
+        },
+        "public_selected_K4": {
+          "passes": true,
+          "valid": true,
+          "changed": false,
+          "noop": true,
+          "damage": false
+        }
+      },
+      "K": 4,
+      "paid_public_tests": 2,
+      "oracle": true,
+      "candidate_valid": 3,
+      "candidate_changed": 2,
+      "visible_false_accepts": 0
+    }
+  ]
+}

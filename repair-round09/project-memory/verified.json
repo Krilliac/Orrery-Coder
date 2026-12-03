@@ -1,0 +1,40 @@
+{
+  "complete": true,
+  "actual_source_receipts": true,
+  "historical_then_current_replay": true,
+  "earlier_answer": "19",
+  "current_answer": "24",
+  "stale_training_record_valid": false,
+  "verified_past_repair": "{\"new\":\"    return sum(value if i % 2 == 0 else -value for i, value in enumerate(values))\\n\",\"old\":\"    return sum(value if i % 2 else -value for i, value in enumerate(values))\\n\"}",
+  "previous_export": {
+    "rows": 5,
+    "scope": "orrery-local-experience",
+    "sha256": "23bc683ad47d1ca4de9d25c21d8af3efcba3f9e7a93a7ea2d055aa1e3795c4e0",
+    "weight_update_performed": false
+  },
+  "current_export": {
+    "rows": 5,
+    "scope": "orrery-local-experience",
+    "sha256": "1fe4c4db80fefd93d72493baf709d9c7e69040fc7865bfa7a49a7a30dc92fb29",
+    "weight_update_performed": false
+  },
+  "rescan": {
+    "jobs_attempted": 0,
+    "rounds": 1,
+    "stop": "no_due_gaps",
+    "seconds": 0.0,
+    "changes": [
+      {
+        "checked": 1,
+        "new_verified": 5,
+        "reverified": 0,
+        "retired": 5,
+        "rejected": 0,
+        "conflicts": 0,
+        "cached_sources": 0,
+        "budget_exhausted": false
+      }
+    ],
+    "raw_queries_stored": false
+  }
+}

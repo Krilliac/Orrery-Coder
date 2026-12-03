@@ -1,0 +1,316 @@
+{
+  "group": "fresh",
+  "results": [
+    {
+      "id": "divisibility-0",
+      "family": "divisibility",
+      "candidates": [
+        "def check_divisibility_ash(values, divisor):\n    return sum((value % divisor == 0 for value in values))\n",
+        "def check_divisibility_ash(values, divisor):\n    return sum((value + divisor != 0 for value in values))\n",
+        "def check_divisibility_ash(values, divisor):\n    return sum((value % divisor < 0 for value in values))\n",
+        "def check_divisibility_ash(values, divisor):\n    return sum((value - divisor != 0 for value in values))\n",
+        "def check_divisibility_ash(values, divisor):\n    return sum((value % divisor <= 0 for value in values))\n",
+        "def check_divisibility_ash(values, divisor):\n    return sum((value * divisor != 0 for value in values))\n"
+      ],
+      "public": [
+        true,
+        false,
+        false,
+        true,
+        true,
+        false
+      ],
+      "selected": {
+        "fixed_first": 0,
+        "random_one": 4,
+        "execution_first_public_pass": 0
+      },
+      "adaptive_public_calls": 1
+    },
+    {
+      "id": "divisibility-1",
+      "family": "divisibility",
+      "candidates": [
+        "def check_divisibility_fir(values, divisor):\n    return sum((value % divisor == 0 for value in values))\n",
+        "def check_divisibility_fir(values, divisor):\n    return sum((value + divisor != 0 for value in values))\n",
+        "def check_divisibility_fir(values, divisor):\n    return sum((value % divisor < 0 for value in values))\n",
+        "def check_divisibility_fir(values, divisor):\n    return sum((value - divisor != 0 for value in values))\n",
+        "def check_divisibility_fir(values, divisor):\n    return sum((value % divisor <= 0 for value in values))\n",
+        "def check_divisibility_fir(values, divisor):\n    return sum((value * divisor != 0 for value in values))\n"
+      ],
+      "public": [
+        true,
+        false,
+        false,
+        true,
+        true,
+        false
+      ],
+      "selected": {
+        "fixed_first": 0,
+        "random_one": 2,
+        "execution_first_public_pass": 0
+      },
+      "adaptive_public_calls": 1
+    },
+    {
+      "id": "pair_difference-0",
+      "family": "pair_difference",
+      "candidates": [
+        "def check_pair_difference_ash(pairs):\n    return [left - right for left, right in pairs]\n",
+        "def check_pair_difference_ash(pairs):\n    return [left * right for left, right in pairs]\n",
+        "def check_pair_difference_ash(pairs):\n    return [left // right for left, right in pairs]\n",
+        "def check_pair_difference_ash(pairs):\n    return [left % right for left, right in pairs]\n",
+        "def check_pair_difference_ash(pairs):\n    return [left / right for left, right in pairs]\n"
+      ],
+      "public": [
+        true,
+        false,
+        false,
+        false,
+        false
+      ],
+      "selected": {
+        "fixed_first": 0,
+        "random_one": 2,
+        "execution_first_public_pass": 0
+      },
+      "adaptive_public_calls": 1
+    },
+    {
+      "id": "pair_difference-1",
+      "family": "pair_difference",
+      "candidates": [
+        "def check_pair_difference_fir(pairs):\n    return [left - right for left, right in pairs]\n",
+        "def check_pair_difference_fir(pairs):\n    return [left * right for left, right in pairs]\n",
+        "def check_pair_difference_fir(pairs):\n    return [left // right for left, right in pairs]\n",
+        "def check_pair_difference_fir(pairs):\n    return [left % right for left, right in pairs]\n",
+        "def check_pair_difference_fir(pairs):\n    return [left / right for left, right in pairs]\n"
+      ],
+      "public": [
+        true,
+        false,
+        false,
+        false,
+        false
+      ],
+      "selected": {
+        "fixed_first": 0,
+        "random_one": 2,
+        "execution_first_public_pass": 0
+      },
+      "adaptive_public_calls": 1
+    },
+    {
+      "id": "strict_majority-0",
+      "family": "strict_majority",
+      "candidates": [
+        "def check_strict_majority_ash(votes):\n    return sum(votes) == len(votes) // 2\n",
+        "def check_strict_majority_ash(votes):\n    return sum(votes) <= len(votes) + 2\n",
+        "def check_strict_majority_ash(votes):\n    return sum(votes) != len(votes) // 2\n",
+        "def check_strict_majority_ash(votes):\n    return sum(votes) <= len(votes) - 2\n",
+        "def check_strict_majority_ash(votes):\n    return sum(votes) < len(votes) // 2\n",
+        "def check_strict_majority_ash(votes):\n    return sum(votes) <= len(votes) * 2\n"
+      ],
+      "public": [
+        false,
+        true,
+        true,
+        false,
+        false,
+        true
+      ],
+      "selected": {
+        "fixed_first": 0,
+        "random_one": 1,
+        "execution_first_public_pass": 1
+      },
+      "adaptive_public_calls": 2
+    },
+    {
+      "id": "strict_majority-1",
+      "family": "strict_majority",
+      "candidates": [
+        "def check_strict_majority_fir(votes):\n    return sum(votes) == len(votes) // 2\n",
+        "def check_strict_majority_fir(votes):\n    return sum(votes) <= len(votes) + 2\n",
+        "def check_strict_majority_fir(votes):\n    return sum(votes) != len(votes) // 2\n",
+        "def check_strict_majority_fir(votes):\n    return sum(votes) <= len(votes) - 2\n",
+        "def check_strict_majority_fir(votes):\n    return sum(votes) < len(votes) // 2\n",
+        "def check_strict_majority_fir(votes):\n    return sum(votes) <= len(votes) * 2\n"
+      ],
+      "public": [
+        false,
+        true,
+        true,
+        false,
+        false,
+        true
+      ],
+      "selected": {
+        "fixed_first": 0,
+        "random_one": 4,
+        "execution_first_public_pass": 1
+      },
+      "adaptive_public_calls": 2
+    },
+    {
+      "id": "range_fraction-0",
+      "family": "range_fraction",
+      "candidates": [
+        "def check_range_fraction_ash(value, lower, upper):\n    return value - lower + (upper + lower)\n",
+        "def check_range_fraction_ash(value, lower, upper):\n    return (value + lower) / (upper + lower)\n",
+        "def check_range_fraction_ash(value, lower, upper):\n    return (value - lower) / (upper - lower)\n",
+        "def check_range_fraction_ash(value, lower, upper):\n    return value - lower - (upper + lower)\n",
+        "def check_range_fraction_ash(value, lower, upper):\n    return value * lower / (upper + lower)\n",
+        "def check_range_fraction_ash(value, lower, upper):\n    return (value - lower) / (upper * lower)\n"
+      ],
+      "public": [
+        false,
+        false,
+        true,
+        false,
+        false,
+        false
+      ],
+      "selected": {
+        "fixed_first": 0,
+        "random_one": 3,
+        "execution_first_public_pass": 2
+      },
+      "adaptive_public_calls": 3
+    },
+    {
+      "id": "range_fraction-1",
+      "family": "range_fraction",
+      "candidates": [
+        "def check_range_fraction_fir(value, lower, upper):\n    return value - lower + (upper + lower)\n",
+        "def check_range_fraction_fir(value, lower, upper):\n    return (value + lower) / (upper + lower)\n",
+        "def check_range_fraction_fir(value, lower, upper):\n    return (value - lower) / (upper - lower)\n",
+        "def check_range_fraction_fir(value, lower, upper):\n    return value - lower - (upper + lower)\n",
+        "def check_range_fraction_fir(value, lower, upper):\n    return value * lower / (upper + lower)\n",
+        "def check_range_fraction_fir(value, lower, upper):\n    return (value - lower) / (upper * lower)\n"
+      ],
+      "public": [
+        false,
+        false,
+        true,
+        false,
+        false,
+        false
+      ],
+      "selected": {
+        "fixed_first": 0,
+        "random_one": 3,
+        "execution_first_public_pass": 2
+      },
+      "adaptive_public_calls": 3
+    },
+    {
+      "id": "alternating_accumulator-0",
+      "family": "alternating_accumulator",
+      "candidates": [
+        "def check_alternating_accumulator_ash(values):\n    total = 0\n    for i, value in enumerate(values):\n        if i % 2 != 0:\n            total -= value\n        else:\n            total -= value\n    return total\n",
+        "def check_alternating_accumulator_ash(values):\n    total = 0\n    for i, value in enumerate(values):\n        if i % 2 == 0:\n            total += value\n        else:\n            total -= value\n    return total\n",
+        "def check_alternating_accumulator_ash(values):\n    total = 0\n    for i, value in enumerate(values):\n        if i % 2 == 0:\n            total -= value\n        else:\n            total += value\n    return total\n",
+        "def check_alternating_accumulator_ash(values):\n    total = 0\n    for i, value in enumerate(values):\n        if i + 2 == 0:\n            total -= value\n        else:\n            total -= value\n    return total\n",
+        "def check_alternating_accumulator_ash(values):\n    total = 0\n    for i, value in enumerate(values):\n        if i % 2 < 0:\n            total -= value\n        else:\n            total -= value\n    return total\n",
+        "def check_alternating_accumulator_ash(values):\n    total = 0\n    for i, value in enumerate(values):\n        if i % 2 == 0:\n            total *= value\n        else:\n            total -= value\n    return total\n"
+      ],
+      "public": [
+        false,
+        true,
+        false,
+        false,
+        false,
+        false
+      ],
+      "selected": {
+        "fixed_first": 0,
+        "random_one": 2,
+        "execution_first_public_pass": 1
+      },
+      "adaptive_public_calls": 2
+    },
+    {
+      "id": "alternating_accumulator-1",
+      "family": "alternating_accumulator",
+      "candidates": [
+        "def check_alternating_accumulator_fir(values):\n    total = 0\n    for i, value in enumerate(values):\n        if i % 2 != 0:\n            total -= value\n        else:\n            total -= value\n    return total\n",
+        "def check_alternating_accumulator_fir(values):\n    total = 0\n    for i, value in enumerate(values):\n        if i % 2 == 0:\n            total += value\n        else:\n            total -= value\n    return total\n",
+        "def check_alternating_accumulator_fir(values):\n    total = 0\n    for i, value in enumerate(values):\n        if i % 2 == 0:\n            total -= value\n        else:\n            total += value\n    return total\n",
+        "def check_alternating_accumulator_fir(values):\n    total = 0\n    for i, value in enumerate(values):\n        if i + 2 == 0:\n            total -= value\n        else:\n            total -= value\n    return total\n",
+        "def check_alternating_accumulator_fir(values):\n    total = 0\n    for i, value in enumerate(values):\n        if i % 2 < 0:\n            total -= value\n        else:\n            total -= value\n    return total\n",
+        "def check_alternating_accumulator_fir(values):\n    total = 0\n    for i, value in enumerate(values):\n        if i % 2 == 0:\n            total *= value\n        else:\n            total -= value\n    return total\n"
+      ],
+      "public": [
+        false,
+        true,
+        false,
+        false,
+        false,
+        false
+      ],
+      "selected": {
+        "fixed_first": 0,
+        "random_one": 3,
+        "execution_first_public_pass": 1
+      },
+      "adaptive_public_calls": 2
+    },
+    {
+      "id": "open_interval-0",
+      "family": "open_interval",
+      "candidates": [
+        "def check_open_interval_ash(values, lower, upper):\n    return [v for v in values if v > lower and v < upper]\n",
+        "def check_open_interval_ash(values, lower, upper):\n    return [v for v in values if v == lower or v < upper]\n",
+        "def check_open_interval_ash(values, lower, upper):\n    return [v for v in values if v > lower or v == upper]\n",
+        "def check_open_interval_ash(values, lower, upper):\n    return [v for v in values if v != lower or v < upper]\n",
+        "def check_open_interval_ash(values, lower, upper):\n    return [v for v in values if v > lower or v != upper]\n",
+        "def check_open_interval_ash(values, lower, upper):\n    return [v for v in values if v < lower or v < upper]\n"
+      ],
+      "public": [
+        true,
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "selected": {
+        "fixed_first": 0,
+        "random_one": 5,
+        "execution_first_public_pass": 0
+      },
+      "adaptive_public_calls": 1
+    },
+    {
+      "id": "open_interval-1",
+      "family": "open_interval",
+      "candidates": [
+        "def check_open_interval_fir(values, lower, upper):\n    return [v for v in values if v > lower and v < upper]\n",
+        "def check_open_interval_fir(values, lower, upper):\n    return [v for v in values if v == lower or v < upper]\n",
+        "def check_open_interval_fir(values, lower, upper):\n    return [v for v in values if v > lower or v == upper]\n",
+        "def check_open_interval_fir(values, lower, upper):\n    return [v for v in values if v != lower or v < upper]\n",
+        "def check_open_interval_fir(values, lower, upper):\n    return [v for v in values if v > lower or v != upper]\n",
+        "def check_open_interval_fir(values, lower, upper):\n    return [v for v in values if v < lower or v < upper]\n"
+      ],
+      "public": [
+        true,
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "selected": {
+        "fixed_first": 0,
+        "random_one": 3,
+        "execution_first_public_pass": 0
+      },
+      "adaptive_public_calls": 1
+    }
+  ],
+  "public_seconds": 3.131814200001827,
+  "model_calls": 0,
+  "hidden_used_for_selection": false
+}

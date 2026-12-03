@@ -1,0 +1,342 @@
+{
+  "complete": true,
+  "trainable_parameters": 399617,
+  "optimizer_steps": 968,
+  "head_delta_l2": 20.512039346431283,
+  "selected": {
+    "epoch": 1,
+    "metrics": {
+      "train": {
+        "top1": 266,
+        "groups": 498,
+        "oracle_positive_groups": 498,
+        "rankable_groups": 498,
+        "pair_accuracy": 0.8736804723739624,
+        "pair_loss": 0.3803964853286743
+      },
+      "dev": {
+        "top1": 5,
+        "groups": 16,
+        "oracle_positive_groups": 11,
+        "rankable_groups": 11,
+        "pair_accuracy": 0.75789475440979,
+        "pair_loss": 0.616651713848114
+      }
+    }
+  },
+  "null_untrained": {
+    "train": {
+      "top1": 49,
+      "groups": 498,
+      "oracle_positive_groups": 498,
+      "rankable_groups": 498,
+      "pair_accuracy": 0.5253176093101501,
+      "pair_loss": 0.6913998126983643
+    },
+    "dev": {
+      "top1": 2,
+      "groups": 16,
+      "oracle_positive_groups": 11,
+      "rankable_groups": 11,
+      "pair_accuracy": 0.4421052932739258,
+      "pair_loss": 0.6933650374412537
+    }
+  },
+  "cheap_control": {
+    "train": {
+      "top1": 38,
+      "groups": 498,
+      "oracle_positive_groups": 498,
+      "rankable_groups": 498,
+      "pair_accuracy": 0.5263016819953918,
+      "pair_loss": 0.6922451853752136
+    },
+    "dev": {
+      "top1": 5,
+      "groups": 16,
+      "oracle_positive_groups": 11,
+      "rankable_groups": 11,
+      "pair_accuracy": 0.7052631974220276,
+      "pair_loss": 0.6868216395378113
+    }
+  },
+  "history": [
+    {
+      "epoch": 0,
+      "metrics": {
+        "train": {
+          "top1": 49,
+          "groups": 498,
+          "oracle_positive_groups": 498,
+          "rankable_groups": 498,
+          "pair_accuracy": 0.5253176093101501,
+          "pair_loss": 0.6913998126983643
+        },
+        "dev": {
+          "top1": 2,
+          "groups": 16,
+          "oracle_positive_groups": 11,
+          "rankable_groups": 11,
+          "pair_accuracy": 0.4421052932739258,
+          "pair_loss": 0.6933650374412537
+        }
+      }
+    },
+    {
+      "epoch": 1,
+      "metrics": {
+        "train": {
+          "top1": 266,
+          "groups": 498,
+          "oracle_positive_groups": 498,
+          "rankable_groups": 498,
+          "pair_accuracy": 0.8736804723739624,
+          "pair_loss": 0.3803964853286743
+        },
+        "dev": {
+          "top1": 5,
+          "groups": 16,
+          "oracle_positive_groups": 11,
+          "rankable_groups": 11,
+          "pair_accuracy": 0.75789475440979,
+          "pair_loss": 0.616651713848114
+        }
+      }
+    },
+    {
+      "epoch": 2,
+      "metrics": {
+        "train": {
+          "top1": 338,
+          "groups": 498,
+          "oracle_positive_groups": 498,
+          "rankable_groups": 498,
+          "pair_accuracy": 0.9305779337882996,
+          "pair_loss": 0.2693510055541992
+        },
+        "dev": {
+          "top1": 5,
+          "groups": 16,
+          "oracle_positive_groups": 11,
+          "rankable_groups": 11,
+          "pair_accuracy": 0.7157894968986511,
+          "pair_loss": 0.5376431941986084
+        }
+      }
+    },
+    {
+      "epoch": 3,
+      "metrics": {
+        "train": {
+          "top1": 379,
+          "groups": 498,
+          "oracle_positive_groups": 498,
+          "rankable_groups": 498,
+          "pair_accuracy": 0.9540168046951294,
+          "pair_loss": 0.20965494215488434
+        },
+        "dev": {
+          "top1": 5,
+          "groups": 16,
+          "oracle_positive_groups": 11,
+          "rankable_groups": 11,
+          "pair_accuracy": 0.7157894968986511,
+          "pair_loss": 0.7387698292732239
+        }
+      }
+    },
+    {
+      "epoch": 4,
+      "metrics": {
+        "train": {
+          "top1": 418,
+          "groups": 498,
+          "oracle_positive_groups": 498,
+          "rankable_groups": 498,
+          "pair_accuracy": 0.967793881893158,
+          "pair_loss": 0.16278213262557983
+        },
+        "dev": {
+          "top1": 5,
+          "groups": 16,
+          "oracle_positive_groups": 11,
+          "rankable_groups": 11,
+          "pair_accuracy": 0.7263157963752747,
+          "pair_loss": 0.9139606356620789
+        }
+      }
+    },
+    {
+      "epoch": 5,
+      "metrics": {
+        "train": {
+          "top1": 431,
+          "groups": 498,
+          "oracle_positive_groups": 498,
+          "rankable_groups": 498,
+          "pair_accuracy": 0.9754875898361206,
+          "pair_loss": 0.12586387991905212
+        },
+        "dev": {
+          "top1": 5,
+          "groups": 16,
+          "oracle_positive_groups": 11,
+          "rankable_groups": 11,
+          "pair_accuracy": 0.736842155456543,
+          "pair_loss": 0.8772178888320923
+        }
+      }
+    },
+    {
+      "epoch": 6,
+      "metrics": {
+        "train": {
+          "top1": 439,
+          "groups": 498,
+          "oracle_positive_groups": 498,
+          "rankable_groups": 498,
+          "pair_accuracy": 0.9785292744636536,
+          "pair_loss": 0.1077728196978569
+        },
+        "dev": {
+          "top1": 5,
+          "groups": 16,
+          "oracle_positive_groups": 11,
+          "rankable_groups": 11,
+          "pair_accuracy": 0.7157894968986511,
+          "pair_loss": 0.9473372101783752
+        }
+      }
+    },
+    {
+      "epoch": 7,
+      "metrics": {
+        "train": {
+          "top1": 454,
+          "groups": 498,
+          "oracle_positive_groups": 498,
+          "rankable_groups": 498,
+          "pair_accuracy": 0.9853283166885376,
+          "pair_loss": 0.09048193693161011
+        },
+        "dev": {
+          "top1": 4,
+          "groups": 16,
+          "oracle_positive_groups": 11,
+          "rankable_groups": 11,
+          "pair_accuracy": 0.7263157963752747,
+          "pair_loss": 1.2126851081848145
+        }
+      }
+    },
+    {
+      "epoch": 8,
+      "metrics": {
+        "train": {
+          "top1": 459,
+          "groups": 498,
+          "oracle_positive_groups": 498,
+          "rankable_groups": 498,
+          "pair_accuracy": 0.9880121946334839,
+          "pair_loss": 0.08126580715179443
+        },
+        "dev": {
+          "top1": 4,
+          "groups": 16,
+          "oracle_positive_groups": 11,
+          "rankable_groups": 11,
+          "pair_accuracy": 0.694736897945404,
+          "pair_loss": 1.1740636825561523
+        }
+      }
+    },
+    {
+      "epoch": 9,
+      "metrics": {
+        "train": {
+          "top1": 466,
+          "groups": 498,
+          "oracle_positive_groups": 498,
+          "rankable_groups": 498,
+          "pair_accuracy": 0.9899803400039673,
+          "pair_loss": 0.07182540744543076
+        },
+        "dev": {
+          "top1": 4,
+          "groups": 16,
+          "oracle_positive_groups": 11,
+          "rankable_groups": 11,
+          "pair_accuracy": 0.7473684549331665,
+          "pair_loss": 1.1458479166030884
+        }
+      }
+    },
+    {
+      "epoch": 10,
+      "metrics": {
+        "train": {
+          "top1": 472,
+          "groups": 498,
+          "oracle_positive_groups": 498,
+          "rankable_groups": 498,
+          "pair_accuracy": 0.9923062920570374,
+          "pair_loss": 0.06236516311764717
+        },
+        "dev": {
+          "top1": 4,
+          "groups": 16,
+          "oracle_positive_groups": 11,
+          "rankable_groups": 11,
+          "pair_accuracy": 0.7473684549331665,
+          "pair_loss": 1.1470504999160767
+        }
+      }
+    },
+    {
+      "epoch": 11,
+      "metrics": {
+        "train": {
+          "top1": 477,
+          "groups": 498,
+          "oracle_positive_groups": 498,
+          "rankable_groups": 498,
+          "pair_accuracy": 0.9939166307449341,
+          "pair_loss": 0.058185696601867676
+        },
+        "dev": {
+          "top1": 4,
+          "groups": 16,
+          "oracle_positive_groups": 11,
+          "rankable_groups": 11,
+          "pair_accuracy": 0.736842155456543,
+          "pair_loss": 1.2904508113861084
+        }
+      }
+    }
+  ],
+  "groups": {
+    "train": 498,
+    "dev": 16
+  },
+  "candidates": {
+    "train": 5755,
+    "dev": 152
+  },
+  "pairs": {
+    "train": 5589,
+    "dev": 95
+  },
+  "input_tokens": 3445259,
+  "feature_seconds": 540.1100000000006,
+  "training_seconds": 4.0,
+  "worker_seconds": 553.3280000000013,
+  "device": "AMD Radeon RX 9060 XT",
+  "torch": "2.9.1+rocm7.2.1",
+  "hip": "7.2.53211-158bd99533",
+  "backend": "auto",
+  "attention_blocks": 20,
+  "peak_allocated_bytes": 3808787456,
+  "config_sha256": "2066ac9bf6bcef677d3888af59558a0ed16f3edc241ac9bb3259fb39e96a837d",
+  "head_sha256": "9f7d0105251777dcca13bc43104c4af1449ed29b222a796415728158d2fef439",
+  "feature_inputs_exclude_labels": true
+}

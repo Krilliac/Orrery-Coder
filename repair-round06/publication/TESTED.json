@@ -1,0 +1,12 @@
+{
+  "passed": true,
+  "git_staged_blob_hashes_verified": 35,
+  "reopened_staged_file_hashes_verified": 35,
+  "core_autocrlf_test": true,
+  "tamper_detection": true,
+  "two_trusted_worker_processes": true,
+  "portable_wasi_full_replay": true,
+  "gpu_used": false,
+  "network_used": false,
+  "commits_or_pushes": false
+}

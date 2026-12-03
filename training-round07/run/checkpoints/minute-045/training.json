@@ -1,0 +1,93 @@
+{
+  "parent_sha256": "45a30f84a1ca9146c81aa566f9f41b0435487a283234157b8b8c5ddc51646d84",
+  "adapter_sha256": "8f1404cc0c4c664e2ac5893f3353a2c4905ecfc5001c1f0579000e37a0102871",
+  "starting_adapter_sha256": "21bfc956b3872c50f634a9d43c82f6a592ffe6d58a4c298a4d9cf8d2776dd1ba",
+  "step": 6918,
+  "tag": "minute-045",
+  "utc": "2026-12-02T16:20:36.455293+00:00",
+  "target_tokens": 5910195,
+  "input_tokens": 34831076,
+  "dev": {
+    "function-synthesis": {
+      "token_nll": 0.2832619793556989,
+      "targets": 14414,
+      "rows": 48
+    },
+    "tool-trajectories": {
+      "token_nll": 0.1397940954784042,
+      "targets": 1782,
+      "rows": 48
+    },
+    "verified-edits": {
+      "token_nll": 0.060324881398728124,
+      "targets": 948,
+      "rows": 12
+    },
+    "v1-edits": {
+      "token_nll": 0.03238221197881682,
+      "targets": 4008,
+      "rows": 48
+    },
+    "v1-trajectory": {
+      "token_nll": 0.001169899506489879,
+      "targets": 1544,
+      "rows": 48
+    },
+    "v1-filtered-edits": {
+      "token_nll": 0.03238221197881682,
+      "targets": 4008,
+      "rows": 48
+    },
+    "v1-filtered-trajectory": {
+      "token_nll": 0.001169899506489879,
+      "targets": 1544,
+      "rows": 48
+    },
+    "function-synthesis-screened": {
+      "token_nll": 0.2091752406854042,
+      "targets": 12072,
+      "rows": 48
+    },
+    "v1-safe-edits": {
+      "token_nll": 0.030344814368688553,
+      "targets": 4010,
+      "rows": 48
+    },
+    "v1-safe-trajectory": {
+      "token_nll": 0.0009069573418142878,
+      "targets": 1480,
+      "rows": 48
+    },
+    "v2-edits": {
+      "token_nll": 0.039300669659655195,
+      "targets": 2042,
+      "rows": 27
+    },
+    "v2-trajectory": {
+      "token_nll": 0.0013464764543095952,
+      "targets": 1600,
+      "rows": 48
+    }
+  },
+  "examples_by_pool": {
+    "function-synthesis": 8352,
+    "tool-trajectories": 7872,
+    "verified-edits": 1206,
+    "node-recovery-01": 558,
+    "v1-edits": 738,
+    "v1-trajectory": 288,
+    "v1-filtered-edits": 2460,
+    "v1-filtered-trajectory": 1134,
+    "node-recovery-02": 168,
+    "function-synthesis-screened": 6288,
+    "v1-safe-edits": 4602,
+    "v1-safe-trajectory": 2154,
+    "node-recovery-02-safe": 276,
+    "v2-edits": 3786,
+    "v2-trajectory": 1476,
+    "node-recovery-03": 90,
+    "node-recovery-04": 42,
+    "node-recovery-05": 18
+  },
+  "registry_sha": "00bdb6af3641bebc8e8fd5ab306756cd8443b7c989401acb0ce651cbe4363c00"
+}

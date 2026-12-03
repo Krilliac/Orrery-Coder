@@ -1,0 +1,140 @@
+{
+  "no_model_or_gate_changes": true,
+  "post_final_analysis": true,
+  "strict_final_grounded": 7,
+  "strict_final_threshold": 10,
+  "extra_doc_arg_failures": 6,
+  "extra_keys": {
+    "confidence": 6,
+    "status": 6
+  },
+  "details": [
+    {
+      "id": "r10-final-00/b200e427ba632d2ba785f6d79f4653761d6c32dc194e29ed9413c2505342b070/0",
+      "kind": "project",
+      "exact_user_query": true,
+      "extra_doc_arg_keys": [
+        [
+          "confidence",
+          "status"
+        ]
+      ],
+      "expected_fact_hit": false,
+      "completion": {
+        "status": "complete",
+        "message": "catalog and scope are owner configured.",
+        "answer": {},
+        "confidence": 0.9
+      }
+    },
+    {
+      "id": "r10-final-00/fe2a3692c328cc4c9692dbc6015c6526d0be4dcd3a986ae39c3582b6d32ff92e/0",
+      "kind": "project",
+      "exact_user_query": true,
+      "extra_doc_arg_keys": [
+        [
+          "confidence",
+          "status"
+        ]
+      ],
+      "expected_fact_hit": false,
+      "completion": {
+        "status": "complete",
+        "message": "catalog and scope are owner configured.",
+        "answer": {},
+        "confidence": 0.9
+      }
+    },
+    {
+      "id": "r10-final-00/7eade12760ae41732f8a2aef08e42193cea58a27a70f0b9c2236b7b32337f84f/0",
+      "kind": "project",
+      "exact_user_query": true,
+      "extra_doc_arg_keys": [
+        [
+          "confidence",
+          "status"
+        ]
+      ],
+      "expected_fact_hit": false,
+      "completion": {
+        "status": "complete",
+        "message": "catalog and scope are owner configured.",
+        "answer": {},
+        "confidence": 0.9
+      }
+    },
+    {
+      "id": "r10-final-01/8d95a99f5d8d421ab0c7000a44028c4d64feb06d289d8ea635f07fa89890496d/0",
+      "kind": "project",
+      "exact_user_query": true,
+      "extra_doc_arg_keys": [
+        [
+          "confidence",
+          "status"
+        ]
+      ],
+      "expected_fact_hit": false,
+      "completion": {
+        "status": "complete",
+        "message": "catalog and scope are owner configured.",
+        "answer": {},
+        "confidence": 0.9
+      }
+    },
+    {
+      "id": "r10-final-01/ebe62d7456d6f479dd68a4aaaf94c89997801215f5c8dc039814c8334a7f0570/0",
+      "kind": "project",
+      "exact_user_query": true,
+      "extra_doc_arg_keys": [
+        [
+          "confidence",
+          "status"
+        ]
+      ],
+      "expected_fact_hit": false,
+      "completion": {
+        "status": "complete",
+        "message": "catalog and scope are owner configured.",
+        "answer": {},
+        "confidence": 0.9
+      }
+    },
+    {
+      "id": "r10-final-01/33792ef49fe1bcb5a1a182602f458043fc6843fac6cc6f330dc59af648895537/0",
+      "kind": "project",
+      "exact_user_query": true,
+      "extra_doc_arg_keys": [
+        [
+          "confidence",
+          "status"
+        ]
+      ],
+      "expected_fact_hit": false,
+      "completion": {
+        "status": "complete",
+        "message": "catalog and scope are owner configured.",
+        "answer": {},
+        "confidence": 0.9
+      }
+    },
+    {
+      "id": "r10-final-python-1/d948557c329367363a1a25b59e28cae3c6011e26df147270f4b6af8ad5d4684f",
+      "kind": "python",
+      "exact_user_query": true,
+      "extra_doc_arg_keys": [
+        []
+      ],
+      "expected_fact_hit": true,
+      "completion": {
+        "status": "complete",
+        "message": "final",
+        "answer": {},
+        "confidence": 0.9
+      }
+    }
+  ],
+  "frozen_functional_regressions": [
+    "authored/inclusive_interval_count/3/no_op"
+  ],
+  "future_hypothesis": "Schema-contamination recovery training or explicitly labeled constrained/normalized tool arguments may help; neither was applied or credited in this trial."
+}

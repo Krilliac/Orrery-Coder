@@ -1,0 +1,41 @@
+{
+  "step": 384,
+  "initial_checkpoint": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round11\\joint-1b",
+  "initial_growth_sha256": "d73fbd1ca59084882053fc48c1181623fe8ae9310984d715d24c42b32ce6def4",
+  "shards": {
+    "model-00001-of-00021.safetensors": "98f68fa8d1f3b9d920b139b44adaa8fe3d2e3cc16dfd5a5c4aded771dac25c27",
+    "model-00002-of-00021.safetensors": "1e05d86c0093e5ce09d58db339cf4adffb09581a0b5c8b3758f622d3e90ea407",
+    "model-00003-of-00021.safetensors": "93ed2405170c804a79a4e4151e75c74de8ec517264331ea2e96a6c8be8dd53bb",
+    "model-00004-of-00021.safetensors": "f09f1f428936dd2645cbf0a909b92f465040abede9c2f8c07b4f1281f88da084",
+    "model-00005-of-00021.safetensors": "955c20c83dcb79f4e2d5a65a91d7a6041bfa1c8b2ee5e3dce7bfae7c3a28c724",
+    "model-00006-of-00021.safetensors": "18a87ac1cf057e2854ec06141e3273111154bdce8e4770f0b33e6a391ca653d1",
+    "model-00007-of-00021.safetensors": "ad30f7fd298a68c5b59c7fd161949b26f81f1661348e3603915f36a27b9b87e7",
+    "model-00008-of-00021.safetensors": "e67f37c4a9a28f72311caec2d43834dc3f779815e0a1ad9c96113ad60f1f3d12",
+    "model-00009-of-00021.safetensors": "475cb09bc6e08f742fc33e817d8a120a9014dde9a2d67f97a6629117a546ae6d",
+    "model-00010-of-00021.safetensors": "d7bda828fbde9362529f5733e3d0d244d4c32ec518994244e5f17c5c005a5174",
+    "model-00011-of-00021.safetensors": "ec3758ac04fcd19b0a3fb8d0c9ca88512ec1244a4fcd8070c4378fb2673fb4df",
+    "model-00012-of-00021.safetensors": "f205f5a2b2070cc96006987337a785d30e55164a6a229e593822827d93cd841b",
+    "model-00013-of-00021.safetensors": "8be7c0edd263eae5f67270caf0ca1dfdb6a3c04036c8a621d4eb27058c97a072",
+    "model-00014-of-00021.safetensors": "dbe61fc7af57f25f163483fbc4483b14df33a9fa852690b0de7c7e3814bc517c",
+    "model-00015-of-00021.safetensors": "cde53b1bf3bf2ca56f2cb1c160fe1faafa709f487dc70b431e7b2449766daebb",
+    "model-00016-of-00021.safetensors": "3a5f1a168e95039be55d7edcbc9dfffd4b07cfbc798a5486e512fa8f7975486e",
+    "model-00017-of-00021.safetensors": "83a0d6f9922ed446652efedffc3f016885163c87d6cfcea49d01886d1234e8f3",
+    "model-00018-of-00021.safetensors": "df4c80a2c6a8f19148085ee702479444f57945960f8fb9c8dd3c139bb1bd1229",
+    "model-00019-of-00021.safetensors": "faee5701ce1c082aba2953c602b608d387ce995a95e606746a57f7adea2c9c37",
+    "model-00020-of-00021.safetensors": "48b636d63f7eb1adf42b3b55078503791f3e99d1006b490e6a654f1e5278549b",
+    "model-00021-of-00021.safetensors": "65dc5fcdbba6b91988bf6e16dfc596015662b642b4bd2755ed97a1ed53954c4f"
+  },
+  "parameters_changed": 1009837971,
+  "tensors_changed": 224,
+  "parameters_compared": 1009856512,
+  "new_input_weights_distinct_from_original_copy": 314529083,
+  "max_divergence_from_duplicate_input_weight": 0.01384146511554718,
+  "dev": {
+    "qa": 0.0030217184367984373,
+    "code": 0.15028256620280445,
+    "python": 1.5872877389192581,
+    "preference_dev_correct": 3,
+    "preference_dev_cases": 7
+  },
+  "optimizer": "Adafactor full-model, FP32 weights and gradients, BF16 autocast"
+}

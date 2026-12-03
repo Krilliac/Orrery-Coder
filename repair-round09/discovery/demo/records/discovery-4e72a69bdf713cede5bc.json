@@ -1,0 +1,12 @@
+{
+  "provenance": "Generated only from owner-approved installed stdlib or repeated pinned guest observation",
+  "facts": [
+    {
+      "id": "answer",
+      "question": "Documentation: bisect.bisect_right record_4e72a69bdf713ced",
+      "value": "Return the index where to insert item x in list a, assuming a is sorted.\n\nThe return value i is such that all e in a[:i] have e <= x, and all e in\na[i:] have e > x.  So if x already appears in the list, a.insert(i, x) will\ninsert just after the rightmost x already there.\n\nOptional args lo (default 0) and hi (default le",
+      "excerpt": "{\"attestation\":{\"doc_sha256\":\"f6442e29bb49796434187b8d84131b07b9eef45bd42438feb849edbc9c33d74c\",\"implementation\":\"cpython\",\"kind\":\"stdlib_doc\",\"module\":\"bisect\",\"module_content_sha256\":\"085dad54dd1a00d68aaa5361031c0c4bff5efbd281d1a02ddc8f317c519e540b\",\"policy_sha256\":\"2641988c27f06c4ccb8326f75fbc439eaf02ec4a47364216fef88fc2c3f79870\",\"python\":\"3.12.10\",\"symbol\":\"bisect_right\"},\"evidence\":{\"excerpt\":\"Return the index where to insert item x in list a, assuming a is sorted.\\n\\nThe return value i is such that all e in a[:i] have e <= x, and all e in\\na[i:] have e > x.  So if x already appears in the list, a.insert(i, x) will\\ninsert just after the rightmost x already there.\\n\\nOptional args lo (default 0) and hi (default le\",\"full_doc_sha256\":\"f6442e29bb49796434187b8d84131b07b9eef45bd42438feb849edbc9c33d74c\",\"kind\":\"stdlib_doc\",\"source\":\"installed stdlib introspection\"}}",
+      "probe_id": null
+    }
+  ]
+}

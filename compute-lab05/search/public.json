@@ -1,0 +1,242 @@
+[
+  {
+    "id": "bounded_count-0",
+    "family": "bounded_count",
+    "path": "src/check_0_0.py",
+    "request": "Count values inside the inclusive bounds. Fix the function in src/check_0_0.py. Use one literal edit action.",
+    "source": "def inspect_bounded_count_cedar(values, lower, upper):\n    return sum(lower <= value < upper for value in values)\n",
+    "tests": [
+      "assert inspect_bounded_count_cedar([1, 4, 7], 1, 4) == 2"
+    ]
+  },
+  {
+    "id": "bounded_count-1",
+    "family": "bounded_count",
+    "path": "src/check_0_1.py",
+    "request": "Count values inside the inclusive bounds. Fix the function in src/check_0_1.py. Use one literal edit action.",
+    "source": "def inspect_bounded_count_juniper(values, lower, upper):\n    return sum(lower <= value < upper for value in values)\n",
+    "tests": [
+      "assert inspect_bounded_count_juniper([1, 4, 7], 1, 4) == 2"
+    ]
+  },
+  {
+    "id": "bounded_count-2",
+    "family": "bounded_count",
+    "path": "src/check_0_2.py",
+    "request": "Count values inside the inclusive bounds. Fix the function in src/check_0_2.py. Use one literal edit action.",
+    "source": "def inspect_bounded_count_maple(values, lower, upper):\n    return sum(lower <= value < upper for value in values)\n",
+    "tests": [
+      "assert inspect_bounded_count_maple([1, 4, 7], 1, 4) == 2"
+    ]
+  },
+  {
+    "id": "neighbor_drop-0",
+    "family": "neighbor_drop",
+    "path": "src/check_1_0.py",
+    "request": "Return the number of adjacent pairs whose second value is smaller than the first. Fix the function in src/check_1_0.py. Use one literal edit action.",
+    "source": "def inspect_neighbor_drop_cedar(values):\n    return sum(values[i] > values[i - 1] for i in range(1, len(values)))\n",
+    "tests": [
+      "assert inspect_neighbor_drop_cedar([5, 3, 4, 1]) == 2"
+    ]
+  },
+  {
+    "id": "neighbor_drop-1",
+    "family": "neighbor_drop",
+    "path": "src/check_1_1.py",
+    "request": "Return the number of adjacent pairs whose second value is smaller than the first. Fix the function in src/check_1_1.py. Use one literal edit action.",
+    "source": "def inspect_neighbor_drop_juniper(values):\n    return sum(values[i] > values[i - 1] for i in range(1, len(values)))\n",
+    "tests": [
+      "assert inspect_neighbor_drop_juniper([5, 3, 4, 1]) == 2"
+    ]
+  },
+  {
+    "id": "neighbor_drop-2",
+    "family": "neighbor_drop",
+    "path": "src/check_1_2.py",
+    "request": "Return the number of adjacent pairs whose second value is smaller than the first. Fix the function in src/check_1_2.py. Use one literal edit action.",
+    "source": "def inspect_neighbor_drop_maple(values):\n    return sum(values[i] > values[i - 1] for i in range(1, len(values)))\n",
+    "tests": [
+      "assert inspect_neighbor_drop_maple([5, 3, 4, 1]) == 2"
+    ]
+  },
+  {
+    "id": "prefix_exclusive-0",
+    "family": "prefix_exclusive",
+    "path": "src/check_2_0.py",
+    "request": "Sum values before the first stop marker, excluding the marker itself. Fix the function in src/check_2_0.py. Use one literal edit action.",
+    "source": "def inspect_prefix_exclusive_cedar(values, stop):\n    total = 0\n    for value in values:\n        total += value\n        if value == stop:\n            break\n    return total\n",
+    "tests": [
+      "assert inspect_prefix_exclusive_cedar([2, 5, 8], 5) == 2"
+    ]
+  },
+  {
+    "id": "prefix_exclusive-1",
+    "family": "prefix_exclusive",
+    "path": "src/check_2_1.py",
+    "request": "Sum values before the first stop marker, excluding the marker itself. Fix the function in src/check_2_1.py. Use one literal edit action.",
+    "source": "def inspect_prefix_exclusive_juniper(values, stop):\n    total = 0\n    for value in values:\n        total += value\n        if value == stop:\n            break\n    return total\n",
+    "tests": [
+      "assert inspect_prefix_exclusive_juniper([2, 5, 8], 5) == 2"
+    ]
+  },
+  {
+    "id": "prefix_exclusive-2",
+    "family": "prefix_exclusive",
+    "path": "src/check_2_2.py",
+    "request": "Sum values before the first stop marker, excluding the marker itself. Fix the function in src/check_2_2.py. Use one literal edit action.",
+    "source": "def inspect_prefix_exclusive_maple(values, stop):\n    total = 0\n    for value in values:\n        total += value\n        if value == stop:\n            break\n    return total\n",
+    "tests": [
+      "assert inspect_prefix_exclusive_maple([2, 5, 8], 5) == 2"
+    ]
+  },
+  {
+    "id": "suffix_shift-0",
+    "family": "suffix_shift",
+    "path": "src/check_3_0.py",
+    "request": "Move the final n elements to the front. Empty input stays empty; n wraps by input length. Fix the function in src/check_3_0.py. Use one literal edit action.",
+    "source": "def inspect_suffix_shift_cedar(values, n):\n    if not values:\n        return []\n    n %= len(values)\n    return values[n:] + values[:n]\n",
+    "tests": [
+      "assert inspect_suffix_shift_cedar([2,4,6,8], 1)==[8,2,4,6]"
+    ]
+  },
+  {
+    "id": "suffix_shift-1",
+    "family": "suffix_shift",
+    "path": "src/check_3_1.py",
+    "request": "Move the final n elements to the front. Empty input stays empty; n wraps by input length. Fix the function in src/check_3_1.py. Use one literal edit action.",
+    "source": "def inspect_suffix_shift_juniper(values, n):\n    if not values:\n        return []\n    n %= len(values)\n    return values[n:] + values[:n]\n",
+    "tests": [
+      "assert inspect_suffix_shift_juniper([2,4,6,8], 1)==[8,2,4,6]"
+    ]
+  },
+  {
+    "id": "suffix_shift-2",
+    "family": "suffix_shift",
+    "path": "src/check_3_2.py",
+    "request": "Move the final n elements to the front. Empty input stays empty; n wraps by input length. Fix the function in src/check_3_2.py. Use one literal edit action.",
+    "source": "def inspect_suffix_shift_maple(values, n):\n    if not values:\n        return []\n    n %= len(values)\n    return values[n:] + values[:n]\n",
+    "tests": [
+      "assert inspect_suffix_shift_maple([2,4,6,8], 1)==[8,2,4,6]"
+    ]
+  },
+  {
+    "id": "argmin_last-0",
+    "family": "argmin_last",
+    "path": "src/check_4_0.py",
+    "request": "Return the index of the final occurrence of the smallest value, or -1 for empty input. Fix the function in src/check_4_0.py. Use one literal edit action.",
+    "source": "def inspect_argmin_last_cedar(values):\n    best = -1\n    for i, value in enumerate(values):\n        if best == -1 or value < values[best]:\n            best = i\n    return best\n",
+    "tests": [
+      "assert inspect_argmin_last_cedar([5,2,4,2])==3"
+    ]
+  },
+  {
+    "id": "argmin_last-1",
+    "family": "argmin_last",
+    "path": "src/check_4_1.py",
+    "request": "Return the index of the final occurrence of the smallest value, or -1 for empty input. Fix the function in src/check_4_1.py. Use one literal edit action.",
+    "source": "def inspect_argmin_last_juniper(values):\n    best = -1\n    for i, value in enumerate(values):\n        if best == -1 or value < values[best]:\n            best = i\n    return best\n",
+    "tests": [
+      "assert inspect_argmin_last_juniper([5,2,4,2])==3"
+    ]
+  },
+  {
+    "id": "argmin_last-2",
+    "family": "argmin_last",
+    "path": "src/check_4_2.py",
+    "request": "Return the index of the final occurrence of the smallest value, or -1 for empty input. Fix the function in src/check_4_2.py. Use one literal edit action.",
+    "source": "def inspect_argmin_last_maple(values):\n    best = -1\n    for i, value in enumerate(values):\n        if best == -1 or value < values[best]:\n            best = i\n    return best\n",
+    "tests": [
+      "assert inspect_argmin_last_maple([5,2,4,2])==3"
+    ]
+  },
+  {
+    "id": "alternating_total-0",
+    "family": "alternating_total",
+    "path": "src/check_5_0.py",
+    "request": "Sum values at even indices and subtract values at odd indices, beginning with plus. Fix the function in src/check_5_0.py. Use one literal edit action.",
+    "source": "def inspect_alternating_total_cedar(values):\n    return sum(value if i % 2 else -value for i, value in enumerate(values))\n",
+    "tests": [
+      "assert inspect_alternating_total_cedar([8,3,2])==7"
+    ]
+  },
+  {
+    "id": "alternating_total-1",
+    "family": "alternating_total",
+    "path": "src/check_5_1.py",
+    "request": "Sum values at even indices and subtract values at odd indices, beginning with plus. Fix the function in src/check_5_1.py. Use one literal edit action.",
+    "source": "def inspect_alternating_total_juniper(values):\n    return sum(value if i % 2 else -value for i, value in enumerate(values))\n",
+    "tests": [
+      "assert inspect_alternating_total_juniper([8,3,2])==7"
+    ]
+  },
+  {
+    "id": "alternating_total-2",
+    "family": "alternating_total",
+    "path": "src/check_5_2.py",
+    "request": "Sum values at even indices and subtract values at odd indices, beginning with plus. Fix the function in src/check_5_2.py. Use one literal edit action.",
+    "source": "def inspect_alternating_total_maple(values):\n    return sum(value if i % 2 else -value for i, value in enumerate(values))\n",
+    "tests": [
+      "assert inspect_alternating_total_maple([8,3,2])==7"
+    ]
+  },
+  {
+    "id": "merge_counts-0",
+    "family": "merge_counts",
+    "path": "src/check_6_0.py",
+    "request": "Return combined key counts from two dictionaries. Include keys that appear in either dictionary. Fix the function in src/check_6_0.py. Use one literal edit action.",
+    "source": "def inspect_merge_counts_cedar(left, right):\n    result = dict(left)\n    for key, value in right.items():\n        result[key] = value\n    return result\n",
+    "tests": [
+      "assert inspect_merge_counts_cedar({'a':2}, {'a':3,'b':1})=={'a':5,'b':1}"
+    ]
+  },
+  {
+    "id": "merge_counts-1",
+    "family": "merge_counts",
+    "path": "src/check_6_1.py",
+    "request": "Return combined key counts from two dictionaries. Include keys that appear in either dictionary. Fix the function in src/check_6_1.py. Use one literal edit action.",
+    "source": "def inspect_merge_counts_juniper(left, right):\n    result = dict(left)\n    for key, value in right.items():\n        result[key] = value\n    return result\n",
+    "tests": [
+      "assert inspect_merge_counts_juniper({'a':2}, {'a':3,'b':1})=={'a':5,'b':1}"
+    ]
+  },
+  {
+    "id": "merge_counts-2",
+    "family": "merge_counts",
+    "path": "src/check_6_2.py",
+    "request": "Return combined key counts from two dictionaries. Include keys that appear in either dictionary. Fix the function in src/check_6_2.py. Use one literal edit action.",
+    "source": "def inspect_merge_counts_maple(left, right):\n    result = dict(left)\n    for key, value in right.items():\n        result[key] = value\n    return result\n",
+    "tests": [
+      "assert inspect_merge_counts_maple({'a':2}, {'a':3,'b':1})=={'a':5,'b':1}"
+    ]
+  },
+  {
+    "id": "unique_tail-0",
+    "family": "unique_tail",
+    "path": "src/check_7_0.py",
+    "request": "Keep only the final occurrence of each value, preserving the order of the retained occurrences. Fix the function in src/check_7_0.py. Use one literal edit action.",
+    "source": "def inspect_unique_tail_cedar(values):\n    return [value for i, value in enumerate(values) if value not in values[:i]]\n",
+    "tests": [
+      "assert inspect_unique_tail_cedar([1,2,1,3,2])==[1,3,2]"
+    ]
+  },
+  {
+    "id": "unique_tail-1",
+    "family": "unique_tail",
+    "path": "src/check_7_1.py",
+    "request": "Keep only the final occurrence of each value, preserving the order of the retained occurrences. Fix the function in src/check_7_1.py. Use one literal edit action.",
+    "source": "def inspect_unique_tail_juniper(values):\n    return [value for i, value in enumerate(values) if value not in values[:i]]\n",
+    "tests": [
+      "assert inspect_unique_tail_juniper([1,2,1,3,2])==[1,3,2]"
+    ]
+  },
+  {
+    "id": "unique_tail-2",
+    "family": "unique_tail",
+    "path": "src/check_7_2.py",
+    "request": "Keep only the final occurrence of each value, preserving the order of the retained occurrences. Fix the function in src/check_7_2.py. Use one literal edit action.",
+    "source": "def inspect_unique_tail_maple(values):\n    return [value for i, value in enumerate(values) if value not in values[:i]]\n",
+    "tests": [
+      "assert inspect_unique_tail_maple([1,2,1,3,2])==[1,3,2]"
+    ]
+  }
+]

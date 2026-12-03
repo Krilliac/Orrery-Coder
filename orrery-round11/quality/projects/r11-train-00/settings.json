@@ -1,0 +1,25 @@
+{
+  "panel_quota": 10116,
+  "cluster_size": "wren-55668",
+  "fragment_seed": false,
+  "stream_weight": [
+    20,
+    19
+  ],
+  "matrix_option": "bWwE_",
+  "glyph_order": {
+    "left": 9,
+    "right": 25
+  },
+  "display_scale": 75.25,
+  "cursor_count": "strict",
+  "packet_quota": 58532,
+  "channel_symbol": "wren-68762",
+  "render_token": true,
+  "signal_count": [
+    -15,
+    5,
+    4,
+    14
+  ]
+}

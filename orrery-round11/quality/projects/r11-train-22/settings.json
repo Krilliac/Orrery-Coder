@@ -1,0 +1,25 @@
+{
+  "vector_label": 92203,
+  "sample_stride": "lunar-83160",
+  "stream_count": false,
+  "sample_span": [
+    -6,
+    -20,
+    -5,
+    26
+  ],
+  "display_scale": "KMkKsQ",
+  "record_span": {
+    "left": 5,
+    "right": 18
+  },
+  "payload_label": -11.0,
+  "lattice_policy": "yes",
+  "payload_count": 25629,
+  "segment_step": "opal-60354",
+  "record_symbol": true,
+  "render_token": [
+    14,
+    9
+  ]
+}

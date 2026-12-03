@@ -1,0 +1,30 @@
+{
+  "provenance": "Hand-authored local notes;underlying Python behavior is checked by registered CPythonWASI probes. Not copied official documentation.",
+  "facts": [
+    {
+      "id": "python_dict_get",
+      "question": "What does {'x': 0}.get('x', 9) return?",
+      "value": 0,
+      "excerpt": "Python dict.get returns the present value,including zero,instead of the default.",
+      "probe_id": "dict_get"
+    },
+    {
+      "id": "python_sorted",
+      "question": "What does sorted([3, 1, 2]) return?",
+      "value": [
+        1,
+        2,
+        3
+      ],
+      "excerpt": "Python sorted returns a new ascending list for these integers.",
+      "probe_id": "sorted"
+    },
+    {
+      "id": "python_slice",
+      "question": "What does 'abc'[1:] return?",
+      "value": "bc",
+      "excerpt": "A Python string slice from index1retains the suffix bc.",
+      "probe_id": "slice"
+    }
+  ]
+}

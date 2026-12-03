@@ -1,0 +1,8 @@
+{
+  "tag": "mine07",
+  "input_sha256": "f49159e3d87a098f101538eb861fb5f9d2fdb700c872f9199d3955fd1b7c53d1",
+  "adapter_sha256": "7c458ea565ee7b20b9434274562d24a343ba701f0f02e5b5778cb89e673ed966",
+  "worker_sha256": "828e7ebcea4b198824ecdbe47caf62893c6623e92c01d1b1d89fb8733ae1e12d",
+  "transfer_seconds": 1.7810000000026776,
+  "remote": "C:\\NewBuild\\workspaces\\orrery-ensemble-r06\\training-round07"
+}

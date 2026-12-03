@@ -1,0 +1,109 @@
+{
+  "parent_sha256": "45a30f84a1ca9146c81aa566f9f41b0435487a283234157b8b8c5ddc51646d84",
+  "adapter_sha256": "7fc3d783e2a0770f6afe585017453f57216f0feb14fd935868a70ece7d18db1f",
+  "starting_adapter_sha256": "21bfc956b3872c50f634a9d43c82f6a592ffe6d58a4c298a4d9cf8d2776dd1ba",
+  "step": 19162,
+  "tag": "minute-120",
+  "utc": "2026-12-02T17:35:36.792270+00:00",
+  "target_tokens": 14272252,
+  "input_tokens": 98640115,
+  "dev": {
+    "function-synthesis": {
+      "token_nll": 0.28512978385056176,
+      "targets": 14414,
+      "rows": 48
+    },
+    "tool-trajectories": {
+      "token_nll": 0.1547815554226408,
+      "targets": 1782,
+      "rows": 48
+    },
+    "verified-edits": {
+      "token_nll": 0.06498953511443319,
+      "targets": 948,
+      "rows": 12
+    },
+    "v1-edits": {
+      "token_nll": 0.028241586455045466,
+      "targets": 4008,
+      "rows": 48
+    },
+    "v1-trajectory": {
+      "token_nll": 0.0011367634560977991,
+      "targets": 1544,
+      "rows": 48
+    },
+    "v1-filtered-edits": {
+      "token_nll": 0.028241586455045466,
+      "targets": 4008,
+      "rows": 48
+    },
+    "v1-filtered-trajectory": {
+      "token_nll": 0.0011367634560977991,
+      "targets": 1544,
+      "rows": 48
+    },
+    "function-synthesis-screened": {
+      "token_nll": 0.20879958049598477,
+      "targets": 12072,
+      "rows": 48
+    },
+    "v1-safe-edits": {
+      "token_nll": 0.027190575369649993,
+      "targets": 4010,
+      "rows": 48
+    },
+    "v1-safe-trajectory": {
+      "token_nll": 0.0010265994728133837,
+      "targets": 1480,
+      "rows": 48
+    },
+    "v2-edits": {
+      "token_nll": 0.041338849343892176,
+      "targets": 2042,
+      "rows": 27
+    },
+    "v2-trajectory": {
+      "token_nll": 0.001394717499788385,
+      "targets": 1600,
+      "rows": 48
+    },
+    "code-replacement": {
+      "token_nll": 0.06976980650240859,
+      "targets": 2493,
+      "rows": 48
+    }
+  },
+  "examples_by_pool": {
+    "function-synthesis": 8352,
+    "tool-trajectories": 15222,
+    "verified-edits": 2538,
+    "node-recovery-01": 678,
+    "v1-edits": 738,
+    "v1-trajectory": 288,
+    "v1-filtered-edits": 2460,
+    "v1-filtered-trajectory": 1134,
+    "node-recovery-02": 168,
+    "function-synthesis-screened": 24516,
+    "v1-safe-edits": 15774,
+    "v1-safe-trajectory": 6498,
+    "node-recovery-02-safe": 450,
+    "v2-edits": 14880,
+    "v2-trajectory": 6300,
+    "node-recovery-03": 210,
+    "node-recovery-04": 216,
+    "node-recovery-05": 162,
+    "node-recovery-06": 150,
+    "node-recovery-07": 228,
+    "node-recovery-compact": 1626,
+    "code-replacement": 11328,
+    "node-recovery-08": 198,
+    "node-recovery-09": 252,
+    "node-recovery-10": 276,
+    "node-recovery-11": 72,
+    "node-recovery-12": 120,
+    "node-recovery-13": 78,
+    "node-recovery-14": 60
+  },
+  "registry_sha": "47c590a440bae2525d79075fa28b295fa5b2157945133718a954e25b54cf6aa9"
+}

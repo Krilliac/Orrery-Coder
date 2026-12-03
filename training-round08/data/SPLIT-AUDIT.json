@@ -1,0 +1,16 @@
+{
+  "passed": true,
+  "primary_train_families": 500,
+  "selection_dev_families": 16,
+  "withheld_test_families": 24,
+  "disjoint": true,
+  "public_inputs_have_no_reference_or_outcome_fields": true,
+  "all_heldout_candidate_labels_join_by_hash": true,
+  "generator_sha256": "db98102fa7aa5d4b6703373f936fb186cb92ef947812225221121e9da02ccfa7",
+  "files": {
+    "SPLIT.json": "576d71cf18b3d08643e99a3b1328151a19735ad81ee95dfc596edd2f235e3e11",
+    "indomain-input.json": "267d5ed03deaf0d759d79d99195c445a210b077972679d3d162775b036dd69db",
+    "indomain-outcomes.json": "1d70ce19d574e45b660d6587ca5086180bf7386d981d1deaf54cdef06a19e965",
+    "fit-v1/manifest.json": "771e6db48654cf9a31fa8eac815bbc53073aca6d7d01563526824ab0470e030a"
+  }
+}

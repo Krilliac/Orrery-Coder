@@ -1,0 +1,89 @@
+{
+  "complete": true,
+  "measurement_only": true,
+  "parameters": 213953536,
+  "device": "AMD Radeon RX 9060 XT",
+  "torch": "2.9.1+rocm7.2.1",
+  "both_project_final_position_only": true,
+  "output_head_dtype": "torch.bfloat16",
+  "softcap": 30.0,
+  "batch_size": 8,
+  "prefix_width": 115,
+  "warmups_per_method": 5,
+  "blocks": 5,
+  "calls_per_block": 10,
+  "records": [
+    {
+      "block": 0,
+      "method": "full16_last_head",
+      "wall_seconds": 0.02286960999999792,
+      "gpu_seconds": 0.022384629821777344
+    },
+    {
+      "block": 0,
+      "method": "truncated9_alpha1",
+      "wall_seconds": 0.013014290000046457,
+      "gpu_seconds": 0.002248650932312012
+    },
+    {
+      "block": 1,
+      "method": "truncated9_alpha1",
+      "wall_seconds": 0.012938860000031128,
+      "gpu_seconds": 0.0022341630935668946
+    },
+    {
+      "block": 1,
+      "method": "full16_last_head",
+      "wall_seconds": 0.022649600000022474,
+      "gpu_seconds": 0.0021620330810546875
+    },
+    {
+      "block": 2,
+      "method": "full16_last_head",
+      "wall_seconds": 0.022600170000077923,
+      "gpu_seconds": 0.0021556779861450193
+    },
+    {
+      "block": 2,
+      "method": "truncated9_alpha1",
+      "wall_seconds": 0.012790880000011384,
+      "gpu_seconds": 0.0022136659622192384
+    },
+    {
+      "block": 3,
+      "method": "truncated9_alpha1",
+      "wall_seconds": 0.012740740000026562,
+      "gpu_seconds": 0.00220910701751709
+    },
+    {
+      "block": 3,
+      "method": "full16_last_head",
+      "wall_seconds": 0.022249180000017077,
+      "gpu_seconds": 0.002120772933959961
+    },
+    {
+      "block": 4,
+      "method": "full16_last_head",
+      "wall_seconds": 0.02219902999995611,
+      "gpu_seconds": 0.002116188049316406
+    },
+    {
+      "block": 4,
+      "method": "truncated9_alpha1",
+      "wall_seconds": 0.012632309999935388,
+      "gpu_seconds": 0.0021786930084228516
+    }
+  ],
+  "full_wall_median_seconds": 0.022600170000077923,
+  "truncated_wall_median_seconds": 0.012790880000011384,
+  "fair_speedup": 1.7668971955063144,
+  "full_head_vs_native": {
+    "max_delta": 0.0625,
+    "argmax_equal": true,
+    "dtype": "torch.bfloat16",
+    "native_dtype": "torch.bfloat16"
+  },
+  "truncated_matches_previous_policy": true,
+  "original_timing_preserved": true,
+  "script_sha256": "0ed9ab5e43f54774507114a3190a34d7d76cab7db108cf5884b7a2dd9debbb56"
+}

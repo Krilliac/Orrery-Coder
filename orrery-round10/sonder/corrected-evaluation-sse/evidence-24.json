@@ -1,0 +1,26 @@
+{
+  "tool": "docs",
+  "ok": true,
+  "status": "ok",
+  "returncode": 0,
+  "stdout": "[How many development functions had the correct line ranked first?] measured-orrery-experience revision=observations-sha256:c1a8978e1763215f1a5b9801e26752555ffd50fa3de660231c7e8ffad72d11fa sha256=0ace40225a1db1482446a74a9fd40b9a63a53d8a286f4423cdee63fd347a81e9\nAnswer: 24\nEvidence: {\"pointer\":[\"strict_hits\"],\"value\":24}",
+  "stderr": "",
+  "changes": [],
+  "truncated": false,
+  "knowledge": {
+    "scope": "orrery-local-experience",
+    "fact_id": "0ef93a9d9227ecdbb788122a77643f955eb7704edc8837ae5fab3a409dafea0d",
+    "answer": "24",
+    "status": "verified",
+    "source_id": "measured-orrery-experience",
+    "source_sha256": "0ace40225a1db1482446a74a9fd40b9a63a53d8a286f4423cdee63fd347a81e9",
+    "revision": "observations-sha256:c1a8978e1763215f1a5b9801e26752555ffd50fa3de660231c7e8ffad72d11fa",
+    "evidence_digest": "b3de5280bf2ff893a48137fa5fe81ce366e32a5c8c7e38b54ccad1ce22e9e871",
+    "verification": {
+      "kind": "registered_local_source",
+      "source_verified": true
+    },
+    "confidence": 0.95,
+    "raw_query_stored": false
+  }
+}

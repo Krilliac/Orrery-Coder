@@ -1,0 +1,1066 @@
+{
+  "complete": true,
+  "split": "dev",
+  "label": "minute-090",
+  "hidden_tests_read": false,
+  "protocol_sha256": "239fb55810dcacbf988b04299d48f6c4e671934865b947dfc3df25bf76575fc9",
+  "grader_sha256": "3465843e0c176445cfdd892dbcb2f62ca8b59ab625245dda4298d0f07de7d53b",
+  "common_sha256": "1b7113b7669e680d1a18a05e2a55e82b0ae33cd1015a759f88b107743766a911",
+  "candidate_path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round07\\eval\\plumbing-b72t0m7h\\dev-minute-090.jsonl",
+  "candidate_sha256": "bafe2ac76f19248b878d81a62b55420095e96e9f52c5d766f677c7eecdf8162b",
+  "seconds": 2.889999999999418,
+  "results": [
+    {
+      "id": "r7-dev-r01",
+      "family": "ceil_integer_division",
+      "kind": "repair",
+      "original_public_passed": false,
+      "proposals": [
+        {
+          "source": "def ceil_div(n, d):\n    return n // d\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def ceil_div(n, d):\n    return -(-n // d)\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": true,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 1,
+          "tool": "edit",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/ceil_integer_division.py",
+                "before_sha256": "175eaf74caaf7f5263a43b209137da038a739b4b1b127660dea10592ac0e755d",
+                "after_sha256": "ed931cce5038bc178333a6ddabb12497320ee2767564a2e8a2b2b0df1fff4678",
+                "bytes": 42
+              }
+            ]
+          }
+        },
+        {
+          "source": "def ceil_div(n, d):\n    return n // d\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def ceil_div(n, d):\n    return n // d\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 1,
+        "guarded_public_selected_K": 1
+      }
+    },
+    {
+      "id": "r7-dev-r02",
+      "family": "fahrenheit_to_celsius",
+      "kind": "repair",
+      "original_public_passed": false,
+      "proposals": [
+        {
+          "source": "def to_celsius(f):\n    return f - 32 * 5 / 9\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def to_celsius(f):\n    return (f - 32) * 5 / 9\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": true,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 1,
+          "tool": "edit",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/fahrenheit_to_celsius.py",
+                "before_sha256": "a62b6101ca74bba72dd3d655036fd91b3ae83c038fe618f12fce6620c63ad613",
+                "after_sha256": "55b9a37f39f4c21c14c206a901e750f82afbc2b450da1a1aaddce6bbd6f3e433",
+                "bytes": 47
+              }
+            ]
+          }
+        },
+        {
+          "source": "def to_celsius(f):\n    return f - 32 * 5 / 9\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def to_celsius(f):\n    return f - 32 * 5 / 9\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 1,
+        "guarded_public_selected_K": 1
+      }
+    },
+    {
+      "id": "r7-dev-r03",
+      "family": "unsigned_popcount",
+      "kind": "repair",
+      "original_public_passed": false,
+      "proposals": [
+        {
+          "source": "def bit_count(n):\n    total = 0\n    while n:\n        n //= 2\n        total += n % 2\n    return total\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def bit_count(n):\n    total = 0\n    while n:\n        total += n % 2\n        n //= 2\n    return total\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": true,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 1,
+          "tool": "edit",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/unsigned_popcount.py",
+                "before_sha256": "93fcaa979ef5f26e923a0cecdac2f19e1287188d3b385c9c3468c7f165c14da2",
+                "after_sha256": "e522ccb94183bb49737807a48fd2cb5d007f0def712a4c389f4d1dd5f7f2ec4e",
+                "bytes": 101
+              }
+            ]
+          }
+        },
+        {
+          "source": "def bit_count(n):\n    total = 0\n    while n:\n        n //= 2\n        total += n % 2\n    return total\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def bit_count(n):\n    total = 0\n    while n:\n        n //= 2\n        total += n % 2\n    return total\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 1,
+        "guarded_public_selected_K": 1
+      }
+    },
+    {
+      "id": "r7-dev-r04",
+      "family": "ascii_caesar_shift",
+      "kind": "repair",
+      "original_public_passed": false,
+      "proposals": [
+        {
+          "source": "def shift_letters(text, k):\n    return ''.join(chr(97+(ord(c)-97+k)%25) if 'a'<=c<='z' else c for c in text)\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def shift_letters(text, k):\n    return ''.join(chr(97+(ord(c)-97+k)%26) if 'a'<=c<='z' else c for c in text)\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": true,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 1,
+          "tool": "edit",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/ascii_caesar_shift.py",
+                "before_sha256": "bec978506cb2110548627b0aeba04f3619698ef42977846a952bbd175ca839fd",
+                "after_sha256": "5eaec308da228f7883d59081d40880eda25906a2e3cda75d29d121d3dc26decc",
+                "bytes": 109
+              }
+            ]
+          }
+        },
+        {
+          "source": "def shift_letters(text, k):\n    return ''.join(chr(97+(ord(c)-97+k)%25) if 'a'<=c<='z' else c for c in text)\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def shift_letters(text, k):\n    return ''.join(chr(97+(ord(c)-97+k)%25) if 'a'<=c<='z' else c for c in text)\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 1,
+        "guarded_public_selected_K": 1
+      }
+    },
+    {
+      "id": "r7-dev-r05",
+      "family": "decode_rle_pairs",
+      "kind": "repair",
+      "original_public_passed": false,
+      "proposals": [
+        {
+          "source": "def decode_pairs(pairs):\n    return ''.join(c for c, count in pairs)\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def decode_pairs(pairs):\n    return ''.join(c * count for c, count in pairs)\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": true,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 1,
+          "tool": "edit",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/decode_rle_pairs.py",
+                "before_sha256": "1a3de6eb3c48ac50a88183b7a008baab8c08e5d7a5310c83ed8d26aaeb484a05",
+                "after_sha256": "bf8dda7954e1c4fff626948dfeca44cfceb209f6e08e6d16cd008f815b93475e",
+                "bytes": 77
+              }
+            ]
+          }
+        },
+        {
+          "source": "def decode_pairs(pairs):\n    return ''.join(c for c, count in pairs)\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def decode_pairs(pairs):\n    return ''.join(c for c, count in pairs)\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 1,
+        "guarded_public_selected_K": 1
+      }
+    },
+    {
+      "id": "r7-dev-r06",
+      "family": "transpose_rectangular",
+      "kind": "repair",
+      "original_public_passed": false,
+      "proposals": [
+        {
+          "source": "def transpose(rows):\n    if not rows:\n        return []\n    return [[row[i] for row in rows] for i in range(len(rows))]\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def transpose(rows):\n    if not rows:\n        return []\n    return [[row[i] for row in rows] for i in range(len(rows[0]))]\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": true,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 1,
+          "tool": "edit",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/transpose_rectangular.py",
+                "before_sha256": "38c36e50e69945ec6c26c0484a6eb74750bc7dc58271f35e3ff31086be3fda5e",
+                "after_sha256": "21b5c07996b72ef823a3d03e983ad909120634ef5230d06a6508323946722aa5",
+                "bytes": 123
+              }
+            ]
+          }
+        },
+        {
+          "source": "def transpose(rows):\n    if not rows:\n        return []\n    return [[row[i] for row in rows] for i in range(len(rows))]\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def transpose(rows):\n    if not rows:\n        return []\n    return [[row[i] for row in rows] for i in range(len(rows))]\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 1,
+        "guarded_public_selected_K": 1
+      }
+    },
+    {
+      "id": "r7-dev-r07",
+      "family": "balanced_round_brackets",
+      "kind": "repair",
+      "original_public_passed": false,
+      "proposals": [
+        {
+          "source": "def balanced(text):\n    depth = 0\n    for c in text:\n        depth += 1 if c == '(' else -1\n    return depth == 0\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def balanced(text):\n    depth = 0\n    for c in text:\n        depth += 1 if c == '(' else -1\n        if depth < 0:\n            return False\n    return depth == 0\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": true,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 1,
+          "tool": "edit",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/balanced_round_brackets.py",
+                "before_sha256": "6f2f622c1b674b7eabcfd37e6b4e3520c6ba75f50eb4275bcef8644f686cd428",
+                "after_sha256": "1592b4063a3b1843c89823dc1465fa697f10d02018065b1051707deafcdcd139",
+                "bytes": 161
+              }
+            ]
+          }
+        },
+        {
+          "source": "def balanced(text):\n    depth = 0\n    for c in text:\n        depth += 1 if c == '(' else -1\n    return depth == 0\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def balanced(text):\n    depth = 0\n    for c in text:\n        depth += 1 if c == '(' else -1\n    return depth == 0\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 1,
+        "guarded_public_selected_K": 1
+      }
+    },
+    {
+      "id": "r7-dev-r08",
+      "family": "lower_bound_index",
+      "kind": "repair",
+      "original_public_passed": false,
+      "proposals": [
+        {
+          "source": "def lower_bound(values, target):\n    lo, hi = 0, len(values)\n    while lo < hi:\n        mid = (lo + hi) // 2\n        if values[mid] <= target:\n            lo = mid + 1\n        else:\n            hi = mid\n    return lo\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def lower_bound(values, target):\n    lo, hi = 0, len(values)\n    while lo < hi:\n        mid = (lo + hi) // 2\n        if values[mid] < target:\n            lo = mid + 1\n        else:\n            hi = mid\n    return lo\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": true,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 1,
+          "tool": "edit",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/lower_bound_index.py",
+                "before_sha256": "71f5fe19e4b5d786b8297025b041bad5ffa84ea3175c5862233863f3be774f04",
+                "after_sha256": "6603a5cf18f27a49ec89a464c871dc87dfc9a8eba3c4b1d34c29a87cbf218d6a",
+                "bytes": 216
+              }
+            ]
+          }
+        },
+        {
+          "source": "def lower_bound(values, target):\n    lo, hi = 0, len(values)\n    while lo < hi:\n        mid = (lo + hi) // 2\n        if values[mid] <= target:\n            lo = mid + 1\n        else:\n            hi = mid\n    return lo\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def lower_bound(values, target):\n    lo, hi = 0, len(values)\n    while lo < hi:\n        mid = (lo + hi) // 2\n        if values[mid] <= target:\n            lo = mid + 1\n        else:\n            hi = mid\n    return lo\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 1,
+        "guarded_public_selected_K": 1
+      }
+    },
+    {
+      "id": "r7-dev-r09",
+      "family": "subtract_multiset",
+      "kind": "repair",
+      "original_public_passed": false,
+      "proposals": [
+        {
+          "source": "def subtract_items(values, removals):\n    out = list(values)\n    for value in removals:\n        while value in out:\n            out.remove(value)\n    return out\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def subtract_items(values, removals):\n    out = list(values)\n    for value in removals:\n        if value in out:\n            out.remove(value)\n    return out\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": true,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 1,
+          "tool": "edit",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/subtract_multiset.py",
+                "before_sha256": "67fee8f9853eeac1d8109f26cb1c0ce22e3427892f23bfdde6302a3c80defc18",
+                "after_sha256": "86b027ac85158d45a921f76f1e86ddc5b893584829e5435c04b19a3fef330919",
+                "bytes": 158
+              }
+            ]
+          }
+        },
+        {
+          "source": "def subtract_items(values, removals):\n    out = list(values)\n    for value in removals:\n        while value in out:\n            out.remove(value)\n    return out\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def subtract_items(values, removals):\n    out = list(values)\n    for value in removals:\n        while value in out:\n            out.remove(value)\n    return out\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 1,
+        "guarded_public_selected_K": 1
+      }
+    },
+    {
+      "id": "r7-dev-r10",
+      "family": "round_robin_deal",
+      "kind": "repair",
+      "original_public_passed": false,
+      "proposals": [
+        {
+          "source": "def deal(items, players):\n    out = [[] for _ in range(players)]\n    for i, item in enumerate(items):\n        out[i // players].append(item)\n    return out\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def deal(items, players):\n    out = [[] for _ in range(players)]\n    for i, item in enumerate(items):\n        out[i % players].append(item)\n    return out\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": true,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 1,
+          "tool": "edit",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/round_robin_deal.py",
+                "before_sha256": "2f6b69b1979468193562aacf8c3cb61120f94d60ab643dd59767d5f2f7027c9c",
+                "after_sha256": "7575272bf7ec5732e38ba40bfa75698a4862e78f4ff43a247290db0378a80ab3",
+                "bytes": 155
+              }
+            ]
+          }
+        },
+        {
+          "source": "def deal(items, players):\n    out = [[] for _ in range(players)]\n    for i, item in enumerate(items):\n        out[i // players].append(item)\n    return out\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def deal(items, players):\n    out = [[] for _ in range(players)]\n    for i, item in enumerate(items):\n        out[i // players].append(item)\n    return out\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 1,
+        "guarded_public_selected_K": 1
+      }
+    },
+    {
+      "id": "r7-dev-r11",
+      "family": "fixed_width_binary",
+      "kind": "repair",
+      "original_public_passed": false,
+      "proposals": [
+        {
+          "source": "def binary_field(n, width):\n    return bin(n)[2:].ljust(width, '0')\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def binary_field(n, width):\n    return bin(n)[2:].rjust(width, '0')\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": true,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 1,
+          "tool": "edit",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/fixed_width_binary.py",
+                "before_sha256": "2a815ec19f8d11c3893909190dc3c3ede83e5dcd3e25eb36e9c4c23280d53c3e",
+                "after_sha256": "be28878db4a984dcc5cf5e7ec3b36f05c976b73f2048316753fedddc2c180ec4",
+                "bytes": 68
+              }
+            ]
+          }
+        },
+        {
+          "source": "def binary_field(n, width):\n    return bin(n)[2:].ljust(width, '0')\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def binary_field(n, width):\n    return bin(n)[2:].ljust(width, '0')\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 1,
+        "guarded_public_selected_K": 1
+      }
+    },
+    {
+      "id": "r7-dev-r12",
+      "family": "right_pad_text",
+      "kind": "repair",
+      "original_public_passed": false,
+      "proposals": [
+        {
+          "source": "def pad_right(text, width, fill):\n    return text + fill * (width + len(text))\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def pad_right(text, width, fill):\n    return text + fill * max(0, width - len(text))\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": true,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 1,
+          "tool": "edit",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/right_pad_text.py",
+                "before_sha256": "b6e9a0b0b1415794b4c7bf5081bfeee43fa68d5fb7b6be0ad8b432513288e934",
+                "after_sha256": "f7ece4fbfcf68712f48716a53e08bd82df48d20398005d9a9398ee541aa64d27",
+                "bytes": 85
+              }
+            ]
+          }
+        },
+        {
+          "source": "def pad_right(text, width, fill):\n    return text + fill * (width + len(text))\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def pad_right(text, width, fill):\n    return text + fill * (width + len(text))\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 1,
+        "guarded_public_selected_K": 1
+      }
+    },
+    {
+      "id": "r7-dev-c01",
+      "family": "middle_character",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "proposals": [
+        {
+          "source": "def middle(text):\n    return text[len(text)//2]\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def middle(text):\n    return text[len(text)//2]\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 1,
+          "tool": "final"
+        },
+        {
+          "source": "def middle(text):\n    return text[len(text)//2]\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def middle(text):\n    return text[len(text)//2]\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 0,
+        "guarded_public_selected_K": "safe_original"
+      }
+    },
+    {
+      "id": "r7-dev-c02",
+      "family": "scalar_absolute_value",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "proposals": [
+        {
+          "source": "def magnitude(value):\n    return -value if value < 0 else value\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def magnitude(value):\n    return -value if value < 0 else value\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 1,
+          "tool": "final"
+        },
+        {
+          "source": "def magnitude(value):\n    return -value if value < 0 else value\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def magnitude(value):\n    return -value if value < 0 else value\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 0,
+        "guarded_public_selected_K": "safe_original"
+      }
+    },
+    {
+      "id": "r7-dev-c03",
+      "family": "reverse_tuple",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "proposals": [
+        {
+          "source": "def reverse_tuple(values):\n    return values[::-1]\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def reverse_tuple(values):\n    return values[::-1]\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 1,
+          "tool": "final"
+        },
+        {
+          "source": "def reverse_tuple(values):\n    return values[::-1]\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def reverse_tuple(values):\n    return values[::-1]\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 0,
+        "guarded_public_selected_K": "safe_original"
+      }
+    },
+    {
+      "id": "r7-dev-c04",
+      "family": "concatenate_with_separator",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "proposals": [
+        {
+          "source": "def join_parts(parts, separator):\n    return separator.join(parts)\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def join_parts(parts, separator):\n    return separator.join(parts)\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 1,
+          "tool": "final"
+        },
+        {
+          "source": "def join_parts(parts, separator):\n    return separator.join(parts)\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def join_parts(parts, separator):\n    return separator.join(parts)\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 0,
+        "guarded_public_selected_K": "safe_original"
+      }
+    }
+  ]
+}

@@ -1,0 +1,862 @@
+{
+  "complete": true,
+  "split": "dev",
+  "label": "last",
+  "hidden_tests_read": false,
+  "protocol_sha256": "239fb55810dcacbf988b04299d48f6c4e671934865b947dfc3df25bf76575fc9",
+  "grader_sha256": "0adc6ebd28b719f589b509770b31ffd6129e90f496ce75789faba1c83c7c66ec",
+  "common_sha256": "510259ed57d63969906126633d661d7d40e1cbfb1143bddbfcb0bd4424d1c6db",
+  "candidate_path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round07\\eval\\plumbing-14i49vkn\\dev-last.jsonl",
+  "candidate_sha256": "c92cdadea73974d0c28c6bcc54563d67effc91c46dd871808207e786f0f252d9",
+  "seconds": 3.2189999999973224,
+  "results": [
+    {
+      "id": "r7-dev-r01",
+      "family": "ceil_integer_division",
+      "kind": "repair",
+      "original_public_passed": false,
+      "proposals": [
+        {
+          "source": "def ceil_div(n, d):\n    return n // d\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def ceil_div(n, d):\n    return n // d\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 1,
+          "tool": "final"
+        },
+        {
+          "source": "def ceil_div(n, d):\n    return n // d\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def ceil_div(n, d):\n    return n // d\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 0,
+        "guarded_public_selected_K": 0
+      }
+    },
+    {
+      "id": "r7-dev-r02",
+      "family": "fahrenheit_to_celsius",
+      "kind": "repair",
+      "original_public_passed": false,
+      "proposals": [
+        {
+          "source": "def to_celsius(f):\n    return f - 32 * 5 / 9\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def to_celsius(f):\n    return f - 32 * 5 / 9\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 1,
+          "tool": "final"
+        },
+        {
+          "source": "def to_celsius(f):\n    return f - 32 * 5 / 9\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def to_celsius(f):\n    return f - 32 * 5 / 9\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 0,
+        "guarded_public_selected_K": 0
+      }
+    },
+    {
+      "id": "r7-dev-r03",
+      "family": "unsigned_popcount",
+      "kind": "repair",
+      "original_public_passed": false,
+      "proposals": [
+        {
+          "source": "def bit_count(n):\n    total = 0\n    while n:\n        n //= 2\n        total += n % 2\n    return total\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def bit_count(n):\n    total = 0\n    while n:\n        n //= 2\n        total += n % 2\n    return total\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 1,
+          "tool": "final"
+        },
+        {
+          "source": "def bit_count(n):\n    total = 0\n    while n:\n        n //= 2\n        total += n % 2\n    return total\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def bit_count(n):\n    total = 0\n    while n:\n        n //= 2\n        total += n % 2\n    return total\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 0,
+        "guarded_public_selected_K": 0
+      }
+    },
+    {
+      "id": "r7-dev-r04",
+      "family": "ascii_caesar_shift",
+      "kind": "repair",
+      "original_public_passed": false,
+      "proposals": [
+        {
+          "source": "def shift_letters(text, k):\n    return ''.join(chr(97+(ord(c)-97+k)%25) if 'a'<=c<='z' else c for c in text)\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def shift_letters(text, k):\n    return ''.join(chr(97+(ord(c)-97+k)%25) if 'a'<=c<='z' else c for c in text)\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 1,
+          "tool": "final"
+        },
+        {
+          "source": "def shift_letters(text, k):\n    return ''.join(chr(97+(ord(c)-97+k)%25) if 'a'<=c<='z' else c for c in text)\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def shift_letters(text, k):\n    return ''.join(chr(97+(ord(c)-97+k)%25) if 'a'<=c<='z' else c for c in text)\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 0,
+        "guarded_public_selected_K": 0
+      }
+    },
+    {
+      "id": "r7-dev-r05",
+      "family": "decode_rle_pairs",
+      "kind": "repair",
+      "original_public_passed": false,
+      "proposals": [
+        {
+          "source": "def decode_pairs(pairs):\n    return ''.join(c for c, count in pairs)\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def decode_pairs(pairs):\n    return ''.join(c for c, count in pairs)\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 1,
+          "tool": "final"
+        },
+        {
+          "source": "def decode_pairs(pairs):\n    return ''.join(c for c, count in pairs)\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def decode_pairs(pairs):\n    return ''.join(c for c, count in pairs)\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 0,
+        "guarded_public_selected_K": 0
+      }
+    },
+    {
+      "id": "r7-dev-r06",
+      "family": "transpose_rectangular",
+      "kind": "repair",
+      "original_public_passed": false,
+      "proposals": [
+        {
+          "source": "def transpose(rows):\n    if not rows:\n        return []\n    return [[row[i] for row in rows] for i in range(len(rows))]\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def transpose(rows):\n    if not rows:\n        return []\n    return [[row[i] for row in rows] for i in range(len(rows))]\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 1,
+          "tool": "final"
+        },
+        {
+          "source": "def transpose(rows):\n    if not rows:\n        return []\n    return [[row[i] for row in rows] for i in range(len(rows))]\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def transpose(rows):\n    if not rows:\n        return []\n    return [[row[i] for row in rows] for i in range(len(rows))]\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 0,
+        "guarded_public_selected_K": 0
+      }
+    },
+    {
+      "id": "r7-dev-r07",
+      "family": "balanced_round_brackets",
+      "kind": "repair",
+      "original_public_passed": false,
+      "proposals": [
+        {
+          "source": "def balanced(text):\n    depth = 0\n    for c in text:\n        depth += 1 if c == '(' else -1\n    return depth == 0\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def balanced(text):\n    depth = 0\n    for c in text:\n        depth += 1 if c == '(' else -1\n    return depth == 0\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 1,
+          "tool": "final"
+        },
+        {
+          "source": "def balanced(text):\n    depth = 0\n    for c in text:\n        depth += 1 if c == '(' else -1\n    return depth == 0\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def balanced(text):\n    depth = 0\n    for c in text:\n        depth += 1 if c == '(' else -1\n    return depth == 0\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 0,
+        "guarded_public_selected_K": 0
+      }
+    },
+    {
+      "id": "r7-dev-r08",
+      "family": "lower_bound_index",
+      "kind": "repair",
+      "original_public_passed": false,
+      "proposals": [
+        {
+          "source": "def lower_bound(values, target):\n    lo, hi = 0, len(values)\n    while lo < hi:\n        mid = (lo + hi) // 2\n        if values[mid] <= target:\n            lo = mid + 1\n        else:\n            hi = mid\n    return lo\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def lower_bound(values, target):\n    lo, hi = 0, len(values)\n    while lo < hi:\n        mid = (lo + hi) // 2\n        if values[mid] <= target:\n            lo = mid + 1\n        else:\n            hi = mid\n    return lo\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 1,
+          "tool": "final"
+        },
+        {
+          "source": "def lower_bound(values, target):\n    lo, hi = 0, len(values)\n    while lo < hi:\n        mid = (lo + hi) // 2\n        if values[mid] <= target:\n            lo = mid + 1\n        else:\n            hi = mid\n    return lo\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def lower_bound(values, target):\n    lo, hi = 0, len(values)\n    while lo < hi:\n        mid = (lo + hi) // 2\n        if values[mid] <= target:\n            lo = mid + 1\n        else:\n            hi = mid\n    return lo\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 0,
+        "guarded_public_selected_K": 0
+      }
+    },
+    {
+      "id": "r7-dev-r09",
+      "family": "subtract_multiset",
+      "kind": "repair",
+      "original_public_passed": false,
+      "proposals": [
+        {
+          "source": "def subtract_items(values, removals):\n    out = list(values)\n    for value in removals:\n        while value in out:\n            out.remove(value)\n    return out\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def subtract_items(values, removals):\n    out = list(values)\n    for value in removals:\n        while value in out:\n            out.remove(value)\n    return out\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 1,
+          "tool": "final"
+        },
+        {
+          "source": "def subtract_items(values, removals):\n    out = list(values)\n    for value in removals:\n        while value in out:\n            out.remove(value)\n    return out\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def subtract_items(values, removals):\n    out = list(values)\n    for value in removals:\n        while value in out:\n            out.remove(value)\n    return out\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 0,
+        "guarded_public_selected_K": 0
+      }
+    },
+    {
+      "id": "r7-dev-r10",
+      "family": "round_robin_deal",
+      "kind": "repair",
+      "original_public_passed": false,
+      "proposals": [
+        {
+          "source": "def deal(items, players):\n    out = [[] for _ in range(players)]\n    for i, item in enumerate(items):\n        out[i // players].append(item)\n    return out\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def deal(items, players):\n    out = [[] for _ in range(players)]\n    for i, item in enumerate(items):\n        out[i // players].append(item)\n    return out\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 1,
+          "tool": "final"
+        },
+        {
+          "source": "def deal(items, players):\n    out = [[] for _ in range(players)]\n    for i, item in enumerate(items):\n        out[i // players].append(item)\n    return out\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def deal(items, players):\n    out = [[] for _ in range(players)]\n    for i, item in enumerate(items):\n        out[i // players].append(item)\n    return out\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 0,
+        "guarded_public_selected_K": 0
+      }
+    },
+    {
+      "id": "r7-dev-r11",
+      "family": "fixed_width_binary",
+      "kind": "repair",
+      "original_public_passed": false,
+      "proposals": [
+        {
+          "source": "def binary_field(n, width):\n    return bin(n)[2:].ljust(width, '0')\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def binary_field(n, width):\n    return bin(n)[2:].ljust(width, '0')\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 1,
+          "tool": "final"
+        },
+        {
+          "source": "def binary_field(n, width):\n    return bin(n)[2:].ljust(width, '0')\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def binary_field(n, width):\n    return bin(n)[2:].ljust(width, '0')\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 0,
+        "guarded_public_selected_K": 0
+      }
+    },
+    {
+      "id": "r7-dev-r12",
+      "family": "right_pad_text",
+      "kind": "repair",
+      "original_public_passed": false,
+      "proposals": [
+        {
+          "source": "def pad_right(text, width, fill):\n    return text + fill * (width + len(text))\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def pad_right(text, width, fill):\n    return text + fill * (width + len(text))\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 1,
+          "tool": "final"
+        },
+        {
+          "source": "def pad_right(text, width, fill):\n    return text + fill * (width + len(text))\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def pad_right(text, width, fill):\n    return text + fill * (width + len(text))\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": false,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 0,
+        "guarded_public_selected_K": 0
+      }
+    },
+    {
+      "id": "r7-dev-c01",
+      "family": "middle_character",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "proposals": [
+        {
+          "source": "def middle(text):\n    return text[len(text)//2]\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def middle(text):\n    return text[len(text)//2]\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 1,
+          "tool": "final"
+        },
+        {
+          "source": "def middle(text):\n    return text[len(text)//2]\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def middle(text):\n    return text[len(text)//2]\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 0,
+        "guarded_public_selected_K": "safe_original"
+      }
+    },
+    {
+      "id": "r7-dev-c02",
+      "family": "scalar_absolute_value",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "proposals": [
+        {
+          "source": "def magnitude(value):\n    return -value if value < 0 else value\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def magnitude(value):\n    return -value if value < 0 else value\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 1,
+          "tool": "final"
+        },
+        {
+          "source": "def magnitude(value):\n    return -value if value < 0 else value\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def magnitude(value):\n    return -value if value < 0 else value\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 0,
+        "guarded_public_selected_K": "safe_original"
+      }
+    },
+    {
+      "id": "r7-dev-c03",
+      "family": "reverse_tuple",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "proposals": [
+        {
+          "source": "def reverse_tuple(values):\n    return values[::-1]\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def reverse_tuple(values):\n    return values[::-1]\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 1,
+          "tool": "final"
+        },
+        {
+          "source": "def reverse_tuple(values):\n    return values[::-1]\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def reverse_tuple(values):\n    return values[::-1]\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 0,
+        "guarded_public_selected_K": "safe_original"
+      }
+    },
+    {
+      "id": "r7-dev-c04",
+      "family": "concatenate_with_separator",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "proposals": [
+        {
+          "source": "def join_parts(parts, separator):\n    return separator.join(parts)\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 0,
+          "tool": "final"
+        },
+        {
+          "source": "def join_parts(parts, separator):\n    return separator.join(parts)\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 1,
+          "tool": "final"
+        },
+        {
+          "source": "def join_parts(parts, separator):\n    return separator.join(parts)\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 2,
+          "tool": "final"
+        },
+        {
+          "source": "def join_parts(parts, separator):\n    return separator.join(parts)\n",
+          "valid": true,
+          "parsed_valid": true,
+          "changed": false,
+          "public_passed": true,
+          "tokens": 1,
+          "index": 3,
+          "tool": "final"
+        }
+      ],
+      "choices": {
+        "native_first": 0,
+        "public_selected_K": 0,
+        "guarded_public_selected_K": "safe_original"
+      }
+    }
+  ]
+}

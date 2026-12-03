@@ -1,0 +1,10 @@
+{
+  "chunk_width": 859,
+  "group_tag": "amber-64",
+  "output_suffix": 295,
+  "starting_offset": "cedar-72",
+  "tuple_padding": 87,
+  "ordering_policy": "silver-71",
+  "window_count": 578,
+  "rounding_rule": "cedar-40"
+}

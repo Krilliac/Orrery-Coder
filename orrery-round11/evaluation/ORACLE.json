@@ -1,0 +1,94 @@
+{
+  "question_cases": 20,
+  "positive": 14,
+  "absent": 4,
+  "direct": 2,
+  "all_requested_lookups_validated": true,
+  "coding_cases": 8,
+  "coding_oracles": [
+    {
+      "family": "compress_adjacent_runs",
+      "broken_fails": true,
+      "reference_passes": true,
+      "broken": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.032,
+        "fuel_used": 268421341,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "reference": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.047,
+        "fuel_used": 274002543,
+        "output": "\n<completion-marker>\n"
+      }
+    },
+    {
+      "family": "chunk_full_groups",
+      "broken_fails": true,
+      "reference_passes": true,
+      "broken": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 268892148,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "reference": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.047,
+        "fuel_used": 277624786,
+        "output": "\n<completion-marker>\n"
+      }
+    },
+    {
+      "family": "lookup_pairs_last_wins",
+      "broken_fails": true,
+      "reference_passes": true,
+      "broken": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 268188229,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "reference": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.047,
+        "fuel_used": 273258461,
+        "output": "\n<completion-marker>\n"
+      }
+    },
+    {
+      "family": "rotate_right_modulo",
+      "broken_fails": true,
+      "reference_passes": true,
+      "broken": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 268363914,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "reference": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.047,
+        "fuel_used": 275572466,
+        "output": "\n<completion-marker>\n"
+      }
+    }
+  ]
+}

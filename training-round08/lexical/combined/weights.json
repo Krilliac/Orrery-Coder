@@ -1,0 +1,10 @@
+{
+  "train_sha256": "ae4e3dcd56ff18efc7c4c0c950c85f017030f481a197cddf43cfe00cadcb6c0b",
+  "groups": 548,
+  "pairs": 6306,
+  "weights_sha256": "0677fb8b46724997444be91c0639b9e375ce4a72289ca095f1d8ebd0eb48315b",
+  "parameters": 512,
+  "seconds": 0.9135787999985041,
+  "regularization": 0.015,
+  "full_batch_steps": 100
+}

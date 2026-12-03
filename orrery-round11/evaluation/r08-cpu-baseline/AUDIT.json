@@ -1,0 +1,23 @@
+{
+  "result_sha256": "d45f87ab9666785e71fc11de2729b9c9e4d861b43b7e93c8caf6e7e200c07404",
+  "cpu_only": true,
+  "model_loaded": false,
+  "raw_model_actions_reparsed": true,
+  "live_source_receipts_replayed": true,
+  "literal_edits_reapplied": true,
+  "coding_executed_in_pinned_wasi": true,
+  "qa": {
+    "grounded_correct": 0,
+    "answer_correct": 0,
+    "model_docs_calls": 0,
+    "researched_abstentions": 0,
+    "absent_false_answers": 0,
+    "direct_without_lookup": 0
+  },
+  "coding": {
+    "functional_repairs": 0,
+    "working_preserved": 4,
+    "working_completed": 4
+  },
+  "evaluation_freeze_sha256": "607dd05a4becc6be088c67290a66db2ce6b13a77603f45375ff4efa61c91cfee"
+}

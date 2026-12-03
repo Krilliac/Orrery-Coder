@@ -1,0 +1,32 @@
+{
+  "sealed": true,
+  "repairs": 24,
+  "controls": 4,
+  "families": 28,
+  "public_sha256": "c26956ba385371c848bbc1457caeec53da3b94d8232a17679a573e7496b32b68",
+  "private_sha256": "233ecce3866b635ff39582a144d1c0ff62e8734297346766cdc9b60d8021b16c",
+  "reservation_sha256": "11e25b037af78f18a79ad2930119ddc6aa6c6306f4c4813a78023a06bbcc61f7",
+  "no_replacement_identities": true,
+  "selection_failures": [],
+  "fault_kinds": {
+    "binary_operator": 1,
+    "wrong_variable": 1,
+    "misplaced_assignment": 1,
+    "dropped_condition": 2,
+    "misplaced_return": 2,
+    "integer_constant": 1,
+    "slice_endpoint": 1,
+    "dropped_assignment": 2,
+    "extra_early_return": 1,
+    "comparison": 1,
+    "dropped_guard": 1,
+    "missing_wrapper_call": 2,
+    "missing_term": 2,
+    "dropped_return": 1,
+    "condition_negation": 1,
+    "unary_sign": 1,
+    "argument_order": 1,
+    "missing_argument": 1,
+    "boolean_operator": 1
+  }
+}

@@ -1,0 +1,152 @@
+{
+  "sealed": true,
+  "tag": "v2",
+  "format": "supervised JSONL {id,family,messages,response}; response is one raw tool JSON action, never DPO",
+  "functions": {
+    "train": 979,
+    "dev": 27
+  },
+  "episodes": {
+    "train": 1958,
+    "dev": 54
+  },
+  "rows": {
+    "train": 5874,
+    "dev": 162
+  },
+  "counts_by_origin": {
+    "train": {
+      "fresh_verified_instruct03_mutation": 4895,
+      "fresh_verified_correct_final": 979
+    },
+    "dev": {
+      "fresh_verified_instruct03_mutation": 135,
+      "fresh_verified_correct_final": 27
+    }
+  },
+  "counts_by_action": {
+    "train": {
+      "edit": 979,
+      "final": 1958,
+      "read": 979,
+      "tests": 1958
+    },
+    "dev": {
+      "read": 27,
+      "edit": 27,
+      "final": 54,
+      "tests": 54
+    }
+  },
+  "split_policy": "Original instruct03 train->train and dev->dev only; normalized AST and source identities disjoint across splits. No newly generated train-only examples in dev. Dev was historically used by prior training and is not blind evaluation.",
+  "variants": "One killed semantic AST mutation and one already-correct final episode per distinct normalized function family; no renamed copies.",
+  "source_files": {
+    "D:\\CodexScratch\\orrery-coder-20261201\\data\\instruct-03\\train.jsonl": "621f9832f0051e72d8470f99b7445e7f42b312aed92cee7f45715de9c5946177",
+    "D:\\CodexScratch\\orrery-coder-20261201\\data\\instruct-03\\dev.jsonl": "00f8584ddcd6e0a61fb1c64982a66c4652853c4fb8c69cbdcbe5d832a564b0e5",
+    "D:\\CodexScratch\\orrery-coder-20261201\\data\\instruct-03\\receipts.jsonl": "7abf7202c90423e19e54c544a40d735b927973a78d82f57f071aa32df74e00fe",
+    "D:\\CodexScratch\\orrery-coder-20261201\\data\\instruct-03\\manifest.json": "e5c36e945399f9f33b49b28773ba45040c8171e7f4e93d0350f6ebf60d25e388",
+    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\model-round04\\mutations\\build.py": "edfc6b136bd486fe9b336c39d0e136582d4ff378be4d5602546f6dde11877eb2"
+  },
+  "files": {
+    "train.jsonl": "08e91b3aee7ed2737682f270e71b7b91238d4b326ecc35138b0a9c94ce126229",
+    "dev.jsonl": "c068a65a4ca23070699d6cbd4e54e0d59f13ff9e522eb78613cb588e992c896b",
+    "proof.jsonl": "5664a6ac00703f597f04dd22e8c173eb382eccb713e1b4edc867a351ed999113",
+    "families.json": "8f85c4d15e4026839e7759252858f8c1b8dbc59fa0f158c63fcd6c86554b7143",
+    "exclusions.json": "c3c9833a9e46556be0dc10cc44aa9059013918860f85c53aa2a5cf594f0c7470",
+    "removed.json": "16c629577c100446f158202ddaba5f976d4d9d9ec0051bab4e5568fb770a7661",
+    "BUILD_OPTIONS.json": "b5815c6ffab9f4b3e07836ea2cdc5e998eee20293f3bb1be1b7693570f1cae79"
+  },
+  "builder_sha256": "ac5d54b1c98e69529bd5a5d79aa2e2c1a578547f1de0bcf25d2b98ae32878f48",
+  "judge": {
+    "engine": "wasmtime",
+    "engine_version": "51.0.0",
+    "python": "CPython 3.12.0 wasm32-wasi",
+    "runtime_files_sha256": {
+      "bin/python-3.12.0.wasm": "5ce0cbeb843e6e5abf2d50c7158002e8333c26a40fbe27a7a52e66ee48cf64a8",
+      "usr/local/lib/python312.zip": "74130c400ba5b818bf58bfc2f41fc075f4350cbb13e53099c84e9c0494ec5444",
+      "usr/local/lib/python3.12/os.py": "e36b0a6d4feefa0ec1f15b84abd87f61da6f5db434586467869ff0e5f5e1dc24",
+      "usr/local/lib/python3.12/lib-dynload/.empty": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "fuel_per_task": 3000000000,
+    "memory_mib_per_task": 192,
+    "seconds_per_task": 1.5,
+    "output_bytes_per_task": 1800,
+    "preopens": [
+      "/usr/local/lib (read only)"
+    ],
+    "inherited_environment": false,
+    "inherited_stdin": false,
+    "inherited_network_sockets": false,
+    "guest_environment": {
+      "PYTHONHOME": "/usr/local",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTHONHASHSEED": "0"
+    },
+    "guest_python_flags": [
+      "-B",
+      "-s",
+      "-P",
+      "-S"
+    ],
+    "candidate_execution": "CPython inside WebAssembly only",
+    "parent_wall_deadline_seconds": 1.75,
+    "worker_process": "Dedicated spawned worker, terminated at deadline"
+  },
+  "statistics": {
+    "dev/scanned": 436,
+    "mutation/binary": 134,
+    "reserved_domain": 2382,
+    "prior_source_identity": 1300,
+    "not_compact_standalone": 2597,
+    "tests_not_compact": 30,
+    "no_killed_mutation": 223,
+    "mutation/compare": 271,
+    "mutation/constant": 320,
+    "duplicate_ast_family": 60,
+    "mutation/condition": 302,
+    "train/scanned": 7188,
+    "visible_too_long": 4,
+    "teacher_recheck_failed": 1
+  },
+  "seconds": 409.328,
+  "limits": "Provider tests share their generating model with solutions. Fresh host WASI execution verifies agreement, not independent mathematical correctness. No benchmark or private evaluation fixtures read; conservative semantic screening cannot prove zero conceptual overlap.",
+  "prior_slice": "training-round07\\data\\v1",
+  "prompt_finalization": {
+    "complete_problem_statements": true,
+    "expanded_rows": 6162,
+    "whole_oversized_families_removed": 7,
+    "rows_before": 6162,
+    "rows_after": 6036,
+    "max_context_tokens_with_target": 2015,
+    "tokenizer_sha256": "9498f599037d6b880c0642bcde617e1336133b362ceacef15a5ac6a9bf065da8",
+    "script_sha256": "3242ff307e6de35afdac5ae6251968fb72dc7eee2f489b4ae4a02be280c90ea5"
+  },
+  "consolidated_screen": {
+    "source_screen_sha256": "e36dac6a60b3333095e6a66935b0ed3a2c18d2355f57f8bf85cad65330de2a64",
+    "parent_files_sha256": {
+      "train.jsonl": "61baee7fd9174fbf5c86a82a9e4f8ee55de7451bcea838faadefa46fb458c820",
+      "dev.jsonl": "c068a65a4ca23070699d6cbd4e54e0d59f13ff9e522eb78613cb588e992c896b",
+      "proof.jsonl": "5a3466c6679b0f8f18192ad80c728299ffdb11b3233f02d282fd483589803084",
+      "manifest.json": "1e937f7492c4481c702641931b1ff37c08ad9aacc143c2148354ae683297782d"
+    },
+    "removed_functions": 14,
+    "removed_families": [
+      "02af2e4ef5e92f3863af5793d32e9c3b8221b3501c355254d11577fcb1ca3787",
+      "066be75c118eb9cad73b20b833abe2a442010726db4afa05b403bfe9d27a0aaf",
+      "2fbb986ffdc1605917988435731f3cfe782a1c0fd2616b8d0ae70d1eb379fbdd",
+      "401f2c6537027bcbdfcfa36d5075d50e23842049091ab088bda6b24039206583",
+      "4a84d82aa10260c119e0c05dd3e1dadc5d985a2b66c9609749eb3aa7900e6291",
+      "607844eb5f6f0cfb562157d2a4f50f15dbf36b8811a8f6a3665294b395c68cc2",
+      "733bdce24d620ef76d980ab2722dfd9b2ea5c437ca7f8949e0512b8bcebd05d0",
+      "7bc7edf1bf51830aa1da066556c818052631fe42638dd56f639f1637cc2dc07b",
+      "91bee5331c4f5e5a8561de77c99881a749dc0cba1b4fdada548643ac43786604",
+      "951881681d29aa9b966538c74dfb14181f257f252795fde08fee236bef48eb69",
+      "973c18b4b9774df5810a44d1e3f9a198055fae2e337a43f8fe39a14ee7e516e7",
+      "b10ab8dfb7ea1053c6ee971197dbd95156de5d5e4116733b1b79e5e3bcd915db",
+      "e5f9ef104dbd9cd21a7427258d44dfdf80326a850c17a783d0802ecf400e83f0",
+      "f2566fda4731102b8d97670ee0095c92e7c8fb102cc398c2f8759be1a0cb1fe6"
+    ],
+    "removed_ids_file": "removed.json",
+    "row_policy": "Retained rows are byte-identical; no source semantics or labels changed."
+  }
+}

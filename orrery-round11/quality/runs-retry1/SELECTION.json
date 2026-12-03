@@ -1,0 +1,65 @@
+{
+  "selected": "A",
+  "own_dev_only": true,
+  "prior_regressions_unopened": true,
+  "kit_final_unopened": true,
+  "records": [
+    {
+      "name": "A",
+      "qa": {
+        "positive_cases": 14,
+        "grounded_correct": 9,
+        "absent_cases": 4,
+        "researched_abstentions": 4,
+        "direct_cases": 4,
+        "direct_correct": 4,
+        "answer_correct": 17
+      },
+      "code": {
+        "repairs": 10,
+        "functional": 1,
+        "controls": 4,
+        "preserved": 4,
+        "completed": 4
+      }
+    },
+    {
+      "name": "B",
+      "qa": {
+        "positive_cases": 14,
+        "grounded_correct": 0,
+        "absent_cases": 4,
+        "researched_abstentions": 4,
+        "direct_cases": 4,
+        "direct_correct": 0,
+        "answer_correct": 4
+      },
+      "code": {
+        "repairs": 10,
+        "functional": 1,
+        "controls": 4,
+        "preserved": 4,
+        "completed": 4
+      }
+    },
+    {
+      "name": "C",
+      "qa": {
+        "positive_cases": 14,
+        "grounded_correct": 8,
+        "absent_cases": 4,
+        "researched_abstentions": 4,
+        "direct_cases": 4,
+        "direct_correct": 4,
+        "answer_correct": 16
+      },
+      "code": {
+        "repairs": 10,
+        "functional": 0,
+        "controls": 4,
+        "preserved": 4,
+        "completed": 0
+      }
+    }
+  ]
+}

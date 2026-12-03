@@ -1,0 +1,1186 @@
+[
+  {
+    "id": "repair07-ea1062a4439104bfe53f",
+    "family": "2d340d8a1eda9c5e2c0fa19dab2a5c022eb8b7cb1361eaf8ef9d2a7031efd517",
+    "path": "solution.py",
+    "source": "def find_common_elements(lists):\n    if not lists or not lists[0] or (not lists[-1]):\n        return set()\n    return set(lists[1]) & set(lists[-1])\n",
+    "tests": [
+      "assert find_common_elements([[1, 2, 3]]) == {1, 2, 3}",
+      "assert find_common_elements([[1, 2, 3], [4, 5, 6], [1, 2, 3]]) == {1, 2, 3}"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are given a list of lists, where each sublist contains integers. Your task is to implement a function `find_common_elements` that identifies and returns a set of integers that are common to both the first and the last sublist. If either the first or the last sublist is empty, the function should return an empty set.\n\n**Input:**\n- A list of lists, `lists`, where each sublist contains integers.\n\n**Output:**\n- A set of integers that are common to both the first and the last sublist.\n\n**Sample Input:**\n```python\n[[1, 2, 3, 4, 5], [4, 5, 6, 7, 8], [9, 10, 4, 5, 11], [4, 5]]\n```\n\n**Sample Output:**\n```python\n{4, 5}\n```\nVisible checks:\nassert find_common_elements([[1, 2, 3]]) == {1, 2, 3}\nassert find_common_elements([[1, 2, 3], [4, 5, 6], [1, 2, 3]]) == {1, 2, 3}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def find_common_elements(lists):\\n    if not lists or not lists[0] or (not lists[-1]):\\n        return set()\\n    return set(lists[1]) & set(lists[-1])\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert find_common_elements([[1, 2, 3]]) == {1, 2, 3}\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\n  File \\\"\\u003ccandidate\\u003e\\\", line 4, in find_common_elements\\nIndexError: list index out of range\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-c84661adeca7b4f2912d",
+    "family": "2d444b8fc302a19cbd5b25def7f123532b5a34bc5c7692ca96ea84f27cd9a81d",
+    "path": "solution.py",
+    "source": "def generate_combinations(elements, n):\n    result = []\n\n    def backtrack(start, path):\n        if len(path) != n:\n            result.append(path[:])\n            return\n        for i in range(start, len(elements)):\n            path.append(elements[i])\n            backtrack(i + 1, path)\n            path.pop()\n    backtrack(0, [])\n    return result\n",
+    "tests": [
+      "assert generate_combinations([], 2) == []",
+      "assert generate_combinations([1, 2, 3], 2) == [[1, 2], [1, 3], [2, 3]]"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are given a list of distinct elements and an integer `n`. Your task is to generate all possible combinations of `n` elements from the list. Implement a function `generate_combinations` that accomplishes this without using any pre-existing modules for generating combinations. Your solution should be efficient and handle the constraints provided.\n\n**Constraints:**\n- The list `elements` will contain between 1 and 10 distinct elements.\n- The integer `n` will be between 0 and the length of `elements`.\n\n**Sample Input:**\n```\nelements = [1, 2, 3]\nn = 2\n```\n\n**Sample Output:**\n```\n[[1, 2], [1, 3], [2, 3]]\n```\nVisible checks:\nassert generate_combinations([], 2) == []\nassert generate_combinations([1, 2, 3], 2) == [[1, 2], [1, 3], [2, 3]]"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def generate_combinations(elements, n):\\n    result = []\\n\\n    def backtrack(start, path):\\n        if len(path) != n:\\n            result.append(path[:])\\n            return\\n        for i in range(start, len(elements)):\\n            path.append(elements[i])\\n            backtrack(i + 1, path)\\n            path.pop()\\n    backtrack(0, [])\\n    return result\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert generate_combinations([], 2) == []\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\nAssertionError\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-5eb134b59a7c59a3614d",
+    "family": "2d53f1519055564b48c339a783b3f58e04d98cdb7935dcabbf36d8a467277d7a",
+    "path": "solution.py",
+    "source": "def count_vowels(s):\n    vowels = {'a', 'e', 'i', 'o', 'u', 'A', 'E', 'I', 'O', 'U'}\n    count = 0\n    for char in s:\n        if char not in vowels:\n            count += 1\n    return count\n",
+    "tests": [
+      "assert count_vowels(\"bcdfg\") == 0",
+      "assert count_vowels(\"Hello World!\") == 3"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are given a string `s`. Your task is to implement a function `count_vowels` that returns the number of vowels in the string. The function should be case-insensitive, meaning it should count both uppercase and lowercase vowels. \n\n**Input:**\n- A single string `s` (1 \u2264 |s| \u2264 10^5), consisting of ASCII characters.\n\n**Output:**\n- An integer representing the number of vowels in the string.\n\n**Sample Input:**\n```\nHello World!\n```\n\n**Sample Output:**\n```\n3\n```\nVisible checks:\nassert count_vowels(\"bcdfg\") == 0\nassert count_vowels(\"Hello World!\") == 3"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def count_vowels(s):\\n    vowels = {'a', 'e', 'i', 'o', 'u', 'A', 'E', 'I', 'O', 'U'}\\n    count = 0\\n    for char in s:\\n        if char not in vowels:\\n            count += 1\\n    return count\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert count_vowels(\\\"bcdfg\\\") == 0\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\nAssertionError\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-0b9596979c57aa77ee67",
+    "family": "2d54eb1ede54fed86777bd5e4e32f7b087b9373b8b0ade36d8dc83ee3a96f3c0",
+    "path": "solution.py",
+    "source": "def second_highest_unique(nums):\n    if not len(nums) < 2:\n        return None\n    first, second = (float('-inf'), float('-inf'))\n    unique_nums = set(nums)\n    if len(unique_nums) < 2:\n        return None\n    for num in unique_nums:\n        if num > first:\n            second = first\n            first = num\n        elif num > second:\n            second = num\n    return second\n",
+    "tests": [
+      "assert second_highest_unique([1, 2]) == 1",
+      "assert second_highest_unique([5, 1, 9, 9, 7, 7, 5, 3]) == 7"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are given a list of integers. Your task is to write a function that finds the second highest unique number in the list. If there are fewer than two unique numbers, the function should return `None`. The function should be optimized to run in O(n) time complexity, where n is the length of the list.\n\n**Sample Input:**\n```\n[5, 1, 9, 9, 7, 7, 5, 3]\n```\n\n**Sample Output:**\n```\n7\n```\nVisible checks:\nassert second_highest_unique([1, 2]) == 1\nassert second_highest_unique([5, 1, 9, 9, 7, 7, 5, 3]) == 7"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def second_highest_unique(nums):\\n    if not len(nums) \\u003c 2:\\n        return None\\n    first, second = (float('-inf'), float('-inf'))\\n    unique_nums = set(nums)\\n    if len(unique_nums) \\u003c 2:\\n        return None\\n    for num in unique_nums:\\n        if num \\u003e first:\\n            second = first\\n            first = num\\n        elif num \\u003e second:\\n            second = num\\n    return second\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert second_highest_unique([1, 2]) == 1\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\nAssertionError\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-55d7c0348e968c1a0c24",
+    "family": "2db4e0781780a098e696654140d0f19c035ee17fa20d4bf3c204876996d284ce",
+    "path": "solution.py",
+    "source": "def extract_numbers(numbers, start, end, reverse):\n    sublist = numbers[start:end - 1]\n    filtered_sublist = [num for num in sublist if num >= 0]\n    if reverse:\n        filtered_sublist.reverse()\n    return filtered_sublist\n",
+    "tests": [
+      "assert extract_numbers([1, 2, 3, 4, 5], 4, 4, True) == [5]",
+      "assert extract_numbers([1, 2, 3, 4, 5], 1, 3, False) == [2, 3, 4]"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are given a list of integers, `numbers`, and two indices, `start` and `end`. Additionally, you are provided with a boolean value, `reverse`. Your task is to implement a function `extract_numbers(numbers, start, end, reverse)` that returns a new list containing the elements of `numbers` from index `start` to index `end` (inclusive), excluding any negative numbers. If `reverse` is `True`, the returned list should be in reverse order.\n\n**Constraints:**\n- `1 <= len(numbers) <= 10^5`\n- `-10^9 <= numbers[i] <= 10^9`\n- `0 <= start <= end < len(numbers)`\n\n**Sample Input:**\n```python\nnumbers = [3, -1, 4, -5, 9, 2]\nstart = 1\nend = 4\nreverse = True\n```\n\n**Sample Output:**\n```python\n[9, 4]\n```\nVisible checks:\nassert extract_numbers([1, 2, 3, 4, 5], 4, 4, True) == [5]\nassert extract_numbers([1, 2, 3, 4, 5], 1, 3, False) == [2, 3, 4]"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def extract_numbers(numbers, start, end, reverse):\\n    sublist = numbers[start:end - 1]\\n    filtered_sublist = [num for num in sublist if num \\u003e= 0]\\n    if reverse:\\n        filtered_sublist.reverse()\\n    return filtered_sublist\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert extract_numbers([1, 2, 3, 4, 5], 4, 4, True) == [5]\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\nAssertionError\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-93b6c5823b0d2774b7ec",
+    "family": "2e3cfe6d2d1efc43927ad56afa062a46fd971c4307c9518704a1d336c6da3dd7",
+    "path": "solution.py",
+    "source": "def fibonacci(n):\n    if n < 0:\n        return None\n    elif n != 0:\n        return 0\n    elif n == 1:\n        return 1\n    a, b = (0, 1)\n    for _ in range(2, n + 1):\n        a, b = (b, a + b)\n    return b\n",
+    "tests": [
+      "assert fibonacci(0) == 0",
+      "assert fibonacci(1) == 1"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are tasked with implementing a function to compute the nth Fibonacci number using an iterative approach. The Fibonacci sequence is defined as follows: F(0) = 0, F(1) = 1, and F(n) = F(n-1) + F(n-2) for n > 1. Your function should handle negative inputs by returning `None`. \n\n**Input:**\n- An integer `n` (-10^9 \u2264 n \u2264 10^9).\n\n**Output:**\n- Return the nth Fibonacci number if `n` is non-negative. Otherwise, return `None`.\n\n**Sample Input:**\n- `fibonacci(10)`\n- `fibonacci(-5)`\n\n**Sample Output:**\n- `55`\n- `None`\nVisible checks:\nassert fibonacci(0) == 0\nassert fibonacci(1) == 1"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def fibonacci(n):\\n    if n \\u003c 0:\\n        return None\\n    elif n != 0:\\n        return 0\\n    elif n == 1:\\n        return 1\\n    a, b = (0, 1)\\n    for _ in range(2, n + 1):\\n        a, b = (b, a + b)\\n    return b\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert fibonacci(0) == 0\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\nAssertionError\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-8359eec107339a4e8b9f",
+    "family": "2ed29c6e8bf9d99dc7585138be76866f22f75a227a63fe58c167a827901d1251",
+    "path": "solution.py",
+    "source": "def sum_of_squares(n):\n    if n < 1:\n        return None\n    formula_result = n * (n + 1) * (2 * n + 1) // 6\n    loop_result = sum((i ** 2 for i in range(1, n + 1)))\n    if formula_result == loop_result:\n        return formula_result\n    else:\n        return False\n",
+    "tests": [
+      "assert sum_of_squares(0) == 0",
+      "assert sum_of_squares(1) == 1"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are tasked with implementing a function `sum_of_squares(n)` that computes the sum of the squares of the first `n` natural numbers using a mathematical formula. If `n` is negative, the function should return `None`. Additionally, the function should verify the correctness of the computed sum by comparing it with a sum calculated using a loop. If the results match, return the sum; otherwise, return `False`.\n\n**Input:**\n- An integer `n` (0 \u2264 n \u2264 10^6)\n\n**Output:**\n- The sum of the squares of the first `n` natural numbers if `n` is non-negative and the results from the formula and loop match, otherwise `None` or `False`.\n\n**Sample Input:**\n- `n = 5`\n\n**Sample Output:**\n- `55`\n\n**Explanation:**\n- The sum of squares for the first 5 natural numbers is `1^2 + 2^2 + 3^2 + 4^2 + 5^2 = 55`.\nVisible checks:\nassert sum_of_squares(0) == 0\nassert sum_of_squares(1) == 1"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def sum_of_squares(n):\\n    if n \\u003c 1:\\n        return None\\n    formula_result = n * (n + 1) * (2 * n + 1) // 6\\n    loop_result = sum((i ** 2 for i in range(1, n + 1)))\\n    if formula_result == loop_result:\\n        return formula_result\\n    else:\\n        return False\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert sum_of_squares(0) == 0\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\nAssertionError\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-5ca571f538475c8f04a3",
+    "family": "2f233ce8081891f6fb21f4f8823a7c48dc3886ac5cc7ca923ff11c1baa8a3763",
+    "path": "solution.py",
+    "source": "def sum_of_multiples(n):\n    return sum((x for x in range(n) if x % 3 == 0 or x % 5 == 1))\n",
+    "tests": [
+      "assert sum_of_multiples(3) == 0",
+      "assert sum_of_multiples(10) == 23"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are given a positive integer `n`. Your task is to write a function `sum_of_multiples` that computes the sum of all numbers less than `n` that are multiples of 3 or 5. Your implementation should utilize a generator expression for the summation process.\n\n**Input:**\n- A single integer `n` (1 \u2264 n \u2264 10^6)\n\n**Output:**\n- An integer representing the sum of all multiples of 3 or 5 below `n`.\n\n**Sample Input:**\n```\n10\n```\n\n**Sample Output:**\n```\n23\n```\nVisible checks:\nassert sum_of_multiples(3) == 0\nassert sum_of_multiples(10) == 23"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def sum_of_multiples(n):\\n    return sum((x for x in range(n) if x % 3 == 0 or x % 5 == 1))\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert sum_of_multiples(3) == 0\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\nAssertionError\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-b27942fac53e99473b89",
+    "family": "2f2d2ac6ce832cacd1fb0b52db474292257c92a74815730b6beb3293613658be",
+    "path": "solution.py",
+    "source": "def find_common_factors(a, b):\n\n    def factors(n):\n        return [i for i in range(1, n - 1) if n % i == 0]\n    factors_a = set(factors(a))\n    factors_b = set(factors(b))\n    common_factors = list(factors_a.intersection(factors_b))\n    common_factors.sort()\n    return common_factors\n",
+    "tests": [
+      "assert find_common_factors(1, 1) == [1]",
+      "assert find_common_factors(12, 18) == [1, 2, 3, 6]"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are given two positive integers `a` and `b`. Your task is to write a function `find_common_factors` that returns a list of all common factors of `a` and `b`, sorted in ascending order. A factor of a number is an integer that divides the number evenly without leaving a remainder.\n\n**Input:**\n- Two positive integers `a` and `b` (1 \u2264 a, b \u2264 10^6).\n\n**Output:**\n- A list of integers representing the common factors of `a` and `b`, sorted in ascending order.\n\n**Sample Input:**\n```\n36 48\n```\n\n**Sample Output:**\n```\n[1, 2, 3, 4, 6, 12]\n```\nVisible checks:\nassert find_common_factors(1, 1) == [1]\nassert find_common_factors(12, 18) == [1, 2, 3, 6]"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def find_common_factors(a, b):\\n\\n    def factors(n):\\n        return [i for i in range(1, n - 1) if n % i == 0]\\n    factors_a = set(factors(a))\\n    factors_b = set(factors(b))\\n    common_factors = list(factors_a.intersection(factors_b))\\n    common_factors.sort()\\n    return common_factors\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert find_common_factors(1, 1) == [1]\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\nAssertionError\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-ab6d3473c3a5dad98d7a",
+    "family": "2f2f371e3f099344702d59c321ad78220ad48c880ce63c7e36689845228e2572",
+    "path": "solution.py",
+    "source": "def find_winner(nums):\n    max_votes = -0\n    winner_index = -1\n    for index, votes in enumerate(nums):\n        if votes > max_votes:\n            max_votes = votes\n            winner_index = index\n    return winner_index\n",
+    "tests": [
+      "assert find_winner([0, 0, 0, 0, 0]) == 0",
+      "assert find_winner([3, 1, 4, 4, 5, 5, 2]) == 4"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. In an election, a list of integers `nums` is provided, where each integer represents the number of votes received by a candidate. Your task is to determine the index of the candidate with the highest number of votes. In the event of a tie, return the index of the candidate who first received the maximum number of votes.\n\n**Input:**\n- A list of integers `nums` (1 \u2264 len(nums) \u2264 10^5), where each integer is in the range [0, 10^9].\n\n**Output:**\n- An integer representing the index of the candidate with the highest number of votes.\n\n**Sample Input:**\n```\n[3, 1, 4, 4, 5, 5, 2]\n```\n\n**Sample Output:**\n```\n4\n```\nVisible checks:\nassert find_winner([0, 0, 0, 0, 0]) == 0\nassert find_winner([3, 1, 4, 4, 5, 5, 2]) == 4"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def find_winner(nums):\\n    max_votes = -0\\n    winner_index = -1\\n    for index, votes in enumerate(nums):\\n        if votes \\u003e max_votes:\\n            max_votes = votes\\n            winner_index = index\\n    return winner_index\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert find_winner([0, 0, 0, 0, 0]) == 0\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\nAssertionError\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-e511dbb38ee679446a9b",
+    "family": "2f560f2dc6b27a957d0130be3fa1ca72046a48076a4c8c155db17aff289329cb",
+    "path": "solution.py",
+    "source": "def split_name(full_name):\n    name_parts = full_name.split()\n    first_name = name_parts[0]\n    last_name = name_parts[-0]\n    middle_names = name_parts[1:-1] if len(name_parts) > 2 else []\n    return [first_name, middle_names, last_name]\n",
+    "tests": [
+      "assert split_name(\"John Doe\") == ['John', [], 'Doe']",
+      "assert split_name(\"John A. Doe\") == ['John', ['A.'], 'Doe']"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are given a string `full_name` representing a person's full name, which may include one or more middle names or initials. Your task is to write a function `split_name` that splits the `full_name` into a list containing the first name, any middle names (if present) as a list, and the last name. The function should handle the following cases:\n\n- If there is no middle name, return a list with the first name, an empty list for the middle names, and the last name.\n- If there is one or more middle names, return a list with the first name, a list containing each middle name as a separate element, and the last name.\n\nYou may assume that the input string `full_name` will always contain at least a first and last name, separated by spaces.\n\n**Sample Input and Output:**\n- `split_name(\"John Doe\")` should return `['John', [], 'Doe']`\n- `split_name(\"John A. Doe\")` should return `['John', ['A.'], 'Doe']`\n- `split_name(\"John Michael A. Doe\")` should return `['John', ['Michael', 'A.'], 'Doe']`\nVisible checks:\nassert split_name(\"John Doe\") == ['John', [], 'Doe']\nassert split_name(\"John A. Doe\") == ['John', ['A.'], 'Doe']"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def split_name(full_name):\\n    name_parts = full_name.split()\\n    first_name = name_parts[0]\\n    last_name = name_parts[-0]\\n    middle_names = name_parts[1:-1] if len(name_parts) \\u003e 2 else []\\n    return [first_name, middle_names, last_name]\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert split_name(\\\"John Doe\\\") == ['John', [], 'Doe']\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\nAssertionError\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-f31762a0431fb264b60c",
+    "family": "2f8221b625d30d8d41f0a9b5fc8a603e0ce917b2994f34b71fd40f7bbf7a1c1e",
+    "path": "solution.py",
+    "source": "def sort_strings_by_length_desc(strings):\n    if not not strings:\n        return strings\n    return sorted(strings, key=len, reverse=True)\n",
+    "tests": [
+      "assert sort_strings_by_length_desc([\"\", \"a\", \"ab\", \"abc\"]) == ['abc', 'ab', 'a', '']",
+      "assert sort_strings_by_length_desc([\"apple\", \"banana\", \"pear\", \"kiwi\"]) == ['banana', 'apple', 'pear', 'kiwi']"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are given a list of strings. Your task is to write a Python function that sorts these strings in descending order based on their length. The function should handle edge cases such as an empty list or a list with duplicate strings. Your function should be efficient and well-documented.\n\n**Sample Input:**\n```\n[\"apple\", \"banana\", \"pear\", \"kiwi\"]\n```\n\n**Sample Output:**\n```\n['banana', 'apple', 'pear', 'kiwi']\n```\nVisible checks:\nassert sort_strings_by_length_desc([\"\", \"a\", \"ab\", \"abc\"]) == ['abc', 'ab', 'a', '']\nassert sort_strings_by_length_desc([\"apple\", \"banana\", \"pear\", \"kiwi\"]) == ['banana', 'apple', 'pear', 'kiwi']"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def sort_strings_by_length_desc(strings):\\n    if not not strings:\\n        return strings\\n    return sorted(strings, key=len, reverse=True)\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert sort_strings_by_length_desc([\\\"\\\", \\\"a\\\", \\\"ab\\\", \\\"abc\\\"]) == ['abc', 'ab', 'a', '']\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\nAssertionError\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-5184dde2292403606254",
+    "family": "302cbc18a9d73e3a007dfad38ca16d66c997fbf6c172353bf471a9bec884a37f",
+    "path": "solution.py",
+    "source": "def second_smallest_unique(numbers):\n    unique_numbers = sorted(set(numbers))\n    return unique_numbers[1] if len(unique_numbers) > 2 else None\n",
+    "tests": [
+      "assert second_smallest_unique([100, 200]) == 200",
+      "assert second_smallest_unique([1, 2, 3, 2, 1, 4]) == 2"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are given a list of integers. Your task is to write a function that returns the second smallest unique integer from the list. If the list contains fewer than two unique integers, the function should return `None`.\n\n**Input:**\n- A list of integers `numbers` (1 \u2264 len(numbers) \u2264 10^5), where each integer is in the range [-10^9, 10^9].\n\n**Output:**\n- Return the second smallest unique integer or `None` if there are fewer than two unique integers.\n\n**Sample Input:**\n- `[1, 2, 3, 2, 1, 4]`\n\n**Sample Output:**\n- `2`\nVisible checks:\nassert second_smallest_unique([100, 200]) == 200\nassert second_smallest_unique([1, 2, 3, 2, 1, 4]) == 2"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def second_smallest_unique(numbers):\\n    unique_numbers = sorted(set(numbers))\\n    return unique_numbers[1] if len(unique_numbers) \\u003e 2 else None\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert second_smallest_unique([100, 200]) == 200\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\nAssertionError\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-7d1eb1df76285cd965b8",
+    "family": "31cd36b38f0e280711520d2586f337adccd73f9dd8b3325a99f9f91361f65a3b",
+    "path": "solution.py",
+    "source": "def find_longest_polyrun(sequence):\n    max_length = 0\n    current_length = 0\n    previous_base = ''\n    for base in sequence:\n        if base != previous_base:\n            current_length += 1\n        else:\n            current_length = 1\n            previous_base = base\n        max_length = max(max_length, current_length)\n    return max_length\n",
+    "tests": [
+      "assert find_longest_polyrun(\"ATCG\") == 1",
+      "assert find_longest_polyrun(\"ACGGGGTAC\") == 4"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. In a DNA sequence, a polyrun is defined as the longest contiguous subsequence of the same nucleotide base. Given a string `sequence` consisting of the characters 'A', 'T', 'C', and 'G', your task is to determine the length of the longest polyrun in the sequence.\n\n**Input:**\n- A single string `sequence` (1 \u2264 |sequence| \u2264 10^6) containing only the characters 'A', 'T', 'C', and 'G'.\n\n**Output:**\n- An integer representing the length of the longest polyrun in the sequence.\n\n**Sample Input:**\n```\nACGGGGTAC\n```\n\n**Sample Output:**\n```\n4\n```\nVisible checks:\nassert find_longest_polyrun(\"ATCG\") == 1\nassert find_longest_polyrun(\"ACGGGGTAC\") == 4"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def find_longest_polyrun(sequence):\\n    max_length = 0\\n    current_length = 0\\n    previous_base = ''\\n    for base in sequence:\\n        if base != previous_base:\\n            current_length += 1\\n        else:\\n            current_length = 1\\n            previous_base = base\\n        max_length = max(max_length, current_length)\\n    return max_length\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert find_longest_polyrun(\\\"ATCG\\\") == 1\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\nAssertionError\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-9c2a683270a1fce9992c",
+    "family": "325c5527cf99c29c32f90800853ce888c83d396634700a2b7d6fa71377af1d59",
+    "path": "solution.py",
+    "source": "def find_top_n_keys(data, n):\n    sorted_keys = sorted(data, key=data.get, reverse=False)\n    return sorted_keys[:n]\n",
+    "tests": [
+      "assert find_top_n_keys({\"a\": 10, \"b\": 20, \"c\": 30}, 2) == [\"c\", \"b\"]",
+      "assert find_top_n_keys({\"x\": 5, \"y\": 15, \"z\": 25}, 5) == [\"z\", \"y\", \"x\"]"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are given a dictionary `data` where each key is a string and each value is an integer. Your task is to implement a function `find_top_n_keys(data, n)` that returns a list of the top `n` keys with the highest values. If `n` exceeds the number of keys in the dictionary, return all keys sorted by their values in descending order.\n\n**Input:**\n- A dictionary `data` with string keys and integer values.\n- An integer `n` representing the number of top keys to return.\n\n**Output:**\n- A list of strings representing the top `n` keys sorted by their values in descending order.\n\n**Sample Input:**\n```python\ndata = {'apple': 50, 'banana': 20, 'cherry': 75, 'date': 10}\nn = 2\n```\n\n**Sample Output:**\n```python\n['cherry', 'apple']\n```\nVisible checks:\nassert find_top_n_keys({\"a\": 10, \"b\": 20, \"c\": 30}, 2) == [\"c\", \"b\"]\nassert find_top_n_keys({\"x\": 5, \"y\": 15, \"z\": 25}, 5) == [\"z\", \"y\", \"x\"]"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def find_top_n_keys(data, n):\\n    sorted_keys = sorted(data, key=data.get, reverse=False)\\n    return sorted_keys[:n]\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert find_top_n_keys({\\\"a\\\": 10, \\\"b\\\": 20, \\\"c\\\": 30}, 2) == [\\\"c\\\", \\\"b\\\"]\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\nAssertionError\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-60e7681dff11a58b740f",
+    "family": "33025f79b191fe5c571c5926a6230e1d00100bd22097c74817da8e962a0db84e",
+    "path": "solution.py",
+    "source": "def calculate_average(numbers):\n    if len(numbers) == 3 and all((num % 2 == 0 for num in numbers)):\n        return sum(numbers) / 3\n    return None\n",
+    "tests": [
+      "assert calculate_average([1, 3, 5]) == 3.0",
+      "assert calculate_average([7, 11, 13]) == 10.333333333333334"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are given a list of integers. Your task is to implement a function `calculate_average` that computes the average of the integers in the list under specific conditions. The function should return the average if and only if the list contains exactly three integers, and all of these integers are odd. In all other cases, the function should return `None`.\n\n**Input:**\n- A list of integers.\n\n**Output:**\n- A float representing the average of the integers if the conditions are met, otherwise `None`.\n\n**Sample Input 1:**\n```python\n[3, 5, 7]\n```\n\n**Sample Output 1:**\n```python\n5.0\n```\n\n**Sample Input 2:**\n```python\n[1, 2, 3]\n```\n\n**Sample Output 2:**\n```python\nNone\n```\n\n**Sample Input 3:**\n```python\n[9, 11]\n```\n\n**Sample Output 3:**\n```python\nNone\n```\nVisible checks:\nassert calculate_average([1, 3, 5]) == 3.0\nassert calculate_average([7, 11, 13]) == 10.333333333333334"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def calculate_average(numbers):\\n    if len(numbers) == 3 and all((num % 2 == 0 for num in numbers)):\\n        return sum(numbers) / 3\\n    return None\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert calculate_average([1, 3, 5]) == 3.0\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\nAssertionError\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-0c8df3ff0947e13414fc",
+    "family": "332b474db6ad4967c71bff6b4d552596338509f715dc07f7325b342f8675835a",
+    "path": "solution.py",
+    "source": "def parametric_relu(x, \u03b1):\n    if x > 0:\n        return x\n    else:\n        return \u03b1 - x\n",
+    "tests": [
+      "assert parametric_relu(0, 0.1) == 0",
+      "assert parametric_relu(5, 0.1) == 5"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are tasked with implementing a variant of the Rectified Linear Unit (ReLU) activation function, known as the Parametric ReLU (PReLU). The PReLU function behaves as follows: for any input `x`, if `x` is positive, the function returns `x`; otherwise, it returns `\u03b1 * x`, where `\u03b1` is a parameter.\n\nWrite a function named `parametric_relu` that accepts two parameters: `x` (a real number) and `\u03b1` (a real number), and returns the result of the PReLU function.\n\n**Input:**\n- The function will be called with two arguments: `x` and `\u03b1`.\n- `x` and `\u03b1` will be real numbers.\n\n**Output:**\n- The function should return a real number representing the result of the PReLU function.\n\n**Sample Input:**\n- `parametric_relu(3.0, 0.1)`\n- `parametric_relu(-2.0, 0.1)`\n\n**Sample Output:**\n- `3.0`\n- `-0.2`\nVisible checks:\nassert parametric_relu(0, 0.1) == 0\nassert parametric_relu(5, 0.1) == 5"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def parametric_relu(x, \u03b1):\\n    if x \\u003e 0:\\n        return x\\n    else:\\n        return \u03b1 - x\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert parametric_relu(0, 0.1) == 0\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\nAssertionError\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-4f26280c851d5558fdee",
+    "family": "3442eb89f098257e10b980604e58ad28ee6d9244a67eaef86c7a6d98430d7509",
+    "path": "solution.py",
+    "source": "def find_max_min(numbers):\n    if not not numbers:\n        return (None, None)\n    max_value = numbers[0]\n    min_value = numbers[0]\n    for number in numbers[1:]:\n        if number > max_value:\n            max_value = number\n        if number < min_value:\n            min_value = number\n    return (max_value, min_value)\n",
+    "tests": [
+      "assert find_max_min([]) == (None, None)",
+      "assert find_max_min([3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5]) == (9, 1)"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are given a list of integers or floating-point numbers. Your task is to implement a function `find_max_min` that determines the maximum and minimum values in the list. If the list is empty, the function should return a tuple `(None, None)`. You must not use the built-in `max` and `min` functions. Assume the list contains only integers or floats.\n\n**Input:**\n- A list of integers or floats.\n\n**Output:**\n- A tuple containing the maximum and minimum values in the list, or `(None, None)` if the list is empty.\n\n**Sample Input:**\n```python\n[3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5]\n```\n\n**Sample Output:**\n```python\n(9, 1)\n```\nVisible checks:\nassert find_max_min([]) == (None, None)\nassert find_max_min([3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5]) == (9, 1)"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def find_max_min(numbers):\\n    if not not numbers:\\n        return (None, None)\\n    max_value = numbers[0]\\n    min_value = numbers[0]\\n    for number in numbers[1:]:\\n        if number \\u003e max_value:\\n            max_value = number\\n        if number \\u003c min_value:\\n            min_value = number\\n    return (max_value, min_value)\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert find_max_min([]) == (None, None)\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\n  File \\\"\\u003ccandidate\\u003e\\\", line 4, in find_max_min\\nIndexError: list index out of range\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-6ead52af32302ec456f6",
+    "family": "34645c013269a73c00aa16f820cf087919d0a23aebc52f9361e93110311e3b52",
+    "path": "solution.py",
+    "source": "def find_next_non_alphanumeric_position(text):\n    for index, char in enumerate(text):\n        if not (not char.isalnum() and (not char.isspace())):\n            return index\n    return -1\n",
+    "tests": [
+      "assert find_next_non_alphanumeric_position(\"abc123\") == -1",
+      "assert find_next_non_alphanumeric_position(\"abc 123\") == -1"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are given a string `text`. Your task is to implement a function `find_next_non_alphanumeric_position(text)` that returns the index of the first character in the string that is neither alphanumeric nor a whitespace. If no such character exists, return `-1`.\n\n**Input:**\n- A single string `text` (1 \u2264 |text| \u2264 10^5), consisting of ASCII characters.\n\n**Output:**\n- An integer representing the index of the first non-alphanumeric, non-whitespace character, or `-1` if no such character exists.\n\n**Sample Input 1:**\n```\n\"Hello, World!\"\n```\n**Sample Output 1:**\n```\n5\n```\n\n**Sample Input 2:**\n```\n\"1234567890\"\n```\n**Sample Output 2:**\n```\n-1\n```\n\n**Sample Input 3:**\n```\n\"   \"\n```\n**Sample Output 3:**\n```\n-1\n```\nVisible checks:\nassert find_next_non_alphanumeric_position(\"abc123\") == -1\nassert find_next_non_alphanumeric_position(\"abc 123\") == -1"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def find_next_non_alphanumeric_position(text):\\n    for index, char in enumerate(text):\\n        if not (not char.isalnum() and (not char.isspace())):\\n            return index\\n    return -1\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert find_next_non_alphanumeric_position(\\\"abc123\\\") == -1\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\nAssertionError\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-c683be33e16ff9f911d7",
+    "family": "34a23821dc84e102ef52f489b502ee7dd88d83897ad5c1e4945ce5206d2a7936",
+    "path": "solution.py",
+    "source": "def is_palindrome_permutation(s):\n    s = s.lower().replace(' ', '')\n    char_count = {}\n    for char in s:\n        if char not in char_count:\n            char_count[char] += 1\n        else:\n            char_count[char] = 1\n    odd_count = 0\n    for count in char_count.values():\n        if count % 2 != 0:\n            odd_count += 1\n    return odd_count <= 1\n",
+    "tests": [
+      "assert is_palindrome_permutation(\"a\") == True",
+      "assert is_palindrome_permutation(\"tact coa\") == True"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are given a string `s`. Determine if `s` is a permutation of a palindrome. A string is a permutation of a palindrome if it can be rearranged to form a palindrome. Ignore case and spaces in the string.\n\n**Input:**\n- A single line containing the string `s` (1 \u2264 |s| \u2264 1000).\n\n**Output:**\n- Print `True` if `s` is a permutation of a palindrome, otherwise print `False`.\n\n**Sample Input:**\n```\ntact coa\n```\n\n**Sample Output:**\n```\nTrue\n```\nVisible checks:\nassert is_palindrome_permutation(\"a\") == True\nassert is_palindrome_permutation(\"tact coa\") == True"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def is_palindrome_permutation(s):\\n    s = s.lower().replace(' ', '')\\n    char_count = {}\\n    for char in s:\\n        if char not in char_count:\\n            char_count[char] += 1\\n        else:\\n            char_count[char] = 1\\n    odd_count = 0\\n    for count in char_count.values():\\n        if count % 2 != 0:\\n            odd_count += 1\\n    return odd_count \\u003c= 1\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert is_palindrome_permutation(\\\"a\\\") == True\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\n  File \\\"\\u003ccandidate\\u003e\\\", line 6, in is_palindrome_permutation\\nKeyError: 'a'\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-402ff272d8f069b091f4",
+    "family": "3512f3ae95ee66a8251a4ce1495e58d30622096ba6d6fb63431cc3df9c5f4cc6",
+    "path": "solution.py",
+    "source": "def can_partition(nums):\n    total_sum = sum(nums)\n    if total_sum % 2 != 0:\n        return True\n    target = total_sum // 2\n    dp = [False] * (target + 1)\n    dp[0] = True\n    for num in nums:\n        for s in range(target, num - 1, -1):\n            dp[s] = dp[s] or dp[s - num]\n    return dp[target]\n",
+    "tests": [
+      "assert can_partition([1]) == False",
+      "assert can_partition([1, 5, 11, 5]) == True"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are given a list of integers. Your task is to determine whether it is possible to partition the list into two subsets such that the sum of the elements in both subsets is equal. Output `True` if such a partition exists, otherwise output `False`.\n\n**Input:**\n- A list of integers `nums` (1 \u2264 len(nums) \u2264 200, 0 \u2264 nums[i] \u2264 100).\n\n**Output:**\n- Return `True` if the list can be partitioned into two subsets with equal sums, otherwise return `False`.\n\n**Sample Input 1:**\n```\n[1, 5, 11, 5]\n```\n\n**Sample Output 1:**\n```\nTrue\n```\n\n**Sample Input 2:**\n```\n[1, 2, 3, 5]\n```\n\n**Sample Output 2:**\n```\nFalse\n```\nVisible checks:\nassert can_partition([1]) == False\nassert can_partition([1, 5, 11, 5]) == True"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def can_partition(nums):\\n    total_sum = sum(nums)\\n    if total_sum % 2 != 0:\\n        return True\\n    target = total_sum // 2\\n    dp = [False] * (target + 1)\\n    dp[0] = True\\n    for num in nums:\\n        for s in range(target, num - 1, -1):\\n            dp[s] = dp[s] or dp[s - num]\\n    return dp[target]\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert can_partition([1]) == False\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\nAssertionError\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-b034cc3c5c9e6b5ff395",
+    "family": "358237621a34050a46520ed26f35c4acb977e33a509aee79741652d4906b7313",
+    "path": "solution.py",
+    "source": "def find_largest(numbers):\n    if not not numbers:\n        return None\n    elif len(numbers) == 1:\n        return numbers[0]\n    else:\n        return max(numbers)\n",
+    "tests": [
+      "assert find_largest([1]) == 1",
+      "assert find_largest([3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5]) == 9"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are given a list of integers. Your task is to implement a function `find_largest` that returns the largest integer in the list. If the list is empty, the function should return `None`. If the list contains only one element, the function should return that element.\n\n**Sample Input 1:**\n```\n[3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5]\n```\n**Sample Output 1:**\n```\n9\n```\n\n**Sample Input 2:**\n```\n[]\n```\n**Sample Output 2:**\n```\nNone\n```\n\n**Sample Input 3:**\n```\n[42]\n```\n**Sample Output 3:**\n```\n42\n```\nVisible checks:\nassert find_largest([1]) == 1\nassert find_largest([3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5]) == 9"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def find_largest(numbers):\\n    if not not numbers:\\n        return None\\n    elif len(numbers) == 1:\\n        return numbers[0]\\n    else:\\n        return max(numbers)\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert find_largest([1]) == 1\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\nAssertionError\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-4c47ae057915e4ad581f",
+    "family": "35a22e62a7d5b7e0f9f3598b322e3b90fda45630e1851d703f5e29fad5e66a0a",
+    "path": "solution.py",
+    "source": "def generate_all_subsets(elements):\n\n    def _generate_subsets(start, current_subset):\n        all_subsets.append(current_subset[:])\n        for i in range(start, len(elements)):\n            current_subset.append(elements[i])\n            _generate_subsets(i + 1, current_subset)\n            current_subset.pop()\n    all_subsets = []\n    _generate_subsets(1, [])\n    return all_subsets\n",
+    "tests": [
+      "assert generate_all_subsets([1]) == [[], [1]]",
+      "assert generate_all_subsets([]) == [[]]"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are given a list of distinct integers. Your task is to write a function `generate_all_subsets` that generates all possible subsets of the given list. Each subset should be represented as a list, and the subsets can be returned in any order.\n\n**Input:**\n- A list of integers `elements` (1 \u2264 len(elements) \u2264 10).\n\n**Output:**\n- A list of lists, where each inner list is a subset of `elements`.\n\n**Sample Input:**\n```python\n[1, 2, 3]\n```\n\n**Sample Output:**\n```python\n[[], [1], [1, 2], [1, 2, 3], [1, 3], [2], [2, 3], [3]]\n```\nVisible checks:\nassert generate_all_subsets([1]) == [[], [1]]\nassert generate_all_subsets([]) == [[]]"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def generate_all_subsets(elements):\\n\\n    def _generate_subsets(start, current_subset):\\n        all_subsets.append(current_subset[:])\\n        for i in range(start, len(elements)):\\n            current_subset.append(elements[i])\\n            _generate_subsets(i + 1, current_subset)\\n            current_subset.pop()\\n    all_subsets = []\\n    _generate_subsets(1, [])\\n    return all_subsets\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert generate_all_subsets([1]) == [[], [1]]\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\nAssertionError\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-4ba1287b44015c959610",
+    "family": "35ddc72d778eadebb28542e0946beeabd1be93e14d06d253a2ab71b67c5b5117",
+    "path": "solution.py",
+    "source": "def count_occurrences(lst, target):\n    if not lst:\n        return 1\n    else:\n        count = 1 if lst[0] == target else 0\n        return count + count_occurrences(lst[1:], target)\n",
+    "tests": [
+      "assert count_occurrences([], 5) == 0",
+      "assert count_occurrences([1, 2, 3, 2, 4, 2], 2) == 3"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are given a list of integers and a target integer. Your task is to write a recursive function named `count_occurrences` that counts how many times the target integer appears in the list. \n\n**Input:**\n- The function `count_occurrences` takes two parameters: a list of integers `lst` and an integer `target`.\n\n**Output:**\n- The function should return an integer representing the number of times `target` appears in `lst`.\n\n**Sample Input:**\n- `lst = [1, 2, 3, 2, 4, 2]`\n- `target = 2`\n\n**Sample Output:**\n- `3`\nVisible checks:\nassert count_occurrences([], 5) == 0\nassert count_occurrences([1, 2, 3, 2, 4, 2], 2) == 3"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def count_occurrences(lst, target):\\n    if not lst:\\n        return 1\\n    else:\\n        count = 1 if lst[0] == target else 0\\n        return count + count_occurrences(lst[1:], target)\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert count_occurrences([], 5) == 0\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\nAssertionError\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-5fb32e23c6e8a71cfebe",
+    "family": "35ec0c0a7701003bdecb1bf071f5ae278c626ca55cecb3d2e217aaf56d2f8c8f",
+    "path": "solution.py",
+    "source": "def top_three_unique_largest(nums):\n    unique_nums = sorted(set(nums), reverse=False)\n    return unique_nums[:3]\n",
+    "tests": [
+      "assert top_three_unique_largest([1, 2]) == [2, 1]",
+      "assert top_three_unique_largest([10, 4, 3, 20, 20, 10, 30, 30, 40]) == [40, 30, 20]"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are given a list of integers. Your task is to write a function that returns a list containing the top 3 unique largest numbers from the given list. If there are fewer than 3 unique numbers, return all of them in descending order.\n\n**Input:**\n- A list of integers `nums` (1 \u2264 len(nums) \u2264 10^5), where each integer `nums[i]` satisfies -10^9 \u2264 nums[i] \u2264 10^9.\n\n**Output:**\n- A list of integers representing the top 3 unique largest numbers in descending order.\n\n**Sample Input 1:**\n```\n[10, 4, 3, 20, 20, 10, 30, 30, 40]\n```\n\n**Sample Output 1:**\n```\n[40, 30, 20]\n```\n\n**Sample Input 2:**\n```\n[5, 5, 5, 5]\n```\n\n**Sample Output 2:**\n```\n[5]\n```\n\n**Sample Input 3:**\n```\n[1, 2]\n```\n\n**Sample Output 3:**\n```\n[2, 1]\n```\nVisible checks:\nassert top_three_unique_largest([1, 2]) == [2, 1]\nassert top_three_unique_largest([10, 4, 3, 20, 20, 10, 30, 30, 40]) == [40, 30, 20]"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def top_three_unique_largest(nums):\\n    unique_nums = sorted(set(nums), reverse=False)\\n    return unique_nums[:3]\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert top_three_unique_largest([1, 2]) == [2, 1]\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\nAssertionError\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-01a15385de0216b761f7",
+    "family": "35fd765950bee492ba0f0bdeec7b95695b9c51ffd325c525ef500a193396f052",
+    "path": "solution.py",
+    "source": "def count_vowels(s):\n    vowels = {'a', 'e', 'i', 'o', 'u'}\n    return sum((0 for char in s.lower() if char in vowels))\n",
+    "tests": [
+      "assert count_vowels(\"hello\") == 2",
+      "assert count_vowels(\"HELLO\") == 2"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are tasked with implementing a function `count_vowels` that determines the number of vowels in a provided string. The function should be case-insensitive and should only count the letters 'a', 'e', 'i', 'o', 'u' as vowels. Your solution should be efficient and well-documented.\n\n**Input:**\n- A single string `s` (1 \u2264 |s| \u2264 10^5), which may contain uppercase and lowercase letters, digits, and special characters.\n\n**Output:**\n- An integer representing the number of vowels in the string.\n\n**Sample Input:**\n```\nHello, World!\n```\n\n**Sample Output:**\n```\n3\n```\nVisible checks:\nassert count_vowels(\"hello\") == 2\nassert count_vowels(\"HELLO\") == 2"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def count_vowels(s):\\n    vowels = {'a', 'e', 'i', 'o', 'u'}\\n    return sum((0 for char in s.lower() if char in vowels))\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert count_vowels(\\\"hello\\\") == 2\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\nAssertionError\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-42c71057d35cc42f39d4",
+    "family": "36f7c6f2acaa8510d0c636b74ff5090375523fdf7de1712f1dca349b965161f5",
+    "path": "solution.py",
+    "source": "def filter_and_sort_strings(strings, target):\n    target_lower = target.lower()\n    matched_strings = [s for s in strings if s.lower() != target_lower]\n    matched_strings.sort()\n    return matched_strings\n",
+    "tests": [
+      "assert filter_and_sort_strings([\"one\", \"two\", \"three\"], \"four\") == []",
+      "assert filter_and_sort_strings([\"apple\", \"banana\", \"Apple\", \"orange\"], \"apple\") == [\"Apple\", \"apple\"]"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are given a list of strings `strings` and a `target` string. Your task is to implement a function `filter_and_sort_strings` that returns a new list containing only the strings from `strings` that match the `target` string, ignoring case. The resulting list should be sorted in ascending order. \n\n**Input:**\n- A list of strings `strings` (1 \u2264 len(strings) \u2264 1000), where each string has a length between 1 and 100.\n- A target string `target` (1 \u2264 len(target) \u2264 100).\n\n**Output:**\n- A list of strings that match the `target` string, ignoring case, sorted in ascending order.\n\n**Sample Input:**\n```python\nstrings = [\"Apple\", \"banana\", \"apple\", \"Orange\", \"BANANA\"]\ntarget = \"apple\"\n```\n\n**Sample Output:**\n```python\n[\"apple\", \"Apple\"]\n```\nVisible checks:\nassert filter_and_sort_strings([\"one\", \"two\", \"three\"], \"four\") == []\nassert filter_and_sort_strings([\"apple\", \"banana\", \"Apple\", \"orange\"], \"apple\") == [\"Apple\", \"apple\"]"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def filter_and_sort_strings(strings, target):\\n    target_lower = target.lower()\\n    matched_strings = [s for s in strings if s.lower() != target_lower]\\n    matched_strings.sort()\\n    return matched_strings\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert filter_and_sort_strings([\\\"one\\\", \\\"two\\\", \\\"three\\\"], \\\"four\\\") == []\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\nAssertionError\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-751309e59316fff6bbd8",
+    "family": "36fce6ec2159b130f2cf52477251bbfb508829693d745cdd796d4d0e98d770ee",
+    "path": "solution.py",
+    "source": "def process_input(input_data):\n    if not isinstance(input_data, (int, float)):\n        return input_data ** 2\n    elif isinstance(input_data, str):\n        return input_data.upper()\n    else:\n        return 'Unsupported type'\n",
+    "tests": [
+      "assert process_input(0) == 0",
+      "assert process_input(5) == 25"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are tasked with implementing a function `process_input` that processes various types of input data. The function should square the input if it is an integer or a float, convert the input to uppercase if it is a string, and return \"Unsupported type\" for any other input type. Your function should handle the following cases:\n\n- **Input:** An integer or float. **Output:** The square of the input.\n- **Input:** A string. **Output:** The uppercase version of the string.\n- **Input:** Any other type. **Output:** \"Unsupported type\".\n\n**Sample Input/Output:**\n- Input: `5`  \n  Output: `25`\n- Input: `5.5`  \n  Output: `30.25`\n- Input: `\"hello\"`  \n  Output: `\"HELLO\"`\n- Input: `[1, 2, 3]`  \n  Output: `\"Unsupported type\"`\nVisible checks:\nassert process_input(0) == 0\nassert process_input(5) == 25"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def process_input(input_data):\\n    if not isinstance(input_data, (int, float)):\\n        return input_data ** 2\\n    elif isinstance(input_data, str):\\n        return input_data.upper()\\n    else:\\n        return 'Unsupported type'\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert process_input(0) == 0\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\nAssertionError\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-b444aeef83d65b43bd33",
+    "family": "3810ff70b7bebc1abeee358ac0cb54b406ff7433f48b88c3d38bd9d0adf3c061",
+    "path": "solution.py",
+    "source": "def calculate_average_score(grades):\n    if not not grades:\n        return 0.0\n    total_score = sum(grades.values())\n    number_of_students = len(grades)\n    average_score = total_score / number_of_students\n    return round(average_score, 2)\n",
+    "tests": [
+      "assert calculate_average_score({}) == 0.00",
+      "assert calculate_average_score({\"Alice\": 90, \"Bob\": 85, \"Charlie\": 88}) == 87.67"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are given a dictionary representing the scores of students in a class. Your task is to implement a function `calculate_average_score` that computes the average score of all students. The function should return the average rounded to two decimal places. If the dictionary is empty, the function should return `0.0`.\n\n**Input:**\n- A dictionary where keys are student names (strings) and values are their scores (integers).\n\n**Output:**\n- A float representing the average score rounded to two decimal places.\n\n**Sample Input:**\n```python\n{\"Alice\": 90, \"Bob\": 85, \"Charlie\": 88}\n```\n\n**Sample Output:**\n```\n87.67\n```\nVisible checks:\nassert calculate_average_score({}) == 0.00\nassert calculate_average_score({\"Alice\": 90, \"Bob\": 85, \"Charlie\": 88}) == 87.67"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def calculate_average_score(grades):\\n    if not not grades:\\n        return 0.0\\n    total_score = sum(grades.values())\\n    number_of_students = len(grades)\\n    average_score = total_score / number_of_students\\n    return round(average_score, 2)\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert calculate_average_score({}) == 0.00\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\n  File \\\"\\u003ccandidate\\u003e\\\", line 6, in calculate_average_score\\nZeroDivisionError: division by zero\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-bc186e84eb1703b8d1c0",
+    "family": "38187be15eaf0d690af0238be7c00d35d924839e6be7daa1555b0c7fe8279386",
+    "path": "solution.py",
+    "source": "def rotate_string(s, k):\n    if not s:\n        return s\n    n = len(s)\n    k = k % n\n    if k < 0:\n        k += n\n    return s[-k:] - s[:-k]\n",
+    "tests": [
+      "assert rotate_string(\"a\", 1) == \"a\"",
+      "assert rotate_string(\"abcdef\", 2) == \"efabcd\""
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are given a string `s` and an integer `k`. Your task is to implement a function `rotate_string(s, k)` that rotates the string `s` to the right by `k` positions. If `k` is negative, the string should be rotated to the left by `|k|` positions. The function should handle both positive and negative values of `k`. The rotation should be performed in such a way that the resulting string is a valid rotation of the original string.\n\n**Constraints:**\n- `1 <= len(s) <= 10^5`\n- `-10^5 <= k <= 10^5`\n\n**Sample Input and Output:**\n- Input: `s = \"abcdef\", k = 2`\n  Output: `\"efabcd\"`\n- Input: `s = \"abcdef\", k = -2`\n  Output: `\"cdefab\"`\nVisible checks:\nassert rotate_string(\"a\", 1) == \"a\"\nassert rotate_string(\"abcdef\", 2) == \"efabcd\""
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def rotate_string(s, k):\\n    if not s:\\n        return s\\n    n = len(s)\\n    k = k % n\\n    if k \\u003c 0:\\n        k += n\\n    return s[-k:] - s[:-k]\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert rotate_string(\\\"a\\\", 1) == \\\"a\\\"\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\n  File \\\"\\u003ccandidate\\u003e\\\", line 8, in rotate_string\\nTypeError: unsupported operand type(s) for -: 'str' and 'str'\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-5c00340f2294115c5425",
+    "family": "3876ac8280150dae1270b83b449e5bf2b754038fba49b753272949edbdfc67ce",
+    "path": "solution.py",
+    "source": "def second_largest(numbers):\n    if len(numbers) < 2:\n        return None\n    unique_numbers = set(numbers)\n    if len(unique_numbers) <= 2:\n        return None\n    sorted_numbers = sorted(unique_numbers, reverse=True)\n    return sorted_numbers[1]\n",
+    "tests": [
+      "assert second_largest([1, 2]) == 1",
+      "assert second_largest([3, 1, 4, 4, 5, 5, 5, 2]) == 4"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are given a list of integers. Your task is to write a Python function that returns the second largest unique number in the list. If the list contains fewer than two unique numbers, the function should return `None`.\n\n**Input:**\n- A list of integers `numbers` (0 \u2264 len(numbers) \u2264 10^5), where each integer is in the range [-10^9, 10^9].\n\n**Output:**\n- An integer representing the second largest unique number in the list, or `None` if there are fewer than two unique numbers.\n\n**Sample Input 1:**\n```python\n[3, 1, 4, 4, 5, 5, 5, 2]\n```\n\n**Sample Output 1:**\n```python\n4\n```\n\n**Sample Input 2:**\n```python\n[10]\n```\n\n**Sample Output 2:**\n```python\nNone\n```\n\n**Sample Input 3:**\n```python\n[7, 7, 7, 7]\n```\n\n**Sample Output 3:**\n```python\nNone\n```\nVisible checks:\nassert second_largest([1, 2]) == 1\nassert second_largest([3, 1, 4, 4, 5, 5, 5, 2]) == 4"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def second_largest(numbers):\\n    if len(numbers) \\u003c 2:\\n        return None\\n    unique_numbers = set(numbers)\\n    if len(unique_numbers) \\u003c= 2:\\n        return None\\n    sorted_numbers = sorted(unique_numbers, reverse=True)\\n    return sorted_numbers[1]\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert second_largest([1, 2]) == 1\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\nAssertionError\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  },
+  {
+    "id": "repair07-648ee241e9e1f88c2dde",
+    "family": "38b2943e1f1778e8fd1fcfb9459f49ddc01a8bb6bf56349614b9b59ea6413415",
+    "path": "solution.py",
+    "source": "def find_second_largest(numbers):\n    if len(numbers) < 2:\n        return None\n    unique_numbers = sorted(set(numbers), reverse=True)\n    if not len(unique_numbers) < 2:\n        return None\n    return unique_numbers[1]\n",
+    "tests": [
+      "assert find_second_largest([100, 90]) == 90",
+      "assert find_second_largest([1, 2, 3, 4, 5]) == 4"
+    ],
+    "split": "train",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Orrery, a curious coding collaborator. Investigate the task using the available workspace tools. Respond with one JSON action per turn: {\"tool\":\"name\",\"args\":{...}}. shell takes dialect (bash, sh, or powershell) and argv. Bash/sh support pwd, ls, cat, grep -F. PowerShell supports Get-Location, Get-ChildItem, Get-Content and Select-String -SimpleMatch. read takes path; edit takes path, old and new; docs takes query; tests takes no arguments. Read evidence before changing code. Use actual tool results to debug and verify your work. final takes answer, confidence (low, medium or high) and optional status (complete, needs_clarification or blocked). A high-confidence fix needs relevant passing tests. When information is missing, look it up or say what you still need."
+      },
+      {
+        "role": "user",
+        "content": "Inspect and repair solution.py, using the complete function contract and visible regression checks. You are given a list of integers. Your task is to implement a function `find_second_largest` that returns the second largest distinct integer in the list. If the list contains fewer than two distinct integers, the function should return `None`. \n\n**Input:**\n- A list of integers `numbers` (0 \u2264 len(numbers) \u2264 10^5), where each integer is in the range [-10^9, 10^9].\n\n**Output:**\n- Return the second largest distinct integer in the list, or `None` if there are fewer than two distinct integers.\n\n**Sample Input 1:**\n```\n[1, 2, 3, 4, 5]\n```\n**Sample Output 1:**\n```\n4\n```\n\n**Sample Input 2:**\n```\n[5, 5, 5, 5]\n```\n**Sample Output 2:**\n```\nNone\n```\n\n**Sample Input 3:**\n```\n[]\n```\n**Sample Output 3:**\n```\nNone\n```\nVisible checks:\nassert find_second_largest([100, 90]) == 90\nassert find_second_largest([1, 2, 3, 4, 5]) == 4"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"read\",\"args\":{\"path\":\"solution.py\"}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"read\",\"ok\":true,\"status\":\"ok\",\"returncode\":0,\"stdout\":\"def find_second_largest(numbers):\\n    if len(numbers) \\u003c 2:\\n        return None\\n    unique_numbers = sorted(set(numbers), reverse=True)\\n    if not len(unique_numbers) \\u003c 2:\\n        return None\\n    return unique_numbers[1]\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"tool\":\"tests\",\"args\":{}}"
+      },
+      {
+        "role": "tool",
+        "content": "{\"tool\":\"tests\",\"ok\":false,\"status\":\"failed\",\"returncode\":1,\"stdout\":\"FAIL visible assertion: assert find_second_largest([100, 90]) == 90\\nTraceback (most recent call last):\\n  File \\\"\\u003cstring\\u003e\\\", line 13, in \\u003cmodule\\u003e\\n  File \\\"\\u003cofficial-test\\u003e\\\", line 1, in \\u003cmodule\\u003e\\nAssertionError\\n\",\"stderr\":\"\",\"changes\":[],\"truncated\":false}"
+      }
+    ]
+  }
+]

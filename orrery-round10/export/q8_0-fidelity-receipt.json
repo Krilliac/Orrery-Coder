@@ -1,0 +1,90 @@
+{
+  "completed": true,
+  "device": "CPU",
+  "threads": 2,
+  "cases": 16,
+  "label": "q8_0",
+  "artifact": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round10\\export\\orrery-538m-r08-line-q8_0.gguf",
+  "artifact_sha256": "409aeefc7f7a50ccd7bca1c78755196b71a6591af4259ee3bb58c163d104eea9",
+  "artifact_bytes": 626455264,
+  "prefixes_sha256": "5281540ba40702cae68a227535a07265633726cddb06cb07cd8954eab0e0f32b",
+  "raw_vs_uncapped_torch": {
+    "top1_same": 15,
+    "max_abs_logit_error": 0.29291629791259766,
+    "rmse_logits": 0.07059992887531587,
+    "mean_KL_nats": 0.0006804869077190889,
+    "max_probability_error": 0.039365993979807334
+  },
+  "corrected_vs_native_torch": {
+    "top1_same": 15,
+    "max_abs_logit_error": 0.2794613838195801,
+    "rmse_logits": 0.06760623063333657,
+    "mean_KL_nats": 0.0006193074084819786,
+    "max_probability_error": 0.03223555720600246
+  },
+  "native_greedy_equals_gguf": false,
+  "new_tokens_per_case": 12,
+  "greedy_cases": 4,
+  "greedy": {
+    "0": [
+      429,
+      262,
+      262,
+      8089,
+      374,
+      126,
+      28239,
+      126,
+      26308,
+      71,
+      141,
+      2465
+    ],
+    "4": [
+      1560,
+      126,
+      1544,
+      126,
+      4363,
+      262,
+      262,
+      8089,
+      2714,
+      126,
+      15629,
+      540
+    ],
+    "12": [
+      127,
+      127,
+      127,
+      143,
+      10162,
+      262,
+      8089,
+      5151,
+      126,
+      323,
+      724,
+      1250
+    ],
+    "13": [
+      154,
+      65,
+      147,
+      805,
+      23332,
+      65,
+      1141,
+      65,
+      1679,
+      13982,
+      23332,
+      65
+    ]
+  },
+  "greedy_matching_tokens": 42,
+  "greedy_exact_cases": 3,
+  "elapsed_seconds": 5.907000000006519,
+  "interpretation": "Frozen same-model/prefix comparison; exact softcap operation is external. Format/reduction/affine-fold differences remain; no stock single-file exact-softcap claim."
+}

@@ -1,0 +1,12 @@
+{
+  "provenance": "Generated only from owner-approved installed stdlib or repeated pinned guest observation",
+  "facts": [
+    {
+      "id": "answer",
+      "question": "Probe: bisect.bisect_right([1, 2, 2, 4], 2) record_4e3a8a21a3eef9a2",
+      "value": 3,
+      "excerpt": "{\"attestation\":{\"doc_sha256\":\"f6442e29bb49796434187b8d84131b07b9eef45bd42438feb849edbc9c33d74c\",\"guest_runtime_sha256\":\"0d255975c513fe65132952cae3aabb1feea954a14924a76ff6c56a7bf6f42e42\",\"implementation\":\"cpython\",\"kind\":\"wasi_probe\",\"module\":\"bisect\",\"module_content_sha256\":\"085dad54dd1a00d68aaa5361031c0c4bff5efbd281d1a02ddc8f317c519e540b\",\"policy_sha256\":\"2641988c27f06c4ccb8326f75fbc439eaf02ec4a47364216fef88fc2c3f79870\",\"python\":\"3.12.10\",\"symbol\":\"bisect_right\"},\"evidence\":{\"engine\":\"pinned CPython3.12 WASI\",\"fuel_used\":[519060501,519059980],\"kind\":\"wasi_probe\",\"output_sha256\":\"4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce\",\"outputs_match\":true,\"program_sha256\":\"0feaef173e5b137c4fd1a4f2d5a95ca02d639ba5fb5f27a345d8900e9e3e5380\",\"repeat_count\":2,\"test_sha256\":\"9957295dcc9ca6af8b7a9b4d2bb164a0b5aaddd35aaf349ed8bf8d1831f46f7d\"}}",
+      "probe_id": "discovery-4e3a8a21a3eef9a21029"
+    }
+  ]
+}

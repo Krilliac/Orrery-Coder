@@ -1,0 +1,98 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "r10-train-python",
+  "sources": [
+    {
+      "id": "python-facts",
+      "path": "notes.json",
+      "kind": "fact_notes",
+      "trusted": true,
+      "revision": "round10-v1",
+      "tag": "WASI_verified_python_behavior",
+      "fact_ids": [
+        "python_0",
+        "python_1",
+        "python_2",
+        "python_3",
+        "python_4",
+        "python_5",
+        "python_6",
+        "python_7",
+        "python_8",
+        "python_9",
+        "python_10",
+        "python_11",
+        "python_12",
+        "python_13",
+        "python_14",
+        "python_15"
+      ]
+    }
+  ],
+  "probes": {
+    "python_0": {
+      "kind": "wasi_expression",
+      "expression": "len([0, 1])"
+    },
+    "python_1": {
+      "kind": "wasi_expression",
+      "expression": "len([0, 1, 2])"
+    },
+    "python_2": {
+      "kind": "wasi_expression",
+      "expression": "len([0, 1, 2, 3])"
+    },
+    "python_3": {
+      "kind": "wasi_expression",
+      "expression": "len([0, 1, 2, 3, 4])"
+    },
+    "python_4": {
+      "kind": "wasi_expression",
+      "expression": "len([0, 1, 2, 3, 4, 5])"
+    },
+    "python_5": {
+      "kind": "wasi_expression",
+      "expression": "len([0, 1, 2, 3, 4, 5, 6])"
+    },
+    "python_6": {
+      "kind": "wasi_expression",
+      "expression": "len([0, 1, 2, 3, 4, 5, 6, 7])"
+    },
+    "python_7": {
+      "kind": "wasi_expression",
+      "expression": "len([0, 1, 2, 3, 4, 5, 6, 7, 8])"
+    },
+    "python_8": {
+      "kind": "wasi_expression",
+      "expression": "sum([2, 4, 6])"
+    },
+    "python_9": {
+      "kind": "wasi_expression",
+      "expression": "sum([3, 5, 7])"
+    },
+    "python_10": {
+      "kind": "wasi_expression",
+      "expression": "sum([4, 6, 8])"
+    },
+    "python_11": {
+      "kind": "wasi_expression",
+      "expression": "sum([5, 7, 9])"
+    },
+    "python_12": {
+      "kind": "wasi_expression",
+      "expression": "sum([6, 8, 10])"
+    },
+    "python_13": {
+      "kind": "wasi_expression",
+      "expression": "sum([7, 9, 11])"
+    },
+    "python_14": {
+      "kind": "wasi_expression",
+      "expression": "sum([8, 10, 12])"
+    },
+    "python_15": {
+      "kind": "wasi_expression",
+      "expression": "sum([9, 11, 13])"
+    }
+  }
+}

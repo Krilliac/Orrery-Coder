@@ -19,3 +19,11 @@ The F16 GGUF loaded and generated four tokens in the pinned CPU runtime. Live So
 | Windows kit | 2,141,334,787 | `b7a3a8f70c178f03ccbfcdf0807231dee798b7f5d1fbec014375fc26f41e673d` |
 
 [Private GitHub release](https://github.com/Krilliac/Orrery-Coder/releases/tag/dense-1b-round11)
+
+## Repository layout
+
+The canonical model implementation is in [orrery](../../orrery/). The experiment directories at the repository root preserve the workspace layout used by rounds four through eleven. The [round-eleven training report](../../orrery-round11/RESULTS.md), [checkpoint selection](../../orrery-round11/FINAL-SELECTION.json) and [fresh evaluation](../../orrery-round11/final-evaluation/RESULT.json) document the selected artifact. Historical desktop and AG variants are preserved under the repository's existing `sources/*` branches.
+
+The [source manifest](source-manifest.json) records each staged file's path, byte length and SHA256. It also identifies withheld original provider inputs and changes to records containing private provider assertions. Source-specific licenses and attribution are in [notices](../../notices/) and the [round-eleven source notes](../../orrery-round11/release/SOURCES.md).
+
+Historical launch scripts retain the filesystem conventions used by their training runs. Scripts that need the previous canonical source under `compute-publication05/checkout` can use a detached worktree at commit `e0e3f1cd90f5178e36218ce8b9dbe71bc4e8364c`. The Windows kit has its own [launch instructions](../../orrery-round11/release/README.md).

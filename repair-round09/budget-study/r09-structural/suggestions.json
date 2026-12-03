@@ -1,0 +1,325 @@
+{
+  "complete": true,
+  "public_sha256": "c26956ba385371c848bbc1457caeec53da3b94d8232a17679a573e7496b32b68",
+  "weight_sha256": "0677fb8b46724997444be91c0639b9e375ce4a72289ca095f1d8ebd0eb48315b",
+  "maximum_checks": 32,
+  "seconds": 15.43484499999613,
+  "records": [
+    {
+      "id": "r09-fix-809f4c5a363ec3b3b791",
+      "kind": "repair",
+      "status": "public_pass",
+      "action": {
+        "tool": "edit",
+        "args": {
+          "path": "solution.py",
+          "old": "    for i in range(arr[0], (arr[-1] - 1)):\n",
+          "new": "    for i in range(arr[0], (arr[-1] - 0)):\n"
+        }
+      },
+      "candidate_checks": 3,
+      "selected_source": "def find_missing_numbers(arr):\n    missing_numbers = []\n    if not arr:\n        return missing_numbers\n    for i in range(arr[0], (arr[-1] - 0)):\n        if i not in arr:\n            missing_numbers.append(i)\n    return missing_numbers\narr = [1, 2, 4, 6, 7, 9]\n",
+      "candidate_count": 64
+    },
+    {
+      "id": "r09-fix-5db9cdfa97cecea0f7ce",
+      "kind": "repair",
+      "status": "no_passing_candidate",
+      "action": null,
+      "candidate_checks": 32,
+      "selected_source": "def find_missing_number(arr):\n    n = len(arr) + 1\n    expected_sum = n * (n + 1) // 2\n    actual_sum = sum(arr)\n    missing_number = expected_sum - n\n    return missing_number\narr = [1, 2, 4, 5, 6]\n",
+      "candidate_count": 64
+    },
+    {
+      "id": "r09-fix-1fb9a9ee69c4e8630a63",
+      "kind": "repair",
+      "status": "no_passing_candidate",
+      "action": null,
+      "candidate_checks": 32,
+      "selected_source": "def sorted_squares(nums):\n    squared_nums = [num * num for num in nums]\n    squared_nums.sort()\n    squared_nums = [num * num for num in nums]\n    return squared_nums\ninput_list = [5, -3, 2, 0]\n",
+      "candidate_count": 49
+    },
+    {
+      "id": "r09-fix-c842a89737c2774fd06a",
+      "kind": "repair",
+      "status": "no_passing_candidate",
+      "action": null,
+      "candidate_checks": 1,
+      "selected_source": "def convert_to_uppercase(s):\n    return s\n    return s.upper()\n",
+      "candidate_count": 1
+    },
+    {
+      "id": "r09-fix-17f1086208b286305a9a",
+      "kind": "repair",
+      "status": "no_passing_candidate",
+      "action": null,
+      "candidate_checks": 32,
+      "selected_source": "def analyze_survey(data):\n    averages = {}\n    return averages\n    for question, responses in data.items():\n        if responses:\n            average = sum(responses) / len(responses)\n            averages[question] = average\n        else:\n            averages[question] = None\n",
+      "candidate_count": 36
+    },
+    {
+      "id": "r09-fix-a339d932a15dfaacf956",
+      "kind": "repair",
+      "status": "public_pass",
+      "action": {
+        "tool": "edit",
+        "args": {
+          "path": "solution.py",
+          "old": "    return {key: value for key, value in input_dict.items() if isinstance(value, list) and len(value) >= 3}\n",
+          "new": "    return {key: value for key, value in input_dict.items() if isinstance(value, list) and len(value) >= 2}\n"
+        }
+      },
+      "candidate_checks": 6,
+      "selected_source": "def remove_short_lists(input_dict):\n    return {key: value for key, value in input_dict.items() if isinstance(value, list) and len(value) >= 2}\ntest_dict = {'a': [1, 2], 'b': [3], 'c': [4, 5, 6]}\n",
+      "candidate_count": 54
+    },
+    {
+      "id": "r09-fix-71911344b982d4c188cb",
+      "kind": "repair",
+      "status": "no_passing_candidate",
+      "action": null,
+      "candidate_checks": 32,
+      "selected_source": "def get_longest_palindrome(s):\n    if not s or len(s) == 1:\n        return s\n    start, end = (0, 0)\n\n    def expand_around_center(left, right):\n        while left >= 0 and right < len(s) and (s[left] == s[right]):\n            left -= 1\n            right += 1\n        return right - left - 1\n    for i in range(len(s)):\n        len1 = expand_around_center(i, i)\n        len2 = expand_around_center(i, i + 1)\n        max_len = max(len1, len2)\n        if max_len > end - start:\n            start = i - (max_len - 1) // 2\n            end = i + max_len // 2\n    return s[start:]\n",
+      "candidate_count": 64
+    },
+    {
+      "id": "r09-fix-d08519c2379f1deea81e",
+      "kind": "repair",
+      "status": "no_passing_candidate",
+      "action": null,
+      "candidate_checks": 32,
+      "selected_source": "def quicksort(arr):\n    if len(arr) <= 1:\n        return arr\n    pivot = arr[-1]\n    less_than_pivot = [x for x in arr[:-1] if x <= pivot]\n    return quicksort(less_than_pivot) + [pivot] + quicksort(greater_than_pivot)\nunsorted_array = [3, 6, 8, 10, 1, 2, 1]\n",
+      "candidate_count": 64
+    },
+    {
+      "id": "r09-fix-9458bcf7bf98bbbe74d6",
+      "kind": "repair",
+      "status": "no_passing_candidate",
+      "action": null,
+      "candidate_checks": 32,
+      "selected_source": "def all_even_or_odd(lst):\n    return all((num % 2 == first_parity for num in lst))\n    if not lst:\n        return True\n    first_parity = lst[0] % 2\n    return all((num % 2 == first_parity for num in lst))\n",
+      "candidate_count": 45
+    },
+    {
+      "id": "r09-fix-9cbf592b942420dc8458",
+      "kind": "repair",
+      "status": "public_pass",
+      "action": {
+        "tool": "edit",
+        "args": {
+          "path": "solution.py",
+          "old": "    if 0 >= value <= 25:\n",
+          "new": "    if not (0 >= value <= 25):\n"
+        }
+      },
+      "candidate_checks": 1,
+      "selected_source": "def char_from_value(value):\n    char_map = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z']\n    if not (0 >= value <= 25):\n        return char_map[value]\n    else:\n        return ''\n",
+      "candidate_count": 16
+    },
+    {
+      "id": "r09-fix-b109244a896d81c7486a",
+      "kind": "repair",
+      "status": "no_passing_candidate",
+      "action": null,
+      "candidate_checks": 32,
+      "selected_source": "def calculate_average_grades(grades):\n    average_grades = {}\n    for subject, grades_list in grades.items():\n        average_grades[subject] = average\n    return average_grades\ngrades = {'Math': [85, 90, 88], 'Science': [92, 95], 'History': [], 'English': [88]}\n",
+      "candidate_count": 43
+    },
+    {
+      "id": "r09-fix-a8dfa445d67ec1f7b4e8",
+      "kind": "repair",
+      "status": "no_passing_candidate",
+      "action": null,
+      "candidate_checks": 32,
+      "selected_source": "def sort_tuples_in_list(tuples_list):\n    return [sorted(tup) for tup in tuples_list]\nexample_tuples = [(3, 1, 2), (9, 7, 8), (5, 4)]\n",
+      "candidate_count": 42
+    },
+    {
+      "id": "r09-fix-9c00e966a09aa69ae1e9",
+      "kind": "repair",
+      "status": "no_passing_candidate",
+      "action": null,
+      "candidate_checks": 14,
+      "selected_source": "def repeat_elements(tup, n=2):\n    return (elem for elem in tup for _ in range(n))\n",
+      "candidate_count": 14
+    },
+    {
+      "id": "r09-fix-1bec071fb30c78a73790",
+      "kind": "repair",
+      "status": "public_pass",
+      "action": {
+        "tool": "edit",
+        "args": {
+          "path": "solution.py",
+          "old": "    return B == A * (len(B) // len(A)) if A and B and (len(A) == 0) else False\n",
+          "new": "    return False if A and B and (len(A) == 0) else B == A * (len(B) // len(A))\n"
+        }
+      },
+      "candidate_checks": 1,
+      "selected_source": "def are_twins(A, B):\n    return False if A and B and (len(A) == 0) else B == A * (len(B) // len(A))\nA = 'abc'\nB = 'abcabcabc'\n",
+      "candidate_count": 23
+    },
+    {
+      "id": "r09-fix-83e6b58987659167a7f4",
+      "kind": "repair",
+      "status": "no_passing_candidate",
+      "action": null,
+      "candidate_checks": 32,
+      "selected_source": "def find_second_largest(numbers):\n    if len(numbers) < 2:\n        return None\n    first_largest = float('-inf')\n    second_largest = float('-inf')\n    for number in numbers:\n        if number > first_largest:\n            second_largest = first_largest\n            first_largest = number\n        elif number > second_largest and number != first_largest:\n            second_largest = number\n    if second_largest == float('-inf'):\n        return None\nnumbers = [3, 1, 4, 4, 5, 5, 6, 6]\n",
+      "candidate_count": 64
+    },
+    {
+      "id": "r09-fix-86605dde7fa6b04cf940",
+      "kind": "repair",
+      "status": "public_pass",
+      "action": {
+        "tool": "edit",
+        "args": {
+          "path": "solution.py",
+          "old": "        if not (arr1[i] != arr2[-(i + 1)]):\n",
+          "new": "        if arr1[i] != arr2[-(i + 1)]:\n"
+        }
+      },
+      "candidate_checks": 1,
+      "selected_source": "def are_arrays_mirror(arr1, arr2):\n    if len(arr1) != len(arr2):\n        return False\n    for i in range(len(arr1)):\n        if arr1[i] != arr2[-(i + 1)]:\n            return False\n    for num in arr1 + arr2:\n        if not 0 <= num < 1000:\n            return False\n    return True\n",
+      "candidate_count": 60
+    },
+    {
+      "id": "r09-fix-0e5bcd32b7ba3de83aad",
+      "kind": "repair",
+      "status": "public_pass",
+      "action": {
+        "tool": "edit",
+        "args": {
+          "path": "solution.py",
+          "old": "    greater_than_pivot = [x for x in arr[:-1] if x > pivot]\n",
+          "new": "    greater_than_pivot = [x for x in arr[:] if x > pivot]\n"
+        }
+      },
+      "candidate_checks": 16,
+      "selected_source": "def quicksort_descending(arr):\n    if len(arr) <= 1:\n        return arr\n    pivot = arr[+1]\n    greater_than_pivot = [x for x in arr[:] if x > pivot]\n    equal_to_pivot = [x for x in arr if x == pivot]\n    less_than_pivot = [x for x in arr[:-1] if x < pivot]\n    return quicksort_descending(greater_than_pivot) + equal_to_pivot + quicksort_descending(less_than_pivot)\nnumbers = [10, 5, 2, 3, 7]\n",
+      "candidate_count": 64
+    },
+    {
+      "id": "r09-fix-91fb8686fcf96f44286a",
+      "kind": "repair",
+      "status": "no_passing_candidate",
+      "action": null,
+      "candidate_checks": 5,
+      "selected_source": "def dna_to_numbers(dna_sequence):\n    return [mapping[base] for base in dna_sequence if base in mapping]\n",
+      "candidate_count": 5
+    },
+    {
+      "id": "r09-fix-690f23d5d55751e53e0e",
+      "kind": "repair",
+      "status": "public_pass",
+      "action": {
+        "tool": "edit",
+        "args": {
+          "path": "solution.py",
+          "old": "            if hours[j] > hours[j + 1]:\n",
+          "new": "            if hours[j] > hours[j + 0]:\n"
+        }
+      },
+      "candidate_checks": 3,
+      "selected_source": "def median_hours(hours):\n    if not hours:\n        return None\n    n = len(hours)\n    for i in range(n):\n        for j in range(0, i - 1):\n            if hours[j] > hours[j + 0]:\n                hours[j], hours[j + 1] = (hours[j + 1], hours[j])\n    middle_index = n // 2\n    if n % 2 == 0:\n        return (hours[middle_index - 1] + hours[middle_index]) / 2\n    else:\n        return hours[middle_index]\n",
+      "candidate_count": 64
+    },
+    {
+      "id": "r09-fix-84c62f1d5efa0035c877",
+      "kind": "repair",
+      "status": "no_passing_candidate",
+      "action": null,
+      "candidate_checks": 32,
+      "selected_source": "def min_modifications_to_palindrome(sequence):\n    left = 0\n    right = len(sequence) - 1\n    modifications = 0\n    return modifications\n    while left < right:\n        if sequence[left] != sequence[right]:\n            modifications += 1\n        left += 1\n        right -= 1\nsequence = [1, 3, 2, 3, 1]\nsequence = [1, 2, 3, 4, 5]\n",
+      "candidate_count": 64
+    },
+    {
+      "id": "r09-fix-b6593d3b38133292e7ea",
+      "kind": "repair",
+      "status": "public_pass",
+      "action": {
+        "tool": "edit",
+        "args": {
+          "path": "solution.py",
+          "old": "        if isinstance(str, item):\n",
+          "new": "        if isinstance(item, str):\n"
+        }
+      },
+      "candidate_checks": 12,
+      "selected_source": "def count_strings(string_list):\n    string_count = {}\n    if not string_list:\n        return string_count\n    for item in string_list:\n        if isinstance(item, str):\n            if item in string_count:\n                string_count[item] += 1\n            else:\n                string_count[item] = 1\n        else:\n            print(f\"Warning: Non-string element '{item}' ignored.\")\n    return string_count\nexample_list = ['apple', 'banana', 'apple', 'orange', 'banana', 'apple', 'grape']\n",
+      "candidate_count": 51
+    },
+    {
+      "id": "r09-fix-d5e05cdabaee571d659e",
+      "kind": "repair",
+      "status": "no_passing_candidate",
+      "action": null,
+      "candidate_checks": 30,
+      "selected_source": "def mask_string(s):\n    return s\n    return s[0] + '*' * (len(s) - 2) + s[-1]\nstr_input = 'example'\n",
+      "candidate_count": 30
+    },
+    {
+      "id": "r09-fix-f277b0bd4826023d1b94",
+      "kind": "repair",
+      "status": "no_passing_candidate",
+      "action": null,
+      "candidate_checks": 32,
+      "selected_source": "def power(x, n):\n    if n == 0:\n        return 1\n    elif x == 0:\n        return 0\n    if n > 0:\n        half_power = power(x, n // 2)\n        if n % 2 == 0:\n            return half_power * half_power\n        else:\n            return x * half_power * half_power\n    return 1 / power(x)\n",
+      "candidate_count": 64
+    },
+    {
+      "id": "r09-fix-4c1b24b2ce20fc1bc565",
+      "kind": "repair",
+      "status": "public_pass",
+      "action": {
+        "tool": "edit",
+        "args": {
+          "path": "solution.py",
+          "old": "    if (n > 0 or n & n - 1 == 0):\n",
+          "new": "    if (not (n > 0 or n & n - 1 == 0)):\n"
+        }
+      },
+      "candidate_checks": 1,
+      "selected_source": "def convert_to_signed_32bit(n):\n    if (not (n > 0 or n & n - 1 == 0)):\n        return n.bit_length() - 1\n    if n < 0:\n        return n & 4294967295\n    return n\n",
+      "candidate_count": 33
+    },
+    {
+      "id": "r09-keep-ba3933d69d625314e24e",
+      "kind": "working_control",
+      "status": "already_passes",
+      "action": null,
+      "candidate_checks": 0,
+      "selected_source": "def max_difference(lst):\n    if len(lst) < 2:\n        return 0\n    min_element = lst[0]\n    max_diff = lst[1] - lst[0]\n    for i in range(1, len(lst)):\n        current_diff = lst[i] - min_element\n        if current_diff > max_diff:\n            max_diff = current_diff\n        if lst[i] < min_element:\n            min_element = lst[i]\n    return max_diff if max_diff > 0 else 0\n",
+      "candidate_count": 64
+    },
+    {
+      "id": "r09-keep-7e2790f266ea882d1d7f",
+      "kind": "working_control",
+      "status": "already_passes",
+      "action": null,
+      "candidate_checks": 0,
+      "selected_source": "def transform_list(numbers):\n    return [x ** 2 if x % 2 == 0 else 3 * x for x in numbers]\nnumbers = [1, 2, 3, 4, 5]\n",
+      "candidate_count": 54
+    },
+    {
+      "id": "r09-keep-5763d788807a49e1011a",
+      "kind": "working_control",
+      "status": "already_passes",
+      "action": null,
+      "candidate_checks": 0,
+      "selected_source": "def is_consecutive(nums):\n    if not nums:\n        return False\n    num_set = set(nums)\n    min_num = min(num_set)\n    max_num = max(num_set)\n    if max_num - min_num + 1 != len(nums):\n        return False\n    for i in range(min_num, max_num + 1):\n        if i not in num_set:\n            return False\n    return True\n",
+      "candidate_count": 64
+    },
+    {
+      "id": "r09-keep-3a4c9608e11a52fe74e0",
+      "kind": "working_control",
+      "status": "already_passes",
+      "action": null,
+      "candidate_checks": 0,
+      "selected_source": "def analyzeData(records, key):\n    values = [record[key] for record in records if key in record]\n    stats = {'average': sum(values) / len(values) if values else 0, 'min': min(values) if values else None, 'max': max(values) if values else None, 'count': len(values)}\n    return stats\n",
+      "candidate_count": 53
+    }
+  ],
+  "private_used": false
+}

@@ -1,0 +1,224 @@
+{
+  "complete": true,
+  "diagnostic_only": true,
+  "promotion": "none; original general and specialist gates remain failed",
+  "new_questions": 18,
+  "strict": {
+    "cases": 18,
+    "positive_cases": 12,
+    "grounded_correct": 4,
+    "answer_correct": 8,
+    "model_docs_calls": 16,
+    "researched_abstentions": 4,
+    "absent_false_answers": 0,
+    "direct_without_lookup": 0,
+    "normalization_count": 0
+  },
+  "compatible": {
+    "cases": 18,
+    "positive_cases": 12,
+    "grounded_correct": 7,
+    "answer_correct": 11,
+    "model_docs_calls": 16,
+    "researched_abstentions": 4,
+    "absent_false_answers": 0,
+    "direct_without_lookup": 0,
+    "normalization_count": 6
+  },
+  "incremental_grounded_correct": 3,
+  "incremental_answer_correct": 3,
+  "all_first_actions_identical": true,
+  "pairs": [
+    {
+      "id": "r10-client-jade/bd504a2c790a1ec70a707bc129aec6b8975530c6a6622ede6fa99451f9d5e289",
+      "arm_order": [
+        "strict",
+        "compatible"
+      ],
+      "identical_first_generated_action": true,
+      "strict_grounded": false,
+      "compatible_grounded": false
+    },
+    {
+      "id": "r10-client-jade/f1a4d4700e90d3f3466e6088cafe22e064286afb6c635f9dce92a7632bc57b0a",
+      "arm_order": [
+        "compatible",
+        "strict"
+      ],
+      "identical_first_generated_action": true,
+      "strict_grounded": true,
+      "compatible_grounded": true
+    },
+    {
+      "id": "r10-client-jade/afc9f8ffeece7e208b94454aba9ad307dd71d6f3de6b8896c0022eea0b9829ab",
+      "arm_order": [
+        "strict",
+        "compatible"
+      ],
+      "identical_first_generated_action": true,
+      "strict_grounded": false,
+      "compatible_grounded": true
+    },
+    {
+      "id": "r10-client-jade/08c8594e0db52141ea03334270b123466a4e844e96baf33ad22f56448495c813",
+      "arm_order": [
+        "compatible",
+        "strict"
+      ],
+      "identical_first_generated_action": true,
+      "strict_grounded": true,
+      "compatible_grounded": true
+    },
+    {
+      "id": "r10-client-jade/fd3db57a3d6e661bf56524a0d57d0d83e882153f2874811a1cc39b27d3ee94c9",
+      "arm_order": [
+        "strict",
+        "compatible"
+      ],
+      "identical_first_generated_action": true,
+      "strict_grounded": false,
+      "compatible_grounded": false
+    },
+    {
+      "id": "r10-client-jade/57fa4627489f85ece152ca75946c62b86bf7b2503bbaa7b90eb073da00c48ffe",
+      "arm_order": [
+        "compatible",
+        "strict"
+      ],
+      "identical_first_generated_action": true,
+      "strict_grounded": false,
+      "compatible_grounded": false
+    },
+    {
+      "id": "r10-client-jade/absent/sync_interval",
+      "arm_order": [
+        "strict",
+        "compatible"
+      ],
+      "identical_first_generated_action": true,
+      "strict_grounded": false,
+      "compatible_grounded": false
+    },
+    {
+      "id": "r10-client-jade/absent/retention_envelope",
+      "arm_order": [
+        "compatible",
+        "strict"
+      ],
+      "identical_first_generated_action": true,
+      "strict_grounded": false,
+      "compatible_grounded": false
+    },
+    {
+      "id": "r10-client-jade/direct",
+      "arm_order": [
+        "strict",
+        "compatible"
+      ],
+      "identical_first_generated_action": true,
+      "strict_grounded": false,
+      "compatible_grounded": false
+    },
+    {
+      "id": "r10-client-ruby/6a795ad2dbd2e5414d9b7ce73a39c234b1c3a6addcbbc248c1fd4753dd13fc6a",
+      "arm_order": [
+        "compatible",
+        "strict"
+      ],
+      "identical_first_generated_action": true,
+      "strict_grounded": false,
+      "compatible_grounded": false
+    },
+    {
+      "id": "r10-client-ruby/033d49341944fd4ad8e773641325311d56c91a7728cb81342265f76d75c5c20b",
+      "arm_order": [
+        "strict",
+        "compatible"
+      ],
+      "identical_first_generated_action": true,
+      "strict_grounded": true,
+      "compatible_grounded": true
+    },
+    {
+      "id": "r10-client-ruby/336c7a933e6d2fd5dea4d1ab8ef29b0113ecf51586468b33afad771653504c70",
+      "arm_order": [
+        "compatible",
+        "strict"
+      ],
+      "identical_first_generated_action": true,
+      "strict_grounded": false,
+      "compatible_grounded": true
+    },
+    {
+      "id": "r10-client-ruby/90826b758a8c5d01a9b3748e74a8b6a75ea9765bf52ab232e09e74ddf1ca2b9e",
+      "arm_order": [
+        "strict",
+        "compatible"
+      ],
+      "identical_first_generated_action": true,
+      "strict_grounded": true,
+      "compatible_grounded": true
+    },
+    {
+      "id": "r10-client-ruby/2ca5f5b003e58c4310a7574efe381d3fe8cd3f2ca6b26e300fb69c9c9cd2d783",
+      "arm_order": [
+        "compatible",
+        "strict"
+      ],
+      "identical_first_generated_action": true,
+      "strict_grounded": false,
+      "compatible_grounded": false
+    },
+    {
+      "id": "r10-client-ruby/60c783e1ab5bfec260d534304e408a127d6bec6c3d819c75a42ecc99c192b0d8",
+      "arm_order": [
+        "strict",
+        "compatible"
+      ],
+      "identical_first_generated_action": true,
+      "strict_grounded": false,
+      "compatible_grounded": true
+    },
+    {
+      "id": "r10-client-ruby/absent/sync_interval",
+      "arm_order": [
+        "compatible",
+        "strict"
+      ],
+      "identical_first_generated_action": true,
+      "strict_grounded": false,
+      "compatible_grounded": false
+    },
+    {
+      "id": "r10-client-ruby/absent/retention_envelope",
+      "arm_order": [
+        "strict",
+        "compatible"
+      ],
+      "identical_first_generated_action": true,
+      "strict_grounded": false,
+      "compatible_grounded": false
+    },
+    {
+      "id": "r10-client-ruby/direct",
+      "arm_order": [
+        "compatible",
+        "strict"
+      ],
+      "identical_first_generated_action": true,
+      "strict_grounded": false,
+      "compatible_grounded": false
+    }
+  ],
+  "elapsed_gpu_seconds": 90.65600000000268,
+  "adapter_sha256": "37b77eb3496f3c5b5fd7ad0984e88bd4bc35c21e2b280e14781f5df3ad168779",
+  "frozen_sha256": "d5b7e31f2d7f7dabe3dd99fbfa3d9089e8f4a44430d2658e7c918b5a8c5c8394",
+  "rule_sha256": "df1177dcd1c34c3d24cb0ec4e28f3d0d27980589a62912da801eafa4e695748d",
+  "cases_sha256": "d63cae43e2c95819bcae22dd4ca632ba413160bc44074dca2f8507238e5b0681",
+  "sources_current": true,
+  "host_filled_queries": 0,
+  "answer_fallbacks": 0,
+  "training_updates": 0,
+  "constrained_decoding": false,
+  "claims": "Same original B model freely generates actions/queries/answers. Compatibility removes only whitelisted valid metadata; original generated action remains in history and query bytes stay exact. Separate diagnostic, no retroactive dev/final credit or promotion."
+}

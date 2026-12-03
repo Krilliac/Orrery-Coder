@@ -1,0 +1,101 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "r11-train-10",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "round11-v1",
+      "tag": "synthetic_benign_settings",
+      "facts": [
+        {
+          "id": "cursor_flag",
+          "question": "What is the configured cursor flag?",
+          "pointer": [
+            "cursor_flag"
+          ]
+        },
+        {
+          "id": "vector_flag",
+          "question": "What is the configured vector flag?",
+          "pointer": [
+            "vector_flag"
+          ]
+        },
+        {
+          "id": "fragment_marker",
+          "question": "What is the configured fragment marker?",
+          "pointer": [
+            "fragment_marker"
+          ]
+        },
+        {
+          "id": "record_width",
+          "question": "What is the configured record width?",
+          "pointer": [
+            "record_width"
+          ]
+        },
+        {
+          "id": "cursor_token",
+          "question": "What is the configured cursor token?",
+          "pointer": [
+            "cursor_token"
+          ]
+        },
+        {
+          "id": "render_depth",
+          "question": "What is the configured render depth?",
+          "pointer": [
+            "render_depth"
+          ]
+        },
+        {
+          "id": "display_ceiling",
+          "question": "What is the configured display ceiling?",
+          "pointer": [
+            "display_ceiling"
+          ]
+        },
+        {
+          "id": "display_floor",
+          "question": "What is the configured display floor?",
+          "pointer": [
+            "display_floor"
+          ]
+        },
+        {
+          "id": "lattice_limit",
+          "question": "What is the configured lattice limit?",
+          "pointer": [
+            "lattice_limit"
+          ]
+        },
+        {
+          "id": "batch_quota",
+          "question": "What is the configured batch quota?",
+          "pointer": [
+            "batch_quota"
+          ]
+        },
+        {
+          "id": "buffer_size",
+          "question": "What is the configured buffer size?",
+          "pointer": [
+            "buffer_size"
+          ]
+        },
+        {
+          "id": "channel_symbol",
+          "question": "What is the configured channel symbol?",
+          "pointer": [
+            "channel_symbol"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

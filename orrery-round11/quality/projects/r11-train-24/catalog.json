@@ -1,0 +1,101 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "r11-train-24",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "round11-v1",
+      "tag": "synthetic_benign_settings",
+      "facts": [
+        {
+          "id": "panel_count",
+          "question": "What is the configured panel count?",
+          "pointer": [
+            "panel_count"
+          ]
+        },
+        {
+          "id": "page_count",
+          "question": "What is the configured page count?",
+          "pointer": [
+            "page_count"
+          ]
+        },
+        {
+          "id": "cluster_depth",
+          "question": "What is the configured cluster depth?",
+          "pointer": [
+            "cluster_depth"
+          ]
+        },
+        {
+          "id": "record_span",
+          "question": "What is the configured record span?",
+          "pointer": [
+            "record_span"
+          ]
+        },
+        {
+          "id": "matrix_stride",
+          "question": "What is the configured matrix stride?",
+          "pointer": [
+            "matrix_stride"
+          ]
+        },
+        {
+          "id": "payload_scale",
+          "question": "What is the configured payload scale?",
+          "pointer": [
+            "payload_scale"
+          ]
+        },
+        {
+          "id": "payload_stride",
+          "question": "What is the configured payload stride?",
+          "pointer": [
+            "payload_stride"
+          ]
+        },
+        {
+          "id": "payload_offset",
+          "question": "What is the configured payload offset?",
+          "pointer": [
+            "payload_offset"
+          ]
+        },
+        {
+          "id": "numeric_limit",
+          "question": "What is the configured numeric limit?",
+          "pointer": [
+            "numeric_limit"
+          ]
+        },
+        {
+          "id": "fragment_mode",
+          "question": "What is the configured fragment mode?",
+          "pointer": [
+            "fragment_mode"
+          ]
+        },
+        {
+          "id": "display_offset",
+          "question": "What is the configured display offset?",
+          "pointer": [
+            "display_offset"
+          ]
+        },
+        {
+          "id": "signal_flag",
+          "question": "What is the configured signal flag?",
+          "pointer": [
+            "signal_flag"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

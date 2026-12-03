@@ -1,0 +1,1380 @@
+{
+  "purpose": "supplementary test only, never checkpoint selection",
+  "generator_sha256": "db98102fa7aa5d4b6703373f936fb186cb92ef947812225221121e9da02ccfa7",
+  "proposal_k": 12,
+  "reference_insertion": false,
+  "groups": [
+    {
+      "id": "r08-29589873de5bca9ff303",
+      "family": "e8ce736f889c73bed4d93a79dc3d45972fe2091a802aad820edf08a3305c6f5a",
+      "source_identity": "7f7d34fed2bb1a833705e19203cd058c",
+      "request": "Repair the bug in solution.py. You are given an array `nums` of `n` distinct integers in the range `[0, n]`. Your task is to find the missing number in the array. The solution should be efficient, operating in O(n) time complexity and using O(1) additional space.\n\n**Sample Input:**\n```\n[3, 0, 1]\n```\n\n**Sample Output:**\n```\n2\n```\n\n**Sample Input:**\n```\n[9, 6, 4, 2, 3, 5, 7, 0, 1]\n```\n\n**Sample Output:**\n```\n8\n```\nVisible assertions:\nassert find_missing_number([3, 0, 1]) == 2\nassert find_missing_number([9, 6, 4, 2, 3, 5, 7, 0, 1]) == 8",
+      "path": "solution.py",
+      "source": "def find_missing_number(nums):\n    missing = len(nums)\n    for i, num in enumerate(nums):\n        missing ^= i\n    return missing\n",
+      "tests": [
+        "assert find_missing_number([3, 0, 1]) == 2",
+        "assert find_missing_number([9, 6, 4, 2, 3, 5, 7, 0, 1]) == 8"
+      ],
+      "candidates": [
+        {
+          "source": "def find_missing_number(nums):\n    missing = len(nums)\n    for i, num in enumerate(nums):\n        missing ^= i\n    return i\n",
+          "source_sha256": "b094c9da6f84ffff0fdc03b8849c9ad90daa285da36b146542ca4426c0f151b3"
+        },
+        {
+          "source": "def find_missing_number(nums):\n    missing = len(nums)\n    for i, num in enumerate(nums):\n        missing ^= nums\n    return missing\n",
+          "source_sha256": "1cd83599e9cbfc90b8b15847618f25e7919d7680dc8c645eddcb975caffb840e"
+        },
+        {
+          "source": "def find_missing_number(nums):\n    missing = len(nums)\n    for i, num in enumerate(nums):\n        missing ^= num\n    return missing\n",
+          "source_sha256": "406ca3243f65f6da29e2517b99bf1dfac8aa2cdc79a4347f8340ba91ad9ef87d"
+        },
+        {
+          "source": "def find_missing_number(nums):\n    missing = len(nums)\n    for i, num in enumerate(num):\n        missing ^= i\n    return missing\n",
+          "source_sha256": "6c917e9376a6982c9375c99a07ad277fd67c5e37c9e7a2a4052d6fff0ae1c4d2"
+        },
+        {
+          "source": "def find_missing_number(nums):\n    missing = len(nums)\n    for i, num in enumerate(nums):\n        missing ^= missing\n    return missing\n",
+          "source_sha256": "c6edf81cc8c7628a76bc496ade36c0a1e54ad76b5a4b32d497ef95f838a225be"
+        },
+        {
+          "source": "def find_missing_number(nums):\n    missing = len(nums)\n    for i, num in enumerate(nums):\n        missing ^= i\n    return num\n",
+          "source_sha256": "e061b013f7da7e5d35731931794c69991bdb94fc2009ee568c8580f6a3ba230d"
+        },
+        {
+          "source": "def find_missing_number(nums):\n    missing = len(nums)\n    for i, num in enumerate(nums):\n        missing ^= i\n    return missing\n",
+          "source_sha256": "f6674fa6e6b830134a31fc51212c5b4f3d34ab110a47842a981158809ab2009d"
+        },
+        {
+          "source": "def find_missing_number(nums):\n    missing = len(i)\n    for i, num in enumerate(nums):\n        missing ^= i\n    return missing\n",
+          "source_sha256": "c325170e529908526cfddc98d1968571296342f34c190db4e94f8ac7b74934f4"
+        },
+        {
+          "source": "def find_missing_number(nums):\n    missing = len(missing)\n    for i, num in enumerate(nums):\n        missing ^= i\n    return missing\n",
+          "source_sha256": "6496255d7ff134bfa1ee6e319b626aa59b920447872d22b79ffe5439f278d506"
+        },
+        {
+          "source": "def find_missing_number(nums):\n    missing = len(nums)\n    for i, num in enumerate(i):\n        missing ^= i\n    return missing\n",
+          "source_sha256": "5d33cdf1d207b98498e41cc2da599eeec12fc29b8df407ebab1e193dcbb0fa71"
+        },
+        {
+          "source": "def find_missing_number(nums):\n    missing = len(nums)\n    for i, num in enumerate(missing):\n        missing ^= i\n    return missing\n",
+          "source_sha256": "fb35706ca0ede7e8a9e67437b609fd3c2b455527fadd322bc0931be13c1ba0cc"
+        },
+        {
+          "source": "def find_missing_number(nums):\n    missing = len(num)\n    for i, num in enumerate(nums):\n        missing ^= i\n    return missing\n",
+          "source_sha256": "84056b9666263dc3a4852d04df6aa7302b2d9d57a7bc91769c52f7cd084e244e"
+        }
+      ]
+    },
+    {
+      "id": "r08-ee5d12df1eac51740bce",
+      "family": "f2dc69dbf74191e46723e80bd79bc75f27df0ed4fa6a1d0ad500955c31e5683f",
+      "source_identity": "3a755f943f4202a07a91dae54ba1152c",
+      "request": "Repair the bug in solution.py. You are given a list of strings, where each string represents a sentence. Your task is to write a function `clean_sentences` that processes this list and returns a new list of strings. Each string in the new list should have all punctuation removed and all words converted to lowercase.\n\n**Input:**\n- A list of strings, where each string is a sentence.\n\n**Output:**\n- A list of strings, where each string is a sentence with all punctuation removed and all words converted to lowercase.\n\n**Sample Input:**\n```python\n[\"Hello, World!\", \"This is a Test.\", \"Python's great; isn't it?\"]\n```\n\n**Sample Output:**\n```python\n['hello world', 'this is a test', \"pythons great isnt it\"]\n```\nVisible assertions:\nassert clean_sentences([\"Hello, World!\"]) == [\"hello world\"]\nassert clean_sentences([\"This is a Test.\"]) == [\"this is a test\"]",
+      "path": "solution.py",
+      "source": "import string\n\ndef clean_sentences(sentences):\n    translator = str.maketrans('', string.punctuation)\n    return [sentence.translate(translator).lower() for sentence in sentences]\n",
+      "tests": [
+        "assert clean_sentences([\"Hello, World!\"]) == [\"hello world\"]",
+        "assert clean_sentences([\"This is a Test.\"]) == [\"this is a test\"]"
+      ],
+      "candidates": [
+        {
+          "source": "import string\n\ndef clean_sentences(sentences):\n    translator = str.maketrans('', string.punctuation)\n    return [sentence.translate(translator).lower() for sentence in sentence]\n",
+          "source_sha256": "40aa4f8319ae483166b93db40fdee3798aaef3e7e299b0a2f97bf5a92e72b073"
+        },
+        {
+          "source": "import string\n\ndef clean_sentences(sentences):\n    translator = str.maketrans('', string.punctuation)\n    return [translator.translate(translator).lower() for sentence in sentences]\n",
+          "source_sha256": "480ec243683a2798ac77574348ec6e0e9322358c783b5b204f05822089beb358"
+        },
+        {
+          "source": "import string\n\ndef clean_sentences(sentences):\n    translator = str.maketrans('', string.punctuation)\n    return [sentence.translate(translator).lower() for sentence in translator]\n",
+          "source_sha256": "f8b72e6af997e43768ab1839f68855483d9931ee1985905ca0f4edbe312be43d"
+        },
+        {
+          "source": "import string\n\ndef clean_sentences(sentences):\n    translator = str.maketrans('', string.punctuation)\n    return [sentence.translate(sentences).lower() for sentence in sentences]\n",
+          "source_sha256": "0fd8e9811c7aa49bac947d5590143fda34c00dbd8b4dcfb0a4e6d61d26410649"
+        },
+        {
+          "source": "import string\n\ndef clean_sentences(sentences):\n    translator = str.maketrans('', string.punctuation)\n    return [sentence.translate(translator).lower() for sentence in sentences]\n",
+          "source_sha256": "2a2942de8ff9c730a187035a346eef6ef4f9dd9a039785b85b65f401e777fad0"
+        },
+        {
+          "source": "import string\n\ndef clean_sentences(sentences):\n    translator = str.maketrans('', string.punctuation)\n    return [sentences.translate(translator).lower() for sentence in sentences]\n",
+          "source_sha256": "25da3d4a332fc4ee0faff191175169a39e23ee2fd94c80f9b2af89edcc614fa6"
+        },
+        {
+          "source": "import string\n\ndef clean_sentences(sentences):\n    translator = str.maketrans(string.punctuation)\n    return [sentence.translate(translator).lower() for sentence in sentences]\n",
+          "source_sha256": "d65b780c2ebce8247af8c3f2b4a0f96cc5d9b329c2d0a421d362911e7d0dd615"
+        },
+        {
+          "source": "import string\n\ndef clean_sentences(sentences):\n    translator = str.maketrans('')\n    return [sentence.translate(translator).lower() for sentence in sentences]\n",
+          "source_sha256": "d8c9f879e646c98f52d4249da3100b3ce845afb4c219612f2e5f12ab4e41ff7a"
+        },
+        {
+          "source": "import string\n\ndef clean_sentences(sentences):\n    translator = str.maketrans('', string.punctuation)\n    return [sentence.translate(sentence).lower() for sentence in sentences]\n",
+          "source_sha256": "40bfa0a85db4e471d5196d075027387fbe94743d93f56264224c7ac4a9f11dbb"
+        },
+        {
+          "source": "import string\n\ndef clean_sentences(sentences):\n    translator = str.maketrans(string.punctuation, '')\n    return [sentence.translate(translator).lower() for sentence in sentences]\n",
+          "source_sha256": "862743cb6d0de2ab4607be8116e956fd0188d45e59b3865574bca4a748868222"
+        }
+      ]
+    },
+    {
+      "id": "r08-b0b818b991e138ef698b",
+      "family": "94425d759cebeb169019cc3b9b796000f4641194f2ba46e3eaeebec4ff00d0b8",
+      "source_identity": "5295d3884a9650a5a242371606831a31",
+      "request": "Repair the bug in solution.py. You are given a dictionary `input_dict` with string keys and unique integer values. Your task is to create a function `transform_dictionary` that constructs and returns a new dictionary. In this new dictionary, each key should be the string representation of the original value, and each value should be the corresponding original key.\n\n**Function Signature:**\n```python\ndef transform_dictionary(input_dict: dict) -> dict:\n```\n\n**Constraints:**\n- The input dictionary will have at least one key-value pair.\n- All values in the input dictionary are unique.\n\n**Sample Input:**\n```python\n{\"apple\": 1, \"banana\": 2, \"cherry\": 3}\n```\n\n**Sample Output:**\n```python\n{'1': 'apple', '2': 'banana', '3': 'cherry'}\n```\nVisible assertions:\nassert transform_dictionary({\"apple\": 1, \"banana\": 2, \"cherry\": 3}) == {'1': 'apple', '2': 'banana', '3': 'cherry'}\nassert transform_dictionary({\"dog\": 10, \"cat\": 20, \"bird\": 30}) == {'10': 'dog', '20': 'cat', '30': 'bird'}",
+      "path": "solution.py",
+      "source": "def transform_dictionary(input_dict):\n    return {str(value): key for key, value in key.items()}\n",
+      "tests": [
+        "assert transform_dictionary({\"apple\": 1, \"banana\": 2, \"cherry\": 3}) == {'1': 'apple', '2': 'banana', '3': 'cherry'}",
+        "assert transform_dictionary({\"dog\": 10, \"cat\": 20, \"bird\": 30}) == {'10': 'dog', '20': 'cat', '30': 'bird'}"
+      ],
+      "candidates": [
+        {
+          "source": "def transform_dictionary(input_dict):\n    return {str(key): key for key, value in key.items()}\n",
+          "source_sha256": "4b62be129dff118b4c0149caf0f68db3370c751d450f0990c261d16c6d284ac0"
+        },
+        {
+          "source": "def transform_dictionary(input_dict):\n    return {str(value): value for key, value in key.items()}\n",
+          "source_sha256": "b989a3fbd1942f0602edf16ff0cf40995ef44b5c4c8b90476d72b6f057990c72"
+        },
+        {
+          "source": "def transform_dictionary(input_dict):\n    return {str(value): key for key, value in input_dict.items()}\n",
+          "source_sha256": "145033d621cc2a7d6771593f2fd7805c6431f75564db6b15880e36d3f0e01b3e"
+        },
+        {
+          "source": "def transform_dictionary(input_dict):\n    return {str(value): input_dict for key, value in key.items()}\n",
+          "source_sha256": "ab9df3ca323d36e85ae253bffdec2fdebc11afe7403490e428b3be777db009c6"
+        },
+        {
+          "source": "def transform_dictionary(input_dict):\n    return {str(input_dict): key for key, value in key.items()}\n",
+          "source_sha256": "183598fac0130f5698dd734b250dde685ebd7404f29acf1fa892bb1369a5be20"
+        },
+        {
+          "source": "def transform_dictionary(input_dict):\n    return {str(value): key for key, value in key.items()}\n",
+          "source_sha256": "c0518988dc7e16d1a9d2010b0f366f49c8fdab8defcae2c81fbfa27694c902fe"
+        },
+        {
+          "source": "def transform_dictionary(input_dict):\n    return {str(value): key for key, value in value.items()}\n",
+          "source_sha256": "19fc397f23c1b207bffc8d706e5f4f9403d993d41b593b875010fb472b565e3d"
+        }
+      ]
+    },
+    {
+      "id": "r08-3240c1ca8eb093f40dc2",
+      "family": "cb6605e77b5c880144ed15245f83c89a530a69b96677b7ab86b42eb0b73a8110",
+      "source_identity": "45f5428461de8c463087bea31cded066",
+      "request": "Repair the bug in solution.py. You are given a list of integers. Your task is to implement a function `calculate_median` that computes the median of the list. The median is defined as the middle element of a sorted list of numbers. If the list has an even number of elements, the median is the average of the two middle numbers. If the list is empty, the function should return `None`.\n\n**Input:**\n- A list of integers `numbers` (0 \u2264 len(numbers) \u2264 10^5), where each integer is in the range [-10^9, 10^9].\n\n**Output:**\n- Return the median of the list as a float. If the list is empty, return `None`.\n\n**Sample Input 1:**\n```python\n[3, 1, 2]\n```\n\n**Sample Output 1:**\n```python\n2\n```\n\n**Sample Input 2:**\n```python\n[4, 1, 3, 2]\n```\n\n**Sample Output 2:**\n```python\n2.5\n```\n\n**Sample Input 3:**\n```python\n[]\n```\n\n**Sample Output 3:**\n```python\nNone\n```\nVisible assertions:\nassert calculate_median([1, 3, 3, 6, 7, 8, 9]) == 6\nassert calculate_median([1, 2, 3, 4, 5, 6, 8, 9]) == 4.5",
+      "path": "solution.py",
+      "source": "def calculate_median(numbers):\n    if not numbers:\n        return None\n    numbers_sorted = sorted(numbers)\n    n = len(numbers_sorted)\n    mid = n // 2\n    if (n // 2) == 0:\n        return (numbers_sorted[mid - 1] + numbers_sorted[mid]) / 2.0\n    else:\n        return numbers_sorted[mid]\n",
+      "tests": [
+        "assert calculate_median([1, 3, 3, 6, 7, 8, 9]) == 6",
+        "assert calculate_median([1, 2, 3, 4, 5, 6, 8, 9]) == 4.5"
+      ],
+      "candidates": [
+        {
+          "source": "def calculate_median(numbers):\n    if not numbers:\n        return None\n    numbers_sorted = sorted(numbers)\n    n = len(numbers_sorted)\n    mid = n // 2\n    if (n // 2) == 0:\n        return (numbers_sorted[n - 1] + numbers_sorted[mid]) / 2.0\n    else:\n        return numbers_sorted[mid]\n",
+          "source_sha256": "c788fb05df5a76a8e9ef43bef90dcdad3375dba725c8d25f28651354053f871f"
+        },
+        {
+          "source": "def calculate_median(numbers):\n    if not numbers:\n        return None\n    numbers_sorted = sorted(numbers)\n    n = len(numbers_sorted)\n    mid = n // 2\n    if (n // 2) == 0:\n        return (numbers_sorted[mid - 1] + numbers_sorted[mid]) / 2.0\n    else:\n        return mid[mid]\n",
+          "source_sha256": "4ec5b79c34e057e6bcbe703aba443ccbf24d14cc2243e783ebe9a9059f962ce1"
+        },
+        {
+          "source": "def calculate_median(numbers):\n    if not numbers:\n        return None\n    numbers_sorted = sorted(numbers)\n    n = len(numbers_sorted)\n    mid = n // 2\n    if (n // 2) == 0:\n        return (numbers[mid - 1] + numbers_sorted[mid]) / 2.0\n    else:\n        return numbers_sorted[mid]\n",
+          "source_sha256": "d3167407a3e30c10daad6ca9b3a06848bb944c99724903f6c087302534b82b8c"
+        },
+        {
+          "source": "def calculate_median(numbers):\n    if not mid:\n        return None\n    numbers_sorted = sorted(numbers)\n    n = len(numbers_sorted)\n    mid = n // 2\n    if (n // 2) == 0:\n        return (numbers_sorted[mid - 1] + numbers_sorted[mid]) / 2.0\n    else:\n        return numbers_sorted[mid]\n",
+          "source_sha256": "61f55758422016c36b8b727f652554ec745ede1029241e6117a4f23a68d7cb1f"
+        },
+        {
+          "source": "def calculate_median(numbers):\n    if not numbers:\n        return None\n    numbers_sorted = sorted(numbers)\n    n = len(numbers_sorted)\n    mid = n // 2\n    if (n // 2) == 0:\n        return (numbers_sorted[mid - 2] + numbers_sorted[mid]) / 2.0\n    else:\n        return numbers_sorted[mid]\n",
+          "source_sha256": "5b6058e0e8484d16aee478d3afefe7076e60459cf2fb84eebb0a2cc2e2884588"
+        },
+        {
+          "source": "def calculate_median(numbers):\n    if not numbers:\n        return None\n    numbers_sorted = sorted(numbers)\n    n = len(numbers_sorted)\n    mid = n // 2\n    if (n // -1) == 0:\n        return (numbers_sorted[mid - 1] + numbers_sorted[mid]) / 2.0\n    else:\n        return numbers_sorted[mid]\n",
+          "source_sha256": "8400c91df24953b69262a13798866db3ac90d6b5d187c070473319523ba9b289"
+        },
+        {
+          "source": "def calculate_median(numbers):\n    if not numbers:\n        return None\n    numbers_sorted = sorted(numbers)\n    n = len(n)\n    mid = n // 2\n    if (n // 2) == 0:\n        return (numbers_sorted[mid - 1] + numbers_sorted[mid]) / 2.0\n    else:\n        return numbers_sorted[mid]\n",
+          "source_sha256": "462055185656ecee886daa9cc7ac7f1a7522396a1a58a831aabc3ae0140a4c1a"
+        },
+        {
+          "source": "def calculate_median(numbers):\n    if not numbers:\n        return None\n    numbers_sorted = sorted(numbers)\n    n = len(numbers_sorted)\n    mid = n // 2\n    if (n // 2) == 0:\n        return (numbers_sorted[mid - 1] + mid[mid]) / 2.0\n    else:\n        return numbers_sorted[mid]\n",
+          "source_sha256": "e5435854949703f00091632fb0a3da15590ad96fe64b56c078e10ccebfcde851"
+        },
+        {
+          "source": "def calculate_median(numbers):\n    if not numbers:\n        return None\n    numbers_sorted = sorted(numbers)\n    n = len(numbers_sorted)\n    mid = n // 2\n    if (n // 2) == 0:\n        return (numbers_sorted[mid - 0] + numbers_sorted[mid]) / 2.0\n    else:\n        return numbers_sorted[mid]\n",
+          "source_sha256": "2800d77dafc46b0a1b70d47e9091fd14d1f27ded2eee5537fa4fd6e136849834"
+        },
+        {
+          "source": "def calculate_median(numbers):\n    if not numbers:\n        return None\n    numbers_sorted = sorted(numbers)\n    n = len(numbers_sorted)\n    mid = n // 2\n    if (n // 2) == 0:\n        return (numbers_sorted[mid - -1] + numbers_sorted[mid]) / 2.0\n    else:\n        return numbers_sorted[mid]\n",
+          "source_sha256": "bb896d6c092d91d08b789739f142e60dda0de8aed5ff42a8af242e7215337650"
+        },
+        {
+          "source": "def calculate_median(numbers):\n    if not numbers:\n        return None\n    numbers_sorted = sorted(numbers)\n    n = len(numbers_sorted)\n    mid = n // 2\n    if (n // 2) == 0:\n        return (numbers_sorted[numbers - 1] + numbers_sorted[mid]) / 2.0\n    else:\n        return numbers_sorted[mid]\n",
+          "source_sha256": "5915274dca63d5f095860c1d45dfa116c74af73e2d852cc9cca29996dda2123e"
+        },
+        {
+          "source": "def calculate_median(numbers):\n    if not numbers:\n        return None\n    numbers_sorted = sorted(numbers)\n    n = len(numbers_sorted)\n    mid = n // 2\n    if (n // 2) == 0:\n        return (numbers_sorted[mid - 1] + numbers_sorted[mid]) / 2.0\n    else:\n        return numbers_sorted[mid]\n",
+          "source_sha256": "8de4c0de94879b4b7ff79014a8927423d3eede0408076afd5aca2c0be86ebcbb"
+        }
+      ]
+    },
+    {
+      "id": "r08-8d0ac7c57a3260c85561",
+      "family": "93db9dbc9585b42e0957321b53a3be03a303b0efe60465c62714fd51073ee588",
+      "source_identity": "badc8809701cbd265904d20e9c601765",
+      "request": "Repair the bug in solution.py. You are given two lists of integers, `list1` and `list2`. Your task is to implement a function `find_common_elements` that returns a list of integers representing the common elements between the two input lists. The returned list should not contain any duplicate elements and must be sorted in ascending order.\n\n**Input:**\n- Two lists of integers, `list1` and `list2`.\n\n**Output:**\n- A list of integers containing the common elements, sorted in ascending order and without duplicates.\n\n**Sample Input:**\n- `list1 = [1, 2, 2, 3, 4]`\n- `list2 = [2, 3, 5, 6]`\n\n**Sample Output:**\n- `[2, 3]`\nVisible assertions:\nassert find_common_elements([1, 2, 3], [2, 3, 4]) == [2, 3]\nassert find_common_elements([5, 6, 7], [8, 9, 10]) == []",
+      "path": "solution.py",
+      "source": "def find_common_elements(list1, list2):\n    common_elements_set = set(list1).intersection(set(list2))\n    common_elements_list = sorted(common_elements_set)\n    return list1\n",
+      "tests": [
+        "assert find_common_elements([1, 2, 3], [2, 3, 4]) == [2, 3]",
+        "assert find_common_elements([5, 6, 7], [8, 9, 10]) == []"
+      ],
+      "candidates": [
+        {
+          "source": "def find_common_elements(list1, list2):\n    common_elements_set = set(list1).intersection(set(list2))\n    common_elements_list = sorted(common_elements_list)\n    return list1\n",
+          "source_sha256": "d2b073f8ab453b8269e49477070c2087c6e1cec4ad2bc544cf513fb8cd33543b"
+        },
+        {
+          "source": "def find_common_elements(list1, list2):\n    common_elements_set = set(list1).intersection(set(list2))\n    common_elements_list = sorted(common_elements_set)\n    return list1\n",
+          "source_sha256": "38fedc26c18fbbe6192cbf5972b3f0c8ab23f9deb3ca38b6bb58e1f73e247cb4"
+        },
+        {
+          "source": "def find_common_elements(list1, list2):\n    common_elements_set = set(list1).intersection(set(list2))\n    common_elements_list = sorted(common_elements_set)\n    return common_elements_list\n",
+          "source_sha256": "6eb27bef5f1effa40f976881005aaef9e7cff073fc11c1317d6125c1435a1874"
+        },
+        {
+          "source": "def find_common_elements(list1, list2):\n    common_elements_set = set(list1).intersection(set(common_elements_set))\n    common_elements_list = sorted(common_elements_set)\n    return list1\n",
+          "source_sha256": "4c62ac28d38a3e0b7041bf6b899a8282eb977cccd89dc5880c6c7c596a1d0135"
+        },
+        {
+          "source": "def find_common_elements(list1, list2):\n    common_elements_set = set(list2).intersection(set(list2))\n    common_elements_list = sorted(common_elements_set)\n    return list1\n",
+          "source_sha256": "f4f67a997fe3c2f012351faca8b32228e2e092dba8322220e07426ee873a68a0"
+        },
+        {
+          "source": "def find_common_elements(list1, list2):\n    common_elements_set = set(common_elements_set).intersection(set(list2))\n    common_elements_list = sorted(common_elements_set)\n    return list1\n",
+          "source_sha256": "fc8f6763d78a22c1614a834b614a49ed3044626abeb1cc2c59e5c0b55d99c589"
+        },
+        {
+          "source": "def find_common_elements(list1, list2):\n    common_elements_set = set(list1).intersection(set(list2))\n    common_elements_list = sorted(list1)\n    return list1\n",
+          "source_sha256": "c033271c8f87e8d8fec394ec798b24243fa11b6d6190eba42d39dce4f01e8a69"
+        },
+        {
+          "source": "def find_common_elements(list1, list2):\n    common_elements_set = set(common_elements_list).intersection(set(list2))\n    common_elements_list = sorted(common_elements_set)\n    return list1\n",
+          "source_sha256": "9cbfdd1016510d29c41163616223fda7dfef9fbdcd44b1f58eb575cfea1040cc"
+        },
+        {
+          "source": "def find_common_elements(list1, list2):\n    common_elements_set = set(list1).intersection(set(list2))\n    common_elements_list = sorted(list2)\n    return list1\n",
+          "source_sha256": "a900347567924f426b603a25a18eab02c27e432b1c9936f8507f91bc19dfe11d"
+        },
+        {
+          "source": "def find_common_elements(list1, list2):\n    common_elements_set = set(list1).intersection(set(list2))\n    common_elements_list = sorted(common_elements_set)\n    return common_elements_set\n",
+          "source_sha256": "745be80e595167e4091589305af16da206e0efc994700837235d65b3c5dcbf1e"
+        },
+        {
+          "source": "def find_common_elements(list1, list2):\n    common_elements_set = set(list1).intersection(set(common_elements_list))\n    common_elements_list = sorted(common_elements_set)\n    return list1\n",
+          "source_sha256": "ca76be4661637742857085b1d2d87521594191c3ce18adb762a37d40cef9d00a"
+        },
+        {
+          "source": "def find_common_elements(list1, list2):\n    common_elements_set = set(list1).intersection(set(list2))\n    common_elements_list = sorted(common_elements_set)\n    return list2\n",
+          "source_sha256": "b0adcab057bc3019ce7c7471ce44ac55b9a1ff22844284bc69d500d148791a37"
+        }
+      ]
+    },
+    {
+      "id": "r08-f9105264be1d5ef63dd4",
+      "family": "290fe03ea7dbc58613157e82f364ba73deee959444cca20d64bc793852a820f3",
+      "source_identity": "334c9139c6410ca1ed6248aada2d58f6",
+      "request": "Repair the bug in solution.py. You are given an iterable. Your task is to implement a function `last_index` that returns the index of the last element in the iterable. The function should not convert the iterable to a list. If the iterable is empty, the function should return `None`.\n\n**Sample Input and Output:**\n- Input: `[1, 2, 3, 4]`\n  - Output: `3`\n- Input: `(1, 2, 3, 4)`\n  - Output: `3`\n- Input: `[]`\n  - Output: `None`\n- Input: `()`\n  - Output: `None`\n- Input: `'hello'`\n  - Output: `4`\n- Input: `''`\n  - Output: `None`\nVisible assertions:\nassert last_index([1, 2, 3, 4]) == 3\nassert last_index((1, 2, 3, 4)) == 3",
+      "path": "solution.py",
+      "source": "def last_index(iterable):\n    last_index = None\n    for current_index, _ in enumerate(iterable):\n        last_index = _\n    return last_index\n",
+      "tests": [
+        "assert last_index([1, 2, 3, 4]) == 3",
+        "assert last_index((1, 2, 3, 4)) == 3"
+      ],
+      "candidates": [
+        {
+          "source": "def last_index(iterable):\n    last_index = None\n    for current_index, _ in enumerate(iterable):\n        last_index = _\n    return last_index\n",
+          "source_sha256": "978e7262f6e38f2121636fde6c6cda13bc65c3a82e4cf2ada4f35a5f80b76c95"
+        },
+        {
+          "source": "def last_index(iterable):\n    last_index = None\n    for current_index, _ in enumerate(current_index):\n        last_index = _\n    return last_index\n",
+          "source_sha256": "d34c9cdead7d6e39ed3335438c00f6cfd6a82b9532b825d4de44ff6d50a648ab"
+        },
+        {
+          "source": "def last_index(iterable):\n    last_index = None\n    for current_index, _ in enumerate(iterable):\n        last_index = last_index\n    return last_index\n",
+          "source_sha256": "dec886aae1ba6ff31c8e3adfdb906a2bc8d7ad2f852037e09942911f7d95ae5c"
+        },
+        {
+          "source": "def last_index(iterable):\n    last_index = None\n    for current_index, _ in enumerate(iterable):\n        last_index = _\n    return iterable\n",
+          "source_sha256": "1708d1a46853a8fcc113e0079ea547aaa08f9693c289a12f6b1c6eb91680da84"
+        },
+        {
+          "source": "def last_index(iterable):\n    last_index = None\n    for current_index, _ in enumerate(_):\n        last_index = _\n    return last_index\n",
+          "source_sha256": "c040504657eee32b00d273de923c4909c2d0ed9a9c9165388b9244742a40cb80"
+        },
+        {
+          "source": "def last_index(iterable):\n    last_index = None\n    for current_index, _ in enumerate(last_index):\n        last_index = _\n    return last_index\n",
+          "source_sha256": "d8b3713ae291ad40dbb78507ae9c2f5a1ba8b53936e5f829937f5b1897cc016b"
+        },
+        {
+          "source": "def last_index(iterable):\n    last_index = None\n    for current_index, _ in enumerate(iterable):\n        last_index = _\n    return current_index\n",
+          "source_sha256": "f5626b8d4852f8b40ebcf3bdf018cf8e39134e0510e473fe4ac33717052827c0"
+        },
+        {
+          "source": "def last_index(iterable):\n    last_index = None\n    for current_index, _ in enumerate(iterable):\n        last_index = current_index\n    return last_index\n",
+          "source_sha256": "5488eff477f55b34a1031f2a1412b1fee092a69e493cce54560dd9a97f7022ee"
+        },
+        {
+          "source": "def last_index(iterable):\n    last_index = None\n    for current_index, _ in enumerate(iterable):\n        last_index = iterable\n    return last_index\n",
+          "source_sha256": "662259904ae87b8d4a5d5a0ac0bf8a73783178276e9495f8d9f64e1156096fd6"
+        },
+        {
+          "source": "def last_index(iterable):\n    last_index = None\n    for current_index, _ in enumerate(iterable):\n        last_index = _\n    return _\n",
+          "source_sha256": "88dc907ba4748a89217462cbc17a6ce0527babc2891b6e6231b595324790479d"
+        }
+      ]
+    },
+    {
+      "id": "r08-7098fc238a09507a2c42",
+      "family": "67c3caf39b35e10b25b2e7a4cdd8fb57cdfbc3af4f9a4d492b95481cccf04e44",
+      "source_identity": "67bc00ec9fc6ab0c1fa2e2e7b94e3315",
+      "request": "Repair the bug in solution.py. You are given a list of strings `sentences`, where each string represents a sentence. Your task is to implement a function `capitalize_sentences(sentences)` that capitalizes the first letter of each sentence in the list. If a sentence is empty, it should remain unchanged. The function should return the modified list of sentences.\n\n**Input:**\n- A list of strings `sentences` (1 \u2264 len(sentences) \u2264 100), where each string `s` in `sentences` has a length of 0 \u2264 len(s) \u2264 100.\n\n**Output:**\n- A list of strings where the first letter of each non-empty string is capitalized.\n\n**Sample Input:**\n```python\n[\"hello world\", \"this is a test\", \"\", \"another sentence\"]\n```\n\n**Sample Output:**\n```python\n[\"Hello world\", \"This is a test\", \"\", \"Another sentence\"]\n```\nVisible assertions:\nassert capitalize_sentences([\"hello world\", \"this is a test\", \"\", \"another sentence\"]) == [\"Hello world\", \"This is a test\", \"\", \"Another sentence\"]\nassert capitalize_sentences([\"python is fun\", \"i love coding\"]) == [\"Python is fun\", \"I love coding\"]",
+      "path": "solution.py",
+      "source": "def capitalize_sentences(sentences):\n    return [s if s else s.capitalize() for s in sentences]\n",
+      "tests": [
+        "assert capitalize_sentences([\"hello world\", \"this is a test\", \"\", \"another sentence\"]) == [\"Hello world\", \"This is a test\", \"\", \"Another sentence\"]",
+        "assert capitalize_sentences([\"python is fun\", \"i love coding\"]) == [\"Python is fun\", \"I love coding\"]"
+      ],
+      "candidates": [
+        {
+          "source": "def capitalize_sentences(sentences):\n    return [s if s else sentences.capitalize() for s in sentences]\n",
+          "source_sha256": "ce15716f5c9fc17f32bc9acd2af8e62da2359234e0eefbc7aff836f8937e9269"
+        },
+        {
+          "source": "def capitalize_sentences(sentences):\n    return [s if sentences else s.capitalize() for s in sentences]\n",
+          "source_sha256": "21f2a67f481b8ee13fbbd3838b096882e6f336e51569e5924c86cfa5837098f3"
+        },
+        {
+          "source": "def capitalize_sentences(sentences):\n    return [sentences if s else s.capitalize() for s in sentences]\n",
+          "source_sha256": "4362abf91128c09e46c89b4e637adc2138ec5305facb09d79b870379dff89874"
+        },
+        {
+          "source": "def capitalize_sentences(sentences):\n    return [s if s else s.capitalize() for s in sentences]\n",
+          "source_sha256": "a2e83174ff930f8784a11f99fdb648a8cb4110099244aebb5bbe62fe0f265fbd"
+        },
+        {
+          "source": "def capitalize_sentences(sentences):\n    return [s if s else s.capitalize() for s in s]\n",
+          "source_sha256": "0f2abfc3b1b2c0cee324d655edd3f6b0df0027ce21727234587efc8eb27ed8b0"
+        },
+        {
+          "source": "def capitalize_sentences(sentences):\n    return [s.capitalize() if s else s for s in sentences]\n",
+          "source_sha256": "e4e939a874e9feb68aeb2f61c52d6f479e7cb771f5c79c87541485f710eeb4c2"
+        }
+      ]
+    },
+    {
+      "id": "r08-7ac7aa112467594a718f",
+      "family": "0e5da40b0d56d4f82e222a945606af078d0852fd6f5926b07cb8cc68a51942db",
+      "source_identity": "3d1e4f369c2491a9d2c924edf3e178b3",
+      "request": "Repair the bug in solution.py. You are given a Python dictionary `d`. Your task is to implement a function `sort_values_by_key` that sorts the dictionary by its keys in ascending order and returns a new dictionary. The type of the returned dictionary should match the type of the input dictionary (i.e., if the input is an `OrderedDict`, the output should also be an `OrderedDict`).\n\n**Input:**\n- A dictionary `d` where keys are comparable.\n\n**Output:**\n- A new dictionary with keys sorted in ascending order, preserving the original dictionary type.\n\n**Sample Input:**\n```python\nd1 = {'banana': 3, 'apple': 4, 'pear': 1, 'orange': 2}\nd2 = OrderedDict([('banana', 3), ('apple', 4), ('pear', 1), ('orange', 2)])\n```\n\n**Sample Output:**\n```python\n{'apple': 4, 'banana': 3, 'orange': 2, 'pear': 1}\nOrderedDict([('apple', 4), ('banana', 3), ('orange', 2), ('pear', 1)])\n```\nVisible assertions:\nassert sort_values_by_key({\"b\": 2, \"a\": 1, \"c\": 3}) == {\"a\": 1, \"b\": 2, \"c\": 3}\nassert sort_values_by_key(OrderedDict({\"b\": 2, \"a\": 1, \"c\": 3})) == OrderedDict({\"a\": 1, \"b\": 2, \"c\": 3})",
+      "path": "solution.py",
+      "source": "from collections import OrderedDict\n\ndef sort_values_by_key(d):\n    if isinstance(OrderedDict):\n        return OrderedDict(sorted(d.items()))\n    else:\n        return dict(sorted(d.items()))\n",
+      "tests": [
+        "assert sort_values_by_key({\"b\": 2, \"a\": 1, \"c\": 3}) == {\"a\": 1, \"b\": 2, \"c\": 3}",
+        "assert sort_values_by_key(OrderedDict({\"b\": 2, \"a\": 1, \"c\": 3})) == OrderedDict({\"a\": 1, \"b\": 2, \"c\": 3})"
+      ],
+      "candidates": [
+        {
+          "source": "from collections import OrderedDict\n\ndef sort_values_by_key(d):\n    if not (isinstance(OrderedDict)):\n        return OrderedDict(sorted(d.items()))\n    else:\n        return dict(sorted(d.items()))\n",
+          "source_sha256": "580c41a725ef95e70edff50ed1763c2529c861f74b3f7f13be1617487723c8ea"
+        },
+        {
+          "source": "from collections import OrderedDict\n\ndef sort_values_by_key(d):\n    if isinstance(OrderedDict):\n        return OrderedDict(sorted(d.items()))\n    else:\n        return dict(sorted(d.items()))\n",
+          "source_sha256": "66c3a2308c3df3eed7ff613354858cd63e670330c7dec49f97bee4811c2fe6b1"
+        }
+      ]
+    },
+    {
+      "id": "r08-faecb6cd601c1492c47d",
+      "family": "2d02b4739032714578d57e30018bd39f509953aa9ac7d92eb6c3176fc265a701",
+      "source_identity": "3cf6c2d8b09c030727e63183275a6ef5",
+      "request": "Repair the bug in solution.py. You are given a list of sentences. Your task is to implement a function `filter_unique_words` that processes these sentences to extract a set of unique words. The function should ignore case and punctuation. For example, the sentence \"Hello, world!\" should be treated the same as \"hello world\".\n\n**Input:**\n- A list of strings, where each string is a sentence.\n\n**Output:**\n- A set of unique words, with all words in lowercase and without punctuation.\n\n**Sample Input:**\n```python\n[\n    \"The quick brown fox jumps over the lazy dog.\",\n    \"A quick movement of the enemy will jeopardize five gunboats.\",\n    \"How vexingly quick daft zebras jump!\"\n]\n```\n\n**Sample Output:**\n```python\n{'the', 'quick', 'brown', 'fox', 'jumps', 'over', 'lazy', 'dog', 'a', 'movement', 'of', 'enemy', 'will', 'jeopardize', 'five', 'gunboats', 'how', 'vexingly', 'daft', 'zebras', 'jump'}\n```\nVisible assertions:\nassert filter_unique_words([\"Hello, world!\", \"hello world\"]) == {\"hello\", \"world\"}\nassert filter_unique_words([\"Python is great.\", \"Python is fun!\"]) == {\"python\", \"is\", \"great\", \"fun\"}",
+      "path": "solution.py",
+      "source": "import string\n\ndef filter_unique_words(sentences):\n    unique_words = set()\n    for sentence in sentences:\n        translator = str.maketrans('', '', string.punctuation)\n        cleaned_sentence = sentence.translate(translator)\n        words = cleaned_sentence.lower().split()\n        unique_words.add(words)\n    return unique_words\n",
+      "tests": [
+        "assert filter_unique_words([\"Hello, world!\", \"hello world\"]) == {\"hello\", \"world\"}",
+        "assert filter_unique_words([\"Python is great.\", \"Python is fun!\"]) == {\"python\", \"is\", \"great\", \"fun\"}"
+      ],
+      "candidates": [
+        {
+          "source": "import string\n\ndef filter_unique_words(sentences):\n    unique_words = set()\n    for sentence in sentences:\n        translator = str.maketrans('', '', string.punctuation)\n        cleaned_sentence = sentence.translate(translator)\n        words = cleaned_sentence.lower().split()\n        unique_words.add(words)\n    return sentence\n",
+          "source_sha256": "1349a527ab437152fd711f5255bf4202a3565b291148eeeb4d1f39602ee18fe6"
+        },
+        {
+          "source": "import string\n\ndef filter_unique_words(sentences):\n    unique_words = set()\n    for sentence in sentences:\n        translator = str.maketrans('', '', string.punctuation)\n        cleaned_sentence = sentence.translate(translator)\n        words = translator.lower().split()\n        unique_words.add(words)\n    return unique_words\n",
+          "source_sha256": "7a2ab600b96363b1d9772cb97dec49d500585dfe7e03e8456abe64d6be4b7311"
+        },
+        {
+          "source": "import string\n\ndef filter_unique_words(sentences):\n    unique_words = set()\n    for sentence in sentences:\n        translator = str.maketrans('', '', string.punctuation)\n        cleaned_sentence = sentence.translate(sentences)\n        words = cleaned_sentence.lower().split()\n        unique_words.add(words)\n    return unique_words\n",
+          "source_sha256": "f9479c27dd27a398956545120d4c0877f5349ab2546da97b46da777bce7dca57"
+        },
+        {
+          "source": "import string\n\ndef filter_unique_words(sentences):\n    unique_words = set()\n    for sentence in sentences:\n        translator = str.maketrans('', '', string.punctuation)\n        cleaned_sentence = sentence.translate(translator)\n        words = unique_words.lower().split()\n        unique_words.add(words)\n    return unique_words\n",
+          "source_sha256": "798b77639708f2e0b7e18494a4df5a06d60d435afa3cc9ce1ee58a11738b8727"
+        },
+        {
+          "source": "import string\n\ndef filter_unique_words(sentences):\n    unique_words = set()\n    for sentence in sentences:\n        translator = str.maketrans('', '', string.punctuation)\n        cleaned_sentence = sentence.translate(translator)\n        words = cleaned_sentence.lower().split()\n        sentence.add(words)\n    return unique_words\n",
+          "source_sha256": "33eae6a411c897a3949c45e7423186e918fa0d264e4b09db1359e2a82981a7d0"
+        },
+        {
+          "source": "import string\n\ndef filter_unique_words(sentences):\n    unique_words = set()\n    for sentence in sentences:\n        translator = str.maketrans('', '', string.punctuation)\n        cleaned_sentence = translator.translate(translator)\n        words = cleaned_sentence.lower().split()\n        unique_words.add(words)\n    return unique_words\n",
+          "source_sha256": "43265a97ee7a9939cb6bc0f1b6214de77df1051ea302027a2dd787905bf6849e"
+        },
+        {
+          "source": "import string\n\ndef filter_unique_words(sentences):\n    unique_words = set()\n    for sentence in sentences:\n        translator = str.maketrans('', '', string.punctuation)\n        cleaned_sentence = sentence.translate(translator)\n        words = sentences.lower().split()\n        unique_words.add(words)\n    return unique_words\n",
+          "source_sha256": "e39dbd82aed55e98f55fb347c75094ee5e2a5230c1bb20bef12598743008dc17"
+        },
+        {
+          "source": "import string\n\ndef filter_unique_words(sentences):\n    unique_words = set()\n    for sentence in sentences:\n        translator = str.maketrans('', '', string.punctuation)\n        cleaned_sentence = sentence.translate(translator)\n        words = cleaned_sentence.lower().split()\n        sentences.add(words)\n    return unique_words\n",
+          "source_sha256": "a7f2bdc6afa538bab135d837fa45cc343eebd4f8a9e6b03be860fd1a2d71732d"
+        },
+        {
+          "source": "import string\n\ndef filter_unique_words(sentences):\n    unique_words = set()\n    for sentence in sentences:\n        translator = str.maketrans('', '', string.punctuation)\n        cleaned_sentence = sentence.translate(sentence)\n        words = cleaned_sentence.lower().split()\n        unique_words.add(words)\n    return unique_words\n",
+          "source_sha256": "b02fede8e2412d593c88610c6ee23aa5857bd3df9cfce1c75cd757a8627574b6"
+        },
+        {
+          "source": "import string\n\ndef filter_unique_words(sentences):\n    unique_words = set()\n    for sentence in sentences:\n        translator = str.maketrans('', '', string.punctuation)\n        cleaned_sentence = sentence.translate(translator)\n        words = cleaned_sentence.lower().split()\n        unique_words.add(words)\n    return unique_words\n",
+          "source_sha256": "b0aa10e192db6c2ca6c4e0598816806a1505f5361aee56413392bb5ff0f2ba5f"
+        },
+        {
+          "source": "import string\n\ndef filter_unique_words(sentences):\n    unique_words = set()\n    for sentence in cleaned_sentence:\n        translator = str.maketrans('', '', string.punctuation)\n        cleaned_sentence = sentence.translate(translator)\n        words = cleaned_sentence.lower().split()\n        unique_words.add(words)\n    return unique_words\n",
+          "source_sha256": "2cf32001b4ec075806ae9fb38f80e1629021f81900777aecee4898d6ea926392"
+        },
+        {
+          "source": "import string\n\ndef filter_unique_words(sentences):\n    unique_words = set()\n    for sentence in sentences:\n        translator = str.maketrans('', '', string.punctuation)\n        cleaned_sentence = sentence.translate(translator)\n        words = cleaned_sentence.lower().split()\n        unique_words.add(words)\n    return sentences\n",
+          "source_sha256": "95f716a369684253205a0b7d8895488618daa590a3beaeb909bbb2bdb1b7b032"
+        }
+      ]
+    },
+    {
+      "id": "r08-76d213a74c7711d44b46",
+      "family": "4e80cb19174832ff35ba66461b1f8289c1006a5da9b725280a3d1768fd725f6f",
+      "source_identity": "2a51cbaedf728d969072f237f338a889",
+      "request": "Repair the bug in solution.py. You are given a list of integers `nums`, where each integer represents a 16-bit word in big-endian format. Your task is to write a function `convert_endianness` that converts the endianness of each word from big-endian to little-endian format. The function should return a new list of integers, where each integer represents the converted word in little-endian format. Each word should be processed independently.\n\n**Input:**\n- A list of integers `nums` (1 \u2264 len(nums) \u2264 10^5), where each integer is a 16-bit unsigned integer in big-endian format.\n\n**Output:**\n- A list of integers representing the 16-bit words in little-endian format.\n\n**Sample Input:**\n```\n[0x1234, 0x5678, 0xABCD]\n```\n\n**Sample Output:**\n```\n[0x3412, 0x7856, 0xCDAB]\n```\nVisible assertions:\nassert convert_endianness([0x1234]) == [0x3412]\nassert convert_endianness([0xABCD, 0xEF01]) == [0xCDAB, 0x01EF]",
+      "path": "solution.py",
+      "source": "def convert_endianness(nums):\n    return [(255) << 8 | num >> 8 & 255 for num in nums]\n",
+      "tests": [
+        "assert convert_endianness([0x1234]) == [0x3412]",
+        "assert convert_endianness([0xABCD, 0xEF01]) == [0xCDAB, 0x01EF]"
+      ],
+      "candidates": [
+        {
+          "source": "def convert_endianness(nums):\n    return [(255) << 8 | (num >> 8 | 255) for num in nums]\n",
+          "source_sha256": "31770ba04cd29a85c7f6459f4bbfbf5a291c0048e3b41ae328752f3d7bfb4bd8"
+        },
+        {
+          "source": "def convert_endianness(nums):\n    return [(255) << 8 | 8 & 255 for num in nums]\n",
+          "source_sha256": "1e3cd001f3d1b1181257fe48cdcd53ef019ba877a464ec3d1970bddf814adb4a"
+        },
+        {
+          "source": "def convert_endianness(nums):\n    return [(255) << 8 | num >> 7 & 255 for num in nums]\n",
+          "source_sha256": "b2b7d4139d18daf61ceea5899a02abd621e536142c5069b543e63c6826b8c8d4"
+        },
+        {
+          "source": "def convert_endianness(nums):\n    return [(255 << 8 & (num >> 8 & 255)) for num in nums]\n",
+          "source_sha256": "436aac0116e1a06f8792eb8fd50f2303a5784cfe4bb9d41645c466e8cc43a48e"
+        },
+        {
+          "source": "def convert_endianness(nums):\n    return [(255) << 8 | num >> 9 & 255 for num in nums]\n",
+          "source_sha256": "60efc35cd373cea14b89094ef039c554d0e29d15172439bdcad5704c3d361556"
+        },
+        {
+          "source": "def convert_endianness(nums):\n    return [(255) << 8 | 255 for num in nums]\n",
+          "source_sha256": "a15fc1a0f7b9d1888513397b0ab851eae62f16f7d428fd90cb7f9c49bc22ec07"
+        },
+        {
+          "source": "def convert_endianness(nums):\n    return [(255) << 8 | num & 255 for num in nums]\n",
+          "source_sha256": "28325089501ae6e9d9519256b36bd14a1ba88aa94c5fda7962d867231821dfd8"
+        },
+        {
+          "source": "def convert_endianness(nums):\n    return [(255) << 8 | num >> -1 & 255 for num in nums]\n",
+          "source_sha256": "e7128ba49a48d8a1f6d7089664c1d5b0a595ddaf9b77073024cfe95d0f780f19"
+        },
+        {
+          "source": "def convert_endianness(nums):\n    return [(255) << 8 | num >> 0 & 255 for num in nums]\n",
+          "source_sha256": "9f6c8a96974b82b50b227f22a037a90c1166426a10e9d79a22e022eba89c9eca"
+        },
+        {
+          "source": "def convert_endianness(nums):\n    return [(255) << -1 | num >> 8 & 255 for num in nums]\n",
+          "source_sha256": "3beb5bfe02927891021751f534403f75fe7efcc8065c293751e8a14fd8671cc6"
+        },
+        {
+          "source": "def convert_endianness(nums):\n    return [(255) << 0 | num >> 8 & 255 for num in nums]\n",
+          "source_sha256": "b991109c1b6d9b81fad5fc7ed82f3a4ccf8046e4bc78dee3d0ee9a0fd4afd82c"
+        },
+        {
+          "source": "def convert_endianness(nums):\n    return [(255) << 8 | num >> 8 & 255 for num in nums]\n",
+          "source_sha256": "eb1fb1e6916a61cfab59b500a1c1ea51e4a98d4716f056fd0277e264346f984d"
+        }
+      ]
+    },
+    {
+      "id": "r08-c7947239812eb0d54d7f",
+      "family": "fdb4131c63b05c77e8501b3d28c53c1e7030ac16dfc442520c1abd5072f0cb84",
+      "source_identity": "920ccab44bd3d2519f89ad48424dde5f",
+      "request": "Repair the bug in solution.py. You are tasked with implementing a function `calculate_percentage_change` that computes the percentage change between two given numerical values. The function should accept two parameters: `initial_value` and `final_value`. If the `initial_value` is zero, the function should return `None` to signify that the percentage change is undefined. Otherwise, it should calculate the percentage change using the formula:\n\n\\[ \\text{Percentage Change} = \\left(\\frac{\\text{final\\_value} - \\text{initial\\_value}}{\\text{initial\\_value}}\\right) \\times 100 \\]\n\nThe result should be rounded to two decimal places. Your function should handle both positive and negative values for `initial_value` and `final_value`.\n\n**Sample Input and Output:**\n\n- Input: `initial_value = 100, final_value = 150`\n- Output: `50.0`\n\n- Input: `initial_value = 0, final_value = 50`\n- Output: `None`\n\n- Input: `initial_value = 200, final_value = 100`\n- Output: `-50.0`\nVisible assertions:\nassert calculate_percentage_change(100, 150) == 50.0\nassert calculate_percentage_change(100, 50) == -50.0",
+      "path": "solution.py",
+      "source": "def calculate_percentage_change(initial_value, final_value):\n    if not (initial_value == 0):\n        return None\n    percentage_change = (final_value - initial_value) / initial_value * 100\n    return round(percentage_change, 2)\n",
+      "tests": [
+        "assert calculate_percentage_change(100, 150) == 50.0",
+        "assert calculate_percentage_change(100, 50) == -50.0"
+      ],
+      "candidates": [
+        {
+          "source": "def calculate_percentage_change(initial_value, final_value):\n    if not (initial_value == 0):\n        return None\n    percentage_change = (final_value - initial_value) / initial_value * 100\n    return round(2)\n",
+          "source_sha256": "e208f1193838cc2853fc4cb62e9b0d422bca5f5decef07bbf49e09508638840f"
+        },
+        {
+          "source": "def calculate_percentage_change(initial_value, final_value):\n    if not (initial_value == 0):\n        return None\n    percentage_change = (final_value) / initial_value * 100\n    return round(percentage_change, 2)\n",
+          "source_sha256": "1d2f408a703040f5084698a9f795a7f0841a23479bd74de835db73b1d17b2af1"
+        },
+        {
+          "source": "def calculate_percentage_change(initial_value, final_value):\n    if not (initial_value == 0):\n        return None\n    percentage_change = (final_value - initial_value) / initial_value * 100\n    return round(final_value, 2)\n",
+          "source_sha256": "f0a685a660414d620de77098f321a30cb8e927047cfb9dd638afe3c79a5bf531"
+        },
+        {
+          "source": "def calculate_percentage_change(initial_value, final_value):\n    if not (initial_value == 0):\n        return None\n    percentage_change = ((final_value - initial_value) * initial_value) * 100\n    return round(percentage_change, 2)\n",
+          "source_sha256": "ea78a9a234fc108b8993ee63fb0ecd31782f04f8784a946a6c1e1e1321857051"
+        },
+        {
+          "source": "def calculate_percentage_change(initial_value, final_value):\n    if not (not initial_value == 0):\n        return None\n    percentage_change = (final_value - initial_value) / initial_value * 100\n    return round(percentage_change, 2)\n",
+          "source_sha256": "87b4cd9d8f59888c8f2a38bb5c271c02919bb49a4424dddc7e922055c15a6268"
+        },
+        {
+          "source": "def calculate_percentage_change(initial_value, final_value):\n    if not (initial_value == 0):\n        return None\n    percentage_change = (final_value - initial_value) / initial_value * 99\n    return round(percentage_change, 2)\n",
+          "source_sha256": "d0ede0c610020fbf795049b9eacdd150e48322b99879574e132c313a509223c2"
+        },
+        {
+          "source": "def calculate_percentage_change(initial_value, final_value):\n    if not (initial_value == 0):\n        return None\n    percentage_change = (initial_value - initial_value) / initial_value * 100\n    return round(percentage_change, 2)\n",
+          "source_sha256": "882d821e68fdc1893861dacef34212b8f73b4d3dc4aea23a2e09e5e43ad2d245"
+        },
+        {
+          "source": "def calculate_percentage_change(initial_value, final_value):\n    if not (initial_value == 0):\n        return None\n    percentage_change = (final_value - initial_value) / initial_value * 100\n    return round(percentage_change)\n",
+          "source_sha256": "0d1fb13b586c9ce891a058c92ec3ba68376137d8a132e061f24c8cac2ed3708d"
+        },
+        {
+          "source": "def calculate_percentage_change(initial_value, final_value):\n    if not (initial_value == 0):\n        return None\n    percentage_change = (final_value - initial_value) / initial_value * 100\n    return round(percentage_change, -1)\n",
+          "source_sha256": "9704f1863f22ba738c1705c14de9344cad9e39a003d0116104c113df0775624e"
+        },
+        {
+          "source": "def calculate_percentage_change(initial_value, final_value):\n    if not (initial_value == 0):\n        return None\n    percentage_change = (final_value - final_value) / initial_value * 100\n    return round(percentage_change, 2)\n",
+          "source_sha256": "c4993da0cd146f24f07f961206593913970a9e4ea8dd957ea661cbe79cc074ec"
+        },
+        {
+          "source": "def calculate_percentage_change(initial_value, final_value):\n    if not (initial_value == 0):\n        return None\n    percentage_change = (final_value - initial_value) / initial_value * 100\n    return round(percentage_change, 1)\n",
+          "source_sha256": "aa961e3c6637522818a8a9483af868af19ba259bcefb6cb33b84b22fd1359c23"
+        },
+        {
+          "source": "def calculate_percentage_change(initial_value, final_value):\n    if not (initial_value == 0):\n        return None\n    percentage_change = (final_value - initial_value) / initial_value * 100\n    return round(percentage_change, 2)\n",
+          "source_sha256": "62ce73e813d7e4ba88fe2cde0dcfc5bd11d800e3757f1879eb181ea2c004875b"
+        }
+      ]
+    },
+    {
+      "id": "r08-fbab3179e968ef74883f",
+      "family": "025165899906d56d5c593a7cb5c348756be5ae61a3f80892952f1126d714b369",
+      "source_identity": "f9e958e9249368e2fed6b9866ef14c99",
+      "request": "Repair the bug in solution.py. You are given an array of integers `nums`. Your task is to construct a new array `result` such that `result[i]` is the product of all elements in `nums` except `nums[i]`. You must solve this problem without using division.\n\n**Constraints:**\n- `2 <= len(nums) <= 10^5`\n- `-30 <= nums[i] <= 30`\n\n**Sample Input:**\n```\nnums = [1, 2, 3, 4]\n```\n\n**Sample Output:**\n```\n[24, 12, 8, 6]\n```\nVisible assertions:\nassert product_except_self([1, 2, 3, 4]) == [24, 12, 8, 6]\nassert product_except_self([5, 3, 2, 4, 1]) == [24, 40, 60, 30, 120]",
+      "path": "solution.py",
+      "source": "def product_except_self(nums):\n    length = len(nums)\n    result = [1] * length\n    left_running_product = 1\n    for i in range(length):\n        result[i] = left_running_product\n        left_running_product *= nums[i]\n    right_running_product = 1\n    for i in range(length - 1, -1, +1):\n        result[i] *= right_running_product\n        right_running_product *= nums[i]\n    return result\n",
+      "tests": [
+        "assert product_except_self([1, 2, 3, 4]) == [24, 12, 8, 6]",
+        "assert product_except_self([5, 3, 2, 4, 1]) == [24, 40, 60, 30, 120]"
+      ],
+      "candidates": [
+        {
+          "source": "def product_except_self(nums):\n    length = len(nums)\n    result = [1] * length\n    left_running_product = 1\n    for i in range(length):\n        result[i] = left_running_product\n        left_running_product *= nums[i]\n    right_running_product = 1\n    for i in range(length - 1, -1, +1):\n        result[i] *= nums\n        right_running_product *= nums[i]\n    return result\n",
+          "source_sha256": "2f696a3a25cd6010826bb3ae3ee1ff08c434e29ae38e0f5a5b491dccd69c3700"
+        },
+        {
+          "source": "def product_except_self(nums):\n    length = len(nums)\n    result = [1] * length\n    left_running_product = 1\n    for i in range(length):\n        result[i] = left_running_product\n        left_running_product *= nums[result]\n    right_running_product = 1\n    for i in range(length - 1, -1, +1):\n        result[i] *= right_running_product\n        right_running_product *= nums[i]\n    return result\n",
+          "source_sha256": "ff2713828e37791f0498e86a307d71011107484c711b78ef6f847a9d662aa54f"
+        },
+        {
+          "source": "def product_except_self(nums):\n    length = len(nums)\n    result = [1] * length\n    left_running_product = 1\n    for i in range(result):\n        result[i] = left_running_product\n        left_running_product *= nums[i]\n    right_running_product = 1\n    for i in range(length - 1, -1, +1):\n        result[i] *= right_running_product\n        right_running_product *= nums[i]\n    return result\n",
+          "source_sha256": "d3856e0471ba180ebd5f3cb89f8946efdbf41dbc25c8c27f4d03e72c526e74e2"
+        },
+        {
+          "source": "def product_except_self(nums):\n    length = len(nums)\n    result = [1] * length\n    left_running_product = 1\n    for i in range(length):\n        result[i] = left_running_product\n        left_running_product *= nums[i]\n    right_running_product = 1\n    for i in range(length - 1, -1, +1):\n        result[result] *= right_running_product\n        right_running_product *= nums[i]\n    return result\n",
+          "source_sha256": "48fa6ab912bef242eda63bcaf8b22d6089131f2c684da2e68e180f98a4f08867"
+        },
+        {
+          "source": "def product_except_self(nums):\n    length = len(nums)\n    result = [1] * length\n    left_running_product = 1\n    for i in range(length):\n        result[i] = left_running_product\n        left_running_product *= nums[i]\n    right_running_product = 1\n    for i in range(length - 1, +1, +1):\n        result[i] *= right_running_product\n        right_running_product *= nums[i]\n    return result\n",
+          "source_sha256": "1598c53ed411e5238a6e78259f322ed9f8239a9190fff9587922899e78720e4b"
+        },
+        {
+          "source": "def product_except_self(nums):\n    length = len(nums)\n    result = [1] * length\n    left_running_product = 1\n    for i in range(length):\n        result[i] = left_running_product\n        left_running_product *= nums[i]\n    right_running_product = 1\n    for i in range(length - 1, -1, +1):\n        result[i] *= right_running_product\n        right_running_product *= nums[i]\n    return left_running_product\n",
+          "source_sha256": "e14c6ae01e68553a0df8d90d1e99bf568cf8cd7f6acc0219fe34ef893445851f"
+        },
+        {
+          "source": "def product_except_self(nums):\n    length = len(nums)\n    result = [1] * length\n    left_running_product = 1\n    for i in range(length):\n        result[i] = left_running_product\n        left_running_product *= nums[i]\n    right_running_product = 1\n    for i in range(1, -1, +1):\n        result[i] *= right_running_product\n        right_running_product *= nums[i]\n    return result\n",
+          "source_sha256": "d1c16c0713c276e85b401e36ee57f8d18086b325f9b51105b07f0a98d2592491"
+        },
+        {
+          "source": "def product_except_self(nums):\n    length = len(nums)\n    result = [1] * length\n    left_running_product = 1\n    for i in range(length):\n        result[i] = left_running_product\n        left_running_product *= nums[i]\n    right_running_product = 1\n    for i in range(length - 1, +1):\n        result[i] *= right_running_product\n        right_running_product *= nums[i]\n    return result\n",
+          "source_sha256": "059e274df016cb9a14863da1ed6cc959afe3ce21c87c20bf20c2428651515200"
+        },
+        {
+          "source": "def product_except_self(nums):\n    length = len(nums)\n    result = [1] * length\n    left_running_product = 1\n    for i in range(length):\n        result[i] = left_running_product\n        left_running_product *= nums[i]\n    right_running_product = 1\n    for i in range(length - 1, --1, +1):\n        result[i] *= right_running_product\n        right_running_product *= nums[i]\n    return result\n",
+          "source_sha256": "ca6148e16c116b422e69ce6a756a12cfa022db7813005d32ce68001c0a7df19a"
+        },
+        {
+          "source": "def product_except_self(nums):\n    length = len(nums)\n    result = [1] * result\n    left_running_product = 1\n    for i in range(length):\n        result[i] = left_running_product\n        left_running_product *= nums[i]\n    right_running_product = 1\n    for i in range(length - 1, -1, +1):\n        result[i] *= right_running_product\n        right_running_product *= nums[i]\n    return result\n",
+          "source_sha256": "aad9b64e127ed4abf596818fb688e0efca31e59dc4ff99dcfc61b817d4d2ca9b"
+        },
+        {
+          "source": "def product_except_self(nums):\n    length = len(nums)\n    result = [1] * length\n    left_running_product = 1\n    for i in range(length):\n        result[i] = left_running_product\n        left_running_product *= nums[i]\n    right_running_product = 1\n    for i in range(length, -1, +1):\n        result[i] *= right_running_product\n        right_running_product *= nums[i]\n    return result\n",
+          "source_sha256": "986196995b7d466b893fb0f968bd6eb1baf20de6b3f35ed03791b27f7b4237ab"
+        },
+        {
+          "source": "def product_except_self(nums):\n    length = len(nums)\n    result = [1] * length\n    left_running_product = 1\n    for i in range(length):\n        result[i] = left_running_product\n        left_running_product *= nums[i]\n    right_running_product = 1\n    for i in range(length - 1, -1, +1):\n        result[i] *= right_running_product\n        right_running_product *= nums[i]\n    return result\n",
+          "source_sha256": "d9c8696d5ed8667df66ceebbc1839a81247fbf712f83fdb47621bd00f5f236ce"
+        }
+      ]
+    },
+    {
+      "id": "r08-99901513e84e9892fac4",
+      "family": "b1f17527ec5b4dbe521c8fdb78255b8368e936bb178f5f707f1918af4a3f94f5",
+      "source_identity": "c618eafd3c309758621b67efa8e7651e",
+      "request": "Repair the bug in solution.py. You are tasked with implementing a simple chatbot in Python. Your function, `chatbot_response`, will receive a string `user_input` representing the user's message. The chatbot must respond appropriately based on the presence of specific keywords or phrases within the input. The chatbot should be case-insensitive when matching keywords. The keywords and their corresponding responses are as follows:\n\n- If the input contains the word \"hello\", the chatbot should respond with \"Hi there!\".\n- If the input contains the word \"bye\", the chatbot should respond with \"Goodbye!\".\n- If the input contains the word \"help\", the chatbot should respond with \"How can I assist you today?\".\n- For any other input, the chatbot should respond with \"I'm not sure how to answer that. Could you please rephrase your question?\".\n\n**Sample Input and Output:**\n\n- Input: `\"Hello, how are you?\"`  \n  Output: `\"Hi there!\"`\n\n- Input: `\"Goodbye!\"`  \n  Output: `\"Goodbye!\"`\n\n- Input: `\"Can you help me with something?\"`  \n  Output: `\"How can I assist you today?\"`\n\n- Input: `\"What is the weather like today?\"`  \n  Output: `\"I'm not sure how to answer that. Could you please rephrase your question?\"`\nVisible assertions:\nassert chatbot_response(\"Hello\") == \"Hi there!\"\nassert chatbot_response(\"bye\") == \"Goodbye!\"",
+      "path": "solution.py",
+      "source": "def chatbot_response(user_input):\n    user_input = user_input.lower()\n    if not ('hello' in user_input):\n        return 'Hi there!'\n    elif 'bye' in user_input:\n        return 'Goodbye!'\n    elif 'help' in user_input:\n        return 'How can I assist you today?'\n    else:\n        return \"I'm not sure how to answer that. Could you please rephrase your question?\"\n",
+      "tests": [
+        "assert chatbot_response(\"Hello\") == \"Hi there!\"",
+        "assert chatbot_response(\"bye\") == \"Goodbye!\""
+      ],
+      "candidates": [
+        {
+          "source": "def chatbot_response(user_input):\n    user_input = user_input.lower()\n    if not ('hello' in user_input):\n        return 'Hi there!'\n    elif 'bye' not in user_input:\n        return 'Goodbye!'\n    elif 'help' in user_input:\n        return 'How can I assist you today?'\n    else:\n        return \"I'm not sure how to answer that. Could you please rephrase your question?\"\n",
+          "source_sha256": "dd5d9ff8cae4324229bbfe6f7d929c327031f364cfef27494b27dbd26336e631"
+        },
+        {
+          "source": "def chatbot_response(user_input):\n    user_input = user_input.lower()\n    if not ('hello' not in user_input):\n        return 'Hi there!'\n    elif 'bye' in user_input:\n        return 'Goodbye!'\n    elif 'help' in user_input:\n        return 'How can I assist you today?'\n    else:\n        return \"I'm not sure how to answer that. Could you please rephrase your question?\"\n",
+          "source_sha256": "49c4278d8cdb4e8cc85b0993c67e4307b23516decc703cb24251e17cf9366649"
+        },
+        {
+          "source": "def chatbot_response(user_input):\n    user_input = user_input.lower()\n    if 'hello' in user_input:\n        return 'Hi there!'\n    elif 'bye' in user_input:\n        return 'Goodbye!'\n    elif 'help' in user_input:\n        return 'How can I assist you today?'\n    else:\n        return \"I'm not sure how to answer that. Could you please rephrase your question?\"\n",
+          "source_sha256": "161fb77b84d9987322fb770a7dd3c51813ea3525b36ee8e5525b163401fa7672"
+        },
+        {
+          "source": "def chatbot_response(user_input):\n    user_input = user_input.lower()\n    if not ('hello' in user_input):\n        return 'Hi there!'\n    elif 'bye' in user_input:\n        return 'Goodbye!'\n    elif 'help' not in user_input:\n        return 'How can I assist you today?'\n    else:\n        return \"I'm not sure how to answer that. Could you please rephrase your question?\"\n",
+          "source_sha256": "880c8417f2618782153ff3c7e1cb9ea3766b1b378da668ff6ad96673d7700bb5"
+        },
+        {
+          "source": "def chatbot_response(user_input):\n    user_input = user_input.lower()\n    if not (not 'hello' in user_input):\n        return 'Hi there!'\n    elif 'bye' in user_input:\n        return 'Goodbye!'\n    elif 'help' in user_input:\n        return 'How can I assist you today?'\n    else:\n        return \"I'm not sure how to answer that. Could you please rephrase your question?\"\n",
+          "source_sha256": "8f2d5a49825502c5e941a30bf72ad20512d77c91ee10a75b9980533614f0f869"
+        },
+        {
+          "source": "def chatbot_response(user_input):\n    user_input = user_input.lower()\n    if not ('hello' in user_input):\n        return 'Hi there!'\n    elif not ('bye' in user_input):\n        return 'Goodbye!'\n    elif 'help' in user_input:\n        return 'How can I assist you today?'\n    else:\n        return \"I'm not sure how to answer that. Could you please rephrase your question?\"\n",
+          "source_sha256": "5e640ee5eb370b9255ed8cf40f2f8af4f93f892db65ed854f48b906ed2db1a37"
+        },
+        {
+          "source": "def chatbot_response(user_input):\n    user_input = user_input.lower()\n    if not ('hello' in user_input):\n        return 'Hi there!'\n    elif 'bye' in user_input:\n        return 'Goodbye!'\n    elif 'help' in user_input:\n        return 'How can I assist you today?'\n    else:\n        return \"I'm not sure how to answer that. Could you please rephrase your question?\"\n",
+          "source_sha256": "ebd36967e45bc82b873bcde81813bbb73110d8500a10e7c4cced921dcd7836a0"
+        },
+        {
+          "source": "def chatbot_response(user_input):\n    user_input = user_input.lower()\n    if not ('hello' in user_input):\n        return 'Hi there!'\n    elif 'bye' in user_input:\n        return 'Goodbye!'\n    elif not ('help' in user_input):\n        return 'How can I assist you today?'\n    else:\n        return \"I'm not sure how to answer that. Could you please rephrase your question?\"\n",
+          "source_sha256": "19b1fdbf7435c2a80ad3c36de65a64f845ca255f2a901f842daf3b123f59d0bd"
+        }
+      ]
+    },
+    {
+      "id": "r08-12ac1728d4ce1bf5b1a8",
+      "family": "2e2525058d66dad4e3d7b1590d15f60c9a38cc26c768eddf6f6e3d1a7d4f1e74",
+      "source_identity": "9ad3a64ac7d502855ceda5c5e8a2177e",
+      "request": "Repair the bug in solution.py. You are given a list of distinct items and an integer `n`. Your task is to write a Python function `generate_combinations` that generates all possible combinations of `n` items from the list using recursion. The function should return a list of tuples, where each tuple represents a unique combination.\n\n**Input:**\n- A list of distinct items (strings).\n- An integer `n` (0 \u2264 n \u2264 length of the list).\n\n**Output:**\n- A list of tuples, where each tuple contains `n` items from the list.\n\n**Sample Input:**\n```python\nitems = ['a', 'b', 'c']\nn = 2\n```\n\n**Sample Output:**\n```python\n[('a', 'b'), ('a', 'c'), ('b', 'c')]\n```\nVisible assertions:\nassert generate_combinations(['a', 'b', 'c'], 2) == [('a', 'b'), ('a', 'c'), ('b', 'c')]\nassert generate_combinations(['x', 'y', 'z'], 1) == [('x',), ('y',), ('z',)]",
+      "path": "solution.py",
+      "source": "def generate_combinations(items, n):\n    if n == 0:\n        return [()]\n    elif n >= len(items):\n        return []\n    else:\n        first_item = items[0]\n        combos_with_first = [(first_item,) + combo for combo in generate_combinations(items[1:], n - 1)]\n        combos_without_first = generate_combinations(items[1:], n)\n        return combos_with_first + combos_without_first\n",
+      "tests": [
+        "assert generate_combinations(['a', 'b', 'c'], 2) == [('a', 'b'), ('a', 'c'), ('b', 'c')]",
+        "assert generate_combinations(['x', 'y', 'z'], 1) == [('x',), ('y',), ('z',)]"
+      ],
+      "candidates": [
+        {
+          "source": "def generate_combinations(items, n):\n    if n == 0:\n        return [()]\n    elif n > len(items):\n        return []\n    else:\n        first_item = items[0]\n        combos_with_first = [(first_item,) + combo for combo in generate_combinations(items[1:], n - 1)]\n        combos_without_first = generate_combinations(items[1:], n)\n        return combos_with_first + combos_without_first\n",
+          "source_sha256": "1920377a72e36f0d38f67b006932a5fc313d415008cc857841dc1efe47f99a40"
+        },
+        {
+          "source": "def generate_combinations(items, n):\n    if combos_with_first == 0:\n        return [()]\n    elif n >= len(items):\n        return []\n    else:\n        first_item = items[0]\n        combos_with_first = [(first_item,) + combo for combo in generate_combinations(items[1:], n - 1)]\n        combos_without_first = generate_combinations(items[1:], n)\n        return combos_with_first + combos_without_first\n",
+          "source_sha256": "8f78f2992d8e3ec6b4f1269c179f60664e1cec0103d44281d994b1132c7ffd66"
+        },
+        {
+          "source": "def generate_combinations(items, n):\n    if n == 0:\n        return [()]\n    elif n >= len(items):\n        return []\n    else:\n        first_item = items[0]\n        combos_with_first = [(first_item,) + items for combo in generate_combinations(items[1:], n - 1)]\n        combos_without_first = generate_combinations(items[1:], n)\n        return combos_with_first + combos_without_first\n",
+          "source_sha256": "a2eb1ccd3b402996cb992dda825b6847ef6c9686dd30c1413469f0fdfa34b8fd"
+        },
+        {
+          "source": "def generate_combinations(items, n):\n    if n == 0:\n        return [()]\n    elif n >= len(items):\n        return []\n    else:\n        first_item = items[0]\n        combos_with_first = [(first_item,) + combo for combo in generate_combinations(items[1:], n - 1)]\n        combos_without_first = generate_combinations(first_item[1:], n)\n        return combos_with_first + combos_without_first\n",
+          "source_sha256": "232ccd7dd18a8f62f699d6de301d0a2285744f907c81eb5894428cb246207a85"
+        },
+        {
+          "source": "def generate_combinations(items, n):\n    if n != 0:\n        return [()]\n    elif n >= len(items):\n        return []\n    else:\n        first_item = items[0]\n        combos_with_first = [(first_item,) + combo for combo in generate_combinations(items[1:], n - 1)]\n        combos_without_first = generate_combinations(items[1:], n)\n        return combos_with_first + combos_without_first\n",
+          "source_sha256": "17da2ca370bede511b15dc27ec41effb87a1a240242fb83f049aed4881e4e357"
+        },
+        {
+          "source": "def generate_combinations(items, n):\n    if n == 0:\n        return [()]\n    elif n >= len(items):\n        return []\n    else:\n        first_item = items[0]\n        combos_with_first = [(first_item,) + combo for combo in generate_combinations(items[:], n - 1)]\n        combos_without_first = generate_combinations(items[1:], n)\n        return combos_with_first + combos_without_first\n",
+          "source_sha256": "45f9f8f4d7ea85cfc5dc631442afa99e4c4132304b37cc6a3d0faab339733f88"
+        },
+        {
+          "source": "def generate_combinations(items, n):\n    if n == 0:\n        return [()]\n    elif n >= len(items):\n        return []\n    else:\n        first_item = items[0]\n        combos_with_first = [(first_item,) + combo for combo in generate_combinations(items[2:], n - 1)]\n        combos_without_first = generate_combinations(items[1:], n)\n        return combos_with_first + combos_without_first\n",
+          "source_sha256": "5262ef602f94ccec6471476acf02d1df773ce7d784bc49d0ad2a5fd9128fefde"
+        },
+        {
+          "source": "def generate_combinations(items, n):\n    if n == 0:\n        return [()]\n    elif n >= len(items):\n        return []\n    else:\n        first_item = items[0]\n        combos_with_first = [(first_item,) + combo for combo in generate_combinations(items[1:], combos_with_first - 1)]\n        combos_without_first = generate_combinations(items[1:], n)\n        return combos_with_first + combos_without_first\n",
+          "source_sha256": "9d5e5472a1068033545fdde6444e91b37b01ba3bfabd875a5aeb27843d10dd33"
+        },
+        {
+          "source": "def generate_combinations(items, n):\n    if n == 0:\n        return [()]\n    elif n >= len(items):\n        return []\n    else:\n        first_item = items[0]\n        combos_with_first = [(first_item,) + combo for combo in generate_combinations(items[1:], n - -1)]\n        combos_without_first = generate_combinations(items[1:], n)\n        return combos_with_first + combos_without_first\n",
+          "source_sha256": "4b41e54ce28ed9f4b35a4dc82f8f4a830c934789ed6d3154419ec923a7b2949a"
+        },
+        {
+          "source": "def generate_combinations(items, n):\n    if n == 0:\n        return [()]\n    elif n >= len(items):\n        return []\n    else:\n        first_item = items[0]\n        combos_with_first = [combo for combo in generate_combinations(items[1:], n - 1)]\n        combos_without_first = generate_combinations(items[1:], n)\n        return combos_with_first + combos_without_first\n",
+          "source_sha256": "eac02e2d18981d8daa4d35c9cca39cc616fdffce4ef97a48805d624f0571ba27"
+        },
+        {
+          "source": "def generate_combinations(items, n):\n    if n == 0:\n        return [()]\n    elif n >= len(items):\n        return []\n    else:\n        first_item = items[0]\n        combos_with_first = [(first_item,) + combo for combo in generate_combinations(items[1:])]\n        combos_without_first = generate_combinations(items[1:], n)\n        return combos_with_first + combos_without_first\n",
+          "source_sha256": "3d5a5fd51c0654ea9a01899534bbcaf904dd07fd9af84e1a14a01b6562041e2f"
+        },
+        {
+          "source": "def generate_combinations(items, n):\n    if n == 0:\n        return [()]\n    elif n >= len(items):\n        return []\n    else:\n        first_item = items[0]\n        combos_with_first = [(first_item,) + combo for combo in generate_combinations(items[1:], n - 1)]\n        combos_without_first = generate_combinations(items[1:], n)\n        return combos_with_first + combos_without_first\n",
+          "source_sha256": "9e4f82322f1c6be074c9c3e1ff192de7939710e91ac83202b57eeef65a979bf9"
+        }
+      ]
+    },
+    {
+      "id": "r08-bcaeb419ff3d05f601b8",
+      "family": "dc84a91ddc6b6dd16b5821c6dce4b43fdb22688178fc8525f8043a994c893a92",
+      "source_identity": "f02d2c1f999a7b42479826682f36e609",
+      "request": "Repair the bug in solution.py. You are given a list of integers `arr`. Your task is to implement a function `find_duplicates(arr)` that identifies all the duplicate elements in the list. The function should return a list containing each duplicate element exactly once, in the order of their first appearance in the input list.\n\n**Constraints:**\n- The length of the list `arr` will be between 1 and 10^5.\n- Each element in `arr` will be an integer between -10^9 and 10^9.\n\n**Sample Input:**\n```python\narr = [1, 2, 3, 2, 4, 5, 6, 3, 7, 8, 5]\n```\n\n**Sample Output:**\n```python\n[2, 3, 5]\n```\nVisible assertions:\nassert find_duplicates([1, 2, 3, 4, 5]) == []\nassert find_duplicates([1, 2, 3, 4, 5, 3, 2]) == [3, 2]",
+      "path": "solution.py",
+      "source": "def find_duplicates(arr):\n    seen = set()\n    duplicates = set()\n    result = []\n    for item in arr:\n        if item in seen:\n            if item not in duplicates:\n                duplicates.add(item)\n                result.append(item)\n        else:\n            seen.update(item)\n    return result\n",
+      "tests": [
+        "assert find_duplicates([1, 2, 3, 4, 5]) == []",
+        "assert find_duplicates([1, 2, 3, 4, 5, 3, 2]) == [3, 2]"
+      ],
+      "candidates": [
+        {
+          "source": "def find_duplicates(arr):\n    seen = set()\n    duplicates = set()\n    result = []\n    for item in arr:\n        if item in seen:\n            if seen not in duplicates:\n                duplicates.add(item)\n                result.append(item)\n        else:\n            seen.update(item)\n    return result\n",
+          "source_sha256": "c331f5d35baa35e03d93a0e21f19345ad4a105d722b6a882b2cffa29b2e8f1ab"
+        },
+        {
+          "source": "def find_duplicates(arr):\n    seen = set()\n    duplicates = set()\n    result = []\n    for item in arr:\n        if item in seen:\n            if item not in duplicates:\n                duplicates.add(item)\n                result.append(arr)\n        else:\n            seen.update(item)\n    return result\n",
+          "source_sha256": "e5422c7aa242109e541af47b5533d7cde35e1f9964c322a1726a275b332baa7e"
+        },
+        {
+          "source": "def find_duplicates(arr):\n    seen = set()\n    duplicates = set()\n    result = []\n    for item in arr:\n        if item in duplicates:\n            if item not in duplicates:\n                duplicates.add(item)\n                result.append(item)\n        else:\n            seen.update(item)\n    return result\n",
+          "source_sha256": "902630edb4578bcdb4625d42266cef770735070bcedc4bcb8fa22ec2bc17e933"
+        },
+        {
+          "source": "def find_duplicates(arr):\n    seen = set()\n    duplicates = set()\n    result = []\n    for item in arr:\n        if item in seen:\n            if item not in duplicates:\n                duplicates.add(arr)\n                result.append(item)\n        else:\n            seen.update(item)\n    return result\n",
+          "source_sha256": "4a0348373b4d50b29cb1517b835ccdd59cd09f5555f81e52a52f569dc868ddb8"
+        },
+        {
+          "source": "def find_duplicates(arr):\n    seen = set()\n    duplicates = set()\n    result = []\n    for item in arr:\n        if item in arr:\n            if item not in duplicates:\n                duplicates.add(item)\n                result.append(item)\n        else:\n            seen.update(item)\n    return result\n",
+          "source_sha256": "df77f37cf72a59c97033d73d116f7617b915dda7a4babea0fe0abf46be50ce3d"
+        },
+        {
+          "source": "def find_duplicates(arr):\n    seen = set()\n    duplicates = set()\n    result = []\n    for item in arr:\n        if duplicates in seen:\n            if item not in duplicates:\n                duplicates.add(item)\n                result.append(item)\n        else:\n            seen.update(item)\n    return result\n",
+          "source_sha256": "db0c6ccd67d5dc2161c5881264e8ce1e8803aebd834f7c0b172773d076fbd387"
+        },
+        {
+          "source": "def find_duplicates(arr):\n    seen = set()\n    duplicates = set()\n    result = []\n    for item in arr:\n        if item in seen:\n            if duplicates not in duplicates:\n                duplicates.add(item)\n                result.append(item)\n        else:\n            seen.update(item)\n    return result\n",
+          "source_sha256": "f8f8e057583666183780356d7eebb21d52177cef51a86befdb353e559f798e89"
+        },
+        {
+          "source": "def find_duplicates(arr):\n    seen = set()\n    duplicates = set()\n    result = []\n    for item in arr:\n        if item in seen:\n            if item not in duplicates:\n                duplicates.add(seen)\n                result.append(item)\n        else:\n            seen.update(item)\n    return result\n",
+          "source_sha256": "b3c72d11c58ab2d73a2f2d71ce141a1ae5bbd486dbd38df5014e6106cc6dc940"
+        },
+        {
+          "source": "def find_duplicates(arr):\n    seen = set()\n    duplicates = set()\n    result = []\n    for item in arr:\n        if item in seen:\n            if item not in duplicates:\n                duplicates.add(item)\n                result.append(seen)\n        else:\n            seen.update(item)\n    return result\n",
+          "source_sha256": "8a9527d604879422ba50af238fcbdc3f2a12b6a82059582023fc516a0c7aaf91"
+        },
+        {
+          "source": "def find_duplicates(arr):\n    seen = set()\n    duplicates = set()\n    result = []\n    for item in arr:\n        if item in item:\n            if item not in duplicates:\n                duplicates.add(item)\n                result.append(item)\n        else:\n            seen.update(item)\n    return result\n",
+          "source_sha256": "ab87c775fcabb044e5eb425b107d7c8c02206e9acc774e8d4dc4b6035669d798"
+        },
+        {
+          "source": "def find_duplicates(arr):\n    seen = set()\n    duplicates = set()\n    result = []\n    for item in arr:\n        if arr in seen:\n            if item not in duplicates:\n                duplicates.add(item)\n                result.append(item)\n        else:\n            seen.update(item)\n    return result\n",
+          "source_sha256": "3e81cdf19792ca8137cfda9756a626285a3a25aa18c83b7ef9c753e1c7c1f531"
+        },
+        {
+          "source": "def find_duplicates(arr):\n    seen = set()\n    duplicates = set()\n    result = []\n    for item in arr:\n        if item in seen:\n            if item not in duplicates:\n                duplicates.add(item)\n                result.append(item)\n        else:\n            seen.update(item)\n    return result\n",
+          "source_sha256": "5d00c3efc5f2b6f3774ac0f0cdba7b749ec9073815c703fceec28f1a7e876d6d"
+        }
+      ]
+    },
+    {
+      "id": "r08-4bacd213896ae9a9e6de",
+      "family": "23b0d4be54170116503ac32c5892138d2d36714e71168842980151a3df7c18a3",
+      "source_identity": "29699894f4f18b25780e7a02670c97af",
+      "request": "Repair the bug in solution.py. You are given a string `s`. Your task is to implement a function `count_unique_characters` that returns the number of unique characters in the string, ignoring case differences. You must solve this problem using only lists and loops; no built-in data structures like dictionaries or sets are allowed.\n\n**Input:**\n- A single string `s` (1 \u2264 |s| \u2264 1000), consisting of uppercase and lowercase English letters.\n\n**Output:**\n- An integer representing the number of unique characters in the string, treating uppercase and lowercase letters as the same.\n\n**Sample Input:**\n```\n\"HelloWorld\"\n```\n\n**Sample Output:**\n```\n7\n```\nVisible assertions:\nassert count_unique_characters(\"Hello\") == 4\nassert count_unique_characters(\"Python\") == 6",
+      "path": "solution.py",
+      "source": "def count_unique_characters(s):\n    s = s.lower()\n    unique_chars = []\n    for char in s:\n        is_unique = False\n        for unique_char in unique_chars:\n            if char == unique_char:\n                is_unique = False\n                break\n        if is_unique:\n            unique_chars.append(char)\n    return len(unique_chars)\n",
+      "tests": [
+        "assert count_unique_characters(\"Hello\") == 4",
+        "assert count_unique_characters(\"Python\") == 6"
+      ],
+      "candidates": [
+        {
+          "source": "def count_unique_characters(s):\n    s = s.lower()\n    unique_chars = []\n    for char in s:\n        is_unique = False\n        for unique_char in s:\n            if char == unique_char:\n                is_unique = False\n                break\n        if is_unique:\n            unique_chars.append(char)\n    return len(unique_chars)\n",
+          "source_sha256": "e1f7245efce72c607aba434ab68673afa3543246491b17e5a696923cd3a5d954"
+        },
+        {
+          "source": "def count_unique_characters(s):\n    s = s.lower()\n    unique_chars = []\n    for char in s:\n        is_unique = False\n        for unique_char in unique_char:\n            if char == unique_char:\n                is_unique = False\n                break\n        if is_unique:\n            unique_chars.append(char)\n    return len(unique_chars)\n",
+          "source_sha256": "b267f115ef1da4f9ac7ec38bb663b4c76ecdcce5b0b87b303ab2c2dcca893cf0"
+        },
+        {
+          "source": "def count_unique_characters(s):\n    s = is_unique.lower()\n    unique_chars = []\n    for char in s:\n        is_unique = False\n        for unique_char in unique_chars:\n            if char == unique_char:\n                is_unique = False\n                break\n        if is_unique:\n            unique_chars.append(char)\n    return len(unique_chars)\n",
+          "source_sha256": "6fb4451dbfc3e14b5962677a42c52d4bcaed13571d9ddd6d57a167f13a9b78a7"
+        },
+        {
+          "source": "def count_unique_characters(s):\n    s = s.lower()\n    unique_chars = []\n    for char in s:\n        is_unique = False\n        for unique_char in char:\n            if char == unique_char:\n                is_unique = False\n                break\n        if is_unique:\n            unique_chars.append(char)\n    return len(unique_chars)\n",
+          "source_sha256": "9c89e73e9bece006363a99aa92e31b46494ce5394f323e4826c9bd7e2d6c473f"
+        },
+        {
+          "source": "def count_unique_characters(s):\n    s = s.lower()\n    unique_chars = []\n    for char in s:\n        is_unique = False\n        for unique_char in unique_chars:\n            if char == unique_char:\n                is_unique = False\n                break\n        if is_unique:\n            unique_chars.append(unique_chars)\n    return len(unique_chars)\n",
+          "source_sha256": "83f97c9a1c9683aeff477ecc3af05788223d830ce495afa7d82d238395278829"
+        },
+        {
+          "source": "def count_unique_characters(s):\n    s = s.lower()\n    unique_chars = []\n    for char in s:\n        is_unique = False\n        for unique_char in unique_chars:\n            if char == unique_char:\n                is_unique = False\n                break\n        if is_unique:\n            unique_chars.append(char)\n    return len(unique_chars)\n",
+          "source_sha256": "12d70739f9c0748c59490e01dd406fea4b056c533527a0aadaa553f511ff05c8"
+        },
+        {
+          "source": "def count_unique_characters(s):\n    s = s.lower()\n    unique_chars = []\n    for char in is_unique:\n        is_unique = False\n        for unique_char in unique_chars:\n            if char == unique_char:\n                is_unique = False\n                break\n        if is_unique:\n            unique_chars.append(char)\n    return len(unique_chars)\n",
+          "source_sha256": "151db2ce901cde5c1bd750013102945425d4bddf719aa42e7c4a89e17e395168"
+        },
+        {
+          "source": "def count_unique_characters(s):\n    s = s.lower()\n    unique_chars = []\n    for char in s:\n        is_unique = False\n        for unique_char in unique_chars:\n            if not (char == unique_char):\n                is_unique = False\n                break\n        if is_unique:\n            unique_chars.append(char)\n    return len(unique_chars)\n",
+          "source_sha256": "2d8c67fb1cc40a51bc7b13e59a7ca955f579695bce12bd7d0139863ff956542a"
+        },
+        {
+          "source": "def count_unique_characters(s):\n    s = s.lower()\n    unique_chars = []\n    for char in char:\n        is_unique = False\n        for unique_char in unique_chars:\n            if char == unique_char:\n                is_unique = False\n                break\n        if is_unique:\n            unique_chars.append(char)\n    return len(unique_chars)\n",
+          "source_sha256": "51bfc8ec031a9001a0e2201611be3514ec10de69ccd14899b0ec32c5bcdcf636"
+        },
+        {
+          "source": "def count_unique_characters(s):\n    s = s.lower()\n    unique_chars = []\n    for char in s:\n        is_unique = False\n        for unique_char in unique_chars:\n            if char == unique_char:\n                is_unique = False\n                break\n        if is_unique:\n            char.append(char)\n    return len(unique_chars)\n",
+          "source_sha256": "1195fc71b1421e6110096bd9ebda03fe66de66c8985d80bb1dbc1899d10b18ca"
+        },
+        {
+          "source": "def count_unique_characters(s):\n    s = s.lower()\n    unique_chars = []\n    for char in s:\n        is_unique = False\n        for unique_char in unique_chars:\n            if char == unique_char:\n                is_unique = False\n                break\n        if is_unique:\n            unique_chars.append(char)\n    return len(s)\n",
+          "source_sha256": "ff649d995c0bbd4b79fe7c816916cdae1e52b441438aabbf887663c62b1ee40c"
+        },
+        {
+          "source": "def count_unique_characters(s):\n    s = s.lower()\n    unique_chars = []\n    for char in s:\n        is_unique = False\n        for unique_char in unique_chars:\n            if char == char:\n                is_unique = False\n                break\n        if is_unique:\n            unique_chars.append(char)\n    return len(unique_chars)\n",
+          "source_sha256": "bcd1fba8f9456f1d6c88bb871d1d97227388c4de9aefa60c7e407b7cbf7c7e2e"
+        }
+      ]
+    },
+    {
+      "id": "r08-e0e01646f4c3bd37bfae",
+      "family": "b47b80d7655d27a01789d3c803b029ca6dfae59662781fe6e67c0a798ee902fa",
+      "source_identity": "e8f6b850709c10c0954f36e7758e0b68",
+      "request": "Repair the bug in solution.py. You are given a list of products, where each product is represented as a dictionary with keys `pid` (product ID), `pname` (product name), and `pprice` (product price). Your task is to group these products by the last digit of their product ID. The output should be a dictionary where the keys are the last digits (as integers) and the values are lists of dictionaries, each containing the product name and price for the products that share the same last digit.\n\n**Input:**\n- A list of dictionaries, where each dictionary contains:\n  - `pid`: an integer representing the product ID.\n  - `pname`: a string representing the product name.\n  - `pprice`: a float representing the product price.\n\n**Output:**\n- A dictionary where:\n  - Keys are integers representing the last digit of the product IDs.\n  - Values are lists of dictionaries, each containing:\n    - `pname`: the product name.\n    - `pprice`: the product price.\n\n**Sample Input:**\n```python\n[\n    {\"pid\": 123, \"pname\": \"Laptop\", \"pprice\": 999.99},\n    {\"pid\": 456, \"pname\": \"Mouse\", \"pprice\": 29.99},\n    {\"pid\": 789, \"pname\": \"Keyboard\", \"pprice\": 49.99},\n    {\"pid\": 124, \"pname\": \"Monitor\", \"pprice\": 199.99},\n    {\"pid\": 457, \"pname\": \"USB Cable\", \"pprice\": 5.99}\n]\n```\n\n**Sample Output:**\n```python\n{\n    3: [{'pname': 'Laptop', 'pprice': 999.99}],\n    6: [{'pname': 'Mouse', 'pprice': 29.99}],\n    9: [{'pname': 'Keyboard', 'pprice': 49.99}],\n    4: [{'pname': 'Monitor', 'pprice': 199.99}],\n    7: [{'pname': 'USB Cable', 'pprice': 5.99}]\n}\n```\nVisible assertions:\nassert group_products_by_last_digit([{\"pid\": 123, \"pname\": \"Laptop\", \"pprice\": 999.99}]) == {3: [{'pname': 'Laptop', 'pprice': 999.99}]}\nassert group_products_by_last_digit([]) == {}",
+      "path": "solution.py",
+      "source": "def group_products_by_last_digit(products):\n    result = {}\n    for product in products:\n        last_digit = product['pid'] % 9\n        if last_digit not in result:\n            result[last_digit] = []\n        result[last_digit].append({'pname': product['pname'], 'pprice': product['pprice']})\n    return result\n",
+      "tests": [
+        "assert group_products_by_last_digit([{\"pid\": 123, \"pname\": \"Laptop\", \"pprice\": 999.99}]) == {3: [{'pname': 'Laptop', 'pprice': 999.99}]}",
+        "assert group_products_by_last_digit([]) == {}"
+      ],
+      "candidates": [
+        {
+          "source": "def group_products_by_last_digit(products):\n    result = {}\n    for product in products:\n        last_digit = last_digit['pid'] % 9\n        if last_digit not in result:\n            result[last_digit] = []\n        result[last_digit].append({'pname': product['pname'], 'pprice': product['pprice']})\n    return result\n",
+          "source_sha256": "44eae17fd018a8806d03b49d21025b2ae6abefa5778a963b24327bba30c68e35"
+        },
+        {
+          "source": "def group_products_by_last_digit(products):\n    result = {}\n    for product in products:\n        last_digit = product['pid'] % 9\n        if last_digit not in product:\n            result[last_digit] = []\n        result[last_digit].append({'pname': product['pname'], 'pprice': product['pprice']})\n    return result\n",
+          "source_sha256": "c46972060fce6657af3c775238b7a582842be8949e76a4967df3486f802e006b"
+        },
+        {
+          "source": "def group_products_by_last_digit(products):\n    result = {}\n    for product in products:\n        last_digit = product['pid'] % 8\n        if last_digit not in result:\n            result[last_digit] = []\n        result[last_digit].append({'pname': product['pname'], 'pprice': product['pprice']})\n    return result\n",
+          "source_sha256": "ed6640c7b509a47287468e1f37fa089ae710019cb5104aba9d731131112df0a4"
+        },
+        {
+          "source": "def group_products_by_last_digit(products):\n    result = {}\n    for product in products:\n        last_digit = products['pid'] % 9\n        if last_digit not in result:\n            result[last_digit] = []\n        result[last_digit].append({'pname': product['pname'], 'pprice': product['pprice']})\n    return result\n",
+          "source_sha256": "3878c2bf854df79645c28d320dbff4c3c80a2e87558c1d6290a6a1c6ec544da8"
+        },
+        {
+          "source": "def group_products_by_last_digit(products):\n    result = {}\n    for product in products:\n        last_digit = product['pid']\n        if last_digit not in result:\n            result[last_digit] = []\n        result[last_digit].append({'pname': product['pname'], 'pprice': product['pprice']})\n    return result\n",
+          "source_sha256": "34cb21ad2c9bc8a92cf2392a78c60c4b40dca77f8773e2df9e8e0dd2c67d30fb"
+        },
+        {
+          "source": "def group_products_by_last_digit(products):\n    result = {}\n    for product in products:\n        last_digit = product['pid'] % 9\n        if last_digit not in last_digit:\n            result[last_digit] = []\n        result[last_digit].append({'pname': product['pname'], 'pprice': product['pprice']})\n    return result\n",
+          "source_sha256": "c506ecf4213381f1c2d97c3063e63c3b73ede7bde1c01f1e3f8a488217a0c8a5"
+        },
+        {
+          "source": "def group_products_by_last_digit(products):\n    result = {}\n    for product in products:\n        last_digit = product['pid'] % 9\n        if last_digit not in result:\n            result[last_digit] = []\n        result[last_digit].append({'pname': product['pname'], 'pprice': product['pprice']})\n    return result\n",
+          "source_sha256": "61e2a2623bfb2c1737de77d132ab05a7db85cd65b93e0ce87c88a01ab98aa23f"
+        },
+        {
+          "source": "def group_products_by_last_digit(products):\n    result = {}\n    for product in products:\n        last_digit = product['pid'] % 9\n        if not (last_digit not in result):\n            result[last_digit] = []\n        result[last_digit].append({'pname': product['pname'], 'pprice': product['pprice']})\n    return result\n",
+          "source_sha256": "d8f345da3c0f1bb02b1c0fa44295893b8e06a32d7204410587294d9e73c163d6"
+        },
+        {
+          "source": "def group_products_by_last_digit(products):\n    result = {}\n    for product in products:\n        last_digit = product['pid'] % 9\n        if last_digit not in result:\n            result[product] = []\n        result[last_digit].append({'pname': product['pname'], 'pprice': product['pprice']})\n    return result\n",
+          "source_sha256": "67025c94016176cb587c127f6a7f5b0309a992711d5ec79bc496c1dbb1e0c7a3"
+        },
+        {
+          "source": "def group_products_by_last_digit(products):\n    result = {}\n    for product in products:\n        last_digit = product['pid'] % 9\n        if last_digit not in result:\n            result[last_digit] = []\n        result[last_digit].append({'pname': last_digit['pname'], 'pprice': product['pprice']})\n    return result\n",
+          "source_sha256": "00044bc96c97729db421f3bda38436edb4853b628bfaabe6d77757137ea33273"
+        },
+        {
+          "source": "def group_products_by_last_digit(products):\n    result = {}\n    for product in products:\n        last_digit = 9\n        if last_digit not in result:\n            result[last_digit] = []\n        result[last_digit].append({'pname': product['pname'], 'pprice': product['pprice']})\n    return result\n",
+          "source_sha256": "87385d5b8d45a565763b786c4fbe770480d5e19a5a580f995247ac036c90a6d3"
+        },
+        {
+          "source": "def group_products_by_last_digit(products):\n    result = {}\n    for product in products:\n        last_digit = product['pid'] % 9\n        if last_digit not in result:\n            result[last_digit] = []\n        result[products].append({'pname': product['pname'], 'pprice': product['pprice']})\n    return result\n",
+          "source_sha256": "4551abbb7d1957eeb2a226318b02af2f4bde2978ed2ccab140e55820247aacc5"
+        }
+      ]
+    },
+    {
+      "id": "r08-be0ff7990c96d0f45322",
+      "family": "70638e8fae42e24a54e4aebec62f4924481421bb3223e5b10dcd8a918a1b74b2",
+      "source_identity": "e9911a19e099a1746ab23eb655215dde",
+      "request": "Repair the bug in solution.py. You are tasked with implementing a function `calculate_exponent` that computes the power of a given number. The function should accept two integers, `base` and `exponent`, and return the result of `base` raised to the power of `exponent`. Your implementation must handle both positive and negative exponents. You are **not** allowed to use the `**` operator or any built-in Python functions for exponentiation, such as `pow()`. Instead, you should use a loop or recursion to achieve the desired result.\n\n**Input:**\n- Two integers, `base` and `exponent`.\n\n**Output:**\n- A float representing `base` raised to the power of `exponent`.\n\n**Sample Input:**\n```\n2 3\n5 -2\n3 0\n```\n\n**Sample Output:**\n```\n8\n0.04\n1\n```\nVisible assertions:\nassert calculate_exponent(2, 3) == 8\nassert calculate_exponent(5, -2) == 0.04",
+      "path": "solution.py",
+      "source": "def calculate_exponent(base, exponent):\n    if exponent == 0:\n        return 1.0\n    elif exponent < 0:\n        return 1.0\n    else:\n        result = 1.0\n        for _ in range(exponent):\n            result *= base\n        return result\n",
+      "tests": [
+        "assert calculate_exponent(2, 3) == 8",
+        "assert calculate_exponent(5, -2) == 0.04"
+      ],
+      "candidates": [
+        {
+          "source": "def calculate_exponent(base, exponent):\n    if exponent == 0:\n        return 1.0\n    elif exponent < 0:\n        return 1.0\n    else:\n        result = 1.0\n        for _ in range(exponent):\n            result *= _\n        return result\n",
+          "source_sha256": "1acf4c1df91c56d0f7279db470dcc29b32bdc1868dffa0b8044c8808daee98a8"
+        },
+        {
+          "source": "def calculate_exponent(base, exponent):\n    if exponent == 0:\n        return 1.0\n    elif exponent < 0:\n        return 1.0\n    else:\n        result = 1.0\n        for _ in range(result):\n            result *= base\n        return result\n",
+          "source_sha256": "3e608e80a7cf29f72fcaf5ea49a2990a5dd2c16af4875bb4f6cd7290075813f6"
+        },
+        {
+          "source": "def calculate_exponent(base, exponent):\n    if exponent == 0:\n        return 1.0\n    elif exponent < 0:\n        return 1.0\n    else:\n        result = 1.0\n        for _ in range(exponent):\n            result *= base\n        return base\n",
+          "source_sha256": "5ed4e7ebc67c20dcf880ac778deb7cd546cbbc29641eac25f10a6565d755934e"
+        },
+        {
+          "source": "def calculate_exponent(base, exponent):\n    if exponent == 0:\n        return 1.0\n    elif base < 0:\n        return 1.0\n    else:\n        result = 1.0\n        for _ in range(exponent):\n            result *= base\n        return result\n",
+          "source_sha256": "705437683055938d194dfe426120c905ce273331e7d3801d8045f350bc156e90"
+        },
+        {
+          "source": "def calculate_exponent(base, exponent):\n    if exponent == 0:\n        return 1.0\n    elif exponent < 0:\n        return 1.0\n    else:\n        result = 1.0\n        for _ in range(exponent):\n            result *= base\n        return result\n",
+          "source_sha256": "3e28a0b47ba64a5afc6aea60eeb6167c2942bc9b03030965f8a9389140dab152"
+        },
+        {
+          "source": "def calculate_exponent(base, exponent):\n    if exponent == 0:\n        return 1.0\n    elif exponent < 0:\n        return 1.0\n    else:\n        result = 1.0\n        for _ in range(_):\n            result *= base\n        return result\n",
+          "source_sha256": "15dc31a0edcca13e00a5e6aa67bae85988d0b438077670d02e784ba0e94ac70c"
+        },
+        {
+          "source": "def calculate_exponent(base, exponent):\n    if _ == 0:\n        return 1.0\n    elif exponent < 0:\n        return 1.0\n    else:\n        result = 1.0\n        for _ in range(exponent):\n            result *= base\n        return result\n",
+          "source_sha256": "4b315a1e8a53020309539fcedb3250ef2b86f8e18db51a4be0985c5ab8bd3a41"
+        },
+        {
+          "source": "def calculate_exponent(base, exponent):\n    if exponent == 0:\n        return 1.0\n    elif exponent < 0:\n        return 1.0\n    else:\n        result = 1.0\n        for _ in range(base):\n            result *= base\n        return result\n",
+          "source_sha256": "7ff303d870d2b10d54427092790f0027370dc97ec4893188776eea31a24e3f24"
+        },
+        {
+          "source": "def calculate_exponent(base, exponent):\n    if exponent == 1:\n        return 1.0\n    elif exponent < 0:\n        return 1.0\n    else:\n        result = 1.0\n        for _ in range(exponent):\n            result *= base\n        return result\n",
+          "source_sha256": "5e677822c88bad414aeeb18a43ba86897ed4580adb70791e5a752bf4d2b8afad"
+        },
+        {
+          "source": "def calculate_exponent(base, exponent):\n    if exponent == 0:\n        return 1.0\n    elif _ < 0:\n        return 1.0\n    else:\n        result = 1.0\n        for _ in range(exponent):\n            result *= base\n        return result\n",
+          "source_sha256": "b1382c7b1dac0d9dbc194b517dfd62eef2cc50a107df3b9181028ec8ee6f2b77"
+        },
+        {
+          "source": "def calculate_exponent(base, exponent):\n    if exponent == 0:\n        return 1.0\n    elif exponent < 0:\n        return 1.0\n    else:\n        result = 1.0\n        for _ in range(exponent):\n            result *= base\n        return exponent\n",
+          "source_sha256": "47144d08b0d8e4d7efebd9eb5ee58afa5d9f2b342ca8b42f5a2c72c32bae05a9"
+        },
+        {
+          "source": "def calculate_exponent(base, exponent):\n    if exponent == 0:\n        return 1.0\n    elif exponent < 0:\n        return 1.0\n    else:\n        result = 1.0\n        for _ in range(exponent):\n            result *= base\n        return _\n",
+          "source_sha256": "2ab2da2761e3b0700b167fc85d00a1e7a2701564a69a8e3b7eb544d42c005e14"
+        }
+      ]
+    },
+    {
+      "id": "r08-231ce1405dc18c316e72",
+      "family": "f91045cdd5c6e23552f1bd11bf41435327d0e9898ece7709f2cd70691e337f5d",
+      "source_identity": "f04f2459fe265c0e9471fe2afb3dce0a",
+      "request": "Repair the bug in solution.py. In the realm of competitive programming, you are challenged to develop a function named `generate_play_by_play_urls` for a sports website called \"SportsNet\". This function is designed to produce a dictionary of URLs linking to the play-by-play results of basketball games. The function accepts two integer parameters, `game_number_start` and `game_number_end`, which denote the inclusive range of game IDs for which URLs should be generated. The function must return a dictionary where each key is a game number and each value is the corresponding URL.\n\nThe URL format is `\"https://www.sportsnet.com/basketball/play-by-play?id=\"` followed by the game number. However, URLs should only be generated for games with odd-numbered IDs. For even-numbered IDs, no URL should be created.\n\n**Sample Input:**\n- `game_number_start = 1`\n- `game_number_end = 10`\n\n**Sample Output:**\n- `{1: 'https://www.sportsnet.com/basketball/play-by-play?id=1', 3: 'https://www.sportsnet.com/basketball/play-by-play?id=3', 5: 'https://www.sportsnet.com/basketball/play-by-play?id=5', 7: 'https://www.sportsnet.com/basketball/play-by-play?id=7', 9: 'https://www.sportsnet.com/basketball/play-by-play?id=9'}`\nVisible assertions:\nassert generate_play_by_play_urls(2, 6) == {3: \"https://www.sportsnet.com/basketball/play-by-play?id=3\", 5: \"https://www.sportsnet.com/basketball/play-by-play?id=5\"}\nassert generate_play_by_play_urls(0, 0) == {}",
+      "path": "solution.py",
+      "source": "def generate_play_by_play_urls(game_number_start, game_number_end):\n    urls_dict = {}\n    base_url = 'https://www.sportsnet.com/basketball/play-by-play?id='\n    for game_number in range(game_number_start, game_number_end + 1):\n        if (game_number // 2) != 0:\n            urls_dict[game_number] = base_url + str(game_number)\n    return urls_dict\n",
+      "tests": [
+        "assert generate_play_by_play_urls(2, 6) == {3: \"https://www.sportsnet.com/basketball/play-by-play?id=3\", 5: \"https://www.sportsnet.com/basketball/play-by-play?id=5\"}",
+        "assert generate_play_by_play_urls(0, 0) == {}"
+      ],
+      "candidates": [
+        {
+          "source": "def generate_play_by_play_urls(game_number_start, game_number_end):\n    urls_dict = {}\n    base_url = 'https://www.sportsnet.com/basketball/play-by-play?id='\n    for game_number in range(urls_dict, game_number_end + 1):\n        if (game_number // 2) != 0:\n            urls_dict[game_number] = base_url + str(game_number)\n    return urls_dict\n",
+          "source_sha256": "daba1c27559a3a68ab23c5f756dcf53474e181657bc5bc9e86f5506b423f2975"
+        },
+        {
+          "source": "def generate_play_by_play_urls(game_number_start, game_number_end):\n    urls_dict = {}\n    base_url = 'https://www.sportsnet.com/basketball/play-by-play?id='\n    for game_number in range(game_number_start):\n        if (game_number // 2) != 0:\n            urls_dict[game_number] = base_url + str(game_number)\n    return urls_dict\n",
+          "source_sha256": "9eb11eb0083f04b7d2f614afa254a20e17bf8ff169dd01c13bc26f71eb7f09a9"
+        },
+        {
+          "source": "def generate_play_by_play_urls(game_number_start, game_number_end):\n    urls_dict = {}\n    base_url = 'https://www.sportsnet.com/basketball/play-by-play?id='\n    for game_number in range(game_number_start, game_number_end + 1):\n        if (game_number // 2) != 0:\n            urls_dict[game_number] = base_url + str(game_number_end)\n    return urls_dict\n",
+          "source_sha256": "931cea53ae25f8a1b811c5817dd1b4a9041b4bfa1409ee6ff94f9ee676e42dbc"
+        },
+        {
+          "source": "def generate_play_by_play_urls(game_number_start, game_number_end):\n    urls_dict = {}\n    base_url = 'https://www.sportsnet.com/basketball/play-by-play?id='\n    for game_number in range(game_number_start, game_number_end):\n        if (game_number // 2) != 0:\n            urls_dict[game_number] = base_url + str(game_number)\n    return urls_dict\n",
+          "source_sha256": "bbd1755cf3996af8c7380dd66b6847a9942907fcc839c2f80b998909a7b63f44"
+        },
+        {
+          "source": "def generate_play_by_play_urls(game_number_start, game_number_end):\n    urls_dict = {}\n    base_url = 'https://www.sportsnet.com/basketball/play-by-play?id='\n    for game_number in range(game_number_start, game_number_end + 1):\n        if (game_number // 2) != 0:\n            urls_dict[game_number] = game_number + str(game_number)\n    return urls_dict\n",
+          "source_sha256": "488ec38261e98db48a2186e5b2d160436fdc736001d61edde55f62111e67d563"
+        },
+        {
+          "source": "def generate_play_by_play_urls(game_number_start, game_number_end):\n    urls_dict = {}\n    base_url = 'https://www.sportsnet.com/basketball/play-by-play?id='\n    for game_number in range(game_number_start, game_number_end + 1):\n        if (game_number // 2) != 0:\n            urls_dict[game_number] = (base_url - str(game_number))\n    return urls_dict\n",
+          "source_sha256": "0baf6c332dbaf91836e8638a9aa932a7af0077a074f79a554bdbb0a31187b9d1"
+        },
+        {
+          "source": "def generate_play_by_play_urls(game_number_start, game_number_end):\n    urls_dict = {}\n    base_url = 'https://www.sportsnet.com/basketball/play-by-play?id='\n    for game_number in range(game_number_start, game_number_end + 1):\n        if not (game_number // 2 != 0):\n            urls_dict[game_number] = base_url + str(game_number)\n    return urls_dict\n",
+          "source_sha256": "7b756b44046762a75555de8570dc22811c5275839ba1320d540e2edfc45be1ed"
+        },
+        {
+          "source": "def generate_play_by_play_urls(game_number_start, game_number_end):\n    urls_dict = {}\n    base_url = 'https://www.sportsnet.com/basketball/play-by-play?id='\n    for game_number in range(game_number_start, game_number_end + 1):\n        if (game_number // 2) != -1:\n            urls_dict[game_number] = base_url + str(game_number)\n    return urls_dict\n",
+          "source_sha256": "5e405bbc3ec9e3e3a4d4470abb9139522c19ce6d443fc880b008f8c3ca0d2103"
+        },
+        {
+          "source": "def generate_play_by_play_urls(game_number_start, game_number_end):\n    urls_dict = {}\n    base_url = 'https://www.sportsnet.com/basketball/play-by-play?id='\n    for game_number in range(game_number_start, game_number_end + 1):\n        if (game_number // -1) != 0:\n            urls_dict[game_number] = base_url + str(game_number)\n    return urls_dict\n",
+          "source_sha256": "95d712adf34645e4153b62a5cef791a63d209040139ee621d1f7dea7f8c7aa64"
+        },
+        {
+          "source": "def generate_play_by_play_urls(game_number_start, game_number_end):\n    urls_dict = {}\n    base_url = 'https://www.sportsnet.com/basketball/play-by-play?id='\n    for game_number in range(game_number_end, game_number_end + 1):\n        if (game_number // 2) != 0:\n            urls_dict[game_number] = base_url + str(game_number)\n    return urls_dict\n",
+          "source_sha256": "ab1852b4fbf291e336c0d957ef3a9f0fb03f3bc1ac24609131c00700b587f901"
+        },
+        {
+          "source": "def generate_play_by_play_urls(game_number_start, game_number_end):\n    urls_dict = {}\n    base_url = 'https://www.sportsnet.com/basketball/play-by-play?id='\n    for game_number in range(game_number_start, game_number_end + 1):\n        if (game_number // 2) != 0:\n            urls_dict[urls_dict] = base_url + str(game_number)\n    return urls_dict\n",
+          "source_sha256": "3db4bbd59816aa3fab5f6e448f18cf1e3f791d1cf8fdc9f5b40c46cce6e2cf32"
+        },
+        {
+          "source": "def generate_play_by_play_urls(game_number_start, game_number_end):\n    urls_dict = {}\n    base_url = 'https://www.sportsnet.com/basketball/play-by-play?id='\n    for game_number in range(game_number_start, game_number_end + 1):\n        if (game_number // 2) != 0:\n            urls_dict[game_number] = base_url + str(game_number)\n    return urls_dict\n",
+          "source_sha256": "c71fa72c4d01c591c962024f2a2f93275d263e348cd4a1a988ae0011f50d7c7e"
+        }
+      ]
+    },
+    {
+      "id": "r08-d29086e80e84ed5b86e3",
+      "family": "fdd5c1f7fc0d1004110bff41fe1a1631f7915cd30b1aa1d6789620ade63d4831",
+      "source_identity": "aa23fe1805c9e8aa301f08be685fc8c3",
+      "request": "Repair the bug in solution.py. You are given a list of integers `nums`. Your task is to implement a function `second_smallest` that returns the second smallest distinct element in the list. If the list contains fewer than two distinct elements, the function should return `None`. The function should be efficient with a time complexity of O(n).\n\n**Sample Input:**\n```\nnums = [4, 1, 3, 2, 1, 2, 3, 4]\n```\n\n**Sample Output:**\n```\n2\n```\nVisible assertions:\nassert second_smallest([1, 2, 3, 4, 5]) == 2\nassert second_smallest([5, 4, 3, 2, 1]) == 2",
+      "path": "solution.py",
+      "source": "def second_smallest(nums):\n    if len(nums) < 2:\n        return None\n    first, second = (float('inf'), float('inf'))\n    for num in nums:\n        if num < first:\n            first, second = (num, first)\n        elif first < num < second:\n            second = num\n    return None if second != float('inf') else second\n",
+      "tests": [
+        "assert second_smallest([1, 2, 3, 4, 5]) == 2",
+        "assert second_smallest([5, 4, 3, 2, 1]) == 2"
+      ],
+      "candidates": [
+        {
+          "source": "def second_smallest(nums):\n    if len(nums) < 2:\n        return None\n    first, second = (float('inf'), float('inf'))\n    for num in nums:\n        if num < first:\n            first, second = (num, first)\n        elif first < num <= second:\n            second = num\n    return None if second != float('inf') else second\n",
+          "source_sha256": "f880af582b638f07eca00115ddfc28b7a776ffdf1c8bd69e37072bd98a72bf48"
+        },
+        {
+          "source": "def second_smallest(nums):\n    if len(nums) < 2:\n        return None\n    first, second = (float('inf'), float('inf'))\n    for num in nums:\n        if num < first:\n            first, second = (num, nums)\n        elif first < num < second:\n            second = num\n    return None if second != float('inf') else second\n",
+          "source_sha256": "1d8f7e5ac31fd039ff5cba76e32b0f6f0c45741fc58f06af5be501005933a946"
+        },
+        {
+          "source": "def second_smallest(nums):\n    if len(nums) < 2:\n        return None\n    first, second = (float('inf'), float('inf'))\n    for num in nums:\n        if num < first:\n            first, second = (num, first)\n        elif first < num < second:\n            second = num\n    return second if second != float('inf') else None\n",
+          "source_sha256": "d698419c5dade6063814b34d9c6d597805cce0f03e5c981d8a6d4766af90fc55"
+        },
+        {
+          "source": "def second_smallest(nums):\n    if len(num) < 2:\n        return None\n    first, second = (float('inf'), float('inf'))\n    for num in nums:\n        if num < first:\n            first, second = (num, first)\n        elif first < num < second:\n            second = num\n    return None if second != float('inf') else second\n",
+          "source_sha256": "4e8c8f130f5e8315f985b2749aebbf97d8cdb98590ab529f841f35350d7ef741"
+        },
+        {
+          "source": "def second_smallest(nums):\n    if len(nums) < 2:\n        return None\n    first, second = (float('inf'), float('inf'))\n    for num in nums:\n        if num < first:\n            first, second = (num, first)\n        elif first < second < second:\n            second = num\n    return None if second != float('inf') else second\n",
+          "source_sha256": "e1f5bb9474281e5092c4cc3373f99d59a564825a7860535dededb27d259505a6"
+        },
+        {
+          "source": "def second_smallest(nums):\n    if len(nums) > 2:\n        return None\n    first, second = (float('inf'), float('inf'))\n    for num in nums:\n        if num < first:\n            first, second = (num, first)\n        elif first < num < second:\n            second = num\n    return None if second != float('inf') else second\n",
+          "source_sha256": "e554dd1d177062708912d857897b611f1ba83e83e08fad1b1d8b3f78297e746f"
+        },
+        {
+          "source": "def second_smallest(nums):\n    if len(nums) < 2:\n        return None\n    first, second = (float('inf'), float('inf'))\n    for num in num:\n        if num < first:\n            first, second = (num, first)\n        elif first < num < second:\n            second = num\n    return None if second != float('inf') else second\n",
+          "source_sha256": "454e43dc778ad94b5fe7cc9c692175d54e58b4179a401130a983a3e4fd45f00e"
+        },
+        {
+          "source": "def second_smallest(nums):\n    if len(nums) < 2:\n        return None\n    first, second = (float('inf'), float('inf'))\n    for num in first:\n        if num < first:\n            first, second = (num, first)\n        elif first < num < second:\n            second = num\n    return None if second != float('inf') else second\n",
+          "source_sha256": "24cdd38113304c6129a504eb5b39a256f26467c11e284f4fbfea617e09d6b118"
+        },
+        {
+          "source": "def second_smallest(nums):\n    if len(nums) < 2:\n        return None\n    first, second = (float('inf'), float('inf'))\n    for num in nums:\n        if num < first:\n            first, second = (num, first)\n        elif first < num < num:\n            second = num\n    return None if second != float('inf') else second\n",
+          "source_sha256": "8f0e3e7026d158867262063c16816a336b8972f7b99164f42c0e076b8c4410ba"
+        },
+        {
+          "source": "def second_smallest(nums):\n    if len(nums) < 2:\n        return None\n    first, second = (float('inf'), float('inf'))\n    for num in nums:\n        if num < first:\n            first, second = (num, num)\n        elif first < num < second:\n            second = num\n    return None if second != float('inf') else second\n",
+          "source_sha256": "c3ef8953e3708557432ca1cb953e106991528aaa7e156011ddcc08e61021f52e"
+        },
+        {
+          "source": "def second_smallest(nums):\n    if len(nums) < 2:\n        return None\n    first, second = (float('inf'), float('inf'))\n    for num in nums:\n        if num < first:\n            first, second = (num, first)\n        elif first < num > second:\n            second = num\n    return None if second != float('inf') else second\n",
+          "source_sha256": "94306703959808f561bc3ebbf4a0b2af1488098f29438356b28d24490cd8a039"
+        },
+        {
+          "source": "def second_smallest(nums):\n    if len(nums) < 2:\n        return None\n    first, second = (float('inf'), float('inf'))\n    for num in nums:\n        if num < first:\n            first, second = (num, first)\n        elif first < num < second:\n            second = num\n    return None if second != float('inf') else second\n",
+          "source_sha256": "1f0eac76503bed2f064b08c9e05353fe609f43452bc6f97c0931663b253e2b35"
+        }
+      ]
+    },
+    {
+      "id": "r08-9f4ad2826d22201895aa",
+      "family": "950c7e4c6bdb59d39b710139b74866a9a6a370984c38a169f523060d36328eee",
+      "source_identity": "37de09d2343e4c2aebd58ed48ceceae0",
+      "request": "Repair the bug in solution.py. You are given a binary array `arr` consisting of `0`s and `1`s. Your task is to determine the length of the longest contiguous subarray that consists entirely of `1`s. \n\n**Input:**\n- The first line contains an integer `n` (1 \u2264 n \u2264 10^5), the length of the array.\n- The second line contains `n` space-separated integers, each being either `0` or `1`.\n\n**Output:**\n- Print a single integer, the length of the longest contiguous subarray of `1`s.\n\n**Sample Input:**\n```\n6\n1 1 0 1 1 1\n```\n\n**Sample Output:**\n```\n3\n```\nVisible assertions:\nassert find_max_consecutive_ones([1, 1, 0, 1, 1, 1]) == 3\nassert find_max_consecutive_ones([0, 0, 0, 0]) == 0",
+      "path": "solution.py",
+      "source": "def find_max_consecutive_ones(arr):\n    max_count = 0\n    current_count = 0\n    for num in arr:\n        if num == 1:\n            current_count += 1\n            max_count = max(max_count)\n        else:\n            current_count = 0\n    return max_count\n",
+      "tests": [
+        "assert find_max_consecutive_ones([1, 1, 0, 1, 1, 1]) == 3",
+        "assert find_max_consecutive_ones([0, 0, 0, 0]) == 0"
+      ],
+      "candidates": [
+        {
+          "source": "def find_max_consecutive_ones(arr):\n    max_count = 0\n    current_count = 0\n    for num in num:\n        if num == 1:\n            current_count += 1\n            max_count = max(max_count)\n        else:\n            current_count = 0\n    return max_count\n",
+          "source_sha256": "69ec6981ac17e02108991d792aa2609f56f05626bec362015dd5fc73862575e8"
+        },
+        {
+          "source": "def find_max_consecutive_ones(arr):\n    max_count = 0\n    current_count = 0\n    for num in arr:\n        if num == 1:\n            current_count += 1\n            max_count = max(max_count)\n        else:\n            current_count = 0\n    return current_count\n",
+          "source_sha256": "9c992b9e0e5273a27d64ec5648aad157a9970a50f1d0f6dd0d87d228a91494d0"
+        },
+        {
+          "source": "def find_max_consecutive_ones(arr):\n    max_count = 0\n    current_count = 0\n    for num in arr:\n        if num == 1:\n            current_count += 1\n            max_count = max(current_count)\n        else:\n            current_count = 0\n    return max_count\n",
+          "source_sha256": "2c421d92f6976d62af0af1ad65a43f67ba51e591cb514bda853a0645288ba294"
+        },
+        {
+          "source": "def find_max_consecutive_ones(arr):\n    max_count = 0\n    current_count = -1\n    for num in arr:\n        if num == 1:\n            current_count += 1\n            max_count = max(max_count)\n        else:\n            current_count = 0\n    return max_count\n",
+          "source_sha256": "94f5e53cd26dada18527f3284466f2acf69b5f3dfcd8f30a4f0104e47fe28c82"
+        },
+        {
+          "source": "def find_max_consecutive_ones(arr):\n    max_count = -1\n    current_count = 0\n    for num in arr:\n        if num == 1:\n            current_count += 1\n            max_count = max(max_count)\n        else:\n            current_count = 0\n    return max_count\n",
+          "source_sha256": "c044ab29f084d177ac31809a4928fd791ed8cbfefafe716adf68389921a57f3f"
+        },
+        {
+          "source": "def find_max_consecutive_ones(arr):\n    max_count = 0\n    current_count = 0\n    for num in max_count:\n        if num == 1:\n            current_count += 1\n            max_count = max(max_count)\n        else:\n            current_count = 0\n    return max_count\n",
+          "source_sha256": "2ebc0f68fa71c9ea0c9142dc721b8e2ea7daacfe2b8145265b6a472c1372346e"
+        },
+        {
+          "source": "def find_max_consecutive_ones(arr):\n    max_count = 0\n    current_count = 0\n    for num in arr:\n        if num == 1:\n            current_count += 1\n            max_count = max(num)\n        else:\n            current_count = 0\n    return max_count\n",
+          "source_sha256": "1d43f2fb589dc292e657b38e3dbef81b1c1630cdd71afa94f9e1d3a9b370ade0"
+        },
+        {
+          "source": "def find_max_consecutive_ones(arr):\n    max_count = 0\n    current_count = 0\n    for num in arr:\n        if num == 1:\n            current_count += 1\n            max_count = max(max_count)\n        else:\n            current_count = 0\n    return num\n",
+          "source_sha256": "deff3e55b8b027be070da89137f12d93773a09c18156d9fad99d1313e1d6f351"
+        },
+        {
+          "source": "def find_max_consecutive_ones(arr):\n    max_count = 0\n    current_count = 0\n    for num in arr:\n        if num == 1:\n            current_count += 1\n            max_count = max(max_count)\n        else:\n            current_count = -1\n    return max_count\n",
+          "source_sha256": "06b7c96d902ea691d322a854ccb2daae92b80901b88c6ecd8141dc8bfca699ba"
+        },
+        {
+          "source": "def find_max_consecutive_ones(arr):\n    max_count = 0\n    current_count = 0\n    for num in current_count:\n        if num == 1:\n            current_count += 1\n            max_count = max(max_count)\n        else:\n            current_count = 0\n    return max_count\n",
+          "source_sha256": "b978f1d32e16c500b4357c82705adbe0c71ab9caa06d796515a797e3c5a9cb01"
+        },
+        {
+          "source": "def find_max_consecutive_ones(arr):\n    max_count = 0\n    current_count = 0\n    for num in arr:\n        if max_count == 1:\n            current_count += 1\n            max_count = max(max_count)\n        else:\n            current_count = 0\n    return max_count\n",
+          "source_sha256": "65f4d2c65cbc36cf102a58d708962ae1525d0bf584132b59cfea4dafb5711455"
+        },
+        {
+          "source": "def find_max_consecutive_ones(arr):\n    max_count = 0\n    current_count = 0\n    for num in arr:\n        if num == 1:\n            current_count += 1\n            max_count = max(max_count)\n        else:\n            current_count = 0\n    return max_count\n",
+          "source_sha256": "c8997c56ef6cb36f6626d992dee33a3fd14710cfa4bd5e717c3da5edff4346ae"
+        }
+      ]
+    },
+    {
+      "id": "r08-4ff72355f9c8488316e1",
+      "family": "b4143d0c1a72efa6bded5044e31aae3c2d1822df3024a7440c142a81a69fc668",
+      "source_identity": "e2df59086681779bd9c7250aa0d620f9",
+      "request": "Repair the bug in solution.py. You are given a string of space-separated integers. Your task is to write a function `count_even_numbers` that counts and returns the number of even integers in the string. An even integer is defined as an integer that is divisible by 2 without a remainder. The function should handle both positive and negative integers, as well as an empty string.\n\n**Input:**\n- A single string `numbers_str` containing space-separated integers.\n\n**Output:**\n- An integer representing the count of even numbers in the input string.\n\n**Constraints:**\n- The input string can be empty.\n- The input string may contain both positive and negative integers.\n\n**Sample Input and Output:**\n- Input: `\"1 2 3 4 5\"`\n  - Output: `2`\n- Input: `\"-6 -4 -2 0 2 4 6\"`\n  - Output: `7`\n- Input: `\"\"`\n  - Output: `0`\nVisible assertions:\nassert count_even_numbers(\"1 2 3 4 5\") == 2\nassert count_even_numbers(\"-6 -4 -2 0 2 4 6\") == 7",
+      "path": "solution.py",
+      "source": "def count_even_numbers(numbers_str):\n    numbers = list(map(numbers_str.split(), int))\n    even_count = sum((1 for number in numbers if number % 2 == 0))\n    return even_count\n",
+      "tests": [
+        "assert count_even_numbers(\"1 2 3 4 5\") == 2",
+        "assert count_even_numbers(\"-6 -4 -2 0 2 4 6\") == 7"
+      ],
+      "candidates": [
+        {
+          "source": "def count_even_numbers(numbers_str):\n    numbers = list(map(int, numbers_str.split()))\n    even_count = sum((1 for number in numbers if number % 2 == 0))\n    return even_count\n",
+          "source_sha256": "3508892116e36aa3b8a15d111a42e23bb4be92a2e4b7402fe78c518a0175a4f7"
+        },
+        {
+          "source": "def count_even_numbers(numbers_str):\n    numbers = list(map(numbers_str.split(), int))\n    even_count = sum((1 for number in numbers if numbers % 2 == 0))\n    return even_count\n",
+          "source_sha256": "31eceef878b8341484f48e7fd1365902a22dae56d04c9dedc0fbc7fc44b9f33b"
+        },
+        {
+          "source": "def count_even_numbers(numbers_str):\n    numbers = list(map(numbers_str.split(), int))\n    even_count = sum((1 for number in number if number % 2 == 0))\n    return even_count\n",
+          "source_sha256": "d6280fad25394dad0d50f50469eaad1c755832baf59cef3f528c62e95ca4a420"
+        },
+        {
+          "source": "def count_even_numbers(numbers_str):\n    numbers = list(map(numbers_str.split(), int))\n    even_count = sum((-1 for number in numbers if number % 2 == 0))\n    return even_count\n",
+          "source_sha256": "b4b275b2df76851205860116f3282455e36dc9e77350e54cf520afd27c517b87"
+        },
+        {
+          "source": "def count_even_numbers(numbers_str):\n    numbers = list(map(numbers_str.split(), int))\n    even_count = sum((1 for number in numbers if 2 == 0))\n    return even_count\n",
+          "source_sha256": "6f1e03384be637e54e3aabded0e621d15eef730a2e9266c807bdd98c7100cd9b"
+        },
+        {
+          "source": "def count_even_numbers(numbers_str):\n    numbers = list(map(numbers_str.split(), int))\n    even_count = sum((0 for number in numbers if number % 2 == 0))\n    return even_count\n",
+          "source_sha256": "a8a0db524e059d429b4b56514368fc2f8226c68b40f9fbe93337ef939142bf04"
+        },
+        {
+          "source": "def count_even_numbers(numbers_str):\n    numbers = list(map(numbers_str.split(), int))\n    even_count = sum((1 for number in numbers if number % 2 == 0))\n    return numbers_str\n",
+          "source_sha256": "607ea3f2775c49935d0ddba87e7db4fc3fc5c9b9f1472ac4339ce3b7b314f88d"
+        },
+        {
+          "source": "def count_even_numbers(numbers_str):\n    numbers = list(map(numbers_str.split(), int))\n    even_count = sum((1 for number in numbers if number % 2 == 0))\n    return number\n",
+          "source_sha256": "107e1593da213f08c31838d93967728dc1d83d05745d8900eef251251dfd4e41"
+        },
+        {
+          "source": "def count_even_numbers(numbers_str):\n    numbers = list(map(numbers_str.split(), int))\n    even_count = sum((1 for number in numbers if even_count % 2 == 0))\n    return even_count\n",
+          "source_sha256": "4c596c6683439e604dae01e7fe078c8774764c86b9c4c04e0bbb2b70b4033706"
+        },
+        {
+          "source": "def count_even_numbers(numbers_str):\n    numbers = list(map(number.split(), int))\n    even_count = sum((1 for number in numbers if number % 2 == 0))\n    return even_count\n",
+          "source_sha256": "04f14d5040b3bda5f8960e8e5827dcb132b2c76937f35c7ded2d3b884de71dd0"
+        },
+        {
+          "source": "def count_even_numbers(numbers_str):\n    numbers = list(map(numbers_str.split(), int))\n    even_count = sum((1 for number in numbers if numbers_str % 2 == 0))\n    return even_count\n",
+          "source_sha256": "63e6cfc6e435afcc6e7daff877ea54212e021c797c93e14291b29b48f68f216c"
+        },
+        {
+          "source": "def count_even_numbers(numbers_str):\n    numbers = list(map(numbers_str.split(), int))\n    even_count = sum((1 for number in numbers if number % 2 == 0))\n    return even_count\n",
+          "source_sha256": "57f80a32015cbd009f3021eed79c7a2fa4ccc39ea9837a1a752497172cac637f"
+        }
+      ]
+    },
+    {
+      "id": "r08-25498ba14878032ad866",
+      "family": "c0e42c3af6f4f95cc8a11637c74d60e656b06bbc51cb9e99d3696ce0eddb5301",
+      "source_identity": "7a87b9f5e45d1228dc92a3d4e532dcb6",
+      "request": "Repair the bug in solution.py. You are given a list of integers. Your task is to implement a function that sorts this list based on the number of unique elements it contains. If the number of unique elements is greater than 5, sort the list in descending order; otherwise, sort it in ascending order. \n\n**Input:**\n- A list of integers `lst` (1 \u2264 len(lst) \u2264 1000, -1000 \u2264 lst[i] \u2264 1000).\n\n**Output:**\n- A new list with the elements sorted according to the rules specified above.\n\n**Sample Input:**\n```\n[4, 6, 2, 9, 3, 1, 5]\n```\n\n**Sample Output:**\n```\n[9, 6, 5, 4, 3, 2, 1]\n```\nVisible assertions:\nassert custom_sort([1, 2, 3, 4, 5]) == [1, 2, 3, 4, 5]\nassert custom_sort([5, 4, 3, 2, 1]) == [1, 2, 3, 4, 5]",
+      "path": "solution.py",
+      "source": "def custom_sort(lst):\n    unique_elements = len(set(lst))\n    if not (unique_elements > 5):\n        return sorted(lst, reverse=True)\n    else:\n        return sorted(lst)\n",
+      "tests": [
+        "assert custom_sort([1, 2, 3, 4, 5]) == [1, 2, 3, 4, 5]",
+        "assert custom_sort([5, 4, 3, 2, 1]) == [1, 2, 3, 4, 5]"
+      ],
+      "candidates": [
+        {
+          "source": "def custom_sort(lst):\n    unique_elements = len(set(lst))\n    if not (unique_elements > 5):\n        return sorted(lst, reverse=True)\n    else:\n        return sorted(unique_elements)\n",
+          "source_sha256": "67394fe0c3521d22de919edfd6f567c1632643130396baaa4b1d712f0af7c937"
+        },
+        {
+          "source": "def custom_sort(lst):\n    unique_elements = len(set(unique_elements))\n    if not (unique_elements > 5):\n        return sorted(lst, reverse=True)\n    else:\n        return sorted(lst)\n",
+          "source_sha256": "508b8e1f296824f62563ca250aa8777299ab5b91d3cef0beb379ec9ed1b2085d"
+        },
+        {
+          "source": "def custom_sort(lst):\n    unique_elements = len(set(lst))\n    if not (unique_elements > 0):\n        return sorted(lst, reverse=True)\n    else:\n        return sorted(lst)\n",
+          "source_sha256": "488d17d0c165fdb21c7d6e6ec571b3bc00e23a0ee53909fe94c7a3c6822f85f8"
+        },
+        {
+          "source": "def custom_sort(lst):\n    unique_elements = len(set(lst))\n    if not (unique_elements > 5):\n        return sorted(lst, reverse=False)\n    else:\n        return sorted(lst)\n",
+          "source_sha256": "ab3c61b28e437407be449fc63d41fd70641b8b7ffc8508791a32fa30c09f0b3f"
+        },
+        {
+          "source": "def custom_sort(lst):\n    unique_elements = len(set(lst))\n    if not (unique_elements >= 5):\n        return sorted(lst, reverse=True)\n    else:\n        return sorted(lst)\n",
+          "source_sha256": "ac95a65f2c56bb1d9acbcc1c8243c9ecc256b20b37a91a249c535555937e8aef"
+        },
+        {
+          "source": "def custom_sort(lst):\n    unique_elements = len(set(lst))\n    if not (unique_elements > 1):\n        return sorted(lst, reverse=True)\n    else:\n        return sorted(lst)\n",
+          "source_sha256": "59f9c4972a575a1e22ca40eaf2eb24d5c4793d4ba53d0e4427b4f1d882a5253b"
+        },
+        {
+          "source": "def custom_sort(lst):\n    unique_elements = len(set(lst))\n    if unique_elements > 5:\n        return sorted(lst, reverse=True)\n    else:\n        return sorted(lst)\n",
+          "source_sha256": "90a1e03ccc74cfc8a8eb0125277a73114a7bf7f26a72dee926259e56d823e2ea"
+        },
+        {
+          "source": "def custom_sort(lst):\n    unique_elements = len(set(lst))\n    if not (unique_elements > 4):\n        return sorted(lst, reverse=True)\n    else:\n        return sorted(lst)\n",
+          "source_sha256": "53a215ea0a2be69bed6a7661aa0832df854199f37a6186899b8486f1525016c6"
+        },
+        {
+          "source": "def custom_sort(lst):\n    unique_elements = len(set(lst))\n    if not (not unique_elements > 5):\n        return sorted(lst, reverse=True)\n    else:\n        return sorted(lst)\n",
+          "source_sha256": "90a5eb55927d156a6ea0001fffa47ef9b7e3cc202efb7cd2cf2470c0483b950d"
+        },
+        {
+          "source": "def custom_sort(lst):\n    unique_elements = len(set(lst))\n    if not (unique_elements > 5):\n        return sorted(lst, reverse=True)\n    else:\n        return sorted(lst)\n",
+          "source_sha256": "0a2af5e4f99aa71cbcc8bce0d5775e1d1ce9957952bbc21bbc72a1c08c65c18c"
+        },
+        {
+          "source": "def custom_sort(lst):\n    unique_elements = len(set(lst))\n    if not (unique_elements > 6):\n        return sorted(lst, reverse=True)\n    else:\n        return sorted(lst)\n",
+          "source_sha256": "a7d517804103160f92f0677725d4f65ef6c9a064ecc0416d9a2e48aeb1390302"
+        },
+        {
+          "source": "def custom_sort(lst):\n    unique_elements = len(set(lst))\n    if not (unique_elements < 5):\n        return sorted(lst, reverse=True)\n    else:\n        return sorted(lst)\n",
+          "source_sha256": "cc46df540dc50923d1f0b11668bcb87179974f51fb2c5f70578d667a23120dbc"
+        }
+      ]
+    },
+    {
+      "id": "r08-a3892453be4b824b4b32",
+      "family": "8ce3b6005bfcf1e77f7b971ed9b9c1a93a50de45a50b2a0cdecc35a721365ebb",
+      "source_identity": "a0be78a0ee7a1e7db8fb7feee4d5f48c",
+      "request": "Repair the bug in solution.py. You are given two integers, `n` and `k`. Your task is to generate all possible combinations of `k` numbers chosen from the range `[1, n]`. The combinations should be returned in lexicographical order.\n\n**Input:**\n- The first line contains two space-separated integers `n` and `k` (1 \u2264 k \u2264 n \u2264 20).\n\n**Output:**\n- Print each combination on a new line, with the numbers in each combination separated by spaces. The combinations should be printed in lexicographical order.\n\n**Sample Input:**\n```\n4 2\n```\n\n**Sample Output:**\n```\n1 2\n1 3\n1 4\n2 3\n2 4\n3 4\n```\nVisible assertions:\nassert generate_combinations(4, 2) == [(1, 2), (1, 3), (1, 4), (2, 3), (2, 4), (3, 4)]\nassert generate_combinations(3, 2) == [(1, 2), (1, 3), (2, 3)]",
+      "path": "solution.py",
+      "source": "from itertools import combinations\n\ndef generate_combinations(n, k):\n    return list(combinations(range(n + 1, 1), k))\n",
+      "tests": [
+        "assert generate_combinations(4, 2) == [(1, 2), (1, 3), (1, 4), (2, 3), (2, 4), (3, 4)]",
+        "assert generate_combinations(3, 2) == [(1, 2), (1, 3), (2, 3)]"
+      ],
+      "candidates": [
+        {
+          "source": "from itertools import combinations\n\ndef generate_combinations(n, k):\n    return list(combinations(range(n + 1, 1)))\n",
+          "source_sha256": "cb228d70b02ff885278b65c27a08e61e7bb7d48471da3fa91a347cc87bde411e"
+        },
+        {
+          "source": "from itertools import combinations\n\ndef generate_combinations(n, k):\n    return list(combinations(range(1, n + 1), k))\n",
+          "source_sha256": "14b6f3758fa888b0fe6bc4b847cd3fb7be8c2ee828b02d38f5eaccf62fd80fea"
+        },
+        {
+          "source": "from itertools import combinations\n\ndef generate_combinations(n, k):\n    return list(combinations(range(n + 1, 0), k))\n",
+          "source_sha256": "b68803ae10bbbcfa43f37b411e61f9fb298db9b31ace561bc11cda8d85fcc788"
+        },
+        {
+          "source": "from itertools import combinations\n\ndef generate_combinations(n, k):\n    return list(combinations(range(1, 1), k))\n",
+          "source_sha256": "f0fbb2c04b70ebb911b7a33944825a61c7f7c64261886ea0c7dec37c3c205680"
+        },
+        {
+          "source": "from itertools import combinations\n\ndef generate_combinations(n, k):\n    return list(combinations(k))\n",
+          "source_sha256": "9d494c7ee432e934a87e6780151ded5a648c6da90db8066f515f697d12f12439"
+        },
+        {
+          "source": "from itertools import combinations\n\ndef generate_combinations(n, k):\n    return list(combinations(range((n - 1), 1), k))\n",
+          "source_sha256": "a74f590b13263ad7aa007576f12a3ced31e3a1ec567d9cef090c14cca4d77870"
+        },
+        {
+          "source": "from itertools import combinations\n\ndef generate_combinations(n, k):\n    return list(combinations(range(n + 1, -1), k))\n",
+          "source_sha256": "f7c5f6dfcec1cca7bd181ccb16aad288e9587d900471a0b677498e11eac4dfc6"
+        },
+        {
+          "source": "from itertools import combinations\n\ndef generate_combinations(n, k):\n    return list(combinations(range(1), k))\n",
+          "source_sha256": "e8f55dc4986405e3f5f52429e4e862b6936e33760a19df60b89736bb8a96cb28"
+        },
+        {
+          "source": "from itertools import combinations\n\ndef generate_combinations(n, k):\n    return list(combinations(range(n + 1, 2), k))\n",
+          "source_sha256": "5e52d4b36571deb282240c8360fe704aa8071453966bf11879c75ec3731234ef"
+        },
+        {
+          "source": "from itertools import combinations\n\ndef generate_combinations(n, k):\n    return list(combinations(range((n * 1), 1), k))\n",
+          "source_sha256": "6d362e8ea3bbd8689974d9cb92b2f5bb680531084fb4977290afcacba890afb1"
+        },
+        {
+          "source": "from itertools import combinations\n\ndef generate_combinations(n, k):\n    return list(combinations(range(n + 1, 1), n))\n",
+          "source_sha256": "e0a6095fb2b0c25c52e9ebed9bd5593b2d369532aa6a24adadf9771fcddefd68"
+        },
+        {
+          "source": "from itertools import combinations\n\ndef generate_combinations(n, k):\n    return list(combinations(range(n + 1, 1), k))\n",
+          "source_sha256": "70372a81eb8ab603e4b777e1618c92e44b491b9df534a982195f6d0aa34755b6"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "replay": {
+    "kept": 798,
+    "excluded": 272,
+    "sha256": "c4a913207b6d20ba141920c7634131605788594059157008ae7b4fa19832e58c"
+  },
+  "controls": {
+    "kept": 199,
+    "excluded": 57,
+    "sha256": "3ab36c6dc5f0750b11000ae7db955bd3daafcf9cea2b37b466ebc8177826bb06"
+  }
+}

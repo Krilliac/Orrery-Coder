@@ -1,0 +1,1920 @@
+{
+  "complete": true,
+  "hidden_used": false,
+  "protocol_sha256": "51b98bf8571c3a89dc6608294ddb6caafe2565c1fccc238b5b46ddd94fc1f116",
+  "rows": [
+    {
+      "id": "last_window",
+      "family": "last_window",
+      "grammar_scope": "outside:wrong slice",
+      "neural": [
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_last_window_spruce(items, n):\n    return items[:n] if n else []\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_0.py",
+                "before_sha256": "5ae21830c7a6d3c03d8e34cc611bfdb2cb78b9669a587c50ee9f35a9aab58283",
+                "after_sha256": "5ae21830c7a6d3c03d8e34cc611bfdb2cb78b9669a587c50ee9f35a9aab58283",
+                "bytes": 74
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_last_window_spruce(items, n):\n    return items[:n] if n else []\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_0.py",
+                "before_sha256": "5ae21830c7a6d3c03d8e34cc611bfdb2cb78b9669a587c50ee9f35a9aab58283",
+                "after_sha256": "5ae21830c7a6d3c03d8e34cc611bfdb2cb78b9669a587c50ee9f35a9aab58283",
+                "bytes": 74
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_last_window_spruce(items, n):\n    return items[:n] if n else []\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_0.py",
+                "before_sha256": "5ae21830c7a6d3c03d8e34cc611bfdb2cb78b9669a587c50ee9f35a9aab58283",
+                "after_sha256": "5ae21830c7a6d3c03d8e34cc611bfdb2cb78b9669a587c50ee9f35a9aab58283",
+                "bytes": 74
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_last_window_spruce(items, n):\n    return items[:n] if n else []\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_0.py",
+                "before_sha256": "5ae21830c7a6d3c03d8e34cc611bfdb2cb78b9669a587c50ee9f35a9aab58283",
+                "after_sha256": "5ae21830c7a6d3c03d8e34cc611bfdb2cb78b9669a587c50ee9f35a9aab58283",
+                "bytes": 74
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_last_window_spruce(items, n):\n    return items[:n] if n else []\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_0.py",
+                "before_sha256": "5ae21830c7a6d3c03d8e34cc611bfdb2cb78b9669a587c50ee9f35a9aab58283",
+                "after_sha256": "5ae21830c7a6d3c03d8e34cc611bfdb2cb78b9669a587c50ee9f35a9aab58283",
+                "bytes": 74
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_last_window_spruce(items, n):\n    return items[:n] if n else []\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_0.py",
+                "before_sha256": "5ae21830c7a6d3c03d8e34cc611bfdb2cb78b9669a587c50ee9f35a9aab58283",
+                "after_sha256": "5ae21830c7a6d3c03d8e34cc611bfdb2cb78b9669a587c50ee9f35a9aab58283",
+                "bytes": 74
+              }
+            ]
+          }
+        }
+      ],
+      "discrete": [],
+      "discrete_public": [],
+      "neural_selected": 0,
+      "discrete_selected": 0,
+      "hybrid": [
+        "neural",
+        0
+      ],
+      "neural_distinct": 1,
+      "neural_unchanged": 6
+    },
+    {
+      "id": "unique_sorted",
+      "family": "unique_sorted",
+      "grammar_scope": "outside:missing operation",
+      "neural": [
+        {
+          "valid": true,
+          "changed": true,
+          "public_passed": false,
+          "source": "def probe_unique_sorted_spruce(values):\n    return list(dict.fromkeys(values))\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_1.py",
+                "before_sha256": "03cfe1eda0d08824e4ac3f6e45fe822bd08a33772b13cf6fee305f9d6606192f",
+                "after_sha256": "fe559285be402aa7adf6e5c0e8892decab9989eac9df1d005041e6e37b5a9c9f",
+                "bytes": 79
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_unique_sorted_spruce(values):\n    return sorted(values)\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_1.py",
+                "before_sha256": "03cfe1eda0d08824e4ac3f6e45fe822bd08a33772b13cf6fee305f9d6606192f",
+                "after_sha256": "03cfe1eda0d08824e4ac3f6e45fe822bd08a33772b13cf6fee305f9d6606192f",
+                "bytes": 66
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": true,
+          "public_passed": false,
+          "source": "def probe_unique_sorted_spruce(values):\n    return list(values)\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_1.py",
+                "before_sha256": "03cfe1eda0d08824e4ac3f6e45fe822bd08a33772b13cf6fee305f9d6606192f",
+                "after_sha256": "3047e39803be0470d577fd62f33b8b6f2a85e048bdd18bad2355757bbaccddd5",
+                "bytes": 64
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": true,
+          "public_passed": false,
+          "source": "def probe_unique_sorted_spruce(values):\n    return list(dict.fromkeys(values))\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_1.py",
+                "before_sha256": "03cfe1eda0d08824e4ac3f6e45fe822bd08a33772b13cf6fee305f9d6606192f",
+                "after_sha256": "fe559285be402aa7adf6e5c0e8892decab9989eac9df1d005041e6e37b5a9c9f",
+                "bytes": 79
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_unique_sorted_spruce(values):\n    return sorted(values)\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_1.py",
+                "before_sha256": "03cfe1eda0d08824e4ac3f6e45fe822bd08a33772b13cf6fee305f9d6606192f",
+                "after_sha256": "03cfe1eda0d08824e4ac3f6e45fe822bd08a33772b13cf6fee305f9d6606192f",
+                "bytes": 66
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_unique_sorted_spruce(values):\n    return sorted(values)\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_1.py",
+                "before_sha256": "03cfe1eda0d08824e4ac3f6e45fe822bd08a33772b13cf6fee305f9d6606192f",
+                "after_sha256": "03cfe1eda0d08824e4ac3f6e45fe822bd08a33772b13cf6fee305f9d6606192f",
+                "bytes": 66
+              }
+            ]
+          }
+        }
+      ],
+      "discrete": [],
+      "discrete_public": [],
+      "neural_selected": 1,
+      "discrete_selected": 0,
+      "hybrid": [
+        "neural",
+        1
+      ],
+      "neural_distinct": 3,
+      "neural_unchanged": 3
+    },
+    {
+      "id": "lookup_key",
+      "family": "lookup_key",
+      "grammar_scope": "outside:wrong variable",
+      "neural": [
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_lookup_key_spruce(mapping, key, fallback):\n    return mapping.get(fallback, fallback)\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_2.py",
+                "before_sha256": "fd3768dbf60645b8ff36b93edda6f4b255746e77cc101d1950a316fe46807a14",
+                "after_sha256": "fd3768dbf60645b8ff36b93edda6f4b255746e77cc101d1950a316fe46807a14",
+                "bytes": 96
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": true,
+          "public_passed": false,
+          "source": "def probe_lookup_key_spruce(mapping, key, fallback):\n    return mapping.get( fallback, fallback)\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_2.py",
+                "before_sha256": "fd3768dbf60645b8ff36b93edda6f4b255746e77cc101d1950a316fe46807a14",
+                "after_sha256": "dea619a60e154c436206bb19f51be3c07963d19d4bc0d8d7da7a12578f880d34",
+                "bytes": 97
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_lookup_key_spruce(mapping, key, fallback):\n    return mapping.get(fallback, fallback)\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_2.py",
+                "before_sha256": "fd3768dbf60645b8ff36b93edda6f4b255746e77cc101d1950a316fe46807a14",
+                "after_sha256": "fd3768dbf60645b8ff36b93edda6f4b255746e77cc101d1950a316fe46807a14",
+                "bytes": 96
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_lookup_key_spruce(mapping, key, fallback):\n    return mapping.get(fallback, fallback)\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_2.py",
+                "before_sha256": "fd3768dbf60645b8ff36b93edda6f4b255746e77cc101d1950a316fe46807a14",
+                "after_sha256": "fd3768dbf60645b8ff36b93edda6f4b255746e77cc101d1950a316fe46807a14",
+                "bytes": 96
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_lookup_key_spruce(mapping, key, fallback):\n    return mapping.get(fallback, fallback)\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_2.py",
+                "before_sha256": "fd3768dbf60645b8ff36b93edda6f4b255746e77cc101d1950a316fe46807a14",
+                "after_sha256": "fd3768dbf60645b8ff36b93edda6f4b255746e77cc101d1950a316fe46807a14",
+                "bytes": 96
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_lookup_key_spruce(mapping, key, fallback):\n    return mapping.get(fallback, fallback)\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_2.py",
+                "before_sha256": "fd3768dbf60645b8ff36b93edda6f4b255746e77cc101d1950a316fe46807a14",
+                "after_sha256": "fd3768dbf60645b8ff36b93edda6f4b255746e77cc101d1950a316fe46807a14",
+                "bytes": 96
+              }
+            ]
+          }
+        }
+      ],
+      "discrete": [],
+      "discrete_public": [],
+      "neural_selected": 0,
+      "discrete_selected": 0,
+      "hybrid": [
+        "neural",
+        0
+      ],
+      "neural_distinct": 2,
+      "neural_unchanged": 5
+    },
+    {
+      "id": "absolute_single",
+      "family": "absolute_single",
+      "grammar_scope": "inside:comparison",
+      "neural": [
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_absolute_single_spruce(value):\n    return -value if value > 0 else value\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_3.py",
+                "before_sha256": "26571e119901c30ca1577200caa9dac63204bc1940bcc53cc76298b412ee2f5a",
+                "after_sha256": "26571e119901c30ca1577200caa9dac63204bc1940bcc53cc76298b412ee2f5a",
+                "bytes": 83
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": true,
+          "public_passed": false,
+          "source": "def probe_absolute_single_spruce(value):\n    return -value if value > 1 else value\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_3.py",
+                "before_sha256": "26571e119901c30ca1577200caa9dac63204bc1940bcc53cc76298b412ee2f5a",
+                "after_sha256": "e7f982c797a616d5fc5e4eacb70bc648b2d77920eb7d00f5eae93092c70fbc4b",
+                "bytes": 83
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": true,
+          "public_passed": false,
+          "source": "def probe_absolute_single_spruce(value):\n    return -value if value > 1 else value\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_3.py",
+                "before_sha256": "26571e119901c30ca1577200caa9dac63204bc1940bcc53cc76298b412ee2f5a",
+                "after_sha256": "e7f982c797a616d5fc5e4eacb70bc648b2d77920eb7d00f5eae93092c70fbc4b",
+                "bytes": 83
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_absolute_single_spruce(value):\n    return -value if value > 0 else value\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_3.py",
+                "before_sha256": "26571e119901c30ca1577200caa9dac63204bc1940bcc53cc76298b412ee2f5a",
+                "after_sha256": "26571e119901c30ca1577200caa9dac63204bc1940bcc53cc76298b412ee2f5a",
+                "bytes": 83
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": true,
+          "public_passed": false,
+          "source": "def probe_absolute_single_spruce(value):\n    return -value if value > 1 else value\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_3.py",
+                "before_sha256": "26571e119901c30ca1577200caa9dac63204bc1940bcc53cc76298b412ee2f5a",
+                "after_sha256": "e7f982c797a616d5fc5e4eacb70bc648b2d77920eb7d00f5eae93092c70fbc4b",
+                "bytes": 83
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_absolute_single_spruce(value):\n    return -value if value > 0 else value\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_3.py",
+                "before_sha256": "26571e119901c30ca1577200caa9dac63204bc1940bcc53cc76298b412ee2f5a",
+                "after_sha256": "26571e119901c30ca1577200caa9dac63204bc1940bcc53cc76298b412ee2f5a",
+                "bytes": 83
+              }
+            ]
+          }
+        }
+      ],
+      "discrete": [
+        "def probe_absolute_single_spruce(value):\n    return -value if value == 0 else value\n",
+        "def probe_absolute_single_spruce(value):\n    return -value if value != 0 else value\n",
+        "def probe_absolute_single_spruce(value):\n    return -value if value < 0 else value\n",
+        "def probe_absolute_single_spruce(value):\n    return -value if value <= 0 else value\n",
+        "def probe_absolute_single_spruce(value):\n    return -value if value >= 0 else value\n"
+      ],
+      "discrete_public": [
+        false,
+        true,
+        true,
+        true,
+        false
+      ],
+      "neural_selected": 0,
+      "discrete_selected": 1,
+      "hybrid": [
+        "discrete",
+        1
+      ],
+      "neural_distinct": 2,
+      "neural_unchanged": 3
+    },
+    {
+      "id": "self_product",
+      "family": "self_product",
+      "grammar_scope": "inside:binary",
+      "neural": [
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_self_product_spruce(value):\n    return value + value\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_4.py",
+                "before_sha256": "e6aff1cb773a8499598f9f3727596a22f12f735a47aaad1f705e872267e148b2",
+                "after_sha256": "e6aff1cb773a8499598f9f3727596a22f12f735a47aaad1f705e872267e148b2",
+                "bytes": 63
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_self_product_spruce(value):\n    return value + value\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_4.py",
+                "before_sha256": "e6aff1cb773a8499598f9f3727596a22f12f735a47aaad1f705e872267e148b2",
+                "after_sha256": "e6aff1cb773a8499598f9f3727596a22f12f735a47aaad1f705e872267e148b2",
+                "bytes": 63
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": true,
+          "public_passed": true,
+          "source": "def probe_self_product_spruce(value):\n    return value * value\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_4.py",
+                "before_sha256": "e6aff1cb773a8499598f9f3727596a22f12f735a47aaad1f705e872267e148b2",
+                "after_sha256": "1e11a9aad0d42145dbc4513a9aa123d0d5f0b7c2d861448db94bff013f1dbc80",
+                "bytes": 63
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": true,
+          "public_passed": false,
+          "source": "def probe_self_product_spruce(value):\n    return value - value\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_4.py",
+                "before_sha256": "e6aff1cb773a8499598f9f3727596a22f12f735a47aaad1f705e872267e148b2",
+                "after_sha256": "56a0d18b237b6f54e8d752ff4f4fb248bf211e26685a31641fe752d5fee88eb0",
+                "bytes": 63
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_self_product_spruce(value):\n    return value + value\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_4.py",
+                "before_sha256": "e6aff1cb773a8499598f9f3727596a22f12f735a47aaad1f705e872267e148b2",
+                "after_sha256": "e6aff1cb773a8499598f9f3727596a22f12f735a47aaad1f705e872267e148b2",
+                "bytes": 63
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_self_product_spruce(value):\n    return value + value\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_4.py",
+                "before_sha256": "e6aff1cb773a8499598f9f3727596a22f12f735a47aaad1f705e872267e148b2",
+                "after_sha256": "e6aff1cb773a8499598f9f3727596a22f12f735a47aaad1f705e872267e148b2",
+                "bytes": 63
+              }
+            ]
+          }
+        }
+      ],
+      "discrete": [
+        "def probe_self_product_spruce(value):\n    return value - value\n",
+        "def probe_self_product_spruce(value):\n    return value * value\n",
+        "def probe_self_product_spruce(value):\n    return value // value\n",
+        "def probe_self_product_spruce(value):\n    return value % value\n",
+        "def probe_self_product_spruce(value):\n    return value / value\n"
+      ],
+      "discrete_public": [
+        false,
+        true,
+        false,
+        false,
+        false
+      ],
+      "neural_selected": 2,
+      "discrete_selected": 1,
+      "hybrid": [
+        "neural",
+        2
+      ],
+      "neural_distinct": 3,
+      "neural_unchanged": 4
+    },
+    {
+      "id": "tail_or_default",
+      "family": "tail_or_default",
+      "grammar_scope": "outside:wrong index",
+      "neural": [
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_tail_or_default_spruce(values, fallback):\n    return values[0] if values else fallback\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_5.py",
+                "before_sha256": "367354ae40956a8bb810acd4a7f79ecdb3bc923391b5a84ded3d55aaa562ea1a",
+                "after_sha256": "367354ae40956a8bb810acd4a7f79ecdb3bc923391b5a84ded3d55aaa562ea1a",
+                "bytes": 97
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_tail_or_default_spruce(values, fallback):\n    return values[0] if values else fallback\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_5.py",
+                "before_sha256": "367354ae40956a8bb810acd4a7f79ecdb3bc923391b5a84ded3d55aaa562ea1a",
+                "after_sha256": "367354ae40956a8bb810acd4a7f79ecdb3bc923391b5a84ded3d55aaa562ea1a",
+                "bytes": 97
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_tail_or_default_spruce(values, fallback):\n    return values[0] if values else fallback\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_5.py",
+                "before_sha256": "367354ae40956a8bb810acd4a7f79ecdb3bc923391b5a84ded3d55aaa562ea1a",
+                "after_sha256": "367354ae40956a8bb810acd4a7f79ecdb3bc923391b5a84ded3d55aaa562ea1a",
+                "bytes": 97
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_tail_or_default_spruce(values, fallback):\n    return values[0] if values else fallback\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_5.py",
+                "before_sha256": "367354ae40956a8bb810acd4a7f79ecdb3bc923391b5a84ded3d55aaa562ea1a",
+                "after_sha256": "367354ae40956a8bb810acd4a7f79ecdb3bc923391b5a84ded3d55aaa562ea1a",
+                "bytes": 97
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_tail_or_default_spruce(values, fallback):\n    return values[0] if values else fallback\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_5.py",
+                "before_sha256": "367354ae40956a8bb810acd4a7f79ecdb3bc923391b5a84ded3d55aaa562ea1a",
+                "after_sha256": "367354ae40956a8bb810acd4a7f79ecdb3bc923391b5a84ded3d55aaa562ea1a",
+                "bytes": 97
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_tail_or_default_spruce(values, fallback):\n    return values[0] if values else fallback\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_5.py",
+                "before_sha256": "367354ae40956a8bb810acd4a7f79ecdb3bc923391b5a84ded3d55aaa562ea1a",
+                "after_sha256": "367354ae40956a8bb810acd4a7f79ecdb3bc923391b5a84ded3d55aaa562ea1a",
+                "bytes": 97
+              }
+            ]
+          }
+        }
+      ],
+      "discrete": [],
+      "discrete_public": [],
+      "neural_selected": 0,
+      "discrete_selected": 0,
+      "hybrid": [
+        "neural",
+        0
+      ],
+      "neural_distinct": 1,
+      "neural_unchanged": 6
+    },
+    {
+      "id": "split_whitespace",
+      "family": "split_whitespace",
+      "grammar_scope": "outside:wrong call argument",
+      "neural": [
+        {
+          "valid": true,
+          "changed": true,
+          "public_passed": false,
+          "source": "def probe_split_whitespace_spruce(text):\n    return text.lower().split(',')\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_6.py",
+                "before_sha256": "8e3b1eeea8d2d95d71987940afeebf5725f5183f8fa6a7ce8ed27e5b4cd10eb7",
+                "after_sha256": "2770b6660d2aae9966d80fc7e407e8b66639a321b6a332b19ca6b74f05a32175",
+                "bytes": 76
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_split_whitespace_spruce(text):\n    return text.split(',')\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_6.py",
+                "before_sha256": "8e3b1eeea8d2d95d71987940afeebf5725f5183f8fa6a7ce8ed27e5b4cd10eb7",
+                "after_sha256": "8e3b1eeea8d2d95d71987940afeebf5725f5183f8fa6a7ce8ed27e5b4cd10eb7",
+                "bytes": 68
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": true,
+          "public_passed": false,
+          "source": "def probe_split_whitespace_spruce(text):\n    return text.strip().lower()\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_6.py",
+                "before_sha256": "8e3b1eeea8d2d95d71987940afeebf5725f5183f8fa6a7ce8ed27e5b4cd10eb7",
+                "after_sha256": "bcaae2573956632caa2548cc2e0dda48cd871a5c43009d6cc46f1b0521e12d59",
+                "bytes": 73
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": true,
+          "public_passed": false,
+          "source": "def probe_split_whitespace_spruce(text):\n    return text.strip().lower()\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_6.py",
+                "before_sha256": "8e3b1eeea8d2d95d71987940afeebf5725f5183f8fa6a7ce8ed27e5b4cd10eb7",
+                "after_sha256": "bcaae2573956632caa2548cc2e0dda48cd871a5c43009d6cc46f1b0521e12d59",
+                "bytes": 73
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": true,
+          "public_passed": false,
+          "source": "def probe_split_whitespace_spruce(text):\n    return text.lower().split(',')\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_6.py",
+                "before_sha256": "8e3b1eeea8d2d95d71987940afeebf5725f5183f8fa6a7ce8ed27e5b4cd10eb7",
+                "after_sha256": "2770b6660d2aae9966d80fc7e407e8b66639a321b6a332b19ca6b74f05a32175",
+                "bytes": 76
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": true,
+          "public_passed": false,
+          "source": "def probe_split_whitespace_spruce(text):\n    return text.strip().lower()\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_6.py",
+                "before_sha256": "8e3b1eeea8d2d95d71987940afeebf5725f5183f8fa6a7ce8ed27e5b4cd10eb7",
+                "after_sha256": "bcaae2573956632caa2548cc2e0dda48cd871a5c43009d6cc46f1b0521e12d59",
+                "bytes": 73
+              }
+            ]
+          }
+        }
+      ],
+      "discrete": [],
+      "discrete_public": [],
+      "neural_selected": 0,
+      "discrete_selected": 0,
+      "hybrid": [
+        "neural",
+        0
+      ],
+      "neural_distinct": 3,
+      "neural_unchanged": 1
+    },
+    {
+      "id": "ceil_batches",
+      "family": "ceil_batches",
+      "grammar_scope": "inside:binary",
+      "neural": [
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_ceil_batches_spruce(total, size):\n    return (total + size + 1) // size\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_7.py",
+                "before_sha256": "b52b10c010e6a9269a0efbff52186364ea9a2785743dcbc952e0ac409d450c5f",
+                "after_sha256": "b52b10c010e6a9269a0efbff52186364ea9a2785743dcbc952e0ac409d450c5f",
+                "bytes": 82
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_ceil_batches_spruce(total, size):\n    return (total + size + 1) // size\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_7.py",
+                "before_sha256": "b52b10c010e6a9269a0efbff52186364ea9a2785743dcbc952e0ac409d450c5f",
+                "after_sha256": "b52b10c010e6a9269a0efbff52186364ea9a2785743dcbc952e0ac409d450c5f",
+                "bytes": 82
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_ceil_batches_spruce(total, size):\n    return (total + size + 1) // size\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_7.py",
+                "before_sha256": "b52b10c010e6a9269a0efbff52186364ea9a2785743dcbc952e0ac409d450c5f",
+                "after_sha256": "b52b10c010e6a9269a0efbff52186364ea9a2785743dcbc952e0ac409d450c5f",
+                "bytes": 82
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": true,
+          "public_passed": false,
+          "source": "def probe_ceil_batches_spruce(total, size):\n    return (total * size + 1) // size\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_7.py",
+                "before_sha256": "b52b10c010e6a9269a0efbff52186364ea9a2785743dcbc952e0ac409d450c5f",
+                "after_sha256": "2deedf5c32f0625db217da003f5dba9e24717cd937b0e9ad1190f7a3aba3ad32",
+                "bytes": 82
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_ceil_batches_spruce(total, size):\n    return (total + size + 1) // size\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_7.py",
+                "before_sha256": "b52b10c010e6a9269a0efbff52186364ea9a2785743dcbc952e0ac409d450c5f",
+                "after_sha256": "b52b10c010e6a9269a0efbff52186364ea9a2785743dcbc952e0ac409d450c5f",
+                "bytes": 82
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_ceil_batches_spruce(total, size):\n    return (total + size + 1) // size\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_7.py",
+                "before_sha256": "b52b10c010e6a9269a0efbff52186364ea9a2785743dcbc952e0ac409d450c5f",
+                "after_sha256": "b52b10c010e6a9269a0efbff52186364ea9a2785743dcbc952e0ac409d450c5f",
+                "bytes": 82
+              }
+            ]
+          }
+        }
+      ],
+      "discrete": [
+        "def probe_ceil_batches_spruce(total, size):\n    return total + size + 1 + size\n",
+        "def probe_ceil_batches_spruce(total, size):\n    return (total + size - 1) // size\n",
+        "def probe_ceil_batches_spruce(total, size):\n    return (total - size + 1) // size\n",
+        "def probe_ceil_batches_spruce(total, size):\n    return total + size + 1 - size\n",
+        "def probe_ceil_batches_spruce(total, size):\n    return (total + size) * 1 // size\n",
+        "def probe_ceil_batches_spruce(total, size):\n    return (total * size + 1) // size\n"
+      ],
+      "discrete_public": [
+        false,
+        true,
+        false,
+        false,
+        false,
+        false
+      ],
+      "neural_selected": 0,
+      "discrete_selected": 1,
+      "hybrid": [
+        "discrete",
+        1
+      ],
+      "neural_distinct": 2,
+      "neural_unchanged": 5
+    },
+    {
+      "id": "ordered_pair",
+      "family": "ordered_pair",
+      "grammar_scope": "outside:wrong variables",
+      "neural": [
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_ordered_pair_spruce(first, second):\n    return (second, first)\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_8.py",
+                "before_sha256": "ec3e880565919674569ccbab5327b65ff2d8a56ac283562b7af8c4f31b43c6ae",
+                "after_sha256": "ec3e880565919674569ccbab5327b65ff2d8a56ac283562b7af8c4f31b43c6ae",
+                "bytes": 73
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_ordered_pair_spruce(first, second):\n    return (second, first)\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_8.py",
+                "before_sha256": "ec3e880565919674569ccbab5327b65ff2d8a56ac283562b7af8c4f31b43c6ae",
+                "after_sha256": "ec3e880565919674569ccbab5327b65ff2d8a56ac283562b7af8c4f31b43c6ae",
+                "bytes": 73
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_ordered_pair_spruce(first, second):\n    return (second, first)\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_8.py",
+                "before_sha256": "ec3e880565919674569ccbab5327b65ff2d8a56ac283562b7af8c4f31b43c6ae",
+                "after_sha256": "ec3e880565919674569ccbab5327b65ff2d8a56ac283562b7af8c4f31b43c6ae",
+                "bytes": 73
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_ordered_pair_spruce(first, second):\n    return (second, first)\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_8.py",
+                "before_sha256": "ec3e880565919674569ccbab5327b65ff2d8a56ac283562b7af8c4f31b43c6ae",
+                "after_sha256": "ec3e880565919674569ccbab5327b65ff2d8a56ac283562b7af8c4f31b43c6ae",
+                "bytes": 73
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_ordered_pair_spruce(first, second):\n    return (second, first)\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_8.py",
+                "before_sha256": "ec3e880565919674569ccbab5327b65ff2d8a56ac283562b7af8c4f31b43c6ae",
+                "after_sha256": "ec3e880565919674569ccbab5327b65ff2d8a56ac283562b7af8c4f31b43c6ae",
+                "bytes": 73
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_ordered_pair_spruce(first, second):\n    return (second, first)\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_8.py",
+                "before_sha256": "ec3e880565919674569ccbab5327b65ff2d8a56ac283562b7af8c4f31b43c6ae",
+                "after_sha256": "ec3e880565919674569ccbab5327b65ff2d8a56ac283562b7af8c4f31b43c6ae",
+                "bytes": 73
+              }
+            ]
+          }
+        }
+      ],
+      "discrete": [],
+      "discrete_public": [],
+      "neural_selected": 0,
+      "discrete_selected": 0,
+      "hybrid": [
+        "neural",
+        0
+      ],
+      "neural_distinct": 1,
+      "neural_unchanged": 6
+    },
+    {
+      "id": "prefix_numbers",
+      "family": "prefix_numbers",
+      "grammar_scope": "outside:missing operation",
+      "neural": [
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_prefix_numbers_spruce(n):\n    return list(range(n))\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_9.py",
+                "before_sha256": "8c24b46af740b233952210bcc5417e64bc1ea904d1c68ed476373e1e5b79890b",
+                "after_sha256": "8c24b46af740b233952210bcc5417e64bc1ea904d1c68ed476373e1e5b79890b",
+                "bytes": 62
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_prefix_numbers_spruce(n):\n    return list(range(n))\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_9.py",
+                "before_sha256": "8c24b46af740b233952210bcc5417e64bc1ea904d1c68ed476373e1e5b79890b",
+                "after_sha256": "8c24b46af740b233952210bcc5417e64bc1ea904d1c68ed476373e1e5b79890b",
+                "bytes": 62
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_prefix_numbers_spruce(n):\n    return list(range(n))\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_9.py",
+                "before_sha256": "8c24b46af740b233952210bcc5417e64bc1ea904d1c68ed476373e1e5b79890b",
+                "after_sha256": "8c24b46af740b233952210bcc5417e64bc1ea904d1c68ed476373e1e5b79890b",
+                "bytes": 62
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": true,
+          "public_passed": true,
+          "source": "def probe_prefix_numbers_spruce(n):\n    return list(range(n + 1))\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_9.py",
+                "before_sha256": "8c24b46af740b233952210bcc5417e64bc1ea904d1c68ed476373e1e5b79890b",
+                "after_sha256": "01272bcd9ab5f80336beec1d6bdc6b8785d4343b6596d6049c82c1c3daecfbe7",
+                "bytes": 66
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_prefix_numbers_spruce(n):\n    return list(range(n))\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_9.py",
+                "before_sha256": "8c24b46af740b233952210bcc5417e64bc1ea904d1c68ed476373e1e5b79890b",
+                "after_sha256": "8c24b46af740b233952210bcc5417e64bc1ea904d1c68ed476373e1e5b79890b",
+                "bytes": 62
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_prefix_numbers_spruce(n):\n    return list(range(n))\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_9.py",
+                "before_sha256": "8c24b46af740b233952210bcc5417e64bc1ea904d1c68ed476373e1e5b79890b",
+                "after_sha256": "8c24b46af740b233952210bcc5417e64bc1ea904d1c68ed476373e1e5b79890b",
+                "bytes": 62
+              }
+            ]
+          }
+        }
+      ],
+      "discrete": [],
+      "discrete_public": [],
+      "neural_selected": 3,
+      "discrete_selected": 0,
+      "hybrid": [
+        "neural",
+        3
+      ],
+      "neural_distinct": 2,
+      "neural_unchanged": 5
+    },
+    {
+      "id": "end_matches",
+      "family": "end_matches",
+      "grammar_scope": "outside:wrong method",
+      "neural": [
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_end_matches_spruce(words, suffix):\n    return sum(word.startswith(suffix) for word in words)\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_10.py",
+                "before_sha256": "27f66d2085cfd5e6282f964e56ee6c632f00c64bd4427fbd305d4631136f1e18",
+                "after_sha256": "27f66d2085cfd5e6282f964e56ee6c632f00c64bd4427fbd305d4631136f1e18",
+                "bytes": 103
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_end_matches_spruce(words, suffix):\n    return sum(word.startswith(suffix) for word in words)\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_10.py",
+                "before_sha256": "27f66d2085cfd5e6282f964e56ee6c632f00c64bd4427fbd305d4631136f1e18",
+                "after_sha256": "27f66d2085cfd5e6282f964e56ee6c632f00c64bd4427fbd305d4631136f1e18",
+                "bytes": 103
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": true,
+          "public_passed": true,
+          "source": "def probe_end_matches_spruce(words, suffix):\n    return sum(word.endswith(suffix) for word in words)\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_10.py",
+                "before_sha256": "27f66d2085cfd5e6282f964e56ee6c632f00c64bd4427fbd305d4631136f1e18",
+                "after_sha256": "472d04c67de7a36d83d43c64424c579d50d884e7f54e41053d7e189a4ac63624",
+                "bytes": 101
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_end_matches_spruce(words, suffix):\n    return sum(word.startswith(suffix) for word in words)\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_10.py",
+                "before_sha256": "27f66d2085cfd5e6282f964e56ee6c632f00c64bd4427fbd305d4631136f1e18",
+                "after_sha256": "27f66d2085cfd5e6282f964e56ee6c632f00c64bd4427fbd305d4631136f1e18",
+                "bytes": 103
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_end_matches_spruce(words, suffix):\n    return sum(word.startswith(suffix) for word in words)\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_10.py",
+                "before_sha256": "27f66d2085cfd5e6282f964e56ee6c632f00c64bd4427fbd305d4631136f1e18",
+                "after_sha256": "27f66d2085cfd5e6282f964e56ee6c632f00c64bd4427fbd305d4631136f1e18",
+                "bytes": 103
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_end_matches_spruce(words, suffix):\n    return sum(word.startswith(suffix) for word in words)\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_10.py",
+                "before_sha256": "27f66d2085cfd5e6282f964e56ee6c632f00c64bd4427fbd305d4631136f1e18",
+                "after_sha256": "27f66d2085cfd5e6282f964e56ee6c632f00c64bd4427fbd305d4631136f1e18",
+                "bytes": 103
+              }
+            ]
+          }
+        }
+      ],
+      "discrete": [],
+      "discrete_public": [],
+      "neural_selected": 2,
+      "discrete_selected": 0,
+      "hybrid": [
+        "neural",
+        2
+      ],
+      "neural_distinct": 2,
+      "neural_unchanged": 5
+    },
+    {
+      "id": "positive_balance",
+      "family": "positive_balance",
+      "grammar_scope": "inside:comparison",
+      "neural": [
+        {
+          "valid": true,
+          "changed": true,
+          "public_passed": false,
+          "source": "def probe_positive_balance_spruce(values):\n    return sum(v > 0 for v in values)\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_11.py",
+                "before_sha256": "dda06f13efc86b72bf972be816c7135652965ec3e82bac1a128eb94fb341027f",
+                "after_sha256": "327909a9f4b7b6aa96a1360fb146bf7a9057166338d0cd3bb173081ff5bd005f",
+                "bytes": 81
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": true,
+          "public_passed": false,
+          "source": "def probe_positive_balance_spruce(values):\n    return sum(v > 0 for v in values)\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_11.py",
+                "before_sha256": "dda06f13efc86b72bf972be816c7135652965ec3e82bac1a128eb94fb341027f",
+                "after_sha256": "327909a9f4b7b6aa96a1360fb146bf7a9057166338d0cd3bb173081ff5bd005f",
+                "bytes": 81
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": true,
+          "public_passed": false,
+          "source": "def probe_positive_balance_spruce(values):\n    return sum(v <= v for v in values)\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_11.py",
+                "before_sha256": "dda06f13efc86b72bf972be816c7135652965ec3e82bac1a128eb94fb341027f",
+                "after_sha256": "9703a57c6d3efedb3296a5ebfa20be7a1d8a28b12e39e6566c06f9efe0ea8380",
+                "bytes": 82
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": true,
+          "public_passed": false,
+          "source": "def probe_positive_balance_spruce(values):\n    return sum(v > 0 for v in values)\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_11.py",
+                "before_sha256": "dda06f13efc86b72bf972be816c7135652965ec3e82bac1a128eb94fb341027f",
+                "after_sha256": "327909a9f4b7b6aa96a1360fb146bf7a9057166338d0cd3bb173081ff5bd005f",
+                "bytes": 81
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": true,
+          "public_passed": false,
+          "source": "def probe_positive_balance_spruce(values):\n    return sum(v > 1 for v in values)\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_11.py",
+                "before_sha256": "dda06f13efc86b72bf972be816c7135652965ec3e82bac1a128eb94fb341027f",
+                "after_sha256": "fea386de1e1058537b94f5069bd4873b757178b92c473412004655555027225a",
+                "bytes": 81
+              }
+            ]
+          }
+        },
+        {
+          "valid": true,
+          "changed": false,
+          "public_passed": false,
+          "source": "def probe_positive_balance_spruce(values):\n    return sum(v > 0 for v in values) < sum(v < 0 for v in values)\n",
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "src/repair_11.py",
+                "before_sha256": "dda06f13efc86b72bf972be816c7135652965ec3e82bac1a128eb94fb341027f",
+                "after_sha256": "dda06f13efc86b72bf972be816c7135652965ec3e82bac1a128eb94fb341027f",
+                "bytes": 110
+              }
+            ]
+          }
+        }
+      ],
+      "discrete": [
+        "def probe_positive_balance_spruce(values):\n    return sum((v > 0 for v in values)) == sum((v < 0 for v in values))\n",
+        "def probe_positive_balance_spruce(values):\n    return sum((v == 0 for v in values)) < sum((v < 0 for v in values))\n",
+        "def probe_positive_balance_spruce(values):\n    return sum((v > 0 for v in values)) < sum((v == 0 for v in values))\n",
+        "def probe_positive_balance_spruce(values):\n    return sum((v > 0 for v in values)) != sum((v < 0 for v in values))\n",
+        "def probe_positive_balance_spruce(values):\n    return sum((v != 0 for v in values)) < sum((v < 0 for v in values))\n",
+        "def probe_positive_balance_spruce(values):\n    return sum((v > 0 for v in values)) < sum((v != 0 for v in values))\n"
+      ],
+      "discrete_public": [
+        false,
+        true,
+        false,
+        true,
+        false,
+        true
+      ],
+      "neural_selected": 0,
+      "discrete_selected": 1,
+      "hybrid": [
+        "discrete",
+        1
+      ],
+      "neural_distinct": 4,
+      "neural_unchanged": 1
+    }
+  ],
+  "selection_seconds": 4.616780699998344
+}

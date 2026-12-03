@@ -1,0 +1,81 @@
+{
+  "complete": true,
+  "split": "dev",
+  "label": "minute-090",
+  "protocol_sha256": "a66b446dc160c8d3b1e9319233cf1b2a7a0e432846c9e606d13c6e33dea8a90e",
+  "selection_sha256": "8f29c462fcecd14ef05870bc7e4e24b8e53bc33603775cdf8384360a8fcffbc5",
+  "candidate_sha256": "f5aa33dc19f8b29b7a4ff9e725f2e013768dba920c05ebb3c28b1b3f71c49bc2",
+  "candidate_path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round07\\node\\dev-minute-090\\candidates.jsonl",
+  "hidden_tests_used_for_proposal_selection": false,
+  "minimum_K": 4,
+  "maximum_K": 4,
+  "seconds": 1.7809999999954016,
+  "groups": {
+    "repair": {
+      "tasks": 12,
+      "families": 12,
+      "methods": {
+        "native_first": {
+          "passes": 1,
+          "denominator": 12,
+          "family_macro": 0.08333333333333333
+        },
+        "public_selected_K": {
+          "passes": 2,
+          "denominator": 12,
+          "family_macro": 0.16666666666666666
+        },
+        "guarded_public_selected_K": {
+          "passes": 2,
+          "denominator": 12,
+          "family_macro": 0.16666666666666666
+        }
+      },
+      "raw_first": {
+        "valid": 12,
+        "parsed_valid": 12,
+        "changed": 4,
+        "noop": 8,
+        "valid_noop": 8,
+        "source_all_passed": 1,
+        "damage": 0
+      },
+      "proposal_valid": 48,
+      "proposals": 48,
+      "visible_false_accepts": 3
+    },
+    "working_control": {
+      "tasks": 4,
+      "families": 4,
+      "methods": {
+        "native_first": {
+          "passes": 4,
+          "denominator": 4,
+          "family_macro": 1.0
+        },
+        "public_selected_K": {
+          "passes": 4,
+          "denominator": 4,
+          "family_macro": 1.0
+        },
+        "guarded_public_selected_K": {
+          "passes": 4,
+          "denominator": 4,
+          "family_macro": 1.0
+        }
+      },
+      "raw_first": {
+        "valid": 4,
+        "parsed_valid": 4,
+        "changed": 0,
+        "noop": 4,
+        "valid_noop": 4,
+        "source_all_passed": 4,
+        "damage": 0
+      },
+      "proposal_valid": 16,
+      "proposals": 16,
+      "visible_false_accepts": 0
+    }
+  }
+}

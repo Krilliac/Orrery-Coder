@@ -1,0 +1,10 @@
+{
+  "chunk_width": 914,
+  "group_tag": "silver-85",
+  "output_suffix": 30,
+  "starting_offset": "silver-83",
+  "tuple_padding": 971,
+  "ordering_policy": "silver-89",
+  "window_count": 964,
+  "rounding_rule": "silver-93"
+}

@@ -1,0 +1,18 @@
+{
+  "complete": true,
+  "sources": 28,
+  "windows": 28,
+  "clipped_sources": 0,
+  "input_tokens": 14704,
+  "seconds": 13.405999999995402,
+  "input_sha256": "c361b06de9e89496bdf71a921c7e0c77ad6d3d797fbf491a28a0a1fc8382693d",
+  "output_sha256": "940fdf2d16134171a6672213e60435fa776ebcbd96741d13f8f5c03f2d4da22e",
+  "head_sha256": "87cfbafa8786a3dbb870338cf9cef67a3a1186f69f2095d61ff427e5c75a99e1",
+  "config_sha256": "061a05d2927d8f1018cb05ab24bac265eee11c153a5ef1e0e2ce38f3e98b3ec1",
+  "model_code_sha256": "dd2af8c51b1bebce05c6861fee8805d3693d7822aad47cfd9ad6e277d2cbff5f",
+  "score_code_sha256": "aa5a2d5c103953f49c969f9265c4233d498b9cfbde2759352819a6cf4e3d290c",
+  "device": "cuda",
+  "attention_blocks": 20,
+  "reference_or_target_or_execution_outcomes_used": false,
+  "line_contract": "N=splitlines(keepends=True);scores/order1..N+1;KEEP separate"
+}

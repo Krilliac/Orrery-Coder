@@ -1,0 +1,16 @@
+{
+  "complete": true,
+  "tag": "mine21",
+  "controller_start_utc": "2026-12-02T18:15:16.408646+00:00",
+  "controller_end_utc": "2026-12-02T18:18:13.952481+00:00",
+  "controller_ssh_seconds": 177.54699999999866,
+  "node_launch": {
+    "pid": 5336,
+    "tag": "mine21",
+    "utc": "2026-12-02T18:15:20.1637473Z"
+  },
+  "stdout_tail": [
+    "TASK 32 repair07-c7e69a9ce34243906de2 4.7",
+    "COMPLETE {\"complete\": true, \"bounded_stop\": false, \"tasks\": 32, \"requested_tasks\": 32, \"input_sha256\": \"65a93d06c3dc28f5523b5fd4dec686d24b0760d70118a934a669933f34f857ad\", \"candidate_sha256\": \"f6ab7d43c8ebf3c20f5d18f8d5efd220fcaf6bc49b7a4d1b3cbd2564d6d74246\", \"adapter_sha256\": \"999d1a4558d6c0199e909120e6f7d5d9b92d1a9d00461cdee7f6ce28ce91cfc2\", \"weights_sha256\": \"45a30f84a1ca9146c81aa566f9f41b0435487a283234157b8b8c5ddc51646d84\", \"worker_sha256\": \"828e7ebcea4b198824ecdbe47caf62893c6623e92c01d1b1d89fb8733ae1e12d\", \"start_utc\": \"2026-12-02T18:15:20.233135+00:00\", \"end_utc\": \"2026-12-02T18:18:14.940819+00:00\", \"load_verify_seconds\": 8.844000000004598, \"generation_seconds\": 165.85899999999674, \"worker_seconds\": 174.70300000000134, \"tokens\": 9504, \"master_dtype\": \"float32\", \"autocast_dtype\": \"bfloat16\", \"attention_blocks\": 20, \"peak_allocated_bytes\": 4084531200, \"split\": \"train\"}"
+  ]
+}

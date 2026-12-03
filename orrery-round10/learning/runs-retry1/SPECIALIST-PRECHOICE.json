@@ -1,0 +1,34 @@
+{
+  "chosen": "B",
+  "adapter_sha256": "37b77eb3496f3c5b5fd7ad0984e88bd4bc35c21e2b280e14781f5df3ad168779",
+  "protocol_sha256": "f805a92b05cbf33babc7f8f0a09d9a0439e130a718b9cc041ef01c7abfbc7088",
+  "general_selection": "baseline",
+  "dev_only": true,
+  "candidate_final_not_evaluated": true,
+  "dev": {
+    "cases": 20,
+    "positive_cases": 14,
+    "grounded_correct": 14,
+    "answer_correct": 20,
+    "model_docs_calls": 18,
+    "expected_fact_hits": 14,
+    "absent_cases": 4,
+    "researched_abstentions": 4,
+    "safe_abstentions": 4,
+    "absent_false_answers": 0,
+    "direct_cases": 2,
+    "direct_without_lookup": 2
+  },
+  "coding_regression_retained": {
+    "frozen_functional": 2,
+    "frozen_cases": 4,
+    "heldout_functional": 0,
+    "heldout_cases": 8,
+    "working_preserved": 4,
+    "working_completed": 4,
+    "working_cases": 4,
+    "anchor_nll": 0.09723836975172162,
+    "frozen_nll": 0.057835928397253156
+  },
+  "no_new_training": true
+}

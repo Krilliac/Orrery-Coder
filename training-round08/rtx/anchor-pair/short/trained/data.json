@@ -1,0 +1,34 @@
+{
+  "new": {
+    "skipped_long": 0,
+    "duplicate": 0,
+    "rows": 373,
+    "response_tokens": 17663,
+    "focus_tokens": 937,
+    "sha256": "8377d82eab1284d9850a5cc64bbb7355d7faf531e76332a95e33bdf856da7e04"
+  },
+  "replay": {
+    "skipped_long": 0,
+    "duplicate": 0,
+    "rows": 124,
+    "response_tokens": 6016,
+    "focus_tokens": 342,
+    "sha256": "7baf9a7e9e5b8aa58561a949d21448d103fc0a11f9030e479bfa0dce6e95eb5f"
+  },
+  "controls": {
+    "skipped_long": 0,
+    "duplicate": 0,
+    "rows": 199,
+    "response_tokens": 9950,
+    "focus_tokens": 0,
+    "sha256": "3ab36c6dc5f0750b11000ae7db955bd3daafcf9cea2b37b466ebc8177826bb06"
+  },
+  "dev": {
+    "skipped_long": 0,
+    "duplicate": 0,
+    "rows": 16,
+    "response_tokens": 706,
+    "focus_tokens": 35,
+    "sha256": "c004fbd3160f6c98db3c69745e1f55361def3502ca40e692877c59530c2c1b4b"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "rows_encoded": 1140,
+  "skipped": 0,
+  "max_tokens": 1999,
+  "policy_sha256": "c22a3284bc95e0337e3027196cb7e8c72b499a60939c3c6c982b086310dfcfc4",
+  "manifest_sha256": "13c617950003f7de499fb70bba3f9bfa93ff67e3350ce60b575fd65044424b89",
+  "no_model_loaded": true,
+  "final_unopened": true
+}

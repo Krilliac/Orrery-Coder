@@ -1,0 +1,33 @@
+{
+  "parent_sha256": "45a30f84a1ca9146c81aa566f9f41b0435487a283234157b8b8c5ddc51646d84",
+  "adapter_sha256": "21bfc956b3872c50f634a9d43c82f6a592ffe6d58a4c298a4d9cf8d2776dd1ba",
+  "starting_adapter_sha256": "21bfc956b3872c50f634a9d43c82f6a592ffe6d58a4c298a4d9cf8d2776dd1ba",
+  "step": 0,
+  "tag": "start",
+  "utc": "2026-12-02T15:35:29.715195+00:00",
+  "target_tokens": 0,
+  "input_tokens": 0,
+  "dev": {
+    "function-synthesis": {
+      "token_nll": 0.30920201742617653,
+      "targets": 14414,
+      "rows": 48
+    },
+    "tool-trajectories": {
+      "token_nll": 0.14507583813112299,
+      "targets": 1782,
+      "rows": 48
+    },
+    "verified-edits": {
+      "token_nll": 0.11703224976857503,
+      "targets": 948,
+      "rows": 12
+    }
+  },
+  "examples_by_pool": {
+    "function-synthesis": 0,
+    "tool-trajectories": 0,
+    "verified-edits": 0
+  },
+  "registry_sha": "637ef0284c020474c2c6ebb4f189cf4e264889b5323bab200d6aa61749e46b44"
+}

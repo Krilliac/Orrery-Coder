@@ -1,0 +1,1 @@
+{"schema": "orrery-local-knowledge-v1", "scope": "chart-renderer-fixture", "sources": [{"id": "chart-style", "path": "settings.json", "kind": "json_settings", "trusted": true, "revision": "fixture-v1", "facts": [{"id": "width", "question": "What is the configured legend width?", "pointer": ["width"]}]}], "probes": {}}

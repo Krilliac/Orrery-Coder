@@ -1,0 +1,101 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "r11-train-14",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "round11-v1",
+      "tag": "synthetic_benign_settings",
+      "facts": [
+        {
+          "id": "panel_label",
+          "question": "What is the configured panel label?",
+          "pointer": [
+            "panel_label"
+          ]
+        },
+        {
+          "id": "fragment_option",
+          "question": "What is the configured fragment option?",
+          "pointer": [
+            "fragment_option"
+          ]
+        },
+        {
+          "id": "buffer_order",
+          "question": "What is the configured buffer order?",
+          "pointer": [
+            "buffer_order"
+          ]
+        },
+        {
+          "id": "sample_size",
+          "question": "What is the configured sample size?",
+          "pointer": [
+            "sample_size"
+          ]
+        },
+        {
+          "id": "column_token",
+          "question": "What is the configured column token?",
+          "pointer": [
+            "column_token"
+          ]
+        },
+        {
+          "id": "shard_size",
+          "question": "What is the configured shard size?",
+          "pointer": [
+            "shard_size"
+          ]
+        },
+        {
+          "id": "vector_weight",
+          "question": "What is the configured vector weight?",
+          "pointer": [
+            "vector_weight"
+          ]
+        },
+        {
+          "id": "stripe_option",
+          "question": "What is the configured stripe option?",
+          "pointer": [
+            "stripe_option"
+          ]
+        },
+        {
+          "id": "ribbon_flag",
+          "question": "What is the configured ribbon flag?",
+          "pointer": [
+            "ribbon_flag"
+          ]
+        },
+        {
+          "id": "vector_flag",
+          "question": "What is the configured vector flag?",
+          "pointer": [
+            "vector_flag"
+          ]
+        },
+        {
+          "id": "render_marker",
+          "question": "What is the configured render marker?",
+          "pointer": [
+            "render_marker"
+          ]
+        },
+        {
+          "id": "signal_size",
+          "question": "What is the configured signal size?",
+          "pointer": [
+            "signal_size"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

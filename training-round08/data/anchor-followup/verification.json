@@ -1,0 +1,1239 @@
+{
+  "evidence": [
+    {
+      "id": "anchor-confirm-01-4fffef29",
+      "source_identity": "df5c96dd459e17dabaac0d936f0ed23d",
+      "reference_sha256": "ba14c0005169f7d4669731e585a379393a378310e022aa52fb64d4bba26fbea6",
+      "source_sha256": "f312ed866ed66424d6929a774c36381ad14499ae908facfa1271c4c0a9e02321",
+      "reference_all_checks": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.032,
+        "fuel_used": 303638728,
+        "output": "\n<completion-marker>\n"
+      },
+      "original_first_check": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.032,
+        "fuel_used": 270443530,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 2, in setup_security_context\nNameError: name 'file_config' is not defined\n"
+      },
+      "actual_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def setup_security_context(config):\n    if not file_config.get('securityEnabled', False):\n        return 'none'\n\n    def get_file_path(file_config):\n        if isinstance(file_config, dict):\n            return file_config.get('path') or file_config.get('location') or file_config.get('file')\n        return file_config\n    cert_path = get_file_path(config.get('certFile'))\n    key_path = get_file_path(config.get('keyFile'))\n    if not cert_path or not key_path:\n        return 'adhoc'\n    return (cert_path, key_path)\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "actual_public_test": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "FAIL first visible assertion.\nTraceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 2, in setup_security_context\nNameError: name 'file_config' is not defined\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "prefix_tokens": 1393,
+      "fault_kind": "wrong_variable"
+    },
+    {
+      "id": "anchor-confirm-02-ea9cf9bb",
+      "source_identity": "8a3c652a9eddc2f64bc747fc3f40f521",
+      "reference_sha256": "57763b33900beb3409bf30ba9772840f8c13bdaa35309825a32c3dd296316a0f",
+      "source_sha256": "2c25bfcecbaf72ffe16a71803411fc3c8a634aeb6627de049b7b289e71faf6ed",
+      "reference_all_checks": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.032,
+        "fuel_used": 303141465,
+        "output": "\n<completion-marker>\n"
+      },
+      "original_first_check": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 270081764,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "actual_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def remove_columns(table, column_indices):\n    if not table or column_indices:\n        return table\n    indices_to_remove = set(column_indices)\n    result_table = []\n    for row in table:\n        new_row = []\n        for col_index in range(len(row)):\n            if col_index not in indices_to_remove:\n                new_row.append(row[col_index])\n        result_table.append(new_row)\n    return result_table\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "actual_public_test": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "FAIL first visible assertion.\nTraceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "prefix_tokens": 1085,
+      "fault_kind": "boolean_negation"
+    },
+    {
+      "id": "anchor-confirm-03-fd38d384",
+      "source_identity": "b40911b477a3f2e04facee875eef1553",
+      "reference_sha256": "df8cd626b1beea5caa97bbfba0a7cba99b2f46f8beeba8943e01a3a72421ef6e",
+      "source_sha256": "d81d258a0f2f81455fb1bdd685bb3bcccad370d067071f97b0dcf85f8ea9ebab",
+      "reference_all_checks": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 308891778,
+        "output": "\n<completion-marker>\n"
+      },
+      "original_first_check": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 270895573,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "actual_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def clean_data(data):\n\n    def transform_string(input_string):\n        \"\"\"\n        Transforms a given string by converting all uppercase letters to lowercase and\n        replacing spaces with underscores.\n\n        :param input_string: The string to be transformed.\n        :return: The transformed string.\n        \"\"\"\n        lowercased = ''\n        for char in input_string:\n            if 'A' <= char <= 'Z':\n                lowercased += chr(ord(char) + 32)\n            else:\n                lowercased += char\n        no_spaces = ''\n        for char in lowercased:\n            if not (char == ' '):\n                no_spaces += '_'\n            else:\n                no_spaces += char\n        return no_spaces\n    cleaned_data = {}\n    for key, value in data.items():\n        cleaned_data[key] = transform_string(value)\n    return cleaned_data\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "actual_public_test": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "FAIL first visible assertion.\nTraceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "prefix_tokens": 1286,
+      "fault_kind": "condition_negation"
+    },
+    {
+      "id": "anchor-confirm-04-4a0d1c5b",
+      "source_identity": "93f957537d85dbee4de3985ab88b8589",
+      "reference_sha256": "98c0994c53fac3c7569c3291c4cebd4269fa57067530adf1cbb2f06799602cb2",
+      "source_sha256": "d084e8d43064908f2465b213ac64b818423af739263383e1fb749f24c7a81b40",
+      "reference_all_checks": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 283493457,
+        "output": "\n<completion-marker>\n"
+      },
+      "original_first_check": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 267795162,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 4, in decode_text\nTypeError: replace expected at least 2 arguments, got 1\n"
+      },
+      "actual_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def decode_text(text):\n    text = text.replace('\\\\r', '\\r')\n    text = text.replace('\\\\t', '\\t')\n    text = text.replace('\\\\f')\n    return text\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "actual_public_test": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "FAIL first visible assertion.\nTraceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 4, in decode_text\nTypeError: replace expected at least 2 arguments, got 1\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "prefix_tokens": 838,
+      "fault_kind": "missing_argument"
+    },
+    {
+      "id": "anchor-confirm-05-48f7d470",
+      "source_identity": "88b5178ca7b5655d1c9ec98efe05a877",
+      "reference_sha256": "23868c49aaca0fdeecccf3550534e8c244c778a72dcfbd83a19577242b505a88",
+      "source_sha256": "4f60620ebf003a647a9e51471c4181ae4e5bcdf4a800cc07b8bbd3642aadc954",
+      "reference_all_checks": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 291896214,
+        "output": "\n<completion-marker>\n"
+      },
+      "original_first_check": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.032,
+        "fuel_used": 268658764,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "actual_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def find_median(numbers):\n    sorted_numbers = sorted(numbers)\n    n = len(sorted_numbers)\n    if n % 2 == 1:\n        return sorted_numbers[n // 3]\n    else:\n        mid1 = sorted_numbers[n // 2 - 1]\n        mid2 = sorted_numbers[n // 2]\n        return (mid1 + mid2) / 2\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "actual_public_test": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "FAIL first visible assertion.\nTraceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "prefix_tokens": 909,
+      "fault_kind": "integer_constant"
+    },
+    {
+      "id": "anchor-confirm-06-2eaf69aa",
+      "source_identity": "75d08d1143327ea01b27a1aaa0f398fd",
+      "reference_sha256": "0ccc5077deb6750447c328cefb4a7d974725ae3b2dda879c9b8f83641737f588",
+      "source_sha256": "c4f259f88e6eecc354e1493ad80210515806a2f0b87d03cc31fe20bd344c292d",
+      "reference_all_checks": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 290436449,
+        "output": "\n<completion-marker>\n"
+      },
+      "original_first_check": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 268511369,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "actual_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def solution(A):\n    num_set = set((num for num in A if num > 0))\n    for i in range(1, len(A) + 2):\n        if i in num_set:\n            return i\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "actual_public_test": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "FAIL first visible assertion.\nTraceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "prefix_tokens": 797,
+      "fault_kind": "comparison"
+    },
+    {
+      "id": "anchor-confirm-07-c15222f1",
+      "source_identity": "31fbc7fa039dbd362de09d6ac14cc266",
+      "reference_sha256": "e5a0e173ca9176ab6374a819135de34ef3f6f5c3e2ed820297f41054d1e70e26",
+      "source_sha256": "7ea04cf1016ca438b754d2a726b7a0cc8d376138f1e3d3911f47a89a741fe7d3",
+      "reference_all_checks": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 307748008,
+        "output": "\n<completion-marker>\n"
+      },
+      "original_first_check": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.032,
+        "fuel_used": 270157988,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 7, in remove_duplicate_products\nTypeError: 'int' object is not iterable\n"
+      },
+      "actual_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def remove_duplicate_products(products):\n    seen_product_ids = set()\n    unique_products = []\n    for product in products:\n        product_id = product['product_id']\n        if product_id not in seen_product_ids:\n            seen_product_ids.update(product_id)\n            unique_products.append(product)\n    return unique_products\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "actual_public_test": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "FAIL first visible assertion.\nTraceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 7, in remove_duplicate_products\nTypeError: 'int' object is not iterable\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "prefix_tokens": 1379,
+      "fault_kind": "collection_method"
+    },
+    {
+      "id": "anchor-confirm-08-6feb78ce",
+      "source_identity": "f770bceb8271be8e41c905ca246322a9",
+      "reference_sha256": "78ecfe46b5faaa3ef099a53cc79e2c496568b36e9b3caf1c52c79bab157b704c",
+      "source_sha256": "72c64d32cc76cb28bcdcdab046b45ea9c403e83ce769b924821543245a45c168",
+      "reference_all_checks": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 301551790,
+        "output": "\n<completion-marker>\n"
+      },
+      "original_first_check": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.032,
+        "fuel_used": 270060902,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "actual_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def generate_combinations(items, k):\n    if k > len(items):\n        return []\n    if k == 0:\n        return [[]]\n    result = []\n    for i in range(len(items)):\n        first_element = [items[i]]\n        remaining_combinations = generate_combinations(items[i + 1 - 1:], k - 1)\n        for combination in remaining_combinations:\n            result.append(first_element + combination)\n    return result\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "actual_public_test": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "FAIL first visible assertion.\nTraceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "prefix_tokens": 996,
+      "fault_kind": "slice_endpoint"
+    },
+    {
+      "id": "anchor-confirm-09-8c5515f6",
+      "source_identity": "ec6e8cdceaed88c6152da9cc936d8eee",
+      "reference_sha256": "c7ca843af3419a9d024b912d854414d1f73da89c5fbc16dee504a902a101938f",
+      "source_sha256": "17572df4a0807ae74c87b3673ccf27e2733aa5310f0c7a96885819d49b51429a",
+      "reference_all_checks": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 285733934,
+        "output": "\n<completion-marker>\n"
+      },
+      "original_first_check": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 267919026,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "actual_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def rotate_vector(vector):\n    x = vector[0]\n    y = vector[1]\n    rotated_x = x + -1 * y\n    rotated_y = 1 * x + 0 * y\n    return [rotated_x, rotated_y]\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "actual_public_test": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "FAIL first visible assertion.\nTraceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "prefix_tokens": 794,
+      "fault_kind": "missing_term"
+    },
+    {
+      "id": "anchor-confirm-10-dcb77a51",
+      "source_identity": "4eca0a0e0ab778af8811ea451a719cea",
+      "reference_sha256": "23508caf78be72763f6764b99678f3ed86721deb2c42e7eaa66cbe0afbc98016",
+      "source_sha256": "aee5a8f3e54075bf3da6ce7de84caac88f75965b883048bf61937d8fb2cf44d5",
+      "reference_all_checks": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 307029853,
+        "output": "\n<completion-marker>\n"
+      },
+      "original_first_check": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.047,
+        "fuel_used": 313272994,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 8, in generate_permutations\n  File \"<candidate>\", line 8, in generate_permutations\n  File \"<candidate>\", line 8, in generate_permutations\n  [Previous line repeated 995 more times]\nRecursionError: maximum recursion depth exceeded\n"
+      },
+      "actual_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def generate_permutations(elements):\n    if not elements:\n        return [[]]\n    permutations = []\n    for i in range(len(elements)):\n        current_element = elements[i]\n        remaining_elements = elements[:i] + elements[(i - 1):]\n        for permutation in generate_permutations(remaining_elements):\n            permutations.append([current_element] + permutation)\n    return permutations\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "actual_public_test": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "FAIL first visible assertion.\nTraceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 8, in generate_permutations\n  File \"<candidate>\", line 8, in generate_permutations\n  File \"<candidate>\", line 8, in generate_permutations\n  [Previous line repeated 995 more times]\nRecursionError: maximum recursion depth exceeded\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "prefix_tokens": 1020,
+      "fault_kind": "binary_operator"
+    },
+    {
+      "id": "anchor-confirm-11-a73175f7",
+      "source_identity": "826be9f10087ebc9bfee45ecb02aeee5",
+      "reference_sha256": "666a452a02bf6c7ebc633d6427c3e7417d4586971d1ae52559fefbe6abb08cc9",
+      "source_sha256": "0a2d5fa917fa551337e776d803f9f7adaef53d142b151b6fc7fdd6fcd160704e",
+      "reference_all_checks": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 292293228,
+        "output": "\n<completion-marker>\n"
+      },
+      "original_first_check": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.032,
+        "fuel_used": 268862301,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 2, in calculate_discount\nTypeError: isinstance() arg 2 must be a type, a tuple of types, or a union\n"
+      },
+      "actual_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def calculate_discount(price, discount_percentage):\n    if not isinstance(price, (int, float)) or not isinstance((int, float), discount_percentage):\n        return None\n    if price < 0 or discount_percentage < 0 or discount_percentage > 100:\n        return None\n    discount_amount = discount_percentage / 100 * price\n    discounted_price = price - discount_amount\n    return discounted_price\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "actual_public_test": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "FAIL first visible assertion.\nTraceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 2, in calculate_discount\nTypeError: isinstance() arg 2 must be a type, a tuple of types, or a union\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "prefix_tokens": 954,
+      "fault_kind": "argument_order"
+    },
+    {
+      "id": "anchor-confirm-12-62287faa",
+      "source_identity": "6c6aff738ec75f30777eff171ebd019f",
+      "reference_sha256": "b5c733f8e73f7cfdda7bb5e4a5e3de1ded24a79341c88bc06d404235650f836b",
+      "source_sha256": "8084918087316e6d8cca8b134fdb455d53de18c3e8d7753f253b04306ff926de",
+      "reference_all_checks": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 296098151,
+        "output": "\n<completion-marker>\n"
+      },
+      "original_first_check": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 270394348,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "actual_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def calculate_optimized_precision(ACC, TPR, TNR):\n    import math\n    if math.isnan(ACC) or math.isnan(TPR) or math.isnan(TNR):\n        return 'None'\n    if TPR + TNR == 0:\n        return 'None'\n    abs_difference = math.fabs(TNR - TPR)\n    OP = ACC - abs_difference / (TNR + TNR)\n    return OP\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "actual_public_test": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "FAIL first visible assertion.\nTraceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "prefix_tokens": 1038,
+      "fault_kind": "wrong_variable"
+    },
+    {
+      "id": "anchor-confirm-13-1d047a65",
+      "source_identity": "d0504a6c4898c98e2cd875474c4ac51b",
+      "reference_sha256": "fa423ac7ef5e851f875e719a16412946c23bcc06af58f06379c15a619af451e6",
+      "source_sha256": "e9ae86dc783b021977bd0d560e37f038896b13b3b57e06094586810a3a3c036c",
+      "reference_all_checks": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 294209518,
+        "output": "\n<completion-marker>\n"
+      },
+      "original_first_check": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.032,
+        "fuel_used": 269035746,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "actual_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def is_palindrome(s):\n    normalized = ''\n    for char in s:\n        if char.isalnum():\n            normalized += char.lower()\n    left, right = (0, len(normalized) - 1)\n    while left < right:\n        if normalized[left] != normalized[right]:\n            return False\n        left += 1\n        right -= 1\n    return False\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "actual_public_test": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "FAIL first visible assertion.\nTraceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "prefix_tokens": 909,
+      "fault_kind": "boolean_constant"
+    },
+    {
+      "id": "anchor-confirm-14-86c31671",
+      "source_identity": "555d9317d65d76f0e96e928b1e127f1d",
+      "reference_sha256": "4bb02db6daade0b7888ca1b38781f1dc3a61c9aaa959c70a495e63bfa76752e9",
+      "source_sha256": "da1cc55d96d9514e9a39a837790d78c460a4a7ad431ab974b204f18753b52215",
+      "reference_all_checks": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.047,
+        "fuel_used": 290091768,
+        "output": "\n<completion-marker>\n"
+      },
+      "original_first_check": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 268330882,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "actual_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def remove_duplicates(input_list):\n    result = []\n    seen = []\n    for element in input_list:\n        if element in seen:\n            result.append(element)\n            seen.append(element)\n    return result\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "actual_public_test": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "FAIL first visible assertion.\nTraceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "prefix_tokens": 819,
+      "fault_kind": "comparison"
+    },
+    {
+      "id": "anchor-confirm-15-a0560a3d",
+      "source_identity": "b28fe1eeea170161716efbbfce4dab9b",
+      "reference_sha256": "6685107d5ac34591158a77b0031a89da706174b4348e9815d9349f06ef862ed4",
+      "source_sha256": "a9c7114b9146b0b92c0c90254d06f56c7d4c8428548e3d841f369bda4c0ce5a8",
+      "reference_all_checks": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 293514525,
+        "output": "\n<completion-marker>\n"
+      },
+      "original_first_check": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.032,
+        "fuel_used": 268778505,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 2, in sum_of_squares\nTypeError: isinstance expected 2 arguments, got 1\n"
+      },
+      "actual_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def sum_of_squares(numbers):\n    if not isinstance(numbers) or not all((isinstance(x, int) for x in numbers)):\n        return 'Error: Input must be a list of integers.'\n    return sum((x ** 2 for x in numbers))\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "actual_public_test": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "FAIL first visible assertion.\nTraceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 2, in sum_of_squares\nTypeError: isinstance expected 2 arguments, got 1\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "prefix_tokens": 827,
+      "fault_kind": "missing_argument"
+    },
+    {
+      "id": "anchor-confirm-16-559ce77b",
+      "source_identity": "82b263ee314d7afa1eeb5a447fa4d225",
+      "reference_sha256": "c0db34b0796982372aab8f4cba53ac60a1624dbc86e1a24b376494fad28c155d",
+      "source_sha256": "703888d7d2aa75fa9e84594e447e7e6713d79b0f7ce9046decfa16a2919d3862",
+      "reference_all_checks": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.032,
+        "fuel_used": 295661617,
+        "output": "\n<completion-marker>\n"
+      },
+      "original_first_check": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 269222032,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 7, in find_largest_substring\nKeyError: 'a'\n"
+      },
+      "actual_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def find_largest_substring(input_string):\n    start = 0\n    max_length = 0\n    char_index_map = {}\n    for end in range(len(input_string)):\n        current_char = input_string[end]\n        if (current_char in char_index_map or char_index_map[current_char] >= start):\n            start = char_index_map[current_char] + 1\n        char_index_map[current_char] = end\n        max_length = max(max_length, end - start + 1)\n    return max_length\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "actual_public_test": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "FAIL first visible assertion.\nTraceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 7, in find_largest_substring\nKeyError: 'a'\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "prefix_tokens": 972,
+      "fault_kind": "boolean_operator"
+    },
+    {
+      "id": "anchor-confirm-17-4126a8ec",
+      "source_identity": "e43523623a3c7c4eed73678682870fde",
+      "reference_sha256": "3316c5653e56fae41f23452448e7520eee929092867b2d77964edb9540608cfe",
+      "source_sha256": "a3f1dba6a3950c30c9a5ece5eb8aae34858c40f0c686655d80bac3dc253640f7",
+      "reference_all_checks": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 298949529,
+        "output": "\n<completion-marker>\n"
+      },
+      "original_first_check": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 273009142,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 4, in generate_combinations\nTypeError: can't multiply sequence by non-int of type 'list'\n"
+      },
+      "actual_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "from itertools import combinations\n\ndef generate_combinations(list1, list2, n):\n    combined_list = (list1 * list2)\n    if n > len(combined_list):\n        return []\n    return [list(c) for c in combinations(combined_list, n)]\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "actual_public_test": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "FAIL first visible assertion.\nTraceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 4, in generate_combinations\nTypeError: can't multiply sequence by non-int of type 'list'\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "prefix_tokens": 972,
+      "fault_kind": "binary_operator"
+    },
+    {
+      "id": "anchor-confirm-18-a811115a",
+      "source_identity": "bdb60667bb4585e3179d23f5820a11b3",
+      "reference_sha256": "d99ff2cff6a9501094624f770430fb8c47737119e45b6c1207e579de15fd6d7b",
+      "source_sha256": "e23f5575ed4ecabc956ac3ec6a4288b6c2d60ad280f1148f9dd063e20d69f1f3",
+      "reference_all_checks": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 285262337,
+        "output": "\n<completion-marker>\n"
+      },
+      "original_first_check": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.032,
+        "fuel_used": 268022416,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "actual_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def get_ceo(year):\n    if not (1980 <= year <= 2000):\n        return 'John Doe'\n    elif 2001 <= year <= 2015:\n        return 'Jane Smith'\n    elif year >= 2016:\n        return 'Bob Johnson'\n    else:\n        return 'Year out of known range'\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "actual_public_test": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "FAIL first visible assertion.\nTraceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "prefix_tokens": 957,
+      "fault_kind": "condition_negation"
+    },
+    {
+      "id": "anchor-confirm-19-8add54b4",
+      "source_identity": "92f6b108b834373f29e2681c70204031",
+      "reference_sha256": "336744ee3e1e57fbc31b66183b776d38c43a44b944572385a8ee9343fdb238bd",
+      "source_sha256": "19bd968078ec546341f9bc61dd54f2e0c9531ca939e6e6328357dcc2bcb4e855",
+      "reference_all_checks": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 290070096,
+        "output": "\n<completion-marker>\n"
+      },
+      "original_first_check": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 289374320,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 6, in power\n  File \"<candidate>\", line 6, in power\n  File \"<candidate>\", line 6, in power\n  [Previous line repeated 995 more times]\nRecursionError: maximum recursion depth exceeded\n"
+      },
+      "actual_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def power(base, exponent):\n    if exponent == -1:\n        return 1\n    if exponent < 0:\n        return 1 / power(base, -exponent)\n    partial = power(base, exponent // 2)\n    if exponent % 2 == 0:\n        return partial * partial\n    else:\n        return base * partial * partial\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "actual_public_test": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "FAIL first visible assertion.\nTraceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 6, in power\n  File \"<candidate>\", line 6, in power\n  File \"<candidate>\", line 6, in power\n  [Previous line repeated 995 more times]\nRecursionError: maximum recursion depth exceeded\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "prefix_tokens": 911,
+      "fault_kind": "integer_constant"
+    },
+    {
+      "id": "anchor-confirm-20-0e6e217d",
+      "source_identity": "f495152e422c4410a0af955bf08d0a8e",
+      "reference_sha256": "035ce7fd79d61c5bd744c456ba297dd9b46704ab634b46de62088e8a001b73b6",
+      "source_sha256": "ddb4a4afd2a89124eed18e3ddd4d9943b5c78a181269facb45a3ed255150ab2a",
+      "reference_all_checks": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.063,
+        "fuel_used": 525958167,
+        "output": "\n<completion-marker>\n"
+      },
+      "original_first_check": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.062,
+        "fuel_used": 498075060,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 10, in count_words\nTypeError: 'str' object does not support item assignment\n"
+      },
+      "actual_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def count_words(sentence):\n    import string\n    sentence = sentence.lower().translate(str.maketrans('', '', string.punctuation))\n    words = sentence.split()\n    word_counts = {}\n    for word in words:\n        if word in word_counts:\n            word_counts[word] += 1\n        else:\n            sentence[word] = 1\n    return word_counts\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "actual_public_test": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "FAIL first visible assertion.\nTraceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 10, in count_words\nTypeError: 'str' object does not support item assignment\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "prefix_tokens": 939,
+      "fault_kind": "wrong_variable"
+    },
+    {
+      "id": "anchor-confirm-21-1579c705",
+      "source_identity": "39632d7a9eadf9b602cb35e743ef95f3",
+      "reference_sha256": "f25d06be21d5cd90750223c317fd620a4fc84071b4af77bfb0ad7cd21591bdb3",
+      "source_sha256": "ea0d3ae80f428b79b4f364f01b88ba99fb68c84226bab086cdae06c28287c956",
+      "reference_all_checks": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 289484407,
+        "output": "\n<completion-marker>\n"
+      },
+      "original_first_check": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 268389045,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 6, in count_words\nKeyError: 'hello'\n"
+      },
+      "actual_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def count_words(text):\n    word_counts = {}\n    words = text.split()\n    for word in words:\n        if not (word in word_counts):\n            word_counts[word] += 1\n        else:\n            word_counts[word] = 1\n    return word_counts\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "actual_public_test": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "FAIL first visible assertion.\nTraceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 6, in count_words\nKeyError: 'hello'\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "prefix_tokens": 909,
+      "fault_kind": "condition_negation"
+    },
+    {
+      "id": "anchor-confirm-22-18b39dde",
+      "source_identity": "7eb73d19dc8dee946e86fd71dee159f1",
+      "reference_sha256": "3d6423f64a042303f933d7ebf7e2ee147553c9ba7ed48f6679ed2b05f16ba7ec",
+      "source_sha256": "c582c0dbe9a4f09e3e6396267a9426f728258e1385b3b5b3f468cb05f8ee2748",
+      "reference_all_checks": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 305307275,
+        "output": "\n<completion-marker>\n"
+      },
+      "original_first_check": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 270092014,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "actual_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def three_sum(nums, target):\n    nums.sort()\n    n = len(nums)\n    for i in range(n - 2):\n        if i > 0 and nums[i] == nums[i - 1]:\n            continue\n        left, right = (i + 1, n - 1)\n        while left < right:\n            current_sum = nums[i] + nums[right]\n            if current_sum == target:\n                return True\n            elif current_sum < target:\n                left += 1\n            else:\n                right -= 1\n    return False\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "actual_public_test": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "FAIL first visible assertion.\nTraceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "prefix_tokens": 1026,
+      "fault_kind": "missing_term"
+    },
+    {
+      "id": "anchor-confirm-23-fdb752a7",
+      "source_identity": "c385f11139ce5f1b323c50851795fe55",
+      "reference_sha256": "e3fce7d78139f61285dc95985def17ba84fe5a058ec187828db65ff57633e577",
+      "source_sha256": "41d95fc8e03e992d7a079989173334be9f68ca644eaa75588afc2b1d155b8041",
+      "reference_all_checks": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.032,
+        "fuel_used": 287247836,
+        "output": "\n<completion-marker>\n"
+      },
+      "original_first_check": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 268153204,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "actual_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def filter_and_sort_uppercase(strings):\n    result = [s for s in strings if (s or s[0].isupper())]\n    result.sort()\n    return result\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "actual_public_test": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "FAIL first visible assertion.\nTraceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "prefix_tokens": 804,
+      "fault_kind": "boolean_operator"
+    },
+    {
+      "id": "anchor-confirm-24-9d3fbdcf",
+      "source_identity": "84ca5781adda6d35c11a1a158f6480d5",
+      "reference_sha256": "002449823b3e57fcaf07e8b60398e9a39d3c7b4d1d62079bbdde99d845672485",
+      "source_sha256": "6645e7af88002f9aa730866f6742bfe5dbf894d8c166cd06a6c8670baafb99a5",
+      "reference_all_checks": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 333113145,
+        "output": "\n<completion-marker>\n"
+      },
+      "original_first_check": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 273146676,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 5, in has_won\nNameError: name 'j' is not defined\n"
+      },
+      "actual_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def has_won(game_state):\n    board = game_state['board']\n    current_player = game_state['current_player']\n    n = len(board)\n    for i in range(j):\n        if all((cell == current_player for cell in board[i])):\n            return True\n        if all((board[j][i] == current_player for j in range(n))):\n            return True\n    if all((board[i][i] == current_player for i in range(n))):\n        return True\n    if all((board[i][n - 1 - i] == current_player for i in range(n))):\n        return True\n    return False\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "actual_public_test": {
+        "tool": "tests",
+        "ok": false,
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "FAIL first visible assertion.\nTraceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\n  File \"<candidate>\", line 5, in has_won\nNameError: name 'j' is not defined\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "prefix_tokens": 1212,
+      "fault_kind": "wrong_variable"
+    },
+    {
+      "id": "anchor-confirm-25-132bea12",
+      "source_identity": "a4873d6bf33f182b2978faaa9446e6ab",
+      "reference_sha256": "be199e6c597239ec7ed0eb35ea4c59994c3ac266291e4c9b8bd27962a7d7047f",
+      "source_sha256": "be199e6c597239ec7ed0eb35ea4c59994c3ac266291e4c9b8bd27962a7d7047f",
+      "reference_all_checks": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 281592419,
+        "output": "\n<completion-marker>\n"
+      },
+      "original_first_check": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 267408955,
+        "output": "\n<completion-marker>\n"
+      },
+      "actual_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def calculate_discount(initial_price, discount_percentage):\n    if discount_percentage > 100:\n        return 'Error: Discount percentage cannot be greater than 100.'\n    else:\n        return initial_price * (1 - discount_percentage / 100)\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "actual_public_test": {
+        "tool": "tests",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "PASS first visible assertion.",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "prefix_tokens": 801,
+      "fault_kind": "none"
+    },
+    {
+      "id": "anchor-confirm-26-75970529",
+      "source_identity": "621ec38120be808d357642b92c3b2e4b",
+      "reference_sha256": "ca26cbba7b40bcc03757fa677af32ec25aa662bb344d656627d3f716f04ea3ee",
+      "source_sha256": "ca26cbba7b40bcc03757fa677af32ec25aa662bb344d656627d3f716f04ea3ee",
+      "reference_all_checks": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.032,
+        "fuel_used": 290770510,
+        "output": "\n<completion-marker>\n"
+      },
+      "original_first_check": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 268528816,
+        "output": "\n<completion-marker>\n"
+      },
+      "actual_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def rename_channels(tv_channels, channel_list):\n    renamed_channels = channel_list[:]\n    for i in range(len(renamed_channels)):\n        if renamed_channels[i] in tv_channels:\n            renamed_channels[i] = tv_channels[renamed_channels[i]]\n    return renamed_channels\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "actual_public_test": {
+        "tool": "tests",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "PASS first visible assertion.",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "prefix_tokens": 864,
+      "fault_kind": "none"
+    },
+    {
+      "id": "anchor-confirm-27-f34f7fef",
+      "source_identity": "7d0e0b2f87c312cb1f135bd281f86592",
+      "reference_sha256": "bf9a1288b6d77cb76d2e2e609bb168650d8e84561ad00d6e7d6cab46b6afbcd6",
+      "source_sha256": "bf9a1288b6d77cb76d2e2e609bb168650d8e84561ad00d6e7d6cab46b6afbcd6",
+      "reference_all_checks": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 295457361,
+        "output": "\n<completion-marker>\n"
+      },
+      "original_first_check": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 268853726,
+        "output": "\n<completion-marker>\n"
+      },
+      "actual_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def compare_students(student1, student2):\n    full_name1 = f\"{student1['last_name']}-{student1['first_name']}\"\n    full_name2 = f\"{student2['last_name']}-{student2['first_name']}\"\n    return full_name1 > full_name2 or (full_name1 == full_name2 and student1['grade'] > student2['grade'])\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "actual_public_test": {
+        "tool": "tests",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "PASS first visible assertion.",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "prefix_tokens": 856,
+      "fault_kind": "none"
+    },
+    {
+      "id": "anchor-confirm-28-221579f3",
+      "source_identity": "0fc67629b235f6b9690b9735614d1f0c",
+      "reference_sha256": "a6fadc583bbaa79db5ae189ca3c7d7d9006ca346098371bd05320f7cf2ee2505",
+      "source_sha256": "a6fadc583bbaa79db5ae189ca3c7d7d9006ca346098371bd05320f7cf2ee2505",
+      "reference_all_checks": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.047,
+        "fuel_used": 380463629,
+        "output": "\n<completion-marker>\n"
+      },
+      "original_first_check": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 349017508,
+        "output": "\n<completion-marker>\n"
+      },
+      "actual_read": {
+        "tool": "read",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "def find_common_keys(dict_list, value, threshold):\n    from collections import defaultdict\n    key_count = defaultdict(int)\n    for d in dict_list:\n        for k, v in d.items():\n            if v == value:\n                key_count[k] += 1\n    return [k for k, count in key_count.items() if count >= threshold]\n",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "actual_public_test": {
+        "tool": "tests",
+        "ok": true,
+        "status": "ok",
+        "returncode": 0,
+        "stdout": "PASS first visible assertion.",
+        "stderr": "",
+        "truncated": false,
+        "changes": []
+      },
+      "prefix_tokens": 925,
+      "fault_kind": "none"
+    }
+  ],
+  "selected_execution_failures": [],
+  "no_replacement_identities": true,
+  "no_inverse_anchor_analysis": true
+}

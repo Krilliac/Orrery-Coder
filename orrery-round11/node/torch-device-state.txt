@@ -1,0 +1,1 @@
+{'torch': '2.9.1+rocm7.2.1', 'hip': '7.2.53211-158bd99533', 'devices': [{'index': 0, 'name': 'AMD Radeon 780M Graphics', 'bytes': 26134396928}, {'index': 1, 'name': 'AMD Radeon RX 9060 XT', 'bytes': 17095983104}]}

@@ -1,0 +1,14 @@
+{
+  "completed": true,
+  "parent_sha256": "45a30f84a1ca9146c81aa566f9f41b0435487a283234157b8b8c5ddc51646d84",
+  "adapter_sha256": "cf67a931e13e0a36a1340795d6de0761c6950e10e476608ed2381356e21a0978",
+  "starting_sha256": "4bf0a6efe9880401d3958306efb839a88c6256c60f65de23f1832dd9d08f9d4a",
+  "step": 256,
+  "trainable_parameters": 2170880,
+  "input_tokens": 1025441,
+  "target_tokens": 56519,
+  "dev_loss": 0.31380854547023773,
+  "baseline_dev_loss": 1.8450591713190079,
+  "seconds": 77.37015269999392,
+  "peak_allocated_bytes": 6329978880
+}

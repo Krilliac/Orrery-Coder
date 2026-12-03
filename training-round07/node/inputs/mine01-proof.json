@@ -1,0 +1,27 @@
+{
+  "complete": true,
+  "split": "train",
+  "tasks": 30,
+  "families": [
+    "adjacent_descents",
+    "alternating_sum",
+    "empty_product",
+    "flatten_one_level",
+    "frequency_count",
+    "inclusive_interval_count",
+    "last_minimum_index",
+    "literal_prefix_match",
+    "mapping_value_sum",
+    "nonempty_mean",
+    "pairwise_difference",
+    "prefix_before_marker",
+    "right_rotation",
+    "stable_dedup",
+    "strict_positive_filter"
+  ],
+  "input_sha256": "3a1412b6d7c0fa1ce01e93e819220900b593aa82a856834cc156c5ba6165594d",
+  "source_train_sha256": "5400837cb3725a460cc3ff0534aaaba6369092a798d06580235567350495257e",
+  "source_fixtures_sha256": "96026a460af562595cb90e8e63d2e2826a250b20706697066f4e5d760e0b3d1c",
+  "private_checks_sent_to_gpu": false,
+  "heldout_inputs_used": false
+}

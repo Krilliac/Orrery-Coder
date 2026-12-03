@@ -1,0 +1,65 @@
+{
+  "status": 200,
+  "elapsed_seconds": 0.7969999999913853,
+  "headers": {
+    "Content-Type": "application/json",
+    "X-Sonder-Inference-Api": "1",
+    "X-Sonder-Request-Id": "req-5a546b450357b059",
+    "Cache-Control": "no-store",
+    "Connection": "close",
+    "Content-Length": "905"
+  },
+  "body": {
+    "id": "chatcmpl-req-5a546b450357b059",
+    "object": "chat.completion",
+    "created": 1796254630,
+    "model": "orrery-cpu-r08",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "{\"tests\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}"
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 68,
+      "completion_tokens": 23,
+      "total_tokens": 91,
+      "prompt_tokens_details": {
+        "cached_tokens": 58
+      },
+      "sonder": {
+        "timings": {
+          "prompt_n": 10,
+          "cache_n": 58,
+          "prompt_ms": 106.273,
+          "predicted_n": 23,
+          "predicted_ms": 684.956
+        }
+      }
+    },
+    "timings": {
+      "prompt_n": 10,
+      "predicted_n": 23,
+      "total_ms": 795.162,
+      "ttft_ms": 110.0264,
+      "prompt_ms": 106.273,
+      "prompt_per_second": 94.09727776575424,
+      "predicted_ms": 684.956,
+      "predicted_per_second": 33.578799222139814,
+      "cache_n": 58,
+      "queue_ms": 0.1274
+    },
+    "sonder": {
+      "api_version": 1,
+      "request_id": "req-5a546b450357b059",
+      "session_id": "sess-33f5e05ba4e2858e",
+      "backend": "llamaserver",
+      "synthetic": false,
+      "token_counts_from_backend": true
+    }
+  }
+}

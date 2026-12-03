@@ -1,0 +1,26 @@
+{
+  "branch_marker": "km5R7k",
+  "shard_symbol": {
+    "left": 15,
+    "right": 28
+  },
+  "vector_flag": -6.0,
+  "signal_token": "strict",
+  "matrix_option": 18850,
+  "batch_seed": "lunar-50391",
+  "layer_mode": false,
+  "index_label": [
+    32,
+    20,
+    -13,
+    28,
+    13
+  ],
+  "column_span": "JHFX_CcTuAcQp8HUq",
+  "buffer_token": {
+    "left": 10,
+    "right": 15
+  },
+  "page_mode": -95.25,
+  "buffer_depth": "no"
+}

@@ -1,0 +1,101 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "r11-train-18",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "round11-v1",
+      "tag": "synthetic_benign_settings",
+      "facts": [
+        {
+          "id": "tensor_width",
+          "question": "What is the configured tensor width?",
+          "pointer": [
+            "tensor_width"
+          ]
+        },
+        {
+          "id": "record_order",
+          "question": "What is the configured record order?",
+          "pointer": [
+            "record_order"
+          ]
+        },
+        {
+          "id": "panel_limit",
+          "question": "What is the configured panel limit?",
+          "pointer": [
+            "panel_limit"
+          ]
+        },
+        {
+          "id": "vector_ceiling",
+          "question": "What is the configured vector ceiling?",
+          "pointer": [
+            "vector_ceiling"
+          ]
+        },
+        {
+          "id": "numeric_limit",
+          "question": "What is the configured numeric limit?",
+          "pointer": [
+            "numeric_limit"
+          ]
+        },
+        {
+          "id": "bucket_span",
+          "question": "What is the configured bucket span?",
+          "pointer": [
+            "bucket_span"
+          ]
+        },
+        {
+          "id": "signal_flag",
+          "question": "What is the configured signal flag?",
+          "pointer": [
+            "signal_flag"
+          ]
+        },
+        {
+          "id": "render_label",
+          "question": "What is the configured render label?",
+          "pointer": [
+            "render_label"
+          ]
+        },
+        {
+          "id": "batch_policy",
+          "question": "What is the configured batch policy?",
+          "pointer": [
+            "batch_policy"
+          ]
+        },
+        {
+          "id": "lattice_scale",
+          "question": "What is the configured lattice scale?",
+          "pointer": [
+            "lattice_scale"
+          ]
+        },
+        {
+          "id": "batch_quota",
+          "question": "What is the configured batch quota?",
+          "pointer": [
+            "batch_quota"
+          ]
+        },
+        {
+          "id": "vector_option",
+          "question": "What is the configured vector option?",
+          "pointer": [
+            "vector_option"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

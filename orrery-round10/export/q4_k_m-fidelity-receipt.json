@@ -1,0 +1,90 @@
+{
+  "completed": true,
+  "device": "CPU",
+  "threads": 2,
+  "cases": 16,
+  "label": "q4_k_m",
+  "artifact": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round10\\export\\orrery-538m-r08-line-q4_k_m.gguf",
+  "artifact_sha256": "23547b7ccc0b00a5be8af62e09a6bf70db46a3a811a159b40f8fb7bc59cf0cb8",
+  "artifact_bytes": 362539744,
+  "prefixes_sha256": "5281540ba40702cae68a227535a07265633726cddb06cb07cd8954eab0e0f32b",
+  "raw_vs_uncapped_torch": {
+    "top1_same": 13,
+    "max_abs_logit_error": 1.8632824420928955,
+    "rmse_logits": 0.4009287553452593,
+    "mean_KL_nats": 0.02971457667049934,
+    "max_probability_error": 0.12590063771373852
+  },
+  "corrected_vs_native_torch": {
+    "top1_same": 13,
+    "max_abs_logit_error": 1.8372292518615723,
+    "rmse_logits": 0.38062444072898366,
+    "mean_KL_nats": 0.028336259563222922,
+    "max_probability_error": 0.10253120664788509
+  },
+  "native_greedy_equals_gguf": false,
+  "new_tokens_per_case": 12,
+  "greedy_cases": 4,
+  "greedy": {
+    "0": [
+      429,
+      262,
+      262,
+      8089,
+      370,
+      431,
+      126,
+      1459,
+      635,
+      71,
+      141,
+      2465
+    ],
+    "4": [
+      425,
+      6459,
+      864,
+      4363,
+      72,
+      20228,
+      491,
+      262,
+      262,
+      8089,
+      2714,
+      126
+    ],
+    "12": [
+      127,
+      127,
+      127,
+      143,
+      10162,
+      262,
+      8089,
+      5151,
+      126,
+      323,
+      724,
+      1250
+    ],
+    "13": [
+      154,
+      65,
+      147,
+      805,
+      23332,
+      65,
+      147,
+      3671,
+      65,
+      1679,
+      13982,
+      23332
+    ]
+  },
+  "greedy_matching_tokens": 22,
+  "greedy_exact_cases": 1,
+  "elapsed_seconds": 4.235000000000582,
+  "interpretation": "Frozen same-model/prefix comparison; exact softcap operation is external. Format/reduction/affine-fold differences remain; no stock single-file exact-softcap claim."
+}

@@ -1,0 +1,236 @@
+{
+  "split": "final",
+  "tasks": 28,
+  "repairs": 24,
+  "controls": 4,
+  "protocol_sha256": "cb51da24c6c8fbbd8dd046b6b7cb68005f98204a4e5ffdb93034281d1ae31751",
+  "public_sha256": "1fe5bad11cee02f73328b394bd8058b54a55a00d924fc369b42312cd8c62ff93",
+  "private_sha256": "39e1c163abe88a2dda41556c41c7500910f501cebab2c39b42c617e70c1a78ba",
+  "prepared_public_sha256": "6fa1a050c8463772c310677773b0217776a9a3065a2408832aeb2012f7afe644",
+  "proof": [
+    {
+      "id": "r8-final-r01",
+      "family": "text_splices_original_offsets",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-final-r02",
+      "family": "ordered_record_groups",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-final-r03",
+      "family": "consecutive_integer_ranges",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-final-r04",
+      "family": "game_of_life_step",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-final-r05",
+      "family": "expiration_filter_records",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-final-r06",
+      "family": "raw_query_multimap",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-final-r07",
+      "family": "quoted_word_tokenizer",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-final-r08",
+      "family": "integer_factorization",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-final-r09",
+      "family": "continued_fraction_value",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-final-r10",
+      "family": "factorial_trailing_zeros",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-final-r11",
+      "family": "matrix_product",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-final-r12",
+      "family": "cnf_boolean_eval",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-final-r13",
+      "family": "interval_subtract",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-final-r14",
+      "family": "document_heading_sections",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-final-r15",
+      "family": "strip_block_comments",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-final-r16",
+      "family": "semantic_version_compare",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-final-r17",
+      "family": "bounding_box_points",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-final-r18",
+      "family": "three_way_partition",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-final-r19",
+      "family": "finite_state_acceptance",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-final-r20",
+      "family": "harmonic_number",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-final-r21",
+      "family": "transitive_closure",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-final-r22",
+      "family": "powerset_sequence",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-final-r23",
+      "family": "maximum_subarray_sum",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-final-r24",
+      "family": "knight_board_moves",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-final-c01",
+      "family": "mapping_get_default",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-final-c02",
+      "family": "diagonal_identity_matrix",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-final-c03",
+      "family": "fibonacci_n",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    },
+    {
+      "id": "r8-final-c04",
+      "family": "complex_conjugate_pair",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "reference_all_passed": true,
+      "literal_edit_verified": true
+    }
+  ]
+}

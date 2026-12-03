@@ -1,0 +1,7 @@
+{
+  "resumed_from": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round11\\full-training\\step-0384",
+  "step": 384,
+  "optimizer_sha256": "e7adac09f70dba60e63a3df5319e90bd18cd95a95be15fd7e70a7d3b7bffc5a8",
+  "first_attempt_reached": 1536,
+  "reason": "WASI worker startup timed out during terminal evaluation; training trajectory replayed from saved optimizer/RNG state"
+}

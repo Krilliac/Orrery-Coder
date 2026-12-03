@@ -1,0 +1,11 @@
+{
+  "complete": true,
+  "route": "learned",
+  "tasks": 18,
+  "tokens": 2474,
+  "seconds": 41.10283600000548,
+  "public_sha256": "75768e08b3e2b66a8dcac6a3ec7a26501023329556f144bc1b0b86aedd236a08",
+  "adapter_sha256": "98fe844e1ab74c333f925fd05ee56130de0d5304de661843cfb3f0bd5764c040",
+  "locations_sha256": "80477822775aa3422bc747f22f7c296337e3186785b8c92e1600928e7486a019",
+  "candidates_sha256": "a429c84ce62b22513d19426d3020dd5c2992e69f92b01332e002904db71c92e4"
+}

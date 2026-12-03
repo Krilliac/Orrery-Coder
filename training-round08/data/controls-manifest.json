@@ -1,0 +1,26 @@
+{
+  "sealed": true,
+  "approved_additions": 1,
+  "groups": 50,
+  "distinct_existing_train_families": 50,
+  "source_cases_sha256": "daf4083b01e1b2a12e9fe75739f6c582fbd00b430f498e49b23b5f5031d8634d",
+  "generator_sha256": "db98102fa7aa5d4b6703373f936fb186cb92ef947812225221121e9da02ccfa7",
+  "selection": "Fixed salted training-family hash order; require a verified passing unchanged proposal and a failing candidate. No provider-dev/test source accessed.",
+  "statistics": {
+    "changed/false": 463,
+    "unchanged/true": 50,
+    "changed/true": 41
+  },
+  "ranker_input_contract": "Only request/source/tests/candidate.source; tests is public subset. No execution flags, control metadata, source provenance or extra checks as features.",
+  "label_scope": "All admitted candidates checked WASI on public+extra original TRAIN checks; unchanged=true, changed may pass or fail. Reference insertion not used.",
+  "files": {
+    "controls-train.jsonl": "36f9716aee56cfa43809a72c88f8df2b9a951e5798c3954181415e779defee9f",
+    "controls-proof.json": "1d26069ee7ab3494624bb29a9cce24a5870618625a8cda73323bdc166cd69088"
+  },
+  "admitted_label_counts": {
+    "changed/false": 463,
+    "unchanged/true": 50,
+    "changed/true": 41
+  },
+  "request_contract": "Exactly same request and public tests as each corresponding buggy TRAIN case; no special control preamble. control/origin metadata excluded from model features."
+}

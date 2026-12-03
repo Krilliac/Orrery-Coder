@@ -1,0 +1,10 @@
+{
+  "chunk_width": 13,
+  "group_tag": "train-maple-47",
+  "output_suffix": 41,
+  "starting_offset": "train-cedar-56",
+  "tuple_padding": 528,
+  "ordering_policy": "train-maple-77",
+  "window_count": 470,
+  "rounding_rule": "train-cedar-51"
+}

@@ -1,0 +1,5 @@
+{
+  "manifest_compression": "lz4",
+  "metric_interval": 41,
+  "column_ordering": "lexical"
+}

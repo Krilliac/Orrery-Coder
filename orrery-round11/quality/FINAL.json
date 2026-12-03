@@ -1,0 +1,154 @@
+{
+  "complete_trial": true,
+  "qualification": "experimental initialization only; strict coding and fresh direct-copy targets unmet",
+  "strict_quality_target_passed": false,
+  "selected": "A",
+  "selected_adapter": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round11\\quality\\runs-retry1\\A\\repair-adapter.safetensors",
+  "selected_adapter_sha256": "e0d2c200f26f4cd7f756d98511d2dcb35c262936bf6a672c2e282b6663189a50",
+  "base_sha256": "45a30f84a1ca9146c81aa566f9f41b0435487a283234157b8b8c5ddc51646d84",
+  "initial_R10B_sha256": "37b77eb3496f3c5b5fd7ad0984e88bd4bc35c21e2b280e14781f5df3ad168779",
+  "R08_reference_sha256": "4bf0a6efe9880401d3958306efb839a88c6256c60f65de23f1832dd9d08f9d4a",
+  "selection_dev_only": true,
+  "no_after_final_training_or_selection_changes": true,
+  "settings": 3,
+  "gradient_runs": 2,
+  "gradient_updates": [
+    2048,
+    2048
+  ],
+  "own_dev": [
+    {
+      "name": "A",
+      "qa": {
+        "positive_cases": 14,
+        "grounded_correct": 9,
+        "absent_cases": 4,
+        "researched_abstentions": 4,
+        "direct_cases": 4,
+        "direct_correct": 4,
+        "answer_correct": 17
+      },
+      "code": {
+        "repairs": 10,
+        "functional": 1,
+        "controls": 4,
+        "preserved": 4,
+        "completed": 4
+      }
+    },
+    {
+      "name": "B",
+      "qa": {
+        "positive_cases": 14,
+        "grounded_correct": 0,
+        "absent_cases": 4,
+        "researched_abstentions": 4,
+        "direct_cases": 4,
+        "direct_correct": 0,
+        "answer_correct": 4
+      },
+      "code": {
+        "repairs": 10,
+        "functional": 1,
+        "controls": 4,
+        "preserved": 4,
+        "completed": 4
+      }
+    },
+    {
+      "name": "C",
+      "qa": {
+        "positive_cases": 14,
+        "grounded_correct": 8,
+        "absent_cases": 4,
+        "researched_abstentions": 4,
+        "direct_cases": 4,
+        "direct_correct": 4,
+        "answer_correct": 16
+      },
+      "code": {
+        "repairs": 10,
+        "functional": 0,
+        "controls": 4,
+        "preserved": 4,
+        "completed": 0
+      }
+    }
+  ],
+  "historical": {
+    "grounded_facts": 14,
+    "fact_cases": 14,
+    "researched_abstentions": 4,
+    "absent_cases": 4,
+    "direct_correct": 2,
+    "direct_cases": 2,
+    "frozen_repairs": 2,
+    "frozen_cases": 4,
+    "working_preserved": 4,
+    "working_completed": 4,
+    "working_cases": 4,
+    "harder_repairs": 0,
+    "harder_cases": 8
+  },
+  "independent_fresh_qa": {
+    "cases": 20,
+    "positive_cases": 14,
+    "grounded_correct": 12,
+    "answer_correct": 16,
+    "model_docs_calls": 19,
+    "researched_abstentions": 4,
+    "absent_cases": 4,
+    "absent_false_answers": 0,
+    "direct_without_lookup": 0,
+    "direct_cases": 2
+  },
+  "independent_fresh_code": {
+    "repairs": 4,
+    "functional_repairs": 0,
+    "working_cases": 4,
+    "working_preserved": 4,
+    "working_completed": 4
+  },
+  "independent_replay_passed": true,
+  "rank8_composition_discarded_fraction": 0.0018809774628917814,
+  "source_bindings_current": true,
+  "train_rows": 3751,
+  "genuine_code_functions": 868,
+  "nested_loop_rows": 89,
+  "train_file_sha256": "409f507fc5f7adb57c2fa8ed3aac5aa01acd28753a7cd0d7aa7d8b23bb0886d5",
+  "no_new_guard_or_final_patch_training": true,
+  "GPU_retry_seconds": 1043.0469999999914,
+  "peak_allocated_bytes": 7485715456,
+  "GPU_released_UTC": "2026-12-03 00:56:16 UTC",
+  "no_activation": true,
+  "no_offload_or_network": true,
+  "artifacts": {
+    "orrery-round11\\quality\\README.md": "f517c6a00d480f2128dc7f43e72e27d8d8d0f0318aa3e1ffd87496b9e7f1cf43",
+    "orrery-round11\\quality\\common.py": "84505a562108dc06ff5a89e77a75b773d15800b7d7d0b2bb6d6adba745ef89b7",
+    "orrery-round11\\quality\\prepare.py": "0a7f4fd7dac38f4e0237827c0b6bd51bf7834b609883de7baf3f9ea31027000f",
+    "orrery-round11\\quality\\admit.py": "d9cceea2526931528f77dda8c4905c9dee62e993cb1f8cbce861bb39df2ca1e2",
+    "orrery-round11\\quality\\train.py": "5f34b056ba8775861830291f85bb96280b634eea67d47e06db7e21869a28d086",
+    "orrery-round11\\quality\\compose.py": "c52ceebadefc559d406306b0ba1e6e995c9ee144ab77d6344e2a5aa1de5bfdd4",
+    "orrery-round11\\quality\\test_compose.py": "2f125bc11e283e62df36ebe19a053a045087de0bf4964def135d031cf869b5fb",
+    "orrery-round11\\quality\\regression.py": "bfe8c83d16eb95a99e97ab527dc0bef60956ba9b50401b7a9b36dbfa1b0116c3",
+    "orrery-round11\\quality\\audit.py": "863c6b55a6652729cfdd11bcc862375ff293171f1957e3cb036450bcb0878422",
+    "orrery-round11\\quality\\PROTOCOL-FROZEN.json": "62ca17d8cff1a39d1b4b677f2ad9f15ca58e931d2d63d64a63fb227440e1070a",
+    "orrery-round11\\quality\\RETRY1-PROVENANCE.json": "6b55b4024e4daa6efe29b60d432de441bf6d0ed887cb51a9e263faf34a50a6c4",
+    "orrery-round11\\quality\\CODE-COVERAGE.json": "8701a769e17ee22c852485fc7dba81550b8c6dc4a31bcbcafddc4dbb6c356e4c",
+    "orrery-round11\\quality\\admitted\\manifest.json": "4848b542c1ee2cca1d35c12276665d71895a8f49f19a31e248c7c0b29f384723",
+    "orrery-round11\\quality\\admitted\\FAMILY-METADATA.json": "e0259609181a5259aa3d429411af7669530929b67acf38e1dd8800b0937922da",
+    "orrery-round11\\quality\\admitted\\DEV-SFT-MANIFEST.json": "86fe363b629e5a67c51260c3beb1ec46486ca8a51619890cc19ea98885dd0ddb",
+    "orrery-round11\\quality\\runs-retry1\\RESULT.json": "2e8105e1dbceb1adf5794d3a26baf4a8ce3ed11db76123a22845d01587295e7d",
+    "orrery-round11\\quality\\runs-retry1\\SELECTION.json": "5b95d1870cb78d2073c60de7d7cf4443b1ee640ff01966c93c037434e06fd8a8",
+    "orrery-round11\\quality\\runs-retry1\\CPU-AUDIT.json": "8eea4dbdd1c7b8e08735970c93361d13fda7a4c016f166e699fb2e7daf7c308c",
+    "orrery-round11\\quality\\runs-retry1\\POSTFINAL-TOOL-AUDIT.json": "52d3adae4591ac2a030c32fa810c8421f25a594561fe3c27551e15d2bee6fb1c",
+    "orrery-round11\\quality\\runs-retry1\\A\\training.json": "f498361e47ca5c6eff0c1f486a859cb2ff6906381d51bd278ed5e42805455a09",
+    "orrery-round11\\quality\\runs-retry1\\B\\training.json": "97f197ea63119418c7e998567b61e74dda3f5ad2569e89008f8217ec6f8d3249",
+    "orrery-round11\\quality\\runs-retry1\\C\\training.json": "51b861a0507b5701518f645c0a8367006b14c395b130dd27312b1f59989cc08c",
+    "orrery-round11\\quality\\runs-retry1\\C\\COMPOSITION.json": "2da78618e737f14d9ef2d16601012b47a316fc03d5df08a96f3776cbd983ab98",
+    "orrery-round11\\quality\\runs-retry1\\regression\\RESULT.json": "aacccea636c507f735188e25180e0aceae816090d75918a2dbdc2157443e1d4c",
+    "orrery-round11\\quality\\runs-retry1\\independent-final\\RESULT.json": "f4f40aa952ba6267e5a458c1b5c193a202234d5450dcad8c7c21508b603a81be",
+    "orrery-round11\\quality\\runs-retry1\\independent-final\\AUDIT.json": "abbedefa44404afc48e09f714491e4d7619d2092e89ce9e28a2e7ede0baedbc6",
+    "orrery-round11\\evaluation\\EXCLUSION-AUDIT.json": "439bf8a17d69c3cb1e884fcf41f4aaff4963c1fca5c0bf556c8bd3d739037433"
+  }
+}

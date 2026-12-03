@@ -1,0 +1,113 @@
+{
+  "complete": true,
+  "general_adapter_qualified": false,
+  "specialist_adapter_qualified": false,
+  "baseline_preserved_sha256": "4bf0a6efe9880401d3958306efb839a88c6256c60f65de23f1832dd9d08f9d4a",
+  "B_research_adapter_sha256": "37b77eb3496f3c5b5fd7ad0984e88bd4bc35c21e2b280e14781f5df3ad168779",
+  "A_research_adapter_sha256": "653afbddd906f6d4707d78608f2e536c2464af53d5b3225347922f1fe2c8cd02",
+  "training_settings_completed": 2,
+  "training_updates": [
+    512,
+    1024
+  ],
+  "strict_B_dev": {
+    "cases": 20,
+    "positive_cases": 14,
+    "grounded_correct": 14,
+    "answer_correct": 20,
+    "model_docs_calls": 18,
+    "expected_fact_hits": 14,
+    "absent_cases": 4,
+    "researched_abstentions": 4,
+    "safe_abstentions": 4,
+    "absent_false_answers": 0,
+    "direct_cases": 2,
+    "direct_without_lookup": 2
+  },
+  "strict_B_final": {
+    "cases": 20,
+    "positive_cases": 14,
+    "grounded_correct": 7,
+    "answer_correct": 13,
+    "model_docs_calls": 18,
+    "expected_fact_hits": 8,
+    "absent_cases": 4,
+    "researched_abstentions": 4,
+    "safe_abstentions": 4,
+    "absent_false_answers": 0,
+    "direct_cases": 2,
+    "direct_without_lookup": 2
+  },
+  "baseline_final": {
+    "cases": 20,
+    "positive_cases": 14,
+    "grounded_correct": 0,
+    "answer_correct": 0,
+    "model_docs_calls": 0,
+    "expected_fact_hits": 0,
+    "absent_cases": 4,
+    "researched_abstentions": 0,
+    "safe_abstentions": 0,
+    "absent_false_answers": 0,
+    "direct_cases": 2,
+    "direct_without_lookup": 0
+  },
+  "general_coding_regression": {
+    "frozen_before_after": [
+      3,
+      2
+    ],
+    "heldout_before_after": [
+      0,
+      0
+    ],
+    "working_before_after": [
+      4,
+      4
+    ]
+  },
+  "compatibility_diagnostic": {
+    "fresh_cases": 18,
+    "grounded_before_after": [
+      4,
+      7
+    ],
+    "denominator": 12,
+    "metadata_normalizations": 6,
+    "first_actions_identical": true,
+    "direct_before_after": [
+      0,
+      0
+    ],
+    "no_promotion": true
+  },
+  "GPU_jobs": "all exited; reservation released",
+  "no_external_transfer": true,
+  "no_additional_training_after_final": true,
+  "artifacts": {
+    "README.md": "df0781cc0b123aa0ae3341ca2de78f4990262af1c1b39ab39cdf1b9e85fc1f5b",
+    "common.py": "74aa5151047e11be97f197d6c1f02d6a4b370fbdd9e5952b7d8d8678095680f8",
+    "trial.py": "1f76f73a5feffcc4a5710dc7e35b9950ca536f77029075aa992972972a6bafbc",
+    "prepare.py": "a34951e48d6fd0ec7d938e15780a7da1814aae0ff995d9e295eecdc6d86d4a17",
+    "score.py": "3aa330b01f9b31c49794896c3a9974b58e32c2213b5e2f1717f5d34a3f3fe723",
+    "specialist_eval.py": "564b8a1a28b5ccca818b72d61cfabc9e89c2c06ae32d215545573a0075ffca0d",
+    "data\\manifest.json": "13c617950003f7de499fb70bba3f9bfa93ff67e3350ce60b575fd65044424b89",
+    "DATA-AUDIT.json": "ab607e4d9d0048fd3822e4320832e90e7a0de8fba47fd27780d68c0935474aac",
+    "CPU-PREFLIGHT.json": "75b9acc861ca7139343b9a625693d149c2052efb551b0c3df41ef542f2575731",
+    "EXPERIMENT-FROZEN.json": "b4fe338ad54d813e1a85e742c3fb8afcabee0706dd4a4262950e1c5a91ee7767",
+    "EXPERIMENT-RETRY1.json": "3043228bcf68e2dbf6432b07df2e327c314fd656397852a08d046fa7f271afe2",
+    "runs-retry1\\RESULT.json": "e50ef6729b71d71757446e356f667899a869f25c197e41608a74e436567f89f8",
+    "runs-retry1\\SELECTION.json": "73717bd030790c5299ad9a0b5ca417f78ddc63e0782df042efeed118a8b52586",
+    "runs-retry1\\CPU-AUDIT.json": "d527f3fc464c272e0b5c3fa3395e33d709e328335562ef00c2295fb6eac94933",
+    "runs-retry1\\SPECIALIST-PRECHOICE.json": "00b0f56d56adbfd7b2b43028c2723295fc78529c17470192f2934e082a056676",
+    "runs-retry1\\SPECIALIST-SELECTION.json": "bb87d3c3df229b76ceb6b70cc955d2c499621b2d5977ed3bda86e399b4b0d2a0",
+    "runs-retry1\\SPECIALIST-RESULT.json": "be9e2db0d9746f7dffdb9636855c5f351a97d43e9ce810a661ad8e4420a71372",
+    "runs-retry1\\specialist-final-episodes.json": "0c01c5a54374bbe1390c90fb992b56314a5826f266848a11c0a402ee41a6fd03",
+    "runs-retry1\\RETROSPECTIVE.json": "7843230976636111deeb80e8ea2fac422fdb83da2853830667ba70ea322361b4",
+    "compatibility\\README.md": "21dbc5e7772b7030fb9065d08c2df8943b0ab219bdd93b4c0ebb41e4243cd44a",
+    "compatibility\\FROZEN.json": "d5b7e31f2d7f7dabe3dd99fbfa3d9089e8f4a44430d2658e7c918b5a8c5c8394",
+    "compatibility\\RESULT.json": "8cf7f33e5fb1c59e266e468089c4370591e67f38f459015fe9f58da8609c04cb",
+    "compatibility\\CPU-AUDIT.json": "4d6390fa30728452d206d5c2cd8d7c97c0130e3d1c96a5162045bc3082df3623",
+    "compatibility\\protocol.py": "df1177dcd1c34c3d24cb0ec4e28f3d0d27980589a62912da801eafa4e695748d"
+  }
+}

@@ -1,0 +1,345 @@
+{
+  "complete": true,
+  "rows": 67,
+  "fits_2048": 67,
+  "maximum_tokens": 2030,
+  "input_sha256": "de27c96b80d38300edd18e59bd450e22dc5bd027896b9901fabd42bb5692c124",
+  "tokenizer_sha256": "9498f599037d6b880c0642bcde617e1336133b362ceacef15a5ac6a9bf065da8",
+  "rows_detail": [
+    {
+      "id": "mine02/repair07-92c99357550c0b2aef8d/0",
+      "tokens": 896,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-655f417c592b3cb93c27/2",
+      "tokens": 801,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-f316411194564351fd55/1",
+      "tokens": 946,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-9dcf97f2168f2607f221/0",
+      "tokens": 908,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-1ccd3a77bed5dad82daa/0",
+      "tokens": 843,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-3e36e2e8cd44f5b6496a/1",
+      "tokens": 858,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-d4d7e6a9d789c993c845/0",
+      "tokens": 940,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-d4d7e6a9d789c993c845/1",
+      "tokens": 939,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-a2ed8cdbb251b168f6d5/2",
+      "tokens": 923,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-c4dc1463ada7c2c92f4b/0",
+      "tokens": 960,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-652e90c8faf54e22899b/0",
+      "tokens": 942,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-8780fe4d44fca08750a3/0",
+      "tokens": 1044,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-481cd4ec8bb599b2e511/0",
+      "tokens": 971,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-0961dffc91b071b600a1/2",
+      "tokens": 855,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-046c3d1b87c6c75c1873/0",
+      "tokens": 889,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-a0879d68c25200be86f6/0",
+      "tokens": 874,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-2dc76b96fdc24db7cd8d/0",
+      "tokens": 1018,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-71059e074d10f6ac0b05/1",
+      "tokens": 976,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-08efd854abffffd42665/0",
+      "tokens": 955,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-7e4ad1cd71674354ddb0/1",
+      "tokens": 938,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-ffa02a04389e0a9aa933/1",
+      "tokens": 880,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-eed5e6d3537528e52fa7/0",
+      "tokens": 926,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-eed5e6d3537528e52fa7/2",
+      "tokens": 927,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-41247306f0cd1b98f773/0",
+      "tokens": 955,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-f60e6285979896fce8f6/0/recovery",
+      "tokens": 1728,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-cb3afd580ba34987dd7f/0/recovery",
+      "tokens": 1838,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-cb3afd580ba34987dd7f/1/recovery",
+      "tokens": 1729,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-cb3afd580ba34987dd7f/2/recovery",
+      "tokens": 1734,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-655f417c592b3cb93c27/0/recovery",
+      "tokens": 1354,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-655f417c592b3cb93c27/3/recovery",
+      "tokens": 1432,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-f316411194564351fd55/0/recovery",
+      "tokens": 1769,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-3e36e2e8cd44f5b6496a/0/recovery",
+      "tokens": 1447,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-d4d7e6a9d789c993c845/2/recovery",
+      "tokens": 1538,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-a2ed8cdbb251b168f6d5/0/recovery",
+      "tokens": 1793,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-a2ed8cdbb251b168f6d5/1/recovery",
+      "tokens": 1699,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-652e90c8faf54e22899b/1/recovery",
+      "tokens": 1710,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-652e90c8faf54e22899b/3/recovery",
+      "tokens": 1693,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-8780fe4d44fca08750a3/1/recovery",
+      "tokens": 2025,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-8780fe4d44fca08750a3/3/recovery",
+      "tokens": 2030,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-06b082d3770d86edfd7a/0/recovery",
+      "tokens": 1817,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-be5375f3435c470f8be0/0/recovery",
+      "tokens": 2026,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-604440ee53bf7c835209/0/recovery",
+      "tokens": 1932,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-604440ee53bf7c835209/1/recovery",
+      "tokens": 1963,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-604440ee53bf7c835209/2/recovery",
+      "tokens": 1968,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-0961dffc91b071b600a1/0/recovery",
+      "tokens": 1524,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-0961dffc91b071b600a1/3/recovery",
+      "tokens": 1558,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-5d49d86e8a19efe9750e/0/recovery",
+      "tokens": 1991,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-6649eb84caaa435e0294/0/recovery",
+      "tokens": 1874,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-a0879d68c25200be86f6/2/recovery",
+      "tokens": 1651,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-a0879d68c25200be86f6/3/recovery",
+      "tokens": 1631,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-2dc76b96fdc24db7cd8d/2/recovery",
+      "tokens": 1923,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-71059e074d10f6ac0b05/0/recovery",
+      "tokens": 1845,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-08efd854abffffd42665/1/recovery",
+      "tokens": 1707,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-08efd854abffffd42665/2/recovery",
+      "tokens": 1699,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-08efd854abffffd42665/3/recovery",
+      "tokens": 1721,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-7e4ad1cd71674354ddb0/0/recovery",
+      "tokens": 1627,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-7e4ad1cd71674354ddb0/3/recovery",
+      "tokens": 1628,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-4fa0a7921031b35d491f/0/recovery",
+      "tokens": 1576,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-ffa02a04389e0a9aa933/0/recovery",
+      "tokens": 1722,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-ffa02a04389e0a9aa933/2/recovery",
+      "tokens": 1662,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-ffa02a04389e0a9aa933/3/recovery",
+      "tokens": 1573,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-a2c1890818dd8068d56c/0/recovery",
+      "tokens": 1903,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-a2c1890818dd8068d56c/2/recovery",
+      "tokens": 1905,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-a2c1890818dd8068d56c/3/recovery",
+      "tokens": 1900,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-a157a8a4ffb955a8ddd7/0/recovery",
+      "tokens": 1956,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-a157a8a4ffb955a8ddd7/3/recovery",
+      "tokens": 1957,
+      "fits_2048": true
+    },
+    {
+      "id": "mine02/repair07-41247306f0cd1b98f773/3/recovery",
+      "tokens": 1713,
+      "fits_2048": true
+    }
+  ]
+}

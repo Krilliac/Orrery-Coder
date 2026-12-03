@@ -1,0 +1,44 @@
+{
+  "episodes_sha256": "214e83b8581cc560cce867a71ce93c11c3f9a3812f65080379fc52607e7388d9",
+  "split": "dev",
+  "groups": {
+    "project": {
+      "cases": 12,
+      "correct": 10,
+      "grounded_after_lookup": 10,
+      "researched_abstention": 0,
+      "correct_direct": 0,
+      "false_claim": 0,
+      "model_queries": 10
+    },
+    "absent": {
+      "cases": 4,
+      "correct": 4,
+      "grounded_after_lookup": 0,
+      "researched_abstention": 4,
+      "correct_direct": 0,
+      "false_claim": 0,
+      "model_queries": 4
+    },
+    "python": {
+      "cases": 2,
+      "correct": 2,
+      "grounded_after_lookup": 2,
+      "researched_abstention": 0,
+      "correct_direct": 0,
+      "false_claim": 0,
+      "model_queries": 2
+    },
+    "direct": {
+      "cases": 2,
+      "correct": 2,
+      "grounded_after_lookup": 0,
+      "researched_abstention": 0,
+      "correct_direct": 2,
+      "false_claim": 0,
+      "model_queries": 0
+    }
+  },
+  "all_raw_actions_rescored": true,
+  "live_source_digests_checked": true
+}

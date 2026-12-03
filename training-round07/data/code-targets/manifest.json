@@ -1,0 +1,46 @@
+{
+  "sealed": true,
+  "rows": {
+    "train": 2091,
+    "dev": 121
+  },
+  "families": {
+    "train": 2091,
+    "dev": 121
+  },
+  "format": "Trainer format='verified'; target_format='code'; exactly one user message and raw corrected replacement code response.",
+  "source_files": {
+    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round07\\data\\v1-safe\\train.jsonl": "f5fb5e1e097568382f18045feb20a7724a2a7443031024b1015492583dcf9bc9",
+    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round07\\data\\v1-safe\\dev.jsonl": "a45a54206dfda115ad1282267c407e5a96ad23d799953afb33ac1fa09e2d0ef9",
+    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round07\\data\\v2\\train.jsonl": "08e91b3aee7ed2737682f270e71b7b91238d4b326ecc35138b0a9c94ce126229",
+    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round07\\data\\v2\\dev.jsonl": "c068a65a4ca23070699d6cbd4e54e0d59f13ff9e522eb78613cb588e992c896b"
+  },
+  "coverage": {
+    "v1-safe/train/candidate_edits": 1166,
+    "v1-safe/train/retained": 1136,
+    "variant/binary": 271,
+    "expanded_statement_windows": 1277,
+    "variant/constant": 658,
+    "variant/condition": 694,
+    "variant/compare": 589,
+    "skipped/replacement_already_visible": 58,
+    "v1-safe/dev/candidate_edits": 98,
+    "v1-safe/dev/retained": 95,
+    "v2/train/candidate_edits": 979,
+    "v2/train/retained": 955,
+    "v2/dev/candidate_edits": 27,
+    "v2/dev/retained": 26
+  },
+  "tokenizer_sha256": "9498f599037d6b880c0642bcde617e1336133b362ceacef15a5ac6a9bf065da8",
+  "max_context_tokens_with_target": 1502,
+  "localization": "Privileged trusted-teacher location. This auxiliary view teaches replacement code conditional on a supplied fault location; it is not autonomous bug localization evidence.",
+  "label_scope": "No new teacher solutions, source corpus or tests. Original frozen control reads supply the already-verified final source. Replaying the response at the given original line interval exactly reproduces its UTF8 bytes and AST. Source references are not independently re-executed.",
+  "visibility": "Prompt contains original task/spec, broken source and actual failing public receipt only. Correct final source and replacement are not supplied in prompt; hidden assertions and eval fixtures are not opened.",
+  "insert_delete_policy": "Smallest syntactically sufficient original line/statement window with nonempty corrected code. Expand to an adjacent line or containing AST statement when required; skip empty/ambiguous targets. Existing admitted mutation labels are operator/constant changes; structural insertion/deletion assignment cases are checked by nonexecuting unit examples.",
+  "files": {
+    "train.jsonl": "9be2465ac12475f9604139d6d4f7addcc12cc3e9ad0457bbcb165b98ca475333",
+    "dev.jsonl": "676c04c17a2cb583fe527c0271b4ac6ce035d3859d7d315ffacdb14d376a3358",
+    "proof.jsonl": "dbaeaedd13d8b4801966019abe084834745dba1da430462818dc424d5e5375fb",
+    "derive.py": "be5621935b8155ca4a8f355f74c03203ffc36c485da9dfa56d49752dc8704ea5"
+  }
+}

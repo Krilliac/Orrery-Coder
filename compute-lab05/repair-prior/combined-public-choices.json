@@ -1,0 +1,126 @@
+{
+  "scope": "Exploratory reuse after both individual experiments; neural-first pool order fixed without reading hidden outcomes in this script.",
+  "hidden_outcomes_read_during_selection": false,
+  "choices": [
+    {
+      "id": "bounded_count-0",
+      "kind": "neural",
+      "index": 1
+    },
+    {
+      "id": "bounded_count-1",
+      "kind": "neural",
+      "index": 2
+    },
+    {
+      "id": "bounded_count-2",
+      "kind": "neural",
+      "index": 3
+    },
+    {
+      "id": "neighbor_drop-0",
+      "kind": "discrete",
+      "index": 4
+    },
+    {
+      "id": "neighbor_drop-1",
+      "kind": "neural",
+      "index": 1
+    },
+    {
+      "id": "neighbor_drop-2",
+      "kind": "discrete",
+      "index": 4
+    },
+    {
+      "id": "prefix_exclusive-0",
+      "kind": "discrete",
+      "index": 1
+    },
+    {
+      "id": "prefix_exclusive-1",
+      "kind": "discrete",
+      "index": 1
+    },
+    {
+      "id": "prefix_exclusive-2",
+      "kind": "neural",
+      "index": 2
+    },
+    {
+      "id": "suffix_shift-0",
+      "kind": "neural",
+      "index": 0
+    },
+    {
+      "id": "suffix_shift-1",
+      "kind": "neural",
+      "index": 0
+    },
+    {
+      "id": "suffix_shift-2",
+      "kind": "neural",
+      "index": 0
+    },
+    {
+      "id": "argmin_last-0",
+      "kind": "discrete",
+      "index": 4
+    },
+    {
+      "id": "argmin_last-1",
+      "kind": "discrete",
+      "index": 4
+    },
+    {
+      "id": "argmin_last-2",
+      "kind": "discrete",
+      "index": 4
+    },
+    {
+      "id": "alternating_total-0",
+      "kind": "neural",
+      "index": 0
+    },
+    {
+      "id": "alternating_total-1",
+      "kind": "neural",
+      "index": 0
+    },
+    {
+      "id": "alternating_total-2",
+      "kind": "neural",
+      "index": 0
+    },
+    {
+      "id": "merge_counts-0",
+      "kind": "neural",
+      "index": 0
+    },
+    {
+      "id": "merge_counts-1",
+      "kind": "neural",
+      "index": 0
+    },
+    {
+      "id": "merge_counts-2",
+      "kind": "neural",
+      "index": 0
+    },
+    {
+      "id": "unique_tail-0",
+      "kind": "neural",
+      "index": 0
+    },
+    {
+      "id": "unique_tail-1",
+      "kind": "neural",
+      "index": 0
+    },
+    {
+      "id": "unique_tail-2",
+      "kind": "neural",
+      "index": 0
+    }
+  ]
+}

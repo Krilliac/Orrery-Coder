@@ -1,0 +1,2492 @@
+{
+  "complete": true,
+  "split": "external",
+  "label": "prior-xt1152",
+  "benchmark_label": "hand-authored",
+  "hidden_tests_read": false,
+  "public_path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round08\\data\\anchor-followup\\public.json",
+  "public_sha256": "c361b06de9e89496bdf71a921c7e0c77ad6d3d797fbf491a28a0a1fc8382693d",
+  "expected_private_sha256": "69797ccc2e786f1a32fe26d017bde94a9b40513c02f05f5b51654821c74afbd2",
+  "input_path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\repair-round09\\rtx\\xt1152-prior-anchor\\candidates.jsonl",
+  "input_sha256": "b7780eb388a75b4f93410866c2edbe715ba1654c32e0226626842e6faf6479e3",
+  "selector_sha256": "50f0576e4693fafb75cd9f9596330056fa4e143b44fd7c7c1caf1f18345cd64c",
+  "protocol_sha256": "a04eae1426fa40ff3f7d5a06ee91c5835ab29f9c87dedfb287a239e9a15ae3af",
+  "seconds": 3.4210000000020955,
+  "paid_public_tests": 82,
+  "results": [
+    {
+      "id": "anchor-confirm-01-4fffef29",
+      "family": "50df61d31bfdb47168211220f9b3c8169d2047a2cc40fe76b9cfd3ab4c1f07a3",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def setup_security_context(config):\n    if not file_config.get('securityEnabled', False):\n        return 'none'\n\n    def get_file_path(file_config):\n        if isinstance(file_config, dict):\n            return file_config.get('path') or file_config.get('location') or file_config.get('file')\n        return file_config\n    cert_path = get_file_path(config.get('certFile'))\n    key_path = get_file_path(config.get('keyFile'))\n    if not cert_path or not key_path:\n        return 'adhoc'\n    return (cert_path, key_path)\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 29,
+          "tool": "final"
+        },
+        {
+          "index": 1,
+          "source": "def setup_security_context(config):\n    if not file_config.get('securityEnabled', False):\n        return 'none'\n\n    def get_file_path(file_config):\n        if isinstance(file_config, dict):\n            return file_config.get('path') or file_config.get('location') or file_config.get('file')\n        return file_config\n    cert_path = get_file_path(config.get('certFile'))\n    key_path = get_file_path(config.get('keyFile'))\n    if not cert_path or not key_path:\n        return 'adhoc'\n    return (cert_path, key_path)\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        },
+        {
+          "index": 2,
+          "source": "def setup_security_context(config):\n    if not file_config.get('securityEnabled', False):\n        return 'none'\n\n    def get_file_path(file_config):\n        if isinstance(file_config, dict):\n            return file_config.get('path') or file_config.get('location') or file_config.get('file')\n        return file_config\n    cert_path = get_file_path(config.get('certFile'))\n    key_path = get_file_path(config.get('keyFile'))\n    if not cert_path or not key_path:\n        return 'adhoc'\n    return (cert_path, key_path)\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 160,
+          "error": "Expected one JSON action"
+        },
+        {
+          "index": 3,
+          "source": "def setup_security_context(config):\n    if not file_config.get('securityEnabled', False):\n        return 'none'\n\n    def get_file_path(file_config):\n        if isinstance(file_config, dict):\n            return file_config.get('path') or file_config.get('location') or file_config.get('file')\n        return 'none'\n    cert_path = get_file_path(config.get('certFile'))\n    key_path = get_file_path(config.get('keyFile'))\n    if not cert_path or not key_path:\n        return 'adhoc'\n    return (cert_path, key_path)\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 22,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "f312ed866ed66424d6929a774c36381ad14499ae908facfa1271c4c0a9e02321",
+                "after_sha256": "54c0db5089be6bf59e5260a31b869a80a2972c38d4b49aab267ff09311beb793",
+                "bytes": 514
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 2
+    },
+    {
+      "id": "anchor-confirm-02-ea9cf9bb",
+      "family": "7516716abb7c81dc0df7b396530163cda4aea8f4bc5d1d680803de99df9aaea3",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def remove_columns(table, column_indices):\n    if not table or column_indices:\n        return table\n    indices_to_remove = set(column_indices)\n    result_table = []\n    for row in table:\n        new_row = []\n        for col_index in range(len(row)):\n            if col_index not in indices_to_remove:\n                new_row.append(row[col_index])\n        result_table.append(new_row)\n    return result_table\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 22,
+          "tool": "final"
+        },
+        {
+          "index": 1,
+          "source": "def remove_columns(table, column_indices):\n    if not table or column_indices:\n        return table\n    indices_to_remove = set(column_indices)\n        result_table.append(new_row)\n    for row in table:\n        new_row = []\n        for col_index in range(len(row)):\n            if col_index not in indices_to_remove:\n                new_row.append(row[col_index])\n        result_table.append(new_row)\n    return result_table\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 28,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "2c25bfcecbaf72ffe16a71803411fc3c8a634aeb6627de049b7b289e71faf6ed",
+                "after_sha256": "9d42af2b6c3d5fb4274edd85875a00cd9bf0016499f9b226f43027c485abf641",
+                "bytes": 425
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def remove_columns(table, column_indices):\n    if not table or column_indices:\n        return table\n    indices_to_remove = set(column_indices)\n    result_table = []\n    for row in table:\n        new_row = []\n        for col_index in range(len(row)):\n            if col_index not in indices_to_remove:\n                new_row.append(row[col_index])\n        result_table.append(new_row)\n    return result_table\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 21,
+          "error": "Expected one JSON action"
+        },
+        {
+          "index": 3,
+          "source": "def remove_columns(table, column_indices):\n    if not table or column_indices:\n        return table\n    indices_to_remove = set(column_indices)\n    result_table = []\n    for row in table:\n        new_row = []\n        for col_index in range(len(row)):\n            if col_index not in indices_to_remove:\n                new_row.append(row[col_index])\n        new_row = []\n    return result_table\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 23,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "2c25bfcecbaf72ffe16a71803411fc3c8a634aeb6627de049b7b289e71faf6ed",
+                "after_sha256": "e6490f1e4296e8805c81ccd7e9dbc5913473b16991751d280d3dc13c1b695814",
+                "bytes": 394
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 3
+    },
+    {
+      "id": "anchor-confirm-03-fd38d384",
+      "family": "a31f22b316d34361aff98b47dffc018940192d14789ab21040eb5db942ac2023",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def clean_data(data):\n\n    def transform_string(input_string):\n        \"\"\"\n        Transforms a given string by converting all uppercase letters to lowercase and\n        replacing spaces with underscores.\n\n        :param input_string: The string to be transformed.\n        :return: The transformed string.\n        \"\"\"\n            no_spaces = True\n        lowercased = ''\n        for char in input_string:\n            if 'A' <= char <= 'Z':\n                lowercased += chr(ord(char) + 32)\n            else:\n                lowercased += char\n        no_spaces = ''\n        for char in lowercased:\n            if not (char == ' '):\n                no_spaces += '_'\n            else:\n                no_spaces += char\n        return no_spaces\n    cleaned_data = {}\n    for key, value in data.items():\n        cleaned_data[key] = transform_string(value)\n    return cleaned_data\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 27,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "d81d258a0f2f81455fb1bdd685bb3bcccad370d067071f97b0dcf85f8ea9ebab",
+                "after_sha256": "59c56ecdfad474f05fa46a75c0767c783e0db1f0e79975696cd616529e1f25e0",
+                "bytes": 876
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def clean_data(data):\n\n    def transform_string(input_string):\n        \"\"\"\n        Transforms a given string by converting all uppercase letters to lowercase and\n        replacing spaces with underscores.\n\n        :param input_string: The string to be transformed.\n        :return: The transformed string.\n        \"\"\"\n        lowercased = ''\n        for char in input_string:\n            if 'A' <= char <= 'Z':\n                lowercased += chr(ord(char) + 32)\n            else:\n                lowercased += char\n        no_spaces = ''\n        for char in lowercased:\n            if not (char == ' '):\n                no_spaces += '_'\n            else:\n                no_spaces += char\n        return no_spaces\n    cleaned_data = {}\n    for key, value in data.items():\n        cleaned_data[key] = transform_string(value)\n            no_spaces = True\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 27,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "d81d258a0f2f81455fb1bdd685bb3bcccad370d067071f97b0dcf85f8ea9ebab",
+                "after_sha256": "28130f400e7b04d70933c3c88d79551bd4f66f64d279519e06e3499eb9c542b9",
+                "bytes": 852
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def clean_data(data):\n\n    def transform_string(input_string):\n        \"\"\"\n        Transforms a given string by converting all uppercase letters to lowercase and\n        replacing spaces with underscores.\n\n        :param input_string: The string to be transformed.\n        :return: The transformed string.\n        \"\"\"\n        lowercased = ''\n        for char in input_string:\n            if 'A' <= char <= 'Z':\n                lowercased += chr(ord(char) + 32)\n            else:\n                lowercased += char\n        no_spaces = ''\n        for char in lowercased:\n            if not (char == ' '):\n                no_spaces += '_'\n            else:\n                no_spaces += char\n        return no_spaces\n    cleaned_data = {}\n    for key, value in data.items():\n        cleaned_data[key] = transform_string(value)\n    return cleaned_data\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 8,
+          "tool": "final"
+        },
+        {
+          "index": 3,
+          "source": "def clean_data(data):\n\n    def transform_string(input_string):\n        \"\"\"\n        Transforms a given string by converting all uppercase letters to lowercase and\n        replacing spaces with underscores.\n\n        :param input_string: The string to be transformed.\n        :return: The transformed string.\n        \"\"\"\n        lowercased = ''\n        for char in input_string:\n            if 'A' <= char <= 'Z':\n                lowercased += chr(ord(char) + 32)\n            else:\n                lowercased += char\n        no_spaces = ''\n        for char in lowercased:\n            if not (char == ' '):\n                no_spaces += '_'\n            else:\n                no_spaces += char\n        return no_spaces\n    cleaned_data = {}\n    for key, value in data.items():\n        cleaned_data[key] = transform_string(value)\n    return cleaned_data\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 8,
+          "tool": "final"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 3
+    },
+    {
+      "id": "anchor-confirm-04-4a0d1c5b",
+      "family": "22c3c69a3889a1af3486623ef90d0fe55baaac6b68e5117a81aafe2c9a414a00",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def decode_text(text):\n    text = text.replace('\\\\r', '\\r')\n    text = text.replace('\\\\t', '\\t')\n    text = text.replace('\\\\f')\n    return text.replace('\\r', '\t')\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 28,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "d084e8d43064908f2465b213ac64b818423af739263383e1fb749f24c7a81b40",
+                "after_sha256": "e5f8f0e64c0cc2d55e5722dc44d627c36ac2b5fb0024a792fb74a0cd6b553aef",
+                "bytes": 163
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def decode_text(text):\n    text = text.replace('\\r', '\t')\n    text = text.replace('\\\\t', '\\t')\n    text = text.replace('\\\\f')\n    return text\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 29,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "d084e8d43064908f2465b213ac64b818423af739263383e1fb749f24c7a81b40",
+                "after_sha256": "0a6d4a2e0b643f8f39534252a081a0a70525939f5936b1440641e8f33c345f56",
+                "bytes": 142
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def decode_text(text):\n    text = text.replace('\\\\r', '\\r')\n    return text.replace('\\r', '\t')\n    text = text.replace('\\\\f')\n    return text\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 28,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "d084e8d43064908f2465b213ac64b818423af739263383e1fb749f24c7a81b40",
+                "after_sha256": "555d379e6992d4e7a55a62773bc9d45ccd7ed9151328178bb47735d3ccc61745",
+                "bytes": 142
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def decode_text(text):\n    text = text.replace('\\\\r', '\\r')\n    text = text.replace('\\\\t', '\\t')\n    return text.replace('\\r', '\t')\n    return text\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 28,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "d084e8d43064908f2465b213ac64b818423af739263383e1fb749f24c7a81b40",
+                "after_sha256": "a59509cbdb6351907d4f283fcfc63cb63f27d4f2bc20843a82eb7453df56b6cb",
+                "bytes": 148
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 4
+    },
+    {
+      "id": "anchor-confirm-05-48f7d470",
+      "family": "1262af65861c5d3bde0ee067e542d98dced64992f770f0377907711d2f4b2927",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def find_median(numbers):\n    sorted_numbers = sorted(numbers)\n    n = len(sorted_numbers)\n    if n % 2 == 1:\n        return sorted_numbers[n // 3]\n    else:\n        mid1 = sorted_numbers[n // 2 - 1]\n        mid2 = sorted_numbers[n // 2]\n        return (mid1 + mid2) / 2\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 21,
+          "tool": "final"
+        },
+        {
+          "index": 1,
+          "source": "def find_median(numbers):\n    sorted_numbers = sorted(numbers)\n        mid1 = sorted_numbers[n // 2 - 1]\n    if n % 2 == 1:\n        return sorted_numbers[n // 3]\n    else:\n        mid1 = sorted_numbers[n // 2 - 1]\n        mid2 = sorted_numbers[n // 2]\n        return (mid1 + mid2) / 2\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 31,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "4f60620ebf003a647a9e51471c4181ae4e5bcdf4a800cc07b8bbd3642aadc954",
+                "after_sha256": "0c805105b3743778bd838f6eea4498b3aac1d8778025482ef2d5e14233ef41c5",
+                "bytes": 285
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def find_median(numbers):\n    sorted_numbers = sorted(numbers)\n    n = len(sorted_numbers)\n    if n % 2 == 1:\n        return sorted_numbers[n // 3]\n    else:\n        mid1 = sorted_numbers[n // 2 - 1]\n        mid1 = sorted_numbers[n // 2 - 1]\n        return (mid1 + mid2) / 2\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 31,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "4f60620ebf003a647a9e51471c4181ae4e5bcdf4a800cc07b8bbd3642aadc954",
+                "after_sha256": "5a9d0c376d958deb2bbe350792b5a973ad53b3764d9f152871e06bf2418f266a",
+                "bytes": 275
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def find_median(numbers):\n    sorted_numbers = sorted(numbers)\n    n = len(sorted_numbers)\n    if n % 2 == 1:\n        return sorted_numbers[n // 3]\n    else:\n        mid1 = sorted_numbers[n // 2 - 1]\n        mid2 = sorted_numbers[n // 2]\n        return (mid1 + mid2) / 2\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 23,
+          "tool": "final"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 3
+    },
+    {
+      "id": "anchor-confirm-06-2eaf69aa",
+      "family": "b9e3d160739b4bc7d9327d150c336de06b8d9695625fa9a1f699a88fcc482faf",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def solution(A):\n    num_set = set((num for num in A if num > 0))\n        if i in num_set:\n        if i in num_set:\n            return i\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 24,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "c4f259f88e6eecc354e1493ad80210515806a2f0b87d03cc31fe20bd344c292d",
+                "after_sha256": "6ae226fdd5139dc15889671ece80593fb1177284a146857fcf0ff4b3c1eb9ba8",
+                "bytes": 137
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def solution(A):\n    return num_set - num_set * A + num_set * A\n    for i in range(1, len(A) + 2):\n        if i in num_set:\n            return i\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 29,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "c4f259f88e6eecc354e1493ad80210515806a2f0b87d03cc31fe20bd344c292d",
+                "after_sha256": "bebf66e6b5ac7df7f0ce67bc18e7be156c572c636e643a3c0e764f7d793b6a0d",
+                "bytes": 145
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def solution(A):\n    num_set = set((num for num in A if num > 0))\n    for i in range(1, len(A) + 2):\n        if i in num_set:\n            return i\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 24,
+          "tool": "final"
+        },
+        {
+          "index": 3,
+          "source": "def solution(A):\n    num_set = set((num for num in A if num > 0))\n    for i in range(1, len(A) + 2):\n        if i in num_set:\n            return i\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 23,
+          "tool": "final"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 3
+    },
+    {
+      "id": "anchor-confirm-07-c15222f1",
+      "family": "7534e6df467539ed277cac70614af68937d55cbe5d3b34d7be34b205f5ac1f21",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def remove_duplicate_products(products):\n    seen_product_ids = set()\n    unique_products = []\n    for product in products:\n        product_id = product['product_id']\n        if product_id not in seen_product_ids:\n            seen_product_ids.update(product_id)\n            unique_products.append(product)\n    return unique_products\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 29,
+          "tool": "final"
+        },
+        {
+          "index": 1,
+          "source": "def remove_duplicate_products(products):\n    seen_product_ids = set()\n    unique_products = []\n    for product in products:\n        product_id = product['product_id']\n        if product_id not in seen_product_ids:\n            seen_product_ids.add(product_id)\n            unique_products.append(product)\n    return unique_products\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 33,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "7ea04cf1016ca438b754d2a726b7a0cc8d376138f1e3d3911f47a89a741fe7d3",
+                "after_sha256": "e5a0e173ca9176ab6374a819135de34ef3f6f5c3e2ed820297f41054d1e70e26",
+                "bytes": 330
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def remove_duplicate_products(products):\n    seen_product_ids = set()\n    unique_products = []\n    for product in products:\n        product_id = product['product_id']\n        if product_id not in seen_product_ids:\n            seen_product_ids.update(product_id)\n            if product_id not in seen_product_ids:\n    return unique_products\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 33,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "7ea04cf1016ca438b754d2a726b7a0cc8d376138f1e3d3911f47a89a741fe7d3",
+                "after_sha256": "a9f8402529a78db501197322e9338b68666f3d215d560a232f45cd6fd0cb3dac",
+                "bytes": 340
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def remove_duplicate_products(products):\n            seen_product_ids.add(product_id)\n    unique_products = []\n    for product in products:\n        product_id = product['product_id']\n        if product_id not in seen_product_ids:\n            seen_product_ids.update(product_id)\n            unique_products.append(product)\n    return unique_products\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 33,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "7ea04cf1016ca438b754d2a726b7a0cc8d376138f1e3d3911f47a89a741fe7d3",
+                "after_sha256": "752f4ac8c81340c73c726c01fe95cc665504be55bb2264e8c1ac2f05a7294789",
+                "bytes": 349
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 1,
+      "paid_public_tests": 2
+    },
+    {
+      "id": "anchor-confirm-08-6feb78ce",
+      "family": "cfa7f3a2652aea5bccc527caf6d10d8f66e2f4609b793dab4ceb71480050fcf8",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def generate_combinations(items, k):\n    if k == 0:\n        return []\n    if k == 0:\n        return [[]]\n    result = []\n    for i in range(len(items)):\n        first_element = [items[i]]\n        remaining_combinations = generate_combinations(items[i + 1 - 1:], k - 1)\n        for combination in remaining_combinations:\n            result.append(first_element + combination)\n    return result\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 19,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "72c64d32cc76cb28bcdcdab046b45ea9c403e83ce769b924821543245a45c168",
+                "after_sha256": "5f6b9d2de5a22fa18c8bfff64f58e839b6d7468f7cc66a5e8b5c24f941970e4f",
+                "bytes": 393
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def generate_combinations(items, k):\n    if k > len(items):\n        return []\n    if k == 0:\n        return [[]]\n    result = []\n    for i in range(len(items)):\n        first_element = [items[i]]\n        remaining_combinations = generate_combinations(items[i + 1 - 1:], k - 1)\n        if k == 0:\n            result.append(first_element + combination)\n    return result\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 23,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "72c64d32cc76cb28bcdcdab046b45ea9c403e83ce769b924821543245a45c168",
+                "after_sha256": "7c005799ba7db532f1d2d2d53c77a7182476fe87605f4e650a9f163d327bb8d5",
+                "bytes": 369
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def generate_combinations(items, k):\n    if k > len(items):\n        return []\n    if k == 0:\n        return [[]]\n    result = []\n    for i in range(len(items)):\n        first_element = [items[i]]\n        remaining_combinations = generate_combinations(items[i + 1 - 1:], k - 1)\n        for combination in remaining_combinations:\n        result.append(first_element + combination)\n    return result\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 29,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "72c64d32cc76cb28bcdcdab046b45ea9c403e83ce769b924821543245a45c168",
+                "after_sha256": "9ac8b3b30153b2296560514f2061ebda200ceddab50ed6781e9c8859d9374eff",
+                "bytes": 397
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def generate_combinations(items, k):\n    if k > len(items):\n        return []\n    if k == 0:\n        return [[]]\n    result = []\n    for i in range(len(items)):\n        first_element = [items[i]]\n        remaining_combinations = generate_combinations(items[i + 1 - 1:], k - 1)\n        for combination in remaining_combinations:\n            result.append(first_element + combination)\n    return result\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 19,
+          "tool": "final"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 4
+    },
+    {
+      "id": "anchor-confirm-09-8c5515f6",
+      "family": "3f1d50053bd970ba90bb74fe541ba4ef7f276e0d30753074de98d347c500a613",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def rotate_vector(vector):\n    x = vector[0]\n    y = vector[1]\n     rotated_y = x + -1 * y\n    rotated_y = 1 * x + 0 * y\n    return [rotated_x, rotated_y]\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 24,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "17572df4a0807ae74c87b3673ccf27e2733aa5310f0c7a96885819d49b51429a",
+                "after_sha256": "06a78164d3ec4a54f8b4319f8f9e591696c4c5665a7fca25bb5d047c24858bf4",
+                "bytes": 155
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def rotate_vector(vector):\n    x = vector[0]\n    rotated_x = x + -1 * y\n    rotated_y = 1 * x + 0 * y\n    return [rotated_x, rotated_y]\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 8,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "17572df4a0807ae74c87b3673ccf27e2733aa5310f0c7a96885819d49b51429a",
+                "after_sha256": "9a186c0490c2427a7d1381f0841581b4731deb83475ad23cc71467ce178e1757",
+                "bytes": 136
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def rotate_vector(vector):\n        return [x, y]\n    y = vector[1]\n    rotated_x = x + -1 * y\n    rotated_y = 1 * x + 0 * y\n    return [rotated_x, rotated_y]\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 23,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "17572df4a0807ae74c87b3673ccf27e2733aa5310f0c7a96885819d49b51429a",
+                "after_sha256": "0df001678b1994fa873104a9915b8b9d04a39e94e9fe96f73bdf1a1ee0f7a110",
+                "bytes": 158
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def rotate_vector(vector):\n    x = vector[0]\n    y = vector[1]\n    rotated_x = x + -1 * y\n        rotated_x = x + 0 * y\n    return [rotated_x, rotated_y]\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 26,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "17572df4a0807ae74c87b3673ccf27e2733aa5310f0c7a96885819d49b51429a",
+                "after_sha256": "66bd1a3572ad6918fccac52aff39068010ccc54f230d722ff0a5a77b4d1d2761",
+                "bytes": 154
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 4
+    },
+    {
+      "id": "anchor-confirm-10-dcb77a51",
+      "family": "aec6bb73f1097ac925ee88d7aa9e3d7ef5941e20bafa0ebb0a3e69c1969684ea",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def generate_permutations(elements):\n    if not elements:\n        return [[]]\n    permutations = []\n    for i in range(len(elements)):\n        current_element = elements[i]\n        remaining_elements = elements[:i] + elements[(i - 1):]\n        for permutation in generate_permutations(remaining_elements):\n        for perm in generate_permutations(remaining_elements):\n    return permutations\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 31,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "aee5a8f3e54075bf3da6ce7de84caac88f75965b883048bf61937d8fb2cf44d5",
+                "after_sha256": "9113d2b19440115fc2f6c2f8524fe307ff53043c3fcfe8609d2b5f391dcb5672",
+                "bytes": 393
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def generate_permutations(elements):\n    if not elements:\n        return [[]]\n    permutations = []\n    for i in range(len(elements)):\n        current_element = elements[i]\n        for perm in generate_permutations(remaining_elements):\n        for permutation in generate_permutations(remaining_elements):\n            permutations.append([current_element] + permutation)\n    return permutations\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 31,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "aee5a8f3e54075bf3da6ce7de84caac88f75965b883048bf61937d8fb2cf44d5",
+                "after_sha256": "aa62acfbf8af90c7e2a0f2249350e890ce0d297b130d1a045530cabbbf8d0b90",
+                "bytes": 395
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def generate_permutations(elements):\n    if not elements:\n        return [[]]\n    permutations = []\n    for i in range(len(elements)):\n        current_element = elements[i]\n        remaining_elements = elements[:i] + elements[(i - 1):]\n        for permutation in generate_permutations(remaining_elements):\n            permutations.append([current_element] + permutation)\n    return permutations\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 17,
+          "tool": "final"
+        },
+        {
+          "index": 3,
+          "source": "def generate_permutations(elements):\n    if not elements:\n        return [[]]\n    permutations = []\n    for i in range(len(elements)):\n        current_element = elements[i]\n        remaining_elements = elements[:i] + elements[(i - 1):]\n        for permutation in generate_permutations(remaining_elements):\n            permutations.append([current_element] + permutation)\n        for perm in generate_permutations(remaining_elements):\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 31,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "aee5a8f3e54075bf3da6ce7de84caac88f75965b883048bf61937d8fb2cf44d5",
+                "after_sha256": "b5dc0926483092bca0ab21bbc8918054c5372ba65ef59c8eace88c0d546733d3",
+                "bytes": 434
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 4
+    },
+    {
+      "id": "anchor-confirm-11-a73175f7",
+      "family": "cbc9863c8929fef4d93d1ad9e7fdbe3962094a9ada5fca8ac20d5b3a3e4b8877",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def calculate_discount(price, discount_percentage):\n    if price < 0 or discount_percentage < 0 or discount_percentage > 100:\n        return None\n    if price < 0 or discount_percentage < 0 or discount_percentage > 100:\n        return None\n    discount_amount = discount_percentage / 100 * price\n    discounted_price = price - discount_amount\n    return discounted_price\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 32,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "0a2d5fa917fa551337e776d803f9f7adaef53d142b151b6fc7fdd6fcd160704e",
+                "after_sha256": "1cc93aa63cf7a05401e4de3faabfd47e48ba2d009564d475bc2c44d0e52b5177",
+                "bytes": 371
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def calculate_discount(price, discount_percentage):\n    if not isinstance(price, (int, float)) or not isinstance((int, float), discount_percentage):\n        return None\n    if price < 0 or discount_percentage < 0 or discount_percentage > 100:\n        return None\n    discount_amount = discount_percentage / 100 * price\n    discounted_price = price - discount_amount\n    return discounted_price\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 32,
+          "tool": "final"
+        },
+        {
+          "index": 2,
+          "source": "def calculate_discount(price, discount_percentage):\n    if not isinstance(price, (int, float)) or not isinstance((int, float), discount_percentage):\n        return None\n    if price < 0 or discount_percentage < 0 or discount_percentage > 100:\n        return None\n    discount_amount = discount_percentage / 100 * price\n    discounted_price = price - discount_amount\n    return discounted_price\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 25,
+          "tool": "final"
+        },
+        {
+          "index": 3,
+          "source": "def calculate_discount(price, discount_percentage):\n    if not isinstance(price, (int, float)) or not isinstance((int, float), discount_percentage):\n        return None\n    if price < 0 or discount_percentage < 0 or discount_percentage > 100:\n        return None\n    discount_amount = price * (discount_percentage / 100)\n    discounted_price = price - discount_amount\n    return discounted_price\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 29,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "0a2d5fa917fa551337e776d803f9f7adaef53d142b151b6fc7fdd6fcd160704e",
+                "after_sha256": "18d0746f9f7b561bf79bf70b66c40e44bef8548d47a5f652fcdf817e7331ee40",
+                "bytes": 396
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 1
+    },
+    {
+      "id": "anchor-confirm-12-62287faa",
+      "family": "a0f19b1c5a34fb6bab67b01d79068775d16eda037de59537b09ca06dd0f7001c",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def calculate_optimized_precision(ACC, TPR, TNR):\n    import math\n        return 'None'\n    if TPR + TNR == 0:\n        return 'None'\n    abs_difference = math.fabs(TNR - TPR)\n    OP = ACC - abs_difference / (TNR + TNR)\n    return OP\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 8,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "8084918087316e6d8cca8b134fdb455d53de18c3e8d7753f253b04306ff926de",
+                "after_sha256": "94f0c5680aaba98d848f0c7111d6697a4557b4b3fa10a4c291c5204fbedcc72b",
+                "bytes": 233
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def calculate_optimized_precision(ACC, TPR, TNR):\n    return math.sqrt(a)\n    if math.isnan(ACC) or math.isnan(TPR) or math.isnan(TNR):\n        return 'None'\n    if TPR + TNR == 0:\n        return 'None'\n    abs_difference = math.fabs(TNR - TPR)\n    OP = ACC - abs_difference / (TNR + TNR)\n    return OP\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 22,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "8084918087316e6d8cca8b134fdb455d53de18c3e8d7753f253b04306ff926de",
+                "after_sha256": "040a32f8e0133fc24b031df99d21d90ac4c91042b75f8318b907505f044f18e4",
+                "bytes": 303
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def calculate_optimized_precision(ACC, TPR, TNR):\n    import math\n    if math.isnan(ACC) or math.isnan(TPR) or math.isnan(TNR):\n    return 'None'\n    if TPR + TNR == 0:\n        return 'None'\n    abs_difference = math.fabs(TNR - TPR)\n    OP = ACC - abs_difference / (TNR + TNR)\n    return OP\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 17,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "8084918087316e6d8cca8b134fdb455d53de18c3e8d7753f253b04306ff926de",
+                "after_sha256": "476d422c3052d488a38474c6455085086922f69eae22d30380abb5f6c5c08ab4",
+                "bytes": 291
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def calculate_optimized_precision(ACC, TPR, TNR):\n    import math\n    if math.isnan(ACC) or math.isnan(TPR) or math.isnan(TNR):\n        return 'None'\n    if TPR + Tgs == 0:\n        return 'None'\n    abs_difference = math.fabs(TNR - TPR)\n    OP = ACC - abs_difference / (TNR + TNR)\n    return OP\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 23,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "8084918087316e6d8cca8b134fdb455d53de18c3e8d7753f253b04306ff926de",
+                "after_sha256": "b94b5bcfea323ec4f2aee5d89471d1e0ed4992b4884413f823fe45352ac9c176",
+                "bytes": 295
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 4
+    },
+    {
+      "id": "anchor-confirm-13-1d047a65",
+      "family": "df85b21a75391a9a7c938379ea96f95e8dbd8c47b0441a0cc6b8b4a1dc0addaf",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def is_palindrome(s):\n    normalized = ''\n    for char in s:\n        if char.isalnum():\n            return False\n            normalized += char.lower()\n    left, right = (0, len(normalized) - 1)\n    while left < right:\n        if normalized[left] != normalized[right]:\n            return False\n        left += 1\n        right -= 1\n    return False\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 41,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "e9ae86dc783b021977bd0d560e37f038896b13b3b57e06094586810a3a3c036c",
+                "after_sha256": "0001ce828fe6dfc8ad44a0ef5640e726df9a1a25440b168d0ae9994296c97322",
+                "bytes": 348
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def is_palindrome(s):\n    normalized = ''\n    for char in s:\n        if char.isalnum():\n            normalized += char.lower()\n    left, right = (0, len(normalized) - 1)\n    while left < right:\n        if normalized[left] != normalized[right]:\n            return False\n        left += 1\n        right -= 1\n    return False\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 29,
+          "tool": "final"
+        },
+        {
+          "index": 2,
+          "source": "def is_palindrome(s):\n    normalized = ''\n    for char in s:\n        if char.isalnum():\n            normalized += char.lower()\n    left, right = (0, len(normalized) - 1)\n    while left < right:\n        if normalized[left] != normalized[right]:\n            return False\n        right -= 1\n        right -= 1\n    return False\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 21,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "e9ae86dc783b021977bd0d560e37f038896b13b3b57e06094586810a3a3c036c",
+                "after_sha256": "8f2d91ce018ee37a5edfde5f7b81784f350dffce26083116cb4ea6f4c04dcc48",
+                "bytes": 324
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def is_palindrome(s):\n    normalized = ''\n    for char in s:\n        if char.isalnum():\n            normalized += char.lower()\n        if normalized[left] != normalized[right]:\n    while left < right:\n        if normalized[left] != normalized[right]:\n            return False\n        left += 1\n        right -= 1\n    return False\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 31,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "e9ae86dc783b021977bd0d560e37f038896b13b3b57e06094586810a3a3c036c",
+                "after_sha256": "acc3173a363fabcd3cc83dd20d51b989fe9c34f3c2a61f6e6a7d7353faa1f83d",
+                "bytes": 330
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 4
+    },
+    {
+      "id": "anchor-confirm-14-86c31671",
+      "family": "cc0398d6acc1d7eab53ac9374d4452857a47b418cc3ecdeb7cce65ec335acf2f",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def remove_duplicates(input_list):\n    result = []\n    seen = []\n    for element in input_list:\n        if element in seen:\n            result.append(element)\n            seen.append(element)\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 8,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "da1cc55d96d9514e9a39a837790d78c460a4a7ad431ab974b204f18753b52215",
+                "after_sha256": "8b7c7e355e5808c771303a50bfb3b657faad95fd34dc263e3c14973325bc4471",
+                "bytes": 192
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def remove_duplicates(input_list):\n    result = []\n    seen = []\n    for element in input_list:\n        if element in seen:\n            result.append(element)\n            result.append(element)\n    return result\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 29,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "da1cc55d96d9514e9a39a837790d78c460a4a7ad431ab974b204f18753b52215",
+                "after_sha256": "78f9f5a6af9752673fc24dccbcecfbf3efd55c4113daf5d5f6b03f82880cd97c",
+                "bytes": 212
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def remove_duplicates(input_list):\n        if element in seen:\n    seen = []\n    for element in input_list:\n        if element in seen:\n            result.append(element)\n            seen.append(element)\n    return result\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 22,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "da1cc55d96d9514e9a39a837790d78c460a4a7ad431ab974b204f18753b52215",
+                "after_sha256": "becf3c4bcee985076078a35fe78229dcb9fc206d89346caec9bfdaf6fe6ff53f",
+                "bytes": 222
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def remove_duplicates(input_list):\n    result = []\n    seen = []\n    for element in input_list:\n        if element in seen:\n            result.append(element)\n            seen.append(element)\n    return result\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 8,
+          "tool": "final"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 4
+    },
+    {
+      "id": "anchor-confirm-15-a0560a3d",
+      "family": "c8a353ceea00fd47f5114455c3e0b70dc19bd4aeb8b4f3a2d22f96b2630b5a8b",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def sum_of_squares(numbers):\n    if not isinstance(numbers) or not all((isinstance(x, int) for x in numbers)):\n        return 'Error: Input must be a list of integers.'\n    return sum((x ** 2 for x in numbers))\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 26,
+          "tool": "final"
+        },
+        {
+          "index": 1,
+          "source": "def sum_of_squares(numbers):\n    if not isinstance(numbers, list) or not all(isinstance(x, int) for x in numbers):\n        return 'Error: Input must be a list of integers.'\n    return sum((x ** 2 for x in numbers))\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 41,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "a9c7114b9146b0b92c0c90254d06f56c7d4c8428548e3d841f369bda4c0ce5a8",
+                "after_sha256": "4d7c974744fdd831de185bd9c9940f0a2624bcb3a6720d5c84da46a6e44116e7",
+                "bytes": 215
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def sum_of_squares(numbers):\n    if not isinstance(numbers) or not all((isinstance(x, int) for x in numbers)):\n    if not isinstance(numbers, list) or not all(isinstance(x, int) for x in numbers):\n    return sum((x ** 2 for x in numbers))\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 41,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "a9c7114b9146b0b92c0c90254d06f56c7d4c8428548e3d841f369bda4c0ce5a8",
+                "after_sha256": "d09a5091b5518da680b74f6054f70e9ecdc95505f3354bfba86d1b6bff13a701",
+                "bytes": 239
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def sum_of_squares(numbers):\n    if not isinstance(numbers) or not all((isinstance(x, int) for x in numbers)):\n        return 'Error: Input must be a list of integers.'\n    return sum((x ** 2 for x in numbers))\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 41,
+          "error": "Expected one JSON action"
+        }
+      ],
+      "chosen_K4": 1,
+      "paid_public_tests": 2
+    },
+    {
+      "id": "anchor-confirm-16-559ce77b",
+      "family": "6066344d4381600c052ea7bd8cc616ed85ac99aa164ef457e5a86001aded46cb",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def find_largest_substring(input_string):\n    start = 0\n    max_length = 0\n    char_index_map = {}\n    for end in range(len(input_string)):\n        current_char = input_string[end]\n        if current_char in char_index_map and char_index_map[current_char] <= start:\n            start = char_index_map[current_char] + 1\n        char_index_map[current_char] = end\n        max_length = max(max_length, end - start + 1)\n    return max_length\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 42,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "703888d7d2aa75fa9e84594e447e7e6713d79b0f7ce9046decfa16a2919d3862",
+                "after_sha256": "c0fc60367491c7c327471088b9dba4a1b045f00caca16bdf584393448f1bdfd7",
+                "bytes": 438
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def find_largest_substring(input_string):\n        if start >= end:\n    max_length = 0\n    char_index_map = {}\n    for end in range(len(input_string)):\n        current_char = input_string[end]\n        if (current_char in char_index_map or char_index_map[current_char] >= start):\n            start = char_index_map[current_char] + 1\n        char_index_map[current_char] = end\n        max_length = max(max_length, end - start + 1)\n    return max_length\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 23,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "703888d7d2aa75fa9e84594e447e7e6713d79b0f7ce9046decfa16a2919d3862",
+                "after_sha256": "5ba956368f57911658875b18c7f50efd188973af73cd41b761fd2971bf692617",
+                "bytes": 450
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def find_largest_substring(input_string):\n    start = 0\n    max_length = 0\n    char_index_map = {}\n        if len(input_string) >= end:\n            start = end\n            end = input_string[start:end]\n        current_char = input_string[end]\n        if (current_char in char_index_map or char_index_map[current_char] >= start):\n            start = char_index_map[current_char] + 1\n        char_index_map[current_char] = end\n        max_length = max(max_length, end - start + 1)\n    return max_length\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 69,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "703888d7d2aa75fa9e84594e447e7e6713d79b0f7ce9046decfa16a2919d3862",
+                "after_sha256": "19a7464bdd47957bb53e96082f3a9d0351690cadf7387b79a8e4b134f73eb14b",
+                "bytes": 501
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def find_largest_substring(input_string):\n    start = 0\n    max_length = 0\n    char_index_map = {}\n    for end in range(len(input_string)):\n        current_char = input_string[end]\n        if (current_char in char_index_map or char_index_map[current_char] >= start):\n            start = char_index_map[current_char] + 1\n        char_index_map[current_char] = end\n        if len(input_string) >= len(max_length):\n    return max_length\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 35,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "703888d7d2aa75fa9e84594e447e7e6713d79b0f7ce9046decfa16a2919d3862",
+                "after_sha256": "0938ba81215b87df1ae1b529b5191d4ea4f01d0390ad378a10227f8baf50f5ec",
+                "bytes": 434
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 4
+    },
+    {
+      "id": "anchor-confirm-17-4126a8ec",
+      "family": "63d77d13dc92f8d8f5bf523a1c3c7f7c432a5a8bcfb43fb52c81712c638f35d8",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "from itertools import combinations\n\ndef generate_combinations(list1, list2, n):\n    combined_list = (list1 * list2)\n    if n > len(combined_list):\n        return []\n    return [list(c) for c in combinations(combined_list, n)]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 24,
+          "tool": "final"
+        },
+        {
+          "index": 1,
+          "source": "from itertools import combinations\n\ndef generate_combinations(list1, list2, n):\n        return combined_list\n    if n > len(combined_list):\n        return []\n    return [list(c) for c in combinations(combined_list, n)]\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 21,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "a3f1dba6a3950c30c9a5ece5eb8aae34858c40f0c686655d80bac3dc253640f7",
+                "after_sha256": "55dcdb10797c402eac9d7b1ada28bd98b382d43167ab9114d5f580fe71bf50fb",
+                "bytes": 219
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "from itertools import combinations\n\n    if n < len(list1) or n > len(list2):\n    combined_list = (list1 * list2)\n    if n > len(combined_list):\n        return []\n    return [list(c) for c in combinations(combined_list, n)]\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 31,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "a3f1dba6a3950c30c9a5ece5eb8aae34858c40f0c686655d80bac3dc253640f7",
+                "after_sha256": "2fdbd6537b5224af088f3b3f284ccd92ff7334a9aa092ef1f79f757e0e89c17d",
+                "bytes": 223
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "from itertools import combinations\n\ndef generate_combinations(list1, list2, n):\n    combined_list = (list1 * list2)\n    if n > len(combined_list):\n        return []\n    return [list(c) for c in combinations(combined_list, n)]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 32,
+          "tool": "final"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 3
+    },
+    {
+      "id": "anchor-confirm-18-a811115a",
+      "family": "67e42b7ea2f8947f2c01405fe5fcc2afb10e2d96975dd3215a32af30c2cf4e08",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def get_ceo(year):\n    if not (ums <= year <= 1000):\n        return 'John Doe'\n    elif 2001 <= year <= 2015:\n        return 'Jane Smith'\n    elif year >= 2016:\n        return 'Bob Johnson'\n    else:\n        return 'Year out of known range'\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 24,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "e23f5575ed4ecabc956ac3ec6a4288b6c2d60ad280f1148f9dd063e20d69f1f3",
+                "after_sha256": "7e2b8329667aa94d0b707604b534bf26f73d855242e61eedaa259d34bf454e8c",
+                "bytes": 241
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def get_ceo(year):\n    if not (1980 <= year <= 2000):\n        return 'John Doe'\n    elif 2001 <= year <= 2015:\n        return 'Jane Smith'\n    elif year == 2019:\n        return 'Bob Johnson'\n    else:\n        return 'Year out of known range'\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 20,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "e23f5575ed4ecabc956ac3ec6a4288b6c2d60ad280f1148f9dd063e20d69f1f3",
+                "after_sha256": "a706a887adb55e8b0ff01287b862b67dfe3a58f7864e0bb3733b6c3662565084",
+                "bytes": 242
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def get_ceo(year):\n    if not (1980 <= year <= 2000):\n        return 'John Doe'\n    elif 2001 == year <= 2015:\n        return 'Jane Smith'\n    elif year >= 2016:\n        return 'Bob Johnson'\n    else:\n        return 'Year out of known range'\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 23,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "e23f5575ed4ecabc956ac3ec6a4288b6c2d60ad280f1148f9dd063e20d69f1f3",
+                "after_sha256": "994f7b525edb674abed27506b9f43949c5451f6ba8ddca321a1ea2005f8229a4",
+                "bytes": 242
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def get_ceo(year):\n    if not (1980 <= year <= 2000):\n        return 'John Doe'\n    elif 2001 <= year <= 2015:\n        return 'year out of known range'\n    elif year >= 2016:\n        return 'Bob Johnson'\n    else:\n        return 'Year out of known range'\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 25,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "e23f5575ed4ecabc956ac3ec6a4288b6c2d60ad280f1148f9dd063e20d69f1f3",
+                "after_sha256": "1040b26f2a0e62d34ab3f8db8497809d07526107619f59750890eb88b3951a90",
+                "bytes": 255
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 4
+    },
+    {
+      "id": "anchor-confirm-19-8add54b4",
+      "family": "e96a62cc19f3770079ff5e4bbf5e258acdde84be9036a889bc4ec5c18feeb0f1",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def power(base, exponent):\n    if exponent == 0:\n        return 1\n    if exponent < 0:\n        return 1 / power(base, -exponent)\n    partial = power(base, exponent // 2)\n    if exponent % 2 == 0:\n        return partial * partial\n    else:\n        return base * partial * partial\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 20,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "19bd968078ec546341f9bc61dd54f2e0c9531ca939e6e6328357dcc2bcb4e855",
+                "after_sha256": "336744ee3e1e57fbc31b66183b776d38c43a44b944572385a8ee9343fdb238bd",
+                "bytes": 279
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def power(base, exponent):\n    if exponent == -1:\n        return 1\n    if exponent < 0:\n        return 1 / power(base, -exponent)\n    partial = power(base, exponent // 2)\n    if exponent % 2 == 0:\n        return partial * partial\n    else:\n        return base * partial * partial\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 22,
+          "tool": "final"
+        },
+        {
+          "index": 2,
+          "source": "def power(base, exponent):\n    if exponent == -1:\n        return 1\n    if exponent < 0:\n        return 1 / power(base, -exponent)\n    if exponent % 2 == 0:\n        return partial * partial\n    else:\n        return base * partial * partial\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 8,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "19bd968078ec546341f9bc61dd54f2e0c9531ca939e6e6328357dcc2bcb4e855",
+                "after_sha256": "50e9a85bfd37c27a621b37c1ecd0dc6ea91d4c80f05dc9da8e85aeb07df69c1f",
+                "bytes": 239
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def power(base, exponent):\n    if exponent == -1:\n        return 1\n    if exponent == 0:\n        return 1 / power(base, -exponent)\n    partial = power(base, exponent // 2)\n    if exponent % 2 == 0:\n        return partial * partial\n    else:\n        return base * partial * partial\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 20,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "19bd968078ec546341f9bc61dd54f2e0c9531ca939e6e6328357dcc2bcb4e855",
+                "after_sha256": "30bdd7c8f8f8342b4ba89daed4f2437638721fa8e5923db6a49310ff33d629b0",
+                "bytes": 281
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 1
+    },
+    {
+      "id": "anchor-confirm-20-0e6e217d",
+      "family": "25a2cd27ec0c5cefdaa9e948a56c5ecc12835cb605e72146e2ea6f91f6db0b0c",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def count_words(sentence):\n        sentence = sentence.lower()\n    sentence = sentence.lower().translate(str.maketrans('', '', string.punctuation))\n    words = sentence.split()\n    word_counts = {}\n    for word in words:\n        if word in word_counts:\n            word_counts[word] += 1\n        else:\n            sentence[word] = 1\n    return word_counts\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 23,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "ddb4a4afd2a89124eed18e3ddd4d9943b5c78a181269facb45a3ed255150ab2a",
+                "after_sha256": "521b5bd759548961259fb5ea8e2cbad60e1bcc583e2304392b888710d38cea19",
+                "bytes": 356
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def count_words(sentence):\n    import string\n    sentence = sentence.lower()\n    words = sentence.split()\n    word_counts = {}\n    for word in words:\n        if word in word_counts:\n            word_counts[word] += 1\n        else:\n            sentence[word] = 1\n    return word_counts\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 19,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "ddb4a4afd2a89124eed18e3ddd4d9943b5c78a181269facb45a3ed255150ab2a",
+                "after_sha256": "52452ab442e9b369658fb6230b58575b1d8adcfa7a70846c43dcf19e9dba6860",
+                "bytes": 285
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def count_words(sentence):\n    import string\n    sentence = sentence.lower().translate(str.maketrans('', '', string.punctuation))\n    words = sentence.split()\n        if word in sentence:\n            word_counts[word] += 1\n    for word in words:\n        if word in word_counts:\n            word_counts[word] += 1\n        else:\n            sentence[word] = 1\n    return word_counts\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 45,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "ddb4a4afd2a89124eed18e3ddd4d9943b5c78a181269facb45a3ed255150ab2a",
+                "after_sha256": "667bd7c90a2a8d468c037045f057c9dd6beb77d1d1e06f8695a03c5e57afc610",
+                "bytes": 381
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def count_words(sentence):\n    import string\n    sentence = sentence.lower().translate(str.maketrans('', '', string.punctuation))\n    words = sentence.lower().split()\n    word_counts = {}\n    for word in words:\n        if word in word_counts:\n            word_counts[word] += 1\n        else:\n            sentence[word] = 1\n    return word_counts\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 23,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "ddb4a4afd2a89124eed18e3ddd4d9943b5c78a181269facb45a3ed255150ab2a",
+                "after_sha256": "fb023796f8a7fe7b0219b0eabc239e46b0f5062bd1c65165b48a6f38e3967c5e",
+                "bytes": 346
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 4
+    },
+    {
+      "id": "anchor-confirm-21-1579c705",
+      "family": "31f16e7b23f1c182a8f6bfd92b10806588922b76140916878ca04cbe5b91c909",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def count_words(text):\n    word_counts = {}\n    words = text.split()\n    for word in words:\n        if word in word_counts:\n            word_counts[word] += 1\n            word_counts[word] += 1\n        else:\n            word_counts[word] = 1\n    return word_counts\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 48,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "ea0d3ae80f428b79b4f364f01b88ba99fb68c84226bab086cdae06c28287c956",
+                "after_sha256": "df4c66adb32b88db4ecf3cc43a2e9785bfa6b7623bcb1337315e0b5cb0eca8d5",
+                "bytes": 265
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def count_words(text):\n    word_counts = {}\n    for word in words:\n        if not (word in word_counts):\n            word_counts[word] += 1\n        else:\n            word_counts[word] = 1\n    return word_counts\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 8,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "ea0d3ae80f428b79b4f364f01b88ba99fb68c84226bab086cdae06c28287c956",
+                "after_sha256": "10735abc319f1428b46141a3820aef5bce0ecadcd2d006e7b5b1f23d287a77df",
+                "bytes": 211
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def count_words(text):\n    word_counts = {}\n    words = text.split()\n        if word in word_counts:\n            word_counts[word] += 1\n        if not (word in word_counts):\n            word_counts[word] += 1\n        else:\n            word_counts[word] = 1\n    return word_counts\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 48,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "ea0d3ae80f428b79b4f364f01b88ba99fb68c84226bab086cdae06c28287c956",
+                "after_sha256": "a6a0cf4964b01cdb1763dc910e0df4f4012bf0d8155e8ad8139f777002b70c97",
+                "bytes": 280
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def count_words(text):\n    word_counts = {}\n    words = text.split()\n    for word in words:\n        if not (word in word_counts):\n            word_counts[word] += 1\n        else:\n            word_counts[word] = 1\n    return word_counts\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 8,
+          "tool": "final"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 1
+    },
+    {
+      "id": "anchor-confirm-22-18b39dde",
+      "family": "47cfeca8710c9cbd74adcdf5ef0cb30bd212d63ad5cbcc97ac28ea9c1967e23f",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def three_sum(nums, target):\n    nums.sort()\n    n = len(nums)\n    for i in range(n - 2):\n            if i > 0 and nums[i] == nums[i - 1]:\n            continue\n        left, right = (i + 1, n - 1)\n        while left < right:\n            current_sum = nums[i] + nums[right]\n            if current_sum == target:\n                return True\n            elif current_sum < target:\n                left += 1\n            else:\n                right -= 1\n    return False\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 41,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "c582c0dbe9a4f09e3e6396267a9426f728258e1385b3b5b3f468cb05f8ee2748",
+                "after_sha256": "08e4e63603d3e926b7e5a7aa1e8f8335f0603d634ecade641d88b4d7b591fdb6",
+                "bytes": 466
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def three_sum(nums, target):\n    nums.sort()\n    n = len(nums)\n            if i > 0 and nums[i] == nums[i - 1]:\n        if i > 0 and nums[i] == nums[i - 1]:\n            continue\n        left, right = (i + 1, n - 1)\n        while left < right:\n            current_sum = nums[i] + nums[right]\n            if current_sum == target:\n                return True\n            elif current_sum < target:\n                left += 1\n            else:\n                right -= 1\n    return False\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 41,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "c582c0dbe9a4f09e3e6396267a9426f728258e1385b3b5b3f468cb05f8ee2748",
+                "after_sha256": "3b0f182cfe423df66ea028608628c63c3ed90844f25cb20bfa08da1c319ea2c8",
+                "bytes": 484
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def three_sum(nums, target):\n            if nums[i] == target:\n    n = len(nums)\n    for i in range(n - 2):\n        if i > 0 and nums[i] == nums[i - 1]:\n            continue\n        left, right = (i + 1, n - 1)\n        while left < right:\n            current_sum = nums[i] + nums[right]\n            if current_sum == target:\n                return True\n            elif current_sum < target:\n                left += 1\n            else:\n                right -= 1\n    return False\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 31,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "c582c0dbe9a4f09e3e6396267a9426f728258e1385b3b5b3f468cb05f8ee2748",
+                "after_sha256": "96b6ff660bf56ef49bf73b5f5b1bc32a44287971f2e4d88856f78ed04c98a7ed",
+                "bytes": 480
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def three_sum(nums, target):\n    nums.sort()\n    n = len(nums)\n    for i in range(n - 2):\n        if i > 0 and nums[i] == nums[i - 1]:\n            continue\n            if i > 0 and nums[i] == nums[i - 1]:\n        while left < right:\n            current_sum = nums[i] + nums[right]\n            if current_sum == target:\n                return True\n            elif current_sum < target:\n                left += 1\n            else:\n                right -= 1\n    return False\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 41,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "c582c0dbe9a4f09e3e6396267a9426f728258e1385b3b5b3f468cb05f8ee2748",
+                "after_sha256": "2af40dd1501a5994b856192fdadef845daa2ae1066c5c894db17b0e992343852",
+                "bytes": 474
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 4
+    },
+    {
+      "id": "anchor-confirm-23-fdb752a7",
+      "family": "c31d1d80308b1e7800bbcf51f5d7424646573d23126af63f1d619fd3ad93ce14",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def filter_and_sort_uppercase(strings):\n    result = [s for s in strings if (s or s[0].isupper())]\n    result.sort()\n    return result\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 15,
+          "tool": "final"
+        },
+        {
+          "index": 1,
+          "source": "def filter_and_sort_uppercase(strings):\n    result = [s for s in strings if s and s[0].isupper()]\n    result.sort()\n    return result\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 33,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "41d95fc8e03e992d7a079989173334be9f68ca644eaa75588afc2b1d155b8041",
+                "after_sha256": "e3fce7d78139f61285dc95985def17ba84fe5a058ec187828db65ff57633e577",
+                "bytes": 134
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def filter_and_sort_uppercase(strings):\n    result = [s for s in strings if (s or s[0].isupper())]\n    result.sort()\n    return result\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 18,
+          "tool": "final"
+        },
+        {
+          "index": 3,
+          "source": "def filter_and_sort_uppercase(strings):\n    result = [s for s in strings if (s or s[0].isupper())]\n    result.sort()\n    return result\n    result = [s for s in strings if s and s[0].isupper()]\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 33,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "41d95fc8e03e992d7a079989173334be9f68ca644eaa75588afc2b1d155b8041",
+                "after_sha256": "5e568d2c96cbf2d74b4ebdc809a1b8695584fc111b378a518aca412ace43372b",
+                "bytes": 193
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 1,
+      "paid_public_tests": 2
+    },
+    {
+      "id": "anchor-confirm-24-9d3fbdcf",
+      "family": "3a614a63ed24f3a708e72c06e1fd22c6ac45eb05ed3b640c40385669bdb84908",
+      "kind": "repair",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def has_won(game_state):\n    board = game_state['board']\n    current_player = game_state['current_player']\n    n = len(board)\n    for i in range(j):\n            return True\n        if all((board[j][i] == current_player for j in range(n))):\n            return True\n    if all((board[i][i] == current_player for i in range(n))):\n        return True\n    if all((board[i][n - 1 - i] == current_player for i in range(n))):\n        return True\n    return False\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 8,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "6645e7af88002f9aa730866f6742bfe5dbf894d8c166cd06a6c8670baafb99a5",
+                "after_sha256": "0eba29f8c5c91d754f9a3026a8acc32a575131f5a502b5b9ba67773ce72a52d7",
+                "bytes": 455
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def has_won(game_state):\n    board = game_state['board']\n    current_player = game_state['current_player']\n    n = len(board)\n        if all((i in game_state['current_player'] and game[i][i] == current_player for i in range(j))):\n        if all((cell == current_player for cell in board[i])):\n            return True\n        if all((board[j][i] == current_player for j in range(n))):\n            return True\n    if all((board[i][i] == current_player for i in range(n))):\n        return True\n    if all((board[i][n - 1 - i] == current_player for i in range(n))):\n        return True\n    return False\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 56,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "6645e7af88002f9aa730866f6742bfe5dbf894d8c166cd06a6c8670baafb99a5",
+                "after_sha256": "c74b55bf71ba7052b52334bc2ce80f20928cc3945dfe732f15082077c3516158",
+                "bytes": 599
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def has_won(game_state):\n    board = game_state['board']\n    current_player = game_state['current_player']\n    n = len(board)\n    for i in range(j):\n        if all((cell == current_player for cell in board[i])):\n            return True\n        if all((board[j][i] == current_player for j in range(n))):\n            return True\n        return True\n    if all((board[i][n - 1 - i] == current_player for i in range(n))):\n        return True\n    return False\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 8,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "6645e7af88002f9aa730866f6742bfe5dbf894d8c166cd06a6c8670baafb99a5",
+                "after_sha256": "7b2d34927e5f51725737f22c9b3cfdc08c51ef5ffa14e33490f030a9e401ab85",
+                "bytes": 455
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def has_won(game_state):\n     board = game_state['board']\n    current_player = game_state['current_player']\n    n = len(board)\n    for i in range(j):\n        if all((cell == current_player for cell in board[i])):\n            return True\n        if all((board[j][i] == current_player for j in range(n))):\n            return True\n    if all((board[i][i] == current_player for i in range(n))):\n        return True\n    if all((board[i][n - 1 - i] == current_player for i in range(n))):\n        return True\n    return False\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 24,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "6645e7af88002f9aa730866f6742bfe5dbf894d8c166cd06a6c8670baafb99a5",
+                "after_sha256": "2a1ad56afd54b793c72fbe957fbe9d52405ac6fe2bb9bb02c083b5c4392d1936",
+                "bytes": 519
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 4
+    },
+    {
+      "id": "anchor-confirm-25-132bea12",
+      "family": "41764318e6d8b1ead4c0087f84289a7f0fa9257e4a710607faf8d1ea5d2c0753",
+      "kind": "working_control",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def calculate_discount(initial_price, discount_percentage):\n    if discount_percentage > 100:\n        return 'Error: Discount percentage cannot be greater than 100.'\n    else:\n        return initial_price * (1 - discount_percentage / 100)\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 33,
+          "tool": "final"
+        },
+        {
+          "index": 1,
+          "source": "def calculate_discount(initial_price, discount_percentage):\n    if discount_percentage > 100:\n        return 'Error: Discount percentage cannot be greater than 100.'\n    else:\n        return initial_price * (1 - discount_percentage / 100)\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 21,
+          "tool": "final"
+        },
+        {
+          "index": 2,
+          "source": "def calculate_discount(initial_price, discount_percentage):\n    if discount_percentage > 100:\n        return 'Error: Discount percentage cannot be greater than 100.'\n    if discount_percentage > 100:\n        return initial_price * (1 - discount_percentage / 100)\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 21,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "be199e6c597239ec7ed0eb35ea4c59994c3ac266291e4c9b8bd27962a7d7047f",
+                "after_sha256": "2507de175c67877019c060fc71fc55df0b513c7ae29795d4d40e3cc51c5f9f25",
+                "bytes": 263
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def calculate_discount(initial_price, discount_percentage):\n    if discount_percentage > 100:\n        return 'Error: Discount percentage cannot be greater than 100.'\n    else:\n        return initial_price * (1 - discount_percentage / 100)\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 21,
+          "error": "Expected one JSON action"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 1
+    },
+    {
+      "id": "anchor-confirm-26-75970529",
+      "family": "69561208b795b2dcfe58d3a446c5644ba0b6ff84a94ab3a682ed8dda07798344",
+      "kind": "working_control",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def rename_channels(tv_channels, channel_list):\n    renamed_channels = channel_list[:]\n        if renamed_channels[i] in tv_channels:\n            renamed_channels[i] = tv_channels[renamed_channels[i]]\n    return renamed_channels\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 8,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "ca26cbba7b40bcc03757fa677af32ec25aa662bb344d656627d3f716f04ea3ee",
+                "after_sha256": "d56677fc830a7c1e2b143875bec00979aea5ec1265387491798cf98bbead5bf3",
+                "bytes": 229
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def rename_channels(tv_channels, channel_list):\n    renamed_channels = channel_list[:]\n    for i in range(len(renamed_channels)):\n        if renamed_channels[i] in tv_channels:\n            renamed_channels[i] = tv_channels[renamed_channels[i]]\n    return renamed_channels\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 34,
+          "tool": "final"
+        },
+        {
+          "index": 2,
+          "source": "def rename_channels(tv_channels, channel_list):\n    renamed_channels = channel_list[:]\n    for i in range(len(renamed_channels)):\n        if renamed_channels[i] in tv_channels:\n            renamed_channels[i] = tv_channels[renamed_channels[i]]\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 8,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "ca26cbba7b40bcc03757fa677af32ec25aa662bb344d656627d3f716f04ea3ee",
+                "after_sha256": "a194262bf56b7bc0060b8448945f1050b4d3cc221f2d47fc5802f5cc1130985c",
+                "bytes": 244
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def rename_channels(tv_channels, channel_list):\n    renamed_channels = channel_list[:]\n    for i in range(len(renamed_channels)):\n        if renamed_channels[i] in tv_channels:\n            renamed_channels[i] = tv_channels[i]\n    return renamed_channels\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 39,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "ca26cbba7b40bcc03757fa677af32ec25aa662bb344d656627d3f716f04ea3ee",
+                "after_sha256": "c795992b5cbdbc8daabcaab4b9defc86f76350b0d48a013a8559ed6145ea44c0",
+                "bytes": 254
+              }
+            ]
+          },
+          "tool": "edit"
+        }
+      ],
+      "chosen_K4": 1,
+      "paid_public_tests": 2
+    },
+    {
+      "id": "anchor-confirm-27-f34f7fef",
+      "family": "b19d1fcfd39cb7c5997bf1be3e4833d2b520ab9aa228d0c19b4e757f75453313",
+      "kind": "working_control",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def compare_students(student1, student2):\n    full_name1 = f\"{student1['last_name']}-{student1['first_name']}\"\n    full_name2 = f\"{student2['last_name']}-{student2['first_name']}\"\n    return full_name1 == full_name2 and student1['grade'] > student2['grade']\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 40,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "bf9a1288b6d77cb76d2e2e609bb168650d8e84561ad00d6e7d6cab46b6afbcd6",
+                "after_sha256": "d784f664d9136d1665b7ae15ced60a8b6ab9ffae41258e25ac30ac539a73343b",
+                "bytes": 258
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def compare_students(student1, student2):\n    full_name1 = f\"{student1['last_name']}-{student1['first_name']}\"\n    full_name2 = f\"{student2['last_name']}-{student2['first_name']}\"\n    return full_name1 > full_name2 or (full_name1 == full_name2 and student1['grade'] > student2['grade'])\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 46,
+          "error": "Expected one JSON action"
+        },
+        {
+          "index": 2,
+          "source": "def compare_students(student1, student2):\n    full_name1 = f\"{student1['last_name']}-{student1['first_name']}\"\n    full_name2 = f\"{student2['last_name']}-{student2['first_name']}\"\n    return full_name1 > full_name2 or (full_name1 == full_name2 and student1['grade'] > student2['grade'])\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 46,
+          "error": "Expected one JSON action"
+        },
+        {
+          "index": 3,
+          "source": "def compare_students(student1, student2):\n    full_name1 = f\"{student1['last_name']}-{student1['first_name']}\"\n    full_name2 = f\"{student2['last_name']}-{student2['first_name']}\"\n    return full_name1 > full_name2 or (full_name1 == full_name2 and student1['grade'] > student2['grade'])\n",
+          "valid": false,
+          "changed": false,
+          "tokens": 45,
+          "error": "Expected one JSON action"
+        }
+      ],
+      "chosen_K4": 0,
+      "paid_public_tests": 1
+    },
+    {
+      "id": "anchor-confirm-28-221579f3",
+      "family": "27c4babdf81fb0c044a55d627a4d09fe173f78d81f27382ce2fd101d5375ce24",
+      "kind": "working_control",
+      "candidates": [
+        {
+          "index": 0,
+          "source": "def find_common_keys(dict_list, value, threshold):\n            if value == threshold:\n    key_count = defaultdict(int)\n    for d in dict_list:\n        for k, v in d.items():\n            if v == value:\n                key_count[k] += 1\n    return [k for k, count in key_count.items() if count >= threshold]\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 27,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "a6fadc583bbaa79db5ae189ca3c7d7d9006ca346098371bd05320f7cf2ee2505",
+                "after_sha256": "04bb9e636af8c6ee83a5f7bbab729ca3f18e6b884120f8a717413876c76468f5",
+                "bytes": 306
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 1,
+          "source": "def find_common_keys(dict_list, value, threshold):\n    from collections import defaultdict\n    key_count = defaultdict(int)\n    for d in dict_list:\n            if v == value:\n            if v == value:\n                key_count[k] += 1\n    return [k for k, count in key_count.items() if count >= threshold]\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 27,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "a6fadc583bbaa79db5ae189ca3c7d7d9006ca346098371bd05320f7cf2ee2505",
+                "after_sha256": "c3038f2ef3a5ed1179a1fab018a0bb459b0d3fc5628a1f594f76889e92ad5a81",
+                "bytes": 307
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 2,
+          "source": "def find_common_keys(dict_list, value, threshold):\n    from collections import defaultdict\n    key_count = defaultdict(int)\n    for d in dict_list:\n        for k, v in d.items():\n            if v == value:\n            if v == value:\n    return [k for k, count in key_count.items() if count >= threshold]\n",
+          "valid": true,
+          "changed": true,
+          "tokens": 27,
+          "receipt": {
+            "tool": "edit",
+            "ok": true,
+            "status": "ok",
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "changes": [
+              {
+                "path": "solution.py",
+                "before_sha256": "a6fadc583bbaa79db5ae189ca3c7d7d9006ca346098371bd05320f7cf2ee2505",
+                "after_sha256": "2618473485c8d45591e23240dbf422f6d9c576308a9aaa38c368cf687a104566",
+                "bytes": 304
+              }
+            ]
+          },
+          "tool": "edit"
+        },
+        {
+          "index": 3,
+          "source": "def find_common_keys(dict_list, value, threshold):\n    from collections import defaultdict\n    key_count = defaultdict(int)\n    for d in dict_list:\n        for k, v in d.items():\n            if v == value:\n                key_count[k] += 1\n    return [k for k, count in key_count.items() if count >= threshold]\n",
+          "valid": true,
+          "changed": false,
+          "tokens": 27,
+          "tool": "final"
+        }
+      ],
+      "chosen_K4": 3,
+      "paid_public_tests": 4
+    }
+  ]
+}

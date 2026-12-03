@@ -1,0 +1,17 @@
+{
+  "artifact": "orrery-1b-f16.gguf",
+  "artifact_sha256": "7b8085fc3566db15dbd90e708cd8a1c569b714fcee6d78d846a0df55447bb498",
+  "artifact_bytes": 2121659136,
+  "files": {
+    "FIDELITY.json": "376c32470b7d18c11210d1d4c1c0be624ab1147a4541cdbad321047184c774e4",
+    "orrery-1b-f16.json": "7a8321072d8df93ccb27bf7c2877ff1d1e56fbe6818c87c56574acc8c1f4f315",
+    "EXPORT-SELECTION.json": "bbacd3551c5297046402477d2be4f3245ab8847cb7058bbc7799dd72a7240f84",
+    "cpu_runner.py": "a3144b625ebca89f39158925ebccda62be40594cb48f5ce39b8eb4b0136081ff",
+    "verify_header.py": "f3386f738fdca01e9f58def829d433e4e7ccea9ea3cdc07c1a9cd303e628faef"
+  },
+  "source_identity_verified": true,
+  "native_numerical_parity_measured": false,
+  "CPU_export_process_exited": true,
+  "CPU_slot_released": "2026-12-03T01:53:54Z",
+  "Q8_omitted": true
+}

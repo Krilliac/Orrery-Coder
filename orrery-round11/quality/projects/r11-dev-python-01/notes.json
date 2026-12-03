@@ -1,0 +1,14 @@
+{
+  "facts": [
+    {
+      "id": "expression",
+      "question": "What does list(divmod(23,5)) return?",
+      "value": [
+        4,
+        3
+      ],
+      "excerpt": "Ordinary Python API behavior verified in pinned WASI.",
+      "probe_id": "expression"
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "batch_symbol": 43547,
+  "module_offset": "ember-55955",
+  "packet_step": false,
+  "column_mode": [
+    35,
+    27,
+    2,
+    3,
+    -16
+  ],
+  "page_order": "Q4TCuPbUnJSjhGXd",
+  "sample_span": {
+    "left": 22,
+    "right": 3
+  },
+  "packet_limit": 18.5,
+  "panel_quota": "disabled",
+  "cluster_scale": 49811,
+  "record_order": "opal-39084",
+  "signal_size": true,
+  "vector_count": [
+    -14
+  ]
+}

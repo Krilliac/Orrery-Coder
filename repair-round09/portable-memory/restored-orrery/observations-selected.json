@@ -1,0 +1,10 @@
+{
+  "strict_hits": 24,
+  "two_hits": 29,
+  "locator_head": "87cfbafa8786a3dbb870338cf9cef67a3a1186f69f2095d61ff427e5c75a99e1",
+  "repair_lesson": {
+    "old": "    return sum(value if i % 2 else -value for i, value in enumerate(values))\n",
+    "new": "    return sum(value if i % 2 == 0 else -value for i, value in enumerate(values))\n"
+  },
+  "case_id": "authored/alternating_sum/0"
+}

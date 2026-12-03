@@ -1,0 +1,31 @@
+{
+  "tool": "docs",
+  "ok": true,
+  "status": "ok",
+  "returncode": 0,
+  "stdout": "[What does {'x': 0}.get('x', 9) return?] python-notes revision=python-demo-v1 sha256=9528ecab26b47dc06dfd150459b2ca1c8cf773b3bd81d72f6222c9e4c0ef1822\nAnswer: 0\nEvidence: {\"excerpt\":\"Python dict.get returns the present value,including zero,instead of the default.\",\"id\":\"python_dict_get\",\"value\":0}",
+  "stderr": "",
+  "changes": [],
+  "truncated": false,
+  "knowledge": {
+    "scope": "demo-alpha",
+    "fact_id": "1486e8d21165ed6be9732a426bd45e4ec4207368954b2983f06a3b49e4974b10",
+    "answer": "0",
+    "status": "verified",
+    "source_id": "python-notes",
+    "source_sha256": "9528ecab26b47dc06dfd150459b2ca1c8cf773b3bd81d72f6222c9e4c0ef1822",
+    "revision": "python-demo-v1",
+    "evidence_digest": "3fbe8e57664a61d843aa50bb5d24cd749c6f562c1378ab4555e2c511a8786dd0",
+    "verification": {
+      "assertions_sha256": "f210604fdc6c0d9c65ffd5089b4e68ac9c6cfcd78f4a82e16d992af3bd384d31",
+      "engine": "pinned CPython3.12 WASI",
+      "fuel_used": 515218443,
+      "kind": "wasi_behavior",
+      "passed": true,
+      "program_sha256": "8cb62740b96b7182d2b6754a18b657e6292d6049599d2a4114a2ad0042f5ee9c",
+      "status": "passed"
+    },
+    "confidence": 1.0,
+    "raw_query_stored": false
+  }
+}

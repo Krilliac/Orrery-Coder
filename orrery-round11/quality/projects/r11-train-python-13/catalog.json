@@ -1,0 +1,23 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "r11-train-python-13",
+  "sources": [
+    {
+      "id": "python",
+      "path": "notes.json",
+      "kind": "fact_notes",
+      "trusted": true,
+      "revision": "round11-v1",
+      "tag": "WASI_verified_python",
+      "fact_ids": [
+        "expression"
+      ]
+    }
+  ],
+  "probes": {
+    "expression": {
+      "kind": "wasi_expression",
+      "expression": "bool([8])"
+    }
+  }
+}

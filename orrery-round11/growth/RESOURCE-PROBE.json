@@ -1,0 +1,14 @@
+{
+  "gpu": "NVIDIA GeForce RTX 5070 Ti",
+  "physical_parameters": 1009856512,
+  "parameters_with_grad": 1009856512,
+  "supervised_tokens": 30,
+  "input_tokens": 264,
+  "loss": 1.4849015474319458,
+  "gradient_norm": 16.314104080200195,
+  "peak_allocated_bytes": 8377754112,
+  "peak_reserved_bytes": 8550088704,
+  "seconds": 31.718999999997322,
+  "steps": 1,
+  "persisted_weights": false
+}

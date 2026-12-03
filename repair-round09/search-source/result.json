@@ -1,0 +1,816 @@
+{
+  "complete": true,
+  "selection_sha256": "9b0141bddee68399dc6717ed802ba8ac8dafefbaf60e8dbff5d9e6c367a11d37",
+  "summary": {
+    "repair": {
+      "tasks": 24,
+      "oracle64": 9,
+      "oracle12": 4,
+      "methods": {
+        "lexical12": {
+          "first": 1,
+          "four": 3,
+          "paid": 83,
+          "suggested": 4
+        },
+        "lexical64": {
+          "first": 1,
+          "four": 3,
+          "paid": 79,
+          "suggested": 6
+        },
+        "line_plus_lexical64": {
+          "first": 1,
+          "four": 3,
+          "paid": 79,
+          "suggested": 6
+        }
+      }
+    },
+    "working_control": {
+      "tasks": 4,
+      "oracle64": 4,
+      "oracle12": 4,
+      "methods": {
+        "lexical12": {
+          "first": 0,
+          "four": 4,
+          "paid": 0,
+          "suggested": 0
+        },
+        "lexical64": {
+          "first": 0,
+          "four": 4,
+          "paid": 0,
+          "suggested": 0
+        },
+        "line_plus_lexical64": {
+          "first": 0,
+          "four": 4,
+          "paid": 0,
+          "suggested": 0
+        }
+      }
+    }
+  },
+  "rows": [
+    {
+      "id": "r09-fix-809f4c5a363ec3b3b791",
+      "kind": "repair",
+      "size64": 64,
+      "oracle64": true,
+      "oracle12": true,
+      "methods": {
+        "lexical12": {
+          "first": false,
+          "four": true,
+          "paid": 2,
+          "suggested": true
+        },
+        "lexical64": {
+          "first": false,
+          "four": true,
+          "paid": 3,
+          "suggested": true
+        },
+        "line_plus_lexical64": {
+          "first": false,
+          "four": true,
+          "paid": 3,
+          "suggested": true
+        }
+      }
+    },
+    {
+      "id": "r09-fix-5db9cdfa97cecea0f7ce",
+      "kind": "repair",
+      "size64": 64,
+      "oracle64": true,
+      "oracle12": false,
+      "methods": {
+        "lexical12": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "line_plus_lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        }
+      }
+    },
+    {
+      "id": "r09-fix-1fb9a9ee69c4e8630a63",
+      "kind": "repair",
+      "size64": 49,
+      "oracle64": false,
+      "oracle12": false,
+      "methods": {
+        "lexical12": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "line_plus_lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        }
+      }
+    },
+    {
+      "id": "r09-fix-c842a89737c2774fd06a",
+      "kind": "repair",
+      "size64": 1,
+      "oracle64": false,
+      "oracle12": false,
+      "methods": {
+        "lexical12": {
+          "first": false,
+          "four": false,
+          "paid": 1,
+          "suggested": false
+        },
+        "lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 1,
+          "suggested": false
+        },
+        "line_plus_lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 1,
+          "suggested": false
+        }
+      }
+    },
+    {
+      "id": "r09-fix-17f1086208b286305a9a",
+      "kind": "repair",
+      "size64": 36,
+      "oracle64": false,
+      "oracle12": false,
+      "methods": {
+        "lexical12": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "line_plus_lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        }
+      }
+    },
+    {
+      "id": "r09-fix-a339d932a15dfaacf956",
+      "kind": "repair",
+      "size64": 54,
+      "oracle64": true,
+      "oracle12": false,
+      "methods": {
+        "lexical12": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "line_plus_lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        }
+      }
+    },
+    {
+      "id": "r09-fix-71911344b982d4c188cb",
+      "kind": "repair",
+      "size64": 64,
+      "oracle64": false,
+      "oracle12": false,
+      "methods": {
+        "lexical12": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "line_plus_lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        }
+      }
+    },
+    {
+      "id": "r09-fix-d08519c2379f1deea81e",
+      "kind": "repair",
+      "size64": 64,
+      "oracle64": false,
+      "oracle12": false,
+      "methods": {
+        "lexical12": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "line_plus_lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        }
+      }
+    },
+    {
+      "id": "r09-fix-9458bcf7bf98bbbe74d6",
+      "kind": "repair",
+      "size64": 45,
+      "oracle64": false,
+      "oracle12": false,
+      "methods": {
+        "lexical12": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "line_plus_lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        }
+      }
+    },
+    {
+      "id": "r09-fix-9cbf592b942420dc8458",
+      "kind": "repair",
+      "size64": 16,
+      "oracle64": true,
+      "oracle12": true,
+      "methods": {
+        "lexical12": {
+          "first": false,
+          "four": true,
+          "paid": 2,
+          "suggested": true
+        },
+        "lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 1,
+          "suggested": true
+        },
+        "line_plus_lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 1,
+          "suggested": true
+        }
+      }
+    },
+    {
+      "id": "r09-fix-b109244a896d81c7486a",
+      "kind": "repair",
+      "size64": 43,
+      "oracle64": false,
+      "oracle12": false,
+      "methods": {
+        "lexical12": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "line_plus_lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        }
+      }
+    },
+    {
+      "id": "r09-fix-a8dfa445d67ec1f7b4e8",
+      "kind": "repair",
+      "size64": 42,
+      "oracle64": false,
+      "oracle12": false,
+      "methods": {
+        "lexical12": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "line_plus_lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        }
+      }
+    },
+    {
+      "id": "r09-fix-9c00e966a09aa69ae1e9",
+      "kind": "repair",
+      "size64": 14,
+      "oracle64": false,
+      "oracle12": false,
+      "methods": {
+        "lexical12": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "line_plus_lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        }
+      }
+    },
+    {
+      "id": "r09-fix-1bec071fb30c78a73790",
+      "kind": "repair",
+      "size64": 23,
+      "oracle64": true,
+      "oracle12": true,
+      "methods": {
+        "lexical12": {
+          "first": false,
+          "four": false,
+          "paid": 1,
+          "suggested": true
+        },
+        "lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 1,
+          "suggested": true
+        },
+        "line_plus_lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 1,
+          "suggested": true
+        }
+      }
+    },
+    {
+      "id": "r09-fix-83e6b58987659167a7f4",
+      "kind": "repair",
+      "size64": 64,
+      "oracle64": false,
+      "oracle12": false,
+      "methods": {
+        "lexical12": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "line_plus_lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        }
+      }
+    },
+    {
+      "id": "r09-fix-86605dde7fa6b04cf940",
+      "kind": "repair",
+      "size64": 60,
+      "oracle64": true,
+      "oracle12": false,
+      "methods": {
+        "lexical12": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "lexical64": {
+          "first": true,
+          "four": true,
+          "paid": 1,
+          "suggested": true
+        },
+        "line_plus_lexical64": {
+          "first": true,
+          "four": true,
+          "paid": 1,
+          "suggested": true
+        }
+      }
+    },
+    {
+      "id": "r09-fix-0e5bcd32b7ba3de83aad",
+      "kind": "repair",
+      "size64": 64,
+      "oracle64": false,
+      "oracle12": false,
+      "methods": {
+        "lexical12": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "line_plus_lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        }
+      }
+    },
+    {
+      "id": "r09-fix-91fb8686fcf96f44286a",
+      "kind": "repair",
+      "size64": 5,
+      "oracle64": false,
+      "oracle12": false,
+      "methods": {
+        "lexical12": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "line_plus_lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        }
+      }
+    },
+    {
+      "id": "r09-fix-690f23d5d55751e53e0e",
+      "kind": "repair",
+      "size64": 64,
+      "oracle64": true,
+      "oracle12": true,
+      "methods": {
+        "lexical12": {
+          "first": true,
+          "four": true,
+          "paid": 1,
+          "suggested": true
+        },
+        "lexical64": {
+          "first": false,
+          "four": true,
+          "paid": 3,
+          "suggested": true
+        },
+        "line_plus_lexical64": {
+          "first": false,
+          "four": true,
+          "paid": 3,
+          "suggested": true
+        }
+      }
+    },
+    {
+      "id": "r09-fix-84c62f1d5efa0035c877",
+      "kind": "repair",
+      "size64": 64,
+      "oracle64": false,
+      "oracle12": false,
+      "methods": {
+        "lexical12": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "line_plus_lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        }
+      }
+    },
+    {
+      "id": "r09-fix-b6593d3b38133292e7ea",
+      "kind": "repair",
+      "size64": 51,
+      "oracle64": true,
+      "oracle12": false,
+      "methods": {
+        "lexical12": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "line_plus_lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        }
+      }
+    },
+    {
+      "id": "r09-fix-d5e05cdabaee571d659e",
+      "kind": "repair",
+      "size64": 30,
+      "oracle64": false,
+      "oracle12": false,
+      "methods": {
+        "lexical12": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "line_plus_lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        }
+      }
+    },
+    {
+      "id": "r09-fix-f277b0bd4826023d1b94",
+      "kind": "repair",
+      "size64": 64,
+      "oracle64": false,
+      "oracle12": false,
+      "methods": {
+        "lexical12": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "line_plus_lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        }
+      }
+    },
+    {
+      "id": "r09-fix-4c1b24b2ce20fc1bc565",
+      "kind": "repair",
+      "size64": 33,
+      "oracle64": true,
+      "oracle12": false,
+      "methods": {
+        "lexical12": {
+          "first": false,
+          "four": false,
+          "paid": 4,
+          "suggested": false
+        },
+        "lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 1,
+          "suggested": true
+        },
+        "line_plus_lexical64": {
+          "first": false,
+          "four": false,
+          "paid": 1,
+          "suggested": true
+        }
+      }
+    },
+    {
+      "id": "r09-keep-ba3933d69d625314e24e",
+      "kind": "working_control",
+      "size64": 64,
+      "oracle64": true,
+      "oracle12": true,
+      "methods": {
+        "lexical12": {
+          "first": false,
+          "four": true,
+          "paid": 0,
+          "suggested": false
+        },
+        "lexical64": {
+          "first": false,
+          "four": true,
+          "paid": 0,
+          "suggested": false
+        },
+        "line_plus_lexical64": {
+          "first": false,
+          "four": true,
+          "paid": 0,
+          "suggested": false
+        }
+      }
+    },
+    {
+      "id": "r09-keep-7e2790f266ea882d1d7f",
+      "kind": "working_control",
+      "size64": 54,
+      "oracle64": true,
+      "oracle12": true,
+      "methods": {
+        "lexical12": {
+          "first": false,
+          "four": true,
+          "paid": 0,
+          "suggested": false
+        },
+        "lexical64": {
+          "first": false,
+          "four": true,
+          "paid": 0,
+          "suggested": false
+        },
+        "line_plus_lexical64": {
+          "first": false,
+          "four": true,
+          "paid": 0,
+          "suggested": false
+        }
+      }
+    },
+    {
+      "id": "r09-keep-5763d788807a49e1011a",
+      "kind": "working_control",
+      "size64": 64,
+      "oracle64": true,
+      "oracle12": true,
+      "methods": {
+        "lexical12": {
+          "first": false,
+          "four": true,
+          "paid": 0,
+          "suggested": false
+        },
+        "lexical64": {
+          "first": false,
+          "four": true,
+          "paid": 0,
+          "suggested": false
+        },
+        "line_plus_lexical64": {
+          "first": false,
+          "four": true,
+          "paid": 0,
+          "suggested": false
+        }
+      }
+    },
+    {
+      "id": "r09-keep-3a4c9608e11a52fe74e0",
+      "kind": "working_control",
+      "size64": 53,
+      "oracle64": true,
+      "oracle12": true,
+      "methods": {
+        "lexical12": {
+          "first": false,
+          "four": true,
+          "paid": 0,
+          "suggested": false
+        },
+        "lexical64": {
+          "first": false,
+          "four": true,
+          "paid": 0,
+          "suggested": false
+        },
+        "line_plus_lexical64": {
+          "first": false,
+          "four": true,
+          "paid": 0,
+          "suggested": false
+        }
+      }
+    }
+  ],
+  "unique_posthoc_guest_checks": 1313,
+  "seconds": 42.80911930000002
+}

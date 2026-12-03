@@ -1,0 +1,42 @@
+{
+  "planned": [
+    {
+      "name": "A",
+      "initial": "R10B",
+      "steps": 2048,
+      "lr": 2e-05,
+      "coding_probability": 0.5
+    },
+    {
+      "name": "B",
+      "initial": "R08",
+      "steps": 2048,
+      "lr": 2e-05,
+      "coding_probability": 0.85
+    },
+    {
+      "name": "C",
+      "kind": "effective-matrix A+0.5*(B-R08), best rank8 QR/SVD",
+      "training_steps": 0
+    }
+  ],
+  "baseline_qa": {
+    "positive_cases": 14,
+    "grounded_correct": 0,
+    "absent_cases": 4,
+    "researched_abstentions": 0,
+    "direct_cases": 4,
+    "direct_correct": 0,
+    "answer_correct": 0
+  },
+  "baseline_code": {
+    "repairs": 10,
+    "functional": 0,
+    "controls": 4,
+    "preserved": 4,
+    "completed": 4
+  },
+  "selection": "Only own frozen newQA/provider-dev. Maximize min(QAgrounded/14,codingpass/repaircount) among workingpreservation nonregression; then totalQA+code+abstentions+direct, then earlier candidate. Prior regression and kit final only after choice.",
+  "data_manifest_sha256": "4848b542c1ee2cca1d35c12276665d71895a8f49f19a31e248c7c0b29f384723",
+  "no_prior_or_final_evaluation_yet": true
+}

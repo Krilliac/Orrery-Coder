@@ -1,0 +1,11 @@
+{
+  "passed": true,
+  "synthetic_only": true,
+  "ranker_full_denominator_and_oracle": true,
+  "candidate_hash_mismatch_rejected": true,
+  "native_actual_workspace_edits_and_two_arm_parity": true,
+  "public_selection_durable_before_extra_load": true,
+  "models_rescored": false,
+  "gpu_used": false,
+  "grader_sha256": "aa6bf979219b09e667530ebc2f0453a65c1986849e8cf0433e25fbe77098a463"
+}

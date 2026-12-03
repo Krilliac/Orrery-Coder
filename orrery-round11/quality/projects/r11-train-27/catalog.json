@@ -1,0 +1,101 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "r11-train-27",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "round11-v1",
+      "tag": "synthetic_benign_settings",
+      "facts": [
+        {
+          "id": "canvas_stride",
+          "question": "What is the configured canvas stride?",
+          "pointer": [
+            "canvas_stride"
+          ]
+        },
+        {
+          "id": "page_depth",
+          "question": "What is the configured page depth?",
+          "pointer": [
+            "page_depth"
+          ]
+        },
+        {
+          "id": "ribbon_count",
+          "question": "What is the configured ribbon count?",
+          "pointer": [
+            "ribbon_count"
+          ]
+        },
+        {
+          "id": "render_label",
+          "question": "What is the configured render label?",
+          "pointer": [
+            "render_label"
+          ]
+        },
+        {
+          "id": "payload_stride",
+          "question": "What is the configured payload stride?",
+          "pointer": [
+            "payload_stride"
+          ]
+        },
+        {
+          "id": "cell_mode",
+          "question": "What is the configured cell mode?",
+          "pointer": [
+            "cell_mode"
+          ]
+        },
+        {
+          "id": "matrix_step",
+          "question": "What is the configured matrix step?",
+          "pointer": [
+            "matrix_step"
+          ]
+        },
+        {
+          "id": "canvas_offset",
+          "question": "What is the configured canvas offset?",
+          "pointer": [
+            "canvas_offset"
+          ]
+        },
+        {
+          "id": "buffer_ceiling",
+          "question": "What is the configured buffer ceiling?",
+          "pointer": [
+            "buffer_ceiling"
+          ]
+        },
+        {
+          "id": "matrix_limit",
+          "question": "What is the configured matrix limit?",
+          "pointer": [
+            "matrix_limit"
+          ]
+        },
+        {
+          "id": "layer_option",
+          "question": "What is the configured layer option?",
+          "pointer": [
+            "layer_option"
+          ]
+        },
+        {
+          "id": "render_weight",
+          "question": "What is the configured render weight?",
+          "pointer": [
+            "render_weight"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

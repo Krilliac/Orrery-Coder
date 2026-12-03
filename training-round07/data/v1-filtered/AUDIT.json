@@ -1,0 +1,37 @@
+{
+  "passed": true,
+  "derived_from_full_independent_wasi_audit": "10f757204e9b22f14a177855b85767ec257268c825b69566e39c372ba50c212a",
+  "fresh_execution_repeated": false,
+  "labels": "All retained references/mutations were independently replayed in the parent audit; this is only a subset.",
+  "excluded_families": [
+    "4896613fe186f9e9a9d08b205fe292c7953ef7c026a2312548868363032a5df1"
+  ],
+  "row_counts": {
+    "train": 7193,
+    "dev": 600
+  },
+  "functions": {
+    "train": 1199,
+    "dev": 100
+  },
+  "source_proof": {
+    "train.jsonl": {
+      "removed": 6,
+      "source_sha256": "6fce6f3130475169819b6855884b7233216be746700051204244717bba79a310"
+    },
+    "dev.jsonl": {
+      "removed": 0,
+      "source_sha256": "ed518ff8a618b57d2385719ed63cebbbdf6aa21bed46c4c6101e7caa4cc4872c"
+    },
+    "proof.jsonl": {
+      "removed": 1,
+      "source_sha256": "544fc6d4c398469e66cd8f1f3c89da3400f07cfaa4cfbcea5abcc4dd19afef18"
+    }
+  },
+  "files": {
+    "train.jsonl": "1c1566e463c97cac90455b00e65c9cd0598e707de8aced9bbf8c88a683c0f9a1",
+    "dev.jsonl": "ed518ff8a618b57d2385719ed63cebbbdf6aa21bed46c4c6101e7caa4cc4872c",
+    "proof.jsonl": "56e3458c6906e960a970f9f2652ce61526085e29dd0e5af817f007c7855f602c",
+    "manifest.json": "07fa6645a8ebc0117c4892be9f2d2d74ef3c76a1df477331d86367c78145427b"
+  }
+}

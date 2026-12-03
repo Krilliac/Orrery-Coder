@@ -1,0 +1,14 @@
+{
+  "complete": true,
+  "groups": 80,
+  "candidates": 451,
+  "input_sha256": "31bca0cd8ce9744b955981dfea77cf6677a71ecf7a0b6c4ad46f2f86f5ad5145",
+  "output_sha256": "7dff3a9e95ea2d5764314bdbad2e05de6d7960a87daf237b4be94270d47fbdb3",
+  "head_sha256": "0d3106a366b814a7c24a3b2d62264b1071af9843a6eae0d0d9a0779cb399df1c",
+  "config_sha256": "fded1dbd9b035f8b7811620e5b5bfdb8e98678f80255f4fb086384c8bc07cf1a",
+  "seconds": 26.0940000000046,
+  "device": "cuda",
+  "attention_blocks": 20,
+  "execution_results_used": false,
+  "training_labels_used": false
+}

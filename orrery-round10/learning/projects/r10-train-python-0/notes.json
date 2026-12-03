@@ -1,0 +1,11 @@
+{
+  "facts": [
+    {
+      "id": "python_expression",
+      "question": "What does len([0, 1]) return?",
+      "value": 2,
+      "excerpt": "A benign Python expression verified in pinned WASI.",
+      "probe_id": "python_expression"
+    }
+  ]
+}

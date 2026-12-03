@@ -1,0 +1,28 @@
+{
+  "train": {
+    "repair": 1671,
+    "control": 120,
+    "focused": 1671,
+    "wrong_location": 1700
+  },
+  "dev": {
+    "repair": 38,
+    "control": 8,
+    "focused": 38,
+    "wrong_location": 40
+  },
+  "train_exclusions": {
+    "duplicates": 0,
+    "too_long": 58
+  },
+  "dev_exclusions": {
+    "duplicates": 0,
+    "too_long": 4
+  },
+  "train_files": {
+    "repair-round09\\data\\v1\\train.jsonl": "548cc0cdbe30c67e0bfda1d3190982619ac15273a5cdaabf6144deda269248d4",
+    "repair-round09\\data\\v2\\train.jsonl": "d15ba2b6579cc465de515282779e12d59aed5b3493f269ad969b47c7e7749dae",
+    "training-round08\\data\\fit-v1\\cases-train.jsonl": "daf4083b01e1b2a12e9fe75739f6c582fbd00b430f498e49b23b5f5031d8634d"
+  },
+  "dev_sha256": "9b13a4603b1d5f81b3b7272ee2c8ff18dda33a1dbd52b5bcbcb80a3732762206"
+}

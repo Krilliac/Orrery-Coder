@@ -1,0 +1,57 @@
+{
+  "passed": true,
+  "rows": {
+    "train": 1320,
+    "dev": 48
+  },
+  "distinct_source_functions": {
+    "train": 1200,
+    "dev": 40
+  },
+  "training_controls": 120,
+  "selection_dev_controls": 8,
+  "holdout_repairs": 24,
+  "holdout_controls": 4,
+  "all_train_dev_independently_WASI_replayed": true,
+  "holdout_independently_WASI_replayed": 28,
+  "train_dev_holdout_source_ids_and_families_disjoint": true,
+  "public_holdout_has_no_target_or_reference_or_extra_fields": true,
+  "fixed_holdout_no_source_replacements": true,
+  "all_splices_byte_exact": true,
+  "slices": {
+    "v1": {
+      "manifest_sha256": "33c5fbd863488a549bd31846d4387d6f782dee2035c5f8c87f4079730b58e522",
+      "audit_sha256": "c326e45be97922bda9640cb98c8d47969b317bf19408975f9eb26e17727a4eff",
+      "rows": {
+        "train": 550,
+        "dev": 48
+      },
+      "functions": {
+        "train": 500,
+        "dev": 40
+      }
+    },
+    "v2": {
+      "manifest_sha256": "cdc669097291cf0faa205bdbd180d7f14bc6932f35502ff2dd054a17b59e7059",
+      "audit_sha256": "e53983bab889488e1b93d1d7be7401fc254fc6c334c1ccf3e426536a5e9950e4",
+      "rows": {
+        "train": 770,
+        "dev": 0
+      },
+      "functions": {
+        "train": 700,
+        "dev": 0
+      }
+    }
+  },
+  "files": {
+    "v1/train.jsonl": "548cc0cdbe30c67e0bfda1d3190982619ac15273a5cdaabf6144deda269248d4",
+    "v1/dev.jsonl": "9b13a4603b1d5f81b3b7272ee2c8ff18dda33a1dbd52b5bcbcb80a3732762206",
+    "v2/train.jsonl": "d15ba2b6579cc465de515282779e12d59aed5b3493f269ad969b47c7e7749dae",
+    "v2/dev.jsonl": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "public_holdout_sha256": "c26956ba385371c848bbc1457caeec53da3b94d8232a17679a573e7496b32b68",
+  "private_holdout_sha256": "233ecce3866b635ff39582a144d1c0ff62e8734297346766cdc9b60d8021b16c",
+  "reservation_sha256": "11e25b037af78f18a79ad2930119ddc6aa6c6306f4c4813a78023a06bbcc61f7",
+  "no_gpu_or_transfer": true
+}

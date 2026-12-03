@@ -1,0 +1,8 @@
+{
+  "canonical_version": 2,
+  "prepared_public_sha256": "28bfe29fd9aec07632e15b404fd6c1c61356ba65880253ff7262c50949890985",
+  "protocol_sha256": "a66b446dc160c8d3b1e9319233cf1b2a7a0e432846c9e606d13c6e33dea8a90e",
+  "provisional_records_excluded": ["dev-start", "scores-start"],
+  "retained_start_tag": "dev-start-lf",
+  "retained_start_scores": "scores-start-lf"
+}

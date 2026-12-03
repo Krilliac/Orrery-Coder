@@ -1,0 +1,62 @@
+{
+  "methods": [
+    "plain full vocabulary top1",
+    "plain same-scope candidate ranking",
+    "five-view mapped probability mean",
+    "five-view mapped logprob mean",
+    "one-view canonical names"
+  ],
+  "seed": 51391,
+  "cases": 160,
+  "families": [
+    "add",
+    "subtract",
+    "multiply",
+    "divide",
+    "larger",
+    "smaller",
+    "fallback",
+    "first_truthy"
+  ],
+  "development_names": [
+    "a",
+    "alpha",
+    "b",
+    "beta",
+    "column",
+    "count",
+    "data",
+    "end",
+    "first",
+    "height",
+    "high",
+    "input",
+    "item",
+    "key",
+    "left",
+    "low"
+  ],
+  "confirmation_names": [
+    "number",
+    "other",
+    "output",
+    "result",
+    "right",
+    "row",
+    "second",
+    "size",
+    "source",
+    "start",
+    "target",
+    "total",
+    "value",
+    "width",
+    "x",
+    "y"
+  ],
+  "view_count": 5,
+  "temperature": 1,
+  "model": "<local input path omitted>",
+  "equivariance": "Each candidate-role score maps alpha-renamed variables to original parameter roles. Full-vocabulary mapping swaps original/view token IDs as a permutation.",
+  "selection": "No tuned parameters. Arithmetic probability mean is primary, log-mean diagnostic. Confirmation uses held-out names and formatting/function name, but same eight semantic recipes."
+}

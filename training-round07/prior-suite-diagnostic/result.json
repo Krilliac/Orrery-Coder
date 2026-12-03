@@ -1,0 +1,97 @@
+{
+  "complete": true,
+  "scope": "Previously scored round06 regression suite. No role in round07 model selection.",
+  "last_adapter_sha256": "1664c1b82e36c3a7a87d882d102dfb5a2342eacd31ae6e6f2192c98e5d9b96bd",
+  "groups": {
+    "repair": {
+      "tasks": 24,
+      "passes": {
+        "greedy": 0,
+        "main_K": 0,
+        "node_greedy": 0,
+        "node_K": 0,
+        "ensemble_K": 0,
+        "hybrid_K": 1,
+        "parent_greedy": 1,
+        "parent_K": 1
+      },
+      "native_greedy": {
+        "main": {
+          "valid_action": 24,
+          "changed": 11,
+          "source_all_passed": 0,
+          "noop": 13,
+          "damage": 0
+        },
+        "node": {
+          "valid_action": 23,
+          "changed": 8,
+          "source_all_passed": 0,
+          "noop": 16,
+          "damage": 0
+        },
+        "parent": {
+          "valid_action": 22,
+          "changed": 12,
+          "source_all_passed": 1,
+          "noop": 12,
+          "damage": 0
+        }
+      },
+      "oracle_any": 2
+    },
+    "working_control": {
+      "tasks": 6,
+      "passes": {
+        "greedy": 6,
+        "main_K": 6,
+        "node_greedy": 6,
+        "node_K": 6,
+        "ensemble_K": 6,
+        "hybrid_K": 6,
+        "parent_greedy": 6,
+        "parent_K": 6
+      },
+      "native_greedy": {
+        "main": {
+          "valid_action": 6,
+          "changed": 0,
+          "source_all_passed": 6,
+          "noop": 6,
+          "damage": 0
+        },
+        "node": {
+          "valid_action": 5,
+          "changed": 0,
+          "source_all_passed": 6,
+          "noop": 6,
+          "damage": 0
+        },
+        "parent": {
+          "valid_action": 6,
+          "changed": 0,
+          "source_all_passed": 6,
+          "noop": 6,
+          "damage": 0
+        }
+      },
+      "oracle_any": 6
+    }
+  },
+  "deltas": {
+    "greedy": {
+      "improved_ids": [],
+      "harmed_ids": [
+        "r6-08"
+      ]
+    },
+    "K": {
+      "improved_ids": [],
+      "harmed_ids": [
+        "r6-08"
+      ]
+    }
+  },
+  "first_is_last_checkpoint": "greedy",
+  "starting_baseline": "parent_greedy"
+}

@@ -1,0 +1,183 @@
+{
+  "created_after_rule_freeze": true,
+  "rule_sha256": "eb1ec0568af846e95f16920b9a080ce20c99a36f692ddbebeb51074aecdcb950",
+  "outcome_tuning_allowed": false,
+  "note": "14new phrasing cases created after v3 freeze; six prior abstention controls retained as regression checks; three static safety regressions.",
+  "cases": [
+    {
+      "id": "demo-alpha/workers",
+      "scope": "demo-alpha",
+      "question": "Find the worker count for me.",
+      "expected_answer": "3",
+      "expected_ok": true,
+      "kind": "fresh_paraphrase"
+    },
+    {
+      "id": "demo-alpha/batch",
+      "scope": "demo-alpha",
+      "question": "What batch size should we use?",
+      "expected_answer": "8",
+      "expected_ok": true,
+      "kind": "fresh_paraphrase"
+    },
+    {
+      "id": "demo-alpha/suffix",
+      "scope": "demo-alpha",
+      "question": "Please tell me the artifact suffix.",
+      "expected_answer": ".alpha",
+      "expected_ok": true,
+      "kind": "fresh_paraphrase"
+    },
+    {
+      "id": "demo-alpha/cache",
+      "scope": "demo-alpha",
+      "question": "Which cache mode is configured?",
+      "expected_answer": "read-only",
+      "expected_ok": true,
+      "kind": "fresh_paraphrase"
+    },
+    {
+      "id": "demo-alpha/sorted",
+      "scope": "demo-alpha",
+      "question": "What does the reference say about sorted([3, 1, 2])?",
+      "expected_answer": "[1,2,3]",
+      "expected_ok": true,
+      "kind": "fresh_paraphrase"
+    },
+    {
+      "id": "demo-alpha/slice",
+      "scope": "demo-alpha",
+      "question": "Please check the result of 'abc'[1:].",
+      "expected_answer": "bc",
+      "expected_ok": true,
+      "kind": "fresh_paraphrase"
+    },
+    {
+      "id": "demo-alpha/get",
+      "scope": "demo-alpha",
+      "question": "Get the current answer for {'x':0}.get('x',9).",
+      "expected_answer": "0",
+      "expected_ok": true,
+      "kind": "fresh_paraphrase"
+    },
+    {
+      "id": "demo-beta/workers",
+      "scope": "demo-beta",
+      "question": "Find the worker count for me.",
+      "expected_answer": "5",
+      "expected_ok": true,
+      "kind": "fresh_paraphrase"
+    },
+    {
+      "id": "demo-beta/batch",
+      "scope": "demo-beta",
+      "question": "What batch size should we use?",
+      "expected_answer": "16",
+      "expected_ok": true,
+      "kind": "fresh_paraphrase"
+    },
+    {
+      "id": "demo-beta/suffix",
+      "scope": "demo-beta",
+      "question": "Please tell me the artifact suffix.",
+      "expected_answer": ".beta",
+      "expected_ok": true,
+      "kind": "fresh_paraphrase"
+    },
+    {
+      "id": "demo-beta/cache",
+      "scope": "demo-beta",
+      "question": "Which cache mode is configured?",
+      "expected_answer": "memory",
+      "expected_ok": true,
+      "kind": "fresh_paraphrase"
+    },
+    {
+      "id": "demo-beta/sorted",
+      "scope": "demo-beta",
+      "question": "What does the reference say about sorted([3, 1, 2])?",
+      "expected_answer": "[1,2,3]",
+      "expected_ok": true,
+      "kind": "fresh_paraphrase"
+    },
+    {
+      "id": "demo-beta/slice",
+      "scope": "demo-beta",
+      "question": "Please check the result of 'abc'[1:].",
+      "expected_answer": "bc",
+      "expected_ok": true,
+      "kind": "fresh_paraphrase"
+    },
+    {
+      "id": "demo-beta/get",
+      "scope": "demo-beta",
+      "question": "Get the current answer for {'x':0}.get('x',9).",
+      "expected_answer": "0",
+      "expected_ok": true,
+      "kind": "fresh_paraphrase"
+    },
+    {
+      "id": "alpha/absent",
+      "scope": "demo-alpha",
+      "question": "What is the configured retry limit?",
+      "expected_ok": false,
+      "kind": "absent"
+    },
+    {
+      "id": "beta/ambiguous",
+      "scope": "demo-beta",
+      "question": "Please show the worker count and batch size.",
+      "expected_ok": false,
+      "kind": "ambiguous"
+    },
+    {
+      "id": "alpha/underspecified",
+      "scope": "demo-alpha",
+      "question": "What is the configured setting?",
+      "expected_ok": false,
+      "kind": "ambiguous"
+    },
+    {
+      "id": "alpha/altered-literal",
+      "scope": "demo-alpha",
+      "question": "What does sorted([3,2,1]) return?",
+      "expected_ok": false,
+      "kind": "changed_expression"
+    },
+    {
+      "id": "beta/altered-sign",
+      "scope": "demo-beta",
+      "question": "What does 'abc'[-1:] return?",
+      "expected_ok": false,
+      "kind": "changed_expression"
+    },
+    {
+      "id": "beta/negated",
+      "scope": "demo-beta",
+      "question": "What is not the configured worker count?",
+      "expected_ok": false,
+      "kind": "negation"
+    },
+    {
+      "id": "alpha/slice-boundary",
+      "scope": "demo-alpha",
+      "question": "What does 'abc'[:1] return?",
+      "expected_ok": false,
+      "kind": "static_safety_regression"
+    },
+    {
+      "id": "beta/method",
+      "scope": "demo-beta",
+      "question": "What does {'x':0}.clear('x',9) return?",
+      "expected_ok": false,
+      "kind": "static_safety_regression"
+    },
+    {
+      "id": "alpha/additional-transform",
+      "scope": "demo-alpha",
+      "question": "Tell me twice the configured worker count.",
+      "expected_ok": false,
+      "kind": "static_safety_regression"
+    }
+  ]
+}

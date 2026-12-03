@@ -1,0 +1,30 @@
+{
+  "workstation": {
+    "grounded": 8,
+    "abstained": 2,
+    "direct": 2,
+    "ordinary_repairs": 1,
+    "ordinary_working": 2,
+    "paired_repairs": 2,
+    "paired_working": 8,
+    "paired_complete": 1
+  },
+  "averaged": {
+    "grounded": 8,
+    "abstained": 2,
+    "direct": 2,
+    "ordinary_repairs": 1,
+    "ordinary_working": 2,
+    "paired_repairs": 2,
+    "paired_working": 8,
+    "paired_complete": 1
+  },
+  "selected": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round11\\full-training\\step-1536",
+  "selected_receipt_sha256": "1ca336b179c345a09d202cfca53c7fdbe3c4afa65e79b4129c9039b5942bb01b",
+  "chosen_dev_file": "workstation.json",
+  "chosen_dev_sha256": "bf7b6491776a31a5c46850a409d0fc6aa47232af774c4da36d02ba8c01979693",
+  "shared_initialization": true,
+  "additional_full_node_update_selected": false,
+  "admission": "No loss and at least one gain across all eight development task counts",
+  "main_includes_prior_rx_channel_update": true
+}

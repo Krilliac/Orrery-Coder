@@ -1,0 +1,4399 @@
+{
+  "complete": true,
+  "split": "dev",
+  "label": "ce-256",
+  "ranker_label": "none",
+  "pool_path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round08\\rtx\\native-ce-256\\pools\\pools.json",
+  "pool_sha256": "00d1d6814bdd79bcf6af94feed04b2ae4bc40d2d4ab125f9efca8f4290cc47a5",
+  "scores_sha256": null,
+  "scores_path": null,
+  "grader_sha256": "d1365eb761f3e419a514b8f268c696b899f8930adb8972a6e7bed0420e5a7c49",
+  "hidden_tests_read": false,
+  "seconds": 8.06300000000192,
+  "actual_shared_public_calls": 250,
+  "cost_note": "Each method pays only its declared prefix budget; cache shares work across methods. Actual shared calls are separate from per-method counterfactual calls; posthoc oracle checks occur only after selections freeze.",
+  "results": [
+    {
+      "id": "r8-dev-r01::static4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          0,
+          2,
+          3,
+          1
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r01::static12",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K1": {
+          "index": 0,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 6,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K1": {
+          "index": 6,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "hash_public_K2": {
+          "index": 6,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 6,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11
+        ],
+        "hash": [
+          6,
+          4,
+          8,
+          0,
+          10,
+          2,
+          3,
+          5,
+          7,
+          1,
+          9,
+          11
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r01::neural4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r01::combined4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r02::static4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 1,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 1,
+          "public_test_budget": 4,
+          "public_tests_paid": 2
+        },
+        "hash_first": {
+          "index": 3,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 3,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 1,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          3,
+          2,
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r02::static12",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K1": {
+          "index": 0,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "native_public_K2": {
+          "index": 1,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 1,
+          "public_test_budget": 4,
+          "public_tests_paid": 2
+        },
+        "hash_first": {
+          "index": 9,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K1": {
+          "index": 9,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "hash_public_K2": {
+          "index": 9,
+          "public_test_budget": 2,
+          "public_tests_paid": 1
+        },
+        "hash_public_K4": {
+          "index": 9,
+          "public_test_budget": 4,
+          "public_tests_paid": 1
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11
+        ],
+        "hash": [
+          9,
+          11,
+          4,
+          8,
+          3,
+          6,
+          7,
+          2,
+          10,
+          0,
+          5,
+          1
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r02::neural4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r02::combined4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 3,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 3,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r03::static4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          0,
+          3,
+          2,
+          1
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r03::static12",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K1": {
+          "index": 0,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 7,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K1": {
+          "index": 7,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "hash_public_K2": {
+          "index": 7,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 7,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11
+        ],
+        "hash": [
+          7,
+          4,
+          0,
+          8,
+          3,
+          10,
+          9,
+          2,
+          5,
+          1,
+          6,
+          11
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r03::neural4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r03::combined4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 2,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 2,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 2,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          2,
+          0,
+          1,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r04::static4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 3,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 3,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 3,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          3,
+          0,
+          2,
+          1
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r04::static12",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K1": {
+          "index": 0,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 7,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K1": {
+          "index": 7,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "hash_public_K2": {
+          "index": 7,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 7,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11
+        ],
+        "hash": [
+          7,
+          6,
+          3,
+          10,
+          11,
+          0,
+          5,
+          4,
+          2,
+          1,
+          9,
+          8
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r04::neural4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r04::combined4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r05::static4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 2,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 2,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 2,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          2,
+          1,
+          0,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r05::static12",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K1": {
+          "index": 0,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 6,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K1": {
+          "index": 6,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "hash_public_K2": {
+          "index": 6,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 6,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11
+        ],
+        "hash": [
+          6,
+          2,
+          9,
+          1,
+          0,
+          10,
+          4,
+          11,
+          3,
+          7,
+          8,
+          5
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r05::neural4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r05::combined4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 3,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 3,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 3,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          3,
+          2,
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r06::static4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 1,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 1,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 1,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          1,
+          2,
+          3,
+          0
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r06::static12",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K1": {
+          "index": 0,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 9,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K1": {
+          "index": 9,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "hash_public_K2": {
+          "index": 9,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 9,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11
+        ],
+        "hash": [
+          9,
+          1,
+          5,
+          10,
+          11,
+          2,
+          7,
+          8,
+          6,
+          3,
+          4,
+          0
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r06::neural4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r06::combined4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 3,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 3,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 3,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          3,
+          0,
+          1,
+          2
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r07::static4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 3,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 3,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 3,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          3,
+          1,
+          0,
+          2
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r07::static12",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K1": {
+          "index": 0,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 6,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K1": {
+          "index": 6,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "hash_public_K2": {
+          "index": 6,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 6,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9
+        ],
+        "hash": [
+          6,
+          7,
+          3,
+          4,
+          9,
+          1,
+          0,
+          2,
+          5,
+          8
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r07::neural4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 1,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 1,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 1,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          1,
+          0,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r07::combined4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 1,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 1,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 1,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          1,
+          0,
+          3,
+          2
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r08::static4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 3,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 3,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 3,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          3,
+          0,
+          1,
+          2
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r08::static12",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K1": {
+          "index": 0,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 3,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K1": {
+          "index": 3,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "hash_public_K2": {
+          "index": 3,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 3,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11
+        ],
+        "hash": [
+          3,
+          0,
+          10,
+          4,
+          5,
+          6,
+          11,
+          1,
+          8,
+          9,
+          2,
+          7
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r08::neural4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          0,
+          1,
+          3,
+          2
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r08::combined4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 2,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 2,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 2,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          2,
+          0,
+          1,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r09::static4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 1,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 1,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 1,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          1,
+          2,
+          3,
+          0
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r09::static12",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K1": {
+          "index": 0,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 1,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K1": {
+          "index": 1,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "hash_public_K2": {
+          "index": 1,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 1,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6
+        ],
+        "hash": [
+          1,
+          2,
+          6,
+          4,
+          3,
+          5,
+          0
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r09::neural4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r09::combined4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 3,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 3,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 3,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          3,
+          0,
+          1,
+          2
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r10::static4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 2,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 2,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 2,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          2,
+          1,
+          3,
+          0
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r10::static12",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K1": {
+          "index": 0,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 2,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K1": {
+          "index": 2,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "hash_public_K2": {
+          "index": 2,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 2,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11
+        ],
+        "hash": [
+          2,
+          6,
+          5,
+          1,
+          4,
+          7,
+          3,
+          10,
+          0,
+          11,
+          9,
+          8
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r10::neural4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r10::combined4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 3,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 3,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 3,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          3,
+          0,
+          1,
+          2
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r11::static4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 3,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 3,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 3,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          3,
+          0,
+          1,
+          2
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r11::static12",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K1": {
+          "index": 0,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 9,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K1": {
+          "index": 9,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "hash_public_K2": {
+          "index": 9,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 9,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11
+        ],
+        "hash": [
+          9,
+          3,
+          5,
+          0,
+          11,
+          1,
+          10,
+          4,
+          7,
+          6,
+          8,
+          2
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r11::neural4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r11::combined4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 2,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 2,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 2,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          2,
+          3,
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r12::static4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 2,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 2,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 2,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          2,
+          1,
+          0,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r12::static12",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K1": {
+          "index": 0,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 8,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K1": {
+          "index": 8,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "hash_public_K2": {
+          "index": 8,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 8,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11
+        ],
+        "hash": [
+          8,
+          2,
+          6,
+          5,
+          1,
+          4,
+          9,
+          7,
+          10,
+          0,
+          3,
+          11
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r12::neural4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r12::combined4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 3,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 3,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 3,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          3,
+          2,
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r13::static4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 1,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 1,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 1,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          1,
+          2,
+          0,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r13::static12",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K1": {
+          "index": 0,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 1,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K1": {
+          "index": 1,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "hash_public_K2": {
+          "index": 1,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 1,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          1,
+          2,
+          0,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r13::neural4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r13::combined4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 3,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 3,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 3,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          3,
+          0,
+          1,
+          2
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r14::static4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 2,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 2,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 2,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          2,
+          0,
+          3,
+          1
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r14::static12",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K1": {
+          "index": 0,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 6,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K1": {
+          "index": 6,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "hash_public_K2": {
+          "index": 6,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 6,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11
+        ],
+        "hash": [
+          6,
+          11,
+          8,
+          4,
+          10,
+          9,
+          5,
+          2,
+          0,
+          7,
+          3,
+          1
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r14::neural4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 1,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 1,
+          "public_test_budget": 4,
+          "public_tests_paid": 2
+        },
+        "hash_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 1,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          0,
+          2,
+          3,
+          1
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r14::combined4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 1,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 1,
+          "public_test_budget": 4,
+          "public_tests_paid": 2
+        },
+        "hash_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 1,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 1,
+          "public_test_budget": 4,
+          "public_tests_paid": 2
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r15::static4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 2,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 2,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 2,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          2,
+          1,
+          3,
+          0
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r15::static12",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K1": {
+          "index": 0,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 6,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K1": {
+          "index": 6,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "hash_public_K2": {
+          "index": 6,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 6,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8
+        ],
+        "hash": [
+          6,
+          5,
+          2,
+          1,
+          3,
+          4,
+          8,
+          7,
+          0
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r15::neural4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 3,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 3,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 3,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          3,
+          0,
+          1,
+          2
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r15::combined4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 3,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 3,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 3,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          3,
+          0,
+          1,
+          2
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r16::static4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 2,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 2,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 2,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          2,
+          1,
+          0,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r16::static12",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K1": {
+          "index": 0,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 10,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K1": {
+          "index": 10,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "hash_public_K2": {
+          "index": 10,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 10,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11
+        ],
+        "hash": [
+          10,
+          2,
+          4,
+          8,
+          6,
+          1,
+          9,
+          5,
+          11,
+          0,
+          3,
+          7
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r16::neural4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 2,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 2,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 2,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          2,
+          0,
+          1,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-r16::combined4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 3,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 3,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 3,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          3,
+          0,
+          1,
+          2
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-c01::static4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 1,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 1,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 1,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          1,
+          2,
+          0,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-c01::static12",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K1": {
+          "index": 0,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 1,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K1": {
+          "index": 1,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "hash_public_K2": {
+          "index": 1,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 4,
+          "public_test_budget": 4,
+          "public_tests_paid": 3
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11
+        ],
+        "hash": [
+          1,
+          2,
+          4,
+          11,
+          5,
+          8,
+          10,
+          0,
+          7,
+          3,
+          9,
+          6
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-c01::neural4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 1,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 1,
+          "public_test_budget": 4,
+          "public_tests_paid": 2
+        },
+        "hash_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 1,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 1,
+          "public_test_budget": 4,
+          "public_tests_paid": 2
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-c01::combined4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 1,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 1,
+          "public_test_budget": 4,
+          "public_tests_paid": 2
+        },
+        "hash_first": {
+          "index": 3,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 3,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 1,
+          "public_test_budget": 4,
+          "public_tests_paid": 3
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          3,
+          0,
+          1,
+          2
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-c02::static4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 1,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 1,
+          "public_test_budget": 4,
+          "public_tests_paid": 2
+        },
+        "hash_first": {
+          "index": 2,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 2,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 1,
+          "public_test_budget": 4,
+          "public_tests_paid": 3
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2
+        ],
+        "hash": [
+          2,
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-c02::static12",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K1": {
+          "index": 0,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "native_public_K2": {
+          "index": 1,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 1,
+          "public_test_budget": 4,
+          "public_tests_paid": 2
+        },
+        "hash_first": {
+          "index": 2,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K1": {
+          "index": 2,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "hash_public_K2": {
+          "index": 2,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 1,
+          "public_test_budget": 4,
+          "public_tests_paid": 3
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2
+        ],
+        "hash": [
+          2,
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-c02::neural4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 1
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 1
+        },
+        "hash_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 1
+        },
+        "hash_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 1
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-c02::combined4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 1
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 1
+        },
+        "hash_first": {
+          "index": 2,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 2
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          2,
+          0,
+          1,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-c03::static4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 1
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 1
+        },
+        "hash_first": {
+          "index": 1,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 1,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          1,
+          2,
+          3,
+          0
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-c03::static12",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K1": {
+          "index": 0,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 1
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 1
+        },
+        "hash_first": {
+          "index": 1,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K1": {
+          "index": 1,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "hash_public_K2": {
+          "index": 1,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 7,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "hash": [
+          1,
+          5,
+          6,
+          7,
+          10,
+          2,
+          3,
+          9,
+          0,
+          4,
+          8
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-c03::neural4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 1
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 1
+        },
+        "hash_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 1
+        },
+        "hash_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 1
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-c03::combined4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 1
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 1
+        },
+        "hash_first": {
+          "index": 3,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 2
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          3,
+          0,
+          1,
+          2
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-c04::static4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 2,
+          "public_test_budget": 4,
+          "public_tests_paid": 3
+        },
+        "hash_first": {
+          "index": 2,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 2,
+          "public_test_budget": 2,
+          "public_tests_paid": 1
+        },
+        "hash_public_K4": {
+          "index": 2,
+          "public_test_budget": 4,
+          "public_tests_paid": 1
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          2,
+          1,
+          3,
+          0
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-c04::static12",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K1": {
+          "index": 0,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 2,
+          "public_test_budget": 4,
+          "public_tests_paid": 3
+        },
+        "hash_first": {
+          "index": 2,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K1": {
+          "index": 2,
+          "public_test_budget": 1,
+          "public_tests_paid": 1
+        },
+        "hash_public_K2": {
+          "index": 2,
+          "public_test_budget": 2,
+          "public_tests_paid": 1
+        },
+        "hash_public_K4": {
+          "index": 2,
+          "public_test_budget": 4,
+          "public_tests_paid": 1
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11
+        ],
+        "hash": [
+          2,
+          7,
+          1,
+          8,
+          11,
+          10,
+          9,
+          5,
+          4,
+          6,
+          3,
+          0
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-c04::neural4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 3,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 3,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "id": "r8-dev-c04::combined4",
+      "choices": {
+        "native_first": {
+          "index": 0,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "native_public_K2": {
+          "index": 0,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "native_public_K4": {
+          "index": 0,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        },
+        "hash_first": {
+          "index": 3,
+          "public_test_budget": 0,
+          "public_tests_paid": 0
+        },
+        "hash_public_K2": {
+          "index": 3,
+          "public_test_budget": 2,
+          "public_tests_paid": 2
+        },
+        "hash_public_K4": {
+          "index": 3,
+          "public_test_budget": 4,
+          "public_tests_paid": 4
+        }
+      },
+      "orders": {
+        "native": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hash": [
+          3,
+          0,
+          1,
+          2
+        ]
+      }
+    }
+  ]
+}

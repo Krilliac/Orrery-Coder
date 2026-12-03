@@ -1,0 +1,22 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "r11-python-reference-1",
+  "sources": [
+    {
+      "id": "python-runtime-reference",
+      "path": "notes.json",
+      "kind": "fact_notes",
+      "trusted": true,
+      "revision": "independent-final-v1",
+      "fact_ids": [
+        "behavior"
+      ]
+    }
+  ],
+  "probes": {
+    "behavior": {
+      "kind": "wasi_expression",
+      "expression": "int('1011', 2)"
+    }
+  }
+}

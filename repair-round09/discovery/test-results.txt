@@ -1,0 +1,9 @@
+test_dynamic_docs_and_repeated_observations_restart_export (__main__.DiscoveryTests.test_dynamic_docs_and_repeated_observations_restart_export) ... ok
+test_guest_failure_is_not_a_fact (__main__.DiscoveryTests.test_guest_failure_is_not_a_fact) ... ok
+test_note_tamper_and_source_fingerprint_drift (__main__.DiscoveryTests.test_note_tamper_and_source_fingerprint_drift) ... ok
+test_untrusted_probe_grammar_and_budget (__main__.DiscoveryTests.test_untrusted_probe_grammar_and_budget) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 9.035s
+
+OK

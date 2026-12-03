@@ -1,0 +1,149 @@
+{
+  "completed_utc": "2026-12-02T23:37:18.088983+00:00",
+  "actual_generation": true,
+  "fidelity": "Qwen3-mapped F16;stock backend omits softcap30;greedy-only approximation",
+  "gguf_sha256": "31b7ab27de39de14386fa8041d74ab5cd0f269de27c55ef8fb7d1d8f05d59b34",
+  "host_enrichment_not_model_chosen": true,
+  "results": [
+    {
+      "case": "model-only",
+      "actual_http_status": 200,
+      "content": "{\"tests\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}}",
+      "expected_source_value": "24",
+      "exact_short_answer": false,
+      "response_id": "chatcmpl-req-cdcee1041670bf76",
+      "served_model": "orrery-cpu-r08",
+      "sonder": {
+        "api_version": 1,
+        "request_id": "req-cdcee1041670bf76",
+        "session_id": "sess-25f72a8d5cf92696",
+        "backend": "llamaserver",
+        "synthetic": false,
+        "token_counts_from_backend": true
+      },
+      "usage": {
+        "prompt_tokens": 66,
+        "completion_tokens": 24,
+        "total_tokens": 90,
+        "prompt_tokens_details": {
+          "cached_tokens": 6
+        },
+        "sonder": {
+          "timings": {
+            "prompt_n": 60,
+            "cache_n": 6,
+            "prompt_ms": 348.748,
+            "predicted_n": 24,
+            "predicted_ms": 541.794
+          }
+        }
+      },
+      "elapsed_seconds": 0.9220000000059372
+    },
+    {
+      "case": "enriched",
+      "actual_http_status": 200,
+      "content": "{\"evidence_digest\": \"b3de5280bf2ff893a48137fa5fe81ce366e32a5c8c7e38b54ccad1ce22e9\",\"fact_id\": \"0ef93a9d922",
+      "expected_source_value": "24",
+      "exact_short_answer": false,
+      "response_id": "chatcmpl-req-f755e6209a6edd4b",
+      "served_model": "orrery-cpu-r08",
+      "sonder": {
+        "api_version": 1,
+        "request_id": "req-f755e6209a6edd4b",
+        "session_id": "sess-95a4f0ec8b2d29f0",
+        "backend": "llamaserver",
+        "synthetic": false,
+        "token_counts_from_backend": true
+      },
+      "usage": {
+        "prompt_tokens": 557,
+        "completion_tokens": 64,
+        "total_tokens": 621,
+        "prompt_tokens_details": {
+          "cached_tokens": 38
+        },
+        "sonder": {
+          "timings": {
+            "prompt_n": 519,
+            "cache_n": 38,
+            "prompt_ms": 2957.271,
+            "predicted_n": 64,
+            "predicted_ms": 1606.359
+          }
+        }
+      },
+      "elapsed_seconds": 4.5939999999973224
+    },
+    {
+      "case": "model-only-29",
+      "content": "{\"tests\":\"read\",\"confidence\":\"high\",\"status\":\"complete\"}",
+      "expected_source_value": "29",
+      "exact_short_answer": false,
+      "response_id": "chatcmpl-req-5a546b450357b059",
+      "sonder": {
+        "api_version": 1,
+        "request_id": "req-5a546b450357b059",
+        "session_id": "sess-33f5e05ba4e2858e",
+        "backend": "llamaserver",
+        "synthetic": false,
+        "token_counts_from_backend": true
+      },
+      "usage": {
+        "prompt_tokens": 68,
+        "completion_tokens": 23,
+        "total_tokens": 91,
+        "prompt_tokens_details": {
+          "cached_tokens": 58
+        },
+        "sonder": {
+          "timings": {
+            "prompt_n": 10,
+            "cache_n": 58,
+            "prompt_ms": 106.273,
+            "predicted_n": 23,
+            "predicted_ms": 684.956
+          }
+        }
+      },
+      "elapsed_seconds": 0.7969999999913853,
+      "http_status": 200
+    },
+    {
+      "case": "enriched-29",
+      "content": "{\"evidence_digest\": \"8253a963c9e7c59698d68a7d19c1b5widthdf4f12d1a5b9801e26752555ffd50fa3de660231c7e",
+      "expected_source_value": "29",
+      "exact_short_answer": false,
+      "response_id": "chatcmpl-req-52b225498c1b30af",
+      "sonder": {
+        "api_version": 1,
+        "request_id": "req-52b225498c1b30af",
+        "session_id": "sess-9e5c71c3ea2f4acf",
+        "backend": "llamaserver",
+        "synthetic": false,
+        "token_counts_from_backend": true
+      },
+      "usage": {
+        "prompt_tokens": 566,
+        "completion_tokens": 64,
+        "total_tokens": 630,
+        "prompt_tokens_details": {
+          "cached_tokens": 38
+        },
+        "sonder": {
+          "timings": {
+            "prompt_n": 528,
+            "cache_n": 38,
+            "prompt_ms": 3729.127,
+            "predicted_n": 64,
+            "predicted_ms": 2450.471
+          }
+        }
+      },
+      "elapsed_seconds": 6.2189999999973224,
+      "http_status": 200
+    }
+  ],
+  "exact_answers": 0,
+  "cases": 4
+}

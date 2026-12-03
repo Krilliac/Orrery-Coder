@@ -1,0 +1,10 @@
+{
+  "complete": true,
+  "cases": 24,
+  "actual_suggestions": 10,
+  "passed_public_and_extra": 9,
+  "abstentions": 14,
+  "candidate_checks": 66,
+  "public_selection_sha256": "0301ea65521d3935daef743e19329714a24ffe99cb3d7f54f7d2c33fa55812ab",
+  "matches_frozen_research_comparison": true
+}

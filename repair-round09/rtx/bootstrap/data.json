@@ -1,0 +1,23 @@
+{
+  "train": {
+    "repair": 500,
+    "control": 64
+  },
+  "dev": {
+    "repair": 16,
+    "control": 0
+  },
+  "train_exclusions": {
+    "duplicates": 0,
+    "too_long": 0
+  },
+  "dev_exclusions": {
+    "duplicates": 0,
+    "too_long": 0
+  },
+  "train_files": {
+    "training-round08\\data\\fit-v1\\cases-train.jsonl": "daf4083b01e1b2a12e9fe75739f6c582fbd00b430f498e49b23b5f5031d8634d",
+    "repair-round09\\bootstrap\\controls.jsonl": "2c09fd45fc04aff68e4c4a09c1a6a5ca30776b82331b07706f56f9e8298dedce"
+  },
+  "dev_sha256": "817122b37a51d77a61838812d44bc5f995e1047675402dfe411f22f85f00b38a"
+}

@@ -1,0 +1,52 @@
+{
+  "qa_cases": 8,
+  "facts": 6,
+  "missing": 2,
+  "direct": 0,
+  "coding": 4,
+  "question_oracle_passed": true,
+  "coding_oracles": [
+    {
+      "family": "interleave_strings_with_tail",
+      "broken_fails": true,
+      "reference_passes": true,
+      "broken": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.031,
+        "fuel_used": 268162072,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "reference": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.047,
+        "fuel_used": 278170105,
+        "output": "\n<completion-marker>\n"
+      }
+    },
+    {
+      "family": "transpose_rectangular_rows",
+      "broken_fails": true,
+      "reference_passes": true,
+      "broken": {
+        "status": "failed",
+        "passed": false,
+        "detail": "guest_exit_1",
+        "seconds": 0.032,
+        "fuel_used": 268479065,
+        "output": "Traceback (most recent call last):\n  File \"<string>\", line 13, in <module>\n  File \"<official-test>\", line 1, in <module>\nAssertionError\n"
+      },
+      "reference": {
+        "status": "passed",
+        "passed": true,
+        "detail": null,
+        "seconds": 0.031,
+        "fuel_used": 275081815,
+        "output": "\n<completion-marker>\n"
+      }
+    }
+  ]
+}

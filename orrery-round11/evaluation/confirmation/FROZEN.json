@@ -1,0 +1,21 @@
+{
+  "schema": "orrery-independent-confirmation-v1",
+  "files": {
+    "final/coding.jsonl": "7616a4c647cc732b6222610d0f2a5b27ded6836634ba3663530c089769bcce0d",
+    "final/questions.jsonl": "1f6ebe9a9bbce628b17ea4686eac188736885e3fafa7b6c32bce8819e6eb487b",
+    "final/projects/r11-confirm-cedar-metrics/catalog.json": "e162b0328f922281d6f8faf970c295902be262087dbe8c096d4e0e0c82367335",
+    "final/projects/r11-confirm-cedar-metrics/settings.json": "adba000e0946919ff85de7d3abfa59054e6581ef874d9143a546a1782b28c8e6",
+    "final/projects/r11-confirm-cedar-metrics/verified.jsonl": "4feee701646dbd4d358898994b2ae6ff8b9414ba193cc845e0f0f7b3fd09e9cb",
+    "final/projects/r11-confirm-harbor-index/catalog.json": "5fff44959013cbe32c6082589367d41e304a35f572262b9fd795cf0c495cb274",
+    "final/projects/r11-confirm-harbor-index/settings.json": "806d574fa40bfe940b8c56bf578df38b17bc226e22980b69d67c5ef9eeb839e9",
+    "final/projects/r11-confirm-harbor-index/verified.jsonl": "0e003293aae28209af3003eea80919ec196af88d1c302f47104f328b577168cc"
+  },
+  "coding_families": [
+    "interleave_strings_with_tail",
+    "transpose_rectangular_rows"
+  ],
+  "policy_sha256": "c22a3284bc95e0337e3027196cb7e8c72b499a60939c3c6c982b086310dfcfc4",
+  "memory_sha256": "4f39e53f62559acc4b674e9c46ef4c7510828c9d01acf5b0ab59b356c8efc93a",
+  "ranker_sha256": "eb1ec0568af846e95f16920b9a080ce20c99a36f692ddbebeb51074aecdcb950",
+  "intended_use": "One unopened confirmation after any separately selected second optimization. No model has been scored on it."
+}

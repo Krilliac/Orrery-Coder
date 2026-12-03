@@ -1,0 +1,11 @@
+{
+  "facts": [
+    {
+      "id": "python_expression",
+      "question": "What does sum([5, 7, 9]) return?",
+      "value": 21,
+      "excerpt": "A benign Python expression verified in pinned WASI.",
+      "probe_id": "python_expression"
+    }
+  ]
+}

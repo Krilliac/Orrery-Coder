@@ -1,0 +1,101 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "r11-train-09",
+  "sources": [
+    {
+      "id": "settings",
+      "path": "settings.json",
+      "kind": "json_settings",
+      "trusted": true,
+      "revision": "round11-v1",
+      "tag": "synthetic_benign_settings",
+      "facts": [
+        {
+          "id": "display_scale",
+          "question": "What is the configured display scale?",
+          "pointer": [
+            "display_scale"
+          ]
+        },
+        {
+          "id": "shard_count",
+          "question": "What is the configured shard count?",
+          "pointer": [
+            "shard_count"
+          ]
+        },
+        {
+          "id": "signal_flag",
+          "question": "What is the configured signal flag?",
+          "pointer": [
+            "signal_flag"
+          ]
+        },
+        {
+          "id": "payload_flag",
+          "question": "What is the configured payload flag?",
+          "pointer": [
+            "payload_flag"
+          ]
+        },
+        {
+          "id": "layer_label",
+          "question": "What is the configured layer label?",
+          "pointer": [
+            "layer_label"
+          ]
+        },
+        {
+          "id": "payload_count",
+          "question": "What is the configured payload count?",
+          "pointer": [
+            "payload_count"
+          ]
+        },
+        {
+          "id": "segment_step",
+          "question": "What is the configured segment step?",
+          "pointer": [
+            "segment_step"
+          ]
+        },
+        {
+          "id": "branch_marker",
+          "question": "What is the configured branch marker?",
+          "pointer": [
+            "branch_marker"
+          ]
+        },
+        {
+          "id": "tensor_token",
+          "question": "What is the configured tensor token?",
+          "pointer": [
+            "tensor_token"
+          ]
+        },
+        {
+          "id": "canvas_order",
+          "question": "What is the configured canvas order?",
+          "pointer": [
+            "canvas_order"
+          ]
+        },
+        {
+          "id": "sample_depth",
+          "question": "What is the configured sample depth?",
+          "pointer": [
+            "sample_depth"
+          ]
+        },
+        {
+          "id": "sample_mode",
+          "question": "What is the configured sample mode?",
+          "pointer": [
+            "sample_mode"
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {}
+}

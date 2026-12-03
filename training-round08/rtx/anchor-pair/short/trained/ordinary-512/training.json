@@ -1,0 +1,24 @@
+{
+  "completed": true,
+  "arm": "ordinary",
+  "step": 512,
+  "parent_sha256": "45a30f84a1ca9146c81aa566f9f41b0435487a283234157b8b8c5ddc51646d84",
+  "adapter_sha256": "b9ed44aaaf580d317213e2903cee626e607f5f3a7190779839fbfc0703431ac1",
+  "initial_sha256": "21bfc956b3872c50f634a9d43c82f6a592ffe6d58a4c298a4d9cf8d2776dd1ba",
+  "validation": {
+    "cases": 16,
+    "response_loss": 0.605659669265151,
+    "changed_token_loss": 4.22126178862527
+  },
+  "initial_dev": {
+    "cases": 16,
+    "response_loss": 1.1621240861713886,
+    "changed_token_loss": 5.595795555971563
+  },
+  "schedule_sha256": "9c0d6b750fbddb3497a54d14ac255af4f66a86a06907e21c2d8181cd32e7f6fa",
+  "id_schedule_sha256": "8f80c291fc6e235dea02c4b0e08993eca98ca5382fdebf5c7a0f58ac6bb36f8b",
+  "inputs": 2958513,
+  "targets": 146969,
+  "seconds": 186.7786572000041,
+  "peak_allocated_bytes": 6190857216
+}

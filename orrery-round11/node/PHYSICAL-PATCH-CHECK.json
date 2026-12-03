@@ -1,0 +1,16 @@
+{
+  "chosen": "physical01",
+  "file": "physical01/delta.safetensors",
+  "sha256": "61415c44674b551069a9231846dc372b18d79bd7015a946e4889f1992fe57f33",
+  "bytes": 722168,
+  "tensor_count": 12,
+  "all_FP32": true,
+  "all_geometry_checked": true,
+  "supersedes_pilot": "fe9d07b2c0e3f563bdc1b9afa6be251b0468cd0c77b5aae863f041b58eb044d1",
+  "physical_backbone": 1009856512,
+  "partial_training_steps": 512,
+  "full_gradient_probe_steps": 4,
+  "full_gradient_probe_checkpoint_matches": "224/224 bitwise",
+  "no_probe_weights_persisted": true,
+  "chosen_patch_unchanged_after_probe": true
+}

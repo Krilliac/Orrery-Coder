@@ -1,0 +1,365 @@
+{
+  "protocol_sha256": "a66b446dc160c8d3b1e9319233cf1b2a7a0e432846c9e606d13c6e33dea8a90e",
+  "proof": [
+    {
+      "id": "r7-dev-r01",
+      "split": "dev",
+      "family": "ceil_integer_division",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "0b0824c283308f37141128e366559f95f3ce6160538e7852b5103b5315af8d75"
+    },
+    {
+      "id": "r7-dev-r02",
+      "split": "dev",
+      "family": "fahrenheit_to_celsius",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "31258a0b52bdc1b8b44db16b20d7a663cebb9dd892141e4a50483424604ce5a9"
+    },
+    {
+      "id": "r7-dev-r03",
+      "split": "dev",
+      "family": "unsigned_popcount",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "e1d20b53efd21857b7fb705f4f8d1eba0c0def6aa472c17a702a9ebbd7aac535"
+    },
+    {
+      "id": "r7-dev-r04",
+      "split": "dev",
+      "family": "ascii_caesar_shift",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "6e6ec461bc1a112f209e830bc2dfb50bda6c02a2f043dbd3c8bfaf07f9e06e44"
+    },
+    {
+      "id": "r7-dev-r05",
+      "split": "dev",
+      "family": "decode_rle_pairs",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "1f6fc10ec3e550e6f59bfe3be1b85436f9da64321bf4308d59cfca370db3ae92"
+    },
+    {
+      "id": "r7-dev-r06",
+      "split": "dev",
+      "family": "transpose_rectangular",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "d63201cae4cdeaadf0636365517242ab670ff1d581f19eb4b3d6abf735d680f6"
+    },
+    {
+      "id": "r7-dev-r07",
+      "split": "dev",
+      "family": "balanced_round_brackets",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "9dc487bf428bc8a1438ab26da8c3d8dc5d3d324cd6f8e4be04015060f0ae0547"
+    },
+    {
+      "id": "r7-dev-r08",
+      "split": "dev",
+      "family": "lower_bound_index",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "bddbf31d7e0df1fe92b009cfcb4e5540a009f29d344ce4ca36326219fe0fa43d"
+    },
+    {
+      "id": "r7-dev-r09",
+      "split": "dev",
+      "family": "subtract_multiset",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "aa24de8f7d3f863882ee0a0a760b5f0ef9219bd537673c6e482f430fc5ea6ced"
+    },
+    {
+      "id": "r7-dev-r10",
+      "split": "dev",
+      "family": "round_robin_deal",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "8aa3816d1c70357ef7a6dbd97a8ae46708e55e39fe857017129475ed716f2cad"
+    },
+    {
+      "id": "r7-dev-r11",
+      "split": "dev",
+      "family": "fixed_width_binary",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "82f626b4be44d26484e17bbe67162adc7955e510bf2669c2baf1e348abd41bdb"
+    },
+    {
+      "id": "r7-dev-r12",
+      "split": "dev",
+      "family": "right_pad_text",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "8455aab13c21b66ccee824754b863e3699d9eaa1a95a019a6a05fa089ac70e8e"
+    },
+    {
+      "id": "r7-final-r01",
+      "split": "final",
+      "family": "percent_decode_ascii",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "b131b0e3baaa16e0cdb74b6b86760409101b48688e6cb095f3dcbdd107c74851"
+    },
+    {
+      "id": "r7-final-r02",
+      "split": "final",
+      "family": "roman_numeral_parse",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "e1a6162f730f14d516abed129c5d899d54f9ac58bfdc050afabd4b1d9d840b51"
+    },
+    {
+      "id": "r7-final-r03",
+      "split": "final",
+      "family": "cartesian_product_pairs",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "c742cce96ae388cd533d5449dedc5bac12ce98808d6ec6f3ead90caebb368268"
+    },
+    {
+      "id": "r7-final-r04",
+      "split": "final",
+      "family": "chunks_with_tail",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "eedbc3884389bf280637d3e10b81c163c55cf61d13604773aabe7694c4fe2dfe"
+    },
+    {
+      "id": "r7-final-r05",
+      "split": "final",
+      "family": "ascii_identifier_check",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "8262e46e76b5e7edc55853ce026666a7b61d1b9c21c74ef793a2f4cf0bd9ea9a"
+    },
+    {
+      "id": "r7-final-r06",
+      "split": "final",
+      "family": "reverse_word_order",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "9ee5191af6e81a36e009966cba0b31dd3192359a3158333bd9bd67277332a569"
+    },
+    {
+      "id": "r7-final-r07",
+      "split": "final",
+      "family": "triangle_validity",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "250dbf1fe63c38103af6a7379e823bf78d40b5d09f8920ed48b297c39e9e5f01"
+    },
+    {
+      "id": "r7-final-r08",
+      "split": "final",
+      "family": "rectangle_overlap_area",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "3ae9315d299b8ddafe4c5fe6f466a257350ee06d732fcdc1724f605a75ac5884"
+    },
+    {
+      "id": "r7-final-r09",
+      "split": "final",
+      "family": "sieve_primes",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "bbec1b56c786ccccf06dc9b9c33859013abfe9af4a8d7c130666dbb24193c481"
+    },
+    {
+      "id": "r7-final-r10",
+      "split": "final",
+      "family": "format_hms_duration",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "0bb455984f79011f020ec76732c48b9a01f602d35270b3017c5cc3e87b1fa33e"
+    },
+    {
+      "id": "r7-final-r11",
+      "split": "final",
+      "family": "invert_injective_mapping",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "ccbaece93bcf5f9c32794f112e1e63d4c8e729c154c7a129a76198ea84ade61a"
+    },
+    {
+      "id": "r7-final-r12",
+      "split": "final",
+      "family": "integer_square_root",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "114c322a2def5cad5f416adc805ee73cc3defe8928cb9bf7520b1f83cfe67f1c"
+    },
+    {
+      "id": "r7-final-r13",
+      "split": "final",
+      "family": "decimal_add_digit_lists",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "a1052490c5f008c4ef691ce53c587b1a486644d277b5ee48b0f0459574f4f755"
+    },
+    {
+      "id": "r7-final-r14",
+      "split": "final",
+      "family": "remove_at_position",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "78bbfbe3b80269af04a1c1c735169be10087d3a33aa8056e95fdd999db34bf3f"
+    },
+    {
+      "id": "r7-final-r15",
+      "split": "final",
+      "family": "arithmetic_progression_sum",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "1966e3e2582807b2be74949bfa56e6cc020c429cc09ace9e9d05420c7c54bd54"
+    },
+    {
+      "id": "r7-final-r16",
+      "split": "final",
+      "family": "postfix_integer_eval",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "42e737e9eaf100c50b4be41b76e86eb57f8365aae731f31f8b9e1a6b31077a8d"
+    },
+    {
+      "id": "r7-final-r17",
+      "split": "final",
+      "family": "flood_fill_size",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "d5c3a4c78a10fdfb9655ba354c823c16917329996625a5977194630669f70030"
+    },
+    {
+      "id": "r7-final-r18",
+      "split": "final",
+      "family": "determinant_2x2",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "8905b069b4c7684afb4c1ce45af1f6573215c5d39020504bf84bea1e6f2d4a5a"
+    },
+    {
+      "id": "r7-final-r19",
+      "split": "final",
+      "family": "utf8_byte_count",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "0d7034fa5e7aa8b6484155ec7b3eb6568a649a4f769109c7a7973577d43355c0"
+    },
+    {
+      "id": "r7-final-r20",
+      "split": "final",
+      "family": "nested_list_depth",
+      "kind": "repair",
+      "original_public_passed": false,
+      "reference_all_passed": true,
+      "messages_sha256": "3b52919682a9d14f62d3818ebc001d5b5e0e6dfd55f529af2441f9b505b38ff5"
+    },
+    {
+      "id": "r7-dev-c01",
+      "split": "dev",
+      "family": "middle_character",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "reference_all_passed": true,
+      "messages_sha256": "5dab9c6a1b22520652d9b87b3f425c2689870da8589a2ca7cbe7d912f311521c"
+    },
+    {
+      "id": "r7-dev-c02",
+      "split": "dev",
+      "family": "scalar_absolute_value",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "reference_all_passed": true,
+      "messages_sha256": "04dee3354deaa96b8181dde269260a227602ed01330df7a874d2f99e49b73531"
+    },
+    {
+      "id": "r7-dev-c03",
+      "split": "dev",
+      "family": "reverse_tuple",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "reference_all_passed": true,
+      "messages_sha256": "b785c86ac9214f64578f2f44e8a519e293f9912b6f35de0a0d0fd2a401720027"
+    },
+    {
+      "id": "r7-dev-c04",
+      "split": "dev",
+      "family": "concatenate_with_separator",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "reference_all_passed": true,
+      "messages_sha256": "036cf46432fed2c6c2cf78fdf5c735371ce68ef414589c1f0d072fff02f9561c"
+    },
+    {
+      "id": "r7-final-c01",
+      "split": "final",
+      "family": "strip_ascii_spaces",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "reference_all_passed": true,
+      "messages_sha256": "12d3da88c07b852242b637138125fd3deab0254a289d307b575df2a9d47ae452"
+    },
+    {
+      "id": "r7-final-c02",
+      "split": "final",
+      "family": "rectangle_perimeter",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "reference_all_passed": true,
+      "messages_sha256": "63d17bf278710eec6bc7a56c18e3bb556625f56efc52730c464af248f2fbbf85"
+    },
+    {
+      "id": "r7-final-c03",
+      "split": "final",
+      "family": "list_prepend_copy",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "reference_all_passed": true,
+      "messages_sha256": "09475dc633b82b1b76c31763295afcb86de875979d844a4d92049bc8b0cb6960"
+    },
+    {
+      "id": "r7-final-c04",
+      "split": "final",
+      "family": "boolean_implication",
+      "kind": "working_control",
+      "original_public_passed": true,
+      "reference_all_passed": true,
+      "messages_sha256": "8c2af0aa8ee8d397d8d6336ae50381c3cc01280be94e5a07d7b1efd50a8a01bb"
+    }
+  ]
+}

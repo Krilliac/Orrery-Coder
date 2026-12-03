@@ -1,0 +1,26 @@
+{
+  "channel_width": 22300,
+  "glyph_scale": "copper-64920",
+  "packet_scale": false,
+  "bucket_span": [
+    -2,
+    14
+  ],
+  "display_count": "9Tkd8EX",
+  "signal_flag": {
+    "left": 23,
+    "right": 5
+  },
+  "display_floor": 48.5,
+  "cell_mode": "true",
+  "packet_order": 13014,
+  "branch_limit": "ember-87418",
+  "tensor_policy": true,
+  "buffer_weight": [
+    -6,
+    -16,
+    -12,
+    24,
+    -8
+  ]
+}

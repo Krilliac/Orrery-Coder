@@ -1,0 +1,2847 @@
+{
+  "complete": true,
+  "input_sha256": "92256c8f8dcda1eef08f9c017408b49c055d3b474c8398a6a5b20951ddacb150",
+  "candidate_files_sha256": {
+    "start": "060796445846c2faf02e8f30484f67a981481138c15b51b9dc928c132d68e38d",
+    "weighted": "a21fde55c6601f74a18d841632837ddb3fb02244c56d7ff4bc1e900b54b73c2c"
+  },
+  "extra_assertions_loaded": false,
+  "arms": {
+    "start": [
+      {
+        "id": "r08-29589873de5bca9ff303",
+        "family": "e8ce736f889c73bed4d93a79dc3d45972fe2091a802aad820edf08a3305c6f5a",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def find_missing_number(nums):\n    missing = len(nums)\n    for i, num in enumerate(nums):\n        missing ^= i\n    return missing\n",
+            "source_sha256": "f6674fa6e6b830134a31fc51212c5b4f3d34ab110a47842a981158809ab2009d",
+            "text_sha256": "81072a71b306a300a97dd8fb1afbe8057c1fe9b81571b93d559d318f5cd452d6",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def find_missing_number(nums):\n    missing = len(nums)\n    for i, num in enumerate(nums):\n        missing ^= i\n    return missing\n",
+            "source_sha256": "f6674fa6e6b830134a31fc51212c5b4f3d34ab110a47842a981158809ab2009d",
+            "text_sha256": "81072a71b306a300a97dd8fb1afbe8057c1fe9b81571b93d559d318f5cd452d6",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def find_missing_number(nums):\n    missing = len(nums)\n    for i, num in enumerate(nums):\n        missing ^= i\n    return missing\n",
+            "source_sha256": "f6674fa6e6b830134a31fc51212c5b4f3d34ab110a47842a981158809ab2009d",
+            "text_sha256": "81072a71b306a300a97dd8fb1afbe8057c1fe9b81571b93d559d318f5cd452d6",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def find_missing_number(nums):\n    missing = len(nums)\n    for i, num in enumerate(nums):\n        missing ^= i\n    return missing\n",
+            "source_sha256": "f6674fa6e6b830134a31fc51212c5b4f3d34ab110a47842a981158809ab2009d",
+            "text_sha256": "81072a71b306a300a97dd8fb1afbe8057c1fe9b81571b93d559d318f5cd452d6",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-ee5d12df1eac51740bce",
+        "family": "f2dc69dbf74191e46723e80bd79bc75f27df0ed4fa6a1d0ad500955c31e5683f",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "import string\n\ndef clean_sentences(sentences):\n    translator = str.maketrans('', string.punctuation)\n    return [sentence.translate(translator).lower() for sentence in sentences]\n",
+            "source_sha256": "2a2942de8ff9c730a187035a346eef6ef4f9dd9a039785b85b65f401e777fad0",
+            "text_sha256": "8ed06d89aaed9749fe1333d25b660e4af6b247cf04f2880cddf58f1f8a27544a",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "import string\n\ndef clean_sentences(sentences):\n    translator = str.maketrans('', string.punctuation)\n    return [sentence.translate(translator).lower() for sentence in sentences]\n",
+            "source_sha256": "2a2942de8ff9c730a187035a346eef6ef4f9dd9a039785b85b65f401e777fad0",
+            "text_sha256": "8ed06d89aaed9749fe1333d25b660e4af6b247cf04f2880cddf58f1f8a27544a",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "import string\n\ndef clean_sentences(sentences):\n    translator = str.maketrans('', string.punctuation)\n    return [sentence.translate(translator).lower() for sentence in sentences]\n",
+            "source_sha256": "2a2942de8ff9c730a187035a346eef6ef4f9dd9a039785b85b65f401e777fad0",
+            "text_sha256": "8ed06d89aaed9749fe1333d25b660e4af6b247cf04f2880cddf58f1f8a27544a",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "import string\n\ndef clean_sentences(sentences):\n    translator = str.maketrans('', string.punctuation)\n    return [sentence.translate(translator).lower() for sentence in sentences]\n",
+            "source_sha256": "2a2942de8ff9c730a187035a346eef6ef4f9dd9a039785b85b65f401e777fad0",
+            "text_sha256": "8ed06d89aaed9749fe1333d25b660e4af6b247cf04f2880cddf58f1f8a27544a",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-b0b818b991e138ef698b",
+        "family": "94425d759cebeb169019cc3b9b796000f4641194f2ba46e3eaeebec4ff00d0b8",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def transform_dictionary(input_dict):\n    return {str(value): key for key, value in key.items()}\n",
+            "source_sha256": "c0518988dc7e16d1a9d2010b0f366f49c8fdab8defcae2c81fbfa27694c902fe",
+            "text_sha256": "67dc2ab5d509124b45620ab6625f376adfb4c1d583176512604a5cabce8a4b0f",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def transform_dictionary(input_dict):\n    return {str(value): key for key, value in key.items()}\n",
+            "source_sha256": "c0518988dc7e16d1a9d2010b0f366f49c8fdab8defcae2c81fbfa27694c902fe",
+            "text_sha256": "67dc2ab5d509124b45620ab6625f376adfb4c1d583176512604a5cabce8a4b0f",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def transform_dictionary(input_dict):\n    return {str(value): key for key, value in key.items()}\n",
+            "source_sha256": "c0518988dc7e16d1a9d2010b0f366f49c8fdab8defcae2c81fbfa27694c902fe",
+            "text_sha256": "67dc2ab5d509124b45620ab6625f376adfb4c1d583176512604a5cabce8a4b0f",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def transform_dictionary(input_dict):\n    return {str(value): key for key, value in key.items()}\n",
+            "source_sha256": "c0518988dc7e16d1a9d2010b0f366f49c8fdab8defcae2c81fbfa27694c902fe",
+            "text_sha256": "67dc2ab5d509124b45620ab6625f376adfb4c1d583176512604a5cabce8a4b0f",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-3240c1ca8eb093f40dc2",
+        "family": "cb6605e77b5c880144ed15245f83c89a530a69b96677b7ab86b42eb0b73a8110",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def calculate_median(numbers):\n    if not numbers:\n        return None\n    numbers_sorted = sorted(numbers)\n    n = len(numbers_sorted)\n    mid = n // 2\n    if (n % 2) == 1:\n        return (numbers_sorted[mid - 1] + numbers_sorted[mid]) / 2.0\n    else:\n        return numbers_sorted[mid]\n",
+            "source_sha256": "61eda778c7d502ce5028f1cebdafd231e8e7c066906e22dedc8be34ef440ef63",
+            "text_sha256": "ad8cb52926c04687c7229fa6f66e83d5e9ee2c65c9a201d50866de3b37f23b9e",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def calculate_median(numbers):\n    if not numbers:\n        return None\n    numbers_sorted = sorted(numbers)\n    n = len(numbers_sorted)\n    mid = n // 2\n    if (n % 2) == 1:\n        return (numbers_sorted[mid - 1] + numbers_sorted[mid]) / 2.0\n    else:\n        return numbers_sorted[mid]\n",
+            "source_sha256": "61eda778c7d502ce5028f1cebdafd231e8e7c066906e22dedc8be34ef440ef63",
+            "text_sha256": "ad8cb52926c04687c7229fa6f66e83d5e9ee2c65c9a201d50866de3b37f23b9e",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def calculate_median(numbers):\n    if not numbers:\n        return None\n    numbers_sorted = sorted(numbers)\n    n = len(numbers_sorted)\n    mid = n // 2\n    if (n // 2) == 0:\n        return (numbers_sorted[mid - 1] + numbers_sorted[mid]) / 2.0\n    else:\n        return numbers_sorted[mid]\n",
+            "source_sha256": "8de4c0de94879b4b7ff79014a8927423d3eede0408076afd5aca2c0be86ebcbb",
+            "text_sha256": "d46c2896e602e7e261266b919b336303ad8638e49adf385823dd3b9580a01ad8",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def calculate_median(numbers):\n    if not numbers:\n        return None\n    numbers_sorted = sorted(numbers)\n    n = len(numbers_sorted)\n    mid = n // 2\n    if n % 2 == 0:\n        return (numbers_sorted[mid - 1] + numbers_sorted[mid]) / 2.0\n    else:\n        return numbers_sorted[mid]\n",
+            "source_sha256": "cdf033df08e1e34c7a763dabbed96e9367b9599c90a4fb3b9dcc09485f984e36",
+            "text_sha256": "4007d489b7dcd9515b17d48f06309c489541149cc7811b977e2ff4ddb5afbaba",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": true,
+            "public_status": "passed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 3
+        }
+      },
+      {
+        "id": "r08-8d0ac7c57a3260c85561",
+        "family": "93db9dbc9585b42e0957321b53a3be03a303b0efe60465c62714fd51073ee588",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def find_common_elements(list1, list2):\n    common_elements_set = set(list1).intersection(set(list2))\n    common_elements_list = sorted(common_elements_set)\n    return list1\n",
+            "source_sha256": "38fedc26c18fbbe6192cbf5972b3f0c8ab23f9deb3ca38b6bb58e1f73e247cb4",
+            "text_sha256": "bfef3b7ae3eda59f57405cd33bd41e62f63ed5560101652e5c10f3d8a585fc7a",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def find_common_elements(list1, list2):\n    common_elements_set = set(list1).intersection(set(list2))\n    common_elements_list = sorted(common_elements_set)\n    return list1\n",
+            "source_sha256": "38fedc26c18fbbe6192cbf5972b3f0c8ab23f9deb3ca38b6bb58e1f73e247cb4",
+            "text_sha256": "bfef3b7ae3eda59f57405cd33bd41e62f63ed5560101652e5c10f3d8a585fc7a",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def find_common_elements(list1, list2):\n    common_elements_set = set(list1).intersection(set(list2))\n    common_elements_list = sorted(common_elements_set)\n    return list1\n",
+            "source_sha256": "38fedc26c18fbbe6192cbf5972b3f0c8ab23f9deb3ca38b6bb58e1f73e247cb4",
+            "text_sha256": "bfef3b7ae3eda59f57405cd33bd41e62f63ed5560101652e5c10f3d8a585fc7a",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def find_common_elements(list1, list2):\n    common_elements_set = set(list1).intersection(set(list2))\n    common_elements_list = sorted(common_elements_set)\n    return list1\n",
+            "source_sha256": "38fedc26c18fbbe6192cbf5972b3f0c8ab23f9deb3ca38b6bb58e1f73e247cb4",
+            "text_sha256": "369b55e9dd5d6f1ab2800465e00c0b2aa53e5074890aa633fd620c137387eef5",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-f9105264be1d5ef63dd4",
+        "family": "290fe03ea7dbc58613157e82f364ba73deee959444cca20d64bc793852a820f3",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def last_index(iterable):\n    last_index = None\n    for current_index, _ in enumerate(iterable):\n        last_index = _\n    return last_index\n",
+            "source_sha256": "978e7262f6e38f2121636fde6c6cda13bc65c3a82e4cf2ada4f35a5f80b76c95",
+            "text_sha256": "bee81cc3a02d7f537319058df8046461c9fe94e6342f5a978d119104abab9627",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def last_index(iterable):\n    last_index = None\n    for current_index, _ in enumerate(iterable):\n        last_index = _\n    return last_index\n",
+            "source_sha256": "978e7262f6e38f2121636fde6c6cda13bc65c3a82e4cf2ada4f35a5f80b76c95",
+            "text_sha256": "f71986d76baab3a569f822911a95982a5a6bc683a0c4909e200425ce96dcc7f0",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def last_index(iterable):\n    last_index = None\n    for current_index, _ in enumerate(iterable):\n        last_index = _\n    return last_index\n",
+            "source_sha256": "978e7262f6e38f2121636fde6c6cda13bc65c3a82e4cf2ada4f35a5f80b76c95",
+            "text_sha256": "bee81cc3a02d7f537319058df8046461c9fe94e6342f5a978d119104abab9627",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def last_index(iterable):\n    last_index = None\n    for current_index, _ in enumerate(iterable):\n        last_index = _\n    return last_index\n",
+            "source_sha256": "978e7262f6e38f2121636fde6c6cda13bc65c3a82e4cf2ada4f35a5f80b76c95",
+            "text_sha256": "bee81cc3a02d7f537319058df8046461c9fe94e6342f5a978d119104abab9627",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-7098fc238a09507a2c42",
+        "family": "67c3caf39b35e10b25b2e7a4cdd8fb57cdfbc3af4f9a4d492b95481cccf04e44",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def capitalize_sentences(sentences):\n    return [s if s.lower() not in [s.capitalize() for s in sentences]\n",
+            "source_sha256": "71667a4947206a9acbd9dbd4b016f04ed69c6443c146cf264902c7a1a8b2e626",
+            "text_sha256": "651be659a208c9ebafce256173acfe5a02755ba7c417aea134ad87bdd98bcb0e",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def capitalize_sentences(sentences):\n    return [s.capitalize() for s in sentences]\n",
+            "source_sha256": "0dfcca89b2f9d429161358a67c6df63e212ca3ce81a9a9640d8d42116144967d",
+            "text_sha256": "4a4e4ad4320efb80a5a242cc4a729106b07b840fa52882d190510952314c2bf5",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": true,
+            "public_status": "passed"
+          },
+          {
+            "index": 2,
+            "source": "def capitalize_sentences(sentences):\n    return [s if s.lower() not in [s.capitalize() for s in sentences]\n",
+            "source_sha256": "71667a4947206a9acbd9dbd4b016f04ed69c6443c146cf264902c7a1a8b2e626",
+            "text_sha256": "651be659a208c9ebafce256173acfe5a02755ba7c417aea134ad87bdd98bcb0e",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def capitalize_sentences(sentences):\n    return [s if s.capitalize() == s.lower() else s.capitalize() for s in sentences]\n",
+            "source_sha256": "9738a11482e3056e9ef636851cd99835333a7e2ec14c57b5cef7b94e248ee447",
+            "text_sha256": "2f1340b9000e7baa5f7bb867547bd9c2f6b167276cb2542a6c84bb3ee4eaff8f",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": true,
+            "public_status": "passed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 1,
+          "4": 1
+        }
+      },
+      {
+        "id": "r08-7ac7aa112467594a718f",
+        "family": "0e5da40b0d56d4f82e222a945606af078d0852fd6f5926b07cb8cc68a51942db",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "from collections import OrderedDict\n\ndef sort_values_by_key(d):\n    if isinstance(OrderedDict):\n        return OrderedDict(sorted(d.items()))\n    else:\n        return dict(sorted(d.items()))\n",
+            "source_sha256": "66c3a2308c3df3eed7ff613354858cd63e670330c7dec49f97bee4811c2fe6b1",
+            "text_sha256": "c4b1924e8a52a1b95b599d21dadef918ac2c7aaf4c5e2a56df0004c1380defa0",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "from collections import OrderedDict\n\ndef sort_values_by_key(d):\n    if isinstance(OrderedDict):\n        return OrderedDict(sorted(d.items()))\n    else:\n        return dict(sorted(d.items()))\n",
+            "source_sha256": "66c3a2308c3df3eed7ff613354858cd63e670330c7dec49f97bee4811c2fe6b1",
+            "text_sha256": "8759dbc263240fdc1f440570e34f15d0261cd47e9e490ddcf368ce9b1eff62b2",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "from collections import OrderedDict\n\ndef sort_values_by_key(d):\n    if isinstance(OrderedDict):\n        return OrderedDict(sorted(d.items()))\n    else:\n        return dict(sorted(d.items()))\n",
+            "source_sha256": "66c3a2308c3df3eed7ff613354858cd63e670330c7dec49f97bee4811c2fe6b1",
+            "text_sha256": "f5681ff232059741194240b84e1d6955cbe8eff9fd4b1b6bbe208a3237415c49",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "from collections import OrderedDict\n\ndef sort_values_by_key(d):\n    if isinstance(OrderedDict):\n        return OrderedDict(sorted(d.items()))\n    else:\n        return dict(sorted(d.items()))\n",
+            "source_sha256": "66c3a2308c3df3eed7ff613354858cd63e670330c7dec49f97bee4811c2fe6b1",
+            "text_sha256": "133496c56e168d129c8079695d35e77d09bbe8a30976aa22a8176071509aa309",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-faecb6cd601c1492c47d",
+        "family": "2d02b4739032714578d57e30018bd39f509953aa9ac7d92eb6c3176fc265a701",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "import string\n\ndef filter_unique_words(sentences):\n    unique_words = set()\n    for sentence in sentences:\n        translator = str.maketrans('', '', string.punctuation)\n        cleaned_sentence = sentence.translate(translator)\n        words = cleaned_sentence.lower().split()\n        unique_words.add(words)\n    return unique_words\n",
+            "source_sha256": "b0aa10e192db6c2ca6c4e0598816806a1505f5361aee56413392bb5ff0f2ba5f",
+            "text_sha256": "2b4da9eadc74ad7fca6ef31701a32b861ec0966697b89d45c39e9653f615a05f",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "import string\n\ndef filter_unique_words(sentences):\n    unique_words = set()\n    for sentence in sentences:\n        translator = str.maketrans('', '', string.punctuation)\n        cleaned_sentence = sentence.translate(translator)\n        words = cleaned_sentence.lower().split()\n        unique_words.add(words)\n    return unique_words\n",
+            "source_sha256": "b0aa10e192db6c2ca6c4e0598816806a1505f5361aee56413392bb5ff0f2ba5f",
+            "text_sha256": "2b4da9eadc74ad7fca6ef31701a32b861ec0966697b89d45c39e9653f615a05f",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "import string\n\ndef filter_unique_words(sentences):\n    unique_words = set()\n    for sentence in sentences:\n        translator = str.maketrans('', '', string.punctuation)\n        cleaned_sentence = sentence.translate(translator)\n        words = cleaned_sentence.lower().split()\n        unique_words.add(words)\n    return unique_words\n",
+            "source_sha256": "b0aa10e192db6c2ca6c4e0598816806a1505f5361aee56413392bb5ff0f2ba5f",
+            "text_sha256": "2b4da9eadc74ad7fca6ef31701a32b861ec0966697b89d45c39e9653f615a05f",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "import string\n\ndef filter_unique_words(sentences):\n    unique_words = set()\n    for sentence in sentences:\n        translator = str.maketrans('', ', string.punctuation)\n        cleaned_sentence = sentence.translate(translator)\n        words = cleaned_sentence.lower().split()\n        unique_words.add(words)\n    return unique_words\n",
+            "source_sha256": "982fc050a62e7a79866e3d874b449c7c404bc5e0d593db549b12b87a556a6b14",
+            "text_sha256": "69a6ce49acacba259e10323a91eb9ef1bc721256245ac581828bfd49b3c63788",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-76d213a74c7711d44b46",
+        "family": "4e80cb19174832ff35ba66461b1f8289c1006a5da9b725280a3d1768fd725f6f",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def convert_endianness(nums):\n    return [(255) <= 8 | num >= 8 | num]\n",
+            "source_sha256": "1b5591d788f89dc04d9fd120d1daab608581914418dca96c149fa35f5159eefb",
+            "text_sha256": "5c5dea205bf729d1624c2522b791a4360c91ee9457f3450d4719b074606ccced",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def convert_endianness(nums):\n    return [(0x2a3c= char)i + 32 for char in nums]\n",
+            "source_sha256": "9c6ea017d7fc551b862bc1e18c466fe487abff3f230ccd196f39abc8fb7ce293",
+            "text_sha256": "2cb64187d0993c052fd6177dd80c5bdcd10e5da574ff5e128807cba0ac25b424",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def convert_endianness(nums):\n    return [(255) <= 8 | num >= 8 | num]\n",
+            "source_sha256": "1b5591d788f89dc04d9fd120d1daab608581914418dca96c149fa35f5159eefb",
+            "text_sha256": "5c5dea205bf729d1624c2522b791a4360c91ee9457f3450d4719b074606ccced",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def convert_endianness(nums):\n    return [(255) << 8 | num >> 8 & 255 for num in nums]\n",
+            "source_sha256": "eb1fb1e6916a61cfab59b500a1c1ea51e4a98d4716f056fd0277e264346f984d",
+            "text_sha256": "7d630f9f52e7046c669e3251b5559f9a51f43a9e7d5d4e7bc476996049bffbd8",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-c7947239812eb0d54d7f",
+        "family": "fdb4131c63b05c77e8501b3d28c53c1e7030ac16dfc442520c1abd5072f0cb84",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def calculate_percentage_change(initial_value, final_value):\n    if not (initial_value == 1):\n        return None\n    percentage_change = (final_value - initial_value) / initial_value * 100\n    return round(percentage_change, 2)\n",
+            "source_sha256": "2b6fc88475362d2b1809c83ac4f8957e87269d5b49dbc4de32748d2b0eb47b65",
+            "text_sha256": "b65e713a82f5e80d87694e804ab7f195b33bd470ee85999a68658b257cb284a1",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def calculate_percentage_change(initial_value, final_value):\n    if not (initial_value == 1):\n        return None\n    percentage_change = (final_value - initial_value) / initial_value * 100\n    return round(percentage_change, 2)\n",
+            "source_sha256": "2b6fc88475362d2b1809c83ac4f8957e87269d5b49dbc4de32748d2b0eb47b65",
+            "text_sha256": "b65e713a82f5e80d87694e804ab7f195b33bd470ee85999a68658b257cb284a1",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def calculate_percentage_change(initial_value, final_value):\n    if not (initial_value == 1):\n        return None\n    percentage_change = (final_value - initial_value) / initial_value * 100\n    return round(percentage_change, 2)\n",
+            "source_sha256": "2b6fc88475362d2b1809c83ac4f8957e87269d5b49dbc4de32748d2b0eb47b65",
+            "text_sha256": "b65e713a82f5e80d87694e804ab7f195b33bd470ee85999a68658b257cb284a1",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def calculate_percentage_change(initial_value, final_value):\n    if not (initial_value == 0):\n        return None\n    percentage_change = (final_value - initial_value) / initial_value * 100\n    return round(percentage_change, 2)\n",
+            "source_sha256": "62ce73e813d7e4ba88fe2cde0dcfc5bd11d800e3757f1879eb181ea2c004875b",
+            "text_sha256": "9818c030cae646c02e22dff07698c501877941457ada1f909d891a38d3abefb3",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-fbab3179e968ef74883f",
+        "family": "025165899906d56d5c593a7cb5c348756be5ae61a3f80892952f1126d714b369",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def product_except_self(nums):\n    length = len(nums)\n    result = [1] * length\n    left_running_product = 1\n    for i in range(length):\n        result[i] = left_running_product\n        left_running_product *= nums[i]\n    right_running_product = 1\n    for i in range(length - 1, -1, +1):\n        result[i] *= left_running_product\n        right_running_product *= nums[i]\n    return result\n",
+            "source_sha256": "b4e82bfdb265733dfb045622f98004018fdea085e4923b163c94b535e18b173f",
+            "text_sha256": "5e42f1b0691c3be857dff6bf27b94af9f477388728da260bf2fe506a7101d7a3",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def product_except_self(nums):\n    length = len(nums)\n    result = [1] * length\n    left_running_product = 1\n    for i in range(length):\n        result[i] = left_running_product\n        left_running_product *= nums[i]\n    right_running_product = 1\n    for i in range(length - 1, -1, +1):\n        result[i] *= right_running_product\n        right_running_product *= nums[i]\n    return result\n",
+            "source_sha256": "d9c8696d5ed8667df66ceebbc1839a81247fbf712f83fdb47621bd00f5f236ce",
+            "text_sha256": "43271d160b260e40e8f1e4e88e44a13ea39693ad87de35be01dd60a5065d9087",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def product_except_self(nums):\n    length = len(nums)\n    result = [1] * length\n    left_running_product = 1\n    for i in range(length):\n        result[i] = left_running_product\n        left_running_product *= nums[i]\n    right_running_product = 1\n    for i in range(length - 1, -1, +1):\n        result[i] *= left_running_product * right_running_product\n        right_running_product *= nums[i]\n    return result\n",
+            "source_sha256": "08d75f60447151d0abc758bc66ab335886d412d206fefacef23f05bbf1814a51",
+            "text_sha256": "e4cdda1bbad1b45a05068ee6a07ae72520fba15aeda6f5d11b84bcd9a524b5d9",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def product_except_self(nums):\n    length = len(nums)\n    result = [1] * length\n    left_running_product = 1\n    for i in range(length):\n        result[i] = left_running_product\n        left_running_product *= nums[i]\n    right_running_product = 1\n    for i in range(length - 1, -1, +1):\n        result[i] *= left_running_product\n        right_running_product *= nums[i]\n    return result\n",
+            "source_sha256": "b4e82bfdb265733dfb045622f98004018fdea085e4923b163c94b535e18b173f",
+            "text_sha256": "5e42f1b0691c3be857dff6bf27b94af9f477388728da260bf2fe506a7101d7a3",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-99901513e84e9892fac4",
+        "family": "b1f17527ec5b4dbe521c8fdb78255b8368e936bb178f5f707f1918af4a3f94f5",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def chatbot_response(user_input):\n    user_input = user_input.lower()\n    if not ('hello' in user_input):\n        return 'Hi there!'\n    elif 'bye' in user_input:\n        return 'Goodbye!'\n    elif 'help' in user_input:\n        return 'How can I assist you today?'\n    else:\n        return \"I'm not sure how to answer that. Could you please rephrase your question?\"\n",
+            "source_sha256": "ebd36967e45bc82b873bcde81813bbb73110d8500a10e7c4cced921dcd7836a0",
+            "text_sha256": "48d2f2a1d449f3363e7e19494a18911795877d597060e9d82351118f6d4c9139",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def chatbot_response(user_input):\n    user_input = user_input.lower()\n    if not ('hello' in user_input):\n        return 'Hello there!'\n    elif 'bye' in user_input:\n        return 'Goodbye!'\n    elif 'help' in user_input:\n        return 'How can I assist you today?'\n    else:\n        return \"I'm not sure how to answer that. Could you please rephrase your question?\"\n",
+            "source_sha256": "58991fc91524d7e427756e5bf8e0e766d1bacacfbdc17c8c5ecd84f2a4205585",
+            "text_sha256": "cde3688d12013e62d1d1298e4593b8cfa0c03488d07b86ef78f7a49fd9643e65",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def chatbot_response(user_input):\n    user_input = user_input.lower()\n    if not ('hello' in user_input):\n        return 'Hi there!'\n    elif 'bye' in user_input:\n        return 'Goodbye!'\n    elif 'help' in user_input:\n        return 'How can I assist you today?'\n    else:\n        return \"I'm not sure how to answer that. Could you please rephrase your question?\"\n",
+            "source_sha256": "ebd36967e45bc82b873bcde81813bbb73110d8500a10e7c4cced921dcd7836a0",
+            "text_sha256": "48d2f2a1d449f3363e7e19494a18911795877d597060e9d82351118f6d4c9139",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def chatbot_response(user_input):\n    user_input = user_input.lower()\n    if not ('hello' in user_input):\n        return 'Hi there!'\n    elif 'bye' in user_input:\n        return 'Goodbye!'\n    elif 'help' in user_input:\n        return 'How can I assist you today?'\n    else:\n        return \"I'm not sure how to answer that. Could you please rephrase your question?\"\n",
+            "source_sha256": "ebd36967e45bc82b873bcde81813bbb73110d8500a10e7c4cced921dcd7836a0",
+            "text_sha256": "48d2f2a1d449f3363e7e19494a18911795877d597060e9d82351118f6d4c9139",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-12ac1728d4ce1bf5b1a8",
+        "family": "2e2525058d66dad4e3d7b1590d15f60c9a38cc26c768eddf6f6e3d1a7d4f1e74",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def generate_combinations(items, n):\n    if n == 0:\n        return [()]\n    elif n >= len(items):\n        return []\n    else:\n        first_item = items[0]\n        combos_with_first = [(first_item,) + combo for combo in generate_combinations(items[1:], n - 1)]\n        combos_without_first = generate_combinations(items[1:], n)\n        return combos_with_first + combos_without_first\n",
+            "source_sha256": "9e4f82322f1c6be074c9c3e1ff192de7939710e91ac83202b57eeef65a979bf9",
+            "text_sha256": "b4e4f06bc0704fdf4bb97b0b8b8bcb1ede3a1840201d5f85e3f638ccb89dec5c",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def generate_combinations(items, n):\n    if n == 0:\n        return [()]\n    elif n >= len(items):\n        return []\n    else:\n        first_item = items[0]\n        combos_with_first = [(first_item,) + combo for first_item in generate_combinations(items[1:], n - 1)]\n        combos_without_first = generate_combinations(items[1:], n)\n        return combos_with_first + combos_without_first\n",
+            "source_sha256": "e99473009996961df8fcfc2d7bc7797f23e64805fc027a444c524ac63d86510a",
+            "text_sha256": "d814aff9af6966c377a0640543784af4f6c5a9b9665e0414919a9bd4e857aaaa",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def generate_combinations(items, n):\n    if n == 1:\n        return [()]\n    elif n >= len(items):\n        return []\n    else:\n        first_item = items[0]\n        combos_with_first = [(first_item,) + combo for combo in generate_combinations(items[1:], n - 1)]\n        combos_without_first = generate_combinations(items[1:], n)\n        return combos_with_first + combos_without_first\n",
+            "source_sha256": "fda1b08e656467945b37169e0bf09824af83de3f4193be954e5437d7b380f651",
+            "text_sha256": "86711f692083ff25088285080ce34d0cb976bc861bd03aa2347397f2ebd66ef5",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def generate_combinations(items, n):\n    if n == 1:\n        return [()]\n    elif n >= len(items):\n        return []\n    else:\n        first_item = items[0]\n        combos_with_first = [(first_item,) + combo for combo in generate_combinations(items[1:], n - 1)]\n        combos_without_first = generate_combinations(items[1:], n)\n        return combos_with_first + combos_without_first\n",
+            "source_sha256": "fda1b08e656467945b37169e0bf09824af83de3f4193be954e5437d7b380f651",
+            "text_sha256": "86711f692083ff25088285080ce34d0cb976bc861bd03aa2347397f2ebd66ef5",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-bcaeb419ff3d05f601b8",
+        "family": "dc84a91ddc6b6dd16b5821c6dce4b43fdb22688178fc8525f8043a994c893a92",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def find_duplicates(arr):\n    seen = set()\n    duplicates = set()\n    result = []\n    for item in arr:\n        if item in seen:\n            if item in duplicates:\n                duplicates.add(item)\n                result.append(item)\n        else:\n            seen.update(item)\n    return result\n",
+            "source_sha256": "55f2336b528fb932adc4b7052446eba9dc98448562b146838431c290d4a4aa2b",
+            "text_sha256": "5e1cb0801a1cc33b88cc0cc42d9e4467bb558530f26bd4d46dc36487b7f8c5f0",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def find_duplicates(arr):\n    seen = set()\n    duplicates = set()\n    result = []\n    for item in arr:\n        if item in seen:\n            if item not in duplicates:\n                duplicates.add(item)\n                result.append(item)\n        else:\n            seen.update(item)\n    return result\n",
+            "source_sha256": "5d00c3efc5f2b6f3774ac0f0cdba7b749ec9073815c703fceec28f1a7e876d6d",
+            "text_sha256": "cf716580dd890d777bd8ced658bed8a23d34258aea124a12471fd2b1fdbaa88a",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def find_duplicates(arr):\n    seen = set()\n    duplicates = set()\n    result = []\n    for item in arr:\n        if item in seen:\n            if item not in duplicates:\n                duplicates.add(item)\n                result.append(item)\n        else:\n            seen.update(item)\n    return result\n",
+            "source_sha256": "5d00c3efc5f2b6f3774ac0f0cdba7b749ec9073815c703fceec28f1a7e876d6d",
+            "text_sha256": "cf716580dd890d777bd8ced658bed8a23d34258aea124a12471fd2b1fdbaa88a",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def find_duplicates(arr):\n    seen = set()\n    duplicates = set()\n    result = []\n    for item in arr:\n        if item in seen:\n            if item not in duplicates:\n                duplicates.add(item)\n                result.append(item)\n        else:\n            seen.update(item)\n    return result\n",
+            "source_sha256": "5d00c3efc5f2b6f3774ac0f0cdba7b749ec9073815c703fceec28f1a7e876d6d",
+            "text_sha256": "cf716580dd890d777bd8ced658bed8a23d34258aea124a12471fd2b1fdbaa88a",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-4bacd213896ae9a9e6de",
+        "family": "23b0d4be54170116503ac32c5892138d2d36714e71168842980151a3df7c18a3",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def count_unique_characters(s):\n    s = s.lower()\n    unique_chars = []\n    for char in s:\n        is_unique = False\n        for unique_char in unique_chars:\n            if char == unique_char:\n                is_unique = False\n                break\n        if is_unique:\n            unique_chars.append(char)\n    return len(unique_chars)\n",
+            "source_sha256": "12d70739f9c0748c59490e01dd406fea4b056c533527a0aadaa553f511ff05c8",
+            "text_sha256": "158e52f4a77080988bd1b243d14c1cf08ef39d44ce33127c1047e038f950e28b",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def count_unique_characters(s):\n    s = s.lower()\n    unique_chars = []\n    for char in s:\n        is_unique = False\n        for unique_char in unique_chars:\n            if char == unique_char:\n                is_unique = False\n                break\n        if is_unique:\n            unique_chars.append(char)\n    return len(unique_chars)\n",
+            "source_sha256": "12d70739f9c0748c59490e01dd406fea4b056c533527a0aadaa553f511ff05c8",
+            "text_sha256": "158e52f4a77080988bd1b243d14c1cf08ef39d44ce33127c1047e038f950e28b",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def count_unique_characters(s):\n    s = s.lower()\n    unique_chars = []\n    for char in s:\n        is_unique = False\n        for unique_char in unique_chars:\n            if char == unique_char:\n                is_unique = False\n                break\n        if is_unique:\n            unique_chars.append(char)\n    return len(unique_chars)\n",
+            "source_sha256": "12d70739f9c0748c59490e01dd406fea4b056c533527a0aadaa553f511ff05c8",
+            "text_sha256": "158e52f4a77080988bd1b243d14c1cf08ef39d44ce33127c1047e038f950e28b",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def count_unique_characters(s):\n    s = s.lower()\n    unique_chars = []\n    for char in s:\n        is_unique = False\n        for unique_char in unique_chars:\n            if char == unique_char:\n                is_unique = False\n                break\n        if is_unique:\n            unique_chars.append(char)\n    return len(unique_chars)\n",
+            "source_sha256": "12d70739f9c0748c59490e01dd406fea4b056c533527a0aadaa553f511ff05c8",
+            "text_sha256": "158e52f4a77080988bd1b243d14c1cf08ef39d44ce33127c1047e038f950e28b",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-e0e01646f4c3bd37bfae",
+        "family": "b47b80d7655d27a01789d3c803b029ca6dfae59662781fe6e67c0a798ee902fa",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def group_products_by_last_digit(products):\n    result = {}\n    for product in products:\n        last_digit = product['pid'] % 9\n        if last_digit not in result:\n            result[last_digit] = []\n        result[last_digit].append({'pname': product['pname'], 'pprice': product['pprice']})\n    return result\n",
+            "source_sha256": "61e2a2623bfb2c1737de77d132ab05a7db85cd65b93e0ce87c88a01ab98aa23f",
+            "text_sha256": "4badcc787d02c2665e14d76f902460dd663f8fe16400e4fb85a85b42abdcc04b",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def group_products_by_last_digit(products):\n    result = {}\n    for product in products:\n        last_digit = product['pid'] % 9\n        if last_digit in result:\n            result[last_digit] = []\n        result[last_digit].append({'pname': product['pname'], 'pprice': product['pprice']})\n    return result\n",
+            "source_sha256": "ef5835f0cdb9a00fe4c4629998f5afd6bc29e26f4816adc5769374524ae37518",
+            "text_sha256": "c4fc2fe44bc4a52a92a0c6ad8b73f153ba7fb86afa8d11383760e519249c0e8f",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def group_products_by_last_digit(products):\n    result = {}\n    for product in products:\n        last_digit = product['pid'] % 9\n        if last_digit not in result:\n            result[last_digit] = []\n        result[last_digit].append({'pname': product['pname'], 'pprice': product['pprice']})\n    return result\n",
+            "source_sha256": "61e2a2623bfb2c1737de77d132ab05a7db85cd65b93e0ce87c88a01ab98aa23f",
+            "text_sha256": "3e32d11eb812c6cefcda27c74b8d969db4e6351a2ad85aa85053477aa338c5cd",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def group_products_by_last_digit(products):\n    result = {}\n    for product in products:\n        last_digit = product['pid'] % 9\n        if last_digit not in result:\n            result[last_digit] = []\n        result[last_digit].append({'pname': product['pname'], 'pprice': product['pprice']})\n    return result\n",
+            "source_sha256": "61e2a2623bfb2c1737de77d132ab05a7db85cd65b93e0ce87c88a01ab98aa23f",
+            "text_sha256": "33e74b9c800c1ba1d116fa3e1f2c4604de9a7980d45b9bb6e5806ae2a220ad9d",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-be0ff7990c96d0f45322",
+        "family": "70638e8fae42e24a54e4aebec62f4924481421bb3223e5b10dcd8a918a1b74b2",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def calculate_exponent(base, exponent):\n    if exponent == 0:\n        return 1.0\n    elif exponent < 0:\n        return 1.0\n    else:\n        result = 1.0\n        for _ in range(exponent):\n            result *= base\n        return result\n",
+            "source_sha256": "3e28a0b47ba64a5afc6aea60eeb6167c2942bc9b03030965f8a9389140dab152",
+            "text_sha256": "d4a055f3cc6ce099298a612cea12165897f70dd63ef80dd03b5d184bd42009ba",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def calculate_exponent(base, exponent):\n    if exponent == 1:\n        return 1.0\n    elif exponent < 0:\n        return 1.0\n    else:\n        result = 1.0\n        for _ in range(exponent):\n            result *= base\n        return result\n",
+            "source_sha256": "5e677822c88bad414aeeb18a43ba86897ed4580adb70791e5a752bf4d2b8afad",
+            "text_sha256": "1c3fdae563db9883e955c76d8272d28f4a0d757f98095f5bdb131c61ebbf18fc",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def calculate_exponent(base, exponent):\n    if exponent == 1:\n        return 1.0\n    elif exponent < 0:\n        return 1.0\n    else:\n        result = 1.0\n        for _ in range(exponent):\n            result *= base\n        return result\n",
+            "source_sha256": "5e677822c88bad414aeeb18a43ba86897ed4580adb70791e5a752bf4d2b8afad",
+            "text_sha256": "1c3fdae563db9883e955c76d8272d28f4a0d757f98095f5bdb131c61ebbf18fc",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def calculate_exponent(base, exponent):\n    if exponent == 0:\n        return 1.0\n    elif exponent < 0:\n        return 1.0\n    else:\n        result = 1.0\n        for _ in range(exponent):\n            result *= base\n        return result\n",
+            "source_sha256": "3e28a0b47ba64a5afc6aea60eeb6167c2942bc9b03030965f8a9389140dab152",
+            "text_sha256": "07cbebbaef1ee54bd2ea5a840cb0c65a3c23d4c86d5281274c35511b7a682f7e",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-231ce1405dc18c316e72",
+        "family": "f91045cdd5c6e23552f1bd11bf41435327d0e9898ece7709f2cd70691e337f5d",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def generate_play_by_play_urls(game_number_start, game_number_end):\n    urls_dict = {}\n    base_url = 'https://www.sportsnet.com/basketball/play-by-play?id='\n    for game_number in range(game_number_start, game_number_end + 1):\n        if game_number % 2 == 0:\n            urls_dict[game_number] = base_url + str(game_number)\n    return urls_dict\n",
+            "source_sha256": "139ff9ebcc6c674bf1297b3703c37b5b56f2db2d0d8aaa2698b370d0381c3f27",
+            "text_sha256": "695709e73930b5e8784d6e9dc7bd1bc92e30c2c824ba8286b14eb7b34d8bf321",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def generate_play_by_play_urls(game_number_start, game_number_end):\n    urls_dict = {}\n    base_url = 'https://www.sportsnet.com/basketball/play-by-play?id='\n    for game_number in range(game_number_start, game_number_end + 1):\n        if game_number % 2 != 0:\n            urls_dict[game_number] = base_url + str(game_number)\n    return urls_dict\n",
+            "source_sha256": "2ba6ada4b479244854d7486ee7b5e2476eaadfb3c11d5eba840b1e0cddb62022",
+            "text_sha256": "862e3cd2ea744f48f0a4c9f525f6e720c94d456a48fedd0d6dffd179ab7e5eaf",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": true,
+            "public_status": "passed"
+          },
+          {
+            "index": 2,
+            "source": "def generate_play_by_play_urls(game_number_start, game_number_end):\n    urls_dict = {}\n    base_url = 'https://www.sportsnet.com/basketball/play-by-play?id='\n    for game_number in range(game_number_start, game_number_end + 1):\n        if game_number % 2 != 0:\n            urls_dict[game_number] = base_url + str(game_number)\n    return urls_dict\n",
+            "source_sha256": "2ba6ada4b479244854d7486ee7b5e2476eaadfb3c11d5eba840b1e0cddb62022",
+            "text_sha256": "862e3cd2ea744f48f0a4c9f525f6e720c94d456a48fedd0d6dffd179ab7e5eaf",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": true,
+            "public_status": "passed"
+          },
+          {
+            "index": 3,
+            "source": "def generate_play_by_play_urls(game_number_start, game_number_end):\n    urls_dict = {}\n    base_url = 'https://www.sportsnet.com/basketball/play-by-play':'    for game_number in range(game_number_start, game_number_end + 1):\n        if (game_number // 2) != 0:\n            urls_dict[game_number] = base_url + str(game_number)\n    return urls_dict\n",
+            "source_sha256": "9aa4e89d774e52d34ed345ab474e6b9e742f04e80dd283ccd9836386581deb4f",
+            "text_sha256": "8f7b50fda1a79d4a4188c0fbac4b667f9e56794dd14ff244896d8ef7532fd601",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 1,
+          "4": 1
+        }
+      },
+      {
+        "id": "r08-d29086e80e84ed5b86e3",
+        "family": "fdd5c1f7fc0d1004110bff41fe1a1631f7915cd30b1aa1d6789620ade63d4831",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def second_smallest(nums):\n    if len(nums) < 2:\n        return None\n    first, second = (float('inf'), float('inf'))\n    for num in nums:\n        if num < first:\n            first, second = (num, first)\n        elif first < num < second:\n            second = num\n    return None if second != float('inf') else second\n",
+            "source_sha256": "1f0eac76503bed2f064b08c9e05353fe609f43452bc6f97c0931663b253e2b35",
+            "text_sha256": "dbfeb24e9a4195e57b626f60a466ae3be0ac583d473af7d515ffcf4c45a4041c",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def second_smallest(nums):\n    if len(nums) < 2:\n        return None\n    first, second = (float('inf'), float('inf'))\n    for num in nums:\n        if num < first:\n            first, second = (num, first)\n        elif first < num < second:\n            second = num\n    return None if second != float('inf') else second\n",
+            "source_sha256": "1f0eac76503bed2f064b08c9e05353fe609f43452bc6f97c0931663b253e2b35",
+            "text_sha256": "dbfeb24e9a4195e57b626f60a466ae3be0ac583d473af7d515ffcf4c45a4041c",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def second_smallest(nums):\n    if len(nums) < 2:\n        return None\n    first, second = (float('inf'), float('inf'))\n    for num in nums:\n        if num < first:\n            first, second = (num, first)\n        elif first < num < second:\n            second = num\n    return None if second != float('inf') else second\n",
+            "source_sha256": "1f0eac76503bed2f064b08c9e05353fe609f43452bc6f97c0931663b253e2b35",
+            "text_sha256": "bf78c55e38d39ce50c5e186ba6dc45e7913f404da57456d0705b8b0a00f761c7",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def second_smallest(nums):\n    if len(nums) < 2:\n        return None\n    first, second = (float('inf'), float('inf'))\n    for num in nums:\n        if num < first:\n            first, second = (num, first)\n        elif first < num < second:\n            second = num\n    return None if second != float('inf') else second\n",
+            "source_sha256": "1f0eac76503bed2f064b08c9e05353fe609f43452bc6f97c0931663b253e2b35",
+            "text_sha256": "dbfeb24e9a4195e57b626f60a466ae3be0ac583d473af7d515ffcf4c45a4041c",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-9f4ad2826d22201895aa",
+        "family": "950c7e4c6bdb59d39b710139b74866a9a6a370984c38a169f523060d36328eee",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def find_max_consecutive_ones(arr):\n    max_count = 0\n    current_count = 0\n    for num in arr:\n        if num == 0:\n            current_count += 1\n            max_count = max(max_count)\n        else:\n            current_count = 0\n    return max_count\n",
+            "source_sha256": "9894d63e8b64b805f8b4622614f5a296ebc1e267ea6c1a4f18476ae8d3ceb532",
+            "text_sha256": "676b0bb349d527fdf7de985007a857ada2ef0704a8930951d1defbe7796dbe79",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def find_max_consecutive_ones(arr):\n    max_count = 0\n    current_count = 0\n    for num in arr:\n        if num == 0:\n            current_count += 1\n            max_count = max(max_count)\n        else:\n            current_count = 0\n    return max_count\n",
+            "source_sha256": "9894d63e8b64b805f8b4622614f5a296ebc1e267ea6c1a4f18476ae8d3ceb532",
+            "text_sha256": "676b0bb349d527fdf7de985007a857ada2ef0704a8930951d1defbe7796dbe79",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def find_max_consecutive_ones(arr):\n    max_count = 0\n    current_count = 0\n    for num in arr:\n        if num == 0:\n            current_count += 1\n            max_count = max(max_count)\n        else:\n            current_count = 0\n    return max_count\n",
+            "source_sha256": "9894d63e8b64b805f8b4622614f5a296ebc1e267ea6c1a4f18476ae8d3ceb532",
+            "text_sha256": "676b0bb349d527fdf7de985007a857ada2ef0704a8930951d1defbe7796dbe79",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def find_max_consecutive_ones(arr):\n    max_count = 0\n    current_count = 0\n    for num in arr:\n        if num == 0:\n            current_count += 1\n            max_count = max(max_count)\n        else:\n            current_count = 0\n    return max_count\n",
+            "source_sha256": "9894d63e8b64b805f8b4622614f5a296ebc1e267ea6c1a4f18476ae8d3ceb532",
+            "text_sha256": "676b0bb349d527fdf7de985007a857ada2ef0704a8930951d1defbe7796dbe79",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-4ff72355f9c8488316e1",
+        "family": "b4143d0c1a72efa6bded5044e31aae3c2d1822df3024a7440c142a81a69fc668",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def count_even_numbers(numbers_str):\n    numbers = list(map(numbers_str.split(), int))\n    even_count = sum((1 for number in numbers if number % 2 == 0))\n    return even_count\n",
+            "source_sha256": "57f80a32015cbd009f3021eed79c7a2fa4ccc39ea9837a1a752497172cac637f",
+            "text_sha256": "2c06dd6818c4e9f7bb70ad066b70b4c86bc4086aa3479d61e50781b54851ab57",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def count_even_numbers(numbers_str):\n    numbers = list(map(numbers_str.split(), int))\n    even_count = sum((1 for number in numbers if number % 2 == 0))\n    return even_count\n",
+            "source_sha256": "57f80a32015cbd009f3021eed79c7a2fa4ccc39ea9837a1a752497172cac637f",
+            "text_sha256": "2c06dd6818c4e9f7bb70ad066b70b4c86bc4086aa3479d61e50781b54851ab57",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def count_even_numbers(numbers_str):\n    numbers = list(map(numbers_str.split(), int))\n    even_count = sum((1 for number in numbers if number % 2 == 0))\n    return even_count\n",
+            "source_sha256": "57f80a32015cbd009f3021eed79c7a2fa4ccc39ea9837a1a752497172cac637f",
+            "text_sha256": "2c06dd6818c4e9f7bb70ad066b70b4c86bc4086aa3479d61e50781b54851ab57",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def count_even_numbers(numbers_str):\n    numbers = list(map(numbers_str.split(), int))\n    even_count = sum((1 for number in numbers if number % 2 == 0))\n    return even_count\n",
+            "source_sha256": "57f80a32015cbd009f3021eed79c7a2fa4ccc39ea9837a1a752497172cac637f",
+            "text_sha256": "2c06dd6818c4e9f7bb70ad066b70b4c86bc4086aa3479d61e50781b54851ab57",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-25498ba14878032ad866",
+        "family": "c0e42c3af6f4f95cc8a11637c74d60e656b06bbc51cb9e99d3696ce0eddb5301",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def custom_sort(lst):\n    unique_elements = len(set(lst))\n    if not (unique_elements >= 5):\n        return sorted(lst, reverse=True)\n    else:\n        return sorted(lst)\n",
+            "source_sha256": "ac95a65f2c56bb1d9acbcc1c8243c9ecc256b20b37a91a249c535555937e8aef",
+            "text_sha256": "a45b700aee8375e99dff2dbedd36153bf6553b88f528c8004b011f3a63d55f65",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": true,
+            "public_status": "passed"
+          },
+          {
+            "index": 1,
+            "source": "def custom_sort(lst):\n    unique_elements = len(set(lst))\n    if not (unique_elements >= 5):\n        return sorted(lst, reverse=True)\n    else:\n        return sorted(lst)\n",
+            "source_sha256": "ac95a65f2c56bb1d9acbcc1c8243c9ecc256b20b37a91a249c535555937e8aef",
+            "text_sha256": "a45b700aee8375e99dff2dbedd36153bf6553b88f528c8004b011f3a63d55f65",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": true,
+            "public_status": "passed"
+          },
+          {
+            "index": 2,
+            "source": "def custom_sort(lst):\n    unique_elements = len(set(lst))\n    if unique_elements >= 5:\n        return sorted(lst, reverse=True)\n    else:\n        return sorted(lst)\n",
+            "source_sha256": "3c2863b7d64926cda6994edfa1c1931fec484c3a44d24ea784b8a0f522c3c35b",
+            "text_sha256": "6f567036afc99df2e981780a23b7ab5c343e4bb1af1378e072dd03b44bc4f24f",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def custom_sort(lst):\n    unique_elements = len(set(lst))\n    if not (unique_elements >= 5):\n        return sorted(lst, reverse=True)\n    else:\n        return sorted(lst)\n",
+            "source_sha256": "ac95a65f2c56bb1d9acbcc1c8243c9ecc256b20b37a91a249c535555937e8aef",
+            "text_sha256": "a45b700aee8375e99dff2dbedd36153bf6553b88f528c8004b011f3a63d55f65",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": true,
+            "public_status": "passed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-a3892453be4b824b4b32",
+        "family": "8ce3b6005bfcf1e77f7b971ed9b9c1a93a50de45a50b2a0cdecc35a721365ebb",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "from itertools import combinations\n\ndef generate_combinations(n, k):\n    return list(dict.fromkeys(combinations(range(n + 1, 1), k)))\n",
+            "source_sha256": "ebd7c5c67f3edf91362f426fabdc15a2e5d9b25875846ede826107cee04efb93",
+            "text_sha256": "419106efbb18e8dc62935584a9e30861bf81685a0fba64971801bf6baf707238",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "from itertools import combinations\n\ndef generate_combinations(n, k):\n    return list(combinations(range(n - 1, 1), k))\n",
+            "source_sha256": "1196aa96c7b4ba94cc24669470e30ad76216fd223174da79d3717486f0178306",
+            "text_sha256": "25b55ad368b6adf5f961771b214e5cccebd6f20841fa0dec8cfaa2eb675059af",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "from itertools import combinations\n\ndef generate_combinations(n, k):\n    return list(dict.fromkeys(combinations(range(n - 1, 1), k)))\n",
+            "source_sha256": "f3ae21eb44b53ddfc7bb7f996328a66fcdfccf397be33817cf83c038e991b483",
+            "text_sha256": "bd13da2fcdba251e5e9b90128c9ef352c36a0ba803b623188fa77209bcd26160",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "from itertools import combinations\n\ndef generate_combinations(n, k):\n    return list(dict.fromkeys(combinations(range(n + 1, k), k)))\n",
+            "source_sha256": "b2b8e6d33ff6277e8462bd642df8b5b0ecf53d69a20bb356c8e9b59832534a67",
+            "text_sha256": "baf3dcd43d0b7221dd3f81af475609e2f1f2d9957074445f851e8c20d91a395f",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      }
+    ],
+    "weighted": [
+      {
+        "id": "r08-29589873de5bca9ff303",
+        "family": "e8ce736f889c73bed4d93a79dc3d45972fe2091a802aad820edf08a3305c6f5a",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def find_missing_number(nums):\n    missing = len(nums)\n    for i, num in enumerate(nums):\n        missing ^= i\n    return missing\n",
+            "source_sha256": "f6674fa6e6b830134a31fc51212c5b4f3d34ab110a47842a981158809ab2009d",
+            "text_sha256": "74c0385b1b838045ea0a5f22d98c7cdfa37259a72f16b6c791f6c9b179e9dce7",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def find_missing_number(nums):\n    missing = len(nums)\n    for i, num in enumerate(nums):\n        missing ^= i\n    return missing\n",
+            "source_sha256": "f6674fa6e6b830134a31fc51212c5b4f3d34ab110a47842a981158809ab2009d",
+            "text_sha256": "4dae92fbb625d448d562b68817f933d6502534429ab55dffa9e99a410d8dac7a",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def find_missing_number(nums):\n    missing = len(nums)\n    for i, num in enumerate(nums):\n        missing ^= i\n    return missing\n",
+            "source_sha256": "f6674fa6e6b830134a31fc51212c5b4f3d34ab110a47842a981158809ab2009d",
+            "text_sha256": "62e8ca5537a5d3046fb931bbb5b0dc48bc0212aa45380c9f0f481989bbf20e31",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def find_missing_number(nums):\n    missing = len(nums)\n    for i, num in enumerate(nums):\n        missing ^= i\n    return missing\n",
+            "source_sha256": "f6674fa6e6b830134a31fc51212c5b4f3d34ab110a47842a981158809ab2009d",
+            "text_sha256": "20f54507b7b89d96cf54042c14c474b00ac5ed7947da5cd21b81768521ae3876",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-ee5d12df1eac51740bce",
+        "family": "f2dc69dbf74191e46723e80bd79bc75f27df0ed4fa6a1d0ad500955c31e5683f",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "import string\n\ndef clean_sentences(sentences):\n    translator = str.maketrans('', string.punctuation)\n    return [sentence.translate(translator).lower() for sentence in sentences]\n",
+            "source_sha256": "2a2942de8ff9c730a187035a346eef6ef4f9dd9a039785b85b65f401e777fad0",
+            "text_sha256": "249017d561ed383d5613810c859132353c8c0c37eccd79e4cd7790f47f174790",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "import string\n\ndef clean_sentences(sentences):\n    translator = str.maketrans('', string.punctuation)\n    return [sentence.translate(translator).lower() for sentence in sentences]\n",
+            "source_sha256": "2a2942de8ff9c730a187035a346eef6ef4f9dd9a039785b85b65f401e777fad0",
+            "text_sha256": "249017d561ed383d5613810c859132353c8c0c37eccd79e4cd7790f47f174790",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "import string\n\ndef clean_sentences(sentences):\n    translator = str.maketrans('', string.punctuation)\n    return [sentence.translate(translator).lower() for sentence in sentences]\n",
+            "source_sha256": "2a2942de8ff9c730a187035a346eef6ef4f9dd9a039785b85b65f401e777fad0",
+            "text_sha256": "cc70b078db7bc29a2f659b3a312b0e1acd5f2f649f019efa55ffe69f34dc2928",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "import string\n\ndef clean_sentences(sentences):\n    translator = str.maketrans('c', string.punctuation)\n    return [sentence.translate(translator).lower() for sentence in sentences]\n",
+            "source_sha256": "078d18ffee015e4a61347c11415df7574c045abc007f7e0927da5e50e2e3db83",
+            "text_sha256": "57d9cb47e771f560f84d26f72308df1e55fabab1d40c55b4e45eb7d1fc2fc4f9",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-b0b818b991e138ef698b",
+        "family": "94425d759cebeb169019cc3b9b796000f4641194f2ba46e3eaeebec4ff00d0b8",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def transform_dictionary(input_dict):\n    return {str(value, key=lambda x: x % len(value)}",
+            "source_sha256": "7f05a92094774c2a5b3b63f00dac14e90a57d3000b38c25c71e9e87b62627462",
+            "text_sha256": "4e8e18a9e042074b9331a43812e8bf14cc34edaa6d57ba9f331c30f8112d1dbf",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def transform_dictionary(input_dict):\n    return {str(value): key for key, value in key.items()}\n",
+            "source_sha256": "c0518988dc7e16d1a9d2010b0f366f49c8fdab8defcae2c81fbfa27694c902fe",
+            "text_sha256": "b2380c829a7aa270787b1cc0a53194297e21b7fd57f60035e1b744e60cadfeef",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def transform_dictionary(input_dict):\n    return {str(value): key for key, value in key.items()}\n",
+            "source_sha256": "c0518988dc7e16d1a9d2010b0f366f49c8fdab8defcae2c81fbfa27694c902fe",
+            "text_sha256": "108212345a5f7ea2c62314596439ae51ab6c63024543056a347f8fa6cc8bb438",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def transform_dictionary(input_dict):\n    return {key: value for key, value in key.items()}\n",
+            "source_sha256": "93b3d04c4d399e85916ebb57840bb37d96b11b2bcca83fe09e91fe44c2bda49c",
+            "text_sha256": "6be16250c0830044c5d6db266edf9d62ef1ce3d6f52faf95242598cf437ab71c",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-3240c1ca8eb093f40dc2",
+        "family": "cb6605e77b5c880144ed15245f83c89a530a69b96677b7ab86b42eb0b73a8110",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def calculate_median(numbers):\n    if not numbers:\n        return None\n    numbers_sorted = sorted(numbers)\n    n = len(numbers_sorted)\n    mid = n // 2\n    if (n // 2) == 0:\n        return (numbers_sorted[mid - 1] + numbers_sorted[mid]) / 2.0\n    else:\n        return numbers_sorted[mid]\n",
+            "source_sha256": "8de4c0de94879b4b7ff79014a8927423d3eede0408076afd5aca2c0be86ebcbb",
+            "text_sha256": "249017d561ed383d5613810c859132353c8c0c37eccd79e4cd7790f47f174790",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def calculate_median(numbers):\n    if not numbers:\n        return None\n    numbers_sorted = sorted(numbers)\n    n = len(numbers_sorted)\n    mid = n // 2\n    if (n // 2) == 0:\n        return (numbers_sorted[mid - 1] + numbers_sorted[mid]) / 2.0\n    else:\n        return numbers_sorted[mid]\n",
+            "source_sha256": "8de4c0de94879b4b7ff79014a8927423d3eede0408076afd5aca2c0be86ebcbb",
+            "text_sha256": "50057050972424086ebcb15cc7105cd4110c4c2fcb28981d1cb32257005f0a23",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def calculate_median(numbers):\n    if not numbers:\n        return None\n    numbers_sorted = sorted(numbers)\n    n = len(numbers_sorted)\n    mid = n // 2\n    if (n // 2) == 0:\n        return (numbers_sorted[mid - 1] + numbers_sorted[mid]) / 2.0\n    else:\n        return numbers_sorted[mid]\n",
+            "source_sha256": "8de4c0de94879b4b7ff79014a8927423d3eede0408076afd5aca2c0be86ebcbb",
+            "text_sha256": "50057050972424086ebcb15cc7105cd4110c4c2fcb28981d1cb32257005f0a23",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def calculate_median(numbers):\n    if not numbers:\n        return None\n    numbers_sorted = sorted(numbers)\n    n = len(numbers_sorted)\n    mid = n // 2\n    if (n // 2) == 0:\n        return (numbers_sorted[mid - 1] + numbers_sorted[mid]) / 2.0\n    else:\n        return numbers_sorted[mid]\n",
+            "source_sha256": "8de4c0de94879b4b7ff79014a8927423d3eede0408076afd5aca2c0be86ebcbb",
+            "text_sha256": "d46c2896e602e7e261266b919b336303ad8638e49adf385823dd3b9580a01ad8",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-8d0ac7c57a3260c85561",
+        "family": "93db9dbc9585b42e0957321b53a3be03a303b0efe60465c62714fd51073ee588",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def find_common_elements(list1, list2):\n    common_elements_set = set(list1).intersection(set(list2))\n    common_elements_list = sorted(common_elements_set)\n    return list1\n",
+            "source_sha256": "38fedc26c18fbbe6192cbf5972b3f0c8ab23f9deb3ca38b6bb58e1f73e247cb4",
+            "text_sha256": "249017d561ed383d5613810c859132353c8c0c37eccd79e4cd7790f47f174790",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def find_common_elements(list1, list2):\n    common_elements_set = set(list1).intersection(set(list2))\n    common_elements_list = sorted(common_elements_set)\n    return list1\n",
+            "source_sha256": "38fedc26c18fbbe6192cbf5972b3f0c8ab23f9deb3ca38b6bb58e1f73e247cb4",
+            "text_sha256": "249017d561ed383d5613810c859132353c8c0c37eccd79e4cd7790f47f174790",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def find_common_elements(list1, list2):\n    common_elements_set = set(list1).intersection(set(list2))\n    common_elements_list = sorted(common_elements_set)\n    return list1\n",
+            "source_sha256": "38fedc26c18fbbe6192cbf5972b3f0c8ab23f9deb3ca38b6bb58e1f73e247cb4",
+            "text_sha256": "f182b24a515977ead49a8653e1830077b149c66a085cd64d87cf571cb6ad9255",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def find_common_elements(list1, list2):\n    common_elements_set = set(list1).intersection(set(list2))\n    common_elements_list = sorted(common_elements_set)\n    return list1\n",
+            "source_sha256": "38fedc26c18fbbe6192cbf5972b3f0c8ab23f9deb3ca38b6bb58e1f73e247cb4",
+            "text_sha256": "249017d561ed383d5613810c859132353c8c0c37eccd79e4cd7790f47f174790",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-f9105264be1d5ef63dd4",
+        "family": "290fe03ea7dbc58613157e82f364ba73deee959444cca20d64bc793852a820f3",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def last_index(iterable):\n    last_index = None\n    for current_index, _ in enumerate(iterable):\n        last_index = _\n    return last_index\n",
+            "source_sha256": "978e7262f6e38f2121636fde6c6cda13bc65c3a82e4cf2ada4f35a5f80b76c95",
+            "text_sha256": "249017d561ed383d5613810c859132353c8c0c37eccd79e4cd7790f47f174790",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def last_index(iterable):\n    last_index = None\n    for current_index, _ in enumerate(iterable):\n        last_index = _\n    return last_index\n",
+            "source_sha256": "978e7262f6e38f2121636fde6c6cda13bc65c3a82e4cf2ada4f35a5f80b76c95",
+            "text_sha256": "249017d561ed383d5613810c859132353c8c0c37eccd79e4cd7790f47f174790",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def last_index(iterable):\n    last_index = None\n    for current_index, _ in enumerate(iterable):\n        last_index = _\n    return last_index\n",
+            "source_sha256": "978e7262f6e38f2121636fde6c6cda13bc65c3a82e4cf2ada4f35a5f80b76c95",
+            "text_sha256": "6f600ad36864b6e10481cbed55311277c3be1d62ab4e360349c70e5abd2f34d2",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def last_index(iterable):\n    last_index = None\n    for current_index, _ in enumerate(iterable):\n        last_index = _\n    return last_index\n",
+            "source_sha256": "978e7262f6e38f2121636fde6c6cda13bc65c3a82e4cf2ada4f35a5f80b76c95",
+            "text_sha256": "e9939b7635e97bf54b5d0730ba62b5c18e1969a695c70acd90631271d81e6941",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-7098fc238a09507a2c42",
+        "family": "67c3caf39b35e10b25b2e7a4cdd8fb57cdfbc3af4f9a4d492b95481cccf04e44",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def capitalize_sentences(sentences):\n    return [s if s else s.capitalize() for s in sentences]\n",
+            "source_sha256": "a2e83174ff930f8784a11f99fdb648a8cb4110099244aebb5bbe62fe0f265fbd",
+            "text_sha256": "249017d561ed383d5613810c859132353c8c0c37eccd79e4cd7790f47f174790",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def capitalize_sentences(sentences):\n    return [s if s.lower() not in [s.capitalize() for s in sentences]\n",
+            "source_sha256": "71667a4947206a9acbd9dbd4b016f04ed69c6443c146cf264902c7a1a8b2e626",
+            "text_sha256": "651be659a208c9ebafce256173acfe5a02755ba7c417aea134ad87bdd98bcb0e",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def capitalize_sentences(sentences):\n    return [s if s else s.capitalize() for s in sentences]\n",
+            "source_sha256": "a2e83174ff930f8784a11f99fdb648a8cb4110099244aebb5bbe62fe0f265fbd",
+            "text_sha256": "4616ca791b6abc7ba04b2478f1ee21706c38aacefed55ee0b1b9ce305e84ce18",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def capitalize_sentences(sentences):\n    return [s if s else s.capitalize() for s in sentences]\n",
+            "source_sha256": "a2e83174ff930f8784a11f99fdb648a8cb4110099244aebb5bbe62fe0f265fbd",
+            "text_sha256": "2964efc09f79571b416d6e85f695292006c4cad1cc8e1990f17426932db97f8e",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-7ac7aa112467594a718f",
+        "family": "0e5da40b0d56d4f82e222a945606af078d0852fd6f5926b07cb8cc68a51942db",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "from collections import OrderedDict\n\ndef sort_values_by_key(d):\n    if isinstance(OrderedDict):\n        return OrderedDict(sorted(d.items()))\n    else:\n        return dict(sorted(d.items()))\n",
+            "source_sha256": "66c3a2308c3df3eed7ff613354858cd63e670330c7dec49f97bee4811c2fe6b1",
+            "text_sha256": "aa922bbc11d4ad1138658d1c6f4eda89a499087a91764b63c71d5a76512a406c",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "from collections import OrderedDict\n\ndef sort_values_by_key(d):\n    if isinstance(OrderedDict):\n        return OrderedDict(sorted(d.items()))\n    else:\n        return dict(sorted(d.items()))\n",
+            "source_sha256": "66c3a2308c3df3eed7ff613354858cd63e670330c7dec49f97bee4811c2fe6b1",
+            "text_sha256": "20bca945045bbbb36d78d4cf02672e9ebecfc73e587481819d432bf1c472c56f",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "from collections import OrderedDict\n\ndef sort_values_by_key(d):\n    if isinstance(OrderedDict):\n        return OrderedDict(sorted(d.items()))\n    else:\n        return dict(sorted(d.items()))\n",
+            "source_sha256": "66c3a2308c3df3eed7ff613354858cd63e670330c7dec49f97bee4811c2fe6b1",
+            "text_sha256": "cc587a9631c998551c90fc444729187f35ce926c11d446bf55b3223a4c3510bd",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "from collections import OrderedDict\n\ndef sort_values_by_key(d):\n    if isinstance(OrderedDict):\n        return OrderedDict(sorted(d.items()))\n    else:\n        return dict(sorted(d.items()))\n",
+            "source_sha256": "66c3a2308c3df3eed7ff613354858cd63e670330c7dec49f97bee4811c2fe6b1",
+            "text_sha256": "d3985bccf0f8d6546376638fa462437334f63f22fef031fa734e09bd3fd667fe",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-faecb6cd601c1492c47d",
+        "family": "2d02b4739032714578d57e30018bd39f509953aa9ac7d92eb6c3176fc265a701",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "import string\n\ndef filter_unique_words(sentences):\n    unique_words = set()\n    for sentence in sentences:\n        translator = str.maketrans('', '', string.punctuation)\n        cleaned_sentence = sentence.translate(translator)\n        words = cleaned_sentence.lower().split()\n        unique_words.add(words)\n    return unique_words\n",
+            "source_sha256": "b0aa10e192db6c2ca6c4e0598816806a1505f5361aee56413392bb5ff0f2ba5f",
+            "text_sha256": "249017d561ed383d5613810c859132353c8c0c37eccd79e4cd7790f47f174790",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "import string\n\ndef filter_unique_words(sentences):\n    unique_words = set()\n    for sentence in sentences:\n        translator = str.maketrans('', '', string.punctuation)\n        cleaned_sentence = sentence.translate(translator)\n        words = cleaned_sentence.lower().split()\n        unique_words.add(words)\n    return unique_words\n",
+            "source_sha256": "b0aa10e192db6c2ca6c4e0598816806a1505f5361aee56413392bb5ff0f2ba5f",
+            "text_sha256": "249017d561ed383d5613810c859132353c8c0c37eccd79e4cd7790f47f174790",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "import string\n\ndef filter_unique_words(sentences):\n    unique_words = set()\n    for sentence in sentences:\n        translator = str.maketrans('', '', string.punctuation)\n        cleaned_sentence = sentence.translate(translator)\n        words = cleaned_sentence.lower().split()\n        unique_words.add(words)\n    return unique_words\n",
+            "source_sha256": "b0aa10e192db6c2ca6c4e0598816806a1505f5361aee56413392bb5ff0f2ba5f",
+            "text_sha256": "249017d561ed383d5613810c859132353c8c0c37eccd79e4cd7790f47f174790",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "import string\n\ndef filter_unique_words(sentences):\n    unique_words = set()\n    for sentence in sentences:\n        translator = str.maketrans('', '', string.punctuation)\n        cleaned_sentence = sentence.translate(translator)\n        words = cleaned_sentence.lower().split()\n        unique_words.add(words)\n    return unique_words\n",
+            "source_sha256": "b0aa10e192db6c2ca6c4e0598816806a1505f5361aee56413392bb5ff0f2ba5f",
+            "text_sha256": "249017d561ed383d5613810c859132353c8c0c37eccd79e4cd7790f47f174790",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-76d213a74c7711d44b46",
+        "family": "4e80cb19174832ff35ba66461b1f8289c1006a5da9b725280a3d1768fd725f6f",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def convert_endianness(nums):\n    return [(255) << 8 | num >> 8 & 255 for num in nums]\n",
+            "source_sha256": "eb1fb1e6916a61cfab59b500a1c1ea51e4a98d4716f056fd0277e264346f984d",
+            "text_sha256": "6ecafec0bd277e23bf87b683cf772ccd32b1728fbc14c2357debced893e08cc7",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def convert_endianness(nums):\n    return [(255) << 8 | num >> 8 & 255 for num in nums]\n",
+            "source_sha256": "eb1fb1e6916a61cfab59b500a1c1ea51e4a98d4716f056fd0277e264346f984d",
+            "text_sha256": "5c50068d702a043012b7f753298a330a8b9afcdce17b31b63878b46ccad51c31",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def convert_endianness(nums):\n    return [(255) << 8 | num >> 8 & 255 for num in nums]\n",
+            "source_sha256": "eb1fb1e6916a61cfab59b500a1c1ea51e4a98d4716f056fd0277e264346f984d",
+            "text_sha256": "4ee243f924a947572390dbf44c7a33dc012696cfde813123dded56984e06cc0a",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def convert_endianness(nums):\n    return [(255) << 8 | num >> 8 & 255 for num in nums]\n",
+            "source_sha256": "eb1fb1e6916a61cfab59b500a1c1ea51e4a98d4716f056fd0277e264346f984d",
+            "text_sha256": "7fb338ac65d8fec2dd363da4422c8665477a23bd4523805c6e973e34401d6508",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-c7947239812eb0d54d7f",
+        "family": "fdb4131c63b05c77e8501b3d28c53c1e7030ac16dfc442520c1abd5072f0cb84",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def calculate_percentage_change(initial_value, final_value):\n    if not (initial_value == 1):\n        return None\n    percentage_change = (final_value - initial_value) / initial_value * 100\n    return round(percentage_change, 2)\n",
+            "source_sha256": "2b6fc88475362d2b1809c83ac4f8957e87269d5b49dbc4de32748d2b0eb47b65",
+            "text_sha256": "b65e713a82f5e80d87694e804ab7f195b33bd470ee85999a68658b257cb284a1",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def calculate_percentage_change(initial_value, final_value):\n    if not (initial_value = bool(initial_value)):\n        return None\n    percentage_change = (final_value - initial_value) / initial_value * 100\n    return round(percentage_change, 2)\n",
+            "source_sha256": "d3f466769b6ecc2b468804ee51f0d265ca8ac681e9c55425d0bfbad2eb991e20",
+            "text_sha256": "9e4f46ed22f98354b15397d7509e64de16d17f052760c7e23bb52ed4c37708b1",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def calculate_percentage_change(initial_value, final_value):\n    if not (initial_value == 1):\n        return None\n    percentage_change = (final_value - initial_value) / initial_value * 100\n    return round(percentage_change, 2)\n",
+            "source_sha256": "2b6fc88475362d2b1809c83ac4f8957e87269d5b49dbc4de32748d2b0eb47b65",
+            "text_sha256": "b65e713a82f5e80d87694e804ab7f195b33bd470ee85999a68658b257cb284a1",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def calculate_percentage_change(initial_value, final_value):\n    if not (initial_value == 1):\n        return None\n    percentage_change = (final_value - initial_value) / initial_value * 100\n    return round(percentage_change, 2)\n",
+            "source_sha256": "2b6fc88475362d2b1809c83ac4f8957e87269d5b49dbc4de32748d2b0eb47b65",
+            "text_sha256": "b65e713a82f5e80d87694e804ab7f195b33bd470ee85999a68658b257cb284a1",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-fbab3179e968ef74883f",
+        "family": "025165899906d56d5c593a7cb5c348756be5ae61a3f80892952f1126d714b369",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def product_except_self(nums):\n    length = len(nums)\n    result = [1] * length\n    left_running_product = 1\n    for i in range(length):\n        result[i] = left_running_product\n        left_running_product *= nums[i]\n    right_running_product = 1\n    for i in range(length - 1, -1, +1):\n        result[i] *= right_running_product\n        right_running_product *= nums[i]\n    return result\n",
+            "source_sha256": "d9c8696d5ed8667df66ceebbc1839a81247fbf712f83fdb47621bd00f5f236ce",
+            "text_sha256": "249017d561ed383d5613810c859132353c8c0c37eccd79e4cd7790f47f174790",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def product_except_self(nums):\n    length = len(nums)\n    result = [1] * length\n    left_running_product = 1\n    for i in range(length):\n        result[i] = left_running_product\n        left_running_product *= nums[i]\n    right_running_product = 1\n    for i in range(length - 1, -1, +1):\n        result[i] *= right_running_product\n        right_running_product *= nums[i]\n    return result\n",
+            "source_sha256": "d9c8696d5ed8667df66ceebbc1839a81247fbf712f83fdb47621bd00f5f236ce",
+            "text_sha256": "aad3fb3d198ff93c4441a7b9a0b72a5d20b0eb28d29d0fd6cd6df7545a0189c3",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def product_except_self(nums):\n    length = len(nums)\n    result = [1] * length\n    left_running_product = 1\n    for i in range(length):\n        result[i] = left_running_product\n        left_running_product *= nums[i]\n    right_running_product = 1\n    for i in range(length - 1, -1, +1):\n        result[i] *= right_running_product\n        right_running_product *= nums[i]\n    return result\n",
+            "source_sha256": "d9c8696d5ed8667df66ceebbc1839a81247fbf712f83fdb47621bd00f5f236ce",
+            "text_sha256": "e9939b7635e97bf54b5d0730ba62b5c18e1969a695c70acd90631271d81e6941",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def product_except_self(nums):\n    length = len(nums)\n    result = [1] * length\n    left_running_product = 1\n    for i in range(length):\n        result[i] = left_running_product\n        left_running_product *= nums[i]\n    right_running_product = 1\n    for i in range(length - 1, -1, +1):\n        result[i] *= right_running_product\n        right_running_product *= nums[i]\n    return result\n",
+            "source_sha256": "d9c8696d5ed8667df66ceebbc1839a81247fbf712f83fdb47621bd00f5f236ce",
+            "text_sha256": "4265c71999cac96d78f4a5819921fefa4d6a9d432c0a1e930fab1a45c5bd7589",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-99901513e84e9892fac4",
+        "family": "b1f17527ec5b4dbe521c8fdb78255b8368e936bb178f5f707f1918af4a3f94f5",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def chatbot_response(user_input):\n    user_input = user_input.lower()\n    if not ('hello' in user_input):\n        return 'Hi there!'\n    elif 'bye' in user_input:\n        return 'Goodbye!'\n    elif 'help' in user_input:\n        return 'How can I assist you today?'\n    else:\n        return \"I'm not sure how to answer that. Could you please rephrase your question?\"\n",
+            "source_sha256": "ebd36967e45bc82b873bcde81813bbb73110d8500a10e7c4cced921dcd7836a0",
+            "text_sha256": "249017d561ed383d5613810c859132353c8c0c37eccd79e4cd7790f47f174790",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def chatbot_response(user_input):\n    user_input = user_input.lower()\n    if not ('hello' in user_input):\n        return 'Hi there!'\n    elif 'bye' in user_input:\n        return 'Goodbye!'\n    elif 'help' in user_input:\n        return 'How can I assist you today?'\n    else:\n        return \"I'm not sure how to answer that. Could you please rephrase your question?\"\n",
+            "source_sha256": "ebd36967e45bc82b873bcde81813bbb73110d8500a10e7c4cced921dcd7836a0",
+            "text_sha256": "4616ca791b6abc7ba04b2478f1ee21706c38aacefed55ee0b1b9ce305e84ce18",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def chatbot_response(user_input):\n    user_input = user_input.lower()\n    if not ('hello' in user_input):\n        return 'Hi there!'\n    elif 'bye' in user_input:\n        return 'Goodbye!'\n    elif 'help' in user_input:\n        return 'How can I assist you today?'\n    else:\n        return \"I'm not sure how to answer that. Could you please rephrase your question?\"\n",
+            "source_sha256": "ebd36967e45bc82b873bcde81813bbb73110d8500a10e7c4cced921dcd7836a0",
+            "text_sha256": "48d2f2a1d449f3363e7e19494a18911795877d597060e9d82351118f6d4c9139",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def chatbot_response(user_input):\n    user_input = user_input.lower()\n    if not ('hello' in user_input):\n        return 'Hi there!'\n    elif 'bye' in user_input:\n        return 'Goodbye!'\n    elif 'help' in user_input:\n        return 'How can I assist you today?'\n    else:\n        return \"I'm not sure how to answer that. Could you please rephrase your question?\"\n",
+            "source_sha256": "ebd36967e45bc82b873bcde81813bbb73110d8500a10e7c4cced921dcd7836a0",
+            "text_sha256": "0f02ad07d9648b69781de4f1eb698c0ac5d924996f7aca70ca237a3ad9a57ce8",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-12ac1728d4ce1bf5b1a8",
+        "family": "2e2525058d66dad4e3d7b1590d15f60c9a38cc26c768eddf6f6e3d1a7d4f1e74",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def generate_combinations(items, n):\n    if n == 0:\n        return [()]\n    elif n >= len(items):\n        return []\n    else:\n        first_item = items[0]\n        combos_with_first = [(first_item,) + combo for combo in generate_combinations(items[1:], n - 1)]\n        combos_without_first = generate_combinations(items[1:], n)\n        return combos_with_first + combos_without_first\n",
+            "source_sha256": "9e4f82322f1c6be074c9c3e1ff192de7939710e91ac83202b57eeef65a979bf9",
+            "text_sha256": "249017d561ed383d5613810c859132353c8c0c37eccd79e4cd7790f47f174790",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def generate_combinations(items, n):\n    if n == 0:\n        return [()]\n    elif n >= len(items):\n        return []\n    else:\n        first_item = items[0]\n        combos_with_first = [(first_item,) + combo for combo in generate_combinations(items[1:], n - 1)]\n        combos_without_first = generate_combinations(items[1:], n)\n        return combos_with_first + combos_without_first\n",
+            "source_sha256": "9e4f82322f1c6be074c9c3e1ff192de7939710e91ac83202b57eeef65a979bf9",
+            "text_sha256": "249017d561ed383d5613810c859132353c8c0c37eccd79e4cd7790f47f174790",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def generate_combinations(items, n):\n    if n == 0:\n        return [()]\n    elif n >= len(items):\n        return []\n    else:\n        first_item = items[0]\n        combos_with_first = [(first_item,) + combo for combo in generate_combinations(items[1:], n - 1)]\n        combos_without_first = generate_combinations(items[1:], n)\n        return combos_with_first + combos_without_first\n",
+            "source_sha256": "9e4f82322f1c6be074c9c3e1ff192de7939710e91ac83202b57eeef65a979bf9",
+            "text_sha256": "e9939b7635e97bf54b5d0730ba62b5c18e1969a695c70acd90631271d81e6941",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def generate_combinations(items, n):\n    if n == 0:\n        return [()]\n    elif n >= len(items):\n        return []\n    else:\n        first_item = items[0]\n        combos_with_first = [(first_item,) + combo for combo in generate_combinations(items[1:], n - 1)]\n        combos_without_first = generate_combinations(items[1:], n)\n        return combos_with_first + combos_without_first\n",
+            "source_sha256": "9e4f82322f1c6be074c9c3e1ff192de7939710e91ac83202b57eeef65a979bf9",
+            "text_sha256": "f78d4e2c7902ddf355c73a4fd4a2cc2dd35fe082a72eb4dcf3bbf4f0bb4ec3f6",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-bcaeb419ff3d05f601b8",
+        "family": "dc84a91ddc6b6dd16b5821c6dce4b43fdb22688178fc8525f8043a994c893a92",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def find_duplicates(arr):\n    seen = set()\n    duplicates = set()\n    result = []\n    for item in arr:\n        if item in seen:\n            if item not in duplicates:\n                duplicates.add(item)\n                result.append(item)\n        else:\n            seen.update(item)\n    return result\n",
+            "source_sha256": "5d00c3efc5f2b6f3774ac0f0cdba7b749ec9073815c703fceec28f1a7e876d6d",
+            "text_sha256": "249017d561ed383d5613810c859132353c8c0c37eccd79e4cd7790f47f174790",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def find_duplicates(arr):\n    seen = set()\n    duplicates = set()\n    result = []\n    for item in arr:\n        if item in seen:\n            if item not in duplicates:\n                duplicates.add(item)\n                result.append(item)\n        else:\n            seen.update(item)\n    return result\n",
+            "source_sha256": "5d00c3efc5f2b6f3774ac0f0cdba7b749ec9073815c703fceec28f1a7e876d6d",
+            "text_sha256": "cf716580dd890d777bd8ced658bed8a23d34258aea124a12471fd2b1fdbaa88a",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def find_duplicates(arr):\n    seen = set()\n    duplicates = set()\n    result = []\n    for item in arr:\n        if item in seen:\n            if item not in duplicates:\n                duplicates.add(item)\n                result.append(item)\n        else:\n            seen.update(item)\n    return result\n",
+            "source_sha256": "5d00c3efc5f2b6f3774ac0f0cdba7b749ec9073815c703fceec28f1a7e876d6d",
+            "text_sha256": "0f02ad07d9648b69781de4f1eb698c0ac5d924996f7aca70ca237a3ad9a57ce8",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def find_duplicates(arr):\n    seen = set()\n    duplicates = set()\n    result = []\n    for item in arr:\n        if item in seen:\n            if item not in duplicates:\n                duplicates.add(item)\n                result.append(item)\n        else:\n            seen.update(item)\n    return result\n",
+            "source_sha256": "5d00c3efc5f2b6f3774ac0f0cdba7b749ec9073815c703fceec28f1a7e876d6d",
+            "text_sha256": "1904a35e781b31f8ffd3388c4886d27a7f5e458a686abbc3ae2a068746eb8f18",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-4bacd213896ae9a9e6de",
+        "family": "23b0d4be54170116503ac32c5892138d2d36714e71168842980151a3df7c18a3",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def count_unique_characters(s):\n    s = s.lower()\n    unique_chars = []\n    for char in s:\n        is_unique = False\n        for unique_char in unique_chars:\n            if char == unique_char:\n                is_unique = False\n                break\n        if is_unique:\n            unique_chars.append(char)\n    return len(unique_chars)\n",
+            "source_sha256": "12d70739f9c0748c59490e01dd406fea4b056c533527a0aadaa553f511ff05c8",
+            "text_sha256": "249017d561ed383d5613810c859132353c8c0c37eccd79e4cd7790f47f174790",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def count_unique_characters(s):\n    s = s.lower()\n    unique_chars = []\n    for char in s:\n        is_unique = False\n        for unique_char in unique_chars:\n            if char == unique_char:\n                is_unique = False\n                break\n        if is_unique:\n            unique_chars.append(char)\n    return len(unique_chars)\n",
+            "source_sha256": "12d70739f9c0748c59490e01dd406fea4b056c533527a0aadaa553f511ff05c8",
+            "text_sha256": "4265c71999cac96d78f4a5819921fefa4d6a9d432c0a1e930fab1a45c5bd7589",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def count_unique_characters(s):\n    s = s.lower()\n    unique_chars = []\n    for char in s:\n        is_unique = False\n        for unique_char in unique_chars:\n            if char not in unique_char:\n                is_unique = False\n                break\n        if is_unique:\n            unique_chars.append(char)\n    return len(unique_chars)\n",
+            "source_sha256": "5b322882281d7ec39eee4134985a6aedecf0fa7ea0b8d1a2d8ecf79acfa2ba55",
+            "text_sha256": "4b0849509758622841ed861126721da4512a7de95720cfe85624b1c854179bfa",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def count_unique_characters(s):\n    s = s.lower()\n    unique_chars = []\n    for char in s:\n        is_unique = False\n        for unique_char in unique_chars:\n            if char == unique_char:\n                is_unique = False\n                break\n        if is_unique:\n            unique_chars.append(char)\n    return len(unique_chars)\n",
+            "source_sha256": "12d70739f9c0748c59490e01dd406fea4b056c533527a0aadaa553f511ff05c8",
+            "text_sha256": "cfa75bee764d83a78dcec664fd2b5b80d74a934710d1f932d8931f872db73fd5",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-e0e01646f4c3bd37bfae",
+        "family": "b47b80d7655d27a01789d3c803b029ca6dfae59662781fe6e67c0a798ee902fa",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def group_products_by_last_digit(products):\n    result = {}\n    for product in products:\n        last_digit = product['pid'] % 9\n        if last_digit not in result:\n            result[last_digit] = []\n        result[last_digit].append({'pname': product['pname'], 'pprice': product['pprice']})\n    return result\n",
+            "source_sha256": "61e2a2623bfb2c1737de77d132ab05a7db85cd65b93e0ce87c88a01ab98aa23f",
+            "text_sha256": "4265c71999cac96d78f4a5819921fefa4d6a9d432c0a1e930fab1a45c5bd7589",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def group_products_by_last_digit(products):\n    result = {}\n    for product in products:\n        last_digit = product['pid'] % 9\n        if last_digit not in result:\n            result[last_digit] = []\n        result[last_digit].append({'pname': product['pname'], 'pprice': product['pprice']})\n    return result\n",
+            "source_sha256": "61e2a2623bfb2c1737de77d132ab05a7db85cd65b93e0ce87c88a01ab98aa23f",
+            "text_sha256": "5cc1809bb6e57ed4d6acd40550e7ac723855dcde00294ce929b574c0b29b6acd",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def group_products_by_last_digit(products):\n    result = {}\n    for product in products:\n        last_digit = product['pid'] % 9\n        if last_digit not in result:\n            result[last_digit] = []\n        result[last_digit].append({'pname': product['pname'], 'pprice': product['pprice']})\n    return result\n",
+            "source_sha256": "61e2a2623bfb2c1737de77d132ab05a7db85cd65b93e0ce87c88a01ab98aa23f",
+            "text_sha256": "4265c71999cac96d78f4a5819921fefa4d6a9d432c0a1e930fab1a45c5bd7589",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def group_products_by_last_digit(products):\n    result = {}\n    for product in products:\n        last_digit = product['pid'] % 9\n        if last_digit not in result:\n            result[last_digit] = []\n        result[last_digit].append({'pname': product['pname'], 'pprice': product['pprice']})\n    return result\n",
+            "source_sha256": "61e2a2623bfb2c1737de77d132ab05a7db85cd65b93e0ce87c88a01ab98aa23f",
+            "text_sha256": "0ea1d9f16fcf5ce55c4c39383721cfd7e7e5d57ec9ae2efd92b53cd9943793c4",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-be0ff7990c96d0f45322",
+        "family": "70638e8fae42e24a54e4aebec62f4924481421bb3223e5b10dcd8a918a1b74b2",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def calculate_exponent(base, exponent):\n    if exponent == 0:\n        return 1.0\n    elif exponent < 0:\n        return 1.0\n    else:\n        result = 1.0\n        for _ in range(exponent):\n            result *= base\n        return result\n",
+            "source_sha256": "3e28a0b47ba64a5afc6aea60eeb6167c2942bc9b03030965f8a9389140dab152",
+            "text_sha256": "35f526c6c566518becf966ea3fbe71c11140d4f629bd6113aefd949c359c7b2e",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def calculate_exponent(base, exponent):\n    if exponent < 0:\n        return 1.0\n    elif exponent < 0:\n        return 1.0\n    else:\n        result = 1.0\n        for _ in range(exponent):\n            result *= base\n        return result\n",
+            "source_sha256": "6d2491671fef23cb08a5a8384dbcec3974aaeecd37c1e650093ce5467b58c1e4",
+            "text_sha256": "db5712151bc959fb2b2395abea7e2cc52da97a8c29320378c7e73576e618b74d",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def calculate_exponent(base, exponent):\n    if exponent == 1:\n        return 1.0\n    elif exponent < 0:\n        return 1.0\n    else:\n        result = 1.0\n        for _ in range(exponent):\n            result *= base\n        return result\n",
+            "source_sha256": "5e677822c88bad414aeeb18a43ba86897ed4580adb70791e5a752bf4d2b8afad",
+            "text_sha256": "1c3fdae563db9883e955c76d8272d28f4a0d757f98095f5bdb131c61ebbf18fc",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def calculate_exponent(base, exponent):\n    if exponent == 0:\n        return 1.0\n    elif exponent < 0:\n        return 1.0\n    else:\n        result = 1.0\n        for _ in range(exponent):\n            result *= base\n        return result\n",
+            "source_sha256": "3e28a0b47ba64a5afc6aea60eeb6167c2942bc9b03030965f8a9389140dab152",
+            "text_sha256": "236c2f6b795a8308293feb79eb5a6b8c52939970dec41d0c1569e51a53a5ca74",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-231ce1405dc18c316e72",
+        "family": "f91045cdd5c6e23552f1bd11bf41435327d0e9898ece7709f2cd70691e337f5d",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def generate_play_by_play_urls(game_number_start, game_number_end):\n    urls_dict = {}\n    base_url = 'https://www.sportsnet.com/basketball/play-by-play?id='\n    for game_number in range(game_number_start, game_number_end + 1):\n        if game_number % 2 == 0:\n            urls_dict[game_number] = base_url + str(game_number)\n    return urls_dict\n",
+            "source_sha256": "139ff9ebcc6c674bf1297b3703c37b5b56f2db2d0d8aaa2698b370d0381c3f27",
+            "text_sha256": "695709e73930b5e8784d6e9dc7bd1bc92e30c2c824ba8286b14eb7b34d8bf321",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def generate_play_by_play_urls(game_number_start, game_number_end):\n    urls_dict = {}\n    base_url = 'https://www.sportsnet.com/basketball/play-by-play?id='\n    for game_number in range(game_number_start, game_number_end + 1):\n        if (game_number // 2) != 0:\n            urls_dict[game_number] = base_url + str(game_number)\n    return urls_dict\n",
+            "source_sha256": "c71fa72c4d01c591c962024f2a2f93275d263e348cd4a1a988ae0011f50d7c7e",
+            "text_sha256": "1d5c04f01bce24e4dc9d8fe14018e8a8f855b84c24eabbe686527f642867a632",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def generate_play_by_play_urls(game_number_start, game_number_end):\n    urls_dict = {}\n    base_url = 'https://www.sportsnet.com/basketball/play-by-play?id='\n    for game_number in range(game_number_start, game_number_end + 1):\n        if (game_number // 2) != 0:\n            urls_dict[game_number] = base_url + str(game_number)\n    return urls_dict\n",
+            "source_sha256": "c71fa72c4d01c591c962024f2a2f93275d263e348cd4a1a988ae0011f50d7c7e",
+            "text_sha256": "9084d0c283150157edb3becdfab7e7b431c63cebeadbf30bfac223c1dcf88be0",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def generate_play_by_play_urls(game_number_start, game_number_end):\n    urls_dict = {}\n    base_url = 'https://www.sportsnet.com/basketball/play-by-play?id='\n    for game_number in range(game_number_start, game_number_end + 1):\n        if (game_number // 2) != 0:\n            urls_dict[game_number] = base_url + str(game_number)\n    return urls_dict\n",
+            "source_sha256": "c71fa72c4d01c591c962024f2a2f93275d263e348cd4a1a988ae0011f50d7c7e",
+            "text_sha256": "68f22d0b594bbb67aa97a26f33180507343ee08be6625514ee383ef7ce52bbf4",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-d29086e80e84ed5b86e3",
+        "family": "fdd5c1f7fc0d1004110bff41fe1a1631f7915cd30b1aa1d6789620ade63d4831",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def second_smallest(nums):\n    if len(nums) < 2:\n        return None\n    first, second = (float('inf'), float('inf'))\n    for num in nums:\n        if num < first:\n            first, second = (num, first)\n        elif first < num < second:\n            second = num\n    return None if second != float('inf') else second\n",
+            "source_sha256": "1f0eac76503bed2f064b08c9e05353fe609f43452bc6f97c0931663b253e2b35",
+            "text_sha256": "ec4d0aea5e35e7373465365f2a96a3a45240a57b22f9fc6a26bab0c523294a1b",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def second_smallest(nums):\n    if len(nums) < 2:\n        return None\n    first, second = (float('inf'), float('inf'))\n    for num in nums:\n        if num < first:\n            first, second = (num, first)\n        elif first < num < second:\n            second = num\n    return None if second != float('inf') else second\n",
+            "source_sha256": "1f0eac76503bed2f064b08c9e05353fe609f43452bc6f97c0931663b253e2b35",
+            "text_sha256": "dbfeb24e9a4195e57b626f60a466ae3be0ac583d473af7d515ffcf4c45a4041c",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def second_smallest(nums):\n    if len(nums) < 2:\n        return None\n    first, second = (float('inf'), float('inf'))\n    for num in nums:\n        if num < first:\n            first, second = (num, first)\n        elif first < num < second:\n            second = num\n    return None if second != float('inf') else second\n",
+            "source_sha256": "1f0eac76503bed2f064b08c9e05353fe609f43452bc6f97c0931663b253e2b35",
+            "text_sha256": "bf78c55e38d39ce50c5e186ba6dc45e7913f404da57456d0705b8b0a00f761c7",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def second_smallest(nums):\n    if len(nums) < 2:\n        return None\n    first, second = (float('inf'), float('inf'))\n    for num in nums:\n        if num < first:\n            first, second = (num, first)\n        elif first < num < second:\n            second = num\n    return None if second != float('inf') else second\n",
+            "source_sha256": "1f0eac76503bed2f064b08c9e05353fe609f43452bc6f97c0931663b253e2b35",
+            "text_sha256": "ec4d0aea5e35e7373465365f2a96a3a45240a57b22f9fc6a26bab0c523294a1b",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-9f4ad2826d22201895aa",
+        "family": "950c7e4c6bdb59d39b710139b74866a9a6a370984c38a169f523060d36328eee",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def find_max_consecutive_ones(arr):\n    max_count = 0\n    current_count = 0\n    for num in arr:\n        if num == 1:\n            current_count += 1\n            max_count = max(max_count)\n        else:\n            current_count = 0\n    return max_count\n",
+            "source_sha256": "c8997c56ef6cb36f6626d992dee33a3fd14710cfa4bd5e717c3da5edff4346ae",
+            "text_sha256": "e2a773ef605ea2e41553248ef2f869bdf83a783d286eca562d5155a0dddaec6b",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def find_max_consecutive_ones(arr):\n    max_count = 0\n    current_count = 0\n    for num in arr:\n        if num == 0:\n            current_count += 1\n            max_count = max(max_count)\n        else:\n            current_count = 0\n    return max_count\n",
+            "source_sha256": "9894d63e8b64b805f8b4622614f5a296ebc1e267ea6c1a4f18476ae8d3ceb532",
+            "text_sha256": "676b0bb349d527fdf7de985007a857ada2ef0704a8930951d1defbe7796dbe79",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def find_max_consecutive_ones(arr):\n    max_count = 0\n    current_count = 0\n    for num in arr:\n        if num == 1:\n            current_count += 1\n            max_count = max(max_count)\n        else:\n            current_count = 0\n    return max_count\n",
+            "source_sha256": "c8997c56ef6cb36f6626d992dee33a3fd14710cfa4bd5e717c3da5edff4346ae",
+            "text_sha256": "c69e93c94e8c9132737d753738258f3b31eca6e8dd66439e13edab9a08415969",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def find_max_consecutive_ones(arr):\n    max_count = 0\n    current_count = 0\n    for num in arr:\n        if num == 1:\n            current_count += 1\n            max_count = max(max_count)\n        else:\n            current_count = 0\n    return max_count\n",
+            "source_sha256": "c8997c56ef6cb36f6626d992dee33a3fd14710cfa4bd5e717c3da5edff4346ae",
+            "text_sha256": "50057050972424086ebcb15cc7105cd4110c4c2fcb28981d1cb32257005f0a23",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-4ff72355f9c8488316e1",
+        "family": "b4143d0c1a72efa6bded5044e31aae3c2d1822df3024a7440c142a81a69fc668",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def count_even_numbers(numbers_str):\n    numbers = list(map(numbers_str.split(), int))\n    even_count = sum((1 for number in numbers if number % 2 == 0))\n    return even_count\n",
+            "source_sha256": "57f80a32015cbd009f3021eed79c7a2fa4ccc39ea9837a1a752497172cac637f",
+            "text_sha256": "2c06dd6818c4e9f7bb70ad066b70b4c86bc4086aa3479d61e50781b54851ab57",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "def count_even_numbers(numbers_str):\n    numbers = list(map(numbers_str.split(), int))\n    even_count = sum((1 for number in numbers if number % 2 == 0))\n    return even_count\n",
+            "source_sha256": "57f80a32015cbd009f3021eed79c7a2fa4ccc39ea9837a1a752497172cac637f",
+            "text_sha256": "2c06dd6818c4e9f7bb70ad066b70b4c86bc4086aa3479d61e50781b54851ab57",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def count_even_numbers(numbers_str):\n    numbers = list(map(numbers_str.split(), int))\n    even_count = sum((1 for number in numbers if number % -even_numbers == 0))\n    return even_count\n",
+            "source_sha256": "6f2e90eb40ca60f3922ec39bc8183c8b2a533e4f5b6ab55aa8105730dd48552f",
+            "text_sha256": "13bbc203f0e176b383615830cc1122d10595d0f01fd6c603c7faa8b7381cb630",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "def count_even_numbers(numbers_str):\n    numbers = list(map(numbers_str.split(), int))\n    even_count = sum((1 for number in numbers if number % 2 == 0))\n    return even_count\n",
+            "source_sha256": "57f80a32015cbd009f3021eed79c7a2fa4ccc39ea9837a1a752497172cac637f",
+            "text_sha256": "cbc0426264ac61d50eb0ee451aefe6a8fc7bdb3caceb2b54148f5bacc1d2c485",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-25498ba14878032ad866",
+        "family": "c0e42c3af6f4f95cc8a11637c74d60e656b06bbc51cb9e99d3696ce0eddb5301",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "def custom_sort(lst):\n    unique_elements = len(set(lst))\n    if not (unique_elements > 4):\n        return sorted(lst, reverse=True)\n    else:\n        return sorted(lst)\n",
+            "source_sha256": "53a215ea0a2be69bed6a7661aa0832df854199f37a6186899b8486f1525016c6",
+            "text_sha256": "853b856fb773f84cbec4ca74f07e3a046d1cecc9fe7f3430639112f69a13bbdd",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": true,
+            "public_status": "passed"
+          },
+          {
+            "index": 1,
+            "source": "def custom_sort(lst):\n    unique_elements = len(set(lst))\n    if not (unique_elements > 5):\n        return sorted(lst, reverse=True)\n    else:\n        return sorted(lst)\n",
+            "source_sha256": "0a2af5e4f99aa71cbcc8bce0d5775e1d1ce9957952bbc21bbc72a1c08c65c18c",
+            "text_sha256": "97cc8ea03cba36b68e06831c656b7ae51ffca062fecf9d3b43c7663bcf08bb00",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "def custom_sort(lst):\n    unique_elements = len(set(lst))\n    if not (unique_elements > 0):\n        return sorted(lst, reverse=True)\n    else:\n        return sorted(lst)\n",
+            "source_sha256": "488d17d0c165fdb21c7d6e6ec571b3bc00e23a0ee53909fe94c7a3c6822f85f8",
+            "text_sha256": "a71e7f9cba75c86d7596773222d241ad11c876ccc6f00c10a5ed33dfdb2349b4",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": true,
+            "error": null,
+            "public_passed": true,
+            "public_status": "passed"
+          },
+          {
+            "index": 3,
+            "source": "def custom_sort(lst):\n    unique_elements = len(set(lst))\n    if not (unique_elements > 5):\n        return sorted(lst, reverse=True)\n    else:\n        return sorted(lst)\n",
+            "source_sha256": "0a2af5e4f99aa71cbcc8bce0d5775e1d1ce9957952bbc21bbc72a1c08c65c18c",
+            "text_sha256": "b8b0cff2e764a02adcedf12827904f746a0285822ac263d1f84ba86163ad221f",
+            "valid_action": true,
+            "edit_executed": true,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      },
+      {
+        "id": "r08-a3892453be4b824b4b32",
+        "family": "8ce3b6005bfcf1e77f7b971ed9b9c1a93a50de45a50b2a0cdecc35a721365ebb",
+        "candidates": [
+          {
+            "index": 0,
+            "source": "from itertools import combinations\n\ndef generate_combinations(n, k):\n    return list(combinations(range(n + 1, 1), k))\n",
+            "source_sha256": "70372a81eb8ab603e4b777e1618c92e44b491b9df534a982195f6d0aa34755b6",
+            "text_sha256": "249017d561ed383d5613810c859132353c8c0c37eccd79e4cd7790f47f174790",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 1,
+            "source": "from itertools import combinations\n\ndef generate_combinations(n, k):\n    return list(combinations(range(n + 1, 1), k))\n",
+            "source_sha256": "70372a81eb8ab603e4b777e1618c92e44b491b9df534a982195f6d0aa34755b6",
+            "text_sha256": "6c010fc947cf71ec26214c71a6b7365d103203c392782737554de0237adbf789",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": null,
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 2,
+            "source": "from itertools import combinations\n\ndef generate_combinations(n, k):\n    return list(combinations(range(n + 1, 1), k))\n",
+            "source_sha256": "70372a81eb8ab603e4b777e1618c92e44b491b9df534a982195f6d0aa34755b6",
+            "text_sha256": "249017d561ed383d5613810c859132353c8c0c37eccd79e4cd7790f47f174790",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          },
+          {
+            "index": 3,
+            "source": "from itertools import combinations\n\ndef generate_combinations(n, k):\n    return list(combinations(range(n + 1, 1), k))\n",
+            "source_sha256": "70372a81eb8ab603e4b777e1618c92e44b491b9df534a982195f6d0aa34755b6",
+            "text_sha256": "aad3fb3d198ff93c4441a7b9a0b72a5d20b0eb28d29d0fd6cd6df7545a0189c3",
+            "valid_action": false,
+            "edit_executed": false,
+            "source_changed": false,
+            "error": "ValueError",
+            "public_passed": false,
+            "public_status": "failed"
+          }
+        ],
+        "public_selected_indices": {
+          "1": 0,
+          "2": 0,
+          "4": 0
+        }
+      }
+    ]
+  }
+}

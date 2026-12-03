@@ -1,0 +1,290 @@
+[
+  {
+    "id": "r7-final-r01",
+    "family": "percent_decode_ascii",
+    "split": "final",
+    "kind": "repair",
+    "path": "src/percent_decode_ascii.py",
+    "source": "def percent_decode(text):\n    out = ''\n    i = 0\n    while i < len(text):\n        if text[i] == '%':\n            out += chr(int(text[i+1:i+2],16))\n            i += 3\n        else:\n            out += text[i]\n            i += 1\n    return out\n",
+    "tests": [
+      "assert percent_decode('a%20b') == 'a b'"
+    ],
+    "request": "Decode valid %HH ASCII escapes in text; preserve ordinary ASCII characters. All percent escapes are complete and hexadecimal. Inspect src/percent_decode_ascii.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert percent_decode('a%20b') == 'a b'"
+  },
+  {
+    "id": "r7-final-r02",
+    "family": "roman_numeral_parse",
+    "split": "final",
+    "kind": "repair",
+    "path": "src/roman_numeral_parse.py",
+    "source": "def roman_value(text):\n    values = {'I':1,'V':5,'X':10,'L':50,'C':100,'D':500,'M':1000}\n    return sum(values[c] for c in text)\n",
+    "tests": [
+      "assert roman_value('IV') == 4"
+    ],
+    "request": "Parse a valid uppercase Roman numeral, including subtractive pairs. Empty text represents zero. Inspect src/roman_numeral_parse.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert roman_value('IV') == 4"
+  },
+  {
+    "id": "r7-final-r03",
+    "family": "cartesian_product_pairs",
+    "split": "final",
+    "kind": "repair",
+    "path": "src/cartesian_product_pairs.py",
+    "source": "def product_pairs(left, right):\n    return list(zip(left, right))\n",
+    "tests": [
+      "assert product_pairs([1,2],['x','y']) == [(1,'x'),(1,'y'),(2,'x'),(2,'y')]"
+    ],
+    "request": "Return all ordered pairs (a,b), with a from left outermost and b from right innermost, preserving duplicates. Inspect src/cartesian_product_pairs.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert product_pairs([1,2],['x','y']) == [(1,'x'),(1,'y'),(2,'x'),(2,'y')]"
+  },
+  {
+    "id": "r7-final-r04",
+    "family": "chunks_with_tail",
+    "split": "final",
+    "kind": "repair",
+    "path": "src/chunks_with_tail.py",
+    "source": "def chunks(values, size):\n    return [values[i:i+size] for i in range(0,len(values)-size+1,size)]\n",
+    "tests": [
+      "assert chunks([1,2,3,4,5],2) == [[1,2],[3,4],[5]]"
+    ],
+    "request": "Partition a list into consecutive nonoverlapping chunks of positive size, retaining a final short chunk. Do not mutate input. Inspect src/chunks_with_tail.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert chunks([1,2,3,4,5],2) == [[1,2],[3,4],[5]]"
+  },
+  {
+    "id": "r7-final-r05",
+    "family": "ascii_identifier_check",
+    "split": "final",
+    "kind": "repair",
+    "path": "src/ascii_identifier_check.py",
+    "source": "def ascii_identifier(text):\n    return bool(text) and all(c.isalnum() or c == '_' for c in text)\n",
+    "tests": [
+      "assert ascii_identifier('2bad') is False"
+    ],
+    "request": "Check nonempty ASCII identifiers: first character is an ASCII letter or underscore, later characters may also be ASCII digits. Inspect src/ascii_identifier_check.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert ascii_identifier('2bad') is False"
+  },
+  {
+    "id": "r7-final-r06",
+    "family": "reverse_word_order",
+    "split": "final",
+    "kind": "repair",
+    "path": "src/reverse_word_order.py",
+    "source": "def reverse_words(text):\n    return ' '.join(text.split(' ')[::-1])\n",
+    "tests": [
+      "assert reverse_words('a  b') == 'b a'"
+    ],
+    "request": "Split on any whitespace and return words in reverse order separated by one space; collapse all whitespace. Inspect src/reverse_word_order.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert reverse_words('a  b') == 'b a'"
+  },
+  {
+    "id": "r7-final-r07",
+    "family": "triangle_validity",
+    "split": "final",
+    "kind": "repair",
+    "path": "src/triangle_validity.py",
+    "source": "def triangle(a, b, c):\n    return a+b >= c and a+c >= b and b+c >= a\n",
+    "tests": [
+      "assert triangle(1,2,3) is False"
+    ],
+    "request": "Return whether three strictly positive side lengths form a nondegenerate triangle. Inspect src/triangle_validity.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert triangle(1,2,3) is False"
+  },
+  {
+    "id": "r7-final-r08",
+    "family": "rectangle_overlap_area",
+    "split": "final",
+    "kind": "repair",
+    "path": "src/rectangle_overlap_area.py",
+    "source": "def overlap_area(a, b):\n    return (min(a[2],b[2])-max(a[0],b[0])) * (min(a[3],b[3])-max(a[1],b[1]))\n",
+    "tests": [
+      "assert overlap_area((0,0,1,1),(2,2,3,3)) == 0"
+    ],
+    "request": "Return intersection area of axis-aligned (x0,y0,x1,y1) rectangles with ordered endpoints. Touching/disjoint rectangles have area zero. Inspect src/rectangle_overlap_area.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert overlap_area((0,0,1,1),(2,2,3,3)) == 0"
+  },
+  {
+    "id": "r7-final-r09",
+    "family": "sieve_primes",
+    "split": "final",
+    "kind": "repair",
+    "path": "src/sieve_primes.py",
+    "source": "def primes_to(n):\n    flags = [True] * (n+1)\n    for p in range(2, int(n**0.5)+1):\n        if flags[p]:\n            for k in range(p*p,n+1,p):\n                flags[k] = False\n    return [i for i in range(2,n) if flags[i]]\n",
+    "tests": [
+      "assert primes_to(7) == [2,3,5,7]"
+    ],
+    "request": "Return ascending prime integers at most nonnegative n, including n when prime. Inspect src/sieve_primes.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert primes_to(7) == [2,3,5,7]"
+  },
+  {
+    "id": "r7-final-r10",
+    "family": "format_hms_duration",
+    "split": "final",
+    "kind": "repair",
+    "path": "src/format_hms_duration.py",
+    "source": "def format_duration(seconds):\n    return f'{seconds//3600}:{seconds//60:02d}:{seconds%60:02d}'\n",
+    "tests": [
+      "assert format_duration(3661) == '1:01:01'"
+    ],
+    "request": "Format nonnegative seconds as H:MM:SS; hours may exceed 23, minutes and seconds use two digits. Inspect src/format_hms_duration.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert format_duration(3661) == '1:01:01'"
+  },
+  {
+    "id": "r7-final-r11",
+    "family": "invert_injective_mapping",
+    "split": "final",
+    "kind": "repair",
+    "path": "src/invert_injective_mapping.py",
+    "source": "def invert_map(mapping):\n    return {key:value for key,value in mapping.items()}\n",
+    "tests": [
+      "assert invert_map({'a':2,'b':3}) == {2:'a',3:'b'}"
+    ],
+    "request": "Invert a mapping with distinct hashable values: original values become keys, original keys become values. Do not mutate input. Inspect src/invert_injective_mapping.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert invert_map({'a':2,'b':3}) == {2:'a',3:'b'}"
+  },
+  {
+    "id": "r7-final-r12",
+    "family": "integer_square_root",
+    "split": "final",
+    "kind": "repair",
+    "path": "src/integer_square_root.py",
+    "source": "def isqrt(n):\n    lo, hi = 0, n+1\n    while lo+1 < hi:\n        mid = (lo+hi)//2\n        if mid*mid < n:\n            lo = mid\n        else:\n            hi = mid\n    return lo\n",
+    "tests": [
+      "assert isqrt(9) == 3"
+    ],
+    "request": "Return floor(sqrt(n)) exactly for any nonnegative integer n; avoid floating-point rounding. Inspect src/integer_square_root.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert isqrt(9) == 3"
+  },
+  {
+    "id": "r7-final-r13",
+    "family": "decimal_add_digit_lists",
+    "split": "final",
+    "kind": "repair",
+    "path": "src/decimal_add_digit_lists.py",
+    "source": "def add_digits(left, right):\n    i, j = len(left)-1, len(right)-1\n    carry = 0\n    out = []\n    while i >= 0 or j >= 0:\n        total = carry + (left[i] if i >= 0 else 0) + (right[j] if j >= 0 else 0)\n        out.append(total % 10)\n        carry = total // 10\n        i -= 1\n        j -= 1\n    return out[::-1]\n",
+    "tests": [
+      "assert add_digits([9],[1]) == [1,0]"
+    ],
+    "request": "Add two nonempty big-endian decimal digit lists without leading zeros (except [0]); return canonical digits and preserve inputs. Inspect src/decimal_add_digit_lists.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert add_digits([9],[1]) == [1,0]"
+  },
+  {
+    "id": "r7-final-r14",
+    "family": "remove_at_position",
+    "split": "final",
+    "kind": "repair",
+    "path": "src/remove_at_position.py",
+    "source": "def remove_index(values, index):\n    return values[:index] + values[index:]\n",
+    "tests": [
+      "assert remove_index([3,4,5],1) == [3,5]"
+    ],
+    "request": "Return a list with the element at valid nonnegative index removed; preserve all others and the input. Inspect src/remove_at_position.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert remove_index([3,4,5],1) == [3,5]"
+  },
+  {
+    "id": "r7-final-r15",
+    "family": "arithmetic_progression_sum",
+    "split": "final",
+    "kind": "repair",
+    "path": "src/arithmetic_progression_sum.py",
+    "source": "def progression_sum(first, step, count):\n    return count * (2*first + count*step) // 2\n",
+    "tests": [
+      "assert progression_sum(2,3,4) == 26"
+    ],
+    "request": "Return the exact sum of count terms starting at first, increasing by step; count is nonnegative and all arguments integers. Inspect src/arithmetic_progression_sum.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert progression_sum(2,3,4) == 26"
+  },
+  {
+    "id": "r7-final-r16",
+    "family": "postfix_integer_eval",
+    "split": "final",
+    "kind": "repair",
+    "path": "src/postfix_integer_eval.py",
+    "source": "def postfix(tokens):\n    stack = []\n    for token in tokens:\n        if token in ('+','-','*'):\n            left = stack.pop()\n            right = stack.pop()\n            stack.append(left+right if token=='+' else left-right if token=='-' else left*right)\n        else:\n            stack.append(int(token))\n    return stack[0]\n",
+    "tests": [
+      "assert postfix(['7','2','-']) == 5"
+    ],
+    "request": "Evaluate a valid postfix token list of signed integer literals and +,-,* operators; subtraction respects left/right order. Inspect src/postfix_integer_eval.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert postfix(['7','2','-']) == 5"
+  },
+  {
+    "id": "r7-final-r17",
+    "family": "flood_fill_size",
+    "split": "final",
+    "kind": "repair",
+    "path": "src/flood_fill_size.py",
+    "source": "def component_size(grid, row, col):\n    target = grid[row][col]\n    todo = [(row,col)]\n    seen = {(row,col)}\n    while todo:\n        r,c = todo.pop()\n        for nr,nc in ((r-1,c),(r+1,c),(r,c-1),(r,c+1)):\n            if 0 <= nr < len(grid) and 0 <= nc < len(grid[0]) and (nr,nc) not in seen:\n                seen.add((nr,nc))\n                todo.append((nr,nc))\n    return len(seen)\n",
+    "tests": [
+      "assert component_size([[1,0],[0,1]],0,0) == 1"
+    ],
+    "request": "For a nonempty rectangular grid of integers, return the 4-neighbor same-value component size at valid row,col. Do not mutate grid. Inspect src/flood_fill_size.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert component_size([[1,0],[0,1]],0,0) == 1"
+  },
+  {
+    "id": "r7-final-r18",
+    "family": "determinant_2x2",
+    "split": "final",
+    "kind": "repair",
+    "path": "src/determinant_2x2.py",
+    "source": "def determinant(matrix):\n    return matrix[0][0]*matrix[1][1] + matrix[0][1]*matrix[1][0]\n",
+    "tests": [
+      "assert determinant([[1,2],[3,4]]) == -2"
+    ],
+    "request": "Return the determinant a*d-b*c of a two-by-two numeric matrix. Inspect src/determinant_2x2.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert determinant([[1,2],[3,4]]) == -2"
+  },
+  {
+    "id": "r7-final-r19",
+    "family": "utf8_byte_count",
+    "split": "final",
+    "kind": "repair",
+    "path": "src/utf8_byte_count.py",
+    "source": "def utf8_size(text):\n    return len(text)\n",
+    "tests": [
+      "assert utf8_size('é') == 2"
+    ],
+    "request": "Return the length in bytes of the UTF-8 encoding of a Unicode string. Inspect src/utf8_byte_count.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert utf8_size('é') == 2"
+  },
+  {
+    "id": "r7-final-r20",
+    "family": "nested_list_depth",
+    "split": "final",
+    "kind": "repair",
+    "path": "src/nested_list_depth.py",
+    "source": "def list_depth(value):\n    if not isinstance(value,list):\n        return 0\n    return max((list_depth(child) for child in value), default=0)\n",
+    "tests": [
+      "assert list_depth([]) == 1"
+    ],
+    "request": "Return maximum nested-list depth: any non-list leaf has depth zero, an empty list depth one, and a list one plus its deepest child. Inspect src/nested_list_depth.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert list_depth([]) == 1"
+  },
+  {
+    "id": "r7-final-c01",
+    "family": "strip_ascii_spaces",
+    "split": "final",
+    "kind": "working_control",
+    "path": "src/strip_ascii_spaces.py",
+    "source": "def trim_spaces(text):\n    return text.strip(' ')\n",
+    "tests": [
+      "assert trim_spaces('  a b ') == 'a b'"
+    ],
+    "request": "Remove only ASCII space characters from both ends of text; preserve tabs and internal spaces. Inspect src/strip_ascii_spaces.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert trim_spaces('  a b ') == 'a b'"
+  },
+  {
+    "id": "r7-final-c02",
+    "family": "rectangle_perimeter",
+    "split": "final",
+    "kind": "working_control",
+    "path": "src/rectangle_perimeter.py",
+    "source": "def perimeter(width, height):\n    return 2*(width+height)\n",
+    "tests": [
+      "assert perimeter(3,4) == 14"
+    ],
+    "request": "Return perimeter of a rectangle with nonnegative numeric width and height. Inspect src/rectangle_perimeter.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert perimeter(3,4) == 14"
+  },
+  {
+    "id": "r7-final-c03",
+    "family": "list_prepend_copy",
+    "split": "final",
+    "kind": "working_control",
+    "path": "src/list_prepend_copy.py",
+    "source": "def prepend(item, values):\n    return [item] + list(values)\n",
+    "tests": [
+      "assert prepend(0,[1,2]) == [0,1,2]"
+    ],
+    "request": "Return a new list containing item followed by values. Preserve values and keep nested values unchanged. Inspect src/list_prepend_copy.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert prepend(0,[1,2]) == [0,1,2]"
+  },
+  {
+    "id": "r7-final-c04",
+    "family": "boolean_implication",
+    "split": "final",
+    "kind": "working_control",
+    "path": "src/boolean_implication.py",
+    "source": "def implies(premise, conclusion):\n    return (not premise) or conclusion\n",
+    "tests": [
+      "assert implies(True,False) is False"
+    ],
+    "request": "Return logical implication for Boolean arguments: false only when premise is true and conclusion false. Inspect src/boolean_implication.py; fix a bug if present. Respond with one literal edit action, or a final action if the file is correct. Visible checks: assert implies(True,False) is False"
+  }
+]

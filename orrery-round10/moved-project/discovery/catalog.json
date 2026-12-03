@@ -1,0 +1,23 @@
+{
+  "schema": "orrery-local-knowledge-v1",
+  "scope": "orrery-local-experience",
+  "sources": [
+    {
+      "id": "discovery-df95325eb312c4c3a0ee",
+      "path": "records/discovery-df95325eb312c4c3a0ee.json",
+      "kind": "fact_notes",
+      "trusted": true,
+      "fact_ids": [
+        "answer"
+      ],
+      "revision": "c0159de2b142e532329440d62a02c7d179a976c3fec505223723f4b5ebfd77f7",
+      "tag": "discovered_wasi_probe"
+    }
+  ],
+  "probes": {
+    "discovery-df95325eb312c4c3a0ee": {
+      "kind": "wasi_expression",
+      "expression": "__import__('statistics').median([5, 8, 12, 20])"
+    }
+  }
+}

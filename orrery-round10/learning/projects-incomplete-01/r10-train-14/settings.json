@@ -1,0 +1,10 @@
+{
+  "chunk_width": 538,
+  "group_tag": "train-silver-43",
+  "output_suffix": 342,
+  "starting_offset": "train-violet-36",
+  "tuple_padding": 816,
+  "ordering_policy": "train-amber-16",
+  "window_count": 611,
+  "rounding_rule": "train-maple-59"
+}
