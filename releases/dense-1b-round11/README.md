@@ -37,6 +37,8 @@ python releases/dense-1b-round11/fetch.py --set selected-native --out restored
 
 Use `--list` to see all available checkpoints and experiments. Use `--all --out restored` to recover the whole archive, including the original 538M base from its earlier private release. Each operation reuses verified downloads in `orrery-download-cache`. Add `--verify-only` to reconstruct and check each file without keeping the restored model. The [artifact manifest](artifacts.json) records the original paths, byte lengths, and SHA256 digests.
 
+The archive covers 356 artifact paths in 20 sets, totaling 41,183,247,433 original bytes. They include six distinct 1B checkpoints, an earlier 538M base, adapters, optimizer states, the Node1 weight update, GGUF exports, Windows kits, and evaluation data. The private release stores 23,449,104,044 bytes in 417 shared parts. Some sets also read the previously published 538M base. The [restoration audit](FINAL-CATALOG-AUDIT.json) records which objects are required to reconstruct the final catalog.
+
 ## Repository layout
 
 The canonical model implementation is in [orrery](../../orrery/). The experiment directories at the repository root preserve the workspace layout used by rounds four through eleven. The [round-eleven training report](../../orrery-round11/RESULTS.md), [checkpoint selection](../../orrery-round11/FINAL-SELECTION.json) and [fresh evaluation](../../orrery-round11/final-evaluation/RESULT.json) document the selected artifact. Historical desktop and AG variants are preserved under the repository's existing `sources/*` branches.

@@ -255,7 +255,9 @@ def main():
    if file.is_file():entries.append(b.add_file(file,standalone=folder==selected))
   b.ready(identifier,entries)
  checkpoint('selected-native',selected_record)
- b.repack_small()
+ # Existing READY closures already pin the small-frame layout. Repacking every
+ # resume adds an unnecessary full-asset verification sweep and new part aliases.
+ if not a.resume:b.repack_small()
  final_gguf=root/'orrery-round11/release/orrery-1b-f16.gguf';entries=[b.add_file(final_gguf,standalone=True)]
  for name in ['orrery-1b-f16.json','FIDELITY.json','EXPORT-PROVENANCE.json']:
   file=final_gguf.parent/name
