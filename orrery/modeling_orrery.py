@@ -361,6 +361,8 @@ class OrreryCache(Cache):
         self.kvconv_state: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self.engram_last_tokens: torch.Tensor | None = None
         self.engram_conv_state: torch.Tensor | None = None
+        # config.smear_gate: the last PRE-smear embedding row [B, 1, hidden] (the next call's "previous token").
+        self.smear_prev: torch.Tensor | None = None
         self.adaptive_kv_mask: dict[int, torch.Tensor] = {}
         self.delta_copy_keys: torch.Tensor | None = None
         self.delta_copy_ids: torch.Tensor | None = None
@@ -394,6 +396,7 @@ class OrreryCache(Cache):
             or bool(self.kvconv_state)
             or self.engram_conv_state is not None
             or self.engram_last_tokens is not None
+            or self.smear_prev is not None
             or self._adaptive_packed
         )
 
@@ -412,6 +415,8 @@ class OrreryCache(Cache):
             return int(self.engram_last_tokens.shape[0])
         if self.engram_conv_state is not None:
             return int(self.engram_conv_state.shape[0])
+        if self.smear_prev is not None:
+            return int(self.smear_prev.shape[0])
         if self.delta_copy_keys is not None:
             return int(self.delta_copy_keys.shape[0])
         if self.adaptive_kv_mask:
@@ -426,6 +431,7 @@ class OrreryCache(Cache):
         self.kvconv_state.clear()
         self.engram_last_tokens = None
         self.engram_conv_state = None
+        self.smear_prev = None
         self.adaptive_kv_mask.clear()
         self.delta_copy_keys = None
         self.delta_copy_ids = None
@@ -486,6 +492,8 @@ class OrreryCache(Cache):
             self.engram_last_tokens = self.engram_last_tokens.repeat_interleave(repeats, dim=0)
         if self.engram_conv_state is not None:
             self.engram_conv_state = self.engram_conv_state.repeat_interleave(repeats, dim=0)
+        if self.smear_prev is not None:
+            self.smear_prev = self.smear_prev.repeat_interleave(repeats, dim=0)
         for k, m in list(self.adaptive_kv_mask.items()):
             self.adaptive_kv_mask[k] = m.repeat_interleave(repeats, dim=0)
         if self.delta_copy_keys is not None:
@@ -516,6 +524,8 @@ class OrreryCache(Cache):
             self.engram_conv_state = self.engram_conv_state[
                 indices.to(device=self.engram_conv_state.device)
             ]
+        if self.smear_prev is not None:
+            self.smear_prev = self.smear_prev[indices.to(device=self.smear_prev.device)]
         for k, m in list(self.adaptive_kv_mask.items()):
             self.adaptive_kv_mask[k] = m[indices.to(device=m.device)]
         if self.delta_copy_keys is not None:
@@ -1316,6 +1326,20 @@ class GroupedQueryAttention(nn.Module):
         # attn_value_residual (ResFormer): None = off; "first" = stores its values for later layers; "mix" = blends them.
         self.vres_role: str | None = None
         self.value_lam: nn.Parameter | None = None
+        # config.value_embeds: index of the OrreryModel.value_embeds table feeding this layer, and its scalar gate (init 0).
+        self.ve_table: int | None = None
+        self.ve_gate: nn.Parameter | None = None
+
+    def enable_value_embed(self, table_idx: int) -> None:
+        """Add ``ve_gate * value_embed`` to this layer's V (the embedding rows come from OrreryModel.value_embeds)."""
+        self.ve_table = int(table_idx)
+        self.ve_gate = nn.Parameter(torch.zeros(1, dtype=torch.float32))
+        self.ve_gate._no_weight_decay = True
+
+    def reset_value_embed(self) -> None:
+        if self.ve_gate is not None and self.ve_gate.device.type != "meta":
+            with torch.no_grad():
+                self.ve_gate.zero_()
 
     def enable_value_residual(self, first: bool) -> None:
         """Turn on ResFormer value mixing for this layer. The first GQA layer owns no parameter; the rest own ``lam``."""
@@ -1387,6 +1411,7 @@ class GroupedQueryAttention(nn.Module):
         use_cache: bool = False,
         attention_mask: torch.Tensor | None = None,
         attn_ctx: _AttnForwardCtx | None = None,
+        value_embed: torch.Tensor | None = None,
     ) -> torch.Tensor:
         bsz, seq_len, _ = hidden_states.shape
         q = self.q_proj(hidden_states).view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
@@ -1404,6 +1429,11 @@ class GroupedQueryAttention(nn.Module):
                 cache.kvconv_state[slot_idx] = new_state
         k = k_flat.view(bsz, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
         v = v_flat.view(bsz, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        if value_embed is not None:
+            # value_embeds: v += gate * E[token]. A pure per-token term, added before the value residual and before the
+            # KV-cache update, so cached decode and a full forward see the same V.
+            ve = value_embed.view(bsz, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+            v = v + self.ve_gate.to(v.dtype) * ve.to(v.dtype)
 
         q = apply_rope(self.q_norm(q), cos, sin)
         k = apply_rope(self.k_norm(k), cos, sin)
@@ -1723,6 +1753,75 @@ class LoopStepConditioner(nn.Module):
         return out
 
 
+SMEAR_GATE_DIMS = 12
+SMEAR_GATE_BIAS_INIT = -3.0  # sigmoid(-3) ~ 0.047: the gate starts nearly closed
+
+
+class SmearGate(nn.Module):
+    """Token-shift "smear": ``x_t += scale * sigmoid(w . x_t[:12] + b) * x_{t-1}`` at the embedding output.
+
+    ``scale`` starts at exactly 0 (and the sigmoid starts nearly closed), so a freshly built model computes the same
+    function as one without the gate. The previous token of the first position comes from ``prev`` (the KV-cache
+    equivalent for generation) or is absent. A position is not smeared when its predecessor is a pad row (``valid``),
+    or when it starts a document (``boundary``: intra_doc_mask training, so documents do not leak into each other).
+    Parameters are fp32 scalars/vectors; state: none besides the parameters; thread affinity: none.
+    """
+
+    def __init__(self, hidden_size: int):
+        super().__init__()
+        self.gate_dims = min(SMEAR_GATE_DIMS, int(hidden_size))
+        self.weight = nn.Parameter(torch.zeros(self.gate_dims, dtype=torch.float32))
+        self.bias = nn.Parameter(torch.full((1,), SMEAR_GATE_BIAS_INIT, dtype=torch.float32))
+        self.scale = nn.Parameter(torch.zeros(1, dtype=torch.float32))
+        for p in (self.weight, self.bias, self.scale):
+            p._no_weight_decay = True
+
+    def reset_parameters(self) -> None:
+        if self.weight.device.type == "meta":
+            return
+        with torch.no_grad():
+            self.weight.zero_()
+            self.bias.fill_(SMEAR_GATE_BIAS_INIT)
+            self.scale.zero_()
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        prev: torch.Tensor | None = None,
+        boundary: torch.Tensor | None = None,
+        valid: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``x`` [B, T, H]; ``prev`` [B, 1, H] or None; ``boundary`` [B, T] bool (True = first token of a document);
+        ``valid`` [B, T] bool/int (False = pad row). Returns ``(smeared x, x[:, -1:] before smearing)``."""
+        bsz, seq_len, hidden = x.shape
+        first = prev.to(device=x.device, dtype=x.dtype) if prev is not None else x.new_zeros(bsz, 1, hidden)
+        prev_x = torch.cat([first, x[:, :-1]], dim=1)
+        keep = torch.ones(bsz, seq_len, dtype=torch.bool, device=x.device)
+        if prev is None:
+            keep[:, 0] = False
+        if valid is not None:
+            keep[:, 1:] &= valid[:, :-1].to(device=x.device).bool()
+        if boundary is not None:
+            keep &= ~boundary.to(device=x.device)
+        logit = (x[..., : self.gate_dims].float() * self.weight).sum(-1, keepdim=True) + self.bias
+        amount = self.scale * torch.sigmoid(logit) * keep.unsqueeze(-1).to(logit.dtype)
+        return x + amount.to(x.dtype) * prev_x, x[:, -1:, :].detach()
+
+
+class UNetSkipGates(nn.Module):
+    """One scalar gate per U-Net skip, all exactly 0 at init (fp32, no weight decay)."""
+
+    def __init__(self, num_skips: int):
+        super().__init__()
+        self.gate = nn.Parameter(torch.zeros(int(num_skips), dtype=torch.float32))
+        self.gate._no_weight_decay = True
+
+    def reset_parameters(self) -> None:
+        if self.gate.device.type != "meta":
+            with torch.no_grad():
+                self.gate.zero_()
+
+
 class OrreryBlock(nn.Module):
     def __init__(self, config: OrreryConfig, layer_type: str):
         super().__init__()
@@ -1750,6 +1849,7 @@ class OrreryBlock(nn.Module):
         cur_mask: torch.Tensor | None = None,
         kv_mask: torch.Tensor | None = None,
         attn_ctx: _AttnForwardCtx | None = None,
+        value_embed: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         normed = self.attn_norm(hidden_states)
         if self.layer_type == "deltanet":
@@ -1763,6 +1863,8 @@ class OrreryBlock(nn.Module):
             )
         else:
             gqa_kwargs = {} if attn_ctx is None else {"attn_ctx": attn_ctx}
+            if value_embed is not None:
+                gqa_kwargs["value_embed"] = value_embed
             mixed = self.mixer(
                 normed,
                 cos=cos,
@@ -1815,11 +1917,14 @@ class OrreryPreTrainedModel(PreTrainedModel):
                 nn.init.zeros_(module.bias)
         elif isinstance(module, KVShortConv):
             module.reset_identity()
-        elif isinstance(module, GroupedQueryAttention) and getattr(module, "value_lam", None) is not None:
+        elif isinstance(module, GroupedQueryAttention) and (
+            getattr(module, "value_lam", None) is not None or getattr(module, "ve_gate", None) is not None
+        ):
             # Warm-start (flag turned on for an old checkpoint): HF re-inits missing keys through here.
-            if module.value_lam.device.type != "meta":
-                with torch.no_grad():
-                    module.value_lam.fill_(0.5)
+            module.reset_value_residual()
+            module.reset_value_embed()
+        elif isinstance(module, (SmearGate, UNetSkipGates)):
+            module.reset_parameters()
         elif isinstance(module, nn.Linear):
             if getattr(module, "_orrery_residual_out", False) and (
                 getattr(self.config, "residual_init", "scaled") == "scaled"
@@ -1948,6 +2053,25 @@ class OrreryModel(OrreryPreTrainedModel):
                     seen_first = True
         self.embed_dropout = float(getattr(config, "embed_dropout", 0.0))
 
+        # Residual-pathway options (all default off: no parameters, no extra work in forward).
+        n_stack = len(self.prelude) + len(self.trunk) + len(self.coda)
+        self.unet_skip_gates = (
+            UNetSkipGates(n_stack // 2) if getattr(config, "unet_skips", False) else None
+        )
+        self.smear = SmearGate(config.hidden_size) if getattr(config, "smear_gate", False) else None
+        n_ve = int(getattr(config, "value_embeds", 0) or 0)
+        if n_ve > 0:
+            # k tables; the first k gqa layers (execution order) use tables 0..k-1 and the last k reuse them in order.
+            kv_dim = config.num_key_value_heads * config.head_dim
+            self.value_embeds = nn.ModuleList([nn.Embedding(config.vocab_size, kv_dim) for _ in range(n_ve)])
+            gqa_blocks = [b for b in (*self.prelude, *self.trunk, *self.coda) if b.layer_type == "gqa"]
+            for j, block in enumerate(gqa_blocks[:n_ve]):
+                block.mixer.enable_value_embed(j)
+            for j, block in enumerate(gqa_blocks[len(gqa_blocks) - n_ve :]):
+                block.mixer.enable_value_embed(j)
+        else:
+            self.value_embeds = None
+
         self.loop_cond = (
             LoopStepConditioner(
                 config.hidden_size, config.max_recursions, rank=config.loop_lora_rank
@@ -2045,6 +2169,9 @@ class OrreryModel(OrreryPreTrainedModel):
                 m._reset_decay_parameters()
             elif isinstance(m, GroupedQueryAttention):
                 m.reset_value_residual()
+                m.reset_value_embed()
+            elif isinstance(m, (SmearGate, UNetSkipGates)):
+                m.reset_parameters()
             elif isinstance(m, EngramConditionalMemory):
                 nn.init.constant_(m.gate_bias, -1.5)
         if self.inject_gate is not None:
@@ -2100,8 +2227,11 @@ class OrreryModel(OrreryPreTrainedModel):
         cur_mask: torch.Tensor | None = None,
         kv_mask: torch.Tensor | None = None,
         attn_ctx: _AttnForwardCtx | None = None,
+        value_embed: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         ctx_kwargs = {} if attn_ctx is None else {"attn_ctx": attn_ctx}
+        if value_embed is not None:
+            ctx_kwargs["value_embed"] = value_embed
         if self.gradient_checkpointing and self.training and not use_cache:
             # Checkpoint wrapper (aux_loss recomputed cleanly). v_first (attn_value_residual) goes in and out of the
             # checkpoint as an explicit tensor so the recomputed block reads and writes the same value.
@@ -2177,10 +2307,20 @@ class OrreryModel(OrreryPreTrainedModel):
                 "`input_ids` would silently skip it. Pass `input_ids` (optionally together with `inputs_embeds`)."
             )
 
+        if self.value_embeds is not None and input_ids is None:
+            raise ValueError(
+                "value_embeds is enabled (config.value_embeds > 0) and looks tokens up by id, so `inputs_embeds` "
+                "without `input_ids` cannot be used. Pass `input_ids`."
+            )
+
         bsz, seq_len, _ = x.shape
         past_len = cache.get_seq_length() if cache is not None else 0
 
         recursions = self.config.num_recursions if num_recursions is None else int(num_recursions)
+        if recursions != 1 and (self.unet_skip_gates is not None or self.value_embeds is not None):
+            raise ValueError(
+                f"unet_skips / value_embeds are defined over one pass through the layer stack; got num_recursions={recursions}."
+            )
         extra_mid_slots = (
             (self.adaptive_loop.max_passes - 1) * (self.adaptive_loop.end_idx - self.adaptive_loop.start_idx)
             if self.adaptive_loop is not None
@@ -2248,6 +2388,21 @@ class OrreryModel(OrreryPreTrainedModel):
         elif use_value_residual_mix:
             attn_ctx = _AttnForwardCtx(value_residual=True)
 
+        if self.smear is not None:
+            # Token smear on the embedding output. Under the training-time packed-row mask a document's first token (BOS)
+            # is not smeared from the previous document; pad rows never feed a real token.
+            smear_boundary: torch.Tensor | None = None
+            if attn_ctx is not None and attn_ctx.doc_ids is not None:
+                smear_boundary = input_ids == self.config.bos_token_id
+            x, smear_last = self.smear(
+                x,
+                prev=cache.smear_prev if cache is not None else None,
+                boundary=smear_boundary,
+                valid=cur_mask,
+            )
+            if use_cache and cache is not None:
+                cache.smear_prev = smear_last
+
         if position_ids is None and doc_positions is not None:
             cos, sin = self.rotary_emb(doc_positions, dtype=x.dtype, max_pos=seq_len - 1)
         elif position_ids is None:
@@ -2275,12 +2430,36 @@ class OrreryModel(OrreryPreTrainedModel):
         aux_layers = 0
         slot = 0
 
+        # Per-token value embeddings (one lookup per table) and the U-Net skip bookkeeping. Both live out here, not in
+        # OrreryBlock.forward, so a per-block torch.compile never sees state that crosses blocks.
+        ve_tables = None if self.value_embeds is None else [emb(input_ids) for emb in self.value_embeds]
+        skip_gates = None if self.unet_skip_gates is None else self.unet_skip_gates.gate
+        n_stack = len(self.prelude) + len(self.trunk) + len(self.coda)
+        n_skips = n_stack // 2
+        skip_saved: dict[int, torch.Tensor] = {}
+        stack_pos = 0
+
+        def _step(block: OrreryBlock, h: torch.Tensor, slot_idx: int) -> tuple[torch.Tensor, torch.Tensor | None]:
+            nonlocal stack_pos
+            pos = stack_pos
+            stack_pos += 1
+            if skip_gates is not None and pos >= n_stack - n_skips:
+                src = n_stack - 1 - pos
+                h = h + skip_gates[src].to(h.dtype) * skip_saved.pop(src)
+            ve = None
+            if ve_tables is not None and block.layer_type == "gqa" and block.mixer.ve_table is not None:
+                ve = ve_tables[block.mixer.ve_table]
+            h, aux_out = self._run_block(
+                block, h, cos, sin, cache, slot_idx, use_cache, force_recurrent,
+                cur_mask=cur_mask, kv_mask=kv_mask, attn_ctx=attn_ctx, value_embed=ve,
+            )
+            if skip_gates is not None and pos < n_skips:
+                skip_saved[pos] = h
+            return h, aux_out
+
         # 1. Prelude
         for block in self.prelude:
-            x, aux = self._run_block(
-                block, x, cos, sin, cache, slot, use_cache, force_recurrent,
-                cur_mask=cur_mask, kv_mask=kv_mask, attn_ctx=attn_ctx,
-            )
+            x, aux = _step(block, x, slot)
             if aux is not None:
                 total_aux = aux if total_aux is None else total_aux + aux
                 aux_layers += 1
@@ -2303,10 +2482,7 @@ class OrreryModel(OrreryPreTrainedModel):
                 for b_idx, block in enumerate(self.trunk):
                     if self.pkm is not None and b_idx == self._pkm_layer_idx:
                         x = self.pkm(x, attention_mask=cur_mask)
-                    x, aux = self._run_block(
-                        block, x, cos, sin, cache, slot, use_cache, force_recurrent,
-                        cur_mask=cur_mask, kv_mask=kv_mask, attn_ctx=attn_ctx,
-                    )
+                    x, aux = _step(block, x, slot)
                     if aux is not None:
                         total_aux = aux if total_aux is None else total_aux + aux
                         aux_layers += 1
@@ -2379,10 +2555,7 @@ class OrreryModel(OrreryPreTrainedModel):
 
         # 3. Coda
         for block in self.coda:
-            x, aux = self._run_block(
-                block, x, cos, sin, cache, slot, use_cache, force_recurrent,
-                cur_mask=cur_mask, kv_mask=kv_mask, attn_ctx=attn_ctx,
-            )
+            x, aux = _step(block, x, slot)
             if aux is not None:
                 total_aux = aux if total_aux is None else total_aux + aux
                 aux_layers += 1
@@ -2758,7 +2931,11 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
             self.model.engram.num_heads * self.model.engram.head_dim if self.model.engram is not None else 0
         )
         pkm_rows_read = (pkm_mod.top_k * pkm_mod.pkm_dim) if pkm_mod is not None else 0
-        active = total - inactive_experts - engram + engram_rows_read - pkm_table + pkm_rows_read
+        # value_embeds tables: a token reads one row (num_kv_heads * head_dim) per table, not the whole table.
+        ve_mod = getattr(self.model, "value_embeds", None)
+        ve_table = sum(p.numel() for p in ve_mod.parameters()) if ve_mod is not None else 0
+        ve_rows_read = (len(ve_mod) * self.config.num_key_value_heads * self.config.head_dim) if ve_mod is not None else 0
+        active = total - inactive_experts - engram + engram_rows_read - pkm_table + pkm_rows_read - ve_table + ve_rows_read
         summary = {
             "total_params": total,
             "active_params_per_token": active,

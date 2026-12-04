@@ -1,0 +1,60 @@
+{
+  "schema": "orrery-ladder-rung-fragment-v1",
+  "lane": "arch_skip",
+  "rungs": [
+    {
+      "id": "A1_unet",
+      "group": "A",
+      "kind": "quality",
+      "export_cost": true,
+      "description": "U-Net skips: first-half layer outputs added to the mirrored second-half layer inputs through scalar gates initialised to 0.",
+      "hypothesis": "Direct shallow-to-deep paths ease optimisation of the 16-layer stack and lower held-out bpb at equal tokens; the gates start closed, so step 0 equals Q0. Costs a Qwen3 export (no counterpart graph).",
+      "run": {
+        "config_overrides": {
+          "unet_skips": true
+        }
+      }
+    },
+    {
+      "id": "A2_smear",
+      "group": "A",
+      "kind": "quality",
+      "export_cost": true,
+      "description": "Token smear: previous token's embedding mixed into the current one through a sigmoid gate (scale init 0).",
+      "hypothesis": "A free one-token lookback at the embedding output saves early attention capacity (modded-nanogpt smear) and lowers bpb at equal tokens; step 0 equals Q0. Costs a Qwen3 export.",
+      "run": {
+        "config_overrides": {
+          "smear_gate": true
+        }
+      }
+    },
+    {
+      "id": "A3_value_embeds",
+      "group": "A",
+      "kind": "quality",
+      "export_cost": true,
+      "description": "Value embeddings: 2 token-indexed tables (vocab x kv_dim) added into V of the first 2 and last 2 GQA layers through scalar gates (init 0).",
+      "hypothesis": "Token-identity information injected directly into V of the outer layers lowers bpb at equal tokens (+8.4M table parameters, only 2 rows read per token); step 0 equals Q0. Costs a Qwen3 export.",
+      "run": {
+        "config_overrides": {
+          "value_embeds": 2
+        }
+      }
+    },
+    {
+      "id": "A4_all_three",
+      "group": "A",
+      "kind": "quality",
+      "export_cost": true,
+      "description": "unet_skips + smear_gate + value_embeds=2 together.",
+      "hypothesis": "The three residual-pathway changes are roughly additive; the combined gain over Q0 exceeds the best single rung. Costs a Qwen3 export.",
+      "run": {
+        "config_overrides": {
+          "unet_skips": true,
+          "smear_gate": true,
+          "value_embeds": 2
+        }
+      }
+    }
+  ]
+}
