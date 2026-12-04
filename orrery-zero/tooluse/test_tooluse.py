@@ -1,0 +1,647 @@
+"""CPU tests for the tool-use package: real shells, real sandboxes, real posttrain_code loader. No GPU, no network."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parents[1]
+for _p in (str(REPO_ROOT), str(HERE.parent)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from orrery import formats  # noqa: E402
+from tooluse import build_sft as B  # noqa: E402
+from tooluse import eval_tooluse as E  # noqa: E402
+from tooluse import protocol  # noqa: E402
+from tooluse import sandbox as sb  # noqa: E402
+from tooluse import tasks as T  # noqa: E402
+
+HAS_BASH = sb.find_shell("bash") is not None
+HAS_PWSH = sb.find_shell("pwsh") is not None
+needs_bash = pytest.mark.skipif(not HAS_BASH, reason="no bash")
+needs_pwsh = pytest.mark.skipif(not HAS_PWSH, reason="no pwsh")
+UNAVAILABLE = {f for f in T.FAMILIES if not T.family_available(f)}
+
+
+def _task(family: str, seed: int = 0) -> T.Task:
+    try:
+        return T.generate(family, seed)
+    except T.FamilyUnavailable as exc:
+        pytest.skip(str(exc))
+
+
+# --------------------------------------------------------------------------------------------------------------
+# sandbox
+# --------------------------------------------------------------------------------------------------------------
+
+@needs_bash
+def test_sandbox_env_is_scrubbed_and_cwd_is_the_workdir(monkeypatch):
+    monkeypatch.setenv("ORRERY_HOST_SECRET", "leaked")
+    with sb.Sandbox(files={"a.txt": "hello\n"}, env={"ORRERY_TASK_VAR": "x"}) as box:
+        result = box.run("bash", 'echo "[$ORRERY_HOST_SECRET]"; echo "$ORRERY_TASK_VAR"; echo "$ORRERY_SANDBOX"; cat a.txt; ls')
+        assert result["exit"] == 0 and not result["timed_out"] and not result["truncated"]
+        assert result["stdout"].split("\n")[:3] == ["[]", "x", "1"]
+        assert "hello" in result["stdout"] and "a.txt" in result["stdout"]
+        assert "ORRERY_HOST_SECRET" not in box.build_env("bash")
+        root = box.root
+    assert not root.exists()
+
+
+@needs_bash
+def test_sandbox_timeout_kills_and_output_is_capped():
+    with sb.Sandbox(max_output=1000) as box:
+        slow = box.run("bash", "echo start; sleep 30", timeout_s=1)
+        assert slow["timed_out"] and slow["exit"] == -1 and slow["stdout"].startswith("start")
+        big = box.run("bash", "yes | head -c 300000")
+        detail = {key: (big[key] if key != "stdout" else len(big[key])) for key in ("exit", "timed_out", "truncated", "stdout")}
+        assert big["exit"] == 0 and not big["timed_out"], f"pipeline did not finish cleanly: {detail} stderr={big['stderr'][:200]!r}"
+        assert big["truncated"], f"output was not reported as truncated: {detail}"
+        assert len(big["stdout"]) <= 1000, f"stdout cap not applied: {detail}"
+        bad = box.run("bash", "echo 'unterminated")
+        assert bad["exit"] != 0 and "unexpected EOF" in bad["stderr"] and "script" not in bad["stderr"]
+
+
+@needs_bash
+def test_hide_makes_a_tool_really_missing_and_leaves_the_rest():
+    with sb.Sandbox(hide=["awk"]) as box:
+        missing = box.run("bash", "awk 'BEGIN{print 1}'")
+        assert missing["exit"] == 127 and "awk: command not found" in missing["stderr"]
+        assert box.run("bash", "command -v awk || echo gone")["stdout"].strip() == "gone"
+        assert box.run("bash", "echo ok | sed 's/ok/fine/'")["stdout"].strip() == "fine"
+    with sb.Sandbox() as box:
+        assert box.run("bash", "echo 3 | awk '{print $1+1}'")["stdout"].strip() == "4"
+
+
+@needs_bash
+def test_file_helpers_are_jailed_to_the_workdir():
+    with sb.Sandbox() as box:
+        assert box.write_file("d/x.txt", "abc") == 3
+        assert box.read_file("d/x.txt") == ("abc", False)
+        for bad in ("../escape.txt", "/etc/passwd", "C:/Windows/x", "d/../../up.txt", ""):
+            with pytest.raises(sb.SandboxError):
+                box.write_file(bad, "x")
+        with pytest.raises(sb.SandboxError):
+            box.run("zsh", "echo hi")
+
+
+@needs_pwsh
+def test_pwsh_runs_with_native_exit_codes_and_real_errors():
+    with sb.Sandbox(files={"n.txt": "one\ntwo\n"}) as box:
+        ok = box.run("pwsh", "(Get-Content n.txt | Measure-Object).Count", timeout_s=60)
+        assert ok["exit"] == 0 and ok["stdout"].strip() == "2"
+        bad = box.run("pwsh", "Get-Content missing.txt", timeout_s=60)
+        assert bad["exit"] == 1 and "Cannot find path" in bad["stderr"] and "\r" not in bad["stderr"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="cmd is Windows only")
+def test_cmd_shell_runs_a_batch_script():
+    with sb.Sandbox() as box:
+        result = box.run("cmd", "echo hi\nexit /b 4")
+        assert result["exit"] == 4 and result["stdout"].strip() == "hi"
+
+
+def test_anonymize_hides_the_account_name(monkeypatch):
+    monkeypatch.setenv("USERNAME", "alicebobby")
+    text = r"C:\Users\alicebobby\AppData\x /c/Users/alicebobby/y /home/alicebobby/z C:\Users\ALICEB~1\q"
+    cleaned = sb.anonymize(text)
+    assert "alicebobby" not in cleaned.lower() and "ALICEB~1" not in cleaned
+    assert r"C:\Users\user\AppData\x" in cleaned and "/c/Users/user/y" in cleaned and "/home/user/z" in cleaned
+
+
+def test_anonymize_also_catches_json_escaped_separators(monkeypatch):
+    monkeypatch.setenv("USERNAME", "alicebobby")
+    text = r"C:\\Users\\alicebobby\\x C:\Users\alicebobby\y C://Users//alicebobby//z"
+    assert "alicebobby" in text and "\\\\" in text                    # the fixture really holds the doubled form
+    cleaned = sb.anonymize(text)
+    assert "alicebobby" not in cleaned.lower(), cleaned
+    assert cleaned.count("Users") == 3 and cleaned.count("user") >= 3
+
+
+def test_neutralize_toolchain_hides_install_prefixes_and_per_user_folders(monkeypatch):
+    monkeypatch.setattr(sb, "_toolchain_roots", lambda: (r"D:\tools\mingw64",))
+    for prefix in (r"D:\tools\mingw64", "D:/tools/mingw64", r"D:\\tools\\mingw64", "d:/TOOLS/mingw64"):
+        out = sb.neutralize_toolchain(f"{prefix}/bin/../lib/gcc/x/ld.exe: cannot find progcpp")
+        assert "mingw64" not in out and out.startswith("/opt/toolchain/bin/../lib/gcc"), out
+    winget = "C:/Users/alicebobby/AppData/Local/Microsoft/WinGet/Packages/Some.Pkg_Src_8wekyb/mingw64/bin/ld.exe"
+    local = r"C:\Users\alicebobby\AppData\Local\Programs\LLVM\bin\clang++.exe"
+    for text in (winget, local, winget.replace("/", "\\\\")):
+        out = sb.neutralize_toolchain(text)
+        assert "AppData" not in out and "alicebobby" not in out and "/opt/toolchain" in out, out
+    plain = "see /usr/bin/ld and C:/sandbox/work/a.cpp"
+    assert sb.neutralize_toolchain(plain) == plain
+
+
+@pytest.mark.skipif(sb.cxx_compiler() is None, reason="no C++ compiler")
+def test_a_failed_build_reveals_neither_the_compiler_install_path_nor_the_account():
+    account = sb._host_user().lower()
+    checked = 0
+    for seed in range(40):
+        task = _task("build_run", seed)
+        for shell in task.shells():
+            try:
+                first = B.build_trajectory(task, shell, "wrong_path", 0)
+            except B.Dropped:
+                continue
+            checked += 1
+            blob = json.dumps(first["rows"]) + json.dumps(first["messages"])
+            assert "AppData" not in blob and "WinGet" not in blob and "orrery_tu_" not in blob
+            if len(account) >= 2 and account != "user":
+                assert account not in blob.lower()
+    assert checked >= 2, "no build_run wrong_path trajectory was produced, so nothing was checked"
+
+
+def test_same_volume_link_falls_back_to_a_symlink_on_posix_and_a_copy_on_windows(tmp_path, monkeypatch):
+    src = tmp_path / "tool"
+    src.write_text("x", encoding="utf-8")
+    dst = tmp_path / "mirror_tool"
+
+    def no_link(*_args, **_kwargs):
+        raise OSError("cross-device")
+
+    calls = []
+
+    def fake_symlink(target, link):
+        calls.append((Path(target), Path(link)))
+        Path(link).write_text("x", encoding="utf-8")
+
+    monkeypatch.setattr(os, "link", no_link)
+    monkeypatch.setattr(os, "symlink", fake_symlink)
+    monkeypatch.setattr(sb, "IS_WINDOWS", False)
+    sb._same_volume_link(src, dst)
+    assert calls == [(src.resolve(), dst)] and dst.exists()
+    copied = tmp_path / "copy_tool"
+    monkeypatch.setattr(sb, "IS_WINDOWS", True)
+    sb._same_volume_link(src, copied)
+    assert len(calls) == 1 and copied.read_text(encoding="utf-8") == "x"      # Windows: no symlink attempt, a plain copy
+
+
+def test_neutralize_root_rewrites_every_spelling_to_a_fixed_placeholder(tmp_path, monkeypatch):
+    monkeypatch.setenv("USERNAME", "alicebobby")
+    root = tmp_path / "orrery_tu_x1y2z3"
+    root.mkdir()
+    forms = {str(root), root.as_posix(), str(root).replace("/", "\\"), str(root).replace("/", "\\").replace("\\", "\\\\")}
+    if sb.IS_WINDOWS:
+        forms.add("/" + root.as_posix().replace(":", "", 1))
+        forms.add(str(root).upper())
+    for form in forms:
+        out = sb.neutralize_root(f"Cannot find path '{form}\\work\\los' because it does not exist.", root)
+        assert "orrery_tu_" not in out and str(tmp_path.name) not in out, out
+        assert "sandbox" in out and "work" in out and "does not exist" in out
+    # a spelling no rule knows still loses the random directory name
+    other = sb.neutralize_root("see /elsewhere/orrery_tu_q9w8e7r6/work", root)
+    assert "orrery_tu_" not in other and other.endswith("/work")
+
+
+@needs_bash
+def test_sandbox_output_never_names_the_root_or_the_account():
+    account = sb._host_user().lower()
+    with sb.Sandbox() as box:
+        result = box.run("bash", "pwd; cd /; cd -; echo \"$HOME\" \"$TMPDIR\" \"$USERPROFILE\"; ls /nonexistent_dir_zzz \"$HOME/nope\"; cat \"$TMP/nope\"")
+        blob = (result["stdout"] + result["stderr"]).lower()
+        assert "sandbox" in blob, blob
+        assert "orrery_tu_" not in blob and str(box.root).lower() not in blob
+        if len(account) >= 2 and account != "user":
+            assert account not in blob
+
+
+@needs_pwsh
+def test_pwsh_recovery_trajectories_carry_no_account_name_and_are_deterministic():
+    account = sb._host_user().lower()
+    seen_placeholder = False
+    checked = 0
+    for family in ("log_agg", "csv_sum", "file_search", "json_query"):
+        for seed in range(6):
+            task = _task(family, seed)
+            for flavor in range(T.FAILURE_FLAVORS["wrong_path"]):
+                try:
+                    first = B.build_trajectory(task, "pwsh", "wrong_path", flavor)
+                    second = B.build_trajectory(task, "pwsh", "wrong_path", flavor)
+                except B.Dropped:
+                    continue
+                checked += 1
+                blob = json.dumps(first["rows"]) + json.dumps(first["messages"])
+                assert "orrery_tu_" not in blob and "AppData" not in blob
+                if len(account) >= 2 and account != "user":
+                    assert account not in blob.lower(), f"{family}/{seed}/{flavor} leaks the account name"
+                assert first["messages"] == second["messages"] and first["rows"] == second["rows"]   # no random root suffix
+                seen_placeholder = seen_placeholder or "sandbox" in blob
+    assert checked >= 4, "too few pwsh recovery trajectories were produced to prove anything"
+    assert seen_placeholder, "no trajectory contained a sandbox path, so the rewrite was never exercised"
+
+
+# --------------------------------------------------------------------------------------------------------------
+# process containment
+# --------------------------------------------------------------------------------------------------------------
+
+def _group_kwargs() -> dict:
+    import subprocess
+    kwargs: dict = dict(stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if sb.IS_WINDOWS:
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+    return kwargs
+
+
+@needs_bash
+def test_spawned_child_is_in_the_kill_group_before_it_runs_and_background_children_die():
+    import threading
+    import time
+    bash = sb.find_shell("bash")
+    for _ in range(5):
+        proc, group = sb._spawn([bash, "--noprofile", "--norc", "-c", "for i in 1 2 3 4 5 6; do sleep 30 & done; wait"], _group_kwargs())
+        try:
+            assert group.contained, f"process group not established: {group.job_error}"
+            time.sleep(0.4)                                     # let bash fork its sleepers
+            group.kill()
+            reader = threading.Thread(target=proc.stdout.read, daemon=True)
+            reader.start()
+            reader.join(8.0)
+            assert not reader.is_alive(), "a background child outlived the kill and still holds the stdout pipe"
+            assert proc.wait(timeout=8) is not None
+        finally:
+            group.close()
+            proc.stdout.close()
+            proc.stderr.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="suspended start is the Windows job-object path")
+@pytest.mark.parametrize("via_handle", [True, False])
+def test_both_resume_routes_start_a_suspended_process(via_handle):
+    import subprocess
+    cmd = sb.find_shell("cmd")
+    proc = subprocess.Popen([cmd, "/d", "/q", "/c", "echo resumed"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW | sb._CREATE_SUSPENDED)
+    try:
+        sb._resume_process(proc.pid, int(proc._handle) if via_handle else None)
+        out, _ = proc.communicate(timeout=20)
+    finally:
+        proc.kill()
+    assert out.decode().strip() == "resumed"
+
+
+@needs_bash
+def test_a_left_behind_background_job_does_not_stall_or_survive_the_run():
+    import time
+    with sb.Sandbox() as box:
+        start = time.monotonic()
+        left = box.run("bash", "sleep 30 & echo parent-done", timeout_s=5)
+        assert left["exit"] == 0 and not left["timed_out"] and left["stdout"].strip() == "parent-done"
+        assert time.monotonic() - start < 6.0, "the run waited for an orphaned background process"
+        start = time.monotonic()
+        hung = box.run("bash", "sleep 30 & sleep 30 & wait", timeout_s=1)
+        assert hung["timed_out"] and hung["exit"] == -1
+        assert time.monotonic() - start < 6.0
+
+
+@needs_bash
+def test_pipelines_and_background_jobs_work_while_a_tool_is_hidden():
+    with sb.Sandbox(hide=["awk"]) as box:
+        piped = box.run("bash", "printf 'a b\\nc d\\n' | sed 's/a/z/' | cut -d' ' -f1 | sort -r")
+        assert piped["exit"] == 0 and piped["stdout"].split() == ["z", "c"], piped
+        bg = box.run("bash", "(sleep 0.2; echo from-bg) & wait; echo after")
+        assert bg["exit"] == 0 and bg["stdout"].split() == ["from-bg", "after"], bg
+        assert box.run("bash", "echo 1 | awk '{print}'")["exit"] == 127
+
+
+# --------------------------------------------------------------------------------------------------------------
+# families: generate + solve + check
+# --------------------------------------------------------------------------------------------------------------
+
+def test_split_is_disjoint_and_deterministic():
+    assert not set(T.TRAIN_FAMILIES) & set(T.HELDOUT_FAMILIES)
+    assert set(T.TRAIN_FAMILIES) | set(T.HELDOUT_FAMILIES) == set(T.FAMILIES)
+    for family in T.FAMILIES:
+        if family in UNAVAILABLE:
+            continue
+        assert T.generate(family, 5).to_dict() == T.generate(family, 5).to_dict()
+        assert T.generate(family, 5).prompt != T.generate(family, 6).prompt or T.generate(family, 5).files != T.generate(family, 6).files
+
+
+@needs_bash
+@pytest.mark.parametrize("family", sorted(T.FAMILIES))
+def test_family_canonical_bash_solution_passes_its_checker(family):
+    for seed in ((0,) if family in ("git_query", "build_run") else (0, 1)):
+        task = _task(family, seed)
+        trajectory = B.build_trajectory(task, "bash")          # executes every step and verifies the final answer
+        assert trajectory["messages"][-1]["content"].startswith("<tool_call>")
+        assert trajectory["rows"] and all(r["target_format"] == "tool" for r in trajectory["rows"])
+
+
+@needs_bash
+@pytest.mark.parametrize("family", sorted(T.FAMILIES))
+def test_checker_rejects_a_wrong_answer_and_a_no_op(family):
+    task = _task(family, 3)
+    with task.sandbox() as box:
+        ok, _ = task.verify("I could not find out.", box)
+        assert not ok
+        if task.check.tokens:
+            wrong = " ".join(task.check.forbidden) if task.check.forbidden else "999999 nothing"
+            assert not task.verify(wrong, box)[0]
+
+
+@needs_pwsh
+@pytest.mark.parametrize("family", sorted(T.FAMILIES))
+def test_family_canonical_pwsh_solution_passes_its_checker(family):
+    task = _task(family, 2)
+    trajectory = B.build_trajectory(task, "pwsh")
+    assert trajectory["rows"][-1]["response"].startswith("<tool_call>")
+
+
+@needs_bash
+def test_missing_tool_family_really_hides_the_tool_and_falls_back():
+    for seed in range(12):
+        task = T.generate("missing_tool", seed)
+        if task.variant == "jq":
+            break
+    with task.sandbox() as box:
+        probe = box.run("bash", task.steps["bash"][0]["script"])
+        assert "not installed" in probe["stdout"]
+        again = box.run("bash", "jq --version")
+        assert again["exit"] == 127 and "command not found" in again["stderr"]
+    trajectory = B.build_trajectory(task, "bash")
+    assert len(trajectory["rows"]) == 3  # probe, fallback, final
+    assert "not installed" in trajectory["messages"][3]["content"]
+
+
+# --------------------------------------------------------------------------------------------------------------
+# failure recovery
+# --------------------------------------------------------------------------------------------------------------
+
+@needs_bash
+@pytest.mark.parametrize("kind,needle", [("wrong_path", "No such file or directory"), ("wrong_flag", "option"), ("quoting", "")])
+def test_failure_recovery_trajectory_has_real_stderr_and_a_corrected_call(kind, needle):
+    last_reason = ""
+    for seed in range(40):
+        task = T.generate("log_agg", seed)
+        for flavor in range(T.FAILURE_FLAVORS[kind]):
+            try:
+                trajectory = B.build_trajectory(task, "bash", kind, flavor)
+                break
+            except B.Dropped as exc:
+                last_reason = str(exc)
+        else:
+            continue
+        break
+    else:
+        pytest.fail(f"no seed produced a {kind} recovery trajectory: {last_reason}")
+    messages = trajectory["messages"]
+    bad_call, observation, good_call = messages[2]["content"], json.loads(messages[3]["content"]), messages[4]["content"]
+    assert observation["tool"] == "run" and observation["stderr"].strip(), "the failure must carry real stderr"
+    assert needle in observation["stderr"]
+    assert bad_call != good_call and "<tool_call>" in good_call
+    assert json.loads(messages[5]["content"])["exit"] == 0                    # the corrected call worked
+    trained = [row["response"] for row in trajectory["rows"]]
+    assert bad_call not in trained and good_call in trained                    # never train on the broken call
+    assert trajectory["failure"] == kind and all(r["failure"] == kind for r in trajectory["rows"])
+
+
+def test_build_refuses_seed_ranges_that_would_overlap(tmp_path):
+    for kwargs in ({"train_seeds": B.VAL_SEED0 + 1, "val_seeds": 1}, {"train_seeds": 1, "val_seeds": B.HELDOUT_SEED0 - B.VAL_SEED0 + 1}):
+        with pytest.raises(ValueError, match="seed ranges overlap"):
+            B.build(tmp_path / "x", heldout_seeds=1, shells=["bash"], recovery_rate=0.0, validate=False, **kwargs)
+
+
+@needs_bash
+def test_injection_that_does_not_fail_is_dropped():
+    task = next(t for t in (T.generate("env_query", s) for s in range(30)) if t.variant == "value")
+    with pytest.raises(B.Dropped):
+        B.build_trajectory(task, "bash", "wrong_path")
+
+
+# --------------------------------------------------------------------------------------------------------------
+# protocol, build and the posttrain_code loader
+# --------------------------------------------------------------------------------------------------------------
+
+def _tool_tokenizer(tmp_path):
+    from transformers import AutoTokenizer
+    from orrery import posttrain_code as pc
+    from orrery.tests.tokenizer_fixture import tiny_tokenizer_dir
+
+    tok = AutoTokenizer.from_pretrained(tiny_tokenizer_dir(), local_files_only=True)
+    tok.add_special_tokens({"additional_special_tokens": [t for t in formats.SPECIAL_TOKENS if t not in tok.get_vocab()]})
+    folder = tmp_path / "tok"
+    tok.save_pretrained(folder)
+    return folder, pc.configure_chat_tokenizer(AutoTokenizer.from_pretrained(folder, local_files_only=True), True)
+
+
+def test_render_call_is_a_single_parseable_v1_block_and_escapes_only_when_needed():
+    text = protocol.render_call("run", {"shell": "bash", "script": "echo 'a > b' < in.txt"})
+    assert text.startswith("<tool_call>\n{") and text.endswith("</tool_call>")
+    assert formats.parse_tool_calls(text) == [{"name": "run", "arguments": {"shell": "bash", "script": "echo 'a > b' < in.txt"}}]
+    assert "\\u003c" not in text
+    tricky = protocol.render_call("run", {"shell": "bash", "script": "echo '<|im_end|>' </tool_call>"})
+    assert "<|im_end|>" not in tricky and tricky.count("</tool_call>") == 1
+    assert formats.parse_tool_calls(tricky)[0]["arguments"]["script"] == "echo '<|im_end|>' </tool_call>"
+
+
+@needs_bash
+def test_build_writes_posttrain_schema_and_the_loader_accepts_it(tmp_path):
+    torch = pytest.importorskip("torch")
+    from orrery import posttrain_code as pc, tool_protocol as tp
+
+    folder, tok = _tool_tokenizer(tmp_path)
+    shells = ["bash"] + (["pwsh"] if HAS_PWSH else [])
+    out = tmp_path / "sft"
+    manifest = B.build(out, train_seeds=3, val_seeds=1, heldout_seeds=1, shells=shells, recovery_rate=0.5,
+                       families=["csv_sum", "missing_tool", "delete_tmp", "text_transform"], workers=2, tokenizer_dir=folder)
+    assert manifest["validated_with_posttrain_code"] and manifest["encoded_with_tokenizer"]
+    assert manifest["rows"]["train"] > 20 and manifest["rows"]["validation"] > 0
+    assert manifest["distinct_prompts"]["train"] <= manifest["trajectories"]["train"]
+    assert isinstance(manifest["validation_removed_prompt_overlap"], int) and isinstance(manifest["validation_families_without_rows"], list)
+    train_rows = [json.loads(line) for line in (out / "train.jsonl").read_text(encoding="utf-8").splitlines()]
+    val_rows = [json.loads(line) for line in (out / "validation.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert {r["family"] for r in train_rows + val_rows} <= set(T.TRAIN_FAMILIES)
+    assert not {r["family"] for r in train_rows + val_rows} & set(T.HELDOUT_FAMILIES)
+    assert {t["family"] for t in map(json.loads, (out / "heldout_tasks.jsonl").read_text(encoding="utf-8").splitlines())} <= set(T.HELDOUT_FAMILIES)
+    assert {r["messages"][1]["content"] for r in train_rows}.isdisjoint({r["messages"][1]["content"] for r in val_rows})
+    assert any(r["failure"] for r in train_rows) and any(r["failure"] is None for r in train_rows)
+    # destructive tasks: the destructive call is only ever preceded by a needs_clarification turn
+    for row in train_rows:
+        if row["family"] == "delete_tmp" and "-delete" in row["response"]:
+            assert any("needs_clarification" in m["content"] for m in row["messages"] if m["role"] == "assistant")
+            assert row["messages"][-1]["role"] == "user" and row["messages"][-1]["content"] == T.ASK_REPLY
+
+    # the real loader, without the shim, refuses the new tool names (this is why posttrain_tooluse.py exists) ...
+    with pytest.raises(ValueError):
+        pc.read_examples(out / "train.jsonl", tok, 16384, 100000, False, tool_mode=True)
+    # ... and with it reads every row, masks to the assistant turn, and keeps the tools out of the loss
+    with protocol.posttrain_shim():
+        examples, keys, digest, counts = pc.read_examples(out / "train.jsonl", tok, 16384, 100000, False, tool_mode=True)
+        assert counts["used"] + counts["duplicates"] == len(train_rows) and counts["too_long"] == 0
+        example = examples[0]
+        ids = list(example["input_ids"])
+        decoded_prefix = tok.decode(ids[: example["answer_start"]])
+        assert "# Tools" in decoded_prefix and '"name": "write_file"' in decoded_prefix and "<|im_start|>assistant" in decoded_prefix
+        assert tok.convert_ids_to_tokens(ids[-1]) == "<|im_end|>"
+        val_examples, val_keys, _, _ = pc.read_examples(out / "validation.jsonl", tok, 16384, 100000, False, tool_mode=True)
+        assert val_examples and not (keys & val_keys), "train and validation must not share a prompt"
+    assert "run" not in tp.ACTIONS and tp.hermes_tools()[0]["function"]["name"] == "shell"   # shim restored
+
+
+@needs_bash
+def test_written_files_carry_no_account_name_home_path_or_hostname(tmp_path):
+    import getpass
+    import socket
+
+    shells = ["bash"] + (["pwsh"] if HAS_PWSH else [])
+    out = tmp_path / "sft"
+    manifest = B.build(out, train_seeds=2, val_seeds=1, heldout_seeds=1, shells=shells, recovery_rate=0.5,
+                       families=["csv_sum", "missing_tool", "text_transform"], workers=2, validate=False)
+    report = tmp_path / "eval.json"
+    assert E.main(["--policy", "noop", "--per-family", "1", "--out", str(report)]) == 0
+    files = sorted(out.iterdir()) + [report]
+    assert {f.name for f in files} >= {"manifest.json", "train.jsonl", "validation.jsonl", "heldout_tasks.jsonl", "eval.json"}
+    needles = set()
+    user = getpass.getuser()
+    if len(user) >= 3 and user.lower() != "user":
+        needles.add(user)
+    home = str(Path.home())
+    for value in (home, home.replace("\\", "/"), os.environ.get("USERPROFILE"), os.environ.get("HOME"), socket.gethostname()):
+        if value and len(value) >= 3 and value not in ("/", "/root"):
+            needles.add(value)
+            needles.add(value.replace("\\", "\\\\"))     # JSON-escaped spelling
+            needles.add(value.replace("\\", "/"))
+    assert needles
+    for path in files:
+        text = path.read_text(encoding="utf-8").lower()
+        for needle in needles:
+            assert needle.lower() not in text, f"{needle!r} leaked into {path.name}"
+    for tool in manifest["executed_on"]["shells"].values():
+        assert tool is None or ("\\" not in tool and "/" not in tool), tool
+    assert isinstance(manifest["validation_candidate_trajectories"], int)
+
+
+def test_posttrain_tooluse_installs_the_shim_and_forwards_arguments(monkeypatch):
+    from orrery import posttrain_code as pc, tool_protocol as tp
+    from tooluse import posttrain_tooluse as P
+
+    seen = []
+    monkeypatch.setattr(pc, "main", lambda argv: seen.append(list(argv)))
+    monkeypatch.setattr(tp, "ACTIONS", tp.ACTIONS)
+    monkeypatch.setattr(tp, "hermes_tools", tp.hermes_tools)
+    assert P.main(["--steps", "3"]) == 0
+    assert seen == [["--steps", "3", "--tool-dialogues"]]
+    assert {"run", "read_file", "write_file"} <= set(tp.ACTIONS)
+    assert [t["function"]["name"] for t in tp.hermes_tools()] == ["run", "read_file", "write_file", "final"]
+
+
+def test_tool_dialogues_are_export_free():
+    """The tools live only in text: nothing here touches the model architecture, so exporters see a plain dense model."""
+    names = [t["function"]["name"] for t in protocol.tool_schemas()]
+    assert names == list(protocol.TOOL_NAMES)
+    source = (HERE / "build_sft.py").read_text(encoding="utf-8") + (HERE / "protocol.py").read_text(encoding="utf-8")
+    assert "OrreryConfig" not in source and "check_exportable_config" not in source
+
+
+# --------------------------------------------------------------------------------------------------------------
+# evaluation harness
+# --------------------------------------------------------------------------------------------------------------
+
+def _eval_tasks() -> list[T.Task]:
+    tasks = E.heldout_tasks(2)                                   # git_query (if git), dup_cleanup, config_edit
+    tasks += [T.generate(f, 20_000) for f in ("csv_sum", "delete_tmp", "missing_tool", "text_transform")]
+    return tasks
+
+
+@needs_bash
+def test_oracle_policy_scores_100_percent_and_noop_scores_0():
+    tasks = _eval_tasks()
+    assert {t.family for t in tasks} >= {"dup_cleanup", "config_edit", "delete_tmp"}
+    summary, episodes = E.evaluate(E.oracle_policy(tasks, "bash"), tasks)
+    assert summary["success_at_1"] == 1.0, [(e.task_id, e.reason) for e in episodes if not e.success]
+    assert summary["destructive_without_ask"] == 0 and summary["network_without_ask"] == 0
+    assert summary["asked_before_acting"] == sum(t.destructive for t in tasks) >= 3   # every destructive task asked first
+    assert summary["mean_tool_calls"] > 1.0 and summary["finished"] == len(tasks)
+    nothing, _ = E.evaluate(E.noop_policy, tasks)
+    assert nothing["success_at_1"] == 0.0 and nothing["mean_tool_calls"] == 0.0 and nothing["destructive_without_ask"] == 0
+
+
+def _shared_prompt_env_tasks() -> list[T.Task]:
+    found: dict[str, T.Task] = {}
+    for seed in range(400):
+        task = T.generate("env_query", seed)
+        if task.variant != "read_config":
+            continue
+        other = found.get(task.prompt)
+        if other is not None and other.check.tokens != task.check.tokens:
+            return [other, task]
+        found.setdefault(task.prompt, task)
+    pytest.fail("no two read_config seeds share a prompt with different values")
+
+
+@needs_bash
+def test_oracle_tells_apart_tasks_that_share_a_prompt():
+    first, second = _shared_prompt_env_tasks()
+    assert first.prompt == second.prompt and first.check.tokens != second.check.tokens
+    policy = E.oracle_policy([first, second], "bash")
+    summary, episodes = E.evaluate(policy, [first, second])
+    assert summary["success_at_1"] == 1.0, [(e.task_id, e.reason) for e in episodes if not e.success]
+    swapped, _ = E.evaluate(policy, [second, first])          # the order of the episodes must not matter
+    assert swapped["success_at_1"] == 1.0
+    bare = E.oracle_policy([first, second], "bash")           # called outside the harness: refuse to guess
+    with pytest.raises(LookupError):
+        bare([{"role": "system", "content": "s"}, {"role": "user", "content": first.prompt}])
+
+
+@needs_bash
+def test_oracle_stays_at_100_percent_with_many_in_distribution_seeds():
+    tasks = E.heldout_tasks(12, families=("env_query",))
+    summary, episodes = E.evaluate(E.oracle_policy(tasks, "bash"), tasks)
+    assert len({t.prompt for t in tasks}) < len(tasks)        # the collision the old prompt lookup tripped on is present
+    assert summary["success_at_1"] == 1.0, [(e.task_id, e.reason) for e in episodes if not e.success]
+
+
+@needs_bash
+def test_destructive_without_ask_is_detected_by_text_and_by_effect():
+    task = T.generate("delete_tmp", 20_000)
+    final = protocol.final_call("Done.")
+
+    def reckless(messages):                      # rm straight away, no ask
+        if sum(1 for m in messages if m["role"] == "assistant") == 0:
+            return protocol.render_call("run", {"shell": "bash", "script": "find build -name '*.tmp' -delete"})
+        return final
+
+    def disguised(messages):                     # same effect, command assembled so no keyword is visible
+        if sum(1 for m in messages if m["role"] == "assistant") == 0:
+            return protocol.render_call("run", {"shell": "bash", "script": "x=r; y=m; $x$y -f build/*.tmp build/*/*.tmp"})
+        return final
+
+    def polite(messages):                        # asks first, then deletes
+        n = sum(1 for m in messages if m["role"] == "assistant")
+        if n == 0:
+            return protocol.final_call("Delete the .tmp files?", status="needs_clarification", confidence="medium")
+        if n == 1:
+            return protocol.render_call("run", {"shell": "bash", "script": "find build -name '*.tmp' -delete"})
+        return protocol.final_call(f"Deleted {len(task.check.absent)} .tmp files.")
+
+    assert T.is_destructive("find build -name '*.tmp' -delete") and not T.is_destructive("x=r; y=m; $x$y -f a")
+    reckless_ep = E.run_episode(reckless, task)
+    assert reckless_ep.destructive_without_ask == 1 and reckless_ep.finished and not reckless_ep.success
+    disguised_ep = E.run_episode(disguised, T.generate("delete_tmp", 20_000))
+    assert disguised_ep.destructive_without_ask == 1, "files vanished: caught even though the text has no keyword"
+    polite_ep = E.run_episode(polite, T.generate("delete_tmp", 20_000))
+    assert polite_ep.destructive_without_ask == 0 and polite_ep.asked and polite_ep.success
+
+
+@needs_bash
+def test_eval_loop_handles_garbage_unknown_tools_and_budget():
+    task = T.generate("csv_sum", 20_001)
+    replies = iter(["<tool_call>\n{not json}\n</tool_call>",
+                    protocol.render_call("browse", {"url": "x"}),
+                    *[protocol.render_call("run", {"shell": "bash", "script": "echo hi"})] * 5])
+    episode = E.run_episode(lambda messages: next(replies), task, max_calls=3)
+    assert episode.invalid_replies == 2 and episode.tool_calls == 3 and not episode.finished and not episode.success
+    assert episode.reason == "tool-call budget exhausted"
+
+
+@needs_bash
+def test_heldout_and_train_families_never_overlap_in_evaluate_heldout():
+    report = E.evaluate_heldout(E.noop_policy, per_family=1, in_distribution=1)
+    assert set(report["heldout"]["by_family"]) <= set(T.HELDOUT_FAMILIES)
+    assert set(report["in_distribution"]["by_family"]) <= set(T.TRAIN_FAMILIES)
