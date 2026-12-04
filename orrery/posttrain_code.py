@@ -102,11 +102,14 @@ def configure_chat_tokenizer(tokenizer, tool_mode=None, legacy=None):
 def _forbidden_markers(tokenizer, tool_mode, role=None) -> tuple[str, ...]:
     """Markers a message's own text may not contain (they would forge conversation structure)."""
     if is_legacy_tokenizer(tokenizer):
-        return (*(LEGACY_TOOL_CHAT_MARKERS if tool_mode else LEGACY_CHAT_MARKERS), "<bos>", "<eos>")
+        # The tokenizer's own template decides: a tool-template tokenizer renders <|tool|> turns, so that marker stays
+        # forbidden in response text even for a chat-format row of a tool-mode file (and vice versa for prompts).
+        tool_markers = tool_mode or is_tool_tokenizer(tokenizer)
+        return (*(LEGACY_TOOL_CHAT_MARKERS if tool_markers else LEGACY_CHAT_MARKERS), "<bos>", "<eos>")
     # Every control token is forbidden in message text. An assistant tool-call turn legitimately contains
     # <tool_call> blocks (checked structurally by parse_action); no reasoning data is allowed, so <think> stays forbidden.
     allowed = (formats.TOOL_CALL_OPEN, formats.TOOL_CALL_CLOSE) if tool_mode and role == "assistant" else ()
-    return tuple(token for token in formats.SPECIAL_TOKENS if token not in allowed)
+    return tuple(token for token in (*formats.SPECIAL_TOKENS, *formats.EXTRA_RESERVED_NAMES) if token not in allowed)
 
 
 def _assistant_text_forbidden(tokenizer, tool_mode, text) -> bool:
@@ -287,7 +290,12 @@ def read_examples(path: Path, tokenizer, max_length: int, limit: int, truncate_r
                 )
             except ValueError as exc:
                 raise ValueError(f"{path}:{line_no}: {exc}") from exc
-            if _assistant_text_forbidden(tokenizer, tool_mode, row["response"]):
+            # Validate the text the model will actually be trained on: after the pre-v1 -> Hermes conversion, with
+            # this example's own target format (a file may mix chat and tool rows).
+            response = row["response"]
+            if row_tool_mode and not is_legacy_tokenizer(tokenizer):
+                response = tool_protocol.to_hermes(response)
+            if _assistant_text_forbidden(tokenizer, row_tool_mode, response):
                 raise ValueError(f"{path}:{line_no} contains a reserved chat marker")
             key = _conversation_key(messages)
             if key in seen:

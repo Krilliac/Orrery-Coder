@@ -234,9 +234,44 @@ _TOOL_CALL_RE = re.compile(re.escape(TOOL_CALL_OPEN) + r"\s*(.*?)\s*" + re.escap
 _TOOL_CALL_OPEN_RE = re.compile(re.escape(TOOL_CALL_OPEN))
 
 
+# train_lm's default tokenizer registers 64 specials (``<|reserved_18|>`` .. ``<|reserved_41|>`` beyond the 40 fixed
+# names), and any ``<|name|>`` may be special in some tokenizer, so every ``<|word|>`` plus the fixed non-pipe names
+# counts as a control-token start. ``EXTRA_RESERVED_NAMES`` lists the extra reserved names for substring validators.
+EXTRA_RESERVED_NAMES: tuple[str, ...] = tuple(f"<|reserved_{i}|>" for i in range(18, 64))
+_MARKER_START_RE = re.compile(
+    r"<(?=\|\w+\|>|/?(?:" + "|".join(re.escape(t.strip("<>").lstrip("/")) for t in SPECIAL_TOKENS if "|" not in t)
+    + r")>)"
+)
+
+
+def dumps_json(value: Any, *, compact: bool = False) -> str:
+    """The one canonical JSON text for tool-call arguments and tool observations.
+
+    Plain ``json.dumps(..., ensure_ascii=False)``, which is what ``jinja2``'s ``tojson``-free Hermes renderers,
+    llama.cpp ``--jinja`` and Sonder Inference's Hermes parser produce and accept, with a single exception: a ``<``
+    that would start a control-token name (``<|im_end|>``, ``<tool_call>``, ...) is written ``\\u003c`` so file
+    contents can never forge conversation structure. Every other ``<`` or ``>`` (``a < b``, ``List<int>``) stays
+    literal, so training text matches what a stock runtime generates (the template's own ``tojson`` of history arguments writes
+    markers literally; that path is guarded by the validators, which reject marker text in messages). ``json.loads`` of the result is lossless.
+    ``<`` only occurs inside JSON strings, so the substitution cannot touch structure.
+    """
+    text = json.dumps(value, ensure_ascii=False, separators=(",", ":") if compact else None)
+    return _MARKER_START_RE.sub(lambda _m: "\\u003c", text)
+
+
+def tool_call_correction_message() -> str:
+    """User turn sent after an unparsable tool call. Control-token names may not appear in user text, so the
+    ``<tool_call>`` wrapper is described by its tag name rather than written out."""
+    tag = TOOL_CALL_OPEN.strip("<>")
+    return (
+        f"The preceding answer was not a valid tool call. Reply with exactly one call: a JSON object with a "
+        f'"name" string and an "arguments" object, wrapped in {tag} tags, as described in the system prompt.'
+    )
+
+
 def render_tool_call(name: str, arguments: Any) -> str:
-    """One assistant call exactly as the chat template renders it."""
-    args = arguments if isinstance(arguments, str) else json.dumps(arguments, ensure_ascii=False)
+    """One assistant call exactly as the chat template renders it (arguments via :func:`dumps_json`)."""
+    args = arguments if isinstance(arguments, str) else dumps_json(arguments)
     return f'{TOOL_CALL_OPEN}\n{{"name": "{name}", "arguments": {args}}}\n{TOOL_CALL_CLOSE}'
 
 

@@ -18,6 +18,12 @@ from orrery.posttrain_code import (configure_chat_tokenizer, conversation_token_
                                    is_tool_tokenizer, validate_messages)
 
 
+def _special_token_ids(tokenizer) -> set:
+    """Every special id: the named specials (``all_special_ids``) plus special *added* tokens such as ``<|im_end|>``."""
+    added_special = {i for i, t in tokenizer.added_tokens_decoder.items() if getattr(t, "special", False)}
+    return set(tokenizer.all_special_ids) | added_special
+
+
 def decode_tails(tokenizer, rows: list, tool_mode: bool) -> list:
     """Decode generated ids. Control tokens are dropped, except that v1 tool-dialogue output keeps the
     text-visible markers (``<tool_call>`` etc.), which are special added tokens in the Orrery tokenizer."""
@@ -26,8 +32,7 @@ def decode_tails(tokenizer, rows: list, tool_mode: bool) -> list:
     keep = {tokenizer.convert_tokens_to_ids(m) for m in formats.TEXT_VISIBLE_MARKERS}
     # all_special_ids only covers the named specials (bos/eos/pad/unk/additional); chat markers such as
     # <|im_end|> are special *added* tokens, so take every special entry of added_tokens_decoder too.
-    added_special = {i for i, t in tokenizer.added_tokens_decoder.items() if getattr(t, "special", False)}
-    drop = (set(tokenizer.all_special_ids) | added_special) - keep
+    drop = _special_token_ids(tokenizer) - keep
     return tokenizer.batch_decode([[t for t in row if t not in drop] for row in rows], skip_special_tokens=False)
 
 
@@ -49,7 +54,7 @@ def generate_responses(model, tokenizer, prompts: list, device, max_new_tokens=2
     for tokens, prefix in zip(rows, prefixes, strict=True):
         if prefix:
             extra = tokenizer.encode(prefix, add_special_tokens=False)
-            if set(tokenizer.all_special_ids).intersection(extra):
+            if set(extra) & _special_token_ids(tokenizer):
                 raise ValueError("Assistant prefix contains reserved control tokens")
             tokens.extend(extra)
     width = max(map(len, rows))
