@@ -523,11 +523,15 @@ _EICAR_TEXT = _j("X5O!P%@AP[4\\PZX54(P^)7CC)7}$", "EICAR", "-STANDARD-ANTIVIRUS-
     (_j("<?php ev", "al($_PO", "ST['c']);\n", _PAD), "php", "malware_signature"),
     (_j("<?php ass", "ert( $_RE", "QUEST['c']);\n", _PAD), "php", "malware_signature"),
     (_j("<?php preg_", "replace('/a/e', $b, $c);\n", _PAD), "php", "malware_signature"),
+    (_j("<?php preg_", "replace('/a/ie', $b, $c);\n", _PAD), "php", "malware_signature"),
+    (_j("<?php preg_", "replace(\"#a#se\", $b, $c);\n", _PAD), "php", "malware_signature"),
+    (_j("<?php preg_", "replace('/a/ei', $b, $c);\n", _PAD), "php", "malware_signature"),
     (_j("// Files", "Man 2.1\n", _PAD), "php", "malware_signature"),
     (_j("# r57", "shell by someone\n", _PAD), "markdown", "malware_signature"),
     (_j("title = 'c99", "shell'\n", _PAD), "php", "malware_signature"),
     (_j("b37", "4k mini\n", _PAD), "php", "malware_signature"),
     (_j("WS", "O 2.3 shell\n", _PAD), "php", "malware_signature"),
+    (_j("ws", "o 2.5\n", _PAD), "php", "malware_signature"),
     (_PAD + _EICAR_TEXT + "\n", "markdown", "malware_signature"),
     # kept: ordinary code that merely resembles the markers
     ("<?php\n$name = $_POST['name'];\necho htmlspecialchars($name);\n" + _PAD, "php", None),
@@ -536,6 +540,11 @@ _EICAR_TEXT = _j("X5O!P%@AP[4\\PZX54(P^)7CC)7}$", "EICAR", "-STANDARD-ANTIVIRUS-
     ("<?php\n$r = preg_replace('/a/i', 'b', $s);\n" + _PAD, "php", None),
     ("assert(x > 0)\n" + _PAD, "python", None),
     ("# wsonet is fine\n" + _PAD, "python", None),
+    ("package org.wso2.carbon.identity.oauth;\n" + _PAD, "java", None),
+    (" * Copyright (c) 2016, WSO2 Inc. (http://www.wso2.org)\n" + _PAD, "java", None),
+    ("<groupId>org.wso2.carbon</groupId>\n" + _PAD, "markdown", None),
+    ("<?php\n$svc->retrieval($_GET['id']);\n" + _PAD, "php", None),
+    ("<?php\n$x = preg_replace('/\\s+/', ' ', $dir . '/e');\n" + _PAD, "php", None),
 ])
 def test_malware_signature_drop(text, lang, reason):
     assert fm.drop_reason(text, lang) == reason
@@ -550,7 +559,9 @@ def test_malware_regex_is_fast_on_adversarial_input():
               _j("preg_", "replace('") * 100_000,
               _j("preg_", "replace(\"") + "a" * 1_000_000,
               _j("WS", "O") + "." * 1_000_000,
-              _j("ass", "ert(") * 250_000):
+              _j("ass", "ert(") * 250_000,
+              _j("preg_", "replace('/") * 100_000,
+              _j("preg_", "replace('/") + "/" * 1_000_000):
         fm._MALWARE_RE.search(s)
     assert time.time() - t < 2
 
@@ -576,9 +587,9 @@ def test_chunked_staging_matches_unchunked(tmp_path, monkeypatch):
     seen_chunks = []
     real_commit = fm.State.commit
 
-    def spy(self, source, filename, pending_dir, digests, kept, stats, size, chunks, log=print):
+    def spy(self, source, filename, pending_dir, kept, stats, size, chunks, log=print):
         seen_chunks.append({k: len(v) for k, v in chunks.items()})
-        return real_commit(self, source, filename, pending_dir, digests, kept, stats, size, chunks, log)
+        return real_commit(self, source, filename, pending_dir, kept, stats, size, chunks, log)
 
     monkeypatch.setattr(fm.State, "commit", spy)
     env = Env(tmp_path / "run", _chunk_files())
@@ -633,5 +644,103 @@ def test_av_blocked_chunk_is_skipped(tmp_path, monkeypatch, exc):
     assert len(warns) == 3 and "0001" in warns[0] and "0004" in warns[1]
     # restart: shard marked processed, nothing re-added, sizes consistent
     state2 = fm.State(env.out)
-    assert len(state2.seen) == len(ref_rows) + 3  # blocked digests stay seen
+    # blocked chunks' digests are not recorded: seen = committed python rows + the 3 C rows
+    assert {d.hex() for d in state2.seen} == {r["sha1"] for r in expected} | {r["sha1"] for r in env.rows("c")}
+    assert len(state2.seen) == len(ref_rows) - 3 + 3
     assert [r["sha1"] for r in env.rows()] == [r["sha1"] for r in expected]
+
+
+def _pii_files():
+    rows = [(f"# mail: user{i}@corp.io\nhost = '8.8.4.{i + 1}'\n" + good(i), "Python", "mit") for i in range(4)]
+    return {"a.parquet": gh_table(rows)}
+
+
+def _block_open(blocked, real_open):
+    def av(path, mode="r", *a, **k):
+        if mode == "rb" and "_pending" in str(path) and Path(path).name in blocked:
+            raise OSError(22, "Invalid argument")
+        return real_open(path, mode, *a, **k)
+    return av
+
+
+def test_blocked_chunk_rolls_back_redactions(tmp_path, monkeypatch):
+    monkeypatch.setattr(fm, "PENDING_CHUNK_BYTES", 10)
+    monkeypatch.setattr(fm, "_SLEEP", lambda s: None)
+    monkeypatch.setattr(fm, "open", _block_open({"python.0001.jsonl"}, open), raising=False)
+    env = Env(tmp_path, _pii_files())
+    state, _ = env.run()
+    st = state.data["stats"]["langs"]["python"]
+    assert st["kept"] == 3 and st["dropped"] == {"av_blocked": 1}
+    assert st["redactions"] == {"email": 3, "ip": 3}
+    got = env.rows()
+    assert sum(r["text"].count("<EMAIL>") for r in got) == 3
+    assert sum(r["text"].count("<IP_ADDRESS>") for r in got) == 3
+    assert st["bytes"] == state.bytes_kept["python"] == sum(len(r["text"].encode()) for r in got)
+
+
+def test_crash_after_skipped_chunk_before_state_write(tmp_path, monkeypatch):
+    expected = _reference_rows(tmp_path)
+    env = Env(tmp_path / "run", _crash_files())
+    real = fm.atomic_write_json
+
+    def flaky(path, obj):
+        if path.name == "state.json":
+            raise OSError("simulated crash before state commit")
+        real(path, obj)
+
+    with monkeypatch.context() as m:
+        m.setattr(fm, "PENDING_CHUNK_BYTES", 10)
+        m.setattr(fm, "_SLEEP", lambda s: None)
+        m.setattr(fm, "open", _block_open({"python.0002.jsonl"}, open), raising=False)
+        m.setattr(fm, "atomic_write_json", flaky)
+        with pytest.raises(OSError):
+            env.run()
+    assert (env.out / "python.jsonl").stat().st_size > 0  # chunks were appended, state was not written
+    assert not (env.out / "state.json").exists()
+    state, _ = env.run()
+    got = [r["sha1"] for r in env.rows()]
+    assert got == expected and len(set(got)) == len(got)
+    assert len(state.seen) == len(expected)
+    assert state.data["committed_sizes"]["python"] == (env.out / "python.jsonl").stat().st_size
+    assert fm.State(env.out).data["committed_sizes"] == state.data["committed_sizes"]
+
+
+def test_commit_raises_if_staging_dir_missing(tmp_path):
+    state = fm.State(tmp_path / "out")
+    chunks = {"python": [{"k": 0, "name": "python.0000.jsonl", "bytes": 5, "docs": 1,
+                          "email": 0, "ip": 0, "digests": [b"x" * 20]}]}
+    stats = {"python": {"kept": 1, "bytes": 5, "dropped": {}, "redactions": {"email": 0, "ip": 0}}}
+    with pytest.raises(RuntimeError, match="missing"):
+        state.commit("s", "f", tmp_path / "nope", {"python": 5}, stats, 1, chunks, log=lambda s: None)
+    assert state.data["processed"] == []
+
+
+def test_commit_detects_removed_output_file(tmp_path):
+    env = Env(tmp_path, {"a.parquet": gh_table([(good(1), "Python", "mit")]),
+                         "b.parquet": gh_table([(good(2), "Python", "mit")])})
+    state = fm.State(env.out)
+    planner = fm.Planner(env.adapter, {None: sorted(env.files)}, 0)
+    fm.run_pipeline(env.adapter, planner, env.fetch, state, env.quotas, env.caps, env.tmp, 1,
+                    log=lambda s: None)
+    (env.out / "python.jsonl").unlink()
+    planner2 = fm.Planner(env.adapter, {None: sorted(env.files)}, 0)
+    with pytest.raises(RuntimeError, match="python"):
+        fm.run_pipeline(env.adapter, planner2, env.fetch, state, env.quotas, env.caps, env.tmp, None,
+                        log=lambda s: None)
+
+
+def test_second_instance_is_refused_and_sweep_spares_first(tmp_path):
+    out = tmp_path / "o"
+    qf = tmp_path / "q.json"
+    qf.write_text(json.dumps({"quotas_mb": {"python": 1}}))
+    with fm.OutDirLock(out):
+        live = out / "_pending-1-1-abcd"
+        live.mkdir()
+        rc = fm.main(["--source", "github-code-clean", "--out-dir", str(out), "--tmp-dir",
+                      str(tmp_path / "t"), "--quotas", str(qf)])
+        assert rc == 5 and live.is_dir()
+        with pytest.raises(fm.LockError):
+            fm.OutDirLock(out).__enter__()
+    assert (out / ".fetch.lock").exists()  # never deleted
+    with fm.OutDirLock(out):  # released on exit
+        pass

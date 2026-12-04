@@ -16,7 +16,8 @@ committed byte size of every output file, so after a crash anything written
 beyond those sizes is truncated on the next start (no duplicate rows).
 
 Downloaded data is untrusted: it is only parsed as parquet, never executed.
-Exit codes: 0 ok, 2 usage/schema error, 3 gated dataset, 4 low disk space.
+Exit codes: 0 ok, 2 usage/schema error, 3 gated dataset, 4 low disk space, 5 output dir in use
+(another fetcher holds ``<out-dir>/.fetch.lock``).
 """
 from __future__ import annotations
 
@@ -29,6 +30,7 @@ import re
 import shutil
 import sys
 import time
+import uuid
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -43,7 +45,7 @@ MB = 1024 * 1024
 MAX_FILE_BYTES = 1_000_000
 MIN_FREE_BYTES_DEFAULT = 10 * 1024 ** 3
 GITHUB_NUM_SHARDS = 880
-PENDING_CHUNK_BYTES = 64 * MB  # staging rotates per language at this kept size (bounds an AV hit)
+PENDING_CHUNK_BYTES = 8 * MB  # staging rotates per language at this kept size (bounds an AV hit)
 
 CANONICAL_LANGS = (
     "python", "c", "cpp", "csharp", "java", "javascript", "typescript", "go", "rust",
@@ -92,6 +94,50 @@ class DiskLowError(Exception):
 
 class SchemaError(Exception):
     """Parquet columns do not match what the adapter needs."""
+
+
+class LockError(Exception):
+    """Another process holds the output directory lock."""
+
+
+def _log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+class OutDirLock:
+    """Exclusive OS lock on ``<out_dir>/.fetch.lock`` for the whole run.
+
+    The OS releases it when the process dies, so a crash never leaves a stale lock. The lock file
+    itself is never deleted (deleting a file another process holds is exactly the race it prevents).
+    """
+
+    NAME = ".fetch.lock"
+
+    def __init__(self, out_dir: Path):
+        self.path = Path(out_dir) / self.NAME
+        self._fh: Any = None
+
+    def __enter__(self) -> "OutDirLock":
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(self.path, "a+b")
+        try:
+            fh.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.close()
+            raise LockError(f"{self.path} is locked: another fetcher is using this output dir") from None
+        self._fh = fh
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        if self._fh is not None:
+            self._fh.close()  # closing the handle releases the OS lock
+            self._fh = None
 
 
 # --------------------------------------------------------------------------- adapters
@@ -180,10 +226,10 @@ _SECRET_RE = re.compile(
 # The EICAR literal is split so this source file is not itself an AV test hit.
 _EICAR = "X5O!P%@AP[4\\PZX54(P^)7CC)7}$" + "EICAR"
 _MALWARE_RE = re.compile(
-    r"eval\s{0,64}\(\s{0,64}(?:base64_decode|gzinflate|gzuncompress|gzdecode|str_rot13)\s{0,64}\("
-    r"|(?:eval|assert)\s{0,64}\(\s{0,64}\$_(?:POST|GET|REQUEST|COOKIE|SERVER)\b"
-    r"|preg_replace\s{0,64}\(\s{0,64}[\"'].{0,64}/e[\"']"
-    r"|\b(?:FilesMan|r57shell|c99shell|c100shell|b374k|WSO\s{0,1}[0-9.]{1,16})\b"
+    r"\beval\s{0,64}\(\s{0,64}(?:base64_decode|gzinflate|gzuncompress|gzdecode|str_rot13)\s{0,64}\("
+    r"|\b(?:eval|assert)\s{0,64}\(\s{0,64}\$_(?:POST|GET|REQUEST|COOKIE|SERVER)\b"
+    r"|preg_replace\s{0,64}\(\s{0,64}[\"']([/#~|!@%])[^\"'\n]{0,128}\1[a-z]{0,8}e[a-z]{0,8}[\"']"
+    r"|\b(?:FilesMan|r57shell|c99shell|c100shell|b374k|WSO\s?\d\.\d{1,3})\b"
     r"|" + re.escape(_EICAR),
     re.IGNORECASE,
 )
@@ -329,18 +375,22 @@ class State:
     def bytes_by_source(self) -> dict[str, int]:
         return self.data["bytes_by_source"]
 
-    def commit(self, source: str, filename: str, pending_dir: Path, new_digests: list[bytes],
+    def commit(self, source: str, filename: str, pending_dir: Path,
                kept_bytes: dict[str, int], shard_stats: dict[str, Any], downloaded: int,
                chunks: dict[str, list[dict[str, Any]]],
-               log: Callable[[str], None] = print) -> tuple[dict[str, int], dict[str, Any]]:
+               log: Callable[[str], None] = _log) -> tuple[dict[str, int], dict[str, Any]]:
         """Append the staged chunks to the language files, then replace state.json.
 
         A chunk whose open fails (antivirus quarantine: EINVAL after retries, or already removed)
         is skipped and counted as ``av_blocked`` instead of ``kept``. Returns the adjusted
-        (kept_bytes, shard_stats) that were committed.
+        (kept_bytes, shard_stats) that were committed. Only the digests of committed chunks enter
+        the dedup file and ``seen``, so documents of a skipped chunk can be fetched again later.
         """
+        if not Path(pending_dir).is_dir():
+            raise RuntimeError(f"staging dir {pending_dir} is missing: refusing to book its chunks as av_blocked")
         sizes = self.data["committed_sizes"]
         kept_bytes = dict(kept_bytes)
+        new_digests: list[bytes] = []
         for lang, chunk_list in chunks.items():
             for ch in sorted(chunk_list, key=lambda c: c["k"]):
                 p = pending_dir / ch["name"]
@@ -360,10 +410,15 @@ class State:
                     s["dropped"]["av_blocked"] = s["dropped"].get("av_blocked", 0) + ch["docs"]
                     continue
                 with src, _retry_fs(open, self.out_dir / f"{lang}.jsonl", "ab") as dst:
+                    if dst.tell() != sizes.get(lang, 0):
+                        raise RuntimeError(
+                            f"{lang}.jsonl is {dst.tell()} bytes but state commits {sizes.get(lang, 0)}: "
+                            f"the committed output file changed or was removed between commits")
                     shutil.copyfileobj(src, dst, 1 << 20)
                     dst.flush()
                     os.fsync(dst.fileno())
                     sizes[lang] = dst.tell()
+                new_digests.extend(ch["digests"])
         with open(self.dedup_path, "ab") as fh:
             fh.write(b"".join(new_digests))
             fh.flush()
@@ -602,12 +657,13 @@ def make_hf_fetcher(adapter: Adapter, tmp_dir: Path, out_dir: Path, min_free: in
 def process_shard(adapter: Adapter, parquet_path: Path, unit_lang: Optional[str],
                   state: State, quotas: dict[str, int], caps: dict[str, int],
                   pending_dir: Path, on_row_group: Optional[Callable[[int], None]] = None
-                  ) -> tuple[list[bytes], dict[str, int], dict[str, Any], dict[str, list[dict[str, Any]]]]:
+                  ) -> tuple[dict[str, int], dict[str, Any], dict[str, list[dict[str, Any]]]]:
     """Filter one parquet into chunked files in ``pending_dir``.
 
-    Returns (new digests, kept bytes, stats, chunks); chunks maps a language to its staged chunk
-    files ``{lang}.{k:04d}.jsonl`` as dicts (k, name, bytes, docs, email, ip) so that
-    ``State.commit`` can skip a chunk an antivirus removed and correct the totals.
+    Returns (kept bytes, stats, chunks); chunks maps a language to its staged chunk files
+    ``{lang}.{k:04d}.jsonl`` as dicts (k, name, bytes, docs, email, ip, digests) so that
+    ``State.commit`` can skip a chunk an antivirus removed, correct the totals and record only the
+    digests of committed chunks.
     """
     import pyarrow.parquet as pq
 
@@ -616,13 +672,12 @@ def process_shard(adapter: Adapter, parquet_path: Path, unit_lang: Optional[str]
     if any(pending_dir.iterdir()):
         # commit() appends every *.jsonl here; leftovers from another shard would be committed twice.
         raise RuntimeError(f"{pending_dir} still holds files after cleanup (locked by another process?)")
-    new_digests: list[bytes] = []
     new_seen: set[bytes] = set()
     kept_bytes: dict[str, int] = {}
     stats: dict[str, Any] = {}
     handles: dict[str, Any] = {}
     chunks: dict[str, list[dict[str, Any]]] = {}
-    cap =caps.get(adapter.name)
+    cap = caps.get(adapter.name)
 
     def drop(lang: str, reason: str) -> None:
         d = stats.setdefault(lang, _empty_lang_stats())["dropped"]
@@ -677,19 +732,19 @@ def process_shard(adapter: Adapter, parquet_path: Path, unit_lang: Optional[str]
                         name = f"{lang}.{k:04d}.jsonl"
                         fh = handles[lang] = open(pending_dir / name, "wb")
                         lang_chunks.append({"k": k, "name": name, "bytes": 0, "docs": 0,
-                                            "email": 0, "ip": 0})
+                                            "email": 0, "ip": 0, "digests": []})
                     cur = chunks[lang][-1]
                     fh.write(line)
                     cur["bytes"] += nbytes
                     cur["docs"] += 1
                     cur["email"] += n_email
                     cur["ip"] += n_ip
+                    cur["digests"].append(digest)
                     if cur["bytes"] >= PENDING_CHUNK_BYTES:
                         fh.flush()
                         fh.close()
                         del handles[lang]  # next doc of this language opens the next chunk
                     new_seen.add(digest)
-                    new_digests.append(digest)
                     kept_bytes[lang] = kept_bytes.get(lang, 0) + nbytes
                     s = stats.setdefault(lang, _empty_lang_stats())
                     s["kept"] += 1
@@ -702,7 +757,7 @@ def process_shard(adapter: Adapter, parquet_path: Path, unit_lang: Optional[str]
         for fh in handles.values():
             fh.flush()
             fh.close()
-    return new_digests, kept_bytes, stats, chunks
+    return kept_bytes, stats, chunks
 
 
 def quotas_met(state: State, quotas: dict[str, int]) -> bool:
@@ -712,7 +767,7 @@ def quotas_met(state: State, quotas: dict[str, int]) -> bool:
 def run_pipeline(adapter: Adapter, planner: Planner, fetch: Callable[[tuple[str, str, Optional[str]]], Path],
                  state: State, quotas: dict[str, int], caps: dict[str, int], tmp_dir: Path,
                  max_shards: Optional[int], on_row_group: Optional[Callable[[int], None]] = None,
-                 log: Callable[[str], None] = print) -> int:
+                 log: Callable[[str], None] = _log) -> int:
     """Process units until quotas are met, planner is empty or max_shards is hit."""
     # One staging dir per shard: if a scanner still holds the last shard's files, the next shard
     # does not collide with them. Stale dirs from earlier runs are removed best-effort.
@@ -739,10 +794,10 @@ def run_pipeline(adapter: Adapter, planner: Planner, fetch: Callable[[tuple[str,
                 else:
                     t0 = time.time()
                     n_staged += 1
-                    pending_dir = state.out_dir / f"_pending-{os.getpid()}-{n_staged}"
-                    digests, kept, stats, chunks = process_shard(adapter, Path(path), lang_hint, state,
-                                                                 quotas, caps, pending_dir, on_row_group)
-                    kept, stats = state.commit(adapter.name, filename, pending_dir, digests, kept, stats,
+                    pending_dir = state.out_dir / f"_pending-{os.getpid()}-{n_staged}-{uuid.uuid4().hex[:8]}"
+                    kept, stats, chunks = process_shard(adapter, Path(path), lang_hint, state,
+                                                        quotas, caps, pending_dir, on_row_group)
+                    kept, stats = state.commit(adapter.name, filename, pending_dir, kept, stats,
                                                size, chunks, log)
                     write_stats(state, quotas)
                     log(f"[shard] {filename}: kept {sum(kept.values()) / MB:.1f} MB "
@@ -832,6 +887,16 @@ def main(argv: Optional[list[str]] = None,
     except (OSError, ValueError, KeyError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    try:
+        with OutDirLock(args.out_dir):
+            return _run_locked(args, adapter, quotas, caps, fetch_factory)
+    except LockError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 5
+
+
+def _run_locked(args: argparse.Namespace, adapter: Adapter, quotas: dict[str, int],
+                caps: dict[str, int], fetch_factory: Optional[Callable[..., Callable]]) -> int:
     min_free = int(args.min_free_gb * 1024 ** 3)
     try:
         state = State(args.out_dir)
@@ -854,7 +919,7 @@ def main(argv: Optional[list[str]] = None,
         fetch = factory(adapter, args.tmp_dir, args.out_dir, min_free)
         done = run_pipeline(adapter, planner, fetch, state, quotas, caps, args.tmp_dir, args.max_shards)
         write_stats(state, quotas)
-        print(f"finished: {done} shard(s) processed this run")
+        print(f"finished: {done} shard(s) processed this run", flush=True)
         return 0
     except GatedError:
         print(GATED_MESSAGE, file=sys.stderr)
