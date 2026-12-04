@@ -58,7 +58,10 @@ def test_sandbox_timeout_kills_and_output_is_capped():
         slow = box.run("bash", "echo start; sleep 30", timeout_s=1)
         assert slow["timed_out"] and slow["exit"] == -1 and slow["stdout"].startswith("start")
         big = box.run("bash", "yes | head -c 300000")
-        assert big["truncated"] and len(big["stdout"]) <= 1000 and big["exit"] == 0
+        detail = {key: (big[key] if key != "stdout" else len(big[key])) for key in ("exit", "timed_out", "truncated", "stdout")}
+        assert big["exit"] == 0 and not big["timed_out"], f"pipeline did not finish cleanly: {detail} stderr={big['stderr'][:200]!r}"
+        assert big["truncated"], f"output was not reported as truncated: {detail}"
+        assert len(big["stdout"]) <= 1000, f"stdout cap not applied: {detail}"
         bad = box.run("bash", "echo 'unterminated")
         assert bad["exit"] != 0 and "unexpected EOF" in bad["stderr"] and "script" not in bad["stderr"]
 
@@ -102,12 +105,141 @@ def test_cmd_shell_runs_a_batch_script():
         assert result["exit"] == 4 and result["stdout"].strip() == "hi"
 
 
-def test_anonymize_hides_the_account_name_but_keeps_the_sandbox_root(monkeypatch):
-    monkeypatch.setenv("USERNAME", "alicebob")
-    text = r"C:\Users\alicebob\AppData\x /c/Users/alicebob/y and C:\Users\alicebob\Temp\orrery_tu_1\work"
-    cleaned = sb.anonymize(text, keep=[r"C:\Users\alicebob\Temp\orrery_tu_1"])
-    assert "alicebob" in cleaned and cleaned.count("alicebob") == 1  # only inside the protected root
-    assert r"C:\Users\user\AppData\x" in cleaned and "/c/Users/user/y" in cleaned
+def test_anonymize_hides_the_account_name(monkeypatch):
+    monkeypatch.setenv("USERNAME", "alicebobby")
+    text = r"C:\Users\alicebobby\AppData\x /c/Users/alicebobby/y /home/alicebobby/z C:\Users\ALICEB~1\q"
+    cleaned = sb.anonymize(text)
+    assert "alicebobby" not in cleaned.lower() and "ALICEB~1" not in cleaned
+    assert r"C:\Users\user\AppData\x" in cleaned and "/c/Users/user/y" in cleaned and "/home/user/z" in cleaned
+
+
+def test_neutralize_root_rewrites_every_spelling_to_a_fixed_placeholder(tmp_path, monkeypatch):
+    monkeypatch.setenv("USERNAME", "alicebobby")
+    root = tmp_path / "orrery_tu_x1y2z3"
+    root.mkdir()
+    forms = {str(root), root.as_posix(), str(root).replace("/", "\\"), str(root).replace("/", "\\").replace("\\", "\\\\")}
+    if sb.IS_WINDOWS:
+        forms.add("/" + root.as_posix().replace(":", "", 1))
+        forms.add(str(root).upper())
+    for form in forms:
+        out = sb.neutralize_root(f"Cannot find path '{form}\\work\\los' because it does not exist.", root)
+        assert "orrery_tu_" not in out and str(tmp_path.name) not in out, out
+        assert "sandbox" in out and "work" in out and "does not exist" in out
+    # a spelling no rule knows still loses the random directory name
+    other = sb.neutralize_root("see /elsewhere/orrery_tu_q9w8e7r6/work", root)
+    assert "orrery_tu_" not in other and other.endswith("/work")
+
+
+@needs_bash
+def test_sandbox_output_never_names_the_root_or_the_account():
+    account = sb._host_user().lower()
+    with sb.Sandbox() as box:
+        result = box.run("bash", "pwd; cd /; cd -; echo \"$HOME\" \"$TMPDIR\" \"$USERPROFILE\"; ls /nonexistent_dir_zzz \"$HOME/nope\"; cat \"$TMP/nope\"")
+        blob = (result["stdout"] + result["stderr"]).lower()
+        assert "sandbox" in blob, blob
+        assert "orrery_tu_" not in blob and str(box.root).lower() not in blob
+        if len(account) >= 2 and account != "user":
+            assert account not in blob
+
+
+@needs_pwsh
+def test_pwsh_recovery_trajectories_carry_no_account_name_and_are_deterministic():
+    account = sb._host_user().lower()
+    seen_placeholder = False
+    checked = 0
+    for family in ("log_agg", "csv_sum", "file_search", "json_query"):
+        for seed in range(6):
+            task = _task(family, seed)
+            for flavor in range(T.FAILURE_FLAVORS["wrong_path"]):
+                try:
+                    first = B.build_trajectory(task, "pwsh", "wrong_path", flavor)
+                    second = B.build_trajectory(task, "pwsh", "wrong_path", flavor)
+                except B.Dropped:
+                    continue
+                checked += 1
+                blob = json.dumps(first["rows"]) + json.dumps(first["messages"])
+                assert "orrery_tu_" not in blob and "AppData" not in blob
+                if len(account) >= 2 and account != "user":
+                    assert account not in blob.lower(), f"{family}/{seed}/{flavor} leaks the account name"
+                assert first["messages"] == second["messages"] and first["rows"] == second["rows"]   # no random root suffix
+                seen_placeholder = seen_placeholder or "sandbox" in blob
+    assert checked >= 4, "too few pwsh recovery trajectories were produced to prove anything"
+    assert seen_placeholder, "no trajectory contained a sandbox path, so the rewrite was never exercised"
+
+
+# --------------------------------------------------------------------------------------------------------------
+# process containment
+# --------------------------------------------------------------------------------------------------------------
+
+def _group_kwargs() -> dict:
+    import subprocess
+    kwargs: dict = dict(stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if sb.IS_WINDOWS:
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+    return kwargs
+
+
+@needs_bash
+def test_spawned_child_is_in_the_kill_group_before_it_runs_and_background_children_die():
+    import threading
+    import time
+    bash = sb.find_shell("bash")
+    for _ in range(5):
+        proc, group = sb._spawn([bash, "--noprofile", "--norc", "-c", "for i in 1 2 3 4 5 6; do sleep 30 & done; wait"], _group_kwargs())
+        try:
+            assert group.contained, f"process group not established: {group.job_error}"
+            time.sleep(0.4)                                     # let bash fork its sleepers
+            group.kill()
+            reader = threading.Thread(target=proc.stdout.read, daemon=True)
+            reader.start()
+            reader.join(8.0)
+            assert not reader.is_alive(), "a background child outlived the kill and still holds the stdout pipe"
+            assert proc.wait(timeout=8) is not None
+        finally:
+            group.close()
+            proc.stdout.close()
+            proc.stderr.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="suspended start is the Windows job-object path")
+@pytest.mark.parametrize("via_handle", [True, False])
+def test_both_resume_routes_start_a_suspended_process(via_handle):
+    import subprocess
+    cmd = sb.find_shell("cmd")
+    proc = subprocess.Popen([cmd, "/d", "/q", "/c", "echo resumed"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW | sb._CREATE_SUSPENDED)
+    try:
+        sb._resume_process(proc.pid, int(proc._handle) if via_handle else None)
+        out, _ = proc.communicate(timeout=20)
+    finally:
+        proc.kill()
+    assert out.decode().strip() == "resumed"
+
+
+@needs_bash
+def test_a_left_behind_background_job_does_not_stall_or_survive_the_run():
+    import time
+    with sb.Sandbox() as box:
+        start = time.monotonic()
+        left = box.run("bash", "sleep 30 & echo parent-done", timeout_s=5)
+        assert left["exit"] == 0 and not left["timed_out"] and left["stdout"].strip() == "parent-done"
+        assert time.monotonic() - start < 6.0, "the run waited for an orphaned background process"
+        start = time.monotonic()
+        hung = box.run("bash", "sleep 30 & sleep 30 & wait", timeout_s=1)
+        assert hung["timed_out"] and hung["exit"] == -1
+        assert time.monotonic() - start < 6.0
+
+
+@needs_bash
+def test_pipelines_and_background_jobs_work_while_a_tool_is_hidden():
+    with sb.Sandbox(hide=["awk"]) as box:
+        piped = box.run("bash", "printf 'a b\\nc d\\n' | sed 's/a/z/' | cut -d' ' -f1 | sort -r")
+        assert piped["exit"] == 0 and piped["stdout"].split() == ["z", "c"], piped
+        bg = box.run("bash", "(sleep 0.2; echo from-bg) & wait; echo after")
+        assert bg["exit"] == 0 and bg["stdout"].split() == ["from-bg", "after"], bg
+        assert box.run("bash", "echo 1 | awk '{print}'")["exit"] == 127
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -200,6 +332,12 @@ def test_failure_recovery_trajectory_has_real_stderr_and_a_corrected_call(kind, 
     trained = [row["response"] for row in trajectory["rows"]]
     assert bad_call not in trained and good_call in trained                    # never train on the broken call
     assert trajectory["failure"] == kind and all(r["failure"] == kind for r in trajectory["rows"])
+
+
+def test_build_refuses_seed_ranges_that_would_overlap(tmp_path):
+    for kwargs in ({"train_seeds": B.VAL_SEED0 + 1, "val_seeds": 1}, {"train_seeds": 1, "val_seeds": B.HELDOUT_SEED0 - B.VAL_SEED0 + 1}):
+        with pytest.raises(ValueError, match="seed ranges overlap"):
+            B.build(tmp_path / "x", heldout_seeds=1, shells=["bash"], recovery_rate=0.0, validate=False, **kwargs)
 
 
 @needs_bash

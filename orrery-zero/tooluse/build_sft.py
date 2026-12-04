@@ -167,7 +167,7 @@ def _one(family: str, seed: int, shell: str, recovery_rate: float, hint: bool) -
             except TimedOut:
                 return build_trajectory(task, shell, kind, flavor, hint), "", key
         except Dropped as exc:
-            reason = str(exc)
+            reason = ("timed out twice: " if isinstance(exc, TimedOut) else "") + str(exc)   # the manifest tells timeouts from bad solutions
         except sb.SandboxError as exc:
             reason = f"sandbox: {exc}"
     return None, reason, key
@@ -211,6 +211,10 @@ def build(out: Path, *, train_seeds: int, val_seeds: int, heldout_seeds: int, sh
           families: list[str] | None = None, workers: int = 4, tokenizer_dir: Path | None = None, validate: bool = True,
           both_shells: bool = False) -> dict:
     """Build the whole data set; returns the manifest (also written to ``out/manifest.json``)."""
+    if not (0 <= train_seeds <= VAL_SEED0 and 0 <= val_seeds <= HELDOUT_SEED0 - VAL_SEED0 and heldout_seeds >= 0):
+        # train uses seeds [0, train), validation [VAL_SEED0, VAL_SEED0 + val) and eval_tooluse's in-distribution reference
+        # starts at HELDOUT_SEED0: the ranges only stay disjoint inside these bounds.
+        raise ValueError(f"seed ranges overlap: need train_seeds <= {VAL_SEED0} and val_seeds <= {HELDOUT_SEED0 - VAL_SEED0}")
     out.mkdir(parents=True, exist_ok=True)
     train_families = [f for f in (families or T.TRAIN_FAMILIES) if f in T.TRAIN_FAMILIES]
     if families and set(families) - set(T.TRAIN_FAMILIES):

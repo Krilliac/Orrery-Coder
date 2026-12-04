@@ -7,7 +7,13 @@ does and does not do:
 * fresh temp root per ``Sandbox``: ``work/`` is the current directory, ``home/`` is HOME/USERPROFILE, ``tmp/`` is
   TMP/TEMP/TMPDIR; everything is deleted on ``close()``;
 * hard wall-clock timeout (the whole process tree is killed) and a cap on retained stdout/stderr bytes (the rest is
-  drained and discarded so a runaway producer cannot fill the disk or stall the pipe);
+  drained and discarded so a runaway producer cannot fill the disk or stall the pipe). On Windows the shell is started
+  suspended, put in a kill-on-close job object and only then resumed, so no descendant can exist outside the job; if
+  Windows refuses the job object the fallback is ``taskkill /T``, which misses msys children (``_ProcessGroup.contained``
+  says which applies). POSIX uses a process group;
+* captured output never names the machine: the sandbox root (a random directory in the host temp folder) is rewritten to
+  ``C:\\sandbox`` / ``C:/sandbox`` / ``/c/sandbox`` / ``/sandbox`` in every spelling, and the host account name inside
+  ``Users/<name>`` paths becomes ``user``, so generated data is deterministic and anonymous;
 * the child environment is built from a small allowlist, not inherited; ``PATH`` is exactly the directories the
   caller asks for, and ``hide=[...]`` removes named tools from those directories so "tool X is not installed" is a
   real ``command not found`` / ``is not recognized`` rather than a faked message;
@@ -220,13 +226,24 @@ def _mirror_without(directory: str, hidden: frozenset[str], dest: Path, index: i
 
 class _ProcessGroup:
     """Kills a child process and everything it started. A Windows job object (msys ``fork`` does not keep a plain
-    parent/child chain that ``taskkill /T`` can follow) or a POSIX process group."""
+    parent/child chain that ``taskkill /T`` can follow) or a POSIX process group.
+
+    On Windows the child must be started suspended (see ``_spawn``) so it is inside the job before it can start any
+    process of its own; a child created before the assignment would escape the job. When Windows refuses the job
+    (``job`` is None) the fallback is ``taskkill /T``, which misses msys children: ``contained`` reports which case
+    applies."""
 
     def __init__(self, proc: subprocess.Popen):
         self.proc = proc
         self.job = None
+        self.job_error = ""
         if IS_WINDOWS:
-            self.job = _assign_job(proc)
+            self.job, self.job_error = _assign_job(proc)
+
+    @property
+    def contained(self) -> bool:
+        """True when every descendant is reachable by ``kill`` (a POSIX process group or a Windows job object)."""
+        return (not IS_WINDOWS) or self.job is not None
 
     def kill(self) -> None:
         try:
@@ -253,8 +270,31 @@ class _ProcessGroup:
             self.job = None
 
 
+if IS_WINDOWS:
+    import ctypes as _ctypes
+    from ctypes import wintypes as _wintypes
+
+    class _ThreadEntry(_ctypes.Structure):  # THREADENTRY32; one module-level type so every thread shares the prototypes
+        _fields_ = [("dwSize", _wintypes.DWORD), ("cntUsage", _wintypes.DWORD), ("th32ThreadID", _wintypes.DWORD),
+                    ("th32OwnerProcessID", _wintypes.DWORD), ("tpBasePri", _wintypes.LONG), ("tpDeltaPri", _wintypes.LONG),
+                    ("dwFlags", _wintypes.DWORD)]
+
+
+_KERNEL32_LOCK = threading.Lock()
+
+
 @functools.lru_cache(maxsize=None)
+def _kernel32_unlocked():
+    return _load_kernel32()
+
+
 def _kernel32():
+    """kernel32 with every prototype set exactly once (``build_sft`` runs sandboxes from several threads)."""
+    with _KERNEL32_LOCK:
+        return _kernel32_unlocked()
+
+
+def _load_kernel32():
     import ctypes
     from ctypes import wintypes
 
@@ -265,11 +305,85 @@ def _kernel32():
     lib.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
     lib.TerminateJobObject.argtypes = [wintypes.HANDLE, ctypes.c_uint]
     lib.CloseHandle.argtypes = [wintypes.HANDLE]
+    lib.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    lib.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    lib.Thread32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ThreadEntry)]
+    lib.Thread32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ThreadEntry)]
+    lib.OpenThread.restype = wintypes.HANDLE
+    lib.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    lib.ResumeThread.restype = wintypes.DWORD
+    lib.ResumeThread.argtypes = [wintypes.HANDLE]
     return lib
 
 
+_CREATE_SUSPENDED = 0x00000004
+
+
+def _resume_process(pid: int, handle: int | None = None) -> None:
+    """Resume a process created with CREATE_SUSPENDED. ``NtResumeProcess`` (ntdll, one call) when available; otherwise
+    the documented route: enumerate the system's threads with Toolhelp32 and ``ResumeThread`` the ones owned by ``pid``."""
+    import ctypes
+
+    if handle is not None:
+        try:
+            ntdll = ctypes.WinDLL("ntdll")
+            ntdll.NtResumeProcess.argtypes = [ctypes.c_void_p]
+            ntdll.NtResumeProcess.restype = ctypes.c_long
+            if ntdll.NtResumeProcess(handle) == 0:
+                return
+        except (OSError, AttributeError):
+            pass
+    lib = _kernel32()
+    snapshot = lib.CreateToolhelp32Snapshot(0x4, 0)  # TH32CS_SNAPTHREAD
+    if snapshot is None or snapshot == ctypes.c_void_p(-1).value:
+        raise OSError("CreateToolhelp32Snapshot failed")
+    resumed = 0
+    try:
+        entry = _ThreadEntry()
+        entry.dwSize = ctypes.sizeof(entry)
+        more = lib.Thread32First(snapshot, ctypes.byref(entry))
+        while more:
+            if entry.th32OwnerProcessID == pid:
+                thread = lib.OpenThread(0x0002, False, entry.th32ThreadID)  # THREAD_SUSPEND_RESUME
+                if thread:
+                    try:
+                        if lib.ResumeThread(thread) != 0xFFFFFFFF:
+                            resumed += 1
+                    finally:
+                        lib.CloseHandle(thread)
+            more = lib.Thread32Next(snapshot, ctypes.byref(entry))
+    finally:
+        lib.CloseHandle(snapshot)
+    if resumed == 0:
+        raise OSError(f"could not resume process {pid}")
+
+
+def _spawn(argv: list[str], kwargs: dict) -> tuple[subprocess.Popen, "_ProcessGroup"]:
+    """Start ``argv`` already inside its kill group. Windows: created suspended, put in a job object, then resumed, so
+    no descendant can exist outside the job. POSIX: ``start_new_session`` makes the child its own process group."""
+    if not IS_WINDOWS:
+        proc = subprocess.Popen(argv, **kwargs)
+        return proc, _ProcessGroup(proc)
+    kwargs = dict(kwargs)
+    kwargs["creationflags"] = kwargs.get("creationflags", 0) | _CREATE_SUSPENDED
+    proc = subprocess.Popen(argv, **kwargs)
+    try:
+        group = _ProcessGroup(proc)
+        _resume_process(proc.pid, int(proc._handle))  # noqa: SLF001 - Popen exposes no public handle
+    except BaseException:
+        try:
+            proc.kill()
+        finally:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+        raise
+    return proc, group
+
+
 def _assign_job(proc: subprocess.Popen):
-    """A kill-on-close job object holding ``proc`` (None when Windows refuses, e.g. a restrictive parent job)."""
+    """``(job, "")`` for a kill-on-close job object holding ``proc``, or ``(None, reason)`` when Windows refuses it
+    three times (e.g. a parent job that forbids nesting)."""
     import ctypes
     from ctypes import wintypes
 
@@ -284,24 +398,30 @@ def _assign_job(proc: subprocess.Popen):
                     ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
                     ("PeakJobMemoryUsed", ctypes.c_size_t)]
 
-    try:
-        lib = _kernel32()
-        job = lib.CreateJobObjectW(None, None)
-        if not job:
-            return None
-        info = Extended()
-        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        ok = lib.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
-        if not ok or not lib.AssignProcessToJobObject(job, int(proc._handle)):  # noqa: SLF001 - Popen exposes no public handle
+    lib = _kernel32()
+    error = "unknown"
+    for attempt in range(3):
+        try:
+            job = lib.CreateJobObjectW(None, None)
+            if not job:
+                error = f"CreateJobObjectW failed ({ctypes.get_last_error()})"
+                continue
+            info = Extended()
+            info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not lib.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                error = f"SetInformationJobObject failed ({ctypes.get_last_error()})"
+            elif not lib.AssignProcessToJobObject(job, int(proc._handle)):  # noqa: SLF001 - Popen exposes no public handle
+                error = f"AssignProcessToJobObject failed ({ctypes.get_last_error()})"
+            else:
+                return job, ""
             lib.CloseHandle(job)
-            return None
-        return job
-    except (OSError, AttributeError, ValueError):
-        return None
+        except (OSError, AttributeError, ValueError) as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        time.sleep(0.05)
+    return None, error
 
 
 def _decode(chunks: list[bytes]) -> str:
-    return b"".join(chunks).decode("utf-8", errors="replace").replace("\r\n", "\n")
     return b"".join(chunks).decode("utf-8", errors="replace").replace("\r\n", "\n")
 
 
@@ -319,24 +439,67 @@ def _host_user() -> str:
         return ""
 
 
-def anonymize(text: str, keep: Iterable[str] = ()) -> str:
-    """Replace the host account name inside ``Users/<name>`` and ``/home/<name>`` paths (compiler and temp locations
-    show up in real stderr) by ``user`` so generated data carries no account name. Paths in ``keep`` (the sandbox
-    root, which must stay usable) are left alone."""
+def anonymize(text: str) -> str:
+    """Replace the host account name inside ``Users/<name>`` and ``/home/<name>`` paths (compiler and other system
+    locations show up in real stderr) by ``user``, including the 8.3 short form of a long account name, so generated
+    data carries no account name. The sandbox root is handled first by ``neutralize_root``."""
     name = _host_user()
     if len(name) < 2 or name.lower() == "user":
         return text
-    protected = []
-    for index, root in enumerate(keep):
-        for form in {root, root.replace("\\", "/"), root.replace("/", "\\")}:
-            if form and form in text:
-                token = f"@@ROOT{index}@@"
-                protected.append((token, form))
-                text = text.replace(form, token)
     text = re.sub(r"(?i)(Users[\\/]|/home/)" + re.escape(name) + r"(?!\w)", lambda m: m.group(1) + "user", text)
-    for token, form in protected:
-        text = text.replace(token, form)
+    if len(name) > 8:
+        short = re.escape(name.replace(" ", "")[:6]) + r"~\d+"
+        text = re.sub(r"(?i)(Users[\\/])" + short + r"(?!\w)", lambda m: m.group(1) + "user", text)
     return text
+
+
+_ROOT_NAME = re.compile(r"orrery_tu_[A-Za-z0-9_]{6,}")
+
+
+def _root_spellings(root: Path, raw: str) -> list[str]:
+    """Every way ``root`` can show up in tool output: backslash, forward-slash, doubled-backslash (escaped), msys
+    ``/c/...``, the ``mkdtemp`` spelling and, on Windows, the 8.3 short form. Longest first."""
+    bases = {str(root), raw}
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            buffer = ctypes.create_unicode_buffer(32768)
+            for base in list(bases):
+                if ctypes.windll.kernel32.GetShortPathNameW(base, buffer, len(buffer)):
+                    bases.add(buffer.value)
+        except (OSError, AttributeError):  # pragma: no cover - short names are an optional extra
+            pass
+    spellings = set()
+    for base in bases:
+        spellings |= {base, base.replace("\\", "/"), base.replace("/", "\\"), base.replace("/", "\\").replace("\\", "\\\\")}
+        if IS_WINDOWS and len(base) > 2 and base[1] == ":":
+            spellings.add("/" + base[0].lower() + base[2:].replace("\\", "/"))
+            spellings.add("/tmp/" + Path(base).name)  # msys mounts the host temp directory at /tmp
+    return sorted((s for s in spellings if s), key=len, reverse=True)
+
+
+def neutralize_root(text: str, root: Path, raw: str | None = None) -> str:
+    """Rewrite the sandbox root (a random directory in the host temp folder, normally inside the user profile) to a
+    fixed neutral placeholder in every spelling: ``C:\\sandbox``, ``C:/sandbox``, ``C:\\\\sandbox``, ``/c/sandbox`` on
+    Windows and ``/sandbox`` elsewhere. Sub-paths (``work/...``) are kept, so the output stays readable, carries no
+    account name and no random suffix, and is identical from run to run."""
+    spellings = _root_spellings(root, raw or str(root))
+    pattern = re.compile("(?:" + "|".join(re.escape(s) for s in spellings) + r")(?![A-Za-z0-9_])", re.IGNORECASE if IS_WINDOWS else 0)
+
+    def placeholder(match: re.Match) -> str:
+        found = match.group(0)
+        if not IS_WINDOWS or found.lower().startswith("/tmp/"):
+            return "/sandbox"
+        if "\\\\" in found:
+            return "C:\\\\sandbox"
+        if "\\" in found:
+            return "C:\\sandbox"
+        if found.startswith("/"):
+            return "/c/sandbox"
+        return "C:/sandbox"
+
+    text = pattern.sub(placeholder, text)
+    return _ROOT_NAME.sub("sandbox", text)  # whatever spelling a tool invented, the random directory name never survives
 
 
 class Sandbox:
@@ -352,7 +515,9 @@ class Sandbox:
     def __init__(self, *, files: Mapping[str, str | bytes] | None = None, setup: Sequence[Mapping] = (),
                  env: Mapping[str, str] | None = None, needs: Iterable[str] = (), path_dirs: Sequence[str] | None = None,
                  hide: Iterable[str] = (), max_output: int = DEFAULT_MAX_OUTPUT, root: str | Path | None = None):
-        self.root = Path(tempfile.mkdtemp(prefix="orrery_tu_", dir=str(root) if root else None)).resolve()
+        raw_root = tempfile.mkdtemp(prefix="orrery_tu_", dir=str(root) if root else None)
+        self._raw_root = raw_root
+        self.root = Path(raw_root).resolve()
         self.workdir = self.root / "work"
         self.home = self.root / "home"
         self.tmp = self.root / "tmp"
@@ -375,6 +540,10 @@ class Sandbox:
         except BaseException:
             self.close()
             raise
+
+    def _clean(self, raw: str, scrub: Iterable[str], shell: str) -> str:
+        """Captured output as stored in results: script path hidden, sandbox root and host account name neutralised."""
+        return anonymize(neutralize_root(_scrub(raw, scrub, shell), self.root, self._raw_root))
 
     # -- life cycle ---------------------------------------------------------------------------------------------
     def close(self) -> None:
@@ -512,7 +681,6 @@ class Sandbox:
             argv = [exe, "/d", "/q", "/c", str(path)]
             scrub = [str(path)]
         run_env = self.build_env(shell, env)
-        keep = [str(self.root), self.root.as_posix(), "/" + self.root.as_posix().replace(":", "", 1)]
         kwargs: dict = dict(cwd=str(self.workdir), env=run_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE)
         if IS_WINDOWS:
@@ -523,8 +691,7 @@ class Sandbox:
         err_chunks: list[bytes] = []
         out_state = {"truncated": False}
         err_state = {"truncated": False}
-        proc = subprocess.Popen(argv, **kwargs)
-        group = _ProcessGroup(proc)
+        proc, group = _spawn(argv, kwargs)
         threads = [
             threading.Thread(target=_drain_capped, args=(proc.stdout, self.max_output, out_chunks, out_state), daemon=True),
             threading.Thread(target=_drain_capped, args=(proc.stderr, self.max_output, err_chunks, err_state), daemon=True),
@@ -554,8 +721,8 @@ class Sandbox:
                     pass
         return {
             "exit": code,
-            "stdout": anonymize(_scrub(_decode(out_chunks), scrub, shell), keep),
-            "stderr": anonymize(_scrub(_decode(err_chunks), scrub, shell), keep),
+            "stdout": self._clean(_decode(out_chunks), scrub, shell),
+            "stderr": self._clean(_decode(err_chunks), scrub, shell),
             "truncated": bool(out_state["truncated"] or err_state["truncated"]),
             "timed_out": timed_out,
         }
