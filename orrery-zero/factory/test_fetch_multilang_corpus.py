@@ -426,3 +426,11 @@ def test_default_quota_file_loads():
     assert set(caps) == {"github-code-clean", "starcoderdata"}
     sub, _ = fm.load_quotas(fm.DEFAULT_QUOTAS, ["rust", "go"])
     assert set(sub) == {"rust", "go"}
+
+
+def test_xet_runtime_network_error_is_transient():
+    import fetch_multilang_corpus as m
+    assert m._transient(RuntimeError("Task error: File reconstruction error: CAS Client Error: "
+                                     "Request middleware error: error sending request for url (https://x)"))
+    assert not m._transient(RuntimeError("schema mismatch: no column content"))
+    assert not m._transient(ValueError("bad"))

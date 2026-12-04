@@ -472,7 +472,16 @@ def _transient(exc: BaseException) -> bool:
     code = _status_code(exc)
     if code is not None:
         return code == 429 or code >= 500
-    return isinstance(exc, (OSError, TimeoutError, ConnectionError))
+    if isinstance(exc, (OSError, TimeoutError, ConnectionError)):
+        return True
+    # huggingface_hub's xet transfer layer surfaces network failures as a bare RuntimeError.
+    msg = str(exc).lower()
+    return isinstance(exc, RuntimeError) and any(m in msg for m in _TRANSIENT_MARKERS)
+
+
+_TRANSIENT_MARKERS = ("error sending request", "cas client error", "connection", "timed out",
+                      "timeout", "dns", "temporarily unavailable", "reconstruction error")
+DOWNLOAD_ATTEMPTS = 9  # 1 try + 8 retries; backoff 2,4,..,120 s caps at ~10 min, enough for a short outage
 
 
 def check_free_space(dirs: list[Path], min_free: int) -> None:
@@ -510,7 +519,7 @@ def make_hf_fetcher(adapter: Adapter, tmp_dir: Path, out_dir: Path, min_free: in
         _, filename, _ = unit
         check_free_space([out_dir, tmp_dir], min_free)
         last: Optional[BaseException] = None
-        for attempt in range(4):  # 1 try + 3 retries
+        for attempt in range(DOWNLOAD_ATTEMPTS):
             try:
                 p = hf_hub_download(adapter.repo_id, filename, repo_type="dataset",
                                     local_dir=str(tmp_dir))
@@ -518,10 +527,10 @@ def make_hf_fetcher(adapter: Adapter, tmp_dir: Path, out_dir: Path, min_free: in
             except Exception as exc:  # noqa: BLE001 - classified below
                 if is_gated(exc):
                     raise GatedError(GATED_MESSAGE) from None
-                if not _transient(exc) or attempt == 3:
+                if not _transient(exc) or attempt == DOWNLOAD_ATTEMPTS - 1:
                     raise
                 last = exc
-                _SLEEP(2.0 * 2 ** attempt)
+                _SLEEP(min(120.0, 2.0 * 2 ** attempt))
         raise RuntimeError(f"download failed: {last}")
     return fetch
 
