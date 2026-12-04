@@ -184,10 +184,19 @@ def default_path_dirs(shell: str, needs: Iterable[str] = ()) -> list[str]:
 
 
 def _same_volume_link(src: Path, dst: Path) -> None:
+    """Hard link; when that fails (another volume, ``fs.protected_hardlinks``) a symlink on POSIX, else a copy."""
     try:
         os.link(src, dst)
+        return
     except OSError:
-        shutil.copy2(src, dst)
+        pass
+    if not IS_WINDOWS:
+        try:
+            os.symlink(src.resolve(), dst)
+            return
+        except OSError:
+            pass
+    shutil.copy2(src, dst)
 
 
 def _mirror_without(directory: str, hidden: frozenset[str], dest: Path, index: int) -> str:
@@ -210,7 +219,8 @@ def _mirror_without(directory: str, hidden: frozenset[str], dest: Path, index: i
 
     if not any(is_hidden(e) for e in entries):
         return directory
-    if len(entries) > 3000:
+    # a Windows system directory means thousands of copies; on POSIX the fallback is a symlink, which costs nothing
+    if len(entries) > (20000 if not IS_WINDOWS else 3000):
         raise SandboxError(f"cannot hide {sorted(hidden)} from the large directory {directory}")
     mirror = dest / f"path{index}"
     mirror.mkdir(parents=True, exist_ok=True)
@@ -446,11 +456,52 @@ def anonymize(text: str) -> str:
     name = _host_user()
     if len(name) < 2 or name.lower() == "user":
         return text
-    text = re.sub(r"(?i)(Users[\\/]|/home/)" + re.escape(name) + r"(?!\w)", lambda m: m.group(1) + "user", text)
+    # ``\\+`` also matches the doubled (JSON-escaped, ``ConvertTo-Json``) and quadrupled separators
+    text = re.sub(r"(?i)(Users(?:\\+|/+)|/home/)" + re.escape(name) + r"(?!\w)", lambda m: m.group(1) + "user", text)
     if len(name) > 8:
         short = re.escape(name.replace(" ", "")[:6]) + r"~\d+"
-        text = re.sub(r"(?i)(Users[\\/])" + short + r"(?!\w)", lambda m: m.group(1) + "user", text)
+        text = re.sub(r"(?i)(Users(?:\\+|/+))" + short + r"(?!\w)", lambda m: m.group(1) + "user", text)
     return text
+
+
+_TOOLCHAIN_PLACEHOLDER = "/opt/toolchain"
+_PER_USER_INSTALL = re.compile(
+    r"(?i)(?:[A-Za-z]:)?(?:[\\/]|/c/)+Users[\\/]+[^\\/\s'\"]+[\\/]+AppData[\\/]+(?:Local|Roaming)[\\/]+"
+    r"(?:Programs|Microsoft[\\/]+WinGet[\\/]+Packages)[\\/]+[^\\/\s'\"]+")
+_UNMANAGED_ROOT_NAMES = {"windows", "system32", "usr", "program files", "program files (x86)", "users", "bin", "local"}
+
+
+@functools.lru_cache(maxsize=None)
+def _toolchain_roots() -> tuple[str, ...]:
+    """Install prefixes of the C++ compilers a sandbox can reach (the parent of the directory holding ``g++``/``clang++``/
+    ``c++``), longest first. Empty on POSIX (``/usr`` is not worth hiding) and for system directories."""
+    if not IS_WINDOWS:
+        return ()
+    found: set[str] = set()
+    for exe in (shutil.which(name) for name in ("g++", "clang++", "c++")):
+        if exe:
+            found.add(str(Path(exe).resolve().parent.parent))
+    roots = []
+    for root in found:
+        path = Path(root)
+        if path.parent == path or path.name.lower() in _UNMANAGED_ROOT_NAMES or len(path.parts) < 2:
+            continue
+        roots.append(root)
+    return tuple(sorted(roots, key=len, reverse=True))
+
+
+def neutralize_toolchain(text: str) -> str:
+    """Hide where the host's compilers are installed: stderr of a failed build names the driver's own install prefix
+    (``ld.exe`` under a WinGet package folder inside the user profile). Both the prefixes of the compilers found on this
+    machine (any spelling) and any per-user install folder (``AppData/Local/Programs``, WinGet packages) become
+    ``/opt/toolchain``; the rest of the path (``/lib/gcc/...``) is kept so the message stays realistic."""
+    for root in _toolchain_roots():
+        forms = {root, root.replace("\\", "/"), root.replace("/", "\\"), root.replace("/", "\\").replace("\\", "\\\\")}
+        if len(root) > 2 and root[1] == ":":
+            forms.add("/" + root[0].lower() + root[2:].replace("\\", "/"))
+        pattern = "(?:" + "|".join(re.escape(f) for f in sorted(forms, key=len, reverse=True)) + r")(?![A-Za-z0-9_])"
+        text = re.sub(pattern, _TOOLCHAIN_PLACEHOLDER, text, flags=re.IGNORECASE)
+    return _PER_USER_INSTALL.sub(_TOOLCHAIN_PLACEHOLDER, text)
 
 
 _ROOT_NAME = re.compile(r"orrery_tu_[A-Za-z0-9_]{6,}")
@@ -510,6 +561,10 @@ class Sandbox:
     ``{"write": {"path", "content"}}`` writes a file; together they build things like a git repo.
     ``env``: extra variables for every run. ``needs``: PATH requirements (``git``, ``cxx``, ``csharp``). ``path_dirs``:
     override the PATH directories entirely. ``hide``: tool names that must not be found on PATH.
+    ``hide`` edits the PATH directories the sandbox builds, so it only matters where PATH has directories: bash, cmd and
+    every POSIX shell. A Windows ``pwsh`` gets an EMPTY PATH (its cmdlets are built in), so there the tool is missing
+    whether or not it is hidden; that is correct for ``jq``/``rg``/``bc`` (external programs), but ``hide`` cannot
+    remove a pwsh cmdlet or alias.
     """
 
     def __init__(self, *, files: Mapping[str, str | bytes] | None = None, setup: Sequence[Mapping] = (),
@@ -543,7 +598,7 @@ class Sandbox:
 
     def _clean(self, raw: str, scrub: Iterable[str], shell: str) -> str:
         """Captured output as stored in results: script path hidden, sandbox root and host account name neutralised."""
-        return anonymize(neutralize_root(_scrub(raw, scrub, shell), self.root, self._raw_root))
+        return anonymize(neutralize_toolchain(neutralize_root(_scrub(raw, scrub, shell), self.root, self._raw_root)))
 
     # -- life cycle ---------------------------------------------------------------------------------------------
     def close(self) -> None:

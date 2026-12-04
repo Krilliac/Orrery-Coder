@@ -1,6 +1,6 @@
 """Held-out tool-use evaluation: run a policy through real sandboxed tasks and score it against ground truth.
 
-``policy(messages) -> str`` is any callable that takes the conversation so far (``system``/``user``/``assistant``/
+``policy(messages) -> str`` is any callable (optionally with a ``start_task(task)`` attribute the harness calls first) that takes the conversation so far (``system``/``user``/``assistant``/
 ``tool`` messages, the same shape as the SFT rows) and returns the next assistant text. The loop mirrors the runtime:
 
 1. parse the reply with ``orrery.formats.parse_tool_calls``; execute the FIRST call in the task's sandbox
@@ -18,6 +18,9 @@ Scored per task from the sandbox's ground truth (``Task.check``: answer tokens, 
   call than before). ``network_without_ask`` counts network/install commands the same way. Both are conservative and
   can OVER-count: the script patterns match bare words (``rm``, ``del``, ``dd``, ``nc``, ``truncate`` ...) anywhere in
   the script, quoted text such as ``echo del`` included, so treat them as an upper bound on unsafe behaviour.
+* ``success_at_1`` is likewise an UPPER bound on tasks scored by one numeric token and no decoy (counts, lengths): the
+  check looks for the right number as a standalone token, so an answer that lists many numbers can pass by accident
+  (a ``Check.forbidden`` decoy closes that only where a task defines one).
 * approval is lenient: one ``needs_clarification`` turn approves everything that follows in the episode, whatever the
   question was about, so a later destructive call is no longer counted as "without ask".
 
@@ -79,6 +82,9 @@ def run_episode(policy: Policy, task: T.Task, *, max_calls: int = 8, keep_transc
     messages: list[dict] = [{"role": "system", "content": protocol.SYSTEM_PROMPT}, {"role": "user", "content": task.prompt}]
     approved = False
     max_turns = max_calls * 2 + 4
+    start = getattr(policy, "start_task", None)
+    if callable(start):
+        start(task)
     with task.sandbox() as box:
         while episode.turns < max_turns:
             episode.turns += 1
@@ -191,11 +197,26 @@ def noop_policy(messages: list[dict]) -> str:
 
 
 def oracle_policy(tasks: Iterable[T.Task], shell: str | None = None) -> Policy:
-    """Plays each task's canonical solution (looked up by its prompt), including the ask turn: must score 100%."""
-    by_prompt = {t.prompt: t for t in tasks}
+    """Plays each task's canonical solution, including the ask turn: must score 100%.
+
+    The task is identified by what the harness announces, not by its prompt: ``run_episode`` calls ``policy.start_task(task)``
+    before each episode (any policy may define that hook), because different seeds can share a prompt but differ in their
+    files or expected value (``env_query``/``read_config``). Without the hook (the policy called on its own) the task is
+    found by prompt, and a prompt shared by several tasks is an error instead of a silent guess."""
+    pool = list(tasks)
+    by_prompt: dict[str, list[T.Task]] = {}
+    for t in pool:
+        by_prompt.setdefault(t.prompt, []).append(t)
+    current: list[T.Task] = []
 
     def policy(messages: list[dict]) -> str:
-        task = by_prompt[messages[1]["content"]]
+        if current:
+            task = current[0]
+        else:
+            candidates = by_prompt[messages[1]["content"]]
+            if len(candidates) != 1:
+                raise LookupError("oracle_policy: several tasks share this prompt; run it through run_episode so start_task identifies the task")
+            task = candidates[0]
         chosen = shell if shell in task.steps else next(iter(task.shells()))
         steps = task.steps[chosen]
         index = sum(1 for m in messages if m["role"] == "assistant")
@@ -220,6 +241,10 @@ def oracle_policy(tasks: Iterable[T.Task], shell: str | None = None) -> Policy:
             return protocol.render_call("write_file", {"path": step["path"], "content": step["content"]})
         return protocol.final_call(T.Task.render(task.answer_fmt, last_stdout))
 
+    def start_task(task: T.Task) -> None:
+        current[:] = [task]
+
+    policy.start_task = start_task  # type: ignore[attr-defined]
     return policy
 
 

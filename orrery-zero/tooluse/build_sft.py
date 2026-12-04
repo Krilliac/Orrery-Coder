@@ -248,7 +248,11 @@ def build(out: Path, *, train_seeds: int, val_seeds: int, heldout_seeds: int, sh
             results[split].append(trajectory)
             kept[f"{split}/{family}/{shell}/{trajectory['failure'] or 'canonical'}"] += 1
     train_prompts = {t["task"].prompt for t in results["train"]}
+    validation_before = {t["task"].family for t in results["validation"]}
+    validation_total = len(results["validation"])
     results["validation"] = [t for t in results["validation"] if t["task"].prompt not in train_prompts]
+    validation_removed = validation_total - len(results["validation"])
+    validation_families_lost = sorted(validation_before - {t["task"].family for t in results["validation"]})
     rows = {split: [row for t in results[split] for row in t["rows"]] for split in results}
     problems: list[str] = []
     if validate:
@@ -271,6 +275,12 @@ def build(out: Path, *, train_seeds: int, val_seeds: int, heldout_seeds: int, sh
         "format": "orrery runtime format v1 (ChatML, Hermes <tool_call>, <tool_response> in a user turn)",
         "rows": {split: len(rows[split]) for split in rows},
         "trajectories": {split: len(results[split]) for split in results},
+        # Prompts shared by every seed of a family (fixed-prompt tasks) collapse into one first-turn example at training
+        # time (posttrain_code.read_examples drops identical first turns), and a validation trajectory whose prompt is in
+        # train is removed here. ``distinct_prompts`` is what training effectively sees; ``rows`` is before that drop.
+        "distinct_prompts": {split: len({t["task"].prompt for t in results[split]}) for split in results},
+        "validation_removed_prompt_overlap": validation_removed,
+        "validation_families_without_rows": validation_families_lost,
         "kept": dict(sorted(kept.items())),
         "dropped": dict(sorted(drops.items())),
         "unavailable_families": sorted(unavailable),

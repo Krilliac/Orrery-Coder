@@ -11,7 +11,9 @@ final file system, and canonical solutions in BOTH ``bash`` and ``pwsh`` (the st
 
 The final answer is not hand-written: ``Task.render(fmt, ctx)`` formats it from the REAL output of the last ``run``
 (``{out}`` = its non-empty stdout lines joined with ", ", ``{count}`` = their number), and the builder keeps a
-trajectory only if the sandbox-checked result passes ``Task.check``.
+trajectory only if the sandbox-checked result passes ``Task.check``. One exception: ``env_query``/``read_config`` solves
+the task with ``read_file``, which leaves no ``run`` stdout, so its ``answer_fmt`` already contains the expected value
+(``"port is 68."``). That value is the one in the generated ``app.conf`` and ``Check`` still scores it against the sandbox.
 
 Families in ``TRAIN_FAMILIES`` may appear in SFT data; ``HELDOUT_FAMILIES`` are for evaluation only.
 Failure injection (``inject_failure``) mutates a canonical script into a realistic first attempt (wrong path, wrong

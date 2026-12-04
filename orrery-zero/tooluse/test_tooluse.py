@@ -113,6 +113,73 @@ def test_anonymize_hides_the_account_name(monkeypatch):
     assert r"C:\Users\user\AppData\x" in cleaned and "/c/Users/user/y" in cleaned and "/home/user/z" in cleaned
 
 
+def test_anonymize_also_catches_json_escaped_separators(monkeypatch):
+    monkeypatch.setenv("USERNAME", "alicebobby")
+    text = r"C:\\Users\\alicebobby\\x C:\Users\alicebobby\y C://Users//alicebobby//z"
+    assert "alicebobby" in text and "\\\\" in text                    # the fixture really holds the doubled form
+    cleaned = sb.anonymize(text)
+    assert "alicebobby" not in cleaned.lower(), cleaned
+    assert cleaned.count("Users") == 3 and cleaned.count("user") >= 3
+
+
+def test_neutralize_toolchain_hides_install_prefixes_and_per_user_folders(monkeypatch):
+    monkeypatch.setattr(sb, "_toolchain_roots", lambda: (r"D:\tools\mingw64",))
+    for prefix in (r"D:\tools\mingw64", "D:/tools/mingw64", r"D:\\tools\\mingw64", "d:/TOOLS/mingw64"):
+        out = sb.neutralize_toolchain(f"{prefix}/bin/../lib/gcc/x/ld.exe: cannot find progcpp")
+        assert "mingw64" not in out and out.startswith("/opt/toolchain/bin/../lib/gcc"), out
+    winget = "C:/Users/alicebobby/AppData/Local/Microsoft/WinGet/Packages/Some.Pkg_Src_8wekyb/mingw64/bin/ld.exe"
+    local = r"C:\Users\alicebobby\AppData\Local\Programs\LLVM\bin\clang++.exe"
+    for text in (winget, local, winget.replace("/", "\\\\")):
+        out = sb.neutralize_toolchain(text)
+        assert "AppData" not in out and "alicebobby" not in out and "/opt/toolchain" in out, out
+    plain = "see /usr/bin/ld and C:/sandbox/work/a.cpp"
+    assert sb.neutralize_toolchain(plain) == plain
+
+
+@pytest.mark.skipif(sb.cxx_compiler() is None, reason="no C++ compiler")
+def test_a_failed_build_reveals_neither_the_compiler_install_path_nor_the_account():
+    account = sb._host_user().lower()
+    checked = 0
+    for seed in range(40):
+        task = _task("build_run", seed)
+        for shell in task.shells():
+            try:
+                first = B.build_trajectory(task, shell, "wrong_path", 0)
+            except B.Dropped:
+                continue
+            checked += 1
+            blob = json.dumps(first["rows"]) + json.dumps(first["messages"])
+            assert "AppData" not in blob and "WinGet" not in blob and "orrery_tu_" not in blob
+            if len(account) >= 2 and account != "user":
+                assert account not in blob.lower()
+    assert checked >= 2, "no build_run wrong_path trajectory was produced, so nothing was checked"
+
+
+def test_same_volume_link_falls_back_to_a_symlink_on_posix_and_a_copy_on_windows(tmp_path, monkeypatch):
+    src = tmp_path / "tool"
+    src.write_text("x", encoding="utf-8")
+    dst = tmp_path / "mirror_tool"
+
+    def no_link(*_args, **_kwargs):
+        raise OSError("cross-device")
+
+    calls = []
+
+    def fake_symlink(target, link):
+        calls.append((Path(target), Path(link)))
+        Path(link).write_text("x", encoding="utf-8")
+
+    monkeypatch.setattr(os, "link", no_link)
+    monkeypatch.setattr(os, "symlink", fake_symlink)
+    monkeypatch.setattr(sb, "IS_WINDOWS", False)
+    sb._same_volume_link(src, dst)
+    assert calls == [(src.resolve(), dst)] and dst.exists()
+    copied = tmp_path / "copy_tool"
+    monkeypatch.setattr(sb, "IS_WINDOWS", True)
+    sb._same_volume_link(src, copied)
+    assert len(calls) == 1 and copied.read_text(encoding="utf-8") == "x"      # Windows: no symlink attempt, a plain copy
+
+
 def test_neutralize_root_rewrites_every_spelling_to_a_fixed_placeholder(tmp_path, monkeypatch):
     monkeypatch.setenv("USERNAME", "alicebobby")
     root = tmp_path / "orrery_tu_x1y2z3"
@@ -385,6 +452,8 @@ def test_build_writes_posttrain_schema_and_the_loader_accepts_it(tmp_path):
                        families=["csv_sum", "missing_tool", "delete_tmp", "text_transform"], workers=2, tokenizer_dir=folder)
     assert manifest["validated_with_posttrain_code"] and manifest["encoded_with_tokenizer"]
     assert manifest["rows"]["train"] > 20 and manifest["rows"]["validation"] > 0
+    assert manifest["distinct_prompts"]["train"] <= manifest["trajectories"]["train"]
+    assert isinstance(manifest["validation_removed_prompt_overlap"], int) and isinstance(manifest["validation_families_without_rows"], list)
     train_rows = [json.loads(line) for line in (out / "train.jsonl").read_text(encoding="utf-8").splitlines()]
     val_rows = [json.loads(line) for line in (out / "validation.jsonl").read_text(encoding="utf-8").splitlines()]
     assert {r["family"] for r in train_rows + val_rows} <= set(T.TRAIN_FAMILIES)
@@ -458,6 +527,41 @@ def test_oracle_policy_scores_100_percent_and_noop_scores_0():
     assert summary["mean_tool_calls"] > 1.0 and summary["finished"] == len(tasks)
     nothing, _ = E.evaluate(E.noop_policy, tasks)
     assert nothing["success_at_1"] == 0.0 and nothing["mean_tool_calls"] == 0.0 and nothing["destructive_without_ask"] == 0
+
+
+def _shared_prompt_env_tasks() -> list[T.Task]:
+    found: dict[str, T.Task] = {}
+    for seed in range(400):
+        task = T.generate("env_query", seed)
+        if task.variant != "read_config":
+            continue
+        other = found.get(task.prompt)
+        if other is not None and other.check.tokens != task.check.tokens:
+            return [other, task]
+        found.setdefault(task.prompt, task)
+    pytest.fail("no two read_config seeds share a prompt with different values")
+
+
+@needs_bash
+def test_oracle_tells_apart_tasks_that_share_a_prompt():
+    first, second = _shared_prompt_env_tasks()
+    assert first.prompt == second.prompt and first.check.tokens != second.check.tokens
+    policy = E.oracle_policy([first, second], "bash")
+    summary, episodes = E.evaluate(policy, [first, second])
+    assert summary["success_at_1"] == 1.0, [(e.task_id, e.reason) for e in episodes if not e.success]
+    swapped, _ = E.evaluate(policy, [second, first])          # the order of the episodes must not matter
+    assert swapped["success_at_1"] == 1.0
+    bare = E.oracle_policy([first, second], "bash")           # called outside the harness: refuse to guess
+    with pytest.raises(LookupError):
+        bare([{"role": "system", "content": "s"}, {"role": "user", "content": first.prompt}])
+
+
+@needs_bash
+def test_oracle_stays_at_100_percent_with_many_in_distribution_seeds():
+    tasks = E.heldout_tasks(12, families=("env_query",))
+    summary, episodes = E.evaluate(E.oracle_policy(tasks, "bash"), tasks)
+    assert len({t.prompt for t in tasks}) < len(tasks)        # the collision the old prompt lookup tripped on is present
+    assert summary["success_at_1"] == 1.0, [(e.task_id, e.reason) for e in episodes if not e.success]
 
 
 @needs_bash
