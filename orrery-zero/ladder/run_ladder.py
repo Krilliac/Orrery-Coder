@@ -72,6 +72,7 @@ RUN_DEFAULTS: dict[str, Any] = {
     "muon_lr": 2e-3,
     "adam_lr": 6e-4,
     "weight_decay": 0.05,
+    "optim_opts": {},  # training-dynamics options, see OPTIM_OPT_DEFAULTS; {} = the baseline optimizer and loss
     "seq_len": 2048,
     "batch_size": 8,
     "grad_accum": 2,
@@ -90,6 +91,20 @@ RUN_DEFAULTS: dict[str, Any] = {
     "rung": "adhoc",
 }
 RUN_KEYS = tuple(RUN_DEFAULTS)
+# Known ``optim_opts`` keys with their off/baseline values. ``normuon`` .. ``lm_head_lr_mult`` are keyword arguments of
+# ``HybridMuonAdamW.from_model``; ``z_loss_coef`` is applied to the model (OrreryForCausalLM.z_loss_coef). All are
+# export-free: they only change how weights are trained, never the exported Qwen3 inference graph.
+OPTIM_OPT_DEFAULTS: dict[str, Any] = {
+    "normuon": False,
+    "normuon_beta2": 0.95,
+    "ns_coeffs": "default",
+    "cautious_wd": False,
+    "z_loss_coef": 0.0,
+    "embed_lr_mult": 1.0,
+    "lm_head_lr_mult": 1.0,
+}
+OPTIM_OPT_KEYS = tuple(OPTIM_OPT_DEFAULTS)
+NS_COEFF_CHOICES = ("default", "polar_express")
 LOADER_KEYS = ("doc_shuffle", "fim_rate", "fim_spm_rate", "bos_id", "fim_ids", "randomize_first_epoch")
 COMPILE_MODES = ("model", "none")
 EVAL_MODES = ("full", "none")
@@ -166,6 +181,31 @@ def validate_spec(spec: dict[str, Any]) -> None:
             raise ValueError(f"{spec['rung']}: {key} must be >= 0, got {spec[key]!r}")
     if int(spec["eval_points"]) < 0:
         raise ValueError(f"{spec['rung']}: eval_points must be >= 0")
+    validate_optim_opts(spec["rung"], spec["optim_opts"])
+
+
+def validate_optim_opts(rung: str, opts: Any) -> None:
+    """Reject unknown keys (a misspelt option would silently run as the baseline) and out-of-range values."""
+    if not isinstance(opts, dict):
+        raise ValueError(f"{rung}: optim_opts must be an object, got {type(opts).__name__}")
+    bad = set(opts) - set(OPTIM_OPT_KEYS)
+    if bad:
+        raise ValueError(f"{rung}: unknown optim_opts {sorted(bad)}; known: {list(OPTIM_OPT_KEYS)}")
+    for key in ("normuon", "cautious_wd"):
+        if key in opts and not isinstance(opts[key], bool):
+            raise ValueError(f"{rung}: optim_opts.{key} must be a boolean, got {opts[key]!r}")
+    if "ns_coeffs" in opts and opts["ns_coeffs"] not in NS_COEFF_CHOICES:
+        raise ValueError(f"{rung}: optim_opts.ns_coeffs must be one of {NS_COEFF_CHOICES}, got {opts['ns_coeffs']!r}")
+    for key in ("normuon_beta2", "z_loss_coef", "embed_lr_mult", "lm_head_lr_mult"):
+        if key in opts and (isinstance(opts[key], bool) or not isinstance(opts[key], (int, float))):
+            raise ValueError(f"{rung}: optim_opts.{key} must be a number, got {opts[key]!r}")
+    if "normuon_beta2" in opts and not (0.0 <= float(opts["normuon_beta2"]) < 1.0):
+        raise ValueError(f"{rung}: optim_opts.normuon_beta2 must be in [0, 1), got {opts['normuon_beta2']!r}")
+    if "z_loss_coef" in opts and not (float(opts["z_loss_coef"]) >= 0.0):
+        raise ValueError(f"{rung}: optim_opts.z_loss_coef must be >= 0, got {opts['z_loss_coef']!r}")
+    for key in ("embed_lr_mult", "lm_head_lr_mult"):
+        if key in opts and not (float(opts[key]) > 0.0):
+            raise ValueError(f"{rung}: optim_opts.{key} must be > 0, got {opts[key]!r}")
 
 
 def expand_runs(
@@ -224,8 +264,11 @@ def data_fingerprint(data_dir: Path, tokenizer_dir: Path) -> dict[str, str]:
 
 def spec_hash(spec: dict[str, Any], fingerprint: dict[str, str], device_type: str | None = None) -> str:
     """Identity of a run: spec + data fingerprint + device type (cpu fp32 and cuda bf16 are different measurements)."""
+    # An empty ``optim_opts`` is the baseline optimizer: it is left out so receipts measured before the key existed
+    # keep their hash (and stay MEASURED instead of turning STALE).
+    hashed = {k: v for k, v in spec.items() if not (k == "optim_opts" and not v)}
     blob = json.dumps(
-        {"schema": RECEIPT_SCHEMA, "spec": spec, "data": fingerprint, "device_type": device_type}, sort_keys=True, default=str
+        {"schema": RECEIPT_SCHEMA, "spec": hashed, "data": fingerprint, "device_type": device_type}, sort_keys=True, default=str
     )
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
@@ -769,8 +812,14 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
         n_attn = set_attention_backend(model, spec["attn_backend"])
         n_dn = set_deltanet_backend(model, spec["deltanet_backend"])
         model.train()
+        optim_opts = {**OPTIM_OPT_DEFAULTS, **spec["optim_opts"]}
+        model.z_loss_coef = float(optim_opts["z_loss_coef"])
         opt = HybridMuonAdamW.from_model(
-            model, adam_lr=float(spec["adam_lr"]), muon_lr=float(spec["muon_lr"]), weight_decay=float(spec["weight_decay"])
+            model,
+            adam_lr=float(spec["adam_lr"]),
+            muon_lr=float(spec["muon_lr"]),
+            weight_decay=float(spec["weight_decay"]),
+            **{k: v for k, v in optim_opts.items() if k != "z_loss_coef"},
         )
         base_lrs = [float(g["lr"]) for g in opt.param_groups]
         if spec["compile_mode"] == "model" and device.type == "cuda":
@@ -864,9 +913,11 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
             for _ in range(accum):
                 x, y = train_loader.next_batch(device)
                 with _amp(device):
-                    loss = model(input_ids=x, labels=y, use_cache=False, return_pure_ce=True).loss / float(accum)
+                    out = model(input_ids=x, labels=y, use_cache=False, return_pure_ce=True)
+                    loss = out.loss / float(accum)
                 loss.backward()
-                step_loss += loss.detach().float()
+                # ``out.loss`` is the pure CE plus the optional z-loss; the logged curve is always the pure CE.
+                step_loss += (out.ce_loss / float(accum)).detach().float()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             loss_buf[step] = step_loss

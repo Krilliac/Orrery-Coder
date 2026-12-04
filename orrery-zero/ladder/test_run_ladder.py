@@ -899,3 +899,151 @@ def test_intermediate_eval_steps():
     assert L.intermediate_eval_steps(12, 2) == [4, 8]
     assert L.intermediate_eval_steps(1, 4) == [] and L.intermediate_eval_steps(100, 0) == []
     assert all(1 <= s < 3 for s in L.intermediate_eval_steps(3, 4))
+
+
+# --------------------------------------------------------------------------------------------------------------
+# optim lane: ``optim_opts`` run key and the O rungs fragment
+# --------------------------------------------------------------------------------------------------------------
+OPTIM_FRAGMENT = HERE / "rungs_lane_optim.json"
+
+
+def _merged_with_optim_fragment() -> dict:
+    doc = L.load_rungs(L.DEFAULT_RUNGS)
+    frag = json.loads(OPTIM_FRAGMENT.read_text(encoding="utf-8"))
+    assert frag["schema"] == "orrery-ladder-rung-fragment-v1" and frag["lane"] == "optim"
+    doc["rungs"] = doc["rungs"] + frag["rungs"]
+    return doc
+
+
+def test_optim_opt_keys_match_the_optimizer_and_trainer_signatures():
+    import inspect
+
+    from orrery.muon import HybridMuonAdamW
+
+    params = set(inspect.signature(HybridMuonAdamW.from_model).parameters)
+    assert set(L.OPTIM_OPT_KEYS) - {"z_loss_coef"} <= params
+    assert L.OPTIM_OPT_DEFAULTS["z_loss_coef"] == 0.0 and "optim_opts" in L.RUN_KEYS
+    for key, default in L.OPTIM_OPT_DEFAULTS.items():
+        if key != "z_loss_coef":
+            assert inspect.signature(HybridMuonAdamW.from_model).parameters[key].default == default, key
+
+
+def test_optim_fragment_merges_loads_expands_and_validates(tmp_path):
+    doc = _merged_with_optim_fragment()
+    path = tmp_path / "rungs_merged.json"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    loaded = L.load_rungs(path)  # unknown run fields / duplicate ids would raise here
+    runs = L.expand_runs(loaded)
+    by_rung = {s["rung"]: (s, m) for s, m in runs}
+    ids = ["O1_normuon", "O2_polar", "O3_cautious_wd", "O4_zloss_1e-4", "O5_normuon+polar+cautious"]
+    assert all(i in by_rung for i in ids)
+    for rid in ids:
+        spec, meta = by_rung[rid]
+        L.validate_spec(spec)
+        assert meta["export_cost"] is False and meta["group"] == "O" and meta["compare_to"] == "Q0"
+        assert spec["preset"] == "zero-core-62m-gqa" and spec["tokens"] == 50_000_000
+        assert set(spec["optim_opts"]) <= set(L.OPTIM_OPT_KEYS) and spec["optim_opts"]
+    assert by_rung["O1_normuon"][0]["optim_opts"] == {"normuon": True, "normuon_beta2": 0.95}
+    assert by_rung["O2_polar"][0]["optim_opts"] == {"ns_coeffs": "polar_express"}
+    assert by_rung["O3_cautious_wd"][0]["optim_opts"] == {"cautious_wd": True}
+    assert by_rung["O4_zloss_1e-4"][0]["optim_opts"] == {"z_loss_coef": 1e-4}
+    assert by_rung["O5_normuon+polar+cautious"][0]["optim_opts"] == {
+        "normuon": True, "normuon_beta2": 0.95, "ns_coeffs": "polar_express", "cautious_wd": True,
+    }
+    assert [s["rung"] for s, _ in L.expand_runs(loaded, only=["O"])] == [
+        r for r in ids for _ in range(2)
+    ]  # group "O", two default seeds each
+    # the baseline and every pre-existing rung keep an empty optim_opts
+    assert by_rung["Q0"][0]["optim_opts"] == {}
+    # rungs.json itself is untouched by the fragment
+    assert not any(r["id"].startswith("O") for r in L.load_rungs(L.DEFAULT_RUNGS)["rungs"])
+
+
+@pytest.mark.parametrize(
+    "bad, match",
+    [
+        ({"normuno": True}, "unknown optim_opts"),
+        ({"normuon": 1}, "boolean"),
+        ({"ns_coeffs": "newton"}, "ns_coeffs"),
+        ({"normuon_beta2": 1.0}, "normuon_beta2"),
+        ({"z_loss_coef": -1e-4}, "z_loss_coef"),
+        ({"embed_lr_mult": 0}, "embed_lr_mult"),
+        ({"z_loss_coef": "1e-4"}, "number"),
+    ],
+)
+def test_validate_spec_rejects_bad_optim_opts(bad, match):
+    with pytest.raises(ValueError, match=match):
+        L.expand_runs(tiny_rungs_doc({"optim_opts": bad}))
+    with pytest.raises(ValueError, match="optim_opts must be an object"):
+        L.expand_runs(tiny_rungs_doc({"optim_opts": [1]}))
+    assert L.expand_runs(tiny_rungs_doc({"optim_opts": {"normuon": True, "z_loss_coef": 0.0001}}))
+
+
+def test_empty_optim_opts_keeps_the_spec_hash_of_receipts_measured_before_the_key_existed():
+    spec, _ = L.expand_runs(tiny_rungs_doc())[0]
+    legacy = {k: v for k, v in spec.items() if k != "optim_opts"}
+    fp = {"manifest_sha256": "a", "tokenizer_json_sha256": "b"}
+    assert L.spec_hash(spec, fp, "cpu") == L.spec_hash(legacy, fp, "cpu")
+    with_opts = dict(spec, optim_opts={"normuon": True})
+    assert L.spec_hash(with_opts, fp, "cpu") != L.spec_hash(spec, fp, "cpu")
+
+
+def _find_tokenizer_dir() -> Path | None:
+    """The real tokenizer lives beside the main checkout's orrery-zero, not inside a lane worktree: search upward."""
+    for parent in HERE.parents:
+        cand = parent / "orrery-zero" / "tokenizer" / "tok32k_code_v2"
+        if (cand / "tokenizer.json").is_file():
+            return cand
+    return None
+
+
+@pytest.fixture()
+def _ladder_tokenizer(monkeypatch):
+    found = _find_tokenizer_dir()
+    if found is None:
+        pytest.skip("tok32k_code_v2 not available")
+    monkeypatch.setitem(globals(), "TOKENIZER_DIR", found)
+    return found
+
+
+def test_optim_opts_reach_the_optimizer_and_model_in_a_real_run(_ladder_tokenizer, tmp_path, monkeypatch):
+    """All options on, CPU, 12 steps: the run completes, the logged curve is pure CE, and the options were applied."""
+    from orrery import muon as muon_mod
+    from orrery.modeling_orrery import OrreryForCausalLM
+
+    seen: dict = {}
+    real_from_model = muon_mod.HybridMuonAdamW.from_model.__func__
+
+    def spy(cls, model, **kw):
+        seen["kw"] = dict(kw)
+        seen["z"] = float(model.z_loss_coef)
+        opt = real_from_model(cls, model, **kw)
+        seen["opt"] = opt
+        return opt
+
+    monkeypatch.setattr(muon_mod.HybridMuonAdamW, "from_model", classmethod(spy))
+    ce_seen: list[float] = []
+    real_forward = OrreryForCausalLM.forward
+
+    def fwd(self, *a, **k):
+        out = real_forward(self, *a, **k)
+        if self.training and out.z_loss is not None:
+            assert torch.isfinite(out.z_loss) and out.loss.item() > out.ce_loss.item()
+            ce_seen.append(float(out.ce_loss.detach()))
+        return out
+
+    monkeypatch.setattr(OrreryForCausalLM, "forward", fwd)
+    opts = {"normuon": True, "ns_coeffs": "polar_express", "cautious_wd": True, "z_loss_coef": 1e-3,
+            "embed_lr_mult": 0.5}
+    data = make_data_dir(tmp_path)
+    out = tmp_path / "runs"
+    assert cli(tmp_path, tiny_rungs_doc({"optim_opts": opts}), data, out) == 0
+    rec = json.loads(L.receipt_path(out, "A", 1).read_text(encoding="utf-8"))
+    assert rec["status"] == "MEASURED" and rec["spec"]["optim_opts"] == opts
+    assert seen["z"] == 1e-3 and "z_loss_coef" not in seen["kw"]
+    assert seen["kw"]["normuon"] is True and seen["kw"]["ns_coeffs"] == "polar_express"
+    assert seen["opt"].normuon and seen["opt"].cautious_wd and seen["opt"].ns_coeffs == "polar_express"
+    assert any("normuon_v" in st for st in seen["opt"].state.values())
+    assert len(ce_seen) == 12  # the z-loss was active on every training micro-batch
+    # logged train CE is the mean of the pure CE, not CE + z
+    assert abs(rec["final"]["train_ce_last50"] - sum(ce_seen) / len(ce_seen)) < 1e-4

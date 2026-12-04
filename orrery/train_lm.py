@@ -1994,6 +1994,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--weight-decay", type=float, default=0.05)
     parser.add_argument("--no-batched-ns", action="store_true", help="Disable shape-batched Newton-Schulz in Muon")
     parser.add_argument("--compile-ns", action="store_true", help="Enable torch.compile on Newton-Schulz in Muon")
+    parser.add_argument(
+        "--normuon",
+        action="store_true",
+        help="NorMuon: per-neuron second-moment normalisation of the orthogonalised Muon update (norm-preserving)",
+    )
+    parser.add_argument("--normuon-beta2", type=float, default=0.95, help="NorMuon second-moment EMA decay")
+    parser.add_argument(
+        "--ns-coeffs",
+        choices=["default", "polar_express"],
+        default="default",
+        help="Newton-Schulz coefficient schedule for Muon: the fixed quintic, or per-iteration Polar Express coefficients",
+    )
+    parser.add_argument(
+        "--cautious-wd",
+        action="store_true",
+        help="Cautious weight decay: decay only where sign(update) == sign(param) (Muon and Adam groups of --optimizer muon)",
+    )
+    parser.add_argument(
+        "--z-loss-coef",
+        type=float,
+        default=0.0,
+        help="Auxiliary z-loss on the LM-head logits: coef * mean(logsumexp(logits)^2) (training only; 0 disables; e.g. 1e-4)",
+    )
+    parser.add_argument(
+        "--embed-lr-mult", type=float, default=1.0, help="Adam LR multiplier for the input embedding table (1.0 = shared group)"
+    )
+    parser.add_argument(
+        "--lm-head-lr-mult", type=float, default=1.0, help="Adam LR multiplier for an untied lm_head (1.0 = shared group)"
+    )
 
     # Architecture & speedup options
     parser.add_argument("--mtp-steps", type=int, default=0, help="Multi-Token Prediction auxiliary heads (0 disables)")
@@ -2189,6 +2218,19 @@ def computation_config(cfg: OrreryConfig) -> dict[str, Any]:
     return out
 
 
+def optim_opts_from_args(args: argparse.Namespace) -> dict[str, Any]:
+    """The training-dynamics options (all default off) as one dict: Muon options, LR multipliers and the z-loss."""
+    return {
+        "normuon": bool(getattr(args, "normuon", False)),
+        "normuon_beta2": float(getattr(args, "normuon_beta2", 0.95)),
+        "ns_coeffs": str(getattr(args, "ns_coeffs", "default")),
+        "cautious_wd": bool(getattr(args, "cautious_wd", False)),
+        "z_loss_coef": float(getattr(args, "z_loss_coef", 0.0)),
+        "embed_lr_mult": float(getattr(args, "embed_lr_mult", 1.0)),
+        "lm_head_lr_mult": float(getattr(args, "lm_head_lr_mult", 1.0)),
+    }
+
+
 def _validate_run_args(args: argparse.Namespace) -> None:
     """Refuse nonsensical counts and paths before anything is built or allocated."""
     problems: list[str] = []
@@ -2242,6 +2284,28 @@ def _validate_run_args(args: argparse.Namespace) -> None:
             "--intra-doc-mask, --attn-value-residual, --resid-dropout and --embed-dropout configure a new model; "
             "a --resume checkpoint keeps the config it was saved with"
         )
+    opts = optim_opts_from_args(args)
+    if not 0.0 <= opts["normuon_beta2"] < 1.0:
+        problems.append(f"--normuon-beta2 must be in [0, 1), got {opts['normuon_beta2']}")
+    if not opts["z_loss_coef"] >= 0.0:
+        problems.append(f"--z-loss-coef must be >= 0, got {opts['z_loss_coef']}")
+    for flag, key in (("--embed-lr-mult", "embed_lr_mult"), ("--lm-head-lr-mult", "lm_head_lr_mult")):
+        if not opts[key] > 0.0:
+            problems.append(f"{flag} must be > 0, got {opts[key]}")
+    if getattr(args, "optimizer", "muon") != "muon":
+        muon_only = [
+            flag
+            for flag, on in (
+                ("--normuon", opts["normuon"]),
+                ("--ns-coeffs", opts["ns_coeffs"] != "default"),
+                ("--cautious-wd", opts["cautious_wd"]),
+                ("--embed-lr-mult", opts["embed_lr_mult"] != 1.0),
+                ("--lm-head-lr-mult", opts["lm_head_lr_mult"] != 1.0),
+            )
+            if on
+        ]
+        if muon_only:
+            problems.append(f"{', '.join(muon_only)} are options of --optimizer muon (got --optimizer {args.optimizer})")
     if args.max_seconds is not None and not args.max_seconds > 0:
         problems.append(f"--max-seconds must be > 0, got {args.max_seconds}")
     if args.wall_deadline_epoch is not None and (not math.isfinite(args.wall_deadline_epoch) or args.wall_deadline_epoch <= 0):
@@ -2666,6 +2730,8 @@ def _main_body(
     print(f"Device: {device} ({training_device_name(device)}) | rank={worker_rank}/{world_size} ddp={ddp_active}")
     print(f"Orrery ({args.preset}) | opt={args.optimizer} | engram={engram_mode} | params: {json.dumps(p_summary)}", flush=True)
 
+    optim_opts = optim_opts_from_args(args)
+    unwrap_model(model).z_loss_coef = optim_opts["z_loss_coef"]
     if args.optimizer == "muon":
         optimizer: Any = HybridMuonAdamW.from_model(
             model,
@@ -2675,6 +2741,7 @@ def _main_body(
             engram_lr=args.engram_lr,
             batched_ns=not args.no_batched_ns,
             compile_ns=args.compile_ns,
+            **{k: v for k, v in optim_opts.items() if k != "z_loss_coef"},
         )
     else:
         optimizer = build_fused_adamw_with_sparse_engram(
@@ -2815,6 +2882,7 @@ def _main_body(
         "muon_lr": args.muon_lr if args.optimizer == "muon" else None,
         "engram_lr": args.engram_lr,
         "weight_decay": args.weight_decay,
+        "optim_opts": optim_opts,
         "train_expert": args.train_expert,
         "seed": args.seed,
         "architecture": {
