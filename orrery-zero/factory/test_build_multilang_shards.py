@@ -135,6 +135,21 @@ def test_near_dup_and_metadata_strip(tmp_path):
     assert all(not row["text"].startswith("<filename>") for row in out)
 
 
+def test_split_drops_malware_signatures(tmp_path):
+    """Raw files fetched before the fetch-time filter existed are filtered again at split time."""
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    shell = "<?php " + "ev" + "al(base64" + "_decode($_POST['x'])); ?>\n"  # split so this file is not an AV hit
+    rows = [{"text": shell + _doc_text("php", "bad", 0), "lang": "php", "repo": "bad", "path": "a.php",
+             "license": "p", "source": "s", "sha1": "hb"},
+            {"text": _doc_text("php", "ok", 0), "lang": "php", "repo": "ok", "path": "b.php", "license": "p",
+             "source": "s", "sha1": "ho"}]
+    (raw / "php.jsonl").write_bytes(b"".join((json.dumps(r) + "\n").encode() for r in rows))
+    man = M.run_split(raw_dir=raw, split_dir=tmp_path / "s", workers=1, heldout_frac=0.0, heldout_min_bytes=0, heldout_max_bytes=0)
+    assert man["languages"]["php"]["dropped_malware_signature"] == 1
+    assert [row["repo"] for row in _read(tmp_path / "s" / "train" / "php.jsonl")] == ["ok"]
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # stage 2 math
 # ---------------------------------------------------------------------------------------------------------------

@@ -49,6 +49,7 @@ for _p in (str(REPO_ROOT), str(HERE)):
         sys.path.insert(0, _p)
 
 from build_pretrain_corpus import NEAR_DUP_LINE_FRACTION, substantive_lines  # noqa: E402
+from fetch_multilang_corpus import _MALWARE_RE  # noqa: E402  # raw files fetched before the fetch-time filter
 from orrery import formats  # noqa: E402
 from orrery.data_pipeline import (  # noqa: E402
     MANIFEST_FORMAT_VERSION_SHARDED,
@@ -213,6 +214,7 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
         "metadata_lines_stripped": 0,
         "dropped_empty": 0,
         "dropped_unencodable": 0,
+        "dropped_malware_signature": 0,
         "near_dup_removed_docs": 0,
         "near_dup_removed_bytes": 0,
     }
@@ -229,6 +231,9 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
             continue
         if not text.strip():
             st["dropped_empty"] += 1
+            continue
+        if _MALWARE_RE.search(text):
+            st["dropped_malware_signature"] += 1
             continue
         lines = substantive_lines(text)
         hs = [_line_hash(ln) for ln in lines]
