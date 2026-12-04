@@ -899,3 +899,582 @@ def test_intermediate_eval_steps():
     assert L.intermediate_eval_steps(12, 2) == [4, 8]
     assert L.intermediate_eval_steps(1, 4) == [] and L.intermediate_eval_steps(100, 0) == []
     assert all(1 <= s < 3 for s in L.intermediate_eval_steps(3, 4))
+
+
+# ==============================================================================================================
+# lane ladder_eval: per-language held-out bpb, lang_macro summary, multi-language document starts, L-rungs
+# ==============================================================================================================
+FRAGMENT = HERE / "rungs_lane_ladder_eval.json"
+ML_TOKENIZER_DIR = L.WORK_ROOT / "orrery-zero" / "tokenizer" / "tok32k_ml_v2"
+needs_ml_tok = pytest.mark.skipif(not (ML_TOKENIZER_DIR / "tokenizer.json").is_file(), reason="tok32k_ml_v2 not available")
+
+
+def _mean(vals) -> float:
+    vals = list(vals)
+    return sum(vals) / len(vals)
+
+
+def _lang_rows(lang: str, n: int, *, start: int = 0) -> list[dict]:
+    rows = []
+    for i in range(start, start + n):
+        body = "".join(f"def {lang}_fn_{i}_{j}(a, b):\n    return a * {j} + b - {i}\n\n" for j in range(1 + i % 3))
+        rows.append({"text": body, "lang": lang, "repo": f"org/repo{i % 5}", "path": f"src/{lang}/mod{i}.txt"})
+    return rows
+
+
+def write_lang_dir(root: Path, langs: dict[str, list[dict]], *, combined: bool = True) -> Path:
+    d = root / "lang_heldout"
+    d.mkdir(parents=True, exist_ok=True)
+    for lang, rows in langs.items():
+        (d / f"{lang}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    if combined:  # the interleaved combined set the shard builder writes next to the per-language files
+        allrows = [r for rows in langs.values() for r in rows]
+        (d / "heldout_clean.jsonl").write_text("".join(json.dumps(r) + "\n" for r in allrows), encoding="utf-8")
+    return d
+
+
+@pytest.fixture(scope="module")
+def tiny_ctx(data_dir):
+    return L.DataContext(data_dir, TOKENIZER_DIR, verify=False)
+
+
+def _tiny_model(ctx, extra: dict | None = None):
+    from orrery.modeling_orrery import OrreryForCausalLM
+
+    run = {} if extra is None else {"config_overrides": {**TINY_OVERRIDES, **extra}}
+    spec = L.expand_runs(tiny_rungs_doc(run), seeds=[1])[0][0]
+    cfg = L.build_config(spec, ctx)
+    torch.manual_seed(0)
+    return OrreryForCausalLM(cfg).eval()
+
+
+@pytest.mark.parametrize("n,win", [(2, 4), (3, 4), (5, 4), (9, 4), (64, 64), (65, 64), (200, 64), (1000, 64), (7, 8)])
+def test_lang_doc_window_plan_predicts_every_position_exactly_once(n, win):
+    plan = L.lang_doc_window_plan(n, win)
+    predicted: list[int] = []
+    for begin, end, pos in plan:
+        assert 0 <= begin < end <= n and end - begin <= win and begin < pos <= end
+        predicted.extend(range(pos, end))
+        if pos > 1:
+            assert pos - begin >= win - max(1, win // 2)  # every later window keeps at least half a window of context
+    assert predicted == list(range(1, n))
+    assert L.lang_doc_window_plan(1, win) == []
+    with pytest.raises(ValueError):
+        L.lang_doc_window_plan(10, 3)
+
+
+def test_discover_lang_heldout_skips_the_combined_sets(tmp_path):
+    d = write_lang_dir(tmp_path, {"python": _lang_rows("python", 2), "go": _lang_rows("go", 2)})
+    for name in ("heldout_overlap.jsonl", "heldout_repo_split.jsonl", "notes.txt"):
+        (d / name).write_text("{}\n", encoding="utf-8")
+    assert list(L.discover_lang_heldout(d)) == ["go", "python"]
+    (d / "heldout_rust.jsonl").write_text("{}\n", encoding="utf-8")  # the shard dir's own naming of a language file
+    assert list(L.discover_lang_heldout(d)) == ["go", "python", "rust"]
+    with pytest.raises(FileNotFoundError):
+        L.discover_lang_heldout(tmp_path / "missing")
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(FileNotFoundError, match="no <lang>.jsonl"):
+        L.discover_lang_heldout(empty)
+
+
+@needs_tok
+def test_doc_selection_is_deterministic_independent_of_file_order_and_uses_the_shard_encoder(tmp_path, tiny_ctx):
+    from orrery import formats
+
+    rows = _lang_rows("python", 40)
+    a = write_lang_dir(tmp_path / "a", {"python": rows})
+    b = write_lang_dir(tmp_path / "b", {"python": list(reversed(rows))})
+    sa = L.select_lang_docs(tiny_ctx, a / "python.jsonl", 600)
+    sb = L.select_lang_docs(tiny_ctx, b / "python.jsonl", 600)
+    assert [x.tolist() for x in sa["docs"]] == [x.tolist() for x in sb["docs"]]
+    assert sa["scored_tokens"] >= 600 and sa["budget_reached"] and len(sa["docs"]) < 40
+    assert sa["scored_tokens"] == sum(int(x.size) - 1 for x in sa["docs"])
+    # code tokenizer without <|file_sep|>: the header is literal bytes, the document ends in <eos> (id 2), no BOS
+    assert sa["file_sep_encoding"] == "literal-bytes"
+    tok = tiny_ctx.tok
+    for arr in sa["docs"]:
+        text = tok.decode(arr[:-1].tolist(), skip_special_tokens=False)
+        assert arr[-1] == formats.EOS_ID and arr[0] != tok.bos_token_id
+        assert text.startswith(formats.FILE_SEP + "src/python/mod") and "\n" in text
+    everything = L.select_lang_docs(tiny_ctx, a / "python.jsonl", 10**9)  # budget above the file: every document, not reached
+    assert len(everything["docs"]) == 40 and everything["budget_reached"] is False
+
+
+@needs_tok
+def test_doc_selection_skips_a_document_that_is_most_of_the_budget(tmp_path, tiny_ctx):
+    rows = _lang_rows("go", 6) + [{"text": "x = 1\n" * 400, "lang": "go", "repo": "big/repo", "path": "big.go"}]
+    d = write_lang_dir(tmp_path, {"go": rows})
+    sel = L.select_lang_docs(tiny_ctx, d / "go.jsonl", 400)
+    assert sel["docs_skipped_long"] == 1 and all(int(x.size) - 1 <= 100 for x in sel["docs"])
+
+
+@needs_ml_tok
+def test_doc_selection_uses_the_file_sep_token_id_when_the_tokenizer_has_one(tmp_path):
+    from transformers import PreTrainedTokenizerFast
+
+    from orrery import formats
+
+    tok = PreTrainedTokenizerFast.from_pretrained(str(ML_TOKENIZER_DIR), local_files_only=True)
+    sep = tok.get_vocab()[formats.FILE_SEP]
+    d = write_lang_dir(tmp_path, {"python": _lang_rows("python", 8)})
+    sel = L.select_lang_docs(SimpleNamespace(tok=tok), d / "python.jsonl", 10**9)
+    assert sel["file_sep_encoding"] == "special-token-id"
+    assert all(int(a[0]) == sep and int(a[-1]) == formats.EOS_ID for a in sel["docs"])
+    assert sep not in sel["docs"][0][1:].tolist()
+
+
+@needs_tok
+def test_lang_eval_matches_a_manual_computation_and_is_deterministic(tmp_path, tiny_ctx):
+    from orrery import formats
+
+    code = "x = 1\nprint(x)\n"
+    d = write_lang_dir(tmp_path, {"a": [{"text": code, "lang": "a", "repo": "r", "path": "a/b.py"}]})
+    model = _tiny_model(tiny_ctx)
+    res = L.eval_lang_heldout(model, tiny_ctx, lang_dir=d, seq_len=SEQ, tokens_per_lang=1000, device=torch.device("cpu"))
+    again = L.eval_lang_heldout(model, tiny_ctx, lang_dir=d, seq_len=SEQ, tokens_per_lang=1000, device=torch.device("cpu"))
+    assert res["langs"]["a"] == again["langs"]["a"] and res["macro_bpb"] == again["macro_bpb"]
+
+    tok = tiny_ctx.tok
+    ids = tok.encode(formats.build_file_document("a/b.py", code), add_special_tokens=False) + [formats.EOS_ID]
+    assert len(ids) <= SEQ  # one window
+    with torch.no_grad():
+        logits = model(input_ids=torch.tensor([ids]), use_cache=False).logits[0, :-1].float()
+    nll = float(torch.nn.functional.cross_entropy(logits, torch.tensor(ids[1:]), reduction="sum"))
+    nbytes = sum(len(tok.decode([t]).encode("utf-8")) for t in ids[1:] if t != formats.EOS_ID)
+    want = nll / (nbytes * math.log(2.0))
+    got = res["langs"]["a"]
+    assert got["tokens_scored"] == len(ids) - 1 and got["utf8_bytes"] == nbytes and got["docs_scored"] == 1
+    assert got["bpb"] == pytest.approx(want, rel=1e-4)
+    assert res["macro_bpb"] == pytest.approx(want, rel=1e-4) and res["micro_bpb"] == pytest.approx(want, rel=1e-4)
+    assert res["window"] == SEQ and res["format"] == L.LANG_DOC_FORMAT and got["sha256"] == L._sha256_file(d / "a.jsonl")
+
+
+@needs_tok
+def test_lang_eval_long_documents_cover_every_token_once_and_macro_is_the_mean(tmp_path, tiny_ctx):
+    long_rows = [
+        {"text": "".join(f"v{j} = {j} * 3\n" for j in range(60 + 20 * i)), "lang": "b", "repo": f"r{i}", "path": f"b/{i}.py"}
+        for i in range(4)
+    ]
+    d = write_lang_dir(tmp_path, {"a": _lang_rows("a", 12), "b": long_rows})
+    model = _tiny_model(tiny_ctx)
+    kw = dict(lang_dir=d, seq_len=SEQ, tokens_per_lang=10**6, device=torch.device("cpu"))
+    res = L.eval_lang_heldout(model, tiny_ctx, batch_size=3, **kw)
+    sel = L.select_lang_docs(tiny_ctx, d / "b.jsonl", 10**6)
+    assert max(int(x.size) for x in sel["docs"]) > 2 * SEQ  # really multi-window
+    assert res["langs"]["b"]["tokens_scored"] == sum(int(x.size) - 1 for x in sel["docs"])
+    assert res["langs"]["b"]["windows"] > len(sel["docs"])
+    assert res["macro_bpb"] == pytest.approx((res["langs"]["a"]["bpb"] + res["langs"]["b"]["bpb"]) / 2)
+    one = L.eval_lang_heldout(model, tiny_ctx, batch_size=1, **kw)  # the batch size is a speed knob only
+    assert one["macro_bpb"] == pytest.approx(res["macro_bpb"], rel=1e-4)
+    assert all(math.isfinite(v["bpb"]) and v["bpb"] > 0 for v in res["langs"].values())
+
+
+@needs_tok
+def test_lang_eval_end_to_end_and_receipt_identity(tmp_path, data_dir):
+    d = write_lang_dir(tmp_path, {"go": _lang_rows("go", 16), "python": _lang_rows("python", 16)})
+    extra = {"heldout_lang_dir": str(d), "heldout_lang_tokens": 300}
+    out = tmp_path / "runs"
+    assert cli(tmp_path, tiny_rungs_doc(extra), data_dir, out) == 0
+    rec = json.loads(L.receipt_path(out, "A", 1).read_text(encoding="utf-8"))
+    hl = rec["final"]["heldout_lang"]
+    assert rec["status"] == "MEASURED" and set(hl["langs"]) == {"go", "python"} and hl["window"] == SEQ
+    assert rec["final"]["heldout_lang_macro_bpb"] == hl["macro_bpb"] == pytest.approx(_mean(v["bpb"] for v in hl["langs"].values()))
+    assert all(v["tokens_scored"] >= 300 and v["budget_reached"] for v in hl["langs"].values())
+    assert all("heldout_lang" not in p for p in rec["curve"][:-1]) and "heldout_lang" in rec["curve"][-1]
+    assert rec["spec"]["heldout_lang_dir"] == str(d) and rec["spec"]["heldout_lang_tokens"] == 300
+    # re-invoking with the same option skips; dropping the option is a different run (stale), not a silent reuse
+    assert cli(tmp_path, tiny_rungs_doc(extra), data_dir, out) == 0
+    assert cli(tmp_path, tiny_rungs_doc(), data_dir, out) == 2
+    # the same effect from the command line: the option folds into the spec of the quality rung
+    out2 = tmp_path / "runs_cli"
+    assert cli(tmp_path, tiny_rungs_doc(), data_dir, out2, "--heldout-lang-dir", str(d), "--heldout-lang-tokens", "300") == 0
+    rec2 = json.loads(L.receipt_path(out2, "A", 1).read_text(encoding="utf-8"))
+    assert rec2["spec"]["heldout_lang_dir"] == str(d.resolve()) and rec2["final"]["heldout_lang"]["langs"].keys() == hl["langs"].keys()
+    assert rec2["final"]["heldout_lang_macro_bpb"] == pytest.approx(rec["final"]["heldout_lang_macro_bpb"])  # same seed, same docs
+    # the CLI-enabled receipt is not STALE for a rungs.json that does not name the option, but a real change still is
+    assert L.stale_reasons(tiny_rungs_doc(), rec2) == []
+    assert L.stale_reasons(tiny_rungs_doc({"tokens": SEQ * BATCH * 4}), rec2) != []
+
+
+@needs_tok
+def test_default_runs_have_no_language_eval_and_keep_their_hash(e2e):
+    rec = e2e.rec
+    assert "heldout_lang" not in rec["final"] and "heldout_lang_macro_bpb" not in rec["final"]
+    assert rec["spec"].get("heldout_lang_dir") is None
+    fp = {"a": "b"}
+    # a receipt written before the option existed (no keys in its spec) still matches today's expansion
+    old_spec = {k: v for k, v in rec["spec"].items() if k not in L.LANG_EVAL_KEYS}
+    assert L.spec_hash(old_spec, fp, "cpu") == L.spec_hash(rec["spec"], fp, "cpu")
+    on = {**rec["spec"], "heldout_lang_dir": "x"}
+    assert L.spec_hash(on, fp, "cpu") != L.spec_hash(rec["spec"], fp, "cpu")
+    assert L.spec_hash({**on, "heldout_lang_tokens": 5}, fp, "cpu") != L.spec_hash(on, fp, "cpu")
+
+
+def test_lang_eval_options_are_validated():
+    with pytest.raises(ValueError, match="needs eval='full'"):
+        L.expand_runs(tiny_rungs_doc({"eval": "none", "heldout_lang_dir": "x"}))
+    with pytest.raises(ValueError, match="heldout_lang_tokens"):
+        L.expand_runs(tiny_rungs_doc({"heldout_lang_dir": "x", "heldout_lang_tokens": 0}))
+    with pytest.raises(ValueError, match="non-empty path"):
+        L.expand_runs(tiny_rungs_doc({"heldout_lang_dir": ""}))
+    doc = tiny_rungs_doc()
+    doc["rungs"].append({"id": "T", "kind": "throughput", "compare_to": None, "run": {"eval": "none"}})
+    runs = L.expand_runs(doc)
+    out = L.apply_lang_cli(runs, Path("some/dir"), 123)
+    by = {s["rung"]: s for s, _ in out}
+    assert by["A"]["heldout_lang_dir"] == str(Path("some/dir").resolve()) and by["A"]["heldout_lang_tokens"] == 123
+    assert by["T"]["heldout_lang_dir"] is None  # throughput rungs run no eval: left alone
+    assert L.apply_lang_cli(runs, None, None) is runs
+
+
+# --------------------------------------------------------------------------------------------------------------
+# summarize: lang_macro
+# --------------------------------------------------------------------------------------------------------------
+def _add_lang(out: Path, rung: str, seed: int, bpbs: dict[str, float], *, sha: str = "h", tokens: int = 200_000,
+              window: int = 2048, tokens_per_lang: int = 200_000) -> None:
+    path = L.receipt_path(out, rung, seed)
+    rec = json.loads(path.read_text(encoding="utf-8"))
+    macro = sum(bpbs.values()) / len(bpbs)
+    rec["final"]["heldout_lang_macro_bpb"] = macro
+    rec["final"]["heldout_lang"] = {
+        "dir": "d", "format": L.LANG_DOC_FORMAT, "window": window, "tokens_per_lang": tokens_per_lang, "macro_bpb": macro,
+        "langs": {
+            lang: {"bpb": b, "tokens_scored": tokens, "docs_scored": 50, "utf8_bytes": 700_000, "sha256": f"{sha}-{lang}"}
+            for lang, b in bpbs.items()
+        },
+    }
+    L.write_json_atomic(path, rec)
+
+
+def _lang_pair(out: Path, doc: dict | None = None, **cand_kw) -> None:
+    _pair(out, doc)
+    base = {"go": 1.20, "markdown": 2.00, "python": 1.00, "rust": 1.40}
+    cand = {"go": 1.10, "markdown": 2.05, "python": 0.90, "rust": 1.30}  # 3 of 4 languages better, markdown worse
+    for s_, bump in ((1, 0.0), (2, 0.02)):
+        _add_lang(out, "Q0", s_, {k: v + bump for k, v in base.items()})
+        _add_lang(out, "Qa", s_, {k: v + bump for k, v in cand.items()}, **cand_kw)
+
+
+def test_summarize_lang_macro_decides_and_prints_per_language_deltas(tmp_path):
+    out = tmp_path / "runs"
+    _lang_pair(out)
+    rows = {r["rung"]: r for r in L.summarize(_doc(), out, metric="lang_macro")}
+    assert rows["Q0"]["lang_macro_bpb"] == {1: pytest.approx(1.4), 2: pytest.approx(1.42)}
+    dec = rows["Qa"]["decision"]
+    assert dec["metric"] == "lang_macro" and dec["decision"] == "KEEP"
+    assert dec["mean_gain"] == pytest.approx(0.0625) and dec["spread"] == pytest.approx(0.02)  # the unchanged rule
+    ld = dec["lang_deltas"]
+    assert ld["languages"] == 4 and ld["n_improved"] == 3 and ld["improved"] == ["go", "python", "rust"]
+    assert ld["gains"]["python"] == pytest.approx(0.10) and ld["gains"]["markdown"] == pytest.approx(-0.05)
+    assert ld["per_seed"]["go"] == {1: pytest.approx(0.10), 2: pytest.approx(0.10)}
+    assert dec["metric_gain"]["lang_macro"] == pytest.approx(0.0625) and dec["metric_gain"]["val"] == pytest.approx(0.20)
+    text = L.format_summary(list(rows.values()))
+    for needle in ("lang_macro bpb mean=", "3/4 languages improved", "python=+0.1000", "markdown=-0.0500", "[lang_macro]"):
+        assert needle in text, needle
+
+
+def test_summarize_default_metric_is_unchanged_when_receipts_carry_languages(tmp_path):
+    out = tmp_path / "runs"
+    _lang_pair(out)
+    dec = _qa(L.summarize(_doc(), out))  # auto: held-out primary set, exactly as before
+    assert dec["metric"] == "heldout" and dec["decision"] == "KEEP" and dec["mean_gain"] == pytest.approx(0.20)
+    assert dec["metric_gain"]["lang_macro"] == pytest.approx(0.0625) and dec["lang_deltas"]["n_improved"] == 3
+    plain = tmp_path / "plain"
+    _pair(plain)
+    dec0 = _qa(L.summarize(_doc(), plain))
+    assert "lang_macro" not in dec0["metric_gain"] and "lang_deltas" not in dec0
+    assert "lang_macro" not in L.format_summary(L.summarize(_doc(), plain))
+    nolang = _qa(L.summarize(_doc(), plain, metric="lang_macro"))  # no per-language data: identity unknown, never judged
+    assert nolang["decision"] == "INCOMPARABLE" and "heldout_lang" in nolang["reason"]
+
+
+@pytest.mark.parametrize(
+    "cand_kw,field",
+    [({"sha": "other"}, "sha256"), ({"tokens": 190_000}, "tokens_scored"), ({"tokens_per_lang": 100_000}, "tokens_per_lang"),
+     ({"window": 1024}, "heldout_lang.window")],
+)
+def test_summarize_lang_macro_refuses_a_different_language_set_or_budget(tmp_path, cand_kw, field):
+    out = tmp_path / "runs"
+    _lang_pair(out, **cand_kw)
+    dec = _qa(L.summarize(_doc(), out, metric="lang_macro"))
+    assert dec["decision"] == "INCOMPARABLE" and any(field in m for m in dec["mismatches"]), dec
+    auto = _qa(L.summarize(_doc(), out))  # the existing metrics are still judged
+    assert auto["decision"] == "KEEP" and auto["metric_gain"]["lang_macro"] is None and "lang_deltas" not in auto
+
+
+def test_summarize_lang_macro_refuses_a_missing_or_different_language_list(tmp_path):
+    out = tmp_path / "runs"
+    _lang_pair(out)
+    for s_ in (1, 2):
+        _add_lang(out, "Qa", s_, {"go": 1.0, "python": 0.9, "rust": 1.3})  # markdown dropped
+    dec = _qa(L.summarize(_doc(), out, metric="lang_macro"))
+    assert dec["decision"] == "INCOMPARABLE" and "languages" in dec["reason"]
+    out2 = tmp_path / "runs2"
+    _pair(out2)  # no language data at all
+    assert _qa(L.summarize(_doc(), out2, metric="lang_macro"))["decision"] == "INCOMPARABLE"
+
+
+def test_a_window_changing_rung_is_comparable_on_heldout_and_languages_but_not_on_the_val_shard(tmp_path):
+    out = tmp_path / "runs"
+    doc = _doc({"Qa": {"seq_len": 1024, "batch_size": 16}})
+    _lang_pair(out, doc, window=1024)
+    for s_ in (1, 2):  # Qa's held-out set was scored at its own window
+        path = L.receipt_path(out, "Qa", s_)
+        rec = json.loads(path.read_text(encoding="utf-8"))
+        rec["final"]["heldout"]["clean"]["max_seq_len"] = 1024
+        rec["final"]["val_tokens_scored"] = 1_031_000
+        L.write_json_atomic(path, rec)
+    plain = _qa(L.summarize(doc, out, metric="lang_macro"))
+    assert plain["decision"] == "INCOMPARABLE" and any("spec.seq_len" in m for m in plain["mismatches"])
+    doc["rungs"] = [({**r, "allow_window_change": True} if r["id"] == "Qa" else r) for r in doc["rungs"]]
+    rows = L.summarize(doc, out, metric="lang_macro")
+    assert _qa(rows)["decision"] == "KEEP" and _qa(rows)["lang_deltas"]["n_improved"] == 3
+    assert _qa(L.summarize(doc, out, metric="heldout"))["decision"] == "KEEP"
+    val = _qa(L.summarize(doc, out, metric="val"))
+    assert val["decision"] == "INCOMPARABLE" and any("val_tokens_scored" in m for m in val["mismatches"])
+
+
+def test_summarize_cli_json_and_text_carry_the_language_metric(tmp_path, capsys):
+    out = tmp_path / "runs"
+    _lang_pair(out)
+    rungs = tmp_path / "rungs.json"
+    rungs.write_text(json.dumps({"schema": L.RUNGS_SCHEMA, **_doc()}), encoding="utf-8")
+    assert L.main(["--rungs", str(rungs), "--out-dir", str(out), "--summarize", "--metric", "lang_macro", "--only", "Qa"]) == 0
+    text = capsys.readouterr().out
+    assert "[lang_macro]" in text and "3/4 languages improved" in text
+    assert L.main(["--rungs", str(rungs), "--out-dir", str(out), "--summarize", "--metric", "lang_macro", "--json", "--only", "Qa"]) == 0
+    row = json.loads(capsys.readouterr().out)[0]
+    assert row["decision"]["lang_deltas"]["n_improved"] == 3 and row["lang_macro_bpb"]["1"] == pytest.approx(1.3375)
+
+
+# --------------------------------------------------------------------------------------------------------------
+# multi-language shards: document starts, FIM sentinels
+# --------------------------------------------------------------------------------------------------------------
+def test_resolve_doc_start():
+    tok = SimpleNamespace(bos_token_id=1)
+    assert L.resolve_doc_start({}, tok) == (1, "bos")
+    assert L.resolve_doc_start({"document_format": "<bos>{text}<eos>"}, tok) == (1, "bos")
+    ml = {"document_format": "<|file_sep|>{path}\\n{code}<eos>", "file_sep_token_id": 15}
+    assert L.resolve_doc_start(ml, tok) == (15, "file_sep")
+    assert L.resolve_doc_start({**ml, "file_sep_token_id": None}, tok) == (None, "file_sep-literal")
+    assert L.resolve_doc_start({}, SimpleNamespace(bos_token_id=None)) == (None, "none")
+
+
+def test_build_config_opens_documents_at_the_shard_document_start():
+    spec = L.expand_runs(tiny_rungs_doc({"config_overrides": {**TINY_OVERRIDES, "intra_doc_mask": True}}), seeds=[1])[0][0]
+    assert L.build_config(spec, SimpleNamespace(tok=_FakeTok(), doc_start_id=15)).bos_token_id == 15
+    assert L.build_config(spec, SimpleNamespace(tok=_FakeTok())).bos_token_id == 1  # code shards: <bos>
+    with pytest.raises(ValueError, match="document-start token"):
+        L.build_config(spec, SimpleNamespace(tok=_FakeTok(), doc_start_id=None))
+    plain = L.expand_runs(tiny_rungs_doc(), seeds=[1])[0][0]
+    assert L.build_config(plain, SimpleNamespace(tok=_FakeTok(), doc_start_id=15)).bos_token_id == 1  # no mask: unread
+
+
+def test_fim_sentinels_accept_the_runtime_fim_tokens():
+    names = {10: "<|fim_prefix|>", 11: "<|fim_suffix|>", 12: "<|fim_middle|>"}
+
+    class Tok:
+        def convert_ids_to_tokens(self, ids):
+            return [names.get(i, "Ġthe") for i in ids]
+
+    L.check_fim_sentinels(Tok(), None)  # the multi-language tokenizers keep FIM at 10..12
+    with pytest.raises(ValueError, match="reserved"):
+        L.check_fim_sentinels(Tok(), [10, 12, 11])  # order matters: prefix, suffix, middle
+    with pytest.raises(ValueError, match="reserved"):
+        L.check_fim_sentinels(Tok(), [10, 11, 99])
+
+
+@needs_ml_tok
+def test_fim_sentinels_pass_on_the_real_tokenizers():
+    from transformers import PreTrainedTokenizerFast
+
+    for d in (TOKENIZER_DIR, ML_TOKENIZER_DIR):
+        L.check_fim_sentinels(PreTrainedTokenizerFast.from_pretrained(str(d), local_files_only=True), None)
+
+
+def _ml_data_dir(root: Path, src: Path, *, sep_id) -> Path:
+    d = root / f"ml_shards_{sep_id}"
+    d.mkdir()
+    for f in src.iterdir():
+        (d / f.name).write_bytes(f.read_bytes())
+    man = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+    man["document_format"] = "<|file_sep|>{path}\\n{code}<eos>"
+    man["file_sep_token_id"] = sep_id
+    (d / "manifest.json").write_text(json.dumps(man), encoding="utf-8")
+    return d
+
+
+@needs_tok
+def test_file_sep_shards_use_the_file_sep_id_as_the_loader_document_start(data_dir, tmp_path, monkeypatch):
+    import orrery.data_pipeline as dp
+
+    calls: list[dict] = []
+    real = dp.PinnedShardLoader
+
+    def recording(*args, **kwargs):
+        calls.append(dict(kwargs))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(dp, "PinnedShardLoader", recording)
+    ml = _ml_data_dir(tmp_path, data_dir, sep_id=15)
+    cfg = {**TINY_OVERRIDES, "intra_doc_mask": True}
+    doc = tiny_rungs_doc({"eval": "none", "loader_opts": {"doc_shuffle": True, "fim_rate": 0.5}, "config_overrides": cfg})
+    assert cli(tmp_path, doc, ml, tmp_path / "runs") == 0
+    rec = json.loads(L.receipt_path(tmp_path / "runs", "A", 1).read_text(encoding="utf-8"))
+    assert rec["status"] == "MEASURED" and rec["data"]["doc_start_id"] == 15 and rec["data"]["doc_start_kind"] == "file_sep"
+    assert rec["model"]["config"]["bos_token_id"] == 15 and calls[0]["bos_id"] == 15
+
+
+@needs_tok
+def test_shards_without_a_document_start_refuse_fim_and_doc_shuffle(data_dir, tmp_path):
+    lit = _ml_data_dir(tmp_path, data_dir, sep_id=None)
+    out = tmp_path / "runs"
+    assert cli(tmp_path, tiny_rungs_doc({"eval": "none", "loader_opts": {"fim_rate": 0.5}}), lit, out) == 1
+    rec = json.loads(L.receipt_path(out, "A", 1).read_text(encoding="utf-8"))
+    assert rec["status"] == "FAILED" and "start token" in rec["error"]["message"]
+    assert cli(tmp_path, tiny_rungs_doc({"eval": "none"}), lit, tmp_path / "runs_plain") == 0  # plain LM training is fine
+
+
+# --------------------------------------------------------------------------------------------------------------
+# the L rungs (rungs_lane_ladder_eval.json)
+# --------------------------------------------------------------------------------------------------------------
+L_IDS = ["L1_fim0.5", "L2_fim0.9", "L3_seq1024", "L4_seq4096", "L5_intra_doc", "L6_pkm", "L7_moe4x_top1", "L7_moe4x_top2"]
+
+
+def _merged_doc() -> dict:
+    frag = json.loads(FRAGMENT.read_text(encoding="utf-8"))
+    base = json.loads(L.DEFAULT_RUNGS.read_text(encoding="utf-8"))
+    assert frag["schema"] == "orrery-ladder-rung-fragment-v1" and frag["lane"] == "ladder_eval"
+    return {**base, "rungs": [*base["rungs"], *frag["rungs"]]}
+
+
+def test_fragment_merges_into_rungs_json_and_expands(tmp_path):
+    frag = json.loads(FRAGMENT.read_text(encoding="utf-8"))
+    assert [r["id"] for r in frag["rungs"]] == L_IDS
+    for rung in frag["rungs"]:
+        assert set(rung) >= {"id", "group", "run", "hypothesis", "export_cost"} and isinstance(rung["export_cost"], bool)
+        assert set(rung["run"]) <= set(L.RUN_KEYS)
+    path = tmp_path / "merged.json"
+    path.write_text(json.dumps(_merged_doc()), encoding="utf-8")
+    doc = L.load_rungs(path)  # unique ids, known run keys, baseline present
+    runs = L.expand_runs(doc, only=["L1", "L2", "L3", "L4", "L5", "L6", "L7"])
+    assert sorted({s["rung"] for s, _ in runs}) == sorted(L_IDS)
+    for spec, meta in runs:
+        L.validate_spec(spec)
+        assert meta["compare_to"] == "Q0" and meta["kind"] == "quality"
+        assert spec["batch_size"] * spec["grad_accum"] * spec["seq_len"] == 32768 and spec["tokens"] == 50_000_000
+    assert {m["rung"] for _, m in runs if m["export_cost"]} == {"L6_pkm", "L7_moe4x_top1", "L7_moe4x_top2"}
+    q = {s["rung"]: s for s, _ in runs}
+    assert q["L1_fim0.5"]["loader_opts"] == {"doc_shuffle": False, "fim_rate": 0.5}
+    assert q["L2_fim0.9"]["loader_opts"]["fim_rate"] == 0.9
+    assert (q["L3_seq1024"]["seq_len"], q["L3_seq1024"]["batch_size"]) == (1024, 16)
+    assert (q["L4_seq4096"]["seq_len"], q["L4_seq4096"]["batch_size"]) == (4096, 4)
+    assert q["L5_intra_doc"]["loader_opts"]["doc_shuffle"] is True and q["L5_intra_doc"]["config_overrides"] == {"intra_doc_mask": True}
+    assert {r["id"] for r in frag["rungs"] if r.get("allow_window_change")} == {"L3_seq1024", "L4_seq4096"}
+    base_ids = [r["id"] for r in json.loads(L.DEFAULT_RUNGS.read_text(encoding="utf-8"))["rungs"]]
+    assert not set(base_ids) & set(L_IDS)  # no id collision with rungs.json
+
+
+@pytest.mark.parametrize("rung", L_IDS)
+def test_every_l_rung_constructs_a_model_on_cpu_and_runs_a_forward(rung):
+    from orrery.modeling_orrery import OrreryForCausalLM
+
+    spec = L.expand_runs(_merged_doc(), only=[rung], seeds=[1])[0][0]
+    cfg = L.build_config(spec, SimpleNamespace(tok=_FakeTok(), doc_start_id=15))
+    torch.manual_seed(0)
+    model = OrreryForCausalLM(cfg)  # real 62M-class sizes on the CPU
+    assert next(model.parameters()).device.type == "cpu"
+    x = torch.randint(16, 32768, (1, 24))
+    model.train()
+    out = model(input_ids=x, labels=x, use_cache=False, return_pure_ce=True)
+    assert math.isfinite(float(out.loss))
+    dense = 61_884_928
+    ps = model.parameter_summary()
+    if rung.startswith("L7"):
+        assert abs(ps["active_params_per_token"] - dense) / dense < 0.001  # equal ACTIVE params (only the routers are extra)
+        assert L.moe_aux_in_loss(cfg, model) is True and out.aux_loss is not None
+        assert sum(p.numel() for p in model.parameters()) > 1.2 * dense
+    else:
+        assert L.moe_aux_in_loss(cfg, model) is False
+    if rung == "L6_pkm":
+        assert model.model.pkm is not None and model.model.pkm.num_slots == 128 * 128
+        assert 0.0 < (ps["active_params_per_token"] - dense) / dense < 0.01
+    if rung == "L5_intra_doc":
+        assert cfg.intra_doc_mask is True and cfg.bos_token_id == 15
+
+
+def test_export_cost_rungs_are_exactly_the_ones_the_exporters_refuse(tmp_path):
+    from orrery.export_gguf import check_exportable_config
+    from orrery.export_hf_qwen3 import export_orrery_to_hf_qwen3
+
+    merged = _merged_doc()
+    for rung in L_IDS:
+        spec = L.expand_runs(merged, only=[rung], seeds=[1])[0][0]
+        cfg = {"num_recursions": 1, "logit_softcap": 0.0, **spec["config_overrides"]}
+        ckpt = tmp_path / rung
+        ckpt.mkdir()
+        (ckpt / "config.json").write_text(json.dumps({"model_type": "orrery", **cfg}), encoding="utf-8")
+        cost = bool(next(r for r in merged["rungs"] if r["id"] == rung)["export_cost"])
+        if cost:
+            with pytest.raises(ValueError, match="counterpart|dense"):  # refused before any tensor is read
+                export_orrery_to_hf_qwen3(ckpt, tmp_path / f"{rung}_out")
+        else:
+            check_exportable_config(cfg)  # raises if the exporter would refuse
+            assert int(cfg.get("num_experts", 1)) == 1
+    with pytest.raises(ValueError, match="counterpart"):
+        check_exportable_config({"num_recursions": 1, "use_pkm_memory": True})
+
+
+@needs_tok
+@pytest.mark.parametrize(
+    "extra,aux",
+    [
+        ({"num_experts": 4, "num_experts_per_tok": 2, "intermediate_size": 64, "shared_expert_intermediate_size": 64}, True),
+        ({"use_pkm_memory": True, "pkm_subkeys": 16, "pkm_top_k": 4, "pkm_dim": 32, "pkm_device": "cuda"}, False),
+    ],
+)
+def test_moe_and_pkm_rungs_train_evaluate_and_score_languages_end_to_end(tmp_path, data_dir, extra, aux):
+    d = write_lang_dir(tmp_path, {"go": _lang_rows("go", 10), "rust": _lang_rows("rust", 10)})
+    run = {"config_overrides": {**TINY_OVERRIDES, **extra}, "heldout_lang_dir": str(d), "heldout_lang_tokens": 200}
+    out = tmp_path / "runs"
+    assert cli(tmp_path, tiny_rungs_doc(run), data_dir, out) == 0
+    rec = json.loads(L.receipt_path(out, "A", 1).read_text(encoding="utf-8"))
+    assert rec["status"] == "MEASURED" and rec["model"]["moe_aux_in_loss"] is aux
+    assert rec["model"]["params_active_per_token"] < rec["model"]["params_total"]
+    assert math.isfinite(rec["final"]["heldout_lang_macro_bpb"]) and rec["final"]["train_ce_last50"] > 0
+    assert set(rec["final"]["heldout_lang"]["langs"]) == {"go", "rust"}
+
+
+@needs_tok
+def test_the_moe_balance_loss_reaches_the_optimiser_but_not_the_reported_train_ce(tmp_path, data_dir, monkeypatch):
+    import orrery.modeling_orrery as mo
+
+    seen: list[tuple[float, float]] = []
+    real = mo.OrreryForCausalLM.forward
+
+    def spy(self, *a, **k):
+        out = real(self, *a, **k)
+        if self.training and out.aux_loss is not None:
+            seen.append((float(out.loss), float(out.aux_loss)))
+        return out
+
+    monkeypatch.setattr(mo.OrreryForCausalLM, "forward", spy)
+    cfg = {**TINY_OVERRIDES, "num_experts": 4, "num_experts_per_tok": 1, "router_aux_loss_coef": 0.5}
+    out = tmp_path / "runs"
+    assert cli(tmp_path, tiny_rungs_doc({"eval": "none", "config_overrides": cfg}), data_dir, out) == 0
+    rec = json.loads(L.receipt_path(out, "A", 1).read_text(encoding="utf-8"))
+    assert len(seen) == 12 and all(a > 0 for _c, a in seen)
+    assert rec["final"]["train_ce_last50"] == pytest.approx(_mean(c for c, _a in seen), rel=1e-3)  # excludes the balance term
+    # the coefficient only scales the auxiliary term: runs that differ in it can differ only if that term is in the objective
+    out2 = tmp_path / "runs_small_coef"
+    small = {**cfg, "router_aux_loss_coef": 1e-9}
+    assert cli(tmp_path, tiny_rungs_doc({"eval": "none", "config_overrides": small}), data_dir, out2) == 0
+    rec2 = json.loads(L.receipt_path(out2, "A", 1).read_text(encoding="utf-8"))
+    assert rec2["final"]["train_ce_last50"] != rec["final"]["train_ce_last50"]
+
+
+def test_dense_models_still_refuse_aux_loss_heads_the_ladder_would_drop():
+    spec = L.expand_runs(tiny_rungs_doc({"config_overrides": {**TINY_OVERRIDES, "mtp_steps": 1}}), seeds=[1])[0][0]
+    with pytest.raises(ValueError, match="mtp_steps must be 0"):
+        L.build_config(spec, SimpleNamespace(tok=_FakeTok()))
