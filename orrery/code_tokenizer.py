@@ -357,8 +357,8 @@ def train_code_tokenizer(
     if vocab_size < len(specials) + 256:
         raise ValueError(f"vocab_size={vocab_size} too small for {len(specials)} specials + 256 byte symbols")
 
+    tok = Tokenizer(models.BPE(unk_token="<unk>"))
     # make_pre_tokenizer gives exactly a pipeline export_gguf accepts ("gpt-2" or "llama-bpe"); keep them in step.
-    # Keep use_regex=True (default) + add_prefix_space=False for exact export_gguf.py parity.
     tok.pre_tokenizer = make_pre_tokenizer(pretokenizer)
     tok.decoder = decoders.ByteLevel()
     trainer = trainers.BpeTrainer(
