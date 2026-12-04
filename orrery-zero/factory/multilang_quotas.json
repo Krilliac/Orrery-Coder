@@ -1,0 +1,34 @@
+{
+  "_comment": "Target bytes of kept source text per canonical language (MB, 1 MB = 1048576 bytes). per_source_cap_mb caps total kept bytes taken from one source. Shell/PowerShell/batch/make/docker/cmake are deliberately over-weighted.",
+  "quotas_mb": {
+    "python": 900,
+    "cpp": 600,
+    "c": 500,
+    "csharp": 500,
+    "java": 450,
+    "javascript": 450,
+    "typescript": 350,
+    "go": 250,
+    "rust": 250,
+    "shell": 300,
+    "powershell": 150,
+    "sql": 150,
+    "html": 250,
+    "css": 100,
+    "markdown": 200,
+    "php": 100,
+    "ruby": 80,
+    "lua": 40,
+    "batch": 30,
+    "makefile": 40,
+    "dockerfile": 30,
+    "cmake": 40,
+    "yaml": 60,
+    "json": 40,
+    "kotlin": 80
+  },
+  "per_source_cap_mb": {
+    "github-code-clean": 4000,
+    "starcoderdata": 6000
+  }
+}
