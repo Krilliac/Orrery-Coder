@@ -1,0 +1,36 @@
+{
+  "schema": "orrery-ladder-rung-fragment-v1",
+  "lane": "mtp",
+  "rungs": [
+    {
+      "id": "M1_mtp1_w0.3",
+      "group": "M",
+      "kind": "quality",
+      "seeds": [1337, 2027],
+      "description": "One DeepSeek-V3 style MTP head (predicts t+2), loss weight 0.3. Training-only: the head is dropped at export.",
+      "run": {"config_overrides": {"mtp_steps": 1, "mtp_loss_weight": 0.3}},
+      "hypothesis": "A single auxiliary t+2 head densifies the training signal and lowers main-head val/held-out bpb at equal tokens versus Q0; the cost is one extra vocab-sized CE per step (tok/s).",
+      "export_cost": false
+    },
+    {
+      "id": "M2_mtp2_w0.3",
+      "group": "M",
+      "kind": "quality",
+      "seeds": [1337, 2027],
+      "description": "Two chained MTP heads (t+2, t+3), mean MTP loss weight 0.3. Training-only: the heads are dropped at export.",
+      "run": {"config_overrides": {"mtp_steps": 2, "mtp_loss_weight": 0.3}},
+      "hypothesis": "A second chained head adds further lookahead signal; any gain over M1 shows depth-2 MTP pays at 62M scale, otherwise the extra head only costs throughput.",
+      "export_cost": false
+    },
+    {
+      "id": "M3_mtp1_w0.1",
+      "group": "M",
+      "kind": "quality",
+      "seeds": [1337],
+      "description": "One MTP head with a light 0.1 loss weight (weight ablation of M1).",
+      "run": {"config_overrides": {"mtp_steps": 1, "mtp_loss_weight": 0.1}},
+      "hypothesis": "At 62M parameters a 0.3 weight may compete with the main head; 0.1 keeps most of the benefit with less interference, so M3 bpb <= M1 bpb if the auxiliary term is over-weighted at 0.3.",
+      "export_cost": false
+    }
+  ]
+}
