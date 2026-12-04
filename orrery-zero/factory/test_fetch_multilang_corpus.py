@@ -503,3 +503,135 @@ def test_retry_fs_limits():
     finally:
         fm._SLEEP = old
     assert len(calls) == fm.FS_ATTEMPTS
+
+
+# ------------------------------------------------------------------ malware signatures / chunked staging
+
+def _j(*parts: str) -> str:
+    """Join fragments so this file holds no literal webshell text for an antivirus to flag."""
+    return "".join(parts)
+
+
+_PAD = "x = 1\ny = 2\nname = value\n"
+_EICAR_TEXT = _j("X5O!P%@AP[4\\PZX54(P^)7CC)7}$", "EICAR", "-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*")
+
+
+@pytest.mark.parametrize("text,lang,reason", [
+    (_j("<?php ev", "al(base64_", "decode($x)); ?>\n", _PAD), "php", "malware_signature"),
+    (_j("<?php EVAL ( gzin", "flate ( $x ));\n", _PAD), "php", "malware_signature"),
+    (_j("<?php ev", "al(str_rot", "13($x));\n", _PAD), "php", "malware_signature"),
+    (_j("<?php ev", "al($_PO", "ST['c']);\n", _PAD), "php", "malware_signature"),
+    (_j("<?php ass", "ert( $_RE", "QUEST['c']);\n", _PAD), "php", "malware_signature"),
+    (_j("<?php preg_", "replace('/a/e', $b, $c);\n", _PAD), "php", "malware_signature"),
+    (_j("// Files", "Man 2.1\n", _PAD), "php", "malware_signature"),
+    (_j("# r57", "shell by someone\n", _PAD), "markdown", "malware_signature"),
+    (_j("title = 'c99", "shell'\n", _PAD), "php", "malware_signature"),
+    (_j("b37", "4k mini\n", _PAD), "php", "malware_signature"),
+    (_j("WS", "O 2.3 shell\n", _PAD), "php", "malware_signature"),
+    (_PAD + _EICAR_TEXT + "\n", "markdown", "malware_signature"),
+    # kept: ordinary code that merely resembles the markers
+    ("<?php\n$name = $_POST['name'];\necho htmlspecialchars($name);\n" + _PAD, "php", None),
+    ("const r = eval('1 + 2');\nconsole.log(r);\n" + _PAD, "javascript", None),
+    ("<?php\n$d = base64_decode($s);\n" + _PAD, "php", None),
+    ("<?php\n$r = preg_replace('/a/i', 'b', $s);\n" + _PAD, "php", None),
+    ("assert(x > 0)\n" + _PAD, "python", None),
+    ("# wsonet is fine\n" + _PAD, "python", None),
+])
+def test_malware_signature_drop(text, lang, reason):
+    assert fm.drop_reason(text, lang) == reason
+
+
+def test_malware_regex_is_fast_on_adversarial_input():
+    import time
+    t = time.time()
+    for s in (_j("ev", "al") + " " * 1_000_000,
+              _j("ev", "al(") + " " * 1_000_000,
+              _j("ev", "al( ") * 250_000,
+              _j("preg_", "replace('") * 100_000,
+              _j("preg_", "replace(\"") + "a" * 1_000_000,
+              _j("WS", "O") + "." * 1_000_000,
+              _j("ass", "ert(") * 250_000):
+        fm._MALWARE_RE.search(s)
+    assert time.time() - t < 2
+
+
+def test_malware_signature_counted_in_pipeline(tmp_path):
+    bad = _j("<?php ev", "al(base64_", "decode($x));\n", _PAD)
+    env = Env(tmp_path, {"a.parquet": gh_table([(good(1), "Python", "mit"), (bad, "Python", "mit")])})
+    state, _ = env.run()
+    assert state.data["stats"]["langs"]["python"]["dropped"] == {"malware_signature": 1}
+    assert len(env.rows()) == 1
+
+
+def _chunk_files():
+    return {"a.parquet": gh_table([(good(i), "Python", "mit") for i in range(6)]
+                                  + [(good(i), "C", "mit") for i in range(100, 103)]),
+            "b.parquet": gh_table([(good(i), "Python", "mit") for i in range(10, 14)])}
+
+
+def test_chunked_staging_matches_unchunked(tmp_path, monkeypatch):
+    ref = Env(tmp_path / "ref", _chunk_files())
+    ref_state, _ = ref.run()
+    monkeypatch.setattr(fm, "PENDING_CHUNK_BYTES", 10)  # every doc becomes its own chunk
+    seen_chunks = []
+    real_commit = fm.State.commit
+
+    def spy(self, source, filename, pending_dir, digests, kept, stats, size, chunks, log=print):
+        seen_chunks.append({k: len(v) for k, v in chunks.items()})
+        return real_commit(self, source, filename, pending_dir, digests, kept, stats, size, chunks, log)
+
+    monkeypatch.setattr(fm.State, "commit", spy)
+    env = Env(tmp_path / "run", _chunk_files())
+    state, _ = env.run()
+    assert seen_chunks[0] == {"python": 6, "c": 3}
+    for lang in ("python", "c"):
+        assert (env.out / f"{lang}.jsonl").read_bytes() == (ref.out / f"{lang}.jsonl").read_bytes()
+    assert state.data["committed_sizes"] == ref_state.data["committed_sizes"]
+    assert state.data["bytes_kept"] == ref_state.data["bytes_kept"]
+    assert state.data["stats"]["langs"] == ref_state.data["stats"]["langs"]
+    assert {p.stem for p in env.out.glob("*.jsonl")} == {"python", "c"}
+    assert fm.State(env.out).data["committed_sizes"] == state.data["committed_sizes"]  # recover is clean
+
+
+@pytest.mark.parametrize("exc", [OSError(22, "Invalid argument"), FileNotFoundError(2, "gone")])
+def test_av_blocked_chunk_is_skipped(tmp_path, monkeypatch, exc):
+    ref = Env(tmp_path / "ref", _chunk_files())
+    ref.run()
+    ref_rows = ref.rows()
+    monkeypatch.setattr(fm, "PENDING_CHUNK_BYTES", 10)
+    monkeypatch.setattr(fm, "_SLEEP", lambda s: None)
+    real_open, opens = open, []
+
+    def av(path, mode="r", *a, **k):
+        if mode == "rb" and "_pending" in str(path):
+            opens.append(Path(path).name)
+            if Path(path).name in ("python.0001.jsonl", "python.0004.jsonl"):
+                raise exc
+        return real_open(path, mode, *a, **k)
+
+    monkeypatch.setattr(fm, "open", av, raising=False)
+    logs = []
+    env = Env(tmp_path / "run", _chunk_files())
+    state = fm.State(env.out)
+    planner = fm.Planner(env.adapter, {None: sorted(env.files)}, 0)
+    fm.run_pipeline(env.adapter, planner, env.fetch, state, env.quotas, env.caps, env.tmp, None,
+                    None, log=logs.append)
+    # shard a python docs are ref rows 0-5 (chunks 1 and 4 = rows 1, 4); shard b rows 6-9 (chunk 1 = row 7)
+    expected = [r for i, r in enumerate(ref_rows) if i not in (1, 4, 7)]
+    got = env.rows()
+    assert [r["sha1"] for r in got] == [r["sha1"] for r in expected]
+    assert len(ref_rows) == 10
+    nbytes = sum(len(r["text"].encode()) for r in got)
+    assert state.bytes_kept["python"] == nbytes
+    assert state.data["committed_sizes"]["python"] == (env.out / "python.jsonl").stat().st_size
+    st = state.data["stats"]["langs"]["python"]
+    assert st["kept"] == len(got) and st["bytes"] == nbytes
+    assert st["dropped"] == {"av_blocked": 3}
+    assert state.data["bytes_by_source"][fm.GITHUB.name] == nbytes + state.bytes_kept["c"]
+    assert len([r for r in env.rows("c")]) == 3
+    warns = [l for l in logs if "av_blocked" in l and "python" in l]
+    assert len(warns) == 3 and "0001" in warns[0] and "0004" in warns[1]
+    # restart: shard marked processed, nothing re-added, sizes consistent
+    state2 = fm.State(env.out)
+    assert len(state2.seen) == len(ref_rows) + 3  # blocked digests stay seen
+    assert [r["sha1"] for r in env.rows()] == [r["sha1"] for r in expected]
