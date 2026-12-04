@@ -1971,6 +1971,11 @@ def resolve_device(arg: str, *, for_listing: bool = False) -> Any:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    # Ladders run for hours with stdout redirected to a log file, where Python block-buffers: a run's
+    # step lines then sit unwritten for many minutes and a healthy run reads as a stalled one.
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(AttributeError, ValueError):
+            stream.reconfigure(line_buffering=True)
     args = parse_args(argv)
     doc = load_rungs(args.rungs)
 
