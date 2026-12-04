@@ -1,0 +1,126 @@
+{
+  "schema": "orrery-ladder-rungs-v1",
+  "baseline": "Q0",
+  "notes": [
+    "Node1 (AMD RX 9060 XT, ROCm/HIP on Windows) sub-ladder, derived from rungs.json: Q0, the Q1 LR grid and Q8 deep-thin.",
+    "Eager only (compile_mode none: no Triton on Windows ROCm) and attn_backend auto (no cuDNN). Every rung here is judged against this file's own Q0, measured on the same GPU; never compare these receipts with the CUDA ladder's.",
+    "Q1 cells run 2 seeds here (not 1 as in rungs.json) so each gets a KEEP/DROP/TIE decision directly.",
+    "Run with --data-dir pretrain_shards_ml_v2 --tokenizer-dir tok32k_ml_v2 and a separate --out-dir; HIP_VISIBLE_DEVICES=1 and TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 (without it attention is ~150x slower)."
+  ],
+  "defaults": {
+    "seeds": [
+      1337,
+      2027
+    ],
+    "preset": "zero-core-62m-gqa",
+    "seq_len": 2048,
+    "batch_size": 8,
+    "grad_accum": 2,
+    "tokens": 50000000,
+    "muon_lr": 0.002,
+    "adam_lr": 0.0006,
+    "weight_decay": 0.05,
+    "compile_mode": "none",
+    "tf32": false,
+    "attn_backend": "auto",
+    "deltanet_backend": "auto",
+    "loader_opts": {
+      "doc_shuffle": false,
+      "fim_rate": 0.0
+    }
+  },
+  "rungs": [
+    {
+      "id": "Q0",
+      "group": "Q0",
+      "kind": "quality",
+      "description": "Baseline dense GQA proxy; three seeds give the noise floor.",
+      "seeds": [
+        1337,
+        2027,
+        3407
+      ],
+      "compare_to": null,
+      "run": {}
+    },
+    {
+      "id": "Q1_m1e-3_wd0.05",
+      "group": "Q1",
+      "kind": "quality",
+      "description": "LR grid: muon_lr 1e-3, weight_decay 0.05.",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "run": {
+        "muon_lr": 0.001,
+        "weight_decay": 0.05
+      }
+    },
+    {
+      "id": "Q1_m1e-3_wd0.1",
+      "group": "Q1",
+      "kind": "quality",
+      "description": "LR grid: muon_lr 1e-3, weight_decay 0.1.",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "run": {
+        "muon_lr": 0.001,
+        "weight_decay": 0.1
+      }
+    },
+    {
+      "id": "Q1_m2e-3_wd0.1",
+      "group": "Q1",
+      "kind": "quality",
+      "description": "LR grid: muon_lr 2e-3, weight_decay 0.1.",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "run": {
+        "muon_lr": 0.002,
+        "weight_decay": 0.1
+      }
+    },
+    {
+      "id": "Q1_m4e-3_wd0.05",
+      "group": "Q1",
+      "kind": "quality",
+      "description": "LR grid: muon_lr 4e-3, weight_decay 0.05.",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "run": {
+        "muon_lr": 0.004,
+        "weight_decay": 0.05
+      }
+    },
+    {
+      "id": "Q1_m4e-3_wd0.1",
+      "group": "Q1",
+      "kind": "quality",
+      "description": "LR grid: muon_lr 4e-3, weight_decay 0.1.",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "run": {
+        "muon_lr": 0.004,
+        "weight_decay": 0.1
+      }
+    },
+    {
+      "id": "Q8",
+      "group": "Q8",
+      "kind": "quality",
+      "description": "Deep-thin at matched parameters (zero-core-62m-deepthin, 30L d384). Compared at EQUAL TOKENS only here; the plan also asks for equal wall-clock: deep-thin is slower per token, so read its warm tok/s in the summary and, if it wins at equal tokens, add a baseline run with a token budget scaled by the tok/s ratio before keeping it.",
+      "run": {
+        "preset": "zero-core-62m-deepthin"
+      }
+    }
+  ]
+}
