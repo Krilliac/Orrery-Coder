@@ -34,7 +34,8 @@ def validate_kv_short_conv(value) -> int:
 
 
 def validate_core_v2_config(config: Any) -> None:
-    """Validate the core-v2 flags (intra_doc_mask, attn_value_residual, resid_dropout, embed_dropout).
+    """Validate the core-v2 flags (intra_doc_mask, attn_value_residual, resid_dropout, embed_dropout, unet_skips,
+    smear_gate, value_embeds).
 
     Called by the config constructor and again by OrreryModel.__init__, because HF sets unknown kwargs on a config
     as plain attributes after __init__ (from_pretrained(..., intra_doc_mask=True)), which bypasses the constructor.
@@ -78,6 +79,34 @@ def validate_core_v2_config(config: Any) -> None:
         if has_adaptive:
             raise ValueError(
                 "attn_value_residual=True is not supported together with the adaptive / boundary-deliberation middle loop."
+            )
+    # Residual-pathway options (unet_skips / smear_gate / value_embeds). All default off and change inference math.
+    for name in ("unet_skips", "smear_gate"):
+        if not isinstance(getattr(config, name, False), bool):
+            raise ValueError(f"{name} must be a bool, got {getattr(config, name)!r}")
+    value_embeds = getattr(config, "value_embeds", 0)
+    if isinstance(value_embeds, bool) or not isinstance(value_embeds, int) or value_embeds < 0:
+        raise ValueError(f"value_embeds must be an int >= 0 (0 = off, else k = first/last k gqa layers), got {value_embeds!r}")
+    recursions = int(getattr(config, "num_recursions", 1) or 1)
+    if getattr(config, "unet_skips", False):
+        if len(layer_types) < 2:
+            raise ValueError("unet_skips=True needs at least 2 layers to mirror the first half onto the second.")
+        if recursions != 1 or has_adaptive:
+            raise ValueError(
+                "unet_skips=True requires num_recursions == 1 and no adaptive / boundary-deliberation loop: "
+                "the skip pairs are defined over one pass through the layer stack."
+            )
+    if value_embeds > 0:
+        n_gqa = layer_types.count("gqa")
+        if n_gqa < 2 * value_embeds:
+            raise ValueError(
+                f"value_embeds={value_embeds} puts an embedding on the first and the last {value_embeds} gqa layers "
+                f"and needs at least {2 * value_embeds} gqa layers, but this model has {n_gqa}."
+            )
+        if recursions != 1 or has_adaptive:
+            raise ValueError(
+                "value_embeds requires num_recursions == 1 and no adaptive / boundary-deliberation loop: "
+                "the per-layer tables are indexed by the layer's position in the stack."
             )
 
 
@@ -349,6 +378,11 @@ class OrreryConfig(PretrainedConfig):
         attn_value_residual: bool = False,
         resid_dropout: float = 0.0,
         embed_dropout: float = 0.0,
+        # Residual-pathway options (modded-nanogpt style). All default off; each changes inference math, so a model
+        # trained with one is not exportable to Qwen3 / GGUF (the exporters refuse it).
+        unet_skips: bool = False,  # first-half layer outputs -> mirrored second-half layer inputs, scalar gates init 0
+        smear_gate: bool = False,  # previous token's embedding mixed into the current one (sigmoid gate, scale init 0)
+        value_embeds: int = 0,  # k > 0: token-indexed value embeddings added to V of the first k and last k gqa layers
         # Opt-in Orrery-Delta 4-pillar flags (all default False/0 so Dense/MoE & GGUF are unchanged)
         use_adaptive_loop: bool = False,
         adaptive_loop_range: tuple[int, int] | list[int] | None = None,
@@ -476,6 +510,9 @@ class OrreryConfig(PretrainedConfig):
         self.attn_value_residual = bool(attn_value_residual)
         self.resid_dropout = float(resid_dropout)
         self.embed_dropout = float(embed_dropout)
+        self.unet_skips = unet_skips
+        self.smear_gate = smear_gate
+        self.value_embeds = value_embeds
         self.use_adaptive_loop = use_adaptive_loop
         self.adaptive_loop_range = adaptive_loop_range
         self.adaptive_max_passes = adaptive_max_passes
@@ -604,6 +641,9 @@ class OrreryConfig(PretrainedConfig):
             attn_value_residual=False,
             resid_dropout=0.0,
             embed_dropout=0.0,
+            unet_skips=False,
+            smear_gate=False,
+            value_embeds=0,
             use_adaptive_loop=False,
             adaptive_loop_range=None,
             adaptive_max_passes=0,
