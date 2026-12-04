@@ -1,0 +1,923 @@
+"""Multi-language pretraining shard builder (corpus_ml/raw -> split -> format-2 uint16 shards).
+
+Stage 1, ``--stage split`` (text only, no tokenizer):
+  * strips the StarCoder metadata first line (``<reponame>..<filename>..<gh_stars>..``) when present;
+  * per-language near-duplicate filter (same criterion as ``build_pretrain_corpus.near_dup_filter``: a doc is
+    dropped when >= threshold of its substantive lines were already seen in kept docs; lines are kept as 64-bit
+    hashes for memory, and docs are visited in file order rather than newest-first);
+  * repo-disjoint held-out per language (repos picked by seeded hash order until ~0.5% of the language bytes,
+    clipped to [200 KB, 2 MB]; a repo that would overshoot the cap is skipped, never split);
+  * per-repo cap at 5% of the language's train bytes (docs kept in seeded-hash order; truncation counted).
+  Outputs ``split/train/<lang>.jsonl``, ``split/heldout/<lang>.jsonl``, ``split/heldout/heldout_clean.jsonl``
+  (languages interleaved round-robin so a "first N docs" evaluation spans languages) and
+  ``split/split_manifest.json``.
+
+Stage 2, ``--stage shards`` (needs ``--tokenizer-dir`` and ``--out-dir``):
+  * every train doc becomes ``formats.build_file_document(path, text)`` + ``<eos>`` (id 2), no BOS; when the
+    tokenizer has ``<|file_sep|>`` as a token its id is emitted for the header and the rest is encoded literally
+    (special-token look-alikes inside code stay data), otherwise the whole string is encoded literally;
+  * temperature mixing: language weight ~ bytes**alpha, expressed as a per-language token budget for one epoch of
+    the mix, repeats up to ``--max-repeat`` (excess from capped languages is water-filled to the rest);
+  * documents (and repeat copies) are shuffled globally with a seeded permutation, a mix-proportional validation
+    sample is drawn (all copies of a val doc leave train), and train is packed into ``train_NNN.bin`` shards in
+    the existing format-2 layout; ``manifest.json`` is the existing schema plus mix/format fields.
+
+Ownership: workers own their language's data and write their own files; the parent only merges small stats.
+Thread affinity: ``encode_literal_batch`` toggles a flag on the tokenizer object, each worker has its own.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import multiprocessing as mp
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+from typing import Any, Iterable, Sequence
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parent.parent
+WORK_DEFAULT = REPO_ROOT.parent.parent
+for _p in (str(REPO_ROOT), str(HERE)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from build_pretrain_corpus import NEAR_DUP_LINE_FRACTION, substantive_lines  # noqa: E402
+from orrery import formats  # noqa: E402
+from orrery.data_pipeline import (  # noqa: E402
+    MANIFEST_FORMAT_VERSION_SHARDED,
+    PinnedShardLoader,
+    compute_file_sha256,
+    compute_tokenizer_sha256,
+    encode_literal_batch,
+    verify_manifest,
+)
+
+FORMAT_MARKER = "orrery-file-sep-v1"
+SPLIT_MANIFEST_NAME = "split_manifest.json"
+META_PREFIXES = ("<reponame>", "<filename>", "<gh_stars>")
+
+DEFAULT_HELDOUT_FRAC = 0.005
+DEFAULT_HELDOUT_MIN_BYTES = 200_000
+DEFAULT_HELDOUT_MAX_BYTES = 2_000_000
+DEFAULT_REPO_CAP_FRAC = 0.05
+MAX_HELDOUT_LANG_FRACTION = 0.5  # never hold out more than half of a language, whatever the floor says
+
+
+# --------------------------------------------------------------------------------------------------------------
+# small helpers
+# --------------------------------------------------------------------------------------------------------------
+def _sha256_text(s: str) -> str:
+    return hashlib.sha256(s.encode("utf-8")).hexdigest()
+
+
+def _seeded_key(seed: int, *parts: str) -> int:
+    h = hashlib.sha256(("|".join([str(seed), *parts])).encode("utf-8", "surrogatepass")).digest()
+    return int.from_bytes(h[:8], "big")
+
+
+def _line_hash(line: str) -> int:
+    return int.from_bytes(hashlib.blake2b(line.encode("utf-8", "surrogatepass"), digest_size=8).digest(), "big")
+
+
+def _unit_key(sha1: str) -> float:
+    return int.from_bytes(hashlib.sha256(sha1.encode("utf-8", "surrogatepass")).digest()[:8], "big") / float(1 << 64)
+
+
+def _write_json(path: Path, obj: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes((json.dumps(obj, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+
+
+def _iter_jsonl(path: Path) -> Iterable[dict[str, Any]]:
+    with path.open("rb") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                yield json.loads(line)
+
+
+def strip_metadata_line(text: str) -> tuple[str, bool]:
+    """Drop a leading StarCoder metadata line (starts with <reponame>/<filename>/<gh_stars>); returns (text, stripped)."""
+    if text.startswith(META_PREFIXES):
+        nl = text.find("\n")
+        if nl < 0:
+            return "", True
+        return text[nl + 1 :], True
+    return text, False
+
+
+# --------------------------------------------------------------------------------------------------------------
+# stage 1: pure selection helpers
+# --------------------------------------------------------------------------------------------------------------
+def choose_heldout_repos(
+    repo_bytes: dict[str, int],
+    *,
+    lang: str,
+    seed: int,
+    frac: float = DEFAULT_HELDOUT_FRAC,
+    min_bytes: int = DEFAULT_HELDOUT_MIN_BYTES,
+    max_bytes: int = DEFAULT_HELDOUT_MAX_BYTES,
+) -> tuple[list[str], dict[str, Any]]:
+    """Held-out repos for one language: seeded-hash order, accumulate until target, never exceed the cap.
+
+    target = clip(frac * total, min_bytes, max_bytes); hard limit = min(max_bytes, 50% of the language). A repo
+    that would push the held-out bytes over the hard limit is skipped (a repo is never split across sides).
+    """
+    total = sum(repo_bytes.values())
+    hard = min(int(max_bytes), int(total * MAX_HELDOUT_LANG_FRACTION))
+    target = min(max(int(math.ceil(total * frac)), int(min_bytes)), hard)
+    order = sorted(repo_bytes, key=lambda r: (_seeded_key(seed, "heldout", lang, r), r))
+    chosen: list[str] = []
+    held = 0
+    for repo in order:
+        if held >= target:
+            break
+        b = repo_bytes[repo]
+        if held + b > hard:
+            continue
+        chosen.append(repo)
+        held += b
+    info = {
+        "target_bytes": target,
+        "hard_limit_bytes": hard,
+        "heldout_bytes": held,
+        "below_floor": held < min(int(min_bytes), hard),
+    }
+    return sorted(chosen), info
+
+
+def solve_repo_cap(repo_bytes: Iterable[int], frac: float) -> int | None:
+    """Per-repo byte cap c with c = frac * sum(min(b, c)); None when there are too few repos for it to bind.
+
+    The cap is a fixed point (after capping, no repo exceeds ``frac`` of the capped total). With fewer than
+    ceil(1/frac) repos no cap can satisfy that, so no cap is applied.
+    """
+    sizes = [int(b) for b in repo_bytes if b > 0]
+    if not sizes or len(sizes) < math.ceil(1.0 / frac):
+        return None
+    cap = frac * sum(sizes)
+    for _ in range(500):
+        new = frac * sum(min(b, cap) for b in sizes)
+        if abs(new - cap) <= 1e-9 * max(cap, 1.0):
+            cap = new
+            break
+        cap = new
+    cap_i = int(math.floor(cap))
+    return cap_i if max(sizes) > cap_i else None
+
+
+def apply_repo_cap(
+    docs: Sequence[tuple[int, str, int, str]], cap: int, *, seed: int, lang: str
+) -> set[int]:
+    """Indices to DROP. ``docs`` = (index, repo, nbytes, sha1). Over-cap repos keep docs in seeded-hash order."""
+    by_repo: dict[str, list[tuple[int, int, str]]] = {}
+    for idx, repo, nb, sha in docs:
+        by_repo.setdefault(repo, []).append((idx, nb, sha))
+    drop: set[int] = set()
+    for repo, items in by_repo.items():
+        if sum(nb for _, nb, _ in items) <= cap:
+            continue
+        items.sort(key=lambda t: (_seeded_key(seed, "cap", lang, t[2], str(t[0])), t[0]))
+        used = 0
+        for idx, nb, _ in items:
+            if used + nb <= cap:
+                used += nb
+            else:
+                drop.add(idx)
+    return drop
+
+
+# --------------------------------------------------------------------------------------------------------------
+# stage 1: per-language worker
+# --------------------------------------------------------------------------------------------------------------
+def split_language(task: dict[str, Any]) -> dict[str, Any]:
+    lang: str = task["lang"]
+    raw_path = Path(task["raw_path"])
+    split_dir = Path(task["split_dir"])
+    seed = int(task["seed"])
+    threshold = float(task["near_dup_threshold"])
+    t0 = time.time()
+
+    seen: set[int] = set()
+    kept: list[tuple[str, str, str, str, str, str, int]] = []  # repo, path, text, sha1, license, source, nbytes
+    st = {
+        "docs_in": 0,
+        "bytes_in": 0,
+        "metadata_lines_stripped": 0,
+        "dropped_empty": 0,
+        "dropped_unencodable": 0,
+        "near_dup_removed_docs": 0,
+        "near_dup_removed_bytes": 0,
+    }
+    for row in _iter_jsonl(raw_path):
+        raw_text = row.get("text") or ""
+        st["docs_in"] += 1
+        text, stripped = strip_metadata_line(raw_text)
+        st["metadata_lines_stripped"] += int(stripped)
+        try:
+            nbytes = len(text.encode("utf-8"))
+            st["bytes_in"] += nbytes
+        except UnicodeEncodeError:
+            st["dropped_unencodable"] += 1
+            continue
+        if not text.strip():
+            st["dropped_empty"] += 1
+            continue
+        lines = substantive_lines(text)
+        hs = [_line_hash(ln) for ln in lines]
+        if hs and sum(1 for h in hs if h in seen) / len(hs) >= threshold:
+            st["near_dup_removed_docs"] += 1
+            st["near_dup_removed_bytes"] += nbytes
+            continue
+        seen.update(hs)
+        kept.append(
+            (
+                str(row.get("repo") or "unknown"),
+                str(row.get("path") or ""),
+                text,
+                str(row.get("sha1") or ""),
+                str(row.get("license") or ""),
+                str(row.get("source") or ""),
+                nbytes,
+            )
+        )
+    del seen
+    st["docs_after_near_dup"] = len(kept)
+    st["bytes_after_near_dup"] = sum(k[6] for k in kept)
+
+    repo_bytes: dict[str, int] = {}
+    for k in kept:
+        repo_bytes[k[0]] = repo_bytes.get(k[0], 0) + k[6]
+    st["repos_after_near_dup"] = len(repo_bytes)
+
+    held_repos, held_info = choose_heldout_repos(
+        repo_bytes,
+        lang=lang,
+        seed=seed,
+        frac=float(task["heldout_frac"]),
+        min_bytes=int(task["heldout_min_bytes"]),
+        max_bytes=int(task["heldout_max_bytes"]),
+    )
+    held_set = set(held_repos)
+    train_idx = [i for i, k in enumerate(kept) if k[0] not in held_set]
+    train_repo_bytes: dict[str, int] = {}
+    for i in train_idx:
+        train_repo_bytes[kept[i][0]] = train_repo_bytes.get(kept[i][0], 0) + kept[i][6]
+
+    cap = solve_repo_cap(train_repo_bytes.values(), float(task["repo_cap_frac"]))
+    dropped_by_cap: set[int] = set()
+    capped_repos: list[str] = []
+    if cap is not None:
+        dropped_by_cap = apply_repo_cap([(i, kept[i][0], kept[i][6], kept[i][3]) for i in train_idx], cap, seed=seed, lang=lang)
+        capped_repos = sorted({kept[i][0] for i in dropped_by_cap})
+
+    def _row(k: tuple[str, str, str, str, str, str, int]) -> bytes:
+        obj = {"text": k[2], "lang": lang, "repo": k[0], "path": k[1], "license": k[4], "source": k[5], "sha1": k[3]}
+        return (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+
+    train_path = split_dir / "train" / f"{lang}.jsonl"
+    held_path = split_dir / "heldout" / f"{lang}.jsonl"
+    train_path.parent.mkdir(parents=True, exist_ok=True)
+    held_path.parent.mkdir(parents=True, exist_ok=True)
+    tr_docs = tr_bytes = ho_docs = ho_bytes = 0
+    tr_repo_bytes: dict[str, int] = {}
+    with train_path.open("wb") as ft, held_path.open("wb") as fh:
+        for i, k in enumerate(kept):
+            if k[0] in held_set:
+                fh.write(_row(k))
+                ho_docs += 1
+                ho_bytes += k[6]
+            elif i not in dropped_by_cap:
+                ft.write(_row(k))
+                tr_docs += 1
+                tr_bytes += k[6]
+                tr_repo_bytes[k[0]] = tr_repo_bytes.get(k[0], 0) + k[6]
+    st.update(
+        {
+            "lang": lang,
+            "train_docs": tr_docs,
+            "train_bytes": tr_bytes,
+            "train_repos": len(tr_repo_bytes),
+            "heldout_docs": ho_docs,
+            "heldout_bytes": ho_bytes,
+            "heldout_repos": len(held_repos),
+            "heldout_repo_list_sha256": _sha256_text("\n".join(held_repos)),
+            "heldout_repo_list": held_repos,
+            "heldout_selection": held_info,
+            "repo_cap_bytes": cap,
+            "repo_cap_applied": cap is not None,
+            "repos_capped": len(capped_repos),
+            "repos_capped_list": capped_repos,
+            "repo_cap_truncated_docs": len(dropped_by_cap),
+            "repo_cap_truncated_bytes": sum(kept[i][6] for i in dropped_by_cap),
+            "max_repo_share_of_train": (max(tr_repo_bytes.values()) / tr_bytes) if tr_bytes else None,
+            "train_sha256": compute_file_sha256(train_path),
+            "heldout_sha256": compute_file_sha256(held_path),
+            "seconds": round(time.time() - t0, 1),
+        }
+    )
+    return st
+
+
+def _map(fn, tasks: list[Any], workers: int, init=None) -> list[Any]:
+    if workers <= 1 or len(tasks) <= 1:
+        return [fn(t) for t in tasks]
+    ctx = mp.get_context("spawn")
+    with ctx.Pool(min(workers, len(tasks)), initializer=init) as pool:
+        return list(pool.imap(fn, tasks, chunksize=1))
+
+
+def write_combined_heldout(held_dir: Path, langs: Sequence[str], dest: Path) -> dict[str, Any]:
+    """``heldout_clean.jsonl``: per-language held-out files interleaved round-robin (sorted language order)."""
+    streams = []
+    for lang in sorted(langs):
+        p = held_dir / f"{lang}.jsonl"
+        streams.append([ln for ln in p.read_bytes().split(b"\n") if ln.strip()] if p.is_file() else [])
+    n = 0
+    with dest.open("wb") as f:
+        for r in range(max((len(s) for s in streams), default=0)):
+            for s in streams:
+                if r < len(s):
+                    f.write(s[r] + b"\n")
+                    n += 1
+    return {"docs": n, "sha256": compute_file_sha256(dest) if n else None}
+
+
+def run_split(
+    *,
+    raw_dir: Path,
+    split_dir: Path,
+    seed: int = 1337,
+    langs: Sequence[str] | None = None,
+    workers: int = 6,
+    near_dup_threshold: float = NEAR_DUP_LINE_FRACTION,
+    heldout_frac: float = DEFAULT_HELDOUT_FRAC,
+    heldout_min_bytes: int = DEFAULT_HELDOUT_MIN_BYTES,
+    heldout_max_bytes: int = DEFAULT_HELDOUT_MAX_BYTES,
+    repo_cap_frac: float = DEFAULT_REPO_CAP_FRAC,
+) -> dict[str, Any]:
+    t0 = time.time()
+    raw_dir, split_dir = Path(raw_dir), Path(split_dir)
+    avail = sorted(p.stem for p in raw_dir.glob("*.jsonl"))
+    names = sorted(langs) if langs else avail
+    missing = [n for n in names if n not in avail]
+    if missing:
+        raise FileNotFoundError(f"No raw jsonl for languages {missing} in {raw_dir}")
+    tasks = [
+        {
+            "lang": n,
+            "raw_path": str(raw_dir / f"{n}.jsonl"),
+            "split_dir": str(split_dir),
+            "seed": seed,
+            "near_dup_threshold": near_dup_threshold,
+            "heldout_frac": heldout_frac,
+            "heldout_min_bytes": heldout_min_bytes,
+            "heldout_max_bytes": heldout_max_bytes,
+            "repo_cap_frac": repo_cap_frac,
+        }
+        for n in sorted(names, key=lambda n: -(raw_dir / f"{n}.jsonl").stat().st_size)  # biggest first
+    ]
+    results = _map(split_language, tasks, workers)
+    by_lang = {r["lang"]: r for r in results}
+    combined = write_combined_heldout(split_dir / "heldout", names, split_dir / "heldout" / "heldout_clean.jsonl")
+    all_held_repos = sorted(f"{lang}:{repo}" for lang in names for repo in by_lang[lang]["heldout_repo_list"])
+    manifest = {
+        "schema": "orrery-multilang-split-v1",
+        "format": FORMAT_MARKER,
+        "seed": seed,
+        "raw_dir": str(raw_dir),
+        "params": {
+            "near_dup_threshold": near_dup_threshold,
+            "near_dup_line_hash": "blake2b-64",
+            "near_dup_order": "file order",
+            "heldout_frac": heldout_frac,
+            "heldout_min_bytes": heldout_min_bytes,
+            "heldout_max_bytes": heldout_max_bytes,
+            "heldout_max_language_fraction": MAX_HELDOUT_LANG_FRACTION,
+            "repo_cap_frac": repo_cap_frac,
+            "strips_metadata_first_line": list(META_PREFIXES),
+        },
+        "heldout_repo_list_sha256": _sha256_text("\n".join(all_held_repos)),
+        "heldout_clean": {"file": "heldout/heldout_clean.jsonl", **combined},
+        "languages": {
+            lang: {k: v for k, v in by_lang[lang].items() if k not in ("heldout_repo_list", "repos_capped_list")}
+            | {"heldout_repos_list": by_lang[lang]["heldout_repo_list"], "repos_capped_list": by_lang[lang]["repos_capped_list"]}
+            for lang in names
+        },
+        "totals": {
+            "train_bytes": sum(r["train_bytes"] for r in results),
+            "train_docs": sum(r["train_docs"] for r in results),
+            "heldout_bytes": sum(r["heldout_bytes"] for r in results),
+            "heldout_docs": sum(r["heldout_docs"] for r in results),
+            "near_dup_removed_docs": sum(r["near_dup_removed_docs"] for r in results),
+            "near_dup_removed_bytes": sum(r["near_dup_removed_bytes"] for r in results),
+            "repo_cap_truncated_bytes": sum(r["repo_cap_truncated_bytes"] for r in results),
+        },
+        "wall_seconds": round(time.time() - t0, 1),
+    }
+    _write_json(split_dir / SPLIT_MANIFEST_NAME, manifest)
+    return manifest
+
+
+# --------------------------------------------------------------------------------------------------------------
+# stage 2: mixing math (pure)
+# --------------------------------------------------------------------------------------------------------------
+def temperature_weights(bytes_by_lang: dict[str, int], alpha: float) -> dict[str, float]:
+    """weight_l = bytes_l**alpha / sum(bytes**alpha). Languages with no bytes get weight 0."""
+    raw = {k: (float(v) ** alpha if v > 0 else 0.0) for k, v in bytes_by_lang.items()}
+    z = sum(raw.values())
+    if z <= 0:
+        raise ValueError("no language has any bytes")
+    return {k: v / z for k, v in raw.items()}
+
+
+def plan_budgets(
+    avail_tokens: dict[str, int],
+    bytes_by_lang: dict[str, int],
+    *,
+    alpha: float = 0.5,
+    total_tokens: int | None = None,
+    max_repeat: float = 4.0,
+) -> dict[str, dict[str, Any]]:
+    """Per-language token budget for one epoch of the mix.
+
+    ``planned_tokens`` = weight * total (uncapped). ``budget_tokens`` additionally respects
+    ``max_repeat * available``; what a capped language cannot absorb is water-filled to the others in proportion
+    to their weights. ``repeat`` = budget / available (<1 means subsampling).
+    """
+    if max_repeat <= 0:
+        raise ValueError("max_repeat must be > 0")
+    weights = temperature_weights(bytes_by_lang, alpha)
+    total = int(sum(avail_tokens.values()) if total_tokens is None else total_tokens)
+    langs = sorted(avail_tokens)
+    planned = {k: weights[k] * total for k in langs}
+    budget: dict[str, float] = {}
+    active = [k for k in langs if weights[k] > 0 and avail_tokens[k] > 0]
+    remaining = float(total)
+    while active:
+        wsum = sum(weights[k] for k in active)
+        over = [k for k in active if remaining * weights[k] / wsum > max_repeat * avail_tokens[k] + 1e-9]
+        if not over:
+            for k in active:
+                budget[k] = remaining * weights[k] / wsum
+            break
+        for k in over:
+            budget[k] = max_repeat * avail_tokens[k]
+            remaining -= budget[k]
+            active.remove(k)
+    out: dict[str, dict[str, Any]] = {}
+    for k in langs:
+        b = budget.get(k, 0.0)
+        out[k] = {
+            "weight": weights[k],
+            "bytes": int(bytes_by_lang[k]),
+            "available_tokens": int(avail_tokens[k]),
+            "planned_tokens": planned[k],
+            "budget_tokens": int(round(b)),
+            "repeat": (b / avail_tokens[k]) if avail_tokens[k] else 0.0,
+            "capped_by_max_repeat": avail_tokens[k] > 0 and b >= max_repeat * avail_tokens[k] - 1e-6 and planned[k] > b + 1e-6,
+        }
+    return out
+
+
+def select_multiplicity(lens: np.ndarray, budget: int, rng: np.random.Generator) -> np.ndarray:
+    """Copies per doc: floor(budget/total) full passes plus a seeded random doc subset for the remainder.
+
+    The remainder takes docs in random order until the running token count reaches the remainder (overshoot is at
+    most one document). Returns int32 multiplicities.
+    """
+    n = len(lens)
+    total = int(lens.sum())
+    mult = np.zeros(n, dtype=np.int32)
+    if n == 0 or total == 0 or budget <= 0:
+        return mult
+    k, rem = divmod(int(budget), total)
+    mult += k
+    if rem > 0:
+        perm = rng.permutation(n)
+        cum = np.cumsum(lens[perm], dtype=np.int64)
+        j = min(int(np.searchsorted(cum, rem, side="left")) + 1, n)
+        mult[perm[:j]] += 1
+    return mult
+
+
+# --------------------------------------------------------------------------------------------------------------
+# stage 2: tokenization worker
+# --------------------------------------------------------------------------------------------------------------
+def _worker_init() -> None:
+    os.environ.setdefault("RAYON_NUM_THREADS", "2")
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "true")
+
+
+def load_tokenizer(tokenizer_dir: str | Path):
+    from transformers import PreTrainedTokenizerFast
+
+    tok = PreTrainedTokenizerFast.from_pretrained(str(tokenizer_dir), local_files_only=True)
+    if len(tok) > 65536:
+        raise ValueError(f"vocab size {len(tok)} does not fit uint16 shards")
+    if tok.convert_tokens_to_ids(formats.EOS) != formats.EOS_ID:
+        raise ValueError(f"tokenizer {formats.EOS} id is {tok.convert_tokens_to_ids(formats.EOS)}, expected {formats.EOS_ID}")
+    return tok
+
+
+def file_sep_token_id(tok) -> int | None:
+    return tok.get_vocab().get(formats.FILE_SEP)
+
+
+def encode_documents(tok, docs: Sequence[tuple[str, str]], sep_id: int | None) -> list[np.ndarray]:
+    """(path, text) -> uint16 arrays ``[<|file_sep|>] + tokens(path\\ncode) + [<eos>]`` (literal encoding, no BOS)."""
+    bodies = []
+    for path, text in docs:
+        doc = formats.build_file_document(path, text)
+        bodies.append(doc[len(formats.FILE_SEP):] if sep_id is not None else doc)
+    ids = encode_literal_batch(tok, bodies)
+    head = [sep_id] if sep_id is not None else []
+    return [np.asarray(head + i + [formats.EOS_ID], dtype=np.uint16) for i in ids]
+
+
+def tokenize_language(task: dict[str, Any]) -> dict[str, Any]:
+    lang = task["lang"]
+    tok = load_tokenizer(task["tokenizer_dir"])
+    sep_id = file_sep_token_id(tok)
+    frac = float(task["sample_fraction"])
+    cache = Path(task["cache_dir"])
+    cache.mkdir(parents=True, exist_ok=True)
+    arrays: list[np.ndarray] = []
+    nbytes = 0
+    batch: list[tuple[str, str]] = []
+
+    def flush() -> None:
+        if batch:
+            arrays.extend(encode_documents(tok, batch, sep_id))
+            batch.clear()
+
+    for row in _iter_jsonl(Path(task["train_path"])):
+        if frac < 1.0 and _unit_key(str(row.get("sha1") or row.get("path") or "")) >= frac:
+            continue
+        text = row["text"]
+        nbytes += len(text.encode("utf-8"))
+        batch.append((str(row.get("path") or ""), text))
+        if len(batch) >= 256:
+            flush()
+    flush()
+    lens = np.asarray([len(a) for a in arrays], dtype=np.int64)
+    toks = np.concatenate(arrays) if arrays else np.zeros(0, dtype=np.uint16)
+    np.save(cache / f"{lang}.tok.npy", toks)
+    np.save(cache / f"{lang}.len.npy", lens)
+    return {"lang": lang, "docs": int(len(arrays)), "bytes": int(nbytes), "tokens": int(lens.sum())}
+
+
+# --------------------------------------------------------------------------------------------------------------
+# stage 2: assembly
+# --------------------------------------------------------------------------------------------------------------
+def _copy_with_sha(src: Path, dst: Path) -> str:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(src, dst)
+    return compute_file_sha256(dst)
+
+
+def run_shards(
+    *,
+    split_dir: Path,
+    tokenizer_dir: Path,
+    out_dir: Path,
+    seed: int = 1337,
+    alpha: float = 0.5,
+    total_tokens: int | None = None,
+    max_repeat: float = 4.0,
+    val_tokens: int = 2_000_000,
+    shard_tokens: int = 8_000_000,
+    sample_fraction: float = 1.0,
+    workers: int = 6,
+    keep_cache: bool = False,
+    verify_seq_len: int = 1024,
+) -> dict[str, Any]:
+    t0 = time.time()
+    split_dir, tokenizer_dir, out_dir = Path(split_dir), Path(tokenizer_dir), Path(out_dir)
+    split_manifest_path = split_dir / SPLIT_MANIFEST_NAME
+    split_manifest = json.loads(split_manifest_path.read_text(encoding="utf-8"))
+    langs = sorted(split_manifest["languages"])
+    if not (0.0 < sample_fraction <= 1.0):
+        raise ValueError("sample_fraction must be in (0, 1]")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = out_dir / ".tok_cache"
+    tasks = [
+        {
+            "lang": lang,
+            "train_path": str(split_dir / "train" / f"{lang}.jsonl"),
+            "tokenizer_dir": str(tokenizer_dir),
+            "cache_dir": str(cache_dir),
+            "sample_fraction": sample_fraction,
+        }
+        for lang in sorted(langs, key=lambda n: -split_manifest["languages"][n]["train_bytes"])
+    ]
+    tok_results = {r["lang"]: r for r in _map(tokenize_language, tasks, workers, init=_worker_init)}
+    langs = [lang for lang in langs if tok_results[lang]["docs"] > 0]
+    if not langs:
+        raise ValueError("no documents to build shards from")
+
+    toks = {lang: np.load(cache_dir / f"{lang}.tok.npy", mmap_mode="r") for lang in langs}
+    lens = {lang: np.load(cache_dir / f"{lang}.len.npy") for lang in langs}
+    avail = {lang: int(lens[lang].sum()) for lang in langs}
+    bytes_by_lang = {lang: tok_results[lang]["bytes"] for lang in langs}
+    plan = plan_budgets(avail, bytes_by_lang, alpha=alpha, total_tokens=total_tokens, max_repeat=max_repeat)
+
+    # global document index space: gid = offset[lang] + local doc id
+    doc_counts = [len(lens[lang]) for lang in langs]
+    offsets = np.concatenate([[0], np.cumsum(doc_counts)]).astype(np.int64)
+    lens_all = np.concatenate([lens[lang] for lang in langs])
+    local_start = np.concatenate([np.concatenate([[0], np.cumsum(lens[lang])[:-1]]) for lang in langs]).astype(np.int64)
+    lang_of_gid = np.repeat(np.arange(len(langs), dtype=np.int32), doc_counts)
+
+    ents = []
+    mult_by_lang: dict[str, np.ndarray] = {}
+    for li, lang in enumerate(langs):
+        rng = np.random.default_rng(_seeded_key(seed, "select", lang) % (2**63))
+        mult = select_multiplicity(lens[lang], plan[lang]["budget_tokens"], rng)
+        mult_by_lang[lang] = mult
+        ents.append(np.repeat(np.arange(len(mult), dtype=np.int64) + offsets[li], mult))
+    ent = np.concatenate(ents)
+    ent = ent[np.random.default_rng(_seeded_key(seed, "shuffle") % (2**63)).permutation(len(ent))]
+    selected_tokens = {
+        lang: int((lens[lang].astype(np.int64) * mult_by_lang[lang]).sum()) for lang in langs
+    }
+
+    # validation: mix-proportional sample of unique docs in shuffled order; every copy leaves train
+    uniq, first = np.unique(ent, return_index=True)
+    by_first = uniq[np.argsort(first, kind="stable")]
+    cum = np.cumsum(lens_all[by_first])
+    n_val = min(int(np.searchsorted(cum, int(val_tokens), side="left")) + 1, len(by_first))
+    if val_tokens <= 0 or n_val < 1:
+        raise ValueError("val_tokens must be > 0")
+    val_gids = by_first[:n_val]
+    train_ent = ent[~np.isin(ent, val_gids)]
+    if len(train_ent) == 0:
+        raise ValueError("validation sample consumed every document; lower --val-tokens or use more data")
+
+    def gather(gids: np.ndarray) -> np.ndarray:
+        parts = []
+        for g in gids:
+            li = int(lang_of_gid[g])
+            s = int(local_start[g])
+            parts.append(np.asarray(toks[langs[li]][s : s + int(lens_all[g])]))
+        return np.concatenate(parts) if parts else np.zeros(0, dtype=np.uint16)
+
+    val_arr = gather(val_gids)
+    val_path = out_dir / "val.bin"
+    val_path.write_bytes(val_arr.astype("<u2", copy=False).tobytes())
+    val_sha = compute_file_sha256(val_path)
+    n_val_docs = int(len(val_gids))
+
+    train_lens = lens_all[train_ent]
+    for old in out_dir.glob("train_*.bin"):
+        old.unlink()
+    records: list[dict[str, Any]] = []
+    i = 0
+    n_ent = len(train_ent)
+    doc_cursor = n_val_docs
+    while i < n_ent:
+        fname = f"train_{len(records):03d}.bin"
+        hasher = hashlib.sha256()
+        shard_toks = shard_docs = 0
+        start_doc = doc_cursor
+        chunk: list[int] = []
+        with (out_dir / fname).open("wb") as sf:
+            while i < n_ent and (shard_toks < shard_tokens or shard_docs == 0):
+                chunk.append(int(train_ent[i]))
+                shard_toks += int(train_lens[i])
+                shard_docs += 1
+                doc_cursor += 1
+                i += 1
+                if len(chunk) >= 2048:
+                    raw = gather(np.asarray(chunk)).astype("<u2", copy=False).tobytes()
+                    sf.write(raw)
+                    hasher.update(raw)
+                    chunk = []
+            if chunk:
+                raw = gather(np.asarray(chunk)).astype("<u2", copy=False).tobytes()
+                sf.write(raw)
+                hasher.update(raw)
+        records.append(
+            {
+                "filename": fname,
+                "num_tokens": shard_toks,
+                "num_bytes": shard_toks * 2,
+                "sha256": hasher.hexdigest(),
+                "doc_range": [start_doc, doc_cursor],
+                "raw_docs": shard_docs,
+                "nonempty_docs": shard_docs,
+            }
+        )
+    train_total = int(sum(r["num_tokens"] for r in records))
+    n_train_docs = int(n_ent)
+
+    train_by_lang = np.bincount(lang_of_gid[train_ent], weights=train_lens, minlength=len(langs))
+    val_by_lang = np.bincount(lang_of_gid[val_gids], weights=lens_all[val_gids], minlength=len(langs))
+    mix: dict[str, Any] = {}
+    for li, lang in enumerate(langs):
+        p = plan[lang]
+        mix[lang] = {
+            "bytes": p["bytes"],
+            "weight": p["weight"],
+            "docs_available": tok_results[lang]["docs"],
+            "tokens_available": p["available_tokens"],
+            "planned_tokens": int(round(p["planned_tokens"])),
+            "budget_tokens": p["budget_tokens"],
+            "planned_repeat": p["repeat"],
+            "capped_by_max_repeat": p["capped_by_max_repeat"],
+            "selected_tokens": selected_tokens[lang],
+            "val_tokens": int(val_by_lang[li]),
+            "actual_train_tokens": int(train_by_lang[li]),
+            "effective_repeat": (float(train_by_lang[li]) / p["available_tokens"]) if p["available_tokens"] else 0.0,
+            "max_copies_per_doc": int(mult_by_lang[lang].max()) if len(mult_by_lang[lang]) else 0,
+        }
+
+    tok = load_tokenizer(tokenizer_dir)
+    sep_id = file_sep_token_id(tok)
+    tok_sha = compute_tokenizer_sha256(tokenizer_dir)
+    held_files: dict[str, str] = {}
+    held_src = split_dir / "heldout"
+    for lang in split_manifest["languages"]:
+        src = held_src / f"{lang}.jsonl"
+        if src.is_file():
+            held_files[f"heldout_{lang}.jsonl"] = _copy_with_sha(src, out_dir / f"heldout_{lang}.jsonl")
+    held_files["heldout_clean.jsonl"] = _copy_with_sha(held_src / "heldout_clean.jsonl", out_dir / "heldout_clean.jsonl")
+
+    manifest = {
+        "format_version": MANIFEST_FORMAT_VERSION_SHARDED,
+        "format": FORMAT_MARKER,
+        "dtype": "uint16",
+        "dataset": "orrery-multilang-code-v1",
+        "config": f"temperature-alpha-{alpha:g}",
+        "split": "train",
+        "text_field": "text",
+        "document_format": "<|file_sep|>{path}\\n{code}<eos>",
+        "file_sep_encoding": "special-token-id" if sep_id is not None else "literal-bytes",
+        "file_sep_token_id": sep_id,
+        "tokenizer_dir": str(tokenizer_dir.resolve()),
+        "tokenizer_json_sha256": tok_sha,
+        "vocab_size": len(tok),
+        "bos_token_id": tok.bos_token_id,
+        "eos_token_id": tok.eos_token_id,
+        "pad_token_id": tok.pad_token_id,
+        "unk_token_id": tok.unk_token_id,
+        "special_token_ids": {
+            "bos_token_id": tok.bos_token_id,
+            "eos_token_id": tok.eos_token_id,
+            "pad_token_id": tok.pad_token_id,
+            "unk_token_id": tok.unk_token_id,
+        },
+        "doc_ranges": {
+            "tokenizer_skip": [0, 0],
+            "val": [0, n_val_docs],
+            "train": [n_val_docs, n_val_docs + n_train_docs],
+        },
+        "doc_counts": {
+            "tokenizer_skip": 0,
+            "val_raw_docs": n_val_docs,
+            "val_nonempty_docs": n_val_docs,
+            "train_raw_docs": n_train_docs,
+            "train_nonempty_docs": n_train_docs,
+        },
+        "token_counts": {"val": int(len(val_arr)), "train": train_total},
+        "target_train_tokens": train_total,
+        "shuffle": {"seed": seed, "scope": "global_train_docs"},
+        "complete": True,
+        "shards": {
+            "val": {
+                "filename": "val.bin",
+                "num_tokens": int(len(val_arr)),
+                "num_bytes": int(len(val_arr)) * 2,
+                "sha256": val_sha,
+            },
+            "train_shards": records,
+        },
+        "mix": {
+            "alpha": alpha,
+            "total_tokens_requested": total_tokens,
+            "total_tokens_planned": int(sum(avail.values())) if total_tokens is None else int(total_tokens),
+            "total_tokens_budgeted": int(sum(p["budget_tokens"] for p in plan.values())),
+            "max_repeat": max_repeat,
+            "sample_fraction": sample_fraction,
+            "seed": seed,
+            "val_tokens_requested": val_tokens,
+            "per_language": mix,
+        },
+        "split_manifest_sha256": compute_file_sha256(split_manifest_path),
+        "heldout_repo_list_sha256": split_manifest.get("heldout_repo_list_sha256"),
+        "heldout_files_sha256": held_files,
+    }
+    _write_json(out_dir / "manifest.json", manifest)
+
+    verify_manifest(out_dir, tokenizer_dir=tokenizer_dir)
+    first_shards = [out_dir / r["filename"] for r in records]
+    if records[0]["num_tokens"] > verify_seq_len + 1:
+        with PinnedShardLoader(first_shards, seq_len=verify_seq_len, batch_size=1, pin_memory=False, epoch_seed=seed) as loader:
+            x, y = loader.next_batch("cpu")
+            assert tuple(x.shape) == (1, verify_seq_len) and tuple(y.shape) == (1, verify_seq_len)
+
+    if not keep_cache:
+        for t in list(toks.values()):
+            del t
+        toks.clear()
+        shutil.rmtree(cache_dir, ignore_errors=True)
+    manifest["wall_seconds"] = round(time.time() - t0, 1)
+    return manifest
+
+
+# --------------------------------------------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------------------------------------------
+def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Multi-language pretraining shard builder (split, then shards).")
+    p.add_argument("--stage", choices=("split", "shards"), required=True)
+    p.add_argument("--raw-dir", type=Path, default=WORK_DEFAULT / "orrery-zero" / "corpus_ml" / "raw")
+    p.add_argument("--split-dir", type=Path, default=WORK_DEFAULT / "orrery-zero" / "corpus_ml" / "split")
+    p.add_argument("--langs", type=str, default=None, help="comma-separated subset (split stage)")
+    p.add_argument("--seed", type=int, default=1337)
+    p.add_argument("--workers", type=int, default=6)
+    p.add_argument("--near-dup-threshold", type=float, default=NEAR_DUP_LINE_FRACTION)
+    p.add_argument("--heldout-frac", type=float, default=DEFAULT_HELDOUT_FRAC)
+    p.add_argument("--heldout-min-bytes", type=int, default=DEFAULT_HELDOUT_MIN_BYTES)
+    p.add_argument("--heldout-max-bytes", type=int, default=DEFAULT_HELDOUT_MAX_BYTES)
+    p.add_argument("--repo-cap-frac", type=float, default=DEFAULT_REPO_CAP_FRAC)
+    p.add_argument("--tokenizer-dir", type=Path, default=None)
+    p.add_argument("--out-dir", type=Path, default=None)
+    p.add_argument("--alpha", type=float, default=0.5)
+    p.add_argument("--total-tokens", type=int, default=None, help="default: all available tokens")
+    p.add_argument("--max-repeat", type=float, default=4.0)
+    p.add_argument("--val-tokens", type=int, default=2_000_000)
+    p.add_argument("--shard-tokens", type=int, default=8_000_000)
+    p.add_argument("--sample-fraction", type=float, default=1.0, help="hash-selected fraction of train docs (smoke runs)")
+    p.add_argument("--keep-cache", action="store_true")
+    return p.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    a = _parse_args(argv)
+    if a.stage == "split":
+        langs = [x for x in a.langs.split(",") if x.strip()] if a.langs else None
+        m = run_split(
+            raw_dir=a.raw_dir,
+            split_dir=a.split_dir,
+            seed=a.seed,
+            langs=langs,
+            workers=a.workers,
+            near_dup_threshold=a.near_dup_threshold,
+            heldout_frac=a.heldout_frac,
+            heldout_min_bytes=a.heldout_min_bytes,
+            heldout_max_bytes=a.heldout_max_bytes,
+            repo_cap_frac=a.repo_cap_frac,
+        )
+        print(f"{'lang':12s} {'trainMB':>9s} {'heldMB':>8s} {'dupDocs':>9s} {'dupMB':>8s} {'repos':>6s} {'hoRepos':>7s} {'capped':>6s} {'capTruncMB':>10s}")
+        for lang, r in m["languages"].items():
+            print(
+                f"{lang:12s} {r['train_bytes']/1e6:9.1f} {r['heldout_bytes']/1e6:8.2f} {r['near_dup_removed_docs']:9d} "
+                f"{r['near_dup_removed_bytes']/1e6:8.1f} {r['train_repos']:6d} {r['heldout_repos']:7d} {r['repos_capped']:6d} "
+                f"{r['repo_cap_truncated_bytes']/1e6:10.2f}"
+            )
+        t = m["totals"]
+        print(
+            f"TOTAL train={t['train_bytes']/1e6:.1f}MB docs={t['train_docs']} heldout={t['heldout_bytes']/1e6:.2f}MB "
+            f"near_dup_removed={t['near_dup_removed_docs']} docs/{t['near_dup_removed_bytes']/1e6:.1f}MB "
+            f"cap_truncated={t['repo_cap_truncated_bytes']/1e6:.2f}MB wall={m['wall_seconds']}s"
+        )
+        return 0
+    if a.tokenizer_dir is None or a.out_dir is None:
+        raise SystemExit("--stage shards needs --tokenizer-dir and --out-dir")
+    m = run_shards(
+        split_dir=a.split_dir,
+        tokenizer_dir=a.tokenizer_dir,
+        out_dir=a.out_dir,
+        seed=a.seed,
+        alpha=a.alpha,
+        total_tokens=a.total_tokens,
+        max_repeat=a.max_repeat,
+        val_tokens=a.val_tokens,
+        shard_tokens=a.shard_tokens,
+        sample_fraction=a.sample_fraction,
+        workers=a.workers,
+        keep_cache=a.keep_cache,
+    )
+    print(
+        f"shards={len(m['shards']['train_shards'])} train_tokens={m['token_counts']['train']} val_tokens={m['token_counts']['val']} "
+        f"train_docs={m['doc_counts']['train_raw_docs']} val_docs={m['doc_counts']['val_raw_docs']} wall={m['wall_seconds']}s"
+    )
+    print(f"{'lang':12s} {'avail':>12s} {'planned':>12s} {'budget':>12s} {'train':>12s} {'repeat':>7s}")
+    for lang, r in m["mix"]["per_language"].items():
+        print(
+            f"{lang:12s} {r['tokens_available']:12d} {r['planned_tokens']:12d} {r['budget_tokens']:12d} "
+            f"{r['actual_train_tokens']:12d} {r['effective_repeat']:7.2f}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
