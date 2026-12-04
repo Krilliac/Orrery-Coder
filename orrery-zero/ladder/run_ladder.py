@@ -258,13 +258,50 @@ def expand_runs(
             spec["rung"] = rung["id"]
             spec["seed"] = int(seed)
             validate_spec(spec)
-            lang_dir = spec.get("heldout_lang_dir")
-            if lang_dir is not None and not Path(lang_dir).is_absolute():
-                # a relative per-language held-out dir in rungs.json is relative to the data root (as the default data
-                # dir), so a committed rungs.json names no machine-specific path; the receipt records the resolved one
-                spec["heldout_lang_dir"] = str((WORK_ROOT / lang_dir).resolve())
             out.append((spec, meta))
     return out
+
+
+def resolve_lang_dir(lang_dir: str | Path) -> Path:
+    """The directory a spec's ``heldout_lang_dir`` names. A relative path (as written in rungs.json, and hashed as
+    written so receipts are portable across checkouts) is relative to the data root; the receipt records the resolved one."""
+    p = Path(lang_dir)
+    return p if p.is_absolute() else (WORK_ROOT / p).resolve()
+
+
+def lang_heldout_problems(runs: Sequence[tuple[dict[str, Any], dict[str, Any]]], tokenizer_dir: Path) -> list[str]:
+    """Preflight of the per-language held-out evaluation, before any training: every distinct ``heldout_lang_dir`` must
+    be a directory with ``<lang>.jsonl`` files, and the shard tokenizer must encode ``<|file_sep|>`` as one special token
+    (the old code-only tokenizer/shards cannot be paired with the multi-language held-out sets). Returns messages naming
+    the rungs; empty when everything is usable (or no run sets the option)."""
+    by_dir: dict[str, list[str]] = {}
+    for spec, _meta in runs:
+        if spec.get("heldout_lang_dir") is not None:
+            by_dir.setdefault(str(resolve_lang_dir(spec["heldout_lang_dir"])), []).append(spec["rung"])
+    if not by_dir:
+        return []
+    problems: list[str] = []
+    for d, rungs in sorted(by_dir.items()):
+        try:
+            discover_lang_heldout(Path(d))
+        except FileNotFoundError as exc:
+            problems.append(f"rung(s) {sorted(set(rungs))}: {exc}")
+    all_rungs = sorted({r for rs in by_dir.values() for r in rs})
+    try:
+        from orrery import formats
+        from tokenizers import Tokenizer
+
+        tok = Tokenizer.from_file(str(Path(tokenizer_dir) / "tokenizer.json"))
+        sep = tok.token_to_id(formats.FILE_SEP)
+        ids = tok.encode(formats.FILE_SEP, add_special_tokens=False).ids
+        if sep is None or ids != [sep]:
+            problems.append(
+                f"rung(s) {all_rungs}: heldout_lang_dir needs a tokenizer that encodes {formats.FILE_SEP} as a single "
+                f"special token; {tokenizer_dir} gives {ids} (old code-only shards/tokenizer: use the multi-language ones)"
+            )
+    except (OSError, ValueError) as exc:
+        problems.append(f"rung(s) {all_rungs}: cannot read the tokenizer in {tokenizer_dir} ({exc})")
+    return problems
 
 
 def receipt_path(out_dir: Path, rung: str, seed: int) -> Path:
@@ -663,7 +700,7 @@ def moe_aux_in_loss(cfg: Any, model: Any) -> bool:
 
 def count_params(model: Any) -> dict[str, int]:
     total = sum(p.numel() for p in model.parameters())
-    emb = sum(p.numel() for n, p in model.named_parameters() if n.endswith("embed_tokens.weight") or n.startswith("lm_head"))
+    emb = sum(p.numel() for n, p in model.named_parameters() if n.endswith("embed_tokens.weight") or n.startswith("lm_head") or ".value_embeds." in f".{n}.")
     return {"total": int(total), "non_embedding": int(total - emb), "embedding": int(emb)}
 
 
@@ -1182,7 +1219,7 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
                         point["heldout_lang"] = eval_lang_heldout(
                             model,
                             ctx,
-                            lang_dir=Path(spec["heldout_lang_dir"]),
+                            lang_dir=resolve_lang_dir(spec["heldout_lang_dir"]),
                             seq_len=seq_len,
                             tokens_per_lang=int(spec["heldout_lang_tokens"]),
                             device=device,
@@ -1374,6 +1411,9 @@ def execute_run(
         "description": meta["description"],
         "started": started,
         "spec": spec,
+        "heldout_lang_dir_resolved": (
+            str(resolve_lang_dir(spec["heldout_lang_dir"])) if spec.get("heldout_lang_dir") is not None else None
+        ),
         "spec_hash": spec_hash(spec, ctx.fingerprint, device.type),
         "data": {
             "data_dir": str(ctx.data_dir),
@@ -1951,8 +1991,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         plan.append((spec, meta, receipt_state(path, spec_hash(spec, fingerprint, device.type)), path))
 
     if args.list:
-        for spec, _meta, state, path in plan:
-            print(f"{state:9s} {spec['rung']:28s} seed={spec['seed']:<6d} {path.name}")
+        for spec, meta, state, path in plan:
+            bad = lang_heldout_problems([(spec, meta)], args.tokenizer_dir)
+            note = "  [PREFLIGHT FAIL: " + "; ".join(bad) + "]" if bad else ""
+            print(f"{state:9s} {spec['rung']:28s} seed={spec['seed']:<6d} {path.name}{note}")
         return 0
 
     stale = [p for _s, _m, st, p in plan if st == "STALE"]
@@ -1969,6 +2011,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"{len(plan)} run(s) selected: {skipped} already MEASURED (skipped), {len(todo)} to run", flush=True)
     if not todo:
         return 0
+
+    problems = lang_heldout_problems(todo, args.tokenizer_dir)
+    if problems:
+        print("per-language held-out preflight failed (nothing was run):\n  " + "\n  ".join(problems), file=sys.stderr)
+        return 2
 
     ctx = DataContext(args.data_dir, args.tokenizer_dir, args.heldout_dir, verify=not args.no_verify)
     print(f"device={device} heldout={list(ctx.heldout)} primary={ctx.heldout_primary}", flush=True)

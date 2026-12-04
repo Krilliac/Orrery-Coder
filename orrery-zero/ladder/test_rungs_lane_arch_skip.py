@@ -46,7 +46,7 @@ def test_fragment_merges_expands_and_validates(tmp_path):
     frag = json.loads(FRAGMENT.read_text(encoding="utf-8"))
     for rung in frag["rungs"]:
         assert rung["id"].startswith("A") and rung["hypothesis"] and set(rung["run"]) <= set(L.RUN_KEYS)
-    assert all(s["heldout_lang_dir"] and Path(s["heldout_lang_dir"]).is_absolute() for s, _ in runs)
+    assert all(s["heldout_lang_dir"] and L.resolve_lang_dir(s["heldout_lang_dir"]).is_absolute() for s, _ in runs)
 
 
 def test_fragment_configs_build_with_the_flags_applied(tmp_path):

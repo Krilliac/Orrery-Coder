@@ -15,7 +15,6 @@ validator unchanged. ``posttrain_tooluse.py`` is the command-line entry that ins
 from __future__ import annotations
 
 import contextlib
-import json
 import sys
 from pathlib import Path
 from typing import Any, Mapping
@@ -65,17 +64,9 @@ def tool_schemas() -> list[dict]:
     ]
 
 
-def _dumps(value: Any, separators: tuple[str, str] | None = None) -> str:
-    """JSON text; ``<`` and ``>`` are written as ``\\u003c``/``\\u003e`` only when a control-token string would appear."""
-    text = json.dumps(value, ensure_ascii=False, separators=separators)
-    if any(token in text for token in formats.SPECIAL_TOKENS):
-        text = text.replace("<", "\\u003c").replace(">", "\\u003e")
-    return text
-
-
 def render_call(name: str, arguments: Mapping[str, Any]) -> str:
     """One assistant turn: a single ``<tool_call>`` block exactly as the v1 template renders it."""
-    return formats.render_tool_call(name, _dumps(dict(arguments)))
+    return formats.render_tool_call(name, dict(arguments))
 
 
 def final_call(answer: str, *, status: str = "complete", confidence: str = "high") -> str:
@@ -91,7 +82,7 @@ def _clip(text: str, limit: int = OBSERVATION_CHARS) -> tuple[str, bool]:
 
 def observation_json(tool: str, payload: Mapping[str, Any]) -> str:
     """The ``tool`` message content: compact JSON starting with the tool name."""
-    return _dumps({"tool": tool, **payload}, separators=(",", ":"))
+    return formats.dumps_json({"tool": tool, **payload}, compact=True)
 
 
 def execute_call(box: "sb.Sandbox", name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:

@@ -648,6 +648,9 @@ class HybridMuonAdamW(Optimizer):
         embed_params: list[torch.nn.Parameter] = []
         head_params: list[torch.nn.Parameter] = []
         seen: set[int] = set()
+        # the input embedding table by identity (a name match on "embed" would also take model.value_embeds.*)
+        in_emb = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
+        input_embed_id = id(in_emb.weight) if in_emb is not None and getattr(in_emb, "weight", None) is not None else None
         for name, p in model.named_parameters():
             if not p.requires_grad or id(p) in seen:
                 continue
@@ -672,7 +675,7 @@ class HybridMuonAdamW(Optimizer):
                 muon_params.append(p)
             elif p.ndim >= 2 and "embed" not in lname and "lm_head" not in lname:
                 adam_decay.append(p)
-            elif embed_lr_mult != 1.0 and p.ndim == 2 and "embed" in lname:
+            elif embed_lr_mult != 1.0 and p.ndim == 2 and id(p) == input_embed_id:
                 embed_params.append(p)
             elif lm_head_lr_mult != 1.0 and p.ndim == 2 and "lm_head" in lname:
                 head_params.append(p)

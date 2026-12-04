@@ -645,3 +645,17 @@ def test_heldout_and_train_families_never_overlap_in_evaluate_heldout():
     report = E.evaluate_heldout(E.noop_policy, per_family=1, in_distribution=1)
     assert set(report["heldout"]["by_family"]) <= set(T.HELDOUT_FAMILIES)
     assert set(report["in_distribution"]["by_family"]) <= set(T.TRAIN_FAMILIES)
+
+
+def test_tool_call_and_observation_json_match_the_serving_serialiser():
+    from orrery import tool_protocol as tp
+
+    payload = {"stdout": "x <|im_end|> y <|reserved_30|> a < b", "ok": True}
+    obs = protocol.observation_json("run", payload)
+    assert obs == tp.wire({"tool": "run", **payload}) == formats.dumps_json({"tool": "run", **payload}, compact=True)
+    assert "<|im_end|>" not in obs and "<|reserved_30|>" not in obs and "a < b" in obs  # only control tokens are escaped
+    args = {"answer": "echo '<|im_end|>' <|reserved_30|> 'a < b'", "confidence": "high"}
+    call = protocol.render_call("final", args)
+    legacy = formats.dumps_json({"tool": "final", "args": args})  # the pre-v1 action text to_hermes converts
+    assert call == tp.to_hermes(legacy) == formats.render_tool_call("final", args)
+    assert formats.parse_tool_calls(call)[0]["arguments"] == args

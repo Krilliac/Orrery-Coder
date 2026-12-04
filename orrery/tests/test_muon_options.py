@@ -386,6 +386,19 @@ def test_head_multiplier_with_tied_embeddings_warns_instead_of_being_silently_ig
         HybridMuonAdamW.from_model(_model(tie_word_embeddings=False), adam_lr=1e-3, muon_lr=4e-3, lm_head_lr_mult=2.0)
 
 
+def test_embed_multiplier_moves_only_the_input_table_not_value_embeds():
+    model = _model(tie_word_embeddings=False, value_embeds=1)
+    ve = [n for n, _ in model.named_parameters() if "value_embeds" in n]
+    assert ve, "the test model must own value_embeds tables"
+    opt = HybridMuonAdamW.from_model(model, adam_lr=1e-3, muon_lr=4e-3, embed_lr_mult=0.5)
+    by_name = {names: lr for names, lr, _ in _group_summary(opt, model)}
+    assert by_name[("model.embed_tokens.weight",)] == pytest.approx(5e-4)
+    scaled = {n for names, lr in by_name.items() if lr == pytest.approx(5e-4) for n in names}
+    assert scaled == {"model.embed_tokens.weight"}  # value_embeds stay on the base Adam LR
+    base_lr = {n: lr for names, lr, _ in _group_summary(opt, model) for n in names}
+    assert all(base_lr[n] == pytest.approx(1e-3) for n in ve)
+
+
 # --------------------------------------------------------------------------------------------------------------
 # z-loss
 # --------------------------------------------------------------------------------------------------------------

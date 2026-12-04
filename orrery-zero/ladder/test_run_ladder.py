@@ -58,7 +58,7 @@ def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def make_data_dir(root: Path) -> Path:
+def make_data_dir(root: Path, tokenizer_dir: Path | None = None) -> Path:
     from orrery.data_pipeline import compute_tokenizer_sha256
 
     d = root / "shards"
@@ -69,7 +69,7 @@ def make_data_dir(root: Path) -> Path:
         "format_version": 2,
         "dtype": "uint16",
         "dataset": "synthetic",
-        "tokenizer_json_sha256": compute_tokenizer_sha256(TOKENIZER_DIR),
+        "tokenizer_json_sha256": compute_tokenizer_sha256(tokenizer_dir or TOKENIZER_DIR),
         "vocab_size": 32768,
         "bos_token_id": 1,
         "eos_token_id": 2,
@@ -124,7 +124,7 @@ def tiny_rungs_doc(extra_run: dict | None = None) -> dict:
     }
 
 
-def cli(tmp_path: Path, rungs_doc: dict, data_dir: Path, out_dir: Path, *extra: str) -> int:
+def cli(tmp_path: Path, rungs_doc: dict, data_dir: Path, out_dir: Path, *extra: str, tokenizer_dir: Path | None = None) -> int:
     rungs = tmp_path / "rungs.json"
     rungs.write_text(json.dumps(rungs_doc), encoding="utf-8")
     return L.main(
@@ -132,7 +132,7 @@ def cli(tmp_path: Path, rungs_doc: dict, data_dir: Path, out_dir: Path, *extra: 
             "--rungs", str(rungs),
             "--out-dir", str(out_dir),
             "--data-dir", str(data_dir),
-            "--tokenizer-dir", str(TOKENIZER_DIR),
+            "--tokenizer-dir", str(tokenizer_dir or TOKENIZER_DIR),
             "--device", "cpu",
             *extra,
         ]
@@ -144,6 +144,15 @@ def data_dir(tmp_path_factory) -> Path:
     if not (TOKENIZER_DIR / "tokenizer.json").is_file():
         pytest.skip("tok32k_code_v2 not available")
     return make_data_dir(tmp_path_factory.mktemp("ladder_data"))
+
+
+@pytest.fixture(scope="module")
+def ml_data_dir(tmp_path_factory) -> Path:
+    """Synthetic shards pinned to the multi-language tokenizer (the only pairing a per-language held-out run accepts)."""
+    ml = L.WORK_ROOT / "orrery-zero" / "tokenizer" / "tok32k_ml_v2"
+    if not (ml / "tokenizer.json").is_file():
+        pytest.skip("tok32k_ml_v2 not available")
+    return make_data_dir(tmp_path_factory.mktemp("ladder_ml_data"), ml)
 
 
 @pytest.fixture(scope="module")
@@ -858,7 +867,9 @@ def test_rungs_json_expands_and_every_config_builds():
     lang_dirs = {s["rung"]: s["heldout_lang_dir"] for s, _ in runs}
     lane = [r for r in meta if r[0] in "LOMAB" and r[1].isdigit()]
     assert len(lane) == 25 and all(meta[r]["compare_to"] == "Q0L" for r in lane)
-    assert {lang_dirs[r] for r in [*lane, "Q0L"]} == {str((L.WORK_ROOT / "orrery-zero" / "pretrain_shards_ml_v2").resolve())}
+    # hashed and stored as written (relative: portable across checkouts); resolved against the data root at use
+    assert {lang_dirs[r] for r in [*lane, "Q0L"]} == {"orrery-zero/pretrain_shards_ml_v2"}
+    assert L.resolve_lang_dir("orrery-zero/pretrain_shards_ml_v2") == (L.WORK_ROOT / "orrery-zero" / "pretrain_shards_ml_v2").resolve()
     assert all(lang_dirs[r] is None for r in meta if r not in lane and r != "Q0L")  # everything older stays off
     assert meta["T0_62m_compiled"]["compare_to"] == "T0_62m_eager" and meta["T0_62m_eager"]["compare_to"] is None
     ctx = SimpleNamespace(tok=_FakeTok())
@@ -1080,12 +1091,13 @@ def test_lang_eval_long_documents_cover_every_token_once_and_macro_is_the_mean(t
     assert all(math.isfinite(v["bpb"]) and v["bpb"] > 0 for v in res["langs"].values())
 
 
-@needs_tok
-def test_lang_eval_end_to_end_and_receipt_identity(tmp_path, data_dir):
+@needs_ml_tok
+def test_lang_eval_end_to_end_and_receipt_identity(tmp_path, ml_data_dir):
+    data_dir = ml_data_dir
     d = write_lang_dir(tmp_path, {"go": _lang_rows("go", 16), "python": _lang_rows("python", 16)})
     extra = {"heldout_lang_dir": str(d), "heldout_lang_tokens": 300}
     out = tmp_path / "runs"
-    assert cli(tmp_path, tiny_rungs_doc(extra), data_dir, out) == 0
+    assert cli(tmp_path, tiny_rungs_doc(extra), data_dir, out, tokenizer_dir=ML_TOKENIZER_DIR) == 0
     rec = json.loads(L.receipt_path(out, "A", 1).read_text(encoding="utf-8"))
     hl = rec["final"]["heldout_lang"]
     assert rec["status"] == "MEASURED" and set(hl["langs"]) == {"go", "python"} and hl["window"] == SEQ
@@ -1093,12 +1105,13 @@ def test_lang_eval_end_to_end_and_receipt_identity(tmp_path, data_dir):
     assert all(v["tokens_scored"] >= 300 and v["budget_reached"] for v in hl["langs"].values())
     assert all("heldout_lang" not in p for p in rec["curve"][:-1]) and "heldout_lang" in rec["curve"][-1]
     assert rec["spec"]["heldout_lang_dir"] == str(d) and rec["spec"]["heldout_lang_tokens"] == 300
+    assert rec["heldout_lang_dir_resolved"] == str(d.resolve())
     # re-invoking with the same option skips; dropping the option is a different run (stale), not a silent reuse
-    assert cli(tmp_path, tiny_rungs_doc(extra), data_dir, out) == 0
-    assert cli(tmp_path, tiny_rungs_doc(), data_dir, out) == 2
+    assert cli(tmp_path, tiny_rungs_doc(extra), data_dir, out, tokenizer_dir=ML_TOKENIZER_DIR) == 0
+    assert cli(tmp_path, tiny_rungs_doc(), data_dir, out, tokenizer_dir=ML_TOKENIZER_DIR) == 2
     # the same effect from the command line: the option folds into the spec of the quality rung
     out2 = tmp_path / "runs_cli"
-    assert cli(tmp_path, tiny_rungs_doc(), data_dir, out2, "--heldout-lang-dir", str(d), "--heldout-lang-tokens", "300") == 0
+    assert cli(tmp_path, tiny_rungs_doc(), data_dir, out2, "--heldout-lang-dir", str(d), "--heldout-lang-tokens", "300", tokenizer_dir=ML_TOKENIZER_DIR) == 0
     rec2 = json.loads(L.receipt_path(out2, "A", 1).read_text(encoding="utf-8"))
     assert rec2["spec"]["heldout_lang_dir"] == str(d.resolve()) and rec2["final"]["heldout_lang"]["langs"].keys() == hl["langs"].keys()
     assert rec2["final"]["heldout_lang_macro_bpb"] == pytest.approx(rec["final"]["heldout_lang_macro_bpb"])  # same seed, same docs
@@ -1434,7 +1447,7 @@ def test_export_cost_rungs_are_exactly_the_ones_the_exporters_refuse(tmp_path):
         check_exportable_config({"num_recursions": 1, "use_pkm_memory": True})
 
 
-@needs_tok
+@needs_ml_tok
 @pytest.mark.parametrize(
     "extra,aux",
     [
@@ -1442,11 +1455,12 @@ def test_export_cost_rungs_are_exactly_the_ones_the_exporters_refuse(tmp_path):
         ({"use_pkm_memory": True, "pkm_subkeys": 16, "pkm_top_k": 4, "pkm_dim": 32, "pkm_device": "cuda"}, False),
     ],
 )
-def test_moe_and_pkm_rungs_train_evaluate_and_score_languages_end_to_end(tmp_path, data_dir, extra, aux):
+def test_moe_and_pkm_rungs_train_evaluate_and_score_languages_end_to_end(tmp_path, ml_data_dir, extra, aux):
+    data_dir = ml_data_dir
     d = write_lang_dir(tmp_path, {"go": _lang_rows("go", 10), "rust": _lang_rows("rust", 10)})
     run = {"config_overrides": {**TINY_OVERRIDES, **extra}, "heldout_lang_dir": str(d), "heldout_lang_tokens": 200}
     out = tmp_path / "runs"
-    assert cli(tmp_path, tiny_rungs_doc(run), data_dir, out) == 0
+    assert cli(tmp_path, tiny_rungs_doc(run), data_dir, out, tokenizer_dir=ML_TOKENIZER_DIR) == 0
     rec = json.loads(L.receipt_path(out, "A", 1).read_text(encoding="utf-8"))
     assert rec["status"] == "MEASURED" and rec["model"]["moe_aux_in_loss"] is aux
     assert rec["model"]["params_active_per_token"] < rec["model"]["params_total"]
@@ -1665,6 +1679,7 @@ def test_mtp_lane_fragment_merges_into_rungs_json_and_every_rung_builds():
     assert set(meta) == {"M1_mtp1_w0.3", "M2_mtp2_w0.3", "M3_mtp1_w0.1"}
     assert all(m["compare_to"] == "Q0L" and not m["export_cost"] for m in meta.values())
     assert sorted(s["seed"] for s, _ in runs if s["rung"] == "M1_mtp1_w0.3") == [1337, 2027]
+    assert sorted(s["seed"] for s, _ in runs if s["rung"] == "M3_mtp1_w0.1") == [1337, 2027]
     ctx = SimpleNamespace(tok=_FakeTok())
     expect = {"M1_mtp1_w0.3": (1, 0.3), "M2_mtp2_w0.3": (2, 0.3), "M3_mtp1_w0.1": (1, 0.1)}
     for spec, _ in runs:
@@ -1741,3 +1756,73 @@ def test_val_bpb_and_heldout_ignore_the_mtp_heads(data_dir):
     finally:
         model.forward = orig_forward  # type: ignore[method-assign]
     assert seen and all("labels" not in k for k in seen)
+
+
+# --------------------------------------------------------------------------------------------------------------
+# per-language held-out preflight, relative-path hashing, value_embeds parameter counting
+# --------------------------------------------------------------------------------------------------------------
+def _lang_run_doc(lang_dir: str) -> dict:
+    return tiny_rungs_doc({"heldout_lang_dir": lang_dir, "heldout_lang_tokens": 300})
+
+
+@needs_ml_tok
+def test_missing_lang_heldout_dir_fails_before_any_training_and_list_reports_it(tmp_path, ml_data_dir, capsys):
+    out = tmp_path / "runs"
+    missing = "no_such_dir_for_preflight"
+    assert cli(tmp_path, _lang_run_doc(missing), ml_data_dir, out, tokenizer_dir=ML_TOKENIZER_DIR) == 2
+    err = capsys.readouterr().err
+    assert "preflight failed" in err and "['A']" in err and "no_such_dir_for_preflight" in err
+    assert not out.exists() or list(out.iterdir()) == []  # no receipt, no step ever ran
+    # an existing directory without any <lang>.jsonl is the same failure
+    empty = tmp_path / "empty_lang_dir"
+    empty.mkdir()
+    assert cli(tmp_path, _lang_run_doc(str(empty)), ml_data_dir, out, tokenizer_dir=ML_TOKENIZER_DIR) == 2
+    assert not out.exists() or list(out.iterdir()) == []
+    capsys.readouterr()
+    assert cli(tmp_path, _lang_run_doc(missing), ml_data_dir, out, "--list", tokenizer_dir=ML_TOKENIZER_DIR) == 0
+    assert "PREFLIGHT FAIL" in capsys.readouterr().out
+
+
+@needs_tok
+def test_lang_heldout_refuses_a_tokenizer_without_a_single_file_sep_token(tmp_path, data_dir, capsys):
+    d = write_lang_dir(tmp_path, {"go": _lang_rows("go", 4)})
+    out = tmp_path / "runs"
+    assert cli(tmp_path, _lang_run_doc(str(d)), data_dir, out) == 2  # code-only tok32k_code_v2: no <|file_sep|> token
+    err = capsys.readouterr().err
+    assert "<|file_sep|>" in err and "single" in err
+    assert not out.exists() or list(out.iterdir()) == []
+    assert L.lang_heldout_problems(L.expand_runs(tiny_rungs_doc()), TOKENIZER_DIR) == []  # option off: nothing to check
+
+
+@needs_ml_tok
+def test_lang_heldout_preflight_accepts_the_multilanguage_tokenizer(tmp_path):
+    d = write_lang_dir(tmp_path, {"go": _lang_rows("go", 4)})
+    runs = L.expand_runs(_lang_run_doc(str(d)))
+    assert L.lang_heldout_problems(runs, ML_TOKENIZER_DIR) == []
+
+
+def test_spec_hash_uses_the_relative_lang_dir_as_written():
+    fp = {"manifest_sha256": "a", "tokenizer_json_sha256": "b"}
+    spec = L.expand_runs(_lang_run_doc("some/rel/dir"))[0][0]
+    assert spec["heldout_lang_dir"] == "some/rel/dir"
+    assert L.spec_hash(spec, fp, "cpu") != L.spec_hash(L.expand_runs(tiny_rungs_doc())[0][0], fp, "cpu")
+    # the machine-resolved location does not enter the hash: a different data root gives the same identity
+    resolved = L.resolve_lang_dir("some/rel/dir")
+    assert resolved.is_absolute() and resolved.name == "dir"
+    assert L.spec_hash(spec, fp, "cpu") == L.spec_hash({**spec, "heldout_lang_dir": "some/rel/dir"}, fp, "cpu")
+
+
+def test_count_params_counts_value_embeds_as_embedding_parameters():
+    import torch.nn as nn
+
+    class M(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = nn.Module()
+            self.model.embed_tokens = nn.Embedding(10, 4)
+            self.model.value_embeds = nn.ModuleList([nn.Embedding(10, 2), nn.Embedding(10, 2)])
+            self.model.layer = nn.Linear(4, 4, bias=False)
+            self.lm_head = nn.Linear(4, 10, bias=False)
+
+    c = L.count_params(M())
+    assert c["embedding"] == 40 + 20 + 20 + 40 and c["non_embedding"] == 16 and c["total"] == 136

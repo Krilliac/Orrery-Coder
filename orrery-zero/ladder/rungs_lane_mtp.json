@@ -26,7 +26,7 @@
       "id": "M3_mtp1_w0.1",
       "group": "M",
       "kind": "quality",
-      "seeds": [1337],
+      "seeds": [1337, 2027],
       "description": "One MTP head with a light 0.1 loss weight (weight ablation of M1).",
       "run": {"config_overrides": {"mtp_steps": 1, "mtp_loss_weight": 0.1}},
       "hypothesis": "At 62M parameters a 0.3 weight may compete with the main head; 0.1 keeps most of the benefit with less interference, so M3 bpb <= M1 bpb if the auxiliary term is over-weighted at 0.3.",
