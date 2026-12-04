@@ -6,6 +6,12 @@ from typing import Any
 from transformers import PretrainedConfig
 
 
+# FFN activation: "swiglu" is the gated SiLU MLP (exports to Qwen3); "relu2" is the non-gated squared-ReLU MLP
+# (down(relu(up(x))**2)); it has no Qwen3 / llama.cpp counterpart, so both exporters refuse it.
+# Parameter parity with swiglu (3*d*i) needs intermediate_size_relu2 = 3*i/2 (62M preset: 1408 -> 2112).
+MLP_ACTS = ("swiglu", "relu2")
+
+
 def normalize_attn_output_gate(value) -> bool | str:
     """Canonical attention-gate mode: False (off), "headwise" or "elementwise".
 
@@ -416,6 +422,7 @@ class OrreryConfig(PretrainedConfig):
         use_key_ridge_vault: bool = False,
         key_ridge_lambda: float = 0.05,
         tie_word_embeddings: bool = True,
+        mlp_act: str = "swiglu",
         bos_token_id: int = 1,
         eos_token_id: int = 2,
         pad_token_id: int = 0,
@@ -424,6 +431,9 @@ class OrreryConfig(PretrainedConfig):
         self.vocab_size = vocab_size
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
+        if mlp_act not in MLP_ACTS:
+            raise ValueError(f"mlp_act must be one of {MLP_ACTS}, got {mlp_act!r}")
+        self.mlp_act = str(mlp_act)
         self.num_prelude_layers = num_prelude_layers
         self.num_trunk_layers = num_trunk_layers
         self.num_coda_layers = num_coda_layers
@@ -475,6 +485,8 @@ class OrreryConfig(PretrainedConfig):
 
         self.num_experts = num_experts
         self.num_experts_per_tok = min(num_experts_per_tok, max(1, num_experts))
+        if self.mlp_act != "swiglu" and num_experts > 1:
+            raise ValueError(f"mlp_act={self.mlp_act!r} is dense-only (num_experts must be 1)")
         self.shared_expert_intermediate_size = (
             shared_expert_intermediate_size
             if shared_expert_intermediate_size is not None

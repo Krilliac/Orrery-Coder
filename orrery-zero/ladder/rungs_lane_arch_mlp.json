@@ -1,0 +1,67 @@
+{
+  "schema": "orrery-ladder-rung-fragment-v1",
+  "lane": "arch_mlp",
+  "rungs": [
+    {
+      "id": "B1_relu2",
+      "group": "B",
+      "run": {
+        "config_overrides": {
+          "mlp_act": "relu2",
+          "intermediate_size": 2112
+        }
+      },
+      "hypothesis": "Squared-ReLU MLP at equal params lowers held-out bpb vs SwiGLU; costs a Qwen3 export (exporters refuse it).",
+      "description": "Non-gated squared-ReLU MLP, intermediate_size 2112 (= 1.5 x 1408: 2*d*i' == 3*d*i params).",
+      "export_cost": true
+    },
+    {
+      "id": "B2_untied",
+      "group": "B",
+      "run": {
+        "config_overrides": {
+          "tie_word_embeddings": false
+        }
+      },
+      "hypothesis": "A separate output matrix helps a 62M model enough to pay for +27% params; exports to Qwen3 with tie_word_embeddings=false.",
+      "description": "Untied input embedding / LM head (tie_word_embeddings false); +16.8M head params at vocab 32768.",
+      "export_cost": false
+    },
+    {
+      "id": "B3_rope_theta_100k",
+      "group": "B",
+      "run": {
+        "config_overrides": {
+          "rope_theta": 100000.0
+        }
+      },
+      "hypothesis": "Larger RoPE base gives equal or better bpb at 2048 context and keeps long-context headroom; export-free.",
+      "description": "rope_theta 100000 (baseline 10000).",
+      "export_cost": false
+    },
+    {
+      "id": "B4_rope_theta_1m",
+      "group": "B",
+      "run": {
+        "config_overrides": {
+          "rope_theta": 1000000.0
+        }
+      },
+      "hypothesis": "Qwen3-style 1M base: probably neutral or slightly worse at 2048 context; tests the cost of a long-context base.",
+      "description": "rope_theta 1000000 (baseline 10000).",
+      "export_cost": false
+    },
+    {
+      "id": "B5_softcap_30",
+      "group": "B",
+      "run": {
+        "config_overrides": {
+          "logit_softcap": 30.0
+        }
+      },
+      "hypothesis": "Softcap stabilises logits and may lower bpb; Qwen3 / llama.cpp do not apply it, so both exporters refuse it.",
+      "description": "Final logit softcap 30 (baseline 0).",
+      "export_cost": true
+    }
+  ]
+}
