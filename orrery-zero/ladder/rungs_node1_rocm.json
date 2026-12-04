@@ -86,31 +86,31 @@
       }
     },
     {
-      "id": "Q1_m4e-3_wd0.05",
+      "id": "Q1_m5e-4_wd0.05",
       "group": "Q1",
       "kind": "quality",
-      "description": "LR grid: muon_lr 4e-3, weight_decay 0.05.",
+      "description": "LR grid: muon_lr 5e-4, weight_decay 0.05. Replaced the 4e-3 points on 2026-12-04 after 1e-3 beat 2e-3 on both weight decays and 4e-3 trained visibly worse: this finds the low side of the optimum.",
       "seeds": [
         1337,
         2027
       ],
       "run": {
-        "muon_lr": 0.004,
+        "muon_lr": 0.0005,
         "weight_decay": 0.05
       }
     },
     {
-      "id": "Q1_m4e-3_wd0.1",
+      "id": "Q1_m7e-4_wd0.05",
       "group": "Q1",
       "kind": "quality",
-      "description": "LR grid: muon_lr 4e-3, weight_decay 0.1.",
+      "description": "LR grid: muon_lr 7e-4, weight_decay 0.05. Replaced the 4e-3 points on 2026-12-04 after 1e-3 beat 2e-3 on both weight decays and 4e-3 trained visibly worse: this finds the low side of the optimum.",
       "seeds": [
         1337,
         2027
       ],
       "run": {
-        "muon_lr": 0.004,
-        "weight_decay": 0.1
+        "muon_lr": 0.0007,
+        "weight_decay": 0.05
       }
     },
     {
