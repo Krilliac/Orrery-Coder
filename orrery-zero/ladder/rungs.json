@@ -9,7 +9,8 @@
     "Q11 costs about 2x the FLOPs per token (the trunk is run twice). Same-token comparison here; for the equal-wall-clock comparison from the plan, re-run Q0 with a doubled token budget (unique train data is 57.77M tokens, so that is ~1.7 epochs).",
     "attn_backend 'cudnn' is the plan's baseline (cuDNN SDPA). It is UNVERIFIED on this GPU until T0/T2 have run; the receipt records the requested backend only.",
     "Lane integration scheme (per-language eval): Q0L = Q0 plus run.heldout_lang_dir. EVERY rung added by the lane merge (groups L, O, M, A, B; all quality, all eval=full) sets the same run.heldout_lang_dir and has compare_to Q0L, so a candidate and its baseline are always scored identically (same <lang> held-out sets, same ~200k tokens per language, trained window). Judge them with --metric lang_macro (or heldout); decisions need >= 2 seeds shared with Q0L, whose seeds are 1337/2027/3407.",
-    "heldout_lang_dir 'orrery-zero/pretrain_shards_ml_v2' is relative to the data root (WORK_ROOT, or ORRERY_WORK_ROOT) like the default data dir; the receipt records the resolved absolute path. The directory holds heldout_<lang>.jsonl, byte-identical to corpus_ml/split/heldout/<lang>.jsonl. The lane rungs and Q0L are meant for --data-dir pretrain_shards_ml_v2 --tokenizer-dir tok32k_ml_v2; Q0 and the Q1..Q11 / T0 rungs are unchanged, still compare to Q0 and run on the code-only shards, so numbers are NOT comparable across the two groups (different data fingerprint)."
+    "heldout_lang_dir 'orrery-zero/pretrain_shards_ml_v2' is relative to the data root (WORK_ROOT, or ORRERY_WORK_ROOT) like the default data dir; the receipt records the resolved absolute path. The directory holds heldout_<lang>.jsonl, byte-identical to corpus_ml/split/heldout/<lang>.jsonl. The lane rungs and Q0L are meant for --data-dir pretrain_shards_ml_v2 --tokenizer-dir tok32k_ml_v2; Q0 and the Q1..Q11 / T0 rungs are unchanged, still compare to Q0 and run on the code-only shards, so numbers are NOT comparable across the two groups (different data fingerprint).",
+    "Combination group C (2026-12-04): run at muon_lr 1e-3, the best cell of the Node1 Q1 grid. C1..C3 compare to C0_lr1e-3 (the tuned baseline), C0 compares to Q0L. Same data and per-language scoring as the lane rungs; judge with --metric lang_macro."
   ],
   "defaults": {
     "seeds": [1337, 2027],
@@ -432,6 +433,47 @@
       "description": "Final logit softcap 30 (baseline 0).",
       "export_cost": true,
       "compare_to": "Q0L"
+    },
+    {
+      "id": "C0_lr1e-3",
+      "group": "C",
+      "kind": "quality",
+      "export_cost": false,
+      "seeds": [1337, 2027, 3407],
+      "description": "Tuned baseline for the combination rungs: Q0L at muon_lr 1e-3 (best of the Node1 Q1 grid: 1e-3 > 7e-4 > 2e-3 > 5e-4; weight decay 0.05 vs 0.1 within noise).",
+      "hypothesis": "Halving Muon's LR lowers lang_macro bpb vs Q0L on the CUDA ladder as it lowered heldout bpb by ~0.028 on Node1.",
+      "run": {"muon_lr": 0.001, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
+      "compare_to": "Q0L"
+    },
+    {
+      "id": "C1_combo_vr",
+      "group": "C",
+      "kind": "quality",
+      "export_cost": true,
+      "description": "C0 + Q7 value residual + O1 NorMuon + L5 doc shuffle / intra-document mask.",
+      "hypothesis": "The small, same-sign gains of NorMuon and the intra-document mask add to the value-residual KEEP at the tuned LR.",
+      "run": {"muon_lr": 0.001, "config_overrides": {"attn_value_residual": true, "intra_doc_mask": true}, "optim_opts": {"normuon": true, "normuon_beta2": 0.95}, "loader_opts": {"doc_shuffle": true}, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
+      "compare_to": "C0_lr1e-3"
+    },
+    {
+      "id": "C2_combo_export",
+      "group": "C",
+      "kind": "quality",
+      "export_cost": false,
+      "description": "C1 without value residual (everything here exports to GGUF today).",
+      "hypothesis": "NorMuon + intra-document mask together clear the spread at the tuned LR.",
+      "run": {"muon_lr": 0.001, "config_overrides": {"intra_doc_mask": true}, "optim_opts": {"normuon": true, "normuon_beta2": 0.95}, "loader_opts": {"doc_shuffle": true}, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
+      "compare_to": "C0_lr1e-3"
+    },
+    {
+      "id": "C3_polar_lr1e-3",
+      "group": "C",
+      "kind": "quality",
+      "export_cost": false,
+      "description": "O2 Polar Express retested at the tuned LR.",
+      "hypothesis": "O2's drop at muon_lr 2e-3 was an LR interaction (a more exact polar factor is a larger effective step); at 1e-3 it ties or helps.",
+      "run": {"muon_lr": 0.001, "optim_opts": {"ns_coeffs": "polar_express"}, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
+      "compare_to": "C0_lr1e-3"
     }
   ]
 }

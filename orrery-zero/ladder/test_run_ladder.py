@@ -870,7 +870,14 @@ def test_rungs_json_expands_and_every_config_builds():
     # hashed and stored as written (relative: portable across checkouts); resolved against the data root at use
     assert {lang_dirs[r] for r in [*lane, "Q0L"]} == {"orrery-zero/pretrain_shards_ml_v2"}
     assert L.resolve_lang_dir("orrery-zero/pretrain_shards_ml_v2") == (L.WORK_ROOT / "orrery-zero" / "pretrain_shards_ml_v2").resolve()
-    assert all(lang_dirs[r] is None for r in meta if r not in lane and r != "Q0L")  # everything older stays off
+    # combination group C: tuned-LR baseline C0 vs Q0L, the rest vs C0; same per-language scoring as the lane
+    combo = [r for r in meta if r[0] == "C" and r[1].isdigit()]
+    assert meta["C0_lr1e-3"]["compare_to"] == "Q0L"
+    assert sorted(s["seed"] for s, _ in runs if s["rung"] == "C0_lr1e-3") == [1337, 2027, 3407]
+    assert all(meta[r]["compare_to"] == "C0_lr1e-3" for r in combo if r != "C0_lr1e-3") and len(combo) >= 2
+    assert {lang_dirs[r] for r in combo} == {"orrery-zero/pretrain_shards_ml_v2"}
+    assert all(s["muon_lr"] == 0.001 for s, _ in runs if s["rung"] in combo)
+    assert all(lang_dirs[r] is None for r in meta if r not in lane and r not in combo and r != "Q0L")  # older stays off
     assert meta["T0_62m_compiled"]["compare_to"] == "T0_62m_eager" and meta["T0_62m_eager"]["compare_to"] is None
     ctx = SimpleNamespace(tok=_FakeTok())
     seen: set[str] = set()
