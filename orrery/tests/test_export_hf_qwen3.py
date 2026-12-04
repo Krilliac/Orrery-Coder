@@ -67,6 +67,14 @@ def _save_model(dst: Path, tok_dir: Path, **overrides) -> OrreryForCausalLM:
     return model
 
 
+def _save_v1_template(model_dir: Path) -> None:
+    """Record the v1 chat template with the checkpoint, as post-training does (a bare fixture has none)."""
+    path = model_dir / "tokenizer_config.json"
+    cfg = json.loads(path.read_text(encoding="utf-8"))
+    cfg["chat_template"] = formats.CHAT_TEMPLATE_JINJA
+    path.write_text(json.dumps(cfg), encoding="utf-8")
+
+
 def _logits(model, ids: torch.Tensor) -> torch.Tensor:
     with torch.no_grad():
         out = model(input_ids=ids, use_cache=False, return_logits=True) if isinstance(model, OrreryForCausalLM) \
@@ -88,6 +96,7 @@ CASES = {
 @pytest.mark.parametrize("case", sorted(CASES))
 def test_hf_qwen3_logits_match_orrery(tmp_path, tok_dir, case):
     model = _save_model(tmp_path / "orrery", tok_dir, **CASES[case])
+    _save_v1_template(tmp_path / "orrery")
     info = export_orrery_to_hf_qwen3(tmp_path / "orrery", tmp_path / "hf", role="chat", dtype="float32")
     assert info["model_type"] == "qwen3" and info["architecture"] == "Qwen3ForCausalLM"
 
@@ -125,6 +134,7 @@ def test_loop_cond_is_folded_exactly(tmp_path, tok_dir):
 
 def test_hf_folder_tokenizer_generation_config_and_template(tmp_path, tok_dir):
     _save_model(tmp_path / "orrery", tok_dir)
+    _save_v1_template(tmp_path / "orrery")
     export_orrery_to_hf_qwen3(tmp_path / "orrery", tmp_path / "hf", role="chat", dtype="float32")
     out = tmp_path / "hf"
     assert json.loads((out / "generation_config.json").read_text(encoding="utf-8")) == {

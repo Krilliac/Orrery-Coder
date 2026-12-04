@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 
+from orrery import formats
 from orrery.coder_references import ReferenceLibrary
 from orrery.tool_calibration import confidence_report, load_calibrator, model_identity, score_results
 from orrery.tool_protocol import ACTIONS, CONFIDENCE, TOOL_SYSTEM, observation_content, parse_action, wire
@@ -59,7 +60,7 @@ def run_episode(actor, request, tools, library, max_actions=12, *, recover_liter
                 # A formatting failure is visible to the model but never dispatched.
                 safe=raw[:512].replace("<","[")
                 messages.extend([{"role":"assistant","content":safe or "(empty)"},
-                                 {"role":"user","content":"The preceding answer was not a valid tool action. Return one JSON object with tool and args."}])
+                                 {"role":"user","content":formats.tool_call_correction_message()}])
                 if sum("error" in item for item in events)>=3:
                     stop="invalid_actions"
                     break

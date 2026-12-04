@@ -287,7 +287,12 @@ def read_examples(path: Path, tokenizer, max_length: int, limit: int, truncate_r
                 )
             except ValueError as exc:
                 raise ValueError(f"{path}:{line_no}: {exc}") from exc
-            if _assistant_text_forbidden(tokenizer, tool_mode, row["response"]):
+            # Validate the text the model will actually be trained on: after the pre-v1 -> Hermes conversion, with
+            # this example's own target format (a file may mix chat and tool rows).
+            response = row["response"]
+            if row_tool_mode and not is_legacy_tokenizer(tokenizer):
+                response = tool_protocol.to_hermes(response)
+            if _assistant_text_forbidden(tokenizer, row_tool_mode, response):
                 raise ValueError(f"{path}:{line_no} contains a reserved chat marker")
             key = _conversation_key(messages)
             if key in seen:

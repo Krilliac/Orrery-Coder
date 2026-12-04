@@ -49,8 +49,14 @@ def _layer_prefixes(cfg: dict[str, Any]) -> list[str]:
     return out
 
 
-def build_qwen3_config(cfg: dict[str, Any], role: str, dtype_name: str) -> dict[str, Any]:
-    """``config.json`` content for the exported model (every Qwen3 field mapped explicitly)."""
+def build_qwen3_config(
+    cfg: dict[str, Any], role: str, dtype_name: str, eos_token_id: int | None = None
+) -> dict[str, Any]:
+    """``config.json`` content for the exported model (every Qwen3 field mapped explicitly).
+
+    ``eos_token_id`` overrides the role default (``<|im_end|>`` for chat, ``<eos>`` for base); the exporter passes
+    the id of the tokenizer's eos token so config.json agrees with the template that will be written.
+    """
     hidden = int(cfg["hidden_size"])
     heads = int(cfg["num_attention_heads"])
     kv_heads = int(cfg["num_key_value_heads"])
@@ -84,7 +90,7 @@ def build_qwen3_config(cfg: dict[str, Any], role: str, dtype_name: str) -> dict[
         "max_window_layers": layers,
         "layer_types": ["full_attention"] * layers,
         "bos_token_id": formats.BOS_ID,
-        "eos_token_id": formats.IM_END_ID if role == "chat" else formats.EOS_ID,
+        "eos_token_id": eos_token_id if eos_token_id is not None else (formats.IM_END_ID if role == "chat" else formats.EOS_ID),
         "pad_token_id": formats.PAD_ID,
         "dtype": dtype_name,
     }
@@ -170,8 +176,39 @@ def _check_shapes(tensors: dict[str, torch.Tensor], qcfg: dict[str, Any]) -> Non
             raise ValueError(f"Tensor {name!r} has shape {tuple(tensor.shape)}, Qwen3 expects {expect[suffix]}")
 
 
-def _write_tokenizer(ckpt_dir: Path, out_dir: Path, role: str) -> None:
-    """tokenizer.json + tokenizer_config.json: Orrery chat template, Qwen3-style visibility of tool/think markers."""
+def _saved_template(ckpt_dir: Path) -> str | None:
+    cfg_path = ckpt_dir / "tokenizer_config.json"
+    src_cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
+    return read_chat_template(ckpt_dir, src_cfg)
+
+
+def _eos_text(role: str, template: str | None) -> str:
+    # A template that renders {{ eos_token }} (the pre-v1 chat template) needs eos_token to stay <eos>.
+    return formats.IM_END if role == "chat" and "eos_token" not in str(template) else formats.EOS
+
+
+def _resolve_role(ckpt_dir: Path, role: str) -> str:
+    """``auto`` -> ``chat`` only when a chat template was saved with the checkpoint (as ``export_gguf --role auto``)."""
+    if role not in ("auto", "chat", "base"):
+        raise ValueError(f"role must be 'auto', 'chat' or 'base', got {role!r}")
+    if role == "base":
+        return role
+    has_template = _saved_template(ckpt_dir) is not None
+    if role == "auto":
+        return "chat" if has_template else "base"
+    if not has_template:
+        raise ValueError(
+            f"role='chat' needs a chat template saved with the checkpoint ({ckpt_dir}); "
+            "post-train it first or export with role='base' (or 'auto')."
+        )
+    return role
+
+
+def _write_tokenizer(ckpt_dir: Path, out_dir: Path, role: str) -> str:
+    """tokenizer.json + tokenizer_config.json: Orrery chat template, Qwen3-style visibility of tool/think markers.
+
+    Returns the tokenizer's eos token text (``<eos>`` for base and for pre-v1 templates that render ``eos_token``).
+    """
     tok_json = ckpt_dir / "tokenizer.json"
     if not tok_json.is_file():
         raise FileNotFoundError(f"Missing tokenizer.json in {ckpt_dir}")
@@ -191,7 +228,7 @@ def _write_tokenizer(ckpt_dir: Path, out_dir: Path, role: str) -> None:
         raise ValueError(f"role='chat' needs the {formats.IM_END} token in the tokenizer vocabulary.")
     # A template that renders {{ eos_token }} (the pre-v1 chat template) needs eos_token to stay <eos>; stopping on
     # <|im_end|> is carried by generation_config eos_token_id [5, 2].
-    eos_text = formats.IM_END if role == "chat" and "eos_token" not in str(template) else formats.EOS
+    eos_text = _eos_text(role, template)
     with tempfile.TemporaryDirectory(prefix="orrery_hf_tok_") as tmp:
         tmp_json = Path(tmp) / "tokenizer.json"
         tmp_json.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
@@ -218,23 +255,24 @@ def export_orrery_to_hf_qwen3(
     ckpt_dir: Path,
     out_dir: Path,
     *,
-    role: str = "chat",
+    role: str = "auto",
     dtype: str | None = None,
 ) -> dict[str, Any]:
     """Write a ``Qwen3ForCausalLM`` folder for the dense Orrery checkpoint in ``ckpt_dir``.
 
-    ``role`` is ``chat`` (``eos_token_id`` = ``<|im_end|>``, generation stops on ``[5, 2]``, no BOS added by the
-    tokenizer) or ``base`` (``<eos>``; tokenizer unchanged). ``dtype`` is ``float32``/``bfloat16``/``float16``
+    ``role`` is ``auto`` (default: ``chat`` when a chat template was saved with the checkpoint, else ``base``),
+    ``chat`` (``eos_token_id`` = ``<|im_end|>`` unless the saved template is pre-v1 and renders ``eos_token``, then
+    ``<eos>``; generation stops on ``[5, 2]``; no BOS added by the tokenizer; refused without a saved template)
+    or ``base`` (``<eos>``; tokenizer unchanged). ``dtype`` is ``float32``/``bfloat16``/``float16``
     (default: the checkpoint's own dtype). Returns a report dict.
     """
     ckpt_dir, out_dir = Path(ckpt_dir), Path(out_dir)
-    if role not in ("chat", "base"):
-        raise ValueError(f"role must be 'chat' or 'base', got {role!r}")
     if dtype is not None and dtype not in _DTYPES:
         raise ValueError(f"dtype must be one of {sorted(_DTYPES)}, got {dtype!r}")
     cfg_path = ckpt_dir / "config.json"
     if not cfg_path.is_file():
         raise FileNotFoundError(f"Missing config.json in {ckpt_dir}")
+    role = _resolve_role(ckpt_dir, role)
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     if cfg.get("model_type") != "orrery":
         raise ValueError(f"Expected model_type='orrery', got {cfg.get('model_type')!r}")
@@ -248,7 +286,8 @@ def export_orrery_to_hf_qwen3(
         tensors, folded, dtype_name = _convert_tensors(store, cfg, _DTYPES[dtype] if dtype else None)
     finally:
         store.close()
-    qcfg = build_qwen3_config(cfg, role, dtype_name)
+    eos_text = _eos_text(role, _saved_template(ckpt_dir))
+    qcfg = build_qwen3_config(cfg, role, dtype_name, eos_token_id=formats.SPECIAL_TOKEN_IDS[eos_text])
     # Folding loop_cond can create a separate lm_head; the config must then say the embeddings are not tied.
     qcfg["tie_word_embeddings"] = "lm_head.weight" not in tensors
     _check_shapes(tensors, qcfg)
@@ -282,7 +321,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--ckpt", type=Path, required=True, help="Input dense Orrery checkpoint directory")
     parser.add_argument("--out", type=Path, required=True, help="Output Qwen3ForCausalLM directory")
-    parser.add_argument("--role", choices=["chat", "base"], default="chat")
+    parser.add_argument("--role", choices=["auto", "chat", "base"], default="auto")
     parser.add_argument("--dtype", choices=sorted(_DTYPES), default=None, help="Output dtype (default: checkpoint dtype)")
     args = parser.parse_args(argv)
     info = export_orrery_to_hf_qwen3(args.ckpt, args.out, role=args.role, dtype=args.dtype)

@@ -63,15 +63,13 @@ def to_hermes(text):
         return text
     if text.strip().startswith(formats.TOOL_CALL_OPEN):
         return text  # already exactly one well-formed v1 block
-    # A pre-v1 action whose arguments merely mention a marker is converted below with '<'/'>' escaped.
-    # Keep '<' and '>' escaped inside the arguments (as wire() does) so file contents cannot become control-token text.
-    escaped=json.dumps(action["args"],ensure_ascii=False).replace("<","\\u003c").replace(">","\\u003e")
-    return formats.render_tool_call(action["tool"],escaped)
+    # Canonical arguments text (formats.dumps_json): plain JSON, '<' escaped only where it would start a control token.
+    return formats.render_tool_call(action["tool"],action["args"])
 
 
 def wire(obj):
     # File contents and shell output can literally contain tokenizer role markers.
-    return json.dumps(obj,ensure_ascii=False,separators=(",",":")).replace("<","\\u003c").replace(">","\\u003e")
+    return formats.dumps_json(obj,compact=True)
 
 
 def observation_content(result):
