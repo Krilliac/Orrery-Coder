@@ -610,6 +610,11 @@ def check_exportable_config(cfg: dict[str, Any], *, allow_softcap_drop: bool = F
     for flag in ("use_prelude_injection", "use_mor_gating", "use_value_residual"):
         if cfg.get(flag, False):
             raise ValueError(f"Cannot export checkpoint with {flag}=True to standard GGUF.")
+    if str(cfg.get("mlp_act", "swiglu")) != "swiglu":
+        raise ValueError(
+            f"Cannot export checkpoint with mlp_act={cfg.get('mlp_act')!r}: Qwen3 / llama.cpp only implement the "
+            "gated SwiGLU MLP."
+        )
     # Opt-in E4 architecture features have no llama.cpp counterpart yet: refuse rather than export wrong logits.
     for flag in ("attn_output_gate", "embed_norm", "attn_value_residual"):
         if cfg.get(flag, False):

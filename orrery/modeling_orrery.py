@@ -1481,6 +1481,19 @@ class SwiGLUFFN(nn.Module):
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
+class ReLU2FFN(nn.Module):
+    """Non-gated squared-ReLU MLP: ``down(relu(up(x)) ** 2)``. Two matrices, so ``intermediate = 1.5 * swiglu_i`` matches params."""
+
+    def __init__(self, hidden_size: int, intermediate_size: int):
+        super().__init__()
+        self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
+        self.down_proj._orrery_residual_out = True
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(F.relu(self.up_proj(x)).square())
+
+
 class FlexOlmoMoEFFN(nn.Module):
     """Modular Expert FFN supporting zero-sync Branch-Train-Mix / FlexOlmo training.
 
@@ -1496,7 +1509,8 @@ class FlexOlmoMoEFFN(nn.Module):
         self.router_aux_loss_coef = config.router_aux_loss_coef
 
         if self.num_experts == 1:
-            self.ffn = SwiGLUFFN(config.hidden_size, config.intermediate_size)
+            ffn_cls = ReLU2FFN if getattr(config, "mlp_act", "swiglu") == "relu2" else SwiGLUFFN
+            self.ffn = ffn_cls(config.hidden_size, config.intermediate_size)
         else:
             self.shared_expert = SwiGLUFFN(
                 config.hidden_size, config.shared_expert_intermediate_size
