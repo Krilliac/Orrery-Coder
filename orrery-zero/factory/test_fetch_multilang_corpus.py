@@ -434,3 +434,72 @@ def test_xet_runtime_network_error_is_transient():
                                      "Request middleware error: error sending request for url (https://x)"))
     assert not m._transient(RuntimeError("schema mismatch: no column content"))
     assert not m._transient(ValueError("bad"))
+
+
+# ------------------------------------------------------------------ Windows file locks on staging files
+# A fresh pending file can be held by an antivirus/indexer scan: the commit open failed with
+# [Errno 22], and on restart rmtree(ignore_errors=True) left _pending in place so mkdir raised.
+
+def test_restart_with_undeletable_stale_pending_dir(tmp_path, monkeypatch):
+    env = Env(tmp_path, {"a.parquet": gh_table([(good(1), "Python", "mit"), (good(2), "Python", "mit")])})
+    stale = env.out / "_pending"
+    stale.mkdir(parents=True)
+    (stale / "python.jsonl").write_text('{"text": "LEFTOVER"}\n', encoding="utf-8")
+    monkeypatch.setattr(fm.shutil, "rmtree", lambda *a, **k: None)  # the lock: nothing can be removed
+    state, done = env.run()
+    assert done == 1
+    texts = [r["text"] for r in env.rows()]
+    assert len(texts) == 2 and not any("LEFTOVER" in t for t in texts)
+
+
+def test_process_shard_refuses_leftover_files(tmp_path, monkeypatch):
+    env = Env(tmp_path, {"a.parquet": gh_table([(good(1), "Python", "mit")])})
+    pending = tmp_path / "pend"
+    pending.mkdir()
+    (pending / "python.jsonl").write_text("x\n", encoding="utf-8")
+    monkeypatch.setattr(fm.shutil, "rmtree", lambda *a, **k: None)
+    with pytest.raises(RuntimeError, match="still holds files"):
+        fm.process_shard(fm.GITHUB, env.src / "a.parquet", None, fm.State(env.out), env.quotas, {}, pending)
+
+
+def test_commit_retries_transient_open_failure(tmp_path, monkeypatch):
+    env = Env(tmp_path, {"a.parquet": gh_table([(good(1), "Python", "mit")])})
+    sleeps = []
+    monkeypatch.setattr(fm, "_SLEEP", sleeps.append)
+    real_open, fails = open, [2]
+
+    def flaky(path, mode="r", *a, **k):
+        if mode == "rb" and "_pending" in str(path) and fails[0] > 0:
+            fails[0] -= 1
+            raise OSError(22, "Invalid argument")
+        return real_open(path, mode, *a, **k)
+
+    monkeypatch.setattr(fm, "open", flaky, raising=False)
+    state, done = env.run()
+    assert done == 1 and len(env.rows()) == 1
+    assert sleeps == [1.0, 2.0]
+
+
+def test_retry_fs_limits():
+    calls = []
+
+    def missing():
+        calls.append(1)
+        raise FileNotFoundError("gone")
+
+    with pytest.raises(FileNotFoundError):
+        fm._retry_fs(missing)
+    assert len(calls) == 1  # a missing file is not transient
+
+    def locked():
+        calls.append(1)
+        raise OSError(22, "Invalid argument")
+
+    calls.clear()
+    old, fm._SLEEP = fm._SLEEP, lambda s: None
+    try:
+        with pytest.raises(OSError):
+            fm._retry_fs(locked)
+    finally:
+        fm._SLEEP = old
+    assert len(calls) == fm.FS_ATTEMPTS

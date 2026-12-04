@@ -318,7 +318,9 @@ class State:
                kept_bytes: dict[str, int], shard_stats: dict[str, Any], downloaded: int) -> None:
         sizes = self.data["committed_sizes"]
         for p in sorted(pending_dir.glob("*.jsonl")):
-            with open(p, "rb") as src, open(self.out_dir / p.name, "ab") as dst:
+            # Retry only the opens: a fresh pending file can be briefly held by an antivirus or
+            # indexer scan. A failure mid-copy is not retried; _recover truncates it on restart.
+            with _retry_fs(open, p, "rb") as src, _retry_fs(open, self.out_dir / p.name, "ab") as dst:
                 shutil.copyfileobj(src, dst, 1 << 20)
                 dst.flush()
                 os.fsync(dst.fileno())
@@ -451,6 +453,26 @@ class Planner:
 # --------------------------------------------------------------------------- download
 
 _SLEEP: Callable[[float], None] = time.sleep
+FS_ATTEMPTS = 6  # 1 try + 5 retries; backoff 1,2,4,8,16 s
+
+
+def _retry_fs(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Call a filesystem function, retrying OSErrors from transient Windows locks.
+
+    A freshly written file can be held for seconds by an antivirus or indexer scan; Windows then
+    fails the open (seen as ``[Errno 22] Invalid argument`` for a delete-pending file). A missing
+    file is not transient and is raised at once.
+    """
+    for attempt in range(FS_ATTEMPTS):
+        try:
+            return fn(*args, **kwargs)
+        except FileNotFoundError:
+            raise
+        except OSError:
+            if attempt == FS_ATTEMPTS - 1:
+                raise
+            _SLEEP(float(2 ** attempt))
+    raise AssertionError("unreachable")
 
 
 def _status_code(exc: BaseException) -> Optional[int]:
@@ -545,7 +567,10 @@ def process_shard(adapter: Adapter, parquet_path: Path, unit_lang: Optional[str]
     import pyarrow.parquet as pq
 
     shutil.rmtree(pending_dir, ignore_errors=True)
-    pending_dir.mkdir(parents=True)
+    pending_dir.mkdir(parents=True, exist_ok=True)
+    if any(pending_dir.iterdir()):
+        # commit() appends every *.jsonl here; leftovers from another shard would be committed twice.
+        raise RuntimeError(f"{pending_dir} still holds files after cleanup (locked by another process?)")
     new_digests: list[bytes] = []
     new_seen: set[bytes] = set()
     kept_bytes: dict[str, int] = {}
@@ -629,8 +654,12 @@ def run_pipeline(adapter: Adapter, planner: Planner, fetch: Callable[[tuple[str,
                  max_shards: Optional[int], on_row_group: Optional[Callable[[int], None]] = None,
                  log: Callable[[str], None] = print) -> int:
     """Process units until quotas are met, planner is empty or max_shards is hit."""
-    pending_dir = state.out_dir / "_pending"
+    # One staging dir per shard: if a scanner still holds the last shard's files, the next shard
+    # does not collide with them. Stale dirs from earlier runs are removed best-effort.
+    for stale in state.out_dir.glob("_pending*"):
+        shutil.rmtree(stale, ignore_errors=True)
     done = 0
+    n_staged = 0
     pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="prefetch")
     nxt = planner.next_unit(state, quotas, caps)
     fut = pool.submit(fetch, nxt) if nxt else None
@@ -649,15 +678,17 @@ def run_pipeline(adapter: Adapter, planner: Planner, fetch: Callable[[tuple[str,
                     log(f"[skip] {filename}: {lang_hint} quota already met")
                 else:
                     t0 = time.time()
+                    n_staged += 1
+                    pending_dir = state.out_dir / f"_pending-{os.getpid()}-{n_staged}"
                     digests, kept, stats = process_shard(adapter, Path(path), lang_hint, state, quotas,
                                                          caps, pending_dir, on_row_group)
                     state.commit(adapter.name, filename, pending_dir, digests, kept, stats, size)
                     write_stats(state, quotas)
                     log(f"[shard] {filename}: kept {sum(kept.values()) / MB:.1f} MB "
                         f"({sum(s['kept'] for s in stats.values())} files) in {time.time() - t0:.0f}s")
+                    shutil.rmtree(pending_dir, ignore_errors=True)
             finally:
                 cleanup_download(tmp_dir, filename)
-            shutil.rmtree(pending_dir, ignore_errors=True)
             done += 1
             if quotas_met(state, quotas):
                 log("[done] all quotas met")
