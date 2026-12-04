@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import math
 import time
+import warnings
 from collections import defaultdict
 from typing import Any, Iterable
 
@@ -67,6 +68,12 @@ def ns_coeff_schedule(name: str, steps: int) -> tuple[tuple[float, float, float]
     raise ValueError(f"ns_coeffs must be one of {NS_COEFF_SCHEDULES}, got {name!r}")
 
 
+def _ns_norm_inflation(coeffs: str) -> float:
+    """Factor on ``||X||`` in the initial normalisation. The Polar Express reference divides by
+    ``||X||_F * 1.01 + eps`` (its coefficient safety factor covers the same bf16 slack); "default" keeps ``||X|| + eps``."""
+    return _POLAR_EXPRESS_SAFETY if coeffs == "polar_express" else 1.0
+
+
 def _ns5_single_core(G: torch.Tensor, steps: int = 5, eps: float = 1e-7, coeffs: str = "default") -> torch.Tensor:
     assert G.ndim == 2
     schedule = ns_coeff_schedule(coeffs, steps)
@@ -75,7 +82,9 @@ def _ns5_single_core(G: torch.Tensor, steps: int = 5, eps: float = 1e-7, coeffs:
     transposed = X.size(0) > X.size(1)
     if transposed:
         X = X.T
-    X = X / (X.norm() + eps)
+    inflate = _ns_norm_inflation(coeffs)
+    norm = X.norm()
+    X = X / ((norm * inflate if inflate != 1.0 else norm) + eps)
     for a, b, c in schedule:
         A = X @ X.T
         B = b * A + c * (A @ A)
@@ -93,7 +102,9 @@ def _ns5_batched_core(G: torch.Tensor, steps: int = 5, eps: float = 1e-7, coeffs
     transposed = X.size(1) > X.size(2)
     if transposed:
         X = X.transpose(-2, -1)
-    X = X / (X.norm(dim=(-2, -1), keepdim=True) + eps)
+    inflate = _ns_norm_inflation(coeffs)
+    norm = X.norm(dim=(-2, -1), keepdim=True)
+    X = X / ((norm * inflate if inflate != 1.0 else norm) + eps)
     for a, b, c in schedule:
         A = torch.bmm(X, X.transpose(-2, -1))
         B = b * A + c * torch.bmm(A, A)
@@ -198,6 +209,23 @@ def _cautious_decay_(p: torch.Tensor, direction: torch.Tensor, lr_wd: float) -> 
     """
     mask = (p * direction.to(p.dtype)) > 0
     p.sub_(p * mask.to(p.dtype), alpha=lr_wd)
+
+
+@torch.no_grad()
+def _cautious_decay_foreach_(
+    params: list[torch.Tensor], directions: list[torch.Tensor], lr_wd: float
+) -> None:
+    """``_cautious_decay_`` over a list of same-device, same-dtype parameters in four foreach launches instead of
+    three kernels per parameter. ``directions`` must already be in the parameters' dtype. Identical to the
+    per-parameter form except for NaN products (the per-parameter form skips them, this one propagates NaN into
+    ``p``, which the NaN direction would do on the very next ``p.add_`` anyway)."""
+    if not params:
+        return
+    mask = torch._foreach_mul(params, directions)
+    torch._foreach_sign_(mask)
+    torch._foreach_clamp_min_(mask, 0.0)  # 1 where sign(p) == sign(direction), else 0
+    torch._foreach_mul_(mask, params)
+    torch._foreach_add_(params, mask, alpha=-lr_wd)
 
 
 def _timing_sync(enabled: bool) -> None:
@@ -651,6 +679,12 @@ class HybridMuonAdamW(Optimizer):
             else:
                 adam_nodecay.append(p)
 
+        if lm_head_lr_mult != 1.0 and not head_params:
+            warnings.warn(
+                f"lm_head_lr_mult={lm_head_lr_mult} has no effect: there is no separate lm_head parameter "
+                "(tied embeddings use embed_lr_mult)",
+                stacklevel=2,
+            )
         engram_mod = _find_engram_module(model)
         groups = []
         if muon_params:
@@ -891,17 +925,19 @@ class HybridMuonAdamW(Optimizer):
                 pid, part_idx, u_chunk = items[0]
                 orth_batch = newton_schulz_5_batched(
                     u_chunk.unsqueeze(0), steps=ns_steps, compiled=self.compile_ns, coeffs=coeffs
-                ).to(p_dtype)
-                if self.normuon:
+                )
+                if self.normuon:  # on the NS output's own dtype, like the unbatched path, before the cast
                     orth_batch = normuon_normalize_(orth_batch, nm_views(items), self.normuon_beta2)
+                orth_batch = orth_batch.to(p_dtype)
                 orth_parts[pid][part_idx] = orth_batch.squeeze(0)
             else:
                 stacked = torch.stack([u_c for _, _, u_c in items], dim=0)
                 orth_batch = newton_schulz_5_batched(
                     stacked, steps=ns_steps, compiled=self.compile_ns, coeffs=coeffs
-                ).to(p_dtype)
+                )
                 if self.normuon:
                     orth_batch = normuon_normalize_(orth_batch, nm_views(items), self.normuon_beta2)
+                orth_batch = orth_batch.to(p_dtype)
                 for (pid, part_idx, _), o_chunk in zip(items, orth_batch.unbind(0)):
                     orth_parts[pid][part_idx] = o_chunk
 
@@ -918,8 +954,7 @@ class HybridMuonAdamW(Optimizer):
 
         for (_, _, scale), (ps, orth_list) in apply_buckets.items():
             if wd != 0.0 and self.cautious_wd:
-                for p_c, o_c in zip(ps, orth_list):
-                    _cautious_decay_(p_c, o_c, lr * wd)
+                _cautious_decay_foreach_(ps, orth_list, lr * wd)
             if len(ps) == 1:
                 if wd != 0.0 and not self.cautious_wd:
                     ps[0].mul_(1.0 - lr * wd)
@@ -999,8 +1034,7 @@ class HybridMuonAdamW(Optimizer):
             bc2 = 1.0 - beta2 ** step_val
             if wd != 0.0:
                 if self.cautious_wd:
-                    for p_c, m_c in zip(ps, ms):
-                        _cautious_decay_(p_c, m_c, lr * wd)
+                    _cautious_decay_foreach_(ps, ms, lr * wd)
                 else:
                     torch._foreach_mul_(ps, 1.0 - lr * wd)
             denom = torch._foreach_sqrt(vs)

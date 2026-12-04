@@ -12,16 +12,21 @@ from pathlib import Path
 import pytest
 import torch
 import torch.nn.functional as F
+import types
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 
+import orrery.checkpointing as checkpointing
+import orrery.muon as muon_mod
 from orrery import train_lm
 from orrery.configuration_orrery import OrreryConfig
 from orrery.modeling_orrery import OrreryForCausalLM
+from orrery.tests.test_training_fixes import _load_state, run_env  # noqa: F401  (run_env is a fixture)
 from orrery.muon import (
     HybridMuonAdamW,
     _cautious_decay_,
+    _cautious_decay_foreach_,
     newton_schulz_5,
     newton_schulz_5_batched,
     normuon_normalize_,
@@ -136,6 +141,67 @@ def test_normuon_normalize_preserves_frobenius_norm_and_equalises_rows():
     v2 = [torch.zeros(8, 1)]
     normuon_normalize_(o[:1], v2, beta2=0.9)
     assert torch.allclose(v2[0], 0.1 * o[0].pow(2).mean(-1, keepdim=True))
+
+
+def test_polar_express_normalises_like_the_reference_and_default_does_not():
+    torch.manual_seed(12)
+    g = torch.randn(24, 40)
+
+    def manual(coeffs: str, inflate: float):
+        x = g.T if g.size(0) > g.size(1) else g
+        x = x / (x.norm() * inflate + 1e-7)
+        for a, b, c in ns_coeff_schedule(coeffs, 5):
+            A = x @ x.T
+            x = a * x + (b * A + c * (A @ A)) @ x
+        return x.T if g.size(0) > g.size(1) else x
+
+    assert torch.allclose(newton_schulz_5(g, steps=5, coeffs="polar_express"), manual("polar_express", 1.01), atol=1e-6)
+    assert torch.allclose(newton_schulz_5(g, steps=5), manual("default", 1.0), atol=1e-6)
+    stack = torch.randn(3, 24, 40)
+    ref = torch.stack([newton_schulz_5(stack[i], steps=5, coeffs="polar_express") for i in range(3)])
+    assert torch.allclose(newton_schulz_5_batched(stack, steps=5, coeffs="polar_express"), ref, atol=1e-5)
+
+
+def test_normuon_runs_on_the_fp32_ns_output_in_both_paths_with_bf16_params(monkeypatch):
+    seen: list[torch.dtype] = []
+    real = muon_mod.normuon_normalize_
+
+    def spy(orth, views, beta2, *a, **k):
+        seen.append(orth.dtype)
+        return real(orth, views, beta2, *a, **k)
+
+    monkeypatch.setattr(muon_mod, "normuon_normalize_", spy)
+    torch.manual_seed(14)
+    grads_seq = [[torch.randn(48, 64), torch.randn(96, 64)] for _ in range(2)]
+    results = {}
+    for batched in (True, False):
+        seen.clear()
+        ps = [torch.nn.Parameter((0.05 * q.detach()).to(torch.bfloat16)) for q in _muon_pair()]
+        for q in ps:
+            q._muon_split_dim0 = 3 if q.shape[0] == 96 else 1
+        _run_muon(ps, [[g.to(torch.bfloat16) for g in gs] for gs in grads_seq], batched=batched, normuon=True)
+        assert seen and set(seen) == {torch.float32}, (batched, set(seen))
+        assert all(q.dtype == torch.bfloat16 and torch.isfinite(q.float()).all() for q in ps)
+        results[batched] = ps
+    for a, b in zip(results[True], results[False]):
+        assert (a.float() - b.float()).abs().max().item() < 2e-2
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_cautious_decay_foreach_matches_the_per_parameter_form(dtype):
+    torch.manual_seed(15)
+    shapes = [(8, 8), (5, 13), (32,)]
+    base = [torch.randn(*sh).to(dtype) for sh in shapes]
+    dirs = [torch.randn(*sh).to(dtype) for sh in shapes]
+    dirs[0][0, 0] = 0.0  # a zero product is not decayed
+    loop = [b.clone() for b in base]
+    for q, d in zip(loop, dirs):
+        _cautious_decay_(q, d, 0.05)
+    fused = [b.clone() for b in base]
+    _cautious_decay_foreach_(fused, dirs, 0.05)
+    assert all(torch.equal(x, y) for x, y in zip(loop, fused))
+    assert any(not torch.equal(x, b) for x, b in zip(fused, base))  # something was decayed
+    _cautious_decay_foreach_([], [], 0.05)  # empty list is a no-op
 
 
 def _muon_pair(seed: int = 0):
@@ -308,6 +374,18 @@ def test_tied_embedding_takes_the_embed_multiplier():
     assert len(tied) == 1 and tied[0][1] == pytest.approx(2e-3)
 
 
+def test_head_multiplier_with_tied_embeddings_warns_instead_of_being_silently_ignored():
+    tied = _model(tie_word_embeddings=True)
+    with pytest.warns(UserWarning, match="lm_head_lr_mult"):
+        HybridMuonAdamW.from_model(tied, adam_lr=1e-3, muon_lr=4e-3, lm_head_lr_mult=2.0)
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        HybridMuonAdamW.from_model(tied, adam_lr=1e-3, muon_lr=4e-3, embed_lr_mult=2.0)
+        HybridMuonAdamW.from_model(_model(tie_word_embeddings=False), adam_lr=1e-3, muon_lr=4e-3, lm_head_lr_mult=2.0)
+
+
 # --------------------------------------------------------------------------------------------------------------
 # z-loss
 # --------------------------------------------------------------------------------------------------------------
@@ -408,6 +486,8 @@ def test_cli_defaults_are_the_baseline_and_flags_round_trip():
         (["--optimizer", "adamw", "--cautious-wd"], "--cautious-wd"),
         (["--optimizer", "adamw", "--ns-coeffs", "polar_express"], "--ns-coeffs"),
         (["--optimizer", "adamw", "--embed-lr-mult", "2"], "--embed-lr-mult"),
+        (["--optimizer", "adamw", "--lm-head-lr-mult", "2"], "--lm-head-lr-mult"),
+        (["--optimizer", "adamw", "--normuon-beta2", "0.9"], "--normuon-beta2"),
         (["--normuon-beta2", "1.0"], "--normuon-beta2"),
         (["--z-loss-coef", "-1"], "--z-loss-coef"),
         (["--embed-lr-mult", "0"], "--embed-lr-mult"),
@@ -417,6 +497,15 @@ def test_cli_rejects_invalid_option_combinations(argv, match):
     args = train_lm.build_arg_parser().parse_args(argv)
     with pytest.raises(ValueError, match=match):
         train_lm._validate_run_args(args)
+
+
+@pytest.mark.parametrize("flag", ["use_delta_head", "use_span_delta"])
+def test_z_loss_with_a_delta_or_span_head_is_refused_before_the_model_is_built(flag):
+    cfg = types.SimpleNamespace(**{flag: True})
+    with pytest.raises(ValueError, match="z-loss-coef"):
+        train_lm._refuse_z_loss_with_delta_head(cfg, 1e-4)
+    train_lm._refuse_z_loss_with_delta_head(cfg, 0.0)  # coefficient 0 (the default) is fine
+    train_lm._refuse_z_loss_with_delta_head(types.SimpleNamespace(), 1e-4)  # no delta head: fine
 
 
 def test_z_loss_is_allowed_with_adamw():
@@ -479,3 +568,41 @@ def test_model_trained_with_every_option_exports_to_qwen3(tmp_path, tok_dir, tie
     ref, got = _logits(model, ids), _logits(hf, ids)
     assert (ref - got).abs().max().item() < 1e-4
     assert ref.abs().max().item() > 1e-3
+
+
+# --------------------------------------------------------------------------------------------------------------
+# resume: states written before the optimizer options existed
+# --------------------------------------------------------------------------------------------------------------
+def _legacy_optim_state(run_env, base):
+    """Train two steps with the default options, then strip ``optim_opts`` from the saved run config."""
+    train_lm.main(run_env["argv"](*base))
+    payload = _load_state(run_env["out"] / "training_state.pt")
+    run_config = payload["extra"]["run_config"]
+    assert run_config["optim_opts"] == train_lm.optim_opts_from_args(train_lm.build_arg_parser().parse_args([]))
+    del run_config["optim_opts"]
+    legacy = run_env["out"] / "legacy_optim_state.pt"
+    torch.save(payload, legacy)
+    return legacy
+
+
+@pytest.mark.parametrize(
+    "flag, value, key",
+    [
+        ("--normuon", None, "normuon"),
+        ("--cautious-wd", None, "cautious_wd"),
+        ("--z-loss-coef", "1e-4", "z_loss_coef"),
+        ("--embed-lr-mult", "0.5", "embed_lr_mult"),
+    ],
+)
+def test_legacy_state_refuses_an_optimizer_option_by_name(run_env, flag, value, key):
+    base = ("--total-tokens", "320", "--steps", "2", "--save-state-every", "0", "--optimizer", "muon")
+    legacy = _legacy_optim_state(run_env, base)
+    extra = (flag,) if value is None else (flag, value)
+    with pytest.raises(checkpointing.ResumeMismatchError, match=f"optim_opts.{key}"):
+        train_lm.main(run_env["argv"](*base, *extra, "--resume-state", str(legacy)))
+
+
+def test_legacy_state_resumes_with_default_optimizer_options(run_env):
+    base = ("--total-tokens", "320", "--steps", "2", "--save-state-every", "0", "--optimizer", "muon")
+    legacy = _legacy_optim_state(run_env, base)
+    assert train_lm.main(run_env["argv"](*base, "--resume-state", str(legacy)))["resumed_from_step"] == 2

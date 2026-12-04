@@ -2231,6 +2231,16 @@ def optim_opts_from_args(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+_OPTIM_OPT_DEFAULTS: dict[str, Any] = optim_opts_from_args(argparse.Namespace())
+
+
+def _refuse_z_loss_with_delta_head(cfg: Any, z_loss_coef: float) -> None:
+    """The z-loss is not implemented for the delta/span output heads (modeling raises on the first training
+    forward); say so before the optimizer, data and the device copy are set up."""
+    if z_loss_coef > 0.0 and (getattr(cfg, "use_delta_head", False) or getattr(cfg, "use_span_delta", False)):
+        raise ValueError("--z-loss-coef > 0 is not supported together with a delta/span output head")
+
+
 def _validate_run_args(args: argparse.Namespace) -> None:
     """Refuse nonsensical counts and paths before anything is built or allocated."""
     problems: list[str] = []
@@ -2297,6 +2307,7 @@ def _validate_run_args(args: argparse.Namespace) -> None:
             flag
             for flag, on in (
                 ("--normuon", opts["normuon"]),
+                ("--normuon-beta2", opts["normuon_beta2"] != 0.95),
                 ("--ns-coeffs", opts["ns_coeffs"] != "default"),
                 ("--cautious-wd", opts["cautious_wd"]),
                 ("--embed-lr-mult", opts["embed_lr_mult"] != 1.0),
@@ -2649,6 +2660,7 @@ def _main_body(
     if args.resume is not None:
         model = OrreryForCausalLM.from_pretrained(args.resume)
         cfg = model.config
+        _refuse_z_loss_with_delta_head(cfg, optim_opts_from_args(args)["z_loss_coef"])
         if args.engram_mode == "off" and model.model.engram is not None:
             raise ValueError("Cannot pass --engram-mode off when loading a checkpoint that has an Engram module.")
         engram_mode = resolve_engram_mode(
@@ -2663,6 +2675,7 @@ def _main_body(
             preset_use_engram=bool(PRESETS[args.preset].get("use_engram", True)),
         )
         cfg = _build_config_from_args(args, tokenizer, engram_mode)
+        _refuse_z_loss_with_delta_head(cfg, optim_opts_from_args(args)["z_loss_coef"])
         model = OrreryForCausalLM(cfg)
         print(
             f"Model shape overrides: {_shape_override_summary(args)} | hidden_size={cfg.hidden_size}, "
@@ -3002,6 +3015,10 @@ def _main_body(
                     saved_arch.setdefault("kv_short_conv", 0)
                     saved_arch.setdefault("embed_norm", False)
                     saved_cfg["architecture"] = saved_arch
+                # States written before the optimizer options existed ran with all of them off: record that, so a
+                # resume that switches one on is refused by name instead of silently changing the dynamics.
+                saved_opts = saved_cfg.get("optim_opts")
+                saved_cfg["optim_opts"] = {**_OPTIM_OPT_DEFAULTS, **(saved_opts if isinstance(saved_opts, dict) else {})}
                 # States written before FP8 status and the full model config were recorded cannot vouch for either.
                 # Fill the missing records with values that differ from any real run, so the comparison refuses
                 # them by name (unless --allow-resume-mismatch) instead of skipping the absent keys.

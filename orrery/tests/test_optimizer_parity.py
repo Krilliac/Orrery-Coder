@@ -396,12 +396,21 @@ def test_evaluate_val_reads_pure_ce_loss_ignoring_aux_and_mtp():
     assert abs(res["val_loss"] - round(float(out_full.ce_loss.item()), 4)) <= 1e-4
 
 
+def _stub_accelerator_health_check(monkeypatch) -> None:
+    """Faking ``torch.cuda.is_available() -> True`` on a CPU-only host makes torch.optim's graph-capture health
+    check query the (absent) accelerator; stub it so these tests exercise only the sync bookkeeping."""
+    monkeypatch.setattr(
+        torch.optim.Optimizer, "_accelerator_graph_capture_health_check", lambda self: None, raising=False
+    )
+
+
 def test_optimizer_timers_synchronize_cuda_only_when_enabled(monkeypatch):
     """sync_timing brackets timed regions with torch.cuda.synchronize and leaves the update maths unchanged."""
     calls = {"n": 0}
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: calls.__setitem__("n", calls["n"] + 1))
+    _stub_accelerator_health_check(monkeypatch)
 
     def _one_step(sync: bool, optimizer_kind: str) -> dict[str, torch.Tensor]:
         torch.manual_seed(11)
@@ -433,6 +442,7 @@ def test_dual_optimizer_sync_timing_propagates_to_sparse_engram_without_double_s
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: calls.__setitem__("n", calls["n"] + 1))
+    _stub_accelerator_health_check(monkeypatch)
 
     torch.manual_seed(22)
     model = OrreryForCausalLM(_tiny_cfg(use_engram=True, engram_device="cpu"))
