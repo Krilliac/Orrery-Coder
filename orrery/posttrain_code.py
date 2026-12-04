@@ -102,7 +102,10 @@ def configure_chat_tokenizer(tokenizer, tool_mode=None, legacy=None):
 def _forbidden_markers(tokenizer, tool_mode, role=None) -> tuple[str, ...]:
     """Markers a message's own text may not contain (they would forge conversation structure)."""
     if is_legacy_tokenizer(tokenizer):
-        return (*(LEGACY_TOOL_CHAT_MARKERS if tool_mode else LEGACY_CHAT_MARKERS), "<bos>", "<eos>")
+        # The tokenizer's own template decides: a tool-template tokenizer renders <|tool|> turns, so that marker stays
+        # forbidden in response text even for a chat-format row of a tool-mode file (and vice versa for prompts).
+        tool_markers = tool_mode or is_tool_tokenizer(tokenizer)
+        return (*(LEGACY_TOOL_CHAT_MARKERS if tool_markers else LEGACY_CHAT_MARKERS), "<bos>", "<eos>")
     # Every control token is forbidden in message text. An assistant tool-call turn legitimately contains
     # <tool_call> blocks (checked structurally by parse_action); no reasoning data is allowed, so <think> stays forbidden.
     allowed = (formats.TOOL_CALL_OPEN, formats.TOOL_CALL_CLOSE) if tool_mode and role == "assistant" else ()

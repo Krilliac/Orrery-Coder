@@ -204,10 +204,10 @@ def _resolve_role(ckpt_dir: Path, role: str) -> str:
     return role
 
 
-def _write_tokenizer(ckpt_dir: Path, out_dir: Path, role: str) -> str:
+def _write_tokenizer(ckpt_dir: Path, out_dir: Path, role: str) -> None:
     """tokenizer.json + tokenizer_config.json: Orrery chat template, Qwen3-style visibility of tool/think markers.
 
-    Returns the tokenizer's eos token text (``<eos>`` for base and for pre-v1 templates that render ``eos_token``).
+    The eos text written to the config is derived by the caller from the same saved template (``_eos_text``).
     """
     tok_json = ckpt_dir / "tokenizer.json"
     if not tok_json.is_file():
