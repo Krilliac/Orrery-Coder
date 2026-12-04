@@ -14,9 +14,11 @@ from pathlib import Path
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, processors, trainers
 from transformers import PreTrainedTokenizerFast
 
+from orrery.code_tokenizer import make_pre_tokenizer
+
 TINY_VOCAB_SIZE = 512
 _SPECIALS = ["<pad>", "<bos>", "<eos>", "<unk>"]
-_dir: Path | None = None
+_dirs: dict[str, Path] = {}
 
 
 def _corpus() -> list[str]:
@@ -32,9 +34,9 @@ def _corpus() -> list[str]:
     return texts
 
 
-def _build(dst: Path) -> None:
+def _build(dst: Path, pretokenizer: str = "gpt2") -> None:
     tok = Tokenizer(models.BPE(unk_token="<unk>"))
-    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tok.pre_tokenizer = make_pre_tokenizer(pretokenizer)
     tok.decoder = decoders.ByteLevel()
     trainer = trainers.BpeTrainer(
         vocab_size=TINY_VOCAB_SIZE,
@@ -56,12 +58,11 @@ def _build(dst: Path) -> None:
     ).save_pretrained(dst)
 
 
-def tiny_tokenizer_dir() -> Path:
-    """Directory holding ``tokenizer.json`` and ``tokenizer_config.json`` (built once per process)."""
-    global _dir
-    if _dir is None:
+def tiny_tokenizer_dir(pretokenizer: str = "gpt2") -> Path:
+    """Directory holding ``tokenizer.json`` and ``tokenizer_config.json`` (built once per process per pre-tokenizer)."""
+    if pretokenizer not in _dirs:
         root = Path(tempfile.mkdtemp(prefix="orrery_tiny_tok_"))
         atexit.register(shutil.rmtree, root, True)
-        _build(root / "tok")
-        _dir = root / "tok"
-    return _dir
+        _build(root / "tok", pretokenizer)
+        _dirs[pretokenizer] = root / "tok"
+    return _dirs[pretokenizer]

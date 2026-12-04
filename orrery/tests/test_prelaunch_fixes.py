@@ -242,6 +242,51 @@ def test_gguf_tokenizer_guard_refuses_other_pipelines(tmp_path, component, mutat
         _payload(d, _tiny_vocab())
 
 
+def test_gguf_tokenizer_guard_accepts_llama3_pipeline(tmp_path):
+    from orrery.tests.tokenizer_fixture import tiny_tokenizer_dir
+
+    src = tiny_tokenizer_dir("llama3")
+    d = tmp_path / "ll3"
+    d.mkdir()
+    (d / "tokenizer.json").write_bytes((src / "tokenizer.json").read_bytes())
+    (d / "tokenizer_config.json").write_bytes((src / "tokenizer_config.json").read_bytes())
+    payload = _payload(d, _tiny_vocab())
+    assert payload["pre"] == "llama-bpe"
+    g = tmp_path / "g"
+    g.mkdir()
+    assert _payload(_tok_dir_with(g, lambda t: None), _tiny_vocab())["pre"] == "gpt-2"
+
+
+def _llama3_mutated(tmp_path, mutate):
+    from orrery.tests.tokenizer_fixture import tiny_tokenizer_dir
+
+    src = tiny_tokenizer_dir("llama3")
+    data = json.loads((src / "tokenizer.json").read_text(encoding="utf-8"))
+    mutate(data["pre_tokenizer"])
+    d = tmp_path / "mut"
+    d.mkdir()
+    (d / "tokenizer.json").write_text(json.dumps(data), encoding="utf-8")
+    (d / "tokenizer_config.json").write_bytes((src / "tokenizer_config.json").read_bytes())
+    return d
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda p: p["pretokenizers"][0]["pattern"].__setitem__("Regex", r"\s+"),
+        lambda p: p["pretokenizers"][0].__setitem__("behavior", "Removed"),
+        lambda p: p["pretokenizers"][0].__setitem__("invert", True),
+        lambda p: p["pretokenizers"][1].__setitem__("use_regex", True),
+        lambda p: p["pretokenizers"][1].__setitem__("add_prefix_space", True),
+        lambda p: p["pretokenizers"].reverse(),
+    ],
+)
+def test_gguf_tokenizer_guard_refuses_other_llama3_variants(tmp_path, mutate):
+    d = _llama3_mutated(tmp_path, mutate)
+    with pytest.raises(ValueError, match="pre_tokenizer"):
+        _payload(d, _tiny_vocab())
+
+
 @pytest.mark.skipif(not REAL_TOKENIZER_JSON.is_file(), reason="real tok32k_v1 tokenizer not on this machine")
 def test_gguf_tokenizer_guard_accepts_real_tokenizer(tmp_path):
     d = tmp_path / "real"

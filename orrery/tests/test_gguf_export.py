@@ -33,15 +33,15 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 TOK_CACHE = tiny_tokenizer_dir()
 
 
-def _copy_tokenizer(dst: Path) -> None:
+def _copy_tokenizer(dst: Path, tok_dir: Path | None = None) -> None:
     for fname in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"):
-        src = TOK_CACHE / fname
+        src = (tok_dir or TOK_CACHE) / fname
         if src.is_file():
             shutil.copy2(src, dst / fname)
 
 
-def _save_small_model(dst: Path, **cfg_overrides) -> OrreryForCausalLM:
-    tok_json = TOK_CACHE / "tokenizer.json"
+def _save_small_model(dst: Path, tok_dir: Path | None = None, **cfg_overrides) -> OrreryForCausalLM:
+    tok_json = (tok_dir or TOK_CACHE) / "tokenizer.json"
     assert tok_json.is_file(), f"Missing tokenizer cache at {tok_json}"
     import json
 
@@ -71,7 +71,7 @@ def _save_small_model(dst: Path, **cfg_overrides) -> OrreryForCausalLM:
     model = OrreryForCausalLM(cfg)
     dst.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(dst, safe_serialization=True)
-    _copy_tokenizer(dst)
+    _copy_tokenizer(dst, tok_dir)
     return model
 
 
@@ -327,3 +327,15 @@ def test_loop_cond_fold_from_bf16_to_f32_avoids_double_rounding(tmp_path: Path):
         + model.model.loop_cond.beta[0].detach().float().numpy()
     )
     np.testing.assert_allclose(emb_gguf, expected, rtol=1e-6, atol=1e-6)
+
+
+def test_llama3_pretokenizer_gguf_declares_llama_bpe(tmp_path: Path):
+    tok_dir = tiny_tokenizer_dir("llama3")
+    ckpt_dir = tmp_path / "ckpt"
+    _save_small_model(ckpt_dir, tok_dir)
+    gguf_path = tmp_path / "llama3.gguf"
+    export_orrery_to_gguf(ckpt_dir, gguf_path, outtype="f32")
+    meta = read_gguf_header(gguf_path)["metadata"]
+    assert meta["tokenizer.ggml.model"] == "gpt2"
+    assert meta["tokenizer.ggml.pre"] == "llama-bpe"
+    assert len(meta["tokenizer.ggml.merges"]) > 0

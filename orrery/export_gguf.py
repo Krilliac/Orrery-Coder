@@ -345,26 +345,56 @@ def _post_processor_adds_bos(post_processor: Any, bos_token: str, bos_id: int) -
     return list(mapped.get("ids") or []) == [bos_id]
 
 
-def _require_gpt2_bytelevel_components(tok_data: dict[str, Any]) -> None:
-    """Refuse a tokenizer whose pipeline llama.cpp's ``gpt-2`` pre-tokenizer would not reproduce.
+def _require_gpt2_bytelevel_components(tok_data: dict[str, Any]) -> str:
+    """Refuse a tokenizer whose pipeline llama.cpp's pre-tokenizer would not reproduce; return its ``ggml.pre`` name.
 
-    The GGUF declares ``tokenizer.ggml.pre = gpt-2``: GPT-2 regex splitting, then byte-level BPE, with no
-    normalizer. That is exactly a ByteLevel pre-tokenizer (``use_regex`` true, no prefix space), a ByteLevel
-    decoder and ``normalizer: null``. Anything else would tokenize differently in llama.cpp than in
-    Hugging Face, so the export fails instead of silently writing metadata that does not describe it.
+    Accepted pipelines (both with ``normalizer: null`` and a ByteLevel decoder):
+
+    * ``gpt-2``: a single ByteLevel pre-tokenizer (``use_regex`` true, no prefix space), GPT-2 regex splitting;
+    * ``llama-bpe``: exactly ``Sequence([Split(formats.LLAMA3_PRETOKENIZE_REGEX, Isolated, invert=false),
+      ByteLevel(add_prefix_space=false, use_regex=false)])``, the Llama-3 pipeline.
+
+    Anything else (any other Split regex included) would tokenize differently in llama.cpp than in Hugging Face,
+    so the export fails instead of silently writing metadata that does not describe it.
     """
     normalizer = tok_data.get("normalizer")
     if normalizer is not None:
         raise ValueError(
             f"Unsupported tokenizer normalizer {normalizer.get('type', normalizer) if isinstance(normalizer, dict) else normalizer!r}: "
-            f"the GGUF 'gpt-2' pre-tokenizer applies no normalizer (tokenizer.json 'normalizer' must be null)."
+            f"the GGUF 'gpt-2' / 'llama-bpe' pre-tokenizers apply no normalizer (tokenizer.json 'normalizer' must be null)."
         )
     pre = tok_data.get("pre_tokenizer")
+    decoder = tok_data.get("decoder")
+    if not isinstance(decoder, dict) or decoder.get("type") != "ByteLevel":
+        kind = decoder.get("type") if isinstance(decoder, dict) else decoder
+        raise ValueError(f"Unsupported tokenizer decoder {kind!r}: the GGUF 'gpt-2' vocabulary needs a ByteLevel decoder.")
+    if isinstance(pre, dict) and pre.get("type") == "Sequence":
+        parts = pre.get("pretokenizers") or []
+        split = parts[0] if len(parts) == 2 and isinstance(parts[0], dict) else {}
+        byte_level = parts[1] if len(parts) == 2 and isinstance(parts[1], dict) else {}
+        regex = (split.get("pattern") or {}).get("Regex") if isinstance(split.get("pattern"), dict) else None
+        if split.get("type") != "Split" or byte_level.get("type") != "ByteLevel":
+            raise ValueError(
+                "Unsupported tokenizer pre_tokenizer Sequence: only [Split(llama3 regex), ByteLevel(use_regex=false)] "
+                "maps to the GGUF 'llama-bpe' pre-tokenizer."
+            )
+        if regex != formats.LLAMA3_PRETOKENIZE_REGEX:
+            raise ValueError(
+                "Unsupported tokenizer pre_tokenizer: Split regex differs from the Llama-3 regex that llama.cpp's "
+                f"'llama-bpe' pre-tokenizer implements (got {regex!r})."
+            )
+        if str(split.get("behavior")) != "Isolated" or split.get("invert", False):
+            raise ValueError("Unsupported tokenizer pre_tokenizer: the llama-bpe Split must be behavior=Isolated, invert=false.")
+        if byte_level.get("use_regex", True) or byte_level.get("add_prefix_space", False):
+            raise ValueError(
+                "Unsupported tokenizer pre_tokenizer: the llama-bpe ByteLevel needs use_regex=false and add_prefix_space=false."
+            )
+        return "llama-bpe"
     if not isinstance(pre, dict) or pre.get("type") != "ByteLevel":
         kind = pre.get("type") if isinstance(pre, dict) else pre
         raise ValueError(
             f"Unsupported tokenizer pre_tokenizer {kind!r}: the GGUF 'gpt-2' pre-tokenizer needs a single "
-            f"ByteLevel pre-tokenizer."
+            f"ByteLevel pre-tokenizer (or the Llama-3 Split+ByteLevel Sequence for 'llama-bpe')."
         )
     if not pre.get("use_regex", True):
         raise ValueError(
@@ -376,10 +406,7 @@ def _require_gpt2_bytelevel_components(tok_data: dict[str, Any]) -> None:
             "Unsupported tokenizer pre_tokenizer: ByteLevel with add_prefix_space=true; llama.cpp's 'gpt-2' "
             "pre-tokenizer adds no prefix space."
         )
-    decoder = tok_data.get("decoder")
-    if not isinstance(decoder, dict) or decoder.get("type") != "ByteLevel":
-        kind = decoder.get("type") if isinstance(decoder, dict) else decoder
-        raise ValueError(f"Unsupported tokenizer decoder {kind!r}: the GGUF 'gpt-2' vocabulary needs a ByteLevel decoder.")
+    return "gpt-2"
 
 
 def read_chat_template(ckpt_dir: Path, tok_cfg: dict[str, Any] | None = None) -> str | None:
@@ -399,7 +426,7 @@ def read_chat_template(ckpt_dir: Path, tok_cfg: dict[str, Any] | None = None) ->
 def _load_tokenizer_payload(
     ckpt_dir: Path, vocab_size: int, cfg: dict[str, Any], role: str = "auto"
 ) -> dict[str, Any]:
-    """Extract canonical GPT-2 ByteLevel BPE tokenizer metadata from tokenizer.json.
+    """Extract canonical ByteLevel BPE tokenizer metadata (``pre``: ``gpt-2`` or ``llama-bpe``) from tokenizer.json.
 
     ``add_bos_token`` follows the tokenizer, so llama.cpp tokenizes a prompt the way the HF tokenizer
     does: true when ``tokenizer.json``'s post-processor prepends BOS (every tokenizer built by
@@ -426,7 +453,7 @@ def _load_tokenizer_payload(
     if model_type != "BPE":
         raise ValueError(f"Unsupported tokenizer model type {model_type!r}; expected 'BPE'.")
 
-    _require_gpt2_bytelevel_components(tok_data)
+    pre_name = _require_gpt2_bytelevel_components(tok_data)
 
     vocab: dict[str, int] = model_block.get("vocab") or {}
     added_tokens: list[dict[str, Any]] = tok_data.get("added_tokens") or []
@@ -535,6 +562,7 @@ def _load_tokenizer_payload(
         "tokens": tokens,
         "token_types": token_types,
         "merges": merges,
+        "pre": pre_name,
         "bos_token_id": bos_id,
         # A template that renders {{ eos_token }} (the pre-v1 chat template) needs the vocab EOS to stay <eos>;
         # stopping on <|im_end|> is carried by eot_token_id.
@@ -816,9 +844,9 @@ def export_orrery_to_gguf(
             writer.add_uint32(f"{arch}.expert_gating_func", LLAMA_EXPERT_GATING_SOFTMAX)
             writer.add_uint32(f"{arch}.nextn_predict_layers", 0)
 
-        # --- Tokenizer metadata (canonical GPT-2 ByteLevel BPE) ---
+        # --- Tokenizer metadata (ByteLevel BPE; pre = gpt-2 or llama-bpe) ---
         writer.add_string("tokenizer.ggml.model", "gpt2")
-        writer.add_string("tokenizer.ggml.pre", "gpt-2")
+        writer.add_string("tokenizer.ggml.pre", tok_payload["pre"])
         writer.add_string_array("tokenizer.ggml.tokens", tok_payload["tokens"])
         writer.add_int32_array("tokenizer.ggml.token_type", tok_payload["token_types"])
         writer.add_string_array("tokenizer.ggml.merges", tok_payload["merges"])

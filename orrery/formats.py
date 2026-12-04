@@ -212,6 +212,15 @@ def build_repo_fim_prompt(
     return f"{context}{FIM_PREFIX}{target_path}\n{prefix}{FIM_SUFFIX}{suffix}{FIM_MIDDLE}"
 
 
+# Llama-3 / llama.cpp ``llama-bpe`` pre-tokenizer split regex (single source of truth for the tokenizer builder and
+# the GGUF exporter): contractions, letter runs with one optional leading non-letter, 1-3 digit groups, punctuation
+# runs, newline runs and whitespace.
+LLAMA3_PRETOKENIZE_REGEX = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+
+
 def build_file_document(path: str, code: str) -> str:
     """One pretraining file document: ``<|file_sep|>{path}\\n{code}``."""
     return f"{FILE_SEP}{path}\n{code}"

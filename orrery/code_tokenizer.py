@@ -318,6 +318,29 @@ def collect_balanced_code_sample(
     return chosen_texts, report
 
 
+PRETOKENIZERS = ("gpt2", "llama3")
+
+
+def make_pre_tokenizer(kind: str = "gpt2") -> Any:
+    """``gpt2``: ByteLevel with its built-in GPT-2 regex (``tokenizer.ggml.pre = gpt-2``).
+
+    ``llama3``: ``Sequence([Split(LLAMA3_PRETOKENIZE_REGEX, Isolated), ByteLevel(use_regex=False)])``, the
+    Llama-3 / llama.cpp ``llama-bpe`` pipeline (``tokenizer.ggml.pre = llama-bpe``).
+    """
+    if kind == "gpt2":
+        return pre_tokenizers.ByteLevel(add_prefix_space=False)
+    if kind == "llama3":
+        from tokenizers import Regex
+
+        return pre_tokenizers.Sequence(
+            [
+                pre_tokenizers.Split(Regex(formats.LLAMA3_PRETOKENIZE_REGEX), behavior="isolated", invert=False),
+                pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+            ]
+        )
+    raise ValueError(f"unknown pretokenizer {kind!r}; expected one of {PRETOKENIZERS}")
+
+
 def train_code_tokenizer(
     out_dir: str | Path,
     texts: Iterable[str],
@@ -325,17 +348,18 @@ def train_code_tokenizer(
     vocab_size: int = CODE_VOCAB_SIZE,
     num_special_tokens: int = CODE_NUM_SPECIAL_TOKENS,
     min_frequency: int = 2,
+    pretokenizer: str = "gpt2",
 ) -> PreTrainedTokenizerFast:
-    """Train and save a 32,768-vocab GPT-2-style ByteLevel BPE tokenizer compatible with Orrery."""
+    """Train and save a ByteLevel BPE tokenizer compatible with Orrery (``pretokenizer``: ``gpt2`` or ``llama3``)."""
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     specials = build_special_tokens(num_special_tokens)
     if vocab_size < len(specials) + 256:
         raise ValueError(f"vocab_size={vocab_size} too small for {len(specials)} specials + 256 byte symbols")
 
-    tok = Tokenizer(models.BPE(unk_token="<unk>"))
+    # make_pre_tokenizer gives exactly a pipeline export_gguf accepts ("gpt-2" or "llama-bpe"); keep them in step.
     # Keep use_regex=True (default) + add_prefix_space=False for exact export_gguf.py parity.
-    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tok.pre_tokenizer = make_pre_tokenizer(pretokenizer)
     tok.decoder = decoders.ByteLevel()
     trainer = trainers.BpeTrainer(
         vocab_size=vocab_size,
