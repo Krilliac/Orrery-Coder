@@ -47,10 +47,11 @@
       "id": "Q1_m1e-3_wd0.05",
       "group": "Q1",
       "kind": "quality",
-      "description": "LR grid: muon_lr 1e-3, weight_decay 0.05.",
+      "description": "LR grid: muon_lr 1e-3, weight_decay 0.05. Best cell of the grid; seed 3407 added on 2026-12-04 so it pairs with all three Q0 seeds.",
       "seeds": [
         1337,
-        2027
+        2027,
+        3407
       ],
       "run": {
         "muon_lr": 0.001,
@@ -110,6 +111,20 @@
       ],
       "run": {
         "muon_lr": 0.0007,
+        "weight_decay": 0.05
+      }
+    },
+    {
+      "id": "Q1_m1.4e-3_wd0.05",
+      "group": "Q1",
+      "kind": "quality",
+      "description": "LR grid: muon_lr 1.4e-3, weight_decay 0.05. Added 2026-12-04: 1e-3 beat 7e-4 and 2e-3, so this checks the high side of the optimum.",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "run": {
+        "muon_lr": 0.0014,
         "weight_decay": 0.05
       }
     },
