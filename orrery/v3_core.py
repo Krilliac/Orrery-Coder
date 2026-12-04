@@ -18,6 +18,7 @@ upgrading from a dense Orrery model or an `Orrery-Delta v2` checkpoint:
 """
 from __future__ import annotations
 
+import copy
 import importlib
 import importlib.util
 import math
@@ -1005,6 +1006,26 @@ def _score_segment_critic(
     }
 
 
+def _uncached_suffix(prefix_ids: torch.Tensor, past_key_values: Any | None) -> torch.Tensor:
+    """Return the tokens of ``prefix_ids`` that the cache does not cover yet (always at least one token).
+
+    ``speculative_mtp_step`` hands back a cache covering every returned token except the last one, so a cache that
+    already covers the whole prefix is a caller error: re-feeding the last token would double-count it in the KV
+    cache and in every recurrent (DeltaNet / Conv1d / Engram) state.
+    """
+    past_len = (
+        int(past_key_values.get_seq_length())
+        if (past_key_values is not None and hasattr(past_key_values, "get_seq_length"))
+        else 0
+    )
+    if past_len >= prefix_ids.shape[1]:
+        raise ValueError(
+            f"past_key_values covers {past_len} tokens but prefix_ids has only {prefix_ids.shape[1]}; the cache "
+            "must cover strictly fewer tokens than the prefix (pass the cache returned by the previous step)."
+        )
+    return prefix_ids[:, past_len:]
+
+
 @torch.no_grad()
 def speculative_mtp_step(
     model: Any,
@@ -1013,27 +1034,25 @@ def speculative_mtp_step(
     *,
     return_cache: bool = False,
 ) -> tuple[torch.Tensor, int] | tuple[torch.Tensor, int, Any]:
-    """Perform a lossless 2-token MTP speculative greedy step with KV/DeltaNet caching enabled (`use_cache=True`)."""
+    """Perform a lossless 2-token MTP speculative greedy step with KV/DeltaNet caching enabled (`use_cache=True`).
+
+    Cache contract (input and output): ``past_key_values`` covers every token of ``prefix_ids`` except the last
+    ``>= 1`` tokens, which this step feeds. The returned cache covers every returned token except the last one, so
+    it can be passed straight back with the returned ids. The verify pass appends the two draft tokens to the
+    cache; they are rolled back (``crop`` for a pure KV cache, a pre-verify snapshot when recurrent DeltaNet /
+    Conv1d / Engram state cannot be cropped) so a rejected draft never leaves state behind and an accepted one is
+    not fed twice on the next hop.
+    """
     mtp_heads = getattr(model, "mtp_heads", None)
     if mtp_heads is None or len(mtp_heads) == 0:
-        past_len = (
-            past_key_values.get_seq_length()
-            if (past_key_values is not None and hasattr(past_key_values, "get_seq_length"))
-            else 0
-        )
-        in_ids = prefix_ids[:, past_len:] if past_len < prefix_ids.shape[1] else prefix_ids[:, -1:]
+        in_ids = _uncached_suffix(prefix_ids, past_key_values)
         out = model(input_ids=in_ids, past_key_values=past_key_values, logits_to_keep=1, use_cache=True)
         tok1 = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
         next_ids = torch.cat([prefix_ids, tok1], dim=1)
         out_cache = getattr(out, "cache", None) if getattr(out, "cache", None) is not None else out.past_key_values
         return (next_ids, 0, out_cache) if return_cache else (next_ids, 0)
 
-    past_len = (
-        past_key_values.get_seq_length()
-        if (past_key_values is not None and hasattr(past_key_values, "get_seq_length"))
-        else 0
-    )
-    in_ids = prefix_ids[:, past_len:] if past_len < prefix_ids.shape[1] else prefix_ids[:, -1:]
+    in_ids = _uncached_suffix(prefix_ids, past_key_values)
     m_out = model.model(
         input_ids=in_ids,
         past_key_values=past_key_values,
@@ -1081,20 +1100,38 @@ def speculative_mtp_step(
         l2 = cap * torch.tanh(l2 / cap)
     tok2_draft = l2[:, -1, :].argmax(dim=-1, keepdim=True)
 
-    # Verify draft tokens in one 2-token cached step against prefix KV/DeltaNet state
+    # Verify draft tokens in one 2-token cached step against prefix KV/DeltaNet state. The verify pass mutates the
+    # cache in place (it appends both draft tokens), so keep a way back to the "prefix only" state.
+    croppable = bool(getattr(cache, "is_croppable", False)) and hasattr(cache, "crop")
+    prefix_len = int(prefix_ids.shape[1])
+    pre_verify = None if croppable else copy.deepcopy(cache)
     draft_2 = torch.cat([tok1, tok2_draft], dim=1)
     ver_out = model(input_ids=draft_2, past_key_values=cache, logits_to_keep=2, use_cache=True)
     v2 = ver_out.logits[:, 0, :].argmax(dim=-1, keepdim=True)
-    out_cache = (
+    ver_cache = (
         getattr(ver_out, "cache", None)
         if getattr(ver_out, "cache", None) is not None
         else ver_out.past_key_values
     )
-    if torch.equal(v2, tok2_draft):
-        trial = torch.cat([prefix_ids, tok1, tok2_draft], dim=1)
-        return (trial, 1, out_cache) if return_cache else (trial, 1)
-    next_ids = torch.cat([prefix_ids, tok1], dim=1)
-    return (next_ids, 0, out_cache) if return_cache else (next_ids, 0)
+    accepted = torch.equal(v2, tok2_draft)
+    if accepted:
+        next_ids = torch.cat([prefix_ids, tok1, tok2_draft], dim=1)
+        keep = prefix_len + 1
+    else:
+        next_ids = torch.cat([prefix_ids, tok1], dim=1)
+        keep = prefix_len
+    if croppable:
+        # Pure KV state: drop the draft rows that are not part of the returned sequence's "all but last" prefix.
+        ver_cache.crop(keep)
+        out_cache = ver_cache
+    else:
+        out_cache = pre_verify
+        if accepted:
+            # The snapshot ends at the prefix; advance it over the accepted first token only.
+            model(input_ids=tok1, past_key_values=out_cache, logits_to_keep=1, use_cache=True)
+    if return_cache:
+        return next_ids, int(accepted), out_cache
+    return next_ids, int(accepted)
 
 
 def generate_v3_tree_search(

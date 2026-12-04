@@ -618,15 +618,19 @@ def build_config(spec: dict[str, Any], ctx: DataContext):
             raise ValueError(f"config override {key}={want!r} was not applied (config has {got!r})")
     if int(cfg.max_position_embeddings) < int(spec["seq_len"]):
         raise ValueError(f"max_position_embeddings {cfg.max_position_embeddings} < seq_len {spec['seq_len']}")
-    if int(cfg.mtp_steps) != 0 or bool(cfg.use_adaptive_loop):
+    if bool(cfg.use_adaptive_loop):
         raise ValueError(
-            "the ladder trains and scores pure CE (return_pure_ce=True): mtp_steps must be 0 and "
-            "use_adaptive_loop False, otherwise auxiliary loss terms would be silently dropped"
+            "the ladder trains and scores pure CE (return_pure_ce=True): use_adaptive_loop must be False, "
+            "otherwise auxiliary loss terms would be silently dropped"
         )
+    if int(cfg.mtp_steps) < 0 or float(cfg.mtp_loss_weight) < 0.0:
+        raise ValueError(f"mtp_steps must be >= 0 and mtp_loss_weight >= 0, got {cfg.mtp_steps}, {cfg.mtp_loss_weight}")
     if int(cfg.num_experts) < 1:
         raise ValueError(f"num_experts must be >= 1, got {cfg.num_experts}")
     # num_experts > 1 is allowed: the MoE load-balancing term (the one auxiliary loss the ladder keeps) is added to the
     # TRAINING loss in run_one (see moe_aux_in_loss); every reported number is the main-head CE alone.
+    # mtp_steps > 0 is allowed: run_one then trains on the model's full loss (CE + mtp_loss_weight * MTP, plus the MoE
+    # balance term when present) and reports the main-head CE and the MTP term separately.
     return cfg
 
 
@@ -1115,7 +1119,9 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
 
         reset_resolved_deltanet_backends()
         mids = intermediate_eval_steps(total_steps, int(spec["eval_points"])) if do_eval else []
-        loss_buf = torch.zeros(total_steps, dtype=torch.float32, device=device)
+        loss_buf = torch.zeros(total_steps, dtype=torch.float32, device=device)  # main-head CE only, MTP excluded
+        use_mtp = int(cfg.mtp_steps) > 0
+        mtp_buf = torch.zeros(total_steps, dtype=torch.float32, device=device) if use_mtp else None
         timer = _SegmentTimer(device, int(spec["warmup_steps"]))
         curve: list[dict[str, Any]] = []
         eval_seconds = 0.0
@@ -1123,6 +1129,9 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
 
         def recent_train_ce(upto: int) -> float:
             return float(loss_buf[max(0, upto - LAST_N) : upto].mean().item())
+
+        def recent_train_mtp(upto: int) -> float:
+            return float(mtp_buf[max(0, upto - LAST_N) : upto].mean().item())
 
         train_backends: dict[str, Any] = {}
 
@@ -1139,6 +1148,8 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
                 "full": full,
                 "train_ce_recent": recent_train_ce(step),
             }
+            if use_mtp:
+                point["train_mtp_recent"] = recent_train_mtp(step)
             model.eval()
             try:
                 with eager_blocks(model), torch.no_grad():
@@ -1188,30 +1199,49 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
             timer.before_step(step)
             opt.zero_grad(set_to_none=True)
             step_loss = torch.zeros((), dtype=torch.float32, device=device)
+            step_mtp = torch.zeros((), dtype=torch.float32, device=device)
             for _ in range(accum):
                 x, y = train_loader.next_batch(device)
                 with _amp(device):
-                    out = model(input_ids=x, labels=y, use_cache=False, return_pure_ce=True)
-                    ce = out.ce_loss / float(accum)  # pure main-head CE (``out.loss`` also carries the optional z-loss)
-                    loss = out.loss / float(accum)
-                    # MoE: the router balance term is the one auxiliary loss a pure-CE run keeps in the objective; the
-                    # reported train CE (step_loss) and every eval number stay main-head CE only.
-                    if moe_aux:
-                        loss = loss + out.aux_loss / float(accum)
+                    if use_mtp:
+                        # Training-only MTP: backprop CE + mtp_loss_weight * MTP, but log the main-head CE (the
+                        # quantity every other rung reports) and the MTP term separately. Never both in one number.
+                        # The non-pure loss already carries the z-loss and (router grads on) the MoE balance term.
+                        out = model(input_ids=x, labels=y, use_cache=False)
+                        if out.mtp_loss is None or out.ce_loss is None:
+                            raise RuntimeError("mtp_steps > 0 but the model returned no mtp_loss / ce_loss")
+                        loss = out.loss / float(accum)
+                        ce_part = out.ce_loss.detach().float() / float(accum)
+                        step_mtp += out.mtp_loss.detach().float() / float(accum)
+                    else:
+                        out = model(input_ids=x, labels=y, use_cache=False, return_pure_ce=True)
+                        ce = out.ce_loss / float(accum)  # pure main-head CE (``out.loss`` also carries the optional z-loss)
+                        loss = out.loss / float(accum)
+                        # MoE: the router balance term is the one auxiliary loss a pure-CE run keeps in the objective;
+                        # the reported train CE (step_loss) and every eval number stay main-head CE only.
+                        if moe_aux:
+                            loss = loss + out.aux_loss / float(accum)
+                        ce_part = ce.detach().float()
                 loss.backward()
-                step_loss += ce.detach().float()
+                step_loss += ce_part
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             if pkm_mod is not None:
                 pkm_mod.pop_touched_slots()  # a host-RAM PKM table records every touched slot; nothing else drains it
             loss_buf[step] = step_loss
+            if use_mtp:
+                mtp_buf[step] = step_mtp
             timer.after_step()
             done = step + 1
             if done % LOG_EVERY == 0:
                 recent = recent_train_ce(done)
                 if not math.isfinite(recent):
                     raise RuntimeError(f"non-finite training loss near step {done}")
-                log(f"[{spec['rung']} s{seed}] step {done}/{total_steps} train_ce(last {LAST_N})={recent:.4f} lr_mult={mult:.3f}")
+                mtp_txt = f" train_mtp(last {LAST_N})={recent_train_mtp(done):.4f}" if use_mtp else ""
+                log(
+                    f"[{spec['rung']} s{seed}] step {done}/{total_steps} train_ce(last {LAST_N})={recent:.4f}"
+                    f"{mtp_txt} lr_mult={mult:.3f}"
+                )
             if done in mids:
                 timer.close()
                 curve.append(run_eval(done, full=False))
@@ -1221,10 +1251,16 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
             train_backends["_snapshot"] = True
         if not bool(torch.isfinite(loss_buf).all().item()):
             raise RuntimeError("non-finite training loss in the loss buffer")
+        if use_mtp and not bool(torch.isfinite(mtp_buf).all().item()):
+            raise RuntimeError("non-finite MTP loss in the MTP buffer")
         train_ce_last = recent_train_ce(total_steps)
         if do_eval:
             curve.append(run_eval(total_steps, full=True))
         final: dict[str, Any] = {"train_ce_last50": train_ce_last, "train_ce_window": min(LAST_N, total_steps)}
+        if use_mtp:
+            final["train_mtp_last50"] = recent_train_mtp(total_steps)
+            final["mtp_steps"] = int(cfg.mtp_steps)
+            final["mtp_loss_weight"] = float(cfg.mtp_loss_weight)
         if do_eval:
             fin = curve[-1]
             ho = fin["heldout"]

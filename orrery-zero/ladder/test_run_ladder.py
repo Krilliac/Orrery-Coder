@@ -1474,9 +1474,13 @@ def test_the_moe_balance_loss_reaches_the_optimiser_but_not_the_reported_train_c
     assert rec2["final"]["train_ce_last50"] != rec["final"]["train_ce_last50"]
 
 
-def test_dense_models_still_refuse_aux_loss_heads_the_ladder_would_drop():
-    spec = L.expand_runs(tiny_rungs_doc({"config_overrides": {**TINY_OVERRIDES, "mtp_steps": 1}}), seeds=[1])[0][0]
-    with pytest.raises(ValueError, match="mtp_steps must be 0"):
+def test_ladder_still_refuses_aux_loss_heads_it_would_drop():
+    # mtp_steps > 0 is supported since the mtp lane (trained on CE + w * MTP, scored on the main head); adaptive loop is not
+    spec = L.expand_runs(tiny_rungs_doc({"config_overrides": {**TINY_OVERRIDES, "use_adaptive_loop": True}}), seeds=[1])[0][0]
+    with pytest.raises(ValueError, match="use_adaptive_loop must be False"):
+        L.build_config(spec, SimpleNamespace(tok=_FakeTok()))
+    spec = L.expand_runs(tiny_rungs_doc({"config_overrides": {**TINY_OVERRIDES, "mtp_loss_weight": -0.1}}), seeds=[1])[0][0]
+    with pytest.raises(ValueError, match="mtp_loss_weight >= 0"):
         L.build_config(spec, SimpleNamespace(tok=_FakeTok()))
 
 
@@ -1626,3 +1630,110 @@ def test_optim_opts_reach_the_optimizer_and_model_in_a_real_run(_ladder_tokenize
     assert len(ce_seen) == 12  # the z-loss was active on every training micro-batch
     # logged train CE is the mean of the pure CE, not CE + z
     assert abs(rec["final"]["train_ce_last50"] - sum(ce_seen) / len(ce_seen)) < 1e-4
+
+
+# --------------------------------------------------------------------------------------------------------------
+# lane fragment: MTP rungs (training-only auxiliary heads; the ladder scores the main head only)
+# --------------------------------------------------------------------------------------------------------------
+def test_mtp_lane_fragment_merges_into_rungs_json_and_every_rung_builds():
+    from orrery.modeling_orrery import OrreryForCausalLM
+
+    frag_path = HERE / "rungs_lane_mtp.json"
+    frag = json.loads(frag_path.read_text(encoding="utf-8"))
+    assert frag["schema"] == "orrery-ladder-rung-fragment-v1" and frag["lane"] == "mtp"
+    assert [r["id"] for r in frag["rungs"]] == ["M1_mtp1_w0.3", "M2_mtp2_w0.3", "M3_mtp1_w0.1"]
+    for rung in frag["rungs"]:
+        assert set(rung["run"]) <= set(L.RUN_KEYS), rung["id"]
+        assert rung["export_cost"] is False and rung["hypothesis"] and rung["group"] == "M"
+
+    doc = json.loads(L.DEFAULT_RUNGS.read_text(encoding="utf-8"))
+    base_ids = {r["id"] for r in doc["rungs"]}
+    assert not base_ids & {r["id"] for r in frag["rungs"]}
+    doc["rungs"] = doc["rungs"] + frag["rungs"]
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        merged = Path(tmp) / "rungs.json"
+        merged.write_text(json.dumps(doc), encoding="utf-8")
+        loaded = L.load_rungs(merged)
+    runs = L.expand_runs(loaded, only=["M"])
+    meta = {m["rung"]: m for _, m in runs}
+    assert set(meta) == {"M1_mtp1_w0.3", "M2_mtp2_w0.3", "M3_mtp1_w0.1"}
+    assert all(m["compare_to"] == "Q0" and not m["export_cost"] for m in meta.values())
+    assert sorted(s["seed"] for s, _ in runs if s["rung"] == "M1_mtp1_w0.3") == [1337, 2027]
+    ctx = SimpleNamespace(tok=_FakeTok())
+    expect = {"M1_mtp1_w0.3": (1, 0.3), "M2_mtp2_w0.3": (2, 0.3), "M3_mtp1_w0.1": (1, 0.1)}
+    for spec, _ in runs:
+        L.validate_spec(spec)
+        assert spec["preset"] == "zero-core-62m-gqa" and spec["tokens"] == 50_000_000
+        cfg = L.build_config(spec, ctx)
+        assert (cfg.mtp_steps, cfg.mtp_loss_weight) == expect[spec["rung"]]
+        with torch.device("meta"):
+            model = OrreryForCausalLM(cfg)
+        assert len(model.mtp_heads) == cfg.mtp_steps
+
+
+@needs_tok
+def test_mtp_run_logs_main_ce_and_mtp_separately_and_scores_the_main_head_only(data_dir, tmp_path):
+    out = tmp_path / "runs"
+    doc = tiny_rungs_doc({"config_overrides": {**TINY_OVERRIDES, "mtp_steps": 2, "mtp_loss_weight": 0.3}})
+    assert cli(tmp_path, doc, data_dir, out) == 0
+    rec = json.loads(L.receipt_path(out, "A", 1).read_text(encoding="utf-8"))
+    assert rec["status"] == "MEASURED"
+    assert rec["model"]["config"]["mtp_steps"] == 2 and rec["model"]["config"]["mtp_loss_weight"] == 0.3
+    fin = rec["final"]
+    assert fin["mtp_steps"] == 2 and fin["mtp_loss_weight"] == 0.3
+    assert math.isfinite(fin["train_mtp_last50"]) and fin["train_mtp_last50"] > 0.0
+    assert math.isfinite(fin["train_ce_last50"]) and fin["train_ce_last50"] != fin["train_mtp_last50"]
+    assert all("train_mtp_recent" in p for p in rec["curve"])
+    assert math.isfinite(fin["val_bpb"]) and math.isfinite(fin["heldout_primary_bpb"])
+    # a run without MTP carries none of the MTP fields
+    out0 = tmp_path / "runs0"
+    assert cli(tmp_path, tiny_rungs_doc(), data_dir, out0) == 0
+    rec0 = json.loads(L.receipt_path(out0, "A", 1).read_text(encoding="utf-8"))
+    assert "train_mtp_last50" not in rec0["final"] and all("train_mtp_recent" not in p for p in rec0["curve"])
+
+
+@needs_tok
+def test_val_bpb_and_heldout_ignore_the_mtp_heads(data_dir):
+    """Val-shard bpb and the held-out scorer must read the main head only, with MTP heads present and non-trivial."""
+    from orrery.configuration_orrery import OrreryConfig
+    from orrery.modeling_orrery import OrreryForCausalLM
+    from orrery.train_lm import PRESETS
+
+    ctx = L.DataContext(data_dir, TOKENIZER_DIR)
+    kw = dict(PRESETS["zero-core-smoke-60m"])
+    kw.update(TINY_OVERRIDES, vocab_size=len(ctx.tok), bos_token_id=1, eos_token_id=2, pad_token_id=0, mtp_steps=2,
+              mtp_loss_weight=5.0)
+    torch.manual_seed(0)
+    model = OrreryForCausalLM(OrreryConfig(**kw)).eval()
+    with torch.no_grad():
+        for p in model.mtp_heads.parameters():
+            p.add_(0.5 * torch.randn_like(p))
+    seq, bs, n_batches = 32, 2, 5
+    res = L.eval_val_shard(model, ctx, seq_len=seq, batch_size=bs, min_tokens=n_batches * bs * (seq - 1),
+                           device=torch.device("cpu"), want_unigram=False)
+    toks = torch.from_numpy(np.fromfile(ctx.val_shard, dtype="<u2")[: n_batches * bs * seq].astype(np.int64)).view(-1, seq)
+    with torch.no_grad():
+        logits = model(input_ids=toks, use_cache=False).logits.float()
+        full = model(input_ids=toks, labels=toks, use_cache=False)
+    ce = torch.nn.functional.cross_entropy(logits[:, :-1].reshape(-1, logits.shape[-1]), toks[:, 1:].reshape(-1), reduction="sum")
+    assert res["val_ce_nats"] == pytest.approx(float(ce) / res["val_tokens_scored"], rel=1e-4)
+    # the unscored path would have been polluted: the full training loss differs from the main-head CE
+    assert full.mtp_loss is not None and abs(float(full.loss) - float(full.ce_loss)) > 0.1
+    assert float(full.ce_loss) == pytest.approx(res["val_ce_nats"], rel=1e-4)
+    # the held-out scorer calls the model without labels, so it can only ever see main-head logits
+    seen: list[dict] = []
+    orig_forward = model.forward
+
+    def spy(*args, **kwargs):
+        seen.append(dict(kwargs))
+        return orig_forward(*args, **kwargs)
+
+    model.forward = spy  # type: ignore[method-assign]
+    try:
+        with torch.no_grad():
+            L.eval_heldout(model, ctx, seq_len=seq, device=torch.device("cpu"), names=list(ctx.heldout), max_docs=1)
+    finally:
+        model.forward = orig_forward  # type: ignore[method-assign]
+    assert seen and all("labels" not in k for k in seen)

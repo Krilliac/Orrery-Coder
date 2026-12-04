@@ -1828,6 +1828,8 @@ def _build_config_from_args(
     preset_cfg = dict(PRESETS[args.preset])
     preset_cfg["vocab_size"] = len(tokenizer)
     preset_cfg["mtp_steps"] = args.mtp_steps
+    if getattr(args, "mtp_loss_weight", None) is not None:
+        preset_cfg["mtp_loss_weight"] = float(args.mtp_loss_weight)
     preset_cfg["bos_token_id"] = tokenizer.bos_token_id
     preset_cfg["eos_token_id"] = tokenizer.eos_token_id
     preset_cfg["pad_token_id"] = tokenizer.pad_token_id
@@ -2026,6 +2028,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     # Architecture & speedup options
     parser.add_argument("--mtp-steps", type=int, default=0, help="Multi-Token Prediction auxiliary heads (0 disables)")
+    parser.add_argument(
+        "--mtp-loss-weight",
+        type=float,
+        default=None,
+        help="Weight of the MTP auxiliary loss in the total loss (default: the preset / OrreryConfig value, 0.3). "
+        "Only used with --mtp-steps > 0; the MTP heads are training-only and are dropped at export.",
+    )
     parser.add_argument("--engram-mode", choices=["cpu", "gpu", "off"], default=None, help="Engram placement: cpu, gpu, or off")
     parser.add_argument("--engram-device", choices=["auto", "cpu", "cuda"], default="cpu", help="Legacy alias when --engram-mode omitted")
     parser.add_argument("--num-recursions", type=int, default=None)
@@ -2265,6 +2274,7 @@ def _validate_run_args(args: argparse.Namespace) -> None:
     at_least("--log-every", args.log_every, 0)
     at_least("--warmup", args.warmup, 0)
     at_least("--mtp-steps", args.mtp_steps, 0)
+    at_least("--mtp-loss-weight", getattr(args, "mtp_loss_weight", None), 0)
     at_least("--save-state-every", args.save_state_every, 0)
     at_least("--milestone-every", args.milestone_every, 0)
     at_least("--prelude-layers", args.prelude_layers, 0)
@@ -3249,6 +3259,8 @@ def _main_body(
         steps_completed = start_step
         last_train_loss: float | None = None
         last_train_ce: float | None = None
+        last_train_mtp: float | None = None
+        mtp_logging = int(getattr(cfg, "mtp_steps", 0) or 0) > 0
         stopped_by_clock = False
         stopped_by_signal: str | None = None
 
@@ -3444,6 +3456,7 @@ def _main_body(
                 optimizer.zero_grad(set_to_none=True)
                 step_loss_t = torch.zeros((), device=device, dtype=torch.float32)
                 step_ce_t = torch.zeros((), device=device, dtype=torch.float32)
+                step_mtp_t = torch.zeros((), device=device, dtype=torch.float32)
                 local_step_non_pad_t = torch.zeros((), device=device, dtype=torch.float32)
                 local_step_tokens = 0
                 for micro_idx in range(args.grad_accum):
@@ -3470,6 +3483,10 @@ def _main_body(
                     ce = getattr(out, "ce_loss", None)
                     ce_t = ce if ce is not None else out.loss
                     step_ce_t = step_ce_t + ce_t.detach().float() / args.grad_accum
+                    # The MTP term is reported on its own (unweighted mean over heads), never folded into ce.
+                    mtp_t = getattr(out, "mtp_loss", None)
+                    if mtp_t is not None:
+                        step_mtp_t = step_mtp_t + mtp_t.detach().float() / args.grad_accum
 
                 if ddp_active:
                     missing_grads = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
@@ -3484,11 +3501,13 @@ def _main_body(
                             step_ce_t.reshape(()),
                             torch.tensor(float(local_step_tokens), device=step_loss_t.device, dtype=torch.float32),
                             local_step_non_pad_t.reshape(()),
+                            step_mtp_t.reshape(()),
                         ]
                     )
                     dist.all_reduce(reduce_vec, op=dist.ReduceOp.SUM)
                     step_loss_t = reduce_vec[0] / float(world_size)
                     step_ce_t = reduce_vec[1] / float(world_size)
+                    step_mtp_t = reduce_vec[4] / float(world_size)
                     step_tokens_added = int(round(reduce_vec[2].item()))
                     step_non_pad_added = int(round(reduce_vec[3].item()))
                 else:
@@ -3595,13 +3614,17 @@ def _main_body(
 
                 if need_log or need_eval:
                     last_train_ce = step_ce_value if step_ce_value is not None else float(step_ce_t.item())
+                    if mtp_logging:
+                        last_train_mtp = float(step_mtp_t.item())  # one extra host read, only on log / eval steps
 
                 if need_log and is_main_process:
                     session_tps = (tokens_seen - session_start_tokens) / max(train_now, 1e-6)
                     epoch_now = shard_loader.epoch if shard_loader is not None else 0
                     print(
                         f"step {steps_completed:5d}/{args.steps} | seq={cur_seq} | loss={last_train_loss:.4f} | "
-                        f"ce={last_train_ce:.4f} | lr_mult={mult:.4f} | ep={epoch_now} | "
+                        f"ce={last_train_ce:.4f} | "
+                        + (f"mtp={last_train_mtp:.4f} | " if last_train_mtp is not None else "")
+                        + f"lr_mult={mult:.4f} | ep={epoch_now} | "
                         f"tok={tokens_seen:,} | {session_tps:,.0f} tok/s | wall={total_wall_now:.1f}s",
                         flush=True,
                     )
@@ -3610,6 +3633,7 @@ def _main_body(
                         step=steps_completed,
                         loss=round(last_train_loss, 6),
                         ce_loss=round(last_train_ce, 6),
+                        **({"mtp_loss": round(last_train_mtp, 6)} if last_train_mtp is not None else {}),
                         lr_mult=round(mult, 6),
                         tokens=tokens_seen,
                         session_tokens=tokens_seen - session_start_tokens,
@@ -3635,6 +3659,7 @@ def _main_body(
                             "non_pad_tokens": non_pad_tokens,
                             "train_loss": round(last_train_loss, 4),
                             "train_ce_loss": round(last_train_ce if last_train_ce is not None else 0.0, 4),
+                            **({"train_mtp_loss": round(last_train_mtp, 4)} if last_train_mtp is not None else {}),
                             **val_res,
                         }
                     )
