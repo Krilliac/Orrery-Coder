@@ -1849,3 +1849,15 @@ def test_export_cost_matches_the_exporter():
             if not meta["export_cost"]:
                 unflagged[spec["rung"]] = str(exc)[:90]
     assert not unflagged, unflagged
+
+
+def test_runner_sha256_is_the_code_that_was_imported(monkeypatch):
+    """A receipt's runner hash names the runner that is executing, not the file on disk when it is written.
+
+    A ladder edit mid-run once stamped every later receipt with a hash of code the process never loaded.
+    """
+    on_disk_at_import = hashlib.sha256(Path(L.__file__).read_bytes()).hexdigest()
+    assert L.RUNNER_SHA256 == on_disk_at_import
+    # Simulate the runner file changing on disk after import: env_info must keep reporting the imported code.
+    monkeypatch.setattr(L, "_sha256_file", lambda path: "edited-after-import")
+    assert L.env_info(torch.device("cpu"))["runner_sha256"] == on_disk_at_import

@@ -316,6 +316,12 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+# The runner that is executing, hashed once at import. Hashing __file__ when each receipt is written
+# records whatever is on disk at that moment: an edit during a multi-hour ladder stamped every later
+# receipt with code that never ran in that process, and split one run's receipts into "incomparable" sets.
+RUNNER_SHA256 = _sha256_file(Path(__file__).resolve())
+
+
 def data_fingerprint(data_dir: Path, tokenizer_dir: Path) -> dict[str, str]:
     """Cheap identity of the data a run trains on: manifest.json and tokenizer.json digests (no shard hashing)."""
     return {
@@ -505,7 +511,7 @@ def env_info(device: Any) -> dict[str, Any]:
         "fla": _dist_version("flash-linear-attention", "fla-core"),
         "transformers": _dist_version("transformers"),
         "device": str(device),
-        "runner_sha256": _sha256_file(Path(__file__).resolve()),
+        "runner_sha256": RUNNER_SHA256,
     }
     if device.type == "cuda":
         props = torch.cuda.get_device_properties(device)
