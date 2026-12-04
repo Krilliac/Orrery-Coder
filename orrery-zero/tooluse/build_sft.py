@@ -29,6 +29,8 @@ import hashlib
 import json
 import platform
 import random
+import re
+import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
@@ -42,6 +44,7 @@ from tooluse import protocol, sandbox as sb, tasks as T  # noqa: E402
 
 VAL_SEED0 = 10_000
 HELDOUT_SEED0 = 20_000
+VAL_CANDIDATE_FACTOR = 5
 SHELL_HINT = {"bash": "Use bash.", "pwsh": "Use PowerShell."}
 MAX_ASSISTANT_CHARS = 8000   # orrery.tool_protocol.parse_action refuses an action longer than 8192 characters
 
@@ -197,6 +200,29 @@ def validate_rows(rows: list[dict], tokenizer=None) -> list[str]:
     return problems
 
 
+def _tool_version(exe: str | None) -> str | None:
+    """``"<basename> <version>"`` for an interpreter, never its path (the path can hold the account name)."""
+    if not exe:
+        return None
+    name = Path(exe).stem.lower()
+    try:
+        done = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL,
+                              encoding="utf-8", errors="replace")
+        match = re.search(r"\d+(?:\.\d+)+", (done.stdout or "") + " " + (done.stderr or ""))
+    except (OSError, subprocess.SubprocessError):
+        match = None
+    return f"{name} {match.group(0)}" if match else name
+
+
+def _executed_on() -> dict:
+    """Provenance with no absolute paths: tool names and versions only."""
+    csc = sb.csharp_compiler()
+    csc_version = re.search(r"v\d+(?:\.\d+)*", csc.replace("\\", "/")) if csc else None
+    return {"platform": platform.platform(), "python": platform.python_version(),
+            "shells": {s: _tool_version(sb.find_shell(s)) for s in sb.SHELLS},
+            "cxx": sb.cxx_compiler(), "csharp": ("csc " + csc_version.group(0)) if csc_version else ("csc" if csc else None)}
+
+
 def _write_jsonl(path: Path, rows: list[dict]) -> str:
     digest = hashlib.sha256()
     with path.open("w", encoding="utf-8", newline="\n") as handle:
@@ -211,10 +237,10 @@ def build(out: Path, *, train_seeds: int, val_seeds: int, heldout_seeds: int, sh
           families: list[str] | None = None, workers: int = 4, tokenizer_dir: Path | None = None, validate: bool = True,
           both_shells: bool = False) -> dict:
     """Build the whole data set; returns the manifest (also written to ``out/manifest.json``)."""
-    if not (0 <= train_seeds <= VAL_SEED0 and 0 <= val_seeds <= HELDOUT_SEED0 - VAL_SEED0 and heldout_seeds >= 0):
+    if not (0 <= train_seeds <= VAL_SEED0 and 0 <= val_seeds * VAL_CANDIDATE_FACTOR <= HELDOUT_SEED0 - VAL_SEED0 and heldout_seeds >= 0):
         # train uses seeds [0, train), validation [VAL_SEED0, VAL_SEED0 + val) and eval_tooluse's in-distribution reference
         # starts at HELDOUT_SEED0: the ranges only stay disjoint inside these bounds.
-        raise ValueError(f"seed ranges overlap: need train_seeds <= {VAL_SEED0} and val_seeds <= {HELDOUT_SEED0 - VAL_SEED0}")
+        raise ValueError(f"seed ranges overlap: need train_seeds <= {VAL_SEED0} and val_seeds <= {(HELDOUT_SEED0 - VAL_SEED0) // VAL_CANDIDATE_FACTOR}")
     out.mkdir(parents=True, exist_ok=True)
     train_families = [f for f in (families or T.TRAIN_FAMILIES) if f in T.TRAIN_FAMILIES]
     if families and set(families) - set(T.TRAIN_FAMILIES):
@@ -223,7 +249,10 @@ def build(out: Path, *, train_seeds: int, val_seeds: int, heldout_seeds: int, sh
     if not shells:
         raise sb.SandboxError("none of the requested shells is available")
     jobs = []
-    for split, base, count in (("train", 0, train_seeds), ("validation", VAL_SEED0, val_seeds)):
+    # Validation draws VAL_CANDIDATE_FACTOR times as many candidate seeds as requested; those whose prompt is already in
+    # train (or repeats inside validation) are skipped and the first ``val_seeds`` survivors per family are kept, so a
+    # family whose prompts collide only sometimes still gets its validation rows.
+    for split, base, count in (("train", 0, train_seeds), ("validation", VAL_SEED0, val_seeds * VAL_CANDIDATE_FACTOR)):
         for f in train_families:
             for seed in range(base, base + count):
                 chooser = random.Random(f"shell:{f}:{seed}")
@@ -247,12 +276,26 @@ def build(out: Path, *, train_seeds: int, val_seeds: int, heldout_seeds: int, sh
                 continue
             results[split].append(trajectory)
             kept[f"{split}/{family}/{shell}/{trajectory['failure'] or 'canonical'}"] += 1
-    train_prompts = {t["task"].prompt for t in results["train"]}
+    train_prompts = {t["task"].prompt for t in results["train"]} | {t["prompt"] for t in results["train"]}
+    validation_candidates = len(results["validation"])
     validation_before = {t["task"].family for t in results["validation"]}
-    validation_total = len(results["validation"])
-    results["validation"] = [t for t in results["validation"] if t["task"].prompt not in train_prompts]
-    validation_removed = validation_total - len(results["validation"])
-    validation_families_lost = sorted(validation_before - {t["task"].family for t in results["validation"]})
+    seen_prompts: dict[str, set[str]] = {}
+    seeds_kept: dict[str, set[int]] = {}
+    selected = []
+    for t in results["validation"]:                     # submission order = ascending seed within a family
+        fam, seed = t["task"].family, t["task"].seed
+        if seed not in seeds_kept.setdefault(fam, set()) and len(seeds_kept[fam]) >= val_seeds:
+            continue
+        if t["task"].prompt in train_prompts or t["prompt"] in train_prompts:
+            continue
+        if seed not in seeds_kept[fam] and t["task"].prompt in seen_prompts.setdefault(fam, set()):
+            continue
+        seeds_kept[fam].add(seed)
+        seen_prompts[fam].add(t["task"].prompt)
+        selected.append(t)
+    results["validation"] = selected
+    validation_removed = validation_candidates - len(selected)
+    validation_families_lost = sorted(validation_before - {t["task"].family for t in selected})
     rows = {split: [row for t in results[split] for row in t["rows"]] for split in results}
     problems: list[str] = []
     if validate:
@@ -280,17 +323,18 @@ def build(out: Path, *, train_seeds: int, val_seeds: int, heldout_seeds: int, sh
         # train is removed here. ``distinct_prompts`` is what training effectively sees; ``rows`` is before that drop.
         "distinct_prompts": {split: len({t["task"].prompt for t in results[split]}) for split in results},
         "validation_removed_prompt_overlap": validation_removed,
+        "validation_candidate_trajectories": validation_candidates,
+        "validation_trajectories_kept_by_family": dict(sorted(Counter(t["task"].family for t in results["validation"]).items())),
         "validation_families_without_rows": validation_families_lost,
         "kept": dict(sorted(kept.items())),
         "dropped": dict(sorted(drops.items())),
         "unavailable_families": sorted(unavailable),
         "train_families": train_families, "heldout_families": list(T.HELDOUT_FAMILIES),
         "heldout_tasks": len(heldout), "shells": shells, "both_shells": both_shells, "recovery_rate": recovery_rate,
-        "seeds": {"train": [0, train_seeds], "validation": [VAL_SEED0, VAL_SEED0 + val_seeds], "heldout": [HELDOUT_SEED0, HELDOUT_SEED0 + heldout_seeds]},
+        "seeds": {"train": [0, train_seeds], "validation": [VAL_SEED0, VAL_SEED0 + val_seeds * VAL_CANDIDATE_FACTOR], "heldout": [HELDOUT_SEED0, HELDOUT_SEED0 + heldout_seeds]},
         "validated_with_posttrain_code": bool(validate), "encoded_with_tokenizer": bool(tokenizer_dir and validate),
         "sha256": hashes,
-        "executed_on": {"platform": platform.platform(), "python": platform.python_version(), "shells": {s: sb.find_shell(s) for s in sb.SHELLS},
-                        "cxx": sb.cxx_compiler(), "csharp": sb.csharp_compiler()},
+        "executed_on": _executed_on(),
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return manifest

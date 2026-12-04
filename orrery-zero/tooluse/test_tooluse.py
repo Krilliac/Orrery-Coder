@@ -484,6 +484,39 @@ def test_build_writes_posttrain_schema_and_the_loader_accepts_it(tmp_path):
     assert "run" not in tp.ACTIONS and tp.hermes_tools()[0]["function"]["name"] == "shell"   # shim restored
 
 
+@needs_bash
+def test_written_files_carry_no_account_name_home_path_or_hostname(tmp_path):
+    import getpass
+    import socket
+
+    shells = ["bash"] + (["pwsh"] if HAS_PWSH else [])
+    out = tmp_path / "sft"
+    manifest = B.build(out, train_seeds=2, val_seeds=1, heldout_seeds=1, shells=shells, recovery_rate=0.5,
+                       families=["csv_sum", "missing_tool", "text_transform"], workers=2, validate=False)
+    report = tmp_path / "eval.json"
+    assert E.main(["--policy", "noop", "--per-family", "1", "--out", str(report)]) == 0
+    files = sorted(out.iterdir()) + [report]
+    assert {f.name for f in files} >= {"manifest.json", "train.jsonl", "validation.jsonl", "heldout_tasks.jsonl", "eval.json"}
+    needles = set()
+    user = getpass.getuser()
+    if len(user) >= 3 and user.lower() != "user":
+        needles.add(user)
+    home = str(Path.home())
+    for value in (home, home.replace("\\", "/"), os.environ.get("USERPROFILE"), os.environ.get("HOME"), socket.gethostname()):
+        if value and len(value) >= 3 and value not in ("/", "/root"):
+            needles.add(value)
+            needles.add(value.replace("\\", "\\\\"))     # JSON-escaped spelling
+            needles.add(value.replace("\\", "/"))
+    assert needles
+    for path in files:
+        text = path.read_text(encoding="utf-8").lower()
+        for needle in needles:
+            assert needle.lower() not in text, f"{needle!r} leaked into {path.name}"
+    for tool in manifest["executed_on"]["shells"].values():
+        assert tool is None or ("\\" not in tool and "/" not in tool), tool
+    assert isinstance(manifest["validation_candidate_trajectories"], int)
+
+
 def test_posttrain_tooluse_installs_the_shim_and_forwards_arguments(monkeypatch):
     from orrery import posttrain_code as pc, tool_protocol as tp
     from tooluse import posttrain_tooluse as P
