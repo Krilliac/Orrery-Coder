@@ -90,7 +90,8 @@
       "id": "Q4",
       "group": "Q4",
       "kind": "quality",
-      "description": "Dense GQA + kv_short_conv=4: is the hybrid's lead just a local conv?",
+      "export_cost": true,
+      "description": "Dense GQA + kv_short_conv=4: is the hybrid's lead just a local conv? Not exportable to GGUF today.",
       "run": {"config_overrides": {"kv_short_conv": 4}}
     },
     {

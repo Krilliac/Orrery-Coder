@@ -859,7 +859,7 @@ def test_rungs_json_expands_and_every_config_builds():
     assert sum(1 for i in ids if i.startswith("Q1_")) == 5
     assert sorted(s["seed"] for s, _ in runs if s["rung"] == "Q0") == [1337, 2027, 3407]
     meta = {m["rung"]: m for _, m in runs}
-    assert {r for r, m in meta.items() if m["export_cost"] and r[0] == "Q"} == {"Q5", "Q6", "Q7", "Q11"}
+    assert {r for r, m in meta.items() if m["export_cost"] and r[0] == "Q"} == {"Q4", "Q5", "Q6", "Q7", "Q11"}
     assert meta["Q0"]["compare_to"] is None and meta["Q4"]["compare_to"] == "Q0"
     # lane integration: Q0L is Q0 + per-language eval; every lane rung sets the same dir and compares to Q0L
     assert meta["Q0L"]["compare_to"] is None and "Q0L" in ids
@@ -1826,3 +1826,26 @@ def test_count_params_counts_value_embeds_as_embedding_parameters():
 
     c = L.count_params(M())
     assert c["embedding"] == 40 + 20 + 20 + 40 and c["non_embedding"] == 16 and c["total"] == 136
+
+
+def test_export_cost_matches_the_exporter():
+    """A rung whose config the GGUF / Qwen3 exporter refuses must carry export_cost: it doubles the KEEP bar.
+
+    Q4 (kv_short_conv) was missing the flag and was judged KEEP against the 1x bar.
+    """
+    from orrery.export_gguf import check_exportable_config
+
+    runs = L.expand_runs(L.load_rungs(L.DEFAULT_RUNGS))
+    ctx = SimpleNamespace(tok=_FakeTok())
+    unflagged: dict[str, str] = {}
+    seen: set[str] = set()
+    for spec, meta in runs:
+        if spec["rung"] in seen:
+            continue
+        seen.add(spec["rung"])
+        try:
+            check_exportable_config(L.build_config(spec, ctx).to_dict())
+        except ValueError as exc:
+            if not meta["export_cost"]:
+                unflagged[spec["rung"]] = str(exc)[:90]
+    assert not unflagged, unflagged
