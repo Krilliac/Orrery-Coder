@@ -238,6 +238,12 @@ def test_export_gguf_fail_closed_guards(tmp_path: Path):
     with pytest.raises(ValueError, match="deltanet"):
         export_orrery_to_gguf(dn_dir, tmp_path / "dn.gguf")
 
+    # 5. ResFormer value residual refused (extra value_lam tensors, no v-mix in llama.cpp graphs)
+    vr_dir = tmp_path / "value_residual"
+    _save_small_model(vr_dir, attn_value_residual=True)
+    with pytest.raises(ValueError, match="attn_value_residual"):
+        export_orrery_to_gguf(vr_dir, tmp_path / "vr.gguf")
+
 
 def test_gguf_native_presets_meta_shapes():
     for name in ("tiny-gguf", "1b-gguf-core", "1b-gguf", "3b-gguf-core", "3b-gguf"):

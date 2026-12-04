@@ -1111,6 +1111,7 @@ def test_cloud_train_setup_md_and_preflight(tmp_path, monkeypatch):
         overfit_max_steps=160,
         receipt_out=receipt_path,
         use_micro_for_tests=True,
+        min_throughput_tok_s=None,  # CPU speed is machine dependent: informational here, enforced in its own test
     )
     assert ok_pre["ready"] is True
     assert ok_pre["authenticated"] is True
@@ -1247,6 +1248,7 @@ def test_cloud_train_stage_and_launch_dry_run_and_execute(tmp_path):
         staging_repo="u/orrery-zero-staging",
         checkpoint_repo="u/orrery-zero-checkpoints",
         profile="free-credit-smoke",
+        total_tokens=4_000_000,
         execute=True,
         token=secret_tok,
         api=FakeApi(),
@@ -1763,12 +1765,15 @@ def test_t4_t6_t7_t8_b6_fp8_calibration_pins_and_smoke(tmp_path, monkeypatch):
         staging_repo="u/s", checkpoint_repo="u/cal", preset="tiny", max_minutes=5.0, steps=10, seq_len=16,
         batch_size=2, grad_accum=1, warmup=1, eval_every=0, save_state_every=0, save_every_minutes=0.0,
         calibrate_minutes=0.02, min_tokens_per_usd=1.0, hourly_usd_est=2.75, lr_sweep=True,
+        allow_projected_calibration=True,
         muon_lr_grid=(1e-3, 3e-3), adam_lr_grid=(3e-4, 6e-4), device_spec="cpu", work_dir=tmp_path / "w_cal",
         api=FakeHubApi(), downloader=_dl_staged, file_downloader=file_dl, force_single_process=True,
     )
     assert cal_res["calibration"]["measured_tok_s"] > 0
     assert cal_res["calibration"]["tokens_per_usd"] > 0
     assert cal_res["calibration"]["aborted_below_plan"] is False
+    assert cal_res["calibration"]["projected"] is True
+    assert cal_res["calibration"]["measured_device"] == cal_res["device"]
     assert len(cal_res["lr_sweep_table"]) == 2
 
     with pytest.raises(RuntimeError, match="min_tokens_per_usd"):
@@ -1776,6 +1781,7 @@ def test_t4_t6_t7_t8_b6_fp8_calibration_pins_and_smoke(tmp_path, monkeypatch):
             staging_repo="u/s", checkpoint_repo="u/cal2", preset="tiny", max_minutes=5.0, steps=4, seq_len=16,
             batch_size=2, grad_accum=1, warmup=1, eval_every=0, save_state_every=0, save_every_minutes=0.0,
             calibrate_minutes=0.02, min_tokens_per_usd=1e15, hourly_usd_est=2.75, device_spec="cpu",
+            allow_projected_calibration=True,
             work_dir=tmp_path / "w_cal_fail", api=FakeHubApi(), downloader=_dl_staged, file_downloader=file_dl,
             force_single_process=True,
         )
@@ -1798,6 +1804,296 @@ def test_t4_t6_t7_t8_b6_fp8_calibration_pins_and_smoke(tmp_path, monkeypatch):
     assert t8_res["reload_max_abs_logit_diff"] == 0.0
     assert t8_res["push_to_hf_dry_run_returncode"] == 0
     assert t8_receipt.is_file()
+
+
+# --------------------------------------------------------------------------------------
+# 6b. Remaining cloud findings (T1, T3, NEW-1, NEW-2, NEW-3, NEW-6, NEW-7, --compile)
+# --------------------------------------------------------------------------------------
+
+
+def _staged_downloader(tok_dir: Path, data_dir: Path):
+    import shutil
+
+    def _dl(*, repo_id, repo_type, local_dir, token=None):
+        dst = Path(local_dir)
+        (dst / "orrery").mkdir(parents=True, exist_ok=True)
+        for p in (REPO_ROOT / "orrery").glob("*.py"):
+            shutil.copy2(p, dst / "orrery" / p.name)
+        shutil.copytree(tok_dir, dst / "tokenizer", dirs_exist_ok=True)
+        shutil.copytree(data_dir, dst / "data", dirs_exist_ok=True)
+        (dst / "DECONTAMINATION-PROOF-ZERO.json").write_text(
+            json.dumps({"blocked_hits": 0, "eval_sources_checked_count": 38}), encoding="utf-8"
+        )
+        return str(dst)
+
+    return _dl
+
+
+def test_t1_hf_jobs_burst_main_refuses_execute(capsys):
+    burst = _load_module_from_path("_test_burst_t1_refuse", _HF_CLOUD_DIR / "hf_jobs_burst.py")
+    with pytest.raises(ValueError, match="orrery_cloud_train.py launch"):
+        burst.main(["--profile", "free-credit-smoke", "--max-minutes", "35", "--execute"])
+    # dry-run stays available and unchanged
+    res = burst.main(["--profile", "free-credit-smoke", "--max-minutes", "35"])
+    assert res["executed"] is False
+
+
+def test_new1_allow_multi_gpu_refused_and_new6_total_tokens_required():
+    ct = _load_module_from_path("_test_cloud_new1_new6", _HF_CLOUD_DIR / "orrery_cloud_train.py")
+    with pytest.raises(ValueError, match="allow-multi-gpu"):
+        ct.launch_cloud_training(profile="free-credit-smoke", flavor="rtx-pro-6000x2", allow_multi_gpu=True)
+    with pytest.raises(ValueError, match="allow-multi-gpu"):
+        ct.main(["launch", "--profile", "free-credit-smoke", "--allow-multi-gpu"])
+
+    class Api:
+        def run_uv_job(self, **kw):
+            return type("Job", (), {"id": "j", "url": "u"})()
+
+    with pytest.raises(ValueError, match="--total-tokens"):
+        ct.launch_cloud_training(
+            staging_repo="u/s", checkpoint_repo="u/c", execute=True, token="hf_TotalTok123456", api=Api()
+        )
+    ok = ct.launch_cloud_training(
+        staging_repo="u/s", checkpoint_repo="u/c", total_tokens=5_000_000, execute=True,
+        token="hf_TotalTok123456", api=Api(),
+    )
+    assert ok["executed"] is True
+    # Dry runs do not need a horizon, but carry it through when given
+    dry = ct.launch_cloud_training(profile="free-credit-smoke", total_tokens=7_000_000)
+    args = dry["run_uv_job_kwargs"]["script_args"]
+    assert args[args.index("--total-tokens") + 1] == "7000000"
+
+
+def test_new3_launch_worker_args_flavor_gate_default_compile():
+    ct = _load_module_from_path("_test_cloud_new3_args", _HF_CLOUD_DIR / "orrery_cloud_train.py")
+    import inspect
+
+    assert ct.DEFAULT_MIN_TOKENS_PER_USD > 0
+    assert (
+        inspect.signature(ct.run_remote_worker).parameters["min_tokens_per_usd"].default == ct.DEFAULT_MIN_TOKENS_PER_USD
+    )
+    assert inspect.signature(ct.launch_cloud_training).parameters["min_tokens_per_usd"].default == ct.DEFAULT_MIN_TOKENS_PER_USD
+    assert ct._build_remote_worker_parser().get_default("min_tokens_per_usd") == ct.DEFAULT_MIN_TOKENS_PER_USD
+
+    dry = ct.launch_cloud_training(profile="free-credit-smoke", calibrate_minutes=1.0)
+    a = dry["run_uv_job_kwargs"]["script_args"]
+    assert a[a.index("--min-tokens-per-usd") + 1] == str(float(ct.DEFAULT_MIN_TOKENS_PER_USD))
+    assert a[a.index("--flavor") + 1] == "rtx-pro-6000"
+    assert "RTX PRO 6000" in a[a.index("--flavor-gpu") + 1]
+    assert a[a.index("--hourly-usd-est") + 1] == "2.75"
+    assert "--compile" in a and "--allow-projected-calibration" not in a
+    a2 = ct.launch_cloud_training(
+        profile="free-credit-smoke", compile=False, allow_projected_calibration=True
+    )["run_uv_job_kwargs"]["script_args"]
+    assert "--compile" not in a2 and "--allow-projected-calibration" in a2
+    # CLI --no-compile
+    a3 = ct.main(["launch", "--profile", "free-credit-smoke", "--no-compile"])["run_uv_job_kwargs"]["script_args"]
+    assert "--compile" not in a3
+    # CPU flavor defaults compile off
+    a4 = ct.launch_cloud_training(profile="free-credit-smoke", flavor="cpu-upgrade")["run_uv_job_kwargs"]["script_args"]
+    assert "--compile" not in a4
+
+    m = ct._device_matches_flavor
+    pro = "NVIDIA RTX PRO 6000 Blackwell 96GB GDDR7"
+    assert m("NVIDIA RTX PRO 6000 Blackwell Workstation Edition", pro) is True
+    assert m("NVIDIA GeForce RTX 5070 Ti", pro) is False
+    assert m("NVIDIA L40S", "NVIDIA L40S 48GB") is True
+    assert m("NVIDIA L40S", "NVIDIA L4 24GB") is False
+    assert m("cpu", "NVIDIA T4 16GB") is False
+    assert m("NVIDIA T4", None) is False
+
+
+def test_t3_preflight_real_shards_overlap_computed_throughput_enforced(tmp_path, monkeypatch):
+    from orrery import train_lm
+
+    ct = _load_module_from_path("_test_cloud_t3_real", _HF_CLOUD_DIR / "orrery_cloud_train.py")
+    tok_dir, data_dir = _make_cloud_shard_bundle(tmp_path / "shards")
+    monkeypatch.setitem(train_lm.PRESETS, "tiny", dict(_MICRO_PRESET_TEST))
+    common = dict(
+        preset="tiny", data_dir=data_dir, tokenizer_dir=tok_dir, device_spec="cpu", seq_len=16, batch_size=2,
+        overfit_max_steps=10, use_micro_for_tests=True,
+    )
+
+    # Real shards: the overlap check decodes real train/val text and enforces the throughput floor.
+    res = ct.run_training_preflight_checks(min_throughput_tok_s=1e12, overlap_ngram_chars=24, **common)
+    held = res["checks"]["heldout_eval"]
+    assert held["overlap_source"] == "decoded_shards"
+    assert held["overlap_computed"] is True
+    assert held["overlap_val_sequences"] > 0 and held["overlap_train_sequences"] > 0
+    assert held["template_overlap_hits"] > 0  # the fixture's val/train docs share a template -> check can FAIL
+    assert held["ok"] is False
+    tput = res["checks"]["throughput"]
+    assert tput["ok"] is False and tput["informational"] is False and tput["min_tokens_per_sec"] == 1e12
+    assert res["passed"] is False
+
+    # Informational throughput: only needs > 0 tok/s and says so in the receipt
+    monkeypatch.setattr(
+        ct, "_decode_shard_text_samples", lambda **kw: (_ for _ in ()).throw(ValueError("cannot decode"))
+    )
+    res2 = ct.run_training_preflight_checks(min_throughput_tok_s=None, **common)
+    assert res2["checks"]["throughput"]["informational"] is True
+    assert res2["checks"]["throughput"]["ok"] is True
+    held2 = res2["checks"]["heldout_eval"]
+    assert held2["overlap_computed"] is False and "cannot decode" in held2["overlap_error"]
+    assert held2["ok"] is False and res2["passed"] is False
+
+
+def test_new2_lr_sweep_choice_persisted_in_latest_json_and_reused_on_resume(tmp_path, monkeypatch):
+    from orrery import train_lm
+
+    ct = _load_module_from_path("_test_cloud_new2", _HF_CLOUD_DIR / "orrery_cloud_train.py")
+    tok_dir, data_dir = _make_cloud_shard_bundle(tmp_path / "shards")
+    monkeypatch.setitem(train_lm.PRESETS, "tiny", dict(_MICRO_PRESET_TEST))
+    repos, _, FakeHubApi, file_dl = _build_fake_hub_state()
+    dl = _staged_downloader(tok_dir, data_dir)
+
+    common = dict(
+        staging_repo="u/s", checkpoint_repo="u/lr", preset="tiny", max_minutes=10, seq_len=16, batch_size=2,
+        grad_accum=1, warmup=1, eval_every=0, save_state_every=2, upload_every_minutes=0.002, device_spec="cpu",
+        seed=1337, api=FakeHubApi(), downloader=dl, file_downloader=file_dl, force_single_process=True,
+        lr_sweep=True, muon_lr_grid=(1e-3, 3e-3), adam_lr_grid=(3e-4, 6e-4),
+    )
+    b1 = ct.run_remote_worker(steps=2, work_dir=tmp_path / "burst1", **common)
+    pointer = json.loads(repos["u/lr"]["latest.json"].decode("utf-8"))
+    chosen = pointer["lr_choice"]
+    assert chosen["source"] == "lr_sweep"
+    assert chosen["muon_lr"] in (1e-3, 3e-3) and chosen["adam_lr"] in (3e-4, 6e-4)
+    assert b1["lr_choice"] == chosen
+    assert len(b1["lr_sweep_table"]) == 2
+
+    # Burst 2 (CLI LRs differ): the worker must pass the swept LRs, not the CLI ones, and must not re-sweep.
+    seen: dict = {}
+
+    def _fake_main(argv):
+        seen["argv"] = list(argv)
+        raise RuntimeError("stop-after-argv")
+
+    monkeypatch.setattr(train_lm, "main", _fake_main)
+    with pytest.raises(RuntimeError, match="stop-after-argv"):
+        ct.run_remote_worker(steps=2, work_dir=tmp_path / "burst2", muon_lr=0.0123, lr=0.0456, **common)
+    argv = seen["argv"]
+    assert float(argv[argv.index("--muon-lr") + 1]) == chosen["muon_lr"]
+    assert float(argv[argv.index("--adam-lr") + 1]) == chosen["adam_lr"]
+    assert "--resume-state" in argv
+    assert not (tmp_path / "burst2" / "lr_sweep").exists()
+
+    # A resumed burst re-persists the swept choice with source resumed_lr_sweep
+    monkeypatch.undo()
+    monkeypatch.setitem(train_lm.PRESETS, "tiny", dict(_MICRO_PRESET_TEST))
+    b2 = ct.run_remote_worker(steps=2, work_dir=tmp_path / "burst2b", muon_lr=0.0123, lr=0.0456, **common)
+    assert b2["lr_choice"]["source"] == "resumed_lr_sweep"
+    assert b2["lr_choice"]["muon_lr"] == chosen["muon_lr"]
+    ptr2 = json.loads(repos["u/lr"]["latest.json"].decode("utf-8"))
+    assert ptr2["lr_choice"]["source"] == "resumed_lr_sweep"
+
+    # Flag off (real worker path, lr_sweep=False) => pointer has exactly the previous schema
+    off_common = {k: v for k, v in common.items() if k not in ("lr_sweep", "muon_lr_grid", "adam_lr_grid")}
+    off_common["checkpoint_repo"] = "u/off"
+    off = ct.run_remote_worker(steps=2, work_dir=tmp_path / "burst_off", lr_sweep=False, **off_common)
+    assert off["lr_choice"]["source"] == "cli"
+    assert set(json.loads(repos["u/off"]["latest.json"].decode("utf-8"))) == {
+        "step", "run_id", "path", "sha256", "size_bytes", "updated_utc",
+    }
+
+
+def test_new3_calibration_requires_matching_flavor_or_explicit_projection(tmp_path, monkeypatch):
+    from orrery import train_lm
+
+    ct = _load_module_from_path("_test_cloud_new3_run", _HF_CLOUD_DIR / "orrery_cloud_train.py")
+    tok_dir, data_dir = _make_cloud_shard_bundle(tmp_path / "shards")
+    monkeypatch.setitem(train_lm.PRESETS, "tiny", dict(_MICRO_PRESET_TEST))
+    _, _, FakeHubApi, file_dl = _build_fake_hub_state()
+    dl = _staged_downloader(tok_dir, data_dir)
+    common = dict(
+        staging_repo="u/s", preset="tiny", max_minutes=5.0, steps=4, seq_len=16, batch_size=2, grad_accum=1,
+        warmup=1, eval_every=0, save_state_every=0, save_every_minutes=0.0, calibrate_minutes=0.02,
+        hourly_usd_est=2.75, device_spec="cpu", api=FakeHubApi(), downloader=dl, file_downloader=file_dl,
+        force_single_process=True, min_tokens_per_usd=1.0,
+    )
+    # CPU throughput priced with a GPU flavor: refused before training starts
+    with pytest.raises(RuntimeError, match="PROJECTED"):
+        ct.run_remote_worker(
+            checkpoint_repo="u/c1", work_dir=tmp_path / "w1", flavor="rtx-pro-6000",
+            flavor_gpu="NVIDIA RTX PRO 6000 Blackwell 96GB GDDR7", **common,
+        )
+    assert not (tmp_path / "w1" / "train_out" / "metrics.jsonl").exists()
+
+    res = ct.run_remote_worker(
+        checkpoint_repo="u/c2", work_dir=tmp_path / "w2", flavor="rtx-pro-6000",
+        flavor_gpu="NVIDIA RTX PRO 6000 Blackwell 96GB GDDR7", allow_projected_calibration=True, compile=True,
+        **common,
+    )
+    cal = res["calibration"]
+    assert cal["projected"] is True and cal["device_matches_flavor"] is False
+    assert cal["flavor"] == "rtx-pro-6000"
+    assert "PROJECTED" in cal["price_basis"] and "rtx-pro-6000" in cal["price_basis"]
+    assert cal["measured_device"] == res["device"]
+    # --compile is forwarded and recorded in the receipt
+    assert res["compile_requested"] is True
+
+
+def test_compile_flag_forwarded_to_train_argv_default_off(tmp_path, monkeypatch):
+    from orrery import train_lm
+
+    ct = _load_module_from_path("_test_cloud_compile", _HF_CLOUD_DIR / "orrery_cloud_train.py")
+    tok_dir, data_dir = _make_cloud_shard_bundle(tmp_path / "shards")
+    _, _, FakeHubApi, file_dl = _build_fake_hub_state()
+    dl = _staged_downloader(tok_dir, data_dir)
+    captured: list[list[str]] = []
+
+    def _fake_main(argv):
+        captured.append(list(argv))
+        raise RuntimeError("stop-after-argv")
+
+    monkeypatch.setattr(train_lm, "main", _fake_main)
+    base = dict(
+        staging_repo="u/s", checkpoint_repo="u/cmp", preset="tiny", max_minutes=5, steps=2, seq_len=16, batch_size=2,
+        grad_accum=1, device_spec="cpu", api=FakeHubApi(), downloader=dl, file_downloader=file_dl,
+        force_single_process=True,
+    )
+    for i, flag in enumerate((False, True)):
+        kw = {"compile": True} if flag else {}
+        with pytest.raises(RuntimeError, match="stop-after-argv"):
+            ct.run_remote_worker(work_dir=tmp_path / f"w{i}", **base, **kw)
+    assert "--compile" not in captured[0]
+    assert "--compile" in captured[1]
+    # Only that one flag is added (paths differ per work dir, so compare lengths)
+    assert len(captured[1]) == len(captured[0]) + 1
+
+
+def test_new7_flush_failure_does_not_mask_training_exception(tmp_path, monkeypatch, capsys):
+    from orrery import train_lm
+
+    ct = _load_module_from_path("_test_cloud_new7", _HF_CLOUD_DIR / "orrery_cloud_train.py")
+    tok_dir, data_dir = _make_cloud_shard_bundle(tmp_path / "shards")
+    _, _, FakeHubApi, file_dl = _build_fake_hub_state()
+    dl = _staged_downloader(tok_dir, data_dir)
+
+    def _boom(argv):
+        raise ValueError("training exploded")
+
+    def _bad_flush(self, *, final_metrics=None):
+        raise OSError("hub unreachable during flush")
+
+    monkeypatch.setattr(train_lm, "main", _boom)
+    monkeypatch.setattr(ct._BackgroundCheckpointUploader, "stop_and_flush", _bad_flush)
+    with pytest.raises(ValueError, match="training exploded") as ei:
+        ct.run_remote_worker(
+            staging_repo="u/s", checkpoint_repo="u/n7", preset="tiny", max_minutes=5, steps=2, seq_len=16,
+            batch_size=2, grad_accum=1, device_spec="cpu", work_dir=tmp_path / "w", api=FakeHubApi(),
+            downloader=dl, file_downloader=file_dl, force_single_process=True,
+        )
+    assert "hub unreachable" not in str(ei.value)
+    assert "hub unreachable during flush" in capsys.readouterr().err
+
+    # A flush failure after a SUCCESSFUL training run still surfaces (it must not be swallowed)
+    monkeypatch.setattr(train_lm, "main", lambda argv: {"steps_completed": 0})
+    with pytest.raises(OSError, match="hub unreachable"):
+        ct.run_remote_worker(
+            staging_repo="u/s", checkpoint_repo="u/n7b", preset="tiny", max_minutes=5, steps=2, seq_len=16,
+            batch_size=2, grad_accum=1, device_spec="cpu", work_dir=tmp_path / "w2", api=FakeHubApi(),
+            downloader=dl, file_downloader=file_dl, force_single_process=True,
+        )
 
 
 # --------------------------------------------------------------------------------------

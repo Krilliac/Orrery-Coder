@@ -1,0 +1,175 @@
+{
+  "schema": "orrery-ladder-rungs-v1",
+  "baseline": "Q0",
+  "notes": [
+    "Proxy: zero-core-62m-gqa, seq 2048 x batch 8 x accum 2 = 32,768 tokens/step, ~50M tokens (~0.87 epoch of the 57.77M-token v1 train set, so no repetition), WSD 5% warmup / 15% decay, Muon 2e-3 / Adam 6e-4 / wd 0.05.",
+    "Every quality run is scored at the TRAINED window (seq_len) on the val shard (>= 1M tokens) and on the held-out sets (clean + overlap when produced for the same shards, else repo_split).",
+    "Decision rule (run_ladder.py --summarize): KEEP if mean paired gain > spread and every paired seed agrees in sign; export_cost rungs, or rungs costing > 10% tok/s, need a gain > 2x spread. spread = max(range of baseline seeds, range of candidate seeds).",
+    "Q1 cells are 1 seed each. Re-run the best two with the other seeds: run_ladder.py --only <cell id> --seeds 2027 (the cell gets a second receipt; until then its decision is INSUFFICIENT). The muon_lr 2e-3 / wd 0.05 cell is Q0 itself.",
+    "Q11 costs about 2x the FLOPs per token (the trunk is run twice). Same-token comparison here; for the equal-wall-clock comparison from the plan, re-run Q0 with a doubled token budget (unique train data is 57.77M tokens, so that is ~1.7 epochs).",
+    "attn_backend 'cudnn' is the plan's baseline (cuDNN SDPA). It is UNVERIFIED on this GPU until T0/T2 have run; the receipt records the requested backend only."
+  ],
+  "defaults": {
+    "seeds": [1337, 2027],
+    "preset": "zero-core-62m-gqa",
+    "seq_len": 2048,
+    "batch_size": 8,
+    "grad_accum": 2,
+    "tokens": 50000000,
+    "muon_lr": 0.002,
+    "adam_lr": 0.0006,
+    "weight_decay": 0.05,
+    "compile_mode": "model",
+    "tf32": true,
+    "attn_backend": "cudnn",
+    "deltanet_backend": "auto",
+    "loader_opts": {"doc_shuffle": false, "fim_rate": 0.0}
+  },
+  "rungs": [
+    {
+      "id": "Q0",
+      "group": "Q0",
+      "kind": "quality",
+      "description": "Baseline dense GQA proxy; three seeds give the noise floor.",
+      "seeds": [1337, 2027, 3407],
+      "compare_to": null,
+      "run": {}
+    },
+    {
+      "id": "Q1_m1e-3_wd0.05",
+      "group": "Q1",
+      "kind": "quality",
+      "description": "LR grid: muon_lr 1e-3, weight_decay 0.05.",
+      "seeds": [1337],
+      "run": {"muon_lr": 0.001, "weight_decay": 0.05}
+    },
+    {
+      "id": "Q1_m1e-3_wd0.1",
+      "group": "Q1",
+      "kind": "quality",
+      "description": "LR grid: muon_lr 1e-3, weight_decay 0.1.",
+      "seeds": [1337],
+      "run": {"muon_lr": 0.001, "weight_decay": 0.1}
+    },
+    {
+      "id": "Q1_m2e-3_wd0.1",
+      "group": "Q1",
+      "kind": "quality",
+      "description": "LR grid: muon_lr 2e-3, weight_decay 0.1.",
+      "seeds": [1337],
+      "run": {"muon_lr": 0.002, "weight_decay": 0.1}
+    },
+    {
+      "id": "Q1_m4e-3_wd0.05",
+      "group": "Q1",
+      "kind": "quality",
+      "description": "LR grid: muon_lr 4e-3, weight_decay 0.05.",
+      "seeds": [1337],
+      "run": {"muon_lr": 0.004, "weight_decay": 0.05}
+    },
+    {
+      "id": "Q1_m4e-3_wd0.1",
+      "group": "Q1",
+      "kind": "quality",
+      "description": "LR grid: muon_lr 4e-3, weight_decay 0.1.",
+      "seeds": [1337],
+      "run": {"muon_lr": 0.004, "weight_decay": 0.1}
+    },
+    {
+      "id": "Q4",
+      "group": "Q4",
+      "kind": "quality",
+      "description": "Dense GQA + kv_short_conv=4: is the hybrid's lead just a local conv?",
+      "run": {"config_overrides": {"kv_short_conv": 4}}
+    },
+    {
+      "id": "Q5",
+      "group": "Q5",
+      "kind": "quality",
+      "export_cost": true,
+      "description": "Matched 3:1 GatedDeltaNet:GQA hybrid (zero-core-62m-hybrid); GGUF export refuses DeltaNet layers.",
+      "run": {"preset": "zero-core-62m-hybrid"}
+    },
+    {
+      "id": "Q6",
+      "group": "Q6",
+      "kind": "quality",
+      "export_cost": true,
+      "description": "Headwise attention output gate (attn_output_gate='headwise'); not exportable to GGUF today.",
+      "run": {"config_overrides": {"attn_output_gate": "headwise"}}
+    },
+    {
+      "id": "Q7",
+      "group": "Q7",
+      "kind": "quality",
+      "export_cost": true,
+      "description": "ResFormer value residual (attn_value_residual=True); not exportable to GGUF today.",
+      "run": {"config_overrides": {"attn_value_residual": true}}
+    },
+    {
+      "id": "Q8",
+      "group": "Q8",
+      "kind": "quality",
+      "description": "Deep-thin at matched parameters (zero-core-62m-deepthin, 30L d384). Compared at EQUAL TOKENS only here; the plan also asks for equal wall-clock: deep-thin is slower per token, so read its warm tok/s in the summary and, if it wins at equal tokens, add a baseline run with a token budget scaled by the tok/s ratio before keeping it.",
+      "run": {"preset": "zero-core-62m-deepthin"}
+    },
+    {
+      "id": "Q9",
+      "group": "Q9",
+      "kind": "quality",
+      "description": "Fill-in-the-middle rate 0.5 (left-to-right bpb must stay within spread; infill exact-match is judged separately).",
+      "run": {"loader_opts": {"fim_rate": 0.5}}
+    },
+    {
+      "id": "Q10",
+      "group": "Q10",
+      "kind": "quality",
+      "description": "Document shuffle + intra-document attention mask (dense only). The val-shard pass runs unmasked (the mask is training-only), so judge this rung on held-out bpb (--metric heldout).",
+      "run": {"loader_opts": {"doc_shuffle": true}, "config_overrides": {"intra_doc_mask": true}}
+    },
+    {
+      "id": "Q11",
+      "group": "Q11",
+      "kind": "quality",
+      "export_cost": true,
+      "description": "num_recursions=2 (whole-trunk weight sharing); ~2x FLOPs per token, not exportable.",
+      "run": {"config_overrides": {"num_recursions": 2, "max_recursions": 2, "use_loop_cond": true}}
+    },
+    {
+      "id": "T0_62m_eager",
+      "group": "T0",
+      "kind": "throughput",
+      "description": "Throughput: 62m dense GQA, eager (no torch.compile), 320 steps (~5 min).",
+      "seeds": [1337],
+      "compare_to": null,
+      "run": {"compile_mode": "none", "tokens": 10485760, "eval": "none"}
+    },
+    {
+      "id": "T0_62m_compiled",
+      "group": "T0",
+      "kind": "throughput",
+      "description": "Throughput: 62m dense GQA, per-block torch.compile; ADOPT if >= +20% warm tok/s with train CE within 0.02 of eager.",
+      "seeds": [1337],
+      "compare_to": "T0_62m_eager",
+      "run": {"compile_mode": "model", "tokens": 10485760, "eval": "none"}
+    },
+    {
+      "id": "T0_150m_eager",
+      "group": "T0",
+      "kind": "throughput",
+      "description": "Throughput: 150m dense GQA, eager, 160 steps; batch 4 x accum 4 (same 32,768 tokens/step) to leave VRAM headroom.",
+      "seeds": [1337],
+      "compare_to": null,
+      "run": {"preset": "zero-core-150m-gqa", "compile_mode": "none", "tokens": 5242880, "batch_size": 4, "grad_accum": 4, "eval": "none"}
+    },
+    {
+      "id": "T0_150m_compiled",
+      "group": "T0",
+      "kind": "throughput",
+      "description": "Throughput: 150m dense GQA, per-block torch.compile; ADOPT if >= +20% warm tok/s with train CE within 0.02 of eager.",
+      "seeds": [1337],
+      "compare_to": "T0_150m_eager",
+      "run": {"preset": "zero-core-150m-gqa", "compile_mode": "model", "tokens": 5242880, "batch_size": 4, "grad_accum": 4, "eval": "none"}
+    }
+  ]
+}

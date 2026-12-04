@@ -21,9 +21,10 @@ import json
 import os
 import random
 import re
+import shutil
 import warnings
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable, Sequence
 
 import numpy as np
 from transformers import PreTrainedTokenizerFast
@@ -90,6 +91,125 @@ def canon_module_family(source: str, group: str, doc_id: str) -> str:
     return f"{repo}::{g or repo}"
 
 
+# --------------------------------------------------------------------------------------
+# v2 corpus helpers (all pure functions; opt-in via build_pretrain_corpus kwargs / CLI flags)
+# --------------------------------------------------------------------------------------
+
+MIN_SUBSTANTIVE_LINE_CHARS = 8
+NEAR_DUP_LINE_FRACTION = 0.8
+SPLIT_BY_CHOICES = ("module_family", "repo")
+BUDGET_EPOCH_FACTOR = 4
+
+
+def substantive_lines(text: str) -> list[str]:
+    """Stripped lines with len >= 8 that contain at least one alphanumeric character."""
+    out: list[str] = []
+    for ln in text.splitlines():
+        t = ln.strip()
+        if len(t) >= MIN_SUBSTANTIVE_LINE_CHARS and any(ch.isalnum() for ch in t):
+            out.append(t)
+    return out
+
+
+def line_overlap_fraction(lines: Sequence[str], known: "set[str] | set[int]") -> float:
+    """Fraction of ``lines`` present in ``known`` (0.0 when there are no lines)."""
+    if not lines:
+        return 0.0
+    hit = sum(1 for ln in lines if ln in known)
+    return hit / len(lines)
+
+
+def parse_source_version(source: str) -> tuple[int, ...]:
+    """Numeric version tuple parsed from a source name (``numpy-2.5.5`` -> (2, 5, 5)); () if none."""
+    m = re.search(r"-(?:boost-)?v?(\d+(?:\.\d+)+)", str(source or ""), flags=re.IGNORECASE)
+    if not m:
+        return ()
+    return tuple(int(x) for x in m.group(1).split("."))
+
+
+def newest_first_key(doc: dict[str, Any]) -> tuple[Any, ...]:
+    """Deterministic order: repo name, newest version first, then doc id, then source."""
+    version = parse_source_version(doc.get("source", ""))
+    return (doc.get("repo", ""), tuple(-v for v in version) if version else (1,), doc.get("id", ""), doc.get("source", ""))
+
+
+def near_dup_filter(
+    docs: Sequence[dict[str, Any]],
+    *,
+    threshold: float = NEAR_DUP_LINE_FRACTION,
+    seed_lines: Iterable[str] = (),
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Drop docs whose substantive lines are >= ``threshold`` already present in previously kept docs.
+
+    Documents are processed in ``newest_first_key`` order (so the newest version of a repo is kept and
+    older near-copies are dropped). ``seed_lines`` (e.g. held-out lines) count as already seen but the
+    seed docs themselves are never returned. Lines of dropped docs are not added to the seen set.
+    Returns (kept docs in processing order, stats).
+    """
+    seen: set[str] = set(seed_lines)
+    kept: list[dict[str, Any]] = []
+    dropped_docs = 0
+    dropped_chars = 0
+    dropped_by_repo: dict[str, int] = {}
+    for doc in sorted(docs, key=newest_first_key):
+        lines = substantive_lines(doc["text"])
+        if lines and line_overlap_fraction(lines, seen) >= threshold:
+            dropped_docs += 1
+            dropped_chars += len(doc["text"])
+            dropped_by_repo[doc.get("repo", "")] = dropped_by_repo.get(doc.get("repo", ""), 0) + 1
+            continue
+        seen.update(lines)
+        kept.append(doc)
+    stats = {
+        "enabled": True,
+        "threshold": threshold,
+        "min_line_chars": MIN_SUBSTANTIVE_LINE_CHARS,
+        "docs_in": len(docs),
+        "docs_kept": len(kept),
+        "docs_dropped": dropped_docs,
+        "chars_dropped": dropped_chars,
+        "docs_dropped_by_repo": dict(sorted(dropped_by_repo.items())),
+    }
+    return kept, stats
+
+
+def split_rows_by_repo(
+    rows: Sequence[dict[str, Any]], heldout_repos: Iterable[str]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return (val_rows, train_rows) where val is every row whose canonical repo is held out."""
+    held = {canon_repo_name(r) for r in heldout_repos}
+    present = {r["repo"] for r in rows}
+    missing = sorted(held - present)
+    if missing:
+        raise ValueError(f"Held-out repos not present in the sources: {missing}; available: {sorted(present)}")
+    val = [r for r in rows if r["repo"] in held]
+    train = [r for r in rows if r["repo"] not in held]
+    return val, train
+
+
+def doc_subset_key(doc_id: str) -> float:
+    """Stable uniform [0, 1) key from the doc id; subset f keeps docs with key < f, so subsets are nested."""
+    h = hashlib.sha256(str(doc_id).encode("utf-8")).digest()
+    return int.from_bytes(h[:8], "big") / float(1 << 64)
+
+
+def select_subset(docs: Sequence[Any], fraction: float, id_of=lambda d: d["id"]) -> list[Any]:
+    """Docs whose id-hash key is below ``fraction`` (order preserved)."""
+    return [d for d in docs if doc_subset_key(id_of(d)) < fraction]
+
+
+def budget_ok(total_train_tokens: int, manifest: dict[str, Any]) -> bool:
+    """False when the planned training tokens exceed 4x the corpus's true unique token count."""
+    unique = manifest.get("true_unique_train_tokens", manifest.get("unique_train_tokens"))
+    if unique is None:
+        raise KeyError("manifest has neither true_unique_train_tokens nor unique_train_tokens")
+    return int(total_train_tokens) <= BUDGET_EPOCH_FACTOR * int(unique)
+
+
+def _format_fraction(f: float) -> str:
+    return f"{f:g}".replace(".", "p")
+
+
 def _python_ast_hash(text: str) -> str | None:
     """Normalized Python AST hash for cross-corpus AST dedup (returns None if not Python)."""
     if not any(tok in text for tok in ("def ", "class ", "import ")):
@@ -132,6 +252,44 @@ def _validate_source_dir_safe(path: Path) -> None:
         raise ValueError(f"Refusing LLM-generated OpenCodeInstruct source: {path}")
 
 
+def _write_train_shards(
+    out_dir: Path, pairs: Sequence[tuple[dict[str, Any], list[int]]], shard_tokens: int, doc_start: int
+) -> tuple[list[dict[str, Any]], int]:
+    """Write contiguous ``train_NNN.bin`` shards for ``pairs``; returns (shard records, total tokens)."""
+    records: list[dict[str, Any]] = []
+    total = 0
+    cursor = doc_start
+    idx = 0
+    while idx < len(pairs):
+        fname = f"train_{len(records):03d}.bin"
+        hasher = hashlib.sha256()
+        shard_toks = 0
+        shard_docs = 0
+        start_doc = cursor
+        with (out_dir / fname).open("wb") as sf:
+            while idx < len(pairs) and (shard_toks < shard_tokens or shard_docs == 0):
+                raw = _pack_u16(pairs[idx][1])
+                sf.write(raw)
+                hasher.update(raw)
+                shard_toks += len(pairs[idx][1])
+                shard_docs += 1
+                cursor += 1
+                idx += 1
+        total += shard_toks
+        records.append(
+            {
+                "filename": fname,
+                "num_tokens": shard_toks,
+                "num_bytes": shard_toks * 2,
+                "sha256": hasher.hexdigest(),
+                "doc_range": [start_doc, cursor],
+                "raw_docs": shard_docs,
+                "nonempty_docs": shard_docs,
+            }
+        )
+    return records, total
+
+
 def build_pretrain_corpus(
     *,
     foundation_dir: Path = DEFAULT_FOUNDATION_R004,
@@ -145,8 +303,28 @@ def build_pretrain_corpus(
     seed: int = 1337,
     decontaminate: bool = True,
     batch_size: int = 64,
+    split_by: str = "module_family",
+    heldout_repos: Sequence[str] | None = None,
+    near_dup: bool = False,
+    near_dup_threshold: float = NEAR_DUP_LINE_FRACTION,
+    subset_fractions: Sequence[float] = (),
 ) -> dict[str, Any]:
-    """Deduplicate, split by repo module family, tokenize, shard, and verify pretrain corpus."""
+    """Deduplicate, split (module family by default, or whole repo), tokenize, shard, and verify pretrain corpus.
+
+    The v2 options (``split_by="repo"``, ``near_dup``, ``subset_fractions``) are off by default and
+    leave the original behaviour unchanged. With any of them on, ``out_dir`` must not already hold
+    shards (a new shard set is required; existing sets are never overwritten).
+    """
+    if split_by not in SPLIT_BY_CHOICES:
+        raise ValueError(f"split_by must be one of {SPLIT_BY_CHOICES}, got {split_by!r}")
+    if split_by == "repo" and not heldout_repos:
+        raise ValueError("split_by='repo' requires heldout_repos")
+    for f in subset_fractions:
+        if not 0.0 < float(f) < 1.0:
+            raise ValueError(f"subset fraction must be in (0, 1), got {f}")
+    v2_mode = split_by != "module_family" or near_dup or bool(subset_fractions)
+    if v2_mode and (out_dir / "manifest.json").exists():
+        raise FileExistsError(f"v2 options require a new shard set; {out_dir} already holds a manifest.json")
     _validate_source_dir_safe(foundation_dir)
     if not foundation_dir.is_dir():
         raise FileNotFoundError(f"Missing foundation release directory: {foundation_dir}")
@@ -215,16 +393,20 @@ def build_pretrain_corpus(
         cpt_train, "cpt-v2:train"
     )
 
-    # Identify all held-out module families from dev inputs, and move any cross-corpus same-family rows to val.
-    val_families: set[str] = {r["canon_family"] for r in raw_val}
     cross_family_moved = 0
     filtered_raw_train: list[dict[str, Any]] = []
-    for r in raw_train:
-        if r["canon_family"] in val_families:
-            raw_val.append(r)
-            cross_family_moved += 1
-        else:
-            filtered_raw_train.append(r)
+    if split_by == "repo":
+        # Whole-repo held-out: every row (dev or train, any corpus) of a held-out canonical repo goes to val.
+        raw_val, filtered_raw_train = split_rows_by_repo(raw_val + raw_train, heldout_repos or ())
+    else:
+        # Identify all held-out module families from dev inputs, and move any cross-corpus same-family rows to val.
+        val_families: set[str] = {r["canon_family"] for r in raw_val}
+        for r in raw_train:
+            if r["canon_family"] in val_families:
+                raw_val.append(r)
+                cross_family_moved += 1
+            else:
+                filtered_raw_train.append(r)
 
     dedup_stats = {
         "raw_val_candidates": len(raw_val),
@@ -279,6 +461,20 @@ def build_pretrain_corpus(
     assert not (train_families & final_val_families), "Held-out family leaked into train"
     assert not (train_sha & val_sha), "Exact SHA-256 overlap between train and val"
     assert not (train_ast & val_ast), "AST overlap between train and val"
+    train_repos = sorted({d["repo"] for d in train_docs})
+    val_repos = sorted({d["repo"] for d in val_docs})
+    if split_by == "repo":
+        assert not (set(train_repos) & set(val_repos)), "Held-out repo leaked into train"
+
+    near_dup_stats: dict[str, Any] = {"enabled": False}
+    train_docs_pre_near_dup = len(train_docs)
+    if near_dup:
+        val_line_seed: set[str] = set()
+        for d in val_docs:
+            val_line_seed.update(substantive_lines(d["text"]))
+        train_docs, near_dup_stats = near_dup_filter(
+            train_docs, threshold=near_dup_threshold, seed_lines=val_line_seed
+        )
 
     # Deterministic seeded shuffle over unique train docs so each shard covers a balanced mix.
     rng = random.Random(seed)
@@ -507,10 +703,12 @@ def build_pretrain_corpus(
         "unique_val_docs": n_val,
         "unique_val_chars": total_val_chars,
         "unique_val_tokens": val_tokens,
-        "max_recommended_budget_tokens": 4 * train_tokens_total,
+        "max_recommended_budget_tokens": BUDGET_EPOCH_FACTOR * train_tokens_total,
         "dedup_method": ["exact_sha256", "python_docstring_stripped_ast_sha256"],
         "dedup_stats": dedup_stats,
-        "split_policy": "disjoint_normalized_repo_module_family",
+        "split_policy": (
+            "disjoint_normalized_repo_module_family" if split_by == "module_family" else "disjoint_whole_repo"
+        ),
         "split_disjointness": {
             "train_families": len(train_families),
             "val_families": len(final_val_families),
@@ -521,6 +719,55 @@ def build_pretrain_corpus(
         "eval_decontamination_enabled": decontaminate,
         "per_source": per_source_report,
     }
+    if v2_mode:
+        pretrain_manifest["split_by"] = split_by
+        pretrain_manifest["repos_by_split"] = {"train": train_repos, "val": val_repos}
+        pretrain_manifest["split_disjointness"]["repo_overlap"] = len(set(train_repos) & set(val_repos))
+        pretrain_manifest["near_dup"] = {
+            **near_dup_stats,
+            "train_docs_before": train_docs_pre_near_dup,
+            "train_docs_after": n_train,
+        }
+        # Docs are unique by SHA-256, AST hash and (if enabled) near-dup line overlap, so the written
+        # train token count is the true unique token count; 4x of it is the epoch budget ceiling.
+        pretrain_manifest["true_unique_train_tokens"] = train_tokens_total
+        pretrain_manifest["budget_epoch_factor"] = BUDGET_EPOCH_FACTOR
+        pretrain_manifest["budget_ok_at_max_recommended"] = budget_ok(
+            pretrain_manifest["max_recommended_budget_tokens"], pretrain_manifest
+        )
+
+        subsets_report: dict[str, Any] = {}
+        for frac in sorted(float(f) for f in subset_fractions):
+            sub_dir = out_dir / f"subset_{_format_fraction(frac)}"
+            sub_dir.mkdir(parents=True, exist_ok=True)
+            sub_pairs = [(d, ids) for d, ids in train_pairs if doc_subset_key(d["id"]) < frac]
+            shutil.copyfile(val_bin, sub_dir / "val.bin")
+            sub_records, sub_tokens = _write_train_shards(sub_dir, sub_pairs, shard_tokens, n_val)
+            sub_manifest = dict(shard_manifest)
+            sub_manifest["doc_ranges"] = {
+                "tokenizer_skip": [0, 0],
+                "val": [0, n_val],
+                "train": [n_val, n_val + len(sub_pairs)],
+            }
+            sub_manifest["doc_counts"] = {
+                **shard_manifest["doc_counts"],
+                "train_raw_docs": len(sub_pairs),
+                "train_nonempty_docs": len(sub_pairs),
+            }
+            sub_manifest["token_counts"] = {"val": val_tokens, "train": sub_tokens}
+            sub_manifest["target_train_tokens"] = sub_tokens
+            sub_manifest["shards"] = {"val": shard_manifest["shards"]["val"], "train_shards": sub_records}
+            (sub_dir / "manifest.json").write_text(json.dumps(sub_manifest, indent=2) + "\n", encoding="utf-8")
+            verify_manifest(sub_dir, tokenizer_dir=tokenizer_dir)
+            subsets_report[f"{frac:g}"] = {
+                "dir": str(sub_dir.resolve()),
+                "docs": len(sub_pairs),
+                "train_tokens": sub_tokens,
+                "num_train_shards": len(sub_records),
+                "key": "sha256(doc_id)[:8]/2^64 < fraction (nested)",
+            }
+        pretrain_manifest["subsets"] = subsets_report
+
     manifest_out.parent.mkdir(parents=True, exist_ok=True)
     manifest_out.write_text(json.dumps(pretrain_manifest, indent=2) + "\n", encoding="utf-8")
     return pretrain_manifest
@@ -537,18 +784,43 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--manifest-out",
         type=Path,
-        default=repo_default / "orrery-zero" / "factory" / "PRETRAIN-CORPUS-MANIFEST.json",
+        default=None,
+        help="Default: factory/PRETRAIN-CORPUS-MANIFEST.json, or <out-dir>/PRETRAIN-CORPUS-MANIFEST.json when any v2 option is used",
     )
     p.add_argument("--allow-llm-generated-seeds", action="store_true", default=False)
     p.add_argument("--shard-tokens", type=int, default=8_000_000)
     p.add_argument("--min-val-tokens", type=int, default=1_000_000)
     p.add_argument("--seed", type=int, default=1337)
     p.add_argument("--no-decontaminate", action="store_true", default=False)
+    p.add_argument("--split-by", choices=SPLIT_BY_CHOICES, default="module_family")
+    p.add_argument(
+        "--heldout-repos",
+        type=str,
+        default=None,
+        help="Comma-separated canonical repo names held out whole (required with --split-by repo)",
+    )
+    p.add_argument("--near-dup-filter", action="store_true", default=False)
+    p.add_argument("--near-dup-threshold", type=float, default=NEAR_DUP_LINE_FRACTION)
+    p.add_argument(
+        "--subset-fractions",
+        type=str,
+        default="",
+        help="Comma-separated fractions in (0,1), e.g. 0.25,0.5; writes nested subset shard sets under out-dir",
+    )
     return p.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+    fractions = tuple(float(x) for x in args.subset_fractions.split(",") if x.strip())
+    heldout = tuple(canon_repo_name(x) for x in args.heldout_repos.split(",") if x.strip()) if args.heldout_repos else None
+    v2_mode = args.split_by != "module_family" or args.near_dup_filter or bool(fractions)
+    if args.manifest_out is None:
+        args.manifest_out = (
+            args.out_dir / "PRETRAIN-CORPUS-MANIFEST.json"
+            if v2_mode
+            else Path(__file__).resolve().parent / "PRETRAIN-CORPUS-MANIFEST.json"
+        )
     m = build_pretrain_corpus(
         foundation_dir=args.foundation_dir,
         cpt_dir=args.cpt_dir,
@@ -560,6 +832,11 @@ def main(argv: list[str] | None = None) -> int:
         min_val_tokens=args.min_val_tokens,
         seed=args.seed,
         decontaminate=not args.no_decontaminate,
+        split_by=args.split_by,
+        heldout_repos=heldout,
+        near_dup=args.near_dup_filter,
+        near_dup_threshold=args.near_dup_threshold,
+        subset_fractions=fractions,
     )
     print(json.dumps({
         "allow_llm_generated_seeds": m["allow_llm_generated_seeds"],
@@ -572,6 +849,7 @@ def main(argv: list[str] | None = None) -> int:
         "max_recommended_budget_tokens": m["max_recommended_budget_tokens"],
         "dedup_stats": m["dedup_stats"],
         "split_disjointness": m["split_disjointness"],
+        **({k: m[k] for k in ("split_by", "repos_by_split", "near_dup", "true_unique_train_tokens", "subsets") if k in m}),
     }, indent=2))
     return 0
 

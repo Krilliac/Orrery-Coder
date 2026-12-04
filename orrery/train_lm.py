@@ -105,6 +105,8 @@ from orrery.modeling_orrery import (  # noqa: E402
     ATTENTION_BACKENDS,
     DELTANET_BACKENDS,
     OrreryForCausalLM,
+    reset_resolved_deltanet_backends,
+    resolved_deltanet_backends,
     set_attention_backend,
     set_deltanet_backend,
 )
@@ -627,6 +629,71 @@ PRESETS.update(
             "deltanet_head_dim": 64,
             "trunk_layer_types": ["gqa"] * 24,
             "max_position_embeddings": 32768,
+        },
+        # 29.80M tied dense-GQA core (10L d=384 i=1152 6h/2kv); small-scale ablation size.
+        "zero-core-30m-gqa": {
+            **_ZERO_CORE_COMMON,
+            "hidden_size": 384,
+            "intermediate_size": 1152,
+            "num_trunk_layers": 10,
+            "num_attention_heads": 6,
+            "num_key_value_heads": 2,
+            "deltanet_heads": 6,
+            "deltanet_head_dim": 64,
+            "trunk_layer_types": ["gqa"] * 10,
+            "max_position_embeddings": 8192,
+        },
+        # 61.88M tied dense-GQA core (16L d=512 i=1408 8h/2kv) at vocab 32,768.
+        "zero-core-62m-gqa": {
+            **_ZERO_CORE_COMMON,
+            "hidden_size": 512,
+            "intermediate_size": 1408,
+            "num_trunk_layers": 16,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 2,
+            "deltanet_heads": 8,
+            "deltanet_head_dim": 64,
+            "trunk_layer_types": ["gqa"] * 16,
+            "max_position_embeddings": 8192,
+        },
+        # 62.07M 3:1 GatedDeltaNet:GQA twin of 62m-gqa (+0.31%; i=1088 solved on the meta device at vocab 32,768).
+        "zero-core-62m-hybrid": {
+            **_ZERO_CORE_COMMON,
+            "hidden_size": 512,
+            "intermediate_size": 1088,
+            "num_trunk_layers": 16,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 2,
+            "deltanet_heads": 8,
+            "deltanet_head_dim": 64,
+            "trunk_layer_types": ["deltanet", "deltanet", "deltanet", "gqa"] * 4,
+            "max_position_embeddings": 8192,
+        },
+        # 62.01M deep-and-thin dense GQA (30L d=384 i=1088 6h/2kv; +0.20% vs 62m-gqa at vocab 32,768).
+        "zero-core-62m-deepthin": {
+            **_ZERO_CORE_COMMON,
+            "hidden_size": 384,
+            "intermediate_size": 1088,
+            "num_trunk_layers": 30,
+            "num_attention_heads": 6,
+            "num_key_value_heads": 2,
+            "deltanet_heads": 6,
+            "deltanet_head_dim": 64,
+            "trunk_layer_types": ["gqa"] * 30,
+            "max_position_embeddings": 8192,
+        },
+        # 125.08M deep-and-thin dense GQA (30L d=576 i=1536 9h/3kv) at vocab 32,768.
+        "zero-core-125m-deepthin": {
+            **_ZERO_CORE_COMMON,
+            "hidden_size": 576,
+            "intermediate_size": 1536,
+            "num_trunk_layers": 30,
+            "num_attention_heads": 9,
+            "num_key_value_heads": 3,
+            "deltanet_heads": 9,
+            "deltanet_head_dim": 64,
+            "trunk_layer_types": ["gqa"] * 30,
+            "max_position_embeddings": 8192,
         },
     }
 )
@@ -1826,6 +1893,16 @@ def _build_config_from_args(
     if args.logit_softcap is not None:
         preset_cfg["logit_softcap"] = float(args.logit_softcap)
 
+    # Core-v2 model flags: set only when asked for, so a run without them builds the exact same config as before.
+    if getattr(args, "intra_doc_mask", False):
+        preset_cfg["intra_doc_mask"] = True
+    if getattr(args, "attn_value_residual", False):
+        preset_cfg["attn_value_residual"] = True
+    if getattr(args, "resid_dropout", None) is not None:
+        preset_cfg["resid_dropout"] = float(args.resid_dropout)
+    if getattr(args, "embed_dropout", None) is not None:
+        preset_cfg["embed_dropout"] = float(args.embed_dropout)
+
     return OrreryConfig(**preset_cfg)
 
 
@@ -1935,7 +2012,40 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--logit-softcap", type=float, default=None, help="Override logit softcap (0.0 for GGUF/Sonder-Inference native)")
     parser.add_argument("--export-gguf", choices=["f32", "f16", "bf16"], default=None, help="Automatically export a GGUF file after training")
     parser.add_argument("--grad-checkpoint", action="store_true")
-    parser.add_argument("--compile", action="store_true", help="Enable torch.compile on GPU blocks")
+    parser.add_argument("--compile", action="store_true", help="Enable torch.compile on CUDA (per block by default; see --compile-mode)")
+    parser.add_argument(
+        "--compile-mode",
+        choices=("blocks", "model"),
+        default="blocks",
+        help="What --compile compiles (dynamic=False): blocks = each transformer block (default), "
+        "model = the whole model (faster and lighter on VRAM at 150M, but graph breaks are not isolated per block)",
+    )
+    parser.add_argument(
+        "--profile-steps",
+        type=int,
+        default=0,
+        metavar="N",
+        help="After warmup, run N optimizer steps under torch.profiler and write profile_key_averages.txt and "
+        "profile_trace.json into the run directory (0 = off)",
+    )
+    # Data order / FIM (PinnedShardLoader; needs --data-dir)
+    parser.add_argument(
+        "--randomize-data-order",
+        action="store_true",
+        help="Start epoch 0 at a seeded random offset instead of the beginning of the shards",
+    )
+    parser.add_argument(
+        "--doc-shuffle",
+        action="store_true",
+        help="Visit whole documents in a seeded random order (epoch 0 included) instead of the stored order",
+    )
+    parser.add_argument("--fim-rate", type=float, default=0.0, help="Fraction of eligible rows rewritten as fill-in-the-middle (0 = off)")
+    parser.add_argument("--fim-spm-rate", type=float, default=0.5, help="Fraction of FIM rows laid out suffix-prefix-middle (SPM) instead of PSM")
+    # Core-v2 model flags (new models only; a --resume checkpoint keeps its own config)
+    parser.add_argument("--intra-doc-mask", action="store_true", help="Block-diagonal attention over documents in a packed row (all-GQA models)")
+    parser.add_argument("--attn-value-residual", action="store_true", help="ResFormer value residual from the first GQA layer")
+    parser.add_argument("--resid-dropout", type=float, default=None, help="Dropout on each residual branch output (default: the config's 0.0)")
+    parser.add_argument("--embed-dropout", type=float, default=None, help="Dropout on the token embeddings (default: the config's 0.0)")
     parser.add_argument(
         "--attn-backend",
         choices=ATTENTION_BACKENDS,
@@ -2107,6 +2217,28 @@ def _validate_run_args(args: argparse.Namespace) -> None:
     at_least("--coda-layers", args.coda_layers, 0)
     at_least("--max-params", args.max_params, 1)
     at_least("--wall-margin-seconds", args.wall_margin_seconds, 0)
+    at_least("--profile-steps", getattr(args, "profile_steps", 0), 0)
+    for flag, value in (("--fim-rate", getattr(args, "fim_rate", 0.0)), ("--fim-spm-rate", getattr(args, "fim_spm_rate", 0.5))):
+        if not 0.0 <= value <= 1.0:
+            problems.append(f"{flag} must be in [0, 1], got {value}")
+    if getattr(args, "data_dir", None) is None and (
+        getattr(args, "randomize_data_order", False)
+        or getattr(args, "doc_shuffle", False)
+        or getattr(args, "fim_rate", 0.0) > 0.0
+    ):
+        problems.append("--randomize-data-order, --doc-shuffle and --fim-rate act on --data-dir shards; pass --data-dir")
+    if getattr(args, "compile_mode", "blocks") != "blocks" and not getattr(args, "compile", False):
+        problems.append(f"--compile-mode {args.compile_mode} has no effect without --compile")
+    if getattr(args, "resume", None) is not None and (
+        getattr(args, "intra_doc_mask", False)
+        or getattr(args, "attn_value_residual", False)
+        or getattr(args, "resid_dropout", None) is not None
+        or getattr(args, "embed_dropout", None) is not None
+    ):
+        problems.append(
+            "--intra-doc-mask, --attn-value-residual, --resid-dropout and --embed-dropout configure a new model; "
+            "a --resume checkpoint keeps the config it was saved with"
+        )
     if args.max_seconds is not None and not args.max_seconds > 0:
         problems.append(f"--max-seconds must be > 0, got {args.max_seconds}")
     if args.wall_deadline_epoch is not None and (not math.isfinite(args.wall_deadline_epoch) or args.wall_deadline_epoch <= 0):
@@ -2242,6 +2374,55 @@ def _read_wall_deadline_epoch(args: argparse.Namespace) -> float | None:
     return min(candidates) if candidates else None
 
 
+def _compile_blocks(model: OrreryForCausalLM) -> int:
+    """``torch.compile(dynamic=False)`` every transformer block of ``model`` in place; returns how many."""
+    count = 0
+    for grp in (model.model.prelude, model.model.trunk, model.model.coda):
+        for i in range(len(grp)):
+            grp[i] = torch.compile(grp[i], dynamic=False)
+            count += 1
+    return count
+
+
+_FIM_DEFAULT_IDS = (10, 11, 12)  # PinnedShardLoader's default (prefix, suffix, middle) sentinels
+
+
+def _loader_data_kwargs(args: argparse.Namespace, tokenizer: Any) -> dict[str, Any]:
+    """The data-order / FIM keyword arguments for ``PinnedShardLoader``; empty with every flag off (loader defaults)."""
+    kwargs: dict[str, Any] = {}
+    needs_boundaries = bool(getattr(args, "doc_shuffle", False)) or getattr(args, "fim_rate", 0.0) > 0.0
+    if needs_boundaries and tokenizer.bos_token_id is None:
+        raise ValueError("--doc-shuffle and --fim-rate split documents at <bos>, but the tokenizer defines no bos_token_id")
+    if getattr(args, "fim_rate", 0.0) > 0.0:
+        fim_tokens = tokenizer.convert_ids_to_tokens(list(_FIM_DEFAULT_IDS))
+        if not all(isinstance(t, str) and t.startswith("<|reserved_") for t in fim_tokens):
+            raise ValueError(
+                f"--fim-rate writes the sentinel ids {_FIM_DEFAULT_IDS}, which must be reserved special tokens "
+                f"(<|reserved_N|>) in the tokenizer; they are {fim_tokens} here, so FIM would corrupt ordinary text"
+            )
+    if getattr(args, "randomize_data_order", False):
+        kwargs["randomize_first_epoch"] = True
+    if getattr(args, "doc_shuffle", False):
+        kwargs["doc_shuffle"] = True
+    if getattr(args, "fim_rate", 0.0) > 0.0:
+        kwargs["fim_rate"] = float(args.fim_rate)
+        kwargs["fim_spm_rate"] = float(args.fim_spm_rate)
+    if kwargs and tokenizer.bos_token_id is not None:
+        kwargs["bos_id"] = int(tokenizer.bos_token_id)
+    return kwargs
+
+
+def _data_order_config(args: argparse.Namespace) -> dict[str, Any]:
+    """The data-order settings a resume must share with the run that wrote the state (a changed order is a new run)."""
+    fim = float(getattr(args, "fim_rate", 0.0))
+    return {
+        "randomize_data_order": bool(getattr(args, "randomize_data_order", False)),
+        "doc_shuffle": bool(getattr(args, "doc_shuffle", False)),
+        "fim_rate": fim,
+        "fim_spm_rate": float(getattr(args, "fim_spm_rate", 0.5)) if fim > 0.0 else 0.5,
+    }
+
+
 def main(argv: list[str] | None = None) -> dict[str, Any]:
     run_t0 = time.perf_counter()
     parser = build_arg_parser()
@@ -2299,6 +2480,7 @@ def _main_body(
     world_size = int(args.world_size)
     worker_rank = int(args.worker_rank)
     is_main_process = (not ddp_active) or (worker_rank == 0)
+    reset_resolved_deltanet_backends()  # the receipt counts this run only, not earlier main() calls in the process
 
     if (args.resume_state is not None or args.save_state_every > 0 or args.milestone_every > 0) and args.data_dir is None:
         raise ValueError(
@@ -2470,12 +2652,10 @@ def _main_body(
                 f"pass --engram-mode gpu/off and GPU-resident PKM or disable DDP."
             )
 
-    if args.compile and device.type == "cuda":
+    if args.compile and device.type == "cuda" and args.compile_mode == "blocks":
         # Compile individual transformer blocks cleanly so CPU-offloaded Engram stays graph-break-free
-        for grp in (model.model.prelude, model.model.trunk, model.model.coda):
-            for i in range(len(grp)):
-                grp[i] = torch.compile(grp[i])
-        print("torch.compile enabled on GPU blocks", flush=True)
+        _compile_blocks(model)
+        print("torch.compile enabled on GPU blocks (dynamic=False)", flush=True)
 
     p_summary = model.parameter_summary()
     print(f"Device: {device} ({training_device_name(device)}) | rank={worker_rank}/{world_size} ddp={ddp_active}")
@@ -2516,6 +2696,14 @@ def _main_body(
             device_ids=ddp_device_ids,
             find_unused_parameters=False,
         )
+    if args.compile and device.type == "cuda" and args.compile_mode == "model":
+        if engram_mode == "cpu" and unwrap_model(model).model.engram is not None:
+            raise ValueError(
+                "--compile-mode model cannot compile a CPU-offloaded Engram table (graph breaks); use "
+                "--compile-mode blocks or --engram-mode gpu/off"
+            )
+        train_model = torch.compile(train_model, dynamic=False)
+        print("torch.compile enabled on the whole model (dynamic=False)", flush=True)
 
     worker = None
     if args.coordinator:
@@ -2532,6 +2720,12 @@ def _main_body(
         # One train.bin (manifest format 1) or numbered train_NNN.bin shards (format 2), read as one stream.
         train_infos = manifest_train_shards(manifest_info)
         val_bin = args.data_dir / manifest_info["shards"]["val"]["filename"]
+        if args.randomize_data_order and args.doc_shuffle:
+            print(
+                "WARNING: --randomize-data-order has no effect together with --doc-shuffle "
+                "(the document shuffle already fixes the order from --seed); the receipt records both as requested.",
+                flush=True,
+            )
         shard_loader = PinnedShardLoader(
             [args.data_dir / info["filename"] for info in train_infos],
             seq_len=args.seq_len,
@@ -2542,6 +2736,7 @@ def _main_body(
             allow_epochs=args.allow_epochs,
             epoch_seed=args.seed,
             known_sha256=[info["sha256"] for info in train_infos],  # the manifest's digests: verified this launch, or trusted from the verified-hash cache
+            **_loader_data_kwargs(args, tokenizer),
         )
         if args.val_batches is not None:
             val_batches = load_val_batches(
@@ -2668,6 +2863,7 @@ def _main_body(
         "mtp_steps": args.mtp_steps,
         "worker_rank": args.worker_rank,
         "world_size": args.world_size,
+        "data_order": _data_order_config(args),
     }
 
     log_failures = {"count": 0, "last_warned": float("-inf")}
@@ -2966,6 +3162,43 @@ def _main_body(
         stopped_by_clock = False
         stopped_by_signal: str | None = None
 
+        # --profile-steps N: torch.profiler over N optimizer steps after warmup (the first step plus one warm step).
+        # Only the main process profiles: under DDP the other ranks have no run dir and would overwrite its files.
+        profile_n = int(getattr(args, "profile_steps", 0)) if is_main_process else 0
+        profile_state: dict[str, Any] = {"prof": None, "done": profile_n <= 0, "files": None, "steps": 0}
+        profile_start = min(warm_start_idx + 1, max(start_step, args.steps - profile_n)) if profile_n > 0 else -1
+        profile_stop = profile_start + profile_n
+
+        def _profile_begin() -> None:
+            from torch.profiler import ProfilerActivity, profile
+
+            acts = [ProfilerActivity.CPU] + ([ProfilerActivity.CUDA] if device.type == "cuda" else [])
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            prof = profile(activities=acts)
+            prof.start()
+            profile_state["prof"] = prof
+
+        def _profile_end(end_step: int) -> None:
+            prof = profile_state["prof"]
+            if prof is None:
+                return
+            profile_state["prof"] = None
+            profile_state["done"] = True
+            profile_state["steps"] = max(0, end_step - profile_start)  # the clamped count actually profiled
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            prof.stop()
+            prof_dir = Path(rotator.run_dir) if rotator is not None else Path(args.out)
+            prof_dir.mkdir(parents=True, exist_ok=True)
+            sort_key = "cuda_time_total" if device.type == "cuda" else "cpu_time_total"
+            table_path = prof_dir / "profile_key_averages.txt"
+            trace_path = prof_dir / "profile_trace.json"
+            table_path.write_text(prof.key_averages().table(sort_by=sort_key, row_limit=40) + "\n", encoding="utf-8")
+            prof.export_chrome_trace(str(trace_path))
+            profile_state["files"] = {"key_averages": table_path.name, "chrome_trace": trace_path.name}
+            print(f"torch.profiler: {profile_state['steps']} step(s) -> {table_path} and {trace_path}", flush=True)
+
         # Throughput counts this session only: a resumed run did not produce the earlier tokens.
         session_start_tokens = tokens_seen
         last_saved_step = -1
@@ -3091,6 +3324,8 @@ def _main_body(
                     warm_tokens_at_start = tokens_seen
 
                 step_t0 = time.perf_counter() if step == start_step else 0.0
+                if profile_n > 0 and step == profile_start and not profile_state["done"] and profile_state["prof"] is None:
+                    _profile_begin()
 
                 sched_pos = tokens_seen if token_keyed else step
                 if (
@@ -3237,6 +3472,11 @@ def _main_body(
                     first_step_s = time.perf_counter() - step_t0
                 if step >= warm_start_idx:
                     warm_steps += 1
+                if profile_state["prof"] is not None and (step + 1 >= profile_stop or step + 1 >= args.steps):
+                    try:
+                        _profile_end(step + 1)
+                    except Exception as prof_exc:  # noqa: BLE001 - a failed profile write must not abort training
+                        safe_print(f"WARNING: could not write the torch.profiler output: {type(prof_exc).__name__}: {prof_exc}")
 
                 if worker is not None and steps_completed % args.sync_every == 0:
                     sync_rec = worker.push_and_pull(model, local_steps=args.sync_every)
@@ -3378,15 +3618,22 @@ def _main_body(
             )
             raise
         finally:
+            try:
+                _profile_end(steps_completed)  # a run cut short inside the window still writes what it measured
+            except Exception as prof_exc:  # noqa: BLE001 - profiling must not mask the run's own outcome
+                safe_print(f"WARNING: could not write the torch.profiler output: {type(prof_exc).__name__}: {prof_exc}")
             for sig_num, prev_h in reversed(installed_signals):
                 try:
                     signal.signal(sig_num, prev_h)
                 except (ValueError, OSError):
                     pass
 
+        # Snapshot before the final eval and the sample generation: decode steps (seq_len 1) resolve differently.
+        resolved_backends = dict(resolved_deltanet_backends())
+
         if device.type == "cuda":
             torch.cuda.synchronize(device)
-            peak_alloc_mb = round(torch.cuda.max_memory_allocated(device) / (1024 ** 2), 1)
+            peak_alloc_mb =round(torch.cuda.max_memory_allocated(device) / (1024 ** 2), 1)
             peak_res_mb = round(torch.cuda.max_memory_reserved(device) / (1024 ** 2), 1)
         elif device.type == "privateuseone":
             peak_alloc_mb, peak_res_mb = None, None
@@ -3499,6 +3746,11 @@ def _main_body(
                 "world_size": args.world_size,
             }
 
+        print(
+            f"Resolved DeltaNet backends: {json.dumps(resolved_backends, sort_keys=True)} "
+            f"(requested {args.deltanet_backend}) | attention backend setting: {args.attn_backend}",
+            flush=True,
+        )
         metrics: dict[str, Any] = {
             "preset": args.preset,
             "device": training_device_name(device),
@@ -3534,6 +3786,11 @@ def _main_body(
             "fp8_requested": bool(args.fp8),
             "fp8_converted_modules": int(fp8_converted),
             "compiled": args.compile,
+            "compile_mode": args.compile_mode if args.compile else None,
+            "attn_backend": args.attn_backend,
+            "resolved_deltanet_backends": resolved_backends,
+            "profile": {"steps": profile_state["steps"], "files": profile_state["files"]} if profile_n > 0 else None,
+            "data_order": _data_order_config(args),
             "unique_layers": cfg.num_prelude_layers + cfg.num_trunk_layers + cfg.num_coda_layers,
             "num_recursions": cfg.num_recursions,
             "architecture": {
@@ -3609,6 +3866,8 @@ def _main_body(
                 stopped_by_clock=stopped_by_clock,
                 stopped_by_signal=stopped_by_signal,
                 release_dir=str(release_dir),
+                resolved_deltanet_backends=resolved_backends,
+                attn_backend=args.attn_backend,
                 final_val_linear=final_val_linear,
                 **{k: v for k, v in final_record.items() if k.startswith("val_")},
             )

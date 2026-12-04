@@ -76,6 +76,12 @@ WORKER_DEPENDENCIES: tuple[str, ...] = (
     "datasets==5.2.0",
 )
 
+# Conservative floor for the calibration budget gate (tokens per USD). 5e6 tok/$ is about 3,800 tok/s on a
+# $2.75/hr flavor; a healthy ~150M core measures several times that. Pass --min-tokens-per-usd 0 to disable.
+DEFAULT_MIN_TOKENS_PER_USD: float = 5_000_000.0
+# Preflight throughput floor (tokens/s). Pass --min-throughput-tok-s 0 to make the check informational only.
+DEFAULT_MIN_PREFLIGHT_TOK_S: float = 1000.0
+
 _TOKEN_REDACT_RE = re.compile(r"hf_[A-Za-z0-9]{6,}")
 _CONFINED_REL_RE = re.compile(r"^(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+$")
 
@@ -294,6 +300,58 @@ def _char_ngram_set(text: str, n: int = 24) -> set[str]:
     return {norm[i : i + n] for i in range(len(norm) - n + 1)}
 
 
+def _device_matches_flavor(device_name: str | None, flavor_gpu: str | None) -> bool:
+    """True when ``device_name`` (e.g. torch device name) is the GPU the launched flavor's catalog entry describes.
+
+    Every model token of the catalog GPU string (after dropping vendor, GPU-count, memory and vCPU words) must
+    appear as a whole word in the device name. CPU devices and unknown flavors never match.
+    """
+    if not device_name or not flavor_gpu:
+        return False
+    dev = device_name.upper()
+    if dev.startswith("CPU") or "NO GPU" in flavor_gpu.upper():
+        return False
+    text = re.sub(r"\([^)]*\)", " ", flavor_gpu.upper())
+    tokens = [
+        t
+        for t in re.findall(r"[A-Z0-9]+", text)
+        if t != "NVIDIA" and not re.fullmatch(r"\d+GB", t) and not re.fullmatch(r"\d+X", t) and t != "GDDR7"
+    ]
+    dev_tokens = set(re.findall(r"[A-Z0-9]+", dev))
+    return bool(tokens) and all(t in dev_tokens for t in tokens)
+
+
+def _decode_shard_text_samples(
+    *,
+    tok: Any,
+    data_dir: Path,
+    manifest: Mapping[str, Any],
+    seq_len: int,
+    batch_size: int,
+    num_seqs: int,
+) -> tuple[list[str], list[str]]:
+    """Decode a sample of real train and val sequences from the packed shards (CPU)."""
+    import torch
+    from orrery.data_pipeline import PinnedShardLoader, load_val_tokens, manifest_train_shards
+
+    val_bin = data_dir / manifest["shards"]["val"]["filename"]
+    val_batches = load_val_tokens(val_bin, seq_len=seq_len, batch_size=batch_size, val_tokens=seq_len * num_seqs)
+    val_texts = [tok.decode(row.tolist()) for batch in val_batches for row in batch]
+    train_texts: list[str] = []
+    cpu = torch.device("cpu")
+    with PinnedShardLoader(
+        [data_dir / info["filename"] for info in manifest_train_shards(dict(manifest))],
+        seq_len=seq_len,
+        batch_size=batch_size,
+        pin_memory=False,
+        allow_epochs=True,
+    ) as loader:
+        while len(train_texts) < num_seqs:
+            xb, _ = loader.next_batch(cpu)
+            train_texts.extend(tok.decode(row.tolist()) for row in xb)
+    return train_texts, val_texts
+
+
 def run_training_preflight_checks(
     *,
     preset: str = "tiny",
@@ -306,8 +364,19 @@ def run_training_preflight_checks(
     receipt_out: Path | None = None,
     seed: int = 1337,
     use_micro_for_tests: bool = False,
+    min_throughput_tok_s: float | None = DEFAULT_MIN_PREFLIGHT_TOK_S,
+    overlap_ngram_chars: int | None = None,
+    max_overlap_hits: int = 0,
+    overlap_sample_seqs: int = 64,
 ) -> dict[str, Any]:
-    """Execute all 6 T3 preflight checks and return + persist one JSON receipt."""
+    """Execute all 6 T3 preflight checks and return + persist one JSON receipt.
+
+    ``min_throughput_tok_s``: the throughput check fails below it; ``None`` or ``<= 0`` makes the check
+    informational (``ok`` only requires > 0 tok/s and the receipt says ``informational``).
+    The held-out template-overlap check runs on the synthetic source texts, or, when real shards are given, on a
+    decoded sample of real train/val sequences (``overlap_ngram_chars`` defaults to 24 for synthetic text and 64
+    for decoded shards). It FAILS when it cannot be computed.
+    """
     import torch
     from orrery import train_lm
     from orrery.configuration_orrery import OrreryConfig
@@ -347,6 +416,7 @@ def run_training_preflight_checks(
             use_value_residual=False,
             max_position_embeddings=max(64, seq_len),
         )
+        decoded_source = False
         if data_dir is None or tokenizer_dir is None:
             eff_tok, eff_data, _, train_texts, val_texts = _build_synthetic_preflight_shards(
                 tmp / "synth",
@@ -358,6 +428,7 @@ def run_training_preflight_checks(
             eff_tok = Path(tokenizer_dir)
             eff_data = Path(data_dir)
             train_texts, val_texts = [], []
+            decoded_source = True
 
         manifest = verify_manifest(eff_data, tokenizer_dir=eff_tok)
         tok = train_lm.build_or_load_tokenizer(
@@ -515,12 +586,42 @@ def run_training_preflight_checks(
 
             # Check 6: Held-out eval + train/val zero template overlap check
             ngram_overlap_hits = 0
-            if train_texts and val_texts:
-                train_grams = set().union(*(_char_ngram_set(t, 24) for t in train_texts))
-                for vt in val_texts:
-                    if _char_ngram_set(vt, 24) & train_grams:
+            overlap_error: str | None = None
+            overlap_computed = False
+            overlap_source = "source_texts"
+            n_chars = int(overlap_ngram_chars) if overlap_ngram_chars is not None else (64 if decoded_source else 24)
+            ov_train, ov_val = train_texts, val_texts
+            if decoded_source:
+                overlap_source = "decoded_shards"
+                try:
+                    ov_train, ov_val = _decode_shard_text_samples(
+                        tok=tok,
+                        data_dir=eff_data,
+                        manifest=manifest,
+                        seq_len=seq_len,
+                        batch_size=batch_size,
+                        num_seqs=max(2, int(overlap_sample_seqs)),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    overlap_error = f"{type(exc).__name__}: {exc}"
+                    ov_train, ov_val = [], []
+            if ov_train and ov_val:
+                train_grams = set().union(*(_char_ngram_set(t, n_chars) for t in ov_train))
+                for vt in ov_val:
+                    if _char_ngram_set(vt, n_chars) & train_grams:
                         ngram_overlap_hits += 1
-            heldout_eval_ok = math.isfinite(float(m_resumed["final_val"]["val_loss"])) and ngram_overlap_hits == 0
+                overlap_computed = True
+            elif overlap_error is None:
+                overlap_error = "no train/val text available to compare"
+            heldout_eval_ok = (
+                math.isfinite(float(m_resumed["final_val"]["val_loss"]))
+                and overlap_computed
+                and ngram_overlap_hits <= int(max_overlap_hits)
+            )
+            tput_enforced = min_throughput_tok_s is not None and float(min_throughput_tok_s) > 0.0
+            throughput_ok = (
+                throughput_tok_s >= float(min_throughput_tok_s) if tput_enforced else throughput_tok_s > 0.0  # type: ignore[arg-type]
+            )
 
             checks = {
                 "init_ce": {
@@ -545,7 +646,9 @@ def run_training_preflight_checks(
                     "threshold": 1e-5,
                 },
                 "throughput": {
-                    "ok": throughput_tok_s > 0.0,
+                    "ok": throughput_ok,
+                    "informational": not tput_enforced,
+                    "min_tokens_per_sec": float(min_throughput_tok_s) if tput_enforced else None,  # type: ignore[arg-type]
                     "tokens_per_sec": throughput_tok_s,
                     "device": m_straight.get("device"),
                 },
@@ -554,6 +657,12 @@ def run_training_preflight_checks(
                     "val_loss": m_resumed["final_val"]["val_loss"],
                     "val_ppl": m_resumed["final_val"]["val_ppl"],
                     "template_overlap_hits": ngram_overlap_hits,
+                    "overlap_computed": overlap_computed,
+                    "overlap_source": overlap_source,
+                    "overlap_ngram_chars": n_chars,
+                    "overlap_val_sequences": len(ov_val),
+                    "overlap_train_sequences": len(ov_train),
+                    "overlap_error": overlap_error,
                 },
             }
             payload = {
@@ -595,6 +704,7 @@ def run_preflight(
     overfit_max_steps: int = 120,
     receipt_out: Path | None = None,
     use_micro_for_tests: bool = False,
+    min_throughput_tok_s: float | None = DEFAULT_MIN_PREFLIGHT_TOK_S,
 ) -> dict[str, Any]:
     """Check HF auth/Pro/hf_xet, decontamination proof, and optionally run all 6 T3 training checks."""
     hf_jobs_burst, hf_pro_stream = _import_controller_deps()
@@ -621,6 +731,7 @@ def run_preflight(
             overfit_max_steps=overfit_max_steps,
             receipt_out=eff_receipt_out,
             use_micro_for_tests=use_micro_for_tests,
+            min_throughput_tok_s=min_throughput_tok_s,
         )
         t3_ok = bool(t3_report["passed"])
 
@@ -789,7 +900,9 @@ def launch_cloud_training(
     save_every_minutes: float = 5.0,
     upload_every_minutes: float = 2.0,
     calibrate_minutes: float | None = None,
-    min_tokens_per_usd: float | None = None,
+    min_tokens_per_usd: float | None = DEFAULT_MIN_TOKENS_PER_USD,
+    allow_projected_calibration: bool = False,
+    compile: bool | None = None,
     lr_sweep: bool = False,
     fp8: bool = False,
     allow_epochs: bool = False,
@@ -809,8 +922,18 @@ def launch_cloud_training(
         raise ValueError("staging_repo must be non-empty")
     if checkpoint_repo is not None and (not isinstance(checkpoint_repo, str) or not checkpoint_repo.strip()):
         raise ValueError("checkpoint_repo must be non-empty")
+    if allow_multi_gpu:
+        raise ValueError(
+            "--allow-multi-gpu is refused: DDP bursts cannot resume (per-rank worker state) and ranks do not agree on "
+            "a stop step. Use a single-GPU flavor until DDP resume and a rank-agreed stop exist."
+        )
     if execute and (staging_repo is None or checkpoint_repo is None):
         raise ValueError("--staging-repo and --checkpoint-repo are required when execute=True / --execute")
+    if execute and total_tokens is None:
+        raise ValueError(
+            "--total-tokens is required for a real burst (--execute): the step horizon must come from it and stay "
+            "identical across bursts, otherwise a later burst resumes into an already-finished run."
+        )
     if profile not in hf_jobs_burst.BURST_PROFILES:
         raise ValueError(f"Unknown profile {profile!r}; valid choices: {sorted(hf_jobs_burst.BURST_PROFILES)}")
 
@@ -877,6 +1000,20 @@ def launch_cloud_training(
         worker_args.append("--fp8")
     if allow_epochs:
         worker_args.append("--allow-epochs")
+
+    flavor_name, flavor_info = hf_jobs_burst.resolve_flavor(chosen_flavor)
+    worker_args.extend(
+        [
+            "--flavor", flavor_name,
+            "--flavor-gpu", str(flavor_info["gpu"]),
+            "--hourly-usd-est", str(float(flavor_info["hourly_usd_est"])),
+        ]
+    )
+    if allow_projected_calibration:
+        worker_args.append("--allow-projected-calibration")
+    eff_compile = bool(compile) if compile is not None else int(flavor_info.get("vram_gb", 0) or 0) > 0
+    if eff_compile:
+        worker_args.append("--compile")
 
     spec = hf_jobs_burst.build_burst_job_spec(
         flavor=chosen_flavor,
@@ -1067,6 +1204,7 @@ def _upload_training_state_snapshot(
     run_id: str | None,
     work_dir: Path,
     token: str | None,
+    pointer_extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Upload ``state/step_XXXXXX/training_state.pt`` FIRST, then commit ``latest.json`` pointer LAST (B3)."""
     from huggingface_hub import CommitOperationAdd
@@ -1096,6 +1234,9 @@ def _upload_training_state_snapshot(
         "size_bytes": size_bytes,
         "updated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
+    if pointer_extra:
+        for extra_key, extra_val in pointer_extra.items():
+            pointer_payload.setdefault(extra_key, extra_val)
     pointer_file.write_text(json.dumps(pointer_payload, indent=2) + "\n", encoding="utf-8")
     commit2_kw: dict[str, Any] = {
         "repo_id": checkpoint_repo,
@@ -1177,10 +1318,12 @@ def _pull_latest_remote_state(
         if actual_sha != expected_sha:
             raise ValueError(f"Remote state SHA-256 mismatch for {rel_state}: expected {expected_sha}, got {actual_sha}")
 
+    lr_choice = meta.get("lr_choice")
     return {
         "step": int(meta.get("step", 0)),
         "remote_path": rel_state,
         "local_state_file": state_local,
+        "lr_choice": lr_choice if isinstance(lr_choice, dict) else None,
     }
 
 
@@ -1200,7 +1343,9 @@ class _BackgroundCheckpointUploader:
         total_budget_s: float,
         base_margin_s: float,
         upload_interval_s: float,
+        pointer_extra: Mapping[str, Any] | None = None,
     ) -> None:
+        self.pointer_extra = dict(pointer_extra) if pointer_extra else None
         self.train_out_dir = train_out_dir
         self.work_dir = work_dir
         self.deadline_file = deadline_file
@@ -1341,6 +1486,7 @@ class _BackgroundCheckpointUploader:
                     run_id=run_id,
                     work_dir=self.work_dir,
                     token=self.token,
+                    pointer_extra=self.pointer_extra,
                 )
             finally:
                 try:
@@ -1459,8 +1605,12 @@ def run_remote_worker(
     decay_frac: float = 0.15,
     eval_every: int = 200,
     calibrate_minutes: float | None = None,
-    min_tokens_per_usd: float | None = None,
+    min_tokens_per_usd: float | None = DEFAULT_MIN_TOKENS_PER_USD,
     hourly_usd_est: float = 2.75,
+    flavor: str | None = None,
+    flavor_gpu: str | None = None,
+    allow_projected_calibration: bool = False,
+    compile: bool = False,
     lr_sweep: bool = False,
     muon_lr_grid: Sequence[float] = (1e-3, 2e-3, 4e-3),
     adam_lr_grid: Sequence[float] = (3e-4, 6e-4, 1e-3),
@@ -1568,6 +1718,8 @@ def run_remote_worker(
             cmd.extend(["--calibrate-minutes", str(float(calibrate_minutes))])
         if fp8:
             cmd.append("--fp8")
+        if compile:
+            cmd.append("--compile")
         if allow_epochs:
             cmd.append("--allow-epochs")
         if allow_legacy_tokenizer:
@@ -1612,9 +1764,34 @@ def run_remote_worker(
         encoding="utf-8",
     )
 
+    # NEW-3: refuse tokens/$ from one device's throughput priced with another flavor, unless explicitly projected.
+    device_matches_flavor = False
+    if calibrate_minutes is not None:
+        probe_device_name = train_lm.training_device_name(train_lm.resolve_training_device(device_spec))
+        device_matches_flavor = _device_matches_flavor(probe_device_name, flavor_gpu)
+        if not device_matches_flavor and not allow_projected_calibration:
+            raise RuntimeError(
+                f"Calibration would price throughput measured on {probe_device_name!r} with flavor "
+                f"{flavor or 'unspecified'!r} (${float(hourly_usd_est):.2f}/hr). Run it on the target flavor, or pass "
+                f"--allow-projected-calibration to accept a PROJECTED tokens/$ figure."
+            )
+
     # Optional short LR sweep before full run (T6).
     chosen_muon_lr = float(muon_lr)
     chosen_adam_lr = float(lr)
+    lr_source = "cli"
+    stored_lr = remote_resume_info.get("lr_choice") if remote_resume_info is not None else None
+    if isinstance(stored_lr, dict) and stored_lr.get("source") in ("lr_sweep", "resumed_lr_sweep"):
+        # NEW-2: a resumed burst keeps the LRs that the first burst's sweep picked.
+        chosen_muon_lr = float(stored_lr["muon_lr"])
+        chosen_adam_lr = float(stored_lr["adam_lr"])
+        lr_source = "resumed_lr_sweep"
+        if chosen_muon_lr != float(muon_lr) or chosen_adam_lr != float(lr):
+            print(
+                f"[orrery-cloud] NOTE: resumed burst keeps the LR-sweep choice muon_lr={chosen_muon_lr} "
+                f"adam_lr={chosen_adam_lr}; the CLI values muon_lr={float(muon_lr)} lr={float(lr)} are ignored.",
+                flush=True,
+            )
     lr_sweep_table: list[dict[str, Any]] | None = None
     base_trial_argv = [
         "--preset", preset,
@@ -1647,6 +1824,7 @@ def run_remote_worker(
             adam_grid=adam_lr_grid,
             sweep_steps=4,
         )
+        lr_source = "lr_sweep"
 
     # 6. Build real train_lm arguments (B2, B3, B4, B5, B6).
     train_argv = [
@@ -1687,6 +1865,8 @@ def run_remote_worker(
         train_argv.append("--allow-epochs")
     if allow_legacy_tokenizer:
         train_argv.append("--allow-legacy-tokenizer")
+    if compile:
+        train_argv.append("--compile")
     if ddp or env_world > 1:
         train_argv.append("--ddp")
     if remote_resume_info is not None:
@@ -1705,14 +1885,33 @@ def run_remote_worker(
             total_budget_s=total_budget_s,
             base_margin_s=base_margin_s,
             upload_interval_s=max(0.05, float(upload_every_minutes) * 60.0),
+            pointer_extra=(
+                {"lr_choice": {"muon_lr": chosen_muon_lr, "adam_lr": chosen_adam_lr, "source": lr_source}}
+                if lr_source != "cli"
+                else None
+            ),
         )
         (eff_work / "upload_stage").mkdir(parents=True, exist_ok=True)
         uploader.start()
 
     metrics: dict[str, Any] | None = None
+    final_upload_info: dict[str, Any] | None = None
     try:
         metrics = train_lm.main(train_argv)
-    finally:
+    except BaseException:
+        # Training failed: still try to flush the last state, but never let a flush failure mask the original error.
+        if uploader is not None:
+            try:
+                uploader.stop_and_flush(final_metrics=None)
+            except Exception as flush_exc:  # noqa: BLE001
+                print(
+                    f"WARNING: final checkpoint flush failed after a training error: "
+                    f"{type(flush_exc).__name__}: {_redact(str(flush_exc))}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        raise
+    else:
         final_upload_info = uploader.stop_and_flush(final_metrics=metrics) if uploader is not None else None
 
     finish_epoch = time.time()
@@ -1730,6 +1929,15 @@ def run_remote_worker(
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "preset": preset,
             "device": metrics.get("device"),
+            "measured_device": metrics.get("device"),
+            "flavor": flavor,
+            "flavor_gpu": flavor_gpu,
+            "device_matches_flavor": device_matches_flavor,
+            "projected": not device_matches_flavor,
+            "price_basis": (
+                f"{flavor or 'unspecified flavor'} @ ${float(hourly_usd_est):.2f}/hr"
+                + ("" if device_matches_flavor else " [PROJECTED: throughput measured on a different device]")
+            ),
             "hourly_usd_est": float(hourly_usd_est),
             "calibrate_minutes": float(calibrate_minutes),
             "measured_tok_s": tok_per_s,
@@ -1737,7 +1945,11 @@ def run_remote_worker(
             "implied_tflops": round(implied_tflops, 4),
             "active_params_per_token": active_params,
             "min_tokens_per_usd": min_tokens_per_usd,
-            "aborted_below_plan": bool(min_tokens_per_usd is not None and tok_per_usd < float(min_tokens_per_usd)),
+            "aborted_below_plan": bool(
+                min_tokens_per_usd is not None
+                and float(min_tokens_per_usd) > 0.0
+                and tok_per_usd < float(min_tokens_per_usd)
+            ),
         }
 
     receipt: dict[str, Any] = {
@@ -1751,6 +1963,9 @@ def run_remote_worker(
         "world_size": int(metrics.get("world_size", env_world)),
         "device": metrics.get("device"),
         "deltanet_backend": deltanet_backend,
+        "compile_requested": bool(compile),
+        "compiled": bool(metrics.get("compiled", False)) and str(metrics.get("device") or "").startswith("cuda"),
+        "lr_choice": {"muon_lr": chosen_muon_lr, "adam_lr": chosen_adam_lr, "source": lr_source},
         "steps_requested": int(metrics.get("steps", steps)),
         "steps_completed": steps_done,
         "stopped_by_clock": bool(metrics.get("stopped_by_clock", False)),
@@ -1849,8 +2064,12 @@ def _build_remote_worker_parser() -> argparse.ArgumentParser:
     wp.add_argument("--decay-frac", type=float, default=0.15)
     wp.add_argument("--eval-every", type=int, default=200)
     wp.add_argument("--calibrate-minutes", type=float, default=None)
-    wp.add_argument("--min-tokens-per-usd", type=float, default=None)
+    wp.add_argument("--min-tokens-per-usd", type=float, default=DEFAULT_MIN_TOKENS_PER_USD)
     wp.add_argument("--hourly-usd-est", type=float, default=2.75)
+    wp.add_argument("--flavor", type=str, default=None, help="HF Jobs flavor this worker was launched on (price basis)")
+    wp.add_argument("--flavor-gpu", type=str, default=None, help="Catalog GPU description of --flavor")
+    wp.add_argument("--allow-projected-calibration", action="store_true")
+    wp.add_argument("--compile", action="store_true")
     wp.add_argument("--lr-sweep", action="store_true")
     wp.add_argument("--fp8", action="store_true")
     wp.add_argument("--allow-epochs", action="store_true")
@@ -1894,6 +2113,10 @@ def main(argv: list[str] | None = None) -> Any:
             calibrate_minutes=wargs.calibrate_minutes,
             min_tokens_per_usd=wargs.min_tokens_per_usd,
             hourly_usd_est=wargs.hourly_usd_est,
+            flavor=wargs.flavor,
+            flavor_gpu=wargs.flavor_gpu,
+            allow_projected_calibration=wargs.allow_projected_calibration,
+            compile=wargs.compile,
             lr_sweep=wargs.lr_sweep,
             fp8=wargs.fp8,
             allow_epochs=wargs.allow_epochs,
@@ -1922,6 +2145,12 @@ def main(argv: list[str] | None = None) -> Any:
     sp_pre.add_argument("--batch-size", type=int, default=2)
     sp_pre.add_argument("--overfit-max-steps", type=int, default=120)
     sp_pre.add_argument("--receipt-out", type=Path, default=None)
+    sp_pre.add_argument(
+        "--min-throughput-tok-s",
+        type=float,
+        default=DEFAULT_MIN_PREFLIGHT_TOK_S,
+        help="Fail the throughput check below this tokens/s (0 = informational only)",
+    )
     sp_pre.add_argument("--strict", action="store_true")
 
     sp_stage = sub.add_parser("stage", help="Stage clean code, required verified tokenizer, and shards")
@@ -1955,7 +2184,23 @@ def main(argv: list[str] | None = None) -> Any:
     sp_launch.add_argument("--save-every-minutes", type=float, default=5.0)
     sp_launch.add_argument("--upload-every-minutes", type=float, default=2.0)
     sp_launch.add_argument("--calibrate-minutes", type=float, default=None)
-    sp_launch.add_argument("--min-tokens-per-usd", type=float, default=None)
+    sp_launch.add_argument(
+        "--min-tokens-per-usd",
+        type=float,
+        default=DEFAULT_MIN_TOKENS_PER_USD,
+        help=f"Calibration budget gate (default {DEFAULT_MIN_TOKENS_PER_USD:.0f}; 0 disables)",
+    )
+    sp_launch.add_argument(
+        "--allow-projected-calibration",
+        action="store_true",
+        help="Allow tokens/$ computed from a device other than the launched flavor (marked PROJECTED)",
+    )
+    sp_launch.add_argument(
+        "--compile",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Pass --compile to train_lm (default: on for GPU flavors)",
+    )
     sp_launch.add_argument("--lr-sweep", action="store_true")
     sp_launch.add_argument("--fp8", action="store_true")
     sp_launch.add_argument("--allow-epochs", action="store_true")
@@ -2005,6 +2250,7 @@ def main(argv: list[str] | None = None) -> Any:
             batch_size=args.batch_size,
             overfit_max_steps=args.overfit_max_steps,
             receipt_out=args.receipt_out,
+            min_throughput_tok_s=args.min_throughput_tok_s,
         )
         print(json.dumps(res, indent=2))
         if args.strict and not res["ready"]:
@@ -2048,6 +2294,8 @@ def main(argv: list[str] | None = None) -> Any:
             upload_every_minutes=args.upload_every_minutes,
             calibrate_minutes=args.calibrate_minutes,
             min_tokens_per_usd=args.min_tokens_per_usd,
+            allow_projected_calibration=args.allow_projected_calibration,
+            compile=args.compile,
             lr_sweep=args.lr_sweep,
             fp8=args.fp8,
             allow_epochs=args.allow_epochs,

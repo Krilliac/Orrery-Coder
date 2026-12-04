@@ -58,6 +58,32 @@ PROMPT_FORMATS = {
     "mbpp_sanitized": "module_header_docstring_and_signature (imports + triple-quoted task prompt + sorted tested function signatures -> Python body/function continuation, stopped at top-level def/class/if __name__/assert/fence)",
 }
 
+# Exact prompt templates recorded verbatim in the receipt. With ``strip_prompt_tail`` the generation
+# prompt is ``task.prompt.rstrip()`` and the model's continuation starts with its own newline+indent.
+PROMPT_TEMPLATES = {
+    "humaneval": {
+        "generation_prompt": "prompt.rstrip()  # HumanEval `prompt` verbatim minus trailing whitespace/newlines",
+        "candidate_source": "prompt.rstrip() + completion  # '\\n' inserted only when the completion does not begin with a newline",
+        "legacy_generation_prompt": "prompt  # verbatim, ends with '\\n' (used when strip_prompt_tail is false)",
+    },
+    "mbpp_sanitized": {
+        "generation_prompt": "{test_imports joined by '\\n' + '\\n\\n' if any}# Task: {prompt text}\\n{'def name(args):' per tested function, sorted, joined by '\\n'}\\n  # then .rstrip()",
+        "candidate_source": "prompt.rstrip() + completion  # '\\n' inserted only when the completion does not begin with a newline",
+        "legacy_generation_prompt": "same text without .rstrip() (ends with '\\n')",
+    },
+}
+
+
+def generation_prompt(task: dict[str, Any], strip_prompt_tail: bool = False) -> str:
+    """Prompt text fed to the tokenizer: trailing whitespace/newlines removed when ``strip_prompt_tail``.
+
+    Tokenizers that merge newline+indent into one token (SmolLM2, tok32k_code_v2) otherwise see a
+    prompt ending in a bare newline, a boundary they never saw in training.
+    """
+    prompt = str(task["prompt"])
+    return prompt.rstrip() if strip_prompt_tail else prompt
+
+
 E2_PUBLISHED_REFERENCES = [
     {
         "model": "DeepSeek-Coder 1.3B",
@@ -229,24 +255,38 @@ def load_mbpp_sanitized_tasks(
     return tasks
 
 
-def _truncate_at_stop_markers(text: str, stop_markers: Sequence[str] = STOP_MARKERS) -> str:
+def _truncate_at_stop_markers(
+    text: str, stop_markers: Sequence[str] = STOP_MARKERS, *, skip_leading_newlines: bool = False
+) -> str:
+    """Cut ``text`` at the earliest stop marker.
+
+    With ``skip_leading_newlines`` the leading newline run is not searched, so a completion that
+    begins with its own newline (stripped-prompt mode) is treated like one that began on a fresh line.
+    """
+    start = (len(text) - len(text.lstrip("\n"))) if skip_leading_newlines else 0
     earliest = len(text)
     for marker in stop_markers:
-        idx = text.find(marker)
+        idx = text.find(marker, start)
         if idx >= 0 and idx < earliest:
             earliest = idx
     return text[:earliest]
 
 
-def assemble_candidate_source(task: dict[str, Any], raw_completion: str) -> str:
-    """Turn a raw model continuation into executable Python source for WASI."""
+def assemble_candidate_source(task: dict[str, Any], raw_completion: str, *, strip_prompt_tail: bool = False) -> str:
+    """Turn a raw model continuation into executable Python source for WASI.
+
+    ``strip_prompt_tail`` must match the flag used to build the generation prompt: the completion then
+    continues ``prompt.rstrip()`` and a newline is re-added when it does not start with one.
+    """
     from orrery.eval_coder import source_from_completion
 
     cleaned = raw_completion.replace("\r\n", "\n")
-    cleaned = _truncate_at_stop_markers(cleaned)
-    fence_end = cleaned.find("```")
-    if "```" in raw_completion and fence_end == 0:
-        extracted = source_from_completion(raw_completion)
+    cleaned = _truncate_at_stop_markers(cleaned, skip_leading_newlines=strip_prompt_tail)
+    # In strip mode the model's own leading newline run precedes a fenced block; test and extract past it.
+    fence_probe = cleaned.lstrip("\n") if strip_prompt_tail else cleaned
+    fence_source = raw_completion.replace("\r\n", "\n").lstrip("\n") if strip_prompt_tail else raw_completion
+    if "```" in raw_completion and fence_probe.startswith("```"):
+        extracted = source_from_completion(fence_source)
     else:
         extracted = cleaned
 
@@ -260,14 +300,24 @@ def assemble_candidate_source(task: dict[str, Any], raw_completion: str) -> str:
     # Normal continuation immediately after `prompt` (`def ep(...):\n` or docstring end)
     prompt = task["prompt"]
     body = extracted
-    if body and not body[0].isspace() and body[0] not in ('"', "'"):
+    # In strip mode the model's own leading newline run is kept and the indent heuristic applies after it.
+    lead = body[: len(body) - len(body.lstrip("\n"))] if strip_prompt_tail else ""
+    rest = body[len(lead):]
+    if rest and not rest[0].isspace() and rest[0] not in ('"', "'"):
         # Model omitted leading 4-space indentation right after prompt
-        indented_lines = [("    " + ln if ln.strip() else ln) for ln in body.splitlines(keepends=True)]
-        body = "".join(indented_lines)
+        indented_lines = [("    " + ln if ln.strip() else ln) for ln in rest.splitlines(keepends=True)]
+        rest = "".join(indented_lines)
+    body = lead + rest
+    if strip_prompt_tail:
+        prompt = prompt.rstrip()
+        if body and not body.startswith("\n"):
+            body = "\n" + body
     return prompt + body
 
 
-def _make_stop_criteria(tokenizer: Any, prompt_len: int, stop_markers: Sequence[str] = STOP_MARKERS):
+def _make_stop_criteria(
+    tokenizer: Any, prompt_len: int, stop_markers: Sequence[str] = STOP_MARKERS, *, skip_leading_newlines: bool = False
+):
     from transformers import StoppingCriteria, StoppingCriteriaList
 
     class _FunctionBoundaryStop(StoppingCriteria):
@@ -281,7 +331,8 @@ def _make_stop_criteria(tokenizer: Any, prompt_len: int, stop_markers: Sequence[
                 if eos_id is not None and (gen_ids == eos_id).any():
                     continue
                 tail_text = tokenizer.decode(gen_ids.tolist(), skip_special_tokens=False)
-                if any(m in tail_text for m in stop_markers):
+                search_from = (len(tail_text) - len(tail_text.lstrip("\n"))) if skip_leading_newlines else 0
+                if any(tail_text.find(m, search_from) >= 0 for m in stop_markers):
                     continue
                 return False
             return True
@@ -392,18 +443,33 @@ def score_bpb(
     device: torch.device,
     max_seq_len: int | None = None,
     max_docs: int | None = None,
+    exact_window: bool = False,
+    strict_window: bool = False,
 ) -> dict[str, Any]:
-    """Score exact bits-per-byte (`total_nll_nats / (total_utf8_bytes * ln(2))`) across held-out docs."""
+    """Score exact bits-per-byte (`total_nll_nats / (total_utf8_bytes * ln(2))`) across held-out docs.
+
+    ``max_seq_len`` is the requested model-input window. By default the model sees at most
+    ``window - 1`` input tokens per forward (legacy behaviour); ``exact_window=True`` feeds exactly
+    ``window`` input tokens (``window + 1`` token chunks), matching a training ``seq_len``.
+    The window is clamped to the model's ``max_position_embeddings``; ``strict_window=True`` raises
+    instead of clamping. The result reports ``requested_max_seq_len``, ``window_clamped`` and
+    ``max_input_len_used`` (the longest input actually passed to the model).
+    """
     p = Path(docs_jsonl)
     if not p.is_file():
         raise FileNotFoundError(f"Held-out BPB JSONL not found: {p}")
 
     cfg = getattr(model, "config", None)
     cfg_ctx = int(getattr(cfg, "max_position_embeddings", 2048) or 2048)
-    win = min(int(max_seq_len or 2048), cfg_ctx)
+    requested_win = int(max_seq_len or 2048)
+    win = min(requested_win, cfg_ctx)
+    if strict_window and win != requested_win:
+        raise ValueError(f"Requested window {requested_win} exceeds model context {cfg_ctx} (strict_window=True)")
     if win < 4:
         raise ValueError(f"Context window must be >= 4, got {win}")
     stride = max(1, win // 2)
+    chunk_len = win + 1 if exact_window else win
+    max_input_len_used = 0
 
     bos_id = getattr(tokenizer, "bos_token_id", None)
     docs_scored = 0
@@ -448,8 +514,8 @@ def score_bpb(
                     doc_tokens = 0
                     n_seq = len(seq)
                     while pos < n_seq:
-                        end = min(n_seq, pos + stride) if pos > 1 else min(n_seq, win)
-                        begin = max(0, end - win)
+                        end = min(n_seq, pos + stride) if pos > 1 else min(n_seq, chunk_len)
+                        begin = max(0, end - chunk_len)
                         chunk = seq[begin:end]
                         inp = torch.tensor([chunk[:-1]], dtype=torch.long, device=device)
                         tgt = torch.tensor([chunk[1:]], dtype=torch.long, device=device)
@@ -458,6 +524,7 @@ def score_bpb(
                         if ignore_prefix > 0:
                             tgt[:, :ignore_prefix] = -100
 
+                        max_input_len_used = max(max_input_len_used, int(inp.shape[1]))
                         out = model(input_ids=inp, use_cache=False)
                         raw_logits = out.logits
                         # Compute FP32 CE in small token slices to avoid allocating giant [1, T, V] FP32 tensors on 150k+ vocab models
@@ -499,7 +566,41 @@ def score_bpb(
         "bpb": round(bpb, 6),
         "elapsed_seconds": round(elapsed, 2),
         "max_seq_len": win,
+        "requested_max_seq_len": requested_win,
+        "window_clamped": win != requested_win,
+        "exact_window": bool(exact_window),
+        "max_input_len_used": max_input_len_used,
         "bos_prepended": bos_id is not None,
+    }
+
+
+def score_bpb_subsets(
+    jsonl_paths: dict[str, Path],
+    model: Any,
+    tokenizer: Any,
+    *,
+    device: torch.device,
+    max_seq_len: int | None = None,
+    max_docs: int | None = None,
+    exact_window: bool = False,
+    strict_window: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Run ``score_bpb`` per named held-out subset; returns ``{name: score_bpb result}``.
+
+    Each result carries ``bpb`` and ``total_scored_tokens`` (plus docs, bytes, window info).
+    """
+    return {
+        str(name): score_bpb(
+            model,
+            tokenizer,
+            Path(path),
+            device=device,
+            max_seq_len=max_seq_len,
+            max_docs=max_docs,
+            exact_window=exact_window,
+            strict_window=strict_window,
+        )
+        for name, path in jsonl_paths.items()
     }
 
 
@@ -516,6 +617,7 @@ def _generate_completions(
     top_p: float,
     gen_batch_size: int,
     seed: int,
+    strip_prompt_tail: bool = False,
 ) -> list[str]:
     encoded = tokenizer(prompt, return_tensors="pt", add_special_tokens=True)
     input_ids = encoded["input_ids"].to(device)
@@ -528,7 +630,7 @@ def _generate_completions(
     prompt_len = int(input_ids.shape[1])
     max_ctx = int(getattr(getattr(model, "config", None), "max_position_embeddings", 2048) or 2048)
     eff_new = max(8, min(int(max_new_tokens), max(8, max_ctx - prompt_len)))
-    stop_criteria = _make_stop_criteria(tokenizer, prompt_len)
+    stop_criteria = _make_stop_criteria(tokenizer, prompt_len, skip_leading_newlines=strip_prompt_tail)
 
     outputs: list[str] = []
     remaining = int(n_samples)
@@ -591,15 +693,23 @@ def evaluate_code_benchmark(
     gen_batch_size: int = 20,
     seed: int = 1337,
     skip_sampling: bool = False,
+    strip_prompt_tail: bool = False,
+    sample_sink: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Run greedy pass@1 plus optional n=20 sampled pass@1/pass@10 through WasiJudgePool."""
+    """Run greedy pass@1 plus optional n=20 sampled pass@1/pass@10 through WasiJudgePool.
+
+    ``strip_prompt_tail`` feeds ``prompt.rstrip()`` to the model and re-adds the newline when
+    assembling candidates. ``sample_sink``, if given, receives one dict per executed sample
+    (task id, kind, sample index, raw completion, pass).
+    """
     t0 = time.perf_counter()
     greedy_candidates: list[str] = []
+    greedy_raw: list[str] = []
     for t_idx, task in enumerate(tasks):
         comps = _generate_completions(
             model,
             tokenizer,
-            task["prompt"],
+            generation_prompt(task, strip_prompt_tail),
             device=device,
             max_new_tokens=max_new_tokens,
             do_sample=False,
@@ -608,13 +718,27 @@ def evaluate_code_benchmark(
             top_p=1.0,
             gen_batch_size=1,
             seed=seed + t_idx,
+            strip_prompt_tail=strip_prompt_tail,
         )
-        greedy_candidates.append(assemble_candidate_source(task, comps[0]))
+        greedy_raw.append(comps[0])
+        greedy_candidates.append(assemble_candidate_source(task, comps[0], strip_prompt_tail=strip_prompt_tail))
 
     greedy_results = pool.check_batch(
         [(greedy_candidates[i], tasks[i]["tests"], tasks[i]["imports"]) for i in range(len(tasks))]
     )
     greedy_passed = sum(1 for r in greedy_results if r["passed"])
+    if sample_sink is not None:
+        for t_idx, task in enumerate(tasks):
+            sample_sink.append(
+                {
+                    "task_id": task["id"],
+                    "benchmark": task["benchmark"],
+                    "kind": "greedy",
+                    "sample_idx": 0,
+                    "completion": greedy_raw[t_idx],
+                    "pass": bool(greedy_results[t_idx]["passed"]),
+                }
+            )
     greedy_ci = wilson_interval(greedy_passed, len(tasks))
 
     result: dict[str, Any] = {
@@ -624,6 +748,9 @@ def evaluate_code_benchmark(
         "max_new_tokens": int(max_new_tokens),
         "prompt_format": PROMPT_FORMATS.get(tasks[0]["benchmark"], "custom") if tasks else "unknown",
         "stop_markers": list(STOP_MARKERS),
+        "strip_prompt_tail": bool(strip_prompt_tail),
+        "prompt_template": PROMPT_TEMPLATES.get(tasks[0]["benchmark"]) if tasks else None,
+        "first_generation_prompt_repr": repr(generation_prompt(tasks[0], strip_prompt_tail)) if tasks else None,
     }
 
     if not skip_sampling and n_samples > 0:
@@ -635,7 +762,7 @@ def evaluate_code_benchmark(
             raw_comps = _generate_completions(
                 model,
                 tokenizer,
-                task["prompt"],
+                generation_prompt(task, strip_prompt_tail),
                 device=device,
                 max_new_tokens=max_new_tokens,
                 do_sample=True,
@@ -644,8 +771,9 @@ def evaluate_code_benchmark(
                 top_p=top_p,
                 gen_batch_size=gen_batch_size,
                 seed=seed + 10_000 + t_idx * 97,
+                strip_prompt_tail=strip_prompt_tail,
             )
-            sources = [assemble_candidate_source(task, c) for c in raw_comps]
+            sources = [assemble_candidate_source(task, c, strip_prompt_tail=strip_prompt_tail) for c in raw_comps]
             raw_total += len(sources)
             unique_sources: list[str] = list(dict.fromkeys(sources))
             unique_total += len(unique_sources)
@@ -653,6 +781,18 @@ def evaluate_code_benchmark(
             wasi_out = pool.check_batch([(src, task["tests"], task["imports"]) for src in unique_sources])
             passed_map = {src: bool(res["passed"]) for src, res in zip(unique_sources, wasi_out)}
             c = sum(1 for src in sources if passed_map.get(src, False))
+            if sample_sink is not None:
+                for s_idx, (raw_c, src) in enumerate(zip(raw_comps, sources)):
+                    sample_sink.append(
+                        {
+                            "task_id": task["id"],
+                            "benchmark": task["benchmark"],
+                            "kind": "sample",
+                            "sample_idx": s_idx,
+                            "completion": raw_c,
+                            "pass": bool(passed_map.get(src, False)),
+                        }
+                    )
             per_task_c.append(c)
             if c > 0:
                 any_pass_count += 1
@@ -712,6 +852,11 @@ def evaluate_model(
     skip_bpb: bool = False,
     skip_sampling: bool = False,
     seed: int = 1337,
+    strip_prompt_tail: bool = False,
+    dump_samples_path: Path | None = None,
+    bpb_max_seq_len: int | None = None,
+    bpb_exact_window: bool = False,
+    bpb_subsets: dict[str, Path] | None = None,
 ) -> dict[str, Any]:
     from orrery.wasi_factory import WasiJudgePool
 
@@ -740,9 +885,28 @@ def evaluate_model(
     }
 
     if not skip_bpb and heldout_bpb_path is not None and Path(heldout_bpb_path).is_file():
-        entry["heldout_bpb"] = score_bpb(model, tok, Path(heldout_bpb_path), device=device, max_docs=max_bpb_docs)
+        entry["heldout_bpb"] = score_bpb(
+            model,
+            tok,
+            Path(heldout_bpb_path),
+            device=device,
+            max_seq_len=bpb_max_seq_len,
+            max_docs=max_bpb_docs,
+            exact_window=bpb_exact_window,
+        )
     else:
         entry["heldout_bpb"] = None
+    if not skip_bpb and bpb_subsets:
+        entry["heldout_bpb_subsets"] = score_bpb_subsets(
+            bpb_subsets,
+            model,
+            tok,
+            device=device,
+            max_seq_len=bpb_max_seq_len,
+            max_docs=max_bpb_docs,
+            exact_window=bpb_exact_window,
+        )
+    sink: list[dict[str, Any]] | None = [] if dump_samples_path is not None else None
 
     pool = WasiJudgePool(wasi_runtime, workers=wasi_workers, fuel=30_000_000_000, seconds=5.0)
     try:
@@ -758,6 +922,8 @@ def evaluate_model(
             gen_batch_size=gen_batch_size,
             seed=seed,
             skip_sampling=skip_sampling,
+            strip_prompt_tail=strip_prompt_tail,
+            sample_sink=sink,
         )
         entry["mbpp_sanitized"] = evaluate_code_benchmark(
             model,
@@ -770,7 +936,15 @@ def evaluate_model(
             gen_batch_size=gen_batch_size,
             seed=seed + 1000,
             skip_sampling=skip_sampling,
+            strip_prompt_tail=strip_prompt_tail,
+            sample_sink=sink,
         )
+        if dump_samples_path is not None and sink is not None:
+            dump_path = Path(dump_samples_path)
+            dump_path.parent.mkdir(parents=True, exist_ok=True)
+            with dump_path.open("a", encoding="utf-8", newline="\n") as dump_fh:
+                for rec in sink:
+                    dump_fh.write(json.dumps({"model": model_spec, **rec}, ensure_ascii=False) + "\n")
     finally:
         pool.close()
         if device.type == "cuda":
@@ -800,6 +974,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-bpb-docs", type=int, default=None)
     parser.add_argument("--skip-bpb", action="store_true")
     parser.add_argument("--skip-sampling", action="store_true")
+    parser.add_argument(
+        "--strip-prompt-tail",
+        action="store_true",
+        help="Feed prompt.rstrip() (no trailing newline) and re-add the newline when assembling candidates",
+    )
+    parser.add_argument("--dump-samples", type=Path, default=None, help="Append per-sample JSONL (model, task_id, completion, pass)")
+    parser.add_argument("--bpb-max-seq-len", type=int, default=None, help="Held-out bpb window (default 2048, clamped to model ctx)")
+    parser.add_argument("--bpb-exact-window", action="store_true", help="Feed exactly --bpb-max-seq-len input tokens per forward")
+    parser.add_argument(
+        "--bpb-subset",
+        action="append",
+        default=[],
+        metavar="NAME=PATH",
+        help="Extra held-out subset scored separately (repeatable), e.g. clean=heldout_clean.jsonl",
+    )
     parser.add_argument("--verify-oracles", action="store_true", help="Verify canonical solutions in WASI and print oracle receipt")
     parser.add_argument("--seed", type=int, default=1337)
     parser.add_argument("--out", type=Path, default=DEFAULT_RECEIPT_PATH)
@@ -820,6 +1009,13 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             pool.close()
         print(json.dumps({"oracle_check": oracle_report}, indent=2))
         return oracle_report
+
+    bpb_subsets: dict[str, Path] = {}
+    for spec in args.bpb_subset:
+        name, sep, path = spec.partition("=")
+        if not sep or not name or not path:
+            raise SystemExit(f"--bpb-subset expects NAME=PATH, got {spec!r}")
+        bpb_subsets[name] = Path(path)
 
     results: list[dict[str, Any]] = []
     for model_spec in args.models:
@@ -843,6 +1039,11 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             skip_bpb=args.skip_bpb,
             skip_sampling=args.skip_sampling,
             seed=args.seed,
+            strip_prompt_tail=args.strip_prompt_tail,
+            dump_samples_path=args.dump_samples,
+            bpb_max_seq_len=args.bpb_max_seq_len,
+            bpb_exact_window=args.bpb_exact_window,
+            bpb_subsets=bpb_subsets or None,
         )
         results.append(entry)
 
@@ -855,6 +1056,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         if Path(args.mbpp_cache_path).is_file()
         else None,
         "prompt_formats": PROMPT_FORMATS,
+        "prompt_templates": PROMPT_TEMPLATES,
+        "strip_prompt_tail": bool(args.strip_prompt_tail),
         "stop_markers": list(STOP_MARKERS),
         "e2_published_references": E2_PUBLISHED_REFERENCES,
         "models": results,

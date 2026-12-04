@@ -671,6 +671,9 @@ def exposure(
         return {"seen": ok, "fraction": frac, "source": "loader_state", "reason": None}
     if int(ls.get("epoch_offset", 0)) != 0:
         return unknown("epoch 0 with a non-zero epoch_offset")
+    if ls.get("doc_shuffle"):
+        # Under doc_shuffle epoch 0 reads a document permutation: a linear cursor says nothing about which docs were seen.
+        return unknown("epoch 0 with doc_shuffle (documents are read in a permuted order)")
     if "cursor" in ls:
         cursor, source = int(ls["cursor"]), "loader_state"
     else:

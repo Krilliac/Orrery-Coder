@@ -607,6 +607,7 @@ def test_exposure_never_guesses():
         (_ls(shard_start=5), "single worker"),
         (_ls(shard_len=99), "single worker"),
         (_ls(epoch_offset=7), "epoch_offset"),
+        (_ls(doc_shuffle=True), "doc_shuffle"),
     ]:
         res = sd.exposure(pos, n, state, 55, 100, "abc")
         assert res["seen"] is None and res["fraction"] is None and why in res["reason"], (state, res["reason"])

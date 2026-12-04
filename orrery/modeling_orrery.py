@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import importlib.util
+import itertools
 import logging
 import math
 from pathlib import Path
@@ -36,6 +37,7 @@ from .configuration_orrery import (
     normalize_attn_output_gate,
     normalize_delta_config,
     normalize_v3_config,
+    validate_core_v2_config,
     validate_kv_short_conv,
 )
 
@@ -193,6 +195,24 @@ def _load_fused_deltanet(config: Any = None, *, optional: bool = False):
     raise ImportError(
         "Orrery fused DeltaNet requires fused_deltanet.py alongside modeling_orrery.py or on sys.path."
     )
+
+# The loaded ``fused_deltanet`` module is cached here, keyed by the config's ``_name_or_path`` (None = default
+# lookup), and never stored on a layer: a module object in instance state makes ``copy.deepcopy(model)`` and
+# ``torch.save(model)`` fail with "cannot pickle 'module' object". A cached None records "not available".
+_FUSED_DELTANET_CACHE: dict[str | None, Any] = {}
+
+
+def _cached_fused_deltanet(key: str | None, *, optional: bool = True):
+    """``_load_fused_deltanet`` memoised per config path (module-level state, safe to call from a layer)."""
+    if key in _FUSED_DELTANET_CACHE:
+        mod = _FUSED_DELTANET_CACHE[key]
+        if mod is not None or optional:
+            return mod
+    mod = _load_fused_deltanet(key, optional=optional)
+    if not (hasattr(torch, "compiler") and torch.compiler.is_compiling()):
+        _FUSED_DELTANET_CACHE[key] = mod
+    return mod
+
 
 try:
     from transformers.cache_utils import Cache
@@ -623,6 +643,38 @@ def _log_auto_deltanet_backend_once(device: torch.device, resolved_name: str) ->
 
 DELTANET_BACKENDS = ("auto", "orrery_fused", "fla", "eager")
 
+# Forward calls per resolved GatedDeltaNet backend ("orrery_fused", "fla", "fla_recurrent", "eager"). Plain Python
+# counters: no tensor reads, so no host sync.
+# - Eager forwards increment _RESOLVED_DELTANET_BACKENDS (one per call).
+# - Under torch.compile that dict must NOT be touched: dynamo guards on a dict it reads or mutates, and a counter
+#   that changes every call recompiles every call (hitting recompile_limit). Instead the traced body does a
+#   write-only setattr on _CompiledBackendMarks (an opaque object: no guard, no graph break, no recompile). That
+#   records "layer <uid> resolved to <backend> in some compilation" once, however many steps run. The snapshot adds
+#   one count per marked layer, so compiled layers show up as 1 each (not per step).
+_RESOLVED_DELTANET_BACKENDS: dict[str, int] = {}
+
+
+class _CompiledBackendMarks:
+    """Write-only (from traced code) record of (layer uid, resolved backend) pairs seen while compiling."""
+
+
+_COMPILED_BACKEND_MARKS = _CompiledBackendMarks()
+_DELTANET_LAYER_UIDS = itertools.count()
+
+
+def resolved_deltanet_backends() -> dict[str, int]:
+    """Counts per resolved backend since the last reset: eager calls per call, compiled layers once per layer."""
+    out = dict(_RESOLVED_DELTANET_BACKENDS)
+    for attr in vars(_COMPILED_BACKEND_MARKS):
+        key = attr.rsplit("|", 1)[1]
+        out[key] = out.get(key, 0) + 1
+    return out
+
+
+def reset_resolved_deltanet_backends() -> None:
+    _RESOLVED_DELTANET_BACKENDS.clear()
+    vars(_COMPILED_BACKEND_MARKS).clear()
+
 
 def set_deltanet_backend(model: nn.Module, name: str) -> int:
     """Select the chunkwise GatedDeltaNet backend on every ``GatedDeltaNetAttention`` under ``model``."""
@@ -657,6 +709,7 @@ class GatedDeltaNetAttention(nn.Module):
 
     def __init__(self, config: OrreryConfig):
         super().__init__()
+        self._layer_uid = next(_DELTANET_LAYER_UIDS)
         self.hidden_size = config.hidden_size
         self.num_heads = config.deltanet_heads
         self.head_dim = config.deltanet_head_dim
@@ -687,9 +740,21 @@ class GatedDeltaNetAttention(nn.Module):
         self.head_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.o_proj = nn.Linear(self.inner_dim, self.hidden_size, bias=False)
         self.o_proj._orrery_residual_out = True
-        self._fused_deltanet_mod = _load_fused_deltanet(self._config_name_or_path, optional=True)
+        _cached_fused_deltanet(self._config_name_or_path, optional=True)
 
         self._reset_decay_parameters()
+
+    @property
+    def _fused_deltanet_mod(self):
+        """The fused DeltaNet module (or None), read from the module-level cache, never held in instance state.
+
+        The cache is process-global and keyed by ``_name_or_path``: the setter therefore affects every layer and
+        model sharing that key, not just this instance. Nothing in the repo assigns it."""
+        return _cached_fused_deltanet(getattr(self, "_config_name_or_path", None), optional=True)
+
+    @_fused_deltanet_mod.setter
+    def _fused_deltanet_mod(self, value) -> None:
+        _FUSED_DELTANET_CACHE[getattr(self, "_config_name_or_path", None)] = value
 
     def _reset_decay_parameters(self):
         """Initialize decay and write-gate parameters cleanly (safe across post_init & meta device)."""
@@ -895,13 +960,11 @@ class GatedDeltaNetAttention(nn.Module):
             and self.chunk_size in (16, 32, 64)
             and self.head_dim in (16, 32, 64, 128)
         )
-        fd_mod = getattr(self, "_fused_deltanet_mod", None)
+        fd_mod = self._fused_deltanet_mod
         use_orrery_fused = False
         if deltanet_backend == "orrery_fused" and is_cuda and not force_recurrent and seq_len > 1:
             if fd_mod is None:
-                fd_mod = _load_fused_deltanet(getattr(self, "_config_name_or_path", None), optional=False)
-                if not (hasattr(torch, "compiler") and torch.compiler.is_compiling()):
-                    self._fused_deltanet_mod = fd_mod
+                fd_mod = _cached_fused_deltanet(getattr(self, "_config_name_or_path", None), optional=False)
             if not (hasattr(torch, "compiler") and torch.compiler.is_compiling()):
                 fd_mod.require_accelerated_backend(hidden_states.device)
             if not can_orrery_fused:
@@ -937,6 +1000,18 @@ class GatedDeltaNetAttention(nn.Module):
             and seq_len == 1
             and self.head_dim >= 16
         )
+        if use_orrery_fused:
+            _resolved_key = "orrery_fused"
+        elif use_fla_chunk:
+            _resolved_key = "fla"
+        elif use_fla_recurrent:
+            _resolved_key = "fla_recurrent"
+        else:
+            _resolved_key = "eager"
+        if hasattr(torch, "compiler") and torch.compiler.is_compiling():
+            setattr(_COMPILED_BACKEND_MARKS, f"{self._layer_uid}|{_resolved_key}", True)
+        else:
+            _RESOLVED_DELTANET_BACKENDS[_resolved_key] = _RESOLVED_DELTANET_BACKENDS.get(_resolved_key, 0) + 1
         if deltanet_backend == "auto" and not (hasattr(torch, "compiler") and torch.compiler.is_compiling()):
             if use_orrery_fused:
                 resolved_auto = f"orrery_fused:{fd_mod.fused_deltanet_backend(hidden_states.device)}"
@@ -1116,10 +1191,97 @@ def set_attention_backend(model: nn.Module, name: str) -> int:
     return count
 
 
+INTRA_DOC_BACKENDS = ("auto", "flex", "sdpa")
+_COMPILED_FLEX_ATTENTION: Any = None
+
+
+def _get_flex_attention(device_type: str):
+    """``flex_attention``; compiled once for CUDA (its fused kernel needs torch.compile), eager elsewhere."""
+    global _COMPILED_FLEX_ATTENTION
+    from torch.nn.attention.flex_attention import flex_attention
+
+    if device_type != "cuda" or (hasattr(torch, "compiler") and torch.compiler.is_compiling()):
+        return flex_attention
+    if _COMPILED_FLEX_ATTENTION is None:
+        _COMPILED_FLEX_ATTENTION = torch.compile(flex_attention)
+    return _COMPILED_FLEX_ATTENTION
+
+
+def set_intra_doc_backend(model: nn.Module, name: str) -> int:
+    """Select how intra-document attention runs on every ``GroupedQueryAttention`` under ``model``.
+
+    "auto" = flex_attention on CUDA and a boolean-mask SDPA elsewhere; "flex" / "sdpa" force one of them (both give
+    the same result; flex runs on CPU only under torch.no_grad(), because FlexAttention has no CPU backward, which is
+    how the two are tested against each other). Runtime-only.
+    """
+    if name not in INTRA_DOC_BACKENDS:
+        raise ValueError(f"Unknown intra-doc backend {name!r}; expected one of {INTRA_DOC_BACKENDS}")
+    count = 0
+    for module in model.modules():
+        if isinstance(module, GroupedQueryAttention):
+            module.intra_doc_backend = name
+            count += 1
+    return count
+
+
+class _AttnForwardCtx:
+    """Per-forward state shared by the GQA layers of one OrreryModel.forward call (never stored on a module).
+
+    Holds the document ids of a packed row (intra_doc_mask) with lazily built, cached attention masks, and the
+    first GQA layer's value states (attn_value_residual). Thread affinity: created and consumed by one forward call.
+    """
+
+    __slots__ = ("doc_ids", "kv_valid", "value_residual", "v_first", "_dense", "_block_mask")
+
+    def __init__(
+        self,
+        doc_ids: torch.Tensor | None = None,
+        kv_valid: torch.Tensor | None = None,
+        value_residual: bool = False,
+    ):
+        self.doc_ids = doc_ids  # [B, T] long, or None
+        self.kv_valid = kv_valid  # [B, T] bool (False = pad key), or None
+        self.value_residual = value_residual
+        self.v_first: torch.Tensor | None = None
+        self._dense: torch.Tensor | None = None
+        self._block_mask: Any = None
+
+    def dense_mask(self) -> torch.Tensor:
+        """[B, 1, T, T] bool: key <= query, same document, key not padded (the diagonal is always allowed)."""
+        if self._dense is None:
+            doc = self.doc_ids
+            t = doc.shape[1]
+            idx = torch.arange(t, device=doc.device)
+            allowed = (idx.unsqueeze(1) >= idx.unsqueeze(0)).unsqueeze(0) & (doc.unsqueeze(2) == doc.unsqueeze(1))
+            if self.kv_valid is not None:
+                allowed = allowed & (self.kv_valid.unsqueeze(1) | (idx.unsqueeze(1) == idx.unsqueeze(0)).unsqueeze(0))
+            self._dense = allowed.unsqueeze(1)
+        return self._dense
+
+    def block_mask(self):
+        """flex_attention BlockMask with the same rule as ``dense_mask``."""
+        if self._block_mask is None:
+            from torch.nn.attention.flex_attention import create_block_mask
+
+            doc = self.doc_ids
+            valid = self.kv_valid
+
+            def mask_mod(b, h, q_idx, kv_idx):
+                ok = (q_idx >= kv_idx) & (doc[b, q_idx] == doc[b, kv_idx])
+                if valid is not None:
+                    ok = ok & (valid[b, kv_idx] | (q_idx == kv_idx))
+                return ok
+
+            bsz, t = doc.shape
+            self._block_mask = create_block_mask(mask_mod, B=bsz, H=None, Q_LEN=t, KV_LEN=t, device=doc.device)
+        return self._block_mask
+
+
 class GroupedQueryAttention(nn.Module):
     """Full causal RoPE Grouped-Query Attention with QK-RMSNorm and SDPA."""
 
     attn_backend: str = "auto"  # runtime-only, see set_attention_backend
+    intra_doc_backend: str = "auto"  # runtime-only, see set_intra_doc_backend
 
     def __init__(self, config: OrreryConfig):
         super().__init__()
@@ -1151,6 +1313,32 @@ class GroupedQueryAttention(nn.Module):
         self.kv_conv = (
             KVShortConv(self.num_kv_heads * self.head_dim, kv_conv_k) if kv_conv_k > 0 else None
         )
+        # attn_value_residual (ResFormer): None = off; "first" = stores its values for later layers; "mix" = blends them.
+        self.vres_role: str | None = None
+        self.value_lam: nn.Parameter | None = None
+
+    def enable_value_residual(self, first: bool) -> None:
+        """Turn on ResFormer value mixing for this layer. The first GQA layer owns no parameter; the rest own ``lam``."""
+        self.vres_role = "first" if first else "mix"
+        if not first:
+            self.value_lam = nn.Parameter(torch.full((1,), 0.5, dtype=torch.float32))
+            self.value_lam._no_weight_decay = True
+
+    def reset_value_residual(self) -> None:
+        if self.value_lam is not None and self.value_lam.device.type != "meta":
+            with torch.no_grad():
+                self.value_lam.fill_(0.5)
+
+    def _doc_attention(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, ctx: _AttnForwardCtx
+    ) -> torch.Tensor:
+        backend = self.intra_doc_backend
+        if backend not in INTRA_DOC_BACKENDS:
+            raise ValueError(f"Unknown intra-doc backend {backend!r}; expected one of {INTRA_DOC_BACKENDS}")
+        if backend == "flex" or (backend == "auto" and q.device.type == "cuda"):
+            flex = _get_flex_attention(q.device.type)
+            return flex(q, k, v, block_mask=ctx.block_mask(), enable_gqa=self.num_kv_groups > 1)
+        return self._sdpa(q, k, v, attn_mask=ctx.dense_mask(), is_causal=False)
 
     def _sdpa(
         self,
@@ -1198,6 +1386,7 @@ class GroupedQueryAttention(nn.Module):
         slot_idx: int = 0,
         use_cache: bool = False,
         attention_mask: torch.Tensor | None = None,
+        attn_ctx: _AttnForwardCtx | None = None,
     ) -> torch.Tensor:
         bsz, seq_len, _ = hidden_states.shape
         q = self.q_proj(hidden_states).view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
@@ -1219,6 +1408,16 @@ class GroupedQueryAttention(nn.Module):
         q = apply_rope(self.q_norm(q), cos, sin)
         k = apply_rope(self.k_norm(k), cos, sin)
 
+        if attn_ctx is not None and attn_ctx.value_residual and self.vres_role is not None:
+            # ResFormer: v = lam * v + (1 - lam) * v_first, before the KV-cache update so the cache holds the mixed values.
+            if self.vres_role == "first":
+                attn_ctx.v_first = v
+            else:
+                if attn_ctx.v_first is None:
+                    raise RuntimeError("attn_value_residual: a mixing GQA layer ran before the first GQA layer.")
+                lam = self.value_lam.to(v.dtype)
+                v = lam * v + (1.0 - lam) * attn_ctx.v_first.to(v.dtype)
+
         if cache is not None:
             if use_cache:
                 k, v = cache.update_kv(slot_idx, k, v)
@@ -1229,7 +1428,11 @@ class GroupedQueryAttention(nn.Module):
                 v = torch.cat([prev_v, v], dim=2)
 
         kv_len = k.shape[2]
-        if attention_mask is not None:
+        if attn_ctx is not None and attn_ctx.doc_ids is not None:
+            if kv_len != seq_len:
+                raise ValueError("intra_doc_mask attention cannot be combined with a KV cache or past keys.")
+            attn_out = self._doc_attention(q, k, v, attn_ctx)
+        elif attention_mask is not None:
             # attention_mask: [B, kv_len] (1=real token, 0=pad)
             past_len = kv_len - seq_len
             q_idx = torch.arange(seq_len, device=q.device).unsqueeze(1) + past_len
@@ -1533,6 +1736,7 @@ class OrreryBlock(nn.Module):
             raise ValueError(f"Unknown layer_type: {layer_type!r} (expected 'deltanet' or 'gqa')")
         self.ffn_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.ffn = FlexOlmoMoEFFN(config)
+        self.resid_dropout = float(getattr(config, "resid_dropout", 0.0))
 
     def forward(
         self,
@@ -1545,6 +1749,7 @@ class OrreryBlock(nn.Module):
         force_recurrent: bool = False,
         cur_mask: torch.Tensor | None = None,
         kv_mask: torch.Tensor | None = None,
+        attn_ctx: _AttnForwardCtx | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         normed = self.attn_norm(hidden_states)
         if self.layer_type == "deltanet":
@@ -1557,6 +1762,7 @@ class OrreryBlock(nn.Module):
                 attention_mask=cur_mask,
             )
         else:
+            gqa_kwargs = {} if attn_ctx is None else {"attn_ctx": attn_ctx}
             mixed = self.mixer(
                 normed,
                 cos=cos,
@@ -1565,9 +1771,14 @@ class OrreryBlock(nn.Module):
                 slot_idx=slot_idx,
                 use_cache=use_cache,
                 attention_mask=kv_mask,
+                **gqa_kwargs,
             )
+        if self.resid_dropout > 0.0:
+            mixed = F.dropout(mixed, p=self.resid_dropout, training=self.training)
         hidden_states = hidden_states + mixed
         ffn_out, aux_loss = self.ffn(self.ffn_norm(hidden_states), attention_mask=cur_mask)
+        if self.resid_dropout > 0.0:
+            ffn_out = F.dropout(ffn_out, p=self.resid_dropout, training=self.training)
         hidden_states = hidden_states + ffn_out
         return hidden_states, aux_loss
 
@@ -1604,6 +1815,11 @@ class OrreryPreTrainedModel(PreTrainedModel):
                 nn.init.zeros_(module.bias)
         elif isinstance(module, KVShortConv):
             module.reset_identity()
+        elif isinstance(module, GroupedQueryAttention) and getattr(module, "value_lam", None) is not None:
+            # Warm-start (flag turned on for an old checkpoint): HF re-inits missing keys through here.
+            if module.value_lam.device.type != "meta":
+                with torch.no_grad():
+                    module.value_lam.fill_(0.5)
         elif isinstance(module, nn.Linear):
             if getattr(module, "_orrery_residual_out", False) and (
                 getattr(self.config, "residual_init", "scaled") == "scaled"
@@ -1701,6 +1917,7 @@ class OrreryModel(OrreryPreTrainedModel):
     def __init__(self, config: OrreryConfig):
         normalize_v3_config(config)
         normalize_delta_config(config)
+        validate_core_v2_config(config)
         super().__init__(config)
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.embed_norm = (
@@ -1722,6 +1939,14 @@ class OrreryModel(OrreryPreTrainedModel):
         self.coda = nn.ModuleList(
             [OrreryBlock(config, lt) for lt in config.coda_layer_types]
         )
+        if getattr(config, "attn_value_residual", False):
+            # First GQA layer in execution order (prelude, trunk, coda) provides v_first; every later one mixes it.
+            seen_first = False
+            for block in (*self.prelude, *self.trunk, *self.coda):
+                if block.layer_type == "gqa":
+                    block.mixer.enable_value_residual(first=not seen_first)
+                    seen_first = True
+        self.embed_dropout = float(getattr(config, "embed_dropout", 0.0))
 
         self.loop_cond = (
             LoopStepConditioner(
@@ -1818,6 +2043,8 @@ class OrreryModel(OrreryPreTrainedModel):
         for m in self.modules():
             if isinstance(m, GatedDeltaNetAttention):
                 m._reset_decay_parameters()
+            elif isinstance(m, GroupedQueryAttention):
+                m.reset_value_residual()
             elif isinstance(m, EngramConditionalMemory):
                 nn.init.constant_(m.gate_bias, -1.5)
         if self.inject_gate is not None:
@@ -1872,25 +2099,36 @@ class OrreryModel(OrreryPreTrainedModel):
         force_recurrent: bool,
         cur_mask: torch.Tensor | None = None,
         kv_mask: torch.Tensor | None = None,
+        attn_ctx: _AttnForwardCtx | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        ctx_kwargs = {} if attn_ctx is None else {"attn_ctx": attn_ctx}
         if self.gradient_checkpointing and self.training and not use_cache:
-            # Checkpoint wrapper (aux_loss recomputed cleanly)
-            def fn(h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            # Checkpoint wrapper (aux_loss recomputed cleanly). v_first (attn_value_residual) goes in and out of the
+            # checkpoint as an explicit tensor so the recomputed block reads and writes the same value.
+            def fn(h: torch.Tensor, v_first: torch.Tensor | None = None):
+                if attn_ctx is not None:
+                    attn_ctx.v_first = v_first
                 out, aux = block(
                     h, cos=cos, sin=sin, cache=None, slot_idx=slot_idx,
                     use_cache=False, force_recurrent=force_recurrent,
-                    cur_mask=cur_mask, kv_mask=kv_mask,
+                    cur_mask=cur_mask, kv_mask=kv_mask, **ctx_kwargs,
                 )
                 if aux is None:
                     aux = h.new_zeros(())
-                return out, aux
+                return out, aux, (attn_ctx.v_first if attn_ctx is not None else None)
 
-            out, aux = torch.utils.checkpoint.checkpoint(fn, x, use_reentrant=False)
+            if attn_ctx is not None and attn_ctx.value_residual:
+                out, aux, v_first_out = torch.utils.checkpoint.checkpoint(
+                    fn, x, attn_ctx.v_first, use_reentrant=False
+                )
+                attn_ctx.v_first = v_first_out
+            else:
+                out, aux, _ = torch.utils.checkpoint.checkpoint(fn, x, use_reentrant=False)
             return out, (aux if self.config.num_experts > 1 else None)
         return block(
             x, cos=cos, sin=sin, cache=cache, slot_idx=slot_idx,
             use_cache=use_cache, force_recurrent=force_recurrent,
-            cur_mask=cur_mask, kv_mask=kv_mask,
+            cur_mask=cur_mask, kv_mask=kv_mask, **ctx_kwargs,
         )
 
     def forward(
@@ -1909,6 +2147,7 @@ class OrreryModel(OrreryPreTrainedModel):
         if "cache" in kwargs and past_key_values is None:
             past_key_values = kwargs.pop("cache")
 
+        had_past_key_values = past_key_values is not None
         use_cache = bool(use_cache) if use_cache is not None else False
         if past_key_values is not None and not isinstance(past_key_values, OrreryCache):
             other_len = past_key_values.get_seq_length() if hasattr(past_key_values, "get_seq_length") else 0
@@ -1929,6 +2168,8 @@ class OrreryModel(OrreryPreTrainedModel):
             x = inputs_embeds
         if self.embed_norm is not None:
             x = self.embed_norm(x)
+        if self.embed_dropout > 0.0:
+            x = F.dropout(x, p=self.embed_dropout, training=self.training)
 
         if self.engram is not None and input_ids is None:
             raise ValueError(
@@ -1973,7 +2214,43 @@ class OrreryModel(OrreryPreTrainedModel):
                     f"attention_mask length {am.shape[1]} does not match past_len+seq_len ({past_len + seq_len}) or seq_len ({seq_len})"
                 )
 
-        if position_ids is None:
+        # Training-only packed-row attention: each document (starting at a BOS token) attends only to itself, and its
+        # RoPE positions restart at 0. Eval/generation run the ordinary causal path, so a model trained with
+        # intra_doc_mask still decodes normally.
+        attn_ctx: _AttnForwardCtx | None = None
+        doc_positions: torch.Tensor | None = None
+        use_value_residual_mix = bool(getattr(self.config, "attn_value_residual", False))
+        if bool(getattr(self.config, "intra_doc_mask", False)) and self.training:
+            if use_cache or had_past_key_values:
+                raise ValueError(
+                    "intra_doc_mask=True is a training-time packed-row mask: it cannot be used with use_cache=True "
+                    "or past_key_values."
+                )
+            if input_ids is None:
+                raise ValueError("intra_doc_mask=True needs `input_ids` to find document boundaries.")
+            if position_ids is not None:
+                raise ValueError(
+                    "intra_doc_mask=True derives per-document RoPE positions itself; do not pass position_ids."
+                )
+            bos_id = getattr(self.config, "bos_token_id", None)
+            if bos_id is None:
+                raise ValueError("intra_doc_mask=True needs config.bos_token_id to mark document starts.")
+            is_bos = input_ids == bos_id
+            doc_ids = is_bos.long().cumsum(dim=-1)
+            idx = torch.arange(seq_len, device=x.device).unsqueeze(0).expand_as(doc_ids)
+            doc_start = torch.cummax(torch.where(is_bos, idx, torch.zeros_like(idx)), dim=-1).values
+            doc_positions = idx - doc_start
+            attn_ctx = _AttnForwardCtx(
+                doc_ids=doc_ids,
+                kv_valid=None if cur_mask is None else cur_mask.bool(),
+                value_residual=use_value_residual_mix,
+            )
+        elif use_value_residual_mix:
+            attn_ctx = _AttnForwardCtx(value_residual=True)
+
+        if position_ids is None and doc_positions is not None:
+            cos, sin = self.rotary_emb(doc_positions, dtype=x.dtype, max_pos=seq_len - 1)
+        elif position_ids is None:
             if kv_mask is not None:
                 pos_from_mask = (kv_mask.long().cumsum(dim=-1) - 1).clamp(min=0)[:, -seq_len:]
                 cos, sin = self.rotary_emb(
@@ -2002,7 +2279,7 @@ class OrreryModel(OrreryPreTrainedModel):
         for block in self.prelude:
             x, aux = self._run_block(
                 block, x, cos, sin, cache, slot, use_cache, force_recurrent,
-                cur_mask=cur_mask, kv_mask=kv_mask,
+                cur_mask=cur_mask, kv_mask=kv_mask, attn_ctx=attn_ctx,
             )
             if aux is not None:
                 total_aux = aux if total_aux is None else total_aux + aux
@@ -2028,7 +2305,7 @@ class OrreryModel(OrreryPreTrainedModel):
                         x = self.pkm(x, attention_mask=cur_mask)
                     x, aux = self._run_block(
                         block, x, cos, sin, cache, slot, use_cache, force_recurrent,
-                        cur_mask=cur_mask, kv_mask=kv_mask,
+                        cur_mask=cur_mask, kv_mask=kv_mask, attn_ctx=attn_ctx,
                     )
                     if aux is not None:
                         total_aux = aux if total_aux is None else total_aux + aux
@@ -2043,7 +2320,7 @@ class OrreryModel(OrreryPreTrainedModel):
                         x = self.pkm(x, attention_mask=cur_mask)
                     x, aux = self._run_block(
                         self.trunk[b_idx], x, cos, sin, cache, slot, use_cache, force_recurrent,
-                        cur_mask=cur_mask, kv_mask=kv_mask,
+                        cur_mask=cur_mask, kv_mask=kv_mask, attn_ctx=attn_ctx,
                     )
                     if aux is not None:
                         total_aux = aux if total_aux is None else total_aux + aux
@@ -2086,7 +2363,7 @@ class OrreryModel(OrreryPreTrainedModel):
                         x = self.pkm(x, attention_mask=cur_mask)
                     x, aux = self._run_block(
                         self.trunk[b_idx], x, cos, sin, cache, slot, use_cache, force_recurrent,
-                        cur_mask=cur_mask, kv_mask=kv_mask,
+                        cur_mask=cur_mask, kv_mask=kv_mask, attn_ctx=attn_ctx,
                     )
                     if aux is not None:
                         total_aux = aux if total_aux is None else total_aux + aux
@@ -2104,7 +2381,7 @@ class OrreryModel(OrreryPreTrainedModel):
         for block in self.coda:
             x, aux = self._run_block(
                 block, x, cos, sin, cache, slot, use_cache, force_recurrent,
-                cur_mask=cur_mask, kv_mask=kv_mask,
+                cur_mask=cur_mask, kv_mask=kv_mask, attn_ctx=attn_ctx,
             )
             if aux is not None:
                 total_aux = aux if total_aux is None else total_aux + aux

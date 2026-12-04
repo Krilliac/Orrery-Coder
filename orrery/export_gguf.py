@@ -578,7 +578,7 @@ def export_orrery_to_gguf(
         if cfg.get(flag, False):
             raise ValueError(f"Cannot export checkpoint with {flag}=True to standard GGUF.")
     # Opt-in E4 architecture features have no llama.cpp counterpart yet: refuse rather than export wrong logits.
-    for flag in ("attn_output_gate", "embed_norm"):
+    for flag in ("attn_output_gate", "embed_norm", "attn_value_residual"):
         if cfg.get(flag, False):
             raise ValueError(f"Cannot export checkpoint with {flag}=True to GGUF: {flag} is not exportable yet.")
     if int(cfg.get("kv_short_conv", 0) or 0) > 0:

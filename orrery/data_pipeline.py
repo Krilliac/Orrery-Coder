@@ -1785,13 +1785,75 @@ class EpochWrapError(RuntimeError):
     """Raised when a loader reaches the end of its data and ``allow_epochs`` is False."""
 
 
+def apply_fim_row(
+    row: np.ndarray,
+    rng: np.random.Generator,
+    *,
+    fim_rate: float,
+    fim_spm_rate: float = 0.5,
+    fim_ids: Sequence[int] = (10, 11, 12),
+    bos_id: int = 1,
+    min_segment: int = 16,
+) -> np.ndarray:
+    """Fill-in-the-middle rewrite of one token row; the result has the same length and dtype as ``row``.
+
+    The row is split into segments, each starting at a ``bos_id`` token (tokens before the first BOS form
+    their own segment). A segment's body (the segment minus its leading BOS, if it has one) of at least
+    ``min_segment`` tokens is rewritten with probability ``fim_rate``: two cut points are drawn uniformly
+    over ``[0, len(body)]`` giving ``prefix | middle | suffix``, and the body becomes
+    ``<pre> prefix <suf> suffix <mid> middle`` (PSM) or, with probability ``fim_spm_rate``,
+    ``<pre> <suf> suffix <mid> prefix middle`` (SPM). ``fim_ids`` is ``(pre, suf, mid)``. A leading BOS stays
+    in place. Each rewrite adds 3 tokens, so the row is truncated back to its original length.
+
+    ``row`` is not modified; when nothing is rewritten ``row`` itself is returned. ``rng`` is consumed in a
+    fixed order (one draw per eligible segment, plus the cut points and SPM draw on a rewrite), so a
+    per-row seed makes the result deterministic.
+    """
+    n = int(row.shape[0])
+    if fim_rate <= 0.0 or n < min_segment:
+        return row
+    pre_id, suf_id, mid_id = (int(t) for t in fim_ids)
+    bos_pos = np.flatnonzero(row == bos_id)
+    starts = bos_pos.tolist()
+    if not starts or starts[0] != 0:
+        starts.insert(0, 0)
+    starts.append(n)
+
+    pieces: list[np.ndarray] = []
+    changed = False
+    for s, e in zip(starts[:-1], starts[1:]):
+        has_bos = int(row[s]) == bos_id
+        body_start = s + 1 if has_bos else s
+        length = e - body_start
+        if length < min_segment or rng.random() >= fim_rate:
+            pieces.append(row[s:e])
+            continue
+        cuts = np.sort(rng.integers(0, length + 1, size=2))
+        a = body_start + int(cuts[0])
+        b = body_start + int(cuts[1])
+        spm = bool(rng.random() < fim_spm_rate)
+        prefix, middle, suffix = row[body_start:a], row[a:b], row[b:e]
+        if has_bos:
+            pieces.append(row[s:body_start])
+        sent = lambda t: np.array([t], dtype=row.dtype)  # noqa: E731
+        if spm:
+            pieces += [sent(pre_id), sent(suf_id), suffix, sent(mid_id), prefix, middle]
+        else:
+            pieces += [sent(pre_id), prefix, sent(suf_id), suffix, sent(mid_id), middle]
+        changed = True
+    if not changed:
+        return row
+    return np.concatenate(pieces)[:n]
+
+
 class PinnedShardLoader:
     """Memory-mapped uint16 shard loader with disjoint worker partitioning, pinned ring H2D, and exact resume.
 
     ``bin_path`` is one shard file or an ordered sequence of shard files that are read as a single
     concatenated token stream. The worker slice ``[shard_start, shard_end)`` is taken from that stream.
 
-    Epochs: epoch 0 reads the worker slice from its head. At the end of the slice the loader raises
+    Epochs: epoch 0 reads the worker slice from its head (or from a seeded offset with
+    ``randomize_first_epoch``, or as a permutation of BOS-delimited documents with ``doc_shuffle``). At the end of the slice the loader raises
     ``EpochWrapError`` unless ``allow_epochs=True``; with it, every later epoch reads the whole slice
     once as a ring starting at a random offset seeded by ``(epoch_seed, worker_rank, epoch)``, so window
     boundaries differ between epochs, and the start of each epoch is logged.
@@ -1806,7 +1868,8 @@ class PinnedShardLoader:
     ``close()`` releases the mmaps (needed on Windows before the files can be replaced). Hot path
     (``next_batch``): no allocation on CUDA after each slot's first use (ring buffers and events are
     reused), one or two mmap-to-host copies, one event wait (normally already complete) and one event
-    record per call.
+    record per call. With ``doc_shuffle`` there is one copy per document piece, and with ``fim_rate > 0``
+    a ``default_rng`` and an ``np.concatenate`` per row; both run synchronously in the caller.
     """
 
     def __init__(
@@ -1822,11 +1885,28 @@ class PinnedShardLoader:
         allow_epochs: bool = False,
         epoch_seed: int = 0,
         known_sha256: Sequence[str] | None = None,
+        randomize_first_epoch: bool = False,
+        doc_shuffle: bool = False,
+        bos_id: int = 1,
+        fim_rate: float = 0.0,
+        fim_spm_rate: float = 0.5,
+        fim_ids: Sequence[int] = (10, 11, 12),
     ) -> None:
         if seq_len < 1:
             raise ValueError(f"seq_len must be >= 1, got {seq_len}")
         if batch_size < 1:
             raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+        if not (0 <= int(bos_id) <= 0xFFFF):
+            raise ValueError(f"bos_id must fit uint16, got {bos_id}")
+        if not (0.0 <= float(fim_rate) <= 1.0):
+            raise ValueError(f"fim_rate must be in [0, 1], got {fim_rate}")
+        if not (0.0 <= float(fim_spm_rate) <= 1.0):
+            raise ValueError(f"fim_spm_rate must be in [0, 1], got {fim_spm_rate}")
+        fim_ids_t = tuple(int(t) for t in fim_ids)
+        if len(fim_ids_t) != 3 or len(set(fim_ids_t)) != 3 or min(fim_ids_t) < 0:
+            raise ValueError(f"fim_ids must be 3 distinct non-negative ids (prefix, suffix, middle), got {fim_ids}")
+        if max(fim_ids_t) > 0xFFFF or int(bos_id) in fim_ids_t:
+            raise ValueError(f"fim_ids must fit uint16 and differ from bos_id={bos_id}, got {fim_ids}")
         if world_size < 1:
             raise ValueError(f"world_size must be >= 1, got {world_size}")
         if not (0 <= worker_rank < world_size):
@@ -1912,10 +1992,31 @@ class PinnedShardLoader:
 
         # ``_cursor`` counts tokens consumed in the current epoch; the read position is
         # ``(_epoch_offset + _cursor) % shard_len`` inside the worker slice.
+        self.randomize_first_epoch = bool(randomize_first_epoch)
+        self.doc_shuffle = bool(doc_shuffle)
+        self.bos_id = int(bos_id)
+        self.fim_rate = float(fim_rate)
+        self.fim_spm_rate = float(fim_spm_rate)
+        self.fim_ids = fim_ids_t
         self._cursor: int = 0
         self._epoch: int = 0
-        self._epoch_offset: int = 0
+        self._epoch_offset: int = self._offset_for_epoch(0)
         self._tokens_yielded: int = 0
+        self._rows_yielded: int = 0
+        # Document index (doc_shuffle): sorted document starts and lengths inside the worker slice, plus the
+        # current epoch's permuted layout (stream start of each permuted document is ``_perm_end - _perm_len``).
+        self._doc_starts: np.ndarray | None = None
+        self._doc_lens: np.ndarray | None = None
+        self._perm_key: tuple[int, int] | None = None
+        self._perm_src: np.ndarray | None = None
+        self._perm_len: np.ndarray | None = None
+        self._perm_end: np.ndarray | None = None
+        if self.doc_shuffle:
+            try:
+                self._build_doc_index()
+            except BaseException:
+                self.close()
+                raise
 
         # Reusable host int64 staging ring (lazily allocated per target device type & shape)
         self._ring_pinned: bool = False
@@ -1982,8 +2083,56 @@ class PinnedShardLoader:
             self._ring_np = None
             self._ring_idx = 0
 
+    def _build_doc_index(self) -> None:
+        """Index BOS-delimited documents of the worker slice (vectorised over the memmaps, chunked)."""
+        assert self._mmaps is not None
+        chunk = 1 << 23
+        found: list[np.ndarray] = [np.zeros(1, dtype=np.int64)]
+        for idx, mm in enumerate(self._mmaps):
+            lo = max(self.shard_start, self._bounds[idx])
+            hi = min(self.shard_end, self._bounds[idx + 1])
+            for c0 in range(lo, hi, chunk):
+                c1 = min(hi, c0 + chunk)
+                hits = np.flatnonzero(mm[c0 - self._bounds[idx] : c1 - self._bounds[idx]] == self.bos_id)
+                if hits.size:
+                    found.append(hits.astype(np.int64) + (c0 - self.shard_start))
+        starts = np.unique(np.concatenate(found))  # sorted, 0 always present (head is its own unit)
+        self._doc_starts = starts
+        self._doc_lens = np.diff(np.append(starts, np.int64(self.shard_len)))
+
+    def _ensure_perm(self) -> None:
+        key = (self._epoch, self.epoch_seed)
+        if self._perm_key == key:
+            return
+        assert self._doc_starts is not None and self._doc_lens is not None
+        rng = np.random.default_rng([self.epoch_seed, self.worker_rank, self._epoch])
+        perm = rng.permutation(self._doc_starts.shape[0])
+        self._perm_src = self._doc_starts[perm]
+        self._perm_len = self._doc_lens[perm]
+        self._perm_end = np.cumsum(self._perm_len)
+        self._perm_key = key
+
+    def _read_perm(self, start: int, n: int, out: np.ndarray) -> None:
+        """Copy ``n`` tokens of the permuted-document stream of the current epoch starting at ``start``."""
+        self._ensure_perm()
+        assert self._perm_src is not None and self._perm_len is not None and self._perm_end is not None
+        done = 0
+        pos = start
+        while done < n:
+            if pos >= self.shard_len:
+                pos = 0
+            i = int(np.searchsorted(self._perm_end, pos, side="right"))
+            seg_begin = int(self._perm_end[i] - self._perm_len[i])
+            within = pos - seg_begin
+            take = min(n - done, int(self._perm_len[i]) - within)
+            self._read_linear(int(self._perm_src[i]) + within, take, out[done : done + take])
+            done += take
+            pos += take
+
     def _offset_for_epoch(self, epoch: int) -> int:
-        if epoch == 0:
+        if self.doc_shuffle:
+            return 0  # the document permutation already randomises every epoch, including epoch 0
+        if epoch == 0 and not self.randomize_first_epoch:
             return 0
         rng = np.random.default_rng([self.epoch_seed, self.worker_rank, epoch])
         return int(rng.integers(0, self.shard_len))
@@ -2031,6 +2180,9 @@ class PinnedShardLoader:
     def _read_ring(self, consumed: int, n: int, out: np.ndarray) -> None:
         """Copy ``n`` tokens of the current epoch, starting after ``consumed`` tokens, into ``out``."""
         start = (self._epoch_offset + consumed) % self.shard_len
+        if self.doc_shuffle:
+            self._read_perm(start, n, out)
+            return
         first = min(n, self.shard_len - start)
         self._read_linear(start, first, out[:first])
         if first < n:
@@ -2087,6 +2239,23 @@ class PinnedShardLoader:
 
         self._tokens_yielded += need
 
+        if self.fim_rate > 0.0:
+            rows = host_np.reshape(self.batch_size, self.seq_len)
+            for r in range(self.batch_size):
+                row_rng = np.random.default_rng([self.epoch_seed, self.worker_rank, 1, self._rows_yielded + r])
+                row = rows[r]
+                new = apply_fim_row(
+                    row,
+                    row_rng,
+                    fim_rate=self.fim_rate,
+                    fim_spm_rate=self.fim_spm_rate,
+                    fim_ids=self.fim_ids,
+                    bos_id=self.bos_id,
+                )
+                if new is not row:
+                    row[:] = new
+        self._rows_yielded += self.batch_size
+
         if dev.type == "cpu":
             x = host_buf.clone()
         else:
@@ -2100,7 +2269,7 @@ class PinnedShardLoader:
 
     def state_dict(self) -> dict[str, Any]:
         """Return exact serializable cursor/epoch/worker/shard-integrity state."""
-        return {
+        state: dict[str, Any] = {
             "format_version": 2,
             "cursor": self._cursor,
             "epoch": self._epoch,
@@ -2117,6 +2286,16 @@ class PinnedShardLoader:
             "seq_len": self.seq_len,
             "tokens_yielded": self._tokens_yielded,
         }
+        # Extra keys only when a v2 feature is on, so states with every flag off are unchanged.
+        if self.randomize_first_epoch:
+            state["randomize_first_epoch"] = True
+        if self.doc_shuffle:
+            state["doc_shuffle"] = True
+            state["bos_id"] = self.bos_id
+        if self.fim_rate > 0.0:
+            state["fim_rate"] = self.fim_rate
+            state["rows_yielded"] = self._rows_yielded
+        return state
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
         """Restore exact cursor/epoch after verifying shard SHA-256 and worker geometry.
@@ -2165,11 +2344,33 @@ class PinnedShardLoader:
         if tokens_yielded < 0:
             raise ValueError(f"Saved tokens_yielded must be >= 0, got {tokens_yielded}")
 
+        if bool(state.get("doc_shuffle", False)) != self.doc_shuffle:
+            raise ValueError(
+                f"doc_shuffle mismatch on loader restore: checkpoint={bool(state.get('doc_shuffle', False))}, "
+                f"current={self.doc_shuffle}"
+            )
+        if self.doc_shuffle and int(state.get("bos_id", self.bos_id)) != self.bos_id:
+            raise ValueError(
+                f"bos_id mismatch on loader restore: checkpoint={state.get('bos_id')}, current={self.bos_id}"
+            )
+        if float(state.get("fim_rate", 0.0)) != self.fim_rate:
+            raise ValueError(
+                f"fim_rate mismatch on loader restore: checkpoint={state.get('fim_rate', 0.0)}, "
+                f"current={self.fim_rate}"
+            )
+        # "randomize_first_epoch" in the state is informational: the epoch-0 offset it produced is
+        # restored through epoch_offset, and later epochs do not depend on the flag.
+        rows_yielded = int(state["rows_yielded"]) if "rows_yielded" in state else tokens_yielded // self.seq_len
+        if rows_yielded < 0:
+            raise ValueError(f"Saved rows_yielded must be >= 0, got {rows_yielded}")
+
         self._cursor = cursor
         self._epoch = epoch
         self._epoch_offset = epoch_offset
         self.epoch_seed = epoch_seed
         self._tokens_yielded = tokens_yielded
+        self._rows_yielded = rows_yielded
+        self._perm_key = None
 
     def close(self) -> None:
         """Explicitly release underlying mmap handles (important on Windows)."""

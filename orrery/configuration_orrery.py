@@ -33,6 +33,54 @@ def validate_kv_short_conv(value) -> int:
     return value
 
 
+def validate_core_v2_config(config: Any) -> None:
+    """Validate the core-v2 flags (intra_doc_mask, attn_value_residual, resid_dropout, embed_dropout).
+
+    Called by the config constructor and again by OrreryModel.__init__, because HF sets unknown kwargs on a config
+    as plain attributes after __init__ (from_pretrained(..., intra_doc_mask=True)), which bypasses the constructor.
+    Reads every field with getattr so configs saved before these flags existed still validate.
+    """
+    layer_types = (
+        list(getattr(config, "prelude_layer_types", []) or [])
+        + list(getattr(config, "trunk_layer_types", []) or [])
+        + list(getattr(config, "coda_layer_types", []) or [])
+    )
+    for name in ("resid_dropout", "embed_dropout"):
+        p = getattr(config, name, 0.0)
+        if isinstance(p, bool) or not isinstance(p, (int, float)) or not (0.0 <= float(p) < 1.0):
+            raise ValueError(f"{name} must be a float in [0.0, 1.0), got {p!r}")
+    has_adaptive = bool(
+        getattr(config, "use_adaptive_loop", False) or getattr(config, "use_boundary_deliberation", False)
+    )
+    if getattr(config, "intra_doc_mask", False):
+        if "deltanet" in layer_types:
+            raise ValueError(
+                "intra_doc_mask=True requires every layer to be 'gqa': a deltanet layer carries recurrent state "
+                "across document boundaries, so documents in a packed row would leak into each other "
+                f"(layer types: {sorted(set(layer_types))})."
+            )
+        if getattr(config, "kv_short_conv", 0):
+            raise ValueError(
+                "intra_doc_mask=True is incompatible with kv_short_conv: the K/V short convolution mixes the last "
+                "tokens of the previous document into the first tokens of the next one."
+            )
+        if getattr(config, "use_engram", False):
+            raise ValueError(
+                "intra_doc_mask=True is incompatible with use_engram: engram hashes n-grams that span document boundaries."
+            )
+        if has_adaptive:
+            raise ValueError(
+                "intra_doc_mask=True is not supported together with the adaptive / boundary-deliberation middle loop."
+            )
+    if getattr(config, "attn_value_residual", False):
+        if "gqa" not in layer_types:
+            raise ValueError("attn_value_residual=True acts on 'gqa' layers only, but this model has no gqa layer.")
+        if has_adaptive:
+            raise ValueError(
+                "attn_value_residual=True is not supported together with the adaptive / boundary-deliberation middle loop."
+            )
+
+
 def resolve_adaptive_loop_range(
     num_trunk_layers: int,
     adaptive_loop_range: tuple[int, int] | list[int] | None,
@@ -296,6 +344,11 @@ class OrreryConfig(PretrainedConfig):
         attn_output_gate: bool | str = False,
         kv_short_conv: int = 0,
         embed_norm: bool = False,
+        # Core-v2 opt-in flags (all default off; with them off the forward pass is bit-identical).
+        intra_doc_mask: bool = False,
+        attn_value_residual: bool = False,
+        resid_dropout: float = 0.0,
+        embed_dropout: float = 0.0,
         # Opt-in Orrery-Delta 4-pillar flags (all default False/0 so Dense/MoE & GGUF are unchanged)
         use_adaptive_loop: bool = False,
         adaptive_loop_range: tuple[int, int] | list[int] | None = None,
@@ -419,6 +472,10 @@ class OrreryConfig(PretrainedConfig):
                 f"(layer types: {sorted(set(self.prelude_layer_types + self.trunk_layer_types + self.coda_layer_types))})"
             )
 
+        self.intra_doc_mask = bool(intra_doc_mask)
+        self.attn_value_residual = bool(attn_value_residual)
+        self.resid_dropout = float(resid_dropout)
+        self.embed_dropout = float(embed_dropout)
         self.use_adaptive_loop = use_adaptive_loop
         self.adaptive_loop_range = adaptive_loop_range
         self.adaptive_max_passes = adaptive_max_passes
@@ -451,6 +508,7 @@ class OrreryConfig(PretrainedConfig):
         self.key_ridge_lambda = float(key_ridge_lambda)
         normalize_v3_config(self)
         normalize_delta_config(self)
+        validate_core_v2_config(self)
 
         # Effective total layer count exposed for HF tooling introspection
         self.num_hidden_layers = (
@@ -542,6 +600,10 @@ class OrreryConfig(PretrainedConfig):
             attn_output_gate=False,
             kv_short_conv=0,
             embed_norm=False,
+            intra_doc_mask=False,
+            attn_value_residual=False,
+            resid_dropout=0.0,
+            embed_dropout=0.0,
             use_adaptive_loop=False,
             adaptive_loop_range=None,
             adaptive_max_passes=0,

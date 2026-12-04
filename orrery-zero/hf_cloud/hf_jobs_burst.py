@@ -4,7 +4,8 @@ Targets future Orrery-Zero ``3B+`` or ``32k+`` context pretraining bursts on
 Hugging Face Jobs (`hf jobs uv run` or `HfApi.run_job` / `HfApi.run_uv_job`).
 
 Safety & budget guardrails:
-  - **Dry-run by default:** ``--execute`` (or ``execute=True``) is required to submit.
+  - **Dry-run by default:** ``execute=True`` is required to submit; the CLI here is dry-run only and
+    refuses ``--execute`` (the single real launch path is ``orrery_cloud_train.py launch --execute``).
   - **Required wall-time cap:** ``--max-minutes`` is mandatory and bounded per flavor
     unless ``--force-high-cost`` is explicitly supplied.
   - **Pro credit guardrail:** Estimates cost against the active credit ceiling
@@ -869,6 +870,13 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     )
     parser.add_argument("script_args", nargs="*", help="Arguments passed after `--` to the training script")
     args = parser.parse_args(argv)
+
+    if args.execute:
+        raise ValueError(
+            "hf_jobs_burst.py --execute is refused: this entry point cannot build the remote-worker command "
+            "(--remote-worker/--staging-repo/--checkpoint-repo), so the job would fail after billing GPU time. "
+            "Use the single launch path: python orrery-zero/hf_cloud/orrery_cloud_train.py launch ... --execute"
+        )
 
     env_dict = _parse_env_pairs(args.env)
     chosen_flavor = args.flavor
