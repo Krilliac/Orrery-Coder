@@ -109,7 +109,7 @@ def _forbidden_markers(tokenizer, tool_mode, role=None) -> tuple[str, ...]:
     # Every control token is forbidden in message text. An assistant tool-call turn legitimately contains
     # <tool_call> blocks (checked structurally by parse_action); no reasoning data is allowed, so <think> stays forbidden.
     allowed = (formats.TOOL_CALL_OPEN, formats.TOOL_CALL_CLOSE) if tool_mode and role == "assistant" else ()
-    return tuple(token for token in formats.SPECIAL_TOKENS if token not in allowed)
+    return tuple(token for token in (*formats.SPECIAL_TOKENS, *formats.EXTRA_RESERVED_NAMES) if token not in allowed)
 
 
 def _assistant_text_forbidden(tokenizer, tool_mode, text) -> bool:

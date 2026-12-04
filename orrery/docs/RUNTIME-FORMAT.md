@@ -105,6 +105,9 @@ python -m orrery.export_gguf --ckpt <orrery-ckpt> --out model.gguf --outtype bf1
 python -m orrery.export_hf_qwen3 --ckpt <orrery-ckpt> --out model-hf --role chat --dtype bfloat16
 ```
 
+`--role auto` (the default of both exporters) picks chat only when a chat template is saved with the checkpoint and `<|im_end|>` is in the vocabulary, else base.
+Note: tool-call/observation JSON no longer escapes every `<` or `>`; only a `<` that starts a control-token name (any `<|name|>`, `<tool_call>`, `<think>`, ...) is written `<`, so data generated before this change differs in bytes.
+
 `--role chat` (default for a checkpoint whose tokenizer has `<|im_end|>` and a chat template): stop token
 `<|im_end|>`, `add_bos_token = false`, `tokenizer.ggml.eos_token_id = 5`. `--role base`: stop `<eos>`, BOS follows the
 tokenizer. Both write `tokenizer.ggml.eot_token_id = <|im_end|>`, the FIM ids

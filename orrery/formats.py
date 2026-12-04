@@ -225,7 +225,14 @@ _TOOL_CALL_RE = re.compile(re.escape(TOOL_CALL_OPEN) + r"\s*(.*?)\s*" + re.escap
 _TOOL_CALL_OPEN_RE = re.compile(re.escape(TOOL_CALL_OPEN))
 
 
-_MARKER_START_RE = re.compile("<(?=" + "|".join(re.escape(t[1:]) for t in SPECIAL_TOKENS) + ")")
+# train_lm's default tokenizer registers 64 specials (``<|reserved_18|>`` .. ``<|reserved_41|>`` beyond the 40 fixed
+# names), and any ``<|name|>`` may be special in some tokenizer, so every ``<|word|>`` plus the fixed non-pipe names
+# counts as a control-token start. ``EXTRA_RESERVED_NAMES`` lists the extra reserved names for substring validators.
+EXTRA_RESERVED_NAMES: tuple[str, ...] = tuple(f"<|reserved_{i}|>" for i in range(18, 64))
+_MARKER_START_RE = re.compile(
+    r"<(?=\|\w+\|>|/?(?:" + "|".join(re.escape(t.strip("<>").lstrip("/")) for t in SPECIAL_TOKENS if "|" not in t)
+    + r")>)"
+)
 
 
 def dumps_json(value: Any, *, compact: bool = False) -> str:
@@ -235,7 +242,8 @@ def dumps_json(value: Any, *, compact: bool = False) -> str:
     llama.cpp ``--jinja`` and Sonder Inference's Hermes parser produce and accept, with a single exception: a ``<``
     that would start a control-token name (``<|im_end|>``, ``<tool_call>``, ...) is written ``\\u003c`` so file
     contents can never forge conversation structure. Every other ``<`` or ``>`` (``a < b``, ``List<int>``) stays
-    literal, so training text matches what a stock runtime generates. ``json.loads`` of the result is lossless.
+    literal, so training text matches what a stock runtime generates (the template's own ``tojson`` of history arguments writes
+    markers literally; that path is guarded by the validators, which reject marker text in messages). ``json.loads`` of the result is lossless.
     ``<`` only occurs inside JSON strings, so the substitution cannot touch structure.
     """
     text = json.dumps(value, ensure_ascii=False, separators=(",", ":") if compact else None)

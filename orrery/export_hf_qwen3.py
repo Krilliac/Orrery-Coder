@@ -187,6 +187,15 @@ def _eos_text(role: str, template: str | None) -> str:
     return formats.IM_END if role == "chat" and "eos_token" not in str(template) else formats.EOS
 
 
+def _has_im_end(ckpt_dir: Path) -> bool:
+    tok_json = ckpt_dir / "tokenizer.json"
+    if not tok_json.is_file():
+        return False
+    data = json.loads(tok_json.read_text(encoding="utf-8"))
+    names = {t.get("content") for t in data.get("added_tokens", [])} | set(data.get("model", {}).get("vocab", {}) or {})
+    return formats.IM_END in names
+
+
 def _resolve_role(ckpt_dir: Path, role: str) -> str:
     """``auto`` -> ``chat`` only when a chat template was saved with the checkpoint (as ``export_gguf --role auto``)."""
     if role not in ("auto", "chat", "base"):
@@ -195,7 +204,8 @@ def _resolve_role(ckpt_dir: Path, role: str) -> str:
         return role
     has_template = _saved_template(ckpt_dir) is not None
     if role == "auto":
-        return "chat" if has_template else "base"
+        # As export_gguf --role auto: chat needs both a saved template and <|im_end|> in the vocabulary.
+        return "chat" if has_template and _has_im_end(ckpt_dir) else "base"
     if not has_template:
         raise ValueError(
             f"role='chat' needs a chat template saved with the checkpoint ({ckpt_dir}); "
