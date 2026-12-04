@@ -81,6 +81,7 @@ RUN_DEFAULTS: dict[str, Any] = {
     "muon_lr": 2e-3,
     "adam_lr": 6e-4,
     "weight_decay": 0.05,
+    "optim_opts": {},  # training-dynamics options, see OPTIM_OPT_DEFAULTS; {} = the baseline optimizer and loss
     "seq_len": 2048,
     "batch_size": 8,
     "grad_accum": 2,
@@ -102,6 +103,20 @@ RUN_DEFAULTS: dict[str, Any] = {
 }
 RUN_KEYS = tuple(RUN_DEFAULTS)
 LANG_EVAL_KEYS = ("heldout_lang_dir", "heldout_lang_tokens")
+# Known ``optim_opts`` keys with their off/baseline values. ``normuon`` .. ``lm_head_lr_mult`` are keyword arguments of
+# ``HybridMuonAdamW.from_model``; ``z_loss_coef`` is applied to the model (OrreryForCausalLM.z_loss_coef). All are
+# export-free: they only change how weights are trained, never the exported Qwen3 inference graph.
+OPTIM_OPT_DEFAULTS: dict[str, Any] = {
+    "normuon": False,
+    "normuon_beta2": 0.95,
+    "ns_coeffs": "default",
+    "cautious_wd": False,
+    "z_loss_coef": 0.0,
+    "embed_lr_mult": 1.0,
+    "lm_head_lr_mult": 1.0,
+}
+OPTIM_OPT_KEYS = tuple(OPTIM_OPT_DEFAULTS)
+NS_COEFF_CHOICES = ("default", "polar_express")
 LOADER_KEYS = ("doc_shuffle", "fim_rate", "fim_spm_rate", "bos_id", "fim_ids", "randomize_first_epoch")
 COMPILE_MODES = ("model", "none")
 EVAL_MODES = ("full", "none")
@@ -186,6 +201,31 @@ def validate_spec(spec: dict[str, Any]) -> None:
             raise ValueError(f"{spec['rung']}: heldout_lang_dir needs eval='full' (throughput rungs run no evaluation)")
         if int(spec.get("heldout_lang_tokens", 0)) < 2:
             raise ValueError(f"{spec['rung']}: heldout_lang_tokens must be >= 2, got {spec.get('heldout_lang_tokens')!r}")
+    validate_optim_opts(spec["rung"], spec["optim_opts"])
+
+
+def validate_optim_opts(rung: str, opts: Any) -> None:
+    """Reject unknown keys (a misspelt option would silently run as the baseline) and out-of-range values."""
+    if not isinstance(opts, dict):
+        raise ValueError(f"{rung}: optim_opts must be an object, got {type(opts).__name__}")
+    bad = set(opts) - set(OPTIM_OPT_KEYS)
+    if bad:
+        raise ValueError(f"{rung}: unknown optim_opts {sorted(bad)}; known: {list(OPTIM_OPT_KEYS)}")
+    for key in ("normuon", "cautious_wd"):
+        if key in opts and not isinstance(opts[key], bool):
+            raise ValueError(f"{rung}: optim_opts.{key} must be a boolean, got {opts[key]!r}")
+    if "ns_coeffs" in opts and opts["ns_coeffs"] not in NS_COEFF_CHOICES:
+        raise ValueError(f"{rung}: optim_opts.ns_coeffs must be one of {NS_COEFF_CHOICES}, got {opts['ns_coeffs']!r}")
+    for key in ("normuon_beta2", "z_loss_coef", "embed_lr_mult", "lm_head_lr_mult"):
+        if key in opts and (isinstance(opts[key], bool) or not isinstance(opts[key], (int, float))):
+            raise ValueError(f"{rung}: optim_opts.{key} must be a number, got {opts[key]!r}")
+    if "normuon_beta2" in opts and not (0.0 <= float(opts["normuon_beta2"]) < 1.0):
+        raise ValueError(f"{rung}: optim_opts.normuon_beta2 must be in [0, 1), got {opts['normuon_beta2']!r}")
+    if "z_loss_coef" in opts and not (float(opts["z_loss_coef"]) >= 0.0):
+        raise ValueError(f"{rung}: optim_opts.z_loss_coef must be >= 0, got {opts['z_loss_coef']!r}")
+    for key in ("embed_lr_mult", "lm_head_lr_mult"):
+        if key in opts and not (float(opts[key]) > 0.0):
+            raise ValueError(f"{rung}: optim_opts.{key} must be > 0, got {opts[key]!r}")
 
 
 def expand_runs(
@@ -252,11 +292,13 @@ def _hash_view(spec: dict[str, Any]) -> dict[str, Any]:
 def spec_hash(spec: dict[str, Any], fingerprint: dict[str, str], device_type: str | None = None) -> str:
     """Identity of a run: spec + data fingerprint + device type (cpu fp32 and cuda bf16 are different measurements).
 
-    The per-language held-out keys are part of the identity only when that evaluation is on, so receipts measured before
-    the option existed keep their hash.
+    The per-language held-out keys are part of the identity only when that evaluation is on, and an empty ``optim_opts``
+    (the baseline optimizer) is left out, so receipts measured before either option existed keep their hash (and stay
+    MEASURED instead of turning STALE).
     """
+    hashed = {k: v for k, v in _hash_view(spec).items() if not (k == "optim_opts" and not v)}
     blob = json.dumps(
-        {"schema": RECEIPT_SCHEMA, "spec": _hash_view(spec), "data": fingerprint, "device_type": device_type},
+        {"schema": RECEIPT_SCHEMA, "spec": hashed, "data": fingerprint, "device_type": device_type},
         sort_keys=True,
         default=str,
     )
@@ -1033,8 +1075,14 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
         n_attn = set_attention_backend(model, spec["attn_backend"])
         n_dn = set_deltanet_backend(model, spec["deltanet_backend"])
         model.train()
+        optim_opts = {**OPTIM_OPT_DEFAULTS, **spec["optim_opts"]}
+        model.z_loss_coef = float(optim_opts["z_loss_coef"])
         opt = HybridMuonAdamW.from_model(
-            model, adam_lr=float(spec["adam_lr"]), muon_lr=float(spec["muon_lr"]), weight_decay=float(spec["weight_decay"])
+            model,
+            adam_lr=float(spec["adam_lr"]),
+            muon_lr=float(spec["muon_lr"]),
+            weight_decay=float(spec["weight_decay"]),
+            **{k: v for k, v in optim_opts.items() if k != "z_loss_coef"},
         )
         base_lrs = [float(g["lr"]) for g in opt.param_groups]
         if spec["compile_mode"] == "model" and device.type == "cuda":
@@ -1144,10 +1192,12 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
                 x, y = train_loader.next_batch(device)
                 with _amp(device):
                     out = model(input_ids=x, labels=y, use_cache=False, return_pure_ce=True)
-                    ce = out.loss / float(accum)
+                    ce = out.ce_loss / float(accum)  # pure main-head CE (``out.loss`` also carries the optional z-loss)
+                    loss = out.loss / float(accum)
                     # MoE: the router balance term is the one auxiliary loss a pure-CE run keeps in the objective; the
                     # reported train CE (step_loss) and every eval number stay main-head CE only.
-                    loss = ce + out.aux_loss / float(accum) if moe_aux else ce
+                    if moe_aux:
+                        loss = loss + out.aux_loss / float(accum)
                 loss.backward()
                 step_loss += ce.detach().float()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)

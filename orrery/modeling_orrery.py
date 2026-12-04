@@ -2415,7 +2415,10 @@ def _ce_chunk_sum(
     y_chunk: torch.Tensor,
     softcap: float,
     fp32_softcap: bool = False,
+    z_loss: bool = False,
 ) -> torch.Tensor:
+    """Summed CE of one chunk. With ``z_loss`` returns ``stack([ce_sum, z_sum])`` where ``z_sum`` is the sum over
+    non-ignored tokens of ``logsumexp(logits) ** 2`` (the PaLM auxiliary z-loss numerator)."""
     logits = F.linear(h_chunk, weight)
     if fp32_softcap:
         # Forward-only (validation) path: upcast before the softcap like FLA's fused kernel does, so tanh does not
@@ -2423,7 +2426,12 @@ def _ce_chunk_sum(
         logits = logits.float()
     if softcap > 0.0:
         logits = softcap * torch.tanh(logits / softcap)
-    return F.cross_entropy(logits.float(), y_chunk, ignore_index=-100, reduction="sum")
+    ce_sum = F.cross_entropy(logits.float(), y_chunk, ignore_index=-100, reduction="sum")
+    if not z_loss:
+        return ce_sum
+    lse = torch.logsumexp(logits.float(), dim=-1)
+    z_sum = (lse.square() * (y_chunk != -100).to(lse.dtype)).sum()
+    return torch.stack([ce_sum, z_sum])
 
 
 _FLCE_CACHE: dict[float, Any] = {}
@@ -2439,14 +2447,21 @@ def _chunked_lm_loss(
     target_ids: torch.Tensor,
     chunk_size: int = 1024,
     softcap: float = 0.0,
-) -> torch.Tensor:
-    """Memory-efficient fused/chunked cross-entropy (avoids [B*T, V] FP32 logit tensor)."""
+    z_loss: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Memory-efficient fused/chunked cross-entropy (avoids [B*T, V] FP32 logit tensor).
+
+    With ``z_loss=True`` returns ``(ce, z)``, both normalised by the number of non-ignored tokens, where ``z`` is
+    the mean of ``logsumexp(logits) ** 2``. That always takes the chunked path (the FLA fused kernel has no z-loss
+    term wired in here).
+    """
     flat_h = hidden_states.reshape(-1, hidden_states.size(-1))
     flat_y = target_ids.reshape(-1)
     # FLA's fused loss runs the CE backward and the weight-gradient matmuls inside its forward, so it is only
     # worth using when gradients are wanted; validation (no_grad) takes the forward-only chunked path below.
     if (
-        _FLA_FLCE is not None
+        not z_loss
+        and _FLA_FLCE is not None
         and torch.is_grad_enabled()
         and _fused_ce_device(flat_h)
         and flat_h.size(0) >= 64
@@ -2466,21 +2481,29 @@ def _chunked_lm_loss(
     n = flat_h.size(0)
     fwd_only = not torch.is_grad_enabled()
     if n <= chunk_size:
-        return _ce_chunk_sum(flat_h, lm_head_weight, flat_y, softcap, fwd_only) / valid.clamp(min=1)
+        out = _ce_chunk_sum(flat_h, lm_head_weight, flat_y, softcap, fwd_only, z_loss)
+        out = out / valid.clamp(min=1)
+        return (out[0], out[1]) if z_loss else out
 
-    total = hidden_states.new_zeros((), dtype=torch.float32)
+    total = hidden_states.new_zeros((2,) if z_loss else (), dtype=torch.float32)
     use_ckpt = torch.is_grad_enabled() and (flat_h.requires_grad or lm_head_weight.requires_grad)
     for start in range(0, n, chunk_size):
         end = min(start + chunk_size, n)
         hc, yc = flat_h[start:end], flat_y[start:end]
         if use_ckpt:
-            c_loss = torch.utils.checkpoint.checkpoint(
-                _ce_chunk_sum, hc, lm_head_weight, yc, softcap, use_reentrant=False
-            )
+            if z_loss:
+                c_loss = torch.utils.checkpoint.checkpoint(
+                    _ce_chunk_sum, hc, lm_head_weight, yc, softcap, False, True, use_reentrant=False
+                )
+            else:
+                c_loss = torch.utils.checkpoint.checkpoint(
+                    _ce_chunk_sum, hc, lm_head_weight, yc, softcap, use_reentrant=False
+                )
         else:
-            c_loss = _ce_chunk_sum(hc, lm_head_weight, yc, softcap, fwd_only)
+            c_loss = _ce_chunk_sum(hc, lm_head_weight, yc, softcap, fwd_only, z_loss)
         total = total + c_loss
-    return total / valid.clamp(min=1)
+    total = total / valid.clamp(min=1)
+    return (total[0], total[1]) if z_loss else total
 
 
 class MultiTokenPredictionHead(nn.Module):
@@ -2578,6 +2601,10 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         super().__init__(config)
         self.model = OrreryModel(config)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        # Training-only auxiliary z-loss coefficient on the LM-head logits (PaLM: coef * mean(logsumexp(logits)^2)).
+        # A runtime knob set by the trainer, deliberately not an OrreryConfig field: it changes no inference math
+        # and is never serialised into an exported config. 0.0 (default) disables it.
+        self.z_loss_coef: float = 0.0
         self.mtp_heads = (
             nn.ModuleList([MultiTokenPredictionHead(config) for _ in range(config.mtp_steps)])
             if config.mtp_steps > 0
@@ -2827,6 +2854,12 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
             and return_logits is not True
         )
 
+        z_coef = float(getattr(self, "z_loss_coef", 0.0))
+        use_z = labels is not None and self.training and z_coef > 0.0
+        if use_z and self.delta_head is not None:
+            raise ValueError("z_loss_coef > 0 is not supported together with a delta/span output head")
+        z_loss_val: torch.Tensor | None = None
+
         ce_loss: torch.Tensor | None = None
         logits = None
         per_tok_ce_detached: torch.Tensor | None = None
@@ -2848,13 +2881,18 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         if self.delta_head is None:
             if use_chunked:
                 chunk_sz = int(getattr(self.config, "chunked_ce_size", 1024))
-                ce_loss = _chunked_lm_loss(
+                ce_res = _chunked_lm_loss(
                     h[:, :-1, :].contiguous(),
                     self.lm_head.weight,
                     labels[:, 1:].contiguous(),
                     chunk_size=chunk_sz,
                     softcap=softcap,
+                    z_loss=use_z,
                 )
+                if use_z:
+                    ce_loss, z_loss_val = ce_res
+                else:
+                    ce_loss = ce_res
                 if need_aux_signals and seq_len > 1:
                     per_tok_ce_detached = _chunked_per_token_ce_detached(
                         h[:, :-1, :].contiguous(),
@@ -2881,6 +2919,9 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                         reduction="none",
                     ).reshape(bsz, max(0, seq_len - 1))
                     ce_loss = per_tok.sum() / valid.clamp(min=1)
+                    if use_z:
+                        lse = torch.logsumexp(shift_logits.float(), dim=-1)
+                        z_loss_val = (lse.square() * (shift_labels != -100).to(lse.dtype)).sum() / valid.clamp(min=1)
                     if need_aux_signals and seq_len > 1:
                         per_tok_ce_detached = per_tok.detach()
         else:
@@ -3165,10 +3206,14 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         if ce_loss is None:
             loss = None
         elif return_pure_ce:
-            loss = ce_loss
+            # Pure-CE mode drops every auxiliary term except the z-loss, which is part of the training objective
+            # (it only fires in train mode with a nonzero coefficient; evaluation reads ``ce_loss``).
+            loss = ce_loss if z_loss_val is None else ce_loss + z_coef * z_loss_val
         else:
             w_cfg = delta_aux_weights or {}
             loss = ce_loss
+            if z_loss_val is not None:
+                loss = loss + z_coef * z_loss_val
             if mtp_loss is not None:
                 loss = loss + float(getattr(self.config, "mtp_loss_weight", 0.3)) * mtp_loss
             # With every router frozen the balancing term cannot change the routing; adding it would only
@@ -3200,6 +3245,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
             **cache_kwarg,
         )
         out.ce_loss = ce_loss
+        out.z_loss = z_loss_val
         out.aux_loss = aux_loss
         out.mtp_loss = mtp_loss
         out.surprise_logits = surprise_logits

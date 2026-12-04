@@ -1,0 +1,51 @@
+{
+  "schema": "orrery-ladder-rung-fragment-v1",
+  "lane": "optim",
+  "rungs": [
+    {
+      "id": "O1_normuon",
+      "group": "O",
+      "kind": "quality",
+      "description": "NorMuon: per-neuron second-moment normalisation (beta2 0.95) of the orthogonalised Muon update.",
+      "run": {"optim_opts": {"normuon": true, "normuon_beta2": 0.95}},
+      "hypothesis": "Rows (neurons) of the orthogonalised update carry very uneven magnitude; equalising them with a norm-preserving per-row second moment spends the same step size more evenly and lowers val bpb at equal tokens.",
+      "export_cost": false
+    },
+    {
+      "id": "O2_polar",
+      "group": "O",
+      "kind": "quality",
+      "description": "Polar Express per-iteration quintic coefficients for the 5 Newton-Schulz steps (replaces the single fixed quintic).",
+      "run": {"optim_opts": {"ns_coeffs": "polar_express"}},
+      "hypothesis": "Five Polar Express iterations land every singular value of the update within about 0.15 of 1 (the fixed quintic leaves them in 0.4-1.2), so Muon steps are closer to a true polar factor at identical cost.",
+      "export_cost": false
+    },
+    {
+      "id": "O3_cautious_wd",
+      "group": "O",
+      "kind": "quality",
+      "description": "Cautious weight decay: decoupled decay only where sign(update) == sign(param), Muon and Adam groups.",
+      "run": {"optim_opts": {"cautious_wd": true}},
+      "hypothesis": "Decay that fights the gradient step on the coordinates where the update is already growing the weight wastes progress; masking it keeps the regularisation where it agrees with the update and improves loss at the same wd 0.05.",
+      "export_cost": false
+    },
+    {
+      "id": "O4_zloss_1e-4",
+      "group": "O",
+      "kind": "quality",
+      "description": "z-loss 1e-4 * mean(logsumexp(logits)^2) on the LM-head logits (training only; bypasses the FLA fused CE kernel, so tok/s may drop).",
+      "run": {"optim_opts": {"z_loss_coef": 0.0001}},
+      "hypothesis": "Keeping the softmax normaliser near zero stabilises late-training logit growth in bf16 and gives equal or better val bpb; the cost is the extra logsumexp per chunk.",
+      "export_cost": false
+    },
+    {
+      "id": "O5_normuon+polar+cautious",
+      "group": "O",
+      "kind": "quality",
+      "description": "Combination: NorMuon + Polar Express coefficients + cautious weight decay.",
+      "run": {"optim_opts": {"normuon": true, "normuon_beta2": 0.95, "ns_coeffs": "polar_express", "cautious_wd": true}},
+      "hypothesis": "The three Muon-side changes act on different parts of the update (shape across rows, orthogonality quality, decay mask) and stack; the combination beats the best single rung.",
+      "export_cost": false
+    }
+  ]
+}
