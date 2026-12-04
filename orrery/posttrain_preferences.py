@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from orrery.checkpointing import capture_rng_state, extract_clean_model_state_dict, find_non_finite_tensors, load_state_file, restore_rng_state
 from orrery.modeling_orrery import OrreryForCausalLM, set_attention_backend
-from orrery.posttrain_code import CHAT_MARKERS, CHAT_TEMPLATE, _atomic_torch_save, _autocast, _prompt_key, best_blob_path, collate_examples, configure_chat_tokenizer, encode_pair, export_model, write_best_blob
+from orrery.posttrain_code import _atomic_torch_save, _forbidden_markers, _autocast, _prompt_key, best_blob_path, collate_examples, configure_chat_tokenizer, encode_pair, export_model, write_best_blob
 
 
 def checkpoint_fingerprint(directory: Path) -> str:
@@ -42,7 +42,7 @@ def read_preferences(path, tokenizer, max_length, limit):
     rows, keys = [], set()
     counts = dict(read=0, duplicate=0, too_long=0, beyond_limit=0)
     digest = hashlib.sha256()
-    reserved = (*CHAT_MARKERS, "<|im_end|>", "<bos>", "<eos>")
+    reserved = _forbidden_markers(tokenizer, False)
     with Path(path).open("rb") as handle:
         for line_number, line in enumerate(handle, 1):
             digest.update(line)
@@ -205,7 +205,7 @@ def main(argv=None):
     source_sha = checkpoint_fingerprint(args.model)
     reference_sha = source_sha if reference_path.resolve() == args.model.resolve() else checkpoint_fingerprint(reference_path)
     config.update(model_sha256=source_sha, reference_sha256=reference_sha,
-                  train_sha256=train_sha, validation_sha256=val_sha, chat_template=CHAT_TEMPLATE,
+                  train_sha256=train_sha, validation_sha256=val_sha, chat_template=tokenizer.chat_template,
                   tokenizer_sha256=hashlib.sha256(tokenizer_state.encode("utf8")).hexdigest())
     score_path = args.out / "reference_scores.pt"
     if args.resume:

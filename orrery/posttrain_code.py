@@ -21,6 +21,7 @@ from transformers import PreTrainedTokenizerFast
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from orrery import formats, tool_protocol
 from orrery.checkpointing import capture_rng_state, extract_clean_model_state_dict, find_non_finite_tensors, load_state_file, restore_rng_state
 from orrery.modeling_orrery import OrreryForCausalLM, set_attention_backend, unwrap_compiled_model
 from orrery.release_hygiene import audit_release_json, scrub_release_files
@@ -29,7 +30,19 @@ from orrery.sparse_adapters import (base_model_identity, configure_sparse_expert
                                    sparse_parameter_state, sparse_parameters_finite)
 from orrery.sparse_lowrank import configure_sparse_lowrank, export_sparse_lowrank, lowrank_base_identity
 
-CHAT_TEMPLATE = (
+# Orrery runtime format v1 (see orrery/formats.py): Qwen-style ChatML with text role names, Hermes tool calls.
+# ``TOOL_CHAT_TEMPLATE`` renders exactly like ``CHAT_TEMPLATE``; its trailing Jinja comment only records that the
+# tokenizer was configured for tool dialogues, so the mode survives save/load (the comment renders as nothing).
+CHAT_TEMPLATE = formats.CHAT_TEMPLATE_JINJA
+TOOL_CHAT_TEMPLATE = CHAT_TEMPLATE + "\n{#- orrery:tool-dialogues #}"
+CHAT_MARKERS = (formats.IM_START, formats.IM_END)
+TOOL_CHAT_MARKERS = (
+    *CHAT_MARKERS, formats.TOOL_CALL_OPEN, formats.TOOL_CALL_CLOSE, formats.TOOL_RESPONSE_OPEN, formats.TOOL_RESPONSE_CLOSE,
+)
+
+# The pre-v1 format (``<|im_start|><|user|>`` role tokens, BOS and EOS inside the template). Old checkpoints were
+# trained with it; keep using it with ``--legacy-chat-format`` (it is also inferred from a saved tokenizer).
+LEGACY_CHAT_TEMPLATE = (
     "{{ bos_token }}{% for message in messages %}"
     "{% if message['role'] not in ['system', 'user', 'assistant'] %}"
     "{{ raise_exception('Only system, user and assistant roles are supported') }}{% endif %}"
@@ -37,21 +50,40 @@ CHAT_TEMPLATE = (
     "{% if message['role'] == 'assistant' %}{{ eos_token }}{% endif %}{{ '\\n' }}"
     "{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|><|assistant|>\\n' }}{% endif %}"
 )
-CHAT_MARKERS = ("<|im_start|>", "<|im_end|>", "<|system|>", "<|user|>", "<|assistant|>")
-TOOL_CHAT_TEMPLATE = CHAT_TEMPLATE.replace(
+LEGACY_CHAT_MARKERS = ("<|im_start|>", "<|im_end|>", "<|system|>", "<|user|>", "<|assistant|>")
+LEGACY_TOOL_CHAT_TEMPLATE = LEGACY_CHAT_TEMPLATE.replace(
     "['system', 'user', 'assistant']", "['system', 'user', 'assistant', 'tool']"
 ).replace(
     "Only system, user and assistant roles are supported",
     "Only system, user, assistant and tool roles are supported",
 )
-TOOL_CHAT_MARKERS = (*CHAT_MARKERS, "<|tool|>")
+LEGACY_TOOL_CHAT_MARKERS = (*LEGACY_CHAT_MARKERS, "<|tool|>")
 
 
-def configure_chat_tokenizer(tokenizer, tool_mode=None):
-    """Use existing Orrery special tokens without changing the vocabulary."""
+def is_legacy_tokenizer(tokenizer) -> bool:
+    """True when the tokenizer carries one of the pre-v1 chat templates."""
+    return tokenizer.chat_template in (LEGACY_CHAT_TEMPLATE, LEGACY_TOOL_CHAT_TEMPLATE)
+
+
+def is_tool_tokenizer(tokenizer) -> bool:
+    return tokenizer.chat_template in (TOOL_CHAT_TEMPLATE, LEGACY_TOOL_CHAT_TEMPLATE)
+
+
+def configure_chat_tokenizer(tokenizer, tool_mode=None, legacy=None):
+    """Use existing Orrery special tokens without changing the vocabulary.
+
+    ``legacy`` selects the pre-v1 chat format; ``None`` keeps whatever a saved tokenizer already carries (a
+    tokenizer with no chat template gets the current format).
+    """
     if tool_mode is None:
-        tool_mode = tokenizer.chat_template == TOOL_CHAT_TEMPLATE
-    for marker in TOOL_CHAT_MARKERS if tool_mode else CHAT_MARKERS:
+        tool_mode = is_tool_tokenizer(tokenizer)
+    if legacy is None:
+        legacy = is_legacy_tokenizer(tokenizer)
+    if legacy:
+        markers = LEGACY_TOOL_CHAT_MARKERS if tool_mode else LEGACY_CHAT_MARKERS
+    else:
+        markers = TOOL_CHAT_MARKERS if tool_mode else CHAT_MARKERS
+    for marker in markers:
         ids = tokenizer.encode(marker, add_special_tokens=False)
         if len(ids) != 1 or tokenizer.convert_ids_to_tokens(ids[0]) != marker:
             raise ValueError(f"Tokenizer must already contain the special token {marker}")
@@ -59,21 +91,67 @@ def configure_chat_tokenizer(tokenizer, tool_mode=None):
         raise ValueError("Tokenizer needs distinct BOS, EOS and padding tokens")
     if len({tokenizer.bos_token_id, tokenizer.eos_token_id, tokenizer.pad_token_id}) != 3:
         raise ValueError("BOS, EOS and padding token IDs must be distinct")
-    tokenizer.chat_template = TOOL_CHAT_TEMPLATE if tool_mode else CHAT_TEMPLATE
+    if legacy:
+        tokenizer.chat_template = LEGACY_TOOL_CHAT_TEMPLATE if tool_mode else LEGACY_CHAT_TEMPLATE
+    else:
+        tokenizer.chat_template = TOOL_CHAT_TEMPLATE if tool_mode else CHAT_TEMPLATE
     tokenizer.padding_side = "right"
     return tokenizer
 
 
-def validate_messages(messages, tool_mode=False) -> list[dict[str, str]]:
-    """Validate a conversation prefix ending in the user turn to be answered."""
+def _forbidden_markers(tokenizer, tool_mode, role=None) -> tuple[str, ...]:
+    """Markers a message's own text may not contain (they would forge conversation structure)."""
+    if is_legacy_tokenizer(tokenizer):
+        return (*(LEGACY_TOOL_CHAT_MARKERS if tool_mode else LEGACY_CHAT_MARKERS), "<bos>", "<eos>")
+    # Every control token is forbidden in message text. An assistant tool-call turn legitimately contains
+    # <tool_call> blocks (checked structurally by parse_action); no reasoning data is allowed, so <think> stays forbidden.
+    allowed = (formats.TOOL_CALL_OPEN, formats.TOOL_CALL_CLOSE) if tool_mode and role == "assistant" else ()
+    return tuple(token for token in formats.SPECIAL_TOKENS if token not in allowed)
+
+
+def _assistant_text_forbidden(tokenizer, tool_mode, text) -> bool:
+    """True when assistant text carries a control token that is not a single well-formed v1 ``<tool_call>`` block."""
+    if any(marker in text for marker in _forbidden_markers(tokenizer, tool_mode, "assistant")):
+        return True
+    if tool_mode and not is_legacy_tokenizer(tokenizer) and (
+            formats.TOOL_CALL_OPEN in text or formats.TOOL_CALL_CLOSE in text):
+        try:
+            tool_protocol.parse_action(text)
+        except ValueError:
+            return True
+        return not text.strip().startswith(formats.TOOL_CALL_OPEN)
+    return False
+
+
+def _tool_kwargs(tokenizer, tool_mode) -> dict:
+    """Declared tools passed to the v1 template so tool dialogues render the Hermes ``<tools>`` block."""
+    if tool_mode and not is_legacy_tokenizer(tokenizer):
+        return {"tools": tool_protocol.hermes_tools()}
+    return {}
+
+
+def validate_messages(messages, tool_mode=False, tokenizer=None) -> list[dict[str, str]]:
+    """Validate a conversation prefix ending in the user turn to be answered.
+
+    ``tokenizer`` selects the marker set (pre-v1 tokenizers keep their old reserved markers); without it the
+    current format applies. In v1 tool mode a legacy JSON action system prompt / assistant action is rewritten
+    to the Hermes ``<tool_call>`` form first, so existing tool dialogue data renders in the new format.
+    """
     if not isinstance(messages, list) or not messages:
         raise ValueError("messages must be a nonempty conversation list")
+    hermes = tool_mode and not (tokenizer is not None and is_legacy_tokenizer(tokenizer))
     cleaned = []
     expected = "user"
     for index, message in enumerate(messages):
         if not isinstance(message, dict) or not isinstance(message.get("content"), str) or not message["content"].strip():
             raise ValueError("Each message needs a role and nonempty content string")
         role = message.get("role")
+        content = message["content"]
+        if hermes:
+            if role == "system" and content == tool_protocol.TOOL_SYSTEM:
+                content = tool_protocol.TOOL_SYSTEM_HERMES
+            elif role == "assistant":
+                content = tool_protocol.to_hermes(content)
         if index == 0 and role == "system":
             pass
         elif tool_mode:
@@ -84,10 +162,9 @@ def validate_messages(messages, tool_mode=False) -> list[dict[str, str]]:
             elif role == "tool":
                 if previous != "assistant":
                     raise ValueError("Tool observations must follow an assistant action")
-                from orrery.tool_protocol import parse_action
-                action = parse_action(cleaned[-1]["content"])
+                action = tool_protocol.parse_action(cleaned[-1]["content"])
                 try:
-                    observation = json.loads(message["content"])
+                    observation = json.loads(content)
                 except ValueError as exc:
                     raise ValueError("Tool content must be a JSON observation") from exc
                 if action["tool"] == "final" or not isinstance(observation, dict) or observation.get("tool") != action["tool"]:
@@ -98,18 +175,31 @@ def validate_messages(messages, tool_mode=False) -> list[dict[str, str]]:
             raise ValueError("After an optional initial system message, user and assistant turns must alternate")
         else:
             expected = "assistant" if role == "user" else "user"
-        markers = TOOL_CHAT_MARKERS if tool_mode else CHAT_MARKERS
-        if any(marker in message["content"] for marker in (*markers, "<bos>", "<eos>")):
+        checked = tokenizer if tokenizer is not None else _CURRENT_FORMAT
+        if role == "assistant":
+            reserved = _assistant_text_forbidden(checked, tool_mode, content)
+        else:
+            reserved = any(marker in content for marker in _forbidden_markers(checked, tool_mode, role))
+        if reserved:
             raise ValueError("Message content contains a reserved chat marker")
-        cleaned.append({"role": role, "content": message["content"]})
+        cleaned.append({"role": role, "content": content})
     if cleaned[-1]["role"] not in (("user", "tool") if tool_mode else ("user",)):
         raise ValueError("The conversation prefix must end with a user message or supported tool observation")
     return cleaned
 
 
+class _CurrentFormat:
+    """Stand-in tokenizer for ``validate_messages`` calls that name none: the current (v1) chat format."""
+    chat_template = CHAT_TEMPLATE
+
+
+_CURRENT_FORMAT = _CurrentFormat()
+
+
 def conversation_token_ids(tokenizer, messages, tool_mode=False) -> list[int]:
     return tokenizer.apply_chat_template(
-        validate_messages(messages, tool_mode), tokenize=True, add_generation_prompt=True, return_dict=False
+        validate_messages(messages, tool_mode, tokenizer), tokenize=True, add_generation_prompt=True, return_dict=False,
+        **_tool_kwargs(tokenizer, tool_mode),
     )
 
 
@@ -124,17 +214,28 @@ def encode_pair(tokenizer, prompt: str, response: str, max_length: int, truncate
 
 
 def encode_conversation(tokenizer, messages, response: str, max_length: int, truncate_response: bool = False, tool_mode=False):
-    """Mask the full prompt, retain complete answers by default, and supervise both stop tokens."""
-    messages = validate_messages(messages, tool_mode)
+    """Mask the full prompt, retain complete answers by default, and supervise the turn-ending tokens.
+
+    Only the final assistant response is a target (``<tool_call>`` blocks included); every earlier turn, the system
+    turn, the declared tools and all ``<tool_response>`` content sit in the masked prefix. v1 supervises
+    ``<|im_end|>``; the pre-v1 format also supervised ``<eos>``.
+    """
+    messages = validate_messages(messages, tool_mode, tokenizer)
+    legacy = is_legacy_tokenizer(tokenizer)
     if tool_mode:
-        from orrery.tool_protocol import parse_action
-        parse_action(response)
+        if not legacy:
+            response = tool_protocol.to_hermes(response)
+        tool_protocol.parse_action(response)
+    if not legacy and _assistant_text_forbidden(tokenizer, tool_mode, response):
+        raise ValueError("Response contains a reserved control token")
     prefix = conversation_token_ids(tokenizer, messages, tool_mode)
     answer = tokenizer.encode(response, add_special_tokens=False)
-    tail = [tokenizer.convert_tokens_to_ids("<|im_end|>"), tokenizer.eos_token_id]
+    tail = [tokenizer.convert_tokens_to_ids("<|im_end|>")]
+    if legacy:
+        tail.append(tokenizer.eos_token_id)
     full = tokenizer.apply_chat_template(
         messages + [{"role": "assistant", "content": response}],
-        tokenize=True, add_generation_prompt=False, return_dict=False,
+        tokenize=True, add_generation_prompt=False, return_dict=False, **_tool_kwargs(tokenizer, tool_mode),
     )
     # The template's final newline is conversation formatting, outside the assistant target.
     expected = prefix + answer + tail
@@ -181,12 +282,12 @@ def read_examples(path: Path, tokenizer, max_length: int, limit: int, truncate_r
             row_tool_mode = kind == "tool"
             try:
                 messages = validate_messages(
-                    row["messages"] if "messages" in row else [{"role": "user", "content": row["prompt"]}], row_tool_mode
+                    row["messages"] if "messages" in row else [{"role": "user", "content": row["prompt"]}], row_tool_mode,
+                    tokenizer,
                 )
             except ValueError as exc:
                 raise ValueError(f"{path}:{line_no}: {exc}") from exc
-            markers = TOOL_CHAT_MARKERS if tool_mode else CHAT_MARKERS
-            if any(token in row["response"] for token in (*markers, "<bos>", "<eos>")):
+            if _assistant_text_forbidden(tokenizer, tool_mode, row["response"]):
                 raise ValueError(f"{path}:{line_no} contains a reserved chat marker")
             key = _conversation_key(messages)
             if key in seen:
@@ -470,6 +571,10 @@ def build_parser():
     p.add_argument("--truncate-response", action="store_true")
     p.add_argument("--tool-dialogues", action="store_true",
                    help="Train assistant JSON actions with native tool observation roles")
+    p.add_argument("--legacy-chat-format", action=argparse.BooleanOptionalAction, default=None,
+                   help="Train with the pre-v1 chat template (<|im_start|><|user|> role tokens, BOS/EOS in the template) "
+                        "so older checkpoints keep their format; the default detects the format from the saved tokenizer "
+                        "(no chat template: Orrery runtime format v1, ChatML + Hermes tools); --no-legacy-chat-format converts explicitly")
     p.add_argument("--causal-right-padding", action="store_true",
                    help="Use implicit causal attention for dense GQA with masked right-padding targets")
     p.add_argument("--compute-microbatch", type=int, help="Group the same logical dense update into length-sorted chunks of this size")
@@ -527,6 +632,7 @@ def main(argv=None):
     tokenizer = configure_chat_tokenizer(
         PreTrainedTokenizerFast.from_pretrained(args.tokenizer or args.model, local_files_only=True),
         tool_mode=args.tool_dialogues,
+        legacy=args.legacy_chat_format,
     )
     train, train_keys, train_sha, train_counts = read_examples(
         args.train, tokenizer, args.max_length, args.max_records, args.truncate_response, args.tool_dialogues
@@ -578,6 +684,7 @@ def main(argv=None):
         if key not in ("model", "tokenizer", "train", "validation", "out", "resume", "stop_after_step",
                        "compute_microbatch", "padding_multiple", "low_rank_rank", "low_rank_engram_val_proj", "max_train_seconds")
     }
+    config["legacy_chat_format"] = is_legacy_tokenizer(tokenizer)  # the resolved format, not the tri-state flag
     config.update(train_sha256=train_sha, validation_sha256=val_sha, chat_template=tokenizer.chat_template,
                   tokenizer_sha256=hashlib.sha256(tokenizer.backend_tokenizer.to_str().encode("utf8")).hexdigest(),
                   model_config=model.config.to_dict())
@@ -616,6 +723,7 @@ def main(argv=None):
         previous_config.setdefault("tune", "full")
         previous_config.setdefault("select_on_code_dev", False)
         previous_config.setdefault("tool_dialogues", False)
+        previous_config.setdefault("legacy_chat_format", True)  # states written before the flag used the pre-v1 format
         if source_identity is not None and "base_model_weights" not in previous_config:
             config.pop("base_model_weights")
             source_provenance = {"verification": "legacy_state_source_unverified", "observed_source_files": source_identity}

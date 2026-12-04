@@ -22,7 +22,7 @@ from orrery import code_tokenizer as ct
 from orrery import cpp_mutator as cm
 from orrery.posttrain_code import validate_messages
 from orrery.tool_protocol import parse_action
-from orrery.train_lm import build_special_tokens, legacy_tokenizer_problems, tokenizer_missing_byte_symbols
+from orrery.train_lm import legacy_tokenizer_problems, tokenizer_missing_byte_symbols
 from orrery.wasi_factory import (
     OrreryZeroDecontaminator,
     WasiJudgePool,
@@ -166,7 +166,7 @@ def test_code_tokenizer_v2_basics(tmp_path):
     assert len(fast) <= 512
     assert not legacy_tokenizer_problems(fast)
     assert not tokenizer_missing_byte_symbols(fast)
-    specials = build_special_tokens(ct.CODE_NUM_SPECIAL_TOKENS)
+    specials = ct.build_special_tokens(ct.CODE_NUM_SPECIAL_TOKENS)
     vocab = fast.get_vocab()
     for i, sp in enumerate(specials):
         assert vocab.get(sp) == i

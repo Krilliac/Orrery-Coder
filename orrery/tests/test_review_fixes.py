@@ -226,7 +226,11 @@ def test_gguf_add_bos_follows_tokenizer_post_processor(tmp_path):
     new_cfg["chat_template"] = "{{ bos_token }}{% for m in messages %}{{ m['content'] }}{% endfor %}"
     new_cfg_path.write_text(json.dumps(new_cfg), encoding="utf-8")
     with pytest.raises(ValueError, match="(?i)bos"):
-        _load_tokenizer_payload(new_dir, vocab_size=len(tok), cfg={})
+        _load_tokenizer_payload(new_dir, vocab_size=len(tok), cfg={}, role="base")
+    # As a chat export (role auto: the tokenizer has <|im_end|> and a template) that template owns the whole prompt,
+    # so the runtime must not add a BOS of its own; this is the pre-v1 post-training template and was refused before.
+    chat_payload = _load_tokenizer_payload(new_dir, vocab_size=len(tok), cfg={})
+    assert chat_payload["role"] == "chat" and chat_payload["add_bos_token"] is False
 
 
 def test_gguf_metadata_add_bos_for_freshly_built_tokenizer(tmp_path):

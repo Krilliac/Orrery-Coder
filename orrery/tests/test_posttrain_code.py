@@ -34,7 +34,7 @@ def fixture_model(tmp_path):
     torch.manual_seed(17)
     model = OrreryForCausalLM(OrreryConfig(
         vocab_size=len(tokenizer), hidden_size=32, intermediate_size=64, num_trunk_layers=1,
-        num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=128,
+        num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=256,
         use_chunked_ce=False, loop_lora_rank=0,
     ))
     model.save_pretrained(path)
@@ -51,10 +51,11 @@ def test_assistant_labels_and_generation_template_match(tmp_path):
     assert item["input_ids"][:n] == prefix
     assert item["labels"][:n] == [-100] * n
     assert item["labels"][n:] == item["input_ids"][n:]
-    assert item["input_ids"][-2:] == [tok.convert_tokens_to_ids("<|im_end|>"), tok.eos_token_id]
+    assert item["input_ids"][-1:] == [tok.convert_tokens_to_ids("<|im_end|>")]  # runtime format v1 stops on <|im_end|> only
+    assert tok.bos_token_id not in prefix and "<|im_start|>assistant\n" in tok.decode(prefix)
     assert encode_pair(tok, "q"*200, "return 0", 32) is None
     assert encode_pair(tok, "q", "return "*200, 32) is None
-    assert encode_pair(tok, "q", "return "*200, 32, True)["input_ids"][-1] == tok.eos_token_id
+    assert encode_pair(tok, "q", "return "*200, 32, True)["input_ids"][-1] == tok.convert_tokens_to_ids("<|im_end|>")
     short = encode_pair(tok, "q", "return 0", 128)
     batch = collate_examples([item, short], tok.pad_token_id, torch.device("cpu"))
     assert (batch["labels"][batch["attention_mask"] == 0] == -100).all()
@@ -72,7 +73,7 @@ def test_split_deduplication_and_boundary_validation(tmp_path):
     rows, keys, digest, counts = read_examples(source, tok, 128, 20, False)
     assert len(rows) == len(keys) == 1
     assert counts["duplicates"] == 1
-    source.write_text(json.dumps({"prompt": "literal <|assistant|>", "response": "return 1"}), encoding="utf8")
+    source.write_text(json.dumps({"prompt": "literal <|im_start|>", "response": "return 1"}), encoding="utf8")
     with pytest.raises(ValueError, match="reserved chat marker"):
         read_examples(source, tok, 128, 20, False)
 
@@ -148,3 +149,18 @@ def test_sft_resume_export_and_batch_generation(tmp_path):
     assert len(answers)==2 and all(isinstance(x,str) for x in answers)
     with pytest.raises(ValueError,match="context"):
         generate_responses(exported,exported_tok,["word "*200],"cpu",max_new_tokens=4)
+
+
+def test_legacy_chat_format_keeps_the_old_boundaries(tmp_path):
+    from orrery.posttrain_code import LEGACY_CHAT_TEMPLATE
+    _, tok = fixture_model(tmp_path)
+    configure_chat_tokenizer(tok, legacy=True)
+    assert tok.chat_template == LEGACY_CHAT_TEMPLATE
+    item = encode_pair(tok, "Add two numbers", "def add(a, b):\n    return a + b", 128)
+    assert item["input_ids"][-2:] == [tok.convert_tokens_to_ids("<|im_end|>"), tok.eos_token_id]
+    assert item["input_ids"][0] == tok.bos_token_id
+    # a saved legacy tokenizer is recognised without being told
+    configure_chat_tokenizer(tok)
+    assert tok.chat_template == LEGACY_CHAT_TEMPLATE
+    with pytest.raises(ValueError, match="reserved chat marker"):
+        posttrain.validate_messages([{"role": "user", "content": "literal <|assistant|>"}], False, tok)

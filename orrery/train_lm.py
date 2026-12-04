@@ -66,6 +66,7 @@ from transformers import PreTrainedTokenizerFast
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from orrery import formats  # noqa: E402
 from orrery.checkpointing import (  # noqa: E402
     RUNS_DIRNAME,
     CheckpointRotator,
@@ -904,16 +905,18 @@ RESUME_LR_KEYS = ("adam_lr", "muon_lr", "engram_lr")
 DEFAULT_TOKENIZER_SAMPLE_BYTES = 1 << 30
 DEFAULT_TOKENIZER_SAMPLE_PROB = 1.0
 NUM_SPECIAL_TOKENS = 64
-CORE_SPECIAL_TOKENS = ("<pad>", "<bos>", "<eos>", "<unk>")
-CHAT_SPECIAL_TOKENS = ("<|im_start|>", "<|im_end|>", "<|system|>", "<|user|>", "<|assistant|>", "<|tool|>")
+CORE_SPECIAL_TOKENS = formats.SPECIAL_TOKENS[:4]
+CHAT_SPECIAL_TOKENS = formats.SPECIAL_TOKENS[4:10]
 
 
 def build_special_tokens(total: int = NUM_SPECIAL_TOKENS) -> list[str]:
-    """Special tokens reserved at ids ``0..total-1``: pad/bos/eos/unk, chat markers, then ``<|reserved_N|>``."""
-    fixed = list(CORE_SPECIAL_TOKENS) + list(CHAT_SPECIAL_TOKENS)
+    """Special tokens at ids ``0..total-1``: the Orrery runtime format table (``orrery.formats``, ids 0-39 fixed), then
+    further ``<|reserved_N|>`` ids. Ids 10-12 are the FIM sentinels ``apply_fim_row`` writes."""
+    fixed = list(formats.SPECIAL_TOKENS)
     if total < len(fixed):
         raise ValueError(f"Need at least {len(fixed)} special tokens, got {total}")
-    return fixed + [f"<|reserved_{i}|>" for i in range(total - len(fixed))]
+    first_extra = len(fixed) - 22  # <|reserved_0|> .. <|reserved_17|> sit at ids 22..39 inside the table
+    return fixed + [f"<|reserved_{first_extra + i}|>" for i in range(total - len(fixed))]
 
 
 def byte_level_symbols() -> list[str]:
@@ -2395,10 +2398,12 @@ def _loader_data_kwargs(args: argparse.Namespace, tokenizer: Any) -> dict[str, A
         raise ValueError("--doc-shuffle and --fim-rate split documents at <bos>, but the tokenizer defines no bos_token_id")
     if getattr(args, "fim_rate", 0.0) > 0.0:
         fim_tokens = tokenizer.convert_ids_to_tokens(list(_FIM_DEFAULT_IDS))
-        if not all(isinstance(t, str) and t.startswith("<|reserved_") for t in fim_tokens):
+        runtime_fim = ["<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>"]  # orrery.formats FIM_IDS names
+        if fim_tokens != runtime_fim and not all(isinstance(t, str) and t.startswith("<|reserved_") for t in fim_tokens):
             raise ValueError(
                 f"--fim-rate writes the sentinel ids {_FIM_DEFAULT_IDS}, which must be reserved special tokens "
-                f"(<|reserved_N|>) in the tokenizer; they are {fim_tokens} here, so FIM would corrupt ordinary text"
+                f"(<|reserved_N|>) or the Orrery runtime-format FIM tokens {runtime_fim} in the tokenizer; they are "
+                f"{fim_tokens} here, so FIM would corrupt ordinary text"
             )
     if getattr(args, "randomize_data_order", False):
         kwargs["randomize_first_epoch"] = True

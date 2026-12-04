@@ -14,7 +14,7 @@ from transformers import PreTrainedTokenizerFast
 
 from orrery import OrreryConfig, OrreryForCausalLM
 from orrery import evaluate_coder_reliability as reliability
-from orrery.posttrain_code import (TOOL_CHAT_TEMPLATE, collate_examples, configure_chat_tokenizer,
+from orrery.posttrain_code import (LEGACY_TOOL_CHAT_TEMPLATE as TOOL_CHAT_TEMPLATE, collate_examples, configure_chat_tokenizer,
                                    encode_pair)
 from orrery.posttrain_preferences import sequence_logprobs
 

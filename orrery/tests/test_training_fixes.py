@@ -283,7 +283,9 @@ def test_tokenizer_sample_is_spread_and_seeded():
 
 
 def test_new_tokenizer_is_readable_by_gguf_exporter(tmp_path, monkeypatch):
-    from orrery.export_gguf import LLAMA_TOKEN_TYPE_CONTROL, LLAMA_TOKEN_TYPE_UNKNOWN, _load_tokenizer_payload
+    from orrery.export_gguf import (
+        LLAMA_TOKEN_TYPE_CONTROL, LLAMA_TOKEN_TYPE_UNKNOWN, LLAMA_TOKEN_TYPE_USER_DEFINED, _load_tokenizer_payload,
+    )
 
     tok = _build_small_tokenizer(tmp_path, monkeypatch)
     payload = _load_tokenizer_payload(tmp_path / "new_tok", vocab_size=len(tok), cfg={})
@@ -291,7 +293,9 @@ def test_new_tokenizer_is_readable_by_gguf_exporter(tmp_path, monkeypatch):
     assert (payload["pad_token_id"], payload["bos_token_id"], payload["eos_token_id"], payload["unk_token_id"]) == (0, 1, 2, 3)
     types = payload["token_types"]
     assert types[3] == LLAMA_TOKEN_TYPE_UNKNOWN
-    assert sum(1 for t in types if t == LLAMA_TOKEN_TYPE_CONTROL) == 63
+    # 63 non-unk specials, of which the six tool/think markers are exported as user-defined (Qwen3 convention).
+    assert sum(1 for t in types if t == LLAMA_TOKEN_TYPE_CONTROL) == 57
+    assert sum(1 for t in types if t == LLAMA_TOKEN_TYPE_USER_DEFINED) == 6
     assert len(payload["merges"]) > 0
 
 

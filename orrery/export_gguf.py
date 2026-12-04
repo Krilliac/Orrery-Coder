@@ -31,6 +31,7 @@ import json
 import shutil
 import struct
 import subprocess
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,6 +40,8 @@ from typing import Any
 import numpy as np
 import torch
 from safetensors import safe_open
+
+from orrery import formats
 
 GGUF_MAGIC = b"GGUF"
 GGUF_VERSION = 3
@@ -379,14 +382,34 @@ def _require_gpt2_bytelevel_components(tok_data: dict[str, Any]) -> None:
         raise ValueError(f"Unsupported tokenizer decoder {kind!r}: the GGUF 'gpt-2' vocabulary needs a ByteLevel decoder.")
 
 
-def _load_tokenizer_payload(ckpt_dir: Path, vocab_size: int, cfg: dict[str, Any]) -> dict[str, Any]:
+def read_chat_template(ckpt_dir: Path, tok_cfg: dict[str, Any] | None = None) -> str | None:
+    """The checkpoint's chat template: ``chat_template.jinja`` (transformers >= 5 writes it there) or the config key."""
+    jinja = Path(ckpt_dir) / "chat_template.jinja"
+    if jinja.is_file():
+        text = jinja.read_bytes().decode("utf-8").replace("\r\n", "\n")  # Windows save_pretrained writes CRLF
+        if text.strip():
+            return text
+    if tok_cfg is None:
+        cfg_path = Path(ckpt_dir) / "tokenizer_config.json"
+        tok_cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
+    template = tok_cfg.get("chat_template")
+    return template if isinstance(template, str) and template.strip() else None
+
+
+def _load_tokenizer_payload(
+    ckpt_dir: Path, vocab_size: int, cfg: dict[str, Any], role: str = "auto"
+) -> dict[str, Any]:
     """Extract canonical GPT-2 ByteLevel BPE tokenizer metadata from tokenizer.json.
 
     ``add_bos_token`` follows the tokenizer, so llama.cpp tokenizes a prompt the way the HF tokenizer
     does: true when ``tokenizer.json``'s post-processor prepends BOS (every tokenizer built by
     ``train_lm.build_or_load_tokenizer``), else ``tokenizer_config.json``'s ``add_bos_token`` when it is
-    a boolean, else false (older tokenizers with neither). With it true, a chat template that writes
-    BOS itself is refused, because llama.cpp would then add a second one.
+    a boolean, else false (older tokenizers with neither).
+
+    ``role`` is ``chat`` (post-trained: stop on ``<|im_end|>``, the template renders the whole prompt, so
+    llama.cpp must not add BOS), ``base`` (stop on ``<eos>``, BOS as above; a chat template that writes BOS
+    itself is refused there, because llama.cpp would add a second one) or ``auto`` (``chat`` when the vocabulary has
+    ``<|im_end|>`` and the tokenizer carries a chat template).
     """
     tok_json_path = ckpt_dir / "tokenizer.json"
     if not tok_json_path.is_file():
@@ -396,6 +419,7 @@ def _load_tokenizer_payload(ckpt_dir: Path, vocab_size: int, cfg: dict[str, Any]
     tok_cfg_path = ckpt_dir / "tokenizer_config.json"
     if tok_cfg_path.is_file():
         tok_cfg = json.loads(tok_cfg_path.read_text(encoding="utf-8"))
+    saved_template = read_chat_template(ckpt_dir, tok_cfg)
 
     model_block = tok_data.get("model") or {}
     model_type = str(model_block.get("type", "")).upper()
@@ -440,6 +464,17 @@ def _load_tokenizer_payload(ckpt_dir: Path, vocab_size: int, cfg: dict[str, Any]
             return int(cfg[cfg_key])
         return fallback_id
 
+    name_to_id = {tok: tid for tid, tok in id_to_token.items()}
+    im_end_id = name_to_id.get(formats.IM_END)
+    if role not in ("auto", "chat", "base"):
+        raise ValueError(f"role must be 'auto', 'chat' or 'base', got {role!r}")
+    if role == "auto":
+        role = "chat" if im_end_id is not None and saved_template else "base"
+    if role == "chat" and im_end_id is None:
+        raise ValueError(f"role='chat' needs the {formats.IM_END} token in the tokenizer vocabulary.")
+    # Qwen3 ships these as ordinary added tokens; llama.cpp tool-call parsing needs them rendered in the output.
+    text_visible_ids = {name_to_id[n] for n in formats.TEXT_VISIBLE_MARKERS if n in name_to_id}
+
     pad_id = _resolve_special_id("pad_token", "pad_token_id", "<pad>", 0)
     bos_id = _resolve_special_id("bos_token", "bos_token_id", "<bos>", 1)
     eos_id = _resolve_special_id("eos_token", "eos_token_id", "<eos>", 2)
@@ -452,6 +487,8 @@ def _load_tokenizer_payload(ckpt_dir: Path, vocab_size: int, cfg: dict[str, Any]
             tokens.append(id_to_token[tid])
             if tid == unk_id:
                 token_types.append(LLAMA_TOKEN_TYPE_UNKNOWN)
+            elif tid in text_visible_ids:
+                token_types.append(LLAMA_TOKEN_TYPE_USER_DEFINED)
             elif tid in special_ids or tid in (pad_id, bos_id, eos_id):
                 token_types.append(LLAMA_TOKEN_TYPE_CONTROL)
             elif tid in user_defined_ids:
@@ -470,7 +507,10 @@ def _load_tokenizer_payload(ckpt_dir: Path, vocab_size: int, cfg: dict[str, Any]
         else:
             merges.append(str(m))
 
-    chat_template = tok_cfg.get("chat_template") or DEFAULT_CHAT_TEMPLATE
+    chat_template = saved_template
+    if not chat_template:
+        has_chatml = formats.IM_START in name_to_id and im_end_id is not None
+        chat_template = formats.CHAT_TEMPLATE_JINJA if has_chatml else DEFAULT_CHAT_TEMPLATE
 
     bos_token = id_to_token.get(bos_id, "<bos>")
     if _post_processor_adds_bos(tok_data.get("post_processor"), bos_token, bos_id):
@@ -479,7 +519,12 @@ def _load_tokenizer_payload(ckpt_dir: Path, vocab_size: int, cfg: dict[str, Any]
         add_bos_token = bool(tok_cfg["add_bos_token"])
     else:
         add_bos_token = False
-    if add_bos_token and (bos_token in str(chat_template) or "bos_token" in str(chat_template)):
+    template_writes_bos = bos_token in str(chat_template) or "bos_token" in str(chat_template)
+    if role == "chat":
+        # The template renders the complete prompt (v1 renders no BOS, the pre-v1 template writes its own), so the
+        # runtime must not prepend one: with add_bos_token true llama.cpp would add a second BOS or a stray first one.
+        add_bos_token = False
+    elif add_bos_token and template_writes_bos:
         raise ValueError(
             f"The chat template in {tok_cfg_path} writes the BOS token itself, but this tokenizer already adds "
             f"BOS (tokenizer.ggml.add_bos_token = true), so llama.cpp would produce two. Remove BOS from the "
@@ -491,7 +536,20 @@ def _load_tokenizer_payload(ckpt_dir: Path, vocab_size: int, cfg: dict[str, Any]
         "token_types": token_types,
         "merges": merges,
         "bos_token_id": bos_id,
-        "eos_token_id": eos_id,
+        # A template that renders {{ eos_token }} (the pre-v1 chat template) needs the vocab EOS to stay <eos>;
+        # stopping on <|im_end|> is carried by eot_token_id.
+        "eos_token_id": im_end_id if role == "chat" and "eos_token" not in str(chat_template) else eos_id,
+        "base_eos_token_id": eos_id,
+        "eot_token_id": im_end_id,
+        "fim_token_ids": {
+            key: name_to_id[name]
+            for key, name in (
+                ("fim_pre", formats.FIM_PREFIX), ("fim_suf", formats.FIM_SUFFIX), ("fim_mid", formats.FIM_MIDDLE),
+                ("fim_pad", formats.FIM_PAD), ("fim_rep", formats.REPO_NAME), ("fim_sep", formats.FILE_SEP),
+            )
+            if name in name_to_id
+        },
+        "role": role,
         "pad_token_id": pad_id,
         "unk_token_id": unk_id,
         "add_bos_token": add_bos_token,
@@ -531,37 +589,12 @@ def _collect_layer_prefixes(cfg: dict[str, Any]) -> list[tuple[str, str]]:
     return out
 
 
-def export_orrery_to_gguf(
-    ckpt_dir: Path,
-    out_path: Path,
-    *,
-    outtype: str = "bf16",
-    model_name: str | None = None,
-    allow_softcap_drop: bool = False,
-    quantize: str | None = None,
-    quantize_bin: Path | None = None,
-    keep_unquantized: bool = False,
-) -> dict[str, Any]:
-    """Export an Orrery HF checkpoint directory to a GGUF v3 file.
+def check_exportable_config(cfg: dict[str, Any], *, allow_softcap_drop: bool = False) -> float:
+    """Refuse every Orrery config flag that a stock Qwen3 / llama.cpp graph cannot reproduce; return the softcap.
 
-    Returns a structured dictionary with architecture, tensor counts, file size,
-    and optional quantization artifact details.
+    Shared by the GGUF and the Hugging Face ``Qwen3ForCausalLM`` exporters. Anything that changes the forward
+    pass but has no counterpart there raises instead of being dropped.
     """
-    ckpt_dir = Path(ckpt_dir)
-    out_path = Path(out_path)
-    outtype_key = outtype.lower()
-    if outtype_key not in OUTTYPE_MAP:
-        raise ValueError(f"outtype must be one of {sorted(OUTTYPE_MAP)}, got {outtype!r}")
-    weight_ggml_type, file_type_id = OUTTYPE_MAP[outtype_key]
-
-    cfg_path = ckpt_dir / "config.json"
-    if not cfg_path.is_file():
-        raise FileNotFoundError(f"Missing config.json in {ckpt_dir}")
-    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-    if cfg.get("model_type") != "orrery":
-        raise ValueError(f"Expected model_type='orrery', got {cfg.get('model_type')!r}")
-
-    # Fail-closed compatibility validation
     if cfg.get("use_engram", False):
         raise ValueError(
             "Cannot export Orrery checkpoint with use_engram=True to stock llama.cpp GGUF "
@@ -587,6 +620,14 @@ def export_orrery_to_gguf(
             "kv_short_conv is not exportable yet."
         )
 
+    # Delta / v3 pillars add heads, memories and loops that change the logits and have no llama.cpp or Qwen3 op.
+    for flag in (
+        "use_adaptive_loop", "use_delta_head", "use_pkm_memory", "use_mental_compiler",
+        "use_span_delta", "use_boundary_deliberation", "use_line_critic", "use_key_ridge_vault",
+    ):
+        if cfg.get(flag, False):
+            raise ValueError(f"Cannot export checkpoint with {flag}=True: it has no GGUF / Qwen3 counterpart.")
+
     softcap = float(cfg.get("logit_softcap", 0.0))
     if softcap > 0.0 and not allow_softcap_drop:
         raise ValueError(
@@ -594,6 +635,91 @@ def export_orrery_to_gguf(
             "Train with a GGUF-native preset (`1b-gguf-core`, `1b-gguf`, `tiny-gguf`, or `--logit-softcap 0.0`) "
             "for exact logit parity, or pass `--allow-softcap-drop` to export without softcap."
         )
+    return softcap
+
+
+def fold_loop_cond(
+    store: "_CheckpointTensorStore",
+    cfg: dict[str, Any],
+    embed_w: torch.Tensor,
+    lm_head_w: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor | None, bool]:
+    """Fold a non-zero ``loop_cond`` (``x * (1 + gamma[0]) + beta[0]``) exactly into the token embedding.
+
+    Returns ``(embed_w, lm_head_w, folded)``; a folded model gets an untied head holding the original embedding.
+    Refuses a non-zero ``lora_b`` and a non-zero fold when prelude layers exist.
+    """
+    loop_cond_folded = False
+    if "model.loop_cond.gamma" in store or "model.loop_cond.beta" in store:
+        gamma0 = store.get("model.loop_cond.gamma")[0].float() if "model.loop_cond.gamma" in store else None
+        beta0 = store.get("model.loop_cond.beta")[0].float() if "model.loop_cond.beta" in store else None
+        lora_b = store.get("model.loop_cond.lora_b")[0].float() if "model.loop_cond.lora_b" in store else None
+
+        gamma_nonzero = gamma0 is not None and float(gamma0.abs().max().item()) > 0.0
+        beta_nonzero = beta0 is not None and float(beta0.abs().max().item()) > 0.0
+        lora_nonzero = lora_b is not None and float(lora_b.abs().max().item()) > 0.0
+
+        if lora_nonzero:
+            raise ValueError(
+                "Checkpoint has non-zero loop_cond.lora_b weights, which cannot be represented in standard GGUF / Qwen3."
+            )
+        if gamma_nonzero or beta_nonzero:
+            if int(cfg.get("num_prelude_layers", 0)) > 0:
+                raise ValueError(
+                    "Cannot fold non-zero loop_cond into token_embd when num_prelude_layers > 0."
+                )
+            # Preserve exact untied lm_head from the original embedding before folding affine loop_cond
+            if lm_head_w is None:
+                lm_head_w = embed_w.clone()
+            folded = embed_w.float()
+            if gamma0 is not None:
+                folded = folded * (1.0 + gamma0.unsqueeze(0))
+            if beta0 is not None:
+                folded = folded + beta0.unsqueeze(0)
+            # Keep folded result in FP32 so _tensor_to_ggml_bytes casts once to weight_ggml_type
+            embed_w = folded
+            loop_cond_folded = True
+    return embed_w, lm_head_w, loop_cond_folded
+
+
+def export_orrery_to_gguf(
+    ckpt_dir: Path,
+    out_path: Path,
+    *,
+    outtype: str = "bf16",
+    model_name: str | None = None,
+    allow_softcap_drop: bool = False,
+    quantize: str | None = None,
+    quantize_bin: Path | None = None,
+    keep_unquantized: bool = False,
+    role: str = "auto",
+    write_modelfile: bool = True,
+) -> dict[str, Any]:
+    """Export an Orrery HF checkpoint directory to a GGUF v3 file.
+
+    ``role`` selects the stop token: ``chat`` (``<|im_end|>``; post-trained models), ``base`` (``<eos>``) or
+    ``auto`` (``chat`` when the tokenizer has ``<|im_end|>`` and a chat template). Unless ``write_modelfile`` is
+    false, an Ollama ``<out stem>.Modelfile`` is written next to the GGUF.
+
+    Returns a structured dictionary with architecture, tensor counts, file size,
+    and optional quantization artifact details.
+    """
+    ckpt_dir = Path(ckpt_dir)
+    out_path = Path(out_path)
+    outtype_key = outtype.lower()
+    if outtype_key not in OUTTYPE_MAP:
+        raise ValueError(f"outtype must be one of {sorted(OUTTYPE_MAP)}, got {outtype!r}")
+    weight_ggml_type, file_type_id = OUTTYPE_MAP[outtype_key]
+
+    cfg_path = ckpt_dir / "config.json"
+    if not cfg_path.is_file():
+        raise FileNotFoundError(f"Missing config.json in {ckpt_dir}")
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if cfg.get("model_type") != "orrery":
+        raise ValueError(f"Expected model_type='orrery', got {cfg.get('model_type')!r}")
+
+    # Fail-closed compatibility validation (shared with export_hf_qwen3)
+    softcap = check_exportable_config(cfg, allow_softcap_drop=allow_softcap_drop)
 
     layers = _collect_layer_prefixes(cfg)
     if not layers:
@@ -632,7 +758,7 @@ def export_orrery_to_gguf(
         n_expert_shared = 0
         arch = "qwen3"
 
-    tok_payload = _load_tokenizer_payload(ckpt_dir, vocab_size=vocab_size, cfg=cfg)
+    tok_payload = _load_tokenizer_payload(ckpt_dir, vocab_size=vocab_size, cfg=cfg, role=role)
     store = _CheckpointTensorStore(ckpt_dir)
 
     try:
@@ -649,35 +775,7 @@ def export_orrery_to_gguf(
         else:
             lm_head_w = None
 
-        if "model.loop_cond.gamma" in store or "model.loop_cond.beta" in store:
-            gamma0 = store.get("model.loop_cond.gamma")[0].float() if "model.loop_cond.gamma" in store else None
-            beta0 = store.get("model.loop_cond.beta")[0].float() if "model.loop_cond.beta" in store else None
-            lora_b = store.get("model.loop_cond.lora_b")[0].float() if "model.loop_cond.lora_b" in store else None
-
-            gamma_nonzero = gamma0 is not None and float(gamma0.abs().max().item()) > 0.0
-            beta_nonzero = beta0 is not None and float(beta0.abs().max().item()) > 0.0
-            lora_nonzero = lora_b is not None and float(lora_b.abs().max().item()) > 0.0
-
-            if lora_nonzero:
-                raise ValueError(
-                    "Checkpoint has non-zero loop_cond.lora_b weights, which cannot be represented in standard GGUF."
-                )
-            if gamma_nonzero or beta_nonzero:
-                if int(cfg.get("num_prelude_layers", 0)) > 0:
-                    raise ValueError(
-                        "Cannot fold non-zero loop_cond into token_embd when num_prelude_layers > 0."
-                    )
-                # Preserve exact untied lm_head from the original embedding before folding affine loop_cond
-                if lm_head_w is None:
-                    lm_head_w = embed_w.clone()
-                folded = embed_w.float()
-                if gamma0 is not None:
-                    folded = folded * (1.0 + gamma0.unsqueeze(0))
-                if beta0 is not None:
-                    folded = folded + beta0.unsqueeze(0)
-                # Keep folded result in FP32 so _tensor_to_ggml_bytes casts once to weight_ggml_type
-                embed_w = folded
-                loop_cond_folded = True
+        embed_w, lm_head_w, loop_cond_folded = fold_loop_cond(store, cfg, embed_w, lm_head_w)
 
         writer = GGUFWriter(alignment=GGUF_DEFAULT_ALIGNMENT)
 
@@ -728,6 +826,10 @@ def export_orrery_to_gguf(
         writer.add_uint32("tokenizer.ggml.eos_token_id", tok_payload["eos_token_id"])
         writer.add_uint32("tokenizer.ggml.unknown_token_id", tok_payload["unk_token_id"])
         writer.add_uint32("tokenizer.ggml.padding_token_id", tok_payload["pad_token_id"])
+        if tok_payload["eot_token_id"] is not None:
+            writer.add_uint32("tokenizer.ggml.eot_token_id", tok_payload["eot_token_id"])
+        for fim_key, fim_id in tok_payload["fim_token_ids"].items():
+            writer.add_uint32(f"tokenizer.ggml.{fim_key}_token_id", fim_id)
         writer.add_bool("tokenizer.ggml.add_bos_token", tok_payload["add_bos_token"])
         writer.add_bool("tokenizer.ggml.add_eos_token", tok_payload["add_eos_token"])
         writer.add_string("tokenizer.chat_template", tok_payload["chat_template"])
@@ -818,6 +920,22 @@ def export_orrery_to_gguf(
             base_gguf = out_path
 
         base_bytes = writer.write(base_gguf)
+        modelfile_path: Path | None = None
+        modelfile_skipped_reason: str | None = None
+        if write_modelfile:
+            v1_templates = (formats.CHAT_TEMPLATE_JINJA, formats.CHAT_TEMPLATE_JINJA + "\n{#- orrery:tool-dialogues #}")
+            if tok_payload["role"] == "chat" and str(tok_payload["chat_template"]).strip() not in v1_templates:
+                # The Ollama TEMPLATE is the v1 format; a checkpoint trained on another chat format would silently mismatch.
+                modelfile_skipped_reason = (
+                    "Modelfile not written: the checkpoint's chat template is not the Orrery runtime format v1 "
+                    "(pre-v1 checkpoint); the v1 Ollama TEMPLATE would not match the format it was trained on."
+                )
+                print(modelfile_skipped_reason, file=sys.stderr)
+            else:
+                modelfile_path = out_path.with_name(f"{out_path.stem}.Modelfile")
+                modelfile_path.write_text(
+                    formats.build_ollama_modelfile(out_path.name, max_pos, tok_payload["role"]), encoding="utf-8", newline="\n"
+                )
         result: dict[str, Any] = {
             "output_path": str(out_path.resolve()),
             "architecture": arch,
@@ -827,6 +945,9 @@ def export_orrery_to_gguf(
             "num_experts_per_tok": num_experts_per_tok if is_moe else 0,
             "tensor_count": len(writer._tensors),
             "kv_count": len(writer._kv),
+            "role": tok_payload["role"],
+            "modelfile_path": str(modelfile_path.resolve()) if modelfile_path is not None else None,
+            "modelfile_skipped_reason": modelfile_skipped_reason,
             "tied_output": lm_head_w is None,
             "loop_cond_folded": loop_cond_folded,
             "softcap_dropped": softcap > 0.0,
@@ -957,6 +1078,14 @@ def main():
     )
     parser.add_argument("--quantize-bin", type=Path, default=None, help="Explicit path to llama-quantize executable")
     parser.add_argument("--keep-unquantized", action="store_true", help="Keep intermediate unquantized GGUF")
+    parser.add_argument(
+        "--role",
+        choices=["auto", "chat", "base"],
+        default="auto",
+        help="chat: stop on <|im_end|> and let the chat template own the prompt (post-trained models); "
+        "base: stop on <eos>; auto: chat when the tokenizer has <|im_end|> and a chat template",
+    )
+    parser.add_argument("--no-modelfile", action="store_true", help="Do not write the Ollama Modelfile next to the GGUF")
     args = parser.parse_args()
 
     info = export_orrery_to_gguf(
@@ -968,6 +1097,8 @@ def main():
         quantize=args.quantize,
         quantize_bin=args.quantize_bin,
         keep_unquantized=args.keep_unquantized,
+        role=args.role,
+        write_modelfile=not args.no_modelfile,
     )
     print(json.dumps(info, indent=2))
 

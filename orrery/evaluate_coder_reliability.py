@@ -73,7 +73,7 @@ def summarize(results):
 def evaluate_records(model, tokenizer, records, device, *, max_length=2048, batch_size=1,
                      chunk_size=128, tie_tolerance=1e-6, include_counterfactual=True):
     import torch
-    from orrery.posttrain_code import configure_chat_tokenizer, encode_pair
+    from orrery.posttrain_code import configure_chat_tokenizer, encode_pair, is_legacy_tokenizer
     from orrery.posttrain_preferences import score_pairs
 
     if (type(batch_size) is not int or batch_size < 1 or type(chunk_size) is not int or chunk_size < 1
@@ -127,7 +127,8 @@ def evaluate_records(model, tokenizer, records, device, *, max_length=2048, batc
         model.train(was_training)
     report = {'input_pairs': len(records), 'scored_pairs': len(results), 'excluded': excluded,
               'max_complete_sequence_tokens': aligned_limit, 'tie_tolerance': tie_tolerance,
-              'scoring_tokens': 'Assistant response plus im_end and eos; prompt and padding excluded.',
+              'scoring_tokens': 'Assistant response plus im_end' + (' and eos' if is_legacy_tokenizer(tokenizer) else '')
+                                + '; prompt and padding excluded.',
               'chat_template_sha256': hashlib.sha256(tokenizer.chat_template.encode()).hexdigest(),
               'overall': summarize(results),
               'by_evidence': {label: summarize([row for row in results if row['evidence'] == label]) for label in EVIDENCE},

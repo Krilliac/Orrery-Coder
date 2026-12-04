@@ -13,7 +13,22 @@ from transformers import PreTrainedTokenizerFast
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from orrery.modeling_orrery import OrreryForCausalLM, set_attention_backend
-from orrery.posttrain_code import TOOL_CHAT_TEMPLATE, configure_chat_tokenizer, conversation_token_ids, validate_messages
+from orrery import formats
+from orrery.posttrain_code import (configure_chat_tokenizer, conversation_token_ids, is_legacy_tokenizer,
+                                   is_tool_tokenizer, validate_messages)
+
+
+def decode_tails(tokenizer, rows: list, tool_mode: bool) -> list:
+    """Decode generated ids. Control tokens are dropped, except that v1 tool-dialogue output keeps the
+    text-visible markers (``<tool_call>`` etc.), which are special added tokens in the Orrery tokenizer."""
+    if not tool_mode or is_legacy_tokenizer(tokenizer):
+        return tokenizer.batch_decode(rows, skip_special_tokens=True)
+    keep = {tokenizer.convert_tokens_to_ids(m) for m in formats.TEXT_VISIBLE_MARKERS}
+    # all_special_ids only covers the named specials (bos/eos/pad/unk/additional); chat markers such as
+    # <|im_end|> are special *added* tokens, so take every special entry of added_tokens_decoder too.
+    added_special = {i for i, t in tokenizer.added_tokens_decoder.items() if getattr(t, "special", False)}
+    drop = (set(tokenizer.all_special_ids) | added_special) - keep
+    return tokenizer.batch_decode([[t for t in row if t not in drop] for row in rows], skip_special_tokens=False)
 
 
 @torch.inference_mode()
@@ -25,8 +40,8 @@ def generate_responses(model, tokenizer, prompts: list, device, max_new_tokens=2
     if max_new_tokens < 1 or not math.isfinite(temperature) or temperature < 0:
         raise ValueError("Generation length or temperature is invalid")
     configure_chat_tokenizer(tokenizer, tool_mode)
-    tool_mode = tokenizer.chat_template == TOOL_CHAT_TEMPLATE
-    histories = [validate_messages([{"role": "user", "content": p}] if isinstance(p, str) else p, tool_mode) for p in prompts]
+    tool_mode = is_tool_tokenizer(tokenizer)
+    histories = [validate_messages([{"role": "user", "content": p}] if isinstance(p, str) else p, tool_mode, tokenizer) for p in prompts]
     rows = [conversation_token_ids(tokenizer, messages, tool_mode) for messages in histories]
     prefixes = [""] * len(rows) if assistant_prefixes is None else assistant_prefixes
     if len(prefixes) != len(rows) or not all(isinstance(prefix, str) for prefix in prefixes):
@@ -59,7 +74,7 @@ def generate_responses(model, tokenizer, prompts: list, device, max_new_tokens=2
     model.eval()
     with torch.autocast("cuda", dtype=torch.bfloat16) if device.type == "cuda" else torch.no_grad():
         generated = model.generate(input_ids=ids, attention_mask=mask, **options)
-    tails = tokenizer.batch_decode(generated[:, width:].tolist(), skip_special_tokens=True)
+    tails = decode_tails(tokenizer, generated[:, width:].tolist(), tool_mode)
     return [prefix + tail.rstrip() if prefix else tail.strip()
             for prefix, tail in zip(prefixes, tails, strict=True)]
 
@@ -146,7 +161,7 @@ def main(argv=None):
         prompt = json.loads(args.messages_file.read_text(encoding="utf8"))
         if isinstance(prompt, dict):
             prompt = prompt.get("messages")
-        prompt = validate_messages(prompt, tokenizer.chat_template == TOOL_CHAT_TEMPLATE)
+        prompt = validate_messages(prompt, is_tool_tokenizer(tokenizer), tokenizer)
     else:
         prompt = args.prompt if args.prompt is not None else args.prompt_file.read_text(encoding="utf8")
     if args.retrieval_index:

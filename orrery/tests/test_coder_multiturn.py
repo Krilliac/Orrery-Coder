@@ -32,14 +32,14 @@ def test_multiturn_masks_history_and_matches_saved_chat_template(tmp_path):
     prefix=conversation_token_ids(tok,messages)
     expected=loaded.apply_chat_template(messages,tokenize=True,add_generation_prompt=True,return_dict=False)
     assert prefix==expected
-    item=encode_conversation(tok,messages,"def add(a,b):\n    return a+b",128)
+    item=encode_conversation(tok,messages,"def add(a,b):\n    return a+b",256)
     assert item["labels"][:len(prefix)]==[-100]*len(prefix)
     assert item["labels"][len(prefix):]==item["input_ids"][len(prefix):]
     assert item["target_tokens"]==len(item["input_ids"])-len(prefix)
     complete=loaded.apply_chat_template(messages+[{"role":"assistant","content":"def add(a,b):\n    return a+b"}],
                                        tokenize=True,return_dict=False)
     assert complete[:len(item["input_ids"])]==item["input_ids"]
-    assert item["input_ids"][-1]==loaded.eos_token_id
+    assert item["input_ids"][-1]==loaded.convert_tokens_to_ids("<|im_end|>")
 
 
 @pytest.mark.parametrize("messages", [
@@ -48,7 +48,7 @@ def test_multiturn_masks_history_and_matches_saved_chat_template(tmp_path):
     [{"role":"user","content":"question"},{"role":"user","content":"second"}],
     [{"role":"user","content":"question"},{"role":"assistant","content":"answer"}],
     [{"role":"user","content":"question"},{"role":"system","content":"late"},{"role":"user","content":"q"}],
-    [{"role":"user","content":"<|assistant|>"}],
+    [{"role":"user","content":"<|im_start|>"}],
 ])
 def test_invalid_message_prefixes_raise(messages):
     with pytest.raises(ValueError):
@@ -66,13 +66,13 @@ def test_multiturn_split_identity_preserves_original_task_and_dedup(tmp_path):
         {"prompt":"Short task","response":"return 1"},
     ]
     path.write_text("\n".join(json.dumps(row) for row in records),encoding="utf8")
-    rows,keys,_,counts=read_examples(path,tok,128,10,False)
+    rows,keys,_,counts=read_examples(path,tok,256,10,False)
     assert len(rows)==2 and counts["duplicates"]==2
     assert _prompt_key("Add two values") in keys
     assert _prompt_key("Short task") in keys
     val=tmp_path/"val.jsonl"
     val.write_text(json.dumps({"prompt":"Add  two values","response":"return a+b"}),encoding="utf8")
-    _,val_keys,_,_=read_examples(val,tok,128,10,False)
+    _,val_keys,_,_=read_examples(val,tok,256,10,False)
     assert keys & val_keys
 
 
@@ -123,7 +123,7 @@ def test_multiturn_sft_resume_is_exact(tmp_path):
     train.write_text("\n".join(json.dumps({"messages":history(f"Add values task {i}"),"response":"def add(a,b):\n    return a+b"}) for i in range(3)),encoding="utf8")
     val.write_text(json.dumps({"messages":history("Combine fresh inputs"),"response":"def add(a,b):\n    return a+b"}),encoding="utf8")
     common=["--model",str(source),"--train",str(train),"--validation",str(val),"--steps","2","--device","cpu",
-            "--attn-backend","auto","--batch-size","1","--grad-accum","2","--max-length","128",
+            "--attn-backend","auto","--batch-size","1","--grad-accum","2","--max-length","256",
             "--eval-every","1","--save-every","1","--log-every","1","--warmup","0"]
     full,resumed=tmp_path/"full",tmp_path/"resumed"
     main(common+["--out",str(full)])

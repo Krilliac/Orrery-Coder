@@ -4,7 +4,7 @@ Trains a 32,768-vocab GPT-2-style ByteLevel BPE tokenizer on balanced permissive
 Python and C++ sources plus tool-use structural templates while keeping full
 compatibility with ``orrery.train_lm`` and ``orrery.export_gguf``:
 
-- Exact 40 special tokens from ``build_special_tokens(40)`` at IDs ``0..39``
+- Exact 40 special tokens from ``formats.SPECIAL_TOKENS`` (Orrery runtime format v1) at IDs ``0..39``
 - All 256 ByteLevel symbols in vocabulary (lossless UTF-8 round-trip)
 - ``pre_tokenizers.ByteLevel(add_prefix_space=False)`` (``use_regex=True``)
 - ``decoders.ByteLevel()`` and ``clean_up_tokenization_spaces=False``
@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import random
+import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -24,9 +25,10 @@ from typing import Any, Iterable
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, processors, trainers
 from transformers import PreTrainedTokenizerFast
 
+from orrery import formats
 from orrery.data_pipeline import compute_file_sha256
+from orrery.train_lm import build_special_tokens as _train_lm_special_tokens
 from orrery.train_lm import (
-    build_special_tokens,
     legacy_tokenizer_problems,
     tokenizer_missing_byte_symbols,
 )
@@ -42,6 +44,11 @@ DEFAULT_RELEASE_004_DEV = Path(
 DEFAULT_CPT_V2_TRAIN = Path(
     r"D:\CodexScratch\orrery-coder-20261201\data\cpt-v2\train_documents.jsonl"
 )
+
+def build_special_tokens(total: int = CODE_NUM_SPECIAL_TOKENS) -> list[str]:
+    """The code tokenizer's special tokens at ids ``0..total-1``: ``formats.SPECIAL_TOKENS`` plus extra reserved ids."""
+    return _train_lm_special_tokens(total)
+
 
 _WHITESPACE_BYTELEVEL_CHARS = "\u0120\u010a\u0109\u010d"  # Ġ Ċ ĉ č
 
@@ -62,25 +69,70 @@ class TokenizerSampleReport:
     excluded_eval_blocks: int
 
 
+def _split_at_specials(text: str) -> str:
+    """Remove the special-token markers and keep the text around them.
+
+    The BPE trainer does not extract special tokens from its input, so a literal ``<|im_start|>`` would be learned
+    as ordinary fragments. In real use those markers are single ids that cut the text, so only the text between
+    them needs merges; the markers are dropped and the surrounding text (which keeps its own newlines) is joined.
+    """
+    pattern = "|".join(re.escape(t) for t in sorted(formats.SPECIAL_TOKENS, key=len, reverse=True))
+    return "".join(piece for piece in re.split(f"({pattern})", text) if piece and piece not in formats.SPECIAL_TOKENS)
+
+
+def _format_v1_templates() -> list[str]:
+    """Synthetic chat / tool / FIM / repo-context documents in the Orrery runtime format v1 (markers removed)."""
+    schema = (
+        '{"type": "function", "function": {"name": "read_file", "description": "Read a file", '
+        '"parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}'
+    )
+    call = formats.render_tool_call("read_file", {"path": "src/service.py"})
+    call2 = formats.render_tool_call("edit_file", {"path": "src/service.py", "old": "    x = 1", "new": "    x = 2"})
+    observation = json.dumps({"ok": True, "stdout": "def compute_total(x):\n    return x"})
+    run_tests = formats.render_tool_call("run_tests", {})
+    chat = "".join(
+        [
+            f"{formats.IM_START}system\nYou are a careful coding assistant.\n\n",
+            f"{formats.TOOLS_HEADER}\n{schema}{formats.TOOLS_FOOTER}{formats.IM_END}\n",
+            f"{formats.IM_START}user\nFix compute_total in src/service.py.{formats.IM_END}\n",
+            f"{formats.IM_START}assistant\n{formats.THINK_OPEN}\nRead the file first.\n{formats.THINK_CLOSE}\n{call}{formats.IM_END}\n",
+            f"{formats.IM_START}user\n{formats.TOOL_RESPONSE_OPEN}\n{observation}\n{formats.TOOL_RESPONSE_CLOSE}{formats.IM_END}\n",
+            f"{formats.IM_START}assistant\n{call2}\n{run_tests}{formats.IM_END}\n",
+            f"{formats.IM_START}assistant\nThe tests pass now.{formats.IM_END}\n",
+        ]
+    )
+    fim = (
+        formats.build_fim_prompt(
+            "def accumulate(items):\n    total = 0\n    for x in items:\n        ",
+            "\n    return total\n",
+        )
+        + "total += x"
+        + formats.FIM_PAD
+    )
+    repo = formats.build_repo_context(
+        [
+            ("src/service.py", "def compute_total(xs):\n    return sum(xs)\n"),
+            (
+                "tests/test_service.py",
+                "from src.service import compute_total\n\n\ndef test_total():\n    assert compute_total([1, 2]) == 3\n",
+            ),
+            ("include/geometry/kernel.hpp", "#pragma once\n\ntemplate <typename T>\nT clamp_index(T idx, T size);\n"),
+        ],
+        repo_name="example/service",
+    )
+    repo_fim = formats.build_repo_fim_prompt(
+        [("src/util.py", "def helper():\n    return 1\n")],
+        "src/main.py",
+        "from util import helper\n\nvalue = ",
+        "\nprint(value)\n",
+        repo_name="example/service",
+    )
+    return [_split_at_specials(doc) for doc in (chat, fim, repo, repo_fim)]
+
+
 def _structural_tool_templates() -> list[str]:
     """Synthetic tool/chat/diff templates preserving exact indentation and CRLF/tab diversity."""
     templates = [
-        (
-            "## Task: Inspect and repair multi-file module contract\n"
-            '{"type": "shell", "cmd": "ls -la src tests docs"}\n'
-            '{"type": "read", "path": "docs/spec.md"}\n'
-            '{"type": "read", "path": "src/service.py"}\n'
-            '{"type": "tests"}\n'
-            "CPython WASI public tests: fail (AssertionError)\n"
-            "Traceback (most recent call last):\n"
-            '  File "tests/test_service.py", line 14, in <module>\n'
-            "    assert compute_total([0, 2, 4]) == 6\n"
-            "AssertionError: expected 6, got 0\n"
-            '{"type": "edit", "path": "src/service.py", "old": "    total = x or default", "new": "    total = x if x is not None else default"}\n'
-            '{"type": "tests"}\n'
-            "CPython WASI public tests: pass (AssertionError resolved)\n"
-            '{"type": "final", "status": "ok", "summary": "Restored explicit None guard in compute_total."}\n'
-        ),
         (
             "--- a/include/geometry/detail/kernel.hpp\n"
             "+++ b/include/geometry/detail/kernel.hpp\n"
@@ -126,6 +178,7 @@ def _structural_tool_templates() -> list[str]:
             "};\n"
         ),
     ]
+    templates.extend(_format_v1_templates())
     # Emit bounded copies so exact tool JSON keys, diffs, and tabs reach min_frequency=2
     out: list[str] = []
     for i in range(40):
