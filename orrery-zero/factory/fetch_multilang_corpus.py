@@ -96,6 +96,10 @@ class SchemaError(Exception):
     """Parquet columns do not match what the adapter needs."""
 
 
+class LockSetupError(Exception):
+    """The lock file could not be created or opened (read-only dir, ACL, a directory in its place)."""
+
+
 class LockError(Exception):
     """Another process holds the output directory lock."""
 
@@ -118,8 +122,11 @@ class OutDirLock:
         self._fh: Any = None
 
     def __enter__(self) -> "OutDirLock":
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        fh = open(self.path, "a+b")
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fh = open(self.path, "a+b")
+        except OSError as exc:
+            raise LockSetupError(f"cannot create lock file {self.path}: {exc}") from None
         try:
             fh.seek(0)
             if os.name == "nt":
@@ -893,6 +900,9 @@ def main(argv: Optional[list[str]] = None,
     except LockError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 5
+    except LockSetupError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
 
 def _run_locked(args: argparse.Namespace, adapter: Adapter, quotas: dict[str, int],

@@ -544,6 +544,7 @@ _EICAR_TEXT = _j("X5O!P%@AP[4\\PZX54(P^)7CC)7}$", "EICAR", "-STANDARD-ANTIVIRUS-
     (" * Copyright (c) 2016, WSO2 Inc. (http://www.wso2.org)\n" + _PAD, "java", None),
     ("<groupId>org.wso2.carbon</groupId>\n" + _PAD, "markdown", None),
     ("<?php\n$svc->retrieval($_GET['id']);\n" + _PAD, "php", None),
+    ("<?php\n$x = $svc->retrieval(base64_decode($blob));\n" + _PAD, "php", None),
     ("<?php\n$x = preg_replace('/\\s+/', ' ', $dir . '/e');\n" + _PAD, "php", None),
 ])
 def test_malware_signature_drop(text, lang, reason):
@@ -729,6 +730,10 @@ def test_commit_detects_removed_output_file(tmp_path):
                         log=lambda s: None)
 
 
+def _no_network(*a, **k):
+    raise AssertionError("the lock did not hold: main went on to fetch")
+
+
 def test_second_instance_is_refused_and_sweep_spares_first(tmp_path):
     out = tmp_path / "o"
     qf = tmp_path / "q.json"
@@ -737,10 +742,20 @@ def test_second_instance_is_refused_and_sweep_spares_first(tmp_path):
         live = out / "_pending-1-1-abcd"
         live.mkdir()
         rc = fm.main(["--source", "github-code-clean", "--out-dir", str(out), "--tmp-dir",
-                      str(tmp_path / "t"), "--quotas", str(qf)])
+                      str(tmp_path / "t"), "--quotas", str(qf)], fetch_factory=_no_network)
         assert rc == 5 and live.is_dir()
         with pytest.raises(fm.LockError):
             fm.OutDirLock(out).__enter__()
     assert (out / ".fetch.lock").exists()  # never deleted
     with fm.OutDirLock(out):  # released on exit
         pass
+
+
+def test_lock_file_that_cannot_be_created_exits_2(tmp_path, capsys):
+    out = tmp_path / "o"
+    (out / fm.OutDirLock.NAME).mkdir(parents=True)  # a directory where the lock file should be
+    qf = tmp_path / "q.json"
+    qf.write_text(json.dumps({"quotas_mb": {"python": 1}}))
+    rc = fm.main(["--source", "github-code-clean", "--out-dir", str(out), "--tmp-dir", str(tmp_path / "t"),
+                  "--quotas", str(qf)], fetch_factory=_no_network)
+    assert rc == 2 and "cannot create lock file" in capsys.readouterr().err
