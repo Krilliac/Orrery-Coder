@@ -15,6 +15,7 @@ for _p in (str(REPO_ROOT), str(HERE)):
         sys.path.insert(0, _p)
 
 import run_ladder as L  # noqa: E402
+from fragment_check import merged_doc  # noqa: E402
 
 FRAGMENT = HERE / "rungs_lane_arch_skip.json"
 IDS = ["A1_unet", "A2_smear", "A3_value_embeds", "A4_all_three"]
@@ -28,12 +29,9 @@ class _FakeTok:
 
 
 def _merged(tmp_path: Path) -> Path:
-    base = json.loads(L.DEFAULT_RUNGS.read_text(encoding="utf-8"))
-    frag = json.loads(FRAGMENT.read_text(encoding="utf-8"))
-    assert frag["schema"] == "orrery-ladder-rung-fragment-v1" and frag["lane"] == "arch_skip"
-    base["rungs"] = base["rungs"] + frag["rungs"]
+    # the lane's rungs are part of rungs.json since the integration (compare_to Q0L + per-language held-out dir)
     path = tmp_path / "merged_rungs.json"
-    path.write_text(json.dumps(base), encoding="utf-8")
+    path.write_text(json.dumps(merged_doc(L.DEFAULT_RUNGS, FRAGMENT, "arch_skip")), encoding="utf-8")
     return path
 
 
@@ -43,13 +41,12 @@ def test_fragment_merges_expands_and_validates(tmp_path):
     assert [s["rung"] for s, _ in runs if s["seed"] == 1337] == IDS
     for spec, meta in runs:
         L.validate_spec(spec)
-        assert meta["export_cost"] is True and meta["compare_to"] == "Q0" and meta["group"] == "A"
+        assert meta["export_cost"] is True and meta["compare_to"] == "Q0L" and meta["group"] == "A"
         assert spec["preset"] == "zero-core-62m-gqa" and spec["tokens"] == 50_000_000
     frag = json.loads(FRAGMENT.read_text(encoding="utf-8"))
     for rung in frag["rungs"]:
         assert rung["id"].startswith("A") and rung["hypothesis"] and set(rung["run"]) <= set(L.RUN_KEYS)
-    # the shared rungs.json itself is untouched by the lane
-    assert not any(r["id"].startswith("A") for r in json.loads(L.DEFAULT_RUNGS.read_text(encoding="utf-8"))["rungs"])
+    assert all(s["heldout_lang_dir"] and Path(s["heldout_lang_dir"]).is_absolute() for s, _ in runs)
 
 
 def test_fragment_configs_build_with_the_flags_applied(tmp_path):

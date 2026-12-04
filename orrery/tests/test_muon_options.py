@@ -562,7 +562,7 @@ def test_model_trained_with_every_option_exports_to_qwen3(tmp_path, tok_dir, tie
     saved = json.loads((src / "config.json").read_text(encoding="utf-8"))
     assert not any("z_loss" in k or "normuon" in k or "cautious" in k for k in saved)
     check_exportable_config(saved)
-    export_orrery_to_hf_qwen3(src, tmp_path / "hf", role="chat", dtype="float32")
+    export_orrery_to_hf_qwen3(src, tmp_path / "hf", role="base", dtype="float32")
     hf = Qwen3ForCausalLM.from_pretrained(tmp_path / "hf", dtype=torch.float32, local_files_only=True).eval()
     ids = torch.randint(0, vocab, (2, 19), generator=torch.Generator().manual_seed(2))
     ref, got = _logits(model, ids), _logits(hf, ids)

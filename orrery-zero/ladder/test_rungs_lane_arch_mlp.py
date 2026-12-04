@@ -14,18 +14,16 @@ for _p in (str(REPO_ROOT), str(HERE)):
         sys.path.insert(0, _p)
 
 import run_ladder as L  # noqa: E402
+from fragment_check import merged_doc  # noqa: E402
 
 FRAGMENT = HERE / "rungs_lane_arch_mlp.json"
 IDS = ["B1_relu2", "B2_untied", "B3_rope_theta_100k", "B4_rope_theta_1m", "B5_softcap_30"]
 
 
 def _merged(tmp_path: Path) -> dict:
-    base = json.loads((HERE / "rungs.json").read_text(encoding="utf-8"))
-    frag = json.loads(FRAGMENT.read_text(encoding="utf-8"))
-    assert frag["schema"] == "orrery-ladder-rung-fragment-v1" and frag["lane"] == "arch_mlp"
-    base["rungs"] = base["rungs"] + frag["rungs"]
+    # the lane's rungs are part of rungs.json since the integration (compare_to Q0L + per-language held-out dir)
     path = tmp_path / "merged.json"
-    path.write_text(json.dumps(base), encoding="utf-8")
+    path.write_text(json.dumps(merged_doc(HERE / "rungs.json", FRAGMENT, "arch_mlp")), encoding="utf-8")
     return L.load_rungs(path)
 
 
@@ -38,7 +36,7 @@ def test_fragment_merges_expands_and_validates(tmp_path):
         by_rung.setdefault(meta["rung"], (spec, meta))
     assert sorted(by_rung) == sorted(IDS)
     assert {k for k, (_, m) in by_rung.items() if m["export_cost"]} == {"B1_relu2", "B5_softcap_30"}
-    assert all(m["compare_to"] == "Q0" for _, m in by_rung.values())
+    assert all(m["compare_to"] == "Q0L" for _, m in by_rung.values())
 
 
 def test_fragment_run_fields_are_accepted_run_keys():

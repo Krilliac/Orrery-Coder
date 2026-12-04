@@ -19,6 +19,7 @@ for _p in (str(REPO_ROOT), str(HERE)):
         sys.path.insert(0, _p)
 
 import run_ladder as L  # noqa: E402
+from fragment_check import merged_doc  # noqa: E402
 
 TOKENIZER_DIR = L.DEFAULT_TOKENIZER_DIR
 needs_tok = pytest.mark.skipif(not (TOKENIZER_DIR / "tokenizer.json").is_file(), reason="tok32k_code_v2 not available")
@@ -849,8 +850,16 @@ def test_rungs_json_expands_and_every_config_builds():
     assert sum(1 for i in ids if i.startswith("Q1_")) == 5
     assert sorted(s["seed"] for s, _ in runs if s["rung"] == "Q0") == [1337, 2027, 3407]
     meta = {m["rung"]: m for _, m in runs}
-    assert {r for r, m in meta.items() if m["export_cost"]} == {"Q5", "Q6", "Q7", "Q11"}
+    assert {r for r, m in meta.items() if m["export_cost"] and r[0] == "Q"} == {"Q5", "Q6", "Q7", "Q11"}
     assert meta["Q0"]["compare_to"] is None and meta["Q4"]["compare_to"] == "Q0"
+    # lane integration: Q0L is Q0 + per-language eval; every lane rung sets the same dir and compares to Q0L
+    assert meta["Q0L"]["compare_to"] is None and "Q0L" in ids
+    assert sorted(s["seed"] for s, _ in runs if s["rung"] == "Q0L") == [1337, 2027, 3407]
+    lang_dirs = {s["rung"]: s["heldout_lang_dir"] for s, _ in runs}
+    lane = [r for r in meta if r[0] in "LOMAB" and r[1].isdigit()]
+    assert len(lane) == 25 and all(meta[r]["compare_to"] == "Q0L" for r in lane)
+    assert {lang_dirs[r] for r in [*lane, "Q0L"]} == {str((L.WORK_ROOT / "orrery-zero" / "pretrain_shards_ml_v2").resolve())}
+    assert all(lang_dirs[r] is None for r in meta if r not in lane and r != "Q0L")  # everything older stays off
     assert meta["T0_62m_compiled"]["compare_to"] == "T0_62m_eager" and meta["T0_62m_eager"]["compare_to"] is None
     ctx = SimpleNamespace(tok=_FakeTok())
     seen: set[str] = set()
@@ -858,7 +867,8 @@ def test_rungs_json_expands_and_every_config_builds():
         if spec["rung"] in seen:
             continue
         seen.add(spec["rung"])
-        assert spec["seq_len"] == 2048 and spec["loader_opts"].get("fim_rate") is not None
+        assert spec["seq_len"] == {"L3_seq1024": 1024, "L4_seq4096": 4096}.get(spec["rung"], 2048)
+        assert spec["loader_opts"].get("fim_rate") is not None
         assert spec["batch_size"] * spec["grad_accum"] * spec["seq_len"] == 32768
         cfg = L.build_config(spec, ctx)
         with torch.device("meta"):
@@ -1343,10 +1353,8 @@ L_IDS = ["L1_fim0.5", "L2_fim0.9", "L3_seq1024", "L4_seq4096", "L5_intra_doc", "
 
 
 def _merged_doc() -> dict:
-    frag = json.loads(FRAGMENT.read_text(encoding="utf-8"))
-    base = json.loads(L.DEFAULT_RUNGS.read_text(encoding="utf-8"))
-    assert frag["schema"] == "orrery-ladder-rung-fragment-v1" and frag["lane"] == "ladder_eval"
-    return {**base, "rungs": [*base["rungs"], *frag["rungs"]]}
+    # the lane's rungs are part of rungs.json since the integration (compare_to Q0L + per-language held-out dir)
+    return merged_doc(L.DEFAULT_RUNGS, FRAGMENT, "ladder_eval")
 
 
 def test_fragment_merges_into_rungs_json_and_expands(tmp_path):
@@ -1362,7 +1370,7 @@ def test_fragment_merges_into_rungs_json_and_expands(tmp_path):
     assert sorted({s["rung"] for s, _ in runs}) == sorted(L_IDS)
     for spec, meta in runs:
         L.validate_spec(spec)
-        assert meta["compare_to"] == "Q0" and meta["kind"] == "quality"
+        assert meta["compare_to"] == "Q0L" and meta["kind"] == "quality"
         assert spec["batch_size"] * spec["grad_accum"] * spec["seq_len"] == 32768 and spec["tokens"] == 50_000_000
     assert {m["rung"] for _, m in runs if m["export_cost"]} == {"L6_pkm", "L7_moe4x_top1", "L7_moe4x_top2"}
     q = {s["rung"]: s for s, _ in runs}
@@ -1372,8 +1380,8 @@ def test_fragment_merges_into_rungs_json_and_expands(tmp_path):
     assert (q["L4_seq4096"]["seq_len"], q["L4_seq4096"]["batch_size"]) == (4096, 4)
     assert q["L5_intra_doc"]["loader_opts"]["doc_shuffle"] is True and q["L5_intra_doc"]["config_overrides"] == {"intra_doc_mask": True}
     assert {r["id"] for r in frag["rungs"] if r.get("allow_window_change")} == {"L3_seq1024", "L4_seq4096"}
-    base_ids = [r["id"] for r in json.loads(L.DEFAULT_RUNGS.read_text(encoding="utf-8"))["rungs"]]
-    assert not set(base_ids) & set(L_IDS)  # no id collision with rungs.json
+    ids = [r["id"] for r in json.loads(L.DEFAULT_RUNGS.read_text(encoding="utf-8"))["rungs"]]
+    assert len(ids) == len(set(ids)) and set(L_IDS) <= set(ids)  # merged into rungs.json, no id collision
 
 
 @pytest.mark.parametrize("rung", L_IDS)
@@ -1491,11 +1499,9 @@ OPTIM_FRAGMENT = HERE / "rungs_lane_optim.json"
 
 
 def _merged_with_optim_fragment() -> dict:
-    doc = L.load_rungs(L.DEFAULT_RUNGS)
-    frag = json.loads(OPTIM_FRAGMENT.read_text(encoding="utf-8"))
-    assert frag["schema"] == "orrery-ladder-rung-fragment-v1" and frag["lane"] == "optim"
-    doc["rungs"] = doc["rungs"] + frag["rungs"]
-    return doc
+    # the lane's rungs are part of rungs.json since the integration (compare_to Q0L + per-language held-out dir)
+    merged_doc(L.DEFAULT_RUNGS, OPTIM_FRAGMENT, "optim")
+    return L.load_rungs(L.DEFAULT_RUNGS)
 
 
 def test_optim_opt_keys_match_the_optimizer_and_trainer_signatures():
@@ -1523,7 +1529,7 @@ def test_optim_fragment_merges_loads_expands_and_validates(tmp_path):
     for rid in ids:
         spec, meta = by_rung[rid]
         L.validate_spec(spec)
-        assert meta["export_cost"] is False and meta["group"] == "O" and meta["compare_to"] == "Q0"
+        assert meta["export_cost"] is False and meta["group"] == "O" and meta["compare_to"] == "Q0L"
         assert spec["preset"] == "zero-core-62m-gqa" and spec["tokens"] == 50_000_000
         assert set(spec["optim_opts"]) <= set(L.OPTIM_OPT_KEYS) and spec["optim_opts"]
     assert by_rung["O1_normuon"][0]["optim_opts"] == {"normuon": True, "normuon_beta2": 0.95}
@@ -1538,8 +1544,8 @@ def test_optim_fragment_merges_loads_expands_and_validates(tmp_path):
     ]  # group "O", two default seeds each
     # the baseline and every pre-existing rung keep an empty optim_opts
     assert by_rung["Q0"][0]["optim_opts"] == {}
-    # rungs.json itself is untouched by the fragment
-    assert not any(r["id"].startswith("O") for r in L.load_rungs(L.DEFAULT_RUNGS)["rungs"])
+    # the pre-existing rungs are untouched by the merge: Q-rungs and the baseline keep the baseline optimizer
+    assert by_rung["Q4"][0]["optim_opts"] == {}
 
 
 @pytest.mark.parametrize(
@@ -1646,10 +1652,8 @@ def test_mtp_lane_fragment_merges_into_rungs_json_and_every_rung_builds():
         assert set(rung["run"]) <= set(L.RUN_KEYS), rung["id"]
         assert rung["export_cost"] is False and rung["hypothesis"] and rung["group"] == "M"
 
-    doc = json.loads(L.DEFAULT_RUNGS.read_text(encoding="utf-8"))
-    base_ids = {r["id"] for r in doc["rungs"]}
-    assert not base_ids & {r["id"] for r in frag["rungs"]}
-    doc["rungs"] = doc["rungs"] + frag["rungs"]
+    # the lane's rungs are part of rungs.json since the integration (compare_to Q0L + per-language held-out dir)
+    doc = merged_doc(L.DEFAULT_RUNGS, frag_path, "mtp")
     import tempfile
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -1659,7 +1663,7 @@ def test_mtp_lane_fragment_merges_into_rungs_json_and_every_rung_builds():
     runs = L.expand_runs(loaded, only=["M"])
     meta = {m["rung"]: m for _, m in runs}
     assert set(meta) == {"M1_mtp1_w0.3", "M2_mtp2_w0.3", "M3_mtp1_w0.1"}
-    assert all(m["compare_to"] == "Q0" and not m["export_cost"] for m in meta.values())
+    assert all(m["compare_to"] == "Q0L" and not m["export_cost"] for m in meta.values())
     assert sorted(s["seed"] for s, _ in runs if s["rung"] == "M1_mtp1_w0.3") == [1337, 2027]
     ctx = SimpleNamespace(tok=_FakeTok())
     expect = {"M1_mtp1_w0.3": (1, 0.3), "M2_mtp2_w0.3": (2, 0.3), "M3_mtp1_w0.1": (1, 0.1)}

@@ -7,7 +7,9 @@
     "Decision rule (run_ladder.py --summarize): KEEP if mean paired gain > spread and every paired seed agrees in sign; export_cost rungs, or rungs costing > 10% tok/s, need a gain > 2x spread. spread = max(range of baseline seeds, range of candidate seeds).",
     "Q1 cells are 1 seed each. Re-run the best two with the other seeds: run_ladder.py --only <cell id> --seeds 2027 (the cell gets a second receipt; until then its decision is INSUFFICIENT). The muon_lr 2e-3 / wd 0.05 cell is Q0 itself.",
     "Q11 costs about 2x the FLOPs per token (the trunk is run twice). Same-token comparison here; for the equal-wall-clock comparison from the plan, re-run Q0 with a doubled token budget (unique train data is 57.77M tokens, so that is ~1.7 epochs).",
-    "attn_backend 'cudnn' is the plan's baseline (cuDNN SDPA). It is UNVERIFIED on this GPU until T0/T2 have run; the receipt records the requested backend only."
+    "attn_backend 'cudnn' is the plan's baseline (cuDNN SDPA). It is UNVERIFIED on this GPU until T0/T2 have run; the receipt records the requested backend only.",
+    "Lane integration scheme (per-language eval): Q0L = Q0 plus run.heldout_lang_dir. EVERY rung added by the lane merge (groups L, O, M, A, B; all quality, all eval=full) sets the same run.heldout_lang_dir and has compare_to Q0L, so a candidate and its baseline are always scored identically (same <lang> held-out sets, same ~200k tokens per language, trained window). Judge them with --metric lang_macro (or heldout); decisions need >= 2 seeds shared with Q0L, whose seeds are 1337/2027/3407.",
+    "heldout_lang_dir 'orrery-zero/pretrain_shards_ml_v2' is relative to the data root (WORK_ROOT, or ORRERY_WORK_ROOT) like the default data dir; the receipt records the resolved absolute path. The directory holds heldout_<lang>.jsonl, byte-identical to corpus_ml/split/heldout/<lang>.jsonl. The lane rungs and Q0L are meant for --data-dir pretrain_shards_ml_v2 --tokenizer-dir tok32k_ml_v2; Q0 and the Q1..Q11 / T0 rungs are unchanged, still compare to Q0 and run on the code-only shards, so numbers are NOT comparable across the two groups (different data fingerprint)."
   ],
   "defaults": {
     "seeds": [1337, 2027],
@@ -34,6 +36,15 @@
       "seeds": [1337, 2027, 3407],
       "compare_to": null,
       "run": {}
+    },
+    {
+      "id": "Q0L",
+      "group": "Q0L",
+      "kind": "quality",
+      "description": "Baseline for the lane rungs: Q0 plus per-language held-out scoring (heldout_lang_dir). Candidates added by the lane merge (L, O, M, A, B groups) set the same heldout_lang_dir and compare to this rung, so both sides of every comparison are scored on the same per-language sets (metric lang_macro). Run with --data-dir pretrain_shards_ml_v2 --tokenizer-dir tok32k_ml_v2.",
+      "seeds": [1337, 2027, 3407],
+      "compare_to": null,
+      "run": {"heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"}
     },
     {
       "id": "Q1_m1e-3_wd0.05",
@@ -170,6 +181,256 @@
       "seeds": [1337],
       "compare_to": "T0_150m_eager",
       "run": {"preset": "zero-core-150m-gqa", "compile_mode": "model", "tokens": 5242880, "batch_size": 4, "grad_accum": 4, "eval": "none"}
+    },
+    {
+      "id": "L1_fim0.5",
+      "group": "L1",
+      "kind": "quality",
+      "export_cost": false,
+      "description": "Fill-in-the-middle rate 0.5 on the multi-language shards (document starts are the <|file_sep|> ids; sentinels are the tokenizer's <|fim_*|> ids 10-12). Left-to-right bpb and per-language bpb must stay within spread; infill quality is judged separately.",
+      "hypothesis": "FIM at 0.5 costs <= spread of left-to-right held-out bpb across the languages while teaching infill (the plan's 0.5 default).",
+      "run": {"loader_opts": {"fim_rate": 0.5}, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
+      "compare_to": "Q0L"
+    },
+    {
+      "id": "L2_fim0.9",
+      "group": "L2",
+      "kind": "quality",
+      "export_cost": false,
+      "description": "Fill-in-the-middle rate 0.9 on the multi-language shards: the upper bound of the FIM trade-off (L1 is 0.5).",
+      "hypothesis": "Pushing FIM to 0.9 costs measurably more left-to-right bpb than 0.5; if it does not, the high rate is free infill.",
+      "run": {"loader_opts": {"fim_rate": 0.9}, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
+      "compare_to": "Q0L"
+    },
+    {
+      "id": "L3_seq1024",
+      "group": "L3",
+      "kind": "quality",
+      "export_cost": false,
+      "allow_window_change": true,
+      "description": "seq_len 1024 x batch 16 x accum 2 = 32,768 tokens/step (same tokens/step and micro-batch tokens as Q0). Scored at its own trained window 1024; compare on --metric heldout or lang_macro (identical documents and bytes whatever the window; the val-shard pass is not comparable across windows).",
+      "hypothesis": "Shorter training windows lose cross-file context but not enough to matter at 50M tokens: bpb within spread of the 2048 baseline.",
+      "run": {"seq_len": 1024, "batch_size": 16, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
+      "compare_to": "Q0L"
+    },
+    {
+      "id": "L4_seq4096",
+      "group": "L4",
+      "kind": "quality",
+      "export_cost": false,
+      "allow_window_change": true,
+      "description": "seq_len 4096 x batch 4 x accum 2 = 32,768 tokens/step (same tokens/step and micro-batch tokens as Q0). Scored at its own trained window 4096; compare on --metric heldout or lang_macro.",
+      "hypothesis": "Longer windows help the long-file languages (C++, Java, C#, TypeScript) enough to lower macro bpb versus 2048.",
+      "run": {"seq_len": 4096, "batch_size": 4, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
+      "compare_to": "Q0L"
+    },
+    {
+      "id": "L5_intra_doc",
+      "group": "L5",
+      "kind": "quality",
+      "export_cost": false,
+      "description": "Document shuffle + intra-document attention mask on the multi-language shards (the mask opens a document at every <|file_sep|> id; dense GQA only). Training-only mask, so the val-shard pass runs unmasked: judge on --metric heldout or lang_macro.",
+      "hypothesis": "Masking attention at file boundaries removes cross-file leakage noise and lowers held-out bpb, as Q10 asks for the single-language shards.",
+      "run": {"loader_opts": {"doc_shuffle": true}, "config_overrides": {"intra_doc_mask": true}, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
+      "compare_to": "Q0L"
+    },
+    {
+      "id": "L6_pkm",
+      "group": "L6",
+      "kind": "quality",
+      "export_cost": true,
+      "description": "Product-key memory (use_pkm_memory): 128x128 sub-keys = 16,384 slots x 128 dims (+~2.2M table params, ~3.6% over 62M; active params +0.24%), top-8, after trunk layer 8, GPU-resident table (pkm_device 'cuda': a host-RAM table adds a CPU gather per step). Both exporters refuse use_pkm_memory (check_exportable_config).",
+      "hypothesis": "A small PKM table adds cheap factual capacity (identifiers, API names, paths) and lowers macro bpb by more than 2x spread.",
+      "run": {"config_overrides": {"use_pkm_memory": true, "pkm_subkeys": 128, "pkm_top_k": 8, "pkm_dim": 128, "pkm_device": "cuda"}, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
+      "compare_to": "Q0L"
+    },
+    {
+      "id": "L7_moe4x_top1",
+      "group": "L7",
+      "kind": "quality",
+      "export_cost": true,
+      "description": "FlexOlmo MoE FFN, 4 routed experts + always-on shared expert, top-1: shared 704 + routed 704 = 1408 ACTIVE FFN width (== the dense i=1408), so ACTIVE params/token match Q0 (62M + 16 x 4x512 router = +32,768); total params ~114M (FFN 2.5x). Router balance loss is in the training objective, all reported numbers are main-head CE. GGUF maps MoE to glm4moe and the HF Qwen3 exporter refuses num_experts > 1.",
+      "hypothesis": "At equal active params, 4 experts add capacity and lower macro bpb by more than 2x spread (the same tokens/step, so more total params learn from the same data).",
+      "run": {"config_overrides": {"num_experts": 4, "num_experts_per_tok": 1, "intermediate_size": 704, "shared_expert_intermediate_size": 704}, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
+      "compare_to": "Q0L"
+    },
+    {
+      "id": "L7_moe4x_top2",
+      "group": "L7",
+      "kind": "quality",
+      "export_cost": true,
+      "description": "FlexOlmo MoE FFN, 4 routed experts of width 352 + shared 704, top-2: 704 + 2 x 352 = 1408 ACTIVE FFN width (== the dense i=1408), so ACTIVE params/token match Q0; total params ~79M (FFN 1.5x). Router balance loss in the training objective; reported numbers are main-head CE. HF Qwen3 export refuses num_experts > 1.",
+      "hypothesis": "Finer experts with top-2 routing beat top-1 at the same active params (L7_moe4x_top1) because routing is less brittle.",
+      "run": {"config_overrides": {"num_experts": 4, "num_experts_per_tok": 2, "intermediate_size": 352, "shared_expert_intermediate_size": 704}, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
+      "compare_to": "Q0L"
+    },
+    {
+      "id": "O1_normuon",
+      "group": "O",
+      "kind": "quality",
+      "description": "NorMuon: per-neuron second-moment normalisation (beta2 0.95) of the orthogonalised Muon update.",
+      "run": {"optim_opts": {"normuon": true, "normuon_beta2": 0.95}, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
+      "hypothesis": "Rows (neurons) of the orthogonalised update carry very uneven magnitude; equalising them with a norm-preserving per-row second moment spends the same step size more evenly and lowers val bpb at equal tokens.",
+      "export_cost": false,
+      "compare_to": "Q0L"
+    },
+    {
+      "id": "O2_polar",
+      "group": "O",
+      "kind": "quality",
+      "description": "Polar Express per-iteration quintic coefficients for the 5 Newton-Schulz steps (replaces the single fixed quintic).",
+      "run": {"optim_opts": {"ns_coeffs": "polar_express"}, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
+      "hypothesis": "Five Polar Express iterations land every singular value of the update within about 0.15 of 1 (the fixed quintic leaves them in 0.4-1.2), so Muon steps are closer to a true polar factor at identical cost.",
+      "export_cost": false,
+      "compare_to": "Q0L"
+    },
+    {
+      "id": "O3_cautious_wd",
+      "group": "O",
+      "kind": "quality",
+      "description": "Cautious weight decay: decoupled decay only where sign(update) == sign(param), Muon and Adam groups.",
+      "run": {"optim_opts": {"cautious_wd": true}, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
+      "hypothesis": "Decay that fights the gradient step on the coordinates where the update is already growing the weight wastes progress; masking it keeps the regularisation where it agrees with the update and improves loss at the same wd 0.05.",
+      "export_cost": false,
+      "compare_to": "Q0L"
+    },
+    {
+      "id": "O4_zloss_1e-4",
+      "group": "O",
+      "kind": "quality",
+      "description": "z-loss 1e-4 * mean(logsumexp(logits)^2) on the LM-head logits (training only; bypasses the FLA fused CE kernel, so tok/s may drop).",
+      "run": {"optim_opts": {"z_loss_coef": 0.0001}, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
+      "hypothesis": "Keeping the softmax normaliser near zero stabilises late-training logit growth in bf16 and gives equal or better val bpb; the cost is the extra logsumexp per chunk.",
+      "export_cost": false,
+      "compare_to": "Q0L"
+    },
+    {
+      "id": "O5_normuon+polar+cautious",
+      "group": "O",
+      "kind": "quality",
+      "description": "Combination: NorMuon + Polar Express coefficients + cautious weight decay.",
+      "run": {"optim_opts": {"normuon": true, "normuon_beta2": 0.95, "ns_coeffs": "polar_express", "cautious_wd": true}, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
+      "hypothesis": "The three Muon-side changes act on different parts of the update (shape across rows, orthogonality quality, decay mask) and stack; the combination beats the best single rung.",
+      "export_cost": false,
+      "compare_to": "Q0L"
+    },
+    {
+      "id": "M1_mtp1_w0.3",
+      "group": "M",
+      "kind": "quality",
+      "seeds": [1337, 2027],
+      "description": "One DeepSeek-V3 style MTP head (predicts t+2), loss weight 0.3. Training-only: the head is dropped at export.",
+      "run": {"config_overrides": {"mtp_steps": 1, "mtp_loss_weight": 0.3}, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
+      "hypothesis": "A single auxiliary t+2 head densifies the training signal and lowers main-head val/held-out bpb at equal tokens versus Q0; the cost is one extra vocab-sized CE per step (tok/s).",
+      "export_cost": false,
+      "compare_to": "Q0L"
+    },
+    {
+      "id": "M2_mtp2_w0.3",
+      "group": "M",
+      "kind": "quality",
+      "seeds": [1337, 2027],
+      "description": "Two chained MTP heads (t+2, t+3), mean MTP loss weight 0.3. Training-only: the heads are dropped at export.",
+      "run": {"config_overrides": {"mtp_steps": 2, "mtp_loss_weight": 0.3}, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
+      "hypothesis": "A second chained head adds further lookahead signal; any gain over M1 shows depth-2 MTP pays at 62M scale, otherwise the extra head only costs throughput.",
+      "export_cost": false,
+      "compare_to": "Q0L"
+    },
+    {
+      "id": "M3_mtp1_w0.1",
+      "group": "M",
+      "kind": "quality",
+      "seeds": [1337],
+      "description": "One MTP head with a light 0.1 loss weight (weight ablation of M1).",
+      "run": {"config_overrides": {"mtp_steps": 1, "mtp_loss_weight": 0.1}, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
+      "hypothesis": "At 62M parameters a 0.3 weight may compete with the main head; 0.1 keeps most of the benefit with less interference, so M3 bpb <= M1 bpb if the auxiliary term is over-weighted at 0.3.",
+      "export_cost": false,
+      "compare_to": "Q0L"
+    },
+    {
+      "id": "A1_unet",
+      "group": "A",
+      "kind": "quality",
+      "export_cost": true,
+      "description": "U-Net skips: first-half layer outputs added to the mirrored second-half layer inputs through scalar gates initialised to 0.",
+      "hypothesis": "Direct shallow-to-deep paths ease optimisation of the 16-layer stack and lower held-out bpb at equal tokens; the gates start closed, so step 0 equals Q0. Costs a Qwen3 export (no counterpart graph).",
+      "run": {"config_overrides": {"unet_skips": true}, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
+      "compare_to": "Q0L"
+    },
+    {
+      "id": "A2_smear",
+      "group": "A",
+      "kind": "quality",
+      "export_cost": true,
+      "description": "Token smear: previous token's embedding mixed into the current one through a sigmoid gate (scale init 0).",
+      "hypothesis": "A free one-token lookback at the embedding output saves early attention capacity (modded-nanogpt smear) and lowers bpb at equal tokens; step 0 equals Q0. Costs a Qwen3 export.",
+      "run": {"config_overrides": {"smear_gate": true}, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
+      "compare_to": "Q0L"
+    },
+    {
+      "id": "A3_value_embeds",
+      "group": "A",
+      "kind": "quality",
+      "export_cost": true,
+      "description": "Value embeddings: 2 token-indexed tables (vocab x kv_dim) added into V of the first 2 and last 2 GQA layers through scalar gates (init 0).",
+      "hypothesis": "Token-identity information injected directly into V of the outer layers lowers bpb at equal tokens (+8.4M table parameters, only 2 rows read per token); step 0 equals Q0. Costs a Qwen3 export.",
+      "run": {"config_overrides": {"value_embeds": 2}, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
+      "compare_to": "Q0L"
+    },
+    {
+      "id": "A4_all_three",
+      "group": "A",
+      "kind": "quality",
+      "export_cost": true,
+      "description": "unet_skips + smear_gate + value_embeds=2 together.",
+      "hypothesis": "The three residual-pathway changes are roughly additive; the combined gain over Q0 exceeds the best single rung. Costs a Qwen3 export.",
+      "run": {"config_overrides": {"unet_skips": true, "smear_gate": true, "value_embeds": 2}, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
+      "compare_to": "Q0L"
+    },
+    {
+      "id": "B1_relu2",
+      "group": "B",
+      "run": {"config_overrides": {"mlp_act": "relu2", "intermediate_size": 2112}, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
+      "hypothesis": "Squared-ReLU MLP at equal params lowers held-out bpb vs SwiGLU; costs a Qwen3 export (exporters refuse it).",
+      "description": "Non-gated squared-ReLU MLP, intermediate_size 2112 (= 1.5 x 1408: 2*d*i' == 3*d*i params).",
+      "export_cost": true,
+      "compare_to": "Q0L"
+    },
+    {
+      "id": "B2_untied",
+      "group": "B",
+      "run": {"config_overrides": {"tie_word_embeddings": false}, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
+      "hypothesis": "A separate output matrix helps a 62M model enough to pay for +27% params; exports to Qwen3 with tie_word_embeddings=false.",
+      "description": "Untied input embedding / LM head (tie_word_embeddings false); +16.8M head params at vocab 32768.",
+      "export_cost": false,
+      "compare_to": "Q0L"
+    },
+    {
+      "id": "B3_rope_theta_100k",
+      "group": "B",
+      "run": {"config_overrides": {"rope_theta": 100000.0}, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
+      "hypothesis": "Larger RoPE base gives equal or better bpb at 2048 context and keeps long-context headroom; export-free.",
+      "description": "rope_theta 100000 (baseline 10000).",
+      "export_cost": false,
+      "compare_to": "Q0L"
+    },
+    {
+      "id": "B4_rope_theta_1m",
+      "group": "B",
+      "run": {"config_overrides": {"rope_theta": 1000000.0}, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
+      "hypothesis": "Qwen3-style 1M base: probably neutral or slightly worse at 2048 context; tests the cost of a long-context base.",
+      "description": "rope_theta 1000000 (baseline 10000).",
+      "export_cost": false,
+      "compare_to": "Q0L"
+    },
+    {
+      "id": "B5_softcap_30",
+      "group": "B",
+      "run": {"config_overrides": {"logit_softcap": 30.0}, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
+      "hypothesis": "Softcap stabilises logits and may lower bpb; Qwen3 / llama.cpp do not apply it, so both exporters refuse it.",
+      "description": "Final logit softcap 30 (baseline 0).",
+      "export_cost": true,
+      "compare_to": "Q0L"
     }
   ]
 }

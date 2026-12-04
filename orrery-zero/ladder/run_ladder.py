@@ -258,6 +258,11 @@ def expand_runs(
             spec["rung"] = rung["id"]
             spec["seed"] = int(seed)
             validate_spec(spec)
+            lang_dir = spec.get("heldout_lang_dir")
+            if lang_dir is not None and not Path(lang_dir).is_absolute():
+                # a relative per-language held-out dir in rungs.json is relative to the data root (as the default data
+                # dir), so a committed rungs.json names no machine-specific path; the receipt records the resolved one
+                spec["heldout_lang_dir"] = str((WORK_ROOT / lang_dir).resolve())
             out.append((spec, meta))
     return out
 

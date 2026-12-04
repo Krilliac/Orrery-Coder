@@ -210,7 +210,7 @@ def test_trained_mtp_model_exports_to_hf_qwen3_with_main_logit_parity(tmp_path, 
     with safe_open(str(tmp_path / "orrery" / "model.safetensors"), framework="pt") as f:
         assert any(k.startswith("mtp_heads.") for k in f.keys()), "the checkpoint under test must contain MTP tensors"
 
-    info = export_orrery_to_hf_qwen3(tmp_path / "orrery", tmp_path / "hf", role="chat", dtype="float32")
+    info = export_orrery_to_hf_qwen3(tmp_path / "orrery", tmp_path / "hf", role="base", dtype="float32")  # role="chat" would need a saved chat template (format_cleanup)
     assert info["dropped_training_only"] == ["mtp_heads"]
     with safe_open(str(tmp_path / "hf" / "model.safetensors"), framework="pt") as f:
         assert not any("mtp" in k for k in f.keys())
