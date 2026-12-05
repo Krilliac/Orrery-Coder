@@ -63,6 +63,31 @@ def test_model_eval_uses_task_and_language_file_header(tmp_path, monkeypatch):
     assert result["model_meta"]["doc_start_kind"] == "file_sep"
 
 
+@pytest.mark.parametrize("tests", ["", "   \n", None])
+def test_model_eval_refuses_a_problem_without_a_trusted_harness(tmp_path, monkeypatch, tests):
+    """An empty harness would let a bare exit 0 count as a pass, so the eval must refuse it."""
+    import run_e1_harness as harness
+    from orrery import code_tokenizer, formats
+
+    tok = code_tokenizer.train_code_tokenizer(tmp_path / "tok", ["def f():\n    pass\n"], vocab_size=400)
+    sep = tok.get_vocab()[formats.FILE_SEP]
+    model = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=128), generate=lambda input_ids, **kw: input_ids)
+    manifest = tmp_path / "training.json"
+    manifest.write_text(json.dumps({"document_format": formats.FILE_SEP, "file_sep_token_id": sep}), encoding="utf-8")
+    monkeypatch.setattr(harness, "load_eval_model_and_tokenizer", lambda *a, **kw: (model, tok, {}))
+    monkeypatch.setattr(ex, "detect_toolchains", lambda: {"py": ex.Toolchain(True, "stub", None, {})})
+    ran = []
+    monkeypatch.setattr(ex, "run_program", lambda *a, **kw: ran.append(1) or ex.ExecResult(True, "pass", "", "", 0.0))
+    problem = {"name": "task_7", "prompt": "def f():\n", "stop_tokens": []}
+    if tests is not None:
+        problem["tests"] = tests
+    (tmp_path / "py.jsonl").write_text(json.dumps(problem), encoding="utf-8")
+    with pytest.raises(ValueError, match="trusted test harness"):
+        rme.main(["--checkpoint", "stub", "--device", "cpu", "--data-manifest", str(manifest),
+                  "--data-dir", str(tmp_path), "--langs", "py", "--out", str(tmp_path / "out.json")])
+    assert ran == []
+
+
 GOOD_BAD = {
     "cpp": ("#include <cassert>\nint main(){ assert(1 + 1 == 2); return 0; }\n",
             "#include <cassert>\nint main(){ assert(1 + 1 == 3); return 0; }\n"),
