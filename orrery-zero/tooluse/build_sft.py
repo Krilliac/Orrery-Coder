@@ -41,6 +41,7 @@ for _p in (str(_HERE.parent), str(_HERE.parent.parent)):
         sys.path.insert(0, _p)
 
 from tooluse import protocol, sandbox as sb, tasks as T  # noqa: E402
+from orrery.artifact_paths import portable_value  # noqa: E402
 
 VAL_SEED0 = 10_000
 HELDOUT_SEED0 = 20_000
@@ -154,7 +155,7 @@ def _one(family: str, seed: int, shell: str, recovery_rate: float, hint: bool) -
     try:
         task = T.generate(family, seed)
     except T.FamilyUnavailable as exc:
-        return None, f"unavailable: {exc}", key
+        return None, sb.anonymize(f"unavailable: {exc}"), key
     if shell not in task.steps or not sb.find_shell(shell):
         return None, f"no {shell} solution or shell", key
     rng = random.Random(f"build:{family}:{seed}:{shell}")
@@ -170,9 +171,9 @@ def _one(family: str, seed: int, shell: str, recovery_rate: float, hint: bool) -
             except TimedOut:
                 return build_trajectory(task, shell, kind, flavor, hint), "", key
         except Dropped as exc:
-            reason = ("timed out twice: " if isinstance(exc, TimedOut) else "") + str(exc)   # the manifest tells timeouts from bad solutions
+            reason = sb.anonymize(("timed out twice: " if isinstance(exc, TimedOut) else "") + str(exc))
         except sb.SandboxError as exc:
-            reason = f"sandbox: {exc}"
+            reason = sb.anonymize(f"sandbox: {exc}")
     return None, reason, key
 
 
@@ -312,7 +313,8 @@ def build(out: Path, *, train_seeds: int, val_seeds: int, heldout_seeds: int, sh
               "validation.jsonl": _write_jsonl(out / "validation.jsonl", rows["validation"]),
               "heldout_tasks.jsonl": _write_jsonl(out / "heldout_tasks.jsonl", heldout)}
     used = {r["family"] for split in rows for r in rows[split]}
-    assert not used & set(T.HELDOUT_FAMILIES), "a held-out family leaked into SFT data"
+    if used & set(T.HELDOUT_FAMILIES):
+        raise ValueError("a held-out family leaked into SFT data")
     manifest = {
         "schema": "orrery-tooluse-sft-v1",
         "format": "orrery runtime format v1 (ChatML, Hermes <tool_call>, <tool_response> in a user turn)",
@@ -336,6 +338,7 @@ def build(out: Path, *, train_seeds: int, val_seeds: int, heldout_seeds: int, sh
         "sha256": hashes,
         "executed_on": _executed_on(),
     }
+    manifest = portable_value(manifest, _HERE.parent.parent)
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return manifest
 

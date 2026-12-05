@@ -66,6 +66,7 @@ def _read(path: Path) -> list[dict]:
 # ---------------------------------------------------------------------------------------------------------------
 def test_repo_disjoint_heldout(tmp_path):
     man, split = _split(tmp_path, {"python": _many_repos("p", 40, 5), "go": _many_repos("g", 30, 4)})
+    assert man["raw_dir"].startswith("<WORK>/")
     for lang in ("python", "go"):
         tr = {r["repo"] for r in _read(split / "train" / f"{lang}.jsonl")}
         ho = {r["repo"] for r in _read(split / "heldout" / f"{lang}.jsonl")}
@@ -293,6 +294,8 @@ def test_manifest_fields_and_mix_accounting(split_dir, tmp_path):
     man = _shards(split_dir, tok_dir, out, alpha=0.5, max_repeat=4.0)
     on_disk = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
     assert on_disk["format"] == "orrery-file-sep-v1"
+    assert not Path(on_disk["tokenizer_dir"]).is_absolute()
+    assert (out / on_disk["tokenizer_dir"]).resolve() == tok_dir.resolve()
     assert on_disk["format_version"] == 2 and on_disk["dtype"] == "uint16" and on_disk["complete"] is True
     from orrery.data_pipeline import compute_tokenizer_sha256
     assert on_disk["tokenizer_json_sha256"] == compute_tokenizer_sha256(tok_dir)
@@ -347,3 +350,22 @@ def test_val_docs_disjoint_from_train(split_dir, tmp_path):
     val_docs = {val[(0 if i == 0 else vends[i - 1] + 1): e + 1].tobytes() for i, e in enumerate(vends)}
     assert val_docs and not (val_docs & train_docs)
     assert len(vends) == man["doc_counts"]["val_raw_docs"]
+
+
+def test_shard_verification_shape_is_explicit_exception(split_dir, tmp_path, monkeypatch):
+    class BadLoader:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def next_batch(self, device):
+            return np.zeros((1, 2)), np.zeros((1, 2))
+
+    monkeypatch.setattr(M, "PinnedShardLoader", BadLoader)
+    with pytest.raises(ValueError, match="verification batch shape"):
+        _shards(split_dir, tiny_tokenizer_dir(), tmp_path / "out")

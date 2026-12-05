@@ -15,10 +15,10 @@
   },
   "allow_llm_generated_seeds": false,
   "sources_configured": {
-    "foundation_dir": "D:\\CodexScratch\\orrery-coder-20261201\\data\\foundation-03\\release-004",
-    "cpt_dir": "D:\\CodexScratch\\orrery-coder-20261201\\data\\cpt-v2",
-    "curriculum_dir": "D:\\CodexScratch\\orrery-coder-20261201\\data\\curriculum",
-    "runtime_dir": "D:\\CodexScratch\\orrery-coder-20261201\\eval\\wasm\\runtime",
+    "foundation_dir": "<WORK>/orrery-coder-20261201/data/foundation-03/release-004",
+    "cpt_dir": "<WORK>/orrery-coder-20261201/data/cpt-v2",
+    "curriculum_dir": "<WORK>/orrery-coder-20261201/data/curriculum",
+    "runtime_dir": "<WORK>/orrery-coder-20261201/eval/wasm/runtime",
     "excluded_llm_sources_by_default": [
       "nvidia/OpenCodeInstruct (tools-03, instruct-03, program-foundation-03)",
       "bigcode/self-oss-instruct-sc2-exec-filter-50k (verified-functions-02, bigcode-code-blocks)"
@@ -33,8 +33,8 @@
       "authored-domain-rl_pool": 48
     }
   },
-  "data_dir": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\data",
-  "decontamination_proof": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\publish-orrery\\repository\\orrery-zero\\factory\\DECONTAMINATION-PROOF-ZERO.json",
+  "data_dir": "<WORK>/orrery-zero/data",
+  "decontamination_proof": "<WORK>/publish-orrery/repository/orrery-zero/factory/DECONTAMINATION-PROOF-ZERO.json",
   "blocked_hits": 0,
   "eval_sources_checked_count": 38,
   "wall_seconds": 571.41,
@@ -133,55 +133,55 @@
   },
   "files": {
     "sft/mt_train.jsonl": {
-      "path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\data\\sft\\mt_train.jsonl",
+      "path": "<WORK>/orrery-zero/data/sft/mt_train.jsonl",
       "rows": 2121,
       "bytes": 22631763,
       "sha256": "c1fa6bf533ce2ea4f439f9580cd90d31a36ec9c50986189e00bfe9a5f852e4e5"
     },
     "sft/mt_dev.jsonl": {
-      "path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\data\\sft\\mt_dev.jsonl",
+      "path": "<WORK>/orrery-zero/data/sft/mt_dev.jsonl",
       "rows": 213,
       "bytes": 2210634,
       "sha256": "049918c978a0639e3da0bd4c0d7293eaebdd0fef9dc12ce2e329007dddbcb42c"
     },
     "sft/se_train.jsonl": {
-      "path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\data\\sft\\se_train.jsonl",
+      "path": "<WORK>/orrery-zero/data/sft/se_train.jsonl",
       "rows": 2011,
       "bytes": 3238351,
       "sha256": "740801bf3432de11a0613c04432c280c152812cbad562805a1cb18684dd6cc5a"
     },
     "sft/se_dev.jsonl": {
-      "path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\data\\sft\\se_dev.jsonl",
+      "path": "<WORK>/orrery-zero/data/sft/se_dev.jsonl",
       "rows": 202,
       "bytes": 313749,
       "sha256": "77ceedd5f98d5ec66f7b7262e907333251849389a67b2f21f8bb1b92206a75ba"
     },
     "critic/critic_train.jsonl": {
-      "path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\data\\critic\\critic_train.jsonl",
+      "path": "<WORK>/orrery-zero/data/critic/critic_train.jsonl",
       "rows": 3930,
       "bytes": 4312508,
       "sha256": "de04237dca2692ae376ee8f5db8417fd19e28f1e5e8065f137f080ce961b5ff5"
     },
     "critic/critic_dev.jsonl": {
-      "path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\data\\critic\\critic_dev.jsonl",
+      "path": "<WORK>/orrery-zero/data/critic/critic_dev.jsonl",
       "rows": 387,
       "bytes": 412033,
       "sha256": "9e9b14041e4010109d7c0c880890ce05fc8bed4b47b44b1c940732b2b2ce82e6"
     },
     "rl_pools/mt_pool.jsonl": {
-      "path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\data\\rl_pools\\mt_pool.jsonl",
+      "path": "<WORK>/orrery-zero/data/rl_pools/mt_pool.jsonl",
       "rows": 184,
       "bytes": 762372,
       "sha256": "e263061ff1d3389201992d160270f1eda001cf31888866abb42288730ee48b2c"
     },
     "rl_pools/se_pool.jsonl": {
-      "path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\data\\rl_pools\\se_pool.jsonl",
+      "path": "<WORK>/orrery-zero/data/rl_pools/se_pool.jsonl",
       "rows": 153,
       "bytes": 540630,
       "sha256": "b978824166c35b2bd1c7eb207ca33dbb3456d84a6b1a8285aba4c7f608383633"
     },
     "workspace_summary_receipts.jsonl": {
-      "path": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\data\\workspace_summary_receipts.jsonl",
+      "path": "<WORK>/orrery-zero/data/workspace_summary_receipts.jsonl",
       "rows": 2518,
       "bytes": 954670,
       "sha256": "ea56047fb4ce1869e9112d7b34b8bfa3a8b9f861100c91b2b4c2ca150a76a810"

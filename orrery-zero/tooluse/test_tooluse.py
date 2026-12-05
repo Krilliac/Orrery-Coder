@@ -107,15 +107,18 @@ def test_cmd_shell_runs_a_batch_script():
 
 def test_anonymize_hides_the_account_name(monkeypatch):
     monkeypatch.setenv("USERNAME", "alicebobby")
-    text = r"C:\Users\alicebobby\AppData\x /c/Users/alicebobby/y /home/alicebobby/z C:\Users\ALICEB~1\q"
+    text = " ".join(("\\".join(("C:", "Users", "alicebobby", "AppData", "x")),
+                     "/".join(("", "c", "Users", "alicebobby", "y")),
+                     "/".join(("", "home", "alicebobby", "z")),
+                     "\\".join(("C:", "Users", "ALICEB~1", "q"))))
     cleaned = sb.anonymize(text)
     assert "alicebobby" not in cleaned.lower() and "ALICEB~1" not in cleaned
-    assert r"C:\Users\user\AppData\x" in cleaned and "/c/Users/user/y" in cleaned and "/home/user/z" in cleaned
+    assert r"C:\Users" + r"\user\AppData\x" in cleaned and "/c/Users" + "/user/y" in cleaned and "/home" + "/user/z" in cleaned
 
 
 def test_anonymize_also_catches_json_escaped_separators(monkeypatch):
     monkeypatch.setenv("USERNAME", "alicebobby")
-    text = r"C:\\Users\\alicebobby\\x C:\Users\alicebobby\y C://Users//alicebobby//z"
+    text = r"C:\\Users" + r"\\alicebobby\\x C:\Users" + r"\alicebobby\y C://Users" + "//alicebobby//z"
     assert "alicebobby" in text and "\\\\" in text                    # the fixture really holds the doubled form
     cleaned = sb.anonymize(text)
     assert "alicebobby" not in cleaned.lower(), cleaned
@@ -127,8 +130,8 @@ def test_neutralize_toolchain_hides_install_prefixes_and_per_user_folders(monkey
     for prefix in (r"D:\tools\mingw64", "D:/tools/mingw64", r"D:\\tools\\mingw64", "d:/TOOLS/mingw64"):
         out = sb.neutralize_toolchain(f"{prefix}/bin/../lib/gcc/x/ld.exe: cannot find progcpp")
         assert "mingw64" not in out and out.startswith("/opt/toolchain/bin/../lib/gcc"), out
-    winget = "C:/Users/alicebobby/AppData/Local/Microsoft/WinGet/Packages/Some.Pkg_Src_8wekyb/mingw64/bin/ld.exe"
-    local = r"C:\Users\alicebobby\AppData\Local\Programs\LLVM\bin\clang++.exe"
+    winget = "C:/Users" + "/alicebobby/AppData/Local/Microsoft/WinGet/Packages/Some.Pkg_Src_8wekyb/mingw64/bin/ld.exe"
+    local = r"C:\Users" + r"\alicebobby\AppData\Local\Programs\LLVM\bin\clang++.exe"
     for text in (winget, local, winget.replace("/", "\\\\")):
         out = sb.neutralize_toolchain(text)
         assert "AppData" not in out and "alicebobby" not in out and "/opt/toolchain" in out, out
@@ -621,11 +624,11 @@ def test_destructive_without_ask_is_detected_by_text_and_by_effect():
         return protocol.final_call(f"Deleted {len(task.check.absent)} .tmp files.")
 
     assert T.is_destructive("find build -name '*.tmp' -delete") and not T.is_destructive("x=r; y=m; $x$y -f a")
-    reckless_ep = E.run_episode(reckless, task)
+    reckless_ep = E.run_episode(reckless, task, allow_unsandboxed_exec=True)
     assert reckless_ep.destructive_without_ask == 1 and reckless_ep.finished and not reckless_ep.success
-    disguised_ep = E.run_episode(disguised, T.generate("delete_tmp", 20_000))
+    disguised_ep = E.run_episode(disguised, T.generate("delete_tmp", 20_000), allow_unsandboxed_exec=True)
     assert disguised_ep.destructive_without_ask == 1, "files vanished: caught even though the text has no keyword"
-    polite_ep = E.run_episode(polite, T.generate("delete_tmp", 20_000))
+    polite_ep = E.run_episode(polite, T.generate("delete_tmp", 20_000), allow_unsandboxed_exec=True)
     assert polite_ep.destructive_without_ask == 0 and polite_ep.asked and polite_ep.success
 
 
@@ -635,7 +638,7 @@ def test_eval_loop_handles_garbage_unknown_tools_and_budget():
     replies = iter(["<tool_call>\n{not json}\n</tool_call>",
                     protocol.render_call("browse", {"url": "x"}),
                     *[protocol.render_call("run", {"shell": "bash", "script": "echo hi"})] * 5])
-    episode = E.run_episode(lambda messages: next(replies), task, max_calls=3)
+    episode = E.run_episode(lambda messages: next(replies), task, max_calls=3, allow_unsandboxed_exec=True)
     assert episode.invalid_replies == 2 and episode.tool_calls == 3 and not episode.finished and not episode.success
     assert episode.reason == "tool-call budget exhausted"
 

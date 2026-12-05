@@ -272,15 +272,19 @@ def build_wasi_workspace_bundle(
 ) -> str:
     """Bundle multi-file Python modules and read-only config/docs/tests VFS for CPython WASI execution."""
     file_list = sorted(set(allowed_files))
+    # Validate the complete declaration before reading any workspace file.
+    for rel in (*file_list, entry_file):
+        WorkspaceTools._relative(rel)
     if entry_file not in file_list or not entry_file.endswith(".py"):
         raise ValueError(f"entry_file must be a declared .py file, got {entry_file!r}")
 
     py_modules: dict[str, tuple[str, bool, str]] = {}
     vfs_texts: dict[str, str] = {}
+    workspace_reader = WorkspaceTools(workspace, allowed_files=file_list)
 
     for rel in file_list:
         rel_norm = rel.replace("\\", "/")
-        raw_text = (workspace / rel_norm).read_text(encoding="utf-8")
+        raw_text = workspace_reader._read_bytes(rel_norm).decode("utf-8")
         if rel_norm.endswith(".py") and not rel_norm.startswith("tests/"):
             path = Path(rel_norm)
             parts = list(path.with_suffix("").parts)
@@ -430,7 +434,12 @@ def make_wasi_test_runner(
     history: list[dict[str, Any]] | None = None,
     test_file_path: str | None = None,
 ):
-    """Create a trusted `WorkspaceTools` test runner executing inside CPython WASI."""
+    """Create a trusted `WorkspaceTools` test runner executing inside CPython WASI.
+
+    Guest isolation limits host capabilities. Candidate code can still inspect
+    the shared guest interpreter's judging frames and completion nonce. The
+    judge's provenance records that residual evaluation-integrity risk.
+    """
     test_list = list(tests)
     import_list = list(imports)
     files_tuple = tuple(sorted(set(allowed_files)))
@@ -1220,7 +1229,7 @@ class OrreryZeroDecontaminator(_R13Decontaminator):
         *,
         strict_stems: bool = True,
     ) -> dict[str, Any]:
-        """Audit JSONL/JSON paths or `(label, rows)` iterables and hard-assert `blocked_hits == 0`."""
+        """Audit JSONL/JSON paths or `(label, rows)` iterables and reject blocked hits."""
         per_target: dict[str, dict[str, Any]] = {}
         total_hits = 0
 
@@ -1293,7 +1302,8 @@ class OrreryZeroDecontaminator(_R13Decontaminator):
             "blocked_hits": total_hits,
             "files": per_target,
         }
-        assert total_hits == 0, f"Decontamination leak detected: blocked_hits={total_hits} ({proof['files']})"
+        if total_hits:
+            raise ValueError(f"Decontamination leak detected: blocked_hits={total_hits} ({proof['files']})")
         return proof
 
 
@@ -1589,6 +1599,13 @@ def execute_workspace_episode(
 
     if spec.mode not in EPISODE_MODES:
         raise ValueError(f"Unknown episode mode: {spec.mode!r}")
+    # Validate every bundle path before creating a directory or writing a file.
+    paths = [*spec.before_files, *spec.reference_files, spec.entry_file, spec.target_path,
+             *spec.read_paths, *(edit.get("path", spec.target_path) for edit in spec.edits),
+             *(edit.get("path", spec.target_path) for edit in spec.wrong_candidate_edits)]
+    paths.extend(path for path in (spec.doc_path, spec.second_target_path, spec.test_file_path) if path is not None)
+    for path in paths:
+        WorkspaceTools._relative(path)
     if not _check_spec_clean(spec):
         return _reject("chat_marker_in_spec")
     if spec.mode == "unprompted_discovery":
@@ -1699,7 +1716,8 @@ def execute_workspace_episode(
         def finalize_bundle(final_call: dict[str, Any], extra_rl: dict[str, Any] | None = None) -> dict[str, Any]:
             # Pop final assistant message turn back out for `response` + `messages` boundary compatibility
             final_resp = wire(final_call)
-            assert messages[-1]["role"] == "assistant" and messages[-1]["content"] == final_resp
+            if not messages or messages[-1]["role"] != "assistant" or messages[-1]["content"] != final_resp:
+                raise ValueError("Final response does not match the last assistant message")
             messages_before_final = list(messages[:-1])
             spans = _compute_assistant_spans(messages_before_final, final_resp, assistant_turns)
             has_edit = any(t["tool"] == "edit" for t in assistant_turns)

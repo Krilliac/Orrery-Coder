@@ -908,6 +908,9 @@ def evaluate_model(
         )
     sink: list[dict[str, Any]] | None = [] if dump_samples_path is not None else None
 
+    # WASI bounds host access. Completion integrity retains a shared-interpreter
+    # risk: candidates can inspect the guest harness nonce/frames, as recorded
+    # in the pool provenance. Adversarial scoring needs a trusted judging boundary.
     pool = WasiJudgePool(wasi_runtime, workers=wasi_workers, fuel=30_000_000_000, seconds=5.0)
     try:
         entry["wasi_provenance"] = pool.provenance()
@@ -1062,6 +1065,9 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         "e2_published_references": E2_PUBLISHED_REFERENCES,
         "models": results,
     }
+    from orrery.artifact_paths import portable_value
+
+    receipt = portable_value(receipt, root=REPO_ROOT)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(receipt, indent=2))

@@ -4,8 +4,9 @@ NOT A SECURITY SANDBOX.  Generated code is untrusted, and these helpers only red
   * every sample runs in its own fresh temp directory (cwd = that directory, TEMP/TMP point at it),
   * the child environment is rebuilt from a small allowlist and any variable whose name contains
     TOKEN, KEY, SECRET or PASSWORD is dropped (so an inherited HF token never reaches a sample),
-  * a hard wall-clock timeout kills the whole process tree (Windows: Job Object with
-    KILL_ON_JOB_CLOSE, ``taskkill /T /F`` fallback; POSIX: process group),
+  * a wall-clock timeout kills the Windows Job Object (assignment before resume,
+    CPU/memory/process limits) or signals the original POSIX process group with
+    per-process resource limits; POSIX descendants can leave that group,
   * captured stdout/stderr are bounded to a tail so a runaway printer cannot exhaust memory.
 There is NO filesystem, network, user-account or memory isolation: a sample can still read files the
 user can read, open sockets and write outside its temp dir.  Run the eval only on a machine/account
@@ -23,7 +24,10 @@ Status values: pass, fail, compile_error, timeout, skipped_toolchain.
 """
 from __future__ import annotations
 
+import math
 import os
+import contextvars
+import secrets
 import re
 import shutil
 import subprocess
@@ -33,6 +37,14 @@ import threading
 import time
 from pathlib import Path
 from typing import Callable, NamedTuple, Optional
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from orrery.execution_guard import (ExecutionRefused, require_execution_permission, selected_execution_backend,
+                                    backend_capabilities, bounded_backend_text)
+from orrery.process_containment import spawn_contained
+_COMPLETION_TOKEN = contextvars.ContextVar("orrery_completion_token", default=None)
 
 DEFAULT_RUN_TIMEOUT = 15.0
 DEFAULT_COMPILE_TIMEOUT = 60.0
@@ -84,12 +96,11 @@ _BASE_ENV_ALLOW = ("PATH", "SystemRoot", "SYSTEMROOT", "SystemDrive", "windir", 
                    "TEMP", "TMP", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS", "LANG", "LC_ALL")
 # Extra variables that specific toolchains need to start (profile dirs, Program Files for vswhere, ...).
 _WIN_TOOLCHAIN_ENV_ALLOW = (
-    "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)",
+    "ProgramFiles", "ProgramFiles(x86)",
     "ProgramW6432", "ProgramData", "CommonProgramFiles", "CommonProgramFiles(x86)", "CommonProgramW6432",
-    "ALLUSERSPROFILE", "PUBLIC", "RUSTUP_HOME", "CARGO_HOME", "DOTNET_ROOT", "PSModulePath", "USERNAME",
-    "COMPUTERNAME", "USERDOMAIN",
+    "ALLUSERSPROFILE", "PUBLIC", "RUSTUP_HOME", "CARGO_HOME", "DOTNET_ROOT", "PSModulePath",
 )
-_POSIX_TOOLCHAIN_ENV_ALLOW = ("HOME", "USER", "LOGNAME", "SHELL", "RUSTUP_HOME", "CARGO_HOME", "DOTNET_ROOT")
+_POSIX_TOOLCHAIN_ENV_ALLOW = ("SHELL", "RUSTUP_HOME", "CARGO_HOME", "DOTNET_ROOT")
 
 
 def scrub_env(source_env: Optional[dict] = None, *, tmp_dir: Optional[str] = None,
@@ -116,6 +127,8 @@ def scrub_env(source_env: Optional[dict] = None, *, tmp_dir: Optional[str] = Non
         out["TEMP"] = tmp_dir
         out["TMP"] = tmp_dir
         out["TMPDIR"] = tmp_dir
+        for name in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"):
+            out[name] = tmp_dir
     if path_prepend:
         path_key = next((k for k in out if k.lower() == "path"), "PATH")
         out[path_key] = os.pathsep.join(list(path_prepend) + ([out[path_key]] if out.get(path_key) else []))
@@ -125,83 +138,6 @@ def scrub_env(source_env: Optional[dict] = None, *, tmp_dir: Optional[str] = Non
 # --------------------------------------------------------------------------------------------------
 # Process-tree-safe subprocess runner
 # --------------------------------------------------------------------------------------------------
-class _JobObject:
-    """Windows Job Object with KILL_ON_JOB_CLOSE; terminating it kills every descendant."""
-
-    def __init__(self) -> None:
-        import ctypes
-        from ctypes import wintypes
-
-        self._ct = ctypes
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        self._k32 = k32
-
-        class IO_COUNTERS(ctypes.Structure):
-            _fields_ = [(n, ctypes.c_ulonglong) for n in (
-                "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
-                "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
-
-        class BASIC(ctypes.Structure):
-            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
-                        ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
-                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
-                        ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
-                        ("SchedulingClass", wintypes.DWORD)]
-
-        class EXTENDED(ctypes.Structure):
-            _fields_ = [("BasicLimitInformation", BASIC), ("IoInfo", IO_COUNTERS),
-                        ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
-                        ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
-
-        k32.CreateJobObjectW.restype = wintypes.HANDLE
-        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
-        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
-        k32.SetInformationJobObject.restype = wintypes.BOOL
-        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-        k32.AssignProcessToJobObject.restype = wintypes.BOOL
-        k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
-        k32.TerminateJobObject.restype = wintypes.BOOL
-        k32.CloseHandle.argtypes = [wintypes.HANDLE]
-        k32.OpenProcess.restype = wintypes.HANDLE
-        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-
-        self.handle = k32.CreateJobObjectW(None, None)
-        if not self.handle:
-            raise OSError("CreateJobObjectW failed")
-        info = EXTENDED()
-        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        if not k32.SetInformationJobObject(self.handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
-            k32.CloseHandle(self.handle)
-            raise OSError("SetInformationJobObject failed")
-
-    def assign(self, pid: int) -> bool:
-        # PROCESS_SET_QUOTA | PROCESS_TERMINATE
-        h = self._k32.OpenProcess(0x0100 | 0x0001, False, pid)
-        if not h:
-            return False
-        try:
-            return bool(self._k32.AssignProcessToJobObject(self.handle, h))
-        finally:
-            self._k32.CloseHandle(h)
-
-    def terminate(self) -> None:
-        if self.handle:
-            self._k32.TerminateJobObject(self.handle, 1)
-
-    def close(self) -> None:
-        if self.handle:
-            self._k32.CloseHandle(self.handle)  # KILL_ON_JOB_CLOSE kills anything left
-            self.handle = None
-
-
-def _taskkill_tree(pid: int) -> None:
-    try:
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=20, check=False)
-    except Exception:
-        pass
-
-
 class _TailReader(threading.Thread):
     """Drain a pipe, keeping only the last ``limit`` bytes."""
 
@@ -224,6 +160,8 @@ class _TailReader(threading.Thread):
                     del self._buf[: len(self._buf) - self._limit]
         except Exception:
             pass
+        finally:
+            self._stream.close()
 
     def text(self) -> str:
         data = bytes(self._buf[-self._limit:])
@@ -243,61 +181,37 @@ class ProcOutcome(NamedTuple):
 
 
 def run_process(argv: list, *, cwd: str, env: dict, timeout: float, tail: int = DEFAULT_OUTPUT_TAIL) -> ProcOutcome:
-    """Run ``argv`` with a wall timeout, killing the whole process tree on timeout."""
-    kwargs: dict = {}
-    if IS_WINDOWS:
-        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
-    else:
-        kwargs["start_new_session"] = True
+    """Run with a wall timeout, then close the Windows job or original POSIX group.
+
+    POSIX descendants that leave the group escape its cleanup.
+    """
     t0 = time.monotonic()
-    job = None
     try:
-        proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, **kwargs)
+        proc, group = spawn_contained(argv, dict(cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                              stdout=subprocess.PIPE, stderr=subprocess.PIPE), timeout=timeout)
     except (OSError, ValueError) as exc:
-        return ProcOutcome(None, "", "", False, time.monotonic() - t0, f"{type(exc).__name__}: {exc}")
-    job_ok = False
-    if IS_WINDOWS:
-        try:
-            job = _JobObject()
-            job_ok = job.assign(proc.pid)
-        except Exception:
-            job = None
-    out_r, err_r = _TailReader(proc.stdout, tail), _TailReader(proc.stderr, tail)
-    out_r.start()
-    err_r.start()
+        return ProcOutcome(None, "", "", False, time.monotonic() - t0, type(exc).__name__ + ": process launch refused")
+    readers = []
     timed_out = False
     try:
+        out_r, err_r = _TailReader(proc.stdout, tail), _TailReader(proc.stderr, tail)
+        for reader in (out_r, err_r):
+            reader.start()
+            readers.append(reader)
         proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
     finally:
-        # Always tear down descendants (also after a normal exit: a sample may leave background children).
-        if IS_WINDOWS:
-            if job is not None and job_ok:
-                job.terminate()
-            if timed_out or not job_ok:
-                _taskkill_tree(proc.pid)
-        else:
-            import signal
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                pass
-        if timed_out:
-            try:
-                proc.kill()
-            except OSError:
-                pass
+        group.close()  # kill job members / original group after normal exit too
         try:
             proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
+        except Exception:
             pass
-        if job is not None:
-            job.close()
-        out_r.join(timeout=5)
-        err_r.join(timeout=5)
-        for s in (proc.stdout, proc.stderr):
+        for reader in readers:
+            reader.join(timeout=5)
+        for index, s in enumerate((proc.stdout, proc.stderr)):
+            if index < len(readers) and readers[index].is_alive():
+                continue  # the reader closes its pipe when its read completes
             try:
                 s.close()
             except Exception:
@@ -370,6 +284,18 @@ def detect_toolchains(refresh: bool = False) -> dict:
         simple("cpp", ("g++",), ["--version"])
         simple("c", ("gcc",), ["--version"])
         simple("rs", ("rustc",), ["--version"])
+        # rustup's proxy consults the user's profile. Resolve the actual compiler
+        # during trusted discovery so generated programs can receive a fresh HOME.
+        rustup = shutil.which("rustup")
+        if rustup and tc["rs"].available:
+            try:
+                resolved = subprocess.run([rustup, "which", "rustc"], capture_output=True, text=True,
+                                          timeout=15, stdin=subprocess.DEVNULL, check=False)
+                compiler = resolved.stdout.strip()
+                if resolved.returncode == 0 and Path(compiler).is_file():
+                    tc["rs"] = Toolchain(True, tc["rs"].version, compiler, {})
+            except (OSError, subprocess.SubprocessError):
+                pass
         simple("js", ("node",), ["--version"])
         simple("py", (), [])  # replaced below
         tc["py"] = Toolchain(True, "Python " + sys.version.split()[0], sys.executable, {})
@@ -449,7 +375,7 @@ _TEMPLATE_OWN_NAMES = frozenset({"app.csproj", "Program.cs", "obj", "bin", "Dire
 
 def cs_template_dir(tfm: str) -> Path:
     """Per-user (not shared-temp) location of the C# template."""
-    base = os.environ.get("LOCALAPPDATA") or str(Path.home() / ".cache")
+    base = os.environ.get("ORRERY_MULTILANG_CACHE_DIR") or os.environ.get("LOCALAPPDATA") or str(Path.home() / ".cache")
     return Path(base) / "orrery" / "multilang" / f"cs_template_{tfm}"
 
 
@@ -492,7 +418,7 @@ def ensure_cs_template() -> tuple:
         except OSError as exc:
             _CS_TEMPLATE_ERR = f"cannot prepare template dir {d}: {exc}"
             return None, _CS_TEMPLATE_ERR
-        out = run_process([tc.exe, "restore", "app.csproj", "-nologo"], cwd=str(d), env=_dotnet_env(None),
+        out = run_process([tc.exe, "restore", "app.csproj", "-nologo"], cwd=str(d), env=_dotnet_env(str(d)),
                           timeout=300)
         if out.returncode != 0 or not (d / "obj" / "project.assets.json").is_file():
             _CS_TEMPLATE_ERR = f"dotnet restore failed: {out.stderr[-300:] or out.stdout[-300:] or out.launch_error}"
@@ -519,12 +445,15 @@ def _finish(compile_out: Optional[ProcOutcome], run_out: Optional[ProcOutcome], 
             return ExecResult(False, STATUS_TIMEOUT, compile_out.stdout, "[compile timeout] " + compile_out.stderr, secs)
         if compile_out.returncode != 0:
             return ExecResult(False, STATUS_COMPILE_ERROR, compile_out.stdout, compile_out.stderr, secs)
-    assert run_out is not None
+    if run_out is None:
+        raise ValueError("missing execution outcome")
     if run_out.launch_error:
         return ExecResult(False, STATUS_FAIL, "", run_out.launch_error, secs)
     if run_out.timed_out:
         return ExecResult(False, STATUS_TIMEOUT, run_out.stdout, run_out.stderr, secs)
-    ok = run_out.returncode == 0
+    token = _COMPLETION_TOKEN.get()
+    lines = run_out.stdout.splitlines()
+    ok = run_out.returncode == 0 and token is not None and bool(lines) and lines[-1] == token
     return ExecResult(ok, STATUS_PASS if ok else STATUS_FAIL, run_out.stdout, run_out.stderr, secs)
 
 
@@ -620,7 +549,8 @@ def _exec_ps1(src, work, tc, rt, ct, tail):
 
 def _exec_php(src, work, tc, rt, ct, tail):
     f = Path(work, "main.php"); _write(f, src)
-    return _run_only([tc["php"].exe, str(f)], work, scrub_env(tmp_dir=work), rt, tail)
+    return _run_only([tc["php"].exe, "-d", "zend.assertions=1", "-d", "assert.exception=1", str(f)],
+                     work, scrub_env(tmp_dir=work), rt, tail)
 
 
 def _exec_rb(src, work, tc, rt, ct, tail):
@@ -638,8 +568,10 @@ def _exec_java(src, work, tc, rt, ct, tail):
 def _exec_go(src, work, tc, rt, ct, tail):
     _write(Path(work, "go.mod"), "module sample\n\ngo 1.20\n")
     _write(Path(work, "main_test.go"), src)
-    env = scrub_env(tmp_dir=work, extra_set={"GOFLAGS": "-mod=mod", "GOCACHE": os.path.join(work, ".gocache")})
-    return _run_only([tc["go"].exe, "test", "./..."], work, env, rt + ct, tail)
+    env = scrub_env(tmp_dir=work, extra_set={"GOFLAGS": "-mod=readonly", "GOPROXY": "off", "GOSUMDB": "off", "GOTOOLCHAIN": "local", "GOCACHE": os.path.join(work, ".gocache"), "GOPATH": os.path.join(work, ".gopath")})
+    out = _exe(work, "tests")
+    return _compile_then_run([tc["go"].exe, "test", "-mod=readonly", "-c", "-o", out, "."], [out],
+                             work, env, rt, ct, tail)
 
 
 def _exec_cs(src, work, tc, rt, ct, tail):
@@ -666,20 +598,125 @@ _EXECUTORS: dict = {
 
 
 def toolchain_status(lang: str) -> Toolchain:
-    return detect_toolchains()[normalize_lang(lang)]
+    return execution_toolchains()[normalize_lang(lang)]
+
+
+def execution_toolchains() -> dict[str, Toolchain]:
+    """Discover toolchains in the selected execution environment."""
+    adapter = selected_execution_backend()
+    if adapter is None:
+        return detect_toolchains()
+    languages = backend_capabilities(adapter)["languages"]
+    return {lang: Toolchain(lang in languages, languages.get(lang, "backend toolchain unavailable"), None, {})
+            for lang in LANGS}
+
+
+def append_completion_token(lang: str, source: str, token: str) -> str:
+    """Print a fresh marker only after the trusted appended assertions complete.
+
+    Native code in this same process can read the source/token and forge output.
+    This detects early termination, while adversarial authenticity requires isolation.
+    """
+    if lang == "php" and source.rstrip().endswith("?>"):
+        source = source.rstrip()[:-2]
+    statements = {
+        "py": f"print({token!r})", "js": f"console.log('{token}');",
+        "ts": f"console.log('{token}');", "lua": f"print('{token}')",
+        "sh": f"printf '%s\\n' '{token}'", "ps1": f"[Console]::WriteLine('{token}')",
+        "rb": f"puts '{token}'", "php": f'echo "{token}\\n";',
+    }
+    if lang in statements:
+        # set -e preserves the last shell assertion's failure instead of masking it.
+        prefix = "set -e\n" if lang == "sh" else ""
+        return prefix + source + "\n" + statements[lang] + "\n"
+    if lang == "go":
+        # testing.M.Run prints its own summary before returning. This final marker
+        # is emitted by TestMain after the entire test set has returned successfully.
+        imports = '\nimport orreryfmt "fmt"\nimport orreryos "os"\nimport orrerytesting "testing"\n'
+        source, count = re.subn(r"(?m)^(package\s+\w+[^\n]*\n)", lambda m: m[1] + imports, source, count=1)
+        if count != 1 or re.search(r"\bfunc\s+TestMain\s*\(", source):
+            raise ValueError("Go harness requires a package and no existing TestMain")
+        return source + f'\nfunc TestMain(m *orrerytesting.M) {{ code := m.Run(); if code == 0 {{ orreryfmt.Println("{token}") }}; orreryos.Exit(code) }}\n'
+    statement = {"cpp": f'std::puts("{token}");', "c": f'puts("{token}");',
+                 "rs": f'println!("{token}");', "java": f'System.out.println("{token}");',
+                 "cs": f'System.Console.WriteLine("{token}");'}[lang]
+    if lang == "cpp":
+        source = "#include <cstdio>\n" + source
+    elif lang == "c":
+        source = "#include <stdio.h>\n" + source
+    # MultiPL-E main is the final function (Java/C# additionally close its class).
+    closing = r"(\}\s*\}\s*)$" if lang in {"java", "cs"} else r"(\}\s*)$"
+    match = re.search(closing, source)
+    if match is None:
+        # Preserve syntax errors so the compiler reports them as compile_error.
+        return source
+    before, after = source[:match.start()], source[match.start():]
+    # A normal main return is replaced at the end, after all preceding assertions.
+    before = re.sub(r"\breturn\s+0\s*;\s*$", "", before)
+    return before + "\n" + statement + "\n" + after
 
 
 def run_program(lang: str, source: str, *, timeout: float = DEFAULT_RUN_TIMEOUT,
-                compile_timeout: float = DEFAULT_COMPILE_TIMEOUT, output_tail: int = DEFAULT_OUTPUT_TAIL) -> ExecResult:
+                compile_timeout: float = DEFAULT_COMPILE_TIMEOUT, output_tail: int = DEFAULT_OUTPUT_TAIL,
+                allow_unsandboxed_exec: bool = False) -> ExecResult:
     """Compile (if needed) and run ``source``; returns ``ExecResult(passed, status, stdout_tail, stderr_tail, seconds)``."""
+    execution_backend = require_execution_permission(allow_unsandboxed_exec)
+    if timeout <= 0 or compile_timeout <= 0 or not math.isfinite(timeout + compile_timeout):
+        raise ValueError("run and compile timeouts must have a finite, positive wall budget")
     lang = normalize_lang(lang)
-    tc = detect_toolchains()
-    if not tc[lang].available:
-        return ExecResult(False, STATUS_SKIPPED, "", tc[lang].version, 0.0)
+    tc = None
+    if execution_backend is None:
+        tc = detect_toolchains()
+        if not tc[lang].available:
+            return ExecResult(False, STATUS_SKIPPED, "", tc[lang].version, 0.0)
+    token = "ORRERY_COMPLETE_" + secrets.token_hex(24)
+    # Retain a preceding byte even with CRLF so truncation cannot synthesize a line boundary.
+    output_tail = max(output_tail, len(token) + 3)
+    source = append_completion_token(lang, source, token)
     work = tempfile.mkdtemp(prefix=f"orrery_ml_{lang}_")
+    context_token = _COMPLETION_TOKEN.set(token)
     try:
+        if execution_backend is not None:
+            started = time.monotonic()
+            output_limit = output_tail
+            wall_limit = float(timeout + compile_timeout)
+            limits = {"max_stdout_bytes": output_limit, "max_stderr_bytes": output_limit,
+                      "wall_time_s": wall_limit}
+            try:
+                outcomes = execution_backend(kind="multilang", lang=lang, source=source, workdir=work,
+                                             env=scrub_env(tmp_dir=work), timeout=timeout,
+                                             compile_timeout=compile_timeout, output_tail=output_tail, limits=limits)
+            except Exception:
+                raise ExecutionRefused("isolation backend execution failed") from None
+            if time.monotonic() - started > wall_limit:
+                raise ExecutionRefused("isolation backend exceeded the wall time limit")
+            if not isinstance(outcomes, tuple) or len(outcomes) != 2:
+                raise ExecutionRefused("isolation backend returned invalid process outcomes")
+            normalized_outcomes = []
+            for outcome in outcomes:
+                if outcome is not None and (not isinstance(outcome, ProcOutcome)
+                                            or not isinstance(outcome.stdout, (str, bytes))
+                                            or not isinstance(outcome.stderr, (str, bytes))
+                                            or (outcome.returncode is not None and type(outcome.returncode) is not int)
+                                            or not isinstance(outcome.timed_out, bool)
+                                            or (outcome.launch_error is not None and not isinstance(outcome.launch_error, (str, bytes)))):
+                    raise ExecutionRefused("isolation backend returned invalid process outcomes")
+                if outcome is not None:
+                    outcome = outcome._replace(
+                        stdout=bounded_backend_text(outcome.stdout, output_limit),
+                        stderr=bounded_backend_text(outcome.stderr, output_limit),
+                        launch_error=None if outcome.launch_error is None else bounded_backend_text(outcome.launch_error, output_limit))
+                normalized_outcomes.append(outcome)
+            outcomes = tuple(normalized_outcomes)
+            if outcomes == (None, None):
+                raise ExecutionRefused("isolation backend returned no process outcome")
+            if outcomes[1] is None and not (outcomes[0].launch_error or outcomes[0].timed_out
+                                             or outcomes[0].returncode != 0):
+                raise ExecutionRefused("isolation backend returned no execution outcome")
+            return _finish(outcomes[0], outcomes[1], started)
         return _EXECUTORS[lang](source, work, tc, timeout, compile_timeout, output_tail)
     finally:
+        _COMPLETION_TOKEN.reset(context_token)
         shutil.rmtree(work, ignore_errors=True)
         if os.path.isdir(work):  # a straggler may still hold a handle; retry once
             time.sleep(0.5)

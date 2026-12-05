@@ -260,6 +260,43 @@ def is_network_or_device_path(value: Any) -> bool:
     return os.name == "nt" and value.startswith("/")
 
 
+def relative_tokenizer_dir(tokenizer_dir: str | Path, manifest_dir: str | Path) -> str:
+    """Store a usable manifest-relative path without exposing a workstation account path."""
+    target = Path(os.path.abspath(tokenizer_dir))
+    base = Path(os.path.abspath(manifest_dir))
+    staging_help = "Stage the tokenizer beside the shards on the same volume and pass --tokenizer-dir."
+    try:
+        relative = Path(os.path.relpath(target, base))
+    except ValueError:
+        raise ValueError(f"Could not make tokenizer_dir relative to the manifest. {staging_help}") from None
+    shared = Path(os.path.commonpath((target, base)))
+    shared_parts = len(shared.parts)
+    exposes_root_home = target.anchor == "/" and target.parts[1:2] == ("root",) and shared_parts == 1
+    exposes_account = any(
+        part.lower() in ("users", "home") and shared_parts <= i + 1 for i, part in enumerate(target.parts[:-1])
+    )
+    if exposes_root_home or exposes_account:
+        raise ValueError(f"The relative tokenizer_dir would expose an account path. {staging_help}")
+    return relative.as_posix()
+
+
+def resolve_manifest_tokenizer_dir(value: Any, manifest_path: Path) -> Path | None:
+    """Resolve a runtime manifest's tokenizer path without probing it."""
+    if not isinstance(value, str) or not value:
+        return None
+    if is_network_or_device_path(value):
+        raise ValueError(
+            f"The manifest {manifest_path} names tokenizer_dir {value!r}, a network or device "
+            f"path; refusing to touch it. Pass --tokenizer-dir explicitly."
+        )
+    if value.startswith("<WORK>"):
+        raise ValueError(
+            f"The manifest {manifest_path} contains a publication label for tokenizer_dir. "
+            "Pass --tokenizer-dir explicitly."
+        )
+    return manifest_path.parent / value
+
+
 def require_plain_shard_name(fname: Any, manifest_path: Path) -> None:
     """Lexical refusal of a manifest-supplied shard name, with NO filesystem access.
 
@@ -1251,8 +1288,10 @@ def prepare_shards(
         raise ValueError("resume=True requires multi-shard output (shard_tokens).")
 
     out_path = Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
     tok_path = Path(tokenizer_dir)
+    manifest_tok_dir = relative_tokenizer_dir(tok_path, out_path)
+    out_path.mkdir(parents=True, exist_ok=True)
+
     tok_sha256 = compute_tokenizer_sha256(tok_path)
 
     tokenizer = PreTrainedTokenizerFast.from_pretrained(str(tok_path))
@@ -1525,7 +1564,7 @@ def prepare_shards(
             "dataset_revision": dataset_revision,
             "data_files": data_file_records,
             "tokenizer_sample": tokenizer_sample,
-            "tokenizer_dir": str(tok_path.resolve()),
+            "tokenizer_dir": manifest_tok_dir,
             "tokenizer_json_sha256": tok_sha256,
             "vocab_size": vocab_size,
             "bos_token_id": bos_id,

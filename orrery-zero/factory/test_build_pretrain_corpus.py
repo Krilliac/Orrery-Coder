@@ -21,6 +21,12 @@ TOKENIZER_DIR = next(
 )
 
 
+@pytest.fixture(autouse=True)
+def _synthetic_licenses(monkeypatch):
+    for repo in ("alpha", "beta", "gamma", "p", "q"):
+        monkeypatch.setitem(B._LICENSE_BY_REPO, repo, "permissive-retained")
+
+
 def _doc(doc_id: str, source: str, text: str) -> dict:
     return {"id": doc_id, "source": source, "repo": B.canon_repo_name(source), "text": text}
 

@@ -12,7 +12,7 @@
 | `HuggingFaceTB/SmolLM2-360M` | 361,821,120 | `0.4434` (738 docs) [MEASURED] | 0/164 (0.0%, 95% CI [0.0%, 2.3%]) [MEASURED] | 0.0003 / 0.0030 [MEASURED] | 48/257 (18.7%, 95% CI [14.4%, 23.9%]) [MEASURED] | 0.0949 / 0.3596 [MEASURED] |
 | `Qwen/Qwen2.5-Coder-0.5B` | 494,032,768 | `0.3700` (738 docs) [MEASURED] | 45/164 (27.4%, 95% CI [21.2%, 34.7%]) [MEASURED] | 0.2195 / 0.5356 [MEASURED] | 118/257 (45.9%, 95% CI [39.9%, 52.0%]) [MEASURED] | 0.3385 / 0.6712 [MEASURED] |
 | `Qwen/Qwen2.5-Coder-1.5B` | 1,543,714,304 | `0.2974` (738 docs) [MEASURED] | 68/164 (41.5%, 95% CI [34.2%, 49.1%]) [MEASURED] | 0.3698 / 0.7515 [MEASURED] | 139/257 (54.1%, 95% CI [48.0%, 60.1%]) [MEASURED] | 0.4663 / 0.7852 [MEASURED] |
-| `D:\CodexScratch\orrery-coder-20261201\runs\foundation-03\github-consumer\checkout\checkpoints\dense-214m` | 213,953,536 | `0.9221` (738 docs) [MEASURED] | 3/164 (1.8%, 95% CI [0.6%, 5.2%]) [MEASURED] | 0.0174 / 0.0649 [MEASURED] | 14/257 (5.4%, 95% CI [3.3%, 8.9%]) [MEASURED] | 0.0461 / 0.1904 [MEASURED] |
+| `<WORK>/checkpoints/dense-214m` | 213,953,536 | `0.9221` (738 docs) [MEASURED] | 3/164 (1.8%, 95% CI [0.6%, 5.2%]) [MEASURED] | 0.0174 / 0.0649 [MEASURED] | 14/257 (5.4%, 95% CI [3.3%, 8.9%]) [MEASURED] | 0.0461 / 0.1904 [MEASURED] |
 
 **E2 Published Token-Scale Calibration (`[PUBLISHED]`):**
 - `DeepSeek-Coder 1.3B` (`1.3B` params): `~2T` tokens (`[PUBLISHED]`).

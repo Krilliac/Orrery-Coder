@@ -17,6 +17,10 @@ sys.path.insert(0, str(HERE))
 import executors as ex  # noqa: E402
 import run_multilang_eval as rme  # noqa: E402
 
+def run_fixture_program(*args, **kwargs):
+    return ex.run_program(*args, allow_unsandboxed_exec=True, **kwargs)
+
+
 TC = ex.detect_toolchains()
 
 
@@ -46,9 +50,9 @@ def test_good_and_bad_program(lang):
     if not TC[lang].available:
         pytest.skip(f"{lang}: {TC[lang].version}")
     good, bad = GOOD_BAD[lang]
-    r = ex.run_program(lang, good)
+    r = run_fixture_program(lang, good)
     assert (r.passed, r.status) == (True, "pass"), r
-    r = ex.run_program(lang, bad)
+    r = run_fixture_program(lang, bad)
     assert (r.passed, r.status) == (False, "fail"), r
 
 
@@ -61,13 +65,13 @@ def test_good_and_bad_program(lang):
 def test_compile_error(lang, src):
     if not TC[lang].available:
         pytest.skip(f"{lang}: {TC[lang].version}")
-    r = ex.run_program(lang, src)
+    r = run_fixture_program(lang, src)
     assert r.status == "compile_error" and not r.passed, r
 
 
 def test_timeout_kills_infinite_loop_quickly():
     t0 = time.monotonic()
-    r = ex.run_program("py", "while True:\n    pass\n", timeout=2)
+    r = run_fixture_program("py", "while True:\n    pass\n", timeout=2)
     assert r.status == "timeout" and not r.passed
     assert time.monotonic() - t0 < 12
 
@@ -75,7 +79,7 @@ def test_timeout_kills_infinite_loop_quickly():
 def test_timeout_kills_sleeper_and_output_is_truncated():
     src = "import sys,time\nsys.stdout.write('x' * 500000)\nsys.stdout.flush()\ntime.sleep(60)\n"
     t0 = time.monotonic()
-    r = ex.run_program("py", src, timeout=3, output_tail=1000)
+    r = run_fixture_program("py", src, timeout=3, output_tail=1000)
     assert r.status == "timeout"
     assert time.monotonic() - t0 < 15
     assert len(r.stdout_tail) < 1200 and "truncated" in r.stdout_tail
@@ -100,7 +104,7 @@ def test_timeout_kills_whole_process_tree(tmp_path):
         f"open({str(pidfile)!r}, 'w').write(str(c.pid))\n"
         "time.sleep(120)\n"
     )
-    r = ex.run_program("py", src, timeout=4)
+    r = run_fixture_program("py", src, timeout=4)
     assert r.status == "timeout"
     assert pidfile.is_file(), "child never started"
     pid = int(pidfile.read_text())
@@ -119,18 +123,18 @@ def test_env_scrubbing_removes_secrets(monkeypatch):
     assert any(k.lower() == "path" for k in env)
     src = ("import os, sys\n"
            "bad = [k for k in os.environ if any(w in k.upper() for w in ('TOKEN','KEY','SECRET','PASSWORD')) or k == 'PLAIN_VAR']\n"
-           "sys.exit(1 if bad else 0)\n")
-    r = ex.run_program("py", src)
+           "if bad: sys.exit(1)\n")
+    r = run_fixture_program("py", src)
     assert r.status == "pass", r
 
 
 def test_cwd_is_fresh_temp_dir_per_sample():
     src = "import os,sys\nopen('marker.txt','w').write('x')\nprint(os.getcwd())\n"
-    a = ex.run_program("py", src)
-    b = ex.run_program("py", src)
+    a = run_fixture_program("py", src)
+    b = run_fixture_program("py", src)
     assert a.passed and b.passed
     assert a.stdout_tail.strip() != b.stdout_tail.strip()
-    assert not os.path.exists(a.stdout_tail.strip())  # removed after the run
+    assert not os.path.exists(a.stdout_tail.splitlines()[0])  # removed after the run
 
 
 def _fake_missing(monkeypatch, lang):
@@ -141,13 +145,13 @@ def _fake_missing(monkeypatch, lang):
 
 def test_missing_toolchain_is_skipped_not_scored(monkeypatch, tmp_path):
     _fake_missing(monkeypatch, "lua")
-    r = ex.run_program("lua", "print(1)")
+    r = run_fixture_program("lua", "print(1)")
     assert r.status == "skipped_toolchain" and not r.passed
     data = tmp_path / "data"
     data.mkdir()
     (data / "lua.jsonl").write_text(json.dumps({"name": "p1", "prompt": "", "tests": "", "stop_tokens": [], "language": "lua"}) + "\n")
     entry = rme.evaluate_language("lua", data_dir=data, limit=None, n=1, tool_timeout=5, compile_timeout=5, workers=1,
-                                  completions_for=lambda p, i: ["x"], only_names=None, ks=(1,), dump=None)
+                                  completions_for=lambda p, i: ["x"], only_names=None, ks=(1,), dump=None, allow_unsandboxed_exec=True)
     assert entry["status"] == "SKIPPED"
     assert "toolchain missing" in entry["reason"]
     assert "pass_at_1" not in entry and entry["counts"]["skipped"] == 1 and entry["counts"]["pass"] == 0
@@ -155,7 +159,7 @@ def test_missing_toolchain_is_skipped_not_scored(monkeypatch, tmp_path):
 
 def test_missing_dataset_is_skipped(tmp_path):
     entry = rme.evaluate_language("go", data_dir=tmp_path, limit=None, n=1, tool_timeout=5, compile_timeout=5, workers=1,
-                                  completions_for=lambda p, i: [], only_names=None, ks=(1,), dump=None)
+                                  completions_for=lambda p, i: [], only_names=None, ks=(1,), dump=None, allow_unsandboxed_exec=True)
     assert entry["status"] == "SKIPPED" and "dataset" in entry["reason"]
 
 
@@ -182,7 +186,7 @@ def test_oracle_pipeline_pass_and_fail(tmp_path):
     (data / "py.jsonl").write_text("\n".join(json.dumps(x) for x in (prob, bad)) + "\n")
     comps = {"py_add": "    return a + b\ndef junk(): pass", "py_add_bad": "    return a - b"}
     entry = rme.evaluate_language("py", data_dir=data, limit=None, n=1, tool_timeout=10, compile_timeout=10, workers=2,
-                                  completions_for=lambda p, i: [comps[p["name"]]], only_names=None, ks=(1,), dump=None)
+                                  completions_for=lambda p, i: [comps[p["name"]]], only_names=None, ks=(1,), dump=None, allow_unsandboxed_exec=True)
     assert entry["status"] == "ok" and entry["pass_at_1"] == 0.5
     assert entry["counts"]["pass"] == 1 and entry["counts"]["fail"] == 1
 
@@ -190,8 +194,7 @@ def test_oracle_pipeline_pass_and_fail(tmp_path):
 # ---- C# template hardening ----------------------------------------------------------------------
 def test_cs_template_dir_is_per_user_not_shared_temp():
     d = ex.cs_template_dir("net10.0")
-    base = os.environ.get("LOCALAPPDATA") or str(Path.home() / ".cache")
-    assert str(d).startswith(base)
+    base = os.environ.get("ORRERY_MULTILANG_CACHE_DIR") or os.environ.get("LOCALAPPDATA") or str(Path.home() / ".cache")
     assert Path(base) / "orrery" / "multilang" in d.parents
     assert Path(ex.tempfile.gettempdir()) not in d.parents or Path(ex.tempfile.gettempdir()) == Path(base)
 
@@ -240,7 +243,7 @@ def test_suite_canonicals_pass_and_empty_fails(key, lang):
 
     def run(item):
         comp, r = item
-        return ex.run_program(lang, rme.assemble_program(r, comp))
+        return run_fixture_program(lang, rme.assemble_program(r, comp))
 
     with ThreadPoolExecutor(6) as pool:
         canon = list(pool.map(run, [(r["canonical"], r) for r in rows]))

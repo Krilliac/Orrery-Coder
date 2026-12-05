@@ -65,6 +65,8 @@ for _p in (str(REPO_ROOT),):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from orrery.artifact_paths import portable_value
+
 DEFAULT_DATA_DIR = WORK_ROOT / "orrery-zero" / "pretrain_shards"
 DEFAULT_TOKENIZER_DIR = WORK_ROOT / "orrery-zero" / "tokenizer" / "tok32k_code_v2"
 DEFAULT_OUT_DIR = WORK_ROOT / "orrery-zero" / "ladder_runs"
@@ -345,6 +347,7 @@ def spec_hash(spec: dict[str, Any], fingerprint: dict[str, str], device_type: st
     MEASURED instead of turning STALE).
     """
     hashed = {k: v for k, v in _hash_view(spec).items() if not (k == "optim_opts" and not v)}
+    hashed = portable_value(hashed, WORK_ROOT)
     blob = json.dumps(
         {"schema": RECEIPT_SCHEMA, "spec": hashed, "data": fingerprint, "device_type": device_type},
         sort_keys=True,
@@ -591,7 +594,11 @@ def discover_heldout(data_dir: Path, heldout_dir: Path | None = None) -> tuple[d
         summary = sibling / "heldout_overlap_summary.json"
         if summary.is_file():
             try:
-                src = json.loads(summary.read_text(encoding="utf-8")).get("heldout_jsonl", "")
+                provenance = json.loads(summary.read_text(encoding="utf-8"))
+                src = provenance.get("heldout_jsonl", "")
+                original = data_dir / "heldout_repo_split.jsonl"
+                if "heldout_sha256" in provenance:
+                    src = str(original) if original.is_file() and _sha256_file(original) == provenance["heldout_sha256"] else ""
             except (OSError, ValueError):
                 src = ""
             if src and os.path.normcase(str(Path(src).resolve())) == os.path.normcase(
@@ -1441,6 +1448,7 @@ def execute_run(
         receipt["error"] = {"type": type(exc).__name__, "message": str(exc), "traceback": traceback.format_exc()[-6000:]}
         log(f"[{spec['rung']} s{spec['seed']}] FAILED: {type(exc).__name__}: {exc}")
     receipt["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    receipt = portable_value(receipt, WORK_ROOT)
     write_json_atomic(receipt_path(out_dir, spec["rung"], spec["seed"]), receipt)
     return receipt
 

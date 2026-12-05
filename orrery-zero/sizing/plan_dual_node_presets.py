@@ -253,11 +253,8 @@ def measure_optimizer_group_breakdown(cfg: OrreryConfig) -> dict[str, Any]:
         adam_core_gpu_params = adam_gpu_params
 
     core_vram_params = int(meta_summary["core_vram_params"])
-    assert muon_params + adam_core_gpu_params == core_vram_params, (
-        muon_params,
-        adam_core_gpu_params,
-        core_vram_params,
-    )
+    if muon_params + adam_core_gpu_params != core_vram_params:
+        raise ValueError(f"Optimizer groups account for {muon_params + adam_core_gpu_params} of {core_vram_params} core parameters")
 
     return {
         "parameter_summary": meta_summary,

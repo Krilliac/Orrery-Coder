@@ -2,44 +2,44 @@
   "schema": "orrery-zero-decontamination-proof-v2",
   "eval_sources_checked_count": 38,
   "eval_sources_checked": [
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\publish-orrery\\repository\\orrery-round11\\evaluation\\final\\coding.jsonl",
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\publish-orrery\\repository\\orrery-round11\\evaluation\\final\\questions.jsonl",
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\publish-orrery\\repository\\orrery-round11\\evaluation\\confirmation\\final\\coding.jsonl",
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\publish-orrery\\repository\\orrery-round11\\evaluation\\confirmation\\final\\questions.jsonl",
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\publish-orrery\\repository\\orrery-round11\\evaluation\\r08-cpu-baseline\\coding.json",
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\publish-orrery\\repository\\orrery-round11\\evaluation\\r08-cpu-baseline\\questions.json",
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\publish-orrery\\repository\\orrery-round12\\evaluation\\r12-fresh\\final\\coding.jsonl",
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\publish-orrery\\repository\\orrery-round12\\evaluation\\r12-fresh\\final\\multiturn.jsonl",
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\publish-orrery\\repository\\orrery-round12\\evaluation\\r12-fresh\\final\\synthesis.jsonl",
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\publish-orrery\\repository\\orrery-round12\\evaluation\\r12-fresh\\final\\questions.jsonl",
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\publish-orrery\\repository\\orrery\\coding_holdout.json",
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\foundation-03\\mbpp\\development\\suite.json",
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\foundation-03\\mbpp\\final\\suite.json",
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\foundation-03\\humaneval\\final\\suite.json",
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\foundation-03\\workspace\\suite.json",
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\foundation-03\\provider-unseen\\suite.json",
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\foundation-03\\visible-debug-03\\protocol.json",
-    "D:\\CodexScratch\\orrery-coder-20261201\\data\\raw\\mbpp.jsonl",
-    "D:\\CodexScratch\\orrery-coder-20261201\\data\\raw\\humaneval.jsonl",
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\base-dev.jsonl",
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\dev-prompts.jsonl",
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\final-prompts.jsonl",
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\sft-control-dev.jsonl",
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\code-dev-experience\\dev.jsonl",
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\code-dev-incumbent\\dev.jsonl",
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\code-dev-repair-best\\dev.jsonl",
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\code-dev-repair-last\\dev.jsonl",
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\code-dev-sparse\\dev.jsonl",
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\development-dpo\\dev.jsonl",
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\development-sft\\dev.jsonl",
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\continuation-02\\development\\prompts.jsonl",
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\continuation-02\\exclusion-audit.jsonl",
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\continuation-02\\final\\prompts.jsonl",
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\foundation-03\\prior-id-audit.jsonl",
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\foundation-03\\reference-exclusion-audit.jsonl",
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\mbpp\\prompts50.jsonl",
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\mbpp\\official-test.json",
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\publish-orrery\\repository\\orrery\\tool_bench.py::tasks()"
+    "<WORK>/publish-orrery/repository/orrery-round11/evaluation/final/coding.jsonl",
+    "<WORK>/publish-orrery/repository/orrery-round11/evaluation/final/questions.jsonl",
+    "<WORK>/publish-orrery/repository/orrery-round11/evaluation/confirmation/final/coding.jsonl",
+    "<WORK>/publish-orrery/repository/orrery-round11/evaluation/confirmation/final/questions.jsonl",
+    "<WORK>/publish-orrery/repository/orrery-round11/evaluation/r08-cpu-baseline/coding.json",
+    "<WORK>/publish-orrery/repository/orrery-round11/evaluation/r08-cpu-baseline/questions.json",
+    "<WORK>/publish-orrery/repository/orrery-round12/evaluation/r12-fresh/final/coding.jsonl",
+    "<WORK>/publish-orrery/repository/orrery-round12/evaluation/r12-fresh/final/multiturn.jsonl",
+    "<WORK>/publish-orrery/repository/orrery-round12/evaluation/r12-fresh/final/synthesis.jsonl",
+    "<WORK>/publish-orrery/repository/orrery-round12/evaluation/r12-fresh/final/questions.jsonl",
+    "<WORK>/publish-orrery/repository/orrery/coding_holdout.json",
+    "<WORK>/orrery-coder-20261201/eval/foundation-03/mbpp/development/suite.json",
+    "<WORK>/orrery-coder-20261201/eval/foundation-03/mbpp/final/suite.json",
+    "<WORK>/orrery-coder-20261201/eval/foundation-03/humaneval/final/suite.json",
+    "<WORK>/orrery-coder-20261201/eval/foundation-03/workspace/suite.json",
+    "<WORK>/orrery-coder-20261201/eval/foundation-03/provider-unseen/suite.json",
+    "<WORK>/orrery-coder-20261201/eval/foundation-03/visible-debug-03/protocol.json",
+    "<WORK>/orrery-coder-20261201/data/raw/mbpp.jsonl",
+    "<WORK>/orrery-coder-20261201/data/raw/humaneval.jsonl",
+    "<WORK>/orrery-coder-20261201/eval/base-dev.jsonl",
+    "<WORK>/orrery-coder-20261201/eval/dev-prompts.jsonl",
+    "<WORK>/orrery-coder-20261201/eval/final-prompts.jsonl",
+    "<WORK>/orrery-coder-20261201/eval/sft-control-dev.jsonl",
+    "<WORK>/orrery-coder-20261201/eval/code-dev-experience/dev.jsonl",
+    "<WORK>/orrery-coder-20261201/eval/code-dev-incumbent/dev.jsonl",
+    "<WORK>/orrery-coder-20261201/eval/code-dev-repair-best/dev.jsonl",
+    "<WORK>/orrery-coder-20261201/eval/code-dev-repair-last/dev.jsonl",
+    "<WORK>/orrery-coder-20261201/eval/code-dev-sparse/dev.jsonl",
+    "<WORK>/orrery-coder-20261201/eval/development-dpo/dev.jsonl",
+    "<WORK>/orrery-coder-20261201/eval/development-sft/dev.jsonl",
+    "<WORK>/orrery-coder-20261201/eval/continuation-02/development/prompts.jsonl",
+    "<WORK>/orrery-coder-20261201/eval/continuation-02/exclusion-audit.jsonl",
+    "<WORK>/orrery-coder-20261201/eval/continuation-02/final/prompts.jsonl",
+    "<WORK>/orrery-coder-20261201/eval/foundation-03/prior-id-audit.jsonl",
+    "<WORK>/orrery-coder-20261201/eval/foundation-03/reference-exclusion-audit.jsonl",
+    "<WORK>/orrery-coder-20261201/eval/mbpp/prompts50.jsonl",
+    "<WORK>/orrery-coder-20261201/eval/mbpp/official-test.json",
+    "<WORK>/publish-orrery/repository/orrery/tool_bench.py::tasks()"
   ],
   "eval_source_raw_counts": {
     "_r13_base": {
@@ -49,266 +49,266 @@
       "test_io_sigs": 3180,
       "blocked_15grams": 16558
     },
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\publish-orrery\\repository\\orrery-round11\\evaluation\\final\\coding.jsonl": {
+    "<WORK>/publish-orrery/repository/orrery-round11/evaluation/final/coding.jsonl": {
       "raw_records": 8,
       "code_blocks": 8,
       "prompts": 8,
       "test_io_sigs": 8,
       "blocked_15grams": 0
     },
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\publish-orrery\\repository\\orrery-round11\\evaluation\\final\\questions.jsonl": {
+    "<WORK>/publish-orrery/repository/orrery-round11/evaluation/final/questions.jsonl": {
       "raw_records": 20,
       "code_blocks": 0,
       "prompts": 20,
       "test_io_sigs": 0,
       "blocked_15grams": 0
     },
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\publish-orrery\\repository\\orrery-round11\\evaluation\\confirmation\\final\\coding.jsonl": {
+    "<WORK>/publish-orrery/repository/orrery-round11/evaluation/confirmation/final/coding.jsonl": {
       "raw_records": 4,
       "code_blocks": 4,
       "prompts": 4,
       "test_io_sigs": 6,
       "blocked_15grams": 0
     },
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\publish-orrery\\repository\\orrery-round11\\evaluation\\confirmation\\final\\questions.jsonl": {
+    "<WORK>/publish-orrery/repository/orrery-round11/evaluation/confirmation/final/questions.jsonl": {
       "raw_records": 8,
       "code_blocks": 0,
       "prompts": 8,
       "test_io_sigs": 0,
       "blocked_15grams": 0
     },
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\publish-orrery\\repository\\orrery-round11\\evaluation\\r08-cpu-baseline\\coding.json": {
+    "<WORK>/publish-orrery/repository/orrery-round11/evaluation/r08-cpu-baseline/coding.json": {
       "raw_records": 8,
       "code_blocks": 0,
       "prompts": 0,
       "test_io_sigs": 0,
       "blocked_15grams": 0
     },
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\publish-orrery\\repository\\orrery-round11\\evaluation\\r08-cpu-baseline\\questions.json": {
+    "<WORK>/publish-orrery/repository/orrery-round11/evaluation/r08-cpu-baseline/questions.json": {
       "raw_records": 20,
       "code_blocks": 0,
       "prompts": 0,
       "test_io_sigs": 0,
       "blocked_15grams": 0
     },
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\publish-orrery\\repository\\orrery-round12\\evaluation\\r12-fresh\\final\\coding.jsonl": {
+    "<WORK>/publish-orrery/repository/orrery-round12/evaluation/r12-fresh/final/coding.jsonl": {
       "raw_records": 12,
       "code_blocks": 12,
       "prompts": 12,
       "test_io_sigs": 16,
       "blocked_15grams": 0
     },
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\publish-orrery\\repository\\orrery-round12\\evaluation\\r12-fresh\\final\\multiturn.jsonl": {
+    "<WORK>/publish-orrery/repository/orrery-round12/evaluation/r12-fresh/final/multiturn.jsonl": {
       "raw_records": 8,
       "code_blocks": 8,
       "prompts": 8,
       "test_io_sigs": 12,
       "blocked_15grams": 0
     },
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\publish-orrery\\repository\\orrery-round12\\evaluation\\r12-fresh\\final\\synthesis.jsonl": {
+    "<WORK>/publish-orrery/repository/orrery-round12/evaluation/r12-fresh/final/synthesis.jsonl": {
       "raw_records": 16,
       "code_blocks": 0,
       "prompts": 16,
       "test_io_sigs": 15,
       "blocked_15grams": 0
     },
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\publish-orrery\\repository\\orrery-round12\\evaluation\\r12-fresh\\final\\questions.jsonl": {
+    "<WORK>/publish-orrery/repository/orrery-round12/evaluation/r12-fresh/final/questions.jsonl": {
       "raw_records": 20,
       "code_blocks": 0,
       "prompts": 20,
       "test_io_sigs": 0,
       "blocked_15grams": 0
     },
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\publish-orrery\\repository\\orrery\\coding_holdout.json": {
+    "<WORK>/publish-orrery/repository/orrery/coding_holdout.json": {
       "raw_records": 28,
       "code_blocks": 28,
       "prompts": 28,
       "test_io_sigs": 0,
       "blocked_15grams": 0
     },
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\foundation-03\\mbpp\\development\\suite.json": {
+    "<WORK>/orrery-coder-20261201/eval/foundation-03/mbpp/development/suite.json": {
       "raw_records": 24,
       "code_blocks": 24,
       "prompts": 24,
       "test_io_sigs": 51,
       "blocked_15grams": 0
     },
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\foundation-03\\mbpp\\final\\suite.json": {
+    "<WORK>/orrery-coder-20261201/eval/foundation-03/mbpp/final/suite.json": {
       "raw_records": 24,
       "code_blocks": 24,
       "prompts": 24,
       "test_io_sigs": 40,
       "blocked_15grams": 0
     },
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\foundation-03\\humaneval\\final\\suite.json": {
+    "<WORK>/orrery-coder-20261201/eval/foundation-03/humaneval/final/suite.json": {
       "raw_records": 64,
       "code_blocks": 64,
       "prompts": 64,
       "test_io_sigs": 222,
       "blocked_15grams": 0
     },
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\foundation-03\\workspace\\suite.json": {
+    "<WORK>/orrery-coder-20261201/eval/foundation-03/workspace/suite.json": {
       "raw_records": 10,
       "code_blocks": 40,
       "prompts": 30,
       "test_io_sigs": 6,
       "blocked_15grams": 0
     },
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\foundation-03\\provider-unseen\\suite.json": {
+    "<WORK>/orrery-coder-20261201/eval/foundation-03/provider-unseen/suite.json": {
       "raw_records": 9,
       "code_blocks": 9,
       "prompts": 9,
       "test_io_sigs": 52,
       "blocked_15grams": 0
     },
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\foundation-03\\visible-debug-03\\protocol.json": {
+    "<WORK>/orrery-coder-20261201/eval/foundation-03/visible-debug-03/protocol.json": {
       "raw_records": 9,
       "code_blocks": 9,
       "prompts": 9,
       "test_io_sigs": 0,
       "blocked_15grams": 0
     },
-    "D:\\CodexScratch\\orrery-coder-20261201\\data\\raw\\mbpp.jsonl": {
+    "<WORK>/orrery-coder-20261201/data/raw/mbpp.jsonl": {
       "raw_records": 974,
       "code_blocks": 974,
       "prompts": 974,
       "test_io_sigs": 2093,
       "blocked_15grams": 0
     },
-    "D:\\CodexScratch\\orrery-coder-20261201\\data\\raw\\humaneval.jsonl": {
+    "<WORK>/orrery-coder-20261201/data/raw/humaneval.jsonl": {
       "raw_records": 164,
       "code_blocks": 328,
       "prompts": 164,
       "test_io_sigs": 659,
       "blocked_15grams": 0
     },
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\base-dev.jsonl": {
+    "<WORK>/orrery-coder-20261201/eval/base-dev.jsonl": {
       "raw_records": 8,
       "code_blocks": 0,
       "prompts": 0,
       "test_io_sigs": 0,
       "blocked_15grams": 0
     },
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\dev-prompts.jsonl": {
+    "<WORK>/orrery-coder-20261201/eval/dev-prompts.jsonl": {
       "raw_records": 8,
       "code_blocks": 0,
       "prompts": 8,
       "test_io_sigs": 0,
       "blocked_15grams": 0
     },
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\final-prompts.jsonl": {
+    "<WORK>/orrery-coder-20261201/eval/final-prompts.jsonl": {
       "raw_records": 20,
       "code_blocks": 0,
       "prompts": 20,
       "test_io_sigs": 0,
       "blocked_15grams": 0
     },
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\sft-control-dev.jsonl": {
+    "<WORK>/orrery-coder-20261201/eval/sft-control-dev.jsonl": {
       "raw_records": 8,
       "code_blocks": 0,
       "prompts": 0,
       "test_io_sigs": 0,
       "blocked_15grams": 0
     },
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\code-dev-experience\\dev.jsonl": {
+    "<WORK>/orrery-coder-20261201/eval/code-dev-experience/dev.jsonl": {
       "raw_records": 8,
       "code_blocks": 0,
       "prompts": 0,
       "test_io_sigs": 0,
       "blocked_15grams": 0
     },
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\code-dev-incumbent\\dev.jsonl": {
+    "<WORK>/orrery-coder-20261201/eval/code-dev-incumbent/dev.jsonl": {
       "raw_records": 8,
       "code_blocks": 0,
       "prompts": 0,
       "test_io_sigs": 0,
       "blocked_15grams": 0
     },
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\code-dev-repair-best\\dev.jsonl": {
+    "<WORK>/orrery-coder-20261201/eval/code-dev-repair-best/dev.jsonl": {
       "raw_records": 8,
       "code_blocks": 0,
       "prompts": 0,
       "test_io_sigs": 0,
       "blocked_15grams": 0
     },
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\code-dev-repair-last\\dev.jsonl": {
+    "<WORK>/orrery-coder-20261201/eval/code-dev-repair-last/dev.jsonl": {
       "raw_records": 8,
       "code_blocks": 0,
       "prompts": 0,
       "test_io_sigs": 0,
       "blocked_15grams": 0
     },
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\code-dev-sparse\\dev.jsonl": {
+    "<WORK>/orrery-coder-20261201/eval/code-dev-sparse/dev.jsonl": {
       "raw_records": 8,
       "code_blocks": 0,
       "prompts": 0,
       "test_io_sigs": 0,
       "blocked_15grams": 0
     },
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\development-dpo\\dev.jsonl": {
+    "<WORK>/orrery-coder-20261201/eval/development-dpo/dev.jsonl": {
       "raw_records": 8,
       "code_blocks": 0,
       "prompts": 0,
       "test_io_sigs": 0,
       "blocked_15grams": 0
     },
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\development-sft\\dev.jsonl": {
+    "<WORK>/orrery-coder-20261201/eval/development-sft/dev.jsonl": {
       "raw_records": 8,
       "code_blocks": 0,
       "prompts": 0,
       "test_io_sigs": 0,
       "blocked_15grams": 0
     },
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\continuation-02\\development\\prompts.jsonl": {
+    "<WORK>/orrery-coder-20261201/eval/continuation-02/development/prompts.jsonl": {
       "raw_records": 24,
       "code_blocks": 0,
       "prompts": 24,
       "test_io_sigs": 0,
       "blocked_15grams": 0
     },
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\continuation-02\\exclusion-audit.jsonl": {
+    "<WORK>/orrery-coder-20261201/eval/continuation-02/exclusion-audit.jsonl": {
       "raw_records": 257,
       "code_blocks": 0,
       "prompts": 0,
       "test_io_sigs": 0,
       "blocked_15grams": 0
     },
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\continuation-02\\final\\prompts.jsonl": {
+    "<WORK>/orrery-coder-20261201/eval/continuation-02/final/prompts.jsonl": {
       "raw_records": 64,
       "code_blocks": 0,
       "prompts": 64,
       "test_io_sigs": 0,
       "blocked_15grams": 0
     },
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\foundation-03\\prior-id-audit.jsonl": {
+    "<WORK>/orrery-coder-20261201/eval/foundation-03/prior-id-audit.jsonl": {
       "raw_records": 32,
       "code_blocks": 0,
       "prompts": 0,
       "test_io_sigs": 0,
       "blocked_15grams": 0
     },
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\foundation-03\\reference-exclusion-audit.jsonl": {
+    "<WORK>/orrery-coder-20261201/eval/foundation-03/reference-exclusion-audit.jsonl": {
       "raw_records": 421,
       "code_blocks": 0,
       "prompts": 0,
       "test_io_sigs": 0,
       "blocked_15grams": 0
     },
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\mbpp\\prompts50.jsonl": {
+    "<WORK>/orrery-coder-20261201/eval/mbpp/prompts50.jsonl": {
       "raw_records": 50,
       "code_blocks": 0,
       "prompts": 50,
       "test_io_sigs": 0,
       "blocked_15grams": 984
     },
-    "D:\\CodexScratch\\orrery-coder-20261201\\eval\\mbpp\\official-test.json": {
+    "<WORK>/orrery-coder-20261201/eval/mbpp/official-test.json": {
       "raw_records": 257,
       "code_blocks": 257,
       "prompts": 257,
       "test_io_sigs": 476,
       "blocked_15grams": 217
     },
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\publish-orrery\\repository\\orrery\\tool_bench.py::tasks()": {
+    "<WORK>/publish-orrery/repository/orrery/tool_bench.py::tasks()": {
       "raw_records": 10,
       "code_blocks": 73,
       "prompts": 159,
@@ -323,49 +323,49 @@
   "blocked_15grams_count": 33902,
   "blocked_hits": 0,
   "files": {
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\data\\sft\\mt_train.jsonl": {
+    "<WORK>/orrery-zero/data/sft/mt_train.jsonl": {
       "rows": 2121,
       "sha256": "c1fa6bf533ce2ea4f439f9580cd90d31a36ec9c50986189e00bfe9a5f852e4e5",
       "blocked_hits": 0,
       "sample_hits": []
     },
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\data\\sft\\mt_dev.jsonl": {
+    "<WORK>/orrery-zero/data/sft/mt_dev.jsonl": {
       "rows": 213,
       "sha256": "049918c978a0639e3da0bd4c0d7293eaebdd0fef9dc12ce2e329007dddbcb42c",
       "blocked_hits": 0,
       "sample_hits": []
     },
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\data\\sft\\se_train.jsonl": {
+    "<WORK>/orrery-zero/data/sft/se_train.jsonl": {
       "rows": 2011,
       "sha256": "740801bf3432de11a0613c04432c280c152812cbad562805a1cb18684dd6cc5a",
       "blocked_hits": 0,
       "sample_hits": []
     },
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\data\\sft\\se_dev.jsonl": {
+    "<WORK>/orrery-zero/data/sft/se_dev.jsonl": {
       "rows": 202,
       "sha256": "77ceedd5f98d5ec66f7b7262e907333251849389a67b2f21f8bb1b92206a75ba",
       "blocked_hits": 0,
       "sample_hits": []
     },
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\data\\critic\\critic_train.jsonl": {
+    "<WORK>/orrery-zero/data/critic/critic_train.jsonl": {
       "rows": 3930,
       "sha256": "de04237dca2692ae376ee8f5db8417fd19e28f1e5e8065f137f080ce961b5ff5",
       "blocked_hits": 0,
       "sample_hits": []
     },
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\data\\critic\\critic_dev.jsonl": {
+    "<WORK>/orrery-zero/data/critic/critic_dev.jsonl": {
       "rows": 387,
       "sha256": "9e9b14041e4010109d7c0c880890ce05fc8bed4b47b44b1c940732b2b2ce82e6",
       "blocked_hits": 0,
       "sample_hits": []
     },
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\data\\rl_pools\\mt_pool.jsonl": {
+    "<WORK>/orrery-zero/data/rl_pools/mt_pool.jsonl": {
       "rows": 184,
       "sha256": "e263061ff1d3389201992d160270f1eda001cf31888866abb42288730ee48b2c",
       "blocked_hits": 0,
       "sample_hits": []
     },
-    "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\data\\rl_pools\\se_pool.jsonl": {
+    "<WORK>/orrery-zero/data/rl_pools/se_pool.jsonl": {
       "rows": 153,
       "sha256": "b978824166c35b2bd1c7eb207ca33dbb3456d84a6b1a8285aba4c7f608383633",
       "blocked_hits": 0,

@@ -44,6 +44,7 @@ for _p in (str(REPO_ROOT), str(HERE)):
 
 import build_multilang_shards as _bms  # noqa: E402
 from orrery import code_tokenizer as _ct  # noqa: E402
+from orrery.artifact_paths import portable_path
 from orrery import formats  # noqa: E402
 from orrery.data_pipeline import compute_file_sha256  # noqa: E402
 from orrery.train_lm import tokenizer_missing_byte_symbols  # noqa: E402
@@ -429,7 +430,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     ref_path = load_reference_tokenizer(REFERENCE_MODEL)
     reference: dict[str, Any] | None = None
     if ref_path is not None:
-        reference = {"model": REFERENCE_MODEL, "tokenizer_json": str(ref_path),
+        reference = {"model": REFERENCE_MODEL, "tokenizer_json": portable_path(ref_path, out_root),
                      "per_language": measure_tokenizer(ref_path, eval_texts)}
     else:
         log(f"[reference] {REFERENCE_MODEL} not in local HF cache; reference = null")
@@ -453,7 +454,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         tot_b = sum(m["bytes"] for m in per_lang.values())
         tot_t = sum(m["tokens"] for m in per_lang.values())
         entry = {
-            "name": out_dir.name, "dir": str(out_dir), "pretokenizer": pretok, "vocab_size": len(fast),
+            "name": out_dir.name, "dir": portable_path(out_dir, out_root), "pretokenizer": pretok, "vocab_size": len(fast),
             "tokenizer_json_sha256": compute_file_sha256(out_dir / "tokenizer.json"),
             "mean_bytes_per_token": statistics.fmean(bpts) if bpts else 0.0,
             "pooled_bytes_per_token": (tot_b / tot_t) if tot_t else 0.0,
@@ -480,7 +481,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         chosen = names[0]
     report = {
         "schema_version": 1, "created_unix": int(time.time()), "wall_seconds": round(time.time() - t0, 1),
-        "split_dir": str(split_dir), "languages": languages, "vocab_names": names,
+        "split_dir": portable_path(split_dir, out_root), "languages": languages, "vocab_names": names,
         "pretokenizer": pretok,
         "params": {"vocab_sizes": vocab_sizes, "eval_bytes_per_lang": args.eval_bytes_per_lang,
                    "round_trip_cases": args.round_trip_cases},

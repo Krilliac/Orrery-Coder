@@ -11,6 +11,7 @@ each document framed ``[BOS ... EOS]``) with the shard set's tokenizer.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -24,6 +25,7 @@ for _p in (str(REPO_ROOT), str(HERE)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from orrery.artifact_paths import portable_path
 from build_pretrain_corpus import line_overlap_fraction, substantive_lines  # noqa: E402
 
 DEFAULT_THRESHOLD = 0.20
@@ -71,10 +73,12 @@ def split_heldout(
     counts = {"clean": {"docs": 0, "tokens": 0, "chars": 0}, "overlap": {"docs": 0, "tokens": 0, "chars": 0}}
     fractions: list[float] = []
     by_repo: dict[str, dict[str, int]] = {}
-    with Path(heldout_jsonl).open("r", encoding="utf-8") as src, (out_dir / "heldout_clean.jsonl").open(
+    digest = hashlib.sha256()
+    with Path(heldout_jsonl).open("rb") as src, (out_dir / "heldout_clean.jsonl").open(
         "w", encoding="utf-8", newline="\n"
     ) as clean_fh, (out_dir / "heldout_overlap.jsonl").open("w", encoding="utf-8", newline="\n") as overlap_fh:
         for line in src:
+            digest.update(line)
             if not line.strip():
                 continue
             row = json.loads(line)
@@ -90,7 +94,8 @@ def split_heldout(
             repo = str(row.get("repo") or row.get("source") or "unknown")
             by_repo.setdefault(repo, {"clean": 0, "overlap": 0})[kind] += 1
     summary = {
-        "heldout_jsonl": str(Path(heldout_jsonl).resolve()),
+        "heldout_jsonl": portable_path(heldout_jsonl, out_dir),
+        "heldout_sha256": digest.hexdigest(),
         "threshold": threshold,
         "min_line_chars": 8,
         "train_unique_substantive_lines": len(train_lines),
@@ -103,8 +108,8 @@ def split_heldout(
         "mean_overlap_fraction": round(sum(fractions) / max(1, len(fractions)), 6),
         "by_repo": dict(sorted(by_repo.items())),
         "outputs": {
-            "clean": str((out_dir / "heldout_clean.jsonl").resolve()),
-            "overlap": str((out_dir / "heldout_overlap.jsonl").resolve()),
+            "clean": "heldout_clean.jsonl",
+            "overlap": "heldout_overlap.jsonl",
         },
     }
     (out_dir / "heldout_overlap_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -163,6 +164,23 @@ def _verify_proof_or_report(proof_path: Path) -> tuple[bool, dict[str, Any]]:
     }
 
 
+# Match the prefix in plain text, JSON-escaped strings and common binary metadata.
+_HOME_PATH = re.compile(rb"(?i)(?:[a-z]:[\\/]{1,4}users|[/\\](?:home|users)|/root)[/\\]{1,4}[^\\/<>%$\x00\s\"']")
+
+
+def _check_staging_file(path: Path, destination: Path | None = None) -> None:
+    """Validate the same bytes that go to the private upload snapshot."""
+    tail = b""
+    with path.open("rb") as source, (destination.open("xb") if destination else nullcontext()) as output:
+        for chunk in iter(lambda: source.read(1 << 20), b""):
+            data = tail + chunk
+            if _HOME_PATH.search(data) or (b"\x00" in data and _HOME_PATH.search(data.replace(b"\x00", b""))):
+                raise ValueError("Refusing to stage a file containing an absolute home path")
+            if output is not None:
+                output.write(chunk)
+            tail = data[-128:]
+
+
 def _collect_staging_files(
     *,
     repo_root: Path,
@@ -170,6 +188,7 @@ def _collect_staging_files(
     manifest_path: Path | None,
     tokenizer_path: Path | None,
     data_dir: Path | None,
+    snapshot_dir: Path | None = None,
 ) -> dict[str, Path]:
     _, hf_pro_stream = _import_controller_deps(repo_root)
     files: dict[str, Path] = {}
@@ -226,7 +245,16 @@ def _collect_staging_files(
             if rel.name in allowed_names or p.suffix.lower() in allowed_exts:
                 files[f"data/{rel.as_posix()}"] = p
 
-    return files
+    return _checked_files(files, snapshot_dir)
+
+
+def _checked_files(files: dict[str, Path], snapshot_dir: Path | None) -> dict[str, Path]:
+    checked = {}
+    for index, (name, path) in enumerate(files.items()):
+        snapshot = snapshot_dir / str(index) if snapshot_dir is not None else None
+        _check_staging_file(path, snapshot)
+        checked[name] = snapshot or path
+    return checked
 
 
 def _build_synthetic_preflight_shards(
@@ -784,7 +812,6 @@ def stage_training_bundle(
     eff_proof = Path(proof_path) if proof_path is not None else (root / DEFAULT_PROOF_REL)
     if not eff_proof.is_file():
         raise FileNotFoundError(f"Missing decontamination proof: {eff_proof}")
-    proof = hf_pro_stream._verify_decontamination_proof(eff_proof)
 
     eff_manifest: Path | None
     if manifest_path is not None:
@@ -795,87 +822,90 @@ def stage_training_bundle(
         cand = root / DEFAULT_MANIFEST_REL
         eff_manifest = cand if cand.is_file() else None
 
-    file_map = _collect_staging_files(
-        repo_root=root,
-        proof_path=eff_proof,
-        manifest_path=eff_manifest,
-        tokenizer_path=tokenizer_path,
-        data_dir=data_dir,
-    )
-    if "tokenizer/tokenizer.json" not in file_map:
-        raise FileNotFoundError(
-            f"Missing tokenizer.json in tokenizer_path={tokenizer_path!r}; staging requires tokenizer/tokenizer.json (T2)."
+    with (nullcontext() if dry_run else tempfile.TemporaryDirectory(prefix="orrery-stage-")) as snapshot:
+        file_map = _collect_staging_files(
+            repo_root=root,
+            proof_path=eff_proof,
+            manifest_path=eff_manifest,
+            tokenizer_path=tokenizer_path,
+            data_dir=data_dir,
+            snapshot_dir=Path(snapshot) if snapshot is not None else None,
         )
-    tok_sha = _sha256_file(file_map["tokenizer/tokenizer.json"])
-
-    if "data/manifest.json" in file_map:
-        data_manifest = json.loads(file_map["data/manifest.json"].read_text(encoding="utf-8"))
-        expected_tok_sha = data_manifest.get("tokenizer_json_sha256")
-        if expected_tok_sha != tok_sha:
-            raise ValueError(
-                f"Staged tokenizer.json SHA-256 mismatch vs data/manifest.json: expected {expected_tok_sha}, got {tok_sha}"
+        proof = hf_pro_stream._verify_decontamination_proof(file_map["DECONTAMINATION-PROOF-ZERO.json"])
+        if "tokenizer/tokenizer.json" not in file_map:
+            raise FileNotFoundError(
+                f"Missing tokenizer.json in tokenizer_path={tokenizer_path!r}; staging requires tokenizer/tokenizer.json (T2)."
             )
+        tok_sha = _sha256_file(file_map["tokenizer/tokenizer.json"])
 
-    ordered_names = sorted(file_map)
-    total_bytes = sum(file_map[k].stat().st_size for k in ordered_names)
+        if "data/manifest.json" in file_map:
+            data_manifest = json.loads(file_map["data/manifest.json"].read_text(encoding="utf-8"))
+            expected_tok_sha = data_manifest.get("tokenizer_json_sha256")
+            if expected_tok_sha != tok_sha:
+                raise ValueError(
+                    f"Staged tokenizer.json SHA-256 mismatch vs data/manifest.json: expected {expected_tok_sha}, got {tok_sha}"
+                )
 
-    result: dict[str, Any] = {
-        "dry_run": bool(dry_run),
-        "executed": False,
-        "staging_repo": staging_repo,
-        "checkpoint_repo": checkpoint_repo,
-        "private": bool(private),
-        "blocked_hits": int(proof["blocked_hits"]),
-        "eval_sources_checked_count": proof.get("eval_sources_checked_count"),
-        "tokenizer_json_sha256": tok_sha,
-        "file_count": len(ordered_names),
-        "files": ordered_names,
-        "total_bytes": total_bytes,
-        "commit_url": None,
-    }
-    if dry_run:
-        return result
+        ordered_names = sorted(file_map)
+        total_bytes = sum(file_map[k].stat().st_size for k in ordered_names)
 
-    from huggingface_hub import CommitOperationAdd
+        result: dict[str, Any] = {
+            "dry_run": bool(dry_run),
+            "executed": False,
+            "staging_repo": staging_repo,
+            "checkpoint_repo": checkpoint_repo,
+            "private": bool(private),
+            "blocked_hits": int(proof["blocked_hits"]),
+            "eval_sources_checked_count": proof.get("eval_sources_checked_count"),
+            "tokenizer_json_sha256": tok_sha,
+            "file_count": len(ordered_names),
+            "files": ordered_names,
+            "total_bytes": total_bytes,
+            "commit_url": None,
+        }
+        if dry_run:
+            return result
 
-    api_obj = _make_hf_api(token=token, api=api)
-    create_kw: dict[str, Any] = {
-        "repo_id": staging_repo,
-        "repo_type": "dataset",
-        "private": bool(private),
-        "exist_ok": True,
-    }
-    if token is not None:
-        create_kw["token"] = token
-    api_obj.create_repo(**create_kw)
+        from huggingface_hub import CommitOperationAdd
 
-    if checkpoint_repo:
-        ckpt_kw: dict[str, Any] = {
-            "repo_id": checkpoint_repo,
-            "repo_type": "model",
+        api_obj = _make_hf_api(token=token, api=api)
+        create_kw: dict[str, Any] = {
+            "repo_id": staging_repo,
+            "repo_type": "dataset",
             "private": bool(private),
             "exist_ok": True,
         }
         if token is not None:
-            ckpt_kw["token"] = token
-        api_obj.create_repo(**ckpt_kw)
+            create_kw["token"] = token
+        api_obj.create_repo(**create_kw)
 
-    ops = [
-        CommitOperationAdd(path_in_repo=rel_name, path_or_fileobj=str(file_map[rel_name]))
-        for rel_name in ordered_names
-    ]
-    commit_kw: dict[str, Any] = {
-        "repo_id": staging_repo,
-        "repo_type": "dataset",
-        "operations": ops,
-        "commit_message": f"Stage Orrery-Zero bundle ({len(ordered_names)} files, blocked_hits=0)",
-    }
-    if token is not None:
-        commit_kw["token"] = token
-    info = api_obj.create_commit(**commit_kw)
-    result["executed"] = True
-    result["commit_url"] = getattr(info, "commit_url", info)
-    return result
+        if checkpoint_repo:
+            ckpt_kw: dict[str, Any] = {
+                "repo_id": checkpoint_repo,
+                "repo_type": "model",
+                "private": bool(private),
+                "exist_ok": True,
+            }
+            if token is not None:
+                ckpt_kw["token"] = token
+            api_obj.create_repo(**ckpt_kw)
+
+        ops = [
+            CommitOperationAdd(path_in_repo=rel_name, path_or_fileobj=str(file_map[rel_name]))
+            for rel_name in ordered_names
+        ]
+        commit_kw: dict[str, Any] = {
+            "repo_id": staging_repo,
+            "repo_type": "dataset",
+            "operations": ops,
+            "commit_message": f"Stage Orrery-Zero bundle ({len(ordered_names)} files, blocked_hits=0)",
+        }
+        if token is not None:
+            commit_kw["token"] = token
+        info = api_obj.create_commit(**commit_kw)
+        result["executed"] = True
+        result["commit_url"] = getattr(info, "commit_url", info)
+        return result
 
 
 def launch_cloud_training(
@@ -1991,6 +2021,10 @@ def run_remote_worker(
         "commit_url": None,
     }
 
+    # Imported after the standalone worker has loaded the checked staging bundle.
+    from orrery.artifact_paths import portable_value
+
+    receipt = portable_value(receipt, eff_work)
     if is_main_rank:
         upload_dir = release_dir if (release_dir is not None and release_dir.is_dir()) else (eff_work / "release_out")
         upload_dir.mkdir(parents=True, exist_ok=True)
@@ -2008,21 +2042,24 @@ def run_remote_worker(
             for p in sorted(upload_dir.iterdir())
             if p.is_file() and (p.suffix in (".safetensors", ".json", ".py", ".pt", ".md") or p.name == "LICENSE")
         ]
-        ops = [CommitOperationAdd(path_in_repo=p.name, path_or_fileobj=str(p)) for p in upload_candidates]
-        commit_kw: dict[str, Any] = {
-            "repo_id": checkpoint_repo,
-            "repo_type": "model",
-            "operations": ops,
-            "commit_message": f"Upload Orrery-Zero cloud release (step={steps_done})",
-        }
-        if eff_token is not None:
-            commit_kw["token"] = eff_token
-        info = api_obj.create_commit(**commit_kw)
+        with tempfile.TemporaryDirectory(prefix="orrery-release-", dir=eff_work) as snapshot:
+            files = _checked_files({p.name: p for p in upload_candidates}, Path(snapshot))
+            ops = [CommitOperationAdd(path_in_repo=name, path_or_fileobj=str(path)) for name, path in files.items()]
+            commit_kw: dict[str, Any] = {
+                "repo_id": checkpoint_repo,
+                "repo_type": "model",
+                "operations": ops,
+                "commit_message": f"Upload Orrery-Zero cloud release (step={steps_done})",
+            }
+            if eff_token is not None:
+                commit_kw["token"] = eff_token
+            info = api_obj.create_commit(**commit_kw)
         receipt["uploaded"] = True
         receipt["uploaded_files"] = [p.name for p in upload_candidates]
         receipt["commit_url"] = getattr(info, "commit_url", info)
         receipt["elapsed_from_launch_seconds"] = round(time.time() - eff_launch_epoch, 4)
         receipt["finished_before_deadline"] = time.time() <= (eff_launch_epoch + total_budget_s)
+        receipt = portable_value(receipt, eff_work)
         receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
     if calibration_receipt is not None and calibration_receipt["aborted_below_plan"]:

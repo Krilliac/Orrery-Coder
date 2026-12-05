@@ -25,6 +25,7 @@ from typing import Any, Iterable
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, processors, trainers
 from transformers import PreTrainedTokenizerFast
 
+from orrery.artifact_paths import portable_value
 from orrery import formats
 from orrery.data_pipeline import compute_file_sha256
 from orrery.train_lm import build_special_tokens as _train_lm_special_tokens
@@ -580,7 +581,7 @@ def build_and_verify_tokenizer(
     manifest: dict[str, Any] = {
         "schema_version": 1,
         "tokenizer_name": out_dir.name,
-        "tokenizer_dir": str(out_dir.resolve()),
+        "tokenizer_dir": str(out_dir.absolute()),
         "tokenizer_json_sha256": tok_sha,
         "vocab_size": len(fast),
         "num_special_tokens": CODE_NUM_SPECIAL_TOKENS,
@@ -608,6 +609,7 @@ def build_and_verify_tokenizer(
         },
         "round_trip": round_trip,
     }
+    manifest = portable_value(manifest, manifest_out.parent)
     manifest_out.parent.mkdir(parents=True, exist_ok=True)
     manifest_out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return manifest

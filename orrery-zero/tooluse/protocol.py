@@ -15,9 +15,11 @@ validator unchanged. ``posttrain_tooluse.py`` is the command-line entry that ins
 from __future__ import annotations
 
 import contextlib
+import math
 import sys
+import time
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 _HERE = Path(__file__).resolve().parent
 for _p in (str(_HERE.parent), str(_HERE.parent.parent)):
@@ -25,6 +27,7 @@ for _p in (str(_HERE.parent), str(_HERE.parent.parent)):
         sys.path.insert(0, _p)
 
 from orrery import formats  # noqa: E402
+from orrery.execution_guard import ExecutionRefused, backend_capabilities, bounded_backend_text  # noqa: E402
 from tooluse import sandbox as sb  # noqa: E402
 
 TOOL_NAMES = ("run", "read_file", "write_file", "final")
@@ -85,17 +88,48 @@ def observation_json(tool: str, payload: Mapping[str, Any]) -> str:
     return formats.dumps_json({"tool": tool, **payload}, compact=True)
 
 
-def execute_call(box: "sb.Sandbox", name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
-    """Run one ``run`` / ``read_file`` / ``write_file`` call in the sandbox. Never raises; errors become ``ok: false``."""
+def execute_call(box: "sb.Sandbox", name: str, arguments: Mapping[str, Any], *,
+                 execution_backend: Callable | None = None) -> dict[str, Any]:
+    """Validate and run one tool call. Isolation adapter failures abort evaluation."""
     try:
         if name == "run":
             shell, script = arguments.get("shell"), arguments.get("script")
-            if not isinstance(shell, str) or not isinstance(script, str) or not script.strip():
+            if shell not in sb.SHELLS or not isinstance(script, str) or not script.strip():
                 return {"ok": False, "error": "run needs a shell (bash, pwsh or cmd) and a non-empty script"}
             timeout = arguments.get("timeout_s", sb.DEFAULT_TIMEOUT_S)
             if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
                 return {"ok": False, "error": "timeout_s must be a number"}
-            result = box.run(shell, script, float(timeout))
+            if not math.isfinite(timeout):
+                return {"ok": False, "error": "timeout_s must be finite"}
+            timeout = min(max(float(timeout), 0.1), sb.MAX_TIMEOUT_S)
+            if execution_backend is None:
+                result = box.run(shell, script, timeout)
+            else:
+                if shell not in backend_capabilities(execution_backend)["shells"]:
+                    raise ExecutionRefused("isolation backend does not provide the requested shell")
+                output_limit = OBSERVATION_CHARS
+                limits = {"max_stdout_bytes": output_limit, "max_stderr_bytes": output_limit,
+                          "wall_time_s": timeout}
+                started = time.monotonic()
+                try:
+                    result = execution_backend(kind="tooluse", shell=shell, script=script, timeout_s=timeout,
+                                               workdir=str(box.workdir), env=dict(box.env_extra),
+                                               needs=box.needs, hide=tuple(sorted(box.hide)), limits=limits)
+                except Exception:
+                    raise ExecutionRefused("isolation backend execution failed") from None
+                if time.monotonic() - started > timeout:
+                    raise ExecutionRefused("isolation backend exceeded the wall time limit")
+                if (not isinstance(result, Mapping)
+                        or type(result.get("exit")) is not int
+                        or not isinstance(result.get("stdout"), (str, bytes))
+                        or not isinstance(result.get("stderr"), (str, bytes))
+                        or not isinstance(result.get("truncated"), bool)
+                        or not isinstance(result.get("timed_out"), bool)):
+                    raise ExecutionRefused("isolation backend returned an invalid tool outcome")
+                stdout = bounded_backend_text(result["stdout"], output_limit)
+                stderr = bounded_backend_text(result["stderr"], output_limit)
+                result = {"exit": result["exit"], "truncated": result["truncated"], "timed_out": result["timed_out"],
+                          "stdout": box._clean(stdout, (), shell), "stderr": box._clean(stderr, (), shell)}
             stdout, cut_out = _clip(result["stdout"])
             stderr, cut_err = _clip(result["stderr"])
             return {"exit": result["exit"], "stdout": stdout, "stderr": stderr,
@@ -113,7 +147,10 @@ def execute_call(box: "sb.Sandbox", name: str, arguments: Mapping[str, Any]) -> 
                 return {"ok": False, "error": "write_file needs a path and a content string"}
             return {"ok": True, "bytes": box.write_file(path, content)}
     except (sb.SandboxError, OSError) as exc:
-        return {"ok": False, "error": str(exc)[:300]}
+        message = str(exc)
+        if hasattr(box, "_clean"):
+            message = box._clean(message, (), "tool")
+        return {"ok": False, "error": sb.anonymize(message)[:300]}
     return {"ok": False, "error": f"unknown tool {name!r}"}
 
 

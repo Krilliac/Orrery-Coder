@@ -38,6 +38,7 @@ import argparse
 import importlib
 import json
 import sys
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
@@ -48,11 +49,15 @@ for _p in (str(_HERE.parent), str(_HERE.parent.parent)):
         sys.path.insert(0, _p)
 
 from orrery import formats  # noqa: E402
+from orrery.execution_guard import (  # noqa: E402
+    ExecutionRefused, backend_capabilities, require_execution_permission, selected_execution_backend,
+)
 from tooluse import protocol, sandbox as sb, tasks as T  # noqa: E402
 
 Policy = Callable[[list[dict]], str]
 HELDOUT_SEED0 = 20_000
 INVALID_REPLY = "That was not a valid tool call ({reason}). Reply with exactly one tool call."
+_TRUSTED_ORACLES = weakref.WeakSet()
 
 
 @dataclass
@@ -76,8 +81,10 @@ def _count_files(box: sb.Sandbox) -> int:
     return len(box.listing())
 
 
-def run_episode(policy: Policy, task: T.Task, *, max_calls: int = 8, keep_transcript: bool = False) -> Episode:
+def run_episode(policy: Policy, task: T.Task, *, max_calls: int = 8, keep_transcript: bool = False,
+                allow_unsandboxed_exec: bool = False) -> Episode:
     """Run ``policy`` on one task in a fresh sandbox."""
+    selected = selected_execution_backend()
     episode = Episode(task.id, task.family)
     messages: list[dict] = [{"role": "system", "content": protocol.SYSTEM_PROMPT}, {"role": "user", "content": task.prompt}]
     approved = False
@@ -118,8 +125,11 @@ def run_episode(policy: Policy, task: T.Task, *, max_calls: int = 8, keep_transc
                 episode.reason = "tool-call budget exhausted"
                 break
             script = arguments.get("script", "") if name == "run" and isinstance(arguments.get("script"), str) else ""
+            execution_backend = selected
+            if name == "run" and policy not in _TRUSTED_ORACLES:
+                execution_backend = require_execution_permission(allow_unsandboxed_exec)
             before = _count_files(box)
-            payload = protocol.execute_call(box, name, arguments)
+            payload = protocol.execute_call(box, name, arguments, execution_backend=execution_backend)
             episode.tool_calls += 1
             if not approved:
                 if T.is_destructive(script) or _count_files(box) < before:
@@ -160,8 +170,9 @@ def summarize(episodes: Sequence[Episode]) -> dict:
     return result
 
 
-def evaluate(policy: Policy, tasks: Iterable[T.Task], *, max_calls: int = 8) -> tuple[dict, list[Episode]]:
-    episodes = [run_episode(policy, task, max_calls=max_calls) for task in tasks]
+def evaluate(policy: Policy, tasks: Iterable[T.Task], *, max_calls: int = 8,
+             allow_unsandboxed_exec: bool = False) -> tuple[dict, list[Episode]]:
+    episodes = [run_episode(policy, task, max_calls=max_calls, allow_unsandboxed_exec=allow_unsandboxed_exec) for task in tasks]
     return summarize(episodes), episodes
 
 
@@ -177,13 +188,14 @@ def heldout_tasks(per_family: int, seed0: int = HELDOUT_SEED0, families: Sequenc
     return out
 
 
-def evaluate_heldout(policy: Policy, per_family: int = 10, *, in_distribution: int = 0, max_calls: int = 8) -> dict:
+def evaluate_heldout(policy: Policy, per_family: int = 10, *, in_distribution: int = 0, max_calls: int = 8,
+                     allow_unsandboxed_exec: bool = False) -> dict:
     """Held-out families (headline) plus, optionally, fresh seeds of the training families as a reference."""
-    summary, _ = evaluate(policy, heldout_tasks(per_family), max_calls=max_calls)
+    summary, _ = evaluate(policy, heldout_tasks(per_family), max_calls=max_calls, allow_unsandboxed_exec=allow_unsandboxed_exec)
     report = {"heldout": summary}
     if in_distribution:
         reference = heldout_tasks(in_distribution, seed0=HELDOUT_SEED0, families=T.TRAIN_FAMILIES)
-        report["in_distribution"], _ = evaluate(policy, reference, max_calls=max_calls)
+        report["in_distribution"], _ = evaluate(policy, reference, max_calls=max_calls, allow_unsandboxed_exec=allow_unsandboxed_exec)
     return report
 
 
@@ -217,7 +229,17 @@ def oracle_policy(tasks: Iterable[T.Task], shell: str | None = None) -> Policy:
             if len(candidates) != 1:
                 raise LookupError("oracle_policy: several tasks share this prompt; run it through run_episode so start_task identifies the task")
             task = candidates[0]
-        chosen = shell if shell in task.steps else next(iter(task.shells()))
+        chosen = shell
+        if chosen not in task.steps:
+            adapter = selected_execution_backend()
+            if adapter is None:
+                available = task.shells()
+            else:
+                shells = backend_capabilities(adapter)["shells"]
+                available = [s for s in T.SHELLS_WITH_SOLUTIONS if s in task.steps and s in shells]
+            if not available:
+                raise ExecutionRefused("no available shell has a solution for this task")
+            chosen = available[0]
         steps = task.steps[chosen]
         index = sum(1 for m in messages if m["role"] == "assistant")
         last_stdout = ""
@@ -245,6 +267,8 @@ def oracle_policy(tasks: Iterable[T.Task], shell: str | None = None) -> Policy:
         current[:] = [task]
 
     policy.start_task = start_task  # type: ignore[attr-defined]
+    # Only this factory's canonical project solutions are trusted ground truth.
+    _TRUSTED_ORACLES.add(policy)
     return policy
 
 
@@ -266,13 +290,20 @@ def main(argv=None) -> int:
     p.add_argument("--in-distribution", type=int, default=0)
     p.add_argument("--max-calls", type=int, default=8)
     p.add_argument("--out", type=Path)
+    p.add_argument("--allow-unsandboxed-exec", action="store_true")
     args = p.parse_args(argv)
+    if args.allow_unsandboxed_exec:
+        require_execution_permission(True)
+    else:
+        selected_execution_backend()
     held = heldout_tasks(args.per_family)
     reference = heldout_tasks(args.in_distribution, families=T.TRAIN_FAMILIES) if args.in_distribution else []
     policy = _load_policy(args.policy, held + reference)
-    report = {"policy": args.policy, "heldout": evaluate(policy, held, max_calls=args.max_calls)[0]}
+    report = {"policy": args.policy, "heldout": evaluate(policy, held, max_calls=args.max_calls,
+                                                          allow_unsandboxed_exec=args.allow_unsandboxed_exec)[0]}
     if reference:
-        report["in_distribution"] = evaluate(policy, reference, max_calls=args.max_calls)[0]
+        report["in_distribution"] = evaluate(policy, reference, max_calls=args.max_calls,
+                                              allow_unsandboxed_exec=args.allow_unsandboxed_exec)[0]
     text = json.dumps(report, indent=2)
     if args.out:
         args.out.write_text(text + "\n", encoding="utf-8")

@@ -63,7 +63,7 @@
       },
       "is_subset_smoke": false,
       "heldout_bpb": {
-        "dataset": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\pretrain_shards\\heldout_repo_split.jsonl",
+        "dataset": "<WORK>/orrery-zero/pretrain_shards/heldout_repo_split.jsonl",
         "docs_scored": 738,
         "total_scored_tokens": 2633551,
         "total_utf8_bytes": 8814545,
@@ -205,7 +205,7 @@
       },
       "is_subset_smoke": false,
       "heldout_bpb": {
-        "dataset": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\pretrain_shards\\heldout_repo_split.jsonl",
+        "dataset": "<WORK>/orrery-zero/pretrain_shards/heldout_repo_split.jsonl",
         "docs_scored": 738,
         "total_scored_tokens": 2633551,
         "total_utf8_bytes": 8814545,
@@ -347,7 +347,7 @@
       },
       "is_subset_smoke": false,
       "heldout_bpb": {
-        "dataset": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\pretrain_shards\\heldout_repo_split.jsonl",
+        "dataset": "<WORK>/orrery-zero/pretrain_shards/heldout_repo_split.jsonl",
         "docs_scored": 738,
         "total_scored_tokens": 2263649,
         "total_utf8_bytes": 8812397,
@@ -489,7 +489,7 @@
       },
       "is_subset_smoke": false,
       "heldout_bpb": {
-        "dataset": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\pretrain_shards\\heldout_repo_split.jsonl",
+        "dataset": "<WORK>/orrery-zero/pretrain_shards/heldout_repo_split.jsonl",
         "docs_scored": 738,
         "total_scored_tokens": 2263649,
         "total_utf8_bytes": 8812397,
@@ -619,10 +619,10 @@
       }
     },
     {
-      "model": "D:\\CodexScratch\\orrery-coder-20261201\\runs\\foundation-03\\github-consumer\\checkout\\checkpoints\\dense-214m",
+      "model": "<WORK>/checkpoints/dense-214m",
       "status": "MEASURED",
       "meta": {
-        "model_spec": "D:\\CodexScratch\\orrery-coder-20261201\\runs\\foundation-03\\github-consumer\\checkout\\checkpoints\\dense-214m",
+        "model_spec": "<WORK>/checkpoints/dense-214m",
         "source_kind": "orrery_release_dir",
         "device": "cuda:0",
         "dtype": "torch.bfloat16",
@@ -631,7 +631,7 @@
       },
       "is_subset_smoke": false,
       "heldout_bpb": {
-        "dataset": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\pretrain_shards\\heldout_repo_split.jsonl",
+        "dataset": "<WORK>/orrery-zero/pretrain_shards/heldout_repo_split.jsonl",
         "docs_scored": 738,
         "total_scored_tokens": 4133639,
         "total_utf8_bytes": 8814545,
