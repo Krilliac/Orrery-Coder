@@ -17,6 +17,8 @@ import subprocess
 import sys
 import time
 
+PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
+EXTENDED_STARTUPINFO_PRESENT = 0x00080000
 USERS_GROUP_SID = "S-1-5-32-545"
 ADMINS_GROUP_SID = "S-1-5-32-544"
 
@@ -43,10 +45,14 @@ class JobUserManager:
     """``api`` interface (all methods raise JobUserError on failure):
     create_user(name, password), delete_user(name), add_to_users_group(name), sid_of(name) -> str, logon(name, password) -> token,
     close_token(token), grant(path, sid), deny(path, sid), revoke(path, sid), kill_user_processes(name), task_names() -> set[str],
-    delete_task(task), delete_profile(sid)."""
+    delete_task(task), delete_profile(sid), set_quota(name, limit_bytes), probe_access(token, kind, path) -> "denied" | "allowed" | ...
 
-    def __init__(self, api, *, work_paths: list[str], protected_paths: list[str], rand=secrets.token_bytes) -> None:
+    ``quota_bytes`` (when set) is a per-user disk quota on the guest volume; failing to set it refuses the job."""
+
+    def __init__(self, api, *, work_paths: list[str], protected_paths: list[str], rand=secrets.token_bytes,
+                 quota_bytes: int | None = None) -> None:
         self.api, self.work_paths, self.protected_paths, self._rand = api, list(work_paths), list(protected_paths), rand
+        self.quota_bytes = quota_bytes
         self._baseline_tasks: set[str] = set()
 
     def create(self) -> JobUser:
@@ -62,6 +68,8 @@ class JobUserManager:
             api.add_to_users_group(name)  # the Users group only; never Administrators
             sid = api.sid_of(name)
             user = JobUser(name, password, sid)
+            if self.quota_bytes:
+                api.set_quota(name, self.quota_bytes)  # a job that could fill the guest disk is refused instead
             for path in self.protected_paths:  # the exchange (and the runner's own files) are off limits to the job user
                 api.deny(path, sid)
                 applied.append(("deny", path))
@@ -98,15 +106,56 @@ class JobUserManager:
                 step("delete-task", api.delete_task, task)
         except Exception:
             problems.append("list-tasks")
-        for path in self.work_paths + self.protected_paths:
-            step("revoke-acl", api.revoke, path, user.sid)
+        for path in self.work_paths:  # the deny entries on the protected paths stay: an orphaned SID's deny is harmless, and
+            step("revoke-acl", api.revoke, path, user.sid)  # removing them first would leave a window where the user could still run
         step("delete-user", api.delete_user, user.name)
         step("delete-profile", api.delete_profile, user.sid)
         return problems
 
+    def quiesce(self, user: JobUser) -> list[str]:
+        """Kill everything the user still owns (called after the job's last step, before its files are read back)."""
+        try:
+            self.api.kill_user_processes(user.name)
+        except Exception:
+            return ["kill-user-processes"]
+        return []
+
+    def access_problems(self, user: JobUser, probes: list[tuple[str, str, str]]) -> list[str]:
+        """Preflight: for every ``(label, kind, path)`` ("create" a file in, or "list", the path) the job user must be refused
+        with ACCESS_DENIED. The deny entries are applied by us, never assumed: mapped-folder DACLs may not be enforced."""
+        problems = []
+        for label, kind, path in probes:
+            try:
+                verdict = self.api.probe_access(user.token, kind, path)
+            except Exception:
+                verdict = "error"
+            if verdict != "denied":
+                problems.append(f"access-{label}:{verdict}"[:40])
+        return problems
+
+    def process_problems(self, user: JobUser, run, *, whoami: str, python: str) -> list[str]:
+        """Preflight: processes started under the user's token must work and must not be privileged. ``run(argv)`` returns an
+        object with ``exit``, ``stdout``, ``timed_out`` and ``launch_error`` (output is read on threads, never after a wait)."""
+        problems = []
+        try:
+            first = run([whoami, "/groups"])
+            text = bytes(first.stdout).decode("utf-8", "replace")
+            if first.exit != 0 or first.timed_out or first.launch_error:
+                problems.append("whoami")
+            elif any(marker in text for marker in (ADMINS_GROUP_SID, "S-1-16-12288", "S-1-16-16384")):
+                problems.append("privileged-token")
+            second = run([python, "-I", "-B", "-c", "1"])  # the mapped toolchain is readable and the desktop is usable
+            if second.exit != 0 or second.timed_out or second.launch_error:
+                problems.append("python-as-user")
+        except Exception:
+            problems.append("spawn")
+        return problems
+
     def _cleanup(self, user: JobUser | None, name: str, created: bool, applied: list[tuple[str, str]]) -> None:
         api = self.api
-        for _kind, path in applied:
+        for kind, path in applied:
+            if kind == "deny":
+                continue  # an orphaned deny entry is harmless
             try:
                 api.revoke(path, user.sid if user else "")
             except Exception:
@@ -144,6 +193,46 @@ class Win32UserApi:
         self.advapi.LookupAccountNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD),
                                                    wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD)]
         self.userenv.DeleteProfileW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR]
+        self.userenv.DeleteProfileW.restype = wintypes.BOOL
+        for fn in (self.advapi.ConvertStringSidToSidW, self.advapi.ConvertSidToStringSidW, self.advapi.LookupAccountSidW,
+                   self.advapi.LookupAccountNameW, self.advapi.LogonUserW):
+            fn.restype = wintypes.BOOL
+        self.k32.CloseHandle.restype = wintypes.BOOL
+        for fn in (self.netapi.NetUserAdd, self.netapi.NetUserDel, self.netapi.NetLocalGroupAddMembers):
+            fn.restype = wintypes.DWORD
+        self.netapi.NetUserAdd.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
+        self.netapi.NetUserDel.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        self.netapi.NetLocalGroupAddMembers.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p,
+                                                        wintypes.DWORD]
+        self.advapi.ImpersonateLoggedOnUser.argtypes = [wintypes.HANDLE]
+        self.advapi.ImpersonateLoggedOnUser.restype = wintypes.BOOL
+        self.advapi.RevertToSelf.argtypes = []
+        self.advapi.RevertToSelf.restype = wintypes.BOOL
+        self.advapi.CreateProcessAsUserW.argtypes = [wintypes.HANDLE, wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p,
+                                                     ctypes.c_void_p, wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p,
+                                                     wintypes.LPCWSTR, ctypes.c_void_p, ctypes.c_void_p]
+        self.advapi.CreateProcessAsUserW.restype = wintypes.BOOL
+        k32 = self.k32
+        k32.CreatePipe.argtypes = [ctypes.POINTER(wintypes.HANDLE), ctypes.POINTER(wintypes.HANDLE), ctypes.c_void_p, wintypes.DWORD]
+        k32.CreatePipe.restype = wintypes.BOOL
+        k32.SetHandleInformation.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD]
+        k32.SetHandleInformation.restype = wintypes.BOOL
+        k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                                    wintypes.DWORD, wintypes.HANDLE]
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.WaitForSingleObject.restype = wintypes.DWORD
+        k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.GetExitCodeProcess.restype = wintypes.BOOL
+        k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k32.TerminateProcess.restype = wintypes.BOOL
+        k32.InitializeProcThreadAttributeList.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.c_size_t)]
+        k32.InitializeProcThreadAttributeList.restype = wintypes.BOOL
+        k32.UpdateProcThreadAttribute.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
+                                                  ctypes.c_void_p, ctypes.c_void_p]
+        k32.UpdateProcThreadAttribute.restype = wintypes.BOOL
+        k32.DeleteProcThreadAttributeList.argtypes = [ctypes.c_void_p]
+        k32.DeleteProcThreadAttributeList.restype = None
 
     # -- helpers
     def _run(self, argv: list[str], timeout: float = 60) -> str:
@@ -231,7 +320,7 @@ class Win32UserApi:
         self._run([self._system32("icacls.exe"), path, *args])
 
     def grant(self, path: str, sid: str) -> None:
-        self._icacls(path, "/grant", f"*{sid}:(OI)(CI)F")
+        self._icacls(path, "/grant", f"*{sid}:(OI)(CI)M")  # modify, not full control: no WRITE_DAC / take-ownership
 
     def deny(self, path: str, sid: str) -> None:
         self._icacls(path, "/deny", f"*{sid}:(OI)(CI)F")
@@ -239,6 +328,47 @@ class Win32UserApi:
     def revoke(self, path: str, sid: str) -> None:
         if sid:
             self._icacls(path, "/remove", f"*{sid}")
+
+    def set_quota(self, name: str, limit_bytes: int) -> None:
+        """NTFS disk quota for the user's files on the system volume (a job must not fill the guest's disk). UNVERIFIED: only
+        the e2e run shows that ``fsutil quota`` accepts a local account in this form."""
+        drive = os.environ.get("SystemDrive", "C:")
+        computer = os.environ.get("COMPUTERNAME", "")
+        fsutil = self._system32("fsutil.exe")
+        self._run([fsutil, "quota", "enforce", drive])
+        self._run([fsutil, "quota", "modify", drive, str(int(limit_bytes)), str(int(limit_bytes)),
+                   f"{computer}\\{name}" if computer else name])
+
+    def probe_access(self, token: int, kind: str, path: str) -> str:
+        """Try, as the job user (the calling thread impersonates it), to create a file in ``path`` or list it. Returns
+        ``"denied"`` only for ACCESS_DENIED; ``"allowed"`` when it worked (a created probe file is removed again);
+        anything else is ``"error:<winerror>"`` and counts as a failed preflight."""
+        if not self.advapi.ImpersonateLoggedOnUser(self.wt.HANDLE(token)):
+            return "error:impersonate"
+        probe = None
+        verdict = "error"
+        try:
+            try:
+                if kind == "create":
+                    probe = os.path.join(path, "orrery_probe_" + secrets.token_hex(4))
+                    os.close(os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600))
+                else:
+                    os.listdir(path)
+                verdict = "allowed"
+            except PermissionError as exc:
+                verdict = "denied" if getattr(exc, "winerror", None) == 5 else f"error:{getattr(exc, 'winerror', None)}"
+                probe = None
+            except OSError as exc:
+                verdict = f"error:{getattr(exc, 'winerror', None)}"
+                probe = None
+        finally:
+            self.advapi.RevertToSelf()
+        if probe is not None:
+            try:
+                os.unlink(probe)  # as the runner again
+            except OSError:
+                pass
+        return verdict
 
     # -- clean-up
     def kill_user_processes(self, name: str) -> None:
@@ -293,6 +423,9 @@ class UserProcess:
                         ("show", wintypes.WORD), ("res2", wintypes.WORD), ("res3", ctypes.c_void_p),
                         ("stdin", wintypes.HANDLE), ("stdout", wintypes.HANDLE), ("stderr", wintypes.HANDLE)]
 
+        class StartupInfoEx(ctypes.Structure):
+            _fields_ = [("info", StartupInfo), ("attributes", ctypes.c_void_p)]
+
         class ProcessInfo(ctypes.Structure):
             _fields_ = [("process", wintypes.HANDLE), ("thread", wintypes.HANDLE), ("pid", wintypes.DWORD), ("tid", wintypes.DWORD)]
 
@@ -308,20 +441,47 @@ class UserProcess:
         err_r, err_w = pipe()
         nul = k32.CreateFileW("NUL", 0x80000000, 3, ctypes.byref(SecurityAttributes(ctypes.sizeof(SecurityAttributes), None, True)),
                               3, 0, None)
-        info = StartupInfo()
-        info.cb = ctypes.sizeof(info)
-        info.flags = 0x100  # STARTF_USESTDHANDLES
-        info.stdin, info.stdout, info.stderr = nul, out_w, err_w
-        block = "".join(f"{k}={v}\0" for k, v in sorted(env.items())) + "\0"
-        pinfo = ProcessInfo()
-        cmdline = subprocess.list2cmdline(argv)
-        ok = api.advapi.CreateProcessAsUserW(
-            wintypes.HANDLE(token), None, ctypes.create_unicode_buffer(cmdline), None, None, True,
-            0x4 | 0x8000000 | 0x200 | 0x400, ctypes.create_unicode_buffer(block), cwd, ctypes.byref(info), ctypes.byref(pinfo))
-        err = ctypes.get_last_error()
-        for handle in (out_w, err_w):
-            k32.CloseHandle(handle)
-        k32.CloseHandle(nul)
+        if not nul or nul == ctypes.c_void_p(-1).value:
+            for handle in (out_r, out_w, err_r, err_w):
+                k32.CloseHandle(handle)
+            raise JobUserError("cannot open NUL")
+        # Only these three handles are inherited (PROC_THREAD_ATTRIBUTE_HANDLE_LIST): nothing else the runner holds open (the
+        # exchange files, the job object, other jobs' pipes) leaks into a job.
+        inherit = (wintypes.HANDLE * 3)(nul, out_w.value, err_w.value)
+        size = ctypes.c_size_t()
+        k32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(size))  # fails by design and reports the needed size
+        attributes = ctypes.create_string_buffer(size.value) if size.value else None
+        listed = False
+        try:
+            if attributes is None or not k32.InitializeProcThreadAttributeList(attributes, 1, 0, ctypes.byref(size)):
+                raise JobUserError("InitializeProcThreadAttributeList failed")
+            listed = True
+            if not k32.UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit, ctypes.sizeof(inherit),
+                                                 None, None):
+                raise JobUserError("UpdateProcThreadAttribute failed")
+            startup = StartupInfoEx()
+            startup.info.cb = ctypes.sizeof(startup)
+            startup.info.flags = 0x100  # STARTF_USESTDHANDLES
+            startup.info.stdin, startup.info.stdout, startup.info.stderr = nul, out_w, err_w
+            startup.attributes = ctypes.cast(attributes, ctypes.c_void_p)
+            block = "".join(f"{k}={v}\0" for k, v in sorted(env.items())) + "\0"
+            pinfo = ProcessInfo()
+            cmdline = subprocess.list2cmdline(argv)
+            ok = api.advapi.CreateProcessAsUserW(
+                token, None, ctypes.create_unicode_buffer(cmdline), None, None, True,
+                0x4 | 0x8000000 | 0x200 | 0x400 | EXTENDED_STARTUPINFO_PRESENT, ctypes.create_unicode_buffer(block), cwd,
+                ctypes.byref(startup), ctypes.byref(pinfo))
+            err = ctypes.get_last_error()
+        except BaseException:
+            for handle in (out_r, err_r):
+                k32.CloseHandle(handle)
+            raise
+        finally:
+            if listed:
+                k32.DeleteProcThreadAttributeList(attributes)
+            for handle in (out_w, err_w):
+                k32.CloseHandle(handle)
+            k32.CloseHandle(nul)
         if not ok:
             k32.CloseHandle(out_r)
             k32.CloseHandle(err_r)

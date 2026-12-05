@@ -32,8 +32,8 @@ VM_ID = "00000000-0000-0000-0000-000000000001"
 def fake_home(tmp_path, monkeypatch):
     """The profile the mapping allowlist sees: a scratch directory, so fixtures under the real temp dir (which lives in
     the real profile) are not refused by the profile allowlist. Tests of that allowlist pass their own ``home``."""
-    home = tmp_path / "fake_profile"
-    home.mkdir()
+    home = tmp_path / "homes" / "fake_profile"
+    home.mkdir(parents=True)
     monkeypatch.setattr(mapping, "_home", lambda: home)
     return home
 
@@ -87,6 +87,50 @@ def wsb_config(base: Path, **overrides) -> WsbConfig:
     return WsbConfig(**values)
 
 
+def _replace(src: Path, dst: Path) -> None:
+    """os.replace that waits out the host reading the destination (Windows refuses to replace an open file; under load the
+    host's poll can hold it for a moment, and a dead fake guest would look like an unresponsive VM)."""
+    for _ in range(500):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            time.sleep(0.01)
+    os.replace(src, dst)
+
+
+def patient(session) -> None:
+    """Deterministic waiting for tests that expect the host to give up (hostile or invalid results). The session's clock only
+    moves while a job is in flight, and only after the fake guest has published everything it is going to publish for it, so
+    a loaded machine can never let a deadline pass before the guest has answered (the old tests raced a 0.5 s budget).
+    Without a job in flight the clock is frozen and sleeping is a short real sleep."""
+    state = {"now": 1000.0}
+
+    def in_flight() -> bool | None:
+        """None: no job exists; True: a job the guest has not finished; False: every job is finished."""
+        guest, exchange_dir = getattr(session.driver, "guest", None), session._exchange
+        if guest is None or exchange_dir is None:
+            return None
+        try:
+            names = os.listdir(exchange_dir / "jobs")
+        except OSError:
+            return None
+        if not names:
+            return None
+        return any(name not in guest.finished for name in names)
+
+    def sleep(seconds: float) -> None:
+        end = time.monotonic() + 30
+        while in_flight() and time.monotonic() < end:
+            time.sleep(0.002)
+        time.sleep(0.001)
+        if in_flight() is not None:
+            state["now"] += 1.0
+
+    session._clock = lambda: state["now"]
+    session._sleep = sleep
+
+
 class FakeGuest(threading.Thread):
     """The in-VM runner loop with a scripted executor. ``tamper(job_dir)`` runs after each job (a hostile guest)."""
 
@@ -100,6 +144,7 @@ class FakeGuest(threading.Thread):
         self.key: bytes | None = None
         self.halt = threading.Event()
         self.done: set[str] = set()
+        self.finished: set[str] = set()  # jobs whose result files are all published (the test clock waits for these)
 
     def run(self) -> None:
         key_path = str(self.dir / "boot.key")
@@ -126,6 +171,12 @@ class FakeGuest(threading.Thread):
     def handle(self, host: Path) -> None:
         """Run the job in a private clone, let a hostile ``tamper(host_job_dir, clone)`` edit it, then publish: the
         result becomes visible to the host only at the very end, exactly like the real runner's atomic rename."""
+        try:
+            self._handle(host)
+        finally:
+            self.finished.add(host.name)
+
+    def _handle(self, host: Path) -> None:
         clone = self.dir.parent / "guest_private" / host.name
         shutil.copytree(host, clone)
         if self.early:  # a hostile job writing into the host-visible directory while it is still running
@@ -140,10 +191,10 @@ class FakeGuest(threading.Thread):
             shutil.copyfile(clone / "out.bundle", host / "out.bundle")
         if self.early or not os.path.lexists(host / "result.json"):
             shutil.copyfile(clone / "result.json", host / "result.json.tmp")
-            os.replace(host / "result.json.tmp", host / "result.json")
+            _replace(host / "result.json.tmp", host / "result.json")
         if (clone / "result.mac").exists() and (self.early or not os.path.lexists(host / "result.mac")):
             shutil.copyfile(clone / "result.mac", host / "result.mac.tmp")
-            os.replace(host / "result.mac.tmp", host / "result.mac")
+            _replace(host / "result.mac.tmp", host / "result.mac")
 
 
 class FakeVmDriver:

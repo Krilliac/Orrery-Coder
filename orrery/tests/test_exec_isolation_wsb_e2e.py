@@ -203,13 +203,37 @@ def test_the_job_runs_as_an_unprivileged_user_that_cannot_see_the_runner_or_the_
 
 
 def test_job_users_are_deleted_after_every_job(backend):
+    """With the default fresh VM per job this check could never fail (each VM only ever sees one user), so it runs in ONE VM that
+    serves several jobs (``trusted_input_batching``): a job user that survived its job would show up in the next job's ``net user``."""
+    import dataclasses
+    from orrery.exec_isolation import wsb
     adapter, caps, session = backend
-    run_shell(adapter, "bash", "echo x")
-    program = ("import subprocess, sys\n"
-               "out = subprocess.run(['net', 'user'], capture_output=True, text=True).stdout.split()\n"
-               "left = [w for w in out if w.startswith('orr') and len(w) == 15]\n"
-               "sys.exit('leftover job users: %s' % left if len(left) > 1 else 0)  # only this job's own user may exist\n")
-    assert run_lang("py", program).passed
+    session.close()  # one sandbox per host
+    batch = wsb.WsbSession(dataclasses.replace(session.cfg, trusted_input_batching=True), wsb.select_driver(session.cfg))
+    wsb.set_session(batch)
+    try:
+        run_shell(adapter, "bash", "echo first")
+        run_shell(adapter, "bash", "echo second")
+        program = ("import subprocess, sys\n"
+                   "out = subprocess.run(['net', 'user'], capture_output=True, text=True).stdout.split()\n"
+                   "left = [w for w in out if w.startswith('orr') and len(w) == 15]\n"
+                   "sys.exit('leftover job users: %s' % left if len(left) > 1 else 0)  # only this job's own user may exist\n")
+        assert run_lang("py", program).passed
+        assert len(batch.boots) == 1, batch.boots  # all three jobs really shared one VM, or the check above proves nothing
+    finally:
+        batch.close()
+        wsb.set_session(None)
+
+
+def test_the_job_process_inherits_only_its_three_standard_handles(backend):
+    adapter, caps, session = backend
+    program = ("import ctypes, sys\n"
+               "k = ctypes.WinDLL('kernel32', use_last_error=True)\n"
+               "flags = ctypes.c_uint()\n"
+               "open_handles = [h for h in range(4, 4096, 4) if k.GetHandleInformation(ctypes.c_void_p(h), ctypes.byref(flags))]\n"
+               "print('HANDLES', len(open_handles))\n"
+               "sys.exit(0 if len(open_handles) <= 12 else 'too many inherited handles: %d' % len(open_handles))\n")
+    assert run_lang("py", program).passed  # (the python runtime itself opens a few; the runner's pipes/files/job object must not leak)
 
 
 def test_cli_driver_has_no_gpu_and_no_clipboard(backend):

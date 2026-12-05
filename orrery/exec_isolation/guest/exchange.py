@@ -45,7 +45,7 @@ def take_key(path: str) -> bytes | None:
 # routes). No text of a localized `ipconfig` / `route print` is ever parsed. Anything empty, failed or unparseable is a problem.
 ADDRESS_COMMAND = ("Get-NetIPAddress -AddressFamily IPv4,IPv6 -ErrorAction Stop | Select-Object IPAddress | "
                    "ConvertTo-Json -Compress")
-ROUTE_COMMAND = ("Get-NetRoute -ErrorAction SilentlyContinue | Where-Object { $_.DestinationPrefix -in '0.0.0.0/0','::/0' } | "
+ROUTE_COMMAND = ("Get-NetRoute -ErrorAction Stop | Where-Object { $_.DestinationPrefix -in '0.0.0.0/0','::/0' } | "
                  "Select-Object DestinationPrefix,NextHop | ConvertTo-Json -Compress")
 
 
@@ -128,7 +128,8 @@ def process_job(job_dir: str, executor, *, sandbox_root: str, tokens: dict[str, 
                 executor.prepare()  # e.g. create the per-job unprivileged user; a failure here refuses the job
                 prepared = True
             result, out_bundle = jobcore.run_job(spec, in_bundle, sandbox_root, executor, sep="\\", pathsep=";", tokens=tokens,
-                                                 passthrough_env=passthrough, mirror=mirror)
+                                                 passthrough_env=passthrough, mirror=mirror,
+                                                 after_steps=getattr(executor, "quiesce", None))
         finally:
             if prepared:
                 executor.finish()  # kills the user's processes, deletes its tasks and the account (adds to executor.dirty on failure)

@@ -201,7 +201,8 @@ def test_malicious_results_are_refused(mutate):
 
 
 @pytest.mark.parametrize("raw", [b"", b"[]", b"null", b"{", b'{"proto":1,"proto":1}', b'{"a": NaN}', b"\xff\xfe",
-                                 b"[" * 100000, b'{"proto": 1e999}'])
+                                 pytest.param(b"[" * 100000, id="deeply-nested"),  # an explicit id: the 100000-char default id overflows PYTEST_CURRENT_TEST (32767 on Windows)
+                                 b'{"proto": 1e999}'])
 def test_unparseable_json_is_refused(raw):
     with pytest.raises(wire.UntrustedData):
         validate(raw)

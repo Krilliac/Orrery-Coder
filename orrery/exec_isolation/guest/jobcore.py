@@ -72,8 +72,10 @@ def _expand(text: str, tokens: dict[str, str]) -> str:
 def run_job(spec: dict, in_bundle: bytes | None, sandbox_root: str, executor, *, sep: str, pathsep: str = os.pathsep,
             tokens: dict[str, str],
             passthrough_env: dict[str, str], bundle_limits: bundle.Limits = bundle.Limits(),
-            mirror=None) -> tuple[dict, bytes | None]:
-    """Run one job. Returns ``(result_dict, out_bundle_or_None)``; the result dict is the guest -> host JSON body."""
+            mirror=None, after_steps=None) -> tuple[dict, bytes | None]:
+    """Run one job. Returns ``(result_dict, out_bundle_or_None)``; the result dict is the guest -> host JSON body.
+    ``after_steps()`` (e.g. kill every process the job's user still owns) runs after the last step and BEFORE the work tree is
+    read back, so nothing the job left running can change the files while they are packed."""
     _check_spec(spec)
     root = sandbox_root
     work, home, tmp, scripts = (os.path.join(root, d) for d in ("work", "home", "tmp", "scripts"))
@@ -135,6 +137,8 @@ def run_job(spec: dict, in_bundle: bytes | None, sandbox_root: str, executor, *,
             "stderr_b64": base64.b64encode(err).decode("ascii"), "seconds": round(float(outcome.seconds), 3),
             "launch_error": outcome.launch_error[:200] if outcome.launch_error else None,
         })
+    if after_steps is not None:
+        after_steps()
     out_bundle, dropped, overflow = None, 0, False
     if spec.get("return_tree"):
         try:

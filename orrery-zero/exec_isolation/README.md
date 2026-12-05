@@ -39,8 +39,13 @@ falls back to native execution.
    Mapping guard (allowlist plus deny scan, `orrery/exec_isolation/mapping.py`): refused are UNC, extended-length (`\\?\`) and `\\localhost\C$`
    aliases, drive roots, folders that contain the user profile, the temp folder or this repository, links/junctions inside the tree, and
    trees that hold `.ssh`, `.aws`, `.azure`, `.config\gh`, `.cache\huggingface`, `.cargo\credentials*`, `.git-credentials`, `.netrc`, an `.npmrc` with a
-   token, browser profiles or `AppData\Roaming`. Inside the user profile only `AppData\Local\Programs\<tool>` and `.rustup\toolchains\<tool>`
-   may be mapped. `exes` overrides must be plain relative paths (no `..`, quotes or shell metacharacters). The scan is bounded (400k
+   token, browser profiles or `AppData\Roaming`; files named `id_*`, `*.key`, `*.ppk`, `*.pfx`, `*.p12`, `*.jks`, `*.kdbx`, `ssh_host_*_key`,
+   `.pypirc`, `.env*`; and any `.pem`/`.crt`/`.cer`/`.asc`/`.p8`/`.pk8` file whose first 64 KiB holds a private-key block (certificates and public CA
+   bundles are fine, so a stock Python and Git for Windows pass; the one exception is the standard library's own test data under `Lib\test` and
+   `Lib\idlelib\idle_test`, which holds throw-away keys). A hard-linked file is refused only when another of its names (found with
+   `FindFirstFileNameW`) lies outside the mapped folder; links among files of the same toolchain are normal (Git for Windows has many). Inside the
+   user profile only `AppData\Local\Programs\<tool>` and `.rustup\toolchains\<tool>` may be mapped, and no other profile (anything beside your profile
+   under its parent folder) ever is. `exes` overrides must be plain relative paths (no `..`, quotes or shell metacharacters). The scan is bounded (400k
    entries) and refuses when it cannot finish.
 3. Smoke test: `set ORRERY_WSB_E2E=1 && python -m pytest -p no:cacheprovider orrery/tests/test_exec_isolation_wsb_e2e.py -q -s`
    (prints the measured boot time; the first boot is typically 10-30 s and is paid once per batch).
@@ -76,7 +81,8 @@ falls back to native execution.
   the VM is stopped); the whole exchange is deleted only after the VM is confirmed stopped, with a deletion that never follows a link.
 * Starting the runner: with the `wsb` CLI the runner is started as System with `wsb exec --id <id> -r System -c ...` (there is no
   LogonCommand; ExistingLogin would need `wsb connect`); with the legacy `WindowsSandbox.exe` a `LogonCommand` starts it as the sandbox logon
-  user. Before it says ready the runner checks that no non-loopback address and no default route exist and refuses otherwise; the host
+  user, an administrator that lacks the privilege to start processes as another user, so **the legacy driver is refused while `job_user` is on**
+  (install `wsb.exe`, or set `windows_sandbox.job_user` to false knowingly: jobs then run as that administrator). Before it says ready the runner checks that no non-loopback address and no default route exist and refuses otherwise; the host
   checks the same report. `Networking` is spelled `Disable` in `.wsb` XML (legacy driver) and `Disabled` for the CLI
   (`windows_sandbox.cli_networking_value`, default `Disabled`); which spelling the installed `wsb` accepts is verified by the e2e test, and a
   wrong spelling that leaves a network visible fails closed through the runtime check.
@@ -111,8 +117,12 @@ Untrusted: the model's code, everything the guest returns, files it creates.
   under its token inside the kill-on-close job object, and afterwards kills its processes, deletes the scheduled tasks created meanwhile,
   revokes the ACL entries and deletes the account. The runner does all exchange I/O itself, so a job cannot read the per-boot key (it is
   in System memory), cannot write `result.json`/`result.mac`, and cannot reach other jobs. Before saying ready the runner creates a test
-  user, runs `whoami /groups` as it and refuses to start if the user is an administrator or high-integrity; any later failure refuses the
-  job. There is no fallback to running as the runner: `windows_sandbox.job_user` (default true) can be switched off for debugging only and
+  user and PROVES the confinement as that user: creating a file in the exchange folder and in its `jobs` folder and listing the runner folder
+  must each fail with ACCESS_DENIED (mapped-folder ACLs may not be enforced, so nothing is assumed), `whoami /groups` must show no
+  administrator or high-integrity token, and the mapped `python -I -c 1` must start (toolchain readable, desktop usable); otherwise it refuses to
+  start. Each job user also gets an NTFS disk quota of 2 GiB on the guest's system volume (`fsutil quota`); if the quota cannot be set the job is
+  refused. The job process inherits only its three standard handles (a handle list), nothing else the runner holds open. After the last step the
+  user's processes are killed BEFORE the work tree is read back. Any later failure refuses the job. There is no fallback to running as the runner: `windows_sandbox.job_user` (default true) can be switched off for debugging only and
   the host refuses a runner that does not report an active job user while it is on. UNVERIFIED until the e2e run: ACLs on the mapped
   (shared) folders, `LogonUser` interactive logon in the sandbox, `CreateProcessAsUser` from the runner, readability of the read-only
   toolchain mappings by that user.
@@ -128,8 +138,10 @@ Untrusted: the model's code, everything the guest returns, files it creates.
   overridden in `cli_element_values`); the legacy `.wsb` file uses `Disable`.
 * "VM stopped" (legacy `WindowsSandbox.exe`) is a heuristic: no Windows Sandbox host process (including `vmmemWindowsSandbox`), no
   Sandbox compute system in `hcsdiag list` (when that tool exists), and a 3 s quiet grace period. With the `wsb` CLI the answer comes from
-  `wsb list --raw` (JSON, running states only; any other output counts every listed id as running). An unclear `wsb start` stops every
-  sandbox that lists as running, otherwise the session is marked stuck.
+  `wsb list --raw` (JSON, running states only; any other output counts every listed id as running). An unclear `wsb start` stops only the
+  sandboxes that appeared since just before it (one the owner opened by hand is never stopped; the start is refused and reported), otherwise
+  the session is marked stuck. `hcsdiag list` needs elevation: run unelevated it exits 27 and is then treated as NO information (the process
+  table and the grace period decide), never as "a sandbox is running".
 * A completion token can still be printed by the program itself (it is part of the source it runs); isolation does not change that.
 * Exchange folder: the host parses guest-controlled bytes (see above). A parser bug is the remaining exposure; the parsers are small, strict
   and covered by hostile-input tests, but they run in the host Python process. Deleting guest-writable trees is only done after the VM is
@@ -141,7 +153,9 @@ Untrusted: the model's code, everything the guest returns, files it creates.
   quotactl, swap, reboot, acct, lookup_dcookie, and `socketpair` outside AF_UNIX/AF_INET/AF_INET6; everything else stays allowed on purpose, an
   allowlist would break the toolchains) and a refusal at batch start if the installed bubblewrap does not understand those flags or the probes fail.
   The runner itself (outside bubblewrap) is the unprivileged `orrery` user and keeps its own sockets; the filter applies to jobs only.
-  Provisioning also sets `kernel.io_uring_disabled=2` (sysctl.d, applied by the `[boot]` command) and the self-check reports it.
+  Provisioning also writes `2` to `/proc/sys/kernel/io_uring_disabled` at every distro start (the `[boot]` command; procps is not installed) and
+  the self-check reports it. That setting belongs to the shared WSL2 kernel: it applies to EVERY WSL2 distro on the machine until `wsl --shutdown`.
+  Also denied: modify_ldt, syslog, uselib, pidfd_getfd, process_madvise, quotactl_fd, fanotify_init, kcmp.
 * Shared CPU/RAM/disk: `/tmp` and `/dev/shm` inside a job are tmpfs limited to 64 MiB each, and the job directory is watched against a
   256 MiB quota (checked every 0.2 s: a fast writer can overshoot it briefly, the per-file `RLIMIT_FSIZE` and the tmpfs sizes bound the
   rest). wsl rlimits (CPU, AS, NPROC, FSIZE, NOFILE) are per process, not a cgroup, so a fork storm of many small processes is bounded by
@@ -156,6 +170,10 @@ Untrusted: the model's code, everything the guest returns, files it creates.
 * Legacy `WindowsSandbox.exe` mode cannot list other instances; "VM stopped" is decided from the host process table (Windows Sandbox
   processes), never from the launcher exiting, and an unreadable process table counts as "still running". A pre-opened Sandbox window is not
   detected earlier than the runner handshake.
+* **AF_HYPERV (hvsocket) to host services** is a residual exposure of the Windows Sandbox guest: the guest keeps its Hyper-V integration
+  channels (and any hvsocket service the host registers), which no `.wsb` setting turns off. It is not network traffic, so the network-off
+  check does not see it; the job user cannot reach the runner's or other jobs' data, but a job can open hvsocket connections to host services
+  that accept them.
 * A stuck VM (cannot be confirmed stopped) keeps the host lock and the exchange folder and blocks further starts until the process exits.
 * A hostile sample that overruns its wall budget is a timed-out sample (the VM or distro is replaced), not an aborted eval.
 
@@ -190,7 +208,9 @@ No Windows Sandbox or the `orrery-exec` distro existed when this was written (fe
 written from documentation and fake-layer tests only and need the e2e runs: `wsb exec --id <id> -r System -c ...` (runner start as System; the
 runner reaching ready); the `Networking` spelling the CLI accepts (`Disabled` vs `Disable`); whether WSL2 honours the registry flags and
 `wsl.conf` settings; that the installed bubblewrap supports `--seccomp`, `--disable-userns` and `--size` (the batch refuses otherwise); the
-real `AF_VSOCK` and `unshare -U` denial; the Windows Sandbox process names used to confirm a legacy stop; that `route print`/`ipconfig` parse
+real `AF_VSOCK` and `unshare -U` denial; the per-job user machinery as a whole (`LogonUser`, `CreateProcessAsUser`, the ACL entries on the
+mapped folders and the preflight probes, `fsutil quota enforce/modify` for a local account, `CreateProcessAsUserW` under a handle list, the
+mapped python starting under that user's token and desktop); that WSL2 honours `command=/bin/sh -c '...'` in `[boot]`; the Windows Sandbox process names used to confirm a legacy stop; that `route print`/`ipconfig` parse
 as the network check expects in the guest; the exact `wsb start/list/stop` output and the `wsb list --raw` JSON shape (an id is any GUID in
 the text) and whether `--config` takes XML text or a file path (`cli_config_mode`); `<VGpu>` and the other `.wsb` element names; offline
 `dotnet restore` in the VM; the msys/Git Bash path behaviour in the guest; bubblewrap under WSL2's kernel; `/proc/mounts` contents used by

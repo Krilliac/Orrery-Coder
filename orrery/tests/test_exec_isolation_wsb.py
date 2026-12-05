@@ -22,7 +22,7 @@ from orrery.exec_isolation.guest import bundle, jobcore  # noqa: E402
 from orrery.execution_guard import ExecutionRefused  # noqa: E402
 from orrery.tests.exec_isolation_fakes import (fake_home,  # noqa: F401,E402
                                                FakeVmDriver, ScriptedExecutor, echo_token_script, make_sandbox_root,  # noqa: E402
-                                               make_toolchains, multilang_request, tooluse_request, wsb_config)
+                                               make_toolchains, multilang_request, patient, tooluse_request, wsb_config)
 from orrery.tests.test_exec_isolation_core import _try_link, raw_entry  # noqa: E402
 
 
@@ -223,6 +223,7 @@ def test_raw_garbage_and_duplicate_keys_are_refused(make_session):
 
 def test_unexpected_files_in_the_job_directory_are_refused(make_session):
     session, _ = make_session(tamper=lambda host, clone: (host / "payload.exe").write_bytes(b"MZ"))
+    patient(session)
     assert is_untrusted(run_py(session, timeout=0.2, compile_timeout=0.2))
 
 
@@ -238,11 +239,12 @@ def test_symlink_or_junction_instead_of_result_is_refused(make_session, tmp_path
     def tamper(host: Path, clone: Path):
         os.symlink(clone / "result.json", host / "result.json")  # a link to a good result instead of the file itself
     session, _ = make_session(tamper=tamper)
+    patient(session)
     assert is_untrusted(run_py(session, timeout=0.2, compile_timeout=0.2))
 
 
 def test_replaced_jobs_directory_is_refused(tmp_path):
-    real, target = tmp_path / "real", tmp_path / "elsewhere"
+    real, target = tmp_path / "real", tmp_path / "homes" / "elsewhere"
     real.mkdir()
     target.mkdir()
     wire.check_real_dir(str(real))

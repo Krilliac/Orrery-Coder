@@ -148,6 +148,8 @@ class WsbCliDriver:
 
     name = "wsb-cli"
     runs_runner_itself = False  # the runner is started with ``wsb exec -r System`` (see start_runner), not a LogonCommand
+    runner_is_system = True
+    lists_instance_ids = True
 
     def __init__(self, exe: str, config_mode: str = "xml", networking_value: str = "Disabled", disable_value: str = "Disabled",
                  element_values: dict | None = None) -> None:
@@ -207,23 +209,30 @@ class WsbCliDriver:
 
     def start(self, xml: str, wsb_file: Path, timeout: float) -> str:
         config = xml if self.config_mode == "xml" else str(wsb_file)
+        before = set(self.list_running())  # sandboxes that exist before ours (the owner may have opened one by hand)
         code, text = self._run(["start", "--config", config], timeout)
         ids = _GUID.findall(text)
         if code != 0 or len(set(ids)) != 1:
-            self._stop_everything_after_unclear_start()
+            foreign = self._stop_ours_after_unclear_start(before)
             raise ExecutionRefused("wsb start failed or did not report exactly one sandbox id"
-                                   + ("; a sandbox may still be running (session marked stuck)" if self.start_unconfirmed else ""))
+                                   + ("; a sandbox may still be running (session marked stuck)" if self.start_unconfirmed else "")
+                                   + ("; a sandbox that was already running was left alone, close it yourself" if foreign else ""))
         return ids[0]
 
-    def _stop_everything_after_unclear_start(self) -> None:
-        """A sandbox may have been launched even though no single id came back: stop every sandbox that lists as running (the
-        host lock guarantees none of them is another Orrery process's). If that cannot be confirmed, the session is stuck."""
+    def _stop_ours_after_unclear_start(self, before: set[str]) -> bool:
+        """A sandbox may have been launched even though no single id came back: stop the sandboxes that were not there before
+        ``start`` (never one the owner opened by hand). If that cannot be confirmed, the session is stuck. Returns True when a
+        pre-existing sandbox was left running."""
         try:
             for handle in self.list_running():
-                self.stop(handle)
-            self.start_unconfirmed = bool(self.list_running())
+                if handle not in before:
+                    self.stop(handle)
+            now = set(self.list_running())
+            self.start_unconfirmed = bool(now - before)
+            return bool(now & before)
         except ExecutionRefused:
             self.start_unconfirmed = True
+            return False
 
     def stop(self, handle: str, timeout: float = 60) -> None:
         try:
@@ -241,6 +250,8 @@ class LegacyDriver:
 
     name = "windowssandbox-exe"
     runs_runner_itself = True  # LogonCommand in the .wsb starts the runner (as the sandbox's logon user, not System)
+    runner_is_system = False  # that user (WDAGUtilityAccount) is an administrator without SeAssignPrimaryTokenPrivilege
+    lists_instance_ids = False  # list_running() names host processes, never the "legacy-client" handle
     networking_value = "Disable"
 
     def __init__(self, exe: str, process_lister: Callable[[], "set[str] | None"] | None = None, *, grace_s: float = 3.0,
@@ -254,15 +265,17 @@ class LegacyDriver:
 
     @staticmethod
     def _hcsdiag() -> "str | None":
-        """Output of ``hcsdiag list`` (compute systems) when that tool exists, else None."""
+        """Output of ``hcsdiag list`` (compute systems), or None when there is no usable answer: the tool is absent, fails, or
+        is run without the privileges it needs (unelevated it exits 27, "insufficient privileges"). None means NO INFORMATION,
+        and the process-table heuristic alone decides; it is never read as "a sandbox is running"."""
         exe = _find_exe("hcsdiag.exe")
         if exe is None:
             return None
         try:
             done = subprocess.run([exe, "list"], capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
         except (OSError, subprocess.SubprocessError):
-            return "unreadable"
-        return done.stdout.decode("utf-8", "replace") if done.returncode == 0 else "unreadable"
+            return None
+        return done.stdout.decode("utf-8", "replace") if done.returncode == 0 else None
 
     @staticmethod
     def _tasklist() -> "set[str] | None":
@@ -295,7 +308,7 @@ class LegacyDriver:
             return ["unknown-process-state"]
         found = sorted(n for n in names if n in SANDBOX_PROCESSES)
         hcs = self._hcs()  # a compute system owned by the sandbox service also counts when the process names look clean
-        if hcs is not None and ("sandbox" in hcs.lower() or hcs == "unreadable"):
+        if hcs is not None and "sandbox" in hcs.lower():
             found.append("hcs-compute-system")
         now = self._clock()
         if found:
@@ -396,6 +409,10 @@ class WsbSession:
             raise ExecutionRefused("a previous Windows Sandbox could not be confirmed stopped; refusing to start another")
         if "python" not in cfg.toolchains:
             raise ExecutionRefused("windows-sandbox needs the 'python' toolchain mapped (it runs the in-VM runner)")
+        if cfg.job_user and not getattr(self.driver, "runner_is_system", True):
+            raise ExecutionRefused("the legacy WindowsSandbox.exe driver starts the runner as an administrator that cannot start "
+                                   "processes as another user, so jobs would run as that administrator; install wsb.exe "
+                                   "(Windows 11 24H2 or later) or set windows_sandbox.job_user to false explicitly")
         forbidden = self._forbidden_roots()
         tools = {name: check_mapping_path(tc.host_path, forbidden) for name, tc in cfg.toolchains.items()}
         if not (RUNNER_SOURCE_DIR / "win_runner.py").is_file():
@@ -624,9 +641,15 @@ class WsbSession:
                 raise GuestUnresponsive()
             if now >= next_check:
                 next_check = now + self._liveness
-                if self._handle is not None and self._handle not in self.driver.list_running():
+                if self._handle is not None and not self._guest_alive():
                     raise GuestUnresponsive()
             self._sleep(self._poll)
+
+    def _guest_alive(self) -> bool:
+        """Is the VM still there? Drivers that list instance ids are asked for ours; the legacy driver only lists host
+        processes, so for it any listed process means the sandbox is alive."""
+        running = self.driver.list_running()
+        return self._handle in running if getattr(self.driver, "lists_instance_ids", True) else bool(running)
 
     def _accept(self, job: str, job_dir: Path, plan: langspec.Plan) -> tuple[wire.JobResult, bytes | None]:
         try:

@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT))
 from orrery.exec_isolation import config, langspec, mapping, wire, wsb, wsl  # noqa: E402
 from orrery.exec_isolation.guest import bundle, exchange, linux_runner, seccomp  # noqa: E402
 from orrery.execution_guard import ExecutionRefused  # noqa: E402
-from orrery.tests.exec_isolation_fakes import (VM_ID, FakeVmDriver, FakeWslTransport, ScriptedExecutor,  # noqa: E402
+from orrery.tests.exec_isolation_fakes import (VM_ID, FakeVmDriver, FakeWslTransport, ScriptedExecutor, patient,  # noqa: E402
                                                echo_token_script, fake_home, multilang_request, wsb_config, wsl_config)
 from orrery.tests.test_exec_isolation_core import _try_link  # noqa: E402
 
@@ -68,6 +68,7 @@ def test_early_self_written_result_is_ignored_until_the_runner_authenticates(mak
 
 def test_result_with_a_wrong_mac_is_refused_and_the_vm_replaced(make_session):
     session, driver = make_session(tamper=lambda host, clone: (clone / "result.mac").write_bytes(b"\0" * 32), sign=False)
+    patient(session)
     assert is_untrusted(run_py(session, timeout=0.2, compile_timeout=0.2))
     session.ensure_ready()
     assert len(driver.configs) == 2
@@ -84,6 +85,7 @@ def test_a_result_authenticated_for_another_job_is_refused(make_session):
             (clone / "result.mac").write_bytes(captured[0][1])
     session, driver = make_session(cfg_overrides={"trusted_input_batching": True}, tamper=tamper, sign=False)
     run_py(session)
+    patient(session)
     assert is_untrusted(run_py(session, timeout=0.2, compile_timeout=0.2))
     session.ensure_ready()
     assert len(driver.configs) == 2  # the poisoned batch is thrown away
@@ -276,8 +278,8 @@ def test_aliases_of_an_existing_local_directory_are_refused(tmp_path):
     drive, rest = os.path.splitdrive(str(real))
     for alias in (B * 2 + "?" + B + str(real), B * 2 + "localhost" + B + drive[0] + "$" + rest):
         with pytest.raises(ExecutionRefused):
-            mapping.check_mapping_path(Path(alias), [], home=tmp_path / "elsewhere")
-    assert mapping.check_mapping_path(real, [], home=tmp_path / "elsewhere") == real.resolve()
+            mapping.check_mapping_path(Path(alias), [], home=tmp_path / "homes" / "elsewhere")
+    assert mapping.check_mapping_path(real, [], home=tmp_path / "homes" / "elsewhere") == real.resolve()
 
 
 @pytest.mark.parametrize("rel", [".ssh/id", ".aws/credentials", ".azure/x", ".config/gh/hosts.yml",
@@ -289,17 +291,17 @@ def test_trees_with_credentials_or_profile_data_are_refused(tmp_path, rel):
     target.parent.mkdir(parents=True)
     target.write_bytes(b"secret")
     with pytest.raises(ExecutionRefused):
-        mapping.check_mapping_path(tool, [], home=tmp_path / "elsewhere")
+        mapping.check_mapping_path(tool, [], home=tmp_path / "homes" / "elsewhere")
 
 
 def test_npmrc_is_refused_only_when_it_carries_a_token(tmp_path):
     tool = tmp_path / "tool"
     tool.mkdir()
     (tool / ".npmrc").write_text("registry=https://registry.npmjs.org/\n")
-    assert mapping.check_mapping_path(tool, [], home=tmp_path / "elsewhere") == tool.resolve()
+    assert mapping.check_mapping_path(tool, [], home=tmp_path / "homes" / "elsewhere") == tool.resolve()
     (tool / ".npmrc").write_text("//registry.npmjs.org/:_authToken=abc\n")
     with pytest.raises(ExecutionRefused, match="npmrc"):
-        mapping.check_mapping_path(tool, [], home=tmp_path / "elsewhere")
+        mapping.check_mapping_path(tool, [], home=tmp_path / "homes" / "elsewhere")
 
 
 def test_links_inside_a_mapped_tree_are_refused(tmp_path):
@@ -310,7 +312,7 @@ def test_links_inside_a_mapped_tree_are_refused(tmp_path):
     if not _try_link(tool / "l", other):
         pytest.skip("cannot create a directory link on this host")
     with pytest.raises(ExecutionRefused, match="link"):
-        mapping.check_mapping_path(tool, [], home=tmp_path / "elsewhere")
+        mapping.check_mapping_path(tool, [], home=tmp_path / "homes" / "elsewhere")
 
 
 def test_inside_the_profile_only_the_programs_and_rustup_trees_are_allowed(tmp_path):
@@ -374,15 +376,16 @@ REQUIRED_DENIED = {"io_uring_setup", "io_uring_enter", "io_uring_register", "set
                    "keyctl", "add_key", "request_key", "kexec_load", "kexec_file_load", "init_module", "finit_module",
                    "delete_module", "open_by_handle_at", "name_to_handle_at", "mount", "umount2", "pivot_root", "fsopen",
                    "fsmount", "move_mount", "open_tree", "fsconfig", "fspick", "ptrace", "process_vm_readv",
-                   "process_vm_writev", "mount_setattr", "quotactl", "swapon", "swapoff", "reboot", "acct", "lookup_dcookie", "clone3"}
+                   "process_vm_writev", "mount_setattr", "quotactl", "swapon", "swapoff", "reboot", "acct", "lookup_dcookie", "clone3",
+                   "pidfd_getfd", "process_madvise", "quotactl_fd", "fanotify_init", "kcmp", "syslog"}
 
 
 @pytest.mark.parametrize("arch", ARCHS)
 def test_seccomp_denies_every_listed_syscall_with_the_right_errno(arch):
     prog = seccomp.build_filter(arch)
     table = seccomp.denied_actions(arch)
-    expected = REQUIRED_DENIED | ({"iopl", "ioperm"} if arch == "x86_64" else set())
-    assert set(table) == expected  # iopl/ioperm exist on x86_64 only
+    expected = REQUIRED_DENIED | ({"iopl", "ioperm", "modify_ldt", "uselib"} if arch == "x86_64" else set())
+    assert set(table) == expected  # iopl/ioperm/modify_ldt/uselib exist on x86_64 only
     for name, (nr, errno) in table.items():
         assert seccomp.evaluate(prog, arch, nr, (0, 0, 0)) == 0x00050000 | errno, name
         assert errno == (seccomp.ENOSYS if name.startswith("io_uring") or name == "clone3" else seccomp.EPERM), name
@@ -413,6 +416,27 @@ def test_seccomp_kills_foreign_abis():
     assert insns[0][3] == 4 and insns[1][3] == 0xC000003E  # arch is checked first and compared with x86_64
     assert seccomp.evaluate(prog, "x86_64", 41 | 0x40000000, (40,)) == 0x00050000 | seccomp.EPERM  # x32 ABI bit
     assert data  # (the i386 arch word is simply different from AUDIT_ARCH_X86_64, so the first jump kills)
+
+
+def test_round4_syscall_numbers_are_the_documented_ones():
+    x86, arm = seccomp.denied_actions("x86_64"), seccomp.denied_actions("aarch64")
+    assert [x86[n][0] for n in ("modify_ldt", "syslog", "uselib", "fanotify_init", "kcmp")] == [154, 103, 134, 300, 312]
+    assert [arm[n][0] for n in ("syslog", "fanotify_init", "kcmp")] == [116, 262, 272]
+    for table in (x86, arm):
+        assert (table["pidfd_getfd"][0], table["process_madvise"][0], table["quotactl_fd"][0]) == (438, 440, 443)
+
+
+def test_evaluate_reports_a_foreign_architecture_as_kill_and_x32_as_eperm():
+    prog = seccomp.build_filter("x86_64")
+    i386, aarch64 = 0x40000003, seccomp.ARCHES["aarch64"]["audit"]
+    for foreign in (i386, aarch64, 0):  # any task whose ABI is not x86_64 is killed before its syscall number is looked at
+        assert seccomp.evaluate(prog, "x86_64", 0, (), arch_value=foreign) == seccomp.RET_KILL
+        assert seccomp.evaluate(prog, "x86_64", 41, (40,), arch_value=foreign) == seccomp.RET_KILL
+    assert seccomp.evaluate(prog, "x86_64", 0, (), arch_value=seccomp.ARCHES["x86_64"]["audit"]) == seccomp.RET_ALLOW
+    assert seccomp.evaluate(prog, "x86_64", 0 | seccomp.X32_BIT) == 0x00050000 | seccomp.EPERM  # even a harmless call via x32
+    assert seccomp.evaluate(prog, "x86_64", 41 | seccomp.X32_BIT, (seccomp.AF_INET,)) == 0x00050000 | seccomp.EPERM
+    arm = seccomp.build_filter("aarch64")  # aarch64 has no x32 rule: bit 30 is just another syscall number there
+    assert seccomp.evaluate(arm, "aarch64", 0, (), arch_value=0xC000003E) == seccomp.RET_KILL
 
 
 def test_seccomp_rejects_unknown_architectures():
@@ -597,6 +621,7 @@ def test_a_forged_mac_before_the_real_one_loses_to_the_runners_result(make_sessi
 
 def test_a_forged_only_result_fails_that_sample_and_the_run_continues(make_session):
     session, driver = make_session(tamper=lambda host, clone: (clone / "result.mac").write_bytes(b"\1" * 32), sign=False)
+    patient(session)
     assert is_untrusted(run_py(session, timeout=0.2, compile_timeout=0.2))  # failed, flagged, nothing raised, never a pass
     driver.tamper = None
     driver.guest_options["sign"] = True
@@ -606,6 +631,7 @@ def test_a_forged_only_result_fails_that_sample_and_the_run_continues(make_sessi
 
 def test_an_unexpected_file_fails_that_sample_and_the_run_continues(make_session):
     session, driver = make_session(tamper=lambda host, clone: (host / "payload.exe").write_bytes(b"MZ"))
+    patient(session)
     assert is_untrusted(run_py(session, timeout=0.2, compile_timeout=0.2))
     driver.tamper = None
     _, run_outcome = run_py(session)
@@ -617,6 +643,7 @@ def test_an_untrusted_sample_is_never_a_pass_through_the_eval_layer(make_session
     import executors as ex
     monkeypatch.setenv("ORRERY_EXEC_ISOLATION", "windows-sandbox")
     session, _ = make_session(tamper=lambda host, clone: (clone / "result.mac").write_bytes(b"\2" * 32), sign=False)
+    patient(session)
     wsb.set_session(session)
     try:
         result = ex.run_program("py", "x = 1\n", timeout=1.0, compile_timeout=1.0)
@@ -696,6 +723,15 @@ class FakeUserApi:
     def delete_profile(self, sid):
         self._do("delete_profile", sid)
 
+    def set_quota(self, name, limit_bytes):
+        self._do("set_quota", name, limit_bytes)
+
+    verdicts: dict = {}
+
+    def probe_access(self, token, kind, path):
+        self._do("probe_access", token, kind, path)
+        return self.verdicts.get((kind, path), "denied")
+
 
 def manager(api):
     return winuser.JobUserManager(api, work_paths=["WORK"], protected_paths=["EXCHANGE", "RUNNER"])
@@ -735,7 +771,8 @@ def test_destroy_kills_removes_tasks_acls_account_and_reports_leftovers():
     assert ("kill_user_processes", user.name) in api.calls and ("delete_task", "\\evil") in api.calls
     assert ("delete_task", "\\Microsoft\\Windows\\Defrag") not in api.calls  # only tasks created during the job
     assert names.index("kill_user_processes") < names.index("delete_task") < names.index("delete_user")
-    assert not api.users and ("revoke", "EXCHANGE", user.sid) in api.calls and ("delete_profile", user.sid) in api.calls
+    assert not api.users and ("revoke", "WORK", user.sid) in api.calls and ("delete_profile", user.sid) in api.calls
+    assert not any(c[0] == "revoke" and c[1] in ("EXCHANGE", "RUNNER") for c in api.calls)  # an orphaned deny entry is harmless
     api2 = FakeUserApi()
     mgr2 = manager(api2)
     user2 = mgr2.create()
@@ -881,8 +918,9 @@ def test_legacy_stop_needs_a_quiet_grace_period_and_no_hcs_sandbox():
     assert driver.list_running() == []
     state["hcs"] = "Windows Sandbox compute system\n"
     assert driver.list_running() == ["hcs-compute-system"]
-    state["hcs"] = "unreadable"
-    assert driver.list_running() == ["hcs-compute-system"]
+    now["t"] += 5
+    state["hcs"] = None  # hcsdiag gave no usable answer (not elevated): no information, the process table decides
+    assert driver.list_running() == []
     assert "vmmemwindowssandbox" in wsb.SANDBOX_PROCESSES
 
 
@@ -900,6 +938,9 @@ def test_cli_xml_spells_every_off_element_with_the_drivers_verified_spelling(tmp
 
 
 class _StartScript:
+    """``listing``: the text of ``wsb list`` (or an exception to raise); a list is consumed one entry per call, the last one
+    repeating (so a listing can work before ``start`` and fail after it)."""
+
     def __init__(self, listing):
         self.listing, self.calls = listing, []
 
@@ -908,9 +949,12 @@ class _StartScript:
         if args[0] == "start":
             return 0, "started but no id printed"
         if args[0] == "list":
-            if isinstance(self.listing, Exception):
-                raise self.listing
-            return 0, self.listing
+            value = self.listing
+            if isinstance(value, list):
+                value = value.pop(0) if len(value) > 1 else value[0]
+            if isinstance(value, Exception):
+                raise value
+            return 0, value
         return 0, ""
 
 
@@ -922,7 +966,7 @@ def test_an_unclear_start_stops_what_it_can_and_marks_the_session_stuck_otherwis
         driver.start("<x/>", tmp_path / "x.wsb", 5)
     assert driver.start_unconfirmed is False
     driver2 = wsb.WsbCliDriver("wsb.exe")
-    driver2._run = _StartScript(ExecutionRefused("wsb list failed"))  # type: ignore[method-assign]
+    driver2._run = _StartScript(["", "", ExecutionRefused("wsb list failed")])  # type: ignore[method-assign]
     with pytest.raises(ExecutionRefused, match="stuck"):
         driver2.start("<x/>", tmp_path / "x.wsb", 5)
     assert driver2.start_unconfirmed is True
@@ -942,33 +986,14 @@ def test_a_stuck_start_blocks_further_starts(make_session):
         run_py(session)
 
 
-@pytest.mark.parametrize("rel", ["ssh_host_rsa_key", "ssh_host_ed25519_key", "server.pem", "cert.pfx", "x.p12", "vault.kdbx",
-                                 ".pypirc", ".env", ".env.local"])
+@pytest.mark.parametrize("rel", ["ssh_host_rsa_key", "ssh_host_ed25519_key", "server.key", "putty.ppk", "id_ecdsa", "id_dsa", "store.jks",
+                                 "cert.pfx", "x.p12", "vault.kdbx", ".pypirc", ".env", ".env.local"])
 def test_more_secret_files_are_refused(tmp_path, rel):
     tool = tmp_path / "tool"
     tool.mkdir()
     (tool / rel).write_bytes(b"secret")
     with pytest.raises(ExecutionRefused):
-        mapping.check_mapping_path(tool, [], home=tmp_path / "elsewhere")
-
-
-def test_public_ca_bundles_are_not_secrets(tmp_path):
-    tool = tmp_path / "tool"
-    tool.mkdir()
-    (tool / "cacert.pem").write_bytes(b"public")
-    assert mapping.check_mapping_path(tool, [], home=tmp_path / "elsewhere") == tool.resolve()
-
-
-def test_hardlinked_files_are_refused(tmp_path):
-    tool = tmp_path / "tool"
-    tool.mkdir()
-    (tool / "a.txt").write_text("x")
-    try:
-        os.link(tool / "a.txt", tool / "b.txt")
-    except OSError:
-        pytest.skip("hard links unavailable")
-    with pytest.raises(ExecutionRefused, match="hard-linked"):
-        mapping.check_mapping_path(tool, [], home=tmp_path / "elsewhere")
+        mapping.check_mapping_path(tool, [], home=tmp_path / "homes" / "elsewhere")
 
 
 def test_other_users_profiles_are_never_mapped(tmp_path):

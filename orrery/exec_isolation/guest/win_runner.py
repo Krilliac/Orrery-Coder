@@ -35,6 +35,7 @@ except ImportError:  # run as a script inside the VM
 SANDBOX_ROOT = r"C:\sandbox"
 MIRROR_ROOT = r"C:\orrery_mirrors"
 RUNNER_DIR = r"C:\orrery_guest"
+JOB_QUOTA_BYTES = 2 << 30  # NTFS quota per job user on the guest's system volume
 _PASSTHROUGH = ("SystemRoot", "windir", "SystemDrive", "COMSPEC", "PATHEXT", "PROCESSOR_ARCHITECTURE",
                 "NUMBER_OF_PROCESSORS", "OS", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "CommonProgramFiles",
                 "ProgramData", "ALLUSERSPROFILE")
@@ -134,6 +135,11 @@ class WindowsExecutor:
         if self.manager is not None:
             os.makedirs(SANDBOX_ROOT, exist_ok=True)
             self._user = self.manager.create()
+
+    def quiesce(self) -> None:
+        """After the last step and before the work tree is read back: kill everything the job user still owns."""
+        if self._user is not None:
+            self.dirty.extend(self.manager.quiesce(self._user))
 
     def finish(self) -> None:
         user, self._user = self._user, None
@@ -269,28 +275,35 @@ def network_problems() -> list[str]:
 
 
 def build_manager(exchange_dir: str):
-    """The per-job user manager, with a preflight: create a user, run ``whoami /groups`` as it, check it is not an administrator,
-    delete it. Returns (manager, None) or (None, reason): the runner then refuses to start instead of running jobs as itself."""
+    """The per-job user manager, with a preflight that PROVES the confinement instead of assuming it. A throw-away user is
+    created, and as that user: creating a file in the exchange folder and in its jobs folder and listing the runner folder must
+    each fail with ACCESS_DENIED (mapped-folder DACLs may not be enforced); ``whoami /groups`` must show no administrator or high
+    integrity; and the mapped python must start (toolchain readable, desktop usable). The user is deleted again. Returns
+    (manager, None) or (None, reason): the runner then refuses to start instead of running jobs as itself."""
     try:
         api = winuser.Win32UserApi()
-        manager = winuser.JobUserManager(api, work_paths=[SANDBOX_ROOT], protected_paths=[exchange_dir, RUNNER_DIR])
+        manager = winuser.JobUserManager(api, work_paths=[SANDBOX_ROOT], protected_paths=[exchange_dir, RUNNER_DIR],
+                                         quota_bytes=JOB_QUOTA_BYTES)
         os.makedirs(SANDBOX_ROOT, exist_ok=True)
         user = manager.create()
         problems: list[str] = []
         try:
-            whoami = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "whoami.exe")
-            proc = api.spawn(user.token, [whoami, "/groups"], SANDBOX_ROOT, {"SystemRoot": os.environ.get("SystemRoot", "")})
-            ntdll.NtResumeProcess(proc._handle)  # noqa: SLF001
-            proc.wait(30)
-            text = proc.stdout.read().decode("utf-8", "replace")
-            proc.close()
-            if proc.returncode != 0 or "S-1-5-32-544" in text or "S-1-16-12288" in text or "S-1-16-16384" in text:
-                problems.append("whoami")
+            problems += manager.access_problems(user, [("exchange", "create", exchange_dir),
+                                                       ("jobs", "create", os.path.join(exchange_dir, "jobs")),
+                                                       ("runner", "list", RUNNER_DIR)])
+            executor = WindowsExecutor(manager=manager)
+            executor._user = user  # noqa: SLF001 - the preflight runs under the same spawn path as a job (output read on threads)
+            env = {"SystemRoot": os.environ.get("SystemRoot", r"C:\Windows")}
+            system32 = os.path.join(env["SystemRoot"], "System32")
+            problems += manager.process_problems(
+                user, lambda argv: executor.run(argv, SANDBOX_ROOT, env, 30.0, 65536, 65536, False),
+                whoami=os.path.join(system32, "whoami.exe"), python=sys.executable)
+            problems += executor.dirty
         except Exception:
-            problems.append("spawn")
+            problems.append("preflight")
         problems += manager.destroy(user)
         if problems:
-            return None, "the per-job user preflight failed: " + ",".join(problems)[:100]
+            return None, "the per-job user preflight failed: " + ",".join(problems)[:150]
         return manager, None
     except Exception as exc:
         return None, "per-job users are unavailable: " + type(exc).__name__
