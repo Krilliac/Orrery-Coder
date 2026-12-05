@@ -1,0 +1,279 @@
+"""In-VM job runner for the Windows Sandbox backend. Mapped read-only into the guest and started by LogonCommand:
+
+    <mapped python> C:\\orrery_guest\\win_runner.py C:\\exchange
+
+Protocol (exchange folder is the only channel; the host creates one job directory at a time):
+  ready.json                   written once the runner is polling
+  jobs/<32 hex>/in.bundle      optional input tree (work/ contents)
+  jobs/<32 hex>/spec.json      trusted job spec; written last (atomic rename), so its presence means "go"
+  jobs/<32 hex>/out.bundle     optional returned work tree
+  jobs/<32 hex>/result.json    result (atomic rename), written after the job's process tree was killed
+  stop                         the runner shuts the VM down
+Each job runs in a freshly emptied ``C:\\sandbox`` on the guest's local disk (never inside the mapped folder), in a
+kill-on-close Windows job object with active-process and memory ceilings. Stdlib only. Windows only.
+"""
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from ctypes import wintypes
+
+try:
+    from . import exchange, jobcore
+except ImportError:  # run as a script inside the VM
+    import exchange  # type: ignore[no-redef]
+    import jobcore  # type: ignore[no-redef]
+
+SANDBOX_ROOT = r"C:\sandbox"
+MIRROR_ROOT = r"C:\orrery_mirrors"
+_PASSTHROUGH = ("SystemRoot", "windir", "SystemDrive", "COMSPEC", "PATHEXT", "PROCESSOR_ARCHITECTURE",
+                "NUMBER_OF_PROCESSORS", "OS", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "CommonProgramFiles",
+                "ProgramData", "ALLUSERSPROFILE")
+
+k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+ntdll = ctypes.WinDLL("ntdll")
+
+
+class _IoCounters(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_ulonglong) for n in ("r", "w", "o", "rb", "wb", "ob")]
+
+
+class _Basic(ctypes.Structure):
+    _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong), ("PerJobUserTimeLimit", ctypes.c_longlong),
+                ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD), ("SchedulingClass", wintypes.DWORD)]
+
+
+class _Extended(ctypes.Structure):
+    _fields_ = [("Basic", _Basic), ("Io", _IoCounters), ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+
+class _ProcessEntry(ctypes.Structure):
+    _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
+
+
+k32.CreateJobObjectW.restype = wintypes.HANDLE
+k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+k32.CloseHandle.argtypes = [wintypes.HANDLE]
+k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry)]
+k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry)]
+ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+
+
+def snapshot_processes() -> dict[int, str]:
+    handle = k32.CreateToolhelp32Snapshot(2, 0)
+    found: dict[int, str] = {}
+    if handle in (None, wintypes.HANDLE(-1).value):
+        return found
+    try:
+        entry = _ProcessEntry()
+        entry.dwSize = ctypes.sizeof(entry)
+        ok = k32.Process32FirstW(handle, ctypes.byref(entry))
+        while ok:
+            found[int(entry.th32ProcessID)] = entry.szExeFile
+            ok = k32.Process32NextW(handle, ctypes.byref(entry))
+    finally:
+        k32.CloseHandle(handle)
+    return found
+
+
+def _drain(stream, limit: int, tail: bool, sink: dict) -> None:
+    buf = bytearray()
+    total = 0
+    try:
+        while True:
+            chunk = stream.read1(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if tail:
+                buf += chunk
+                if len(buf) > 2 * limit:
+                    del buf[:len(buf) - limit]
+            elif len(buf) < limit:
+                buf += chunk[:limit - len(buf)]
+    except (OSError, ValueError):
+        pass
+    finally:
+        sink["data"] = bytes(buf[-limit:] if tail else buf)
+        sink["total"] = total
+
+
+class WindowsExecutor:
+    """Runs one step inside a fresh job object. ``dirty`` collects reasons the VM should not be reused."""
+
+    def __init__(self, job_memory_mb: int = 2048, max_processes: int = 256) -> None:
+        self.job_memory_mb = job_memory_mb
+        self.max_processes = max_processes
+        self.dirty: list[str] = []
+
+    def _new_job(self):
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            raise OSError("CreateJobObject failed")
+        info = _Extended()
+        info.Basic.LimitFlags = 0x8 | 0x200 | 0x2000  # active process, job memory, kill on close
+        info.Basic.ActiveProcessLimit = self.max_processes
+        info.JobMemoryLimit = self.job_memory_mb << 20
+        if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            k32.CloseHandle(job)
+            raise OSError("SetInformationJobObject failed")
+        return job
+
+    def run(self, argv, cwd, env, timeout, max_out, max_err, tail) -> jobcore.StepOutcome:
+        started = time.monotonic()
+        try:
+            job = self._new_job()
+        except OSError as exc:
+            return jobcore.StepOutcome(None, launch_error="OSError: job object unavailable", seconds=0.0)
+        proc = None
+        try:
+            proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, creationflags=0x4 | 0x8000000 | 0x200)  # suspended
+            if not k32.AssignProcessToJobObject(job, int(proc._handle)):  # noqa: SLF001
+                proc.kill()
+                raise OSError("assign failed")
+            ntdll.NtResumeProcess(int(proc._handle))  # noqa: SLF001
+        except (OSError, ValueError) as exc:
+            if proc is not None:
+                proc.kill()
+            k32.CloseHandle(job)
+            return jobcore.StepOutcome(None, launch_error=type(exc).__name__ + ": process launch refused",
+                                       seconds=time.monotonic() - started)
+        sinks = ({}, {})
+        readers = [threading.Thread(target=_drain, args=(proc.stdout, max_out, tail, sinks[0]), daemon=True),
+                   threading.Thread(target=_drain, args=(proc.stderr, max_err, tail, sinks[1]), daemon=True)]
+        for reader in readers:
+            reader.start()
+        timed_out = False
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        k32.TerminateJobObject(job, 1)  # always: nothing may outlive its step
+        k32.CloseHandle(job)
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.dirty.append("process-survived-kill")
+        for reader in readers:
+            reader.join(timeout=5)
+            if reader.is_alive():
+                self.dirty.append("output-pipe-held-open")
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                stream.close()
+            except OSError:
+                pass
+        if timed_out:
+            self.dirty.append("timeout")
+        out = sinks[0].get("data", b"")
+        err = sinks[1].get("data", b"")
+        truncated = sinks[0].get("total", 0) > max_out
+        return jobcore.StepOutcome(None if timed_out else proc.returncode, timed_out,
+                                   truncated or sinks[1].get("total", 0) > max_err, out, err,
+                                   time.monotonic() - started)
+
+
+def mirror_without(directory: str, hidden: set[str], index: int, root: str) -> str:
+    """Copy of ``directory`` (files only) minus the hidden tool names, made fresh for ONE job under ``root`` (a private,
+    random per-job directory that the runner deletes afterwards). There is deliberately no cache shared between jobs:
+    a job could poison it for the next one."""
+    try:
+        entries = [e for e in os.scandir(directory)]
+    except OSError:
+        return directory
+    pathext = {e.lower() for e in os.environ.get("PATHEXT", ".EXE;.CMD;.BAT").split(";")}
+
+    def is_hidden(name: str) -> bool:
+        low = name.lower()
+        stem, dot, ext = low.rpartition(".")
+        return low in hidden or (bool(dot) and "." + ext in pathext and stem in hidden)
+
+    if not any(is_hidden(e.name) for e in entries):
+        return directory
+    if len(entries) > 3000:
+        raise OSError("directory too large to mirror")
+    target = os.path.join(root, f"m{index}")
+    os.makedirs(target, exist_ok=True)
+    for entry in entries:
+        if entry.is_file() and not is_hidden(entry.name):
+            shutil.copy2(entry.path, os.path.join(target, entry.name))
+    return target
+
+
+def process_job(job_dir: str, executor, key: bytes | None = None) -> None:
+    mirror_dir = os.path.join(MIRROR_ROOT, os.urandom(8).hex())  # per job, random, removed below
+    try:
+        exchange.process_job(
+            job_dir, executor, sandbox_root=SANDBOX_ROOT, tokens={"SystemRoot": os.environ.get("SystemRoot", r"C:\Windows")},
+            passthrough={k: os.environ[k] for k in _PASSTHROUGH if k in os.environ},
+            mirror=lambda d, h, i: mirror_without(d, h, i, mirror_dir), snapshot=snapshot_processes, key=key)
+    finally:
+        shutil.rmtree(mirror_dir, ignore_errors=True)
+
+
+def _command_output(name: str, args: list[str]) -> str | None:
+    exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", name)
+    try:
+        done = subprocess.run([exe, *args], capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout.decode("utf-8", "replace") if done.returncode == 0 else None
+
+
+def network_problems() -> list[str]:
+    return exchange.network_problems(_command_output("route.exe", ["print", "-4"]), _command_output("ipconfig.exe", ["/all"]))
+
+
+def refuse(exchange_dir: str, reason: str) -> int:
+    exchange.atomic_write(os.path.join(exchange_dir, "refused.json"), json.dumps({"reason": reason}).encode())
+    return 3
+
+
+def main(argv: list[str]) -> int:
+    exchange_dir = argv[1] if len(argv) > 1 else r"C:\exchange"
+    jobs = os.path.join(exchange_dir, "jobs")
+    done: set[str] = set()
+    key = exchange.take_key(os.path.join(exchange_dir, "boot.key"))
+    if key is None:
+        return refuse(exchange_dir, "the per-boot key was not delivered")
+    nonce = os.path.join(exchange_dir, "boot.nonce")
+    nonce_value = (exchange.read_capped(nonce, 64) or b"").decode("ascii", "replace")
+    problems = network_problems()
+    if problems:  # fail closed: the host also checks, but a runner that sees a network never says "ready"
+        return refuse(exchange_dir, "network is not isolated: " + ", ".join(problems)[:200])
+    executor = WindowsExecutor()
+    exchange.atomic_write(os.path.join(exchange_dir, "ready.json"), json.dumps({
+        "proto": jobcore.PROTO, "runner": "windows", "pid": os.getpid(), "net_problems": [],
+        "key_proof": exchange.ready_proof(key, nonce_value)}).encode())
+    while True:
+        if os.path.isfile(os.path.join(exchange_dir, "stop")):
+            subprocess.run(["shutdown", "/s", "/t", "0"], check=False)
+            return 0
+        for path in exchange.pending_jobs(jobs, done):
+            done.add(os.path.basename(path))
+            process_job(path, executor, key)
+        time.sleep(0.05)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

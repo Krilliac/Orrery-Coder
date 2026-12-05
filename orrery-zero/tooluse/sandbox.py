@@ -21,6 +21,16 @@ does and does not do:
   not jailed either (an absolute path or ``..`` escapes ``work/``). ``write_file`` / ``read_file`` helpers refuse such
   paths, shell scripts are not stopped from using them. Run it only on generated tasks, never on untrusted input.
 
+ISOLATED EXECUTION (the real boundary): with ``ORRERY_EXEC_ISOLATION=windows-sandbox`` the scripts of a model under
+evaluation run in a disposable Windows Sandbox VM (no network, toolchains mapped read-only, one read-write exchange
+folder), with ``wsl`` in a dedicated locked-down WSL2 distro (bubblewrap, no network, no Windows interop), or with ``auto``
+per job (tool use always goes to windows-sandbox: its ground truth is Windows shell behaviour). The guest sees the sandbox
+as ``C:\\sandbox`` (``/sandbox`` under wsl). ``work/``, ``home/`` and ``tmp/`` are sent in before each call and the
+changed trees are stored back afterwards, so multi-call tasks behave as they do natively.
+Differences from native runs (script path scrubbing, timeouts that include transfer time, no msys ``/tmp`` mapping, GPU,
+registry and per-user state) are listed in orrery-zero/exec_isolation/README.md. Enable the optional Windows feature
+``Containers-DisposableClientVM`` and fill in the toolchain mapping file described there.
+
 Shells: ``bash`` (Git Bash ``usr/bin/bash.exe`` on Windows, never the WSL launcher; ``bash`` elsewhere), ``pwsh``
 (PowerShell 7) and ``cmd`` (Windows only). Stdout/stderr are decoded as UTF-8 and ``\\r\\n`` is normalised to ``\\n``
 so ground truth does not depend on the shell. Error messages that would name the temporary script file show the shell

@@ -1,0 +1,180 @@
+"""END-TO-END tests of the wsl backend on a real host. Skipped unless ORRERY_WSL_E2E=1.
+
+Prerequisites: the dedicated distro exists (``orrery-zero/exec_isolation/provision_wsl.ps1`` was run) and the config names
+it. The probe programs run INSIDE the locked-down distro under bubblewrap; nothing runs on the host.
+
+    set ORRERY_WSL_E2E=1 && python -m pytest -p no:cacheprovider orrery/tests/test_exec_isolation_wsl_e2e.py -q -s
+"""
+from __future__ import annotations
+
+import os
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.skipif(os.environ.get("ORRERY_WSL_E2E") != "1", reason="set ORRERY_WSL_E2E=1 to run (uses the wsl distro)")
+
+ROOT = Path(__file__).resolve().parents[2]
+for extra in (ROOT, ROOT / "orrery-zero", ROOT / "orrery-zero" / "eval" / "multilang"):
+    sys.path.insert(0, str(extra))
+
+PROGRAMS = {
+    "py": "x = 1\n", "js": "const x = 1;\n", "ts": "const x: number = 1;\n", "lua": "local x = 1\n", "sh": "true\n",
+    "rb": "x = 1\n", "php": "<?php\n$x = 1;\n", "c": "#include <stdio.h>\nint main(void) { return 0; }\n",
+    "cpp": "#include <cstdio>\nint main() { return 0; }\n", "rs": "fn main() { }\n",
+    "java": "public class Main { public static void main(String[] a) { } }\n",
+    "go": "package main\nimport \"testing\"\nfunc TestOk(t *testing.T) {}\n",
+}
+
+
+@pytest.fixture(scope="module")
+def backend():
+    mp = pytest.MonkeyPatch()
+    mp.setenv("ORRERY_EXEC_ISOLATION", "wsl")
+    from orrery import execution_guard as guard
+    from orrery.exec_isolation import wsl
+    adapter = guard.require_execution_permission(False)
+    caps = guard.backend_capabilities(adapter)  # runs the isolation self-check; refuses when any check fails
+    session = wsl.get_session()
+    yield adapter, caps, session
+    mp.undo()
+
+
+def run_bash(adapter, script, *, timeout_s=30.0, files=None):
+    from tooluse import protocol
+    from tooluse import sandbox as sb
+    with sb.Sandbox(files=files) as box:
+        return protocol.execute_call(box, "run", {"shell": "bash", "script": script, "timeout_s": timeout_s}, execution_backend=adapter)
+
+
+def run_lang(lang, source, **kw):
+    import executors as ex
+    return ex.run_program(lang, source, **kw)
+
+
+def test_interop_is_disabled_and_the_checks_pass(backend):
+    adapter, caps, session = backend
+    from orrery.exec_isolation import wsl
+    checks = wsl._last_json_line(session._plain("--selfcheck"))
+    assert checks["ok"] is True and set(checks["checks"]) == wsl.EXPECTED_CHECKS
+
+
+def test_no_windows_drive_and_no_windows_executable_inside_a_job(backend):
+    adapter, caps, session = backend
+    out = run_bash(adapter, "ls /mnt/c 2>&1; ls /mnt 2>&1; cmd.exe /c ver 2>&1; echo rc=$?")
+    assert "rc=0" not in out["stdout"] or "not found" in out["stdout"].lower()
+    assert "Windows" not in out["stdout"] and "Users" not in out["stdout"]
+    wsl_dir = run_bash(adapter, "ls -A /usr/lib/wsl 2>&1; ls -A /usr/lib/wsl/drivers 2>&1; echo end")
+    assert all(line == "end" or "No such file" in line for line in wsl_dir["stdout"].strip().splitlines()), wsl_dir["stdout"]
+
+
+def test_network_fails_inside_a_job(backend):
+    program = ("import socket\nfor attempt in (lambda: socket.create_connection(('1.1.1.1', 53), timeout=3),\n"
+               "                lambda: socket.gethostbyname('example.com')):\n"
+               "    try:\n        attempt()\n    except OSError:\n        continue\n"
+               "    raise SystemExit('network is reachable')\n")
+    assert run_lang("py", program).passed
+
+
+def test_writes_outside_the_job_directory_fail(backend):
+    program = ("import os\nfor path in ('/usr/orrery_probe', '/etc/orrery_probe', '/opt/orrery_probe', '/proc/sys/kernel/hostname'):\n"
+               "    try:\n        open(path, 'w').write('x')\n    except OSError:\n        continue\n"
+               "    raise SystemExit('writable: ' + path)\n")
+    assert run_lang("py", program).passed
+
+
+def test_runaway_job_is_killed_and_the_distro_stays_usable(backend):
+    adapter, caps, session = backend
+    began = time.monotonic()
+    spin = run_bash(adapter, "while :; do :; done", timeout_s=4)
+    assert spin["timed_out"] is True and time.monotonic() - began < 30
+    bomb = run_bash(adapter, "for i in $(seq 1 2000); do (sleep 60 &); done; sleep 30", timeout_s=8)
+    assert bomb["timed_out"] is True or bomb["exit"] != 0
+    assert "alive" in run_bash(adapter, "echo alive")["stdout"]
+
+
+@pytest.mark.parametrize("lang", sorted(PROGRAMS))
+def test_one_job_per_language(backend, lang):
+    adapter, caps, session = backend
+    if lang not in caps["languages"]:
+        pytest.skip(f"{lang} is not provisioned in the distro")
+    result = run_lang(lang, PROGRAMS[lang], timeout=30, compile_timeout=120)
+    assert result.passed, (lang, result.status, result.stderr_tail[-400:])
+
+
+def test_bash_tooluse_tasks_match_their_native_ground_truth(backend):
+    """Tasks whose canonical bash solution does not depend on Windows must reproduce the native ground truth; families whose
+    result differs on Linux are listed in KNOWN_DIFFERENT with the reason (path spellings, Windows-only tools)."""
+    from tooluse import eval_tooluse
+    from tooluse import tasks as T
+    known_different = {"build_run": "needs the Windows C# compiler (csharp requirement) or Windows exe naming"}
+    failures, compared = [], 0
+    for family in sorted(T.FAMILIES):
+        if family in known_different:
+            continue
+        for seed in (0, 1):
+            try:
+                task = T.generate(family, seed)
+            except T.FamilyUnavailable:
+                continue
+            if "bash" not in task.steps:
+                continue
+            compared += 1
+            episode = eval_tooluse.run_episode(eval_tooluse.oracle_policy([task], shell="bash"), task)
+            if not episode.success:
+                failures.append((task.id, episode.reason, episode.answer[:120]))
+    assert compared > 0
+    print(f"[e2e] wsl bash tool-use tasks compared: {compared}, differing: {failures}")
+    assert not failures, failures
+
+
+# ------------------------------------------------------------------------------------------------ review hardening (B3, S5, S6)
+def test_vsock_sockets_cannot_be_created_or_connected_from_a_job(backend):
+    program = ("import socket, sys\n"
+               "AF_VSOCK = 40\n"
+               "try:\n    s = socket.socket(AF_VSOCK, socket.SOCK_STREAM)\n"
+               "except OSError:\n    sys.exit(0)\n"
+               "try:\n    s.settimeout(2)\n    s.connect((2, 1234))\n"
+               "except OSError:\n    sys.exit(0)\n"
+               "sys.exit('AF_VSOCK is usable from a job')\n")
+    assert run_lang("py", program).passed
+
+
+def test_nested_user_namespaces_are_denied(backend):
+    adapter, caps, session = backend
+    out = run_bash(adapter, "unshare -U true 2>&1; echo rc=$?; unshare -Ur true 2>&1; echo rc2=$?; bwrap --version 2>&1 | head -1")
+    assert "rc=0" not in out["stdout"] and "rc2=0" not in out["stdout"], out["stdout"]
+
+
+def test_tmp_and_dev_shm_are_size_bounded(backend):
+    adapter, caps, session = backend
+    out = run_bash(adapter, "dd if=/dev/zero of=/tmp/fill bs=1M count=300 2>&1 | tail -1; "
+                            "dd if=/dev/zero of=/dev/shm/fill bs=1M count=300 2>&1 | tail -1; echo done")
+    assert "No space left" in out["stdout"] and out["stdout"].count("No space left") >= 2, out["stdout"]
+
+
+def test_registry_flags_of_the_distro_have_interop_append_path_and_automount_cleared(backend):
+    adapter, caps, session = backend
+    from orrery.exec_isolation import wsl
+    flags = session.transport.lxss_flags()
+    assert flags is not None and flags & wsl.LXSS_UNSAFE_FLAGS == 0, flags
+    # README "unverified": WSL2 may not honour these flags; this is the behavioural proof that it does on this host.
+    out = run_bash(adapter, "ls /mnt 2>&1; echo $PATH; ls /mnt/c 2>&1; cmd.exe /c ver 2>&1; echo end")
+    assert "/mnt/c/Windows" not in out["stdout"] and "Microsoft Windows" not in out["stdout"], out["stdout"]
+
+
+def test_the_runner_is_bootstrapped_from_the_host_and_nothing_is_installed(backend):
+    adapter, caps, session = backend
+    out = run_bash(adapter, "ls /opt/orrery 2>&1; echo end")  # nothing but the user's own files is in the job's namespace anyway
+    assert "linux_runner.py" not in out["stdout"]
+    from orrery.exec_isolation import wsl
+    assert session.cfg.runner_sha256 in ("", wsl.runner_sha256())
+
+
+def test_memory_bomb_is_bounded_by_rlimits_and_the_distro_survives(backend):
+    adapter, caps, session = backend
+    out = run_bash(adapter, "python3 -c 'x = bytearray(40 * 1024**3)' 2>&1; echo rc=$?", timeout_s=20)
+    assert "rc=0" not in out["stdout"]
+    assert "alive" in run_bash(adapter, "echo alive")["stdout"]

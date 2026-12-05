@@ -1,0 +1,182 @@
+# Isolated execution of model-generated code (Windows Sandbox and WSL)
+
+Everything a model or policy produces that Orrery *executes* (tool-use eval `orrery-zero/tooluse`, multi-language eval
+`orrery-zero/eval/multilang`) can run in an isolation backend instead of natively. The gate is
+`orrery/execution_guard.py`: without `--allow-unsandboxed-exec` or `ORRERY_EXEC_ISOLATION` the code refuses to run.
+
+| `ORRERY_EXEC_ISOLATION` | what runs the code |
+|---|---|
+| `windows-sandbox` (primary) | a disposable Hyper-V VM (Windows Sandbox): no network, toolchains read-only, one read-write exchange folder |
+| `wsl` (secondary) | a dedicated, locked-down WSL2 distro (`orrery-exec`), every job under bubblewrap, no shared file system |
+| `auto` | per job: tool use, `ps1` and `cs` -> windows-sandbox; other languages -> wsl; otherwise refuse |
+
+`run_multilang_eval.py --isolation windows-sandbox|wsl|auto` sets the variable and forces `--workers 1` (one VM, one job at a
+time). A backend that cannot start, fails a check, or returns anything it does not understand **refuses**; no code path
+falls back to native execution.
+
+## Setup (integrator)
+
+### windows-sandbox
+1. As Administrator: `Enable-WindowsOptionalFeature -Online -FeatureName Containers-DisposableClientVM -All`, reboot.
+   (The `wsb` command needs Windows 11 24H2+; older builds use `WindowsSandbox.exe <file>.wsb`, selected automatically when `wsb.exe`
+   is absent.) Only one Windows Sandbox can run per host: close any open Sandbox window first.
+2. `copy exec_isolation.template.json exec_isolation.json` (this folder; git-ignored) or point `ORRERY_EXEC_CONFIG` at a file.
+   Fill `windows_sandbox.toolchains.<name>.host_path` with the **root** of each installed toolchain. It is mapped read-only at
+   `C:\toolchains\<name>`; the executable locations inside it are `TOOLCHAIN_EXES` in `orrery/exec_isolation/config.py`
+   (override per toolchain with `exes`). Blank entries stay unmapped and the languages that need them report unavailable.
+
+   | name | needed for | root contains |
+   |---|---|---|
+   | `python` (required: runs the in-VM runner) | `py` | `python.exe` (an install, not a venv; the whole folder is mapped) |
+   | `git` | `sh`, tool-use `bash`, `git` need | Git for Windows root (`usr\bin\bash.exe`, `cmd\git.exe`) |
+   | `pwsh` | `ps1`, tool-use `pwsh` | PowerShell 7 root (`pwsh.exe`) |
+   | `node` | `js`, `ts` (node >= 22.6) | `node.exe` |
+   | `mingw` | `c`, `cpp`, tool-use `cxx` need | `bin\g++.exe`, `bin\gcc.exe` |
+   | `rust` | `rs` | a toolchain dir with `bin\rustc.exe` (not the rustup proxy); linker: mingw (gnu target) or `msvc`/`winsdk` plus `env` (`LIB`, `INCLUDE`, `PATH` additions) |
+   | `go`, `java`, `lua`, `php`, `ruby` | `go`, `java`, `lua`, `php`, `rb` | `bin\go.exe`, `bin\javac.exe`+`bin\java.exe`, `lua.exe`, `php.exe`, `bin\ruby.exe` |
+   | `dotnet` (+ `tfm`, e.g. `net8.0`) | `cs` | `dotnet.exe` (SDK); restore runs offline inside the VM |
+
+   Mapping guard (allowlist plus deny scan, `orrery/exec_isolation/mapping.py`): refused are UNC, extended-length (`\\?\`) and `\\localhost\C$`
+   aliases, drive roots, folders that contain the user profile, the temp folder or this repository, links/junctions inside the tree, and
+   trees that hold `.ssh`, `.aws`, `.azure`, `.config\gh`, `.cache\huggingface`, `.cargo\credentials*`, `.git-credentials`, `.netrc`, an `.npmrc` with a
+   token, browser profiles or `AppData\Roaming`. Inside the user profile only `AppData\Local\Programs\<tool>` and `.rustup\toolchains\<tool>`
+   may be mapped. `exes` overrides must be plain relative paths (no `..`, quotes or shell metacharacters). The scan is bounded (400k
+   entries) and refuses when it cannot finish.
+3. Smoke test: `set ORRERY_WSB_E2E=1 && python -m pytest -p no:cacheprovider orrery/tests/test_exec_isolation_wsb_e2e.py -q -s`
+   (prints the measured boot time; the first boot is typically 10-30 s and is paid once per batch).
+
+### wsl
+1. Download an Ubuntu WSL rootfs, record its SHA-256, then run `provision_wsl.ps1 -RootfsPath <file> -RootfsSha256 <hash> -InstallDir <dir>`.
+   It imports a new distro (never touches an existing one), writes `/etc/wsl.conf` (`interop`, `appendWindowsPath`, `automount`,
+   `mountFsTab` off, `generateResolvConf=false`), creates the non-sudo user `orrery`, installs bubblewrap and the toolchains, clears the
+   interop / append-PATH / automount flags in the distro's registry entry and prints `wsl.runner_sha256` to pin in the config and the
+   `.wslconfig` memory cap (below). No runner is installed in the distro: the host sends its own runner sources on every call. Ubuntu 24.04's `nodejs` is 18, so `ts` is
+   reported unavailable until a newer Node is installed.
+2. The backend re-verifies at every batch start and refuses if anything fails: the registry flags (host-side, not spoofable by the distro)
+   have interop, append-PATH and automount cleared; the in-distro self-check (interop binfmt absent, no `/mnt/c` or drive mounts,
+   `cmd.exe` not runnable, wsl.conf locked down, user is not root/sudo, bubblewrap works, bubblewrap accepts `--seccomp`/`--disable-userns`/`--size`,
+   `socket(AF_VSOCK)` and `unshare(CLONE_NEWUSER)` fail under the job filter); the distro is WSL2, not the default and not a general-purpose
+   name; `runner_sha256` (if pinned) equals the hash of the sources the host is about to send. One process at a time may use the distro
+   (host lock, `wsl.lock_timeout_s`).
+   Recommended `%UserProfile%\.wslconfig` (the cap is for the whole WSL2 utility VM, shared with your other distros): `[wsl2]` `memory=8GB`
+   `processors=4` `swap=0`, then `wsl --shutdown`. Without it a job's memory pressure competes with the host.
+3. Smoke test: `set ORRERY_WSL_E2E=1 && python -m pytest -p no:cacheprovider orrery/tests/test_exec_isolation_wsl_e2e.py -q -s`.
+
+## How it works
+
+* Windows Sandbox: the host holds a host-wide lock (file lock in `exchange_root`), checks that no other sandbox runs, creates a fresh
+  exchange folder under the host temp root, writes the `.wsb` configuration (Networking, vGPU, audio/video input, printer and clipboard
+  redirection disabled, protected client on, `MemoryInMB`, toolchains and the runner read-only, the exchange folder the only read-write
+  mapping, a `LogonCommand` that starts `win_runner.py`) and starts it with `wsb start --config` (or `WindowsSandbox.exe`).
+  **Default: a fresh VM for every job** (`trusted_input_batching: false`). A VM is reused for up to `max_batch_jobs` (default 25) jobs only when
+  you set `trusted_input_batching: true`, which states that every job comes from trusted input (oracle / ground-truth runs). Never batch
+  model- or policy-produced code: a job inside a reused VM runs as the VM's administrator and can tamper with later jobs. The VM is also
+  replaced after any timeout, any job the guest flags as dirty, any invalid or unauthenticated result. The replacement boots in the
+  background while the caller works. Nothing under the exchange folder is deleted while a VM may be running (job directories stay until
+  the VM is stopped); the whole exchange is deleted only after the VM is confirmed stopped, with a deletion that never follows a link.
+* Starting the runner: with the `wsb` CLI the runner is started as System with `wsb exec --id <id> -r System -c ...` (there is no
+  LogonCommand; ExistingLogin would need `wsb connect`); with the legacy `WindowsSandbox.exe` a `LogonCommand` starts it as the sandbox logon
+  user. Before it says ready the runner checks that no non-loopback address and no default route exist and refuses otherwise; the host
+  checks the same report. `Networking` is spelled `Disable` in `.wsb` XML (legacy driver) and `Disabled` for the CLI
+  (`windows_sandbox.cli_networking_value`, default `Disabled`); which spelling the installed `wsb` accepts is verified by the e2e test, and a
+  wrong spelling that leaves a network visible fails closed through the runtime check.
+* Result authentication: the host writes a random per-boot key to `exchange/boot.key` before boot; the runner reads and deletes it, proves
+  possession in `ready.json` (HMAC of a per-boot nonce) and writes `result.mac = HMAC(key, job id + result.json bytes)` as the last file of
+  every job. The host ignores `result.json` until `result.mac` exists and verifies it; a result written early, written for another job or
+  signed with a different key is refused and the VM is replaced.
+* A job is a directory `jobs/<random 128-bit>/` with `in.bundle` (work/home/tmp trees, tool use only) and `spec.json` (written last). The
+  runner copies the input to `C:\sandbox` on the guest's own disk (never run inside the mapped folder), runs each step in a kill-on-close job
+  object (active-process and memory ceilings), always kills the tree after a step, and publishes `out.bundle` and then `result.json`
+  atomically. WSL jobs use the same engine; the request is one stdin stream and the reply one framed stdout stream (random nonce, lengths,
+  SHA-256).
+* Everything that comes back is parsed by `orrery/exec_isolation/wire.py` and `guest/bundle.py`: expected filenames only, links/junctions/
+  non-regular files refused, size caps before reading and before base64 decoding, closed JSON schema (no extra keys, no duplicate keys, no
+  NaN, bool is not int), skipped steps only after a failure, bundle names validated (relative, portable, no `..`, no drives, no reserved
+  names, no case-fold duplicates, three allowed top-level directories) and written with exclusive creation into a staging directory that
+  is swapped in with rollback. No path in a result is ever followed on the host.
+* Tool-use state: `work/`, `home/` and `tmp/` of the host `Sandbox` root go in before each `run` call and the changed trees come back, so
+  multi-call tasks see their earlier files. Script file paths are scrubbed to the shell name inside the guest, as natively.
+
+## Threat model and residual risks
+
+Trusted: the host, the repository code, the mapped toolchains' contents (they are read-only but readable by jobs), the runner.
+Untrusted: the model's code, everything the guest returns, files it creates.
+
+* The Hyper-V boundary (windows-sandbox) or, for wsl, the shared WSL2 utility VM and Linux kernel plus bubblewrap/user namespaces/seccomp are
+  what stand between a job and the host. A kernel escape in WSL reaches the other distros' memory, not the Windows host; a Hyper-V
+  escape would reach the host. WSL's NAT network is irrelevant inside `--unshare-net`.
+* **Windows Sandbox: jobs run as an administrator inside the VM, and there is no per-job user.** With the `wsb` CLI the runner (and so every
+  job) runs as System; with the legacy driver as the sandbox logon user (administrator). A job can therefore read the runner's memory
+  (including the per-boot result key), the exchange folder and the other jobs' files of the same VM, persist (scheduled task, service, WMI,
+  replaced runner) and forge anything the host later reads from that VM. What the host does about it:
+  1. the default is one fresh VM per job, so there is no later job to attack; batching (`trusted_input_batching: true`) is for trusted
+     inputs only (oracle and ground-truth runs) and this README no longer recommends it for models, hostile or not;
+  2. results are authenticated with the per-boot key (see "How it works"), which stops a job that cannot read the key (early or foreign
+     results, writes by a job into another job's directory) but NOT an administrator job that reads the runner's memory: that is only
+     possible with the per-job unprivileged user below, which is **not implemented** (it needs `LogonUser`/`CreateProcessAsUser` and ACL work that
+     can only be validated in a running guest);
+  3. a failed authentication, an invalid result or any dirty flag replaces the VM and discards the batch.
+  The defence in depth that is missing: run each job as a fresh standard local user created by the runner (System), with no access to the
+  exchange, the runner files or other jobs, delete the user, its processes and tasks after the job. Per-job mirror directories (no shared
+  `orrery_mirrors` cache) are in place.
+* A completion token can still be printed by the program itself (it is part of the source it runs); isolation does not change that.
+* Exchange folder: the host parses guest-controlled bytes (see above). A parser bug is the remaining exposure; the parsers are small, strict
+  and covered by hostile-input tests, but they run in the host Python process. Deleting guest-writable trees is only done after the VM is
+  confirmed stopped, and never follows a link; if a deletion cannot finish, the tree is left in place.
+* WSL jobs: bubblewrap runs with `--unshare-all --disable-userns`, a seccomp filter passed with `--seccomp` (only AF_UNIX/AF_INET/AF_INET6
+  sockets, so no `AF_VSOCK` to the Hyper-V host or other VMs; no `clone`/`unshare` with `CLONE_NEWUSER`; `clone3` answers ENOSYS; foreign
+  syscall ABIs are denied) and a refusal at batch start if the installed bubblewrap does not understand those flags or the probes fail.
+  The runner itself (outside bubblewrap) is the unprivileged `orrery` user and keeps its own sockets; the filter applies to jobs only.
+* Shared CPU/RAM/disk: `/tmp` and `/dev/shm` inside a job are tmpfs limited to 64 MiB each, and the job directory is watched against a
+  256 MiB quota (checked every 0.2 s: a fast writer can overshoot it briefly, the per-file `RLIMIT_FSIZE` and the tmpfs sizes bound the
+  rest). wsl rlimits (CPU, AS, NPROC, FSIZE, NOFILE) are per process, not a cgroup, so a fork storm of many small processes is bounded by
+  NPROC and the wall-clock kill, not by memory accounting. Memory pressure on the WSL2 utility VM is bounded only by the `.wslconfig` cap above
+  (a host setting you must apply; the provisioning script prints it).
+* WSL mounts the Windows driver store at `/usr/lib/wsl` regardless of automount; the runner masks it with a tmpfs inside every job and the
+  self-check ignores that path. The runner process, outside bubblewrap, runs as the unprivileged `orrery` user in a distro that has network
+  access (jobs do not). Whether WSL2 honours the registry flags and `wsl.conf` options (interop, append-PATH, automount) is **unverified**:
+  the host refuses unless the registry flags are cleared and the in-distro self-check passes, and the e2e module checks behaviour.
+* Leftover files in `/dev/shm` that a job made unreadable are made owner-accessible and deleted; if they still cannot be deleted the result is
+  marked dirty and the distro is terminated and re-verified before the next job.
+* Legacy `WindowsSandbox.exe` mode cannot list other instances; "VM stopped" is decided from the host process table (Windows Sandbox
+  processes), never from the launcher exiting, and an unreadable process table counts as "still running". A pre-opened Sandbox window is not
+  detected earlier than the runner handshake.
+* A stuck VM (cannot be confirmed stopped) keeps the host lock and the exchange folder and blocks further starts until the process exits.
+* A hostile sample that overruns its wall budget is a timed-out sample (the VM or distro is replaced), not an aborted eval.
+
+## Differences from native ground truth (windows-sandbox)
+
+Same binaries (mapped from the host) and the same layout (`C:\sandbox\{work,home,tmp}`; Git Bash sees `/c/sandbox/work`), but:
+* All families: files are re-created in the VM on every call, so modification times, creation times and inode numbers change; links and hard
+  links are not transferred; the executable bit is not meaningful on NTFS (as natively). Timeouts end `min(2 s, 25 %)` earlier than requested
+  because transfer and teardown must fit the host's wall budget. Output over the caps is cut inside the guest (flagged `truncated`).
+* `env_query`, tasks printing machine facts (`whoami`, `hostname`, `systeminfo`, `uname -a`, `$env:COMPUTERNAME`, OS build): the guest
+  is a different Windows instance (account `WDAGUtilityAccount`, 24H2+ guest image). Environment values the task sets itself are identical.
+* `build_run`: `cxx` uses the mapped mingw `g++`, `csharp` uses the guest's own .NET Framework `csc.exe`; compiler messages can differ if the
+  guest build differs from the host's.
+* `missing_tool` (`hide`): the guest builds a copy of the PATH directory without the tool (cached for the VM's life), as natively; for `pwsh`
+  `hide` has no effect, as natively. `git_query`, `dup_cleanup`, `config_edit`, `file_search`, `csv_sum`, `json_query`, `log_agg`,
+  `text_transform`, `delete_tmp`: no known difference beyond the above (e2e compares each family's canonical solution against the natively
+  generated expectation).
+* Error text that names a toolchain location shows `C:\toolchains\<name>\...` instead of the host's install path (the native run rewrites host
+  prefixes to `/opt/toolchain`).
+* `scripts > 30000` characters for `pwsh` are refused (as natively, but as a backend refusal rather than a tool error).
+
+## Differences (wsl)
+
+Only bash and the Linux-capable languages. Paths are `/sandbox/...` (not `/c/sandbox/...`), GNU coreutils/bash versions differ from Git Bash,
+line endings and executable bits are POSIX, tools such as `jq`/`rg` follow what the distro installs, `cxx` is the distro `g++`. Any task that
+needs `cmd`, Windows PowerShell semantics, `csharp`/MSVC or the languages `ps1`/`cs` is refused ("needs windows-sandbox"). The wsl e2e module
+reports bash tasks that differ from the native expectation instead of hiding them.
+
+## Not verified on the authoring host
+
+No Windows Sandbox or the `orrery-exec` distro existed when this was written (feature enabled, host not yet rebooted), so the following were
+written from documentation and fake-layer tests only and need the e2e runs: `wsb exec --id <id> -r System -c ...` (runner start as System; the
+runner reaching ready); the `Networking` spelling the CLI accepts (`Disabled` vs `Disable`); whether WSL2 honours the registry flags and
+`wsl.conf` settings; that the installed bubblewrap supports `--seccomp`, `--disable-userns` and `--size` (the batch refuses otherwise); the
+real `AF_VSOCK` and `unshare -U` denial; the Windows Sandbox process names used to confirm a legacy stop; that `route print`/`ipconfig` parse
+as the network check expects in the guest; the exact `wsb start/list/stop` output (an id is any GUID in
+the text) and whether `--config` takes XML text or a file path (`cli_config_mode`); `<VGpu>` and the other `.wsb` element names; offline
+`dotnet restore` in the VM; the msys/Git Bash path behaviour in the guest; bubblewrap under WSL2's kernel; `/proc/mounts` contents used by
+the WSL self-check. Unit tests: `orrery/tests/test_exec_isolation_*.py` (fake layers only; no VM, no WSL, no model code).

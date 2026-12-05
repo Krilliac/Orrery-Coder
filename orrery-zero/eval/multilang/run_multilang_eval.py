@@ -1,6 +1,7 @@
 """Executed multi-language code eval (MultiPL-E HumanEval translations + hand-written PowerShell/Bash suites).
 
-Native execution in all modes requires explicit --allow-unsandboxed-exec.
+Native execution in all modes requires explicit --allow-unsandboxed-exec; the isolated alternative is
+--isolation windows-sandbox|wsl|auto (or ORRERY_EXEC_ISOLATION), documented in orrery-zero/exec_isolation/README.md.
 
 Modes
   * model eval:   --checkpoint CKPT --langs cpp js ...        (generates with per-problem stop tokens, executes)
@@ -22,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -300,6 +302,8 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
     ap.add_argument("--compile-timeout", type=float, default=ex.DEFAULT_COMPILE_TIMEOUT)
     ap.add_argument("--oracle-file", type=Path, default=None, help="jsonl {name, completion}; skips the model")
     ap.add_argument("--allow-unsandboxed-exec", action="store_true")
+    ap.add_argument("--isolation", choices=("windows-sandbox", "wsl", "auto"), default=None,
+                    help="run samples in an isolation backend (sets ORRERY_EXEC_ISOLATION); see exec_isolation/README.md")
     ap.add_argument("--self-check", action="store_true", help="run canonical solutions of the hand suites (needs 80/80)")
     ap.add_argument("--dump-samples", type=Path, default=None)
     ap.add_argument("--out", type=Path, default=Path("multilang_report.json"))
@@ -308,6 +312,11 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
 
 def main(argv: Optional[list] = None) -> dict:
     args = parse_args(argv)
+    if args.isolation:
+        os.environ["ORRERY_EXEC_ISOLATION"] = args.isolation
+    if os.environ.get("ORRERY_EXEC_ISOLATION") and args.workers != 1:
+        print("note: an isolation backend serves one job at a time; using --workers 1")
+        args.workers = 1
     if args.allow_unsandboxed_exec:
         require_execution_permission(True)
     toolchains = {k: {"available": t.available, "version": t.version} for k, t in ex.execution_toolchains().items()}

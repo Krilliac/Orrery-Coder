@@ -13,6 +13,12 @@ user can read, open sockets and write outside its temp dir.  Run the eval only o
 where that is acceptable (a throwaway VM or restricted user is the right place for a real security
 boundary).
 
+ISOLATED EXECUTION: with ORRERY_EXEC_ISOLATION=windows-sandbox (disposable Hyper-V VM), wsl (dedicated locked-down
+WSL2 distro) or auto, ``run_program`` hands the sample to ``orrery.exec_isolation`` instead of running it here: no
+network, no host files, read-only toolchains, results parsed as untrusted data.  The adapter receives
+``outcome_type=ProcOutcome`` so it can return the ``(compile, run)`` pair this module judges.  Use ``--workers 1``:
+one VM serves one job at a time.  See orrery-zero/exec_isolation/README.md.
+
 C# strategy: one restored console-project template is cached under a per-user dir (%LOCALAPPDATA%/orrery/multilang) (``dotnet restore``
 once per process, on first use).  Each sample copies the template (csproj + obj/), swaps in Program.cs,
 runs ``dotnet build --no-restore`` (compile phase, so compile errors are separable) and then runs the
@@ -684,6 +690,14 @@ def run_program(lang: str, source: str, *, timeout: float = DEFAULT_RUN_TIMEOUT,
     context_token = _COMPLETION_TOKEN.set(token)
     try:
         if execution_backend is not None:
+            warm_up = getattr(execution_backend, "warm_up", None)
+            if callable(warm_up):  # boot or restart a VM before the wall clock starts, never inside a sample's budget
+                try:
+                    warm_up()
+                except ExecutionRefused:
+                    raise
+                except Exception:
+                    raise ExecutionRefused("isolation backend could not be prepared") from None
             started = time.monotonic()
             output_limit = output_tail
             wall_limit = float(timeout + compile_timeout)
@@ -692,7 +706,10 @@ def run_program(lang: str, source: str, *, timeout: float = DEFAULT_RUN_TIMEOUT,
             try:
                 outcomes = execution_backend(kind="multilang", lang=lang, source=source, workdir=work,
                                              env=scrub_env(tmp_dir=work), timeout=timeout,
-                                             compile_timeout=compile_timeout, output_tail=output_tail, limits=limits)
+                                             compile_timeout=compile_timeout, output_tail=output_tail, limits=limits,
+                                             outcome_type=ProcOutcome)
+            except ExecutionRefused:
+                raise  # carries the backend's own reason, e.g. "language 'ps1' needs windows-sandbox"
             except Exception:
                 raise ExecutionRefused("isolation backend execution failed") from None
             if time.monotonic() - started > wall_limit:
