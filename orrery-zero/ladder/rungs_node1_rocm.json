@@ -136,6 +136,36 @@
       "run": {
         "preset": "zero-core-62m-deepthin"
       }
+    },
+    {
+      "id": "E150_lr1e-3",
+      "group": "E",
+      "kind": "quality",
+      "export_cost": true,
+      "seeds": [1337],
+      "compare_to": null,
+      "description": "150M LR check at muon_lr 1e-3: the C1 recipe minus the intra-document mask (its boolean-mask SDPA is CPU-bound on ROCm: 32 steps did not finish in 20 min), 100M tokens, batch 4 x accum 4 (plain 150M: 13.3k tok/s, 9.3 GB). One seed: it asks whether the 62M optimum (1e-3) moves at 150M, not for a KEEP.",
+      "run": {"preset": "zero-core-150m-gqa", "tokens": 100000000, "batch_size": 4, "grad_accum": 4, "config_overrides": {"attn_value_residual": true}, "optim_opts": {"normuon": true, "normuon_beta2": 0.95}, "loader_opts": {"doc_shuffle": true}, "muon_lr": 0.001}
+    },
+    {
+      "id": "E150_lr7e-4",
+      "group": "E",
+      "kind": "quality",
+      "export_cost": true,
+      "seeds": [1337],
+      "compare_to": "E150_lr1e-3",
+      "description": "150M LR check at muon_lr 7e-4: the C1 recipe minus the intra-document mask (its boolean-mask SDPA is CPU-bound on ROCm: 32 steps did not finish in 20 min), 100M tokens, batch 4 x accum 4 (plain 150M: 13.3k tok/s, 9.3 GB). One seed: it asks whether the 62M optimum (1e-3) moves at 150M, not for a KEEP.",
+      "run": {"preset": "zero-core-150m-gqa", "tokens": 100000000, "batch_size": 4, "grad_accum": 4, "config_overrides": {"attn_value_residual": true}, "optim_opts": {"normuon": true, "normuon_beta2": 0.95}, "loader_opts": {"doc_shuffle": true}, "muon_lr": 0.0007}
+    },
+    {
+      "id": "E150_lr1.4e-3",
+      "group": "E",
+      "kind": "quality",
+      "export_cost": true,
+      "seeds": [1337],
+      "compare_to": "E150_lr1e-3",
+      "description": "150M LR check at muon_lr 1.4e-3: the C1 recipe minus the intra-document mask (its boolean-mask SDPA is CPU-bound on ROCm: 32 steps did not finish in 20 min), 100M tokens, batch 4 x accum 4 (plain 150M: 13.3k tok/s, 9.3 GB). One seed: it asks whether the 62M optimum (1e-3) moves at 150M, not for a KEEP.",
+      "run": {"preset": "zero-core-150m-gqa", "tokens": 100000000, "batch_size": 4, "grad_accum": 4, "config_overrides": {"attn_value_residual": true}, "optim_opts": {"normuon": true, "normuon_beta2": 0.95}, "loader_opts": {"doc_shuffle": true}, "muon_lr": 0.0014}
     }
   ]
 }
