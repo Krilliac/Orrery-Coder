@@ -286,7 +286,7 @@ def export_orrery_to_hf_qwen3(
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     if cfg.get("model_type") != "orrery":
         raise ValueError(f"Expected model_type='orrery', got {cfg.get('model_type')!r}")
-    check_exportable_config(cfg, allow_softcap_drop=False)
+    check_exportable_config(cfg, allow_softcap_drop=False, allow_attn_value_residual=False)
     if int(cfg.get("num_experts", 1)) > 1:
         raise ValueError("Qwen3ForCausalLM is dense: refusing a mixture-of-experts checkpoint (num_experts > 1).")
     qcfg_probe = build_qwen3_config(cfg, role, "float32")  # also validates the layer mixers

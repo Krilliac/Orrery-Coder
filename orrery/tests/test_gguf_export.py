@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+from safetensors.torch import save_file
 
 from orrery.configuration_orrery import OrreryConfig
 from orrery.export_gguf import (
@@ -20,9 +21,11 @@ from orrery.export_gguf import (
     LLAMA_FTYPE_ALL_F32,
     LLAMA_FTYPE_MOSTLY_BF16,
     LLAMA_FTYPE_MOSTLY_F16,
+    check_exportable_config,
     export_orrery_to_gguf,
     read_gguf_header,
 )
+from orrery.export_hf_qwen3 import export_orrery_to_hf_qwen3
 from orrery.grow_model import grow_orrery
 from orrery.merge_experts import merge_experts
 from orrery.modeling_orrery import OrreryForCausalLM
@@ -120,6 +123,7 @@ def test_dense_gguf_export_qwen3(tmp_path: Path, outtype: str, expected_weight_t
     assert meta["qwen3.attention.head_count_kv"] == 2
     assert meta["qwen3.attention.key_length"] == 32
     assert meta["qwen3.attention.value_length"] == 32
+    assert "qwen3.attention.value_residual" not in meta
     assert meta["tokenizer.ggml.model"] == "gpt2"
     assert meta["tokenizer.ggml.pre"] == "gpt-2"
     assert len(meta["tokenizer.ggml.tokens"]) == model.config.vocab_size
@@ -129,6 +133,7 @@ def test_dense_gguf_export_qwen3(tmp_path: Path, outtype: str, expected_weight_t
 
     tensors = hdr["tensors"]
     assert "output.weight" not in tensors  # tied embeddings omitted for zero-overhead duplication
+    assert not any(name.endswith(".attn_v_residual.weight") for name in tensors)
     assert tensors["token_embd.weight"]["dims"] == [128, model.config.vocab_size]
     assert tensors["token_embd.weight"]["type"] == expected_weight_type
     assert tensors["output_norm.weight"]["type"] == GGML_TYPE_F32
@@ -143,6 +148,119 @@ def test_dense_gguf_export_qwen3(tmp_path: Path, outtype: str, expected_weight_t
         np.testing.assert_allclose(emb_gguf, model.model.embed_tokens.weight.detach().numpy(), rtol=0, atol=0)
         q_gguf = _read_f32_tensor(gguf_path, hdr, "blk.1.attn_q.weight")
         np.testing.assert_allclose(q_gguf, model.model.trunk[1].mixer.q_proj.weight.detach().numpy(), rtol=0, atol=0)
+
+
+def test_single_layer_value_residual_gguf_exports_plain_qwen3(tmp_path: Path, capsys):
+    ckpt_dir = tmp_path / "single_layer"
+    _save_small_model(
+        ckpt_dir,
+        attn_value_residual=True,
+        num_trunk_layers=1,
+        trunk_layer_types=["gqa"],
+    )
+    gguf_path = tmp_path / "single_layer.gguf"
+    export_orrery_to_gguf(ckpt_dir, gguf_path, outtype="f32")
+
+    header = read_gguf_header(gguf_path)
+    assert header["metadata"]["general.architecture"] == "qwen3"
+    assert header["metadata"]["qwen3.block_count"] == 1
+    assert "qwen3.attention.value_residual" not in header["metadata"]
+    assert not any(name.endswith(".attn_v_residual.weight") for name in header["tensors"])
+    assert "Value residuals have no effect with one GQA layer. Exporting plain Qwen3." in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("outtype,weight_type", [("f32", GGML_TYPE_F32), ("f16", GGML_TYPE_F16)])
+def test_value_residual_gguf_exports_direct_f32_scalars(tmp_path: Path, outtype: str, weight_type: int):
+    ckpt_dir = tmp_path / "value_residual"
+    model = _save_small_model(
+        ckpt_dir,
+        attn_value_residual=True,
+        num_prelude_layers=2,
+        num_coda_layers=1,
+    )
+    expected = [
+        ("model.prelude.1.mixer.value_lam", "blk.1.attn_v_residual.weight", 0.31415927),
+        ("model.trunk.0.mixer.value_lam", "blk.2.attn_v_residual.weight", -0.27182818),
+        ("model.trunk.1.mixer.value_lam", "blk.3.attn_v_residual.weight", 1.2345679),
+        ("model.coda.0.mixer.value_lam", "blk.4.attn_v_residual.weight", 0.125),
+    ]
+    with torch.no_grad():
+        for key, _, value in expected:
+            model.get_parameter(key).fill_(value)
+    model.save_pretrained(ckpt_dir, safe_serialization=True)
+
+    gguf_path = tmp_path / "value_residual.gguf"
+    export_orrery_to_gguf(ckpt_dir, gguf_path, outtype=outtype)
+    header = read_gguf_header(gguf_path)
+    assert header["metadata"]["general.architecture"] == "qwen3"
+    assert header["metadata"]["qwen3.attention.value_residual"] is True
+    assert header["tensors"]["blk.0.attn_v.weight"]["type"] == weight_type
+    assert {name for name in header["tensors"] if name.endswith(".attn_v_residual.weight")} == {
+        name for _, name, _ in expected
+    }
+    for _, name, value in expected:
+        assert header["tensors"][name]["dims"] == [1]
+        assert _read_f32_tensor(gguf_path, header, name).tobytes() == struct.pack("<f", value)
+
+
+@pytest.mark.parametrize(
+    "enabled,malformed,match",
+    [
+        (True, "missing", r"missing .*model\.trunk\.1\.mixer\.value_lam"),
+        (True, "first_layer", r"unexpected .*model\.trunk\.0\.mixer\.value_lam"),
+        (True, "wrong_name", r"unexpected .*model\.trunk\.1\.mixer\.value_lam\.weight"),
+        (True, "wrong_shape", r"value_lam.*shape \(1,\)"),
+        (True, "nan", r"value_lam.*finite"),
+        (True, "inf", r"value_lam.*finite"),
+        (False, "flag_off", r"unexpected .*model\.trunk\.1\.mixer\.value_lam"),
+    ],
+)
+def test_value_residual_gguf_rejects_malformed_lambdas(tmp_path: Path, enabled: bool, malformed: str, match: str):
+    ckpt_dir = tmp_path / "broken_value_residual"
+    model = _save_small_model(ckpt_dir, attn_value_residual=enabled)
+    tensors = {key: tensor for key, tensor in model.state_dict().items() if key != "lm_head.weight"}
+    key = "model.trunk.1.mixer.value_lam"
+    if malformed == "missing":
+        del tensors[key]
+    elif malformed == "first_layer":
+        tensors["model.trunk.0.mixer.value_lam"] = torch.tensor([0.5])
+    elif malformed == "wrong_name":
+        tensors[f"{key}.weight"] = tensors.pop(key)
+    elif malformed == "wrong_shape":
+        tensors[key] = torch.tensor([[0.5]])
+    else:
+        tensors[key] = torch.tensor([0.5 if malformed == "flag_off" else float(malformed)])
+    save_file(tensors, str(ckpt_dir / "model.safetensors"))
+
+    gguf_path = tmp_path / "broken.gguf"
+    with pytest.raises(ValueError, match=match):
+        export_orrery_to_gguf(ckpt_dir, gguf_path)
+    assert not gguf_path.exists()
+    assert not gguf_path.with_suffix(".gguf.tmp").exists()
+
+
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        (dict(num_experts=2), "dense"),
+        (dict(num_recursions=2), "num_recursions"),
+        (dict(trunk_layer_types=["gqa", "deltanet"]), "all-GQA"),
+    ],
+)
+def test_value_residual_gguf_config_requires_dense_all_gqa_single_recursion(overrides: dict, match: str):
+    cfg = dict(attn_value_residual=True, trunk_layer_types=["gqa", "gqa"])
+    cfg.update(overrides)
+    with pytest.raises(ValueError, match=match):
+        check_exportable_config(cfg, allow_attn_value_residual=True)
+
+
+def test_value_residual_stock_hf_export_is_refused(tmp_path: Path):
+    ckpt_dir = tmp_path / "value_residual"
+    _save_small_model(ckpt_dir, attn_value_residual=True)
+    out_dir = tmp_path / "stock_qwen3"
+    with pytest.raises(ValueError, match="attn_value_residual"):
+        export_orrery_to_hf_qwen3(ckpt_dir, out_dir, role="base")
+    assert not out_dir.exists()
 
 
 def test_moe_gguf_export_glm4moe_exact_tensor_layout(tmp_path: Path):
@@ -238,12 +356,6 @@ def test_export_gguf_fail_closed_guards(tmp_path: Path):
     with pytest.raises(ValueError, match="deltanet"):
         export_orrery_to_gguf(dn_dir, tmp_path / "dn.gguf")
 
-    # 5. ResFormer value residual refused (extra value_lam tensors, no v-mix in llama.cpp graphs)
-    vr_dir = tmp_path / "value_residual"
-    _save_small_model(vr_dir, attn_value_residual=True)
-    with pytest.raises(ValueError, match="attn_value_residual"):
-        export_orrery_to_gguf(vr_dir, tmp_path / "vr.gguf")
-
 
 def test_gguf_native_presets_meta_shapes():
     for name in ("tiny-gguf", "1b-gguf-core", "1b-gguf", "3b-gguf-core", "3b-gguf"):
@@ -298,8 +410,6 @@ def test_lazy_merge_experts_exact_parity_and_reload(tmp_path: Path):
 
 
 def test_export_gguf_refuses_untied_checkpoint_missing_lm_head(tmp_path: Path):
-    from safetensors.torch import save_file
-
     ckpt_dir = tmp_path / "untied_broken"
     model = _save_small_model(ckpt_dir, tie_word_embeddings=False)
     sd = {k: v for k, v in model.state_dict().items() if k != "lm_head.weight"}
