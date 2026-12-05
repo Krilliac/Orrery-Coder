@@ -10,7 +10,8 @@
     "attn_backend 'cudnn' is the plan's baseline (cuDNN SDPA). It is UNVERIFIED on this GPU until T0/T2 have run; the receipt records the requested backend only.",
     "Lane integration scheme (per-language eval): Q0L = Q0 plus run.heldout_lang_dir. EVERY rung added by the lane merge (groups L, O, M, A, B; all quality, all eval=full) sets the same run.heldout_lang_dir and has compare_to Q0L, so a candidate and its baseline are always scored identically (same <lang> held-out sets, same ~200k tokens per language, trained window). Judge them with --metric lang_macro (or heldout); decisions need >= 2 seeds shared with Q0L, whose seeds are 1337/2027/3407.",
     "heldout_lang_dir 'orrery-zero/pretrain_shards_ml_v2' is relative to the data root (WORK_ROOT, or ORRERY_WORK_ROOT) like the default data dir; the receipt records the resolved absolute path. The directory holds heldout_<lang>.jsonl, byte-identical to corpus_ml/split/heldout/<lang>.jsonl. The lane rungs and Q0L are meant for --data-dir pretrain_shards_ml_v2 --tokenizer-dir tok32k_ml_v2; Q0 and the Q1..Q11 / T0 rungs are unchanged, still compare to Q0 and run on the code-only shards, so numbers are NOT comparable across the two groups (different data fingerprint).",
-    "Combination group C (2026-12-04): run at muon_lr 1e-3, the best cell of the Node1 Q1 grid. C1..C3 compare to C0_lr1e-3 (the tuned baseline), C0 compares to Q0L. Same data and per-language scoring as the lane rungs; judge with --metric lang_macro."
+    "Combination group C (2026-12-04): run at muon_lr 1e-3, the best cell of the Node1 Q1 grid. C1..C3 compare to C0_lr1e-3 (the tuned baseline), C0 compares to Q0L. Same data and per-language scoring as the lane rungs; judge with --metric lang_macro.",
+    "150M confirmation group D (2026-12-04): D1 (C1 recipe) vs D0 (old defaults) at zero-core-150m-gqa, 100M tokens, two seeds each. D0 is its own baseline; never compare D receipts with the 62M rungs."
   ],
   "defaults": {
     "seeds": [1337, 2027],
@@ -474,6 +475,27 @@
       "hypothesis": "O2's drop at muon_lr 2e-3 was an LR interaction (a more exact polar factor is a larger effective step); at 1e-3 it ties or helps.",
       "run": {"muon_lr": 0.001, "optim_opts": {"ns_coeffs": "polar_express"}, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"},
       "compare_to": "C0_lr1e-3"
+    },
+    {
+      "id": "D0_150m_base",
+      "group": "D",
+      "kind": "quality",
+      "export_cost": false,
+      "seeds": [1337, 2027],
+      "compare_to": null,
+      "description": "150M confirmation, old setup: zero-core-150m-gqa at the default muon_lr 2e-3, no lane features, 100M tokens (~0.67 tokens/param, near the 62M ladder's 0.81). Batch 8 x accum 2 (52k tok/s, 10.6 GB peak on the RTX 5070 Ti; batch 16 x 1 overflows 16 GB).",
+      "run": {"preset": "zero-core-150m-gqa", "tokens": 100000000, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"}
+    },
+    {
+      "id": "D1_150m_combo",
+      "group": "D",
+      "kind": "quality",
+      "export_cost": true,
+      "seeds": [1337, 2027],
+      "compare_to": "D0_150m_base",
+      "description": "150M confirmation, new setup: the C1_combo_vr recipe (muon_lr 1e-3, value residual, NorMuon, doc shuffle + intra-document mask) at 150M, same 100M tokens as D0.",
+      "hypothesis": "The 62M gains (C1 vs Q0L: +0.107 lang_macro bpb over three seeds) hold at 150M, i.e. D1 beats D0 by more than twice the seed spread.",
+      "run": {"preset": "zero-core-150m-gqa", "tokens": 100000000, "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2", "muon_lr": 0.001, "config_overrides": {"attn_value_residual": true, "intra_doc_mask": true}, "optim_opts": {"normuon": true, "normuon_beta2": 0.95}, "loader_opts": {"doc_shuffle": true}}
     }
   ]
 }

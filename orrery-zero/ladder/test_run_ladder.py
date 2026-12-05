@@ -877,7 +877,15 @@ def test_rungs_json_expands_and_every_config_builds():
     assert all(meta[r]["compare_to"] == "C0_lr1e-3" for r in combo if r != "C0_lr1e-3") and len(combo) >= 2
     assert {lang_dirs[r] for r in combo} == {"orrery-zero/pretrain_shards_ml_v2"}
     assert all(s["muon_lr"] == 0.001 for s, _ in runs if s["rung"] in combo)
-    assert all(lang_dirs[r] is None for r in meta if r not in lane and r not in combo and r != "Q0L")  # older stays off
+    # 150M confirmation group D: D1 (the C1 recipe) vs D0 (old defaults), same preset and token budget
+    confirm = [r for r in meta if r[0] == "D" and r[1].isdigit()]
+    assert meta["D0_150m_base"]["compare_to"] is None and meta["D1_150m_combo"]["compare_to"] == "D0_150m_base"
+    d_specs = {s["rung"]: s for s, _ in runs if s["rung"] in confirm}
+    assert {s["preset"] for s in d_specs.values()} == {"zero-core-150m-gqa"}
+    assert len({s["tokens"] for s in d_specs.values()}) == 1
+    assert d_specs["D0_150m_base"]["muon_lr"] == 0.002 and d_specs["D1_150m_combo"]["muon_lr"] == 0.001
+    assert {lang_dirs[r] for r in confirm} == {"orrery-zero/pretrain_shards_ml_v2"}
+    assert all(lang_dirs[r] is None for r in meta if r not in lane and r not in combo and r not in confirm and r != "Q0L")
     assert meta["T0_62m_compiled"]["compare_to"] == "T0_62m_eager" and meta["T0_62m_eager"]["compare_to"] is None
     ctx = SimpleNamespace(tok=_FakeTok())
     seen: set[str] = set()
