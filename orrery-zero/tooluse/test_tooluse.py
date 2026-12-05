@@ -312,6 +312,26 @@ def test_pipelines_and_background_jobs_work_while_a_tool_is_hidden():
         assert box.run("bash", "echo 1 | awk '{print}'")["exit"] == 127
 
 
+@needs_bash
+def test_hide_mirror_is_built_once_and_reused_by_later_runs(tmp_path, monkeypatch):
+    # Rebuilding the mirror for every run re-copied the whole directory before each script (all of Git's usr/bin where
+    # hard links are refused); where hard links work, the second build collided with the first one's links and raised.
+    builds = []
+    real_mirror_without = sb._mirror_without
+    monkeypatch.setattr(sb, "_mirror_without", lambda *args: builds.append(args[0]) or real_mirror_without(*args))
+    src = tmp_path / "bin"
+    src.mkdir()
+    for name in ("awk", "kept"):
+        (src / f"{name}{sb.EXE_SUFFIX}").write_bytes(b"not a real tool\n")
+    with sb.Sandbox(path_dirs=[str(src)], hide=["awk"]) as box:
+        for _ in range(3):
+            result = box.run("bash", "command -v awk || echo gone")
+            assert result["exit"] == 0 and result["stdout"].strip() == "gone", result
+        (mirror,) = box._path_dirs("bash")
+        assert Path(mirror) != src and sorted(p.name for p in Path(mirror).iterdir()) == [f"kept{sb.EXE_SUFFIX}"]
+    assert builds == [str(src)]
+
+
 # --------------------------------------------------------------------------------------------------------------
 # families: generate + solve + check
 # --------------------------------------------------------------------------------------------------------------

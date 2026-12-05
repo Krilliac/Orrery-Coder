@@ -489,6 +489,8 @@ class Sandbox:
         self.needs = tuple(needs)
         self._path_override = list(path_dirs) if path_dirs is not None else None
         self.hide = frozenset(h.lower() for h in hide)
+        self._mirror_dirs: dict[str, str] = {}
+        self._mirror_builds = 0
         self.max_output = int(max_output)
         self._counter = 0
         self._bytes_written = 0
@@ -602,7 +604,23 @@ class Sandbox:
         base = self._path_override if self._path_override is not None else default_path_dirs(shell, self.needs)
         if not self.hide:
             return list(base)
-        return [_mirror_without(d, self.hide, self._mirrors, i) for i, d in enumerate(base)]
+        return [self._mirror_of(d) for d in base]
+
+    def _mirror_of(self, directory: str) -> str:
+        """The hide-mirror of ``directory``: built on first use, then reused by every later run of this sandbox.
+
+        Rebuilding it per run re-copied every file of the directory before each script (all of Git's ``usr/bin``, about
+        90 MB, where hard links are refused); where hard links do work, the second build raised instead, because the
+        first build's links were already there. Each build gets its own directory, so two source directories (or a
+        retried build) never share one.
+        """
+        mirror = self._mirror_dirs.get(directory)
+        if mirror is None:
+            index = self._mirror_builds  # path0, path1, ... in first-use order, as before for a sandbox's first shell
+            self._mirror_builds += 1
+            mirror = _mirror_without(directory, self.hide, self._mirrors, index)
+            self._mirror_dirs[directory] = mirror
+        return mirror
 
     def build_env(self, shell: str, extra: Mapping[str, str] | None = None) -> dict[str, str]:
         env = {
