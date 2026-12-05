@@ -93,7 +93,6 @@ from orrery.data_pipeline import (  # noqa: E402
     describe_data_files,
     encode_document_prompt,
     encode_literal_batch,
-    is_network_or_device_path,
     iter_parquet_row_groups,
     list_parquet_row_groups,
     load_manifest,
@@ -103,6 +102,7 @@ from orrery.data_pipeline import (  # noqa: E402
     manifest_train_shards,
     resolve_data_files,
     resolve_doc_start,
+    resolve_manifest_tokenizer_dir,
     row_group_stride_order,
     verify_manifest,
 )
@@ -1748,18 +1748,15 @@ def _resolve_tokenizer_dir(args: argparse.Namespace) -> Path:
         manifest_path = args.data_dir / "manifest.json"
         if manifest_path.is_file():
             manifest = load_manifest(manifest_path)
-            manifest_tok_dir = manifest.get("tokenizer_dir")
-            if is_network_or_device_path(manifest_tok_dir):
-                # Refused lexically: probing it would make Windows open an SMB connection (NTLM hash leak).
-                raise ValueError(
-                    f"The manifest {manifest_path} names tokenizer_dir {manifest_tok_dir!r}, a network or device "
-                    f"path; refusing to touch it. Pass --tokenizer-dir explicitly."
-                )
-            if isinstance(manifest_tok_dir, str) and manifest_tok_dir and (
-                Path(manifest_tok_dir) / "tokenizer.json"
-            ).is_file():
+            if "tokenizer_dir" in manifest and manifest["tokenizer_dir"] is not None:
+                manifest_tok_dir = resolve_manifest_tokenizer_dir(manifest["tokenizer_dir"], manifest_path)
+                if manifest_tok_dir is None or not (manifest_tok_dir / "tokenizer.json").is_file():
+                    raise ValueError(
+                        f"The manifest {manifest_path} names tokenizer_dir {manifest['tokenizer_dir']!r}, "
+                        f"but no tokenizer.json exists at {manifest_tok_dir}. Pass --tokenizer-dir explicitly."
+                    )
                 print(f"Tokenizer directory taken from the data manifest: {manifest_tok_dir}", flush=True)
-                return Path(manifest_tok_dir)
+                return manifest_tok_dir
         default_cache = ROOT / "orrery" / "hf_release" / "_tokenizer_cache"
         if (default_cache / "tokenizer.json").is_file():
             return default_cache

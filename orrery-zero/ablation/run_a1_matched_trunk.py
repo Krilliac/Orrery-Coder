@@ -27,6 +27,7 @@ WORK_ROOT = REPO_ROOT.parent.parent if REPO_ROOT.parent.name == "publish-orrery"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from orrery.artifact_paths import portable_value
 from orrery.configuration_orrery import OrreryConfig
 from orrery.data_pipeline import PinnedShardLoader, manifest_train_shards, verify_manifest
 from orrery.modeling_orrery import OrreryForCausalLM, set_attention_backend, set_deltanet_backend
@@ -198,21 +199,25 @@ def build_matched_a1_configs(
     cfg_hyb = OrreryConfig(**hyb_kw)
 
     for label, cfg in (("arm1_gqa", cfg_gqa), ("arm2_hybrid", cfg_hyb)):
-        assert int(cfg.num_experts) == 1, f"{label} num_experts != 1"
-        assert int(cfg.mtp_steps) == 0, f"{label} mtp_steps != 0"
-        assert float(cfg.logit_softcap) == 0.0, f"{label} logit_softcap != 0.0"
-        assert bool(cfg.use_chunked_ce) is True, f"{label} use_chunked_ce != True"
+        if int(cfg.num_experts) != 1:
+            raise ValueError(f"{label} num_experts != 1")
+        if int(cfg.mtp_steps) != 0:
+            raise ValueError(f"{label} mtp_steps != 0")
+        if float(cfg.logit_softcap) != 0.0:
+            raise ValueError(f"{label} logit_softcap != 0.0")
+        if not cfg.use_chunked_ce:
+            raise ValueError(f"{label} use_chunked_ce != True")
         for field, expected in _FORBIDDEN_ADDON_FLAGS:
-            assert bool(getattr(cfg, field)) is expected, f"{label}.{field} must be {expected}"
+            if bool(getattr(cfg, field)) is not expected:
+                raise ValueError(f"{label}.{field} must be {expected}")
 
     with torch.device("meta"):
         p_gqa_exact = sum(param.numel() for param in OrreryForCausalLM(cfg_gqa).parameters())
         p_hyb_exact = sum(param.numel() for param in OrreryForCausalLM(cfg_hyb).parameters())
 
     rel_diff = abs(p_hyb_exact - p_gqa_exact) / max(p_gqa_exact, p_hyb_exact)
-    assert rel_diff <= 0.01, (
-        f"A1 requires parameter counts matched within <= 1.0%; got gqa={p_gqa_exact:,} vs hybrid={p_hyb_exact:,} ({rel_diff * 100:.2f}%)"
-    )
+    if rel_diff > 0.01:
+        raise ValueError(f"A1 requires parameter counts matched within <= 1.0%; got gqa={p_gqa_exact:,} vs hybrid={p_hyb_exact:,} ({rel_diff * 100:.2f}%)")
     meta = {
         "arm1_gqa_params": int(p_gqa_exact),
         "arm2_hybrid_params": int(p_hyb_exact),
@@ -746,6 +751,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         "decision": decision,
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
+    receipt = portable_value(receipt, WORK_ROOT)
     args.out.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(receipt, indent=2))
     return receipt

@@ -822,7 +822,7 @@ if ($LASTEXITCODE -eq 0) {{ Write-Output 'OK' }} else {{ Write-Output 'MISSING' 
     if has_pytest != "OK":
         site_roots = [
             Path(sys.executable).resolve().parent.parent / "Lib" / "site-packages",
-            Path(r"C:\Users\Nathan\Desktop\astra_construct0\.venv-cuda\Lib\site-packages"),
+            Path.home() / "Desktop/astra_construct0/.venv-cuda/Lib/site-packages",
         ]
         sp = next((p for p in site_roots if (p / "pytest").is_dir() and (p / "pluggy").is_dir() and (p / "iniconfig").is_dir()), None)
         if sp is None:
@@ -895,6 +895,10 @@ if ($ec -ne 0) {{ throw "run_ablation_zero exited with $ec" }}
         "disk_free_gb": post.get("disk_free_gb"),
     }
     payload["orchestrator_elapsed_seconds"] = round(time.monotonic() - t0, 2)
+    sys.path.insert(0, str(REPO))
+    from orrery.artifact_paths import portable_value
+
+    payload = portable_value(payload, WORK)
     result_path.write_text(json.dumps(payload, indent=2, default=str) + "\n", encoding="utf-8")
 
     print(json.dumps({

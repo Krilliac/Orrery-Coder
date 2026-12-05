@@ -1,8 +1,8 @@
 {
   "schema": "orrery-zero-a1-matched-ablation-v1",
   "device": "cuda:0",
-  "tokenizer_dir": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\tokenizer\\tok32k_code_v2",
-  "data_dir": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\pretrain_shards",
+  "tokenizer_dir": "<WORK>/orrery-zero/tokenizer/tok32k_code_v2",
+  "data_dir": "<WORK>/orrery-zero/pretrain_shards",
   "tokens_per_arm": 5000000,
   "seeds": [
     1337,

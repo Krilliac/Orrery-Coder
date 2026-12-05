@@ -145,7 +145,19 @@ def test_secret_regex_is_fast_on_adversarial_input():
     t = time.time()
     fm._SECRET_RE.search("-----BEGIN " + "A " * 200_000)
     fm._SECRET_RE.search("AKIA" * 200_000)
+    fm._SECRET_RE.search("eyJaaaaaa." * 90_000)
     assert time.time() - t < 2
+
+
+def test_email_regex_is_fast_on_adversarial_input():
+    import time
+    chunk = ("a" * 2990) + "@\n" + ("a\n" * 30)
+    adversarial = chunk * 320  # ~976 KB, passes drop_reason gates
+    assert fm.drop_reason(adversarial, "json") is None
+    t0 = time.perf_counter()
+    fm.redact_pii(adversarial)
+    fm._EMAIL_RE.subn("<EMAIL>", "a" * 950_000 + "@")
+    assert time.perf_counter() - t0 < 0.5
 
 
 def test_drop_reasons_counted_in_pipeline(tmp_path):
@@ -330,7 +342,7 @@ def test_schema_error_exit_code(tmp_path, capsys):
     orig = fm._list_files
     fm._list_files = lambda a: monkey_files
     try:
-        rc = fm.main(["--source", "starcoderdata", "--out-dir", str(env.out), "--tmp-dir", str(env.tmp),
+        rc = fm.main(["--revision", "a" * 40, "--source", "starcoderdata", "--out-dir", str(env.out), "--tmp-dir", str(env.tmp),
                       "--quotas", str(qf)], fetch_factory=lambda *a: env.fetch)
     finally:
         fm._list_files = orig
@@ -356,7 +368,7 @@ def test_gated_download_exits_3_with_message(tmp_path, capsys, monkeypatch):
                 raise
         return fetch
 
-    rc = fm.main(["--source", "starcoderdata", "--out-dir", str(tmp_path / "o"), "--tmp-dir",
+    rc = fm.main(["--revision", "a" * 40, "--source", "starcoderdata", "--out-dir", str(tmp_path / "o"), "--tmp-dir",
                   str(tmp_path / "t"), "--quotas", str(qf)], fetch_factory=factory)
     err = capsys.readouterr().err
     assert rc == 3
@@ -364,6 +376,7 @@ def test_gated_download_exits_3_with_message(tmp_path, capsys, monkeypatch):
 
 
 def test_gated_listing_exits_3(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("ORRERY_WORK_ROOT", str(tmp_path))  # default paths must not depend on the checkout layout
     class Resp:
         status_code = 403
 
@@ -375,7 +388,7 @@ def test_gated_listing_exits_3(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(fm, "_list_files", lst)
     qf = tmp_path / "q.json"
     qf.write_text(json.dumps({"quotas_mb": {"python": 1}}))
-    rc = fm.main(["--source", "starcoderdata", "--dry-run", "--out-dir", str(tmp_path / "o"),
+    rc = fm.main(["--revision", "a" * 40, "--source", "starcoderdata", "--dry-run", "--out-dir", str(tmp_path / "o"),
                   "--quotas", str(qf)])
     assert rc == 3 and "gated" in capsys.readouterr().err
 
@@ -387,19 +400,27 @@ def test_hf_fetcher_translates_gated_and_retries(tmp_path, monkeypatch):
     monkeypatch.setattr(fm, "_SLEEP", sleeps.append)
     attempts = {"n": 0}
 
+    import io
+    import copy
+    adapter = copy.copy(fm.GITHUB)
+    adapter.revision = "a" * 40
+
+    class Response(io.BytesIO):
+        headers = {}
+
     def flaky(*a, **k):
         attempts["n"] += 1
         if attempts["n"] < 3:
             raise ConnectionError("blip")
-        return str(tmp_path / "x.parquet")
-    monkeypatch.setattr(huggingface_hub, "hf_hub_download", flaky)
-    fetch = fm.make_hf_fetcher(fm.GITHUB, tmp_path / "dl", tmp_path / "out", 0)
-    assert fetch(("github-code-clean", "x.parquet", None)) == tmp_path / "x.parquet"
+        return Response(b"benign parquet placeholder")
+    monkeypatch.setattr(fm, "_open_download", flaky)
+    fetch = fm.make_hf_fetcher(adapter, tmp_path / "dl", tmp_path / "out", 0)
+    assert fetch(("github-code-clean", "x.parquet", None)) == tmp_path / "dl" / "x.parquet"
     assert attempts["n"] == 3 and sleeps == [2.0, 4.0]
 
     def gated(*a, **k):
         raise GatedRepoError.__new__(GatedRepoError)
-    monkeypatch.setattr(huggingface_hub, "hf_hub_download", gated)
+    monkeypatch.setattr(fm, "_open_download", gated)
     with pytest.raises(fm.GatedError):
         fetch(("starcoderdata", "python/a.parquet", "python"))
 
@@ -422,7 +443,7 @@ def test_planner_seeded_order_and_status(tmp_path):
     assert a[0][1].startswith("data/train-") and a[0][1].endswith("-of-00880.parquet")
     qf = tmp_path / "q.json"
     qf.write_text(json.dumps({"quotas_mb": {"python": 1}}))
-    assert fm.main(["--status", "--out-dir", str(tmp_path / "none"), "--quotas", str(qf)]) == 0
+    assert fm.main(["--revision", "a" * 40, "--status", "--out-dir", str(tmp_path / "none"), "--quotas", str(qf)]) == 0
 
 
 def test_default_quota_file_loads():
@@ -747,7 +768,7 @@ def test_second_instance_is_refused_and_sweep_spares_first(tmp_path):
     with fm.OutDirLock(out):
         live = out / "_pending-1-1-abcd"
         live.mkdir()
-        rc = fm.main(["--source", "github-code-clean", "--out-dir", str(out), "--tmp-dir",
+        rc = fm.main(["--revision", "a" * 40, "--source", "github-code-clean", "--out-dir", str(out), "--tmp-dir",
                       str(tmp_path / "t"), "--quotas", str(qf)], fetch_factory=_no_network)
         assert rc == 5 and live.is_dir()
         with pytest.raises(fm.LockError):
@@ -762,6 +783,6 @@ def test_lock_file_that_cannot_be_created_exits_2(tmp_path, capsys):
     (out / fm.OutDirLock.NAME).mkdir(parents=True)  # a directory where the lock file should be
     qf = tmp_path / "q.json"
     qf.write_text(json.dumps({"quotas_mb": {"python": 1}}))
-    rc = fm.main(["--source", "github-code-clean", "--out-dir", str(out), "--tmp-dir", str(tmp_path / "t"),
+    rc = fm.main(["--revision", "a" * 40, "--source", "github-code-clean", "--out-dir", str(out), "--tmp-dir", str(tmp_path / "t"),
                   "--quotas", str(qf)], fetch_factory=_no_network)
     assert rc == 2 and "cannot create lock file" in capsys.readouterr().err

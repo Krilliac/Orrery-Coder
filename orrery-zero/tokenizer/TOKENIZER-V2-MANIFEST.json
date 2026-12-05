@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "tokenizer_name": "tok32k_code_v2",
-  "tokenizer_dir": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-zero\\tokenizer\\tok32k_code_v2",
+  "tokenizer_dir": "<WORK>/orrery-zero/tokenizer/tok32k_code_v2",
   "tokenizer_json_sha256": "5d1b9e1d842720e3638fcd7a5302e8fd0feb99dae5f645ec4a5b8fab183d9768",
   "vocab_size": 32768,
   "num_special_tokens": 40,

@@ -47,15 +47,16 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent.parent
-WORK_DEFAULT = REPO_ROOT.parent.parent
 for _p in (str(REPO_ROOT), str(HERE)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
 from build_pretrain_corpus import NEAR_DUP_LINE_FRACTION, substantive_lines  # noqa: E402
+from corpus_paths import checked_path, language_path, validate_language  # noqa: E402
+from orrery.artifact_paths import default_multilang_corpus_dir, portable_path  # noqa: E402
 from fetch_multilang_corpus import _MALWARE_RE  # noqa: E402  # raw files fetched before the fetch-time filter
 from orrery import formats  # noqa: E402
-from orrery.dataset_files import repository_id, split_generation_dir, validate_language  # noqa: E402
+from orrery.dataset_files import repository_id, split_generation_dir  # noqa: E402
 from orrery.data_pipeline import (  # noqa: E402
     MANIFEST_FORMAT_VERSION_SHARDED,
     PinnedShardLoader,
@@ -63,6 +64,7 @@ from orrery.data_pipeline import (  # noqa: E402
     compute_file_sha256,
     compute_tokenizer_sha256,
     encode_literal_batch,
+    relative_tokenizer_dir,
     verify_manifest,
 )
 
@@ -98,15 +100,15 @@ def _unit_key(sha1: str) -> float:
 
 
 def _write_json(path: Path, obj: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    checked_path(path.parent).mkdir(parents=True, exist_ok=True)
     payload = (json.dumps(obj, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    path.write_bytes(payload)
+    checked_path(path, for_write=True).write_bytes(payload)
     if compute_file_sha256(path) != hashlib.sha256(payload).hexdigest():
         raise OSError(f"{path.name}: SHA-256 mismatch after writing staged metadata")
 
 
 def _iter_jsonl(path: Path) -> Iterable[dict[str, Any]]:
-    with path.open("rb") as f:
+    with checked_path(path).open("rb") as f:
         for line in f:
             line = line.strip()
             if line:
@@ -213,7 +215,7 @@ def apply_repo_cap(
 # stage 1: per-language worker
 # --------------------------------------------------------------------------------------------------------------
 def split_language(task: dict[str, Any]) -> dict[str, Any]:
-    lang: str = task["lang"]
+    lang = validate_language(task["lang"])
     raw_path = Path(task["raw_path"])
     split_dir = Path(task["split_dir"])
     seed = int(task["seed"])
@@ -301,8 +303,8 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
         obj = {"text": k[2], "lang": lang, "repo": k[0], "path": k[1], "license": k[4], "source": k[5], "sha1": k[3]}
         return (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
 
-    train_path = split_dir / "train" / f"{lang}.jsonl"
-    held_path = split_dir / "heldout" / f"{lang}.jsonl"
+    train_path = language_path(split_dir / "train", lang, for_write=True)
+    held_path = language_path(split_dir / "heldout", lang, for_write=True)
     train_path.parent.mkdir(parents=True, exist_ok=True)
     held_path.parent.mkdir(parents=True, exist_ok=True)
     tr_docs = tr_bytes = ho_docs = ho_bytes = 0
@@ -357,10 +359,10 @@ def write_combined_heldout(held_dir: Path, langs: Sequence[str], dest: Path) -> 
     """``heldout_clean.jsonl``: per-language held-out files interleaved round-robin (sorted language order)."""
     streams = []
     for lang in sorted(langs):
-        p = held_dir / f"{lang}.jsonl"
+        p = language_path(held_dir, lang)
         streams.append([ln for ln in p.read_bytes().split(b"\n") if ln.strip()] if p.is_file() else [])
     n = 0
-    with dest.open("wb") as f:
+    with checked_path(dest, for_write=True).open("wb") as f:
         for r in range(max((len(s) for s in streams), default=0)):
             for s in streams:
                 if r < len(s):
@@ -392,7 +394,7 @@ def run_split(
             raw_dir=raw_dir, split_dir=staging, seed=seed, langs=langs, workers=workers,
             near_dup_threshold=near_dup_threshold, heldout_frac=heldout_frac,
             heldout_min_bytes=heldout_min_bytes, heldout_max_bytes=heldout_max_bytes,
-            repo_cap_frac=repo_cap_frac,
+            repo_cap_frac=repo_cap_frac, manifest_dir=split_dir,
         )
         _publish_generation(staging, split_dir, manifest, SPLIT_MANIFEST_NAME)
     return manifest
@@ -410,22 +412,31 @@ def _build_split(
     heldout_min_bytes: int = DEFAULT_HELDOUT_MIN_BYTES,
     heldout_max_bytes: int = DEFAULT_HELDOUT_MAX_BYTES,
     repo_cap_frac: float = DEFAULT_REPO_CAP_FRAC,
+    manifest_dir: Path | None = None,
 ) -> dict[str, Any]:
     t0 = time.time()
-    raw_dir, split_dir = Path(raw_dir), Path(split_dir)
+    raw_dir, split_dir = checked_path(Path(raw_dir)), Path(split_dir)
     avail = sorted(p.stem for p in raw_dir.glob("*.jsonl"))
     names = sorted(langs) if langs else avail
-    for name in names:
-        validate_language(name)
+    names = [validate_language(name) for name in names]
     if len({n.casefold() for n in names}) != len(names) or any(n.casefold() in {"clean", "heldout_clean"} for n in names):
         raise ValueError("language filenames collide with another split or heldout artifact")
     missing = [n for n in names if n not in avail]
     if missing:
         raise FileNotFoundError(f"No raw jsonl for languages {missing} in {raw_dir}")
+    raw_paths = {n: language_path(raw_dir, n) for n in names}
+    combined_path = checked_path(split_dir / "heldout" / "heldout_clean.jsonl", for_write=True)
+    # Staging is private; the published destination is where links and hardlinks matter.
+    final_dir = Path(manifest_dir) if manifest_dir is not None else split_dir
+    for n in names:
+        language_path(final_dir / "train", n, for_write=True)
+        language_path(final_dir / "heldout", n, for_write=True)
+    checked_path(final_dir / "heldout" / "heldout_clean.jsonl", for_write=True)
+    checked_path(final_dir / SPLIT_MANIFEST_NAME, for_write=True)
     tasks = [
         {
             "lang": n,
-            "raw_path": str(raw_dir / f"{n}.jsonl"),
+            "raw_path": str(raw_paths[n]),
             "split_dir": str(split_dir),
             "seed": seed,
             "near_dup_threshold": near_dup_threshold,
@@ -434,17 +445,17 @@ def _build_split(
             "heldout_max_bytes": heldout_max_bytes,
             "repo_cap_frac": repo_cap_frac,
         }
-        for n in sorted(names, key=lambda n: -(raw_dir / f"{n}.jsonl").stat().st_size)  # biggest first
+        for n in sorted(names, key=lambda n: -raw_paths[n].stat().st_size)  # biggest first
     ]
     results = _map(split_language, tasks, workers)
     by_lang = {r["lang"]: r for r in results}
-    combined = write_combined_heldout(split_dir / "heldout", names, split_dir / "heldout" / "heldout_clean.jsonl")
+    combined = write_combined_heldout(split_dir / "heldout", names, combined_path)
     all_held_repos = sorted(f"{lang}:{repo}" for lang in names for repo in by_lang[lang]["heldout_repo_list"])
     manifest = {
         "schema": "orrery-multilang-split-v1",
         "format": FORMAT_MARKER,
         "seed": seed,
-        "raw_dir": str(raw_dir),
+        "raw_dir": portable_path(raw_dir, manifest_dir if manifest_dir is not None else split_dir),
         "params": {
             "near_dup_threshold": near_dup_threshold,
             "near_dup_line_hash": "blake2b-64",
@@ -595,11 +606,12 @@ def encode_documents(tok, docs: Sequence[tuple[str, str]], sep_id: int | None) -
 
 
 def tokenize_language(task: dict[str, Any]) -> dict[str, Any]:
-    lang = task["lang"]
+    lang = validate_language(task["lang"])
+    checked_path(Path(task["train_path"]))
     tok = load_tokenizer(task["tokenizer_dir"])
     sep_id = file_sep_token_id(tok)
     frac = float(task["sample_fraction"])
-    cache = Path(task["cache_dir"])
+    cache = checked_path(Path(task["cache_dir"]))
     cache.mkdir(parents=True, exist_ok=True)
     arrays: list[np.ndarray] = []
     nbytes = 0
@@ -628,9 +640,9 @@ def tokenize_language(task: dict[str, Any]) -> dict[str, Any]:
     flush()
     lens = np.asarray([len(a) for a in arrays], dtype=np.int64)
     toks = np.concatenate(arrays) if arrays else np.zeros(0, dtype=np.uint16)
-    np.save(cache / f"{lang}.tok.npy", toks)
-    np.save(cache / f"{lang}.len.npy", lens)
-    _write_json(cache / f"{lang}.repos.json", repositories)
+    np.save(language_path(cache, lang, ".tok.npy", for_write=True), toks)
+    np.save(language_path(cache, lang, ".len.npy", for_write=True), lens)
+    _write_json(language_path(cache, lang, ".repos.json", for_write=True), repositories)
     return {
         "lang": lang, "docs": int(len(arrays)), "bytes": int(nbytes), "tokens": int(lens.sum()),
         "unknown_repo_doc_bytes": unknown_repo_doc_bytes,
@@ -641,8 +653,8 @@ def tokenize_language(task: dict[str, Any]) -> dict[str, Any]:
 # stage 2: assembly
 # --------------------------------------------------------------------------------------------------------------
 def _copy_with_sha(src: Path, dst: Path) -> str:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src, dst)
+    checked_path(dst.parent).mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(checked_path(src), checked_path(dst, for_write=True))
     return compute_file_sha256(dst)
 
 
@@ -915,6 +927,7 @@ def run_shards(
             seed=seed, alpha=alpha, total_tokens=total_tokens, max_repeat=max_repeat,
             val_tokens=val_tokens, shard_tokens=shard_tokens, sample_fraction=sample_fraction,
             workers=workers, keep_cache=keep_cache, verify_seq_len=verify_seq_len,
+            manifest_dir=out_dir,
         )
         _publish_generation(staging, out_dir, manifest, "manifest.json")
     return manifest
@@ -935,14 +948,27 @@ def _build_shards(
     workers: int = 6,
     keep_cache: bool = False,
     verify_seq_len: int = 1024,
+    manifest_dir: Path | None = None,
 ) -> dict[str, Any]:
     t0 = time.time()
     split_dir, tokenizer_dir, out_dir = Path(split_dir), Path(tokenizer_dir), Path(out_dir)
-    split_manifest_path = split_dir / SPLIT_MANIFEST_NAME
+    manifest_tok_dir = relative_tokenizer_dir(tokenizer_dir, manifest_dir if manifest_dir is not None else out_dir)
+    split_manifest_path = checked_path(split_dir / SPLIT_MANIFEST_NAME)
     split_bytes = split_manifest_path.read_bytes()
     split_manifest = json.loads(split_bytes)
     split_languages = sorted(validate_language(lang) for lang in split_manifest["languages"])
+    if "clean" in split_languages or "heldout_clean" in split_languages:
+        raise ValueError("language conflicts with the combined heldout output")
     split_dir = split_generation_dir(split_dir, split_manifest)
+    checked_path(out_dir)
+    for output in [out_dir / "val.bin", out_dir / "manifest.json", *out_dir.glob("train_*.bin")]:
+        checked_path(output, for_write=True)
+    for lang in split_languages:
+        language_path(split_dir / "train", lang)
+        language_path(split_dir / "heldout", lang)
+        checked_path(out_dir / f"heldout_{lang}.jsonl", for_write=True)
+    checked_path(out_dir / "heldout_clean.jsonl", for_write=True)
+    checked_path(split_dir / "heldout" / "heldout_clean.jsonl")
     if not (0.0 < sample_fraction <= 1.0):
         raise ValueError("sample_fraction must be in (0, 1]")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -950,7 +976,7 @@ def _build_shards(
     tasks = [
         {
             "lang": lang,
-            "train_path": str(split_dir / "train" / f"{lang}.jsonl"),
+            "train_path": str(language_path(split_dir / "train", lang)),
             "tokenizer_dir": str(tokenizer_dir),
             "cache_dir": str(cache_dir),
             "sample_fraction": sample_fraction,
@@ -963,13 +989,13 @@ def _build_shards(
         raise ValueError("no documents to build shards from")
 
     with ExitStack() as token_maps:
-        toks = {lang: np.load(cache_dir / f"{lang}.tok.npy", mmap_mode="r") for lang in langs}
+        toks = {lang: np.load(language_path(cache_dir, lang, ".tok.npy"), mmap_mode="r") for lang in langs}
         for token_map in toks.values():
             token_maps.callback(token_map._mmap.close)
-        lens = {lang: np.load(cache_dir / f"{lang}.len.npy") for lang in langs}
+        lens = {lang: np.load(language_path(cache_dir, lang, ".len.npy")) for lang in langs}
         repositories = [
             repo for lang in langs
-            for repo in json.loads((cache_dir / f"{lang}.repos.json").read_text(encoding="utf-8"))
+            for repo in json.loads(language_path(cache_dir, lang, ".repos.json").read_text(encoding="utf-8"))
         ]
         avail = {lang: int(lens[lang].sum()) for lang in langs}
         bytes_by_lang = {lang: tok_results[lang]["bytes"] for lang in langs}
@@ -1016,7 +1042,7 @@ def _build_shards(
             return np.concatenate(parts) if parts else np.zeros(0, dtype=np.uint16)
 
         val_arr = gather(val_gids)
-        val_path = out_dir / "val.bin"
+        val_path = checked_path(out_dir / "val.bin", for_write=True)
         val_path.write_bytes(val_arr.astype("<u2", copy=False).tobytes())
         val_sha = compute_file_sha256(val_path)
         n_val_docs = int(len(val_gids))
@@ -1032,7 +1058,7 @@ def _build_shards(
             shard_toks = shard_docs = 0
             start_doc = doc_cursor
             chunk: list[int] = []
-            with (out_dir / fname).open("wb") as sf:
+            with checked_path(out_dir / fname, for_write=True).open("wb") as sf:
                 while i < n_ent and (shard_toks < shard_tokens or shard_docs == 0):
                     chunk.append(int(train_ent[i]))
                     shard_toks += int(train_lens[i])
@@ -1099,7 +1125,7 @@ def _build_shards(
         held_files: dict[str, str] = {}
         held_src = split_dir / "heldout"
         for lang in split_manifest["languages"]:
-            src = held_src / f"{lang}.jsonl"
+            src = language_path(held_src, lang)
             if src.is_file():
                 held_files[f"heldout_{lang}.jsonl"] = _copy_with_sha(src, out_dir / f"heldout_{lang}.jsonl")
         held_files["heldout_clean.jsonl"] = _copy_with_sha(held_src / "heldout_clean.jsonl", out_dir / "heldout_clean.jsonl")
@@ -1115,7 +1141,7 @@ def _build_shards(
             "document_format": "<|file_sep|>{path}\\n{code}<eos>",
             "file_sep_encoding": "special-token-id" if sep_id is not None else "literal-bytes",
             "file_sep_token_id": sep_id,
-            "tokenizer_dir": str(tokenizer_dir.resolve()),
+            "tokenizer_dir": manifest_tok_dir,
             "tokenizer_json_sha256": tok_sha,
             "vocab_size": len(tok),
             "bos_token_id": tok.bos_token_id,
@@ -1182,11 +1208,12 @@ def _build_shards(
         if records[0]["num_tokens"] > verify_seq_len + 1:
             with PinnedShardLoader(first_shards, seq_len=verify_seq_len, batch_size=1, pin_memory=False, epoch_seed=seed) as loader:
                 x, y = loader.next_batch("cpu")
-                assert tuple(x.shape) == (1, verify_seq_len) and tuple(y.shape) == (1, verify_seq_len)
+                if tuple(x.shape) != (1, verify_seq_len) or tuple(y.shape) != (1, verify_seq_len):
+                    raise ValueError("shard loader returned an invalid verification batch shape")
 
         manifest["wall_seconds"] = round(time.time() - t0, 1)
     if not keep_cache:
-        shutil.rmtree(cache_dir)
+        shutil.rmtree(checked_path(cache_dir))
     return manifest
 
 
@@ -1196,8 +1223,9 @@ def _build_shards(
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Multi-language pretraining shard builder (split, then shards).")
     p.add_argument("--stage", choices=("split", "shards"), required=True)
-    p.add_argument("--raw-dir", type=Path, default=WORK_DEFAULT / "orrery-zero" / "corpus_ml" / "raw")
-    p.add_argument("--split-dir", type=Path, default=WORK_DEFAULT / "orrery-zero" / "corpus_ml" / "split")
+    p.add_argument("--work-root", type=Path, default=None, help="external work root for default raw/split dirs")
+    p.add_argument("--raw-dir", type=Path, default=None)
+    p.add_argument("--split-dir", type=Path, default=None)
     p.add_argument("--langs", type=str, default=None, help="comma-separated subset (split stage)")
     p.add_argument("--seed", type=int, default=1337)
     p.add_argument("--workers", type=int, default=6)
@@ -1215,7 +1243,14 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--shard-tokens", type=int, default=8_000_000)
     p.add_argument("--sample-fraction", type=float, default=1.0, help="hash-selected fraction of train docs (smoke runs)")
     p.add_argument("--keep-cache", action="store_true")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.raw_dir is None or args.split_dir is None:
+        corpus_dir = default_multilang_corpus_dir(args.work_root)
+        if args.raw_dir is None:
+            args.raw_dir = corpus_dir / "raw"
+        if args.split_dir is None:
+            args.split_dir = corpus_dir / "split"
+    return args
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -175,13 +175,17 @@ def run_smoke(
             argv.append("--allow-legacy-tokenizer")
 
         metrics = train_lm.main(argv)
-        assert metrics["optimizer"] == "muon"
-        assert int(metrics["steps_completed"]) == int(steps)
+        if metrics['optimizer'] != 'muon':
+            raise RuntimeError("Smoke run did not use the requested Muon optimizer")
+        if int(metrics['steps_completed']) != int(steps):
+            raise RuntimeError("Training stopped before the requested step count")
 
         release_dir = Path(metrics["release_dir"])
         state_file = Path(metrics["state_path"])
-        assert state_file.is_file(), f"Missing saved training_state.pt at {state_file}"
-        assert (release_dir / "config.json").is_file()
+        if not state_file.is_file():
+            raise RuntimeError(f"Missing saved training_state.pt at {state_file}")
+        if not (release_dir / 'config.json').is_file():
+            raise RuntimeError("Release is missing config.json")
 
         # Verify CPU reload parity
         orig_model = AutoModelForCausalLM.from_pretrained(str(release_dir), trust_remote_code=True).float().eval()
@@ -191,14 +195,17 @@ def run_smoke(
             l1 = orig_model(input_ids=probe_ids, use_cache=False).logits
             l2 = reloaded(input_ids=probe_ids, use_cache=False).logits
         max_abs_logit_diff = float((l1 - l2).abs().max().item())
-        assert max_abs_logit_diff == 0.0, f"Reload logit parity mismatch: {max_abs_logit_diff}"
+        if max_abs_logit_diff != 0.0:
+            raise RuntimeError(f"Reload logit parity mismatch: {max_abs_logit_diff}")
 
         release_findings = audit_release_json(release_dir)
-        assert not release_findings, release_findings
+        if release_findings:
+            raise RuntimeError(release_findings)
         card_tags = check_model_card(release_dir)
         cfg_dict = json.loads((release_dir / "config.json").read_text(encoding="utf-8"))
         expected_tags = card_feature_tags(cfg_dict, optimizer="muon", sparseloco=False)
-        assert set(expected_tags).issubset(set(card_tags)), (expected_tags, card_tags)
+        if not set(expected_tags).issubset(set(card_tags)):
+            raise RuntimeError((expected_tags, card_tags))
 
         push_proc = subprocess.run(
             [
@@ -228,7 +235,8 @@ def run_smoke(
                 private=True,
                 dry_run=True,
             )
-            assert ds_dry_run["blocked_hits"] == 0
+            if ds_dry_run['blocked_hits'] != 0:
+                raise RuntimeError("Dataset release has blocked decontamination hits")
 
         receipt: dict[str, Any] = {
             "schema": "orrery-zero-phase1-smoke-receipt-v2",

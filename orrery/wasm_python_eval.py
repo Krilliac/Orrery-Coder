@@ -75,6 +75,13 @@ class _GuestRuntime:
         marker = "ORRERY_WASI_PASS_" + nonce
         # This program is compiled by guest CPython. Candidate definitions live
         # in their own namespace, separate from the judging loop and its stream.
+        # Residual integrity risk: the candidate shares a CPython process with
+        # this harness and can inspect its frames, code constants and argv. The
+        # nonce therefore proves ordinary harness completion only. A host-only
+        # nonce cannot authenticate assertion completion with this unmodified
+        # interpreter: any guest-callable completion channel is also callable
+        # by candidate code. A separate trusted interpreter/judging boundary is
+        # required for adversarial evaluation integrity.
         guest = (
             "import sys\n"
             "_stream=sys.stdout\n"
@@ -101,21 +108,24 @@ class _GuestRuntime:
         wasi.env = [("PYTHONHOME", "/usr/local"), ("PYTHONDONTWRITEBYTECODE", "1"), ("PYTHONHASHSEED", "0")]
         wasi.preopen_dir(str(self.runtime / "usr/local/lib"), "/usr/local/lib", fs_mutable=False)
         chunks = []
+        stdout_chunks = []
         count = 0
         output_limited = False
 
-        def capture(data):
+        def capture(data, *, stdout=False):
             nonlocal count, output_limited
             remaining = self.output_bytes - count
             if remaining > 0:
                 chunks.append(data[:remaining])
+                if stdout:
+                    stdout_chunks.append(data[:remaining])
                 count += min(remaining, len(data))
             if len(data) > remaining:
                 output_limited = True
             # Discard excess output while fuel and epoch bounds remain active.
             return len(data)
 
-        wasi.stdout_custom = capture
+        wasi.stdout_custom = lambda data: capture(data, stdout=True)
         wasi.stderr_custom = capture
         store = wasm.Store(self.engine)
         store.set_fuel(self.fuel)
@@ -157,7 +167,8 @@ class _GuestRuntime:
         if output_limited:
             status, detail = "output_limit", "stdout_stderr_limit"
         elif status == "completed":
-            status = "passed" if marker in output.splitlines() else "failed"
+            stdout_lines = b"".join(stdout_chunks).decode("utf-8", errors="replace").splitlines()
+            status = "passed" if stdout_lines and stdout_lines[-1] == marker else "failed"
             detail = None if status == "passed" else "missing_completion_marker"
         if status == "failed" and "MemoryError" in output:
             status, detail = "resource_limit", "guest_memory"
@@ -175,6 +186,8 @@ class _GuestRuntime:
                 "inherited_stdin": False, "inherited_network_sockets": False,
                 "guest_environment": {"PYTHONHOME": "/usr/local", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONHASHSEED": "0"},
                 "guest_python_flags": ["-B", "-s", "-P", "-S"],
+                "completion_proof": "exit zero and final stdout nonce line",
+                "completion_residual_risk": "candidate can inspect harness frames, constants and argv in shared guest CPython",
                 "candidate_execution": "CPython inside WebAssembly only"}
 
 

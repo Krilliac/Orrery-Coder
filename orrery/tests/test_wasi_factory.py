@@ -173,16 +173,22 @@ def test_code_tokenizer_v2_basics(tmp_path):
     rt = ct.verify_round_trip(fast, samples, num_cases=64, seed=42)
     assert rt["passed"] == 64
 
-    # Verify trained tok32k_code_v2 if present in WORK directory
-    prod_tok = Path(__file__).resolve().parents[3] / "orrery-zero" / "tokenizer" / "tok32k_code_v2" / "tokenizer.json"
+
+def test_production_code_tokenizer_v2():
+    from tokenizers import Tokenizer
+    from orrery.artifact_paths import default_work_root
+
+    try:
+        work_root = default_work_root()
+    except ValueError:
+        pytest.skip("no external work root configured (set ORRERY_WORK_ROOT)")
+    prod_tok = work_root / "orrery-zero" / "tokenizer" / "tok32k_code_v2" / "tokenizer.json"
     if not prod_tok.is_file():
-        prod_tok = Path(r"C:\Users\Nathan\Documents\Codex\2026-12-01\https-chatgpt-com-share-6b0f0f01-e980\orrery-zero\tokenizer\tok32k_code_v2\tokenizer.json")
-    if prod_tok.is_file():
-        from tokenizers import Tokenizer
-        raw = Tokenizer.from_file(str(prod_tok))
-        assert raw.get_vocab_size() == 32_768
-        py_stats = ct.measure_whitespace_and_density(raw, [Path(am2.__file__).read_text(encoding="utf-8")])
-        assert py_stats["whitespace_share"] < 0.12
+        pytest.skip("production tok32k_code_v2 is absent from the work root (ORRERY_WORK_ROOT)")
+    raw = Tokenizer.from_file(str(prod_tok))
+    assert raw.get_vocab_size() == 32_768
+    py_stats = ct.measure_whitespace_and_density(raw, [Path(am2.__file__).read_text(encoding="utf-8")])
+    assert py_stats["whitespace_share"] < 0.12
 
 
 def test_cpp_mutator_categories_and_msvc_smoke():
@@ -672,5 +678,5 @@ def test_decontaminator_36plus_sources_hard_fail_strict_ast_and_test_io(decontam
     tb_first = tb.tasks()[0]
     leak_tb = {"id": "leak_tb", "prompt": tb_first.prompt, "before_files": dict(tb_first.sandbox_files)}
     assert decontaminator.check_workspace_item(leak_tb, strict_stems=True) is not None
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError, match="Decontamination leak"):
         decontaminator.verify_zero_leakage([("intentional_leak", [leak_tb])])

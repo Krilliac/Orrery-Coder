@@ -18,6 +18,7 @@ import tree_sitter
 import tree_sitter_cpp
 
 from orrery.ast_mutator_v2 import diverging_substring, line_patch
+from orrery.process_containment import capture_bounded, spawn_contained
 
 CPP_LANGUAGE = tree_sitter.Language(tree_sitter_cpp.language())
 
@@ -343,6 +344,28 @@ def verify_cpp_pair_with_msvc(
 
     patched_code = broken_code.replace(old, new, 1)
 
+    def run_contained(argv: list[str], work_dir: Path, timeout: float):
+        # vcvars builds its toolchain environment from this small OS baseline.
+        env = {key: value for key, value in os.environ.items()
+               if key.upper() in {"SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC",
+                                  "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432"}}
+        system_root_value = next((value for key, value in env.items() if key.upper() == "SYSTEMROOT"), None)
+        if not system_root_value:
+            raise RuntimeError("MSVC verification requires the Windows SystemRoot")
+        system_root = Path(system_root_value)
+        env["PATH"] = os.pathsep.join(str(system_root / relative) for relative in
+                                     ("System32", "System32/Wbem", "System32/WindowsPowerShell/v1.0"))
+        env.update({"TMP": str(work_dir), "TEMP": str(work_dir), "USERPROFILE": str(work_dir)})
+        proc, group = spawn_contained(argv, {"cwd": str(work_dir), "env": env,
+                                            "stdin": subprocess.DEVNULL,
+                                            "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}, timeout=timeout)
+        if not group.contained:
+            group.close()
+            raise RuntimeError("MSVC process containment unavailable")
+        stdout, stderr = capture_bounded(proc, group, timeout=timeout)
+        return subprocess.CompletedProcess(argv, proc.returncode, stdout.decode("utf-8", "replace"),
+                                           stderr.decode("utf-8", "replace"))
+
     def _compile_and_run(work_dir: Path, unit_code: str, name: str) -> dict[str, Any]:
         src = work_dir / f"{name}.cpp"
         exe = work_dir / f"{name}.exe"
@@ -366,11 +389,11 @@ def verify_cpp_pair_with_msvc(
             f'cl /nologo /EHsc /std:c++20 /Fe:"{exe}" "{src}"\r\n',
             encoding="utf-8",
         )
-        comp = subprocess.run(["cmd", "/c", str(bat)], cwd=str(work_dir), capture_output=True, text=True, timeout=60)
+        comp = run_contained(["cmd", "/d", "/c", str(bat)], work_dir, 60)
         if comp.returncode != 0 or not exe.is_file():
             raise RuntimeError(f"MSVC compile failed for {name}: {comp.stdout}\n{comp.stderr}")
-        run1 = subprocess.run([str(exe)], cwd=str(work_dir), capture_output=True, text=True, timeout=15)
-        run2 = subprocess.run([str(exe)], cwd=str(work_dir), capture_output=True, text=True, timeout=15)
+        run1 = run_contained([str(exe)], work_dir, 15)
+        run2 = run_contained([str(exe)], work_dir, 15)
         if run1.returncode != run2.returncode:
             raise RuntimeError(f"Non-deterministic C++ exit codes: {run1.returncode} vs {run2.returncode}")
         return {"returncode": run1.returncode, "stdout": run1.stdout, "stderr": run1.stderr}

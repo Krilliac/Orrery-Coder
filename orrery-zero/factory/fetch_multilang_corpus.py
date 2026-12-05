@@ -4,8 +4,8 @@ Two source adapters feed one pipeline:
   - ``github-code-clean``  (codeparrot/github-code-clean, license-filtered here)
   - ``starcoderdata``      (bigcode/starcoderdata, gated, already permissive-only)
 
-Each parquet shard is downloaded to a scratch dir (``hf_hub_download`` with
-``local_dir``), read row group by row group, filtered (StarCoder-style size /
+Each parquet shard is streamed to a scratch dir with a per-file byte cap,
+read row group by row group, filtered (StarCoder-style size /
 line / alnum / auto-generated / secret filters, PII redaction, exact dedup),
 appended to ``<out-dir>/<lang>.jsonl`` and then deleted.
 
@@ -15,6 +15,7 @@ then ``state.json`` is replaced atomically.  ``state.json`` records the
 committed byte size of every output file, so after a crash anything written
 beyond those sizes is truncated on the next start (no duplicate rows).
 
+Fetches require --revision with the dataset's full immutable commit SHA.
 Downloaded data is untrusted: it is only parsed as parquet, never executed.
 Exit codes: 0 ok, 2 usage/schema error, 3 gated dataset, 4 low disk space, 5 output dir in use
 (another fetcher holds ``<out-dir>/.fetch.lock``).
@@ -23,6 +24,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import copy
+import ipaddress
 import json
 import os
 import random
@@ -33,16 +36,23 @@ import time
 import uuid
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Iterator, Optional
 
-WORK = Path(r"C:\Users\Nathan\Documents\Codex\2026-12-01\https-chatgpt-com-share-6b0f0f01-e980")
-DEFAULT_OUT_DIR = WORK / "orrery-zero" / "corpus_ml" / "raw"
-DEFAULT_TMP_DIR = WORK / "orrery-zero" / "corpus_ml" / "_dl"
+from corpus_paths import checked_path, language_path, validate_language
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from orrery.artifact_paths import default_multilang_corpus_dir  # noqa: E402
+
 DEFAULT_QUOTAS = Path(__file__).resolve().parent / "multilang_quotas.json"
 
 MB = 1024 * 1024
 MAX_FILE_BYTES = 1_000_000
+MAX_DOWNLOAD_BYTES = 2 * 1024 ** 3
+_OVERSIZE_DOCUMENT = object()
 MIN_FREE_BYTES_DEFAULT = 10 * 1024 ** 3
 GITHUB_NUM_SHARDS = 880
 PENDING_CHUNK_BYTES = 8 * MB  # staging rotates per language at this kept size (bounds an AV hit)
@@ -118,13 +128,13 @@ class OutDirLock:
     NAME = ".fetch.lock"
 
     def __init__(self, out_dir: Path):
-        self.path = Path(out_dir) / self.NAME
+        self.path = checked_path(Path(out_dir) / self.NAME, for_write=True)
         self._fh: Any = None
 
     def __enter__(self) -> "OutDirLock":
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            fh = open(self.path, "a+b")
+            fh = open(checked_path(self.path, for_write=True), "a+b")
         except OSError as exc:
             raise LockSetupError(f"cannot create lock file {self.path}: {exc}") from None
         try:
@@ -154,6 +164,7 @@ class Adapter:
                  license_filter: bool, text_cols: tuple[str, ...], repo_cols: tuple[str, ...],
                  path_cols: tuple[str, ...], lang_col: Optional[str], license_col: Optional[str]):
         self.name = name
+        self.revision: Optional[str] = None
         self.repo_id = repo_id
         self.lang_map = lang_map
         self.lower_map = {k.lower(): v for k, v in (lang_map or {}).items()}
@@ -190,22 +201,37 @@ class Adapter:
         return cols
 
     def iter_rows(self, table: Any, cols: dict[str, Optional[str]], unit_lang: Optional[str]
-                  ) -> Iterator[tuple[Optional[str], str, str, str, str]]:
+                  ) -> Iterator[tuple[Optional[str], Any, str, str, str]]:
         """Yield (canonical_lang|None, text, repo, path, license)."""
-        def col(role: str) -> list:
-            c = cols.get(role)
-            return table.column(c).to_pylist() if c else [None] * table.num_rows
-        texts, repos, paths = col("text"), col("repo"), col("path")
-        langs, lics = col("language"), col("license")
+        import pyarrow as pa
+        import pyarrow.compute as pc
+
+        # Bound every string we materialize, including repo/path/language metadata.
+        lengths = {}
+        for role, name in cols.items():
+            if not name:
+                continue
+            try:
+                lengths[role] = pc.binary_length(pc.cast(table.column(name), pa.binary()))
+            except (pa.ArrowNotImplementedError, pa.ArrowInvalid):
+                continue  # non-string columns (for example integer repo ids) have no byte length to bound
+
+        def value(role: str, index: int) -> Any:
+            name = cols.get(role)
+            return table.column(name)[index].as_py() if name else None
+
         for i in range(table.num_rows):
-            if unit_lang is not None:
-                lang: Optional[str] = unit_lang
-            else:
-                raw = langs[i]
-                lang = self.lower_map.get(str(raw).lower()) if raw is not None else None
-            lic = str(lics[i]).lower() if lics[i] is not None else ""
-            repo = repos[i] if isinstance(repos[i], str) else ""
-            yield lang, texts[i], repo, str(paths[i] or ""), lic
+            language_size = lengths["language"][i].as_py() if "language" in lengths else 0
+            raw = value("language", i) if (language_size or 0) <= MAX_FILE_BYTES else None
+            lang = unit_lang if unit_lang is not None else self.lower_map.get(str(raw).lower())
+            # Arrow measures UTF-8 bytes before any Python string/list allocation.
+            if any((sizes[i].as_py() or 0) > MAX_FILE_BYTES for sizes in lengths.values()):
+                yield lang, _OVERSIZE_DOCUMENT, "", "", ""
+                continue
+            lic = str(value("license", i) or "").lower()
+            repo = value("repo", i)
+            yield lang, value("text", i), repo if isinstance(repo, str) else "", str(value("path", i) or ""), lic
+
 
 
 GITHUB = Adapter(
@@ -224,10 +250,22 @@ ADAPTERS = {GITHUB.name: GITHUB, STARCODER.name: STARCODER}
 
 _SECRET_RE = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----"
-    r"|AKIA[0-9A-Z]{16}"
+    r"|(?:AKIA|ASIA)[0-9A-Z]{16}"
     r"|gh[pousr]_[A-Za-z0-9]{36,}"
     r"|xox[baprs]-[A-Za-z0-9-]{10,}"
     r"|AIza[0-9A-Za-z\-_]{35}"
+    r"|\b(?-i:(?:ey[A-L]|ew[0-3k-r]|IHs|Cns)[A-Za-z0-9_-]{5,2048}={0,2}"
+    r"\.(?:[A-Za-z0-9_-]{3,2048}={0,2}\.(?:[A-Za-z0-9_-]{3,2048}={0,2}"
+    r"(?:\.[A-Za-z0-9_-]{3,2048}={0,2}\.[A-Za-z0-9_-]{3,2048}={0,2})?|(?![A-Za-z0-9_-]))"
+    r"|\.[A-Za-z0-9_-]{3,2048}={0,2}\.[A-Za-z0-9_-]{3,2048}={0,2}\.[A-Za-z0-9_-]{3,2048}={0,2}))"
+    r"|\bBearer[ \t]{1,16}[A-Za-z0-9._~+/-]{16,4096}"
+    r"|\b(?:sk-ant-|sk-|hf_|sk_live_|sk_test_|rk_live_|rk_test_)[A-Za-z0-9_-]{16,512}"
+    r"|\b(?:AccountKey|SharedAccessKey|Password|Pwd)[ \t]{0,8}=[ \t]{0,8}[^;\s]{3,512}"
+    r"|\b(?:AZURE[_A-Z]*KEY|GOOGLE[_A-Z]*KEY|GCP[_A-Z]*KEY|AWS_SECRET_ACCESS_KEY)[ \t]{0,8}=[ \t]{0,8}[\"']?[A-Za-z0-9_+/=-]{16,512}"
+    r"|[a-z][a-z0-9+.-]{1,20}://[^/\s:@]{1,128}:[^/\s@]{1,512}@"
+    r"|[A-Za-z]:[\\/]{1,2}Users[\\/]{1,2}[^\\/\s\"']{1,128}"
+    r"|/(?:home|Users|root)/[^/\s\"']{1,128}",
+    re.IGNORECASE,
 )
 # Known webshell / malware markers. Antivirus quarantines whole staging files that contain them,
 # and such documents are useless as training data. Bounded quantifiers only: linear time.
@@ -244,8 +282,15 @@ _MALWARE_RE = re.compile(
 _AUTOGEN_MARKERS = ("auto-generated", "autogenerated", "do not edit", "generated by",
                     "this file was generated")
 _NON_ALNUM_RE = re.compile(r"[^0-9A-Za-z]+")
-_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+")
+_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9\-]{1,63}(?:\.[A-Za-z0-9\-]{1,63}){1,16}"
+)
 _IPV4_RE = re.compile(r"(?<![\w.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?!\w|\.\d)")
+_IPV6_RE = re.compile(
+    r"(?<![\w:])(?:[0-9A-Fa-f]{0,4}:){2,7}"
+    r"(?:(?:[0-9]{1,3}\.){3}[0-9]{1,3}|[0-9A-Fa-f]{0,4})"
+    r"(?:%[A-Za-z0-9_.-]{1,32})?(?![\w:]|\.\d)"
+)
 _WS_RE = re.compile(r"\s+")
 _LONG_LINE_LANGS = frozenset({"json", "html", "css"})
 
@@ -258,6 +303,8 @@ def _utf8_len(text: str) -> int:
 
 def drop_reason(text: Any, lang: str) -> Optional[str]:
     """Return the first reason to drop ``text``, or None to keep it."""
+    if text is _OVERSIZE_DOCUMENT:
+        return "too_large"
     if not isinstance(text, str) or not text.strip():
         return "empty"
     if len(text) > MAX_FILE_BYTES or _utf8_len(text) > MAX_FILE_BYTES:
@@ -282,10 +329,23 @@ def drop_reason(text: Any, lang: str) -> Optional[str]:
 
 
 def redact_pii(text: str) -> tuple[str, int, int]:
-    """Redact emails and public-looking IPv4 addresses; return (text, n_email, n_ip)."""
+    """Redact emails, IPv6 and public-looking IPv4 addresses."""
     n_email = n_ip = 0
     if "@" in text:
         text, n_email = _EMAIL_RE.subn("<EMAIL>", text)
+
+    def ipv6(m: re.Match[str]) -> str:
+        nonlocal n_ip
+        try:
+            ipaddress.IPv6Address(m.group(0))
+        except ValueError:
+            return m.group(0)
+        n_ip += 1
+        return "<IP_ADDRESS>"
+
+    # Consume the whole IPv6 literal before the IPv4 pass can split a dotted suffix.
+    if ":" in text:
+        text = _IPV6_RE.sub(ipv6, text)
     if "." in text:
         src = text
 
@@ -313,7 +373,8 @@ def dedup_digest(text: str) -> bytes:
 # --------------------------------------------------------------------------- state
 
 def atomic_write_json(path: Path, obj: Any) -> None:
-    tmp = path.with_name(path.name + ".tmp")
+    checked_path(path, for_write=True)
+    tmp = checked_path(path.with_name(path.name + ".tmp"), for_write=True)
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(obj, fh, indent=2, sort_keys=True)
         fh.flush()
@@ -341,26 +402,37 @@ class State:
 
     DEDUP_NAME = "dedup_sha1.bin"
 
-    def __init__(self, out_dir: Path):
-        self.out_dir = Path(out_dir)
+    def __init__(self, out_dir: Path, source_identity: Optional[dict[str, str]] = None):
+        self.out_dir = checked_path(Path(out_dir))
         self.out_dir.mkdir(parents=True, exist_ok=True)
-        self.path = self.out_dir / "state.json"
-        self.dedup_path = self.out_dir / self.DEDUP_NAME
+        self.path = checked_path(self.out_dir / "state.json", for_write=True)
+        self.dedup_path = checked_path(self.out_dir / self.DEDUP_NAME, for_write=True)
         if self.path.exists():
             self.data = json.loads(self.path.read_text(encoding="utf-8"))
         else:
             self.data = {
                 "version": 1, "processed": [], "bytes_kept": {}, "bytes_by_source": {},
-                "committed_sizes": {}, "dedup_path": str(self.dedup_path),
+                "committed_sizes": {}, "dedup_path": self.DEDUP_NAME,
                 "dedup_committed_bytes": 0,
                 "stats": {"langs": {}, "shards_processed": 0, "bytes_downloaded": 0},
             }
+        identities = self.data.setdefault("source_identities", {})
+        if source_identity is not None:
+            repo = source_identity["repo_id"]
+            prior = identities.get(repo)
+            if prior != source_identity and (prior is not None or (self.data["processed"] and not identities)):
+                raise ValueError("source revision identity differs or legacy state is unpinned; use a new output directory")
+            identities[repo] = dict(source_identity)
+        self.data["dedup_path"] = self.DEDUP_NAME
         self.processed = {(s, f) for s, f in self.data["processed"]}
         self._recover()
         raw = self.dedup_path.read_bytes() if self.dedup_path.exists() else b""
         self.seen: set[bytes] = {raw[i:i + 20] for i in range(0, len(raw), 20)}
 
     def _truncate(self, path: Path, size: int) -> None:
+        checked_path(path, for_write=True)
+        if not isinstance(size, int) or size < 0:
+            raise ValueError("invalid committed size")
         actual = path.stat().st_size if path.exists() else 0
         if actual < size:
             raise RuntimeError(f"{path} is {actual} bytes but state commits {size}: corrupted output")
@@ -369,10 +441,15 @@ class State:
 
     def _recover(self) -> None:
         sizes = self.data["committed_sizes"]
+        for lang, size in sizes.items():
+            validate_language(lang)
+            if not isinstance(size, int) or size < 0:
+                raise ValueError("invalid committed size")
         for p in self.out_dir.glob("*.jsonl"):
+            validate_language(p.stem)
             self._truncate(p, sizes.get(p.stem, 0))
         for lang, size in sizes.items():
-            self._truncate(self.out_dir / f"{lang}.jsonl", size)
+            self._truncate(language_path(self.out_dir, lang), size)
         self._truncate(self.dedup_path, self.data["dedup_committed_bytes"])
 
     @property
@@ -399,9 +476,13 @@ class State:
         sizes = self.data["committed_sizes"]
         kept_bytes = dict(kept_bytes)
         new_digests: list[bytes] = []
+        checked_path(pending_dir)
         for lang, chunk_list in chunks.items():
+            validate_language(lang)
             for ch in sorted(chunk_list, key=lambda c: c["k"]):
-                p = pending_dir / ch["name"]
+                if ch["name"] != f"{lang}.{ch['k']:04d}.jsonl":
+                    raise ValueError("invalid staged chunk name")
+                p = checked_path(pending_dir / ch["name"])
                 # Retry only the opens: a fresh pending file can be briefly held by an antivirus or
                 # indexer scan. A failure mid-copy is not retried; _recover truncates it on restart.
                 try:
@@ -417,7 +498,7 @@ class State:
                     s["redactions"]["ip"] -= ch["ip"]
                     s["dropped"]["av_blocked"] = s["dropped"].get("av_blocked", 0) + ch["docs"]
                     continue
-                with src, _retry_fs(open, self.out_dir / f"{lang}.jsonl", "ab") as dst:
+                with src, _retry_fs(open, language_path(self.out_dir, lang, for_write=True), "ab") as dst:
                     if dst.tell() != sizes.get(lang, 0):
                         raise RuntimeError(
                             f"{lang}.jsonl is {dst.tell()} bytes but state commits {sizes.get(lang, 0)}: "
@@ -427,7 +508,7 @@ class State:
                     os.fsync(dst.fileno())
                     sizes[lang] = dst.tell()
                 new_digests.extend(ch["digests"])
-        with open(self.dedup_path, "ab") as fh:
+        with open(checked_path(self.dedup_path, for_write=True), "ab") as fh:
             fh.write(b"".join(new_digests))
             fh.flush()
             os.fsync(fh.fileno())
@@ -580,7 +661,7 @@ def _retry_fs(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
 
 def _status_code(exc: BaseException) -> Optional[int]:
     resp = getattr(exc, "response", None)
-    return getattr(resp, "status_code", None)
+    return getattr(resp, "status_code", getattr(exc, "code", None))
 
 
 def is_gated(exc: BaseException) -> bool:
@@ -611,7 +692,7 @@ DOWNLOAD_ATTEMPTS = 9  # 1 try + 8 retries; backoff 2,4,..,120 s caps at ~10 min
 
 def check_free_space(dirs: list[Path], min_free: int) -> None:
     for d in dirs:
-        Path(d).mkdir(parents=True, exist_ok=True)
+        checked_path(Path(d)).mkdir(parents=True, exist_ok=True)
         free = shutil.disk_usage(d).free
         if free < min_free:
             raise DiskLowError(f"only {free / 1024 ** 3:.1f} GB free on the drive of {d} "
@@ -620,43 +701,101 @@ def check_free_space(dirs: list[Path], min_free: int) -> None:
 
 def cleanup_download(tmp_dir: Path, filename: str) -> None:
     """Delete a downloaded shard and its huggingface_hub local_dir metadata."""
-    target = Path(tmp_dir) / filename
+    target = _download_path(tmp_dir, filename)
     for _ in range(5):
         try:
+            checked_path(target)
             if target.exists():
                 target.unlink()
             break
         except PermissionError:
             _SLEEP(0.5)
     meta_dir = Path(tmp_dir) / ".cache" / "huggingface" / "download" / Path(filename).parent
+    checked_path(meta_dir)
     if meta_dir.is_dir():
         for p in meta_dir.glob(Path(filename).name + "*"):
             try:
-                p.unlink()
+                checked_path(p).unlink()
             except OSError:
                 pass
 
 
-def make_hf_fetcher(adapter: Adapter, tmp_dir: Path, out_dir: Path, min_free: int
+def _revision(adapter: Adapter) -> str:
+    revision = getattr(adapter, "revision", None)
+    if not isinstance(revision, str) or re.fullmatch(r"[0-9a-f]{40}", revision) is None:
+        raise ValueError("an explicit 40-character commit SHA revision is required")
+    return revision
+
+
+def _download_path(root: Path, filename: str) -> Path:
+    parts = filename.split("/")
+    for part in parts:
+        if (not part or part.endswith((".", " ")) or PureWindowsPath(part).is_reserved()
+                or re.search(r'[<>:"\\|?*\x00-\x1f]', part)):
+            raise ValueError("invalid dataset filename")
+    return checked_path(Path(root).joinpath(*parts), for_write=True)
+
+
+def _open_download(adapter: Adapter, filename: str):
+    from urllib.request import HTTPRedirectHandler, Request, build_opener
+    from huggingface_hub import get_token, hf_hub_url
+
+    class SafeRedirect(HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+            if redirected is not None:
+                # Dataset blobs can redirect to storage hosts. Credentials stay at the API.
+                redirected.remove_header("Authorization")
+            return redirected
+
+    token = get_token()
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    url = hf_hub_url(adapter.repo_id, filename, repo_type="dataset", revision=_revision(adapter))
+    return build_opener(SafeRedirect()).open(Request(url, headers=headers), timeout=60)
+
+
+def make_hf_fetcher(adapter: Adapter, tmp_dir: Path, out_dir: Path, min_free: int,
+                    max_download_bytes: int = MAX_DOWNLOAD_BYTES
                     ) -> Callable[[tuple[str, str, Optional[str]]], Path]:
+    _revision(adapter)
+    if max_download_bytes <= 0:
+        raise ValueError("download cap must be positive")
+
     def fetch(unit: tuple[str, str, Optional[str]]) -> Path:
-        from huggingface_hub import hf_hub_download
         _, filename, _ = unit
+        target = _download_path(tmp_dir, filename)
+        partial = checked_path(target.with_name(target.name + ".partial"), for_write=True)
         check_free_space([out_dir, tmp_dir], min_free)
-        last: Optional[BaseException] = None
+        target.parent.mkdir(parents=True, exist_ok=True)
         for attempt in range(DOWNLOAD_ATTEMPTS):
             try:
-                p = hf_hub_download(adapter.repo_id, filename, repo_type="dataset",
-                                    local_dir=str(tmp_dir))
-                return Path(p)
-            except Exception as exc:  # noqa: BLE001 - classified below
+                with _open_download(adapter, filename) as response:
+                    announced = response.headers.get("Content-Length")
+                    if announced is not None and int(announced) > max_download_bytes:
+                        raise ValueError("download exceeds per-file byte cap")
+                    count = 0
+                    with open(checked_path(partial, for_write=True), "wb") as output:
+                        while True:
+                            chunk = response.read(min(MB, max_download_bytes - count + 1))
+                            if not chunk:
+                                break
+                            count += len(chunk)
+                            if count > max_download_bytes:
+                                raise ValueError("download exceeds per-file byte cap")
+                            output.write(chunk)
+                checked_path(target, for_write=True)
+                os.replace(partial, target)
+                return target
+            except Exception as exc:
                 if is_gated(exc):
                     raise GatedError(GATED_MESSAGE) from None
                 if not _transient(exc) or attempt == DOWNLOAD_ATTEMPTS - 1:
                     raise
-                last = exc
                 _SLEEP(min(120.0, 2.0 * 2 ** attempt))
-        raise RuntimeError(f"download failed: {last}")
+            finally:
+                if partial.exists():
+                    checked_path(partial).unlink()
+        raise RuntimeError("download attempts exhausted")
     return fetch
 
 
@@ -675,6 +814,7 @@ def process_shard(adapter: Adapter, parquet_path: Path, unit_lang: Optional[str]
     """
     import pyarrow.parquet as pq
 
+    checked_path(pending_dir)
     shutil.rmtree(pending_dir, ignore_errors=True)
     pending_dir.mkdir(parents=True, exist_ok=True)
     if any(pending_dir.iterdir()):
@@ -696,69 +836,73 @@ def process_shard(adapter: Adapter, parquet_path: Path, unit_lang: Optional[str]
             cols = adapter.resolve_columns(list(pf.schema_arrow.names))
             wanted = [c for c in dict.fromkeys(cols.values()) if c]
             for rg in range(pf.num_row_groups):
-                table = pf.read_row_group(rg, columns=wanted)
-                for lang, text, repo, path, lic in adapter.iter_rows(table, cols, unit_lang):
-                    if lang is None:
-                        s = stats.setdefault("_unmapped", _empty_lang_stats())
-                        s["dropped"]["language_unmapped"] = s["dropped"].get("language_unmapped", 0) + 1
-                        continue
-                    if lang not in quotas:
-                        s = stats.setdefault("_unselected", _empty_lang_stats())
-                        s["dropped"]["language_not_selected"] = s["dropped"].get("language_not_selected", 0) + 1
-                        continue
-                    if state.bytes_kept.get(lang, 0) + kept_bytes.get(lang, 0) >= quotas[lang]:
-                        drop(lang, "quota_full")
-                        continue
-                    if cap is not None and (state.bytes_by_source.get(adapter.name, 0)
-                                            + sum(kept_bytes.values())) >= cap:
-                        drop(lang, "source_cap")
-                        continue
-                    if adapter.license_filter and lic not in ALLOWED_LICENSES:
-                        drop(lang, "license")
-                        continue
-                    reason = drop_reason(text, lang)
-                    if reason:
-                        drop(lang, reason)
-                        continue
-                    digest = dedup_digest(text)
-                    if digest in state.seen or digest in new_seen:
-                        drop(lang, "duplicate")
-                        continue
-                    text, n_email, n_ip = redact_pii(text)
-                    row = {"text": text, "lang": lang, "repo": repo, "path": path, "license": lic or "permissive",
-                           "source": adapter.name, "sha1": digest.hex()}
-                    try:
-                        line = json.dumps(row, ensure_ascii=False).encode("utf-8") + b"\n"
-                    except UnicodeEncodeError:
-                        drop(lang, "encoding")
-                        continue
-                    nbytes = len(text.encode("utf-8", "surrogatepass"))
-                    fh = handles.get(lang)
-                    if fh is None:
-                        lang_chunks = chunks.setdefault(lang, [])
-                        k = len(lang_chunks)
-                        name = f"{lang}.{k:04d}.jsonl"
-                        fh = handles[lang] = open(pending_dir / name, "wb")
-                        lang_chunks.append({"k": k, "name": name, "bytes": 0, "docs": 0,
-                                            "email": 0, "ip": 0, "digests": []})
-                    cur = chunks[lang][-1]
-                    fh.write(line)
-                    cur["bytes"] += nbytes
-                    cur["docs"] += 1
-                    cur["email"] += n_email
-                    cur["ip"] += n_ip
-                    cur["digests"].append(digest)
-                    if cur["bytes"] >= PENDING_CHUNK_BYTES:
-                        fh.flush()
-                        fh.close()
-                        del handles[lang]  # next doc of this language opens the next chunk
-                    new_seen.add(digest)
-                    kept_bytes[lang] = kept_bytes.get(lang, 0) + nbytes
-                    s = stats.setdefault(lang, _empty_lang_stats())
-                    s["kept"] += 1
-                    s["bytes"] += nbytes
-                    s["redactions"]["email"] += n_email
-                    s["redactions"]["ip"] += n_ip
+                for table in pf.iter_batches(batch_size=256, row_groups=[rg], columns=wanted):
+                    for lang, text, repo, path, lic in adapter.iter_rows(table, cols, unit_lang):
+                        if lang is None:
+                            s = stats.setdefault("_unmapped", _empty_lang_stats())
+                            s["dropped"]["language_unmapped"] = s["dropped"].get("language_unmapped", 0) + 1
+                            continue
+                        if lang not in quotas:
+                            s = stats.setdefault("_unselected", _empty_lang_stats())
+                            s["dropped"]["language_not_selected"] = s["dropped"].get("language_not_selected", 0) + 1
+                            continue
+                        validate_language(lang)
+                        if state.bytes_kept.get(lang, 0) + kept_bytes.get(lang, 0) >= quotas[lang]:
+                            drop(lang, "quota_full")
+                            continue
+                        if cap is not None and (state.bytes_by_source.get(adapter.name, 0)
+                                                + sum(kept_bytes.values())) >= cap:
+                            drop(lang, "source_cap")
+                            continue
+                        if text is _OVERSIZE_DOCUMENT:
+                            drop(lang, "too_large")
+                            continue
+                        if adapter.license_filter and lic not in ALLOWED_LICENSES:
+                            drop(lang, "license")
+                            continue
+                        reason = drop_reason(text, lang)
+                        if reason:
+                            drop(lang, reason)
+                            continue
+                        digest = dedup_digest(text)
+                        if digest in state.seen or digest in new_seen:
+                            drop(lang, "duplicate")
+                            continue
+                        text, n_email, n_ip = redact_pii(text)
+                        row = {"text": text, "lang": lang, "repo": repo, "path": path, "license": lic or "permissive",
+                               "source": adapter.name, "sha1": digest.hex()}
+                        try:
+                            line = json.dumps(row, ensure_ascii=False).encode("utf-8") + b"\n"
+                        except UnicodeEncodeError:
+                            drop(lang, "encoding")
+                            continue
+                        nbytes = len(text.encode("utf-8", "surrogatepass"))
+                        fh = handles.get(lang)
+                        if fh is None:
+                            lang_chunks = chunks.setdefault(lang, [])
+                            k = len(lang_chunks)
+                            name = f"{lang}.{k:04d}.jsonl"
+                            fh = handles[lang] = open(checked_path(pending_dir / name, for_write=True), "wb")
+                            lang_chunks.append({"k": k, "name": name, "bytes": 0, "docs": 0,
+                                                "email": 0, "ip": 0, "digests": []})
+                        cur = chunks[lang][-1]
+                        fh.write(line)
+                        cur["bytes"] += nbytes
+                        cur["docs"] += 1
+                        cur["email"] += n_email
+                        cur["ip"] += n_ip
+                        cur["digests"].append(digest)
+                        if cur["bytes"] >= PENDING_CHUNK_BYTES:
+                            fh.flush()
+                            fh.close()
+                            del handles[lang]  # next doc of this language opens the next chunk
+                        new_seen.add(digest)
+                        kept_bytes[lang] = kept_bytes.get(lang, 0) + nbytes
+                        s = stats.setdefault(lang, _empty_lang_stats())
+                        s["kept"] += 1
+                        s["bytes"] += nbytes
+                        s["redactions"]["email"] += n_email
+                        s["redactions"]["ip"] += n_ip
                 if on_row_group is not None:
                     on_row_group(rg)
     finally:
@@ -780,6 +924,7 @@ def run_pipeline(adapter: Adapter, planner: Planner, fetch: Callable[[tuple[str,
     # One staging dir per shard: if a scanner still holds the last shard's files, the next shard
     # does not collide with them. Stale dirs from earlier runs are removed best-effort.
     for stale in state.out_dir.glob("_pending*"):
+        checked_path(stale)
         shutil.rmtree(stale, ignore_errors=True)
     done = 0
     n_staged = 0
@@ -856,20 +1001,23 @@ def status_table(out_dir: Path, quotas_path: Path) -> str:
 
 def _list_files(adapter: Adapter) -> list[str]:
     from huggingface_hub import HfApi
-    return HfApi().list_repo_files(adapter.repo_id, repo_type="dataset")
+    return HfApi().list_repo_files(adapter.repo_id, repo_type="dataset", revision=_revision(adapter))
 
 
 def _file_sizes(adapter: Adapter, paths: list[str]) -> dict[str, Optional[int]]:
     from huggingface_hub import HfApi
-    infos = HfApi().get_paths_info(adapter.repo_id, paths, repo_type="dataset")
+    infos = HfApi().get_paths_info(adapter.repo_id, paths, repo_type="dataset", revision=_revision(adapter))
     return {i.path: getattr(i, "size", None) for i in infos}
 
 
 def parse_args(argv: Optional[list[str]]) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--source", choices=sorted(ADAPTERS), help="dataset adapter to run")
-    ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
-    ap.add_argument("--tmp-dir", type=Path, default=DEFAULT_TMP_DIR)
+    ap.add_argument("--revision", help="immutable dataset commit SHA (40 lowercase hex characters)")
+    ap.add_argument("--max-download-bytes", type=int, default=MAX_DOWNLOAD_BYTES)
+    ap.add_argument("--work-root", type=Path, default=None, help="external work root for default raw/_dl dirs")
+    ap.add_argument("--out-dir", type=Path, default=None)
+    ap.add_argument("--tmp-dir", type=Path, default=None)
     ap.add_argument("--quotas", type=Path, default=DEFAULT_QUOTAS)
     ap.add_argument("--langs", nargs="+", help="restrict to these canonical languages")
     ap.add_argument("--max-shards", type=int, default=None)
@@ -878,8 +1026,16 @@ def parse_args(argv: Optional[list[str]]) -> argparse.Namespace:
     ap.add_argument("--dry-run", action="store_true", help="list planned files and sizes, no download")
     ap.add_argument("--status", action="store_true", help="print stats table and exit")
     args = ap.parse_args(argv)
+    if args.out_dir is None or (not args.status and args.tmp_dir is None):
+        corpus_dir = default_multilang_corpus_dir(args.work_root)
+        if args.out_dir is None:
+            args.out_dir = corpus_dir / "raw"
+        if args.tmp_dir is None:
+            args.tmp_dir = corpus_dir / "_dl"
     if not args.status and not args.source:
         ap.error("--source is required unless --status is given")
+    if not args.status and (args.revision is None or re.fullmatch(r"[0-9a-f]{40}", args.revision) is None):
+        ap.error("--revision must be an immutable 40-character commit SHA")
     return args
 
 
@@ -889,7 +1045,8 @@ def main(argv: Optional[list[str]] = None,
     if args.status:
         print(status_table(args.out_dir, args.quotas))
         return 0
-    adapter = ADAPTERS[args.source]
+    adapter = copy.copy(ADAPTERS[args.source])
+    adapter.revision = args.revision
     try:
         quotas, caps = load_quotas(args.quotas, args.langs)
     except (OSError, ValueError, KeyError) as exc:
@@ -910,7 +1067,7 @@ def _run_locked(args: argparse.Namespace, adapter: Adapter, quotas: dict[str, in
                 caps: dict[str, int], fetch_factory: Optional[Callable[..., Callable]]) -> int:
     min_free = int(args.min_free_gb * 1024 ** 3)
     try:
-        state = State(args.out_dir)
+        state = State(args.out_dir, source_identity={"repo_id": adapter.repo_id, "revision": _revision(adapter)})
         if adapter.lang_map is not None:
             planner = Planner.for_github(args.seed)
         else:
@@ -926,8 +1083,12 @@ def _run_locked(args: argparse.Namespace, adapter: Adapter, quotas: dict[str, in
                 print(f"{adapter.name}  {f}  lang={lang or 'mixed'}  size={'?' if sz is None else f'{sz / MB:.0f} MB'}")
             print(f"dry-run: {len(units)} file(s), {total / MB:.0f} MB total, nothing downloaded")
             return 0
+        atomic_write_json(state.path, state.data)
         factory = fetch_factory or make_hf_fetcher
-        fetch = factory(adapter, args.tmp_dir, args.out_dir, min_free)
+        if fetch_factory is None:
+            fetch = factory(adapter, args.tmp_dir, args.out_dir, min_free, max_download_bytes=args.max_download_bytes)
+        else:
+            fetch = factory(adapter, args.tmp_dir, args.out_dir, min_free)
         done = run_pipeline(adapter, planner, fetch, state, quotas, caps, args.tmp_dir, args.max_shards)
         write_stats(state, quotas)
         print(f"finished: {done} shard(s) processed this run", flush=True)

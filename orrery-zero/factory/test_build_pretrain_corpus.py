@@ -21,6 +21,12 @@ TOKENIZER_DIR = next(
 )
 
 
+@pytest.fixture(autouse=True)
+def _synthetic_licenses(monkeypatch):
+    for repo in ("alpha", "beta", "gamma", "p", "q"):
+        monkeypatch.setitem(B._LICENSE_BY_REPO, repo, "permissive-retained")
+
+
 def _doc(doc_id: str, source: str, text: str) -> dict:
     return {"id": doc_id, "source": source, "repo": B.canon_repo_name(source), "text": text}
 
@@ -169,8 +175,11 @@ def test_end_to_end_repo_split_with_subsets(tmp_path):
         )
 
 
-def test_v2_flags_default_off_signature():
+def test_v2_flags_default_off_signature(tmp_path, monkeypatch):
     import inspect
+
+    # Default paths derive from the work root; pin it so the test does not depend on the checkout layout.
+    monkeypatch.setenv("ORRERY_WORK_ROOT", str(tmp_path))
 
     sig = inspect.signature(B.build_pretrain_corpus).parameters
     assert sig["split_by"].default == "module_family"

@@ -29,12 +29,14 @@ from typing import Any, Iterable, Sequence
 import numpy as np
 from transformers import PreTrainedTokenizerFast
 
+from orrery.artifact_paths import default_work_root, portable_path
 from orrery.data_pipeline import (
     MANIFEST_FORMAT_VERSION_SHARDED,
     PinnedShardLoader,
     compute_file_sha256,
     compute_tokenizer_sha256,
     encode_literal_batch,
+    relative_tokenizer_dir,
     verify_manifest,
 )
 from orrery.train_lm import legacy_tokenizer_problems
@@ -322,6 +324,7 @@ def build_pretrain_corpus(
     for f in subset_fractions:
         if not 0.0 < float(f) < 1.0:
             raise ValueError(f"subset fraction must be in (0, 1), got {f}")
+    manifest_tok_dir = relative_tokenizer_dir(tokenizer_dir, out_dir)
     v2_mode = split_by != "module_family" or near_dup or bool(subset_fractions)
     if v2_mode and (out_dir / "manifest.json").exists():
         raise FileExistsError(f"v2 options require a new shard set; {out_dir} already holds a manifest.json")
@@ -354,36 +357,43 @@ def build_pretrain_corpus(
         from orrery.wasi_factory import OrreryZeroDecontaminator
         decon = OrreryZeroDecontaminator()
 
+    input_jsonl_sha256: dict[str, str] = {}
+
     def _iter_jsonl_rows(path: Path | None, origin_label: str) -> list[dict[str, Any]]:
         if path is None or not path.is_file():
             return []
         rows: list[dict[str, Any]] = []
-        with path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
+        digest = hashlib.sha256()
+        with path.open("rb") as fh:
+            for raw_line in fh:
+                digest.update(raw_line)
+                line = raw_line.decode("utf-8").strip()
                 if not line:
                     continue
                 row = json.loads(line)
                 src = str(row.get("source") or "unknown")
-                if not allow_llm_generated_seeds and src == "bigcode-code-blocks":
+                repo = canon_repo_name(src)
+                if not allow_llm_generated_seeds and repo == "bigcode-code-blocks":
                     continue
                 text = row.get("text")
                 if not isinstance(text, str) or not text.strip():
                     continue
-                repo = canon_repo_name(src)
+                if repo not in _LICENSE_BY_REPO:
+                    raise ValueError(f"No reviewed license for source {repo!r}")
                 fam = canon_module_family(src, str(row.get("group") or ""), str(row.get("id") or ""))
                 rows.append(
                     {
                         "id": str(row.get("id") or ""),
                         "source": src,
                         "repo": repo,
-                        "license": _LICENSE_BY_REPO.get(repo, "permissive-retained"),
+                        "license": _LICENSE_BY_REPO[repo],
                         "group": str(row.get("group") or ""),
                         "canon_family": fam,
                         "origin": origin_label,
                         "text": text,
                     }
                 )
+        input_jsonl_sha256[origin_label] = digest.hexdigest()
         return rows
 
     raw_val = _iter_jsonl_rows(r4_dev, "foundation-03/release-004:dev") + _iter_jsonl_rows(
@@ -458,13 +468,16 @@ def build_pretrain_corpus(
     final_val_families = {d["canon_family"] for d in val_docs}
     train_sha = {d["text_sha256"] for d in train_docs}
     train_ast = {d["ast_hash"] for d in train_docs if d["ast_hash"] is not None}
-    assert not (train_families & final_val_families), "Held-out family leaked into train"
-    assert not (train_sha & val_sha), "Exact SHA-256 overlap between train and val"
-    assert not (train_ast & val_ast), "AST overlap between train and val"
+    if train_families & final_val_families:
+        raise ValueError("Held-out family leaked into train")
+    if train_sha & val_sha:
+        raise ValueError("Exact SHA-256 overlap between train and val")
+    if train_ast & val_ast:
+        raise ValueError("AST overlap between train and val")
     train_repos = sorted({d["repo"] for d in train_docs})
     val_repos = sorted({d["repo"] for d in val_docs})
-    if split_by == "repo":
-        assert not (set(train_repos) & set(val_repos)), "Held-out repo leaked into train"
+    if split_by == "repo" and set(train_repos) & set(val_repos):
+        raise ValueError("Held-out repo leaked into train")
 
     near_dup_stats: dict[str, Any] = {"enabled": False}
     train_docs_pre_near_dup = len(train_docs)
@@ -604,7 +617,7 @@ def build_pretrain_corpus(
         "config": "release-004+cpt-v2-permissive",
         "split": "train",
         "text_field": "text",
-        "tokenizer_dir": str(tokenizer_dir.resolve()),
+        "tokenizer_dir": manifest_tok_dir,
         "tokenizer_json_sha256": tok_sha,
         "vocab_size": len(fast),
         "bos_token_id": bos_id,
@@ -654,7 +667,8 @@ def build_pretrain_corpus(
     train_paths = [out_dir / r["filename"] for r in train_records]
     with PinnedShardLoader(train_paths, seq_len=1024, batch_size=2, pin_memory=False, epoch_seed=seed) as loader:
         x, y = loader.next_batch("cpu")
-        assert x.shape == (2, 1024) and y.shape == (2, 1024)
+        if x.shape != (2, 1024) or y.shape != (2, 1024):
+            raise ValueError('Unexpected pinned loader batch shape')
 
     # Combine per-source accounting for manifest.
     all_sources = sorted(set(train_per_source) | set(val_per_source))
@@ -663,7 +677,7 @@ def build_pretrain_corpus(
         tr_e = train_per_source.get(src, {})
         va_e = val_per_source.get(src, {})
         repo = (tr_e or va_e).get("repo", canon_repo_name(src))
-        lic = (tr_e or va_e).get("license", _LICENSE_BY_REPO.get(repo, "permissive-retained"))
+        lic = (tr_e or va_e)["license"]
         per_source_report[src] = {
             "repo": repo,
             "license": lic,
@@ -680,20 +694,21 @@ def build_pretrain_corpus(
     pretrain_manifest = {
         "schema_version": 1,
         "allow_llm_generated_seeds": allow_llm_generated_seeds,
+        "input_jsonl_sha256": input_jsonl_sha256,
         "sources_configured": {
-            "foundation_dir": str(foundation_dir.resolve()),
-            "cpt_dir": str(cpt_dir.resolve()) if cpt_dir is not None else None,
+            "foundation_dir": portable_path(foundation_dir, out_dir),
+            "cpt_dir": portable_path(cpt_dir, out_dir) if cpt_dir is not None else None,
             "excluded_releases": list(_FORBIDDEN_RELEASES),
             "excluded_llm_sources_by_default": [
                 "bigcode/self-oss-instruct-sc2-exec-filter-50k (bigcode-code-blocks)",
                 "nvidia/OpenCodeInstruct",
             ],
         },
-        "tokenizer_dir": str(tokenizer_dir.resolve()),
+        "tokenizer_dir": portable_path(tokenizer_dir, out_dir),
         "tokenizer_json_sha256": tok_sha,
-        "shards_dir": str(out_dir.resolve()),
+        "shards_dir": portable_path(out_dir, out_dir),
         "shard_manifest_sha256": compute_file_sha256(shard_manifest_path),
-        "heldout_repo_split_jsonl": str(heldout_jsonl.resolve()),
+        "heldout_repo_split_jsonl": portable_path(heldout_jsonl, out_dir),
         "heldout_repo_split_sha256": compute_file_sha256(heldout_jsonl),
         "format_version": int(verified["format_version"]),
         "num_train_shards": len(train_records),
@@ -744,6 +759,7 @@ def build_pretrain_corpus(
             shutil.copyfile(val_bin, sub_dir / "val.bin")
             sub_records, sub_tokens = _write_train_shards(sub_dir, sub_pairs, shard_tokens, n_val)
             sub_manifest = dict(shard_manifest)
+            sub_manifest["tokenizer_dir"] = relative_tokenizer_dir(tokenizer_dir, sub_dir)
             sub_manifest["doc_ranges"] = {
                 "tokenizer_skip": [0, 0],
                 "val": [0, n_val],
@@ -760,7 +776,7 @@ def build_pretrain_corpus(
             (sub_dir / "manifest.json").write_text(json.dumps(sub_manifest, indent=2) + "\n", encoding="utf-8")
             verify_manifest(sub_dir, tokenizer_dir=tokenizer_dir)
             subsets_report[f"{frac:g}"] = {
-                "dir": str(sub_dir.resolve()),
+                "dir": portable_path(sub_dir, out_dir),
                 "docs": len(sub_pairs),
                 "train_tokens": sub_tokens,
                 "num_train_shards": len(sub_records),
@@ -774,13 +790,12 @@ def build_pretrain_corpus(
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    repo_default = Path(__file__).resolve().parent.parent.parent
-    work_default = repo_default.parent.parent
     p = argparse.ArgumentParser(description="Build Orrery-Zero permissive pretraining shards (B8).")
+    p.add_argument("--work-root", type=Path, default=None, help="external work root for default tokenizer/out dirs")
     p.add_argument("--foundation-dir", type=Path, default=DEFAULT_FOUNDATION_R004)
     p.add_argument("--cpt-dir", type=Path, default=DEFAULT_CPT_V2_DIR)
-    p.add_argument("--tokenizer-dir", type=Path, default=work_default / "orrery-zero" / "tokenizer" / "tok32k_code_v2")
-    p.add_argument("--out-dir", type=Path, default=work_default / "orrery-zero" / "pretrain_shards")
+    p.add_argument("--tokenizer-dir", type=Path, default=None)
+    p.add_argument("--out-dir", type=Path, default=None)
     p.add_argument(
         "--manifest-out",
         type=Path,
@@ -807,7 +822,14 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="",
         help="Comma-separated fractions in (0,1), e.g. 0.25,0.5; writes nested subset shard sets under out-dir",
     )
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.tokenizer_dir is None or args.out_dir is None:
+        work_default = default_work_root(args.work_root)
+        if args.tokenizer_dir is None:
+            args.tokenizer_dir = work_default / "orrery-zero" / "tokenizer" / "tok32k_code_v2"
+        if args.out_dir is None:
+            args.out_dir = work_default / "orrery-zero" / "pretrain_shards"
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -784,8 +784,8 @@ def build(tasks, language: str, header: str, helper: str, prefix: str):
 
 
 def main() -> None:
-    assert len(PS_TASKS) == 40, len(PS_TASKS)
-    assert len(SH_TASKS) == 40, len(SH_TASKS)
+    if len(PS_TASKS) != 40 or len(SH_TASKS) != 40:
+        raise ValueError("expected exactly 40 tasks in each shell suite")
     ps = build(PS_TASKS, "ps1", "", PS_HELPER, "# ")
     sh = build(SH_TASKS, "sh", "#!/bin/bash\n", SH_HELPER, "# ")
     for fname, rows in (("powershell_suite.jsonl", ps), ("bash_suite.jsonl", sh)):

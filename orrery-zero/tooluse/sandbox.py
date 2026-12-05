@@ -6,11 +6,11 @@ does and does not do:
 
 * fresh temp root per ``Sandbox``: ``work/`` is the current directory, ``home/`` is HOME/USERPROFILE, ``tmp/`` is
   TMP/TEMP/TMPDIR; everything is deleted on ``close()``;
-* hard wall-clock timeout (the whole process tree is killed) and a cap on retained stdout/stderr bytes (the rest is
+* a wall-clock timeout and a cap on retained stdout/stderr bytes (the rest is
   drained and discarded so a runaway producer cannot fill the disk or stall the pipe). On Windows the shell is started
   suspended, put in a kill-on-close job object and only then resumed, so no descendant can exist outside the job; if
-  Windows refuses the job object the fallback is ``taskkill /T``, which misses msys children (``_ProcessGroup.contained``
-  says which applies). POSIX uses a process group;
+  Windows refuses containment the child is terminated while suspended. POSIX signals the original process group;
+  descendants that leave it escape this cleanup;
 * captured output never names the machine: the sandbox root (a random directory in the host temp folder) is rewritten to
   ``C:\\sandbox`` / ``C:/sandbox`` / ``/c/sandbox`` / ``/sandbox`` in every spelling, and the host account name inside
   ``Users/<name>`` paths becomes ``user``, so generated data is deterministic and anonymous;
@@ -32,6 +32,7 @@ import functools
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -44,6 +45,8 @@ SHELLS = ("bash", "pwsh", "cmd")
 DEFAULT_TIMEOUT_S = 10.0
 MAX_TIMEOUT_S = 120.0
 DEFAULT_MAX_OUTPUT = 64 * 1024
+MAX_WRITE_FILE_BYTES = 1 << 20
+MAX_WORK_WRITE_BYTES = 16 << 20
 EXE_SUFFIX = ".exe" if IS_WINDOWS else ""
 
 # Variables copied from the host on Windows (system locations the shells and compilers need). Nothing else is.
@@ -108,7 +111,23 @@ def find_shell(shell: str) -> str | None:
                 versions = sorted((base / "PowerShell").glob("*/pwsh.exe"), reverse=True) if (base / "PowerShell").is_dir() else []
                 if versions:
                     return str(versions[0])
-        return shutil.which("pwsh")
+        executable = shutil.which("pwsh")
+        if IS_WINDOWS and executable and any("windowsapps" in part.lower() for part in Path(executable).parts[:-1]):
+            # App-execution aliases depend on the real profile. Discover the actual
+            # executable once using this fixed trusted command, before child profiles
+            # are redirected. Generated scripts receive only the resolved executable.
+            try:
+                result = subprocess.run([executable, "-NoProfile", "-NonInteractive", "-NoLogo", "-Command",
+                                         "[Console]::Write($PSHOME)"], stdin=subprocess.DEVNULL,
+                                        capture_output=True, timeout=15)
+                home = result.stdout.decode("utf-8", "replace").strip()
+                resolved = Path(home) / "pwsh.exe"
+                if result.returncode == 0 and home and resolved.is_absolute() and resolved.is_file():
+                    return str(resolved)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            return None
+        return executable
     if shell == "cmd":
         if not IS_WINDOWS:
             return None
@@ -235,13 +254,10 @@ def _mirror_without(directory: str, hidden: frozenset[str], dest: Path, index: i
 # --------------------------------------------------------------------------------------------------------------
 
 class _ProcessGroup:
-    """Kills a child process and everything it started. A Windows job object (msys ``fork`` does not keep a plain
-    parent/child chain that ``taskkill /T`` can follow) or a POSIX process group.
+    """Own the child's lifetime through a Windows job or a POSIX process group.
 
-    On Windows the child must be started suspended (see ``_spawn``) so it is inside the job before it can start any
-    process of its own; a child created before the assignment would escape the job. When Windows refuses the job
-    (``job`` is None) the fallback is ``taskkill /T``, which misses msys children: ``contained`` reports which case
-    applies."""
+    Windows assignment happens while the child is suspended. Failure prevents resume.
+    """
 
     def __init__(self, proc: subprocess.Popen):
         self.proc = proc
@@ -252,7 +268,7 @@ class _ProcessGroup:
 
     @property
     def contained(self) -> bool:
-        """True when every descendant is reachable by ``kill`` (a POSIX process group or a Windows job object)."""
+        """Whether a Windows job is assigned or the original POSIX group is available."""
         return (not IS_WINDOWS) or self.job is not None
 
     def kill(self) -> None:
@@ -261,7 +277,7 @@ class _ProcessGroup:
                 if self.job is not None:
                     _kernel32().TerminateJobObject(self.job, 1)
                 else:
-                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(self.proc.pid)], capture_output=True, timeout=15)
+                    self.proc.kill()  # uncontained suspended children must never be resumed
             else:
                 import signal
                 os.killpg(self.proc.pid, signal.SIGKILL)
@@ -275,160 +291,47 @@ class _ProcessGroup:
     def close(self) -> None:
         """Kill stragglers (a script that left a background process behind) and release the job handle."""
         self.kill()
-        if self.job is not None:
-            _kernel32().CloseHandle(self.job)
-            self.job = None
+        job = self.job
+        self.job = None
+        if job is not None:
+            _kernel32().CloseHandle(job)
 
 
-if IS_WINDOWS:
-    import ctypes as _ctypes
-    from ctypes import wintypes as _wintypes
-
-    class _ThreadEntry(_ctypes.Structure):  # THREADENTRY32; one module-level type so every thread shares the prototypes
-        _fields_ = [("dwSize", _wintypes.DWORD), ("cntUsage", _wintypes.DWORD), ("th32ThreadID", _wintypes.DWORD),
-                    ("th32OwnerProcessID", _wintypes.DWORD), ("tpBasePri", _wintypes.LONG), ("tpDeltaPri", _wintypes.LONG),
-                    ("dwFlags", _wintypes.DWORD)]
-
-
-_KERNEL32_LOCK = threading.Lock()
-
-
-@functools.lru_cache(maxsize=None)
-def _kernel32_unlocked():
-    return _load_kernel32()
-
-
-def _kernel32():
-    """kernel32 with every prototype set exactly once (``build_sft`` runs sandboxes from several threads)."""
-    with _KERNEL32_LOCK:
-        return _kernel32_unlocked()
-
-
-def _load_kernel32():
-    import ctypes
-    from ctypes import wintypes
-
-    lib = ctypes.WinDLL("kernel32", use_last_error=True)
-    lib.CreateJobObjectW.restype = wintypes.HANDLE
-    lib.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
-    lib.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
-    lib.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-    lib.TerminateJobObject.argtypes = [wintypes.HANDLE, ctypes.c_uint]
-    lib.CloseHandle.argtypes = [wintypes.HANDLE]
-    lib.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-    lib.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-    lib.Thread32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ThreadEntry)]
-    lib.Thread32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ThreadEntry)]
-    lib.OpenThread.restype = wintypes.HANDLE
-    lib.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    lib.ResumeThread.restype = wintypes.DWORD
-    lib.ResumeThread.argtypes = [wintypes.HANDLE]
-    return lib
-
-
+# The shared implementation also serves trusted compiler/oracle callers.
+from orrery.process_containment import (  # noqa: E402
+    _assign_job, _resume_process, _kernel32, spawn_contained,
+)
 _CREATE_SUSPENDED = 0x00000004
-
-
-def _resume_process(pid: int, handle: int | None = None) -> None:
-    """Resume a process created with CREATE_SUSPENDED. ``NtResumeProcess`` (ntdll, one call) when available; otherwise
-    the documented route: enumerate the system's threads with Toolhelp32 and ``ResumeThread`` the ones owned by ``pid``."""
-    import ctypes
-
-    if handle is not None:
-        try:
-            ntdll = ctypes.WinDLL("ntdll")
-            ntdll.NtResumeProcess.argtypes = [ctypes.c_void_p]
-            ntdll.NtResumeProcess.restype = ctypes.c_long
-            if ntdll.NtResumeProcess(handle) == 0:
-                return
-        except (OSError, AttributeError):
-            pass
-    lib = _kernel32()
-    snapshot = lib.CreateToolhelp32Snapshot(0x4, 0)  # TH32CS_SNAPTHREAD
-    if snapshot is None or snapshot == ctypes.c_void_p(-1).value:
-        raise OSError("CreateToolhelp32Snapshot failed")
-    resumed = 0
-    try:
-        entry = _ThreadEntry()
-        entry.dwSize = ctypes.sizeof(entry)
-        more = lib.Thread32First(snapshot, ctypes.byref(entry))
-        while more:
-            if entry.th32OwnerProcessID == pid:
-                thread = lib.OpenThread(0x0002, False, entry.th32ThreadID)  # THREAD_SUSPEND_RESUME
-                if thread:
-                    try:
-                        if lib.ResumeThread(thread) != 0xFFFFFFFF:
-                            resumed += 1
-                    finally:
-                        lib.CloseHandle(thread)
-            more = lib.Thread32Next(snapshot, ctypes.byref(entry))
-    finally:
-        lib.CloseHandle(snapshot)
-    if resumed == 0:
-        raise OSError(f"could not resume process {pid}")
 
 
 def _spawn(argv: list[str], kwargs: dict) -> tuple[subprocess.Popen, "_ProcessGroup"]:
     """Start ``argv`` already inside its kill group. Windows: created suspended, put in a job object, then resumed, so
-    no descendant can exist outside the job. POSIX: ``start_new_session`` makes the child its own process group."""
+    no descendant can exist outside the job. POSIX starts a new process group;
+    descendants that leave it escape group cleanup.
+    """
     if not IS_WINDOWS:
-        proc = subprocess.Popen(argv, **kwargs)
-        return proc, _ProcessGroup(proc)
+        return spawn_contained(argv, kwargs, timeout=MAX_TIMEOUT_S)
     kwargs = dict(kwargs)
     kwargs["creationflags"] = kwargs.get("creationflags", 0) | _CREATE_SUSPENDED
     proc = subprocess.Popen(argv, **kwargs)
+    group = None
     try:
         group = _ProcessGroup(proc)
+        if not group.contained:
+            raise SandboxError("process containment unavailable")
         _resume_process(proc.pid, int(proc._handle))  # noqa: SLF001 - Popen exposes no public handle
     except BaseException:
         try:
             proc.kill()
+            proc.wait(timeout=10)
         finally:
+            if group is not None:
+                group.close()
             for stream in (proc.stdout, proc.stderr):
                 if stream is not None:
                     stream.close()
         raise
     return proc, group
-
-
-def _assign_job(proc: subprocess.Popen):
-    """``(job, "")`` for a kill-on-close job object holding ``proc``, or ``(None, reason)`` when Windows refuses it
-    three times (e.g. a parent job that forbids nesting)."""
-    import ctypes
-    from ctypes import wintypes
-
-    class Basic(ctypes.Structure):
-        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
-                    ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
-                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
-                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD), ("SchedulingClass", wintypes.DWORD)]
-
-    class Extended(ctypes.Structure):
-        _fields_ = [("BasicLimitInformation", Basic), ("IoInfo", ctypes.c_uint64 * 6), ("ProcessMemoryLimit", ctypes.c_size_t),
-                    ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
-                    ("PeakJobMemoryUsed", ctypes.c_size_t)]
-
-    lib = _kernel32()
-    error = "unknown"
-    for attempt in range(3):
-        try:
-            job = lib.CreateJobObjectW(None, None)
-            if not job:
-                error = f"CreateJobObjectW failed ({ctypes.get_last_error()})"
-                continue
-            info = Extended()
-            info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            if not lib.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
-                error = f"SetInformationJobObject failed ({ctypes.get_last_error()})"
-            elif not lib.AssignProcessToJobObject(job, int(proc._handle)):  # noqa: SLF001 - Popen exposes no public handle
-                error = f"AssignProcessToJobObject failed ({ctypes.get_last_error()})"
-            else:
-                return job, ""
-            lib.CloseHandle(job)
-        except (OSError, AttributeError, ValueError) as exc:
-            error = f"{type(exc).__name__}: {exc}"
-        time.sleep(0.05)
-    return None, error
 
 
 def _decode(chunks: list[bytes]) -> str:
@@ -457,7 +360,7 @@ def anonymize(text: str) -> str:
     if len(name) < 2 or name.lower() == "user":
         return text
     # ``\\+`` also matches the doubled (JSON-escaped, ``ConvertTo-Json``) and quadrupled separators
-    text = re.sub(r"(?i)(Users(?:\\+|/+)|/home/)" + re.escape(name) + r"(?!\w)", lambda m: m.group(1) + "user", text)
+    text = re.sub(r"(?i)(Users(?:\\+|/+)|/(?:home)/)" + re.escape(name) + r"(?!\w)", lambda m: m.group(1) + "user", text)
     if len(name) > 8:
         short = re.escape(name.replace(" ", "")[:6]) + r"~\d+"
         text = re.sub(r"(?i)(Users(?:\\+|/+))" + short + r"(?!\w)", lambda m: m.group(1) + "user", text)
@@ -514,9 +417,11 @@ def _root_spellings(root: Path, raw: str) -> list[str]:
     if IS_WINDOWS:
         try:
             import ctypes
+            lib = _kernel32()
             buffer = ctypes.create_unicode_buffer(32768)
             for base in list(bases):
-                if ctypes.windll.kernel32.GetShortPathNameW(base, buffer, len(buffer)):
+                length = lib.GetShortPathNameW(base, buffer, len(buffer))
+                if 0 < length < len(buffer):
                     bases.add(buffer.value)
         except (OSError, AttributeError):  # pragma: no cover - short names are an optional extra
             pass
@@ -586,6 +491,7 @@ class Sandbox:
         self.hide = frozenset(h.lower() for h in hide)
         self.max_output = int(max_output)
         self._counter = 0
+        self._bytes_written = 0
         self._closed = False
         try:
             for relative, content in (files or {}).items():
@@ -619,23 +525,61 @@ class Sandbox:
         candidate = Path(relative)
         if candidate.is_absolute() or candidate.drive:
             raise SandboxError(f"absolute path not allowed: {relative!r}")
-        target = (self.workdir / candidate).resolve()
+        target = Path(os.path.abspath(self.workdir / candidate))
         if target != self.workdir and self.workdir not in target.parents:
             raise SandboxError(f"path escapes the working directory: {relative!r}")
+        for component in (target, *target.parents):
+            # Include work/ and the private sandbox root in ancestor checks.
+            if component == self.root.parent:
+                break
+            try:
+                info = component.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                raise SandboxError("linked work paths are not allowed")
+            if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+                raise SandboxError("hardlinked work files are not allowed")
         return target
 
     def write_file(self, relative: str, content: str | bytes) -> int:
         target = self.resolve(relative)
         if target == self.workdir:
             raise SandboxError("cannot write the working directory itself")
-        target.parent.mkdir(parents=True, exist_ok=True)
         data = content if isinstance(content, bytes) else content.encode("utf-8")
-        target.write_bytes(data)
+        if len(data) > MAX_WRITE_FILE_BYTES or self._bytes_written + len(data) > MAX_WORK_WRITE_BYTES:
+            raise SandboxError("work file write limit exceeded")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # Check the opened file before truncation. O_NOFOLLOW also rejects a leaf
+        # symlink swapped in after resolve() on platforms that provide it. Parent
+        # directory checks assume a single writer for the working directory.
+        flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(target, flags, 0o600)
+        try:
+            handle = os.fdopen(descriptor, "wb")
+        except BaseException:
+            os.close(descriptor)
+            raise
+        with handle:
+            if os.fstat(handle.fileno()).st_nlink > 1:
+                raise SandboxError("hardlinked work files are not allowed")
+            handle.truncate(0)
+            handle.write(data)
+        self._bytes_written += len(data)
         return len(data)
 
     def read_file(self, relative: str, limit: int = 1 << 20) -> tuple[str, bool]:
         target = self.resolve(relative)
-        with target.open("rb") as handle:
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(target, flags)
+        try:
+            handle = os.fdopen(descriptor, "rb")
+        except BaseException:
+            os.close(descriptor)
+            raise
+        with handle:
+            if os.fstat(handle.fileno()).st_nlink > 1:
+                raise SandboxError("hardlinked work files are not allowed")
             data = handle.read(limit + 1)
         return data[:limit].decode("utf-8", errors="replace"), len(data) > limit
 
@@ -674,10 +618,8 @@ class Sandbox:
             for key in _WINDOWS_PASSTHROUGH:
                 if key in os.environ:
                     env[key] = os.environ[key]
-            # The Store-installed pwsh is an app-execution alias that is looked up through LOCALAPPDATA.
-            if shell == "pwsh" and "LOCALAPPDATA" in os.environ:
-                env["LOCALAPPDATA"] = os.environ["LOCALAPPDATA"]
             env["APPDATA"] = str(self.home)
+            env["LOCALAPPDATA"] = str(self.home)
         env.update(self.env_extra)
         if extra:
             env.update(extra)
@@ -693,7 +635,8 @@ class Sandbox:
         done = subprocess.run([exe, *argv[1:]], cwd=str(self.workdir), env=env, capture_output=True, stdin=subprocess.DEVNULL,
                               timeout=60)
         if done.returncode != 0:
-            raise SandboxError(f"setup step {argv} failed ({done.returncode}): {done.stderr.decode('utf-8', 'replace')[:400]}")
+            message = f"setup step {argv} failed ({done.returncode}): {done.stderr.decode('utf-8', 'replace')[:400]}"
+            raise SandboxError(self._clean(message, (), "setup"))
 
     # -- running -------------------------------------------------------------------------------------------------
     def run(self, shell: str, script: str, timeout_s: float = DEFAULT_TIMEOUT_S, env: Mapping[str, str] | None = None) -> dict:
@@ -746,34 +689,42 @@ class Sandbox:
         err_chunks: list[bytes] = []
         out_state = {"truncated": False}
         err_state = {"truncated": False}
-        proc, group = _spawn(argv, kwargs)
-        threads = [
-            threading.Thread(target=_drain_capped, args=(proc.stdout, self.max_output, out_chunks, out_state), daemon=True),
-            threading.Thread(target=_drain_capped, args=(proc.stderr, self.max_output, err_chunks, err_state), daemon=True),
-        ]
-        for thread in threads:
-            thread.start()
+        try:
+            proc, group = _spawn(argv, kwargs)
+        except (OSError, SandboxError) as exc:
+            raise SandboxError(self._clean(str(exc), scrub, shell)) from None
+        if not group.contained:
+            group.close()
+            raise SandboxError("process containment unavailable")
+        started = []
         timed_out = False
         try:
-            code = proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            group.kill()
+            for stream, chunks, state in ((proc.stdout, out_chunks, out_state), (proc.stderr, err_chunks, err_state)):
+                thread = threading.Thread(target=_drain_capped, args=(stream, self.max_output, chunks, state), daemon=True)
+                thread.start()
+                started.append(thread)
+            try:
+                code = proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                code = -1
+        finally:
+            group.close()  # owns the resumed child before any reader is started
             try:
                 proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
+            except Exception:
                 pass
-            code = -1
-        group.close()  # background processes the script left behind die with it
-        deadline = time.monotonic() + 3.0
-        for thread in threads:
-            thread.join(max(0.0, deadline - time.monotonic()))
-        if not any(thread.is_alive() for thread in threads):
-            for stream in (proc.stdout, proc.stderr):
-                try:
-                    stream.close()
-                except OSError:
-                    pass
+            deadline = time.monotonic() + 3.0
+            for thread in started:
+                thread.join(max(0.0, deadline - time.monotonic()))
+            for index, stream in enumerate((proc.stdout, proc.stderr)):
+                if index < len(started) and started[index].is_alive():
+                    continue  # the reader owns its pipe until its read completes
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
         return {
             "exit": code,
             "stdout": self._clean(_decode(out_chunks), scrub, shell),
@@ -799,6 +750,8 @@ def _drain_capped(stream, limit: int, sink: list[bytes], state: dict) -> None:
                 state["truncated"] = True
     except (OSError, ValueError):
         return
+    finally:
+        stream.close()
 
 
 def run_script(shell: str, script: str, *, files: Mapping[str, str | bytes] | None = None, timeout_s: float = DEFAULT_TIMEOUT_S,

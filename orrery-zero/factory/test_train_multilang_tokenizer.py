@@ -267,7 +267,7 @@ def test_future_file_sep_tokenizer_has_no_bos_postprocessor(tmp_path, split):
     args.vocab_sizes = [1024]
     args.round_trip_cases = 10
     report = T.run(args)
-    out = Path(report["tokenizers"][report["chosen"]]["dir"])
+    out = tmp_path / "out" / report["tokenizers"][report["chosen"]]["name"]  # report "dir" is a portable label
     tok = PreTrainedTokenizerFast.from_pretrained(out, local_files_only=True)
     assert tok.encode("def f(): pass", add_special_tokens=True) == tok.encode("def f(): pass", add_special_tokens=False)
     assert report["tokenizers"][report["chosen"]]["checks"]["bos_post_processor"] is False

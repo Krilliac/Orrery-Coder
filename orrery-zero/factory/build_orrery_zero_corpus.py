@@ -49,6 +49,7 @@ for _p in (str(REPO), str(WASM_SITE)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from orrery.artifact_paths import portable_value
 from orrery import ast_mutator_v2 as am2  # noqa: E402
 from orrery.wasi_factory import (  # noqa: E402
     OrreryZeroDecontaminator,
@@ -1026,7 +1027,8 @@ def _build_seed_repair_spec(
             ]
             subkind = "two_step_wasi_retry"
         else:
-            assert cand is not None
+            if cand is None:
+                raise ValueError('Expected a corpus candidate')
             edits = [{
                 "path": target_path,
                 "old": cand["old"],
@@ -1165,7 +1167,8 @@ def _assert_zero_ngram_overlap(
         if resp_g & train_resp_grams:
             hits += 1
     rate = (hits / total) if total else 0.0
-    assert hits == 0, f"Detected train/dev {n}-gram response overlap: {hits}/{total} rows"
+    if hits != 0:
+        raise ValueError(f"Detected train/dev {n}-gram response overlap: {hits}/{total} rows")
     return rate
 
 
@@ -1628,6 +1631,7 @@ def build_corpus(
 
     # Step 6: Post-write full decontamination proof (hard-asserts blocked_hits == 0!)
     proof = decon.verify_zero_leakage([fp for fp, _ in paths_written.values()], strict_stems=True)
+    proof = portable_value(proof, WORK)
     write_json(proof_path, proof)
 
     # Step 7: Write accurate FACTORY-MANIFEST.json (D1, D4, D6, D10)
@@ -1722,6 +1726,7 @@ def build_corpus(
         "critic_kind_breakdown": dict(sorted(critic_neg_counts.items())),
         "files": file_stats,
     }
+    manifest = portable_value(manifest, WORK)
     write_json(manifest_path, manifest)
     print(
         f"[OrreryZero-Factory] COMPLETE in {wall_s}s: workspaces={total_verified_ws}, "

@@ -1,5 +1,7 @@
 """Executed multi-language code eval (MultiPL-E HumanEval translations + hand-written PowerShell/Bash suites).
 
+Native execution in all modes requires explicit --allow-unsandboxed-exec.
+
 Modes
   * model eval:   --checkpoint CKPT --langs cpp js ...        (generates with per-problem stop tokens, executes)
   * oracle eval:  --oracle-file completions.jsonl --langs cpp   (no model; rows {"name":..., "completion":...};
@@ -36,6 +38,8 @@ for _p in (str(HERE), str(EVAL_DIR), str(REPO_ROOT)):
         sys.path.insert(0, _p)
 
 import executors as ex  # noqa: E402
+from orrery.execution_guard import require_execution_permission  # noqa: E402
+from orrery.artifact_paths import portable_value  # noqa: E402
 
 SUITES = {
     "powershell_suite": ("ps1", HERE / "powershell_suite.jsonl"),
@@ -198,9 +202,10 @@ def summarize_language(report_key: str, exec_lang: str, problems: list, per_prob
 
 def evaluate_language(target: str, *, data_dir: Path, limit: Optional[int], n: int, tool_timeout: float,
                       compile_timeout: float, workers: int, completions_for: Callable[[dict, int], Optional[list]],
-                      only_names: Optional[set], ks: Sequence[int], dump: Optional[list]) -> dict:
+                      only_names: Optional[set], ks: Sequence[int], dump: Optional[list],
+                      allow_unsandboxed_exec: bool = False) -> dict:
     report_key, exec_lang, path, note = resolve_target(target)
-    tool = ex.detect_toolchains()[exec_lang]
+    tool = ex.execution_toolchains()[exec_lang]
     if path is None:
         path = data_dir / f"{exec_lang}.jsonl"
     if not path.is_file():
@@ -217,13 +222,16 @@ def evaluate_language(target: str, *, data_dir: Path, limit: Optional[int], n: i
 
     jobs = []  # (problem_idx, sample_idx, program)
     for pi, p in enumerate(problems):
+        if not isinstance(p.get("tests"), str) or not p["tests"].strip():
+            raise ValueError("evaluation problem requires a nonempty trusted test harness")
         comps = completions_for(p, pi)
         for si, c in enumerate(comps or []):
             jobs.append((pi, si, p["name"], c, assemble_program(p, c)))
 
     def run(job):
         pi, si, name, completion, program = job
-        return job, ex.run_program(exec_lang, program, timeout=tool_timeout, compile_timeout=compile_timeout)
+        return job, ex.run_program(exec_lang, program, timeout=tool_timeout, compile_timeout=compile_timeout,
+                                  allow_unsandboxed_exec=allow_unsandboxed_exec)
 
     statuses: list = [[] for _ in problems]
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
@@ -238,12 +246,12 @@ def evaluate_language(target: str, *, data_dir: Path, limit: Optional[int], n: i
     return summarize_language(report_key, exec_lang, problems, per, n, note, tool, ks)
 
 
-def run_self_check(workers: int, run_timeout: float, compile_timeout: float) -> dict:
+def run_self_check(workers: int, run_timeout: float, compile_timeout: float, *, allow_unsandboxed_exec: bool = False) -> dict:
     """Canonical solutions must all pass; empty completions (negative control) must all fail."""
     out: dict = {"suites": {}, "ok": True}
     for key, (lang, path) in SUITES.items():
         problems = load_problems(path)
-        tool = ex.detect_toolchains()[lang]
+        tool = ex.execution_toolchains()[lang]
         if not tool.available:
             out["suites"][key] = {"status": "SKIPPED", "reason": tool.version}
             out["ok"] = False
@@ -253,7 +261,7 @@ def run_self_check(workers: int, run_timeout: float, compile_timeout: float) -> 
             mode, p = item
             comp = p["canonical"] if mode == "canonical" else ""
             return mode, p["name"], ex.run_program(lang, assemble_program(p, comp), timeout=run_timeout,
-                                                   compile_timeout=compile_timeout)
+                                                   compile_timeout=compile_timeout, allow_unsandboxed_exec=allow_unsandboxed_exec)
 
         items = [(m, p) for m in ("canonical", "negative_control") for p in problems]
         with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
@@ -294,6 +302,7 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
     ap.add_argument("--timeout", type=float, default=ex.DEFAULT_RUN_TIMEOUT)
     ap.add_argument("--compile-timeout", type=float, default=ex.DEFAULT_COMPILE_TIMEOUT)
     ap.add_argument("--oracle-file", type=Path, default=None, help="jsonl {name, completion}; skips the model")
+    ap.add_argument("--allow-unsandboxed-exec", action="store_true")
     ap.add_argument("--self-check", action="store_true", help="run canonical solutions of the hand suites (needs 80/80)")
     ap.add_argument("--dump-samples", type=Path, default=None)
     ap.add_argument("--out", type=Path, default=Path("multilang_report.json"))
@@ -302,11 +311,13 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
 
 def main(argv: Optional[list] = None) -> dict:
     args = parse_args(argv)
-    toolchains = {k: {"available": t.available, "version": t.version} for k, t in ex.detect_toolchains().items()}
+    if args.allow_unsandboxed_exec:
+        require_execution_permission(True)
+    toolchains = {k: {"available": t.available, "version": t.version} for k, t in ex.execution_toolchains().items()}
     report: dict = {"schema": "orrery-multilang-eval-v1", "toolchains": toolchains, "created_unix": int(time.time())}
 
     if args.self_check:
-        sc = run_self_check(args.workers, args.timeout, args.compile_timeout)
+        sc = run_self_check(args.workers, args.timeout, args.compile_timeout, allow_unsandboxed_exec=args.allow_unsandboxed_exec)
         report.update(mode="self-check", self_check=sc)
         for key, s in sc["suites"].items():
             if s["status"] == "ok":
@@ -320,7 +331,7 @@ def main(argv: Optional[list] = None) -> dict:
         count = sum(s.get("tasks", 0) for s in sc["suites"].values())
         print(f"self-check total: {total}/{count}")
         args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        args.out.write_text(json.dumps(portable_value(report, REPO_ROOT), indent=2) + "\n", encoding="utf-8")
         if not sc["ok"]:
             raise SystemExit(1)
         return report
@@ -355,7 +366,8 @@ def main(argv: Optional[list] = None) -> dict:
 
         entry = evaluate_language(target, data_dir=args.data_dir, limit=args.limit, n=n, tool_timeout=args.timeout,
                                   compile_timeout=args.compile_timeout, workers=args.workers,
-                                  completions_for=completions_for, only_names=only_names, ks=ks, dump=dump)
+                                  completions_for=completions_for, only_names=only_names, ks=ks, dump=dump,
+                                  allow_unsandboxed_exec=args.allow_unsandboxed_exec)
         results[entry["language"]] = entry
         c = entry["counts"]
         head = (f"{entry['language']}: SKIPPED ({entry['reason']})" if entry["status"] == "SKIPPED"
@@ -363,7 +375,7 @@ def main(argv: Optional[list] = None) -> dict:
         print(f"{head}  counts={json.dumps(c)}")
     report["results"] = results
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    args.out.write_text(json.dumps(portable_value(report, REPO_ROOT), indent=2) + "\n", encoding="utf-8")
     if dump is not None:
         args.dump_samples.parent.mkdir(parents=True, exist_ok=True)
         with open(args.dump_samples, "w", encoding="utf-8") as f:

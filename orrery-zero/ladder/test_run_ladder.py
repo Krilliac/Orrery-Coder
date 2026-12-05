@@ -1122,8 +1122,10 @@ def test_lang_eval_end_to_end_and_receipt_identity(tmp_path, ml_data_dir):
     assert rec["final"]["heldout_lang_macro_bpb"] == hl["macro_bpb"] == pytest.approx(_mean(v["bpb"] for v in hl["langs"].values()))
     assert all(v["tokens_scored"] >= 300 and v["budget_reached"] for v in hl["langs"].values())
     assert all("heldout_lang" not in p for p in rec["curve"][:-1]) and "heldout_lang" in rec["curve"][-1]
-    assert rec["spec"]["heldout_lang_dir"] == str(d) and rec["spec"]["heldout_lang_tokens"] == 300
-    assert rec["heldout_lang_dir_resolved"] == str(d.resolve())
+    portable_dir = L.portable_value(str(d.resolve()), L.WORK_ROOT)
+    assert portable_dir.startswith("<WORK>/")
+    assert rec["spec"]["heldout_lang_dir"] == portable_dir and rec["spec"]["heldout_lang_tokens"] == 300
+    assert rec["heldout_lang_dir_resolved"] == portable_dir
     # re-invoking with the same option skips; dropping the option is a different run (stale), not a silent reuse
     assert cli(tmp_path, tiny_rungs_doc(extra), data_dir, out, tokenizer_dir=ML_TOKENIZER_DIR) == 0
     assert cli(tmp_path, tiny_rungs_doc(), data_dir, out, tokenizer_dir=ML_TOKENIZER_DIR) == 2
@@ -1131,7 +1133,7 @@ def test_lang_eval_end_to_end_and_receipt_identity(tmp_path, ml_data_dir):
     out2 = tmp_path / "runs_cli"
     assert cli(tmp_path, tiny_rungs_doc(), data_dir, out2, "--heldout-lang-dir", str(d), "--heldout-lang-tokens", "300", tokenizer_dir=ML_TOKENIZER_DIR) == 0
     rec2 = json.loads(L.receipt_path(out2, "A", 1).read_text(encoding="utf-8"))
-    assert rec2["spec"]["heldout_lang_dir"] == str(d.resolve()) and rec2["final"]["heldout_lang"]["langs"].keys() == hl["langs"].keys()
+    assert rec2["spec"]["heldout_lang_dir"] == portable_dir and rec2["final"]["heldout_lang"]["langs"].keys() == hl["langs"].keys()
     assert rec2["final"]["heldout_lang_macro_bpb"] == pytest.approx(rec["final"]["heldout_lang_macro_bpb"])  # same seed, same docs
     # the CLI-enabled receipt is not STALE for a rungs.json that does not name the option, but a real change still is
     assert L.stale_reasons(tiny_rungs_doc(), rec2) == []
@@ -1610,12 +1612,14 @@ def test_empty_optim_opts_keeps_the_spec_hash_of_receipts_measured_before_the_ke
 
 
 def _find_tokenizer_dir() -> Path | None:
-    """The real tokenizer lives beside the main checkout's orrery-zero, not inside a lane worktree: search upward."""
-    for parent in HERE.parents:
-        cand = parent / "orrery-zero" / "tokenizer" / "tok32k_code_v2"
-        if (cand / "tokenizer.json").is_file():
-            return cand
-    return None
+    from orrery.artifact_paths import default_work_root
+
+    try:
+        work_root = default_work_root()
+    except ValueError:
+        return None
+    candidate = work_root / "orrery-zero" / "tokenizer" / "tok32k_code_v2"
+    return candidate if (candidate / "tokenizer.json").is_file() else None
 
 
 @pytest.fixture()
