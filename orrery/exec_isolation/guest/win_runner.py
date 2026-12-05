@@ -137,9 +137,13 @@ class WindowsExecutor:
             self._user = self.manager.create()
 
     def quiesce(self) -> None:
-        """After the last step and before the work tree is read back: kill everything the job user still owns."""
+        """After the last step and before the work tree is read back: delete the job user's tasks and kill its processes until none
+        are left. Raises NotQuiet when they cannot be stopped (the tree is then not returned)."""
         if self._user is not None:
-            self.dirty.extend(self.manager.quiesce(self._user))
+            problems = self.manager.quiesce(self._user)
+            self.dirty.extend(problems)
+            if "not-quiet" in problems:
+                raise jobcore.NotQuiet()
 
     def finish(self) -> None:
         user, self._user = self._user, None
@@ -276,28 +280,32 @@ def network_problems() -> list[str]:
 
 def build_manager(exchange_dir: str):
     """The per-job user manager, with a preflight that PROVES the confinement instead of assuming it. A throw-away user is
-    created, and as that user: creating a file in the exchange folder and in its jobs folder and listing the runner folder must
-    each fail with ACCESS_DENIED (mapped-folder DACLs may not be enforced); ``whoami /groups`` must show no administrator or high
-    integrity; and the mapped python must start (toolchain readable, desktop usable). The user is deleted again. Returns
+    created, and in CHILD PROCESSES under its token (the path a job takes): ``whoami /groups`` must show no administrator or
+    high integrity; the mapped python must start (toolchain readable, desktop usable); and creating a file in the exchange folder and
+    in its jobs folder, and reading, opening for write, renaming and deleting a host-created file in it (boot.nonce) must each fail
+    with ACCESS_DENIED (mapped-folder DACLs may not be enforced). The runner folder is a read-only mapping of repository source and is
+    not protected. The user is deleted again. Returns
     (manager, None) or (None, reason): the runner then refuses to start instead of running jobs as itself."""
     try:
         api = winuser.Win32UserApi()
-        manager = winuser.JobUserManager(api, work_paths=[SANDBOX_ROOT], protected_paths=[exchange_dir, RUNNER_DIR],
+        manager = winuser.JobUserManager(api, work_paths=[SANDBOX_ROOT], protected_paths=[exchange_dir],
                                          quota_bytes=JOB_QUOTA_BYTES)
         os.makedirs(SANDBOX_ROOT, exist_ok=True)
         user = manager.create()
         problems: list[str] = []
         try:
-            problems += manager.access_problems(user, [("exchange", "create", exchange_dir),
-                                                       ("jobs", "create", os.path.join(exchange_dir, "jobs")),
-                                                       ("runner", "list", RUNNER_DIR)])
             executor = WindowsExecutor(manager=manager)
             executor._user = user  # noqa: SLF001 - the preflight runs under the same spawn path as a job (output read on threads)
             env = {"SystemRoot": os.environ.get("SystemRoot", r"C:\Windows")}
             system32 = os.path.join(env["SystemRoot"], "System32")
-            problems += manager.process_problems(
-                user, lambda argv: executor.run(argv, SANDBOX_ROOT, env, 30.0, 65536, 65536, False),
-                whoami=os.path.join(system32, "whoami.exe"), python=sys.executable)
+            def run(argv):
+                return executor.run(argv, SANDBOX_ROOT, env, 30.0, 65536, 65536, False)
+            problems += manager.process_problems(user, run, whoami=os.path.join(system32, "whoami.exe"), python=sys.executable)
+            nonce = os.path.join(exchange_dir, "boot.nonce")  # created by the host, so it carries the host's ACL, not ours
+            problems += manager.access_problems(user, run, python=sys.executable, probes=[
+                ("exchange", "create", exchange_dir), ("jobs", "create", os.path.join(exchange_dir, "jobs")),
+                ("nonce-read", "read", nonce), ("nonce-write", "write", nonce), ("nonce-rename", "rename", nonce),
+                ("nonce-delete", "delete", nonce)])
             problems += executor.dirty
         except Exception:
             problems.append("preflight")

@@ -38,6 +38,13 @@ class SpecError(ValueError):
     pass
 
 
+class NotQuiet(Exception):
+    """The job's user still has running processes after the bounded kill loop, so its work tree must not be read back."""
+
+
+NOT_QUIET = "job-not-quiet"  # the error text of the result the runner then returns; the host fails that sample as untrusted
+
+
 def _check_spec(spec: dict) -> None:
     if not isinstance(spec, dict) or spec.get("proto") != PROTO:
         raise SpecError("bad spec")
@@ -75,7 +82,8 @@ def run_job(spec: dict, in_bundle: bytes | None, sandbox_root: str, executor, *,
             mirror=None, after_steps=None) -> tuple[dict, bytes | None]:
     """Run one job. Returns ``(result_dict, out_bundle_or_None)``; the result dict is the guest -> host JSON body.
     ``after_steps()`` (e.g. kill every process the job's user still owns) runs after the last step and BEFORE the work tree is
-    read back, so nothing the job left running can change the files while they are packed."""
+    read back, so nothing the job left running can change the files while they are packed. It raises ``NotQuiet`` when it cannot
+    make the job quiet; nothing is packed then."""
     _check_spec(spec)
     root = sandbox_root
     work, home, tmp, scripts = (os.path.join(root, d) for d in ("work", "home", "tmp", "scripts"))

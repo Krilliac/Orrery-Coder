@@ -44,7 +44,7 @@ def tree(tmp_path: Path, files: dict[str, bytes]) -> Path:
 # ====================================================================================================== B1 mapping
 def test_a_stock_python_layout_passes_the_scan_including_its_throwaway_test_keys(tmp_path):
     root = tree(tmp_path, {
-        "python.exe": b"MZ", "Lib/test/certdata/keycert.pem": KEY_BLOCK, "Lib/test/certdata/keycert.passwd.pem": KEY_BLOCK,
+        "python.exe": b"MZ", "Lib/os.py": b"", "Lib/test/certdata/keycert.pem": KEY_BLOCK, "Lib/test/certdata/keycert.passwd.pem": KEY_BLOCK,
         "Lib/test/certdata/allsans.pem": KEY_BLOCK + CERT, "Lib/idlelib/idle_test/k.pem": KEY_BLOCK,
         "Lib/site-packages/pip/_vendor/certifi/cacert.pem": CERT, "Lib/test/certdata/ca.crt": CERT})
     assert mapping.check_mapping_path(root, [], home=elsewhere(tmp_path)) == root.resolve()
@@ -57,7 +57,7 @@ def test_a_git_for_windows_layout_passes_the_scan(tmp_path):
 
 
 @pytest.mark.parametrize("rel", ["Lib/site-packages/x/server.pem", "Lib/test2/k.pem", "Lib/tests/k.pem", "Lib/testing/deep/k.pem",
-                                 "Lib/other/test/k.pem", "test/k.pem", "bin/id.crt", "bin/x.p8", "bin/x.asc"])
+                                 "Lib/other/test/k.pem", "test/k.pem", "bin/id.crt", "bin/x.asc", "bin/x.der.pem"])
 def test_a_private_key_is_refused_wherever_it_is_not_the_stdlib_test_data(tmp_path, rel):
     root = tree(tmp_path, {rel: KEY_BLOCK})
     with pytest.raises(ExecutionRefused, match="private key"):
@@ -80,7 +80,7 @@ def test_public_certificates_are_not_private_keys(tmp_path):
 
 
 @pytest.mark.parametrize("name", ["server.key", "putty.ppk", "id_ecdsa", "id_dsa", "id_rsa", "id_ed25519", "store.jks", "x.keystore",
-                                  "cert.pfx", "x.p12", "vault.kdbx", ".pypirc", ".env", ".env.local", "ssh_host_rsa_key"])
+                                  "cert.pfx", "x.p12", "vault.kdbx", ".pypirc", ".env", ".env.local", "ssh_host_rsa_key", "x.p8", "x.pk8"])
 def test_clearly_secret_names_are_refused_even_inside_the_stdlib_test_tree(tmp_path, name):
     root = tree(tmp_path, {"Lib/test/" + name: b"x"})
     with pytest.raises(ExecutionRefused):
@@ -317,29 +317,72 @@ def _user(mgr):
     return mgr.create()
 
 
-PROBES = [("exchange", "create", "EXCHANGE"), ("jobs", "create", "EXCHANGE/jobs"), ("runner", "list", "RUNNER")]
+ALL_DENIED = {"exchange": "denied", "jobs": "denied", "nonce-read": "denied", "nonce-write": "denied", "nonce-rename": "denied",
+              "nonce-delete": "denied"}
+PROBES = [("exchange", "create", "EXCHANGE"), ("jobs", "create", "EXCHANGE/jobs"), ("nonce-read", "read", "EXCHANGE/boot.nonce"),
+          ("nonce-write", "write", "EXCHANGE/boot.nonce"), ("nonce-rename", "rename", "EXCHANGE/boot.nonce"),
+          ("nonce-delete", "delete", "EXCHANGE/boot.nonce")]
 
 
-def test_the_confinement_probes_pass_only_when_every_one_is_access_denied():
-    api = FakeUserApi()
-    mgr = _manager(api)
+def _probe_run(verdicts, *, exit_code=0, **kwargs):
+    seen = []
+
+    def run(argv):
+        seen.append(list(argv))
+        return jobcore.StepOutcome(exit_code, stdout=json.dumps(verdicts).encode() if isinstance(verdicts, dict) else verdicts, **kwargs)
+    run.seen = seen  # type: ignore[attr-defined]
+    return run
+
+
+def test_the_confinement_probes_run_in_a_child_process_and_pass_only_when_every_one_is_access_denied():
+    mgr = _manager(FakeUserApi())
     user = _user(mgr)
-    assert mgr.access_problems(user, PROBES) == []
-    assert [c[2:] for c in api.calls if c[0] == "probe_access"] == [("create", "EXCHANGE"), ("create", "EXCHANGE/jobs"), ("list", "RUNNER")]
-    for broken in (("create", "EXCHANGE"), ("create", "EXCHANGE/jobs"), ("list", "RUNNER")):
-        api.verdicts = {broken: "allowed"}
-        label = next(p[0] for p in PROBES if (p[1], p[2]) == broken)
-        assert mgr.access_problems(user, PROBES) == [f"access-{label}:allowed"], broken
-    api.verdicts = {("list", "RUNNER"): "error:2"}  # "not found" or any other failure is not a proof either
-    assert mgr.access_problems(user, PROBES) == ["access-runner:error:2"]
+    run = _probe_run(ALL_DENIED)
+    assert mgr.access_problems(user, run, python="py.exe", probes=PROBES) == []
+    argv = run.seen[0]
+    assert argv[:4] == ["py.exe", "-I", "-B", "-c"] and argv[4] == winuser.ACCESS_PROBE_CODE  # a fixed program, run like a job
+    assert json.loads(argv[5]) == [list(p) for p in PROBES]
+    for label in ALL_DENIED:  # each probe on its own: only ACCESS_DENIED counts
+        for bad in ("allowed", "error:2", "error:None"):
+            assert mgr.access_problems(user, _probe_run({**ALL_DENIED, label: bad}), python="p", probes=PROBES) == [f"access-{label}:{bad}"[:40]]
+    missing = {k: v for k, v in ALL_DENIED.items() if k != "jobs"}
+    assert mgr.access_problems(user, _probe_run(missing), python="p", probes=PROBES) == ["access-jobs:None"]
 
 
-def test_a_probe_that_raises_counts_as_a_failed_proof():
-    api = FakeUserApi()
-    mgr = _manager(api)
-    user = _user(mgr)
-    api.fail_on = "probe_access"
-    assert mgr.access_problems(user, PROBES) == ["access-exchange:error", "access-jobs:error", "access-runner:error"]
+@pytest.mark.parametrize("run", [
+    _probe_run({}, exit_code=1), _probe_run({}, timed_out=True), _probe_run({}, launch_error="x"), _probe_run(b"not json"),
+    _probe_run(b"[1, 2]"), lambda argv: (_ for _ in ()).throw(RuntimeError("boom"))])
+def test_a_probe_program_that_does_not_report_is_a_failed_proof(run):
+    mgr = _manager(FakeUserApi())
+    assert mgr.access_problems(_user(mgr), run, python="p", probes=PROBES) == ["access-probe-failed"]
+
+
+def test_a_probe_file_that_got_created_is_removed_by_the_runner():
+    mgr = _manager(FakeUserApi())
+    removed = []
+    verdicts = {**ALL_DENIED, "exchange": "allowed:X/orrery_probe_1234abcd"}
+    problems = mgr.access_problems(_user(mgr), _probe_run(verdicts), python="p", probes=PROBES, cleanup=removed.append)
+    assert problems == ["access-exchange:allowed:X/orrery_probe_1234abcd"[:40]] and removed == ["X/orrery_probe_1234abcd"]
+
+
+def test_the_probe_program_itself_reports_denied_allowed_and_errors(tmp_path):
+    """Run the real fixed probe program (this repo's code, stdlib only) on files in tmp: a read-only file is ACCESS_DENIED for write and
+    delete, a writable one is allowed, a missing one is an error, never 'denied'."""
+    locked, free = tmp_path / "locked.txt", tmp_path / "free.txt"
+    locked.write_text("x")
+    free.write_text("x")
+    os.chmod(locked, 0o444)
+    probes = [["w", "write", str(locked)], ["d", "delete", str(locked)], ["r", "read", str(free)], ["l", "list", str(tmp_path)],
+              ["c", "create", str(tmp_path)], ["m", "read", str(tmp_path / "missing.txt")]]
+    try:
+        done = subprocess.run([sys.executable, "-I", "-B", "-c", winuser.ACCESS_PROBE_CODE, json.dumps(probes)], capture_output=True, timeout=60)
+        verdicts = json.loads(done.stdout)
+    finally:
+        os.chmod(locked, 0o666)
+    assert verdicts["r"] == "allowed" and verdicts["l"] == "allowed" and verdicts["c"].startswith("allowed:") and os.path.exists(verdicts["c"][8:])
+    assert verdicts["m"].startswith("error:") and verdicts["m"] != "denied"
+    if os.name == "nt":
+        assert verdicts["w"] == "denied" and verdicts["d"] == "denied"  # winerror 5
 
 
 class _Run:
@@ -398,7 +441,7 @@ def runner(monkeypatch, tmp_path):
     from orrery.exec_isolation.guest import win_runner
     monkeypatch.setattr(win_runner, "SANDBOX_ROOT", str(tmp_path / "sandbox"))
     monkeypatch.setattr(win_runner, "RUNNER_DIR", "RUNNER_DIR")
-    state = {"api": FakeUserApi(), "runs": [], "outcomes": [_ok(WHOAMI_OK), _ok()]}
+    state = {"api": FakeUserApi(), "runs": [], "outcomes": [_ok(WHOAMI_OK), _ok(), _ok(json.dumps(ALL_DENIED).encode())]}
     monkeypatch.setattr(win_runner.winuser, "Win32UserApi", lambda: state["api"])
 
     def run(self, argv, cwd, env, timeout, max_out, max_err, tail):
@@ -409,26 +452,32 @@ def runner(monkeypatch, tmp_path):
     return state
 
 
-def test_the_runner_preflight_probes_the_exchange_jobs_and_runner_folders_as_the_test_user(runner):
+def test_the_runner_preflight_probes_the_exchange_jobs_and_a_host_created_file_as_the_test_user(runner):
     manager, why = runner["module"].build_manager("X:/exchange")
     assert why is None and manager is not None and manager.quota_bytes == runner["module"].JOB_QUOTA_BYTES
     calls = runner["api"].calls
-    assert [c[2:] for c in calls if c[0] == "probe_access"] == [("create", "X:/exchange"), ("create", os.path.join("X:/exchange", "jobs")),
-                                                                ("list", "RUNNER_DIR")]
-    assert any(c[0] == "set_quota" and c[2] == runner["module"].JOB_QUOTA_BYTES for c in calls)  # every job user is quota-limited
-    assert any(c[0] == "delete_user" for c in calls) and not runner["api"].users  # the throw-away user is gone again
+    probe_argv = runner["runs"][2][0]
+    jobs, nonce = os.path.join("X:/exchange", "jobs"), os.path.join("X:/exchange", "boot.nonce")
+    assert json.loads(probe_argv[5]) == [["exchange", "create", "X:/exchange"], ["jobs", "create", jobs], ["nonce-read", "read", nonce],
+                                         ["nonce-write", "write", nonce], ["nonce-rename", "rename", nonce],
+                                         ["nonce-delete", "delete", nonce]]  # create / read / open-for-write / rename / delete
+    assert probe_argv[4] == runner["module"].winuser.ACCESS_PROBE_CODE and runner["runs"][2][2]  # under the job user's token
+    assert any(c[0] == "set_quota" and c[2] == runner["module"].JOB_QUOTA_BYTES for c in calls)
+    assert any(c[0] == "delete_user" for c in calls) and not runner["api"].users
+    denies = [c[1] for c in calls if c[0] == "deny"]
+    assert denies == ["X:/exchange"]  # the runner folder is a read-only repository mapping: never given an ACL entry
 
 
-@pytest.mark.parametrize("probe", [("create", "X:/exchange"), ("create", os.path.join("X:/exchange", "jobs")), ("list", "RUNNER_DIR")])
-def test_the_runner_refuses_to_start_when_any_deny_is_not_enforced(runner, probe):
-    runner["api"].verdicts = {probe: "allowed"}
+@pytest.mark.parametrize("label", list(ALL_DENIED))
+def test_the_runner_refuses_to_start_when_any_deny_is_not_enforced(runner, label):
+    runner["outcomes"] = [_ok(WHOAMI_OK), _ok(), _ok(json.dumps({**ALL_DENIED, label: "allowed"}).encode())]
     manager, why = runner["module"].build_manager("X:/exchange")
-    assert manager is None and "preflight failed" in why and "access-" in why
+    assert manager is None and "preflight failed" in why and f"access-{label}" in why
     assert not runner["api"].users  # the test user is removed even though the preflight failed
 
 
 def test_the_runner_refuses_to_start_when_the_mapped_python_does_not_start_as_the_user(runner):
-    runner["outcomes"] = [_ok(WHOAMI_OK), jobcore.StepOutcome(0xC0000142)]
+    runner["outcomes"] = [_ok(WHOAMI_OK), jobcore.StepOutcome(0xC0000142), jobcore.StepOutcome(1)]
     manager, why = runner["module"].build_manager("X:/exchange")
     assert manager is None and "python-as-user" in why
     argvs = [r[0] for r in runner["runs"]]
@@ -438,7 +487,7 @@ def test_the_runner_refuses_to_start_when_the_mapped_python_does_not_start_as_th
 
 def test_the_preflight_reads_output_through_the_executor_threads_not_after_a_wait(runner):
     runner["module"].build_manager("X:/exchange")
-    assert [r[1] for r in runner["runs"]] == [30.0, 30.0]  # executor.run: drain threads + kill on timeout, bounded wall time
+    assert [r[1] for r in runner["runs"]] == [30.0, 30.0, 30.0]  # executor.run: drain threads + kill on timeout, bounded wall time
     source = (ROOT / "orrery" / "exec_isolation" / "guest" / "win_runner.py").read_text(encoding="utf-8")
     assert "proc.wait(30)" not in source and "proc.stdout.read()" not in source
 
@@ -495,19 +544,21 @@ def test_the_exchange_loop_hands_the_executors_quiesce_to_the_job_engine(tmp_pat
 
 
 @pytest.mark.skipif(os.name != "nt", reason="win_runner binds ctypes.WinDLL")
-def test_the_windows_executor_kills_the_user_and_flags_the_vm_dirty_when_that_fails():
+def test_the_windows_executor_flags_dirty_and_refuses_the_tree_when_the_user_cannot_be_made_quiet():
     from orrery.exec_isolation.guest import win_runner
     api = FakeUserApi()
     mgr = _manager(api)
     executor = win_runner.WindowsExecutor(manager=mgr)
     executor._user = _user(mgr)
     executor.quiesce()
-    assert any(c[0] == "kill_user_processes" for c in api.calls) and executor.dirty == []
-    api.fail_on = "kill_user_processes"
-    executor.quiesce()
-    assert executor.dirty == ["kill-user-processes"]
+    assert executor.dirty == []  # quiet at once
+    api.process_script = [[7]]  # a process that survives every kill
+    mgr.quiesce = lambda user, **kw: winuser.JobUserManager.quiesce(mgr, user, sleep=lambda s: None)  # type: ignore[method-assign]
+    with pytest.raises(jobcore.NotQuiet):
+        executor.quiesce()
+    assert "not-quiet" in executor.dirty
     executor._user = None
-    executor.quiesce()  # without a job user there is nothing to kill and nothing to report
+    executor.quiesce()  # without a job user there is nothing to kill
 
 
 # ====================================================================================================== SHOULD 2 / NIT: ACL handling
@@ -613,7 +664,8 @@ def test_every_win32_call_the_job_user_code_makes_has_argtypes_and_restype():
     source = (ROOT / "orrery" / "exec_isolation" / "guest" / "winuser.py").read_text(encoding="utf-8")
     for name in ("CreatePipe", "SetHandleInformation", "CreateFileW", "CreateProcessAsUserW", "WaitForSingleObject", "GetExitCodeProcess",
                  "TerminateProcess", "InitializeProcThreadAttributeList", "UpdateProcThreadAttribute", "DeleteProcThreadAttributeList",
-                 "NetUserAdd", "NetUserDel", "NetLocalGroupAddMembers", "ImpersonateLoggedOnUser", "RevertToSelf"):
+                 "NetUserAdd", "NetUserDel", "NetLocalGroupAddMembers", "OpenProcess", "OpenProcessToken", "GetTokenInformation",
+                 "K32EnumProcesses"):
         assert f"{name}.argtypes" in source, name
     for name in ("CreateFileW", "CreateProcessAsUserW", "WaitForSingleObject"):
         assert f"{name}.restype" in source, name

@@ -671,6 +671,7 @@ from orrery.exec_isolation.guest import winuser  # noqa: E402
 class FakeUserApi:
     def __init__(self, fail_on=None, tasks_before=("\\Microsoft\\Windows\\Defrag",), tasks_after=("\\Microsoft\\Windows\\Defrag", "\\evil")):
         self.calls, self.fail_on = [], fail_on
+        self.process_script = []
         self._tasks = [set(tasks_before), set(tasks_after)]
         self.users = {}
 
@@ -726,11 +727,13 @@ class FakeUserApi:
     def set_quota(self, name, limit_bytes):
         self._do("set_quota", name, limit_bytes)
 
-    verdicts: dict = {}
+    process_script: list = []  # one pid list per user_process_ids() call (the last repeats); empty = nothing runs
 
-    def probe_access(self, token, kind, path):
-        self._do("probe_access", token, kind, path)
-        return self.verdicts.get((kind, path), "denied")
+    def user_process_ids(self, sid):
+        self._do("user_process_ids", sid)
+        if not self.process_script:
+            return []
+        return list(self.process_script.pop(0) if len(self.process_script) > 1 else self.process_script[0])
 
 
 def manager(api):

@@ -21,16 +21,24 @@ MAX_SCAN_ENTRIES = 400_000
 MAX_SCAN_DEPTH = 40
 
 DENY_DIRS = frozenset({".ssh", ".aws", ".azure", ".gnupg", ".kube", "user data", "profiles", ".docker"})
-DENY_FILES = frozenset({".git-credentials", ".netrc", "_netrc", "login data", "cookies", "id_rsa", "id_ed25519", "id_ecdsa",
-                        "id_dsa", "credentials.json", "logins.json", "key4.db"})
-# Names that are secret whatever they contain. Certificates and ``*.pem`` are NOT here: public CA bundles and test certificates
-# ship with stock Python and Git, so ``.pem``/``.crt``/... files are judged by their CONTENT (a private-key block), below.
-DENY_FILE_PATTERNS = ("ssh_host_*_key", "*.key", "*.ppk", "*.pfx", "*.p12", "*.jks", "*.keystore", "*.kdbx", ".pypirc", ".env", ".env.*")
-CONTENT_SCAN_SUFFIXES = frozenset({".pem", ".crt", ".cer", ".asc", ".p8", ".pk8"})
-CONTENT_SCAN_BYTES = 1 << 16
-_PRIVATE_KEY = re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|PuTTY-User-Key-File-\d|openssh-key-v1\x00", re.I)
-# The standard library's own test data (stock Python ships throw-away private keys under Lib/test/certdata). Only the content
-# scan is skipped there, and only at exactly these places relative to the mapped root.
+DENY_FILES = frozenset({".git-credentials", ".netrc", "_netrc", "login data", "cookies", "credentials.json", "logins.json", "key4.db"})
+# Names that are secret whatever they contain. ``*.pem`` and certificates are NOT here: public CA bundles and test certificates ship
+# with stock Python and Git, so ``.pem``/``.crt``/... files are judged by their CONTENT (a private-key block), below. SSH identities
+# (``id_rsa_work``, ``id_ed25519_sk``, ...) are denied by prefix, any extension; ``.env*`` covers ``.envrc`` and friends.
+DENY_FILE_PATTERNS = ("ssh_host_*_key", "ssh_host_*_key.pub", "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "id_xmss*", "*.key",
+                      "*.ppk", "*.pfx", "*.p12", "*.jks", "*.keystore", "*.kdbx", "*.p8", "*.pk8", ".pypirc", ".env*")
+# Any other ``id_<something>`` is an SSH identity when it has no extension or a key-ish one (a toolchain's ``id_id.msg`` locale file is not).
+_IDENTITY_EXTENSIONS = frozenset({"", ".pub", ".pem", ".key", ".old", ".bak", ".txt", ".json", ".backup", ".orig"})
+CONTENT_SCAN_SUFFIXES = frozenset({".pem", ".crt", ".cer", ".asc", ".der"})
+MAX_CONTENT_SCAN_BYTES = 64 << 20  # a scanned-suffix file larger than this is REFUSED (never skipped)
+SCAN_CHUNK = 1 << 20
+SCAN_OVERLAP = 256  # longer than the longest header the pattern below can match (about 80 bytes)
+_PRIVATE_KEY = re.compile(rb"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----|PuTTY-User-Key-File-\d|openssh-key-v1\x00", re.I)
+# DER private keys have no text header: PKCS#8, RSAPrivateKey, DSA and EC private keys all start SEQUENCE { INTEGER 0|1|2, ... }, while
+# an X.509 certificate or request starts SEQUENCE { SEQUENCE ... }.
+_DER_PRIVATE_KEY = re.compile(rb"\A\x30(?:\x82..|\x81.|[\x00-\x7f])\x02\x01[\x00\x01\x02]", re.S)
+# The standard library's own test data (stock Python ships throw-away private keys under Lib/test/certdata). The content scan is
+# skipped there only when the mapped root IS a CPython install (python.exe and Lib/os.py), and only at exactly these places.
 TEST_DATA_TREES = (("lib", "test"), ("lib", "idlelib", "idle_test"))
 _NPM_TOKEN = re.compile(rb"(_authToken|_auth\b|_password)", re.I)
 _NETWORK_PREFIXES = ("\\\\", "//")
@@ -73,17 +81,21 @@ def _link_names_windows(path: str) -> list[str] | None:
     k32.FindNextFileNameW.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR]
     k32.FindClose.argtypes = [wintypes.HANDLE]
     invalid = ctypes.c_void_p(-1).value
-    names: list[str] = []
-    for _attempt in range(2):  # the second attempt uses the buffer size Windows asked for
-        size = wintypes.DWORD(32768)
-        buf = ctypes.create_unicode_buffer(size.value)
+    capacity = 4096  # wide characters; Windows reports the size it needs with ERROR_MORE_DATA and the call is repeated once with it
+    for _attempt in range(2):
+        size = wintypes.DWORD(capacity)
+        buf = ctypes.create_unicode_buffer(capacity)
+        names: list[str] = []
         handle = k32.FindFirstFileNameW(path, 0, ctypes.byref(size), buf)
         if handle in (None, invalid):
+            if ctypes.get_last_error() == 234 and size.value > capacity:  # ERROR_MORE_DATA
+                capacity = min(int(size.value), 65536)
+                continue
             return None
         try:
             names.append(buf.value)
             while True:
-                size = wintypes.DWORD(32768)
+                size = wintypes.DWORD(capacity)
                 if not k32.FindNextFileNameW(handle, ctypes.byref(size), buf):
                     if ctypes.get_last_error() != 38:  # ERROR_HANDLE_EOF: that was the last name
                         return None
@@ -112,9 +124,36 @@ def _hard_link_escapes(path: str, root_rel: str) -> bool:
     return any(not (name.replace("/", "\\").lower() + "\\").startswith(root_rel) for name in names)
 
 
+def contains_private_key(path: str) -> bool:
+    """True when the file holds a private key: a DER private-key prefix, or a PEM/PuTTY/OpenSSH header ANYWHERE in the file (it is
+    read completely in chunks that overlap by SCAN_OVERLAP bytes, so a header cannot hide on a chunk boundary or after a long CA chain).
+    Raises OSError when it cannot be read."""
+    with open(path, "rb") as handle:
+        if _DER_PRIVATE_KEY.match(handle.read(32)):
+            return True
+        handle.seek(0)
+        tail = b""
+        while True:
+            chunk = handle.read(SCAN_CHUNK)
+            if not chunk:
+                return False
+            if _PRIVATE_KEY.search(tail + chunk):
+                return True
+            tail = chunk[-SCAN_OVERLAP:]
+
+
+def _is_ssh_identity(name: str) -> bool:
+    return name.startswith("id_") and os.path.splitext(name)[1] in _IDENTITY_EXTENSIONS
+
+
+def _is_cpython_install(root: Path) -> bool:
+    return (root / "python.exe").is_file() and (root / "Lib" / "os.py").is_file()
+
+
 def _scan(root: Path) -> None:
     count = 0
     root_rel = _volume_relative(root)
+    cpython = _is_cpython_install(root)
     stack = [(root, 0)]
     while stack:
         directory, depth = stack.pop()
@@ -127,7 +166,7 @@ def _scan(root: Path) -> None:
         parent = directory.name.lower()
         grand = directory.parent.name.lower()
         relative = tuple(part.lower() for part in directory.relative_to(root).parts)
-        test_data = any(relative[:len(tree)] == tree for tree in TEST_DATA_TREES)
+        test_data = cpython and any(relative[:len(tree)] == tree for tree in TEST_DATA_TREES)
         if (parent == "roaming" and grand == "appdata") or (parent == "gh" and grand == ".config") \
                 or (parent == "huggingface" and grand == ".cache"):
             raise ExecutionRefused("a mapped toolchain tree contains a credentials or profile directory")
@@ -146,12 +185,13 @@ def _scan(root: Path) -> None:
                 continue
             if name in DENY_FILES or (name.startswith("credentials") and parent == ".cargo"):
                 raise ExecutionRefused("a mapped toolchain tree contains a credentials file")
-            if any(fnmatch.fnmatch(name, pattern) for pattern in DENY_FILE_PATTERNS):
+            if _is_ssh_identity(name) or any(fnmatch.fnmatch(name, pattern) for pattern in DENY_FILE_PATTERNS):
                 raise ExecutionRefused("a mapped toolchain tree contains a key, keystore, password-store or .env file")
-            if not test_data and os.path.splitext(name)[1] in CONTENT_SCAN_SUFFIXES and info.st_size <= (64 << 20):
+            if not test_data and os.path.splitext(name)[1] in CONTENT_SCAN_SUFFIXES:
+                if info.st_size > MAX_CONTENT_SCAN_BYTES:
+                    raise ExecutionRefused("a mapped certificate or key file is too large to scan for private keys; refusing")
                 try:
-                    with open(entry.path, "rb") as handle:
-                        found_key = _PRIVATE_KEY.search(handle.read(CONTENT_SCAN_BYTES))
+                    found_key = contains_private_key(entry.path)
                 except OSError:
                     raise ExecutionRefused("a mapped certificate or key file could not be read; refusing") from None
                 if found_key:

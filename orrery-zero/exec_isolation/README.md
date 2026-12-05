@@ -39,10 +39,14 @@ falls back to native execution.
    Mapping guard (allowlist plus deny scan, `orrery/exec_isolation/mapping.py`): refused are UNC, extended-length (`\\?\`) and `\\localhost\C$`
    aliases, drive roots, folders that contain the user profile, the temp folder or this repository, links/junctions inside the tree, and
    trees that hold `.ssh`, `.aws`, `.azure`, `.config\gh`, `.cache\huggingface`, `.cargo\credentials*`, `.git-credentials`, `.netrc`, an `.npmrc` with a
-   token, browser profiles or `AppData\Roaming`; files named `id_*`, `*.key`, `*.ppk`, `*.pfx`, `*.p12`, `*.jks`, `*.kdbx`, `ssh_host_*_key`,
-   `.pypirc`, `.env*`; and any `.pem`/`.crt`/`.cer`/`.asc`/`.p8`/`.pk8` file whose first 64 KiB holds a private-key block (certificates and public CA
-   bundles are fine, so a stock Python and Git for Windows pass; the one exception is the standard library's own test data under `Lib\test` and
-   `Lib\idlelib\idle_test`, which holds throw-away keys). A hard-linked file is refused only when another of its names (found with
+   token, browser profiles or `AppData\Roaming`; files named `id_*` (an SSH identity: `id_rsa_work`, `id_ed25519_sk`, ... any suffix; a locale file such as `id_id.msg` is not), `*.key`, `*.ppk`, `*.pfx`,
+   `*.p12`, `*.jks`, `*.p8`, `*.pk8`, `*.kdbx`, `ssh_host_*_key`, `.pypirc`, `.env*` (so `.envrc` too); and any `.pem`/`.crt`/`.cer`/`.asc`/`.der`
+   file that holds a private key: the WHOLE file is read in overlapping chunks (a key appended after a long CA chain is found), a DER private key is
+   recognised by its ASN.1 prefix, and a scanned-suffix file larger than 64 MiB is refused, never skipped. Certificates and public CA bundles are
+   fine, so a stock Python and Git for Windows pass; the one exception is the standard library's own test data under `Lib\test` and
+   `Lib\idlelib\idle_test`, which holds throw-away keys, and only when the mapped folder is a CPython install (`python.exe` and `Lib\os.py`).
+   **The deny list cannot catch every secret format** (a service-account JSON, a key pasted into a `.txt`, an `.ovpn` profile, `secring.gpg`, ...):
+   the safe practice is to map only toolchain installs, never a folder that also holds documents, projects or credentials. A hard-linked file is refused only when another of its names (found with
    `FindFirstFileNameW`) lies outside the mapped folder; links among files of the same toolchain are normal (Git for Windows has many). Inside the
    user profile only `AppData\Local\Programs\<tool>` and `.rustup\toolchains\<tool>` may be mapped, and no other profile (anything beside your profile
    under its parent folder) ever is. `exes` overrides must be plain relative paths (no `..`, quotes or shell metacharacters). The scan is bounded (400k
@@ -113,16 +117,20 @@ Untrusted: the model's code, everything the guest returns, files it creates.
   escape would reach the host. WSL's NAT network is irrelevant inside `--unshare-net`.
 * **Windows Sandbox guest user.** The runner itself runs as System (`wsb` CLI) or the sandbox logon administrator (legacy driver), but
   every job runs as a **fresh local standard user** created by the runner for that job (random name and password, `Users` group only,
-  never Administrators): the runner denies that user the exchange folder and the runner files, grants it only `C:\sandbox`, starts the job
+  never Administrators): the runner denies that user the exchange folder (the runner source folder is a read-only mapping of repository code: it is readable and is NOT given an ACL entry, which would otherwise touch host files), grants it only `C:\sandbox` (modify), starts the job
   under its token inside the kill-on-close job object, and afterwards kills its processes, deletes the scheduled tasks created meanwhile,
   revokes the ACL entries and deletes the account. The runner does all exchange I/O itself, so a job cannot read the per-boot key (it is
   in System memory), cannot write `result.json`/`result.mac`, and cannot reach other jobs. Before saying ready the runner creates a test
-  user and PROVES the confinement as that user: creating a file in the exchange folder and in its `jobs` folder and listing the runner folder
-  must each fail with ACCESS_DENIED (mapped-folder ACLs may not be enforced, so nothing is assumed), `whoami /groups` must show no
+  user and PROVES the confinement as that user: creating a file in the exchange folder and in its `jobs` folder
+  must each fail with ACCESS_DENIED, as must reading, opening for write, renaming and deleting a host-created file in it (mapped-folder ACLs may not be
+  enforced, so nothing is assumed; the probes run in a child process under the job's own token, the path a job takes), `whoami /groups` must show no
   administrator or high-integrity token, and the mapped `python -I -c 1` must start (toolchain readable, desktop usable); otherwise it refuses to
   start. Each job user also gets an NTFS disk quota of 2 GiB on the guest's system volume (`fsutil quota`); if the quota cannot be set the job is
   refused. The job process inherits only its three standard handles (a handle list), nothing else the runner holds open. After the last step the
-  user's processes are killed BEFORE the work tree is read back. Any later failure refuses the job. There is no fallback to running as the runner: `windows_sandbox.job_user` (default true) can be switched off for debugging only and
+  user's tasks are deleted and its processes are killed in a loop BEFORE the work tree is read back, until enumerating the processes under the
+  user's SID finds none (bounded); if it never goes quiet no tree is returned and that sample fails as untrusted (`untrusted_result`), the VM is
+  replaced and the eval goes on. Any later failure refuses the job. With `trusted_input_batching` each job leaves one deny entry (for its deleted
+  user) on the exchange folder, so `max_batch_jobs` is capped at 200. There is no fallback to running as the runner: `windows_sandbox.job_user` (default true) can be switched off for debugging only and
   the host refuses a runner that does not report an active job user while it is on. UNVERIFIED until the e2e run: ACLs on the mapped
   (shared) folders, `LogonUser` interactive logon in the sandbox, `CreateProcessAsUser` from the runner, readability of the read-only
   toolchain mappings by that user.
@@ -130,7 +138,8 @@ Untrusted: the model's code, everything the guest returns, files it creates.
   `trusted_input_batching` is for oracle runs only.
 * Disk: the exchange folder lives on the host (`exchange_root`, default the temp dir). A job no longer writes there (job user), the
   runner's own output is bounded by the bundle limits, and the host refuses to start a job when the exchange volume has less than
-  `min_free_mb` (default 2048) free. For hostile or large workloads put `exchange_root` on a dedicated volume or VHD so a full disk cannot
+  `min_free_mb` (default 2048) free. It also checks the volume that holds the Windows Sandbox's own disk, taken to be the one with `%ProgramData%`
+  (UNVERIFIED: the differencing disk is documented under `ProgramData\Microsoft\Windows\Containers`; no VM was available to confirm it). For hostile or large workloads put `exchange_root` on a dedicated volume or VHD so a full disk cannot
   affect the host system volume.
 * Network-off is checked at runtime in a locale independent way (PowerShell JSON: `Get-NetIPAddress` for IPv4 and IPv6 and the two default
   routes); IPv6-only networks, non-English Windows and unparseable output all count as "not isolated". The CLI driver spells every "off"
@@ -172,7 +181,7 @@ Untrusted: the model's code, everything the guest returns, files it creates.
   detected earlier than the runner handshake.
 * **AF_HYPERV (hvsocket) to host services** is a residual exposure of the Windows Sandbox guest: the guest keeps its Hyper-V integration
   channels (and any hvsocket service the host registers), which no `.wsb` setting turns off. It is not network traffic, so the network-off
-  check does not see it; the job user cannot reach the runner's or other jobs' data, but a job can open hvsocket connections to host services
+  check does not see it; the job user cannot reach the exchange folder or other jobs' data, but a job can open hvsocket connections to host services
   that accept them.
 * A stuck VM (cannot be confirmed stopped) keeps the host lock and the exchange folder and blocks further starts until the process exits.
 * A hostile sample that overruns its wall budget is a timed-out sample (the VM or distro is replaced), not an aborted eval.

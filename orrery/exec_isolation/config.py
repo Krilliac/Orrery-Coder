@@ -20,6 +20,7 @@ TEMPLATE_PATH = REPO_ROOT / "orrery-zero" / "exec_isolation" / "exec_isolation.t
 
 GUEST_TOOLCHAINS = "C:\\toolchains"
 GUEST_RUNNER_DIR = "C:\\orrery_guest"
+MAX_WSB_BATCH_JOBS = 200  # each reused-VM job leaves one deny entry for its deleted user on the exchange folder (64 KiB ACL limit)
 GUEST_EXCHANGE = "C:\\exchange"
 GUEST_SANDBOX = "C:\\sandbox"
 RUNNER_SOURCE_DIR = Path(__file__).resolve().parent / "guest"
@@ -198,7 +199,7 @@ def parse_config(data: object, source: Path | None = None) -> ExecConfig:
         memory_mb=_int(raw_wsb.get("memory_mb", 4096), "memory_mb", 1024, 65536),
         boot_timeout_s=_num(raw_wsb.get("boot_timeout_s", 180), "boot_timeout_s", 5, 1800),
         lock_timeout_s=_num(raw_wsb.get("lock_timeout_s", 600), "lock_timeout_s", 0, 86400),
-        max_batch_jobs=_int(raw_wsb.get("max_batch_jobs", 25), "max_batch_jobs", 1, 100000),
+        max_batch_jobs=_int(raw_wsb.get("max_batch_jobs", 25), "max_batch_jobs", 1, MAX_WSB_BATCH_JOBS),
         trusted_input_batching=_bool(raw_wsb.get("trusted_input_batching", False), "trusted_input_batching"),
         cli_networking_value=_networking(raw_wsb.get("cli_networking_value", "Disabled")),
         cli_disable_value=_networking(raw_wsb.get("cli_disable_value", "Disabled")),

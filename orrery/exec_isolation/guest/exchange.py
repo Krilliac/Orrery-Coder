@@ -143,6 +143,8 @@ def process_job(job_dir: str, executor, *, sandbox_root: str, tokens: dict[str, 
                 reasons.append("leftover-process:" + ",".join(sorted(set(extra)))[:80])
         result["dirty_reasons"] = sorted(set(reasons))[:8]
         result["dirty"] = bool(reasons)
+    except jobcore.NotQuiet:  # the host fails this sample as untrusted and replaces the VM
+        result, out_bundle = jobcore.error_result(job, jobcore.NOT_QUIET), None
     except Exception as exc:  # the host treats an error result as a dirty VM
         result, out_bundle = jobcore.error_result(job, type(exc).__name__), None
     if out_bundle is not None:

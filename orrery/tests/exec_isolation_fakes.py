@@ -202,6 +202,8 @@ class FakeVmDriver:
     name = "fake"
     networking_value = "Disable"
     runs_runner_itself = True
+    runner_is_system = True  # the host refuses drivers that do not say so (safe default False)
+    lists_instance_ids = True
 
     def __init__(self, tmp: Path, executor=None, *, fail_start=False, external=(), ready=True, hang=False, tamper=None,
                  **guest_options) -> None:

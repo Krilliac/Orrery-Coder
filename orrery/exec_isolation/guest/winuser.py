@@ -10,6 +10,7 @@ Every failure raises ``JobUserError``: the caller refuses the job. There is no f
 """
 from __future__ import annotations
 
+import json
 import os
 import secrets
 import string
@@ -21,6 +22,40 @@ PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
 EXTENDED_STARTUPINFO_PRESENT = 0x00080000
 USERS_GROUP_SID = "S-1-5-32-545"
 ADMINS_GROUP_SID = "S-1-5-32-544"
+
+
+# Fixed, stdlib-only program run as the job user by the preflight (``python -I -B -c``); argv[1] is a JSON list of [label, kind, path].
+# It prints {label: "denied" | "allowed" | "allowed:<created file>" | "error:<winerror>"}.
+ACCESS_PROBE_CODE = """
+import json, os, secrets, sys
+out = {}
+for label, kind, path in json.loads(sys.argv[1]):
+    try:
+        if kind == "create":
+            made = os.path.join(path, "orrery_probe_" + secrets.token_hex(4))
+            os.close(os.open(made, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600))
+            out[label] = "allowed:" + made
+            continue
+        if kind == "list":
+            os.listdir(path)
+        elif kind == "read":
+            with open(path, "rb") as handle:
+                handle.read(1)
+        elif kind == "write":
+            os.close(os.open(path, os.O_WRONLY | getattr(os, "O_BINARY", 0)))
+        elif kind == "rename":
+            os.rename(path, path + ".orrery_probe")
+        elif kind == "delete":
+            os.unlink(path)
+        out[label] = "allowed"
+    except PermissionError as exc:
+        # ACCESS_DENIED is winerror 5 from the Win32 calls (listdir, unlink, rename) and no winerror (errno EACCES) from the C runtime's
+        # open(); any other PermissionError (a sharing violation is winerror 32) is an error, not a proof.
+        out[label] = "denied" if getattr(exc, "winerror", None) in (5, None) else "error:%s" % getattr(exc, "winerror", None)
+    except OSError as exc:
+        out[label] = "error:%s" % getattr(exc, "winerror", None)
+print(json.dumps(out))
+"""
 
 
 class JobUserError(Exception):
@@ -45,7 +80,7 @@ class JobUserManager:
     """``api`` interface (all methods raise JobUserError on failure):
     create_user(name, password), delete_user(name), add_to_users_group(name), sid_of(name) -> str, logon(name, password) -> token,
     close_token(token), grant(path, sid), deny(path, sid), revoke(path, sid), kill_user_processes(name), task_names() -> set[str],
-    delete_task(task), delete_profile(sid), set_quota(name, limit_bytes), probe_access(token, kind, path) -> "denied" | "allowed" | ...
+    delete_task(task), delete_profile(sid), set_quota(name, limit_bytes), user_process_ids(sid) -> list[int].
 
     ``quota_bytes`` (when set) is a per-user disk quota on the guest volume; failing to set it refuses the job."""
 
@@ -112,25 +147,67 @@ class JobUserManager:
         step("delete-profile", api.delete_profile, user.sid)
         return problems
 
-    def quiesce(self, user: JobUser) -> list[str]:
-        """Kill everything the user still owns (called after the job's last step, before its files are read back)."""
-        try:
-            self.api.kill_user_processes(user.name)
-        except Exception:
-            return ["kill-user-processes"]
-        return []
+    def quiesce(self, user: JobUser, sleep=time.sleep, attempts: int = 10) -> list[str]:
+        """After the job's last step and BEFORE its files are read back: delete the tasks it created and kill its processes, repeating
+        until enumerating the processes that run under the user's SID finds none (bounded). ``"not-quiet"`` in the result means the
+        user is still active (or could not be enumerated): the caller must not read the work tree back."""
+        api = self.api
+        problems: set[str] = set()
 
-    def access_problems(self, user: JobUser, probes: list[tuple[str, str, str]]) -> list[str]:
-        """Preflight: for every ``(label, kind, path)`` ("create" a file in, or "list", the path) the job user must be refused
-        with ACCESS_DENIED. The deny entries are applied by us, never assumed: mapped-folder DACLs may not be enforced."""
-        problems = []
-        for label, kind, path in probes:
+        def delete_new_tasks() -> None:
             try:
-                verdict = self.api.probe_access(user.token, kind, path)
+                for task in sorted(set(api.task_names()) - self._baseline_tasks):
+                    try:
+                        api.delete_task(task)
+                    except Exception:
+                        problems.add("delete-task")
             except Exception:
-                verdict = "error"
+                problems.add("list-tasks")
+        delete_new_tasks()
+        quiet = False
+        for _attempt in range(max(1, attempts)):
+            try:
+                alive = api.user_process_ids(user.sid)
+            except Exception:
+                problems.add("enumerate-processes")
+                break
+            if not alive:
+                quiet = True
+                break
+            try:
+                api.kill_user_processes(user.name)
+            except Exception:
+                problems.add("kill-user-processes")
+            sleep(0.2)
+        delete_new_tasks()  # a task that was running when the first pass looked is created before the processes die
+        if not quiet:
+            problems.add("not-quiet")
+        return sorted(problems)
+
+    def access_problems(self, user: JobUser, run, *, python: str, probes: list[tuple[str, str, str]], cleanup=os.unlink) -> list[str]:
+        """Preflight: for every ``(label, kind, path)`` the job user must be refused with ACCESS_DENIED. ``kind`` is ``create`` (a file
+        in that directory), ``list``, ``read``, ``write`` (open an existing file for writing), ``rename`` or ``delete``. The deny entries
+        are applied by us, never assumed (mapped-folder DACLs may not be enforced), and the probes run in a CHILD PROCESS under the
+        job's own primary token (``run(argv)`` is the same path a job takes), not by impersonating on a runner thread."""
+        try:
+            outcome = run([python, "-I", "-B", "-c", ACCESS_PROBE_CODE, json.dumps([list(p) for p in probes])])
+            if outcome.exit != 0 or outcome.timed_out or outcome.launch_error:
+                return ["access-probe-failed"]
+            verdicts = json.loads(bytes(outcome.stdout).decode("utf-8", "replace"))
+            if not isinstance(verdicts, dict):
+                return ["access-probe-failed"]
+        except Exception:
+            return ["access-probe-failed"]
+        problems = []
+        for label, _kind, _path in probes:
+            verdict = verdicts.get(label)
             if verdict != "denied":
                 problems.append(f"access-{label}:{verdict}"[:40])
+            if isinstance(verdict, str) and verdict.startswith("allowed:"):  # a probe file that was created: the runner removes it
+                try:
+                    cleanup(verdict[len("allowed:"):])
+                except OSError:
+                    pass
         return problems
 
     def process_problems(self, user: JobUser, run, *, whoami: str, python: str) -> list[str]:
@@ -204,10 +281,15 @@ class Win32UserApi:
         self.netapi.NetUserDel.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
         self.netapi.NetLocalGroupAddMembers.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p,
                                                         wintypes.DWORD]
-        self.advapi.ImpersonateLoggedOnUser.argtypes = [wintypes.HANDLE]
-        self.advapi.ImpersonateLoggedOnUser.restype = wintypes.BOOL
-        self.advapi.RevertToSelf.argtypes = []
-        self.advapi.RevertToSelf.restype = wintypes.BOOL
+        self.k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        self.k32.OpenProcess.restype = wintypes.HANDLE
+        self.advapi.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+        self.advapi.OpenProcessToken.restype = wintypes.BOOL
+        self.advapi.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                                    ctypes.POINTER(wintypes.DWORD)]
+        self.advapi.GetTokenInformation.restype = wintypes.BOOL
+        self.k32.K32EnumProcesses.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+        self.k32.K32EnumProcesses.restype = wintypes.BOOL
         self.advapi.CreateProcessAsUserW.argtypes = [wintypes.HANDLE, wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p,
                                                      ctypes.c_void_p, wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p,
                                                      wintypes.LPCWSTR, ctypes.c_void_p, ctypes.c_void_p]
@@ -339,36 +421,52 @@ class Win32UserApi:
         self._run([fsutil, "quota", "modify", drive, str(int(limit_bytes)), str(int(limit_bytes)),
                    f"{computer}\\{name}" if computer else name])
 
-    def probe_access(self, token: int, kind: str, path: str) -> str:
-        """Try, as the job user (the calling thread impersonates it), to create a file in ``path`` or list it. Returns
-        ``"denied"`` only for ACCESS_DENIED; ``"allowed"`` when it worked (a created probe file is removed again);
-        anything else is ``"error:<winerror>"`` and counts as a failed preflight."""
-        if not self.advapi.ImpersonateLoggedOnUser(self.wt.HANDLE(token)):
-            return "error:impersonate"
-        probe = None
-        verdict = "error"
+    def _process_user_sid(self, pid: int) -> str | None:
+        """The user SID in the token of process ``pid`` (None when it cannot be opened or queried)."""
+        ct, wt = self.ct, self.wt
+        process = self.k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not process:
+            return None
         try:
+            token = wt.HANDLE()
+            if not self.advapi.OpenProcessToken(process, 0x8, ct.byref(token)):  # TOKEN_QUERY
+                return None
             try:
-                if kind == "create":
-                    probe = os.path.join(path, "orrery_probe_" + secrets.token_hex(4))
-                    os.close(os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600))
-                else:
-                    os.listdir(path)
-                verdict = "allowed"
-            except PermissionError as exc:
-                verdict = "denied" if getattr(exc, "winerror", None) == 5 else f"error:{getattr(exc, 'winerror', None)}"
-                probe = None
-            except OSError as exc:
-                verdict = f"error:{getattr(exc, 'winerror', None)}"
-                probe = None
+                size = wt.DWORD()
+                self.advapi.GetTokenInformation(token, 1, None, 0, ct.byref(size))  # TokenUser
+                buf = ct.create_string_buffer(max(size.value, 64))
+                if not self.advapi.GetTokenInformation(token, 1, buf, len(buf), ct.byref(size)):
+                    return None
+                sid = ct.c_void_p.from_buffer(buf).value  # TOKEN_USER.User.Sid is the first field
+                text = wt.LPWSTR()
+                if not sid or not self.advapi.ConvertSidToStringSidW(sid, ct.byref(text)):
+                    return None
+                try:
+                    return text.value
+                finally:
+                    self.k32.LocalFree(ct.cast(text, ct.c_void_p))
+            finally:
+                self.k32.CloseHandle(token)
         finally:
-            self.advapi.RevertToSelf()
-        if probe is not None:
-            try:
-                os.unlink(probe)  # as the runner again
-            except OSError:
-                pass
-        return verdict
+            self.k32.CloseHandle(process)
+
+    def user_process_ids(self, sid: str) -> list[int]:
+        """Process ids whose token belongs to ``sid``. Raises JobUserError when the process list cannot be read."""
+        ct, wt = self.ct, self.wt
+        capacity = 4096
+        while True:
+            pids = (wt.DWORD * capacity)()
+            needed = wt.DWORD()
+            if not self.k32.K32EnumProcesses(pids, ct.sizeof(pids), ct.byref(needed)):
+                raise JobUserError("EnumProcesses failed")
+            if needed.value < ct.sizeof(pids) or capacity >= 1 << 20:
+                break
+            capacity *= 4
+        found = []
+        for pid in pids[:needed.value // ct.sizeof(wt.DWORD)]:
+            if pid and self._process_user_sid(int(pid)) == sid:
+                found.append(int(pid))
+        return found
 
     # -- clean-up
     def kill_user_processes(self, name: str) -> None:

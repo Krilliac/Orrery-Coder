@@ -376,6 +376,17 @@ def build_wsb_xml(cfg: WsbConfig, exchange_host: Path, tool_paths: dict[str, Pat
             + "</Configuration>")
 
 
+def sandbox_disk_volume() -> Path | None:
+    """A directory on the volume that holds the Windows Sandbox's disk, or None when it cannot be found. UNVERIFIED: the sandbox's
+    differencing disk lives under ``%ProgramData%\\Microsoft\\Windows\\Containers`` on the system volume (documented, not
+    observed on this host), so the best available stand-in is the ProgramData directory itself."""
+    base = os.environ.get("ProgramData")
+    if not base:
+        return None
+    path = Path(base)
+    return path if path.is_dir() else None
+
+
 # ------------------------------------------------------------------------------------------------ session
 class WsbSession:
     def __init__(self, cfg: WsbConfig, driver, *, clock: Callable[[], float] = time.monotonic,
@@ -409,7 +420,7 @@ class WsbSession:
             raise ExecutionRefused("a previous Windows Sandbox could not be confirmed stopped; refusing to start another")
         if "python" not in cfg.toolchains:
             raise ExecutionRefused("windows-sandbox needs the 'python' toolchain mapped (it runs the in-VM runner)")
-        if cfg.job_user and not getattr(self.driver, "runner_is_system", True):
+        if cfg.job_user and not getattr(self.driver, "runner_is_system", False):
             raise ExecutionRefused("the legacy WindowsSandbox.exe driver starts the runner as an administrator that cannot start "
                                    "processes as another user, so jobs would run as that administrator; install wsb.exe "
                                    "(Windows 11 24H2 or later) or set windows_sandbox.job_user to false explicitly")
@@ -572,6 +583,10 @@ class WsbSession:
             assert exchange is not None
             if shutil.disk_usage(exchange).free < self.cfg.min_free_mb << 20:  # the exchange is on the host's disk
                 raise ExecutionRefused("not enough free disk space on the exchange volume; free space or lower min_free_mb")
+            vhd = sandbox_disk_volume()
+            if vhd is not None and shutil.disk_usage(vhd).free < self.cfg.min_free_mb << 20:  # the VM's own disk grows on the host too
+                raise ExecutionRefused("not enough free disk space on the volume that holds the Windows Sandbox disk; free space or "
+                                       "lower min_free_mb")
             job = secrets.token_hex(16)
             plan = build(job)
             jobs = exchange / "jobs"
@@ -594,6 +609,10 @@ class WsbSession:
                     self._schedule_restart()
                     return None, None, plan
                 except wire.UntrustedData:  # hostile output of THIS job: it fails, the run goes on on a fresh VM
+                    self._needs_restart = True
+                    self._schedule_restart()
+                    return wire.UNTRUSTED, None, plan
+                if result.status == "error" and result.error == "job-not-quiet":  # the runner could not stop the job: its tree is not returned
                     self._needs_restart = True
                     self._schedule_restart()
                     return wire.UNTRUSTED, None, plan
@@ -649,7 +668,7 @@ class WsbSession:
         """Is the VM still there? Drivers that list instance ids are asked for ours; the legacy driver only lists host
         processes, so for it any listed process means the sandbox is alive."""
         running = self.driver.list_running()
-        return self._handle in running if getattr(self.driver, "lists_instance_ids", True) else bool(running)
+        return self._handle in running if getattr(self.driver, "lists_instance_ids", False) else bool(running)
 
     def _accept(self, job: str, job_dir: Path, plan: langspec.Plan) -> tuple[wire.JobResult, bytes | None]:
         try:
