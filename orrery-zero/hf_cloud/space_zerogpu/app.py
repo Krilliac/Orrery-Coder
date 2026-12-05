@@ -16,6 +16,8 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, Callable
 
+from orrery.document_prompts import encode_document_prompt, resolve_checkpoint_doc_start, restore_release_document_start
+
 try:
     import spaces  # type: ignore[import-not-found]
 
@@ -37,6 +39,7 @@ DEFAULT_MODEL_ID = os.environ.get("ORRERY_MODEL_ID", "")
 
 _MODEL_CACHE: dict[tuple[str, bool], tuple[Any, Any]] = {}
 _CACHE_LOCK = Lock()
+_TOKENIZER_LOCK = Lock()
 
 
 def gpu_decorator(*, duration: int = ZEROGPU_DURATION_SECONDS) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
@@ -120,6 +123,7 @@ def load_model_and_tokenizer(
         dtype=dtype,
         token=token,
     )
+    restore_release_document_start(getattr(model, "config", None), resolved, local_files_only=eff_local_only, token=token)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model = model.to(device).eval()
 
@@ -141,6 +145,27 @@ def clear_model_cache() -> None:
         _MODEL_CACHE.clear()
 
 
+def _encode_model_input(tokenizer: Any, text: str, device: Any,
+                        doc_start: tuple[int | None, str] | None, path: str = "") -> tuple[Any, Any]:
+    import torch
+
+    if not isinstance(path, str):
+        raise ValueError("Document path must be a string.")
+    with _TOKENIZER_LOCK:
+        if doc_start is not None:
+            ids = encode_document_prompt(tokenizer, text, doc_start, path=path)
+            input_ids = torch.tensor([ids], dtype=torch.long, device=device)
+            return input_ids, torch.ones_like(input_ids)
+        inputs = tokenizer(text, return_tensors="pt")
+    mask = inputs.get("attention_mask")
+    return inputs["input_ids"].to(device), mask.to(device) if mask is not None else None
+
+
+def _newline_token_ids(tokenizer: Any) -> list[int]:
+    with _TOKENIZER_LOCK:
+        return tokenizer.encode("\n", add_special_tokens=False) if hasattr(tokenizer, "encode") else []
+
+
 @gpu_decorator(duration=ZEROGPU_DURATION_SECONDS)
 def run_v3_inference(
     prompt: str,
@@ -154,6 +179,7 @@ def run_v3_inference(
     fault_ceiling: float = 0.35,
     seed: int = 42,
     local_files_only: bool | None = None,
+    path: str = "",
 ) -> tuple[str, dict[str, Any]]:
     """Run ``BoundaryDeliberationLoop`` + ``LineExecutionCritic`` tree search via ``generate_v3``."""
     if not isinstance(prompt, str) or not prompt.strip():
@@ -165,14 +191,10 @@ def run_v3_inference(
     )
     import torch
 
-    inputs = tokenizer(prompt, return_tensors="pt")
     device = next(model.parameters()).device
-    input_ids = inputs["input_ids"].to(device)
-    attention_mask = inputs.get("attention_mask")
-    if attention_mask is not None:
-        attention_mask = attention_mask.to(device)
-
-    newline_ids = tokenizer.encode("\n", add_special_tokens=False) if hasattr(tokenizer, "encode") else []
+    doc_start = resolve_checkpoint_doc_start(tokenizer, getattr(model, "config", None))
+    input_ids, attention_mask = _encode_model_input(tokenizer, prompt, device, doc_start, path)
+    newline_ids = _newline_token_ids(tokenizer)
     prompt_len = int(input_ids.shape[1])
 
     with torch.no_grad():
@@ -285,18 +307,15 @@ def run_v3_batch(
     import torch
 
     device = next(model.parameters()).device
-    newline_ids = tokenizer.encode("\n", add_special_tokens=False) if hasattr(tokenizer, "encode") else []
+    doc_start = resolve_checkpoint_doc_start(tokenizer, getattr(model, "config", None))
+    newline_ids = _newline_token_ids(tokenizer)
     temps = (0.25, 0.45, 0.65, 0.85)
     results: list[dict[str, Any]] = []
 
     with torch.no_grad():
         for idx, item in enumerate(items):
             prompt = item["prompt"]
-            inputs = tokenizer(prompt, return_tensors="pt")
-            input_ids = inputs["input_ids"].to(device)
-            attention_mask = inputs.get("attention_mask")
-            if attention_mask is not None:
-                attention_mask = attention_mask.to(device)
+            input_ids, attention_mask = _encode_model_input(tokenizer, prompt, device, doc_start, item["meta"].get("path", ""))
             prompt_len = int(input_ids.shape[1])
 
             candidates: list[dict[str, Any]] = []
@@ -367,11 +386,12 @@ def score_v3_batch(
     import torch
 
     device = next(model.parameters()).device
+    doc_start = resolve_checkpoint_doc_start(tokenizer, getattr(model, "config", None))
     results: list[dict[str, Any]] = []
     with torch.no_grad():
         for item in items:
-            inputs = tokenizer(item["text"], return_tensors="pt")
-            input_ids = inputs["input_ids"][:, : int(max_length)].to(device)
+            input_ids, _ = _encode_model_input(tokenizer, item["text"], device, doc_start, item["meta"].get("path", ""))
+            input_ids = input_ids[:, : int(max_length)]
             if input_ids.shape[1] < 2:
                 loss_val = 0.0
                 ppl = 1.0

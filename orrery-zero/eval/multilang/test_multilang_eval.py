@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -22,6 +23,40 @@ TC = ex.detect_toolchains()
 
 def needs(lang: str):
     return pytest.mark.skipif(not TC[lang].available, reason=f"{lang}: {TC[lang].version}")
+
+
+def test_model_eval_uses_task_and_language_file_header(tmp_path, monkeypatch):
+    import run_e1_harness as harness
+    from orrery import code_tokenizer, formats
+    from orrery.tests.tokenizer_fixture import shard_prompt_tokens
+
+    tok = code_tokenizer.train_code_tokenizer(tmp_path / "tok", ["def f():\n    pass\n"], vocab_size=400)
+    sep = tok.get_vocab()[formats.FILE_SEP]
+    model = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=128))
+    expected = []
+    seen = []
+
+    def generate(input_ids, **kwargs):
+        seen.append(input_ids[0].tolist())
+        return input_ids
+
+    model.generate = generate
+    manifest = tmp_path / "training.json"
+    manifest.write_text(json.dumps({"document_format": formats.FILE_SEP, "file_sep_token_id": sep}), encoding="utf-8")
+    monkeypatch.setattr(harness, "load_eval_model_and_tokenizer", lambda *a, **kw: (model, tok, {}))
+    monkeypatch.setattr(ex, "detect_toolchains", lambda: {
+        lang: ex.Toolchain(True, "stub", None, {}) for lang in ("py", "js")
+    })
+    monkeypatch.setattr(ex, "run_program", lambda *a, **kw: ex.ExecResult(True, "pass", "", "", 0.0))
+    for lang, prompt in (("py", "def f():\n    # <eos>\n"), ("js", "function f() {// <eos>\n")):
+        problem = {"name": "task_7", "prompt": prompt, "tests": "", "stop_tokens": []}
+        (tmp_path / f"{lang}.jsonl").write_text(json.dumps(problem), encoding="utf-8")
+        expected.append(shard_prompt_tokens(tok, f"task_7.{lang}", prompt, sep))
+
+    result = rme.main(["--checkpoint", "stub", "--device", "cpu", "--data-manifest", str(manifest),
+                       "--data-dir", str(tmp_path), "--langs", "py", "js", "--out", str(tmp_path / "out.json")])
+    assert seen == expected
+    assert result["model_meta"]["doc_start_kind"] == "file_sep"
 
 
 GOOD_BAD = {

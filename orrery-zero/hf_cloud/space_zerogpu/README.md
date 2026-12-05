@@ -25,7 +25,7 @@ Interactive Hugging Face Space template showcasing **Orrery-v3 / Orrery-Zero** i
 ## Deploying to Hugging Face Spaces
 
 1. Create a Gradio Space on Hugging Face targeting `zero-a10g` hardware (available with HF Pro).
-2. Upload the three files in `orrery-zero/hf_cloud/space_zerogpu/` (`README.md`, `requirements.txt`, `app.py`) to the root of your Space repository.
+2. Upload `README.md`, `requirements.txt`, and `app.py` from `orrery-zero/hf_cloud/space_zerogpu/` to the root of your Space repository. Copy `orrery/document_prompts.py` and `orrery/formats.py` into an `orrery/` subdirectory of the Space so checkpoint prompts use the training document format.
 3. Optional Space configuration:
    - Set **Variable** `ORRERY_MODEL_ID` to your packaged Hub repo (e.g., `your-user/orrery-zero-1b-v3`), or paste any repo ID / local path directly into the Studio UI.
    - If your checkpoint repo is private, add `HF_TOKEN` as a **Space Secret** (never commit tokens into files).

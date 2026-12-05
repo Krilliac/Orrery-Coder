@@ -43,6 +43,13 @@ import numpy as np
 import torch
 from transformers import PreTrainedTokenizerFast
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from orrery.document_prompts import encode_document_prompt as encode_document_prompt
+from orrery.document_prompts import encode_literal_batch as encode_literal_batch
+from orrery.document_prompts import resolve_doc_start as resolve_doc_start
+
 
 MANIFEST_FORMAT_VERSION = 1  # single train.bin
 MANIFEST_FORMAT_VERSION_SHARDED = 2  # train_000.bin, train_001.bin, ...
@@ -120,21 +127,6 @@ def manifest_train_shards(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     if isinstance(single, dict):
         return [dict(single)]
     return []
-
-
-def resolve_doc_start(manifest: dict[str, Any], tokenizer: Any) -> tuple[int | None, str]:
-    """``(token id, kind)`` of the token that opens a document in these shards.
-
-    Code shards open documents with ``<bos>``. The multi-language shards (``document_format`` starting with
-    ``<|file_sep|>``) have no BOS: a document opens with the ``<|file_sep|>`` id, or, when the tokenizer has no such
-    token (header encoded as literal bytes), with nothing a loader could split on (id ``None``).
-    """
-    fmt = manifest.get("document_format")
-    if isinstance(fmt, str) and fmt.startswith("<|file_sep|>"):
-        sep = manifest.get("file_sep_token_id")
-        return (int(sep), "file_sep") if sep is not None else (None, "file_sep-literal")
-    bos = getattr(tokenizer, "bos_token_id", None)
-    return (int(bos), "bos") if bos is not None else (None, "none")
 
 
 def check_doc_start_present(shard: Path, doc_start_id: int, kind: str, scan_tokens: int = 4_000_000) -> None:
@@ -223,11 +215,11 @@ def _cache_entry_trusted(entry: Any, expected_sha: str, st: os.stat_result) -> b
     return True
 
 
-def _write_verified_cache(cache_path: Path, shards: dict[str, dict[str, Any]]) -> None:
+def _write_verified_cache(cache_path: Path, shards: dict[str, dict[str, Any]], temp_dir: Path) -> None:
     """Atomic write (temp file + os.replace); failure warns and leaves any previous cache untouched."""
     tmp_name: str | None = None
     try:
-        fd, tmp_name = tempfile.mkstemp(prefix=cache_path.name + ".", suffix=".tmp", dir=cache_path.parent)
+        fd, tmp_name = tempfile.mkstemp(prefix=cache_path.name + ".", suffix=".tmp", dir=temp_dir)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump({"version": _VERIFIED_CACHE_VERSION, "shards": shards}, f, indent=1, sort_keys=True)
         os.replace(tmp_name, cache_path)
@@ -465,6 +457,8 @@ def verify_manifest(
     seen_ids: dict[tuple[int, int], str] = {}
     all_infos = [val_info, *train_infos]
     cache_path = out_dir / VERIFIED_CACHE_NAME
+    # Interrupted cache writes must leave an exclusively owned publication directory usable.
+    cache_temp_dir = out_dir.parent if manifest.get("dataset") == "orrery-multilang-code-v1" else out_dir
     cached_shards = _load_verified_cache(cache_path) if (use_cache and trust_cache) else {}
     new_cache = dict(cached_shards)
     hashed = trusted = 0
@@ -516,7 +510,7 @@ def verify_manifest(
         else:
             new_cache.pop(fname, None)
             if use_cache:
-                _write_verified_cache(cache_path, new_cache)
+                _write_verified_cache(cache_path, new_cache, cache_temp_dir)
             raise ValueError(
                 f"Shard {shard_path} changed while it was being verified ({_MAX_HASH_ATTEMPTS} attempts); "
                 f"its contents are not stable, so no digest can vouch for them. Stop whatever is writing it."
@@ -525,7 +519,7 @@ def verify_manifest(
             new_cache.pop(fname, None)
             if use_cache:
                 # Keep shards verified so far; drop any entry that could vouch for the file that just failed.
-                _write_verified_cache(cache_path, new_cache)
+                _write_verified_cache(cache_path, new_cache, cache_temp_dir)
             raise ValueError(
                 f"Shard SHA-256 mismatch for {shard_path}: "
                 f"expected {info['sha256']}, got {actual_sha}"
@@ -537,35 +531,8 @@ def verify_manifest(
         cache_stats["hashed"] = hashed
         cache_stats["trusted"] = trusted
     if use_cache and (hashed or new_cache != cached_shards):
-        _write_verified_cache(cache_path, new_cache)
+        _write_verified_cache(cache_path, new_cache, cache_temp_dir)
     return manifest
-
-
-def encode_literal_batch(tokenizer: PreTrainedTokenizerFast, texts: Sequence[str]) -> list[list[int]]:
-    """Encode document text for training/validation data: no special tokens added, none recognised.
-
-    Text such as ``<eos>`` or ``<|im_start|>`` inside a document is data, not control: it is encoded as
-    its bytes, so it can never produce a special-token id (document boundaries are the ``<bos>``/``<eos>``
-    ids the caller inserts). Done with the ``tokenizers`` backend's ``encode_special_tokens`` switch, set
-    for the duration of the call and restored afterwards (also on error).
-
-    Thread affinity: mutates the shared backend tokenizer while it runs; do not encode prompts with the
-    same tokenizer object from another thread at the same time.
-    """
-    if not texts:
-        return []
-    backend = getattr(tokenizer, "_tokenizer", None)
-    if backend is None or not hasattr(backend, "encode_special_tokens"):
-        raise TypeError(
-            "encode_literal_batch needs a fast tokenizer whose `tokenizers` backend has `encode_special_tokens` "
-            f"(got {type(tokenizer).__name__}); refusing to encode documents with special-token matching on."
-        )
-    previous = bool(backend.encode_special_tokens)
-    backend.encode_special_tokens = True
-    try:
-        return [enc.ids for enc in backend.encode_batch(list(texts), add_special_tokens=False)]
-    finally:
-        backend.encode_special_tokens = previous
 
 
 def resolve_data_files(spec: str | Path | Sequence[str | Path]) -> list[Path]:

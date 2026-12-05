@@ -10,10 +10,9 @@ Tasks follow lm-evaluation-harness conventions and are scored by the supplied ch
   when greedy decoding reproduces every token of the target, ``perplexity`` is ``exp(-mean target log-likelihood)``
   over passages (the log-likelihood summed over the target's tokens per passage).
 
-Every request is ``<bos> context continuation``; the model was trained on documents that start with ``<bos>``.
-A request longer than the model window is left-truncated: context tokens are dropped from the front (the
-``<bos>`` stays) and counted. A continuation that alone exceeds the window is clipped to its first tokens and
-counted separately.
+Requests use the checkpoint's BOS or file-document header. A request longer than the model window drops the
+oldest context tokens after that header. If the continuation exceeds the space available alongside the header,
+the scorer keeps its first targets and counts the clipping separately.
 
 Inputs: a release directory (``OrreryForCausalLM.from_pretrained``, local files only) or a training state ``.pt``
 (``orrery.checkpointing.load_state_file``, restricted unpickler), plus a tokenizer directory. For a state file the
@@ -83,10 +82,17 @@ class Scored:
     cont_clipped: bool  # the continuation alone exceeded the window and was clipped
 
 
+@dataclass(frozen=True)
+class FileRequest:
+    context: list[int]
+    continuation: list[int]
+    header_tokens: int  # context tokens covering the header, including any merge across the boundary
+
+
 def build_request_ids(
-    ctx: Sequence[int], cont: Sequence[int], bos_id: int, max_len: int
+    ctx: Sequence[int], cont: Sequence[int], bos_id: int | None, max_len: int, *, header_tokens: int = 0,
 ) -> tuple[list[int], list[int], bool, bool]:
-    """Return ``(input_ids, cont_ids, ctx_truncated, cont_clipped)`` for ``<bos> ctx cont``.
+    """Return ``(input_ids, cont_ids, ctx_truncated, cont_clipped)`` with the optional discrete opener.
 
     ``input_ids`` is the sequence minus its last token (the model input, at most ``max_len`` tokens); the targets
     of the continuation are ``cont_ids`` (possibly clipped) and are predicted by the last ``len(cont_ids)``
@@ -94,18 +100,24 @@ def build_request_ids(
     """
     if max_len < 2:
         raise ValueError(f"max_len must be >= 2, got {max_len}")
-    cont = list(cont)
-    if not cont:
+    if len(cont) == 0:
         raise ValueError("empty continuation")
-    clipped = len(cont) > max_len  # BOS + continuation must fit in max_len + 1 tokens
-    if clipped:
-        cont = cont[:max_len]
-    budget = max_len - len(cont)  # context tokens that fit next to BOS and the continuation
+    opener = [] if bos_id is None else [bos_id]
+    if not opener and len(ctx) == 0:
+        raise ValueError("empty context without a discrete document opener")
+    min_context = max(header_tokens, int(not opener))
+    target_budget = max_len + 1 - len(opener) - min_context
+    if target_budget < 1:
+        raise ValueError(f"max_len={max_len} cannot fit the {len(opener) + min_context}-token file header and score a target")
+    clipped = len(cont) > target_budget
+    cont = list(cont[:target_budget])
+    budget = max_len + 1 - len(cont) - len(opener)
     ctx = list(ctx)
     truncated = len(ctx) > budget
     if truncated:
-        ctx = ctx[len(ctx) - budget :] if budget > 0 else []
-    seq = [bos_id, *ctx, *cont]
+        tail = budget - header_tokens
+        ctx = ctx[:header_tokens] + (ctx[-tail:] if tail > 0 else [])
+    seq = [*opener, *ctx, *cont]
     return seq[:-1], cont, truncated, clipped
 
 
@@ -120,7 +132,7 @@ class Scorer:
     def __init__(
         self,
         model: Callable[..., Any],
-        bos_id: int,
+        bos_id: int | None,
         pad_id: int,
         max_len: int,
         device: torch.device | str = "cpu",
@@ -128,7 +140,7 @@ class Scorer:
         max_batch_tokens: int = 4096,
     ) -> None:
         self.model = model
-        self.bos_id = int(bos_id)
+        self.bos_id = int(bos_id) if bos_id is not None else None
         self.pad_id = int(pad_id)
         self.max_len = int(max_len)
         self.device = torch.device(device)
@@ -136,8 +148,16 @@ class Scorer:
         self.max_batch_tokens = max(1, int(max_batch_tokens))
 
     @torch.no_grad()
-    def score(self, requests: Sequence[tuple[Sequence[int], Sequence[int]]]) -> list[Scored]:
-        prepared = [build_request_ids(c, k, self.bos_id, self.max_len) for c, k in requests]
+    def score(self, requests: Sequence[tuple[Sequence[int], Sequence[int]] | FileRequest]) -> list[Scored]:
+        prepared = []
+        for request in requests:
+            if isinstance(request, FileRequest):
+                prepared.append(build_request_ids(
+                    request.context, request.continuation, self.bos_id, self.max_len,
+                    header_tokens=request.header_tokens,
+                ))
+            else:
+                prepared.append(build_request_ids(*request, self.bos_id, self.max_len))
         order = sorted(range(len(prepared)), key=lambda i: (-len(prepared[i][0]), i))  # longest first, stable
         results: list[Scored | None] = [None] * len(prepared)
         pos = 0
@@ -241,13 +261,41 @@ def load_task_docs(task: str, path: Path, limit: int | None) -> list[Any]:
 EncodeFn = Callable[[str], list[int]]
 
 
-def encode_pair(encode: EncodeFn, context: str, continuation: str, ctx_ids: list[int] | None = None) -> tuple[list[int], list[int]]:
-    """lm-eval's pair encoding: trailing whitespace of the context move to the continuation, the context is encoded
-    alone, and the continuation tokens are whatever the joint encoding adds beyond the context's length."""
+class FilePairEncoder:
+    def __init__(self, tokenizer: Any, doc_start: tuple[int | None, str], path: str) -> None:
+        from tokenizers import Tokenizer
+        from orrery.document_prompts import document_prompt_body
+
+        self.header = document_prompt_body("", doc_start, path=path)
+        # Keep the literal-token setting private to this scorer and retain the backend's source offsets.
+        self.backend = Tokenizer.from_str(tokenizer.backend_tokenizer.to_str())
+        self.backend.encode_special_tokens = True
+        self.backend.no_padding()
+        self.backend.no_truncation()
+
+    def encode_pair(self, context: str, continuation: str) -> FileRequest:
+        encoding = self.backend.encode(self.header + context + continuation, add_special_tokens=False)
+        header_end = len(self.header)
+        context_end = header_end + len(context)
+        offsets = encoding.offsets
+        header_tokens = sum(start < header_end for start, _ in offsets)
+        context_tokens = sum(end <= context_end for _, end in offsets)
+        if context_tokens < header_tokens:
+            raise ValueError("a continuation token overlaps the mandatory file header")
+        return FileRequest(encoding.ids[:context_tokens], encoding.ids[context_tokens:], header_tokens)
+
+
+def encode_pair(
+    encode: EncodeFn | FilePairEncoder, context: str, continuation: str, ctx_ids: list[int] | None = None,
+) -> tuple[list[int], list[int]] | FileRequest:
+    """Move trailing context whitespace to the targets before finding the token boundary."""
     stripped = context.rstrip()
     if len(stripped) != len(context):
         context, continuation = stripped, context[len(stripped) :] + continuation
         ctx_ids = None
+    if isinstance(encode, FilePairEncoder):
+        return encode.encode_pair(context, continuation)
+    # Preserve the lm-eval split used by earlier BOS checkpoints.
     if ctx_ids is None:
         ctx_ids = encode(context)
     whole = encode(context + continuation)
@@ -258,12 +306,14 @@ def _stderr(p: float, n: int) -> float:
     return math.sqrt(p * (1.0 - p) / (n - 1)) if n > 1 else 0.0
 
 
-def run_multiple_choice(task: str, docs: Sequence[MCDoc], encode: EncodeFn, scorer: Scorer) -> dict[str, Any]:
-    requests: list[tuple[list[int], list[int]]] = []
+def run_multiple_choice(task: str, docs: Sequence[MCDoc], encode: EncodeFn | FilePairEncoder, scorer: Scorer) -> dict[str, Any]:
+    requests: list[tuple[list[int], list[int]] | FileRequest] = []
     spans: list[tuple[int, int]] = []
     char_lens: list[int] = []
     for doc in docs:
-        ctx_ids = encode(doc.context) if doc.context == doc.context.rstrip() else None
+        ctx_ids = None
+        if not isinstance(encode, FilePairEncoder) and doc.context == doc.context.rstrip():
+            ctx_ids = encode(doc.context)
         start = len(requests)
         for choice in doc.choices:
             requests.append(encode_pair(encode, doc.context, " " + choice, ctx_ids))
@@ -291,7 +341,7 @@ def run_multiple_choice(task: str, docs: Sequence[MCDoc], encode: EncodeFn, scor
     }
 
 
-def run_lambada(task: str, docs: Sequence[LambadaDoc], encode: EncodeFn, scorer: Scorer) -> dict[str, Any]:
+def run_lambada(task: str, docs: Sequence[LambadaDoc], encode: EncodeFn | FilePairEncoder, scorer: Scorer) -> dict[str, Any]:
     requests = [encode_pair(encode, d.context, " " + d.target) for d in docs]
     scored = scorer.score(requests)
     n = len(docs)
@@ -311,7 +361,7 @@ def run_lambada(task: str, docs: Sequence[LambadaDoc], encode: EncodeFn, scorer:
     }
 
 
-def run_task(task: str, docs: Sequence[Any], encode: EncodeFn, scorer: Scorer) -> dict[str, Any]:
+def run_task(task: str, docs: Sequence[Any], encode: EncodeFn | FilePairEncoder, scorer: Scorer) -> dict[str, Any]:
     if task == "lambada_openai":
         return run_lambada(task, docs, encode, scorer)
     return run_multiple_choice(task, docs, encode, scorer)
@@ -361,10 +411,12 @@ def load_tokenizer(tokenizer_dir: Path) -> Any:
     return PreTrainedTokenizerFast.from_pretrained(str(tokenizer_dir), local_files_only=True)
 
 
-def make_encoder(tokenizer: Any) -> EncodeFn:
+def make_encoder(tokenizer: Any, doc_start: tuple[int | None, str], path: str) -> EncodeFn | FilePairEncoder:
     """Encode text as data: no special tokens added and none recognised in the text (as in training)."""
-    from orrery.data_pipeline import encode_literal_batch
+    from orrery.document_prompts import encode_literal_batch
 
+    if doc_start[1].startswith("file_sep"):
+        return FilePairEncoder(tokenizer, doc_start, path)
     return lambda text: encode_literal_batch(tokenizer, [text])[0]
 
 
@@ -381,7 +433,12 @@ def load_model(release: Path | None, state: Path | None, config_dir: Path | None
         identity: dict[str, Any] = {"kind": "release", "path": str(release), "step": None, "tokens": None}
         metrics = release / "training_metrics.json"
         if metrics.is_file():
+            from orrery.document_prompts import metrics_document_start
+
             m = json.loads(metrics.read_text(encoding="utf-8"))
+            if getattr(model.config, "document_start", None) is None:
+                if (record := metrics_document_start(m)) is not None:
+                    identity["document_start"] = record
             identity["step"] = m.get("steps_completed", m.get("step"))
             identity["tokens"] = m.get("tokens_seen")
     else:
@@ -412,6 +469,12 @@ def load_model(release: Path | None, state: Path | None, config_dir: Path | None
             "config_source": config_source,
             "tokenizer_sha256": payload.get("tokenizer_sha256"),
         }
+        if (doc_start := (payload.get("extra") or {}).get("document_start")) is not None:
+            identity["document_start"] = doc_start
+        else:
+            from orrery.document_prompts import shuffled_document_id
+            if (start_id := shuffled_document_id(payload)) is not None:
+                identity["shuffled_start_id"] = start_id
     model.eval()
     return model, identity
 
@@ -471,12 +534,14 @@ def evaluate(
     device: str = "cpu",
     dtype: str = "float32",
     encode: EncodeFn | None = None,
+    manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     paths, dataset_info = resolve_datasets(data_dir, tasks)
     missing = [t for t in tasks if t not in paths]
     if missing:
         raise FileNotFoundError(f"no dataset files for {missing} under {data_dir} (see MANIFEST.json)")
     dev = torch.device(device)
+    from orrery.document_prompts import resolve_checkpoint_doc_start, resolve_doc_start
     from orrery.train_lm import place_model_on_device
 
     # Cast in place before device movement, then use the current trainer's
@@ -484,12 +549,24 @@ def evaluate(
     model.to(dtype={"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch.float16}[dtype])
     place_model_on_device(model, dev, "cpu" if getattr(model.config, "use_engram", False) else "off")
     window = int(max_seq_len or model.config.max_position_embeddings)
-    bos_id, pad_id = tokenizer.bos_token_id, tokenizer.pad_token_id
-    if bos_id is None:
+    doc_start = resolve_checkpoint_doc_start(
+        tokenizer, model.config, manifest=manifest, recorded=identity.get("document_start"),
+        shuffled_start_id=identity.get("shuffled_start_id"),
+    ) or resolve_doc_start({}, tokenizer)
+    start_id, start_kind = doc_start
+    if start_kind == "none":
         raise ValueError("tokenizer has no <bos> token")
-    scorer = Scorer(model, bos_id, bos_id if pad_id is None else pad_id, window, dev, batch_size, max_batch_tokens)
-    encode = encode if encode is not None else make_encoder(tokenizer)
-    out_tasks = {t: run_task(t, load_task_docs(t, paths[t], limit), encode, scorer) for t in tasks}
+    file_format = start_kind.startswith("file_sep")
+    if file_format and encode is not None:
+        raise ValueError("file-format scoring requires the tokenizer's joint encoding offsets")
+    pad_id = tokenizer.pad_token_id
+    if pad_id is None:
+        pad_id = start_id if start_id is not None else tokenizer.eos_token_id
+    scorer = Scorer(model, start_id, pad_id if pad_id is not None else 0, window, dev, batch_size, max_batch_tokens)
+    out_tasks = {
+        t: run_task(t, load_task_docs(t, paths[t], limit), encode or make_encoder(tokenizer, doc_start, f"{t}.txt"), scorer)
+        for t in tasks
+    }
     result = {
         "schema_version": SCHEMA_VERSION,
         "model": identity,
@@ -500,8 +577,11 @@ def evaluate(
             "dtype": dtype,
             "batch_size": batch_size,
             "max_batch_tokens": max_batch_tokens,
-            "bos_prepended": True,
-            "truncation_keeps_bos": True,
+            "bos_prepended": start_kind == "bos",
+            "truncation_keeps_bos": start_kind == "bos",
+            "truncation_keeps_file_header": file_format,
+            "doc_start_id": start_id,
+            "doc_start_kind": start_kind,
             "acc_norm_rule": "chars_no_delimiter (lm-eval)",
             "num_recursions": getattr(model.config, "num_recursions", None),
             "harness_git_revision": git_revision(),
@@ -519,6 +599,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     src.add_argument("--state", type=Path, help="training state .pt (restricted loader)")
     p.add_argument("--config-dir", type=Path, help="release directory whose config.json to use with --state")
     p.add_argument("--tokenizer-dir", type=Path, required=True)
+    p.add_argument("--data-manifest", type=Path, help="Training document format for downstream prompts")
     p.add_argument("--tasks", default=",".join(ALL_TASKS), help=f"comma list of {', '.join(ALL_TASKS)}")
     p.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR,
                    help=f"folder with MANIFEST.json and the datasets (default: $ORRERY_EVAL_DATA or {DEFAULT_DATA_DIR})")
@@ -547,10 +628,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     identity["tokenizer_dir"] = str(args.tokenizer_dir)
     tok_json = args.tokenizer_dir / "tokenizer.json"
     identity["tokenizer_json_sha256"] = sha256_file(tok_json) if tok_json.is_file() else None
+    manifest = json.loads(args.data_manifest.read_text(encoding="utf-8")) if args.data_manifest is not None else None
     result = evaluate(
         model, identity, tokenizer, tasks, args.data_dir,
         limit=args.limit, batch_size=batch_size, max_batch_tokens=args.max_batch_tokens,
         max_seq_len=args.max_seq_len, device=device, dtype=args.dtype,
+        manifest=manifest,
     )
     print(format_table(result))
     if args.out is not None:

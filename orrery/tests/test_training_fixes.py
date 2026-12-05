@@ -8,6 +8,8 @@ from __future__ import annotations
 import json
 import math
 import os
+import random
+import signal
 import sys
 import urllib.error
 import urllib.request
@@ -582,6 +584,48 @@ def test_keyboard_interrupt_saves_state_and_metrics_jsonl_is_live(run_env, monke
     records = _read_jsonl(run_env["out"] / "metrics.jsonl")
     train_steps = [r["step"] for r in records if r.get("event") == "train"]
     assert train_steps == [1, 2, 3, 4], "metrics must be appended while training, not only at the end"
+
+
+@pytest.mark.parametrize("graceful", [False, True], ids=["interrupt", "sigterm"])
+def test_emergency_checkpoint_restores_rng_at_completed_step(run_env, monkeypatch, graceful):
+    def draws():
+        return random.random(), np.random.random(), torch.rand(()).item()
+
+    expected = []
+
+    def hook(n, out):
+        if n == 5:  # First microbatch after step 2. These draws must be replayed on resume.
+            expected.extend(draws())
+        if n == 6:
+            if graceful:
+                raise train_lm._GracefulTermSignal(signal.SIGTERM)
+            raise KeyboardInterrupt
+        return out
+
+    _patch_training_forward(monkeypatch, hook)
+    args = run_env["argv"]("--steps", "5", "--grad-accum", "2", "--milestone-every", "10")
+    if graceful:
+        train_lm.main(args)
+    else:
+        with pytest.raises(KeyboardInterrupt):
+            train_lm.main(args)
+    state = checkpointing.load_state_file(run_env["out"] / "training_state.pt")
+    assert state["step"] == 2
+    assert state["tokens_seen"] == state["loader_state_dict"]["cursor"] == 128
+    checkpointing.restore_rng_state(state["rng_state"])
+    assert list(draws()) == expected
+
+
+@pytest.mark.parametrize(("env_size", "flags"), [
+    ("2", []), ("2", ["--ddp"]), ("1", ["--world-size", "2"]), ("1", ["--ddp", "--world-size", "2"]),
+])
+def test_multirank_resume_refused_before_distributed_setup(monkeypatch, env_size, flags):
+    monkeypatch.setenv("WORLD_SIZE", env_size)
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setattr(train_lm.dist, "init_process_group", lambda **_: pytest.fail("started distributed setup"))
+    monkeypatch.setattr(train_lm, "_main_body", lambda *a, **kw: pytest.fail("started training setup"))
+    with pytest.raises(ValueError, match="--resume-state.*per-rank"):
+        train_lm.main(["--device", "cpu", "--resume-state", "latest", *flags])
 
 
 def test_exception_saves_state_then_resume_validates_arguments(run_env, monkeypatch):

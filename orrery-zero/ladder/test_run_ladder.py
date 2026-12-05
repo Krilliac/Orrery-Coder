@@ -637,14 +637,16 @@ def _write_receipt(out: Path, rung: str, seed: int, val: float, held: float, tps
     spec = next(sp for sp, _m in L.expand_runs(doc or _doc(), [rung], [seed]) if sp["rung"] == rung)
     fp = {"manifest_sha256": manifest, "tokenizer_json_sha256": "tok-1"}
     dev_type = device.split(":")[0]
+    identity = L.evaluation_identity(spec)
     rec = {
         "schema": L.RECEIPT_SCHEMA, "status": "MEASURED", "rung": rung, "seed": seed, "spec": spec,
-        "spec_hash": L.spec_hash(spec, fp, dev_type),
+        "spec_hash": L.spec_hash(spec, fp, dev_type, identity),
+        "reuse_identity": identity,
         "data": {**fp, "val_sha256": val_sha, "val_shard": "val.bin", "train_sha256": ["tr-1"],
                  "heldout_sets": {name: {"path": "x", "sha256": held_sha}}},
         "env": {"device": device, "torch": "2.x", "triton": None, "fla": None, "device_name": "gpu" if dev_type == "cuda" else None,
                 "runner_sha256": "runner-1"},
-        "git": {"commit": "abc", "code_sha256": {rel: code for rel in L.CODE_FILES}},
+        "git": {"commit": "abc", "code_sha256": {rel: code for rel in identity["code_sha256"]}},
         "model": {"params_total": 62_000_000},
         "train": {"warm_tok_s": tps, "peak_vram_alloc_mb": 9000.0, "compile_seconds_est": 30.0,
                   "precision": precision or ("bf16-autocast" if dev_type == "cuda" else "fp32 (cpu)")},
@@ -963,6 +965,7 @@ def write_lang_dir(root: Path, langs: dict[str, list[dict]], *, combined: bool =
     d.mkdir(parents=True, exist_ok=True)
     for lang, rows in langs.items():
         (d / f"{lang}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    (d / "manifest.json").write_text(json.dumps({"languages": sorted(langs)}), encoding="utf-8")
     if combined:  # the interleaved combined set the shard builder writes next to the per-language files
         allrows = [r for rows in langs.values() for r in rows]
         (d / "heldout_clean.jsonl").write_text("".join(json.dumps(r) + "\n" for r in allrows), encoding="utf-8")
@@ -1005,7 +1008,7 @@ def test_discover_lang_heldout_skips_the_combined_sets(tmp_path):
         (d / name).write_text("{}\n", encoding="utf-8")
     assert list(L.discover_lang_heldout(d)) == ["go", "python"]
     (d / "heldout_rust.jsonl").write_text("{}\n", encoding="utf-8")  # the shard dir's own naming of a language file
-    assert list(L.discover_lang_heldout(d)) == ["go", "python", "rust"]
+    assert list(L.discover_lang_heldout(d)) == ["go", "python"]  # stale undeclared language is ignored
     with pytest.raises(FileNotFoundError):
         L.discover_lang_heldout(tmp_path / "missing")
     empty = tmp_path / "empty"

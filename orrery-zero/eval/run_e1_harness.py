@@ -29,6 +29,15 @@ WORK_ROOT = REPO_ROOT.parent.parent if REPO_ROOT.parent.name == "publish-orrery"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from orrery.document_prompts import (  # noqa: E402
+    document_prompt_body,
+    encode_document_prompt,
+    resolve_checkpoint_doc_start,
+    resolve_doc_start,
+    restore_release_document_start,
+    shuffled_document_id,
+)
+
 DEFAULT_WASI_RUNTIME = Path(r"D:\CodexScratch\orrery-coder-20261201\eval\wasm\runtime")
 DEFAULT_HUMANEVAL_PATH = Path(r"D:\CodexScratch\orrery-coder-20261201\data\raw\humaneval.jsonl")
 DEFAULT_MBPP_CACHE_PATH = WORK_ROOT / "orrery-zero" / "eval_cache" / "mbpp_sanitized_test.jsonl"
@@ -374,7 +383,7 @@ def load_eval_model_and_tokenizer(
     meta: dict[str, Any] = {"model_spec": model_spec, "source_kind": "hf_hub", "device": str(device), "dtype": str(dtype)}
 
     if p.is_file() and p.suffix == ".pt":
-        from orrery.checkpointing import load_state_file
+        from orrery.checkpointing import load_clean_model_state_dict, load_state_file
         from orrery.configuration_orrery import OrreryConfig
         from orrery.modeling_orrery import OrreryForCausalLM
 
@@ -382,16 +391,26 @@ def load_eval_model_and_tokenizer(
             raise ValueError(f"--tokenizer-dir is required when loading training state {p}")
         tok = PreTrainedTokenizerFast.from_pretrained(str(tokenizer_dir), local_files_only=True)
         state = load_state_file(p)
-        run_cfg = (state.get("extra") or {}).get("run_config") or {}
+        extra = state.get("extra") or {}
+        run_cfg = extra.get("run_config") or {}
         model_cfg_dict = run_cfg.get("model_config")
         if not isinstance(model_cfg_dict, dict):
             raise ValueError(f"State file {p} does not carry extra.run_config.model_config")
         cfg = OrreryConfig(**model_cfg_dict)
         model = OrreryForCausalLM(cfg)
-        model.load_state_dict(state["model"], strict=True)
+        weights = state.get("model_state_dict", state.get("model"))
+        if weights is None:
+            raise ValueError(f"State file {p} does not carry model weights")
+        load_clean_model_state_dict(model, weights, strict=True)
         model = model.to(device=device, dtype=dtype).eval()
         meta["source_kind"] = "orrery_state_pt"
         meta["param_count"] = sum(param.numel() for param in model.parameters())
+        if extra.get("document_start") is not None:
+            meta["document_start"] = extra["document_start"]
+        elif (shuffled_id := shuffled_document_id(state)) is not None:
+            start = resolve_checkpoint_doc_start(tok, cfg, shuffled_start_id=shuffled_id)
+            if start is not None:
+                meta["document_start"] = {"id": start[0], "kind": start[1]}
         return model, tok, meta
 
     is_orrery_dir = False
@@ -424,6 +443,7 @@ def load_eval_model_and_tokenizer(
         )
         meta["source_kind"] = "hf_local" if p.exists() else "hf_hub"
 
+    restore_release_document_start(model.config, model_spec, local_files_only=local_files_only)
     model = model.to(device=device).eval()
     if getattr(tok, "pad_token_id", None) is None:
         if getattr(tok, "eos_token_id", None) is not None:
@@ -433,6 +453,14 @@ def load_eval_model_and_tokenizer(
     meta["param_count"] = int(sum(param.numel() for param in model.parameters()))
     meta["vocab_size"] = int(len(tok))
     return model, tok, meta
+
+
+def find_heldout_manifest(path: Path) -> dict[str, Any] | None:
+    for directory in (path.parent, path.parent.parent):
+        manifest = directory / "manifest.json"
+        if manifest.is_file():
+            return json.loads(manifest.read_text(encoding="utf-8"))
+    return None
 
 
 def score_bpb(
@@ -445,6 +473,8 @@ def score_bpb(
     max_docs: int | None = None,
     exact_window: bool = False,
     strict_window: bool = False,
+    manifest: dict[str, Any] | None = None,
+    doc_start: tuple[int | None, str] | None = None,
 ) -> dict[str, Any]:
     """Score exact bits-per-byte (`total_nll_nats / (total_utf8_bytes * ln(2))`) across held-out docs.
 
@@ -454,6 +484,10 @@ def score_bpb(
     The window is clamped to the model's ``max_position_embeddings``; ``strict_window=True`` raises
     instead of clamping. The result reports ``requested_max_seq_len``, ``window_clamped`` and
     ``max_input_len_used`` (the longest input actually passed to the model).
+
+    ``doc_start`` or ``manifest`` selects the training document opener. By default, load ``manifest.json``
+    beside the held-out file or one directory above it. Pass ``{}`` for a control model's
+    legacy BOS convention. File-format path headers are scored and counted as UTF-8 bytes.
     """
     p = Path(docs_jsonl)
     if not p.is_file():
@@ -471,7 +505,11 @@ def score_bpb(
     chunk_len = win + 1 if exact_window else win
     max_input_len_used = 0
 
-    bos_id = getattr(tokenizer, "bos_token_id", None)
+    if doc_start is None:
+        doc_start = resolve_checkpoint_doc_start(tokenizer, getattr(model, "config", None), manifest=manifest)
+        if doc_start is None:
+            doc_start = resolve_doc_start(find_heldout_manifest(p) or {}, tokenizer)
+    start_id, start_kind = doc_start
     docs_scored = 0
     total_nll_nats = 0.0
     total_scored_tokens = 0
@@ -495,17 +533,17 @@ def score_bpb(
                     if not isinstance(text, str) or not text:
                         continue
 
-                    enc = tokenizer.encode(text, add_special_tokens=False)
-                    if not enc:
+                    path = row.get("path") or ""
+                    if not isinstance(path, str):
+                        raise ValueError(f"Held-out document path must be a string in {p}")
+                    seq = encode_document_prompt(tokenizer, text, doc_start, path=path)
+                    if len(seq) < 2:
                         continue
 
-                    if bos_id is not None:
-                        seq = [int(bos_id)] + [int(t) for t in enc]
-                        doc_bytes = len(text.encode("utf-8"))
+                    if start_id is not None:
+                        body = document_prompt_body(text, doc_start, path=path)
+                        doc_bytes = len(body.encode("utf-8"))
                     else:
-                        if len(enc) < 2:
-                            continue
-                        seq = [int(t) for t in enc]
                         scored_text = tokenizer.decode(seq[1:], skip_special_tokens=False)
                         doc_bytes = max(1, len(scored_text.encode("utf-8")))
 
@@ -570,7 +608,9 @@ def score_bpb(
         "window_clamped": win != requested_win,
         "exact_window": bool(exact_window),
         "max_input_len_used": max_input_len_used,
-        "bos_prepended": bos_id is not None,
+        "bos_prepended": start_kind == "bos" and start_id is not None,
+        "doc_start_id": start_id,
+        "doc_start_kind": start_kind,
     }
 
 
@@ -584,6 +624,8 @@ def score_bpb_subsets(
     max_docs: int | None = None,
     exact_window: bool = False,
     strict_window: bool = False,
+    manifest: dict[str, Any] | None = None,
+    doc_start: tuple[int | None, str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Run ``score_bpb`` per named held-out subset; returns ``{name: score_bpb result}``.
 
@@ -599,9 +641,24 @@ def score_bpb_subsets(
             max_docs=max_docs,
             exact_window=exact_window,
             strict_window=strict_window,
+            manifest=manifest,
+            doc_start=doc_start,
         )
         for name, path in jsonl_paths.items()
     }
+
+
+def generation_inputs(
+    tokenizer: Any, prompt: str, *, device: torch.device,
+    doc_start: tuple[int | None, str] | None, path: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if doc_start is not None:
+        ids = torch.tensor([encode_document_prompt(tokenizer, prompt, doc_start, path=path)], dtype=torch.long, device=device)
+        return ids, torch.ones_like(ids)
+    encoded = tokenizer(prompt, return_tensors="pt", add_special_tokens=True)
+    ids = encoded["input_ids"].to(device)
+    mask = encoded.get("attention_mask")
+    return ids, torch.ones_like(ids) if mask is None else mask.to(device)
 
 
 def _generate_completions(
@@ -618,14 +675,10 @@ def _generate_completions(
     gen_batch_size: int,
     seed: int,
     strip_prompt_tail: bool = False,
+    doc_start: tuple[int | None, str] | None = None,
+    path: str = "",
 ) -> list[str]:
-    encoded = tokenizer(prompt, return_tensors="pt", add_special_tokens=True)
-    input_ids = encoded["input_ids"].to(device)
-    attn_mask = encoded.get("attention_mask")
-    if attn_mask is None:
-        attn_mask = torch.ones_like(input_ids)
-    else:
-        attn_mask = attn_mask.to(device)
+    input_ids, attn_mask = generation_inputs(tokenizer, prompt, device=device, doc_start=doc_start, path=path)
 
     prompt_len = int(input_ids.shape[1])
     max_ctx = int(getattr(getattr(model, "config", None), "max_position_embeddings", 2048) or 2048)
@@ -695,6 +748,7 @@ def evaluate_code_benchmark(
     skip_sampling: bool = False,
     strip_prompt_tail: bool = False,
     sample_sink: list[dict[str, Any]] | None = None,
+    doc_start: tuple[int | None, str] | None = None,
 ) -> dict[str, Any]:
     """Run greedy pass@1 plus optional n=20 sampled pass@1/pass@10 through WasiJudgePool.
 
@@ -719,6 +773,8 @@ def evaluate_code_benchmark(
             gen_batch_size=1,
             seed=seed + t_idx,
             strip_prompt_tail=strip_prompt_tail,
+            doc_start=doc_start,
+            path=f"{task['id'].replace('/', '_')}.py",
         )
         greedy_raw.append(comps[0])
         greedy_candidates.append(assemble_candidate_source(task, comps[0], strip_prompt_tail=strip_prompt_tail))
@@ -751,6 +807,8 @@ def evaluate_code_benchmark(
         "strip_prompt_tail": bool(strip_prompt_tail),
         "prompt_template": PROMPT_TEMPLATES.get(tasks[0]["benchmark"]) if tasks else None,
         "first_generation_prompt_repr": repr(generation_prompt(tasks[0], strip_prompt_tail)) if tasks else None,
+        "doc_start_id": doc_start[0] if doc_start is not None else None,
+        "doc_start_kind": doc_start[1] if doc_start is not None else None,
     }
 
     if not skip_sampling and n_samples > 0:
@@ -772,6 +830,8 @@ def evaluate_code_benchmark(
                 gen_batch_size=gen_batch_size,
                 seed=seed + 10_000 + t_idx * 97,
                 strip_prompt_tail=strip_prompt_tail,
+                doc_start=doc_start,
+                path=f"{task['id'].replace('/', '_')}.py",
             )
             sources = [assemble_candidate_source(task, c, strip_prompt_tail=strip_prompt_tail) for c in raw_comps]
             raw_total += len(sources)
@@ -857,6 +917,7 @@ def evaluate_model(
     bpb_max_seq_len: int | None = None,
     bpb_exact_window: bool = False,
     bpb_subsets: dict[str, Path] | None = None,
+    data_manifest: Path | None = None,
 ) -> dict[str, Any]:
     from orrery.wasi_factory import WasiJudgePool
 
@@ -870,6 +931,18 @@ def evaluate_model(
         trust_remote_code=trust_remote_code,
         local_files_only=local_files_only,
     )
+    is_orrery = model_meta["source_kind"].startswith("orrery")
+    manifest = json.loads(Path(data_manifest).read_text(encoding="utf-8")) if data_manifest is not None else None
+    doc_start = resolve_checkpoint_doc_start(
+        tok, model.config, manifest=manifest, recorded=model_meta.get("document_start"),
+    )
+    if (doc_start is None and is_orrery and heldout_bpb_path is not None
+            and Path(heldout_bpb_path).is_file()):
+        inferred_manifest = find_heldout_manifest(Path(heldout_bpb_path))
+        if inferred_manifest is not None:
+            doc_start = resolve_doc_start(inferred_manifest, tok)
+    # Unmarked external controls keep automatic generation tokenization and legacy BPB.
+    scoring_manifest = manifest if is_orrery or manifest is not None else {}
 
     he_tasks = load_humaneval_tasks(humaneval_path)
     mb_tasks = load_mbpp_sanitized_tasks(mbpp_cache_path, allow_download=not local_files_only)
@@ -893,6 +966,8 @@ def evaluate_model(
             max_seq_len=bpb_max_seq_len,
             max_docs=max_bpb_docs,
             exact_window=bpb_exact_window,
+            manifest=scoring_manifest,
+            doc_start=doc_start,
         )
     else:
         entry["heldout_bpb"] = None
@@ -905,6 +980,8 @@ def evaluate_model(
             max_seq_len=bpb_max_seq_len,
             max_docs=max_bpb_docs,
             exact_window=bpb_exact_window,
+            manifest=scoring_manifest,
+            doc_start=doc_start,
         )
     sink: list[dict[str, Any]] | None = [] if dump_samples_path is not None else None
 
@@ -924,6 +1001,7 @@ def evaluate_model(
             skip_sampling=skip_sampling,
             strip_prompt_tail=strip_prompt_tail,
             sample_sink=sink,
+            doc_start=doc_start,
         )
         entry["mbpp_sanitized"] = evaluate_code_benchmark(
             model,
@@ -938,6 +1016,7 @@ def evaluate_model(
             skip_sampling=skip_sampling,
             strip_prompt_tail=strip_prompt_tail,
             sample_sink=sink,
+            doc_start=doc_start,
         )
         if dump_samples_path is not None and sink is not None:
             dump_path = Path(dump_samples_path)
@@ -962,6 +1041,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--humaneval-path", type=Path, default=DEFAULT_HUMANEVAL_PATH)
     parser.add_argument("--mbpp-cache-path", type=Path, default=DEFAULT_MBPP_CACHE_PATH)
     parser.add_argument("--heldout-bpb-path", type=Path, default=DEFAULT_HELDOUT_BPB_PATH)
+    parser.add_argument("--data-manifest", type=Path, default=None, help="Training document format for generation and BPB scoring")
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--dtype", type=str, default="auto")
     parser.add_argument("--trust-remote-code", action="store_true")
@@ -1044,6 +1124,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             bpb_max_seq_len=args.bpb_max_seq_len,
             bpb_exact_window=args.bpb_exact_window,
             bpb_subsets=bpb_subsets or None,
+            data_manifest=args.data_manifest,
         )
         results.append(entry)
 

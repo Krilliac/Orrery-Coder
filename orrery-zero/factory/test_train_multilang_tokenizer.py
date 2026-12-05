@@ -64,6 +64,23 @@ def split(tmp_path: Path) -> Path:
     return _write_split(tmp_path, {"python": 300, "powershell": 120, "batch": 60, "cmake": 25})
 
 
+def test_training_and_eval_read_published_split(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    rows = [{"text": _doc("python", i), "repo": f"repo{i}", "path": f"f{i}.py"} for i in range(12)]
+    (raw / "python.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    split = tmp_path / "split"
+    manifest = T._bms.run_split(raw_dir=raw, split_dir=split, workers=1,
+                                heldout_frac=0.25, heldout_min_bytes=0)
+    assert T.discover_languages(split) == ["python"]
+    _, report = T.build_training_sample(split, ["python"], sample_bytes=10000, alpha=1,
+                                        min_lang_bytes=0, seed=1, max_doc_bytes=10000)
+    heldout = T.load_eval_texts(split, ["python"], 10000, 1, 10000)
+    metadata = manifest["languages"]["python"]
+    assert report["per_language"]["python"]["sampled_docs"] == metadata["train_docs"] > 0
+    assert len(heldout["python"]["texts"]) == metadata["heldout_docs"] > 0
+
+
 @pytest.fixture(autouse=True)
 def no_reference(monkeypatch):
     monkeypatch.setattr(T, "load_reference_tokenizer", lambda model=T.REFERENCE_MODEL: None)
@@ -240,3 +257,19 @@ def test_reference_null_when_not_cached(monkeypatch):
 
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", boom)
     assert _REAL_LOAD_REFERENCE() is None
+
+
+def test_future_file_sep_tokenizer_has_no_bos_postprocessor(tmp_path, split):
+    from transformers import PreTrainedTokenizerFast
+    from orrery.train_lm import build_or_load_tokenizer
+
+    args = _args(tmp_path, split)
+    args.vocab_sizes = [1024]
+    args.round_trip_cases = 10
+    report = T.run(args)
+    out = Path(report["tokenizers"][report["chosen"]]["dir"])
+    tok = PreTrainedTokenizerFast.from_pretrained(out, local_files_only=True)
+    assert tok.encode("def f(): pass", add_special_tokens=True) == tok.encode("def f(): pass", add_special_tokens=False)
+    assert report["tokenizers"][report["chosen"]]["checks"]["bos_post_processor"] is False
+    loaded = build_or_load_tokenizer(out, "unused", "unused", allow_legacy=False)
+    assert loaded.encode("x", add_special_tokens=True) == loaded.encode("x", add_special_tokens=False)

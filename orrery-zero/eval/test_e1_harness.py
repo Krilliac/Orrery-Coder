@@ -4,8 +4,10 @@ from __future__ import annotations
 import ast
 import json
 import math
+import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -18,7 +20,8 @@ for p in (str(REPO_ROOT), str(HERE)):
 
 import run_e1_harness as H  # noqa: E402
 
-TOKENIZER_DIR = REPO_ROOT.parent.parent / "orrery-zero" / "tokenizer" / "tok32k_code_v2"
+WORK_ROOT = Path(os.environ.get("ORRERY_WORK_ROOT", REPO_ROOT.parent.parent))
+TOKENIZER_DIR = WORK_ROOT / "orrery-zero" / "tokenizer" / "tok32k_code_v2"
 needs_tok = pytest.mark.skipif(not (TOKENIZER_DIR / "tokenizer.json").is_file(), reason="tok32k_code_v2 not available")
 
 HE_PROMPTS = [
@@ -228,3 +231,102 @@ def test_score_bpb_subsets(tmp_path):
     whole = H.score_bpb(_TinyLM(len(tok), ctx=128), tok, a, device=torch.device("cpu"), max_seq_len=32)
     assert out["clean"]["bpb"] == whole["bpb"] and out["clean"]["total_scored_tokens"] == whole["total_scored_tokens"] > 0
     assert out["overlap"]["total_scored_tokens"] > out["clean"]["total_scored_tokens"]
+
+
+@pytest.mark.parametrize("path", ["", "src/main.py"])
+@pytest.mark.parametrize("sep_id", [15, None], ids=["special", "literal"])
+def test_score_bpb_uses_manifest_file_document_opener(tmp_path, path, sep_id):
+    from orrery import code_tokenizer, formats
+    from orrery.tests.tokenizer_fixture import shard_prompt_tokens
+
+    tok = code_tokenizer.train_code_tokenizer(tmp_path / "tok", ["x = 3\n"], vocab_size=400)
+    docs = tmp_path / "docs.jsonl"
+    text = "x = '日'\n<eos>"
+    docs.write_text(json.dumps({"text": text, "path": path}) + "\n", encoding="utf-8")
+    (tmp_path / "manifest.json").write_text(json.dumps({
+        "document_format": "<|file_sep|>{path}\n{code}<eos>", "file_sep_token_id": sep_id,
+    }), encoding="utf-8")
+    seen = []
+    model = _TinyLM(len(tok), ctx=128)
+    model.register_forward_pre_hook(lambda _m, _a, kw: seen.append(kw["input_ids"].tolist()[0]), with_kwargs=True)
+    result = H.score_bpb(model, tok, docs, device=torch.device("cpu"), max_seq_len=128)
+    expected = shard_prompt_tokens(tok, path, text, sep_id)
+    document = formats.build_file_document(path, text)
+    opener = formats.FILE_SEP if sep_id is not None else tok.decode(expected[:1], skip_special_tokens=False)
+    assert seen == [expected[:-1]]
+    assert result["total_utf8_bytes"] == len(document.encode("utf-8")) - len(opener.encode("utf-8"))
+    assert result["total_scored_tokens"] == len(expected) - 1
+    assert result["bos_prepended"] is False
+
+    # Explicit manifests work when the held-out file is copied away from its shards.
+    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    (tmp_path / "manifest.json").unlink()
+    explicit = H.score_bpb(model, tok, docs, device=torch.device("cpu"), manifest=manifest)
+    assert explicit["bpb"] == result["bpb"]
+    assert H.parse_args(["--data-manifest", "training.json"]).data_manifest == Path("training.json")
+
+
+@pytest.mark.parametrize("from_manifest", [False, True], ids=["checkpoint", "explicit-manifest"])
+def test_evaluate_model_encodes_greedy_and_sampled_code_prompts(tmp_path, monkeypatch, from_manifest):
+    from orrery import code_tokenizer, formats, wasi_factory
+    from orrery.tests.tokenizer_fixture import shard_prompt_tokens
+
+    tok = code_tokenizer.train_code_tokenizer(tmp_path / "tok", ["def f():\n    pass\n"], vocab_size=400)
+    sep = tok.get_vocab()[formats.FILE_SEP]
+    he = dict(_task("def f():\n    # <eos>\n", "f"), id="HumanEval/0", tests=[], imports=[])
+    mb = dict(he, id="mbpp-sanitized-7", benchmark="mbpp_sanitized")
+    seen = []
+
+    def generate(input_ids, num_return_sequences=1, **kwargs):
+        seen.append(input_ids[0].tolist())
+        return input_ids.repeat(num_return_sequences, 1)
+
+    model = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=128), generate=generate)
+    meta = {"source_kind": "orrery_state_pt"}
+    manifest = None
+    if from_manifest:
+        manifest = tmp_path / "training.json"
+        manifest.write_text(json.dumps({"document_format": formats.FILE_SEP, "file_sep_token_id": sep}), encoding="utf-8")
+    else:
+        meta["document_start"] = {"id": sep, "kind": "file_sep"}
+
+    class Pool:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def check_batch(self, candidates):
+            assert all(not src.startswith(formats.FILE_SEP) for src, *_ in candidates)
+            return [{"passed": False} for _ in candidates]
+
+        def provenance(self):
+            return {}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(wasi_factory, "WasiJudgePool", Pool)
+    monkeypatch.setattr(H, "load_eval_model_and_tokenizer", lambda *a, **kw: (model, tok, meta))
+    monkeypatch.setattr(H, "load_humaneval_tasks", lambda *a: [he])
+    monkeypatch.setattr(H, "load_mbpp_sanitized_tasks", lambda *a, **kw: [mb])
+    H.evaluate_model("stub", heldout_bpb_path=None, data_manifest=manifest, device_spec="cpu",
+                     skip_bpb=True, n_samples=2, gen_batch_size=2, strip_prompt_tail=True)
+    he_ids = shard_prompt_tokens(tok, "HumanEval_0.py", he["prompt"].rstrip(), sep)
+    mb_ids = shard_prompt_tokens(tok, "mbpp-sanitized-7.py", mb["prompt"].rstrip(), sep)
+    assert seen == [he_ids, he_ids, mb_ids, mb_ids]
+
+
+def test_score_bpb_legacy_bos_tokenizer_still_opens_with_bos(tmp_path):
+    from orrery import code_tokenizer
+
+    tok = code_tokenizer.train_code_tokenizer(tmp_path / "tok", ["x = 3\n"], vocab_size=400)
+    text = "x = 3\n"
+    docs = tmp_path / "docs.jsonl"
+    docs.write_text(json.dumps({"text": text, "path": "ignored-by-legacy.py"}) + "\n", encoding="utf-8")
+    seen = []
+    model = _TinyLM(len(tok), ctx=128)
+    model.register_forward_pre_hook(lambda _m, _a, kw: seen.append(kw["input_ids"].tolist()[0]), with_kwargs=True)
+    result = H.score_bpb(model, tok, docs, device=torch.device("cpu"))
+    expected = [tok.bos_token_id] + tok.encode(text, add_special_tokens=False)
+    assert seen == [expected[:-1]]
+    assert result["bos_prepended"] is True
+    assert result["total_utf8_bytes"] == len(text.encode("utf-8"))

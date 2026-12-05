@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -16,7 +17,7 @@ for p in (str(REPO_ROOT), str(HERE)):
 
 import build_multilang_shards as M  # noqa: E402
 from orrery import formats  # noqa: E402
-from orrery.data_pipeline import PinnedShardLoader, verify_manifest  # noqa: E402
+from orrery.data_pipeline import PinnedShardLoader, load_manifest, verify_manifest  # noqa: E402
 from orrery.tests.tokenizer_fixture import tiny_tokenizer_dir  # noqa: E402
 
 
@@ -66,6 +67,7 @@ def _read(path: Path) -> list[dict]:
 # ---------------------------------------------------------------------------------------------------------------
 def test_repo_disjoint_heldout(tmp_path):
     man, split = _split(tmp_path, {"python": _many_repos("p", 40, 5), "go": _many_repos("g", 30, 4)})
+    split = M.split_generation_dir(split, man)
     for lang in ("python", "go"):
         tr = {r["repo"] for r in _read(split / "train" / f"{lang}.jsonl")}
         ho = {r["repo"] for r in _read(split / "heldout" / f"{lang}.jsonl")}
@@ -76,6 +78,40 @@ def test_repo_disjoint_heldout(tmp_path):
     assert {r["lang"] for r in clean} == {"python", "go"}
     assert len(clean) == man["heldout_clean"]["docs"]
     assert {clean[0]["lang"], clean[1]["lang"]} == {"python", "go"}  # round-robin interleave
+
+
+def test_non_string_repository_stays_unknown_in_split(tmp_path):
+    man, split = _split(tmp_path, {"python": {42: 3, "owner/repo": 3}})
+    split = M.split_generation_dir(split, man)
+    rows = [row for side in ("train", "heldout") for row in _read(split / side / "python.jsonl")]
+    assert {row["repo"] for row in rows} == {"unknown", "owner/repo"}
+
+
+def test_split_rebuild_reduced_languages_removes_stale_files(tmp_path):
+    old, split = _split(tmp_path, {"python": _many_repos("p", 10, 3), "go": _many_repos("g", 10, 3)})
+    old_files = M.split_generation_dir(split, old)
+    new = M.run_split(raw_dir=tmp_path / "raw", split_dir=split, langs=["python"], workers=1)
+    assert not old_files.exists()
+    split = M.split_generation_dir(split, new)
+    assert (split / "train" / "python.jsonl").is_file()
+    assert not (split / "heldout" / "go.jsonl").exists()
+    assert not (split / "train" / "go.jsonl").exists()
+
+
+def test_split_rebuild_manifest_failure_preserves_generation(tmp_path, monkeypatch):
+    _, split = _split(tmp_path, {"python": _many_repos("p", 10, 3), "go": _many_repos("g", 10, 3)})
+    before = {str(p.relative_to(split)): p.read_bytes() for p in split.rglob("*") if p.is_file()}
+    original = M._write_json
+
+    def fail_manifest(path, obj):
+        if path.name == M.SPLIT_MANIFEST_NAME:
+            raise OSError("injected split manifest failure")
+        original(path, obj)
+
+    monkeypatch.setattr(M, "_write_json", fail_manifest)
+    with pytest.raises(OSError, match="injected split manifest failure"):
+        M.run_split(raw_dir=tmp_path / "raw", split_dir=split, langs=["python"], workers=1, seed=99)
+    assert {str(p.relative_to(split)): p.read_bytes() for p in split.rglob("*") if p.is_file()} == before
 
 
 def test_heldout_floor_and_cap(tmp_path):
@@ -106,7 +142,7 @@ def test_per_repo_cap(tmp_path):
     r = man["languages"]["python"]
     assert r["repo_cap_applied"] and r["repos_capped"] == 1 and r["repos_capped_list"] == ["p/giant"]
     assert r["repo_cap_truncated_docs"] > 0 and r["repo_cap_truncated_bytes"] > 0
-    rows = _read(split / "train" / "python.jsonl")
+    rows = _read(M.split_generation_dir(split, man) / "train" / "python.jsonl")
     per: dict[str, int] = {}
     for row in rows:
         per[row["repo"]] = per.get(row["repo"], 0) + len(row["text"].encode("utf-8"))
@@ -131,7 +167,7 @@ def test_near_dup_and_metadata_strip(tmp_path):
     man = M.run_split(raw_dir=raw, split_dir=tmp_path / "s", workers=1, heldout_frac=0.0, heldout_min_bytes=0, heldout_max_bytes=0)
     r = man["languages"]["py"]
     assert r["near_dup_removed_docs"] == 2 and r["docs_after_near_dup"] == 2 and r["metadata_lines_stripped"] == 3
-    out = _read(tmp_path / "s" / "train" / "py.jsonl")
+    out = _read(M.split_generation_dir(tmp_path / "s", man) / "train" / "py.jsonl")
     assert all(not row["text"].startswith("<filename>") for row in out)
 
 
@@ -147,7 +183,7 @@ def test_split_drops_malware_signatures(tmp_path):
     (raw / "php.jsonl").write_bytes(b"".join((json.dumps(r) + "\n").encode() for r in rows))
     man = M.run_split(raw_dir=raw, split_dir=tmp_path / "s", workers=1, heldout_frac=0.0, heldout_min_bytes=0, heldout_max_bytes=0)
     assert man["languages"]["php"]["dropped_malware_signature"] == 1
-    assert [row["repo"] for row in _read(tmp_path / "s" / "train" / "php.jsonl")] == ["ok"]
+    assert [row["repo"] for row in _read(M.split_generation_dir(tmp_path / "s", man) / "train" / "php.jsonl")] == ["ok"]
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -245,11 +281,11 @@ def test_shards_load_with_pinned_loader_and_count(split_dir, tmp_path):
         assert loader.total_tokens == man["token_counts"]["train"] == sum(r["num_tokens"] for r in man["shards"]["train_shards"])
         x, y = loader.next_batch("cpu")
         assert tuple(x.shape) == (2, 16)
-    assert (out / "val.bin").stat().st_size == man["token_counts"]["val"] * 2
+    assert (out / man["shards"]["val"]["filename"]).stat().st_size == man["token_counts"]["val"] * 2
     assert man["token_counts"]["val"] >= 600
     toks = _all_train_tokens(out, man)
     assert len(toks) == man["token_counts"]["train"] and int(toks.max()) < man["vocab_size"]
-    assert formats.BOS_ID not in set(np.fromfile(out / "val.bin", dtype="<u2").tolist())  # no BOS anywhere
+    assert formats.BOS_ID not in set(np.fromfile(out / man["shards"]["val"]["filename"], dtype="<u2").tolist())  # no BOS anywhere
 
 
 def test_document_format_literal_file_sep(split_dir, tmp_path):
@@ -309,10 +345,9 @@ def test_manifest_fields_and_mix_accounting(split_dir, tmp_path):
     assert sum(r["val_tokens"] for r in per.values()) == on_disk["token_counts"]["val"]
     assert sum(r["weight"] for r in per.values()) == pytest.approx(1.0)
     # heldout copied in the ladder layout
-    assert (out / "heldout_clean.jsonl").is_file() and (out / "heldout_python.jsonl").is_file()
-    assert on_disk["heldout_files_sha256"]["heldout_clean.jsonl"]
-    from orrery.data_pipeline import compute_file_sha256
-    assert compute_file_sha256(out / "heldout_clean.jsonl") == on_disk["heldout_files_sha256"]["heldout_clean.jsonl"]
+    for key in ("heldout_clean.jsonl", "heldout_python.jsonl"):
+        name = on_disk["heldout_files"][key]
+        assert M.compute_file_sha256(out / name) == on_disk["heldout_files_sha256"][name]
     assert not (out / ".tok_cache").exists()
     assert man["mix"]["per_language"] == per
 
@@ -342,8 +377,348 @@ def test_val_docs_disjoint_from_train(split_dir, tmp_path):
     toks = _all_train_tokens(out, man)
     ends = np.where(toks == formats.EOS_ID)[0]
     train_docs = {toks[(0 if i == 0 else ends[i - 1] + 1): e + 1].tobytes() for i, e in enumerate(ends)}
-    val = np.fromfile(out / "val.bin", dtype="<u2")
+    val = np.fromfile(out / man["shards"]["val"]["filename"], dtype="<u2")
     vends = np.where(val == formats.EOS_ID)[0]
     val_docs = {val[(0 if i == 0 else vends[i - 1] + 1): e + 1].tobytes() for i, e in enumerate(vends)}
     assert val_docs and not (val_docs & train_docs)
     assert len(vends) == man["doc_counts"]["val_raw_docs"]
+
+
+def test_rebuild_migrates_legacy_fixed_split_and_shard_files(tmp_path):
+    raw, split, out = (tmp_path / name for name in ("raw", "split", "shards"))
+    tok = tiny_tokenizer_dir()
+    _write_raw(raw, {"go": _many_repos("g", 20, 4)})
+    # These build the original flat layouts, without the publication wrapper.
+    old_split = M._build_split(raw_dir=raw, split_dir=split, workers=1)
+    old_shards = M._build_shards(split_dir=split, tokenizer_dir=tok, out_dir=out, workers=1,
+                                 val_tokens=200, shard_tokens=400, verify_seq_len=16, keep_cache=True)
+    del old_shards["languages"]
+    # Legacy builders could emit held-out files for languages without training documents.
+    extra = out / "heldout_emptytrain.jsonl"
+    extra.write_bytes(b"")
+    np.save(out / ".tok_cache" / "emptytrain.tok.npy", np.array([], dtype=np.uint16))
+    old_shards["heldout_files_sha256"][extra.name] = M.compute_file_sha256(extra)
+    M._write_json(out / "manifest.json", old_shards)
+    assert (split / "train" / "go.jsonl").is_file() and "generation_dir" not in old_split
+    assert (out / "train_000.bin").is_file() and (out / ".tok_cache").is_dir()
+    verify_manifest(out, tokenizer_dir=tok)
+
+    manifest = M.run_split(raw_dir=raw, split_dir=split, workers=1, seed=99)
+    physical = M.split_generation_dir(split, manifest)
+    assert M.compute_file_sha256(physical / "train" / "go.jsonl") == manifest["languages"]["go"]["train_sha256"]
+    assert not (split / "train").exists() and not (split / "heldout").exists()
+
+    notes = out / "heldout_notes.jsonl"
+    notes.mkdir()
+    (notes / "keep").write_bytes(b"private")
+    with pytest.raises(ValueError, match="unrelated"):
+        _shards(split, tok, out)
+    assert (notes / "keep").read_bytes() == b"private" and extra.is_file()
+    (notes / "keep").unlink()
+    notes.rmdir()
+
+    # The oldest fixed-name builder did not create per-language repository caches.
+    historical = dict(old_shards)
+    del historical["training_repositories"]
+    M._write_json(out / "manifest.json", historical)
+    repo_cache = out / ".tok_cache" / "go.repos.json"
+    original_cache = repo_cache.read_bytes()
+    repo_cache.write_bytes(b"private notes")
+    with pytest.raises(ValueError, match=r"unrelated.*go\.repos\.json"):
+        _shards(split, tok, out)
+    assert repo_cache.read_bytes() == b"private notes"
+    assert load_manifest(out / "manifest.json") == historical
+
+    # The subsequent fixed-name builder recorded repository provenance and wrote this file.
+    repo_cache.write_bytes(original_cache)
+    M._write_json(out / "manifest.json", old_shards)
+    current = _shards(split, tok, out, seed=99)
+    verify_manifest(out, tokenizer_dir=tok)
+    assert current["split_manifest_sha256"] == M.compute_file_sha256(split / M.SPLIT_MANIFEST_NAME)
+    assert not any((out / filename).exists() for filename in old_shards["heldout_files_sha256"])
+    assert not any((out / row["filename"]).exists() for row in old_shards["shards"]["train_shards"])
+    assert not (out / "val.bin").exists() and not (out / ".tok_cache").exists()
+
+
+def test_rebuild_failure_preserves_published_dataset(split_dir, tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    tok_dir = tiny_tokenizer_dir()
+    _shards(split_dir, tok_dir, out)
+    before = {p.name: p.read_bytes() for p in out.iterdir() if p.is_file()}
+    original = M._write_json
+
+    def fail_manifest(path, obj):
+        if path.name == "manifest.json":
+            raise OSError("injected manifest failure")
+        original(path, obj)
+
+    monkeypatch.setattr(M, "_write_json", fail_manifest)
+    with pytest.raises(OSError, match="injected manifest failure"):
+        _shards(split_dir, tok_dir, out, seed=99)
+    assert {p.name: p.read_bytes() for p in out.iterdir() if p.is_file()} == before
+    verify_manifest(out, tokenizer_dir=tok_dir)
+
+
+def test_rebuild_rejects_corrupted_staged_manifest(split_dir, tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    tok_dir = tiny_tokenizer_dir()
+    _shards(split_dir, tok_dir, out)
+    before = (out / "manifest.json").read_bytes()
+    write_bytes = Path.write_bytes
+
+    def corrupt(path, data):
+        if path.name == "manifest.json":
+            # Still parses and its shard hashes still verify.
+            data = data.replace(b'"dataset": "orrery-multilang-code-v1"', b'"dataset": "changed"')
+        return write_bytes(path, data)
+
+    monkeypatch.setattr(Path, "write_bytes", corrupt)
+    with pytest.raises(OSError, match="manifest.*SHA-256"):
+        _shards(split_dir, tok_dir, out, seed=99)
+    assert (out / "manifest.json").read_bytes() == before
+    verify_manifest(out, tokenizer_dir=tok_dir)
+
+
+def test_rebuild_removes_languages_absent_from_manifest(split_dir, tmp_path):
+    out = tmp_path / "out"
+    tok_dir = tiny_tokenizer_dir()
+    old = _shards(split_dir, tok_dir, out)
+    reduced = tmp_path / "reduced"
+    import shutil
+
+    shutil.copytree(split_dir, reduced)
+    manifest_path = reduced / M.SPLIT_MANIFEST_NAME
+    split_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    del split_manifest["languages"]["lua"]
+    M._write_json(manifest_path, split_manifest)
+    man = _shards(reduced, tok_dir, out)
+    assert "heldout_lua.jsonl" not in man["heldout_files"]
+    assert not (out / old["heldout_files"]["heldout_lua.jsonl"]).exists()
+    assert man["languages"] == ["go", "python"]
+
+
+def test_manifest_training_repositories_cover_only_emitted_documents(split_dir, specials_tokenizer_dir, tmp_path):
+    out = tmp_path / "out"
+    man = _shards(split_dir, specials_tokenizer_dir, out, total_tokens=10_000, val_tokens=100)
+    tok = M.load_tokenizer(specials_tokenizer_dir)
+    tokens = _all_train_tokens(out, man)
+    ends = np.where(tokens == formats.EOS_ID)[0]
+    split = M.split_generation_dir(split_dir, load_manifest(split_dir / M.SPLIT_MANIFEST_NAME))
+    by_path = {
+        row["path"]: row["repo"]
+        for lang in ("go", "lua", "python")
+        for row in _read(split / "train" / f"{lang}.jsonl")
+    }
+    expected = set()
+    for i, end in enumerate(ends):
+        start = 0 if i == 0 else int(ends[i - 1]) + 1
+        text = tok.decode(tokens[start:int(end)].tolist(), skip_special_tokens=False)
+        path = text[len(formats.FILE_SEP):].split("\n", 1)[0]
+        expected.add(by_path[path])
+    assert man["training_repositories"] == sorted(expected)
+    assert expected < set(by_path.values())
+
+
+def test_manifest_counts_unknown_provenance_for_each_emitted_training_copy(specials_tokenizer_dir, tmp_path, monkeypatch):
+    from derive_training_repositories import derive_training_repositories
+
+    split = tmp_path / "split"
+    (split / "train").mkdir(parents=True)
+    (split / "heldout").mkdir()
+    (split / "heldout" / "heldout_clean.jsonl").write_bytes(b"")
+    python_rows = [
+        {"path": f"src/python_{i}.py", "text": f"# caf\u00e9 {i}\n", "repo": repo}
+        for i, repo in enumerate([None, None, "", " \t ", "  UnKnOwN ", 42, "UNKNOWN", "unknown"])
+    ]
+    del python_rows[0]["repo"]
+    by_language = {
+        "go": [{"path": "src/main.go", "text": "package main\n", "repo": "owner/go"}],
+        "python": python_rows,
+    }
+    split_languages = {}
+    for lang, rows in by_language.items():
+        train = split / "train" / f"{lang}.jsonl"
+        train.write_text(
+            "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8",
+        )
+        split_languages[lang] = {"train_bytes": sum(len(row["text"].encode("utf-8")) for row in rows),
+                                 "train_sha256": M.compute_file_sha256(train)}
+    M._write_json(split / M.SPLIT_MANIFEST_NAME, {"languages": split_languages})
+
+    # Seed 1 puts Python row 6 in validation. It has two copies, while row 7 is unselected.
+    copies = {1: [1], len(python_rows): [2, 2, 2, 2, 2, 1, 2, 0]}
+    monkeypatch.setattr(M, "select_multiplicity", lambda lens, budget, rng: np.asarray(copies[len(lens)]))
+    out = tmp_path / "out"
+    man = _shards(split, specials_tokenizer_dir, out, seed=1, val_tokens=1)
+    tok = M.load_tokenizer(specials_tokenizer_dir)
+    val = np.fromfile(out / man["shards"]["val"]["filename"], dtype="<u2")
+    assert "src/python_6.py\n" in tok.decode(val.tolist())
+    assert man["doc_counts"]["train_raw_docs"] == 12
+
+    python_counts = {"docs": 11, "utf8_bytes": sum(
+        copies[len(python_rows)][i] * len(row["text"].encode("utf-8")) for i, row in enumerate(python_rows[:6])
+    )}
+    expected = {**python_counts, "per_language": {"go": {"docs": 0, "utf8_bytes": 0}, "python": python_counts}}
+    assert load_manifest(out / "manifest.json")["unknown_training_provenance"] == expected
+    del man["unknown_training_provenance"]
+    M._write_json(out / "manifest.json", man)
+    derive_training_repositories(out, split_dir=split, tokenizer_dir=specials_tokenizer_dir)
+    assert load_manifest(out / "training_repositories.json")["unknown_training_provenance"] == expected
+
+
+def test_rebuild_refuses_unrelated_destination_files(split_dir, tmp_path):
+    out = tmp_path / "out"
+    tok_dir = tiny_tokenizer_dir()
+    _shards(split_dir, tok_dir, out)
+    (out / "user-notes.txt").write_text("keep me", encoding="utf-8")
+    before = (out / "manifest.json").read_bytes()
+    with pytest.raises(ValueError, match="unrelated"):
+        _shards(split_dir, tok_dir, out, seed=99)
+    assert (out / "user-notes.txt").read_text(encoding="utf-8") == "keep me"
+    assert (out / "manifest.json").read_bytes() == before
+
+
+def test_rebuild_discards_old_verification_cache_after_publication(split_dir, tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    tok_dir = tiny_tokenizer_dir()
+    _shards(split_dir, tok_dir, out)
+    # At a kill before replace, an unfinished sidecar must be outside the managed tree.
+    import orrery.data_pipeline as pipeline
+    replace = pipeline.os.replace
+    staged = []
+    def capture_replace(source, target):
+        if Path(target).name == ".verified_sha256.json":
+            staged.append(Path(source).parent)
+        return replace(source, target)
+    monkeypatch.setattr(pipeline.os, "replace", capture_replace)
+    verify_manifest(out, tokenizer_dir=tok_dir, use_cache=True)
+    assert staged == [out.parent]
+    cache = out / ".verified_sha256.json"
+    assert cache.is_file()
+    before = (out / "manifest.json").read_bytes()
+
+    _shards(split_dir, tok_dir, out, seed=99)
+
+    assert (out / "manifest.json").read_bytes() != before
+    assert not cache.exists()
+    stats = {}
+    verify_manifest(out, tokenizer_dir=tok_dir, use_cache=True, cache_stats=stats)
+    assert stats["hashed"] > 0 and stats["trusted"] == 0
+
+
+@pytest.mark.parametrize("kind", ["shards", "split"])
+def test_every_publication_crash_point_has_one_complete_recoverable_manifest(kind, split_dir, tmp_path, monkeypatch):
+    """Freeze the canonical tree after every durable install, commit and cleanup mutation.
+
+    Hash the frozen state as a reader would, then exercise restart recovery on that copy.
+    No exception unwinding or in-process rollback can repair the observed tree.
+    """
+    root = tmp_path / "active"
+    name = "manifest.json" if kind == "shards" else M.SPLIT_MANIFEST_NAME
+    tok = tiny_tokenizer_dir() if kind == "shards" else None
+    if kind == "shards":
+        def build(seed):
+            return _shards(split_dir, tok, root, seed=seed, shard_tokens=1_000_000)
+    else:
+        raw = tmp_path / "raw"
+        _write_raw(raw, {"go": _many_repos("g", 8, 3)})
+        def build(seed):
+            return M.run_split(raw_dir=raw, split_dir=root, workers=1, seed=seed)
+
+    old = build(13)
+    if kind == "shards":
+        verify_manifest(root, tokenizer_dir=tok, use_cache=True)
+    states = []
+    def verify_snapshot(snapshot):
+        manifest = load_manifest(snapshot / name)
+        if kind == "shards":
+            verify_manifest(snapshot, tokenizer_dir=tok)
+            for fname, digest in manifest["heldout_files_sha256"].items():
+                assert M.compute_file_sha256(snapshot / fname) == digest
+        else:
+            physical = M.split_generation_dir(snapshot, manifest)
+            assert (physical / name).read_bytes() == (snapshot / name).read_bytes()
+            assert M.compute_file_sha256(physical / "heldout" / "heldout_clean.jsonl") == manifest["heldout_clean"]["sha256"]
+            for lang, meta in manifest["languages"].items():
+                for side in ("train", "heldout"):
+                    assert M.compute_file_sha256(physical / side / f"{lang}.jsonl") == meta[side + "_sha256"]
+        return manifest
+
+    def observe(path):
+        if path != root and root not in path.parents:
+            return
+        copy = tmp_path / f"crash-{len(states)}"
+        shutil.copytree(root, copy)
+        observed = verify_snapshot(copy)
+        M._recover_publication(copy, name)
+        assert verify_snapshot(copy) == observed
+        assert not (copy / M._JOURNAL).exists()
+        states.append(observed)
+
+    move, unlink, rmdir = M._move_published, Path.unlink, Path.rmdir
+    def observed_move(source, dest):
+        move(source, dest)
+        observe(dest)
+    def observed_unlink(path, *args, **kwargs):
+        unlink(path, *args, **kwargs)
+        observe(path)
+    def observed_rmdir(path):
+        rmdir(path)
+        observe(path)
+    monkeypatch.setattr(M, "_move_published", observed_move)
+    monkeypatch.setattr(Path, "unlink", observed_unlink)
+    monkeypatch.setattr(Path, "rmdir", observed_rmdir)
+    new = build(37)
+    assert len(states) >= 5
+    first_new = states.index(new)
+    assert first_new >= 2
+    assert all(m == old for m in states[:first_new])
+    assert all(m == new for m in states[first_new:])
+
+
+@pytest.mark.parametrize("entry", ["heldout_notes.jsonl", "manifest.json", "training_repositories.json"])
+def test_rebuild_refuses_directory_with_owned_looking_name(split_dir, tmp_path, entry):
+    out = tmp_path / "out"
+    tok = tiny_tokenizer_dir()
+    _shards(split_dir, tok, out)
+    path = out / entry
+    path.unlink(missing_ok=True)
+    path.mkdir()
+    notes = path / "private.txt"
+    notes.write_bytes(b"keep me")
+    with pytest.raises(ValueError, match="unrelated"):
+        _shards(split_dir, tok, out, seed=99)
+    assert notes.read_bytes() == b"keep me"
+
+
+def test_legacy_training_repository_sidecar_replays_verified_shards(split_dir, specials_tokenizer_dir, tmp_path):
+    import derive_training_repositories as D
+
+    out = tmp_path / "out"
+    man = _shards(split_dir, specials_tokenizer_dir, out, total_tokens=10_000, val_tokens=100)
+    expected = man.pop("training_repositories")
+    man.pop("unknown_training_provenance", None)
+    man.pop("languages")
+    M._write_json(out / "manifest.json", man)
+    before = {p.name: p.read_bytes() for p in out.iterdir() if p.is_file()}
+    result = D.derive_training_repositories(out, split_dir=split_dir, tokenizer_dir=specials_tokenizer_dir)
+    assert result["training_repositories"] == expected
+    assert result["unknown_training_provenance"] == {
+        "docs": 0,
+        "utf8_bytes": 0,
+        "per_language": {lang: {"docs": 0, "utf8_bytes": 0} for lang in ("go", "lua", "python")},
+    }
+    assert result["manifest_sha256"] == M.compute_file_sha256(out / "manifest.json")
+    assert {name: (out / name).read_bytes() for name in before} == before
+    assert json.loads((out / "training_repositories.json").read_text(encoding="utf-8")) == result
+
+    # The same split with changed content must never certify a repository set.
+    snapshot = M.split_generation_dir(split_dir, load_manifest(split_dir / M.SPLIT_MANIFEST_NAME))
+    first_train = snapshot / "train" / "go.jsonl"
+    original = first_train.read_bytes()
+    try:
+        first_train.write_bytes(original.replace(b"value_", b"other_"))
+        with pytest.raises(ValueError, match="split train hash"):
+            D.derive_training_repositories(out, split_dir=split_dir, tokenizer_dir=specials_tokenizer_dir)
+    finally:
+        first_train.write_bytes(original)

@@ -7,6 +7,7 @@ needs no network, no dataset and no untracked files. One directory per process, 
 from __future__ import annotations
 
 import atexit
+from importlib import import_module
 import shutil
 import tempfile
 from pathlib import Path
@@ -66,3 +67,9 @@ def tiny_tokenizer_dir(pretokenizer: str = "gpt2") -> Path:
         _build(root / "tok", pretokenizer)
         _dirs[pretokenizer] = root / "tok"
     return _dirs[pretokenizer]
+
+
+def shard_prompt_tokens(tokenizer, path: str, text: str, separator: int | None) -> list[int]:
+    """Use the factory as the independent reference, dropping only its final EOS."""
+    factory = import_module("orrery-zero.factory.build_multilang_shards")
+    return factory.encode_documents(tokenizer, [(path, text)], separator)[0][:-1].tolist()
