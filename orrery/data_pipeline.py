@@ -122,6 +122,40 @@ def manifest_train_shards(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     return []
 
 
+def resolve_doc_start(manifest: dict[str, Any], tokenizer: Any) -> tuple[int | None, str]:
+    """``(token id, kind)`` of the token that opens a document in these shards.
+
+    Code shards open documents with ``<bos>``. The multi-language shards (``document_format`` starting with
+    ``<|file_sep|>``) have no BOS: a document opens with the ``<|file_sep|>`` id, or, when the tokenizer has no such
+    token (header encoded as literal bytes), with nothing a loader could split on (id ``None``).
+    """
+    fmt = manifest.get("document_format")
+    if isinstance(fmt, str) and fmt.startswith("<|file_sep|>"):
+        sep = manifest.get("file_sep_token_id")
+        return (int(sep), "file_sep") if sep is not None else (None, "file_sep-literal")
+    bos = getattr(tokenizer, "bos_token_id", None)
+    return (int(bos), "bos") if bos is not None else (None, "none")
+
+
+def check_doc_start_present(shard: Path, doc_start_id: int, kind: str, scan_tokens: int = 4_000_000) -> None:
+    """Raise ``ValueError`` if ``doc_start_id`` never occurs in the first ``scan_tokens`` tokens of ``shard``.
+
+    Document-boundary features (--intra-doc-mask, --doc-shuffle, --fim-rate) split on this id; if the shards never
+    contain it they silently do nothing.
+    """
+    mm = np.memmap(shard, dtype=np.dtype("<u2"), mode="r")
+    try:
+        # no named view of the map: on Windows a live view keeps the file handle open past this function
+        found = bool((mm[: int(scan_tokens)] == doc_start_id).any())
+    finally:
+        del mm
+    if not found:
+        raise ValueError(
+            f"document-start id {doc_start_id} ({kind}) does not occur in the first {scan_tokens:,} tokens of {shard}: "
+            "--intra-doc-mask and --doc-shuffle would silently do nothing, and --fim-rate would cut across documents"
+        )
+
+
 VERIFIED_CACHE_NAME = ".verified_sha256.json"
 _VERIFIED_CACHE_VERSION = 1
 

@@ -86,6 +86,7 @@ from orrery.data_pipeline import (  # noqa: E402
     DEFAULT_VAL_TOKENS,
     PinnedShardLoader,
     _resolve_dataset_revision,
+    check_doc_start_present,
     compute_file_sha256,
     compute_tokenizer_sidecars_sha256,
     describe_data_files,
@@ -99,6 +100,7 @@ from orrery.data_pipeline import (  # noqa: E402
     load_val_tokens,
     manifest_train_shards,
     resolve_data_files,
+    resolve_doc_start,
     row_group_stride_order,
     verify_manifest,
 )
@@ -1824,7 +1826,9 @@ def _build_config_from_args(
     args: argparse.Namespace,
     tokenizer: PreTrainedTokenizerFast,
     engram_mode: str,
+    doc_start: tuple[int | None, str] | None = None,
 ) -> OrreryConfig:
+    """``doc_start`` is ``resolve_doc_start``'s ``(id, kind)``; ``None`` means the tokenizer's ``<bos>`` (no shard manifest)."""
     preset_cfg = dict(PRESETS[args.preset])
     preset_cfg["vocab_size"] = len(tokenizer)
     preset_cfg["mtp_steps"] = args.mtp_steps
@@ -1901,6 +1905,11 @@ def _build_config_from_args(
     # Core-v2 model flags: set only when asked for, so a run without them builds the exact same config as before.
     if getattr(args, "intra_doc_mask", False):
         preset_cfg["intra_doc_mask"] = True
+        # the mask opens a document at every config.bos_token_id: for file_sep shards that is the <|file_sep|> id
+        start_id, start_kind = doc_start if doc_start is not None else (tokenizer.bos_token_id, "bos")
+        if start_id is None:
+            raise ValueError(f"--intra-doc-mask needs a document-start token, but there is none ({start_kind})")
+        preset_cfg["bos_token_id"] = int(start_id)
     if getattr(args, "attn_value_residual", False):
         preset_cfg["attn_value_residual"] = True
     if getattr(args, "resid_dropout", None) is not None:
@@ -2475,12 +2484,38 @@ def _compile_blocks(model: OrreryForCausalLM) -> int:
 _FIM_DEFAULT_IDS = (10, 11, 12)  # PinnedShardLoader's default (prefix, suffix, middle) sentinels
 
 
-def _loader_data_kwargs(args: argparse.Namespace, tokenizer: Any) -> dict[str, Any]:
-    """The data-order / FIM keyword arguments for ``PinnedShardLoader``; empty with every flag off (loader defaults)."""
+def _refuse_intra_doc_start_mismatch(cfg: Any, doc_start: tuple[int | None, str] | None) -> None:
+    """A ``--resume`` checkpoint keeps its own config: if it masks at a different id than the shards open documents
+    with (e.g. ``bos_token_id`` 1 on ``<|file_sep|>`` shards), the intra-document mask would silently never open."""
+    if not getattr(cfg, "intra_doc_mask", False) or doc_start is None:
+        return
+    if doc_start[0] is None:
+        raise ValueError(
+            f"the --resume checkpoint has intra_doc_mask=True, but these shards have no document-start token "
+            f"({doc_start[1]}): the mask would never open a new document"
+        )
+    if cfg.bos_token_id is None or int(cfg.bos_token_id) != int(doc_start[0]):
+        raise ValueError(
+            f"the --resume checkpoint has intra_doc_mask=True with bos_token_id={cfg.bos_token_id}, but these shards "
+            f"open documents with id {doc_start[0]} ({doc_start[1]}): the mask would never open a new document"
+        )
+
+
+def _loader_data_kwargs(
+    args: argparse.Namespace, tokenizer: Any, doc_start: tuple[int | None, str] | None = None
+) -> dict[str, Any]:
+    """The data-order / FIM keyword arguments for ``PinnedShardLoader``; empty with every flag off (loader defaults).
+
+    ``doc_start`` is ``resolve_doc_start``'s ``(id, kind)``; ``None`` means the tokenizer's ``<bos>``.
+    """
     kwargs: dict[str, Any] = {}
+    start_id, start_kind = doc_start if doc_start is not None else (tokenizer.bos_token_id, "bos")
     needs_boundaries = bool(getattr(args, "doc_shuffle", False)) or getattr(args, "fim_rate", 0.0) > 0.0
-    if needs_boundaries and tokenizer.bos_token_id is None:
-        raise ValueError("--doc-shuffle and --fim-rate split documents at <bos>, but the tokenizer defines no bos_token_id")
+    if needs_boundaries and start_id is None:
+        raise ValueError(
+            f"--doc-shuffle and --fim-rate split documents at the document-start token, but there is none ({start_kind})"
+            + (": the tokenizer defines no bos_token_id" if start_kind in ("bos", "none") else "")
+        )
     if getattr(args, "fim_rate", 0.0) > 0.0:
         fim_tokens = tokenizer.convert_ids_to_tokens(list(_FIM_DEFAULT_IDS))
         runtime_fim = ["<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>"]  # orrery.formats FIM_IDS names
@@ -2497,8 +2532,8 @@ def _loader_data_kwargs(args: argparse.Namespace, tokenizer: Any) -> dict[str, A
     if getattr(args, "fim_rate", 0.0) > 0.0:
         kwargs["fim_rate"] = float(args.fim_rate)
         kwargs["fim_spm_rate"] = float(args.fim_spm_rate)
-    if kwargs and tokenizer.bos_token_id is not None:
-        kwargs["bos_id"] = int(tokenizer.bos_token_id)
+    if kwargs and start_id is not None:
+        kwargs["bos_id"] = int(start_id)
     return kwargs
 
 
@@ -2667,10 +2702,32 @@ def _main_body(
         manifest_path = args.data_dir / "manifest.json"
         manifest_info = verify_data_manifest(args.data_dir, tok_dir, args)
 
+    # The token that opens a document in the shards: <bos> for code shards, <|file_sep|> for multi-language shards.
+    # Without a shard manifest it stays the tokenizer's <bos> (streaming path).
+    doc_start: tuple[int | None, str] | None = None
+    if manifest_info is not None:
+        doc_start = resolve_doc_start(manifest_info, tokenizer)
+        if (
+            getattr(args, "intra_doc_mask", False)
+            or getattr(args, "doc_shuffle", False)
+            or getattr(args, "fim_rate", 0.0) > 0.0
+        ):
+            if doc_start[0] is None:
+                raise ValueError(
+                    f"--intra-doc-mask/--doc-shuffle/--fim-rate need a document-start token, but these shards have none ({doc_start[1]})"
+                )
+            first_train = manifest_train_shards(manifest_info)[0]
+            check_doc_start_present(args.data_dir / first_train["filename"], doc_start[0], doc_start[1])
+
     if args.resume is not None:
         model = OrreryForCausalLM.from_pretrained(args.resume)
         cfg = model.config
         _refuse_z_loss_with_delta_head(cfg, optim_opts_from_args(args)["z_loss_coef"])
+        _refuse_intra_doc_start_mismatch(cfg, doc_start)
+        if getattr(cfg, "intra_doc_mask", False) and manifest_info is not None and doc_start is not None:
+            # the checkpoint masks documents (its own flag, not this command line's): the shards must contain the id
+            first_train = manifest_train_shards(manifest_info)[0]
+            check_doc_start_present(args.data_dir / first_train["filename"], doc_start[0], doc_start[1])
         if args.engram_mode == "off" and model.model.engram is not None:
             raise ValueError("Cannot pass --engram-mode off when loading a checkpoint that has an Engram module.")
         engram_mode = resolve_engram_mode(
@@ -2684,7 +2741,7 @@ def _main_body(
             args.engram_device,
             preset_use_engram=bool(PRESETS[args.preset].get("use_engram", True)),
         )
-        cfg = _build_config_from_args(args, tokenizer, engram_mode)
+        cfg = _build_config_from_args(args, tokenizer, engram_mode, doc_start)
         _refuse_z_loss_with_delta_head(cfg, optim_opts_from_args(args)["z_loss_coef"])
         model = OrreryForCausalLM(cfg)
         print(
@@ -2831,7 +2888,7 @@ def _main_body(
             allow_epochs=args.allow_epochs,
             epoch_seed=args.seed,
             known_sha256=[info["sha256"] for info in train_infos],  # the manifest's digests: verified this launch, or trusted from the verified-hash cache
-            **_loader_data_kwargs(args, tokenizer),
+            **_loader_data_kwargs(args, tokenizer, doc_start),
         )
         if args.val_batches is not None:
             val_batches = load_val_batches(
@@ -3857,6 +3914,8 @@ def _main_body(
                 "train_shard_sha256": train_shard_shas,
                 "val_sha256": manifest_info["shards"]["val"]["sha256"],
                 "doc_ranges": manifest_info.get("doc_ranges"),
+                "doc_start_id": doc_start[0] if doc_start is not None else None,
+                "doc_start_kind": doc_start[1] if doc_start is not None else None,
                 "worker_rank": args.worker_rank,
                 "world_size": args.world_size,
             }

@@ -153,6 +153,53 @@ def test_flags_off_config_is_identical_to_before():
     )
 
 
+def test_file_sep_shards_open_documents_at_the_file_sep_id():
+    from orrery.data_pipeline import resolve_doc_start
+
+    class Tok:
+        bos_token_id, eos_token_id, pad_token_id = 1, 2, 0
+
+        def __len__(self):
+            return 512
+
+    ml = {"document_format": "<|file_sep|>{path}\n{code}<eos>", "file_sep_token_id": 15}
+    start = resolve_doc_start(ml, Tok())
+    assert start == (15, "file_sep")
+    p = train_lm.build_arg_parser()
+    args = p.parse_args(["--preset", "zero-core-30m-gqa", "--intra-doc-mask", "--doc-shuffle"])
+    assert train_lm._build_config_from_args(args, Tok(), "off", start).bos_token_id == 15
+    assert train_lm._loader_data_kwargs(args, Tok(), start)["bos_id"] == 15
+    with pytest.raises(ValueError, match="document-start"):
+        train_lm._build_config_from_args(args, Tok(), "off", (None, "file_sep-literal"))
+    with pytest.raises(ValueError, match="file_sep-literal"):
+        train_lm._loader_data_kwargs(args, Tok(), (None, "file_sep-literal"))
+    # intra-doc-mask off: bos stays the tokenizer's
+    off = p.parse_args(["--preset", "zero-core-30m-gqa"])
+    assert train_lm._build_config_from_args(off, Tok(), "off", start).bos_token_id == 1
+    # --resume: a checkpoint that masks at <bos> on file_sep shards is refused; a matching one passes
+    from types import SimpleNamespace
+
+    with pytest.raises(ValueError, match="never open"):
+        train_lm._refuse_intra_doc_start_mismatch(SimpleNamespace(intra_doc_mask=True, bos_token_id=1), start)
+    train_lm._refuse_intra_doc_start_mismatch(SimpleNamespace(intra_doc_mask=True, bos_token_id=15), start)
+    train_lm._refuse_intra_doc_start_mismatch(SimpleNamespace(intra_doc_mask=False, bos_token_id=1), start)
+    # shards with no document-start token at all: a masking checkpoint is refused, not silently unmasked
+    with pytest.raises(ValueError, match="no document-start token"):
+        train_lm._refuse_intra_doc_start_mismatch(SimpleNamespace(intra_doc_mask=True, bos_token_id=1), (None, "file_sep-literal"))
+
+
+def test_check_doc_start_present_catches_a_shard_without_the_id(tmp_path):
+    import numpy as np
+
+    from orrery.data_pipeline import check_doc_start_present
+
+    shard = tmp_path / "train_000.bin"
+    np.array([5, 6, 15, 7, 8], dtype="<u2").tofile(shard)
+    check_doc_start_present(shard, 15, "file_sep")
+    with pytest.raises(ValueError, match=r"id 1 \(bos\) does not occur"):
+        check_doc_start_present(shard, 1, "bos")
+
+
 def test_compile_blocks_uses_dynamic_false(monkeypatch):
     seen: list[dict] = []
 

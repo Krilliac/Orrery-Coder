@@ -561,18 +561,10 @@ class DataContext:
 
 
 def resolve_doc_start(manifest: dict[str, Any], tokenizer: Any) -> tuple[int | None, str]:
-    """``(token id, kind)`` of the token that opens a document in these shards.
+    """``orrery.data_pipeline.resolve_doc_start`` (imported lazily: that module pulls in torch/transformers)."""
+    from orrery.data_pipeline import resolve_doc_start as _resolve
 
-    Code shards open documents with ``<bos>``. The multi-language shards (``document_format`` starting with
-    ``<|file_sep|>``) have no BOS: a document opens with the ``<|file_sep|>`` id, or, when the tokenizer has no such
-    token (header encoded as literal bytes), with nothing a loader could split on (id ``None``).
-    """
-    fmt = manifest.get("document_format")
-    if isinstance(fmt, str) and fmt.startswith("<|file_sep|>"):
-        sep = manifest.get("file_sep_token_id")
-        return (int(sep), "file_sep") if sep is not None else (None, "file_sep-literal")
-    bos = getattr(tokenizer, "bos_token_id", None)
-    return (int(bos), "bos") if bos is not None else (None, "none")
+    return _resolve(manifest, tokenizer)
 
 
 def _cached_sha256(path: Path) -> str:
