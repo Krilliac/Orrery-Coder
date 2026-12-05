@@ -383,6 +383,10 @@ BURST_PROFILES: dict[str, dict[str, Any]] = {
         "preset": "zero-core-1b-gqa",
         "sizing_preset": "zero-core-1b-gqa",
         "default_max_params": 1_100_000_000,
+        # Calibration microbatch: bs1 under-fills a 96-141 GB card. bs4 x ga4 x 2048 = 32,768 tokens/step, the same
+        # effective batch as the local D1 1B config (bs1 x ga16 x 2048). The controller reads these keys.
+        "batch_size": 4,
+        "grad_accum": 4,
         "default_args": [
             "--preset",
             "zero-core-1b-gqa",
@@ -724,6 +728,7 @@ def build_burst_job_spec(
         "env": clean_env,
         "flavor": hf_flavor,
         "timeout": timeout_str,
+        "attempts": 1,  # never let HF Jobs re-run a billed job on its own
         "name": job_name,
         "labels": clean_labels,
     }

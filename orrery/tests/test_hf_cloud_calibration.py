@@ -1,18 +1,28 @@
-"""Offline tests for the 1B cloud calibration path: h200 catalog, D1 recipe passthrough, shard subsets, spend ledger."""
+"""Offline tests for the 1B cloud calibration path: catalog, recipe passthrough, shard subsets, spend ledger,
+calibration-mode worker (no weights, no resume), proof binding. Nothing here contacts the Hub."""
 from __future__ import annotations
 
+import ast
+import hashlib
 import json
+import shutil
+import time
 from pathlib import Path
 
 import pytest
 
 from orrery.tests.test_hf_pro_stream import (
     _HF_CLOUD_DIR,
+    _MICRO_PRESET_TEST,
+    _bind_proof,
+    _bound_proof_json,
+    _build_fake_hub_state,
     _load_module_from_path,
     _make_cloud_shard_bundle,
     _make_factory_fixture,
 )
 
+REPO = _HF_CLOUD_DIR.parents[1]
 D1_FLAGS = ["--normuon", "--normuon-beta2=0.95", "--attn-value-residual", "--intra-doc-mask", "--doc-shuffle"]
 
 
@@ -21,7 +31,7 @@ def burst():
     return _load_module_from_path("_test_cal_burst", _HF_CLOUD_DIR / "hf_jobs_burst.py")
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture()
 def ct():
     return _load_module_from_path("_test_cal_ct", _HF_CLOUD_DIR / "orrery_cloud_train.py")
 
@@ -33,13 +43,37 @@ def _launch(ct, ledger: Path, **kw):
         flavor="h200",
         max_minutes=12,
         recipe="d1",
-        calibrate_minutes=4,
+        calibrate_minutes=5,
         compile=False,
         total_tokens=100_000_000,
         spend_ledger_path=ledger,
     )
     base.update(kw)
     return ct.launch_cloud_training(**base)
+
+
+def _execute(ct, ledger, api, **kw):
+    return _launch(ct, ledger, execute=True, token="tok", api=api, staging_repo="u/s", checkpoint_repo="u/c", **kw)
+
+
+class _Job:
+    id = "job-1"
+    url = "u"
+
+
+class _OkApi:
+    def __init__(self):
+        self.submitted: list[dict] = []
+
+    def list_repo_files(self, repo_id, repo_type=None, token=None):
+        return []
+
+    def run_uv_job(self, **kw):
+        self.submitted.append(kw)
+        return _Job()
+
+
+# ---------------------------------------------------------------- catalog / flags
 
 
 def test_h200_catalog_matches_installed_enum(burst):
@@ -58,40 +92,80 @@ def test_h200_catalog_matches_installed_enum(burst):
             burst.build_burst_job_spec(flavor=name, max_minutes=1)
 
 
-def test_train_flag_allowlist_refuses_unlisted(ct):
+def test_train_flag_allowlist_refuses_unlisted_and_out_of_range(ct):
     assert ct.normalize_train_flags(["--grad-checkpoint", "--grad-checkpoint"]) == ["--grad-checkpoint"]
-    for bad in ("--out", "--resume-state", "--data-dir=/x", "--normuon=1", "--normuon-beta2", "--normuon-beta2=nan", "grad-checkpoint"):
+    for bad in (
+        "--out", "--resume-state", "--data-dir=/x", "--normuon=1", "--normuon-beta2", "--normuon-beta2=nan",
+        "--normuon-beta2=1.0", "--normuon-beta2=-0.1", "grad-checkpoint",
+    ):
         with pytest.raises(ValueError):
             ct.normalize_train_flags([bad])
     with pytest.raises(ValueError, match="Conflicting"):
         ct.normalize_train_flags(["--normuon-beta2=0.9", "--normuon-beta2=0.95"])
-    assert ct.train_flag_argv(["--normuon-beta2=0.9", "--no-batched-ns"]) == ["--normuon-beta2", "0.9", "--no-batched-ns"]
+    # one --flag=value token each
+    assert ct.train_flag_argv(["--normuon-beta2=0.9", "--no-batched-ns"]) == ["--normuon-beta2=0.9", "--no-batched-ns"]
 
 
-def test_every_allowlisted_flag_exists_in_train_lm():
-    ct_text = (_HF_CLOUD_DIR / "orrery_cloud_train.py").read_text(encoding="utf-8")
-    train_text = (_HF_CLOUD_DIR.parents[1] / "orrery" / "train_lm.py").read_text(encoding="utf-8")
-    ct = _load_module_from_path("_test_cal_ct_flags", _HF_CLOUD_DIR / "orrery_cloud_train.py")
-    assert ct_text
+def _train_lm_options() -> set[str]:
+    tree = ast.parse((REPO / "orrery" / "train_lm.py").read_text(encoding="utf-8"))
+    opts: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument":
+            for arg in node.args:
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.startswith("--"):
+                    opts.add(arg.value)
+    return opts
+
+
+def test_every_allowlisted_flag_is_a_train_lm_argparse_option(ct):
+    opts = _train_lm_options()
+    assert "--normuon" in opts and "--out" in opts  # the parse finds real options
     for flag in ct.TRAIN_FLAG_ALLOWLIST:
-        assert f'"{flag}"' in train_text, flag
+        assert flag in opts, flag
+    # a flag train_lm does not define would be caught by this test
+    assert "--definitely-not-a-flag" not in opts
 
 
-def test_launch_recipe_d1_dry_run(ct, tmp_path):
+# ---------------------------------------------------------------- launch (dry-run)
+
+
+def test_launch_calibration_dry_run_defaults(ct, tmp_path):
     ledger = tmp_path / "ledger.json"
-    res = _launch(ct, ledger, train_flags=["--grad-checkpoint"])
+    res = _launch(ct, ledger)
     args = res["run_uv_job_kwargs"]["script_args"]
-    assert res["run_uv_job_kwargs"]["timeout"] == "12m"
+    kw = res["run_uv_job_kwargs"]
+    assert kw["timeout"] == "12m" and kw["attempts"] == 1
     assert res["estimated_cost_usd"] == pytest.approx(1.0)
-    assert res["train_flags"] == [*D1_FLAGS, "--grad-checkpoint"]
-    for f in [*D1_FLAGS, "--grad-checkpoint"]:
+    assert res["train_flags"] == D1_FLAGS
+    for f in D1_FLAGS:
         assert f"--train-flag={f}" in args
-    assert args[args.index("--muon-lr") + 1] == "0.001"
-    assert args[args.index("--lr") + 1] == "0.0006"
-    assert args[args.index("--seq-len") + 1] == "2048"
-    assert args[args.index("--warmup") + 1] == "20"
-    assert "--compile" not in args
-    assert not ledger.exists()  # dry-run never writes the ledger
+    val = lambda flag: args[args.index(flag) + 1]  # noqa: E731
+    assert val("--muon-lr") == "0.001" and val("--lr") == "0.0006" and val("--seq-len") == "2048"
+    assert val("--warmup") == "20"
+    assert val("--batch-size") == "4" and val("--grad-accum") == "4"  # profile values reach the worker argv
+    assert val("--save-every-minutes") == "0.0"
+    assert "--compile" not in args and "--train-flag=--grad-checkpoint" not in args
+    assert res["staging_repo"] == "YOUR_HF_USERNAME/orrery-zero-calib-staging"
+    assert res["checkpoint_repo"] == "YOUR_HF_USERNAME/orrery-zero-calib-ckpt-h200"
+    assert res["spend_ledger_path"] == str(ledger)
+    assert not ledger.exists()  # a dry-run never writes the ledger
+
+
+def test_non_calibration_launch_keeps_old_defaults(ct, tmp_path):
+    res = ct.launch_cloud_training(profile="free-credit-smoke", spend_ledger_path=tmp_path / "l.json")
+    args = res["run_uv_job_kwargs"]["script_args"]
+    assert args[args.index("--batch-size") + 1] == "1" and args[args.index("--grad-accum") + 1] == "4"
+    assert args[args.index("--save-every-minutes") + 1] == "5.0"
+    assert res["checkpoint_repo"] == "YOUR_HF_USERNAME/orrery-zero-checkpoints"
+
+
+def test_recipe_d1_refuses_conflicting_explicit_values(ct, tmp_path):
+    ledger = tmp_path / "l.json"
+    for kw in ({"seq_len": 1024}, {"lr": 1e-3}, {"muon_lr": 4e-3}, {"warmup": 60}):
+        with pytest.raises(ValueError, match="pins"):
+            _launch(ct, ledger, **kw)
+    ok = _launch(ct, ledger, seq_len=2048, muon_lr=1e-3, lr=6e-4, warmup=20)  # equal values are fine
+    assert ok["run_uv_job_kwargs"]["script_args"].count("--seq-len") == 1
 
 
 def test_launch_refuses_unlisted_train_flag(ct, tmp_path):
@@ -109,70 +183,190 @@ def test_worker_reapplies_allowlist(ct):
         ct.run_remote_worker(staging_repo="a/b", checkpoint_repo="a/c", train_flags=ns.train_flag)
 
 
+def test_cli_launch_wires_spend_ledger_and_defaults(ct, tmp_path, capsys):
+    ledger = tmp_path / "cli-ledger.json"
+    res = ct.main(
+        ["launch", "--profile", "core-1b-gqa", "--flavor", "rtx-pro-6000", "--max-minutes", "12", "--recipe", "d1",
+         "--calibrate-minutes", "5", "--no-compile", "--spend-ledger", str(ledger)]
+    )
+    assert res["spend_ledger_path"] == str(ledger)
+    assert json.loads(capsys.readouterr().out)["spend_ledger_path"] == str(ledger)
+    with pytest.raises(ValueError, match="pins"):
+        ct.main(["launch", "--profile", "core-1b-gqa", "--recipe", "d1", "--seq-len", "1024", "--spend-ledger", str(ledger)])
+
+
+# ---------------------------------------------------------------- cap + ledger
+
+
 def test_cap_per_job_and_cumulative_at_default(ct, burst, tmp_path):
     ledger = tmp_path / "ledger.json"
     assert burst.DEFAULT_CREDIT_CAP_USD == 1.77
-    h200 = _launch(ct, ledger, flavor="h200")
-    rtx = _launch(ct, ledger, flavor="rtx-pro-6000")
-    assert h200["estimated_cost_usd"] == pytest.approx(1.0)
-    assert rtx["estimated_cost_usd"] == pytest.approx(0.55)
-    # 15 minutes on each also fits the default cap on its own ($1.25 and $0.6875)
-    assert _launch(ct, ledger, flavor="h200", max_minutes=15)["estimated_cost_usd"] == pytest.approx(1.25)
-    assert _launch(ct, ledger, flavor="rtx-pro-6000", max_minutes=15)["estimated_cost_usd"] == pytest.approx(0.6875)
-    # 24 minutes of h200 is $2.00: over the cap and over the safe wall time
+    assert _launch(ct, ledger, flavor="h200")["estimated_cost_usd"] == pytest.approx(1.0)
+    assert _launch(ct, ledger, flavor="rtx-pro-6000")["estimated_cost_usd"] == pytest.approx(0.55)
     with pytest.raises(ValueError, match="exceeds"):
         _launch(ct, ledger, flavor="h200", max_minutes=24)
 
 
-def test_spend_ledger_cumulative(ct, tmp_path):
+def test_spend_ledger_cumulative_pending_then_submitted(ct, tmp_path):
     ledger = tmp_path / "ledger.json"
-    submitted: list[dict] = []
-
-    class FakeJob:
-        id = "job-1"
-        url = "u"
-
-    class FakeApi:
-        def run_uv_job(self, **kw):
-            submitted.append(kw)
-            return FakeJob()
-
-    def execute(flavor):
-        return _launch(
-            ct, ledger, flavor=flavor, execute=True, token="tok", api=FakeApi(),
-            staging_repo="u/s", checkpoint_repo="u/c",
-        )
-
-    first = execute("h200")
+    api = _OkApi()
+    first = _execute(ct, ledger, api, flavor="h200")
     assert first["executed"] and first["cumulative_spend_usd"] == pytest.approx(1.0)
-    assert ct.recorded_spend_usd(ledger) == pytest.approx(1.0)
-    second = execute("rtx-pro-6000")  # 1.00 + 0.55 = 1.55 <= 1.77
+    entry = json.loads(ledger.read_text(encoding="utf-8"))["entries"][0]
+    assert entry["status"] == "submitted" and entry["job_id"] == "job-1"
+    second = _execute(ct, ledger, api, flavor="rtx-pro-6000")  # 1.00 + 0.55 = 1.55 <= 1.77
     assert second["cumulative_spend_usd"] == pytest.approx(1.55)
-    assert ct.recorded_spend_usd(ledger) == pytest.approx(1.55)
     with pytest.raises(ValueError, match="Cumulative spend"):
-        execute("rtx-pro-6000")  # 1.55 + 0.55 = 2.10 > 1.77
-    assert len(submitted) == 2
-    assert ct.recorded_spend_usd(ledger) == pytest.approx(1.55)
-    # a dry run reports the recorded spend and refuses the same way
-    with pytest.raises(ValueError, match="Cumulative spend"):
-        _launch(ct, ledger, flavor="h200")
-    assert len(json.loads(ledger.read_text(encoding="utf-8"))["entries"]) == 2
+        _execute(ct, ledger, api, flavor="rtx-pro-6000")  # 2.10 > 1.77
+    assert len(api.submitted) == 2 and ct.recorded_spend_usd(ledger) == pytest.approx(1.55)
+    assert not list(tmp_path.glob("ledger.json.*"))  # no stray temp or lock files
 
 
-def test_spend_ledger_must_be_outside_repo(ct):
+def test_ambiguous_submit_keeps_pending_entry_and_counts(ct, tmp_path):
+    ledger = tmp_path / "ledger.json"
+
+    class Boom(_OkApi):
+        def run_uv_job(self, **kw):
+            raise TimeoutError("connection reset after the request was sent")
+
+    with pytest.raises(TimeoutError):
+        _execute(ct, ledger, Boom(), flavor="h200")
+    entries = json.loads(ledger.read_text(encoding="utf-8"))["entries"]
+    assert len(entries) == 1 and entries[0]["status"] == "pending" and entries[0]["job_id"] is None
+    assert ct.recorded_spend_usd(ledger) == pytest.approx(1.0)
+    with pytest.raises(ValueError, match="Cumulative spend"):  # the pending $1.00 blocks another h200 run
+        _execute(ct, ledger, _OkApi(), flavor="h200")
+    assert not list(tmp_path.glob("ledger.json.*"))  # lock released after the failure
+
+
+def test_pending_write_failure_refuses_to_submit(ct, tmp_path, monkeypatch):
+    api = _OkApi()
+
+    def boom(**kw):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(ct, "add_pending_spend", boom)
+    with pytest.raises(OSError):
+        _execute(ct, tmp_path / "ledger.json", api, flavor="h200")
+    assert api.submitted == []
+
+
+@pytest.mark.parametrize(
+    "payload",
+    ["{not json", '{"entries": 3}', '{"entries": [{"estimated_usd": NaN}]}', '{"entries": [{"estimated_usd": -1}]}',
+     '{"entries": [{"estimated_usd": "1.0"}]}', '{"entries": [{"estimated_usd": true}]}', '{"entries": [{}]}',
+     '{"entries": [{"estimated_usd": Infinity}]}'],
+)
+def test_corrupt_or_invalid_ledger_fails_closed(ct, tmp_path, payload):
+    ledger = tmp_path / "ledger.json"
+    ledger.write_text(payload, encoding="utf-8")
+    with pytest.raises(ValueError, match="Corrupt"):
+        ct.recorded_spend_usd(ledger)
+    with pytest.raises(ValueError, match="Corrupt"):
+        _launch(ct, ledger)
+    api = _OkApi()
+    with pytest.raises(ValueError, match="Corrupt"):
+        _execute(ct, ledger, api, flavor="h200")
+    assert api.submitted == []
+    with pytest.raises(ValueError):
+        ct.add_pending_spend(estimated_usd=float("nan"), flavor="h200", max_minutes=1, path=tmp_path / "x.json")
+    with pytest.raises(ValueError):
+        ct.add_pending_spend(estimated_usd=-1.0, flavor="h200", max_minutes=1, path=tmp_path / "x.json")
+
+
+def test_locked_ledger_fails_closed(ct, tmp_path, monkeypatch):
+    ledger = tmp_path / "ledger.json"
+    (tmp_path / "ledger.json.lock").write_text("held", encoding="utf-8")
+    monkeypatch.setattr(ct, "LEDGER_LOCK_TIMEOUT_S", 0.2)
+    api = _OkApi()
+    with pytest.raises(RuntimeError, match="locked"):
+        _execute(ct, ledger, api, flavor="h200")
+    assert api.submitted == [] and not ledger.exists()
+
+
+def test_force_high_cost_does_not_bypass_cumulative_cap(ct, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    _execute(ct, ledger, _OkApi(), flavor="h200")
+    _execute(ct, ledger, _OkApi(), flavor="rtx-pro-6000")
+    with pytest.raises(ValueError, match="Cumulative spend"):
+        _launch(ct, ledger, flavor="rtx-pro-6000", force_high_cost=True)
+    ok = _launch(ct, ledger, flavor="rtx-pro-6000", override_cumulative_cap=True)
+    assert ok["cumulative_spend_usd"] == pytest.approx(2.10)
+
+
+def test_ledger_path_env_var_warns_and_is_reported(ct, tmp_path, monkeypatch, capsys):
+    target = tmp_path / "from-env.json"
+    monkeypatch.setenv("ORRERY_HF_SPEND_LEDGER", str(target))
+    res = ct.launch_cloud_training(profile="free-credit-smoke")
+    assert res["spend_ledger_path"] == str(target)
+    assert "ORRERY_HF_SPEND_LEDGER is set" in capsys.readouterr().err
+    monkeypatch.delenv("ORRERY_HF_SPEND_LEDGER")
+    monkeypatch.delenv("ORRERY_WORK_ROOT", raising=False)
+    default = ct.launch_cloud_training(profile="free-credit-smoke")["spend_ledger_path"]
+    monkeypatch.setenv("ORRERY_WORK_ROOT", str(tmp_path / "wr"))
+    assert ct.launch_cloud_training(profile="free-credit-smoke")["spend_ledger_path"] == default  # not work-root derived
+    assert Path(default).name == "hf_jobs_spend_ledger.json" and "hf_cloud_state" in default
+    assert str(tmp_path / "wr") not in default
     with pytest.raises(ValueError, match="outside the repository"):
         ct.load_spend_ledger(_HF_CLOUD_DIR / "ledger.json")
+
+
+def test_work_root_resolution(ct, tmp_path, monkeypatch):
+    monkeypatch.delenv("ORRERY_WORK_ROOT", raising=False)
+    deep = tmp_path / "work" / "publish-orrery" / "lanes" / "lane-x"
+    assert ct._resolve_work_root(deep) == tmp_path / "work"
+    assert ct._resolve_work_root(tmp_path / "work" / "publish-orrery" / "cloud-calib") == tmp_path / "work"
+    assert ct._resolve_work_root(tmp_path / "plain" / "repo") == tmp_path / "plain"
+    monkeypatch.setenv("ORRERY_WORK_ROOT", str(tmp_path / "override"))
+    assert ct._resolve_work_root(deep) == (tmp_path / "override").resolve()
+
+
+def test_calibration_repo_must_be_empty(ct, tmp_path):
+    class Api:
+        def __init__(self, files):
+            self.files = files
+
+        def list_repo_files(self, repo_id, repo_type=None, token=None):
+            return self.files
+
+    ct.assert_calibration_repo_empty(Api([".gitattributes"]), "u/c")
+    with pytest.raises(RuntimeError, match="not empty"):
+        ct.assert_calibration_repo_empty(Api([".gitattributes", "latest.json"]), "u/c")
+
+    class Missing:
+        def list_repo_files(self, **kw):
+            raise type("RepositoryNotFoundError", (Exception,), {})("404")
+
+    ct.assert_calibration_repo_empty(Missing(), "u/c")
+    api = _OkApi()
+    api.list_repo_files = lambda repo_id, repo_type=None, token=None: ["state/step_000010/training_state.pt"]
+    with pytest.raises(RuntimeError, match="not empty"):
+        _execute(ct, tmp_path / "l.json", api, flavor="h200")
+    assert api.submitted == []
+
+
+# ---------------------------------------------------------------- stage: subset + proof binding
+
+
+def _stage_fixture(tmp_path):
+    tok_dir, data_dir = _make_cloud_shard_bundle(tmp_path / "shards")
+    _, proof_path, manifest_path = _make_factory_fixture(tmp_path, blocked_hits=0, separate_factory_dir=True)
+    return tok_dir, data_dir, proof_path, manifest_path
 
 
 def test_stage_subset_manifest_is_consistent(ct, tmp_path):
     from orrery.data_pipeline import manifest_train_shards, verify_manifest
 
-    tok_dir, data_dir = _make_cloud_shard_bundle(tmp_path / "shards")
-    _, proof_path, manifest_path = _make_factory_fixture(tmp_path, blocked_hits=0, separate_factory_dir=True)
+    tok_dir, data_dir, proof_path, manifest_path = _stage_fixture(tmp_path)
+    _bind_proof(proof_path, data_dir)
     src_manifest = json.loads((data_dir / "manifest.json").read_text(encoding="utf-8"))
+    src_manifest["training_repositories"] = ["a/b", "c/d"]
+    sep = chr(92)  # a producer path must not reach the bundle
+    src_manifest["tokenizer_dir"] = sep.join(["C:", "Us" + "ers", "someone", "work", "tok32k"])
+    (data_dir / "manifest.json").write_text(json.dumps(src_manifest), encoding="utf-8")
+    _bind_proof(proof_path, data_dir)  # the manifest changed: re-bind
     total = len(manifest_train_shards(src_manifest))
     assert total >= 2
-    # a heldout file the worker never reads must not be staged in subset mode
     (data_dir / "x-heldout_c.jsonl").write_text("{}\n", encoding="utf-8")
 
     plan = ct.stage_training_bundle(
@@ -184,14 +378,16 @@ def test_stage_subset_manifest_is_consistent(ct, tmp_path):
     assert sorted(train_files) == sorted(
         [f"data/{kept[0]['filename']}", f"data/{src_manifest['shards']['val']['filename']}"]
     )
-    assert "data/x-heldout_c.jsonl" not in plan["files"]
+    assert "data/x-heldout_c.jsonl" not in plan["files"] and "STAGING-MANIFEST.json" in plan["files"]
     assert plan["subset"]["train_shards_kept"] == 1 and plan["subset"]["train_shards_source"] == total
-    import hashlib
+    src_sha = hashlib.sha256((data_dir / "manifest.json").read_bytes()).hexdigest()
+    assert plan["subset"]["source_manifest_sha256"] == src_sha
+    assert plan["decontamination"].startswith("attested (proof bound by data_manifest_sha256")
 
-    assert plan["subset"]["source_manifest_sha256"] == hashlib.sha256((data_dir / "manifest.json").read_bytes()).hexdigest()
-
-    # The derived manifest, laid out with only the staged shards, passes the worker's verify_manifest.
     derived, _ = ct._derive_subset_manifest(src_manifest, 1, "0" * 64)
+    assert "training_repositories" not in derived
+    assert derived["tokenizer_dir"] == "tok32k"
+    assert derived["training_repositories_source"]["count"] == 2
     out = tmp_path / "staged_data"
     out.mkdir()
     for f in train_files:
@@ -199,16 +395,214 @@ def test_stage_subset_manifest_is_consistent(ct, tmp_path):
     (out / "manifest.json").write_text(json.dumps(derived), encoding="utf-8")
     verify_manifest(out, tokenizer_dir=tok_dir)
 
-    # Mutation: a manifest that still claims the full token count must be rejected by verify_manifest.
     broken = json.loads(json.dumps(derived))
     broken["token_counts"]["train"] = src_manifest["token_counts"]["train"]
     (out / "manifest.json").write_text(json.dumps(broken), encoding="utf-8")
     with pytest.raises(ValueError, match="token count mismatch"):
         verify_manifest(out, tokenizer_dir=tok_dir)
-
     with pytest.raises(ValueError, match="not smaller"):
         ct._derive_subset_manifest(src_manifest, total, "0" * 64)
     with pytest.raises(ValueError, match="--data-dir"):
         ct.stage_training_bundle(
             staging_repo="u/s", proof_path=proof_path, tokenizer_path=tok_dir, dry_run=True, max_train_shards=1
         )
+
+
+def test_stage_refuses_unbound_proof_accepts_manifest_or_file_binding(ct, tmp_path):
+    tok_dir, data_dir, proof_path, manifest_path = _stage_fixture(tmp_path)
+    kw = dict(staging_repo="u/s", data_dir=data_dir, proof_path=proof_path, manifest_path=manifest_path,
+              tokenizer_path=tok_dir, dry_run=True)
+    with pytest.raises(ValueError, match="not bound"):
+        ct.stage_training_bundle(**kw)  # fixture proof carries no binding
+    proof = json.loads(proof_path.read_text(encoding="utf-8"))
+    proof["data_manifest_sha256"] = "0" * 64
+    proof_path.write_text(json.dumps(proof), encoding="utf-8")
+    with pytest.raises(ValueError, match="not bound"):
+        ct.stage_training_bundle(**kw)  # wrong hash
+    manifest = json.loads((data_dir / "manifest.json").read_text(encoding="utf-8"))
+    shard_shas = [r["sha256"] for r in ct._manifest_shard_records(manifest)]
+    proof["files"] = {f"s{i}.bin": {"sha256": h} for i, h in enumerate(shard_shas[:-1])}
+    proof_path.write_text(json.dumps(proof), encoding="utf-8")
+    with pytest.raises(ValueError, match="not bound"):
+        ct.stage_training_bundle(**kw)  # per-file set misses one shard
+    proof["files"] = {f"s{i}.bin": {"sha256": h} for i, h in enumerate(shard_shas)}
+    proof_path.write_text(json.dumps(proof), encoding="utf-8")
+    assert ct.stage_training_bundle(**kw)["decontamination"] == "attested (proof bound by per-file-sha256)"
+    _bind_proof(proof_path, data_dir)
+    assert "data_manifest_sha256" in ct.stage_training_bundle(**kw)["decontamination"]
+
+
+def test_stage_calibration_no_proof_is_marked_and_uploads_no_proof(ct, tmp_path):
+    tok_dir, data_dir, proof_path, _ = _stage_fixture(tmp_path)
+    plan = ct.stage_training_bundle(
+        staging_repo="u/s", data_dir=data_dir, tokenizer_path=tok_dir, dry_run=True, calibration_no_proof=True,
+    )
+    assert plan["blocked_hits"] is None and plan["decontamination"] == ct.CALIBRATION_NO_PROOF_MARK
+    assert "DECONTAMINATION-PROOF-ZERO.json" not in plan["files"] and "STAGING-MANIFEST.json" in plan["files"]
+    with pytest.raises(ValueError, match="--proof"):
+        ct.stage_training_bundle(
+            staging_repo="u/s", data_dir=data_dir, tokenizer_path=tok_dir, proof_path=proof_path,
+            dry_run=True, calibration_no_proof=True,
+        )
+    _, _, FakeHubApi, _ = _build_fake_hub_state()
+    repos, _, FakeHubApi, _ = _build_fake_hub_state()
+    ct.stage_training_bundle(
+        staging_repo="u/s", data_dir=data_dir, tokenizer_path=tok_dir, dry_run=False, calibration_no_proof=True,
+        api=FakeHubApi(),
+    )
+    info = json.loads(repos["u/s"]["STAGING-MANIFEST.json"].decode("utf-8"))
+    assert info["decontamination"] == ct.CALIBRATION_NO_PROOF_MARK and info["calibration_only"] is True
+    assert "DECONTAMINATION-PROOF-ZERO.json" not in repos["u/s"]
+
+
+# ---------------------------------------------------------------- worker: calibration mode
+
+
+class _Stop(Exception):
+    pass
+
+
+def _make_downloader(tok_dir, data_dir, *, proof="bound", staging=None, calls=None):
+    def _dl(*, repo_id, repo_type, local_dir, token=None, allow_patterns=None):
+        if calls is not None:
+            calls.append(list(allow_patterns or []))
+        dst = Path(local_dir)
+        (dst / "orrery").mkdir(parents=True, exist_ok=True)
+        for p in (REPO / "orrery").glob("*.py"):
+            shutil.copy2(p, dst / "orrery" / p.name)
+        shutil.copytree(tok_dir, dst / "tokenizer", dirs_exist_ok=True)
+        shutil.copytree(data_dir, dst / "data", dirs_exist_ok=True)
+        if proof == "bound":
+            (dst / "DECONTAMINATION-PROOF-ZERO.json").write_text(_bound_proof_json(data_dir), encoding="utf-8")
+        elif proof == "unbound":
+            (dst / "DECONTAMINATION-PROOF-ZERO.json").write_text(json.dumps({"blocked_hits": 0}), encoding="utf-8")
+        if staging is not None:
+            (dst / "STAGING-MANIFEST.json").write_text(json.dumps(staging), encoding="utf-8")
+        return str(dst)
+
+    return _dl
+
+
+def _worker_kw(tmp_path, FakeHubApi, file_dl, dl, **extra):
+    base = dict(
+        staging_repo="u/s", checkpoint_repo="u/cal", preset="tiny", max_minutes=12.0, steps=6, seq_len=16,
+        batch_size=2, grad_accum=1, warmup=1, eval_every=50, save_state_every=3, save_every_minutes=5.0,
+        calibrate_minutes=0.05, min_tokens_per_usd=1.0, hourly_usd_est=2.75, device_spec="cpu",
+        allow_projected_calibration=True, work_dir=tmp_path / "w", api=FakeHubApi(), downloader=dl,
+        file_downloader=file_dl, force_single_process=True, recipe="d1", train_flags=["--no-batched-ns"],
+    )
+    base.update(extra)
+    return base
+
+
+def test_calibration_worker_uploads_no_weights_or_state_and_prints_receipt(ct, tmp_path, monkeypatch, capsys):
+    from orrery import train_lm
+
+    monkeypatch.setitem(train_lm.PRESETS, "tiny", dict(_MICRO_PRESET_TEST))
+    tok_dir, data_dir = _make_cloud_shard_bundle(tmp_path / "shards")
+    repos, commit_log, FakeHubApi, file_dl = _build_fake_hub_state()
+    seen: list[list[str]] = []
+    real_main = train_lm.main
+
+    def spy(argv):
+        seen.append(list(argv))
+        return real_main(argv)
+
+    monkeypatch.setattr(train_lm, "main", spy)
+    res = ct.run_remote_worker(**_worker_kw(tmp_path, FakeHubApi, file_dl, _make_downloader(tok_dir, data_dir)))
+    out = capsys.readouterr().out
+    marker = [ln for ln in out.splitlines() if ln.startswith(ct.CALIBRATION_RECEIPT_MARKER + " ")]
+    assert len(marker) == 1
+    printed = json.loads(marker[0].split(" ", 1)[1])
+    assert printed["calibration_only"] is True and printed["weights_uploaded"] is False
+    assert printed["train_flags"] == ["--no-batched-ns"] and printed["recipe"] == "d1"
+    assert "peak_vram_allocated_mb" in printed and printed["decontamination"].startswith("attested")
+    # only small files reach the checkpoint repo: no weights, no state, no latest.json
+    uploaded = set(repos["u/cal"])
+    assert uploaded and uploaded <= {"CLOUD-TRAIN-RECEIPT.json", "CLOUD-CALIBRATION-RECEIPT.json", "training_metrics.json"}
+    assert "latest.json" not in uploaded
+    all_paths = [p for c in commit_log if c["op"] == "create_commit" for p in c["paths"]]
+    assert not [p for p in all_paths if p.endswith((".safetensors", ".pt")) or p.startswith("state/")]
+    assert res["calibration"]["measured_tok_s"] > 0 and res["resumed_from_remote"] is None
+    argv = seen[-1]
+    assert argv[argv.index("--save-every-minutes") + 1] == "0" and argv[argv.index("--save-state-every") + 1] == "0"
+    assert argv[argv.index("--eval-every") + 1] == "0" and "--resume-state" not in argv
+    assert "--no-batched-ns" in argv
+
+
+def test_calibration_worker_refuses_nonempty_checkpoint_repo_and_never_resumes(ct, tmp_path, monkeypatch):
+    from orrery import train_lm
+
+    monkeypatch.setitem(train_lm.PRESETS, "tiny", dict(_MICRO_PRESET_TEST))
+    tok_dir, data_dir = _make_cloud_shard_bundle(tmp_path / "shards")
+    repos, _, FakeHubApi, file_dl = _build_fake_hub_state()
+    repos["u/cal"] = {"latest.json": b"{}"}
+    called: list[object] = []
+    monkeypatch.setattr(train_lm, "main", lambda argv: called.append(argv))
+    pulled: list[object] = []
+    monkeypatch.setattr(ct, "_pull_latest_remote_state", lambda **kw: pulled.append(kw))
+    with pytest.raises(RuntimeError, match="not empty"):
+        ct.run_remote_worker(**_worker_kw(tmp_path, FakeHubApi, file_dl, _make_downloader(tok_dir, data_dir)))
+    assert called == [] and pulled == []
+
+
+def test_calibration_clock_is_worker_relative_with_launch_hard_cap(ct, tmp_path, monkeypatch):
+    from orrery import train_lm
+
+    monkeypatch.setitem(train_lm.PRESETS, "tiny", dict(_MICRO_PRESET_TEST))
+    tok_dir, data_dir = _make_cloud_shard_bundle(tmp_path / "shards")
+    _, _, FakeHubApi, file_dl = _build_fake_hub_state()
+    stops: list[float] = []
+
+    def spy(argv):
+        stops.append(json.loads(Path(argv[argv.index("--wall-deadline-file") + 1]).read_text())["stop_before_epoch"])
+        raise _Stop
+
+    monkeypatch.setattr(train_lm, "main", spy)
+    for i, (launched_ago, expect_rel) in enumerate(((300.0, 240.0 + 30.0), (650.0, 720.0 - 650.0 - 90.0))):
+        now = time.time()
+        with pytest.raises(_Stop):
+            ct.run_remote_worker(
+                **_worker_kw(
+                    tmp_path, FakeHubApi, file_dl, _make_downloader(tok_dir, data_dir),
+                    calibrate_minutes=4.0, launch_epoch=now - launched_ago, work_dir=tmp_path / f"wc{i}",
+                )
+            )
+        assert abs((stops[-1] - now) - expect_rel) < 15.0, (stops[-1] - now, expect_rel)
+
+
+def test_worker_downloads_only_listed_files(ct, tmp_path, monkeypatch):
+    from orrery import train_lm
+
+    monkeypatch.setitem(train_lm.PRESETS, "tiny", dict(_MICRO_PRESET_TEST))
+    tok_dir, data_dir = _make_cloud_shard_bundle(tmp_path / "shards")
+    _, _, FakeHubApi, file_dl = _build_fake_hub_state()
+    calls: list[list[str]] = []
+    monkeypatch.setattr(train_lm, "main", lambda argv: (_ for _ in ()).throw(_Stop()))
+    with pytest.raises(_Stop):
+        ct.run_remote_worker(**_worker_kw(tmp_path, FakeHubApi, file_dl, _make_downloader(tok_dir, data_dir, calls=calls)))
+    manifest = json.loads((data_dir / "manifest.json").read_text(encoding="utf-8"))
+    names = [r["filename"] for r in ct._manifest_shard_records(manifest)]
+    assert len(calls) == 2
+    assert not [p for p in calls[0] if p.endswith(".bin")] and "data/manifest.json" in calls[0]
+    assert {f"data/{n}" for n in names} <= set(calls[1]) and "*" not in calls[1]
+
+
+def test_worker_refuses_unbound_proof_and_unattested_noncalibration(ct, tmp_path, monkeypatch):
+    from orrery import train_lm
+
+    monkeypatch.setitem(train_lm.PRESETS, "tiny", dict(_MICRO_PRESET_TEST))
+    tok_dir, data_dir = _make_cloud_shard_bundle(tmp_path / "shards")
+    _, _, FakeHubApi, file_dl = _build_fake_hub_state()
+    monkeypatch.setattr(train_lm, "main", lambda argv: (_ for _ in ()).throw(_Stop()))
+    with pytest.raises(ValueError, match="not bound"):
+        ct.run_remote_worker(**_worker_kw(tmp_path, FakeHubApi, file_dl, _make_downloader(tok_dir, data_dir, proof="unbound")))
+    marked = {"decontamination": ct.CALIBRATION_NO_PROOF_MARK, "calibration_only": True}
+    dl = _make_downloader(tok_dir, data_dir, proof=None, staging=marked)
+    with pytest.raises(RuntimeError, match="never to produce or publish weights"):
+        ct.run_remote_worker(
+            **_worker_kw(tmp_path, FakeHubApi, file_dl, dl, calibrate_minutes=None, work_dir=tmp_path / "w2")
+        )
+    # calibration mode may use the unproven bundle, and marks its receipt
+    with pytest.raises(_Stop):
+        ct.run_remote_worker(**_worker_kw(tmp_path, FakeHubApi, file_dl, dl, work_dir=tmp_path / "w3"))
