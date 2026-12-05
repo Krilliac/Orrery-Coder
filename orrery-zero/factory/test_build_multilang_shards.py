@@ -749,14 +749,26 @@ def test_shard_verification_shape_is_explicit_exception(split_dir, tmp_path, mon
 # ---------------------------------------------------------------------------------------------------------------
 # --heldout-repos-from (pin held-out repos to a previous split)
 # ---------------------------------------------------------------------------------------------------------------
+import hashlib  # noqa: E402
+
+# Produced by the pre-change builder (commit 634cdf3) on the fixture in test_default_split_output_is_byte_identical.
+GOLDEN_MANIFEST_SHA256 = "2413f313a0064552ca846b3353070f9b0d0b2506bb85b9de999a306e9d7ef002"
+GOLDEN_FILES = {
+    "heldout/go.jsonl": "056d72720b19e86bab46c279e49d75076b4cccfe94f213a21f84dee6949d6c97",
+    "heldout/heldout_clean.jsonl": "3b0cf43be49b370949d475613f27502dc0a92e024b802c0b641b2968fa0b80bb",
+    "heldout/python.jsonl": "7b70989a02188cb62b9b3d2ccb46fbf7b47f92e8e75a04fab54cd3cdd0c0b879",
+    "train/go.jsonl": "03a5f912d07e56f05f16638e673055b15ced36d6df87bdafc435cbf0eb5f4cb7",
+    "train/python.jsonl": "c43f2ac4b0239255afe1224ee25c411521719e4967e0c42dc9d4cc9aa292629d"
+}
+
+
 def _pin_fixture(tmp_path: Path):
-    """v1 split over a small corpus; v2 corpus is 3x larger (so unpinned selection would differ)."""
+    """v1 split over a small corpus; the v2 raw corpus is 3x larger (unpinned selection would pick other repos)."""
     spec1 = {"python": _many_repos("p", 30, 5), "go": _many_repos("g", 20, 4)}
     man1, split1 = _split(tmp_path / "v1", spec1)
-    man_path = split1 / M.SPLIT_MANIFEST_NAME
     spec2 = {"python": _many_repos("p", 90, 5), "go": _many_repos("g", 60, 4)}
     _write_raw(tmp_path / "v2raw", spec2)
-    return man1, man_path, tmp_path / "v2raw"
+    return man1, split1 / M.SPLIT_MANIFEST_NAME, tmp_path / "v2raw"
 
 
 def _run_pinned(tmp_path: Path, raw: Path, pin: Path, **kw):
@@ -766,82 +778,269 @@ def _run_pinned(tmp_path: Path, raw: Path, pin: Path, **kw):
     return man, M.split_generation_dir(tmp_path / "v2split", man)
 
 
+def _rows(path: Path) -> list[dict]:
+    return _read(path)
+
+
+def _write_rows(path: Path, rows: list[dict]) -> None:
+    path.write_bytes(b"".join((json.dumps(r) + "\n").encode("utf-8") for r in rows))
+
+
+def _row(lang: str, repo: str, text: str, i: int = 0) -> dict:
+    return {"text": text, "lang": lang, "repo": repo, "path": f"f{i}.{lang}", "license": "permissive",
+            "source": "synthetic", "sha1": f"{lang}-{repo}-{i}"}
+
+
+def _rehash(doc: dict) -> None:
+    """Recompute the integrity fields of a (mutated) source manifest so a test exercises one failure at a time."""
+    if not isinstance(doc.get("languages"), dict):
+        return
+    for lang, entry in doc["languages"].items():
+        lst = entry.get("heldout_repos_list")
+        if isinstance(lst, list):
+            entry["heldout_repo_list_sha256"] = hashlib.sha256("\n".join(map(str, lst)).encode("utf-8")).hexdigest()
+    doc["heldout_repo_list_sha256"] = hashlib.sha256("\n".join(sorted(
+        f"{lang}:{r}" for lang, e in doc["languages"].items() if isinstance(e.get("heldout_repos_list"), list)
+        for r in e["heldout_repos_list"])).encode("utf-8")).hexdigest()
+
+
+def _edit_pin(pin: Path, mutate, rehash: bool = True) -> None:
+    doc = json.loads(pin.read_bytes())
+    mutate(doc)
+    if rehash:
+        _rehash(doc)
+    pin.write_text(json.dumps(doc), encoding="utf-8")
+
+
+def _canon_ids(repos) -> set:
+    from orrery.dataset_files import repository_id
+    return {repository_id(r) for r in repos}
+
+
 def test_pinned_heldout_is_exactly_previous_set_and_excluded_from_train(tmp_path):
     man1, pin, raw = _pin_fixture(tmp_path)
     man2, split2 = _run_pinned(tmp_path, raw, pin)
-    # the pin differs from what unpinned selection would pick on the bigger corpus (otherwise the test proves nothing)
     unpinned = M.run_split(raw_dir=raw, split_dir=tmp_path / "unpinned", workers=1,
                            heldout_min_bytes=1000, heldout_max_bytes=20000)
     assert any(unpinned["languages"][l]["heldout_repos_list"] != man1["languages"][l]["heldout_repos_list"]
                for l in ("python", "go"))
     for lang in ("python", "go"):
         want = man1["languages"][lang]["heldout_repos_list"]
-        assert want
-        assert man2["languages"][lang]["heldout_repos_list"] == want
+        assert want and man2["languages"][lang]["heldout_repos_list"] == want
         ho = {r["repo"] for r in _read(split2 / "heldout" / f"{lang}.jsonl")}
         tr = {r["repo"] for r in _read(split2 / "train" / f"{lang}.jsonl")}
         assert ho == set(want)
         assert tr and not (tr & set(want))  # train exclusion
-        assert man2["languages"][lang]["heldout_pin"] == {"pinned": len(want), "found": len(want),
-                                                          "found_after_near_dup": len(want)}
+        pinst = man2["languages"][lang]["heldout_pin"]
+        assert (pinst["pinned"], pinst["found"], pinst["found_after_near_dup"]) == (len(want),) * 3
+        assert pinst["source_heldout_docs_missing"] == 0 and pinst["repos_with_doc_shortfall"] == 0
+        assert all(v["docs"] == v["source_docs"] > 0 for v in pinst["repos"].values())
+        assert man2["languages"][lang]["heldout_selection"]["pinned"] is True
+        assert {"target_bytes", "hard_limit_bytes", "below_floor"} <= set(man2["languages"][lang]["heldout_selection"])
+    assert man2["heldout_repo_list_sha256"] == man1["heldout_repo_list_sha256"]
     clean = _read(split2 / "heldout" / "heldout_clean.jsonl")
     assert {(r["lang"], r["repo"]) for r in clean} == {
         (l, r) for l in ("python", "go") for r in man1["languages"][l]["heldout_repos_list"]}
 
 
-def test_pinned_manifest_records_source_and_counts(tmp_path):
-    import hashlib
+def test_pinned_manifest_records_provenance(tmp_path):
     man1, pin, raw = _pin_fixture(tmp_path)
     man2, _ = _run_pinned(tmp_path, raw, pin)
     rec = man2["heldout_pin"]
     assert rec["source_sha256"] == hashlib.sha256(pin.read_bytes()).hexdigest()
     assert rec["source"].endswith(M.SPLIT_MANIFEST_NAME) and rec["source"].startswith("<WORK>/")
+    assert rec["source_heldout_repo_list_sha256"] == man1["heldout_repo_list_sha256"]
+    assert rec["source_generation_dir"] == man1["generation_dir"]
     assert rec["languages"]["python"]["pinned"] == len(man1["languages"]["python"]["heldout_repos_list"])
-    assert rec["languages"]["go"]["found"] == rec["languages"]["go"]["pinned"]
+    assert rec["unpinned_languages"] == [] and rec["strict"] is False
+    assert man2["languages"]["go"]["heldout_pin"]["source_heldout_sha256"] == man1["languages"]["go"]["heldout_sha256"]
+    assert "heldout_near_dup_in_train" in man2["languages"]["python"]
+    assert rec["heldout_near_dup_in_train_docs"] == 0
 
 
 def test_pinned_repo_missing_from_raw_fails(tmp_path):
     man1, pin, raw = _pin_fixture(tmp_path)
     victim = man1["languages"]["go"]["heldout_repos_list"][0]
-    kept = [ln for ln in (raw / "go.jsonl").read_bytes().split(b"\n") if ln.strip() and json.loads(ln)["repo"] != victim]
-    (raw / "go.jsonl").write_bytes(b"\n".join(kept) + b"\n")
+    _write_rows(raw / "go.jsonl", [r for r in _rows(raw / "go.jsonl") if r["repo"] != victim])
     with pytest.raises(ValueError, match="not in the raw input"):
         _run_pinned(tmp_path, raw, pin)
 
 
-def test_pin_manifest_missing_language_fails(tmp_path):
+def test_pin_manifest_missing_language_fails_unless_allowed(tmp_path):
     man1, pin, raw = _pin_fixture(tmp_path)
-    doc = json.loads(pin.read_bytes())
-    del doc["languages"]["go"]
-    pin.write_text(json.dumps(doc), encoding="utf-8")
+    _edit_pin(pin, lambda d: d["languages"].pop("go"))
     with pytest.raises(ValueError, match="no languages"):
         _run_pinned(tmp_path, raw, pin)
+    man2, split2 = _run_pinned(tmp_path, raw, pin, pin_allow_new_langs=True)
+    assert man2["heldout_pin"]["unpinned_languages"] == ["go"] and man2["heldout_pin"]["languages"]["go"] is None
+    assert man2["languages"]["python"]["heldout_repos_list"] == man1["languages"]["python"]["heldout_repos_list"]
+    assert man2["languages"]["go"]["heldout_repos_list"] and "pinned" not in man2["languages"]["go"]["heldout_selection"]
 
 
-@pytest.mark.parametrize("mutate", [
-    lambda d: d.update(schema="something-else"),
-    lambda d: d.update(format="other-format"),
-    lambda d: d.update(languages=[]),
-    lambda d: d["languages"]["go"].update(heldout_repos_list="nope"),
-    lambda d: d["languages"]["go"].update(heldout_repos_list=[]),
+def test_pin_flags_require_a_pin(tmp_path):
+    spec = {"python": _many_repos("p", 10, 3)}
+    _write_raw(tmp_path / "raw", spec)
+    with pytest.raises(ValueError, match="need --heldout-repos-from"):
+        M.run_split(raw_dir=tmp_path / "raw", split_dir=tmp_path / "s", workers=1, strict_pin=True)
+
+
+@pytest.mark.parametrize("name,mutate,rehash", [
+    ("schema", lambda d: d.update(schema="something-else"), True),
+    ("format", lambda d: d.update(format="other-format"), True),
+    ("languages-not-object", lambda d: d.update(languages=[]), True),
+    ("list-not-list", lambda d: d["languages"]["go"].update(heldout_repos_list="nope"), True),
+    ("empty-list", lambda d: d["languages"]["go"].update(heldout_repos_list=[]), True),
+    ("non-string-entry", lambda d: d["languages"]["go"]["heldout_repos_list"].append(42), True),
+    ("unknown-entry", lambda d: d["languages"]["go"]["heldout_repos_list"].append("unknown"), True),
+    ("blank-entry", lambda d: d["languages"]["go"]["heldout_repos_list"].append("  "), True),
+    ("duplicate-entry", lambda d: d["languages"]["go"]["heldout_repos_list"].append(d["languages"]["go"]["heldout_repos_list"][0]), True),
+    ("list-hash-mismatch", lambda d: d["languages"]["go"]["heldout_repos_list"].append("extra/repo"), False),
+    ("overall-hash-mismatch", lambda d: d.update(heldout_repo_list_sha256="0" * 64), False),
+    ("source-heldout-hash", lambda d: d["languages"]["go"].update(heldout_sha256="0" * 64), True),
 ])
-def test_pin_manifest_unexpected_format_fails(tmp_path, mutate):
+def test_pin_manifest_malformed_is_refused(tmp_path, name, mutate, rehash):
     man1, pin, raw = _pin_fixture(tmp_path)
-    doc = json.loads(pin.read_bytes())
-    mutate(doc)
-    pin.write_text(json.dumps(doc), encoding="utf-8")
+    _edit_pin(pin, mutate, rehash)
     with pytest.raises(ValueError, match="heldout-repos-from"):
         _run_pinned(tmp_path, raw, pin)
 
 
-def test_default_split_unchanged_without_pin(tmp_path):
-    man, split = _split(tmp_path, {"python": _many_repos("p", 40, 5)})
-    assert man["heldout_pin"] is None
-    assert man["languages"]["python"]["heldout_pin"] is None
-    sel = man["languages"]["python"]["heldout_selection"]
-    assert "target_bytes" in sel and "pinned" not in sel
-    want, _ = M.choose_heldout_repos(
-        {r: len(_doc_text("python", r, 0).encode()) * 0 + sum(len(_doc_text("python", r, i).encode()) for i in range(5))
-         for r in _many_repos("p", 40, 5)},
-        lang="python", seed=1337, min_bytes=1000, max_bytes=20000)
-    assert man["languages"]["python"]["heldout_repos_list"] == want
+def test_pin_manifest_invalid_json_is_refused(tmp_path):
+    man1, pin, raw = _pin_fixture(tmp_path)
+    pin.write_bytes(b"{not json")
+    with pytest.raises(ValueError, match="not valid JSON"):
+        _run_pinned(tmp_path, raw, pin)
+
+
+def test_pin_source_heldout_file_missing_is_refused(tmp_path):
+    man1, pin, raw = _pin_fixture(tmp_path)
+    (M.split_generation_dir(pin.parent, man1) / "heldout" / "go.jsonl").unlink()
+    with pytest.raises(ValueError, match="source split files are missing"):
+        _run_pinned(tmp_path, raw, pin)
+
+
+def test_default_split_output_is_byte_identical_to_pre_change_builder(tmp_path):
+    """Golden hashes were generated by the 634cdf3 builder; nothing here is recomputed with the new code."""
+    _write_raw(tmp_path / "raw", {"python": _many_repos("p", 40, 5), "go": _many_repos("g", 30, 4)}, with_meta=True)
+    man = M.run_split(raw_dir=tmp_path / "raw", split_dir=tmp_path / "split", workers=1,
+                      heldout_min_bytes=1000, heldout_max_bytes=20000)
+    gen = M.split_generation_dir(tmp_path / "split", man)
+    assert "heldout_pin" not in man and all("heldout_pin" not in v and "heldout_near_dup_in_train" not in v
+                                            and "heldout_variant_repos_list" not in v for v in man["languages"].values())
+    doc = json.loads(json.dumps(man))
+    for k in ("wall_seconds", "raw_dir", "generation_dir"):
+        doc.pop(k, None)
+    for v in doc["languages"].values():
+        v.pop("seconds", None)
+    assert hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest() == GOLDEN_MANIFEST_SHA256
+    files = {str(p.relative_to(gen)).replace("\\", "/"): hashlib.sha256(p.read_bytes()).hexdigest()
+             for p in sorted(gen.rglob("*.jsonl"))}
+    assert files == GOLDEN_FILES
+
+
+def test_pinned_repo_case_and_whitespace_variants_are_held_out_never_train(tmp_path):
+    man1, pin, raw = _pin_fixture(tmp_path)
+    victim = man1["languages"]["python"]["heldout_repos_list"][0]
+    variant = "  " + victim.upper() + " "
+    assert variant != victim
+    rows = _rows(raw / "python.jsonl")
+    for n, r in enumerate(x for x in rows if x["repo"] == victim):
+        if n % 2:
+            r["repo"] = variant
+    _write_rows(raw / "python.jsonl", rows)
+    man2, split2 = _run_pinned(tmp_path, raw, pin)
+    lang = man2["languages"]["python"]
+    assert lang["heldout_repos_list"] == man1["languages"]["python"]["heldout_repos_list"]
+    assert lang["heldout_variant_repos_list"] == [variant]
+    ho = {r["repo"] for r in _read(split2 / "heldout" / "python.jsonl")}
+    tr = {r["repo"] for r in _read(split2 / "train" / "python.jsonl")}
+    assert variant in ho and victim in ho
+    assert not (_canon_ids(tr) & _canon_ids(ho))
+    assert lang["heldout_pin"]["repos"][victim]["docs"] == 5  # exact + variant spellings together
+
+
+def test_pinned_repo_present_only_as_variant_is_found(tmp_path):
+    man1, pin, raw = _pin_fixture(tmp_path)
+    victim = man1["languages"]["go"]["heldout_repos_list"][0]
+    rows = _rows(raw / "go.jsonl")
+    for r in rows:
+        if r["repo"] == victim:
+            r["repo"] = victim.upper()
+    _write_rows(raw / "go.jsonl", rows)
+    man2, split2 = _run_pinned(tmp_path, raw, pin)
+    assert victim.upper() in {r["repo"] for r in _read(split2 / "heldout" / "go.jsonl")}
+    assert victim.upper() not in {r["repo"] for r in _read(split2 / "train" / "go.jsonl")}
+
+
+def test_unpinned_selection_never_splits_a_repo_across_case_variants(tmp_path):
+    spec = {f"Owner{k}/Repo{k}": 3 for k in range(25)} | {f"owner{k}/repo{k} ": 3 for k in range(25)}
+    man, split = _split(tmp_path, {"python": spec}, heldout_frac=0.4, heldout_min_bytes=100)
+    split = M.split_generation_dir(split, man)
+    ho = {r["repo"] for r in _read(split / "heldout" / "python.jsonl")}
+    tr = {r["repo"] for r in _read(split / "train" / "python.jsonl")}
+    assert ho and tr and not (_canon_ids(ho) & _canon_ids(tr))
+    assert man["languages"]["python"].get("heldout_variant_repos_list")
+
+
+def test_pin_shortfall_warns_and_strict_pin_fails(tmp_path):
+    man1, pin, raw = _pin_fixture(tmp_path)
+    victim = man1["languages"]["go"]["heldout_repos_list"][0]
+    seen = 0
+    kept = []
+    for r in _rows(raw / "go.jsonl"):
+        if r["repo"] == victim:
+            seen += 1
+            if seen > 2:
+                continue
+        kept.append(r)
+    _write_rows(raw / "go.jsonl", kept)
+    man2, _ = _run_pinned(tmp_path, raw, pin)
+    pinst = man2["languages"]["go"]["heldout_pin"]
+    assert pinst["repos_with_doc_shortfall"] == 1 and pinst["source_heldout_docs_missing"] == 2
+    assert pinst["repos"][victim] == {"docs": 2, "bytes": pinst["repos"][victim]["bytes"], "source_docs": 4}
+    assert any("fewer held-out docs" in w for w in man2["heldout_pin"]["warnings"])
+    with pytest.raises(ValueError, match="strict pin"):
+        M.run_split(raw_dir=raw, split_dir=tmp_path / "strict", workers=1, heldout_repos_from=pin, strict_pin=True,
+                    heldout_min_bytes=1000, heldout_max_bytes=20000)
+
+
+def test_pinned_repo_fully_near_dup_removed_is_found_in_raw_but_not_after_near_dup(tmp_path):
+    """A different repo carrying identical docs earlier in the file (cross-repo near-dup) removes the pinned repo's docs."""
+    man1, pin, raw = _pin_fixture(tmp_path)
+    victim = man1["languages"]["go"]["heldout_repos_list"][0]
+    rows = _rows(raw / "go.jsonl")
+    decoy = [dict(r, repo="decoy/clone", sha1="decoy-" + r["sha1"]) for r in rows if r["repo"] == victim]
+    _write_rows(raw / "go.jsonl", decoy + rows)
+    man2, split2 = _run_pinned(tmp_path, raw, pin)
+    pinst = man2["languages"]["go"]["heldout_pin"]
+    assert pinst["found"] == pinst["pinned"] and pinst["found_after_near_dup"] == pinst["pinned"] - 1
+    assert pinst["repos"][victim]["docs"] == 0 and pinst["source_heldout_docs_missing"] == 4
+    assert victim in man2["languages"]["go"]["heldout_repos_list"]  # the pinned set itself is unchanged
+    assert not any(r["repo"] == victim for r in _read(split2 / "train" / "go.jsonl"))
+    with pytest.raises(ValueError, match="strict pin"):
+        M.run_split(raw_dir=raw, split_dir=tmp_path / "strict", workers=1, heldout_repos_from=pin, strict_pin=True,
+                    heldout_min_bytes=1000, heldout_max_bytes=20000)
+
+
+def test_heldout_near_dup_exposure_to_train_is_measured_not_dropped(tmp_path):
+    man1, pin, raw = _pin_fixture(tmp_path)
+    base, _ = _run_pinned(tmp_path / "base", raw, pin)
+    assert base["languages"]["python"]["heldout_near_dup_in_train"]["docs"] == 0
+    victim = man1["languages"]["python"]["heldout_repos_list"][0]
+    lines = _doc_text("python", victim, 0).splitlines()
+    half = len(lines) // 2
+
+    def filler(tag):
+        return [f"filler_{tag}_{j} = unique_filler_value({j}, 'zzz{tag}')" for j in range(20)]
+
+    t1 = "\n".join(lines[:half] + filler("a")) + "\n"
+    t2 = "\n".join(lines[half:] + filler("b")) + "\n"
+    rows = _rows(raw / "python.jsonl") + [_row("python", "extra/t1", t1, 1), _row("python", "extra/t2", t2, 2)]
+    _write_rows(raw / "python.jsonl", rows)
+    man2, split2 = _run_pinned(tmp_path / "exp", raw, pin)
+    ex = man2["languages"]["python"]["heldout_near_dup_in_train"]
+    assert ex["docs"] == 1 and ex["bytes"] > 0 and ex["heldout_docs"] == man2["languages"]["python"]["heldout_docs"]
+    assert man2["heldout_pin"]["heldout_near_dup_in_train_docs"] == 1
+    # measured only: the held-out set and its docs are exactly the unexposed run's
+    assert man2["languages"]["python"]["heldout_docs"] == base["languages"]["python"]["heldout_docs"]
+    assert man2["languages"]["python"]["heldout_repos_list"] == man1["languages"]["python"]["heldout_repos_list"]
