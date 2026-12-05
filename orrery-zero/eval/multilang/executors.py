@@ -163,6 +163,10 @@ class _TailReader(threading.Thread):
         finally:
             self._stream.close()
 
+    @property
+    def truncated(self) -> bool:
+        return self.total > self._limit
+
     def text(self) -> str:
         data = bytes(self._buf[-self._limit:])
         s = data.decode("utf-8", errors="replace")
@@ -178,6 +182,7 @@ class ProcOutcome(NamedTuple):
     timed_out: bool
     seconds: float
     launch_error: Optional[str]
+    truncated: bool = False
 
 
 def run_process(argv: list, *, cwd: str, env: dict, timeout: float, tail: int = DEFAULT_OUTPUT_TAIL) -> ProcOutcome:
@@ -217,7 +222,7 @@ def run_process(argv: list, *, cwd: str, env: dict, timeout: float, tail: int = 
             except Exception:
                 pass
     return ProcOutcome(proc.returncode if not timed_out else None, out_r.text(), err_r.text(), timed_out,
-                       time.monotonic() - t0, None)
+                       time.monotonic() - t0, None, bool(getattr(out_r, "truncated", False)))
 
 
 # --------------------------------------------------------------------------------------------------
@@ -451,6 +456,8 @@ def _finish(compile_out: Optional[ProcOutcome], run_out: Optional[ProcOutcome], 
         return ExecResult(False, STATUS_FAIL, "", run_out.launch_error, secs)
     if run_out.timed_out:
         return ExecResult(False, STATUS_TIMEOUT, run_out.stdout, run_out.stderr, secs)
+    if run_out.truncated:
+        return ExecResult(False, STATUS_FAIL, run_out.stdout, run_out.stderr, secs)
     token = _COMPLETION_TOKEN.get()
     lines = run_out.stdout.splitlines()
     ok = run_out.returncode == 0 and token is not None and bool(lines) and lines[-1] == token
@@ -698,7 +705,8 @@ def run_program(lang: str, source: str, *, timeout: float = DEFAULT_RUN_TIMEOUT,
                                             or not isinstance(outcome.stdout, (str, bytes))
                                             or not isinstance(outcome.stderr, (str, bytes))
                                             or (outcome.returncode is not None and type(outcome.returncode) is not int)
-                                            or not isinstance(outcome.timed_out, bool)
+                                            or type(outcome.timed_out) is not bool
+                                            or type(outcome.truncated) is not bool
                                             or (outcome.launch_error is not None and not isinstance(outcome.launch_error, (str, bytes)))):
                     raise ExecutionRefused("isolation backend returned invalid process outcomes")
                 if outcome is not None:

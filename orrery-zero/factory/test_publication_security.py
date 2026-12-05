@@ -17,20 +17,63 @@ sys.path.insert(0, str(FACTORY))
 
 
 def _private_branch_files(root, base, cloud):
-    paths = set()
+    added_or_untracked = set()
     for args in (
         ["diff", "--diff-filter=A", "--name-only", "-z", base],
         ["ls-files", "--others", "--exclude-standard", "-z"],
     ):
         names = subprocess.check_output(["git", *args], cwd=root)
-        paths.update(os.fsdecode(name) for name in names.split(b"\0") if name)
-    hits = []
-    for name in sorted(paths):
+        added_or_untracked.update(os.fsdecode(name) for name in names.split(b"\0") if name)
+    hits = set()
+    for name in sorted(added_or_untracked):
         try:
-            cloud._check_staging_file(root / name)
+            cloud._check_staging_file(root / name, root=root)
         except ValueError:
-            hits.append(name)
-    return hits
+            hits.add(name)
+    modified_raw = subprocess.check_output(
+        ["git", "diff", "--diff-filter=MR", "--name-only", "-z", base], cwd=root
+    )
+    modified = sorted(set(os.fsdecode(name) for name in modified_raw.split(b"\0") if name) - added_or_untracked)
+    if modified:
+        diff = subprocess.check_output(
+            ["git", "-c", "core.quotepath=false", "diff", "--unified=0", "--no-color", "--no-ext-diff", base, "--", *modified],
+            cwd=root,
+        )
+        current_name = None
+        added_lines: list[bytes] = []
+        is_binary = False
+
+        def _flush():
+            if current_name is None:
+                return
+            if added_lines:
+                if cloud._contains_home_path(b"\n".join(added_lines)):
+                    hits.add(current_name)
+            elif is_binary:
+                try:
+                    cloud._check_staging_file(root / current_name, root=root)
+                except ValueError:
+                    hits.add(current_name)
+
+        for line in diff.splitlines():
+            if line.startswith(b"diff --git "):
+                _flush()
+                current_name = None
+                added_lines = []
+                is_binary = False
+            elif line.startswith(b"+++ b/"):
+                current_name = os.fsdecode(line[6:])
+            elif line.startswith(b"Binary files ") or line.startswith(b"GIT binary patch"):
+                is_binary = True
+                if current_name is None and b" b/" in line:
+                    tail = line.split(b" b/", 1)[1]
+                    if tail.endswith(b" differ"):
+                        tail = tail[:-7]
+                    current_name = os.fsdecode(tail)
+            elif line.startswith(b"+") and not line.startswith(b"+++"):
+                added_lines.append(line[1:])
+        _flush()
+    return sorted(hits)
 
 
 def test_branch_added_files_do_not_embed_home_paths(cloud):
@@ -46,6 +89,27 @@ def test_untracked_home_path_uses_the_upload_policy(tmp_path, cloud):
     private = "/".join(("", "root", "synthetic", "notes"))
     (tmp_path / "notes.bin").write_bytes(private.encode("utf-16-le"))
     assert _private_branch_files(tmp_path, empty_tree, cloud) == ["notes.bin"]
+
+
+def test_modified_tracked_file_added_lines_are_scanned(tmp_path, cloud):
+    """N1: newly added lines in modified tracked files must be scanned for home paths."""
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+    tracked = tmp_path / "tracked.py"
+    tracked.write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "tracked.py"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=tmp_path, check=True)
+    base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_path).decode().strip()
+
+    # Benign modification produces no hit.
+    tracked.write_text("x = 1\ny = 2\n", encoding="utf-8")
+    assert _private_branch_files(tmp_path, base, cloud) == []
+
+    # Added line containing a home path is caught.
+    private = "/".join(("", "home", "synthetic_user", "notes"))
+    tracked.write_text(f"x = 1\ny = 2\npath = {private!r}\n", encoding="utf-8")
+    assert _private_branch_files(tmp_path, base, cloud) == ["tracked.py"]
 
 
 def test_phase1_report_matches_receipts_and_is_publishable(cloud):
@@ -96,6 +160,113 @@ def test_upload_reads_the_checked_snapshot(tmp_path, cloud):
     cloud.stage_training_bundle(staging_repo="test/local", tokenizer_path=tokenizer,
                                 proof_path=proof, manifest_path=proof, dry_run=False, api=Hub())
     assert observed["content"] == b'{"ok":true}'
+
+
+def _staging_fixture(tmp_path, monkeypatch, cloud):
+    repo = tmp_path / "repo"
+    (repo / "orrery").mkdir(parents=True)
+    proof = tmp_path / "proof.json"
+    proof.write_text('{"blocked_hits":0}', encoding="utf-8")
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "secret.json"
+    secret.write_text('{"outside":true}', encoding="utf-8")
+    snap = tmp_path / "snap"
+    snap.mkdir()
+    fake_stream = type("FakeStream", (), {
+        "DATASET_UPLOAD_EXTENSIONS": (".json",),
+        "DATASET_UPLOAD_EXACT_NAMES": (),
+    })
+    monkeypatch.setattr(cloud, "_import_controller_deps", lambda _: (None, fake_stream))
+    return repo, proof, data_dir, outside, secret, snap
+
+
+def test_staging_refuses_file_symlink_outside_root(tmp_path, monkeypatch, cloud):
+    repo, proof, data_dir, _, secret, snap = _staging_fixture(tmp_path, monkeypatch, cloud)
+    link = data_dir / "leak.json"
+    try:
+        os.symlink(secret, link)
+    except OSError as exc:
+        pytest.skip(f"file symlinks unavailable: {type(exc).__name__}")
+    with pytest.raises(ValueError, match="link|reparse|outside"):
+        cloud._collect_staging_files(repo_root=repo, proof_path=proof, manifest_path=None,
+                                     tokenizer_path=None, data_dir=data_dir, snapshot_dir=snap)
+
+
+def test_staging_refuses_hardlink_outside_root(tmp_path, monkeypatch, cloud):
+    repo, proof, data_dir, _, secret, snap = _staging_fixture(tmp_path, monkeypatch, cloud)
+    alias = data_dir / "hard.json"
+    try:
+        os.link(secret, alias)
+    except OSError as exc:
+        pytest.skip(f"hardlinks unavailable: {type(exc).__name__}")
+    with pytest.raises(ValueError, match="hardlink|link"):
+        cloud._collect_staging_files(repo_root=repo, proof_path=proof, manifest_path=None,
+                                     tokenizer_path=None, data_dir=data_dir, snapshot_dir=snap)
+
+
+def test_staging_refuses_directory_junction_or_dir_link_outside_root(tmp_path, monkeypatch, cloud):
+    repo, proof, data_dir, outside, _, snap = _staging_fixture(tmp_path, monkeypatch, cloud)
+    linked_dir = data_dir / "sub"
+    if os.name == "nt":
+        proc = subprocess.run(["cmd", "/c", "mklink", "/J", str(linked_dir), str(outside)],
+                              capture_output=True, text=True)
+        if proc.returncode != 0:
+            pytest.skip(f"directory junctions unavailable: {proc.stderr.strip()}")
+    else:
+        try:
+            os.symlink(outside, linked_dir, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"directory symlinks unavailable: {type(exc).__name__}")
+    with pytest.raises(ValueError, match="link|reparse|outside"):
+        cloud._collect_staging_files(repo_root=repo, proof_path=proof, manifest_path=None,
+                                     tokenizer_path=None, data_dir=data_dir, snapshot_dir=snap)
+
+
+def test_staging_check_refuses_outside_root_and_fstat_identity_mismatch(tmp_path, monkeypatch, cloud):
+    selected_root = tmp_path / "selected"
+    selected_root.mkdir()
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"benign":true}', encoding="utf-8")
+    with pytest.raises(ValueError, match="outside"):
+        cloud._check_staging_file(outside, root=selected_root)
+
+    inside = selected_root / "ok.json"
+    inside.write_text('{"benign":true}', encoding="utf-8")
+    snap = tmp_path / "snap_ok"
+    cloud._check_staging_file(inside, snap, root=selected_root)
+    assert snap.read_text(encoding="utf-8") == '{"benign":true}'
+
+    if hasattr(os, "O_NOFOLLOW"):
+        seen_flags = []
+        real_open = os.open
+
+        def capture_open(path, flags, *args, **kwargs):
+            seen_flags.append(flags)
+            return real_open(path, flags, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(cloud.os, "open", capture_open)
+            cloud._check_staging_file(inside, root=selected_root)
+        assert seen_flags and (seen_flags[-1] & os.O_NOFOLLOW)
+
+    real_fstat = os.fstat
+
+    def swapped_fstat(fd):
+        st = real_fstat(fd)
+        return type("FakeStat", (), {
+            "st_mode": st.st_mode,
+            "st_nlink": st.st_nlink,
+            "st_dev": st.st_dev,
+            "st_ino": st.st_ino + 1,
+            "st_file_attributes": getattr(st, "st_file_attributes", 0),
+        })()
+
+    monkeypatch.setattr(cloud.os, "fstat", swapped_fstat)
+    with pytest.raises(ValueError, match="identity|changed"):
+        cloud._check_staging_file(inside, root=selected_root)
 
 
 @pytest.mark.parametrize("private_file", [False, True])

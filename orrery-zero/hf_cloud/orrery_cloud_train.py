@@ -35,6 +35,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -166,19 +167,90 @@ def _verify_proof_or_report(proof_path: Path) -> tuple[bool, dict[str, Any]]:
 
 # Match the prefix in plain text, JSON-escaped strings and common binary metadata.
 _HOME_PATH = re.compile(rb"(?i)(?:[a-z]:[\\/]{1,4}users|[/\\](?:home|users)|/root)[/\\]{1,4}[^\\/<>%$\x00\s\"']")
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
 
-def _check_staging_file(path: Path, destination: Path | None = None) -> None:
-    """Validate the same bytes that go to the private upload snapshot."""
-    tail = b""
-    with path.open("rb") as source, (destination.open("xb") if destination else nullcontext()) as output:
-        for chunk in iter(lambda: source.read(1 << 20), b""):
-            data = tail + chunk
-            if _HOME_PATH.search(data) or (b"\x00" in data and _HOME_PATH.search(data.replace(b"\x00", b""))):
-                raise ValueError("Refusing to stage a file containing an absolute home path")
-            if output is not None:
-                output.write(chunk)
-            tail = data[-128:]
+def _contains_home_path(data: bytes) -> bool:
+    return bool(_HOME_PATH.search(data) or (b"\x00" in data and _HOME_PATH.search(data.replace(b"\x00", b""))))
+
+
+def _is_link_or_reparse(info: Any) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _assert_not_link_or_reparse(path: Path) -> Any:
+    info = path.lstat()
+    if _is_link_or_reparse(info):
+        raise ValueError("Refusing to stage a linked or reparse-point path")
+    return info
+
+
+def _check_staging_file(path: Path, destination: Path | None = None, *, root: Path | None = None) -> None:
+    """Validate the same bytes that go to the private upload snapshot.
+
+    Refuses symlinks, junctions/reparse points, hardlinks (st_nlink > 1), paths
+    resolving outside their selected root, and opened-handle identity mismatches.
+    """
+    selected_root = Path(root) if root is not None else Path(path).parent
+    abs_root = Path(os.path.abspath(selected_root))
+    abs_path = Path(os.path.abspath(path))
+    if abs_path == abs_root or abs_root not in abs_path.parents:
+        raise ValueError("Refusing to stage a file outside its selected root")
+
+    leaf_info = None
+    component = abs_path
+    while True:
+        info = _assert_not_link_or_reparse(component)
+        if component == abs_path:
+            leaf_info = info
+        if component == abs_root:
+            break
+        component = component.parent
+
+    if leaf_info is None or not stat.S_ISREG(leaf_info.st_mode):
+        raise ValueError("Refusing to stage a non-regular file")
+    if leaf_info.st_nlink > 1:
+        raise ValueError("Refusing to stage a hardlinked file")
+
+    resolved_root = abs_root.resolve(strict=True)
+    resolved_path = abs_path.resolve(strict=True)
+    try:
+        resolved_path.relative_to(resolved_root)
+    except ValueError:
+        raise ValueError("Refusing to stage a file outside its selected root") from None
+
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(abs_path, flags)
+    except FileNotFoundError:
+        raise
+    except OSError:
+        raise ValueError("Refusing to stage a linked or reparse-point path") from None
+
+    try:
+        source = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+    with source:
+        opened = os.fstat(source.fileno())
+        if _is_link_or_reparse(opened) or not stat.S_ISREG(opened.st_mode):
+            raise ValueError("Refusing to stage a non-regular or linked file")
+        if opened.st_nlink > 1:
+            raise ValueError("Refusing to stage a hardlinked file")
+        if not os.path.samestat(leaf_info, opened):
+            raise ValueError("Refusing to stage a file whose identity changed while opening")
+
+        tail = b""
+        with (destination.open("xb") if destination else nullcontext()) as output:
+            for chunk in iter(lambda: source.read(1 << 20), b""):
+                data = tail + chunk
+                if _contains_home_path(data):
+                    raise ValueError("Refusing to stage a file containing an absolute home path")
+                if output is not None:
+                    output.write(chunk)
+                tail = data[-128:]
 
 
 def _collect_staging_files(
@@ -191,42 +263,60 @@ def _collect_staging_files(
     snapshot_dir: Path | None = None,
 ) -> dict[str, Path]:
     _, hf_pro_stream = _import_controller_deps(repo_root)
-    files: dict[str, Path] = {}
+    files: dict[str, tuple[Path, Path]] = {}
 
     orrery_dir = repo_root / "orrery"
     if not orrery_dir.is_dir():
         raise FileNotFoundError(f"Missing orrery package directory: {orrery_dir}")
+    _assert_not_link_or_reparse(orrery_dir)
     for p in sorted(orrery_dir.glob("*.py")):
-        if p.is_file() and not p.name.startswith("."):
-            files[f"orrery/{p.name}"] = p
+        if not p.name.startswith("."):
+            _assert_not_link_or_reparse(p)
+            if p.is_file():
+                files[f"orrery/{p.name}"] = (p, orrery_dir)
 
     sizing_json = repo_root / DEFAULT_SIZING_PLAN_REL
-    if sizing_json.is_file():
-        files["orrery-zero/sizing/DUAL-NODE-SIZING-PLAN.json"] = sizing_json
+    if sizing_json.exists() or sizing_json.is_symlink():
+        _assert_not_link_or_reparse(sizing_json)
+        if sizing_json.is_file():
+            files["orrery-zero/sizing/DUAL-NODE-SIZING-PLAN.json"] = (sizing_json, repo_root)
 
     hf_cloud_dir = repo_root / "orrery-zero" / "hf_cloud"
     for fname in ("__init__.py", "hf_jobs_burst.py", "orrery_cloud_train.py"):
         fp = hf_cloud_dir / fname
-        if fp.is_file():
-            files[f"orrery-zero/hf_cloud/{fname}"] = fp
+        if fp.exists() or fp.is_symlink():
+            _assert_not_link_or_reparse(fp)
+            if fp.is_file():
+                files[f"orrery-zero/hf_cloud/{fname}"] = (fp, repo_root)
 
-    files["DECONTAMINATION-PROOF-ZERO.json"] = proof_path
-    if manifest_path is not None and manifest_path.is_file():
-        files["FACTORY-MANIFEST.json"] = manifest_path
+    proof_p = Path(proof_path)
+    files["DECONTAMINATION-PROOF-ZERO.json"] = (proof_p, proof_p.parent)
+    if manifest_path is not None:
+        manifest_p = Path(manifest_path)
+        if manifest_p.exists() or manifest_p.is_symlink():
+            _assert_not_link_or_reparse(manifest_p)
+            if manifest_p.is_file():
+                files["FACTORY-MANIFEST.json"] = (manifest_p, manifest_p.parent)
 
     if tokenizer_path is not None:
         tp = Path(tokenizer_path)
+        if tp.exists() or tp.is_symlink():
+            _assert_not_link_or_reparse(tp)
         if tp.is_dir():
             for fname in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "tokenizer_build.json"):
                 cand = tp / fname
-                if cand.is_file():
-                    files[f"tokenizer/{fname}"] = cand
+                if cand.exists() or cand.is_symlink():
+                    _assert_not_link_or_reparse(cand)
+                    if cand.is_file():
+                        files[f"tokenizer/{fname}"] = (cand, tp)
         elif tp.is_file():
-            files[f"tokenizer/{tp.name}"] = tp
+            files[f"tokenizer/{tp.name}"] = (tp, tp.parent)
             for fname in ("tokenizer_config.json", "special_tokens_map.json", "tokenizer_build.json"):
                 cand = tp.parent / fname
-                if cand.is_file() and f"tokenizer/{fname}" not in files:
-                    files[f"tokenizer/{fname}"] = cand
+                if (cand.exists() or cand.is_symlink()) and f"tokenizer/{fname}" not in files:
+                    _assert_not_link_or_reparse(cand)
+                    if cand.is_file():
+                        files[f"tokenizer/{fname}"] = (cand, tp.parent)
         else:
             raise FileNotFoundError(f"Tokenizer path does not exist: {tp}")
 
@@ -234,25 +324,44 @@ def _collect_staging_files(
         dd = Path(data_dir)
         if not dd.is_dir():
             raise FileNotFoundError(f"Staging data_dir does not exist: {dd}")
+        _assert_not_link_or_reparse(dd)
         allowed_exts = set(hf_pro_stream.DATASET_UPLOAD_EXTENSIONS) | {".bin"}
         allowed_names = set(hf_pro_stream.DATASET_UPLOAD_EXACT_NAMES) | {"manifest.json"}
-        for p in sorted(dd.rglob("*")):
-            if not p.is_file():
-                continue
-            rel = p.relative_to(dd)
-            if any(part.startswith(".") or part == "__pycache__" or part.startswith(("tmp", "work-")) for part in rel.parts):
-                continue
-            if rel.name in allowed_names or p.suffix.lower() in allowed_exts:
-                files[f"data/{rel.as_posix()}"] = p
+        for dirpath, dirnames, filenames in os.walk(dd, followlinks=False):
+            current = Path(dirpath)
+            kept_dirs = []
+            for dname in sorted(dirnames):
+                if dname.startswith(".") or dname == "__pycache__" or dname.startswith(("tmp", "work-")):
+                    continue
+                _assert_not_link_or_reparse(current / dname)
+                kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+            for fname in sorted(filenames):
+                if fname.startswith(".") or fname.startswith(("tmp", "work-")):
+                    continue
+                p = current / fname
+                rel = p.relative_to(dd)
+                if rel.name in allowed_names or p.suffix.lower() in allowed_exts:
+                    _assert_not_link_or_reparse(p)
+                    files[f"data/{rel.as_posix()}"] = (p, dd)
 
     return _checked_files(files, snapshot_dir)
 
 
-def _checked_files(files: dict[str, Path], snapshot_dir: Path | None) -> dict[str, Path]:
+def _checked_files(
+    files: dict[str, Path | tuple[Path, Path]],
+    snapshot_dir: Path | None,
+    *,
+    root: Path | None = None,
+) -> dict[str, Path]:
     checked = {}
-    for index, (name, path) in enumerate(files.items()):
+    for index, (name, item) in enumerate(files.items()):
+        if isinstance(item, tuple):
+            path, item_root = item
+        else:
+            path, item_root = item, root
         snapshot = snapshot_dir / str(index) if snapshot_dir is not None else None
-        _check_staging_file(path, snapshot)
+        _check_staging_file(path, snapshot, root=item_root)
         checked[name] = snapshot or path
     return checked
 
@@ -2043,7 +2152,7 @@ def run_remote_worker(
             if p.is_file() and (p.suffix in (".safetensors", ".json", ".py", ".pt", ".md") or p.name == "LICENSE")
         ]
         with tempfile.TemporaryDirectory(prefix="orrery-release-", dir=eff_work) as snapshot:
-            files = _checked_files({p.name: p for p in upload_candidates}, Path(snapshot))
+            files = _checked_files({p.name: p for p in upload_candidates}, Path(snapshot), root=upload_dir)
             ops = [CommitOperationAdd(path_in_repo=name, path_or_fileobj=str(path)) for name, path in files.items()]
             commit_kw: dict[str, Any] = {
                 "repo_id": checkpoint_repo,

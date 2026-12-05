@@ -8,20 +8,38 @@ import re
 from typing import Any
 
 
-def default_work_root() -> Path:
-    """External workspace used for local corpora and tokenizer artifacts."""
-    configured = os.environ.get("ORRERY_WORK_ROOT")
+def _is_filesystem_root(path: Path) -> bool:
+    return path.parent == path
+
+
+def default_work_root(work_root: str | Path | None = None) -> Path:
+    """External workspace used for local corpora and tokenizer artifacts.
+
+    Never resolves to a filesystem or drive root. Outside the known
+    ``publish-orrery`` layout, requires an explicit ``work_root`` argument or
+    ``ORRERY_WORK_ROOT`` environment variable.
+    """
+    configured = work_root if work_root is not None else os.environ.get("ORRERY_WORK_ROOT")
     if configured:
-        return Path(configured).expanduser().absolute()
+        candidate = Path(configured).expanduser().absolute()
+        if _is_filesystem_root(candidate):
+            raise ValueError(f"Work root must not be a filesystem or drive root: {candidate}")
+        return candidate
     checkout = Path(__file__).resolve().parents[1]
     for directory in (checkout, *checkout.parents):
         if directory.name == "publish-orrery":
-            return directory.parent
-    return checkout.parent.parent
+            candidate = directory.parent
+            if not _is_filesystem_root(candidate):
+                return candidate
+            break
+    raise ValueError(
+        "Cannot infer an external work root outside the publish-orrery layout "
+        "(or at a filesystem/drive root); set ORRERY_WORK_ROOT or pass an explicit work root / directory flag."
+    )
 
 
-def default_multilang_corpus_dir() -> Path:
-    return default_work_root() / "orrery-zero" / "corpus_ml"
+def default_multilang_corpus_dir(work_root: str | Path | None = None) -> Path:
+    return default_work_root(work_root) / "orrery-zero" / "corpus_ml"
 
 
 def portable_path(path: str | Path, root: Path) -> str:

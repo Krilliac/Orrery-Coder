@@ -1611,7 +1611,11 @@ def test_empty_optim_opts_keeps_the_spec_hash_of_receipts_measured_before_the_ke
 def _find_tokenizer_dir() -> Path | None:
     from orrery.artifact_paths import default_work_root
 
-    candidate = default_work_root() / "orrery-zero" / "tokenizer" / "tok32k_code_v2"
+    try:
+        work_root = default_work_root()
+    except ValueError:
+        return None
+    candidate = work_root / "orrery-zero" / "tokenizer" / "tok32k_code_v2"
     return candidate if (candidate / "tokenizer.json").is_file() else None
 
 

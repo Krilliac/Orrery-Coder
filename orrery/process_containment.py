@@ -62,9 +62,10 @@ class _ProcessGroup:
     def close(self) -> None:
         """Kill stragglers (a script that left a background process behind) and release the job handle."""
         self.kill()
-        if self.job is not None:
-            _kernel32().CloseHandle(self.job)
-            self.job = None
+        job = self.job
+        self.job = None
+        if job is not None:
+            _kernel32().CloseHandle(job)
 
 
 if IS_WINDOWS:
@@ -76,8 +77,20 @@ if IS_WINDOWS:
                     ("th32OwnerProcessID", _wintypes.DWORD), ("tpBasePri", _wintypes.LONG), ("tpDeltaPri", _wintypes.LONG),
                     ("dwFlags", _wintypes.DWORD)]
 
+    class _JobBasicLimitInformation(_ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", _ctypes.c_int64), ("PerJobUserTimeLimit", _ctypes.c_int64),
+                    ("LimitFlags", _wintypes.DWORD), ("MinimumWorkingSetSize", _ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", _ctypes.c_size_t), ("ActiveProcessLimit", _wintypes.DWORD),
+                    ("Affinity", _ctypes.c_size_t), ("PriorityClass", _wintypes.DWORD), ("SchedulingClass", _wintypes.DWORD)]
+
+    class _JobExtendedLimitInformation(_ctypes.Structure):
+        _fields_ = [("BasicLimitInformation", _JobBasicLimitInformation), ("IoInfo", _ctypes.c_uint64 * 6),
+                    ("ProcessMemoryLimit", _ctypes.c_size_t), ("JobMemoryLimit", _ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", _ctypes.c_size_t), ("PeakJobMemoryUsed", _ctypes.c_size_t)]
+
 
 _KERNEL32_LOCK = threading.Lock()
+_NTDLL_LOCK = threading.Lock()
 
 
 @functools.lru_cache(maxsize=None)
@@ -91,6 +104,23 @@ def _kernel32():
         return _kernel32_unlocked()
 
 
+@functools.lru_cache(maxsize=None)
+def _ntdll_unlocked():
+    import ctypes
+    from ctypes import wintypes
+
+    lib = ctypes.WinDLL("ntdll")
+    lib.NtResumeProcess.argtypes = [wintypes.HANDLE]
+    lib.NtResumeProcess.restype = ctypes.c_long
+    return lib
+
+
+def _ntdll():
+    """ntdll with NtResumeProcess prototype set exactly once."""
+    with _NTDLL_LOCK:
+        return _ntdll_unlocked()
+
+
 def _load_kernel32():
     import ctypes
     from ctypes import wintypes
@@ -98,18 +128,26 @@ def _load_kernel32():
     lib = ctypes.WinDLL("kernel32", use_last_error=True)
     lib.CreateJobObjectW.restype = wintypes.HANDLE
     lib.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    lib.SetInformationJobObject.restype = wintypes.BOOL
     lib.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    lib.AssignProcessToJobObject.restype = wintypes.BOOL
     lib.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    lib.TerminateJobObject.restype = wintypes.BOOL
     lib.TerminateJobObject.argtypes = [wintypes.HANDLE, ctypes.c_uint]
+    lib.CloseHandle.restype = wintypes.BOOL
     lib.CloseHandle.argtypes = [wintypes.HANDLE]
     lib.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
     lib.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    lib.Thread32First.restype = wintypes.BOOL
     lib.Thread32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ThreadEntry)]
+    lib.Thread32Next.restype = wintypes.BOOL
     lib.Thread32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ThreadEntry)]
     lib.OpenThread.restype = wintypes.HANDLE
     lib.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     lib.ResumeThread.restype = wintypes.DWORD
     lib.ResumeThread.argtypes = [wintypes.HANDLE]
+    lib.GetShortPathNameW.restype = wintypes.DWORD
+    lib.GetShortPathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
     return lib
 
 
@@ -123,10 +161,7 @@ def _resume_process(pid: int, handle: int | None = None) -> None:
 
     if handle is not None:
         try:
-            ntdll = ctypes.WinDLL("ntdll")
-            ntdll.NtResumeProcess.argtypes = [ctypes.c_void_p]
-            ntdll.NtResumeProcess.restype = ctypes.c_long
-            if ntdll.NtResumeProcess(handle) == 0:
+            if _ntdll().NtResumeProcess(handle) == 0:
                 return
         except (OSError, AttributeError):
             pass
@@ -197,18 +232,6 @@ def _assign_job(proc: subprocess.Popen):
     """``(job, "")`` for a kill-on-close job object holding ``proc``, or ``(None, reason)`` when Windows refuses it
     three times (e.g. a parent job that forbids nesting)."""
     import ctypes
-    from ctypes import wintypes
-
-    class Basic(ctypes.Structure):
-        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
-                    ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
-                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
-                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD), ("SchedulingClass", wintypes.DWORD)]
-
-    class Extended(ctypes.Structure):
-        _fields_ = [("BasicLimitInformation", Basic), ("IoInfo", ctypes.c_uint64 * 6), ("ProcessMemoryLimit", ctypes.c_size_t),
-                    ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
-                    ("PeakJobMemoryUsed", ctypes.c_size_t)]
 
     lib = _kernel32()
     error = "unknown"
@@ -219,7 +242,7 @@ def _assign_job(proc: subprocess.Popen):
             if not job:
                 error = f"CreateJobObjectW failed ({ctypes.get_last_error()})"
                 continue
-            info = Extended()
+            info = _JobExtendedLimitInformation()
             # KILL_ON_JOB_CLOSE | JOB_MEMORY | ACTIVE_PROCESS | JOB_TIME
             info.BasicLimitInformation.LimitFlags = 0x2000 | 0x200 | 0x8 | 0x4
             info.BasicLimitInformation.ActiveProcessLimit = JOB_ACTIVE_PROCESSES

@@ -1722,8 +1722,13 @@ def _resolve_tokenizer_dir(args: argparse.Namespace) -> Path:
         manifest_path = args.data_dir / "manifest.json"
         if manifest_path.is_file():
             manifest = load_manifest(manifest_path)
-            manifest_tok_dir = resolve_manifest_tokenizer_dir(manifest.get("tokenizer_dir"), manifest_path)
-            if manifest_tok_dir is not None and (manifest_tok_dir / "tokenizer.json").is_file():
+            if "tokenizer_dir" in manifest and manifest["tokenizer_dir"] is not None:
+                manifest_tok_dir = resolve_manifest_tokenizer_dir(manifest["tokenizer_dir"], manifest_path)
+                if manifest_tok_dir is None or not (manifest_tok_dir / "tokenizer.json").is_file():
+                    raise ValueError(
+                        f"The manifest {manifest_path} names tokenizer_dir {manifest['tokenizer_dir']!r}, "
+                        f"but no tokenizer.json exists at {manifest_tok_dir}. Pass --tokenizer-dir explicitly."
+                    )
                 print(f"Tokenizer directory taken from the data manifest: {manifest_tok_dir}", flush=True)
                 return manifest_tok_dir
         default_cache = ROOT / "orrery" / "hf_release" / "_tokenizer_cache"

@@ -863,11 +863,11 @@ def run_shards(
 # CLI
 # --------------------------------------------------------------------------------------------------------------
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    corpus_dir = default_multilang_corpus_dir()
     p = argparse.ArgumentParser(description="Multi-language pretraining shard builder (split, then shards).")
     p.add_argument("--stage", choices=("split", "shards"), required=True)
-    p.add_argument("--raw-dir", type=Path, default=corpus_dir / "raw")
-    p.add_argument("--split-dir", type=Path, default=corpus_dir / "split")
+    p.add_argument("--work-root", type=Path, default=None, help="external work root for default raw/split dirs")
+    p.add_argument("--raw-dir", type=Path, default=None)
+    p.add_argument("--split-dir", type=Path, default=None)
     p.add_argument("--langs", type=str, default=None, help="comma-separated subset (split stage)")
     p.add_argument("--seed", type=int, default=1337)
     p.add_argument("--workers", type=int, default=6)
@@ -885,7 +885,14 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--shard-tokens", type=int, default=8_000_000)
     p.add_argument("--sample-fraction", type=float, default=1.0, help="hash-selected fraction of train docs (smoke runs)")
     p.add_argument("--keep-cache", action="store_true")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.raw_dir is None or args.split_dir is None:
+        corpus_dir = default_multilang_corpus_dir(args.work_root)
+        if args.raw_dir is None:
+            args.raw_dir = corpus_dir / "raw"
+        if args.split_dir is None:
+            args.split_dir = corpus_dir / "split"
+    return args
 
 
 def main(argv: Sequence[str] | None = None) -> int:

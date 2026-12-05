@@ -70,13 +70,33 @@ def test_split_validates_requested_language(tmp_path):
         shards.run_split(raw_dir=tmp_path / "raw", split_dir=tmp_path / "split", langs=[""], workers=1)
 
 
-def test_multilang_cli_defaults_share_external_corpus(monkeypatch):
+def test_multilang_cli_defaults_share_external_corpus(tmp_path, monkeypatch):
+    from orrery import artifact_paths
+
     monkeypatch.delenv("ORRERY_WORK_ROOT", raising=False)
+    work = tmp_path / "work"
+    monkeypatch.setattr(artifact_paths, "__file__", str(work / "publish-orrery" / "orrery" / "artifact_paths.py"))
     fetch_args = fetch.parse_args(["--status"])
     shard_args = shards._parse_args(["--stage", "split"])
     assert fetch_args.out_dir == shard_args.raw_dir
     assert fetch_args.tmp_dir.parent == shard_args.split_dir.parent
+    assert fetch_args.out_dir == work / "orrery-zero" / "corpus_ml" / "raw"
     assert not fetch_args.tmp_dir.is_relative_to(shards.REPO_ROOT)
+
+
+def test_multilang_cli_refuses_inferred_work_root_outside_known_layout(tmp_path, monkeypatch):
+    from orrery import artifact_paths
+
+    monkeypatch.delenv("ORRERY_WORK_ROOT", raising=False)
+    monkeypatch.setattr(artifact_paths, "__file__", str(tmp_path / "standalone" / "orrery" / "artifact_paths.py"))
+    with pytest.raises(ValueError, match="ORRERY_WORK_ROOT|work root"):
+        fetch.parse_args(["--status"])
+    with pytest.raises(ValueError, match="ORRERY_WORK_ROOT|work root"):
+        shards._parse_args(["--stage", "split"])
+    explicit_work = tmp_path / "explicit"
+    assert shards._parse_args(["--stage", "split", "--work-root", str(explicit_work)]).raw_dir == (
+        explicit_work.absolute() / "orrery-zero" / "corpus_ml" / "raw"
+    )
 
 
 def test_corpus_work_root_override(tmp_path, monkeypatch):
@@ -107,6 +127,20 @@ def test_training_refuses_public_tokenizer_label_before_build(tmp_path, monkeypa
 
     def unexpected_build(*args, **kwargs):
         pytest.fail("tokenizer build reached despite unresolved manifest label")
+
+    monkeypatch.setattr(train_lm, "build_or_load_tokenizer", unexpected_build)
+    with pytest.raises(ValueError, match="--tokenizer-dir"):
+        train_lm.main(["--build-tokenizer-only", "--data-dir", str(data), "--out", str(tmp_path / "run")])
+
+
+def test_training_refuses_missing_relative_manifest_tokenizer_before_build(tmp_path, monkeypatch):
+    """S3: an explicit relative tokenizer_dir that does not exist must refuse before tokenizer construction/download."""
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "manifest.json").write_text(json.dumps({"tokenizer_dir": "../missing_tokenizer"}), encoding="utf-8")
+
+    def unexpected_build(*args, **kwargs):
+        pytest.fail("tokenizer build reached despite missing explicit manifest tokenizer_dir")
 
     monkeypatch.setattr(train_lm, "build_or_load_tokenizer", unexpected_build)
     with pytest.raises(ValueError, match="--tokenizer-dir"):

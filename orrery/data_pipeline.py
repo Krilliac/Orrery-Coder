@@ -282,8 +282,13 @@ def relative_tokenizer_dir(tokenizer_dir: str | Path, manifest_dir: str | Path) 
 
 def resolve_manifest_tokenizer_dir(value: Any, manifest_path: Path) -> Path | None:
     """Resolve a runtime manifest's tokenizer path without probing it."""
-    if not isinstance(value, str) or not value:
+    if value is None:
         return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(
+            f"The manifest {manifest_path} has an invalid tokenizer_dir {value!r}. "
+            "Pass --tokenizer-dir explicitly."
+        )
     if is_network_or_device_path(value):
         raise ValueError(
             f"The manifest {manifest_path} names tokenizer_dir {value!r}, a network or device "

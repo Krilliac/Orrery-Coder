@@ -139,7 +139,19 @@ def test_secret_regex_is_fast_on_adversarial_input():
     t = time.time()
     fm._SECRET_RE.search("-----BEGIN " + "A " * 200_000)
     fm._SECRET_RE.search("AKIA" * 200_000)
+    fm._SECRET_RE.search("eyJaaaaaa." * 90_000)
     assert time.time() - t < 2
+
+
+def test_email_regex_is_fast_on_adversarial_input():
+    import time
+    chunk = ("a" * 2990) + "@\n" + ("a\n" * 30)
+    adversarial = chunk * 320  # ~976 KB, passes drop_reason gates
+    assert fm.drop_reason(adversarial, "json") is None
+    t0 = time.perf_counter()
+    fm.redact_pii(adversarial)
+    fm._EMAIL_RE.subn("<EMAIL>", "a" * 950_000 + "@")
+    assert time.perf_counter() - t0 < 0.5
 
 
 def test_drop_reasons_counted_in_pipeline(tmp_path):

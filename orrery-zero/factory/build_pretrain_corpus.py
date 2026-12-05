@@ -790,12 +790,12 @@ def build_pretrain_corpus(
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    work_default = default_work_root()
     p = argparse.ArgumentParser(description="Build Orrery-Zero permissive pretraining shards (B8).")
+    p.add_argument("--work-root", type=Path, default=None, help="external work root for default tokenizer/out dirs")
     p.add_argument("--foundation-dir", type=Path, default=DEFAULT_FOUNDATION_R004)
     p.add_argument("--cpt-dir", type=Path, default=DEFAULT_CPT_V2_DIR)
-    p.add_argument("--tokenizer-dir", type=Path, default=work_default / "orrery-zero" / "tokenizer" / "tok32k_code_v2")
-    p.add_argument("--out-dir", type=Path, default=work_default / "orrery-zero" / "pretrain_shards")
+    p.add_argument("--tokenizer-dir", type=Path, default=None)
+    p.add_argument("--out-dir", type=Path, default=None)
     p.add_argument(
         "--manifest-out",
         type=Path,
@@ -822,7 +822,14 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="",
         help="Comma-separated fractions in (0,1), e.g. 0.25,0.5; writes nested subset shard sets under out-dir",
     )
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.tokenizer_dir is None or args.out_dir is None:
+        work_default = default_work_root(args.work_root)
+        if args.tokenizer_dir is None:
+            args.tokenizer_dir = work_default / "orrery-zero" / "tokenizer" / "tok32k_code_v2"
+        if args.out_dir is None:
+            args.out_dir = work_default / "orrery-zero" / "pretrain_shards"
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:

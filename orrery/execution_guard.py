@@ -50,6 +50,10 @@ def backend_capabilities(adapter: Callable) -> dict[str, dict[str, str]]:
     For tool use the host sends the task's explicit environment overrides,
     required tools (`needs`) and hidden tools (`hide`). The adapter supplies a
     private guest profile and PATH and applies these constraints there.
+    For multilang execution, each ``ProcOutcome`` carries a boolean ``truncated``
+    flag that must be ``True`` whenever captured stdout was truncated or dropped
+    to fit ``max_stdout_bytes``; any truncated run outcome fails host judging
+    even if the completion token appears as the final returned line.
     The adapter owns transport/deserialization bounds because allocating its
     return value happens before the host can inspect it.
     Pass/fail judging remains in the host.

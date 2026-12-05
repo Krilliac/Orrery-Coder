@@ -16,7 +16,7 @@ for directory in (ROOT, ROOT / "orrery-zero", ROOT / "orrery-zero/eval/multilang
     sys.path.insert(0, str(directory))
 from tooluse import sandbox as sb
 import executors as ex
-from orrery import process_containment as pc, cpp_mutator
+from orrery import process_containment as pc
 
 
 @pytest.mark.parametrize("runner", ["tooluse", "multilang", "capture"])
@@ -59,6 +59,110 @@ def test_exceptional_reader_or_wait_failure_closes_container(monkeypatch, tmp_pa
             pc.capture_bounded(proc, group, timeout=1)
     assert events.count("close") == 1
     assert proc.stdout.closed and proc.stderr.closed
+
+
+def test_tooluse_second_start_failure_closes_unowned_stderr_while_stdout_reader_alive(monkeypatch, tmp_path):
+    """S1: if stdout's reader stays alive and stderr's Thread.start fails, close stderr without touching stdout."""
+    class LivePipe(io.BytesIO):
+        def close(self):
+            pytest.fail("caller synchronously closed a live reader's stdout pipe")
+
+    started_count = 0
+
+    class Reader:
+        def __init__(self, *args, **kwargs):
+            self.alive = False
+
+        def start(self):
+            nonlocal started_count
+            started_count += 1
+            if started_count == 2:
+                raise RuntimeError("fixture stderr start failure")
+            self.alive = True
+
+        def join(self, *args, **kwargs):
+            pass
+
+        def is_alive(self):
+            return self.alive
+
+    proc = SimpleNamespace(stdout=LivePipe(), stderr=io.BytesIO(), returncode=0, wait=lambda **kwargs: 0)
+    closed_groups = []
+    group = SimpleNamespace(contained=True, close=lambda: closed_groups.append(True))
+    monkeypatch.setattr(sb, "find_shell", lambda shell: "fixture")
+    monkeypatch.setattr(sb, "_spawn", lambda *args: (proc, group))
+    monkeypatch.setattr(sb.threading, "Thread", Reader)
+    try:
+        with sb.Sandbox(root=tmp_path, path_dirs=[]) as box:
+            with pytest.raises(RuntimeError, match="fixture stderr start failure"):
+                box.run("pwsh", "Write-Output benign")
+        assert closed_groups == [True]
+        assert proc.stderr.closed, "unowned stderr pipe leaked when stdout reader remained alive"
+    finally:
+        io.BytesIO.close(proc.stdout)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ctypes prototypes")
+def test_windows_ctypes_prototypes_and_short_path_use_private_kernel32(monkeypatch, tmp_path):
+    """X1: every kernel32/ntdll function has explicit argtypes+restype and _root_spellings avoids global windll."""
+    import ctypes
+
+    lib = pc._kernel32()
+    for name in (
+        "CreateJobObjectW", "SetInformationJobObject", "AssignProcessToJobObject",
+        "TerminateJobObject", "CloseHandle", "CreateToolhelp32Snapshot",
+        "Thread32First", "Thread32Next", "OpenThread", "ResumeThread",
+        "GetShortPathNameW",
+    ):
+        fn = getattr(lib, name)
+        assert fn.argtypes is not None, f"{name} missing argtypes"
+        assert fn.restype is not None, f"{name} missing restype"
+
+    ntdll = pc._ntdll()
+    assert ntdll.NtResumeProcess.argtypes is not None
+    assert ntdll.NtResumeProcess.restype is not None
+
+    calls = []
+
+    class FakeKernel32:
+        def GetShortPathNameW(self, src, buf, size):
+            calls.append((src, size))
+            buf.value = "C:\\SHORT~1\\root"
+            return len(buf.value)
+
+    monkeypatch.setattr(sb, "_kernel32", lambda: FakeKernel32())
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(kernel32=SimpleNamespace(
+        GetShortPathNameW=lambda *a: pytest.fail("global ctypes.windll.kernel32 was called"),
+    )))
+    spellings = sb._root_spellings(tmp_path, str(tmp_path))
+    assert calls, "_root_spellings did not call private _kernel32().GetShortPathNameW"
+    assert "C:\\SHORT~1\\root" in spellings
+
+
+def test_process_group_close_never_double_closes_job_handle(monkeypatch):
+    """X1: clearing self.job before CloseHandle prevents double-close if CloseHandle raises or close repeats."""
+    closed = []
+
+    def fail_once(handle):
+        closed.append(handle)
+        raise OSError("fixture CloseHandle failure")
+
+    fake_k32 = SimpleNamespace(TerminateJobObject=lambda *a: True, CloseHandle=fail_once)
+    monkeypatch.setattr(pc, "_kernel32", lambda: fake_k32)
+    monkeypatch.setattr(sb, "_kernel32", lambda: fake_k32)
+    monkeypatch.setattr(pc, "IS_WINDOWS", True)
+    monkeypatch.setattr(sb, "IS_WINDOWS", True)
+
+    for cls in (pc._ProcessGroup, sb._ProcessGroup):
+        closed.clear()
+        group = object.__new__(cls)
+        group.proc = SimpleNamespace(kill=lambda: None)
+        group.job = 12345
+        group.job_error = ""
+        with pytest.raises(OSError, match="fixture CloseHandle failure"):
+            group.close()
+        group.close()
+        assert closed == [12345]
 
 
 @pytest.mark.parametrize("runner", ["multilang", "capture"])
@@ -112,6 +216,9 @@ def test_later_job_api_exception_closes_every_created_handle(monkeypatch, api):
 
 
 def test_cpp_verification_bounds_captured_output(monkeypatch, tmp_path):
+    pytest.importorskip("tree_sitter")
+    from orrery import cpp_mutator
+
     vcvars = tmp_path / "vcvars64.bat"
     vcvars.write_text("fixture", encoding="utf-8")
     monkeypatch.setenv("SystemRoot", str(tmp_path))

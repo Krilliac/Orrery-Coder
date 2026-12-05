@@ -192,3 +192,33 @@ def test_adapter_cannot_raise_host_wall_limit(monkeypatch):
     monkeypatch.setattr(ex.time, "monotonic", lambda: next(ticks))
     with pytest.raises(guard.ExecutionRefused, match="wall"):
         ex.run_program("py", "assert True", timeout=1, compile_timeout=1)
+
+
+def test_multilang_truncated_stdout_fails_judging_even_with_token(monkeypatch):
+    """S2: a backend reporting truncated stdout must fail judging even if the completion token is the last line."""
+    def truncated_adapter(**request):
+        token = re.search(r"ORRERY_COMPLETE_[0-9a-f]+", request["source"])[0]
+        return None, ex.ProcOutcome(0, (token + "\n").encode(), b"", False, 0.0, None, truncated=True)
+
+    monkeypatch.setenv("ORRERY_EXEC_ISOLATION", "fixture")
+    monkeypatch.setitem(guard.ISOLATION_BACKENDS, "fixture", truncated_adapter)
+    result = ex.run_program("py", "assert True")
+    assert not result.passed and result.status == ex.STATUS_FAIL
+
+
+@pytest.mark.parametrize("bad_truncated", [1, "false", None])
+def test_multilang_backend_rejects_non_bool_truncated(monkeypatch, bad_truncated):
+    def bad_adapter(**request):
+        token = re.search(r"ORRERY_COMPLETE_[0-9a-f]+", request["source"])[0]
+        return None, ex.ProcOutcome(0, token + "\n", "", False, 0.0, None, truncated=bad_truncated)
+
+    monkeypatch.setenv("ORRERY_EXEC_ISOLATION", "fixture")
+    monkeypatch.setitem(guard.ISOLATION_BACKENDS, "fixture", bad_adapter)
+    with pytest.raises(guard.ExecutionRefused, match="invalid process outcomes"):
+        ex.run_program("py", "assert True")
+
+
+def test_multilang_native_truncated_stdout_fails_judging():
+    """S2: native run_process sets truncated=True when stdout exceeds tail and fails judging."""
+    result = ex.run_program("py", "print('x' * 5000)\n", output_tail=200, allow_unsandboxed_exec=True)
+    assert not result.passed and result.status == ex.STATUS_FAIL

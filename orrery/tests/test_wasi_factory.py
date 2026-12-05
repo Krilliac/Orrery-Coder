@@ -178,7 +178,11 @@ def test_production_code_tokenizer_v2():
     from tokenizers import Tokenizer
     from orrery.artifact_paths import default_work_root
 
-    prod_tok = default_work_root() / "orrery-zero" / "tokenizer" / "tok32k_code_v2" / "tokenizer.json"
+    try:
+        work_root = default_work_root()
+    except ValueError:
+        pytest.skip("no external work root configured (set ORRERY_WORK_ROOT)")
+    prod_tok = work_root / "orrery-zero" / "tokenizer" / "tok32k_code_v2" / "tokenizer.json"
     if not prod_tok.is_file():
         pytest.skip("production tok32k_code_v2 is absent from the work root (ORRERY_WORK_ROOT)")
     raw = Tokenizer.from_file(str(prod_tok))

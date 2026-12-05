@@ -5,7 +5,6 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-import pyarrow as pa
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -116,6 +115,7 @@ def test_stream_download_stops_at_cap(tmp_path, monkeypatch):
 
 
 def test_adapter_does_not_materialize_oversized_python_string():
+    pa = pytest.importorskip("pyarrow")
     class Scalar:
         def as_py(self):
             raise AssertionError("oversized text reached Python")
@@ -154,9 +154,97 @@ def test_adapter_does_not_materialize_oversized_python_string():
     "/".join(("", "home", "fixture", "file.py")),
     "/".join(("", "Users", "fixture", "file.py")),
     "/".join(("", "root", "fixture", "file.py")),
+    # S4: AWS temporary ASIA access key IDs
+    "ASIA" + "0123456789ABCDEF",
+    # S4: standalone AWS_SECRET_ACCESS_KEY assignments
+    "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    'aws_secret_access_key = "0123456789abcdef0123456789abcdef01234567"',
+    # S4: compact JWT variants (non-eyJ header, short payload, alg:none, 5-part JWE)
+    "eyJhbGciOiJIUzI1NiJ9.e30.abcdef",
+    "eyJhbGciOiJub25lIn0.e30.",
+    "eyAiYWxnIjoiSFMyNTYifQ.e30.abcdef12",
+    "ewoiYWxnIjoiSFMyNTYifQ.e30.abcdef12",
+    "eyIxIjoyfQ.e30.abcdef12",
+    "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..iv1234.cipher12.tag123",
 ])
 def test_future_corpus_rejects_synthetic_credentials_and_home_paths(value):
     assert fm.drop_reason("# " + value + "\ndef benign(x):\n    return x + 1\n", "python") == "secret"
+
+
+def test_secret_filter_allows_benign_dotted_identifiers():
+    benign = "def f(eyeball, event):\n    return eyeball.left.right + event.target.value\n"
+    assert fm.drop_reason(benign, "python") is None
+
+
+def test_email_redaction_is_linear_on_near_1mb_adversarial_input():
+    """S5: repeated long local-part candidates ending in '@' must not trigger quadratic rescanning."""
+    import time
+
+    # Passes all drop_reason gates for json (line <= 3000, mean <= 100, alnum >= 0.25) and is ~976 KB.
+    chunk = ("a" * 2990) + "@\n" + ("a\n" * 30)
+    adversarial = chunk * 320
+    assert 900_000 < len(adversarial) < fm.MAX_FILE_BYTES
+    assert fm.drop_reason(adversarial, "json") is None
+    t0 = time.perf_counter()
+    _, n_email, _ = fm.redact_pii(adversarial)
+    _, n_single = fm._EMAIL_RE.subn("<EMAIL>", "a" * 950_000 + "@")
+    elapsed = time.perf_counter() - t0
+    assert n_email == 0 and n_single == 0
+    assert elapsed < 0.5, f"email redaction took {elapsed:.3f}s on near-1MB adversarial input"
+    redacted, count, _ = fm.redact_pii("contact bob@example.com or a.b+c@mail.co.uk")
+    assert count == 2 and "bob@" not in redacted and "<EMAIL>" in redacted
+
+
+def test_dry_run_does_not_persist_revision_identity(tmp_path, monkeypatch):
+    """S6: --dry-run must never persist revision identity into state.json."""
+    out = tmp_path / "out"
+    tmp = tmp_path / "dl"
+    monkeypatch.setattr(fm, "_list_files", lambda adapter: ["python/a.parquet"])
+    monkeypatch.setattr(fm, "_file_sizes", lambda adapter, paths: {p: 1024 for p in paths})
+
+    rc = fm.main([
+        "--source", "starcoderdata", "--revision", SHA, "--dry-run",
+        "--out-dir", str(out), "--tmp-dir", str(tmp), "--langs", "python",
+    ])
+    assert rc == 0
+    assert not (out / "state.json").exists(), "dry-run persisted state.json"
+
+    rev_b = "b" * 40
+    monkeypatch.setattr(fm, "_list_files", lambda adapter: [])
+    rc2 = fm.main([
+        "--source", "starcoderdata", "--revision", rev_b,
+        "--out-dir", str(out), "--tmp-dir", str(tmp), "--langs", "python",
+    ], fetch_factory=lambda *a, **kw: (lambda unit: None))
+    assert rc2 == 0
+    persisted = json.loads((out / "state.json").read_text(encoding="utf-8"))
+    assert persisted["source_identities"][fm.STARCODER.repo_id]["revision"] == rev_b
+
+
+def test_failed_listing_does_not_persist_revision_identity(tmp_path, monkeypatch):
+    """S6: a gated or failed listing must not pin an empty output directory."""
+    out = tmp_path / "out"
+    tmp = tmp_path / "dl"
+
+    def fail_list(adapter):
+        raise fm.GatedError("gated")
+
+    monkeypatch.setattr(fm, "_list_files", fail_list)
+    rc = fm.main([
+        "--source", "starcoderdata", "--revision", SHA,
+        "--out-dir", str(out), "--tmp-dir", str(tmp), "--langs", "python",
+    ])
+    assert rc == 3
+    assert not (out / "state.json").exists(), "failed listing persisted state.json"
+
+    rev_b = "b" * 40
+    monkeypatch.setattr(fm, "_list_files", lambda adapter: [])
+    rc2 = fm.main([
+        "--source", "starcoderdata", "--revision", rev_b,
+        "--out-dir", str(out), "--tmp-dir", str(tmp), "--langs", "python",
+    ], fetch_factory=lambda *a, **kw: (lambda unit: None))
+    assert rc2 == 0
+    persisted = json.loads((out / "state.json").read_text(encoding="utf-8"))
+    assert persisted["source_identities"][fm.STARCODER.repo_id]["revision"] == rev_b
 
 
 def test_ipv6_is_redacted():
@@ -187,7 +275,7 @@ def test_download_rejects_announced_size_before_body(tmp_path, monkeypatch):
 
 
 def test_parquet_uses_bounded_batches(tmp_path, monkeypatch):
-    import pyarrow.parquet as pq
+    pq = pytest.importorskip("pyarrow.parquet")
     from test_fetch_multilang_corpus import Env, gh_table, good
 
     real = pq.ParquetFile
@@ -286,6 +374,7 @@ def test_state_refuses_real_hardlink_before_truncate(tmp_path):
 
 @pytest.mark.parametrize("role", ["repo", "path", "license", "language"])
 def test_adapter_bounds_metadata_before_python_materialization(role, monkeypatch):
+    pa = pytest.importorskip("pyarrow")
     import pyarrow.compute as pc
 
     class Column:

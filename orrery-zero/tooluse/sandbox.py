@@ -291,9 +291,10 @@ class _ProcessGroup:
     def close(self) -> None:
         """Kill stragglers (a script that left a background process behind) and release the job handle."""
         self.kill()
-        if self.job is not None:
-            _kernel32().CloseHandle(self.job)
-            self.job = None
+        job = self.job
+        self.job = None
+        if job is not None:
+            _kernel32().CloseHandle(job)
 
 
 # The shared implementation also serves trusted compiler/oracle callers.
@@ -416,9 +417,11 @@ def _root_spellings(root: Path, raw: str) -> list[str]:
     if IS_WINDOWS:
         try:
             import ctypes
+            lib = _kernel32()
             buffer = ctypes.create_unicode_buffer(32768)
             for base in list(bases):
-                if ctypes.windll.kernel32.GetShortPathNameW(base, buffer, len(buffer)):
+                length = lib.GetShortPathNameW(base, buffer, len(buffer))
+                if 0 < length < len(buffer):
                     bases.add(buffer.value)
         except (OSError, AttributeError):  # pragma: no cover - short names are an optional extra
             pass
@@ -552,7 +555,12 @@ class Sandbox:
         # directory checks assume a single writer for the working directory.
         flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
         descriptor = os.open(target, flags, 0o600)
-        with os.fdopen(descriptor, "wb") as handle:
+        try:
+            handle = os.fdopen(descriptor, "wb")
+        except BaseException:
+            os.close(descriptor)
+            raise
+        with handle:
             if os.fstat(handle.fileno()).st_nlink > 1:
                 raise SandboxError("hardlinked work files are not allowed")
             handle.truncate(0)
@@ -564,7 +572,12 @@ class Sandbox:
         target = self.resolve(relative)
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
         descriptor = os.open(target, flags)
-        with os.fdopen(descriptor, "rb") as handle:
+        try:
+            handle = os.fdopen(descriptor, "rb")
+        except BaseException:
+            os.close(descriptor)
+            raise
+        with handle:
             if os.fstat(handle.fileno()).st_nlink > 1:
                 raise SandboxError("hardlinked work files are not allowed")
             data = handle.read(limit + 1)
@@ -704,8 +717,10 @@ class Sandbox:
             deadline = time.monotonic() + 3.0
             for thread in started:
                 thread.join(max(0.0, deadline - time.monotonic()))
-            if not any(thread.is_alive() for thread in started):
-                for stream in (proc.stdout, proc.stderr):
+            for index, stream in enumerate((proc.stdout, proc.stderr)):
+                if index < len(started) and started[index].is_alive():
+                    continue  # the reader owns its pipe until its read completes
+                if stream is not None:
                     try:
                         stream.close()
                     except OSError:
