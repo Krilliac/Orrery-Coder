@@ -1550,59 +1550,124 @@ def test_b2_b3_real_trainer_resume_and_ignore_minus100(tmp_path, monkeypatch):
         assert got == pytest.approx(ref, abs=1e-5), f"step {s_idx}: got={got}, ref={ref}"
 
 
-def test_b4_two_rank_gloo_cpu_ddp_matches_parameters(tmp_path):
+def _b4_cleanup_ranks(processes):
+    errors = []
+
+    def attempt(operation, *args):
+        for _ in range(2):
+            try:
+                return operation(*args)
+            except BaseException as exc:
+                errors.append(exc)
+
+    started = [process for process in processes if process.pid is not None]
+    for process in started:
+        attempt(process.kill)
+    for process in started:
+        attempt(process.join, 10)
+    exitcodes = [attempt(getattr, process, "exitcode") for process in processes]
+    for process in processes:
+        attempt(process.close)  # Also reports a child still alive after the bounded join.
+    if len(errors) == 1:
+        raise errors[0]
+    if errors:
+        raise BaseExceptionGroup("DDP rank cleanup failed", errors)
+    return exitcodes
+
+
+def test_b4_two_rank_gloo_cpu_ddp_matches_parameters(tmp_path, monkeypatch):
     """B4: 2-rank gloo CPU DDP (3 steps, grad_accum=2) processes disjoint shards & matches weights cleanly."""
-    import os
-    import subprocess
-    import sys
+    import multiprocessing as mp
+    from multiprocessing.connection import wait
+    import signal
+    import socket
+    import time
+
+    # Prepend the repo last so package imports take precedence over the helper directory.
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parent))
+    monkeypatch.syspath_prepend(str(REPO_ROOT))
+    from _orrery_b4_rank import _b4_gloo_rank
 
     tok_dir, data_dir = _make_cloud_shard_bundle(tmp_path / "shards")
-    out_dir = tmp_path / "ddp_out"
-    out_dir.mkdir()
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "-1")
+    ctx = mp.get_context("spawn")
+    for attempt in range(2):
+        # Closing the probe leaves a small race, so retry a failed bind once.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        out_dir = tmp_path / f"ddp_out_{attempt}"
+        out_dir.mkdir()
+        cancel_peer = ctx.Semaphore(0) if attempt == 0 else None
+        processes = [
+            ctx.Process(
+                target=_b4_gloo_rank,
+                args=(rank, port, data_dir, tok_dir, out_dir, _MICRO_PRESET_TEST, cancel_peer if rank == 1 else None),
+            )
+            for rank in range(2)
+        ]
+        deadline = time.monotonic() + 120
+        failures = []
+        interrupted = False
 
-    # Run real 2-rank mp.spawn inside a clean subprocess (CPU-only, CUDA_VISIBLE_DEVICES=-1)
-    script = f'''
-import hashlib, json, os, sys
-from pathlib import Path
-import torch
-import torch.multiprocessing as mp
-sys.path.insert(0, r"{REPO_ROOT}")
-from orrery import train_lm
-MICRO = {repr(_MICRO_PRESET_TEST)}
+        def record_interrupt(_signum, _frame):
+            nonlocal interrupted
+            interrupted = True
 
-def child(rank):
-    os.environ.update(WORLD_SIZE="2", RANK=str(rank), LOCAL_RANK=str(rank), MASTER_ADDR="127.0.0.1", MASTER_PORT="29641", USE_LIBUV="0")
-    train_lm.PRESETS["tiny"] = dict(MICRO)
-    hashes = []
-    orig_nb = train_lm.PinnedShardLoader.next_batch
-    def spy(self, dev):
-        x, y = orig_nb(self, dev)
-        hashes.append(hashlib.sha256(x.cpu().numpy().tobytes()).hexdigest())
-        return x, y
-    train_lm.PinnedShardLoader.next_batch = spy
-    saved_weights = {{}}
-    orig_eval = train_lm.evaluate_val
-    def spy_eval(model, vb, dev):
-        saved_weights["sd"] = {{k: v.detach().cpu().clone() for k, v in model.state_dict().items()}}
-        return orig_eval(model, vb, dev)
-    train_lm.evaluate_val = spy_eval
-    res = train_lm.main([
-        "--preset", "tiny", "--device", "cpu", "--ddp", "--data-dir", r"{data_dir}", "--tokenizer-dir", r"{tok_dir}",
-        "--out", r"{out_dir}", "--optimizer", "muon", "--steps", "3", "--seq-len", "16", "--batch-size", "2",
-        "--grad-accum", "2", "--warmup", "1", "--eval-every", "0", "--log-every", "1", "--save-state-every", "3",
-        "--skip-samples", "--seed", "1337"
-    ])
-    torch.save({{"weights": saved_weights["sd"], "tokens_seen": res["tokens_seen"], "steps": res["steps_completed"], "hashes": hashes}}, r"{out_dir}" + f"/rank_{{rank}}.pt")
+        # Defer SIGINT until every child has been accounted for, including during Process.start().
+        old_handler = signal.signal(signal.SIGINT, record_interrupt)
+        try:
+            pending = {}
+            for process in processes:
+                if interrupted:
+                    break
+                process.start()
+                pending[process.sentinel] = process
+            while pending and not interrupted:
+                if any(process.exitcode not in (None, 0) for process in processes):
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    failures.append("DDP ranks exceeded the shared 120 second deadline")
+                    break
+                for sentinel in wait(list(pending), timeout=min(0.1, remaining)):
+                    if pending[sentinel].exitcode is not None:
+                        del pending[sentinel]
+            # A peer connection failure can exit before rank 0 finishes reporting its bind failure.
+            if (
+                attempt == 0 and not interrupted and processes[1].exitcode == 1
+                and (out_dir / "rank_1_connect.error").is_file() and processes[0].exitcode is None
+            ):
+                processes[0].join(min(10, max(0, deadline - time.monotonic())))
+            before_cleanup = [process.exitcode for process in processes]
+            reported = {p.name for p in out_dir.glob("*.error")}
+            retry_collision = (
+                attempt == 0 and not failures and before_cleanup[0] == 1
+                and "port_in_use.error" in reported
+            )
+            if retry_collision and not interrupted and before_cleanup[1] is None:
+                if reported == {"port_in_use.error"}:
+                    cancel_peer.release()
+                processes[1].join(min(10, max(0, deadline - time.monotonic())))
+        finally:
+            try:
+                exitcodes = _b4_cleanup_ranks(processes)
+            finally:
+                signal.signal(signal.SIGINT, old_handler)
+                if interrupted:
+                    raise KeyboardInterrupt
 
-if __name__ == "__main__":
-    mp.spawn(child, nprocs=2, join=True)
-'''
-    ddp_script = tmp_path / "ddp_runner.py"
-    ddp_script.write_text(script, encoding="utf-8")
-    env = dict(os.environ)
-    env["CUDA_VISIBLE_DEVICES"] = "-1"
-    proc = subprocess.run([sys.executable, str(ddp_script)], capture_output=True, text=True, env=env, timeout=120)
-    assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
+        errors = {p.name: p.read_text(encoding="utf-8", errors="replace") for p in sorted(out_dir.glob("*.error"))}
+        peer_connect_failed = exitcodes[1] == 1 and "rank_1_connect.error" in errors
+        if (
+            retry_collision and errors.keys() <= {"port_in_use.error", "rank_1_connect.error"}
+            and (exitcodes[1] == 0 or peer_connect_failed)
+        ):
+            continue
+        failures.extend(f"DDP rank {rank} exited with code {code}" for rank, code in enumerate(exitcodes) if code != 0)
+        if failures or errors:
+            pytest.fail("\n".join([*failures, *errors.values()]))
+        break
 
     import torch
 
