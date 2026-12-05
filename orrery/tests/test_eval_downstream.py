@@ -163,6 +163,57 @@ def test_truncated_requests_are_counted_and_still_scored_exactly():
     assert untouched["truncated_requests"] == 0
 
 
+@pytest.mark.parametrize("kind", ["file_sep", "file_sep-literal"])
+def test_file_headers_and_joint_token_boundaries_survive_tight_windows(kind):
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    from orrery import formats
+    from orrery.tests.tokenizer_fixture import shard_prompt_tokens
+
+    # Force one merge across the path/body boundary and another across the context/target boundary.
+    specials = ["<pad>", "<bos>", "<eos>", "<unk>", formats.FILE_SEP]
+    merges = [("Ċ", "a"), ("s", "Ġ"), ("sĠ", "x")]
+    symbols = specials + sorted(pre_tokenizers.ByteLevel.alphabet()) + [left + right for left, right in merges]
+    vocab = {token: index for index, token in enumerate(symbols)}
+    backend = Tokenizer(models.BPE(vocab, merges, unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
+    backend.decoder = decoders.ByteLevel()
+    tok = PreTrainedTokenizerFast(tokenizer_object=backend, pad_token="<pad>", bos_token="<bos>",
+                                  eos_token="<eos>", unk_token="<unk>", additional_special_tokens=[formats.FILE_SEP])
+    sep = vocab[formats.FILE_SEP] if kind == "file_sep" else None
+    path = "task.txt"
+    encode = ed.make_encoder(tok, (sep, kind), path)
+    header = shard_prompt_tokens(tok, path, "a", sep)
+    assert header[-1] == vocab["Ċa"]
+    context = "a" + "z" * 32 + "s"
+    targets = [vocab["sĠx"], vocab["!"]]
+    seen = []
+
+    def model(input_ids):
+        seen.append(input_ids[0].tolist())
+        logits = torch.zeros((*input_ids.shape, len(tok)))
+        for offset, target in enumerate(reversed(targets), 1):
+            logits[:, -offset, target] = 20.0
+        return SimpleNamespace(logits=logits)
+
+    sc = ed.Scorer(model, sep, tok.pad_token_id, len(header) + len(targets))
+    result = ed.run_lambada("lambada_openai", [ed.LambadaDoc(context, "x!")], encode, sc)
+    assert seen == [header + [vocab["z"], targets[0]]]
+    assert result["acc"] == 1.0 and result["truncated_requests"] == 1 and result["clipped_continuations"] == 0
+
+    request = ed.encode_pair(encode, context, " x!")
+    assert isinstance(request, ed.FileRequest)
+    assert request.continuation == targets
+    ids, cont, truncated, clipped = ed.build_request_ids(request.context, request.continuation, sep, len(header),
+                                                        header_tokens=request.header_tokens)
+    assert (ids, cont, truncated, clipped) == (header, targets[:1], True, True)
+    with pytest.raises(ValueError, match="cannot fit.*file header and score a target"):
+        ed.Scorer(model, sep, tok.pad_token_id, len(header) - 1).score([request])
+    with pytest.raises(ValueError, match="overlaps the mandatory file header"):
+        ed.encode_pair(encode, "", "a")
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # Task preprocessing
 # ---------------------------------------------------------------------------------------------------------------
@@ -271,6 +322,31 @@ def test_evaluate_json_schema_and_determinism(tmp_path):
         d = first["datasets"][task]
         assert d["revision"] == "0" * 40 and d["repo"] == f"fake/{task}" and len(d["sha256"]) == 64
     assert "lambada_openai" in ed.format_table(first)
+
+
+@pytest.mark.parametrize("kind", ["file_sep", "file_sep-literal"])
+def test_evaluate_encodes_file_formatted_likelihood_inputs(tmp_path, kind):
+    from orrery import code_tokenizer, formats
+    from orrery.tests.tokenizer_fixture import shard_prompt_tokens
+
+    tok = code_tokenizer.train_code_tokenizer(tmp_path / "tok", ["a b cc"], vocab_size=400)
+    sep = tok.get_vocab()[formats.FILE_SEP] if kind == "file_sep" else None
+    data = make_data_dir(tmp_path / "evals")
+    seen = []
+
+    class Model(torch.nn.Module):
+        config = SimpleNamespace(max_position_embeddings=128, document_start={"id": sep, "kind": kind})
+
+        def forward(self, input_ids):
+            seen.append(input_ids[0].tolist())
+            return SimpleNamespace(logits=torch.zeros((*input_ids.shape, len(tok))))
+
+    result = ed.evaluate(Model(), {}, tok, ["piqa"], data, limit=1, batch_size=1)
+    expected = [shard_prompt_tokens(tok, "piqa.txt", f"Question: a\nAnswer: {choice}", sep)[:-1]
+                for choice in ("b", "cc")]
+    assert sorted(seen) == sorted(expected)
+    assert result["eval"]["doc_start_kind"] == kind
+    assert result["eval"]["bos_prepended"] is False
 
 
 def test_evaluate_rejects_a_dataset_whose_hash_changed(tmp_path):

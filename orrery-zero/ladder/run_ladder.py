@@ -20,28 +20,39 @@ Measurement hygiene (the numbers from this runner decide the architecture):
   on a few strings before it is used. The loss of special tokens (BOS/EOS boundaries) is part of the val-shard NLL
   and carries 0 bytes; the held-out documents (``score_bpb``) score only text tokens.
 * A receipt is skipped on re-invocation only if its status is MEASURED and its ``spec_hash`` (run spec + data
-  manifest + tokenizer hash) matches the one computed now; a MEASURED receipt for a different spec is STALE and
+  manifest + tokenizer + held-out content + scorer hashes) matches the one computed now; a MEASURED receipt for a different spec is STALE and
   stops the run instead of being silently reused (``--force`` re-runs it).
 
 Usage::
 
     python run_ladder.py --rungs rungs.json --only Q0 Q4 --seeds 1337 2027
     python run_ladder.py --rungs rungs.json --list
-    python run_ladder.py --rungs rungs.json --summarize [--metric auto|val|heldout|lang_macro] [--json]
+    python run_ladder.py --rungs rungs.json --summarize [--metric auto|val|heldout|lang_macro|lang_macro_disjoint] [--json]
+    python run_ladder.py --rungs rungs.json --summarize --metric lang_macro_disjoint --allow-incomplete-provenance
     python run_ladder.py --rungs rungs.json --heldout-lang-dir <corpus_ml/split/heldout> [--heldout-lang-tokens 200000]
 
 Per-language held-out bpb (optional, off unless ``heldout_lang_dir`` / ``--heldout-lang-dir`` is set): the final eval of
 a quality rung also scores ``<lang>.jsonl`` files of that directory (documents formatted exactly as the multi-language
 shard builder formats them, same tokenizer, main-head CE only, trained window), ~``heldout_lang_tokens`` scored tokens
 per language, documents picked by a seeded content hash so every run scores the same ones. ``--summarize`` then also
-knows the metric ``lang_macro`` (macro-mean bpb over languages) and prints per-language paired gains.
+knows ``lang_macro`` and ``lang_macro_disjoint``. The latter scores held-out repositories absent from the known training
+inventory. Receipts report training occurrences with unknown repository and their source-text UTF-8 bytes, overall and
+by language. Summaries require complete training provenance by default. ``--allow-incomplete-provenance`` labels
+provisional scores and comparisons. For legacy shards, factory/derive_training_repositories.py can recover exact
+counts in a manifest-bound sidecar. Both metrics share one scoring pass. Empty held-out language files are listed
+separately, and held-out documents with unknown repository identity contribute only to the ordinary metric.
+
+``compile_mode="blocks"`` compiles each transformer block. Historical ``compile_mode="model"`` has exactly the same
+meaning in ladder receipts. ``train_lm.py`` uses its own ``model`` mode for whole-model compilation.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import copy
+import functools
 import gc
 import hashlib
 import json
@@ -53,6 +64,7 @@ import subprocess
 import sys
 import time
 import traceback
+from importlib.util import resolve_name
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
@@ -86,7 +98,7 @@ RUN_DEFAULTS: dict[str, Any] = {
     "batch_size": 8,
     "grad_accum": 2,
     "tokens": 50_000_000,
-    "compile_mode": "model",  # "model": torch.compile each transformer block (as train_lm.py); "none": eager
+    "compile_mode": "model",  # legacy name for transformer-block compilation; "blocks" is the explicit alias
     "tf32": True,
     "attn_backend": "auto",
     "deltanet_backend": "auto",
@@ -118,7 +130,7 @@ OPTIM_OPT_DEFAULTS: dict[str, Any] = {
 OPTIM_OPT_KEYS = tuple(OPTIM_OPT_DEFAULTS)
 NS_COEFF_CHOICES = ("default", "polar_express")
 LOADER_KEYS = ("doc_shuffle", "fim_rate", "fim_spm_rate", "bos_id", "fim_ids", "randomize_first_epoch")
-COMPILE_MODES = ("model", "none")
+COMPILE_MODES = ("blocks", "model", "none")
 EVAL_MODES = ("full", "none")
 LOG_EVERY = 50
 EVAL_BATCH_SIZE = 8  # val-shard eval batch: fixed, so the scored windows never depend on the TRAINING batch_size
@@ -173,6 +185,11 @@ def load_rungs(path: Path) -> dict[str, Any]:
     if unknown:
         raise ValueError(f"{path}: defaults has unknown fields {sorted(unknown)}")
     return doc
+
+
+def compile_scope(mode: str) -> str:
+    """Ladder's legacy ``model`` mode has always compiled individual transformer blocks."""
+    return "transformer-blocks" if mode in ("blocks", "model") else "eager"
 
 
 def validate_spec(spec: dict[str, Any]) -> None:
@@ -284,7 +301,7 @@ def lang_heldout_problems(runs: Sequence[tuple[dict[str, Any], dict[str, Any]]],
     for d, rungs in sorted(by_dir.items()):
         try:
             discover_lang_heldout(Path(d))
-        except FileNotFoundError as exc:
+        except (FileNotFoundError, ValueError) as exc:
             problems.append(f"rung(s) {sorted(set(rungs))}: {exc}")
     all_rungs = sorted({r for rs in by_dir.values() for r in rs})
     try:
@@ -319,14 +336,21 @@ def _sha256_file(path: Path) -> str:
 # The runner that is executing, hashed once at import. Hashing __file__ when each receipt is written
 # records whatever is on disk at that moment: an edit during a multi-hour ladder stamped every later
 # receipt with code that never ran in that process, and split one run's receipts into "incomparable" sets.
-RUNNER_SHA256 = _sha256_file(Path(__file__).resolve())
+RUNNER_SOURCE = Path(__file__).read_bytes()
+RUNNER_SHA256 = hashlib.sha256(RUNNER_SOURCE).hexdigest()
 
 
-def data_fingerprint(data_dir: Path, tokenizer_dir: Path) -> dict[str, str]:
-    """Cheap identity of the data a run trains on: manifest.json and tokenizer.json digests (no shard hashing)."""
+def data_fingerprint(data_dir: Path, tokenizer_dir: Path, heldout_dir: Path | None = None, *,
+                     heldout: dict[str, Path] | None = None) -> dict[str, Any]:
+    """Identity of the manifest, tokenizer and ordinary held-out file contents."""
+    if heldout is None:
+        heldout, _primary = discover_heldout(data_dir, heldout_dir)
     return {
         "manifest_sha256": _sha256_file(Path(data_dir) / "manifest.json"),
         "tokenizer_json_sha256": _sha256_file(Path(tokenizer_dir) / "tokenizer.json"),
+        "heldout_sha256": {name: _sha256_file(path) for name, path in heldout.items()},
+        "training_repositories_sha256": (_sha256_file(Path(data_dir) / "training_repositories.json")
+            if (Path(data_dir) / "training_repositories.json").is_file() else None),
     }
 
 
@@ -337,20 +361,37 @@ def _hash_view(spec: dict[str, Any]) -> dict[str, Any]:
     return dict(spec)
 
 
-def spec_hash(spec: dict[str, Any], fingerprint: dict[str, str], device_type: str | None = None) -> str:
+def spec_hash(spec: dict[str, Any], fingerprint: dict[str, Any], device_type: str | None = None,
+              identity: dict[str, Any] | None = None) -> str:
     """Identity of a run: spec + data fingerprint + device type (cpu fp32 and cuda bf16 are different measurements).
 
-    The per-language held-out keys are part of the identity only when that evaluation is on, and an empty ``optim_opts``
-    (the baseline optimizer) is left out, so receipts measured before either option existed keep their hash (and stay
-    MEASURED instead of turning STALE).
+    Current reuse includes source hashes and held-out content. Per-language options are omitted when their evaluation
+    is disabled, and empty ``optim_opts`` is canonicalized to the baseline. ``identity`` can supply the provenance
+    recorded by a receipt so offline summaries can validate its spec without consulting current source or data files.
     """
     hashed = {k: v for k, v in _hash_view(spec).items() if not (k == "optim_opts" and not v)}
+    if identity is None:
+        identity = evaluation_identity(spec)
     blob = json.dumps(
-        {"schema": RECEIPT_SCHEMA, "spec": hashed, "data": fingerprint, "device_type": device_type},
+        {"schema": RECEIPT_SCHEMA, "spec": hashed, "data": fingerprint, "device_type": device_type,
+         "evaluation_identity": identity},
         sort_keys=True,
         default=str,
     )
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def evaluation_identity(spec: dict[str, Any]) -> dict[str, Any]:
+    """Current scorer source and held-out content, rehashed for each reuse decision."""
+    heldout_lang = None
+    if spec.get("heldout_lang_dir") is not None:
+        try:
+            files = discover_lang_heldout(resolve_lang_dir(spec["heldout_lang_dir"]))
+            heldout_lang = {lang: _sha256_file(path) for lang, path in files.items()}
+        except (FileNotFoundError, ValueError) as exc:
+            # Listing and the ordinary preflight must still explain a missing input before training.
+            heldout_lang = {"unavailable": str(exc)}
+    return {"code_sha256": code_hashes(), "runner_sha256": RUNNER_SHA256, "heldout_lang_sha256": heldout_lang}
 
 
 def receipt_state(path: Path, expected_hash: str) -> str:
@@ -443,30 +484,77 @@ def unigram_entropy_nats(counts: Any) -> float:
 # --------------------------------------------------------------------------------------------------------------
 # environment / provenance
 # --------------------------------------------------------------------------------------------------------------
-_HASH_CACHE: dict[str, str] = {}
-# Source files whose content decides what a run measures (their sha256 goes into every receipt).
-CODE_FILES = (
-    "orrery/modeling_orrery.py",
-    "orrery/configuration_orrery.py",
-    "orrery/data_pipeline.py",
-    "orrery/muon.py",
-    "orrery/train_lm.py",
-    "orrery/delta_core.py",
-    "orrery/fused_deltanet.py",
-    "orrery-zero/eval/run_e1_harness.py",
-)
+# Bare imports come from these directories when the ladder and its helpers add them to sys.path.
+LOCAL_IMPORT_ROOTS = ("", "orrery-zero/eval", "orrery-zero/factory", "orrery-round12/corpus")
+# These helpers load source by file path, so there is no module name to discover at the import site.
+FILE_IMPORTS = {
+    "orrery/v3_core.py": "orrery/delta_core.py",
+    "orrery/wasi_factory.py": "orrery-round13/data/build_r13_datasets.py",
+}
 
 
-def code_hashes() -> dict[str, str | None]:
-    """sha256 of the imported model / data / optimizer / scoring sources, recomputed per receipt (never cached)."""
-    out: dict[str, str | None] = {}
-    for rel in CODE_FILES:
-        path = REPO_ROOT / rel
-        out[rel] = _sha256_file(path) if path.is_file() else None
-    return out
+@functools.lru_cache(maxsize=128)
+def _import_names(source: bytes, package: str) -> tuple[str, ...]:
+    """Parse nested and lazy imports from a snapshot of a module's source."""
+    names: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            name = node.module or ""
+            if node.level:
+                name = resolve_name("." * node.level + name, package)
+            names.add(name)
+            names.update(f"{name}.{alias.name}" for alias in node.names if alias.name != "*")
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+              and isinstance(node.func.value, ast.Name) and node.func.value.id == "importlib"
+              and node.func.attr == "import_module" and node.args
+              and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
+            names.add(resolve_name(node.args[0].value, package))
+    return tuple(sorted(names))
 
 
-def git_info() -> dict[str, Any]:
+def _local_import_files(name: str) -> Iterator[Path]:
+    """Find source and package initializers without importing anything."""
+    parts = name.split(".")
+    for root in LOCAL_IMPORT_ROOTS:
+        base = REPO_ROOT / root
+        for part in parts:
+            base = base / part
+            if not base.is_dir():
+                module = base.with_suffix(".py")
+                if module.is_file():
+                    yield module
+                break
+            init = base / "__init__.py"
+            if init.is_file():
+                yield init
+
+
+def code_hashes() -> dict[str, str]:
+    """Hash the repo-local import closure of training and scoring without loading model dependencies."""
+    runner = Path(__file__).resolve()
+    pending = [runner]
+    out: dict[str, str] = {}
+    resolved: dict[str, tuple[Path, ...]] = {}
+    while pending:
+        path = pending.pop()
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        if rel in out:
+            continue
+        source = RUNNER_SOURCE if path == runner else path.read_bytes()
+        out[rel] = hashlib.sha256(source).hexdigest()
+        package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
+        for name in _import_names(source, package):
+            if name not in resolved:
+                resolved[name] = tuple(_local_import_files(name))
+            pending.extend(resolved[name])
+        if rel in FILE_IMPORTS:
+            pending.append(REPO_ROOT / FILE_IMPORTS[rel])
+    return dict(sorted(out.items()))
+
+
+def git_info(code_sha256: dict[str, str] | None = None) -> dict[str, Any]:
     """HEAD, dirty flag, diff --stat and untracked count of the worktree, recomputed on every call."""
 
     def run(*args: str) -> str | None:
@@ -484,7 +572,7 @@ def git_info() -> dict[str, Any]:
         "dirty": bool(stat.strip()) if stat is not None else None,
         "diff_stat": (stat.strip()[-4000:] if stat else ""),
         "untracked_files": len([x for x in untracked.splitlines() if x.strip()]) if untracked is not None else None,
-        "code_sha256": code_hashes(),
+        "code_sha256": code_hashes() if code_sha256 is None else code_sha256,
     }
 
 
@@ -552,12 +640,12 @@ class DataContext:
         self.val_shard = self.data_dir / val_info["filename"]
         self.val_sha256 = str(val_info["sha256"])
         self.verified = bool(verify)
-        self.fingerprint = data_fingerprint(self.data_dir, self.tokenizer_dir)
+        self.heldout, self.heldout_primary = discover_heldout(self.data_dir, heldout_dir, manifest=self.manifest)
+        self.fingerprint = data_fingerprint(self.data_dir, self.tokenizer_dir, heldout=self.heldout)
+        self.heldout_sha256 = self.fingerprint["heldout_sha256"]
         self.byte_table = build_byte_length_table(self.tok)
         check_byte_length_table(self.tok, self.byte_table)
         self.doc_start_id, self.doc_start_kind = resolve_doc_start(self.manifest, self.tok)
-        self.heldout, self.heldout_primary = discover_heldout(self.data_dir, heldout_dir)
-        self.heldout_sha256 = {name: _cached_sha256(path) for name, path in self.heldout.items()}
 
 
 def resolve_doc_start(manifest: dict[str, Any], tokenizer: Any) -> tuple[int | None, str]:
@@ -567,14 +655,35 @@ def resolve_doc_start(manifest: dict[str, Any], tokenizer: Any) -> tuple[int | N
     return _resolve(manifest, tokenizer)
 
 
-def _cached_sha256(path: Path) -> str:
-    key = str(Path(path).resolve())
-    if key not in _HASH_CACHE:
-        _HASH_CACHE[key] = _sha256_file(Path(path))
-    return _HASH_CACHE[key]
+def _split_heldout_location(directory: Path) -> tuple[Path, dict[str, Any] | None]:
+    """Resolve the logical split/heldout location through its parent split manifest."""
+    from orrery.dataset_files import split_generation_dir
+
+    manifest_path = directory.parent / "split_manifest.json"
+    if directory.name == "heldout" and manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if "generation_dir" in manifest:
+            return split_generation_dir(directory.parent, manifest) / "heldout", manifest
+    return directory, None
 
 
-def discover_heldout(data_dir: Path, heldout_dir: Path | None = None) -> tuple[dict[str, Path], str | None]:
+def _ordinary_heldout_path(directory: Path, manifest: dict[str, Any], name: str) -> Path | None:
+    from orrery.dataset_files import heldout_filename
+
+    logical_name = f"heldout_{name}.jsonl"
+    try:
+        path = directory / heldout_filename(manifest, logical_name)
+    except KeyError:
+        return None
+    if path.is_file():
+        return path
+    if "heldout_files" in manifest:
+        raise FileNotFoundError(f"missing manifest-declared held-out {name!r} at {path}")
+    return None
+
+
+def discover_heldout(data_dir: Path, heldout_dir: Path | None = None, *,
+                     manifest: dict[str, Any] | None = None) -> tuple[dict[str, Path], str | None]:
     """Held-out jsonl sets: ``clean`` (+ ``overlap``) when produced for THESE shards, else ``repo_split``.
 
     Searched, in order: ``heldout_dir`` (explicit, trusted), ``data_dir``, and a sibling ``heldout_split`` directory
@@ -582,6 +691,9 @@ def discover_heldout(data_dir: Path, heldout_dir: Path | None = None) -> tuple[d
     (a split made against a different train set would silently misreport overlap).
     """
     data_dir = Path(data_dir)
+    data_manifest = data_dir / "manifest.json"
+    if manifest is None:
+        manifest = json.loads(data_manifest.read_text(encoding="utf-8")) if data_manifest.is_file() else {}
     candidates: list[Path] = []
     if heldout_dir is not None:
         candidates.append(Path(heldout_dir))
@@ -594,20 +706,27 @@ def discover_heldout(data_dir: Path, heldout_dir: Path | None = None) -> tuple[d
                 src = json.loads(summary.read_text(encoding="utf-8")).get("heldout_jsonl", "")
             except (OSError, ValueError):
                 src = ""
-            if src and os.path.normcase(str(Path(src).resolve())) == os.path.normcase(
-                str((data_dir / "heldout_repo_split.jsonl").resolve())
-            ):
+            repo_split = _ordinary_heldout_path(data_dir, manifest, "repo_split")
+            if src and repo_split is not None and Path(src).resolve() == repo_split.resolve():
                 candidates.append(sibling)
     for cand in candidates:
-        clean = cand / "heldout_clean.jsonl"
-        if clean.is_file():
+        directory, split_manifest = _split_heldout_location(cand)
+        candidate_manifest = directory / "manifest.json"
+        if cand == data_dir:
+            held_manifest = manifest
+        elif split_manifest is not None:
+            held_manifest = split_manifest
+        else:
+            held_manifest = json.loads(candidate_manifest.read_text(encoding="utf-8")) if candidate_manifest.is_file() else {}
+        clean = _ordinary_heldout_path(directory, held_manifest, "clean")
+        if clean is not None:
             sets = {"clean": clean}
-            overlap = cand / "heldout_overlap.jsonl"
-            if overlap.is_file():
+            overlap = _ordinary_heldout_path(directory, held_manifest, "overlap")
+            if overlap is not None:
                 sets["overlap"] = overlap
             return sets, "clean"
-    repo_split = data_dir / "heldout_repo_split.jsonl"
-    if repo_split.is_file():
+    repo_split = _ordinary_heldout_path(data_dir, manifest, "repo_split")
+    if repo_split is not None:
         return {"repo_split": repo_split}, "repo_split"
     return {}, None
 
@@ -813,6 +932,7 @@ def eval_heldout(
                 max_docs=max_docs,
                 exact_window=True,
                 strict_window=True,
+                manifest=ctx.manifest,
             )
         out[name] = {
             "bpb": float(res["bpb"]),
@@ -844,22 +964,101 @@ def _shard_builder():
 
 
 def discover_lang_heldout(lang_dir: Path) -> dict[str, Path]:
-    """``{lang: file}`` of a held-out directory (``<lang>.jsonl`` or ``heldout_<lang>.jsonl``); the combined sets
-    ``heldout_clean`` / ``heldout_overlap`` / ``heldout_repo_split`` are not languages."""
-    d = Path(lang_dir)
+    """Discover only manifest-declared languages, excluding stale files from earlier builds."""
+    from orrery.dataset_files import heldout_filename, validate_language
+
+    logical_dir = Path(lang_dir)
+    d, split_manifest = _split_heldout_location(logical_dir)
     if not d.is_dir():
-        raise FileNotFoundError(f"heldout_lang_dir {d} is not a directory")
-    files: dict[str, Path] = {}
-    for p in sorted(d.glob("*.jsonl")):
-        stem = p.stem
-        if stem.startswith("heldout_"):  # the shard dir keeps copies as heldout_<lang>.jsonl next to the combined sets
-            stem = stem[len("heldout_") :]
-            if stem in ("clean", "overlap", "repo_split"):
-                continue
-        files[stem] = p
-    if not files:
-        raise FileNotFoundError(f"no <lang>.jsonl held-out files in {d}")
-    return dict(sorted(files.items()))
+        raise FileNotFoundError(f"heldout_lang_dir {logical_dir} is not a directory")
+    manifest_paths = (d / "manifest.json", d / "split_manifest.json", d.parent / "split_manifest.json", d.parent / "manifest.json")
+    manifests = [split_manifest] if split_manifest is not None else (
+        json.loads(path.read_text(encoding="utf-8")) for path in manifest_paths if path.is_file()
+    )
+    names, heldout_names = None, {}
+    for manifest in manifests:
+        declared_files = manifest.get("heldout_files", manifest.get("heldout_files_sha256")) or {}
+        heldout_names = {name[len("heldout_"):-len(".jsonl")]: name for name in declared_files
+                         if name.startswith("heldout_") and name.endswith(".jsonl")
+                         and name not in ("heldout_clean.jsonl", "heldout_overlap.jsonl", "heldout_repo_split.jsonl")}
+        names = manifest.get("languages") or heldout_names or (manifest.get("mix") or {}).get("per_language")
+        if names:
+            break
+    if not isinstance(names, (list, dict)) or not names:
+        raise FileNotFoundError(f"no <lang>.jsonl language manifest in {logical_dir} or its parent")
+    files = {}
+    for lang in sorted(validate_language(lang) for lang in names):
+        logical_name = f"heldout_{lang}.jsonl"
+        if "heldout_files" in manifest:
+            try:
+                candidates = (d / heldout_filename(manifest, logical_name),)
+            except KeyError:
+                candidates = ()
+        elif lang in heldout_names:
+            candidates = (d / logical_name,)
+        else:
+            candidates = (d / f"{lang}.jsonl", d / logical_name)
+        path = next((candidate for candidate in candidates if candidate.is_file()), None)
+        if path is None:
+            raise FileNotFoundError(f"missing manifest-declared held-out language {lang!r} in {logical_dir}")
+        files[lang] = path
+    return files
+
+
+def training_repository_provenance(ctx: DataContext) -> tuple[set[str] | None, dict[str, Any]]:
+    """Known training repositories and unknown source-text coverage across all training languages."""
+    from orrery.dataset_files import repository_id
+
+    manifest = getattr(ctx, "manifest", {})
+    repos = manifest.get("training_repositories")
+    counts = manifest.get("unknown_training_provenance")
+    if counts is None and getattr(ctx, "data_dir", None) is not None:
+        sidecar = Path(ctx.data_dir) / "training_repositories.json"
+        if sidecar.is_file():
+            metadata = json.loads(sidecar.read_text(encoding="utf-8"))
+            if metadata.get("manifest_sha256") != _sha256_file(Path(ctx.data_dir) / "manifest.json"):
+                raise ValueError(f"{sidecar}: training repository metadata belongs to a different manifest")
+            if repos is None:
+                repos = metadata.get("training_repositories")
+            counts = metadata.get("unknown_training_provenance")
+    unavailable = {"docs": None, "utf8_bytes": None, "per_language": None}
+    if repos is None:
+        return None, unavailable
+    if not isinstance(repos, list) or any(not isinstance(repo, str) for repo in repos):
+        raise ValueError("training_repositories must be a list of repository names")
+    normalized = {repository_id(repo) for repo in repos}
+    known = {name for name in normalized if name is not None}
+    languages = manifest.get("languages")
+    mix_languages = (manifest.get("mix") or {}).get("per_language", {})
+    if counts is None:
+        # A legacy inventory retained the sentinel only once, regardless of its frequency.
+        if None in normalized:
+            return known, unavailable
+        return known, {"docs": 0, "utf8_bytes": 0, "per_language": {
+            lang: {"docs": 0, "utf8_bytes": 0} for lang in (languages or mix_languages)
+        }}
+    per_lang = counts.get("per_language") if isinstance(counts, dict) else None
+    if not isinstance(per_lang, dict):
+        raise ValueError("unknown_training_provenance requires per-language counts")
+    # Older manifests only name the sampled languages in the mix. Replay may also
+    # account for declared languages that contributed no documents.
+    if not set(languages or mix_languages).issubset(per_lang):
+        raise ValueError("unknown_training_provenance has incomplete per-language coverage")
+    for key in ("docs", "utf8_bytes"):
+        values = [part.get(key) if isinstance(part, dict) else None for part in per_lang.values()]
+        if (type(counts.get(key)) is not int or any(type(v) is not int or v < 0 for v in values)
+                or counts[key] != sum(values)):
+            raise ValueError(f"unknown_training_provenance has inconsistent {key}")
+    if any(part["docs"] == 0 and part["utf8_bytes"] for part in per_lang.values()):
+        raise ValueError("unknown_training_provenance has per-language bytes without documents")
+    if counts["docs"] == 0 and None in normalized:
+        raise ValueError("unknown training provenance contradicts zero unknown documents")
+    return known, counts
+
+
+def training_repositories(ctx: DataContext) -> set[str] | None:
+    """Global known repositories emitted into training, if an inventory is available."""
+    return training_repository_provenance(ctx)[0]
 
 
 def lang_doc_window_plan(n_tokens: int, window: int) -> list[tuple[int, int, int]]:
@@ -894,32 +1093,37 @@ def select_lang_docs(ctx: DataContext, path: Path, budget_tokens: int) -> dict[s
 
     sb = _shard_builder()
     from orrery import formats
+    from orrery.dataset_files import repository_id
 
     tok = ctx.tok
     if int(tok.eos_token_id) != int(formats.EOS_ID):
         raise ValueError(f"tokenizer eos id {tok.eos_token_id} != {formats.EOS_ID}: not the shard-builder document format")
     sep_id = sb.file_sep_token_id(tok)
-    rows: list[tuple[str, str, str]] = []
+    rows: list[tuple[str, str, str, str | None]] = []
+    input_rows = 0
     with Path(path).open("r", encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
             if not line:
                 continue
+            input_rows += 1
             row = json.loads(line)
             text = row.get("text")
             if not isinstance(text, str) or not text:
                 continue
             key = hashlib.sha256(f"{row.get('repo', '')}|{row.get('path', '')}|{len(text)}".encode("utf-8")).hexdigest()
-            rows.append((key, str(row.get("path") or ""), text))
+            rows.append((key, str(row.get("path") or ""), text, repository_id(row.get("repo"))))
     rows.sort(key=lambda r: r[0])
     cap = max(1, int(budget_tokens) // 4)
     docs: list[Any] = []
+    repos: list[str | None] = []
     scored = skipped_long = 0
     for lo in range(0, len(rows), 32):
         if scored >= budget_tokens:
             break
-        batch = [(p, t) for _k, p, t in rows[lo : lo + 32]]
-        for arr in sb.encode_documents(tok, batch, sep_id):
+        batch_rows = rows[lo : lo + 32]
+        batch = [(p, t) for _k, p, t, _repo in batch_rows]
+        for arr, (_key, _path, _text, repo) in zip(sb.encode_documents(tok, batch, sep_id), batch_rows, strict=True):
             if scored >= budget_tokens:
                 break
             n = int(arr.size) - 1
@@ -929,9 +1133,12 @@ def select_lang_docs(ctx: DataContext, path: Path, budget_tokens: int) -> dict[s
                 skipped_long += 1
                 continue
             docs.append(np.asarray(arr, dtype=np.int64))
+            repos.append(repo)
             scored += n
     return {
         "docs": docs,
+        "repos": repos,
+        "input_rows": input_rows,
         "scored_tokens": scored,
         "docs_available": len(rows),
         "docs_skipped_long": skipped_long,
@@ -961,23 +1168,35 @@ def eval_lang_heldout(
     import torch
 
     files = discover_lang_heldout(Path(lang_dir))
+    train_repos, unknown_training = training_repository_provenance(ctx)
     table = ctx.byte_table.to(device)
     pad_id = int(ctx.tok.pad_token_id) if ctx.tok.pad_token_id is not None else 0
     win = int(seq_len)
     langs: dict[str, dict[str, Any]] = {}
+    empty_languages: dict[str, dict[str, str]] = {}
     for lang, path in files.items():
         sel = select_lang_docs(ctx, path, int(tokens_per_lang))
+        if not sel["input_rows"]:
+            empty_languages[lang] = {"sha256": _sha256_file(path), "reason": "empty held-out file"}
+            continue
         if not sel["docs"]:
             raise ValueError(f"{path}: no scoreable held-out document (budget {tokens_per_lang} tokens)")
         windows: list[tuple[int, int, int, int]] = []
         for di, arr in enumerate(sel["docs"]):
             windows.extend((di, b, e, p) for b, e, p in lang_doc_window_plan(int(arr.size), win))
-        windows.sort(key=lambda w: (-(w[2] - w[1]), w[0], w[1]))  # similar lengths together: little padding
+        is_disjoint = [train_repos is not None and repo is not None and repo not in train_repos for repo in sel["repos"]]
+        windows.sort(key=lambda w: (is_disjoint[w[0]], -(w[2] - w[1]), w[0], w[1]))  # similar lengths together: little padding
         nll = torch.zeros((), dtype=torch.float64, device=device)
         n_scored = 0
         nbytes = 0
-        for lo in range(0, len(windows), int(batch_size)):
-            chunk = windows[lo : lo + int(batch_size)]
+        disjoint_nll = torch.zeros((), dtype=torch.float64, device=device)
+        disjoint_tokens = disjoint_bytes = 0
+        # Homogeneous batches let one forward contribute to both metrics using the model's pure CE.
+        chunks = []
+        for disjoint in (False, True):
+            group = [w for w in windows if is_disjoint[w[0]] == disjoint]
+            chunks.extend(group[lo : lo + int(batch_size)] for lo in range(0, len(group), int(batch_size)))
+        for chunk in chunks:
             width = max(e - b for _di, b, e, _p in chunk)
             inp = torch.full((len(chunk), width), pad_id, dtype=torch.long)
             lab = torch.full((len(chunk), width), -100, dtype=torch.long)
@@ -991,13 +1210,19 @@ def eval_lang_heldout(
                 with _amp(device):
                     loss = model(input_ids=inp, labels=lab, use_cache=False, return_pure_ce=True).loss
                 nll += loss.detach().double() * n_valid
-                nbytes += int(table[lab[:, 1:].clamp(min=0)][lab[:, 1:] != -100].sum().item())
+                batch_bytes = int(table[lab[:, 1:].clamp(min=0)][lab[:, 1:] != -100].sum().item())
+                nbytes += batch_bytes
+                if is_disjoint[chunk[0][0]]:
+                    disjoint_nll += loss.detach().double() * n_valid
+                    disjoint_tokens += n_valid
+                    disjoint_bytes += batch_bytes
             n_scored += n_valid
         nll_f = float(nll.item())
         langs[lang] = {
             "bpb": nll_f / (max(1, nbytes) * math.log(2.0)),
             "mean_ce_nats": nll_f / max(1, n_scored),
             "docs_scored": len(sel["docs"]),
+            "unknown_repository_docs_scored": sel["repos"].count(None),
             "tokens_scored": n_scored,
             "utf8_bytes": nbytes,
             "budget_tokens": int(tokens_per_lang),
@@ -1005,8 +1230,13 @@ def eval_lang_heldout(
             "docs_available": int(sel["docs_available"]),
             "docs_skipped_long": int(sel["docs_skipped_long"]),
             "file_sep_encoding": sel["file_sep_encoding"],
-            "sha256": _cached_sha256(path),
+            "sha256": _sha256_file(path),
             "windows": len(windows),
+            "disjoint_bpb": (float(disjoint_nll.item()) / (disjoint_bytes * math.log(2.0))
+                if disjoint_bytes else None),
+            "disjoint_docs_scored": sum(is_disjoint) if train_repos is not None else None,
+            "disjoint_tokens_scored": disjoint_tokens if train_repos is not None else None,
+            "disjoint_utf8_bytes": disjoint_bytes if train_repos is not None else None,
         }
     tot_nll = sum(v["mean_ce_nats"] * v["tokens_scored"] for v in langs.values())
     tot_bytes = sum(v["utf8_bytes"] for v in langs.values())
@@ -1016,8 +1246,20 @@ def eval_lang_heldout(
         "window": win,
         "tokens_per_lang": int(tokens_per_lang),
         "langs": langs,
-        "macro_bpb": statistics.fmean(v["bpb"] for v in langs.values()),
-        "micro_bpb": tot_nll / (max(1, tot_bytes) * math.log(2.0)),
+        "empty_languages": empty_languages,
+        "unknown_repository_docs_scored": sum(v["unknown_repository_docs_scored"] for v in langs.values()),
+        "macro_bpb": statistics.fmean(v["bpb"] for v in langs.values()) if langs else None,
+        "micro_bpb": tot_nll / (max(1, tot_bytes) * math.log(2.0)) if langs else None,
+        "macro_disjoint_bpb": (statistics.fmean(v["disjoint_bpb"] for v in langs.values() if v["disjoint_bpb"] is not None)
+            if any(v["disjoint_bpb"] is not None for v in langs.values()) else None),
+        "disjoint_languages_scored": [lang for lang, value in langs.items() if value["disjoint_bpb"] is not None],
+        "disjoint_docs_scored": sum(v["disjoint_docs_scored"] for v in langs.values()) if train_repos is not None else None,
+        "disjoint_utf8_bytes": sum(v["disjoint_utf8_bytes"] for v in langs.values()) if train_repos is not None else None,
+        "training_provenance_complete": train_repos is not None and unknown_training["docs"] == 0,
+        "unknown_training_provenance": unknown_training,
+        "training_repositories_sha256": (hashlib.sha256(json.dumps(sorted(train_repos)).encode("utf-8")).hexdigest()
+            if train_repos is not None else None),
+        "disjoint_unavailable": ("derive training_repositories.json for this legacy dataset" if train_repos is None else None),
     }
 
 
@@ -1129,7 +1371,7 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
             **{k: v for k, v in optim_opts.items() if k != "z_loss_coef"},
         )
         base_lrs = [float(g["lr"]) for g in opt.param_groups]
-        if spec["compile_mode"] == "model" and device.type == "cuda":
+        if compile_scope(spec["compile_mode"]) == "transformer-blocks" and device.type == "cuda":
             _compile_blocks(model)  # the trainer's own helper: torch.compile(dynamic=False) per block, in place
             compiled = True
 
@@ -1311,6 +1553,7 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
             if "heldout_lang" in fin:
                 final["heldout_lang"] = fin["heldout_lang"]
                 final["heldout_lang_macro_bpb"] = fin["heldout_lang"]["macro_bpb"]
+                final["heldout_lang_macro_disjoint_bpb"] = fin["heldout_lang"]["macro_disjoint_bpb"]
             final["heldout_primary_name"] = ctx.heldout_primary
             final["heldout_primary_bpb"] = ho[ctx.heldout_primary]["bpb"] if ctx.heldout_primary else None
             final["gap_val_minus_train_ce"] = fin["val_ce_nats"] - train_ce_last
@@ -1342,6 +1585,8 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
             "eval_seconds": eval_seconds,
             "compiled": compiled,
             "compile_requested": spec["compile_mode"],
+            "compile_scope": compile_scope(spec["compile_mode"]) if compiled else "eager",
+            "compile_scope_requested": compile_scope(spec["compile_mode"]),
             "warmup_frac": WARMUP_FRAC,
             "decay_frac": DECAY_FRAC,
             "schedule": "wsd",
@@ -1399,6 +1644,7 @@ def execute_run(
 ) -> dict[str, Any]:
     """Run one spec and write its receipt (MEASURED, or FAILED with the error). Never raises for a run failure."""
     started = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    identity = evaluation_identity(spec)
     receipt: dict[str, Any] = {
         "schema": RECEIPT_SCHEMA,
         "rung": spec["rung"],
@@ -1412,7 +1658,8 @@ def execute_run(
         "heldout_lang_dir_resolved": (
             str(resolve_lang_dir(spec["heldout_lang_dir"])) if spec.get("heldout_lang_dir") is not None else None
         ),
-        "spec_hash": spec_hash(spec, ctx.fingerprint, device.type),
+        "spec_hash": spec_hash(spec, ctx.fingerprint, device.type, identity),
+        "reuse_identity": identity,
         "data": {
             "data_dir": str(ctx.data_dir),
             "tokenizer_dir": str(ctx.tokenizer_dir),
@@ -1428,7 +1675,7 @@ def execute_run(
             "doc_start_kind": ctx.doc_start_kind,
         },
         "env": env_info(device),
-        "git": git_info(),
+        "git": git_info(identity["code_sha256"]),
     }
     try:
         body = run_one(spec, ctx, device, log=log)
@@ -1469,21 +1716,24 @@ def receipt_metric(rec: dict[str, Any], metric: str) -> float | None:
         v = final.get("heldout_primary_bpb")
     elif metric == "lang_macro":
         v = final.get("heldout_lang_macro_bpb")
+    elif metric == "lang_macro_disjoint":
+        v = final.get("heldout_lang_macro_disjoint_bpb")
     else:
-        raise ValueError(f"metric must be val, heldout or lang_macro, got {metric!r}")
+        raise ValueError(f"metric must be val, heldout, lang_macro or lang_macro_disjoint, got {metric!r}")
     return None if v is None else float(v)
 
 
-def receipt_lang_bpb(rec: dict[str, Any]) -> dict[str, float]:
+def receipt_lang_bpb(rec: dict[str, Any], metric: str = "lang_macro") -> dict[str, float]:
     """``{lang: bpb}`` of a receipt's per-language held-out eval (empty when it has none)."""
     langs = _dig(rec, "final.heldout_lang.langs")
     if not isinstance(langs, dict):
         return {}
-    return {str(k): float(v["bpb"]) for k, v in langs.items() if isinstance(v, dict) and v.get("bpb") is not None}
+    key = "disjoint_bpb" if metric == "lang_macro_disjoint" else "bpb"
+    return {str(k): float(v[key]) for k, v in langs.items() if isinstance(v, dict) and v.get(key) is not None}
 
 
 def lang_paired_gains(
-    base_recs: dict[int, dict[str, Any]], cand_recs: dict[int, dict[str, Any]]
+    base_recs: dict[int, dict[str, Any]], cand_recs: dict[int, dict[str, Any]], metric: str = "lang_macro"
 ) -> dict[str, Any] | None:
     """Per-language paired gain (baseline bpb - candidate bpb, positive = better) over the shared seeds.
 
@@ -1493,8 +1743,8 @@ def lang_paired_gains(
     seeds = sorted(set(base_recs) & set(cand_recs))
     if not seeds:
         return None
-    base_l = {s: receipt_lang_bpb(base_recs[s]) for s in seeds}
-    cand_l = {s: receipt_lang_bpb(cand_recs[s]) for s in seeds}
+    base_l = {s: receipt_lang_bpb(base_recs[s], metric) for s in seeds}
+    cand_l = {s: receipt_lang_bpb(cand_recs[s], metric) for s in seeds}
     langs = set(base_l[seeds[0]])
     if not langs or any(set(d) != langs for d in (*base_l.values(), *cand_l.values())):
         return None
@@ -1627,7 +1877,16 @@ def stale_reasons(rungs_doc: dict[str, Any], rec: dict[str, Any]) -> list[str]:
         spec = {**spec, **{k: old_spec[k] for k in LANG_EVAL_KEYS if k in old_spec}}
     data = rec.get("data") or {}
     fp = {k: data.get(k) for k in ("manifest_sha256", "tokenizer_json_sha256")}
-    if rec.get("spec_hash") == spec_hash(spec, fp, _device_type(rec)):
+    fp.update({k: data[k] for k in ("heldout_sha256", "training_repositories_sha256") if k in data})
+    if rec.get("reuse_identity") is not None:
+        expected = spec_hash(spec, fp, _device_type(rec), rec["reuse_identity"])
+    else:
+        # Historical summaries use the receipt's recorded inputs. Reuse still requires today's full identity.
+        hashed = {k: v for k, v in _hash_view(spec).items() if not (k == "optim_opts" and not v)}
+        blob = json.dumps({"schema": RECEIPT_SCHEMA, "spec": hashed, "data": fp, "device_type": _device_type(rec)},
+                          sort_keys=True, default=str)
+        expected = hashlib.sha256(blob.encode("utf-8")).hexdigest()
+    if rec.get("spec_hash") == expected:
         return []
     old = rec.get("spec") or {}
     diff = sorted(k for k in set(_hash_view(spec)) | set(_hash_view(old)) if spec.get(k) != old.get(k))
@@ -1670,7 +1929,7 @@ def _incomparable(
         if not isinstance(ca, dict) or not isinstance(cb, dict):
             out.append("git.code_sha256: missing")
         else:
-            for rel in CODE_FILES:
+            for rel in sorted(ca.keys() | cb.keys()):
                 if ca.get(rel) != cb.get(rel):
                     out.append(f"git.code_sha256[{rel}]: {str(ca.get(rel))[:12]} vs {str(cb.get(rel))[:12]}")
     if kind != "throughput" and use is not None:
@@ -1678,15 +1937,19 @@ def _incomparable(
             need("final.val_tokens_scored", _dig(a, "final.val_tokens_scored"), _dig(b, "final.val_tokens_scored"))
             ca_, cb_ = (a.get("curve") or [None])[-1], (b.get("curve") or [None])[-1]
             need("val windows scored", (ca_ or {}).get("val_windows"), (cb_ or {}).get("val_windows"))
-        elif use == "lang_macro":
+        elif use in ("lang_macro", "lang_macro_disjoint"):
             la, lb = _dig(a, "final.heldout_lang"), _dig(b, "final.heldout_lang")
             for key in ("tokens_per_lang", "format") if window_ok else ("window", "tokens_per_lang", "format"):
                 need(f"heldout_lang.{key}", (la or {}).get(key), (lb or {}).get(key))
+            if use == "lang_macro_disjoint":
+                need("training repository set", (la or {}).get("training_repositories_sha256"), (lb or {}).get("training_repositories_sha256"))
+                need("disjoint scored languages", (la or {}).get("disjoint_languages_scored"), (lb or {}).get("disjoint_languages_scored"))
             ka, kb = sorted((la or {}).get("langs") or {}), sorted((lb or {}).get("langs") or {})
             need("heldout_lang languages", ka or None, kb or None)
             if ka and ka == kb:
                 for lang in ka:
-                    for key in ("sha256", "tokens_scored", "docs_scored", "utf8_bytes"):
+                    for key in (("sha256", "disjoint_tokens_scored", "disjoint_docs_scored", "disjoint_utf8_bytes")
+                                if use == "lang_macro_disjoint" else ("sha256", "tokens_scored", "docs_scored", "utf8_bytes")):
                         need(f"heldout_lang[{lang}].{key}", la["langs"][lang].get(key), lb["langs"][lang].get(key))
         else:
             na, nb = _dig(a, "final.heldout_primary_name"), _dig(b, "final.heldout_primary_name")
@@ -1716,8 +1979,33 @@ def _blocked(kind_decision: str, reasons: Sequence[str]) -> dict[str, Any]:
     }
 
 
+class IncompleteTrainingProvenance(ValueError):
+    """A repository-disjoint summary requires every contributing receipt to record complete provenance."""
+
+
+def _incomplete_disjoint_receipts(recs: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {"rung": rec["rung"], "seed": seed,
+         "unknown_training_provenance": _dig(rec, "final.heldout_lang.unknown_training_provenance")}
+        for seed, rec in sorted(recs.items())
+        if _dig(rec, "final.heldout_lang.training_provenance_complete") is not True
+    ]
+
+
+def _format_incomplete_receipts(receipts: Sequence[dict[str, Any]]) -> str:
+    details = []
+    for rec in receipts:
+        label = f"{rec['rung']} s{rec['seed']}"
+        counts = rec["unknown_training_provenance"]
+        if isinstance(counts, dict) and counts.get("docs") is not None and counts.get("utf8_bytes") is not None:
+            label += f" ({counts['docs']} docs, {counts['utf8_bytes']} UTF-8 bytes with unknown provenance)"
+        details.append(label)
+    return ", ".join(details)
+
+
 def summarize(
-    rungs_doc: dict[str, Any], out_dir: Path, metric: str = "auto", ignore_code_drift: bool = False
+    rungs_doc: dict[str, Any], out_dir: Path, metric: str = "auto", ignore_code_drift: bool = False,
+    *, only: Sequence[str] | None = None, allow_incomplete_provenance: bool = False,
 ) -> list[dict[str, Any]]:
     """One row per rung with measured receipts: per-seed metrics, delta vs ``compare_to`` and a decision.
 
@@ -1725,16 +2013,30 @@ def summarize(
     rungs.json (else decision STALE) and (2) comparable with the baseline: same data fingerprint, same val shard,
     same held-out file (sha256, not just name), same device type / precision / library versions, same code files and
     the same comparison-invariant spec fields (else decision INCOMPARABLE). Never KEEP/DROP/TIE across a mismatch.
+    Disjoint scores and comparisons require complete training provenance unless explicitly enabled as provisional.
     """
     receipts = load_receipts(out_dir)
+    selected = set(only or ())
     rows: list[dict[str, Any]] = []
     for rung in rungs_doc["rungs"]:
         rid = rung["id"]
+        if selected and rid not in selected and rung.get("group") not in selected:
+            continue
         recs = receipts.get(rid)
         if not recs:
             continue
         kind = rung.get("kind", "quality")
         cmp_to = rung.get("compare_to", None if rid == rungs_doc["baseline"] else rungs_doc["baseline"])
+        base_recs = receipts.get(cmp_to) if cmp_to and cmp_to != rid else None
+        incomplete = _incomplete_disjoint_receipts(recs)
+        comparison_incomplete = incomplete + _incomplete_disjoint_receipts(base_recs or {})
+        use_disjoint = metric == "lang_macro_disjoint" and kind != "throughput"
+        if use_disjoint and comparison_incomplete and not allow_incomplete_provenance:
+            raise IncompleteTrainingProvenance(
+                "lang_macro_disjoint requires complete training provenance for "
+                f"{_format_incomplete_receipts(comparison_incomplete)}. "
+                "Pass --allow-incomplete-provenance to display provisional results."
+            )
         export_cost = bool(rung.get("export_cost", False))
         window_ok = bool(rung.get("allow_window_change", False))
         seeds = sorted(recs)
@@ -1747,6 +2049,7 @@ def summarize(
             "val_bpb": {s: receipt_metric(recs[s], "val") for s in seeds},
             "heldout_bpb": {s: receipt_metric(recs[s], "heldout") for s in seeds},
             "lang_macro_bpb": {s: receipt_metric(recs[s], "lang_macro") for s in seeds},
+            "lang_macro_disjoint_bpb": {s: receipt_metric(recs[s], "lang_macro_disjoint") for s in seeds},
             "heldout_name": sorted({str((recs[s].get("final") or {}).get("heldout_primary_name")) for s in seeds}),
             "train_ce_last50": {s: (recs[s].get("final") or {}).get("train_ce_last50") for s in seeds},
             "warm_tok_s": _mean([(recs[s].get("train") or {}).get("warm_tok_s") for s in seeds]),
@@ -1756,8 +2059,14 @@ def summarize(
             "stale": [r for s in seeds for r in stale_reasons(rungs_doc, recs[s])],
             "decision": None,
         }
-        base_recs = receipts.get(cmp_to) if cmp_to else None
-        if cmp_to and base_recs and cmp_to != rid:
+        has_disjoint = any(v is not None for v in row["lang_macro_disjoint_bpb"].values())
+        if (has_disjoint or use_disjoint) and incomplete:
+            row["lang_macro_disjoint_provenance"] = {
+                "status": "incomplete", "overridden": allow_incomplete_provenance, "receipts": incomplete,
+            }
+            if not allow_incomplete_provenance:
+                row["lang_macro_disjoint_bpb"] = dict.fromkeys(seeds)
+        if base_recs:
             stale = row["stale"] + [r for s in sorted(base_recs) for r in stale_reasons(rungs_doc, base_recs[s])]
             base_ref = base_recs[min(base_recs)]
             base_tps = _mean([(base_recs[s].get("train") or {}).get("warm_tok_s") for s in base_recs])
@@ -1808,8 +2117,9 @@ def summarize(
                 else:
                     bad = mismatches(use)
                     dec = _blocked("INCOMPARABLE", bad) if bad else None
+                label_disjoint_comparison = use_disjoint or (dec is None and has_disjoint)
                 if dec is None:
-                    key = {"heldout": "heldout_bpb", "lang_macro": "lang_macro_bpb"}.get(use, "val_bpb")
+                    key = {"heldout": "heldout_bpb", "lang_macro": "lang_macro_bpb", "lang_macro_disjoint": "lang_macro_disjoint_bpb"}.get(use, "val_bpb")
                     base_vals = {s: v for s, v in ((s, receipt_metric(base_recs[s], use)) for s in base_recs) if v is not None}
                     cand_vals = {s: v for s, v in row[key].items() if v is not None}
                     toks_cost = None
@@ -1819,7 +2129,9 @@ def summarize(
                     both_seeds = sorted(set(base_recs) & set(recs))
                     dec["metric_gain"] = {}
                     has_lang = any(v is not None for v in row["lang_macro_bpb"].values())
-                    for m in ("val", "heldout", *(("lang_macro",) if has_lang else ())):
+                    show_disjoint = has_disjoint and (allow_incomplete_provenance or not comparison_incomplete)
+                    for m in ("val", "heldout", *(("lang_macro",) if has_lang else ()),
+                              *(("lang_macro_disjoint",) if show_disjoint else ())):
                         if m != use and mismatches(m):
                             dec["metric_gain"][m] = None  # the other metric is not comparable: show nothing, not a wrong delta
                             continue
@@ -1828,8 +2140,14 @@ def summarize(
                         ]
                         pairs = [(x, y) for x, y in pairs if x is not None and y is not None]
                         dec["metric_gain"][m] = statistics.fmean(x - y for x, y in pairs) if pairs and len(pairs) == len(both_seeds) else None
-                    if has_lang and not mismatches("lang_macro"):
-                        dec["lang_deltas"] = lang_paired_gains(base_recs, recs)
+                    lang_metric = "lang_macro_disjoint" if use == "lang_macro_disjoint" else "lang_macro"
+                    if has_lang and not mismatches(lang_metric):
+                        dec["lang_deltas"] = lang_paired_gains(base_recs, recs, lang_metric)
+                if comparison_incomplete and label_disjoint_comparison:
+                    dec["lang_macro_disjoint_provenance"] = {
+                        "status": "incomplete", "overridden": allow_incomplete_provenance,
+                        "receipts": comparison_incomplete,
+                    }
                 dec["metric"] = use
                 row["decision"] = dec
         rows.append(row)
@@ -1849,6 +2167,15 @@ def format_summary(rows: Sequence[dict[str, Any]]) -> str:
         lines.append(f"   val bpb      mean={statistics.fmean(v):.4f}  {_fmt_seeds(row['val_bpb'])}" if v else "   val bpb      -")
         name = "/".join(row["heldout_name"])
         lines.append(f"   heldout[{name}] bpb mean={statistics.fmean(h):.4f}  {_fmt_seeds(row['heldout_bpb'])}" if h else "   heldout bpb  -")
+        dm = [x for x in (row.get("lang_macro_disjoint_bpb") or {}).values() if x is not None]
+        if dm:
+            lines.append(f"   lang_macro_disjoint bpb mean={statistics.fmean(dm):.4f}  {_fmt_seeds(row['lang_macro_disjoint_bpb'])}")
+        if provenance := row.get("lang_macro_disjoint_provenance"):
+            status = "scores withheld"
+            if provenance["overridden"]:
+                status = "scores provisional" if dm else "provenance override active"
+            lines.append(f"   lang_macro_disjoint {status} (incomplete training provenance for "
+                         f"{_format_incomplete_receipts(provenance['receipts'])})")
         lm = [x for x in (row.get("lang_macro_bpb") or {}).values() if x is not None]
         if lm:
             lines.append(f"   lang_macro bpb mean={statistics.fmean(lm):.4f}  {_fmt_seeds(row['lang_macro_bpb'])}")
@@ -1864,6 +2191,12 @@ def format_summary(rows: Sequence[dict[str, Any]]) -> str:
         for why in row.get("stale", []):
             lines.append(f"   STALE receipt: {why}")
         dec = row["decision"]
+        if dec and (provenance := dec.get("lang_macro_disjoint_provenance")):
+            status = "withheld"
+            if provenance["overridden"]:
+                status = "provenance override active" if dec["decision"] in ("STALE", "INCOMPARABLE") else "provisional"
+            lines.append(f"   lang_macro_disjoint comparison {status} (incomplete training provenance for "
+                         f"{_format_incomplete_receipts(provenance['receipts'])})")
         if dec is None:
             lines.append("   decision: (baseline / no comparison receipts)")
         elif row["kind"] == "throughput":
@@ -1922,7 +2255,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--force", action="store_true", help="re-run runs whose MEASURED receipt exists (also STALE ones)")
     ap.add_argument("--list", action="store_true", help="print the selected runs and their receipt state, then exit")
     ap.add_argument("--summarize", action="store_true", help="print the per-rung table and KEEP/DROP/TIE decisions")
-    ap.add_argument("--metric", choices=("auto", "val", "heldout", "lang_macro"), default="auto")
+    ap.add_argument("--metric", choices=("auto", "val", "heldout", "lang_macro", "lang_macro_disjoint"), default="auto")
+    ap.add_argument(
+        "--allow-incomplete-provenance", action="store_true",
+        help="with --summarize: display provisional repository-disjoint results from incomplete or legacy provenance",
+    )
     ap.add_argument(
         "--ignore-code-drift", action="store_true",
         help="with --summarize: do not require identical runner / model / data / optimizer source hashes between arms",
@@ -1978,16 +2315,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     doc = load_rungs(args.rungs)
 
     if args.summarize:
-        rows = summarize(doc, args.out_dir, args.metric, ignore_code_drift=args.ignore_code_drift)
-        if args.only:
-            keep = {r["id"] for r in doc["rungs"] if r["id"] in args.only or r.get("group") in args.only}
-            rows = [r for r in rows if r["rung"] in keep]
+        try:
+            rows = summarize(doc, args.out_dir, args.metric, ignore_code_drift=args.ignore_code_drift, only=args.only,
+                             allow_incomplete_provenance=args.allow_incomplete_provenance)
+        except IncompleteTrainingProvenance as exc:
+            print(exc, file=sys.stderr)
+            return 2
         print(json.dumps(rows, indent=2, default=str) if args.json else format_summary(rows))
         return 0
 
     runs = apply_lang_cli(expand_runs(doc, args.only, args.seeds), args.heldout_lang_dir, args.heldout_lang_tokens)
     device = resolve_device(args.device, for_listing=args.list)
-    fingerprint = data_fingerprint(args.data_dir, args.tokenizer_dir)
+    fingerprint = data_fingerprint(args.data_dir, args.tokenizer_dir, args.heldout_dir)
     plan: list[tuple[dict[str, Any], dict[str, Any], str, Path]] = []
     for spec, meta in runs:
         path = receipt_path(args.out_dir, spec["rung"], spec["seed"])
@@ -2031,11 +2370,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             tr, fin = rec["train"], rec["final"]
             tps = f"{tr['warm_tok_s']:,.0f}" if tr["warm_tok_s"] else "-"
+            lang_macro = fin.get("heldout_lang_macro_bpb")
             print(
                 f"[{spec['rung']} s{spec['seed']}] MEASURED warm tok/s={tps} "
                 f"val_bpb={format(fin['val_bpb'], '.4f') if 'val_bpb' in fin else '- (no eval for this rung kind)'} "
                 f"heldout[{fin.get('heldout_primary_name')}]={fin.get('heldout_primary_bpb')}"
-                + (f" lang_macro={fin['heldout_lang_macro_bpb']:.4f}" if "heldout_lang_macro_bpb" in fin else ""),
+                + (f" lang_macro={lang_macro:.4f}" if lang_macro is not None else ""),
                 flush=True,
             )
     print(f"done: {len(todo) - failed} MEASURED, {failed} FAILED", flush=True)

@@ -104,6 +104,7 @@ def _status_bucket(status: str) -> str:
 def build_generator(args: argparse.Namespace) -> tuple:
     import torch
     import run_e1_harness as H  # reuse device/dtype resolution and checkpoint loading
+    from orrery.document_prompts import resolve_checkpoint_doc_start
     from transformers import StoppingCriteria, StoppingCriteriaList
 
     device = H.resolve_device(args.device)
@@ -111,6 +112,10 @@ def build_generator(args: argparse.Namespace) -> tuple:
     model, tok, meta = H.load_eval_model_and_tokenizer(
         args.checkpoint, tokenizer_dir=args.tokenizer_dir, device=device, dtype=dtype,
         trust_remote_code=args.trust_remote_code, local_files_only=args.local_files_only)
+    manifest = json.loads(args.data_manifest.read_text(encoding="utf-8")) if args.data_manifest is not None else None
+    doc_start = resolve_checkpoint_doc_start(tok, model.config, manifest=manifest, recorded=meta.get("document_start"))
+    if doc_start is not None:
+        meta.update(doc_start_id=doc_start[0], doc_start_kind=doc_start[1])
     sampling = args.temperature > 0
     n = args.n_samples
     if n > 1 and not sampling:
@@ -134,11 +139,8 @@ def build_generator(args: argparse.Namespace) -> tuple:
                 return False
             return True
 
-    def generate(prompt: str, stops: Sequence[str], index: int) -> list:
-        enc = tok(prompt, return_tensors="pt", add_special_tokens=True)
-        ids = enc["input_ids"].to(device)
-        mask = enc.get("attention_mask")
-        mask = torch.ones_like(ids) if mask is None else mask.to(device)
+    def generate(prompt: str, stops: Sequence[str], index: int, *, path: str = "") -> list:
+        ids, mask = H.generation_inputs(tok, prompt, device=device, doc_start=doc_start, path=path)
         plen = int(ids.shape[1])
         ctx = int(getattr(getattr(model, "config", None), "max_position_embeddings", 2048) or 2048)
         new = max(8, min(args.max_new_tokens, max(8, ctx - plen)))
@@ -275,6 +277,7 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--checkpoint", default=None, help="HF id / Orrery release dir / .pt state (see run_e1_harness)")
     ap.add_argument("--tokenizer-dir", type=Path, default=None)
+    ap.add_argument("--data-manifest", type=Path, default=None, help="Training document format for model prompts")
     ap.add_argument("--langs", nargs="+", default=["cpp", "cs", "js", "ts", "rs", "sh", "powershell_suite", "bash_suite"])
     ap.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
     ap.add_argument("--n-samples", type=int, default=1, help="1 with temperature 0 = greedy pass@1")
@@ -337,16 +340,19 @@ def main(argv: Optional[list] = None) -> dict:
         report.update(mode="model", checkpoint=args.checkpoint, model_meta={k: str(v) for k, v in meta.items()},
                       temperature=args.temperature, n_samples=args.n_samples, max_new_tokens=args.max_new_tokens)
 
-    def completions_for(problem: dict, index: int) -> Optional[list]:
-        if oracle:
-            return [oracle[problem["name"]]]
-        return generate(problem["prompt"], problem.get("stop_tokens") or [], index)
-
     n = 1 if oracle else args.n_samples
     dump: Optional[list] = [] if args.dump_samples else None
     ks = (1, 10, 100)
     results = {}
     for target in args.langs:
+        _, exec_lang, _, _ = resolve_target(target)
+
+        def completions_for(problem: dict, index: int, extension: str = exec_lang) -> Optional[list]:
+            name = problem["name"]
+            if oracle:
+                return [oracle[name]]
+            return generate(problem["prompt"], problem.get("stop_tokens") or [], index, path=f"{name}.{extension}")
+
         entry = evaluate_language(target, data_dir=args.data_dir, limit=args.limit, n=n, tool_timeout=args.timeout,
                                   compile_timeout=args.compile_timeout, workers=args.workers,
                                   completions_for=completions_for, only_names=only_names, ks=ks, dump=dump)

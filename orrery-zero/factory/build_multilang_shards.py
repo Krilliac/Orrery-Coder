@@ -8,9 +8,8 @@ Stage 1, ``--stage split`` (text only, no tokenizer):
   * repo-disjoint held-out per language (repos picked by seeded hash order until ~0.5% of the language bytes,
     clipped to [200 KB, 2 MB]; a repo that would overshoot the cap is skipped, never split);
   * per-repo cap at 5% of the language's train bytes (docs kept in seeded-hash order; truncation counted).
-  Outputs ``split/train/<lang>.jsonl``, ``split/heldout/<lang>.jsonl``, ``split/heldout/heldout_clean.jsonl``
-  (languages interleaved round-robin so a "first N docs" evaluation spans languages) and
-  ``split/split_manifest.json``.
+  Outputs ``train/<lang>.jsonl``, ``heldout/<lang>.jsonl``, and ``heldout/heldout_clean.jsonl`` in the generation
+  selected by ``split/split_manifest.json``. The combined held-out file interleaves languages round-robin.
 
 Stage 2, ``--stage shards`` (needs ``--tokenizer-dir`` and ``--out-dir``):
   * every train doc becomes ``formats.build_file_document(path, text)`` + ``<eos>`` (id 2), no BOS; when the
@@ -19,7 +18,7 @@ Stage 2, ``--stage shards`` (needs ``--tokenizer-dir`` and ``--out-dir``):
   * temperature mixing: language weight ~ bytes**alpha, expressed as a per-language token budget for one epoch of
     the mix, repeats up to ``--max-repeat`` (excess from capped languages is water-filled to the rest);
   * documents (and repeat copies) are shuffled globally with a seeded permutation, a mix-proportional validation
-    sample is drawn (all copies of a val doc leave train), and train is packed into ``train_NNN.bin`` shards in
+    sample is drawn (all copies of a val doc leave train), and train is packed into generation-specific shards in
     the existing format-2 layout; ``manifest.json`` is the existing schema plus mix/format fields.
 
 Ownership: workers own their language's data and write their own files; the parent only merges small stats.
@@ -33,9 +32,14 @@ import json
 import math
 import multiprocessing as mp
 import os
+import re
+import stat
 import shutil
 import sys
+import tempfile
 import time
+import uuid
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
@@ -51,9 +55,11 @@ for _p in (str(REPO_ROOT), str(HERE)):
 from build_pretrain_corpus import NEAR_DUP_LINE_FRACTION, substantive_lines  # noqa: E402
 from fetch_multilang_corpus import _MALWARE_RE  # noqa: E402  # raw files fetched before the fetch-time filter
 from orrery import formats  # noqa: E402
+from orrery.dataset_files import repository_id, split_generation_dir, validate_language  # noqa: E402
 from orrery.data_pipeline import (  # noqa: E402
     MANIFEST_FORMAT_VERSION_SHARDED,
     PinnedShardLoader,
+    VERIFIED_CACHE_NAME,
     compute_file_sha256,
     compute_tokenizer_sha256,
     encode_literal_batch,
@@ -93,7 +99,10 @@ def _unit_key(sha1: str) -> float:
 
 def _write_json(path: Path, obj: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes((json.dumps(obj, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    payload = (json.dumps(obj, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    path.write_bytes(payload)
+    if compute_file_sha256(path) != hashlib.sha256(payload).hexdigest():
+        raise OSError(f"{path.name}: SHA-256 mismatch after writing staged metadata")
 
 
 def _iter_jsonl(path: Path) -> Iterable[dict[str, Any]]:
@@ -102,6 +111,11 @@ def _iter_jsonl(path: Path) -> Iterable[dict[str, Any]]:
             line = line.strip()
             if line:
                 yield json.loads(line)
+
+
+def _source_repository(row: dict[str, Any]) -> str:
+    repo = row.get("repo")
+    return repo if isinstance(repo, str) and repo else "unknown"
 
 
 def strip_metadata_line(text: str) -> tuple[str, bool]:
@@ -244,7 +258,7 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
         seen.update(hs)
         kept.append(
             (
-                str(row.get("repo") or "unknown"),
+                _source_repository(row),
                 str(row.get("path") or ""),
                 text,
                 str(row.get("sha1") or ""),
@@ -352,10 +366,39 @@ def write_combined_heldout(held_dir: Path, langs: Sequence[str], dest: Path) -> 
                 if r < len(s):
                     f.write(s[r] + b"\n")
                     n += 1
-    return {"docs": n, "sha256": compute_file_sha256(dest) if n else None}
+    return {"docs": n, "sha256": compute_file_sha256(dest)}
 
 
 def run_split(
+    *,
+    raw_dir: Path,
+    split_dir: Path,
+    seed: int = 1337,
+    langs: Sequence[str] | None = None,
+    workers: int = 6,
+    near_dup_threshold: float = NEAR_DUP_LINE_FRACTION,
+    heldout_frac: float = DEFAULT_HELDOUT_FRAC,
+    heldout_min_bytes: int = DEFAULT_HELDOUT_MIN_BYTES,
+    heldout_max_bytes: int = DEFAULT_HELDOUT_MAX_BYTES,
+    repo_cap_frac: float = DEFAULT_REPO_CAP_FRAC,
+) -> dict[str, Any]:
+    """Publish a complete split generation. Serialize rebuilds with readers using older snapshots."""
+    split_dir = Path(split_dir)
+    _recover_publication(split_dir, SPLIT_MANIFEST_NAME)
+    split_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{split_dir.name}.staging-", dir=split_dir.parent) as temp:
+        staging = Path(temp) / "generation"
+        manifest = _build_split(
+            raw_dir=raw_dir, split_dir=staging, seed=seed, langs=langs, workers=workers,
+            near_dup_threshold=near_dup_threshold, heldout_frac=heldout_frac,
+            heldout_min_bytes=heldout_min_bytes, heldout_max_bytes=heldout_max_bytes,
+            repo_cap_frac=repo_cap_frac,
+        )
+        _publish_generation(staging, split_dir, manifest, SPLIT_MANIFEST_NAME)
+    return manifest
+
+
+def _build_split(
     *,
     raw_dir: Path,
     split_dir: Path,
@@ -372,6 +415,10 @@ def run_split(
     raw_dir, split_dir = Path(raw_dir), Path(split_dir)
     avail = sorted(p.stem for p in raw_dir.glob("*.jsonl"))
     names = sorted(langs) if langs else avail
+    for name in names:
+        validate_language(name)
+    if len({n.casefold() for n in names}) != len(names) or any(n.casefold() in {"clean", "heldout_clean"} for n in names):
+        raise ValueError("language filenames collide with another split or heldout artifact")
     missing = [n for n in names if n not in avail]
     if missing:
         raise FileNotFoundError(f"No raw jsonl for languages {missing} in {raw_dir}")
@@ -557,6 +604,8 @@ def tokenize_language(task: dict[str, Any]) -> dict[str, Any]:
     arrays: list[np.ndarray] = []
     nbytes = 0
     batch: list[tuple[str, str]] = []
+    repositories: list[str] = []
+    unknown_repo_doc_bytes: dict[int, int] = {}
 
     def flush() -> None:
         if batch:
@@ -567,7 +616,12 @@ def tokenize_language(task: dict[str, Any]) -> dict[str, Any]:
         if frac < 1.0 and _unit_key(str(row.get("sha1") or row.get("path") or "")) >= frac:
             continue
         text = row["text"]
-        nbytes += len(text.encode("utf-8"))
+        repo = _source_repository(row)
+        source_bytes = len(text.encode("utf-8"))
+        if repository_id(repo) is None:
+            unknown_repo_doc_bytes[len(repositories)] = source_bytes
+        repositories.append(repo)
+        nbytes += source_bytes
         batch.append((str(row.get("path") or ""), text))
         if len(batch) >= 256:
             flush()
@@ -576,7 +630,11 @@ def tokenize_language(task: dict[str, Any]) -> dict[str, Any]:
     toks = np.concatenate(arrays) if arrays else np.zeros(0, dtype=np.uint16)
     np.save(cache / f"{lang}.tok.npy", toks)
     np.save(cache / f"{lang}.len.npy", lens)
-    return {"lang": lang, "docs": int(len(arrays)), "bytes": int(nbytes), "tokens": int(lens.sum())}
+    _write_json(cache / f"{lang}.repos.json", repositories)
+    return {
+        "lang": lang, "docs": int(len(arrays)), "bytes": int(nbytes), "tokens": int(lens.sum()),
+        "unknown_repo_doc_bytes": unknown_repo_doc_bytes,
+    }
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -586,6 +644,244 @@ def _copy_with_sha(src: Path, dst: Path) -> str:
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(src, dst)
     return compute_file_sha256(dst)
+
+
+def _entry_type(path: Path) -> str | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return "other"
+    if stat.S_ISREG(info.st_mode):
+        return "file"
+    if stat.S_ISDIR(info.st_mode):
+        return "dir"
+    return "other"
+
+
+def _generation_name(value: str) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"gen-[a-f0-9]{32}", value):
+        raise ValueError(f"invalid generation name: {value!r}")
+    return value
+
+
+_JOURNAL = ".publication.json"
+_SHARD_SIDECARS = {Path(VERIFIED_CACHE_NAME), Path("training_repositories.json")}
+
+
+def _inventory(manifest: dict | None, name: str) -> set[Path]:
+    """Enumerate only names the builder creates, including optional legacy cache entries."""
+    if manifest is None:
+        return set()
+    langs = [validate_language(lang) for lang in manifest.get("languages", manifest.get("mix", {}).get("per_language", {}))]
+    if name == SPLIT_MANIFEST_NAME:
+        if manifest.get("schema") != "orrery-multilang-split-v1":
+            raise ValueError("unrecognized split publication manifest")
+        base = Path(_generation_name(manifest["generation_dir"])) if "generation_dir" in manifest else Path()
+        files = {base / folder / f"{lang}.jsonl" for folder in ("train", "heldout") for lang in langs}
+        files.add(base / "heldout" / "heldout_clean.jsonl")
+        if base != Path():
+            files.add(base / name)
+        return files
+
+    if manifest.get("dataset") != "orrery-multilang-code-v1":
+        raise ValueError("unrecognized shard publication manifest")
+    prefix = _generation_name(manifest["generation"]) + "-" if "generation" in manifest else ""
+    files = set()
+    rows = [manifest["shards"]["val"], *manifest["shards"]["train_shards"]]
+    for index, row in enumerate(rows):
+        expected = prefix + ("val.bin" if index == 0 else f"train_{index - 1:03d}.bin")
+        if row["filename"] != expected:
+            raise ValueError(f"unexpected shard filename: {row['filename']!r}")
+        files.add(Path(expected))
+    heldout = {prefix + f"heldout_{lang}.jsonl" for lang in [*langs, "clean"]}
+    cache_languages = set(langs)
+    for filename in manifest.get("heldout_files_sha256", {}):
+        # Older manifests omitted languages with no training rows from the mix
+        # while still listing their held-out files and hashes explicitly.
+        if not prefix and filename.startswith("heldout_") and filename.endswith(".jsonl"):
+            lang = validate_language(filename[len("heldout_"):-len(".jsonl")])
+            if lang != "clean":
+                cache_languages.add(lang)
+        elif filename not in heldout:
+            raise ValueError(f"unexpected held-out filename: {filename!r}")
+        files.add(Path(filename))
+    if "token_cache_dir" in manifest or not prefix:
+        cache = manifest.get("token_cache_dir", ".tok_cache")
+        if cache != (prefix + "cache" if prefix else ".tok_cache"):
+            raise ValueError("unexpected token cache directory")
+        # Fixed-name builders only began writing repository caches when they
+        # started recording training_repositories in the shard manifest.
+        suffixes = (".tok.npy", ".len.npy")
+        if prefix or isinstance(manifest.get("training_repositories"), list):
+            suffixes += (".repos.json",)
+        files.update(Path(cache) / (lang + suffix) for lang in cache_languages for suffix in suffixes)
+    return files
+
+
+def _check_tree(root: Path, allowed: set[Path]) -> None:
+    """Reject every unexpected entry and every link, junction, or other non-regular object."""
+    directories = {parent for name in allowed for parent in name.parents}
+    def visit(directory: Path) -> None:
+        for item in (root / directory).iterdir():
+            relative = directory / item.name
+            kind = _entry_type(item)
+            if relative in directories and kind == "dir":
+                visit(relative)
+            elif relative not in allowed or kind != "file":
+                raise ValueError(f"refusing destination with unrelated or unsafe entry: {item}")
+    visit(Path())
+
+
+def _sync_dir(path: Path) -> None:
+    if os.name != "nt":
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _sync_file(path: Path) -> None:
+    with path.open("r+b") as stream:
+        os.fsync(stream.fileno())
+
+
+def _move_published(source: Path, dest: Path) -> None:
+    # MoveFileExW with WRITE_THROUGH is the Windows counterpart of rename + directory fsync.
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        move = ctypes.WinDLL("kernel32", use_last_error=True).MoveFileExW
+        move.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD)
+        move.restype = wintypes.BOOL
+        if not move(str(source), str(dest), 0x1 | 0x8):  # REPLACE_EXISTING | WRITE_THROUGH
+            raise ctypes.WinError(ctypes.get_last_error())
+    else:
+        os.replace(source, dest)
+        _sync_dir(dest.parent)
+
+
+def _read_metadata(path: Path) -> dict | None:
+    kind = _entry_type(path)
+    if kind is None:
+        return None
+    if kind != "file":
+        raise ValueError(f"refusing unrelated or unsafe metadata entry: {path}")
+    metadata = json.loads(path.read_bytes())
+    if not isinstance(metadata, dict):
+        raise ValueError(f"invalid publication metadata: {path}")
+    return metadata
+
+
+def _finish_publication(root: Path, obsolete: set[Path], active: set[Path]) -> None:
+    """Only unlink known files; even an unexpected raced-in directory cannot be recursively removed."""
+    obsolete -= active
+    directories = {p for f in obsolete for p in f.parents if p != Path()}
+    active_dirs = {p for f in active for p in f.parents}
+    for file in sorted(obsolete):
+        (root / file).unlink(missing_ok=True)
+    for directory in sorted(directories, key=lambda p: len(p.parts), reverse=True):
+        if (root / directory).is_dir():
+            _sync_dir(root / directory)
+            if directory not in active_dirs:
+                (root / directory).rmdir()
+    _sync_dir(root)
+    (root / _JOURNAL).unlink()
+    _sync_dir(root)
+
+
+def _recover_publication(root: Path, name: str) -> None:
+    kind = _entry_type(root)
+    if kind is None:
+        return
+    if kind != "dir":
+        raise ValueError(f"publication destination must be a real directory: {root}")
+    current = _read_metadata(root / name)
+    journal = _read_metadata(root / _JOURNAL)
+    active = _inventory(current, name)
+    allowed = active | {Path(name)}
+    if name == "manifest.json" and current is not None:
+        allowed |= _SHARD_SIDECARS
+    if journal is None:
+        _check_tree(root, allowed)
+        return
+    if journal.get("manifest_name") != name:
+        raise ValueError(f"unrecognized publication journal in {root}")
+    old, new = journal["previous"], journal["candidate"]
+    if not isinstance(new, dict) or (current != new and current != old):
+        raise ValueError(f"publication journal does not match the committed manifest in {root}")
+    obsolete = _inventory(old if current == new else new, name)
+    if current == new and name == "manifest.json":
+        obsolete |= _SHARD_SIDECARS
+    _check_tree(root, allowed | obsolete | {Path(_JOURNAL)})
+    _finish_publication(root, obsolete, active)
+
+
+def _publish_generation(staging: Path, dest: Path, manifest: dict, name: str) -> None:
+    """A durable journal authorizes cleanup. Only the atomic replacement of name commits data."""
+    generation = "gen-" + uuid.uuid4().hex
+    work = staging.parent
+    previous = _read_metadata(dest / name)
+    if name == SPLIT_MANIFEST_NAME:
+        manifest["generation_dir"] = generation
+        hashes = {Path(folder) / f"{lang}.jsonl": meta[folder + "_sha256"]
+                  for lang, meta in manifest["languages"].items() for folder in ("train", "heldout")}
+        hashes[Path("heldout/heldout_clean.jsonl")] = manifest["heldout_clean"]["sha256"]
+        _write_json(staging / name, manifest)
+        _sync_file(staging / name)
+        installs = [(staging, dest / generation)]
+    else:
+        manifest["generation"] = generation
+        hashes = {}
+        installs = []
+        for row in [manifest["shards"]["val"], *manifest["shards"]["train_shards"]]:
+            logical = row["filename"]
+            hashes[Path(logical)] = row["sha256"]
+            row["filename"] = f"{generation}-{logical}"
+            installs.append((staging / logical, dest / row["filename"]))
+        held = manifest["heldout_files_sha256"]
+        manifest["heldout_files"] = {logical: f"{generation}-{logical}" for logical in held}
+        manifest["heldout_files_sha256"] = {manifest["heldout_files"][logical]: sha for logical, sha in held.items()}
+        for logical, actual in manifest["heldout_files"].items():
+            hashes[Path(logical)] = held[logical]
+            installs.append((staging / logical, dest / actual))
+        cache = staging / ".tok_cache"
+        if cache.is_dir():
+            manifest["token_cache_dir"] = generation + "-cache"
+            for p in cache.iterdir():
+                _sync_file(p)
+            _sync_dir(cache)
+            installs.append((cache, dest / manifest["token_cache_dir"]))
+
+    for relative, expected in hashes.items():
+        path = staging / relative
+        if compute_file_sha256(path) != expected:
+            raise OSError(f"{path}: staged file SHA-256 mismatch")
+        _sync_file(path)
+    if name == SPLIT_MANIFEST_NAME:
+        for directory in (staging / "train", staging / "heldout", staging):
+            _sync_dir(directory)
+
+    commit = work / name
+    _write_json(commit, manifest)
+    _sync_file(commit)
+    journal = work / _JOURNAL
+    _write_json(journal, {"manifest_name": name, "previous": previous, "candidate": manifest})
+    _sync_file(journal)
+    dest.mkdir(exist_ok=True)
+    _sync_dir(dest.parent)
+    # Refuse conflicting entries before the journal can authorize cleanup of a new name.
+    _recover_publication(dest, name)
+    if any(_entry_type(target) is not None for _, target in installs):
+        raise ValueError(f"publication generation already exists in {dest}")
+    _move_published(journal, dest / _JOURNAL)
+    for source, target in installs:
+        _move_published(source, target)
+    _move_published(commit, dest / name)
+    _recover_publication(dest, name)
 
 
 def run_shards(
@@ -604,11 +900,49 @@ def run_shards(
     keep_cache: bool = False,
     verify_seq_len: int = 1024,
 ) -> dict[str, Any]:
+    """Stage and verify data, then atomically publish a manifest.
+
+    Serialize writers. A reader needing an old manifest across a rebuild must also
+    coordinate with the writer, since obsolete payloads are unlinked after commit.
+    """
+    out_dir = Path(out_dir)
+    _recover_publication(out_dir, "manifest.json")
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{out_dir.name}.staging-", dir=out_dir.parent) as temp:
+        staging = Path(temp) / "generation"
+        manifest = _build_shards(
+            split_dir=split_dir, tokenizer_dir=tokenizer_dir, out_dir=staging,
+            seed=seed, alpha=alpha, total_tokens=total_tokens, max_repeat=max_repeat,
+            val_tokens=val_tokens, shard_tokens=shard_tokens, sample_fraction=sample_fraction,
+            workers=workers, keep_cache=keep_cache, verify_seq_len=verify_seq_len,
+        )
+        _publish_generation(staging, out_dir, manifest, "manifest.json")
+    return manifest
+
+
+def _build_shards(
+    *,
+    split_dir: Path,
+    tokenizer_dir: Path,
+    out_dir: Path,
+    seed: int = 1337,
+    alpha: float = 0.5,
+    total_tokens: int | None = None,
+    max_repeat: float = 4.0,
+    val_tokens: int = 2_000_000,
+    shard_tokens: int = 8_000_000,
+    sample_fraction: float = 1.0,
+    workers: int = 6,
+    keep_cache: bool = False,
+    verify_seq_len: int = 1024,
+) -> dict[str, Any]:
     t0 = time.time()
     split_dir, tokenizer_dir, out_dir = Path(split_dir), Path(tokenizer_dir), Path(out_dir)
     split_manifest_path = split_dir / SPLIT_MANIFEST_NAME
-    split_manifest = json.loads(split_manifest_path.read_text(encoding="utf-8"))
-    langs = sorted(split_manifest["languages"])
+    split_bytes = split_manifest_path.read_bytes()
+    split_manifest = json.loads(split_bytes)
+    split_languages = sorted(validate_language(lang) for lang in split_manifest["languages"])
+    split_dir = split_generation_dir(split_dir, split_manifest)
     if not (0.0 < sample_fraction <= 1.0):
         raise ValueError("sample_fraction must be in (0, 1]")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -621,219 +955,238 @@ def run_shards(
             "cache_dir": str(cache_dir),
             "sample_fraction": sample_fraction,
         }
-        for lang in sorted(langs, key=lambda n: -split_manifest["languages"][n]["train_bytes"])
+        for lang in sorted(split_languages, key=lambda n: -split_manifest["languages"][n]["train_bytes"])
     ]
     tok_results = {r["lang"]: r for r in _map(tokenize_language, tasks, workers, init=_worker_init)}
-    langs = [lang for lang in langs if tok_results[lang]["docs"] > 0]
+    langs = [lang for lang in split_languages if tok_results[lang]["docs"] > 0]
     if not langs:
         raise ValueError("no documents to build shards from")
 
-    toks = {lang: np.load(cache_dir / f"{lang}.tok.npy", mmap_mode="r") for lang in langs}
-    lens = {lang: np.load(cache_dir / f"{lang}.len.npy") for lang in langs}
-    avail = {lang: int(lens[lang].sum()) for lang in langs}
-    bytes_by_lang = {lang: tok_results[lang]["bytes"] for lang in langs}
-    plan = plan_budgets(avail, bytes_by_lang, alpha=alpha, total_tokens=total_tokens, max_repeat=max_repeat)
+    with ExitStack() as token_maps:
+        toks = {lang: np.load(cache_dir / f"{lang}.tok.npy", mmap_mode="r") for lang in langs}
+        for token_map in toks.values():
+            token_maps.callback(token_map._mmap.close)
+        lens = {lang: np.load(cache_dir / f"{lang}.len.npy") for lang in langs}
+        repositories = [
+            repo for lang in langs
+            for repo in json.loads((cache_dir / f"{lang}.repos.json").read_text(encoding="utf-8"))
+        ]
+        avail = {lang: int(lens[lang].sum()) for lang in langs}
+        bytes_by_lang = {lang: tok_results[lang]["bytes"] for lang in langs}
+        plan = plan_budgets(avail, bytes_by_lang, alpha=alpha, total_tokens=total_tokens, max_repeat=max_repeat)
 
-    # global document index space: gid = offset[lang] + local doc id
-    doc_counts = [len(lens[lang]) for lang in langs]
-    offsets = np.concatenate([[0], np.cumsum(doc_counts)]).astype(np.int64)
-    lens_all = np.concatenate([lens[lang] for lang in langs])
-    local_start = np.concatenate([np.concatenate([[0], np.cumsum(lens[lang])[:-1]]) for lang in langs]).astype(np.int64)
-    lang_of_gid = np.repeat(np.arange(len(langs), dtype=np.int32), doc_counts)
+        # global document index space: gid = offset[lang] + local doc id
+        doc_counts = [len(lens[lang]) for lang in langs]
+        offsets = np.concatenate([[0], np.cumsum(doc_counts)]).astype(np.int64)
+        lens_all = np.concatenate([lens[lang] for lang in langs])
+        local_start = np.concatenate([np.concatenate([[0], np.cumsum(lens[lang])[:-1]]) for lang in langs]).astype(np.int64)
+        lang_of_gid = np.repeat(np.arange(len(langs), dtype=np.int32), doc_counts)
 
-    ents = []
-    mult_by_lang: dict[str, np.ndarray] = {}
-    for li, lang in enumerate(langs):
-        rng = np.random.default_rng(_seeded_key(seed, "select", lang) % (2**63))
-        mult = select_multiplicity(lens[lang], plan[lang]["budget_tokens"], rng)
-        mult_by_lang[lang] = mult
-        ents.append(np.repeat(np.arange(len(mult), dtype=np.int64) + offsets[li], mult))
-    ent = np.concatenate(ents)
-    ent = ent[np.random.default_rng(_seeded_key(seed, "shuffle") % (2**63)).permutation(len(ent))]
-    selected_tokens = {
-        lang: int((lens[lang].astype(np.int64) * mult_by_lang[lang]).sum()) for lang in langs
-    }
+        ents = []
+        mult_by_lang: dict[str, np.ndarray] = {}
+        for li, lang in enumerate(langs):
+            rng = np.random.default_rng(_seeded_key(seed, "select", lang) % (2**63))
+            mult = select_multiplicity(lens[lang], plan[lang]["budget_tokens"], rng)
+            mult_by_lang[lang] = mult
+            ents.append(np.repeat(np.arange(len(mult), dtype=np.int64) + offsets[li], mult))
+        ent = np.concatenate(ents)
+        ent = ent[np.random.default_rng(_seeded_key(seed, "shuffle") % (2**63)).permutation(len(ent))]
+        selected_tokens = {
+            lang: int((lens[lang].astype(np.int64) * mult_by_lang[lang]).sum()) for lang in langs
+        }
 
-    # validation: mix-proportional sample of unique docs in shuffled order; every copy leaves train
-    uniq, first = np.unique(ent, return_index=True)
-    by_first = uniq[np.argsort(first, kind="stable")]
-    cum = np.cumsum(lens_all[by_first])
-    n_val = min(int(np.searchsorted(cum, int(val_tokens), side="left")) + 1, len(by_first))
-    if val_tokens <= 0 or n_val < 1:
-        raise ValueError("val_tokens must be > 0")
-    val_gids = by_first[:n_val]
-    train_ent = ent[~np.isin(ent, val_gids)]
-    if len(train_ent) == 0:
-        raise ValueError("validation sample consumed every document; lower --val-tokens or use more data")
+        # validation: mix-proportional sample of unique docs in shuffled order; every copy leaves train
+        uniq, first = np.unique(ent, return_index=True)
+        by_first = uniq[np.argsort(first, kind="stable")]
+        cum = np.cumsum(lens_all[by_first])
+        n_val = min(int(np.searchsorted(cum, int(val_tokens), side="left")) + 1, len(by_first))
+        if val_tokens <= 0 or n_val < 1:
+            raise ValueError("val_tokens must be > 0")
+        val_gids = by_first[:n_val]
+        train_ent = ent[~np.isin(ent, val_gids)]
+        if len(train_ent) == 0:
+            raise ValueError("validation sample consumed every document; lower --val-tokens or use more data")
 
-    def gather(gids: np.ndarray) -> np.ndarray:
-        parts = []
-        for g in gids:
-            li = int(lang_of_gid[g])
-            s = int(local_start[g])
-            parts.append(np.asarray(toks[langs[li]][s : s + int(lens_all[g])]))
-        return np.concatenate(parts) if parts else np.zeros(0, dtype=np.uint16)
+        def gather(gids: np.ndarray) -> np.ndarray:
+            parts = []
+            for g in gids:
+                li = int(lang_of_gid[g])
+                s = int(local_start[g])
+                parts.append(np.asarray(toks[langs[li]][s : s + int(lens_all[g])]))
+            return np.concatenate(parts) if parts else np.zeros(0, dtype=np.uint16)
 
-    val_arr = gather(val_gids)
-    val_path = out_dir / "val.bin"
-    val_path.write_bytes(val_arr.astype("<u2", copy=False).tobytes())
-    val_sha = compute_file_sha256(val_path)
-    n_val_docs = int(len(val_gids))
+        val_arr = gather(val_gids)
+        val_path = out_dir / "val.bin"
+        val_path.write_bytes(val_arr.astype("<u2", copy=False).tobytes())
+        val_sha = compute_file_sha256(val_path)
+        n_val_docs = int(len(val_gids))
 
-    train_lens = lens_all[train_ent]
-    for old in out_dir.glob("train_*.bin"):
-        old.unlink()
-    records: list[dict[str, Any]] = []
-    i = 0
-    n_ent = len(train_ent)
-    doc_cursor = n_val_docs
-    while i < n_ent:
-        fname = f"train_{len(records):03d}.bin"
-        hasher = hashlib.sha256()
-        shard_toks = shard_docs = 0
-        start_doc = doc_cursor
-        chunk: list[int] = []
-        with (out_dir / fname).open("wb") as sf:
-            while i < n_ent and (shard_toks < shard_tokens or shard_docs == 0):
-                chunk.append(int(train_ent[i]))
-                shard_toks += int(train_lens[i])
-                shard_docs += 1
-                doc_cursor += 1
-                i += 1
-                if len(chunk) >= 2048:
+        train_lens = lens_all[train_ent]
+        records: list[dict[str, Any]] = []
+        i = 0
+        n_ent = len(train_ent)
+        doc_cursor = n_val_docs
+        while i < n_ent:
+            fname = f"train_{len(records):03d}.bin"
+            hasher = hashlib.sha256()
+            shard_toks = shard_docs = 0
+            start_doc = doc_cursor
+            chunk: list[int] = []
+            with (out_dir / fname).open("wb") as sf:
+                while i < n_ent and (shard_toks < shard_tokens or shard_docs == 0):
+                    chunk.append(int(train_ent[i]))
+                    shard_toks += int(train_lens[i])
+                    shard_docs += 1
+                    doc_cursor += 1
+                    i += 1
+                    if len(chunk) >= 2048:
+                        raw = gather(np.asarray(chunk)).astype("<u2", copy=False).tobytes()
+                        sf.write(raw)
+                        hasher.update(raw)
+                        chunk = []
+                if chunk:
                     raw = gather(np.asarray(chunk)).astype("<u2", copy=False).tobytes()
                     sf.write(raw)
                     hasher.update(raw)
-                    chunk = []
-            if chunk:
-                raw = gather(np.asarray(chunk)).astype("<u2", copy=False).tobytes()
-                sf.write(raw)
-                hasher.update(raw)
-        records.append(
-            {
-                "filename": fname,
-                "num_tokens": shard_toks,
-                "num_bytes": shard_toks * 2,
-                "sha256": hasher.hexdigest(),
-                "doc_range": [start_doc, doc_cursor],
-                "raw_docs": shard_docs,
-                "nonempty_docs": shard_docs,
+            records.append(
+                {
+                    "filename": fname,
+                    "num_tokens": shard_toks,
+                    "num_bytes": shard_toks * 2,
+                    "sha256": hasher.hexdigest(),
+                    "doc_range": [start_doc, doc_cursor],
+                    "raw_docs": shard_docs,
+                    "nonempty_docs": shard_docs,
+                }
+            )
+        train_total = int(sum(r["num_tokens"] for r in records))
+        n_train_docs = int(n_ent)
+
+        train_by_lang = np.bincount(lang_of_gid[train_ent], weights=train_lens, minlength=len(langs))
+        val_by_lang = np.bincount(lang_of_gid[val_gids], weights=lens_all[val_gids], minlength=len(langs))
+        validation_gids = set(val_gids.tolist())
+        unknown_by_lang = {lang: {"docs": 0, "utf8_bytes": 0} for lang in split_languages}
+        mix: dict[str, Any] = {}
+        for li, lang in enumerate(langs):
+            unknown = unknown_by_lang[lang]
+            offset = int(offsets[li])
+            multiplicities = mult_by_lang[lang]
+            for doc, source_bytes in tok_results[lang]["unknown_repo_doc_bytes"].items():
+                if offset + doc not in validation_gids:
+                    copies = int(multiplicities[doc])
+                    unknown["docs"] += copies
+                    unknown["utf8_bytes"] += copies * source_bytes
+            p = plan[lang]
+            mix[lang] = {
+                "bytes": p["bytes"],
+                "weight": p["weight"],
+                "docs_available": tok_results[lang]["docs"],
+                "tokens_available": p["available_tokens"],
+                "planned_tokens": int(round(p["planned_tokens"])),
+                "budget_tokens": p["budget_tokens"],
+                "planned_repeat": p["repeat"],
+                "capped_by_max_repeat": p["capped_by_max_repeat"],
+                "selected_tokens": selected_tokens[lang],
+                "val_tokens": int(val_by_lang[li]),
+                "actual_train_tokens": int(train_by_lang[li]),
+                "effective_repeat": (float(train_by_lang[li]) / p["available_tokens"]) if p["available_tokens"] else 0.0,
+                "max_copies_per_doc": int(mult_by_lang[lang].max()) if len(mult_by_lang[lang]) else 0,
             }
-        )
-    train_total = int(sum(r["num_tokens"] for r in records))
-    n_train_docs = int(n_ent)
 
-    train_by_lang = np.bincount(lang_of_gid[train_ent], weights=train_lens, minlength=len(langs))
-    val_by_lang = np.bincount(lang_of_gid[val_gids], weights=lens_all[val_gids], minlength=len(langs))
-    mix: dict[str, Any] = {}
-    for li, lang in enumerate(langs):
-        p = plan[lang]
-        mix[lang] = {
-            "bytes": p["bytes"],
-            "weight": p["weight"],
-            "docs_available": tok_results[lang]["docs"],
-            "tokens_available": p["available_tokens"],
-            "planned_tokens": int(round(p["planned_tokens"])),
-            "budget_tokens": p["budget_tokens"],
-            "planned_repeat": p["repeat"],
-            "capped_by_max_repeat": p["capped_by_max_repeat"],
-            "selected_tokens": selected_tokens[lang],
-            "val_tokens": int(val_by_lang[li]),
-            "actual_train_tokens": int(train_by_lang[li]),
-            "effective_repeat": (float(train_by_lang[li]) / p["available_tokens"]) if p["available_tokens"] else 0.0,
-            "max_copies_per_doc": int(mult_by_lang[lang].max()) if len(mult_by_lang[lang]) else 0,
-        }
+        tok = load_tokenizer(tokenizer_dir)
+        sep_id = file_sep_token_id(tok)
+        tok_sha = compute_tokenizer_sha256(tokenizer_dir)
+        held_files: dict[str, str] = {}
+        held_src = split_dir / "heldout"
+        for lang in split_manifest["languages"]:
+            src = held_src / f"{lang}.jsonl"
+            if src.is_file():
+                held_files[f"heldout_{lang}.jsonl"] = _copy_with_sha(src, out_dir / f"heldout_{lang}.jsonl")
+        held_files["heldout_clean.jsonl"] = _copy_with_sha(held_src / "heldout_clean.jsonl", out_dir / "heldout_clean.jsonl")
 
-    tok = load_tokenizer(tokenizer_dir)
-    sep_id = file_sep_token_id(tok)
-    tok_sha = compute_tokenizer_sha256(tokenizer_dir)
-    held_files: dict[str, str] = {}
-    held_src = split_dir / "heldout"
-    for lang in split_manifest["languages"]:
-        src = held_src / f"{lang}.jsonl"
-        if src.is_file():
-            held_files[f"heldout_{lang}.jsonl"] = _copy_with_sha(src, out_dir / f"heldout_{lang}.jsonl")
-    held_files["heldout_clean.jsonl"] = _copy_with_sha(held_src / "heldout_clean.jsonl", out_dir / "heldout_clean.jsonl")
-
-    manifest = {
-        "format_version": MANIFEST_FORMAT_VERSION_SHARDED,
-        "format": FORMAT_MARKER,
-        "dtype": "uint16",
-        "dataset": "orrery-multilang-code-v1",
-        "config": f"temperature-alpha-{alpha:g}",
-        "split": "train",
-        "text_field": "text",
-        "document_format": "<|file_sep|>{path}\\n{code}<eos>",
-        "file_sep_encoding": "special-token-id" if sep_id is not None else "literal-bytes",
-        "file_sep_token_id": sep_id,
-        "tokenizer_dir": str(tokenizer_dir.resolve()),
-        "tokenizer_json_sha256": tok_sha,
-        "vocab_size": len(tok),
-        "bos_token_id": tok.bos_token_id,
-        "eos_token_id": tok.eos_token_id,
-        "pad_token_id": tok.pad_token_id,
-        "unk_token_id": tok.unk_token_id,
-        "special_token_ids": {
+        manifest = {
+            "format_version": MANIFEST_FORMAT_VERSION_SHARDED,
+            "format": FORMAT_MARKER,
+            "dtype": "uint16",
+            "dataset": "orrery-multilang-code-v1",
+            "config": f"temperature-alpha-{alpha:g}",
+            "split": "train",
+            "text_field": "text",
+            "document_format": "<|file_sep|>{path}\\n{code}<eos>",
+            "file_sep_encoding": "special-token-id" if sep_id is not None else "literal-bytes",
+            "file_sep_token_id": sep_id,
+            "tokenizer_dir": str(tokenizer_dir.resolve()),
+            "tokenizer_json_sha256": tok_sha,
+            "vocab_size": len(tok),
             "bos_token_id": tok.bos_token_id,
             "eos_token_id": tok.eos_token_id,
             "pad_token_id": tok.pad_token_id,
             "unk_token_id": tok.unk_token_id,
-        },
-        "doc_ranges": {
-            "tokenizer_skip": [0, 0],
-            "val": [0, n_val_docs],
-            "train": [n_val_docs, n_val_docs + n_train_docs],
-        },
-        "doc_counts": {
-            "tokenizer_skip": 0,
-            "val_raw_docs": n_val_docs,
-            "val_nonempty_docs": n_val_docs,
-            "train_raw_docs": n_train_docs,
-            "train_nonempty_docs": n_train_docs,
-        },
-        "token_counts": {"val": int(len(val_arr)), "train": train_total},
-        "target_train_tokens": train_total,
-        "shuffle": {"seed": seed, "scope": "global_train_docs"},
-        "complete": True,
-        "shards": {
-            "val": {
-                "filename": "val.bin",
-                "num_tokens": int(len(val_arr)),
-                "num_bytes": int(len(val_arr)) * 2,
-                "sha256": val_sha,
+            "special_token_ids": {
+                "bos_token_id": tok.bos_token_id,
+                "eos_token_id": tok.eos_token_id,
+                "pad_token_id": tok.pad_token_id,
+                "unk_token_id": tok.unk_token_id,
             },
-            "train_shards": records,
-        },
-        "mix": {
-            "alpha": alpha,
-            "total_tokens_requested": total_tokens,
-            "total_tokens_planned": int(sum(avail.values())) if total_tokens is None else int(total_tokens),
-            "total_tokens_budgeted": int(sum(p["budget_tokens"] for p in plan.values())),
-            "max_repeat": max_repeat,
-            "sample_fraction": sample_fraction,
-            "seed": seed,
-            "val_tokens_requested": val_tokens,
-            "per_language": mix,
-        },
-        "split_manifest_sha256": compute_file_sha256(split_manifest_path),
-        "heldout_repo_list_sha256": split_manifest.get("heldout_repo_list_sha256"),
-        "heldout_files_sha256": held_files,
-    }
-    _write_json(out_dir / "manifest.json", manifest)
+            "doc_ranges": {
+                "tokenizer_skip": [0, 0],
+                "val": [0, n_val_docs],
+                "train": [n_val_docs, n_val_docs + n_train_docs],
+            },
+            "doc_counts": {
+                "tokenizer_skip": 0,
+                "val_raw_docs": n_val_docs,
+                "val_nonempty_docs": n_val_docs,
+                "train_raw_docs": n_train_docs,
+                "train_nonempty_docs": n_train_docs,
+            },
+            "token_counts": {"val": int(len(val_arr)), "train": train_total},
+            "target_train_tokens": train_total,
+            "shuffle": {"seed": seed, "scope": "global_train_docs"},
+            "complete": True,
+            "shards": {
+                "val": {
+                    "filename": "val.bin",
+                    "num_tokens": int(len(val_arr)),
+                    "num_bytes": int(len(val_arr)) * 2,
+                    "sha256": val_sha,
+                },
+                "train_shards": records,
+            },
+            "mix": {
+                "alpha": alpha,
+                "total_tokens_requested": total_tokens,
+                "total_tokens_planned": int(sum(avail.values())) if total_tokens is None else int(total_tokens),
+                "total_tokens_budgeted": int(sum(p["budget_tokens"] for p in plan.values())),
+                "max_repeat": max_repeat,
+                "sample_fraction": sample_fraction,
+                "seed": seed,
+                "val_tokens_requested": val_tokens,
+                "per_language": mix,
+            },
+            "split_manifest_sha256": hashlib.sha256(split_bytes).hexdigest(),
+            "heldout_repo_list_sha256": split_manifest.get("heldout_repo_list_sha256"),
+            "heldout_files_sha256": held_files,
+            "languages": split_languages,
+            "training_repositories": sorted({repositories[int(gid)] for gid in train_ent}),
+            "unknown_training_provenance": {
+                "docs": sum(counts["docs"] for counts in unknown_by_lang.values()),
+                "utf8_bytes": sum(counts["utf8_bytes"] for counts in unknown_by_lang.values()),
+                "per_language": unknown_by_lang,
+            },
+        }
+        _write_json(out_dir / "manifest.json", manifest)
 
-    verify_manifest(out_dir, tokenizer_dir=tokenizer_dir)
-    first_shards = [out_dir / r["filename"] for r in records]
-    if records[0]["num_tokens"] > verify_seq_len + 1:
-        with PinnedShardLoader(first_shards, seq_len=verify_seq_len, batch_size=1, pin_memory=False, epoch_seed=seed) as loader:
-            x, y = loader.next_batch("cpu")
-            assert tuple(x.shape) == (1, verify_seq_len) and tuple(y.shape) == (1, verify_seq_len)
+        verify_manifest(out_dir, tokenizer_dir=tokenizer_dir)
+        first_shards = [out_dir / r["filename"] for r in records]
+        if records[0]["num_tokens"] > verify_seq_len + 1:
+            with PinnedShardLoader(first_shards, seq_len=verify_seq_len, batch_size=1, pin_memory=False, epoch_seed=seed) as loader:
+                x, y = loader.next_batch("cpu")
+                assert tuple(x.shape) == (1, verify_seq_len) and tuple(y.shape) == (1, verify_seq_len)
 
+        manifest["wall_seconds"] = round(time.time() - t0, 1)
     if not keep_cache:
-        for t in list(toks.values()):
-            del t
-        toks.clear()
-        shutil.rmtree(cache_dir, ignore_errors=True)
-    manifest["wall_seconds"] = round(time.time() - t0, 1)
+        shutil.rmtree(cache_dir)
     return manifest
 
 

@@ -74,6 +74,12 @@ class Env:
 
 # ------------------------------------------------------------------ mapping / license
 
+def test_non_string_repository_is_fetched_as_unknown(tmp_path):
+    env = Env(tmp_path, {"a.parquet": gh_table([(good(1), "Python", "mit", 42, "a.py")])})
+    env.run()
+    assert env.rows()[0]["repo"] == ""
+
+
 def test_license_filter(tmp_path):
     rows = [(good(i), "Python", lic) for i, lic in enumerate(
         ["mit", "apache-2.0", "bsd-2-clause", "bsd-3-clause", "isc", "cc0-1.0", "unlicense",

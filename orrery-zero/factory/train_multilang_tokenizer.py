@@ -46,6 +46,7 @@ import build_multilang_shards as _bms  # noqa: E402
 from orrery import code_tokenizer as _ct  # noqa: E402
 from orrery import formats  # noqa: E402
 from orrery.data_pipeline import compute_file_sha256  # noqa: E402
+from orrery.dataset_files import validate_language  # noqa: E402
 from orrery.train_lm import tokenizer_missing_byte_symbols  # noqa: E402
 
 REPORT_NAME = "MULTILANG-TOKENIZER-REPORT.json"
@@ -183,14 +184,21 @@ def sample_language(
     return docs, stats
 
 
+def _split_snapshot(split_dir: Path) -> tuple[Path, dict[str, Any]]:
+    manifest_path = split_dir / _bms.SPLIT_MANIFEST_NAME
+    if not manifest_path.is_file():
+        return split_dir, {}
+    manifest = json.loads(manifest_path.read_bytes())
+    return _bms.split_generation_dir(split_dir, manifest), manifest
+
+
 def train_language_bytes(split_dir: Path, languages: Sequence[str]) -> dict[str, int]:
     """Per-language train bytes from ``split_manifest.json`` (falls back to the file size when absent)."""
-    manifest_path = split_dir / _bms.SPLIT_MANIFEST_NAME
-    langs_meta: dict[str, Any] = {}
-    if manifest_path.is_file():
-        langs_meta = json.loads(manifest_path.read_text(encoding="utf-8")).get("languages", {})
+    split_dir, manifest = _split_snapshot(split_dir)
+    langs_meta = manifest.get("languages", {})
     out: dict[str, int] = {}
     for lang in languages:
+        validate_language(lang)
         meta = langs_meta.get(lang) or {}
         out[lang] = int(meta.get("train_bytes") or (split_dir / "train" / f"{lang}.jsonl").stat().st_size)
     return out
@@ -199,7 +207,7 @@ def train_language_bytes(split_dir: Path, languages: Sequence[str]) -> dict[str,
 def discover_languages(split_dir: Path) -> list[str]:
     manifest_path = split_dir / _bms.SPLIT_MANIFEST_NAME
     if manifest_path.is_file():
-        langs = sorted(json.loads(manifest_path.read_text(encoding="utf-8")).get("languages", {}))
+        langs = sorted(validate_language(lang) for lang in json.loads(manifest_path.read_bytes()).get("languages", {}))
         if langs:
             return langs
     return sorted(p.stem for p in (split_dir / "train").glob("*.jsonl"))
@@ -209,6 +217,7 @@ def build_training_sample(
     split_dir: Path, languages: Sequence[str], *, sample_bytes: int, alpha: float, min_lang_bytes: int,
     seed: int, max_doc_bytes: int,
 ) -> tuple[list[str], dict[str, Any]]:
+    split_dir, _ = _split_snapshot(split_dir)
     train_bytes = train_language_bytes(split_dir, languages)
     budgets = plan_language_budgets(train_bytes, sample_bytes, alpha, min_lang_bytes)
     docs: list[str] = []
@@ -249,8 +258,10 @@ def build_training_sample(
 def load_eval_texts(split_dir: Path, languages: Sequence[str], eval_bytes: int, seed: int,
                     max_doc_bytes: int) -> dict[str, dict[str, Any]]:
     """Per-language held-out texts (same header/strip treatment) with their code byte counts."""
+    split_dir, _ = _split_snapshot(split_dir)
     out: dict[str, dict[str, Any]] = {}
     for lang in languages:
+        validate_language(lang)
         path = split_dir / "heldout" / f"{lang}.jsonl"
         if not path.is_file():
             raise FileNotFoundError(f"no held-out data for language {lang!r}: {path} is missing")
@@ -331,10 +342,10 @@ def check_tokenizer(out_dir: Path, fast: Any, eval_texts: dict[str, dict[str, An
         raise RuntimeError(f"tokenizer lacks {len(missing)} byte symbols")
     checks["byte_symbols_present"] = 256
 
-    bos = fast.encode("def f(): pass", add_special_tokens=True)
-    if not bos or bos[0] != fast.bos_token_id:
-        raise RuntimeError("<bos> post-processor check failed")
-    checks["bos_post_processor"] = True
+    ordinary = fast.encode("def f(): pass", add_special_tokens=False)
+    if fast.encode("def f(): pass", add_special_tokens=True) != ordinary:
+        raise RuntimeError("file_sep tokenizer must not add an automatic <bos>")
+    checks["bos_post_processor"] = False
 
     pool: list[str] = []
     crlf = 0
@@ -405,12 +416,12 @@ def render_markdown(report: dict[str, Any]) -> str:
 # driver
 # ---------------------------------------------------------------------------------------------------------------
 def run(args: argparse.Namespace) -> dict[str, Any]:
-    split_dir = Path(args.split_dir)
+    split_dir, _ = _split_snapshot(Path(args.split_dir))
     out_root = Path(args.out_root)
     vocab_sizes = sorted({int(v) for v in args.vocab_sizes})
     if not vocab_sizes:
         raise ValueError("--vocab-sizes is empty")
-    languages = [x for x in args.langs.split(",") if x] if args.langs else discover_languages(split_dir)
+    languages = [validate_language(x) for x in args.langs.split(",") if x] if args.langs else discover_languages(split_dir)
     pretok = args.pretokenizer
     out_dirs = {v: out_root / tokenizer_name(v, pretok) for v in vocab_sizes}
     if len({d.name for d in out_dirs.values()}) != len(out_dirs):
@@ -443,6 +454,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         t1 = time.time()
         try:
             fast = _ct.train_code_tokenizer(out_dir, docs, vocab_size=v, pretokenizer=pretok)
+            # These newly built tokenizers serve file_sep-opened shards. Persist the format
+            # so train_lm can distinguish them from old tokenizers missing their BOS processor.
+            fast.backend_tokenizer.post_processor = None
+            fast.init_kwargs["document_format"] = "<|file_sep|>{path}\n{code}<eos>"
+            fast.save_pretrained(out_dir)
             log(f"[train] {out_dir.name} done in {time.time() - t1:.0f}s; running checks")
             per_lang = measure_tokenizer(out_dir / "tokenizer.json", eval_texts)
             checks = check_tokenizer(out_dir, fast, eval_texts, args.seed, args.round_trip_cases, pretok)

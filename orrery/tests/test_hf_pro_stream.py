@@ -2184,6 +2184,45 @@ def test_space_zerogpu_run_v3_batch_and_score_v3_batch_mocked(tmp_path, monkeypa
     assert score_parsed["results"][0]["quality_score"] == pytest.approx(1.0 / 1.5, abs=1e-4)
 
 
+def test_space_zerogpu_uses_checkpoint_document_format(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import torch
+
+    from orrery import code_tokenizer, formats
+    from orrery.tests.tokenizer_fixture import shard_prompt_tokens
+
+    app = _load_module_from_path("_test_zerogpu_app_file_format", _HF_CLOUD_DIR / "space_zerogpu" / "app.py")
+    tok = code_tokenizer.train_code_tokenizer(tmp_path / "tok", ["def f():\n    pass\n"], vocab_size=400)
+    sep = tok.get_vocab()[formats.FILE_SEP]
+    seen = []
+
+    class Model(torch.nn.Module):
+        config = SimpleNamespace(document_start={"id": sep, "kind": "file_sep"})
+
+        def __init__(self):
+            super().__init__()
+            self.anchor = torch.nn.Parameter(torch.zeros(1))
+
+        def generate(self, input_ids, **kwargs):
+            seen.append(input_ids[0].tolist())
+            return input_ids
+
+        def forward(self, input_ids, **kwargs):
+            seen.append(input_ids[0].tolist())
+            return SimpleNamespace(loss=torch.tensor(0.5))
+
+    monkeypatch.setattr(app, "load_model_and_tokenizer", lambda *a, **kw: (model, tok))
+    model = Model()
+    text, path = "def f():\n    # <eos>", "task.py"
+    app.run_v3_inference(text, "stub")
+    app.run_v3_batch([{"prompt": text, "path": path}], repo_id="stub", k=1)
+    app.score_v3_batch([{"text": text, "path": path}], repo_id="stub")
+    empty_path = shard_prompt_tokens(tok, "", text, sep)
+    named_path = shard_prompt_tokens(tok, path, text, sep)
+    assert seen == [empty_path, named_path, named_path]
+
+
 def test_zerogpu_daily_harvest_quota_ledger_and_workflows(tmp_path):
     hv = _load_module_from_path("_test_zerogpu_harvest", _HF_CLOUD_DIR / "zerogpu_daily_harvest.py")
     assert hv.PRO_DAILY_ZEROGPU_MINUTES == 40.0

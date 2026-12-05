@@ -72,6 +72,7 @@ from orrery.checkpointing import (  # noqa: E402
     CheckpointRotator,
     NonFiniteStateError,
     append_jsonl,
+    capture_rng_state,
     existing_state_artifacts,
     load_training_state,
     new_run_id,
@@ -90,6 +91,7 @@ from orrery.data_pipeline import (  # noqa: E402
     compute_file_sha256,
     compute_tokenizer_sidecars_sha256,
     describe_data_files,
+    encode_document_prompt,
     encode_literal_batch,
     is_network_or_device_path,
     iter_parquet_row_groups,
@@ -725,6 +727,8 @@ def collect_source_hashes(pkg_dir: Path | None = None) -> dict[str, str]:
         "muon.py",
         "train_lm.py",
         "data_pipeline.py",
+        "document_prompts.py",
+        "formats.py",
         "checkpointing.py",
     )
     out: dict[str, str] = {}
@@ -957,7 +961,14 @@ def legacy_tokenizer_problems(tokenizer: PreTrainedTokenizerFast) -> list[str]:
             f"it lacks {len(missing)} of 256 byte symbols (e.g. {[hex(b) for b in missing[:8]]}), so text using "
             f"those bytes is not encoded losslessly"
         )
-    if not tokenizer_adds_bos(tokenizer):
+    file_format = getattr(tokenizer, "init_kwargs", {}).get("document_format", "")
+    is_file_format = isinstance(file_format, str) and file_format.startswith("<|file_sep|>")
+    if is_file_format:
+        if tokenizer.get_vocab().get("<|file_sep|>") is None:
+            problems.append("its file_sep document format has no <|file_sep|> token")
+        if tokenizer_adds_bos(tokenizer):
+            problems.append("its file_sep document format must encode prompts without an automatic <bos>")
+    elif not tokenizer_adds_bos(tokenizer):
         problems.append(
             "it has no <bos> post-processor, so prompts are encoded without the <bos> every training document starts with"
         )
@@ -1592,6 +1603,21 @@ def build_model_card(
     val_tokens = final_val.get("val_tokens")
     val_scope = f" ({val_tokens:,} tokens)" if isinstance(val_tokens, int) else ""
 
+    example = "The solar system consists of"
+    quickstart_inputs = f'inputs = tokenizer({example!r}, return_tensors="pt").to(model.device)'
+    record = config.get("document_start") or {}
+    if record.get("kind", "").startswith("file_sep"):
+        from orrery.document_prompts import document_prompt_body
+
+        start_id = record["id"]
+        body = document_prompt_body(example, (start_id, record["kind"]), path="sample.txt")
+        prefix = "" if start_id is None else f"{start_id}, "
+        quickstart_inputs = (
+            f'body = {body!r}\n'
+            'tokens = tokenizer.encode(body, add_special_tokens=False, split_special_tokens=True)\n'
+            f'inputs = {{"input_ids": torch.tensor([[{prefix}*tokens]], device=model.device)}}'
+        )
+
     sample_md = "\n".join(
         f"**Prompt:** `{s['prompt']}`\n```text\n{s['generation']}\n```"
         for s in samples
@@ -1655,7 +1681,7 @@ model = AutoModelForCausalLM.from_pretrained(
     dtype=torch.bfloat16,
 ).to("cuda")
 {engram_quickstart}
-inputs = tokenizer("The solar system consists of", return_tensors="pt").to("cuda")
+{quickstart_inputs}
 out = model.generate(**inputs, max_new_tokens=64, do_sample=True, temperature=0.8, top_p=0.9)
 print(tokenizer.decode(out[0], skip_special_tokens=True))
 ```
@@ -2148,7 +2174,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--resume-state",
         type=str,
         default=None,
-        help="Resume exactly from a training state: a state file (.pt), a run directory "
+        help="Resume a single-rank run exactly from a training state: a state file (.pt), a run directory "
         "(<out>/runs/<run_id>: its newest state), or 'latest' (the state <out>/latest.json names). "
         "The resumed run saves into a new run directory of its own. States are read in the restricted "
         "(weights_only) format, so a state file cannot run code; still only resume from files you wrote.",
@@ -2554,11 +2580,16 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     args = parser.parse_args(argv)
     _validate_run_args(args)
     _refuse_overrides_with_resume(args)
+    env_world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if args.resume_state is not None and max(env_world_size, args.world_size) > 1:
+        raise ValueError(
+            "--resume-state requires a single rank. Multi-rank checkpoints lack the per-rank "
+            "loader and RNG states needed for exact resume."
+        )
     device = resolve_training_device(args.device)
     if not args.build_tokenizer_only:
         validate_device_options(args, device)
 
-    env_world_size = int(os.environ.get("WORLD_SIZE", "1"))
     env_rank = int(os.environ.get("RANK", "0"))
     env_local_rank = int(os.environ.get("LOCAL_RANK", str(env_rank)))
     ddp_active = bool(args.ddp or env_world_size > 1)
@@ -2752,6 +2783,10 @@ def _main_body(
             f"{model.parameter_summary()['total_params']:,} params",
             flush=True,
         )
+
+    # This describes the actual corpus independently of the attention-mask configuration.
+    prompt_start = doc_start if doc_start is not None else resolve_doc_start({}, tokenizer)
+    cfg.document_start = {"id": prompt_start[0], "kind": prompt_start[1]}
 
     # Freeze & mark inactive sibling experts BEFORE GPU transfer so they NEVER allocate VRAM!
     if args.train_expert is not None:
@@ -3368,9 +3403,10 @@ def _main_body(
         boundary_tokens = tokens_seen
         boundary_non_pad = non_pad_tokens
         boundary_loader_state = shard_loader.state_dict() if shard_loader is not None else None
+        boundary_rng_state = capture_rng_state() if can_save_state else None
         signal_state: dict[str, Any] = {"received": None, "deferred": None}
 
-        def _save_state(reason: str, milestone: str | None = None) -> None:
+        def _save_state(reason: str, milestone: str | None = None, *, rng_state: dict[str, Any] | None = None) -> None:
             """Save the state of the last completed step through the rotator (no-op without --data-dir)."""
             nonlocal last_saved_step, last_save_wall, in_save_critical
             if rotator is None or not is_main_process:
@@ -3398,6 +3434,7 @@ def _main_body(
                     loader=shard_loader,
                     tokenizer_dir=tok_dir,
                     manifest_path=manifest_path,
+                    rng_state=rng_state,
                     extra={
                         "non_pad_tokens": non_pad_tokens,
                         "base_lrs": base_lrs,
@@ -3406,6 +3443,7 @@ def _main_body(
                         "optimizer": args.optimizer,
                         "engram_mode": engram_mode,
                         "run_config": run_config,
+                        "document_start": cfg.document_start,
                         "save_reason": reason,
                     },
                 )
@@ -3629,6 +3667,8 @@ def _main_body(
                 boundary_non_pad = non_pad_tokens
                 if shard_loader is not None:
                     boundary_loader_state = new_loader_state
+                if can_save_state:
+                    boundary_rng_state = capture_rng_state()
                 in_optimizer_step = False
                 _flush_deferred_signal()
 
@@ -3762,7 +3802,7 @@ def _main_body(
                     if shard_loader is not None and boundary_loader_state is not None:
                         shard_loader.load_state_dict(boundary_loader_state)
                     if steps_completed > last_saved_step:
-                        _save_state(f"signal-{stopped_by_signal}")
+                        _save_state(f"signal-{stopped_by_signal}", rng_state=boundary_rng_state)
                 except BaseException as save_exc:  # noqa: BLE001
                     safe_print(f"WARNING: could not save state after {stopped_by_signal}: {type(save_exc).__name__}: {save_exc}")
             _log_event("signal_stop", step=steps_completed, tokens=boundary_tokens, signal=stopped_by_signal)
@@ -3782,7 +3822,7 @@ def _main_body(
                     non_pad_tokens = boundary_non_pad
                     if shard_loader is not None and boundary_loader_state is not None:
                         shard_loader.load_state_dict(boundary_loader_state)
-                    _save_state(reason)
+                    _save_state(reason, rng_state=boundary_rng_state)
                 except BaseException as save_exc:  # noqa: BLE001
                     safe_print(f"WARNING: could not save state after {reason}: {type(save_exc).__name__}: {save_exc}")
             _log_event(
@@ -3888,10 +3928,11 @@ def _main_body(
                 "Water freezes at zero degrees Celsius because",
             ]
             for pr in prompts:
-                inp = tokenizer(pr, return_tensors="pt").to(device)
+                ids = encode_document_prompt(tokenizer, pr, prompt_start, path="sample.txt")
+                inp_ids = torch.tensor([ids], device=device)
                 with torch.no_grad(), training_autocast(device):
                     gen = unwrap_model(model).generate(
-                        input_ids=inp["input_ids"],
+                        input_ids=inp_ids,
                         max_new_tokens=48,
                         do_sample=True,
                         temperature=0.8,
@@ -3899,7 +3940,7 @@ def _main_body(
                         pad_token_id=tokenizer.pad_token_id,
                         eos_token_id=tokenizer.eos_token_id,
                     )
-                text = tokenizer.decode(gen[0], skip_special_tokens=True)
+                text = pr + tokenizer.decode(gen[0, len(ids):], skip_special_tokens=True)
                 samples.append({"prompt": pr, "generation": text})
                 print(f"\n[SAMPLE] {text}", flush=True)
 

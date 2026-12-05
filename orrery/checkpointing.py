@@ -369,6 +369,7 @@ def save_training_state(
     extra: dict[str, Any] | None = None,
     *,
     require_finite: bool = True,
+    rng_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Atomically save complete resumable training state with SHA-256 integrity hashes.
 
@@ -376,6 +377,7 @@ def save_training_state(
     crash or power loss leaves either the previous state or the new one, never a torn file.
     With ``require_finite`` (default) a model holding any NaN/Inf weight raises
     ``NonFiniteStateError`` before anything is written, leaving the previous state in place.
+    When rolling back a partial step, pass the RNG snapshot taken alongside the saved loader cursor.
 
     Returns a compact metadata summary dict.
     """
@@ -406,7 +408,7 @@ def save_training_state(
         "model_state_dict": extract_clean_model_state_dict(model, to_cpu=True),
         "optimizer_state_dict": optimizer_state,
         "loader_state_dict": loader.state_dict() if loader is not None else None,
-        "rng_state": capture_rng_state(),
+        "rng_state": capture_rng_state() if rng_state is None else rng_state,
         "extra": extra,
     }
 

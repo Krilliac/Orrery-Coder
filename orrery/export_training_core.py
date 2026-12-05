@@ -12,6 +12,7 @@ from transformers import PreTrainedTokenizerFast
 from orrery.checkpointing import load_state_file, load_clean_model_state_dict
 from orrery.configuration_orrery import OrreryConfig
 from orrery.data_pipeline import compute_tokenizer_sha256
+from orrery.document_prompts import resolve_checkpoint_doc_start, shuffled_document_id
 from orrery.modeling_orrery import OrreryForCausalLM
 from orrery.release_hygiene import scrub_release_files, audit_release_json
 
@@ -32,6 +33,10 @@ def main():
     if config.pop("__recorded__", None) is not True:
         p.error("Training state is missing the recorded model configuration")
     tokenizer = PreTrainedTokenizerFast.from_pretrained(args.tokenizer, local_files_only=True)
+    doc_start = resolve_checkpoint_doc_start(tokenizer, recorded=state["extra"].get("document_start"),
+                                             shuffled_start_id=shuffled_document_id(state))
+    if doc_start is not None:
+        config["document_start"] = {"id": doc_start[0], "kind": doc_start[1]}
     if len(tokenizer) != config["vocab_size"]:
         p.error("Tokenizer and saved vocabulary sizes differ")
     with torch.device("cpu"):

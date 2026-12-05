@@ -204,7 +204,8 @@ class Adapter:
                 raw = langs[i]
                 lang = self.lower_map.get(str(raw).lower()) if raw is not None else None
             lic = str(lics[i]).lower() if lics[i] is not None else ""
-            yield lang, texts[i], str(repos[i] or ""), str(paths[i] or ""), lic
+            repo = repos[i] if isinstance(repos[i], str) else ""
+            yield lang, texts[i], repo, str(paths[i] or ""), lic
 
 
 GITHUB = Adapter(
