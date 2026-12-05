@@ -304,12 +304,21 @@ def test_a_left_behind_background_job_does_not_stall_or_survive_the_run():
 
 @needs_bash
 def test_pipelines_and_background_jobs_work_while_a_tool_is_hidden():
+    # This test is about behaviour, not speed, so its deadline is the sandbox's own ceiling (a hang guard), not the
+    # 10 s DEFAULT_TIMEOUT_S that budgets a model's script. Under parallel load a just-started bash.exe has been seen
+    # blocked for over 10 s before running (no CPU time used); with the default that read as exit -1 and empty output
+    # (ledger F22). Timeouts themselves are covered by test_sandbox_timeout_kills_and_output_is_capped.
+    def run(script: str) -> dict:
+        result = box.run("bash", script, timeout_s=sb.MAX_TIMEOUT_S)
+        assert not result["timed_out"], f"no result within {sb.MAX_TIMEOUT_S} s: {result}"
+        return result
+
     with sb.Sandbox(hide=["awk"]) as box:
-        piped = box.run("bash", "printf 'a b\\nc d\\n' | sed 's/a/z/' | cut -d' ' -f1 | sort -r")
+        piped = run("printf 'a b\\nc d\\n' | sed 's/a/z/' | cut -d' ' -f1 | sort -r")
         assert piped["exit"] == 0 and piped["stdout"].split() == ["z", "c"], piped
-        bg = box.run("bash", "(sleep 0.2; echo from-bg) & wait; echo after")
+        bg = run("(sleep 0.2; echo from-bg) & wait; echo after")
         assert bg["exit"] == 0 and bg["stdout"].split() == ["from-bg", "after"], bg
-        assert box.run("bash", "echo 1 | awk '{print}'")["exit"] == 127
+        assert run("echo 1 | awk '{print}'")["exit"] == 127
 
 
 @needs_bash
