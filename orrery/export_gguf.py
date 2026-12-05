@@ -7,6 +7,10 @@ and mainline/PrismML `llama.cpp` (`llama-server`, `llama-quantize`):
   - Dense pure-GQA stack (`num_experts == 1`) -> `general.architecture = "qwen3"`
   - FlexOlmo MoE (`num_experts > 1`, shared + routed SwiGLU experts) -> `general.architecture = "glm4moe"`
 
+Dense exports with `attn_value_residual=True` and multiple GQA layers require a runtime
+that implements the `qwen3.attention.value_residual` GGUF extension. A single GQA layer
+has no residual blend and exports as plain Qwen3.
+
 Both mappings reproduce PyTorch `OrreryForCausalLM` exactly in these respects (the one exception, the
 final logit softcap, follows the list):
   - Half-split RoPE (`LLAMA_ROPE_TYPE_NEOX`), QK-RMSNorm applied BEFORE RoPE
@@ -32,7 +36,7 @@ import shutil
 import struct
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, KeysView
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -301,6 +305,11 @@ class _CheckpointTensorStore:
         if self._pt_dict is not None:
             return key in self._pt_dict
         return key in self._key_map
+
+    def keys(self) -> KeysView[str]:
+        if self._pt_dict is not None:
+            return self._pt_dict.keys()
+        return self._key_map.keys()
 
     def get(self, key: str) -> torch.Tensor:
         if self._pt_dict is not None:
@@ -617,11 +626,16 @@ def _collect_layer_prefixes(cfg: dict[str, Any]) -> list[tuple[str, str]]:
     return out
 
 
-def check_exportable_config(cfg: dict[str, Any], *, allow_softcap_drop: bool = False) -> float:
-    """Refuse every Orrery config flag that a stock Qwen3 / llama.cpp graph cannot reproduce; return the softcap.
+def check_exportable_config(
+    cfg: dict[str, Any],
+    *,
+    allow_softcap_drop: bool = False,
+    allow_attn_value_residual: bool = False,
+) -> float:
+    """Refuse Orrery config features the target cannot reproduce; return the softcap.
 
-    Shared by the GGUF and the Hugging Face ``Qwen3ForCausalLM`` exporters. Anything that changes the forward
-    pass but has no counterpart there raises instead of being dropped.
+    Only the GGUF exporter has the attention value residual extension. The Hugging
+    Face exporter targets stock ``Qwen3ForCausalLM``.
     """
     if cfg.get("use_engram", False):
         raise ValueError(
@@ -643,10 +657,15 @@ def check_exportable_config(cfg: dict[str, Any], *, allow_softcap_drop: bool = F
             f"Cannot export checkpoint with mlp_act={cfg.get('mlp_act')!r}: Qwen3 / llama.cpp only implement the "
             "gated SwiGLU MLP."
         )
-    # Opt-in E4 architecture features have no llama.cpp counterpart yet: refuse rather than export wrong logits.
-    for flag in ("attn_output_gate", "embed_norm", "attn_value_residual"):
+    for flag in ("attn_output_gate", "embed_norm"):
         if cfg.get(flag, False):
             raise ValueError(f"Cannot export checkpoint with {flag}=True to GGUF: {flag} is not exportable yet.")
+    if cfg.get("attn_value_residual", False):
+        if not allow_attn_value_residual:
+            raise ValueError("Cannot export checkpoint with attn_value_residual=True to stock Qwen3.")
+        layers = _collect_layer_prefixes(cfg)
+        if int(cfg.get("num_experts", 1)) != 1 or not layers or any(lt != "gqa" for _, lt in layers):
+            raise ValueError("attn_value_residual=True requires a dense, all-GQA checkpoint for GGUF export.")
     # Residual-pathway options (U-Net skips, token smear, value embeddings) add paths a Qwen3 graph does not have.
     for flag in ("unet_skips", "smear_gate"):
         if cfg.get(flag, False):
@@ -678,6 +697,28 @@ def check_exportable_config(cfg: dict[str, Any], *, allow_softcap_drop: bool = F
             "for exact logit parity, or pass `--allow-softcap-drop` to export without softcap."
         )
     return softcap
+
+
+def _check_value_lam_keys(store: _CheckpointTensorStore, layers: list[tuple[str, str]], enabled: bool) -> None:
+    expected = {f"{prefix}.mixer.value_lam" for prefix, _ in layers[1:]} if enabled else set()
+    actual = {key for key in store.keys() if "value_lam" in key.split(".")}
+    if actual != expected:
+        missing = sorted(expected - actual)
+        unexpected = sorted(actual - expected)
+        raise ValueError(f"Invalid attn_value_residual checkpoint tensors: missing {missing}, unexpected {unexpected}.")
+
+
+def _read_value_lam(store: _CheckpointTensorStore, key: str) -> torch.Tensor:
+    shape = store.shape(key)
+    if shape != (1,):
+        raise ValueError(f"Checkpoint tensor {key!r} must have shape (1,), got {shape}.")
+    coefficient = store.get(key)
+    if not coefficient.is_floating_point():
+        raise ValueError(f"Checkpoint tensor {key!r} must be floating-point, got {coefficient.dtype}.")
+    coefficient = coefficient.to(torch.float32)
+    if not torch.isfinite(coefficient).all():
+        raise ValueError(f"Checkpoint tensor {key!r} must be finite in F32.")
+    return coefficient
 
 
 def fold_loop_cond(
@@ -761,7 +802,10 @@ def export_orrery_to_gguf(
         raise ValueError(f"Expected model_type='orrery', got {cfg.get('model_type')!r}")
 
     # Fail-closed compatibility validation (shared with export_hf_qwen3)
-    softcap = check_exportable_config(cfg, allow_softcap_drop=allow_softcap_drop)
+    softcap = check_exportable_config(
+        cfg, allow_softcap_drop=allow_softcap_drop, allow_attn_value_residual=True
+    )
+    attn_value_residual = bool(cfg.get("attn_value_residual", False))
 
     layers = _collect_layer_prefixes(cfg)
     if not layers:
@@ -772,6 +816,9 @@ def export_orrery_to_gguf(
             f"Unsupported layer mixer(s) for GGUF export: {bad_mixers}. "
             "Currently supported: pure GQA layers (`gqa`) for exact `qwen3`/`glm4moe` export."
         )
+    if attn_value_residual and len(layers) == 1:
+        attn_value_residual = False
+        print("Value residuals have no effect with one GQA layer. Exporting plain Qwen3.", file=sys.stderr)
 
     vocab_size = int(cfg["vocab_size"])
     hidden_size = int(cfg["hidden_size"])
@@ -804,6 +851,7 @@ def export_orrery_to_gguf(
     store = _CheckpointTensorStore(ckpt_dir)
 
     try:
+        _check_value_lam_keys(store, layers, attn_value_residual)
         # Check whether loop_cond exists and is non-zero; fold exactly into token_embd if possible
         loop_cond_folded = False
         embed_w = store.get("model.embed_tokens.weight")
@@ -842,6 +890,8 @@ def export_orrery_to_gguf(
         writer.add_uint32(f"{arch}.attention.head_count_kv", num_kv_heads)
         writer.add_uint32(f"{arch}.attention.key_length", head_dim)
         writer.add_uint32(f"{arch}.attention.value_length", head_dim)
+        if attn_value_residual:
+            writer.add_bool("qwen3.attention.value_residual", True)
         writer.add_float32(f"{arch}.attention.layer_norm_rms_epsilon", rms_eps)
         writer.add_float32(f"{arch}.rope.freq_base", rope_theta)
         writer.add_uint32(f"{arch}.rope.dimension_count", head_dim)
@@ -906,6 +956,9 @@ def export_orrery_to_gguf(
             _add_store_tensor(f"blk.{il}.attn_q.weight", f"{prefix}.mixer.q_proj.weight", weight_ggml_type)
             _add_store_tensor(f"blk.{il}.attn_k.weight", f"{prefix}.mixer.k_proj.weight", weight_ggml_type)
             _add_store_tensor(f"blk.{il}.attn_v.weight", f"{prefix}.mixer.v_proj.weight", weight_ggml_type)
+            if attn_value_residual and il > 0:
+                coefficient = _read_value_lam(store, f"{prefix}.mixer.value_lam")
+                writer.add_tensor(f"blk.{il}.attn_v_residual.weight", coefficient, GGML_TYPE_F32)
             _add_store_tensor(f"blk.{il}.attn_output.weight", f"{prefix}.mixer.o_proj.weight", weight_ggml_type)
             _add_store_tensor(f"blk.{il}.attn_q_norm.weight", f"{prefix}.mixer.q_norm.weight", GGML_TYPE_F32)
             _add_store_tensor(f"blk.{il}.attn_k_norm.weight", f"{prefix}.mixer.k_norm.weight", GGML_TYPE_F32)
