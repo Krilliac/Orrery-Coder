@@ -370,6 +370,7 @@ def test_gated_download_exits_3_with_message(tmp_path, capsys, monkeypatch):
 
 
 def test_gated_listing_exits_3(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("ORRERY_WORK_ROOT", str(tmp_path))  # default paths must not depend on the checkout layout
     class Resp:
         status_code = 403
 

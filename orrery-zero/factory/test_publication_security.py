@@ -254,19 +254,28 @@ def test_staging_check_refuses_outside_root_and_fstat_identity_mismatch(tmp_path
 
     real_fstat = os.fstat
 
-    def swapped_fstat(fd):
-        st = real_fstat(fd)
-        return type("FakeStat", (), {
-            "st_mode": st.st_mode,
-            "st_nlink": st.st_nlink,
-            "st_dev": st.st_dev,
-            "st_ino": st.st_ino + 1,
-            "st_file_attributes": getattr(st, "st_file_attributes", 0),
-        })()
+    class SwappedStat:
+        """The opened file's real stat with a different inode, as if the path was swapped."""
 
-    monkeypatch.setattr(cloud.os, "fstat", swapped_fstat)
-    with pytest.raises(ValueError, match="identity|changed"):
-        cloud._check_staging_file(inside, root=selected_root)
+        def __init__(self, real):
+            self._real = real
+
+        @property
+        def st_ino(self):
+            return self._real.st_ino + 1
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    def swapped_fstat(fd):
+        return SwappedStat(real_fstat(fd))
+
+    # cloud.os is the global os module: patch only around the call, so pytest's own
+    # os.fstat users (capture, tmp files) never see the fake.
+    with monkeypatch.context() as mp:
+        mp.setattr(cloud.os, "fstat", swapped_fstat)
+        with pytest.raises(ValueError, match="identity|changed"):
+            cloud._check_staging_file(inside, root=selected_root)
 
 
 @pytest.mark.parametrize("private_file", [False, True])
