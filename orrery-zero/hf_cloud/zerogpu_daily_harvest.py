@@ -34,9 +34,12 @@ from typing import Any
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
-WORK_ROOT = REPO_ROOT.parents[1] if REPO_ROOT.parent.name == "publish-orrery" else REPO_ROOT.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+
+from orrery.artifact_paths import resolve_work_root  # noqa: E402
+
+WORK_ROOT = resolve_work_root(REPO_ROOT)
 
 PRO_DAILY_ZEROGPU_MINUTES = 40.0
 DEFAULT_MAX_DAILY_MINUTES = 36.0

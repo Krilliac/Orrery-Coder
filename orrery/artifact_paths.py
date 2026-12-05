@@ -12,6 +12,35 @@ def _is_filesystem_root(path: Path) -> bool:
     return path.parent == path
 
 
+def _publish_orrery_parent(checkout: Path) -> Path | None:
+    """The folder containing ``publish-orrery``, found by walking up from ``checkout`` (any depth)."""
+    for directory in (checkout, *checkout.parents):
+        if directory.name == "publish-orrery":
+            return directory.parent
+    return None
+
+
+def resolve_work_root(repo_root: str | Path, *, outside: str | Path | None = None) -> Path:
+    """Shared work-folder resolver for scripts (holds ``orrery-zero/`` data, ``runs/``, ...).
+
+    1. ``ORRERY_WORK_ROOT`` if set: must be an existing directory, else ``ValueError`` (no silent fallback).
+    2. The parent of the nearest ``publish-orrery`` ancestor of ``repo_root``, so
+       ``publish-orrery/<wt>``, ``publish-orrery/lanes/<wt>`` and deeper all resolve alike.
+    3. Outside that layout: ``outside`` if given, else ``repo_root.parent``. Never raises here.
+    """
+    configured = os.environ.get("ORRERY_WORK_ROOT")
+    if configured:
+        candidate = Path(configured).expanduser().absolute()
+        if not candidate.is_dir():
+            raise ValueError(f"ORRERY_WORK_ROOT is not an existing directory: {candidate}")
+        return candidate
+    root = Path(repo_root)
+    found = _publish_orrery_parent(root)
+    if found is not None:
+        return found
+    return Path(outside) if outside is not None else root.parent
+
+
 def default_work_root(work_root: str | Path | None = None) -> Path:
     """External workspace used for local corpora and tokenizer artifacts.
 
@@ -25,13 +54,9 @@ def default_work_root(work_root: str | Path | None = None) -> Path:
         if _is_filesystem_root(candidate):
             raise ValueError(f"Work root must not be a filesystem or drive root: {candidate}")
         return candidate
-    checkout = Path(__file__).resolve().parents[1]
-    for directory in (checkout, *checkout.parents):
-        if directory.name == "publish-orrery":
-            candidate = directory.parent
-            if not _is_filesystem_root(candidate):
-                return candidate
-            break
+    candidate = _publish_orrery_parent(Path(__file__).resolve().parents[1])
+    if candidate is not None and not _is_filesystem_root(candidate):
+        return candidate
     raise ValueError(
         "Cannot infer an external work root outside the publish-orrery layout "
         "(or at a filesystem/drive root); set ORRERY_WORK_ROOT or pass an explicit work root / directory flag."

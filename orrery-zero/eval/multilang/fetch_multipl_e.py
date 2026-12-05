@@ -16,7 +16,11 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[2]
-WORK_ROOT = REPO_ROOT.parent.parent if REPO_ROOT.parent.name == "publish-orrery" else REPO_ROOT.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from orrery.artifact_paths import resolve_work_root  # noqa: E402
+WORK_ROOT = resolve_work_root(REPO_ROOT)
 DEFAULT_OUT_DIR = WORK_ROOT / "orrery-zero" / "eval_data" / "multipl_e"
 DATASET = "nuprl/MultiPL-E"
 DEFAULT_LANGS = ("cpp", "cs", "js", "ts", "rs", "sh", "lua", "java", "go", "php", "rb")

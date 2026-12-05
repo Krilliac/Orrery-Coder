@@ -31,12 +31,13 @@ from typing import Any, Callable, Optional, Sequence
 HERE = Path(__file__).resolve().parent
 EVAL_DIR = HERE.parent
 REPO_ROOT = HERE.parents[2]
-WORK_ROOT = REPO_ROOT.parent.parent if REPO_ROOT.parent.name == "publish-orrery" else REPO_ROOT.parent
-DEFAULT_DATA_DIR = WORK_ROOT / "orrery-zero" / "eval_data" / "multipl_e"
 for _p in (str(HERE), str(EVAL_DIR), str(REPO_ROOT)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from orrery.artifact_paths import resolve_work_root  # noqa: E402
+WORK_ROOT = resolve_work_root(REPO_ROOT)
+DEFAULT_DATA_DIR = WORK_ROOT / "orrery-zero" / "eval_data" / "multipl_e"
 import executors as ex  # noqa: E402
 from orrery.execution_guard import require_execution_permission  # noqa: E402
 from orrery.artifact_paths import portable_value  # noqa: E402

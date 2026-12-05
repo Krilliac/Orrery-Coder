@@ -144,3 +144,41 @@ def test_absent_manifest_tokenizer_dir_still_falls_back(tmp_path):
     args = argparse.Namespace(tokenizer_dir=None, data_dir=data, out=out)
     resolved = resolve_tok_dir(args)
     assert resolved == out / "_tokenizer_cache" or resolved == ROOT / "orrery" / "hf_release" / "_tokenizer_cache"
+
+
+# --------------------------------------------------------------------------- F24: shared work-root resolver
+
+@pytest.mark.parametrize(
+    "nesting",
+    [("repository",), ("lanes", "wt"), ("lanes", "deep", "er", "wt")],
+    ids=["direct-child", "lanes", "deeper"],
+)
+def test_resolve_work_root_walks_up_to_publish_orrery(tmp_path, monkeypatch, nesting):
+    monkeypatch.delenv("ORRERY_WORK_ROOT", raising=False)
+    work = tmp_path / "workspace"
+    repo = work.joinpath("publish-orrery", *nesting)
+    assert ap.resolve_work_root(repo) == work
+    assert ap.resolve_work_root(repo, outside=tmp_path / "ignored") == work
+
+
+def test_resolve_work_root_outside_layout_keeps_old_fallbacks(tmp_path, monkeypatch):
+    monkeypatch.delenv("ORRERY_WORK_ROOT", raising=False)
+    repo = tmp_path / "clone" / "orrery-repo"
+    assert ap.resolve_work_root(repo) == repo.parent
+    assert ap.resolve_work_root(repo, outside=repo.parent.parent) == repo.parent.parent
+
+
+def test_resolve_work_root_env_override_valid_and_invalid(tmp_path, monkeypatch):
+    repo = tmp_path / "workspace" / "publish-orrery" / "lanes" / "wt"
+    data = tmp_path / "data-root"
+    data.mkdir()
+    monkeypatch.setenv("ORRERY_WORK_ROOT", str(data))
+    assert ap.resolve_work_root(repo) == data.absolute()
+    monkeypatch.setenv("ORRERY_WORK_ROOT", str(tmp_path / "missing"))
+    with pytest.raises(ValueError, match="ORRERY_WORK_ROOT"):
+        ap.resolve_work_root(repo)
+    plain_file = tmp_path / "a-file"
+    plain_file.write_text("x", encoding="utf-8")
+    monkeypatch.setenv("ORRERY_WORK_ROOT", str(plain_file))
+    with pytest.raises(ValueError, match="ORRERY_WORK_ROOT"):
+        ap.resolve_work_root(repo)

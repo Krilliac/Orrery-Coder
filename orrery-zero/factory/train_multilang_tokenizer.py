@@ -37,12 +37,14 @@ from typing import Any, Sequence
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent.parent
-WORK_DEFAULT = REPO_ROOT.parent.parent  # the folder containing ``publish-orrery`` (same derivation as code_tokenizer)
 for _p in (str(REPO_ROOT), str(HERE)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from orrery.artifact_paths import resolve_work_root  # noqa: E402
 import build_multilang_shards as _bms  # noqa: E402
+
+WORK_DEFAULT = resolve_work_root(REPO_ROOT, outside=REPO_ROOT.parent.parent)  # folder containing ``publish-orrery``
 from orrery import code_tokenizer as _ct  # noqa: E402
 from orrery.artifact_paths import portable_path
 from orrery import formats  # noqa: E402

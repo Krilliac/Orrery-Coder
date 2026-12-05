@@ -33,12 +33,13 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from orrery import train_lm  # noqa: E402
+from orrery.artifact_paths import resolve_work_root  # noqa: E402
 from orrery.data_pipeline import prepare_shards, verify_manifest  # noqa: E402
 from orrery.hf_pro_stream import publish_factory_dataset_to_hf  # noqa: E402
 from orrery.push_to_hf import card_feature_tags, check_model_card  # noqa: E402
 from orrery.release_hygiene import audit_release_json  # noqa: E402
 
-DEFAULT_WORK = REPO_ROOT.parent.parent if REPO_ROOT.parent.name == "publish-orrery" else REPO_ROOT.parent
+DEFAULT_WORK = resolve_work_root(REPO_ROOT)
 DEFAULT_DATA_DIR = DEFAULT_WORK / "orrery-zero" / "pretrain_shards"
 DEFAULT_FACTORY_DATA_DIR = DEFAULT_WORK / "orrery-zero" / "data"
 DEFAULT_TOKENIZER_DIR = DEFAULT_WORK / "orrery-zero" / "tokenizer" / "tok32k_code_v2"
