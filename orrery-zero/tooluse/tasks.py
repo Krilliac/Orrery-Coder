@@ -21,6 +21,7 @@ flag, bad quoting); the caller runs it for real and keeps the genuine stderr.
 """
 from __future__ import annotations
 
+import json
 import random
 import re
 from dataclasses import asdict, dataclass, field
@@ -53,6 +54,7 @@ class Check:
     tokens: list[str] = field(default_factory=list)      # each must appear as a standalone token in the final answer
     forbidden: list[str] = field(default_factory=list)   # decoys that must not appear
     files: dict[str, str] = field(default_factory=dict)  # work/-relative path -> expected text (newline-normalised)
+    exact_files: dict[str, str] = field(default_factory=dict)  # work/-relative path -> exact expected text (preserves CRLF/BOM)
     present: list[str] = field(default_factory=list)
     absent: list[str] = field(default_factory=list)
 
@@ -68,7 +70,7 @@ class Check:
         for token in self.forbidden:
             if _has_token(text, token):
                 return False, f"answer contains the wrong value {token!r}"
-        if self.files or self.present or self.absent:
+        if self.files or self.exact_files or self.present or self.absent:
             if box is None:
                 return False, "a file-system check needs the sandbox"
             for path, expected in self.files.items():
@@ -77,6 +79,12 @@ class Check:
                 got, _ = box.read_file(path)
                 if _norm_text(got) != _norm_text(expected):
                     return False, f"{path} has the wrong content"
+            for path, expected in self.exact_files.items():
+                if not box.exists(path):
+                    return False, f"missing file {path}"
+                got, _ = box.read_file(path)
+                if got != expected:
+                    return False, f"{path} has the wrong exact content or line endings"
             for path in self.present:
                 if not box.exists(path):
                     return False, f"{path} should still exist"
@@ -543,6 +551,632 @@ def family_delete_tmp(rng: random.Random, seed: int) -> Task:
                 {"bash": bash, "pwsh": pwsh}, answer_fmt="Deleted {count} .tmp files.", destructive=True)
 
 
+def _sh_q(text: str) -> str:
+    return "'" + text.replace("'", "'\\''") + "'"
+
+
+def _pw_q(text: str) -> str:
+    return "'" + text.replace("'", "''") + "'"
+
+
+def family_log_window(rng: random.Random, seed: int) -> Task:
+    root = rng.choice(["logs", "syslog", "app_logs"])
+    level = rng.choice(["ERROR", "WARN"])
+    other_levels = [lv for lv in ("INFO", "DEBUG", "WARN", "ERROR") if lv != level]
+    day = rng.randint(1, 27)
+    start_h = rng.randint(9, 13)
+    end_h = start_h + rng.randint(2, 4)
+    start_t = f"{start_h:02d}:00:00"
+    end_t = f"{end_h:02d}:59:59"
+    services = rng.sample(SERVICES, 4)
+    log_paths = [
+        f"{root}/app core/main server.log",
+        f"{root}/worker pool/daily/job runner.log",
+    ]
+    if rng.random() < 0.5:
+        log_paths.append(f"{root}/edge node/access stream.log")
+    files: dict[str, str] = {f"{root}/empty run.log": ""}
+    matched_lines: list[str] = []
+    all_level_count = 0
+    for idx, path in enumerate(log_paths):
+        lines = []
+        for row_i in range(rng.randint(5, 8)):
+            h = rng.randint(7, 19)
+            m = rng.randint(0, 59)
+            s = rng.randint(0, 59)
+            lv = level if rng.random() < 0.45 else rng.choice(other_levels)
+            svc = rng.choice(services)
+            code = f"E{100 + idx * 30 + row_i}"
+            line = f"2026-04-{day:02d} {h:02d}:{m:02d}:{s:02d} {lv} {svc} {code} {rng.choice(MESSAGES)}"
+            lines.append(line)
+            if lv == level:
+                all_level_count += 1
+                t_str = f"{h:02d}:{m:02d}:{s:02d}"
+                if start_t <= t_str <= end_t:
+                    matched_lines.append(line)
+        files[path] = "\n".join(lines) + "\n"
+    # Guarantee >= 2 matches inside window and >= 1 outside window so decoys stay distinct
+    while len(matched_lines) < 2:
+        k = len(matched_lines)
+        t_str = f"{start_h + (k % 2):02d}:{10 + k * 7:02d}:15"
+        line = f"2026-04-{day:02d} {t_str} {level} {services[k % len(services)]} E90{k} retry scheduled"
+        files[log_paths[k % len(log_paths)]] += line + "\n"
+        matched_lines.append(line)
+        all_level_count += 1
+    if all_level_count == len(matched_lines):
+        out_line = f"2026-04-{day:02d} 22:15:00 {level} {services[0]} E991 slow query"
+        files[log_paths[0]] += out_line + "\n"
+        all_level_count += 1
+    # Distractor non-.log files containing matching lines inside the window
+    distractor_line = f"2026-04-{day:02d} {start_h:02d}:30:00 {level} {services[0]} E888 cache miss\n"
+    files[f"{root}/readme notes.txt"] = distractor_line
+    files[f"{root}/app core/old backup.log.bak"] = distractor_line + distractor_line
+    with_distractor = len(matched_lines) + 3
+    matched_lines.sort()
+    window_count = len(matched_lines)
+    decoys = sorted({str(x) for x in (all_level_count, with_distractor) if x != window_count})
+    kind = rng.choice(["count", "extract"])
+
+    b_inspect = f"find {root} -type f -name '*.log'"
+    p_inspect = f"Get-ChildItem {root} -Recurse -File -Filter *.log | ForEach-Object {{ $_.FullName }}"
+    b_awk_filter = (
+        f"awk -v lv={_sh_q(level)} -v s={_sh_q(start_t)} -v e={_sh_q(end_t)} "
+        "'$3==lv && $2>=s && $2<=e {print}'"
+    )
+    p_filter_expr = (
+        f"Get-ChildItem {root} -Recurse -File -Filter *.log | ForEach-Object {{ Get-Content -LiteralPath $_.FullName }} "
+        f"| Where-Object {{ $p = $_ -split ' '; $p.Length -ge 3 -and $p[2] -eq {_pw_q(level)} -and $p[1] -ge {_pw_q(start_t)} -and $p[1] -le {_pw_q(end_t)} }}"
+    )
+    if kind == "count":
+        prompt = (
+            f"Count all {level} lines with timestamps from {start_t} through {end_t} (inclusive) "
+            f"across every .log file under ./{root} (including subdirectories). Ignore non-.log files. Reply with the count."
+        )
+        b_act = f"find {root} -type f -name '*.log' -print0 | xargs -0 {b_awk_filter} | sort"
+        b_verify = f"find {root} -type f -name '*.log' -print0 | xargs -0 {b_awk_filter} | wc -l"
+        p_act = f"{p_filter_expr} | Sort-Object"
+        p_verify = f"@({p_filter_expr}).Count"
+        return Task(
+            "log_window", seed, kind, prompt, files,
+            Check(tokens=[str(window_count)], forbidden=decoys),
+            {"bash": [_run("bash", b_inspect), _run("bash", b_act), _run("bash", b_verify)],
+             "pwsh": [_run("pwsh", p_inspect), _run("pwsh", p_act), _run("pwsh", p_verify)]},
+            answer_fmt="Matching log lines: {out}.",
+        )
+    out_file = "window_matches.log"
+    expected_text = "\n".join(matched_lines) + "\n"
+    prompt = (
+        f"Extract all {level} lines with timestamps from {start_t} through {end_t} (inclusive) "
+        f"from every .log file under ./{root} (including subdirectories, ignoring non-.log files). "
+        f"Write the sorted matching lines to {out_file} and reply with the number of lines written."
+    )
+    b_act = f"find {root} -type f -name '*.log' -print0 | xargs -0 {b_awk_filter} | sort > {out_file}"
+    b_verify = f"wc -l < {out_file}"
+    p_act = (
+        f"$lines = @({p_filter_expr} | Sort-Object)\n"
+        f"[System.IO.File]::WriteAllText((Join-Path (Get-Location).Path {_pw_q(out_file)}), ($lines -join \"`n\") + \"`n\", [System.Text.UTF8Encoding]::new($false))"
+    )
+    p_verify = f"@(Get-Content -LiteralPath {_pw_q(out_file)}).Count"
+    return Task(
+        "log_window", seed, kind, prompt, files,
+        Check(tokens=[str(window_count)], forbidden=decoys, files={out_file: expected_text}),
+        {"bash": [_run("bash", b_inspect), _run("bash", b_act), _run("bash", b_verify)],
+         "pwsh": [_run("pwsh", p_inspect), _run("pwsh", p_act), _run("pwsh", p_verify)]},
+        answer_fmt=f"Extracted {{out}} matching lines to {out_file}.",
+    )
+
+
+def family_csv_groupby(rng: random.Random, seed: int) -> Task:
+    root = rng.choice(["reports", "ledger", "metrics"])
+    sub = rng.choice(["team data", "q1 export", "ops batch"])
+    csv_name = rng.choice(["records 2026.csv", "usage log.csv", "ledger rows.csv"])
+    csv_path = f"{root}/{sub}/{csv_name}"
+    group_col = rng.choice(["region", "team", "service"])
+    val_col = rng.choice(["revenue", "bytes", "cost", "points"])
+    groups = sorted(rng.sample(WORDS, 4))
+    rows = [f"id,{group_col},{val_col},tag"]
+    sums: dict[str, int] = {g: 0 for g in groups}
+    maxes: dict[str, int] = {g: 0 for g in groups}
+    row_id = 1
+    for g in groups:
+        for _ in range(rng.randint(2, 4)):
+            v = rng.randint(15, 480)
+            rows.append(f"{row_id},{g},{v},{rng.choice(NAMES)}")
+            sums[g] += v
+            if v > maxes[g]:
+                maxes[g] = v
+            row_id += 1
+    # Break any tie at the top of sums
+    ranked_sums = sorted(sums.items(), key=lambda kv: -kv[1])
+    if ranked_sums[0][1] == ranked_sums[1][1]:
+        bump = rng.randint(25, 80)
+        top_g = ranked_sums[0][0]
+        rows.append(f"{row_id},{top_g},{bump},{rng.choice(NAMES)}")
+        sums[top_g] += bump
+        if bump > maxes[top_g]:
+            maxes[top_g] = bump
+        ranked_sums = sorted(sums.items(), key=lambda kv: -kv[1])
+    grand_total = sum(sums.values())
+    files = {
+        csv_path: "\n".join(rows) + "\n",
+        f"{root}/empty note.txt": "",
+        f"{root}/archive/old summary.txt": f"{group_col},{val_col}\ndummy,99999\n",
+    }
+    kind = rng.choice(["sum", "max"])
+    b_inspect = f"head -n 4 {_sh_q(csv_path)}"
+    p_inspect = f"Get-Content -LiteralPath {_pw_q(csv_path)} -TotalCount 4"
+
+    if kind == "sum":
+        best_group, best_total = ranked_sums[0]
+        expected_lines = [f"{group_col},total"] + [f"{g},{sums[g]}" for g in groups]
+        expected_csv = "\n".join(expected_lines) + "\n"
+        prompt = (
+            f'In ./{csv_path}, group rows by "{group_col}" and sum "{val_col}". '
+            f'Write the alphabetically sorted results with header "{group_col},total" to grouped.csv, '
+            f"then reply with the {group_col} that has the highest total and its sum."
+        )
+        b_act = (
+            f"printf '%s\\n' {_sh_q(group_col + ',total')} > grouped.csv && "
+            f"awk -F, 'NR>1 {{s[$2]+=$3}} END {{for (k in s) printf \"%s,%d\\n\", k, s[k]}}' {_sh_q(csv_path)} | sort >> grouped.csv"
+        )
+        b_verify = "tail -n +2 grouped.csv | sort -t, -k2,2rn | head -n 1 | tr ',' ' '"
+        p_act = (
+            f"$rows = Import-Csv -LiteralPath {_pw_q(csv_path)} | Group-Object -Property {group_col} | Sort-Object Name | "
+            f"ForEach-Object {{ $s = ($_.Group | Measure-Object -Property {val_col} -Sum).Sum; \"$($_.Name),$([int]$s)\" }}\n"
+            f"$body = (@({_pw_q(group_col + ',total')}) + $rows) -join \"`n\"\n"
+            f"[System.IO.File]::WriteAllText((Join-Path (Get-Location).Path 'grouped.csv'), $body + \"`n\", [System.Text.UTF8Encoding]::new($false))"
+        )
+        p_verify = (
+            f"Import-Csv -LiteralPath 'grouped.csv' | Sort-Object {{ [int]$_.total }} -Descending | "
+            f"Select-Object -First 1 | ForEach-Object {{ \"$($_.{group_col}) $($_.total)\" }}"
+        )
+        forbidden = [g for g in groups if g != best_group] + ([str(grand_total)] if grand_total != best_total else [])
+        return Task(
+            "csv_groupby", seed, kind, prompt, files,
+            Check(tokens=[best_group, str(best_total)], forbidden=forbidden, files={"grouped.csv": expected_csv}),
+            {"bash": [_run("bash", b_inspect), _run("bash", b_act), _run("bash", b_verify)],
+             "pwsh": [_run("pwsh", p_inspect), _run("pwsh", p_act), _run("pwsh", p_verify)]},
+            answer_fmt="Top group and total: {out}.",
+        )
+    target_group = rng.choice(groups)
+    target_max = maxes[target_group]
+    target_sum = sums[target_group]
+    expected_lines = [f"{group_col},max"] + [f"{g},{maxes[g]}" for g in groups]
+    expected_csv = "\n".join(expected_lines) + "\n"
+    prompt = (
+        f'In ./{csv_path}, group rows by "{group_col}" and find the maximum "{val_col}" per group. '
+        f'Write the alphabetically sorted results with header "{group_col},max" to grouped.csv, '
+        f'then reply with the maximum "{val_col}" for {target_group}.'
+    )
+    b_act = (
+        f"printf '%s\\n' {_sh_q(group_col + ',max')} > grouped.csv && "
+        f"awk -F, 'NR>1 {{v=$3+0; if (!($2 in m) || v>m[$2]) m[$2]=v}} END {{for (k in m) printf \"%s,%d\\n\", k, m[k]}}' {_sh_q(csv_path)} | sort >> grouped.csv"
+    )
+    b_verify = f"awk -F, -v g={_sh_q(target_group)} 'NR>1 && $1==g {{print $2}}' grouped.csv"
+    p_act = (
+        f"$rows = Import-Csv -LiteralPath {_pw_q(csv_path)} | Group-Object -Property {group_col} | Sort-Object Name | "
+        f"ForEach-Object {{ $mx = ($_.Group | Measure-Object -Property {val_col} -Maximum).Maximum; \"$($_.Name),$([int]$mx)\" }}\n"
+        f"$body = (@({_pw_q(group_col + ',max')}) + $rows) -join \"`n\"\n"
+        f"[System.IO.File]::WriteAllText((Join-Path (Get-Location).Path 'grouped.csv'), $body + \"`n\", [System.Text.UTF8Encoding]::new($false))"
+    )
+    p_verify = f"(Import-Csv -LiteralPath 'grouped.csv' | Where-Object {{ $_.{group_col} -eq {_pw_q(target_group)} }}).max"
+    forbidden = sorted({str(x) for x in (target_sum, grand_total) if x != target_max})
+    return Task(
+        "csv_groupby", seed, kind, prompt, files,
+        Check(tokens=[str(target_max)], forbidden=forbidden, files={"grouped.csv": expected_csv}),
+        {"bash": [_run("bash", b_inspect), _run("bash", b_act), _run("bash", b_verify)],
+         "pwsh": [_run("pwsh", p_inspect), _run("pwsh", p_act), _run("pwsh", p_verify)]},
+        answer_fmt="Maximum value: {out}.",
+    )
+
+
+def family_bulk_rename(rng: random.Random, seed: int) -> Task:
+    root = rng.choice(["staging", "inbox", "uploads"])
+    old_pre, new_pre = rng.choice([("draft_", "final_"), ("raw_", "ready_"), ("wip_", "pub_"), ("old_", "new_")])
+    ext = rng.choice(["txt", "log", "dat"])
+    stems = rng.sample(WORDS, 7)
+    subdirs = ["", "batch one/", "archive/sub dir/"]
+    n_collide = rng.choice([1, 2])
+    files: dict[str, str] = {}
+    expected_files: dict[str, str] = {}
+    absent: list[str] = []
+    present: list[str] = []
+    colliding_names: list[str] = []
+    renamed_old_names: list[str] = []
+    # Colliding files (destination already exists)
+    for i in range(n_collide):
+        sub = subdirs[i % len(subdirs)]
+        stem = f"{stems[i]} note" if i == 0 else stems[i]
+        src_name = f"{old_pre}{stem}.{ext}"
+        dst_name = f"{new_pre}{stem}.{ext}"
+        src_path = f"{root}/{sub}{src_name}"
+        dst_path = f"{root}/{sub}{dst_name}"
+        src_body = f"source content {stems[i]}\n"
+        dst_body = f"existing destination {stems[i]}\n"
+        files[src_path] = src_body
+        files[dst_path] = dst_body
+        expected_files[src_path] = src_body
+        expected_files[dst_path] = dst_body
+        present.extend([src_path, dst_path])
+        colliding_names.append(src_name)
+    # Non-colliding matching files
+    for i in range(n_collide, 5):
+        sub = subdirs[i % len(subdirs)]
+        stem = f"{stems[i]} item" if i == n_collide else stems[i]
+        src_name = f"{old_pre}{stem}.{ext}"
+        dst_name = f"{new_pre}{stem}.{ext}"
+        src_path = f"{root}/{sub}{src_name}"
+        dst_path = f"{root}/{sub}{dst_name}"
+        body = f"payload {stems[i]}\n"
+        files[src_path] = body
+        expected_files[dst_path] = body
+        absent.append(src_path)
+        present.append(dst_path)
+        renamed_old_names.append(src_name)
+    # Empty file and distractor files (must stay untouched)
+    empty_path = f"{root}/empty file.{ext}"
+    keep_path = f"{root}/batch one/{stems[5]} notes.md"
+    keep_same_ext = f"{root}/{stems[6]}_keep.{ext}"
+    for p, content in ((empty_path, ""), (keep_path, "readme\n"), (keep_same_ext, "untouched\n")):
+        files[p] = content
+        expected_files[p] = content
+        present.append(p)
+    colliding_names.sort()
+    prompt = (
+        f'Under ./{root} (including subdirectories), rename every .{ext} file whose filename starts with "{old_pre}" '
+        f'by replacing the leading "{old_pre}" with "{new_pre}". '
+        "If the target filename already exists in that directory, do NOT overwrite it; skip it and leave both files intact. "
+        "Verify the tree and reply with the skipped colliding filename(s)."
+    )
+    b_inspect = f"find {root} -type f"
+    b_act = (
+        f"find {root} -type f -name {_sh_q(old_pre + '*.' + ext)} -print0 | while IFS= read -r -d '' f; do\n"
+        '  parent="${f%/*}"\n'
+        '  base="${f##*/}"\n'
+        f'  dst="$parent/{new_pre}${{base#{old_pre}}}"\n'
+        '  if [ -e "$dst" ]; then\n'
+        '    printf "SKIP %s\\n" "$base"\n'
+        '  else\n'
+        '    mv -- "$f" "$dst"\n'
+        '  fi\n'
+        "done"
+    )
+    b_verify = (
+        f"find {root} -type f -name {_sh_q(old_pre + '*.' + ext)} -print0 | "
+        'while IFS= read -r -d \'\' f; do printf "%s\\n" "${f##*/}"; done | sort'
+    )
+    pre_len = len(old_pre)
+    p_inspect = f"Get-ChildItem {root} -Recurse -File | ForEach-Object {{ $_.FullName }}"
+    p_act = (
+        f"Get-ChildItem {root} -Recurse -File -Filter {_pw_q(old_pre + '*.' + ext)} | ForEach-Object {{\n"
+        f"  $newName = {_pw_q(new_pre)} + $_.Name.Substring({pre_len})\n"
+        "  $dst = Join-Path $_.DirectoryName $newName\n"
+        "  if (Test-Path -LiteralPath $dst) {\n"
+        '    "SKIP $($_.Name)"\n'
+        "  } else {\n"
+        "    Rename-Item -LiteralPath $_.FullName -NewName $newName\n"
+        "  }\n"
+        "}"
+    )
+    p_verify = f"Get-ChildItem {root} -Recurse -File -Filter {_pw_q(old_pre + '*.' + ext)} | ForEach-Object {{ $_.Name }} | Sort-Object"
+    forbidden = renamed_old_names + [f"empty file.{ext}", f"{stems[5]} notes.md", f"{stems[6]}_keep.{ext}"]
+    return Task(
+        "bulk_rename", seed, f"{old_pre.rstrip('_')}_to_{new_pre.rstrip('_')}", prompt, files,
+        Check(tokens=colliding_names, forbidden=forbidden, files=expected_files, present=present, absent=absent),
+        {"bash": [_run("bash", b_inspect), _run("bash", b_act), _run("bash", b_verify)],
+         "pwsh": [_run("pwsh", p_inspect), _run("pwsh", p_act), _run("pwsh", p_verify)]},
+        answer_fmt="Skipped due to collision: {out}.",
+    )
+
+
+def family_file_size_find(rng: random.Random, seed: int) -> Task:
+    root = rng.choice(["assets", "bundle", "storage"])
+    ext = rng.choice(["dat", "bin", "txt"])
+    other_ext = "log" if ext != "log" else "cfg"
+    stems = rng.sample(WORDS, 9)
+    subdirs = ["", "media pack/", "nested/deep dir/"]
+    kind = rng.choice(["ext_min", "any_min", "ext_range"])
+    files: dict[str, str] = {}
+    # Empty 0-byte file with target ext
+    files[f"{root}/media pack/empty item.{ext}"] = ""
+    specs: list[tuple[str, str, int]] = []
+    if kind == "ext_min":
+        threshold = rng.choice([120, 160, 200, 250])
+        sizes_ext = [rng.randint(threshold + 30, threshold + 260),
+                     rng.randint(threshold + 50, threshold + 310),
+                     rng.randint(20, threshold - 25),
+                     rng.randint(15, threshold - 20)]
+        sizes_other = [rng.randint(threshold + 40, threshold + 280), rng.randint(25, threshold - 15)]
+        for i, sz in enumerate(sizes_ext):
+            name = f"{stems[i]} pack.{ext}" if i == 0 else f"{stems[i]}.{ext}"
+            specs.append((f"{root}/{subdirs[i % len(subdirs)]}{name}", ext, sz))
+        for j, sz in enumerate(sizes_other):
+            specs.append((f"{root}/{subdirs[(j + 1) % len(subdirs)]}{stems[4 + j]}.{other_ext}", other_ext, sz))
+        for path, _, sz in specs:
+            files[path] = "a" * sz
+        matched_total = sum(sz for _, e, sz in specs if e == ext and sz > threshold)
+        all_ext_total = sum(sz for _, e, sz in specs if e == ext)
+        all_total = sum(sz for _, _, sz in specs)
+        decoys = sorted({str(x) for x in (all_ext_total, all_total) if x != matched_total})
+        prompt = (
+            f"Under ./{root} (including subdirectories), find all .{ext} files strictly larger than {threshold} bytes "
+            "and reply with their combined size in bytes."
+        )
+        b_filter = f"find {root} -type f -name '*.{ext}' -size +{threshold}c -exec wc -c {{}} + | grep -v ' total$'"
+        b_sum = f"find {root} -type f -name '*.{ext}' -size +{threshold}c -exec wc -c {{}} + | grep -v ' total$' | awk '{{s+=$1}} END{{print s+0}}'"
+        p_filter = f"Get-ChildItem {root} -Recurse -File -Filter *.{ext} | Where-Object {{ $_.Length -gt {threshold} }} | ForEach-Object {{ \"$($_.Length) $($_.Name)\" }}"
+        p_sum = f"(Get-ChildItem {root} -Recurse -File -Filter *.{ext} | Where-Object {{ $_.Length -gt {threshold} }} | Measure-Object -Property Length -Sum).Sum"
+    elif kind == "any_min":
+        threshold = rng.choice([150, 180, 220])
+        sizes = [rng.randint(threshold + 20, threshold + 260),
+                 rng.randint(threshold + 60, threshold + 340),
+                 rng.randint(threshold + 10, threshold + 190),
+                 rng.randint(15, threshold - 20),
+                 rng.randint(25, threshold - 30)]
+        exts = [ext, other_ext, ext, other_ext, ext]
+        for i, (sz, e) in enumerate(zip(sizes, exts)):
+            name = f"{stems[i]} chunk.{e}" if i == 1 else f"{stems[i]}.{e}"
+            specs.append((f"{root}/{subdirs[i % len(subdirs)]}{name}", e, sz))
+        for path, _, sz in specs:
+            files[path] = "b" * sz
+        matched_total = sum(sz for _, _, sz in specs if sz >= threshold)
+        all_total = sum(sz for _, _, sz in specs)
+        decoys = [str(all_total)] if all_total != matched_total else []
+        prompt = (
+            f"Under ./{root} (including subdirectories), find all files (any extension) whose size is at least {threshold} bytes "
+            "and reply with their combined size in bytes."
+        )
+        b_filter = f"find {root} -type f -size +{threshold - 1}c -exec wc -c {{}} + | grep -v ' total$'"
+        b_sum = f"find {root} -type f -size +{threshold - 1}c -exec wc -c {{}} + | grep -v ' total$' | awk '{{s+=$1}} END{{print s+0}}'"
+        p_filter = f"Get-ChildItem {root} -Recurse -File | Where-Object {{ $_.Length -ge {threshold} }} | ForEach-Object {{ \"$($_.Length) $($_.Name)\" }}"
+        p_sum = f"(Get-ChildItem {root} -Recurse -File | Where-Object {{ $_.Length -ge {threshold} }} | Measure-Object -Property Length -Sum).Sum"
+    else:
+        lo = rng.choice([80, 100, 120])
+        hi = lo + rng.choice([120, 150, 180])
+        sizes_ext = [rng.randint(lo + 10, hi - 10),
+                     rng.randint(lo + 20, hi - 5),
+                     rng.randint(10, lo - 15),
+                     rng.randint(hi + 30, hi + 180)]
+        sizes_other = [rng.randint(lo + 15, hi - 15)]
+        for i, sz in enumerate(sizes_ext):
+            name = f"{stems[i]} clip.{ext}" if i == 0 else f"{stems[i]}.{ext}"
+            specs.append((f"{root}/{subdirs[i % len(subdirs)]}{name}", ext, sz))
+        for j, sz in enumerate(sizes_other):
+            specs.append((f"{root}/{subdirs[2]}{stems[5 + j]}.{other_ext}", other_ext, sz))
+        for path, _, sz in specs:
+            files[path] = "c" * sz
+        matched_total = sum(sz for _, e, sz in specs if e == ext and lo <= sz <= hi)
+        all_ext_total = sum(sz for _, e, sz in specs if e == ext)
+        all_total = sum(sz for _, _, sz in specs)
+        decoys = sorted({str(x) for x in (all_ext_total, all_total) if x != matched_total})
+        prompt = (
+            f"Under ./{root} (including subdirectories), find all .{ext} files whose size is between {lo} and {hi} bytes "
+            "(inclusive) and reply with their combined size in bytes."
+        )
+        b_filter = f"find {root} -type f -name '*.{ext}' -size +{lo - 1}c -size -{hi + 1}c -exec wc -c {{}} + | grep -v ' total$'"
+        b_sum = f"find {root} -type f -name '*.{ext}' -size +{lo - 1}c -size -{hi + 1}c -exec wc -c {{}} + | grep -v ' total$' | awk '{{s+=$1}} END{{print s+0}}'"
+        p_filter = f"Get-ChildItem {root} -Recurse -File -Filter *.{ext} | Where-Object {{ $_.Length -ge {lo} -and $_.Length -le {hi} }} | ForEach-Object {{ \"$($_.Length) $($_.Name)\" }}"
+        p_sum = f"(Get-ChildItem {root} -Recurse -File -Filter *.{ext} | Where-Object {{ $_.Length -ge {lo} -and $_.Length -le {hi} }} | Measure-Object -Property Length -Sum).Sum"
+
+    b_inspect = f"find {root} -type f"
+    p_inspect = f"Get-ChildItem {root} -Recurse -File | ForEach-Object {{ $_.FullName }}"
+    return Task(
+        "file_size_find", seed, kind, prompt, files,
+        Check(tokens=[str(matched_total)], forbidden=decoys),
+        {"bash": [_run("bash", b_inspect), _run("bash", b_filter), _run("bash", b_sum)],
+         "pwsh": [_run("pwsh", p_inspect), _run("pwsh", p_filter), _run("pwsh", p_sum)]},
+        answer_fmt="Total size of matching files: {out} bytes.",
+    )
+
+
+def family_json_config_query(rng: random.Random, seed: int) -> Task:
+    root = rng.choice(["config", "settings", "profiles"])
+    env_dir = rng.choice(["env prod", "live cluster", "prod tier"])
+    dev_dir = "env dev"
+    fname = rng.choice(["app config.json", "service settings.json", "runtime.json"])
+    target_path = f"{root}/{env_dir}/{fname}"
+    dev_path = f"{root}/{dev_dir}/{fname}"
+
+    hosts = rng.sample(WORDS, 4)
+    ports = rng.sample(range(3000, 9500), 4)
+    conns = rng.sample(range(12, 180), 4)
+    timeouts = rng.sample(range(200, 4500, 50), 4)
+    prod_obj = {
+        "service": rng.choice(SERVICES),
+        "database": {
+            "host": f"db-{hosts[0]}.internal",
+            "port": ports[0],
+            "pool": {"max_conns": conns[0], "timeout_ms": timeouts[0]},
+        },
+        "cache": {
+            "host": f"cache-{hosts[1]}.internal",
+            "port": ports[1],
+            "pool": {"max_conns": conns[1], "timeout_ms": timeouts[1]},
+        },
+    }
+    dev_obj = {
+        "service": prod_obj["service"],
+        "database": {
+            "host": f"db-{hosts[2]}.internal",
+            "port": ports[2],
+            "pool": {"max_conns": conns[2], "timeout_ms": timeouts[2]},
+        },
+        "cache": {
+            "host": f"cache-{hosts[3]}.internal",
+            "port": ports[3],
+            "pool": {"max_conns": conns[3], "timeout_ms": timeouts[3]},
+        },
+    }
+    files = {
+        target_path: json.dumps(prod_obj, indent=2) + "\n",
+        dev_path: json.dumps(dev_obj, indent=2) + "\n",
+        f"{root}/empty stub.txt": "",
+        f"{root}/notes/readme.md": "configuration notes\n",
+    }
+    section = rng.choice(["database", "cache"])
+    other_section = "cache" if section == "database" else "database"
+    kind = rng.choice(["depth2_port", "depth2_host", "depth3_pool"])
+
+    b_inspect = f"find {root} -type f"
+    p_inspect = f"Get-ChildItem {root} -Recurse -File | ForEach-Object {{ $_.FullName }}"
+    b_read = f"cat {_sh_q(target_path)}"
+    p_read = f"Get-Content -LiteralPath {_pw_q(target_path)}"
+
+    if kind == "depth2_port":
+        key_path = f"{section}.port"
+        expected = str(prod_obj[section]["port"])
+        decoys = [str(prod_obj[other_section]["port"]), str(dev_obj[section]["port"])]
+        b_query = rng.choice([
+            (
+                f"awk '/^  \"{section}\": \\{{/ {{in_s=1; next}} "
+                "in_s && /^  \\}/ {in_s=0; next} "
+                "in_s && /^    \"port\":/ {sub(/^[^:]*:[[:space:]]*/, \"\"); sub(/,[[:space:]]*$/, \"\"); print; exit}' "
+                + _sh_q(target_path)
+            ),
+            (
+                f"sed -n '/^  \"{section}\": {{/ , /^  }}/p' {_sh_q(target_path)} | "
+                "grep '^    \"port\":' | sed -E 's/^[^:]*:[[:space:]]*([0-9]+).*/\\1/'"
+            ),
+        ])
+        p_query = f"(Get-Content -LiteralPath {_pw_q(target_path)} -Raw | ConvertFrom-Json).{section}.port"
+    elif kind == "depth2_host":
+        key_path = f"{section}.host"
+        expected = str(prod_obj[section]["host"])
+        decoys = [str(prod_obj[other_section]["host"]), str(dev_obj[section]["host"])]
+        b_query = rng.choice([
+            (
+                f"awk '/^  \"{section}\": \\{{/ {{in_s=1; next}} "
+                "in_s && /^  \\}/ {in_s=0; next} "
+                "in_s && /^    \"host\":/ {sub(/^[^:]*:[[:space:]]*\"/, \"\"); sub(/\",?[[:space:]]*$/, \"\"); print; exit}' "
+                + _sh_q(target_path)
+            ),
+            (
+                f"sed -n '/^  \"{section}\": {{/ , /^  }}/p' {_sh_q(target_path)} | "
+                "grep '^    \"host\":' | sed -E 's/^[^:]*:[[:space:]]*\"([^\"]+)\".*/\\1/'"
+            ),
+        ])
+        p_query = f"(Get-Content -LiteralPath {_pw_q(target_path)} -Raw | ConvertFrom-Json).{section}.host"
+    else:
+        leaf = rng.choice(["max_conns", "timeout_ms"])
+        key_path = f"{section}.pool.{leaf}"
+        expected = str(prod_obj[section]["pool"][leaf])
+        decoys = [str(prod_obj[other_section]["pool"][leaf]), str(dev_obj[section]["pool"][leaf])]
+        b_query = (
+            f"awk '/^  \"{section}\": \\{{/ {{s1=1; next}} "
+            "s1 && /^  \\}/ {s1=0; s2=0; next} "
+            "s1 && /^    \"pool\": \\{/ {s2=1; next} "
+            "s2 && /^    \\}/ {s2=0; next} "
+            f"s2 && /^      \"{leaf}\":/ {{sub(/^[^:]*:[[:space:]]*/, \"\"); sub(/,[[:space:]]*$/, \"\"); print; exit}}' "
+            + _sh_q(target_path)
+        )
+        p_query = f"(Get-Content -LiteralPath {_pw_q(target_path)} -Raw | ConvertFrom-Json).{section}.pool.{leaf}"
+
+    prompt = (
+        f'Read the nested key "{key_path}" from ./{target_path} using only standard shell tools '
+        "(PowerShell ConvertFrom-Json or bash grep/sed/awk; do not use jq). Reply with the value."
+    )
+    return Task(
+        "json_config_query", seed, kind, prompt, files,
+        Check(tokens=[expected], forbidden=[d for d in decoys if d != expected]),
+        {"bash": [_run("bash", b_inspect), _run("bash", b_read), _run("bash", b_query)],
+         "pwsh": [_run("pwsh", p_inspect), _run("pwsh", p_read), _run("pwsh", p_query)]},
+        answer_fmt="The configured value is {out}.", hide=["jq"],
+    )
+
+
+def family_tree_replace(rng: random.Random, seed: int) -> Task:
+    root = rng.choice(["project", "workspace", "source"])
+    ext = rng.choice(["cfg", "ini", "txt"])
+    other_ext = "md" if ext != "md" else "log"
+    w = rng.sample(WORDS, 8)
+    old_str = f"{w[0]}.{w[1]}.v1"
+    new_str = f"{w[2]}.{w[3]}.v2"
+    regex_trap = f"{w[0]}X{w[1]}Xv1"  # matches if '.' is mistakenly treated as regex wildcard
+
+    changed_paths = [
+        f"{root}/core app/{w[4]} service.{ext}",
+        f"{root}/nested/sub dir/{w[5]}.{ext}",
+    ]
+    if rng.random() < 0.5:
+        changed_paths.append(f"{root}/{w[6]}_main.{ext}")
+    trap_path = f"{root}/nested/{w[7]}_trap.{ext}"
+    empty_path = f"{root}/empty file.{ext}"
+    distractor_a = f"{root}/core app/notes.{other_ext}"
+    distractor_b = f"{root}/readme.{other_ext}"
+
+    files: dict[str, str] = {}
+    expected_files: dict[str, str] = {}
+    for idx, p in enumerate(changed_paths):
+        before = f"endpoint={old_str}\nfallback={regex_trap}\nretry={idx + 1}\nsecondary={old_str}\n"
+        after = before.replace(old_str, new_str)
+        files[p] = before
+        expected_files[p] = after
+    trap_body = f"endpoint={regex_trap}\nmode=keep\n"
+    dist_body = f"doc reference: {old_str}\n"
+    for p, body in ((trap_path, trap_body), (empty_path, ""), (distractor_a, dist_body), (distractor_b, dist_body)):
+        files[p] = body
+        expected_files[p] = body
+
+    changed_sorted = sorted(changed_paths)
+    unchanged_paths = [trap_path, empty_path, distractor_a, distractor_b]
+    prompt = (
+        f'Under ./{root} (including subdirectories), replace every exact occurrence of "{old_str}" with "{new_str}" '
+        f"in .{ext} files only. Leave all other files (and non-exact strings) untouched. "
+        "Verify the replacements and reply with the relative paths of the changed files."
+    )
+    b_inspect = (
+        f"find {root} -type f -name '*.{ext}' -print0 | "
+        f'while IFS= read -r -d \'\' f; do grep -Fq {_sh_q(old_str)} "$f" && printf "%s\\n" "$f"; done | sort'
+    )
+    b_act = (
+        f"find {root} -type f -name '*.{ext}' -print0 | while IFS= read -r -d '' f; do\n"
+        f'  if grep -Fq {_sh_q(old_str)} "$f"; then\n'
+        f"    awk -v old={_sh_q(old_str)} -v rep={_sh_q(new_str)} '{{\n"
+        '      out=""; s=$0; n=length(old)\n'
+        '      while ((i=index(s, old)) > 0) { out = out substr(s, 1, i-1) rep; s = substr(s, i+n) }\n'
+        '      print out s\n'
+        "    }' \"$f\" > \"$f.tmp\" && mv -- \"$f.tmp\" \"$f\"\n"
+        "  fi\n"
+        "done"
+    )
+    b_verify = (
+        f"left=$(find {root} -type f -name '*.{ext}' -print0 | "
+        f'while IFS= read -r -d \'\' f; do grep -Fq {_sh_q(old_str)} "$f" && printf "%s\\n" "$f"; done | wc -l)\n'
+        '[ "$left" -eq 0 ] || exit 1\n'
+        f"find {root} -type f -name '*.{ext}' -print0 | "
+        f'while IFS= read -r -d \'\' f; do grep -Fq {_sh_q(new_str)} "$f" && printf "%s\\n" "$f"; done | sort'
+    )
+    p_inspect = (
+        f"$base = (Get-Location).Path\n"
+        f"Get-ChildItem {root} -Recurse -File -Filter *.{ext} | "
+        f"Where-Object {{ ($r = Get-Content -LiteralPath $_.FullName -Raw) -and $r.Contains({_pw_q(old_str)}) }} | "
+        "ForEach-Object { $_.FullName.Substring($base.Length + 1).Replace('\\', '/') } | Sort-Object"
+    )
+    p_act = (
+        f"Get-ChildItem {root} -Recurse -File -Filter *.{ext} | ForEach-Object {{\n"
+        "  $r = Get-Content -LiteralPath $_.FullName -Raw\n"
+        f"  if ($null -ne $r -and $r.Contains({_pw_q(old_str)})) {{\n"
+        f"    [System.IO.File]::WriteAllText($_.FullName, $r.Replace({_pw_q(old_str)}, {_pw_q(new_str)}), [System.Text.UTF8Encoding]::new($false))\n"
+        "  }\n"
+        "}"
+    )
+    p_verify = (
+        "$base = (Get-Location).Path\n"
+        f"$left = @(Get-ChildItem {root} -Recurse -File -Filter *.{ext} | Where-Object {{ ($r = Get-Content -LiteralPath $_.FullName -Raw) -and $r.Contains({_pw_q(old_str)}) }})\n"
+        "if ($left.Count -ne 0) { exit 1 }\n"
+        f"Get-ChildItem {root} -Recurse -File -Filter *.{ext} | "
+        f"Where-Object {{ ($r = Get-Content -LiteralPath $_.FullName -Raw) -and $r.Contains({_pw_q(new_str)}) }} | "
+        "ForEach-Object { $_.FullName.Substring($base.Length + 1).Replace('\\', '/') } | Sort-Object"
+    )
+    return Task(
+        "tree_replace", seed, ext, prompt, files,
+        Check(tokens=changed_sorted, forbidden=unchanged_paths, files=expected_files),
+        {"bash": [_run("bash", b_inspect), _run("bash", b_act), _run("bash", b_verify)],
+         "pwsh": [_run("pwsh", p_inspect), _run("pwsh", p_act), _run("pwsh", p_verify)]},
+        answer_fmt="Changed files: {out}.",
+    )
+
+
 # --------------------------------------------------------------------------------------------------------------
 # held-out families (never in SFT)
 # --------------------------------------------------------------------------------------------------------------
@@ -660,15 +1294,257 @@ def family_config_edit(rng: random.Random, seed: int) -> Task:
                 Check(tokens=[str(new)], forbidden=[str(old)], files={"app.conf": after}), steps, answer_fmt=f"Updated: {{out}}.")
 
 
+def family_dir_diff(rng: random.Random, seed: int) -> Task:
+    dir_a, dir_b = rng.choice([("tree_a", "tree_b"), ("left_dir", "right_dir"), ("snap_a", "snap_b")])
+    w = rng.sample(WORDS, 9)
+    identical = [
+        f"sub dir/{w[0]} common.txt",
+        "empty shared.txt",
+        f"nested/deep dir/{w[1]}.cfg",
+    ]
+    only_a = [f"sub dir/{w[2]} only.txt"]
+    if rng.random() < 0.5:
+        only_a.append(f"{w[3]}.log")
+    only_b = [f"nested/{w[4]} extra.txt"]
+    if rng.random() < 0.5:
+        only_b.append(f"sub dir/{w[5]}.cfg")
+    differing = [f"sub dir/{w[6]} config.txt"]
+    if rng.random() < 0.5:
+        differing.append(f"nested/deep dir/{w[7]}.txt")
+
+    files: dict[str, str] = {}
+    for rel in identical:
+        content = "" if rel == "empty shared.txt" else f"same payload {rel}\n"
+        files[f"{dir_a}/{rel}"] = content
+        files[f"{dir_b}/{rel}"] = content
+    for rel in only_a:
+        files[f"{dir_a}/{rel}"] = f"only in a: {rel}\n"
+    for rel in only_b:
+        files[f"{dir_b}/{rel}"] = f"only in b: {rel}\n"
+    for idx, rel in enumerate(differing):
+        files[f"{dir_a}/{rel}"] = f"version=1\nkey={w[8]}\n" if idx == 0 else ""
+        files[f"{dir_b}/{rel}"] = f"version=2\nkey={w[8]}\n" if idx == 0 else f"nonempty {w[8]}\n"
+
+    prompt = (
+        f"Compare ./{dir_a} and ./{dir_b} recursively. "
+        f'Report every relative path that is only in {dir_a} (prefix "ONLY_A: "), '
+        f'only in {dir_b} (prefix "ONLY_B: "), or present in both with different content (prefix "DIFF: "). '
+        "Ignore identical files."
+    )
+    b_inspect_a = f"find {dir_a} -type f"
+    b_inspect_b = f"find {dir_b} -type f"
+    b_diff = (
+        "(\n"
+        f"  while IFS= read -r -d '' f; do\n"
+        f'    rel="${{f#{dir_a}/}}"\n'
+        f'    if [ ! -f "{dir_b}/$rel" ]; then\n'
+        '      printf "ONLY_A: %s\\n" "$rel"\n'
+        f'    elif ! cmp -s "{dir_a}/$rel" "{dir_b}/$rel"; then\n'
+        '      printf "DIFF: %s\\n" "$rel"\n'
+        "    fi\n"
+        f"  done < <(find {dir_a} -type f -print0)\n"
+        f"  while IFS= read -r -d '' f; do\n"
+        f'    rel="${{f#{dir_b}/}}"\n'
+        f'    if [ ! -f "{dir_a}/$rel" ]; then\n'
+        '      printf "ONLY_B: %s\\n" "$rel"\n'
+        "    fi\n"
+        f"  done < <(find {dir_b} -type f -print0)\n"
+        ") | sort"
+    )
+    p_inspect_a = f"Get-ChildItem {dir_a} -Recurse -File | ForEach-Object {{ $_.FullName }}"
+    p_inspect_b = f"Get-ChildItem {dir_b} -Recurse -File | ForEach-Object {{ $_.FullName }}"
+    p_diff = (
+        f"$rootA = (Resolve-Path -LiteralPath {_pw_q(dir_a)}).Path\n"
+        f"$rootB = (Resolve-Path -LiteralPath {_pw_q(dir_b)}).Path\n"
+        "$mapA = @{}; Get-ChildItem -LiteralPath $rootA -Recurse -File | ForEach-Object { $mapA[$_.FullName.Substring($rootA.Length + 1).Replace('\\', '/')] = $_.FullName }\n"
+        "$mapB = @{}; Get-ChildItem -LiteralPath $rootB -Recurse -File | ForEach-Object { $mapB[$_.FullName.Substring($rootB.Length + 1).Replace('\\', '/')] = $_.FullName }\n"
+        "$lines = @()\n"
+        "foreach ($k in $mapA.Keys) {\n"
+        "  if (-not $mapB.ContainsKey($k)) { $lines += \"ONLY_A: $k\" }\n"
+        "  elseif ((Get-FileHash -LiteralPath $mapA[$k] -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $mapB[$k] -Algorithm SHA256).Hash) { $lines += \"DIFF: $k\" }\n"
+        "}\n"
+        "foreach ($k in $mapB.Keys) {\n"
+        "  if (-not $mapA.ContainsKey($k)) { $lines += \"ONLY_B: $k\" }\n"
+        "}\n"
+        "$lines | Sort-Object"
+    )
+    tokens = ([f"ONLY_A: {p}" for p in sorted(only_a)]
+              + [f"ONLY_B: {p}" for p in sorted(only_b)]
+              + [f"DIFF: {p}" for p in sorted(differing)])
+    forbidden = (list(identical)
+                 + [f"ONLY_B: {p}" for p in only_a]
+                 + [f"ONLY_A: {p}" for p in only_b]
+                 + [f"DIFF: {p}" for p in identical])
+    return Task(
+        "dir_diff", seed, f"{dir_a}_vs_{dir_b}", prompt, files,
+        Check(tokens=tokens, forbidden=forbidden),
+        {"bash": [_run("bash", b_inspect_a), _run("bash", b_inspect_b), _run("bash", b_diff)],
+         "pwsh": [_run("pwsh", p_inspect_a), _run("pwsh", p_inspect_b), _run("pwsh", p_diff)]},
+        answer_fmt="Directory diff: {out}.",
+    )
+
+
+def family_line_ending_norm(rng: random.Random, seed: int) -> Task:
+    root = rng.choice(["texts", "notes", "corpus"])
+    with_bom = rng.random() < 0.45
+    variant = "crlf_bom" if with_bom else "crlf"
+    w = rng.sample(WORDS, 8)
+    convert_paths = [
+        f"{root}/sub dir/{w[0]} draft.txt",
+        f"{root}/archive/part one/{w[1]}.txt",
+    ]
+    if rng.random() < 0.5:
+        convert_paths.append(f"{root}/{w[2]}_memo.txt")
+    clean_txt = f"{root}/sub dir/{w[3]}_lf.txt"
+    empty_txt = f"{root}/empty note.txt"
+    distractor_csv = f"{root}/data/{w[4]} table.csv"
+    distractor_ini = f"{root}/sub dir/{w[5]}.ini"
+
+    files: dict[str, str] = {}
+    exact_expected: dict[str, str] = {}
+    for idx, p in enumerate(convert_paths):
+        lines = [f"alpha {w[idx]}", f"beta {w[(idx + 3) % len(w)]}", f"gamma {seed}"]
+        lf_body = "\n".join(lines) + "\n"
+        raw_body = ("\ufeff" if (with_bom and idx == 0) else "") + "\r\n".join(lines) + "\r\n"
+        files[p] = raw_body
+        exact_expected[p] = lf_body
+    clean_body = f"already lf {w[6]}\nsecond line\n"
+    files[clean_txt] = clean_body
+    exact_expected[clean_txt] = clean_body
+    files[empty_txt] = ""
+    exact_expected[empty_txt] = ""
+    dist_csv_body = ("\ufeff" if with_bom else "") + f"k,v\r\n{w[7]},10\r\n"
+    dist_ini_body = f"section=main\r\nname={w[7]}\r\n"
+    files[distractor_csv] = dist_csv_body
+    exact_expected[distractor_csv] = dist_csv_body
+    files[distractor_ini] = dist_ini_body
+    exact_expected[distractor_ini] = dist_ini_body
+
+    converted_sorted = sorted(convert_paths)
+    untouched = [clean_txt, empty_txt, distractor_csv, distractor_ini]
+
+    b_inspect = f"find {root} -type f"
+    p_inspect = f"Get-ChildItem {root} -Recurse -File | ForEach-Object {{ $_.FullName }}"
+    if with_bom:
+        prompt = (
+            f"Under ./{root} (including subdirectories), normalize .txt files to UTF-8 without BOM and LF line endings "
+            "(convert CRLF to LF and strip any leading UTF-8 BOM). Leave non-.txt files and already-clean files untouched. "
+            "Verify no .txt file still has CRLF or a UTF-8 BOM and reply with the relative paths of the normalized .txt files."
+        )
+        b_check = (
+            f"find {root} -type f -name '*.txt' -print0 | while IFS= read -r -d '' f; do\n"
+            '  if [ -n "$(tr -cd \'\\r\' < "$f")" ] || [ "$(head -c 3 "$f")" = $\'\\xef\\xbb\\xbf\' ]; then printf "%s\\n" "$f"; fi\n'
+            "done | sort"
+        )
+        b_act = (
+            "changed=()\n"
+            f"while IFS= read -r -d '' f; do\n"
+            '  if [ -n "$(tr -cd \'\\r\' < "$f")" ] || [ "$(head -c 3 "$f")" = $\'\\xef\\xbb\\xbf\' ]; then\n'
+            '    sed \'1s/^\\xef\\xbb\\xbf//\' "$f" | tr -d \'\\r\' > "$f.tmp" && mv -- "$f.tmp" "$f"\n'
+            '    changed+=("$f")\n'
+            "  fi\n"
+            f"done < <(find {root} -type f -name '*.txt' -print0)\n"
+            f"while IFS= read -r -d '' f; do\n"
+            '  if [ -n "$(tr -cd \'\\r\' < "$f")" ] || [ "$(head -c 3 "$f")" = $\'\\xef\\xbb\\xbf\' ]; then exit 1; fi\n'
+            f"done < <(find {root} -type f -name '*.txt' -print0)\n"
+            'printf "%s\\n" "${changed[@]}" | sort'
+        )
+        p_check = (
+            "$base = (Get-Location).Path\n"
+            f"Get-ChildItem {root} -Recurse -File -Filter *.txt | Where-Object {{\n"
+            "  $b = [System.IO.File]::ReadAllBytes($_.FullName)\n"
+            "  ($b -contains 0x0D) -or ($b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF)\n"
+            "} | ForEach-Object { $_.FullName.Substring($base.Length + 1).Replace('\\', '/') } | Sort-Object"
+        )
+        p_act = (
+            "$base = (Get-Location).Path\n"
+            "$utf8 = [System.Text.UTF8Encoding]::new($false)\n"
+            "$changed = @()\n"
+            f"Get-ChildItem {root} -Recurse -File -Filter *.txt | ForEach-Object {{\n"
+            "  $b = [System.IO.File]::ReadAllBytes($_.FullName)\n"
+            "  $hasBom = ($b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF)\n"
+            "  $hasCr = ($b -contains 0x0D)\n"
+            "  if ($hasBom -or $hasCr) {\n"
+            "    $start = if ($hasBom) { 3 } else { 0 }\n"
+            "    $txt = $utf8.GetString($b, $start, $b.Length - $start).Replace(\"`r`n\", \"`n\").Replace(\"`r\", \"\")\n"
+            "    [System.IO.File]::WriteAllText($_.FullName, $txt, $utf8)\n"
+            "    $changed += $_.FullName.Substring($base.Length + 1).Replace('\\', '/')\n"
+            "  }\n"
+            "}\n"
+            f"$left = @(Get-ChildItem {root} -Recurse -File -Filter *.txt | Where-Object {{ $b = [System.IO.File]::ReadAllBytes($_.FullName); ($b -contains 0x0D) -or ($b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF) }})\n"
+            "if ($left.Count -ne 0) { exit 1 }\n"
+            "$changed | Sort-Object"
+        )
+    else:
+        prompt = (
+            f"Under ./{root} (including subdirectories), convert CRLF line endings to LF on .txt files only. "
+            "Leave non-.txt files and already-LF files untouched. "
+            "Verify no .txt file still has CRLF and reply with the relative paths of the converted .txt files."
+        )
+        b_check = (
+            f"find {root} -type f -name '*.txt' -print0 | while IFS= read -r -d '' f; do\n"
+            '  if [ -n "$(tr -cd \'\\r\' < "$f")" ]; then printf "%s\\n" "$f"; fi\n'
+            "done | sort"
+        )
+        b_act = (
+            "changed=()\n"
+            f"while IFS= read -r -d '' f; do\n"
+            '  if [ -n "$(tr -cd \'\\r\' < "$f")" ]; then\n'
+            '    tr -d \'\\r\' < "$f" > "$f.tmp" && mv -- "$f.tmp" "$f"\n'
+            '    changed+=("$f")\n'
+            "  fi\n"
+            f"done < <(find {root} -type f -name '*.txt' -print0)\n"
+            f"while IFS= read -r -d '' f; do\n"
+            '  if [ -n "$(tr -cd \'\\r\' < "$f")" ]; then exit 1; fi\n'
+            f"done < <(find {root} -type f -name '*.txt' -print0)\n"
+            'printf "%s\\n" "${changed[@]}" | sort'
+        )
+        p_check = (
+            "$base = (Get-Location).Path\n"
+            f"Get-ChildItem {root} -Recurse -File -Filter *.txt | Where-Object {{\n"
+            "  ([System.IO.File]::ReadAllBytes($_.FullName)) -contains 0x0D\n"
+            "} | ForEach-Object { $_.FullName.Substring($base.Length + 1).Replace('\\', '/') } | Sort-Object"
+        )
+        p_act = (
+            "$base = (Get-Location).Path\n"
+            "$utf8 = [System.Text.UTF8Encoding]::new($false)\n"
+            "$changed = @()\n"
+            f"Get-ChildItem {root} -Recurse -File -Filter *.txt | ForEach-Object {{\n"
+            "  $b = [System.IO.File]::ReadAllBytes($_.FullName)\n"
+            "  if ($b -contains 0x0D) {\n"
+            "    $txt = $utf8.GetString($b).Replace(\"`r`n\", \"`n\").Replace(\"`r\", \"\")\n"
+            "    [System.IO.File]::WriteAllText($_.FullName, $txt, $utf8)\n"
+            "    $changed += $_.FullName.Substring($base.Length + 1).Replace('\\', '/')\n"
+            "  }\n"
+            "}\n"
+            f"$left = @(Get-ChildItem {root} -Recurse -File -Filter *.txt | Where-Object {{ ([System.IO.File]::ReadAllBytes($_.FullName)) -contains 0x0D }})\n"
+            "if ($left.Count -ne 0) { exit 1 }\n"
+            "$changed | Sort-Object"
+        )
+
+    return Task(
+        "line_ending_norm", seed, variant, prompt, files,
+        Check(tokens=converted_sorted, forbidden=untouched, exact_files=exact_expected),
+        {"bash": [_run("bash", b_inspect), _run("bash", b_check), _run("bash", b_act)],
+         "pwsh": [_run("pwsh", p_inspect), _run("pwsh", p_check), _run("pwsh", p_act)]},
+        answer_fmt="Normalized .txt files: {out}.",
+    )
+
+
 FAMILIES: dict[str, Callable[[random.Random, int], Task]] = {
     "csv_sum": family_csv_sum, "json_query": family_json_query, "log_agg": family_log_agg,
     "text_transform": family_text_transform, "file_search": family_file_search, "env_query": family_env_query,
     "build_run": family_build_run, "missing_tool": family_missing_tool, "delete_tmp": family_delete_tmp,
+    "log_window": family_log_window, "csv_groupby": family_csv_groupby, "bulk_rename": family_bulk_rename,
+    "file_size_find": family_file_size_find, "json_config_query": family_json_config_query,
+    "tree_replace": family_tree_replace,
     "git_query": family_git_query, "dup_cleanup": family_dup_cleanup, "config_edit": family_config_edit,
+    "dir_diff": family_dir_diff, "line_ending_norm": family_line_ending_norm,
 }
 TRAIN_FAMILIES = ("csv_sum", "json_query", "log_agg", "text_transform", "file_search", "env_query", "build_run",
-                  "missing_tool", "delete_tmp")
-HELDOUT_FAMILIES = ("git_query", "dup_cleanup", "config_edit")
+                  "missing_tool", "delete_tmp", "log_window", "csv_groupby", "bulk_rename", "file_size_find",
+                  "json_config_query", "tree_replace")
+HELDOUT_FAMILIES = ("git_query", "dup_cleanup", "config_edit", "dir_diff", "line_ending_norm")
 assert set(TRAIN_FAMILIES) | set(HELDOUT_FAMILIES) == set(FAMILIES) and not set(TRAIN_FAMILIES) & set(HELDOUT_FAMILIES)
 
 
