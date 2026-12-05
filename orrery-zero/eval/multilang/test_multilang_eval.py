@@ -53,7 +53,7 @@ def test_model_eval_uses_task_and_language_file_header(tmp_path, monkeypatch):
     })
     monkeypatch.setattr(ex, "run_program", lambda *a, **kw: ex.ExecResult(True, "pass", "", "", 0.0))
     for lang, prompt in (("py", "def f():\n    # <eos>\n"), ("js", "function f() {// <eos>\n")):
-        problem = {"name": "task_7", "prompt": prompt, "tests": "", "stop_tokens": []}
+        problem = {"name": "task_7", "prompt": prompt, "tests": "assert(true);", "stop_tokens": []}
         (tmp_path / f"{lang}.jsonl").write_text(json.dumps(problem), encoding="utf-8")
         expected.append(shard_prompt_tokens(tok, f"task_7.{lang}", prompt, sep))
 
