@@ -1217,6 +1217,17 @@ def _get_flex_attention(device_type: str):
     return _COMPILED_FLEX_ATTENTION
 
 
+def _intra_doc_uses_flex(backend: str, device_type: str) -> bool:
+    """Whether intra-document attention runs through flex_attention (else the boolean-mask SDPA).
+
+    "auto" picks flex only on NVIDIA CUDA. ROCm also reports device type "cuda", but without Triton the compiled flex
+    falls back to eager, which rejects autocast's mixed dtypes (q/k float32 after the norms and RoPE, v bfloat16).
+    """
+    if backend == "flex":
+        return True
+    return backend == "auto" and device_type == "cuda" and getattr(torch.version, "hip", None) is None
+
+
 def set_intra_doc_backend(model: nn.Module, name: str) -> int:
     """Select how intra-document attention runs on every ``GroupedQueryAttention`` under ``model``.
 
@@ -1359,7 +1370,7 @@ class GroupedQueryAttention(nn.Module):
         backend = self.intra_doc_backend
         if backend not in INTRA_DOC_BACKENDS:
             raise ValueError(f"Unknown intra-doc backend {backend!r}; expected one of {INTRA_DOC_BACKENDS}")
-        if backend == "flex" or (backend == "auto" and q.device.type == "cuda"):
+        if _intra_doc_uses_flex(backend, q.device.type):
             flex = _get_flex_attention(q.device.type)
             return flex(q, k, v, block_mask=ctx.block_mask(), enable_gqa=self.num_kv_groups > 1)
         return self._sdpa(q, k, v, attn_mask=ctx.dense_mask(), is_causal=False)

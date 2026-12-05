@@ -251,6 +251,17 @@ def _doc_model(**cfg_overrides) -> OrreryForCausalLM:
     return _model(_cfg(intra_doc_mask=True, num_recursions=2, **cfg_overrides)).train()
 
 
+def test_intra_doc_auto_backend_avoids_flex_on_rocm(monkeypatch):
+    # ROCm reports device type "cuda"; its eager flex fallback rejects autocast's fp32 q/k with bf16 v (Node1 crash).
+    from orrery.modeling_orrery import _intra_doc_uses_flex
+
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    assert _intra_doc_uses_flex("auto", "cuda") and not _intra_doc_uses_flex("auto", "cpu")
+    monkeypatch.setattr(torch.version, "hip", "7.0", raising=False)
+    assert not _intra_doc_uses_flex("auto", "cuda")
+    assert _intra_doc_uses_flex("flex", "cuda") and not _intra_doc_uses_flex("sdpa", "cuda")
+
+
 @pytest.mark.parametrize("backend", ["sdpa", "flex", "auto"])
 def test_intra_doc_second_document_equals_running_it_alone(backend):
     model = _doc_model()
