@@ -635,6 +635,19 @@ PRESETS.update(
             "trunk_layer_types": ["gqa"] * 24,
             "max_position_embeddings": 32768,
         },
+        # 968.97M tied dense-GQA core (20L d=2048 i=5632 16h/4kv, head_dim 128, 32k vocab); local-fit probe target.
+        "zero-core-1b-gqa": {
+            **_ZERO_CORE_COMMON,
+            "hidden_size": 2048,
+            "intermediate_size": 5632,
+            "num_trunk_layers": 20,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 4,
+            "deltanet_heads": 16,
+            "deltanet_head_dim": 64,
+            "trunk_layer_types": ["gqa"] * 20,
+            "max_position_embeddings": 32768,
+        },
         # 29.80M tied dense-GQA core (10L d=384 i=1152 6h/2kv); small-scale ablation size.
         "zero-core-30m-gqa": {
             **_ZERO_CORE_COMMON,
