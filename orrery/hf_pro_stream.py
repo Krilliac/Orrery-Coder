@@ -430,10 +430,11 @@ def _resolve_companion_file(data_dir: Path, explicit: Path | None, filename: str
     raise FileNotFoundError(f"Missing required {filename} (expected at {direct})")
 
 
-def _verify_decontamination_proof(proof_file: Path) -> dict[str, Any]:
+def _verify_decontamination_proof(proof_file: Path, data: bytes | None = None) -> dict[str, Any]:
+    """Verify the proof. With `data`, those bytes are parsed instead of re-reading `proof_file` (used for messages)."""
     try:
-        proof = json.loads(proof_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        proof = json.loads(data.decode("utf-8") if data is not None else proof_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:  # UnicodeDecodeError is a ValueError
         raise ValueError(f"Failed to parse decontamination proof {proof_file}: {exc}") from exc
 
     if not isinstance(proof, dict):
@@ -465,9 +466,10 @@ def _verify_decontamination_proof(proof_file: Path) -> dict[str, Any]:
     return proof
 
 
-def _load_factory_manifest(manifest_file: Path) -> dict[str, Any]:
+def _load_factory_manifest(manifest_file: Path, data: bytes | None = None) -> dict[str, Any]:
+    """Load the manifest. With `data`, those bytes are parsed instead of re-reading `manifest_file`."""
     try:
-        manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+        manifest = json.loads(data.decode("utf-8") if data is not None else manifest_file.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise ValueError(f"Failed to parse factory manifest {manifest_file}: {exc}") from exc
     if not isinstance(manifest, dict) or not manifest:
@@ -475,9 +477,13 @@ def _load_factory_manifest(manifest_file: Path) -> dict[str, Any]:
     return manifest
 
 
+def _is_excluded_dataset_part(part: str) -> bool:
+    return part.startswith(".") or part == "__pycache__" or part.startswith(("tmp", "work-"))
+
+
 def _is_allowlisted_dataset_file(rel_path: Path) -> bool:
     for part in rel_path.parts:
-        if part.startswith(".") or part == "__pycache__" or part.startswith(("tmp", "work-")):
+        if _is_excluded_dataset_part(part):
             return False
     if rel_path.name == "README.md":
         return False
@@ -573,12 +579,31 @@ def publish_factory_dataset_to_hf(
     dry_run: bool = False,
     token: str | None = None,
     commit_message: str = "Upload Orrery-Zero WASI-verified dataset",
+    snapshot_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Validate decontamination/manifest artifacts and upload or plan a Hub dataset backup.
 
     Refuses to upload if ``DECONTAMINATION-PROOF-ZERO.json`` is missing or has
     ``blocked_hits != 0``, or if ``FACTORY-MANIFEST.json`` is missing/invalid.
+
+    The proof and manifest are read once from a verified descriptor; the bytes that were
+    checked are the bytes uploaded. Other files are uploaded from verified snapshot copies
+    made in ``snapshot_dir`` (default: a fresh sibling of ``data_dir``, removed afterwards).
+    A dry run writes nothing.
+
+    Upload safety: a linked or reparse-point ``data_dir`` or sub-directory, and any linked,
+    hardlinked, outside-root or swapped upload file, is refused before any network call. Directories
+    named like never-uploaded ones (``.x``, ``__pycache__``, ``tmp*``, ``work-*``) are not entered at
+    all (links included) and are listed in ``skipped_files`` as ``name/``. The proof and manifest
+    always upload under their canonical names from the bytes verified here; a different file in the
+    folder with a canonical name (any letter case) refuses the publish, dry run included. A real
+    upload needs about the dataset's size in free disk space next to ``data_dir`` (or in
+    ``snapshot_dir``), because verified copies are uploaded; the copies, JSON audit included, are
+    removed afterwards. The snapshot location must support private access lists (owner-only); on
+    NTFS under an inheriting parent pass ``snapshot_dir`` if the default is refused.
     """
+    from orrery import safe_upload
+
     data_root = Path(data_dir)
     if not data_root.is_dir():
         raise FileNotFoundError(f"Dataset directory does not exist: {data_root}")
@@ -587,8 +612,14 @@ def publish_factory_dataset_to_hf(
 
     proof_file = _resolve_companion_file(data_root, proof_path, "DECONTAMINATION-PROOF-ZERO.json")
     manifest_file = _resolve_companion_file(data_root, manifest_path, "FACTORY-MANIFEST.json")
-    proof = _verify_decontamination_proof(proof_file)
-    manifest = _load_factory_manifest(manifest_file)
+
+    def _root_for(p: Path) -> Path:
+        return data_root if data_root in p.parents else p.parent
+
+    proof_bytes = safe_upload.read_verified(proof_file, root=_root_for(proof_file))
+    manifest_bytes = safe_upload.read_verified(manifest_file, root=_root_for(manifest_file))
+    proof = _verify_decontamination_proof(proof_file, proof_bytes)
+    manifest = _load_factory_manifest(manifest_file, manifest_bytes)
 
     from orrery.release_hygiene import audit_release_json
 
@@ -600,7 +631,12 @@ def publish_factory_dataset_to_hf(
 
     upload_map: dict[str, Path] = {}
     skipped_files: list[str] = []
-    for path in sorted(data_root.rglob("*")):
+    # A linked directory is refused. Always-excluded directories (".x", "__pycache__", "tmp*",
+    # "work-*") are not entered at all: nothing under them is ever uploaded, links included.
+    excluded_dirs: list[Path] = []
+    for path in sorted(
+        safe_upload.iter_contained_files(data_root, skip_dir=_is_excluded_dataset_part, skipped_dirs=excluded_dirs)
+    ):
         if not path.is_file():
             continue
         rel = path.relative_to(data_root)
@@ -609,6 +645,8 @@ def publish_factory_dataset_to_hf(
             upload_map[rel_posix] = path
         elif rel.name != "README.md":
             skipped_files.append(rel_posix)
+
+    skipped_files.extend(sorted(d.relative_to(data_root).as_posix() + "/" for d in excluded_dirs))
 
     has_payload = any(
         Path(rel).suffix.lower() in DATASET_PAYLOAD_EXTENSIONS
@@ -621,12 +659,35 @@ def publish_factory_dataset_to_hf(
     if not has_payload:
         raise FileNotFoundError(f"No dataset payload files found under {data_root}")
 
-    if "DECONTAMINATION-PROOF-ZERO.json" not in upload_map and proof_file not in upload_map.values():
-        upload_map["DECONTAMINATION-PROOF-ZERO.json"] = proof_file
-    if "FACTORY-MANIFEST.json" not in upload_map and manifest_file not in upload_map.values():
-        upload_map["FACTORY-MANIFEST.json"] = manifest_file
+    # The proof and manifest always go up under their canonical names as the exact bytes that were
+    # verified above; they are never read again for the upload. A file in the folder that carries a
+    # canonical name (any letter case) is read through the same checks as every other upload and must
+    # hold those same bytes, otherwise the publish is refused. It is then dropped: the verified bytes
+    # stand in for it. Matching is by content, so no path spelling, link or alias can stand in for it.
+    blobs: dict[str, bytes] = {
+        "DECONTAMINATION-PROOF-ZERO.json": proof_bytes,
+        "FACTORY-MANIFEST.json": manifest_bytes,
+    }
+    canonical = {name.casefold(): name for name in blobs}
+    for rel in list(upload_map):
+        name = canonical.get(rel.casefold())
+        if name is None:
+            continue
+        if safe_upload.read_verified(upload_map[rel], root=data_root) != blobs[name]:
+            source = proof_file if name == "DECONTAMINATION-PROOF-ZERO.json" else manifest_file
+            raise ValueError(
+                f"Refusing dataset upload {data_root}: {rel} in the folder differs from the verified {name} "
+                f"({source}). Remove it, or make it identical to the verified file."
+            )
+        del upload_map[rel]
 
-    ordered_entries = sorted((rel, p.stat().st_size) for rel, p in upload_map.items())
+    # Refuse links, hardlinks, reparse points and out-of-root files before sizing or any network call.
+    verify_items = {rel: (p, _root_for(p)) for rel, p in upload_map.items()}
+    safe_upload.snapshot_files(verify_items, None)
+
+    ordered_entries = sorted(
+        [(rel, p.stat().st_size) for rel, p in upload_map.items()] + [(rel, len(b)) for rel, b in blobs.items()]
+    )
     readme_text = build_factory_dataset_card(
         repo_id=repo_id,
         proof=proof,
@@ -680,23 +741,38 @@ def publish_factory_dataset_to_hf(
     }
     if token is not None:
         create_kw["token"] = token
-    api.create_repo(**create_kw)
+    with safe_upload.snapshot_directory(data_root, snapshot_dir) as snap_dir:
+        # Upload verified snapshot copies; the original paths are never re-opened.
+        snapshots = safe_upload.snapshot_files(verify_items, snap_dir, by_name=True)
+        # Re-run the content audit on the exact bytes about to be uploaded.
+        for rel, data in blobs.items():
+            target = snap_dir / rel
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            safe_upload.write_private(target, data)
+        snapshot_problems = audit_release_json(snap_dir)
+        if snapshot_problems:
+            raise ValueError(
+                f"Refusing dataset upload {data_root}: remote-code pointers in JSON ({'; '.join(snapshot_problems)})"
+            )
+        changed = sorted(rel for rel, size in ordered_entries if rel in snapshots and snapshots[rel].stat().st_size != size)
+        if changed:
+            raise ValueError(f"Refusing dataset upload {data_root}: files changed size during the publish: {changed}")
+        api.create_repo(**create_kw)
+        operations = [
+            CommitOperationAdd(path_in_repo=rel, path_or_fileobj=blobs[rel] if rel in blobs else str(snapshots[rel]))
+            for rel, _ in ordered_entries
+        ]
+        operations.append(CommitOperationAdd(path_in_repo="README.md", path_or_fileobj=readme_bytes))
 
-    operations = [
-        CommitOperationAdd(path_in_repo=rel, path_or_fileobj=str(upload_map[rel]))
-        for rel, _ in ordered_entries
-    ]
-    operations.append(CommitOperationAdd(path_in_repo="README.md", path_or_fileobj=readme_bytes))
-
-    commit_kw: dict[str, Any] = {
-        "repo_id": repo_id,
-        "repo_type": "dataset",
-        "operations": operations,
-        "commit_message": commit_message,
-    }
-    if token is not None:
-        commit_kw["token"] = token
-    info = api.create_commit(**commit_kw)
+        commit_kw: dict[str, Any] = {
+            "repo_id": repo_id,
+            "repo_type": "dataset",
+            "operations": operations,
+            "commit_message": commit_message,
+        }
+        if token is not None:
+            commit_kw["token"] = token
+        info = api.create_commit(**commit_kw)
 
     plan["uploaded"] = True
     plan["commit_url"] = getattr(info, "commit_url", info)
@@ -723,6 +799,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any] | list[dict[str, Any]]
     sp_pub.add_argument("--manifest", type=Path, default=None)
     sp_pub.add_argument("--public", action="store_true")
     sp_pub.add_argument("--dry-run", action="store_true")
+    sp_pub.add_argument("--snapshot-dir", type=Path, default=None, help="Fresh, nonexistent, private directory for verified upload copies (default: a new sibling of --dir, removed afterwards; pass this if the default location is refused as not private, e.g. on NTFS). Linked folders/files are refused, a different in-folder file with a canonical proof/manifest name refuses the publish, excluded dirs are listed as name/, and a real upload needs about the dataset size in free space there.")
 
     args = parser.parse_args(argv)
     if args.command == "probe":
@@ -759,6 +836,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any] | list[dict[str, Any]]
         manifest_path=args.manifest,
         private=not args.public,
         dry_run=args.dry_run,
+        snapshot_dir=args.snapshot_dir,
     )
     printable = {k: v for k, v in res.items() if k != "readme"}
     print(json.dumps(printable, indent=2))

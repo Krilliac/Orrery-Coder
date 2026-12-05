@@ -167,30 +167,28 @@ def _verify_proof_or_report(proof_path: Path) -> tuple[bool, dict[str, Any]]:
 
 # Match the prefix in plain text, JSON-escaped strings and common binary metadata.
 _HOME_PATH = re.compile(rb"(?i)(?:[a-z]:[\\/]{1,4}users|[/\\](?:home|users)|/root)[/\\]{1,4}[^\\/<>%$\x00\s\"']")
-_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
 
 def _contains_home_path(data: bytes) -> bool:
     return bool(_HOME_PATH.search(data) or (b"\x00" in data and _HOME_PATH.search(data.replace(b"\x00", b""))))
 
 
-def _is_link_or_reparse(info: Any) -> bool:
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+def _local_is_link_or_reparse(info: Any) -> bool:
     return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
 
 
-def _assert_not_link_or_reparse(path: Path) -> Any:
+def _local_assert_not_link_or_reparse(path: Path) -> Any:
     info = path.lstat()
-    if _is_link_or_reparse(info):
+    if _local_is_link_or_reparse(info):
         raise ValueError("Refusing to stage a linked or reparse-point path")
     return info
 
 
-def _check_staging_file(path: Path, destination: Path | None = None, *, root: Path | None = None) -> None:
-    """Validate the same bytes that go to the private upload snapshot.
-
-    Refuses symlinks, junctions/reparse points, hardlinks (st_nlink > 1), paths
-    resolving outside their selected root, and opened-handle identity mismatches.
-    """
+def _local_check_and_snapshot(path: Path, destination: Path | None = None, *, root: Path | None = None, scan: Any = None) -> None:
+    """Standalone copy of orrery.safe_upload.check_and_snapshot (the remote worker ships this one file alone)."""
     selected_root = Path(root) if root is not None else Path(path).parent
     abs_root = Path(os.path.abspath(selected_root))
     abs_path = Path(os.path.abspath(path))
@@ -200,7 +198,7 @@ def _check_staging_file(path: Path, destination: Path | None = None, *, root: Pa
     leaf_info = None
     component = abs_path
     while True:
-        info = _assert_not_link_or_reparse(component)
+        info = _local_assert_not_link_or_reparse(component)
         if component == abs_path:
             leaf_info = info
         if component == abs_root:
@@ -235,7 +233,7 @@ def _check_staging_file(path: Path, destination: Path | None = None, *, root: Pa
 
     with source:
         opened = os.fstat(source.fileno())
-        if _is_link_or_reparse(opened) or not stat.S_ISREG(opened.st_mode):
+        if _local_is_link_or_reparse(opened) or not stat.S_ISREG(opened.st_mode):
             raise ValueError("Refusing to stage a non-regular or linked file")
         if opened.st_nlink > 1:
             raise ValueError("Refusing to stage a hardlinked file")
@@ -246,11 +244,98 @@ def _check_staging_file(path: Path, destination: Path | None = None, *, root: Pa
         with (destination.open("xb") if destination else nullcontext()) as output:
             for chunk in iter(lambda: source.read(1 << 20), b""):
                 data = tail + chunk
-                if _contains_home_path(data):
-                    raise ValueError("Refusing to stage a file containing an absolute home path")
+                if scan is not None:
+                    scan(data)
                 if output is not None:
                     output.write(chunk)
                 tail = data[-128:]
+
+
+def _local_iter_contained_files(root: Path, *, skip_dir: Any = None, skipped_dirs: Any = None) -> Any:
+    """Standalone copy of orrery.safe_upload.iter_contained_files."""
+    _local_assert_not_link_or_reparse(Path(root))
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        current = Path(dirpath)
+        kept = []
+        for name in sorted(dirnames):
+            if skip_dir is not None and skip_dir(name):
+                if skipped_dirs is not None:
+                    skipped_dirs.append(current / name)
+                continue
+            _local_assert_not_link_or_reparse(current / name)
+            kept.append(name)
+        dirnames[:] = kept
+        for name in sorted(filenames):
+            yield current / name
+
+
+def _local_validate_upload_name(name: str) -> str:
+    """Standalone copy of orrery.safe_upload.validate_upload_name."""
+    if (
+        not isinstance(name, str)
+        or "\\" in name
+        or ":" in name
+        or "\x00" in name
+        or any(segment in ("", ".", "..") for segment in name.split("/"))
+    ):
+        raise ValueError(f"Refusing unsafe upload name: {name!r}")
+    return name
+
+
+_SAFE_UPLOAD_CACHE: Any = None
+
+
+def _safe_upload() -> Any:
+    """The shared containment module (orrery/safe_upload.py) when a repository checkout is present.
+
+    The remote worker ships this file alone with no orrery package, so it falls back to the
+    local copies above; both implement the same checks and messages. The shared file is loaded
+    by path so no `orrery` package import happens.
+    """
+    global _SAFE_UPLOAD_CACHE
+    if _SAFE_UPLOAD_CACHE is None:
+        import importlib.util
+        import types
+
+        shared = None
+        repo = _find_repo_root()
+        candidate = repo / "orrery" / "safe_upload.py" if repo is not None else None
+        if candidate is not None and candidate.is_file():
+            spec = importlib.util.spec_from_file_location("orrery_safe_upload_shared", candidate)
+            if spec is not None and spec.loader is not None:
+                shared = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(shared)
+        _SAFE_UPLOAD_CACHE = shared or types.SimpleNamespace(
+            is_link_or_reparse=_local_is_link_or_reparse,
+            assert_not_link_or_reparse=_local_assert_not_link_or_reparse,
+            check_and_snapshot=_local_check_and_snapshot,
+            iter_contained_files=_local_iter_contained_files,
+            validate_upload_name=_local_validate_upload_name,
+        )
+    return _SAFE_UPLOAD_CACHE
+
+
+def _is_link_or_reparse(info: Any) -> bool:
+    return _safe_upload().is_link_or_reparse(info)
+
+
+def _assert_not_link_or_reparse(path: Path) -> Any:
+    return _safe_upload().assert_not_link_or_reparse(path)
+
+
+def _refuse_home_path(data: bytes) -> None:
+    if _contains_home_path(data):
+        raise ValueError("Refusing to stage a file containing an absolute home path")
+
+
+def _check_staging_file(path: Path, destination: Path | None = None, *, root: Path | None = None) -> None:
+    """Validate the same bytes that go to the private upload snapshot.
+
+    Refuses symlinks, junctions/reparse points, hardlinks (st_nlink > 1), paths
+    resolving outside their selected root, and opened-handle identity mismatches
+    (orrery.safe_upload), then refuses file content containing an absolute home path.
+    """
+    _safe_upload().check_and_snapshot(path, destination, root=root, scan=_refuse_home_path)
 
 
 def _collect_staging_files(
@@ -327,23 +412,17 @@ def _collect_staging_files(
         _assert_not_link_or_reparse(dd)
         allowed_exts = set(hf_pro_stream.DATASET_UPLOAD_EXTENSIONS) | {".bin"}
         allowed_names = set(hf_pro_stream.DATASET_UPLOAD_EXACT_NAMES) | {"manifest.json"}
-        for dirpath, dirnames, filenames in os.walk(dd, followlinks=False):
-            current = Path(dirpath)
-            kept_dirs = []
-            for dname in sorted(dirnames):
-                if dname.startswith(".") or dname == "__pycache__" or dname.startswith(("tmp", "work-")):
-                    continue
-                _assert_not_link_or_reparse(current / dname)
-                kept_dirs.append(dname)
-            dirnames[:] = kept_dirs
-            for fname in sorted(filenames):
-                if fname.startswith(".") or fname.startswith(("tmp", "work-")):
-                    continue
-                p = current / fname
-                rel = p.relative_to(dd)
-                if rel.name in allowed_names or p.suffix.lower() in allowed_exts:
-                    _assert_not_link_or_reparse(p)
-                    files[f"data/{rel.as_posix()}"] = (p, dd)
+        for p in _safe_upload().iter_contained_files(
+            dd,
+            skip_dir=lambda dname: dname.startswith(".") or dname == "__pycache__" or dname.startswith(("tmp", "work-")),
+        ):
+            fname = p.name
+            if fname.startswith(".") or fname.startswith(("tmp", "work-")):
+                continue
+            rel = p.relative_to(dd)
+            if rel.name in allowed_names or p.suffix.lower() in allowed_exts:
+                _assert_not_link_or_reparse(p)
+                files[f"data/{rel.as_posix()}"] = (p, dd)
 
     return _checked_files(files, snapshot_dir)
 
@@ -356,6 +435,7 @@ def _checked_files(
 ) -> dict[str, Path]:
     checked = {}
     for index, (name, item) in enumerate(files.items()):
+        _safe_upload().validate_upload_name(name)
         if isinstance(item, tuple):
             path, item_root = item
         else:
