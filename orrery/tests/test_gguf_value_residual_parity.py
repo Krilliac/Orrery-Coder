@@ -300,14 +300,18 @@ def _residual_payloads(gguf):
     return residuals
 
 
+def _native_output(gguf, mode, output):
+    return subprocess.run(
+        [PARITY_BIN, str(gguf), mode, str(output)],
+        capture_output=True, text=True, timeout=120,
+    )
+
+
 @pytest.mark.parametrize("mode", ["save", "quantize-q8"])
 def test_native_round_trip_retains_residual_metadata_and_scalars(tmp_path, native_residual_gguf, mode):
     expected = _residual_payloads(native_residual_gguf)
     output = tmp_path / f"{mode}.gguf"
-    result = subprocess.run(
-        [PARITY_BIN, str(native_residual_gguf), mode, str(output)],
-        capture_output=True, text=True, timeout=120,
-    )
+    result = _native_output(native_residual_gguf, mode, output)
     assert result.returncode == 0, result.stdout + result.stderr
     assert _residual_payloads(output) == expected
     if mode == "quantize-q8":
@@ -316,12 +320,97 @@ def test_native_round_trip_retains_residual_metadata_and_scalars(tmp_path, nativ
     _assert_native_loads(output)
 
 
-def test_native_quantizer_rejects_pruning_residual_to_one_layer(tmp_path, native_residual_gguf):
+@pytest.mark.parametrize("mode", ["prune-0", "prune-1-2"])
+def test_native_quantizer_rejects_pruning_residual_layers(tmp_path, native_residual_gguf, mode):
     output = tmp_path / "pruned.gguf"
-    result = subprocess.run(
-        [PARITY_BIN, str(native_residual_gguf), "prune-1-2", str(output)],
-        capture_output=True, text=True, timeout=120,
-    )
+    result = _native_output(native_residual_gguf, mode, output)
     assert result.returncode == 1, result.stdout + result.stderr
-    assert "qwen3.attention.value_residual requires at least 2 layers after pruning" in result.stderr, result.stderr
+    assert "cannot prune layers of a value_residual model" in result.stderr, result.stderr
     assert not output.exists()
+
+
+@pytest.fixture
+def native_plain_gguf(tmp_path, native_residual_gguf):
+    header = read_gguf_header(native_residual_gguf)
+    residual_names = tuple(name for name in header["tensors"] if name.endswith(".attn_v_residual.weight"))
+    return _rewrite_native_gguf(
+        native_residual_gguf, tmp_path / "plain.gguf", removed=residual_names,
+        metadata_overrides={"qwen3.attention.value_residual": False},
+    )
+
+
+def test_native_quantizer_normalizes_unsorted_duplicate_prune_list(tmp_path, native_plain_gguf):
+    _assert_native_loads(native_plain_gguf)
+    output = tmp_path / "pruned.gguf"
+    result = _native_output(native_plain_gguf, "prune-2-0-2", output)
+    assert result.returncode == 0, result.stdout + result.stderr
+    source_header = read_gguf_header(native_plain_gguf)
+    output_header = read_gguf_header(output)
+    assert output_header["metadata"]["qwen3.block_count"] == 1
+    source_tensors = source_header["tensors"]
+    expected_names = {name.replace("blk.1.", "blk.0.", 1) for name in source_tensors if name.startswith("blk.1.")}
+    actual_names = {name for name in output_header["tensors"] if name.startswith("blk.")}
+    assert actual_names == expected_names
+    with native_plain_gguf.open("rb") as source_file, output.open("rb") as output_file:
+        for output_name in sorted(expected_names):
+            source_tensor = source_tensors[output_name.replace("blk.0.", "blk.1.", 1)]
+            output_tensor = output_header["tensors"][output_name]
+            assert output_tensor["type"] == source_tensor["type"] == 0
+            assert output_tensor["dims"] == source_tensor["dims"]
+            n_bytes = int(np.prod(source_tensor["dims"])) * 4
+            source_file.seek(source_header["data_offset"] + source_tensor["offset"])
+            output_file.seek(output_header["data_offset"] + output_tensor["offset"])
+            assert output_file.read(n_bytes) == source_file.read(n_bytes), output_name
+    _assert_native_loads(output)
+
+
+def test_native_quantizer_rejects_duplicate_metadata_overrides(tmp_path, native_plain_gguf):
+    output = tmp_path / "duplicate_override.gguf"
+    result = _native_output(native_plain_gguf, "override-duplicate", output)
+    diagnostics = result.stdout + result.stderr
+    assert result.returncode == 1, diagnostics
+    assert "duplicate metadata override: qwen3.attention.value_residual" in diagnostics, diagnostics
+    assert not output.exists()
+
+
+def test_native_quantizer_collapses_identical_imatrix_overrides(tmp_path, native_plain_gguf):
+    key = "quantize.imatrix.file"
+    conflicting_output = tmp_path / "conflicting_imatrix.gguf"
+    result = _native_output(native_plain_gguf, "override-imatrix-conflicting", conflicting_output)
+    diagnostics = result.stdout + result.stderr
+    assert result.returncode == 1, diagnostics
+    assert f"duplicate metadata override: {key}" in diagnostics, diagnostics
+    assert not conflicting_output.exists()
+
+    output = tmp_path / "identical_imatrix.gguf"
+    result = _native_output(native_plain_gguf, "override-imatrix-identical", output)
+    assert result.returncode == 0, result.stdout + result.stderr
+    header = read_gguf_header(output)
+    assert header["metadata"][key] == "matrix.gguf"
+    assert header["metadata"]["qwen3.attention.value_residual"] is False
+    _assert_native_loads(output)
+
+
+@pytest.mark.parametrize(
+    "mode,key",
+    [("override-residual", "qwen3.attention.value_residual"), ("override-block-count", "qwen3.block_count")],
+)
+def test_native_quantizer_rejects_residual_metadata_overrides(tmp_path, native_residual_gguf, mode, key):
+    output = tmp_path / "override.gguf"
+    result = _native_output(native_residual_gguf, mode, output)
+    diagnostics = result.stdout + result.stderr
+    assert result.returncode == 1, diagnostics
+    assert f"cannot override {key} on a value_residual model" in diagnostics, diagnostics
+    assert not output.exists()
+
+
+def test_native_loader_rejects_value_residual_with_nextn(tmp_path, native_residual_gguf):
+    malformed_gguf = _rewrite_native_gguf(
+        native_residual_gguf, tmp_path / "nextn.gguf",
+        metadata_overrides={"qwen3.block_count": 4, "qwen3.nextn_predict_layers": 1},
+    )
+    for mode in ("load-check", "load-check-buffered"):
+        result = _native_load(malformed_gguf, mode)
+        diagnostics = result.stdout + result.stderr
+        assert result.returncode == 1, f"{mode} returned {result.returncode}\n{diagnostics}"
+        assert "qwen3.attention.value_residual is unsupported with qwen3.nextn_predict_layers > 0" in diagnostics, diagnostics
