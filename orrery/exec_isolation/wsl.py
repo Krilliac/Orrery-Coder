@@ -27,13 +27,14 @@ from orrery.execution_guard import ExecutionRefused
 from . import langspec, wire
 from .config import RUNNER_SOURCE_DIR, WslConfig, load_config
 from .guest.linux_runner import BOOTSTRAP, RUNNER_FILES, REQUEST_MAGIC
-from .wsb import HostLock, finish_tooluse, proc_outcomes, tree_root
+from .wsb import HostLock, finish_tooluse, proc_outcomes, tree_root, untrusted_tooluse
 
 LINUX_USER = "orrery"
 PYTHON = "/usr/bin/python3"
 EXPECTED_CHECKS = frozenset({"no_wsl_interop_binfmt", "no_mnt_c", "no_windows_drive_mounts", "cmd_exe_not_runnable",
                              "cmd_exe_not_on_path", "wsl_conf_locked_down", "not_root", "no_sudo_group", "bwrap_works",
-                             "bwrap_hardening_flags", "seccomp_blocks_vsock", "no_nested_userns"})
+                             "bwrap_hardening_flags", "seccomp_blocks_vsock", "no_nested_userns", "io_uring_denied",
+                             "io_uring_sysctl"})
 # WSL_DISTRIBUTION_FLAGS: ENABLE_INTEROP | APPEND_NT_PATH | ENABLE_DRIVE_MOUNTING
 LXSS_UNSAFE_FLAGS = 0x1 | 0x2 | 0x4
 LXSS_KEY = r"Software\Microsoft\Windows\CurrentVersion\Lxss"
@@ -256,7 +257,7 @@ class WslSession:
 
     @staticmethod
     def _argv(mode: str) -> list[str]:
-        return [PYTHON, "-B", "-c", BOOTSTRAP, mode]
+        return [PYTHON, "-I", "-B", "-c", BOOTSTRAP, mode]
 
     def _plain(self, mode: str) -> bytes:
         result = self.transport.call(self._argv(mode), runner_blob(), 120, 1 << 20)
@@ -303,14 +304,14 @@ class WslSession:
             if reply.timed_out:
                 self._verified_jobs, self._terminate_first = None, True
                 return None, None
-            if reply.overflow or reply.returncode != 0:
+            if reply.overflow or reply.returncode != 0:  # a hostile job's output fails that sample, not the run
                 self._verified_jobs, self._terminate_first = None, True
-                raise wire.UntrustedData("the wsl runner failed or produced too much output")
+                return wire.UNTRUSTED, None
             try:
                 result, out = self._parse_reply(reply.stdout, nonce, job, plan)
             except wire.UntrustedData:
                 self._verified_jobs, self._terminate_first = None, True  # suspicious distro: terminate and verify before reuse
-                raise
+                return wire.UNTRUSTED, None
             if result.dirty or result.status != "ok" or any(s.timed_out for s in result.steps):
                 self._verified_jobs, self._terminate_first = None, True  # a clean namespace is not proof of a clean distro
             return result, out
@@ -370,6 +371,8 @@ def wsl_backend(**request):
                                       request["limits"].get("wall_time_s"))
         if result is None:
             return {"exit": -1, "stdout": b"", "stderr": b"", "truncated": False, "timed_out": True}
+        if result is wire.UNTRUSTED:
+            return untrusted_tooluse()
         return finish_tooluse(root, result, out, request["limits"]["max_stderr_bytes"])
     if kind == "multilang":
         outcome_type = request.get("outcome_type")

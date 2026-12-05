@@ -37,6 +37,19 @@ _JOB_FILES = frozenset({"in.bundle", "spec.json", "spec.json.tmp", "result.json"
                         "out.bundle.tmp", "result.mac"})
 
 
+class _UntrustedResult:
+    """Sentinel result: the guest misbehaved for THIS job (forged, unauthenticated or malformed output). The sample fails
+    (flagged ``untrusted_result``) and the VM or distro is replaced; the run continues. ExecutionRefused stays reserved for
+    failures of the backend itself (boot, handshake, configuration)."""
+
+    def __repr__(self) -> str:
+        return "UNTRUSTED_RESULT"
+
+
+UNTRUSTED = _UntrustedResult()
+UNTRUSTED_FLAG = "untrusted_result"
+
+
 class UntrustedData(ExecutionRefused):
     """A guest returned something the host refuses to interpret."""
 

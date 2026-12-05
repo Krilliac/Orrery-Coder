@@ -41,34 +41,51 @@ def take_key(path: str) -> bytes | None:
 
 
 # ---- network-off check -------------------------------------------------------------------------------------------
-_IPV4 = re.compile(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b")
+# Locale independent: the guest asks PowerShell for JSON (Get-NetIPAddress for IPv4 and IPv6, Get-NetRoute for the two default
+# routes). No text of a localized `ipconfig` / `route print` is ever parsed. Anything empty, failed or unparseable is a problem.
+ADDRESS_COMMAND = ("Get-NetIPAddress -AddressFamily IPv4,IPv6 -ErrorAction Stop | Select-Object IPAddress | "
+                   "ConvertTo-Json -Compress")
+ROUTE_COMMAND = ("Get-NetRoute -ErrorAction SilentlyContinue | Where-Object { $_.DestinationPrefix -in '0.0.0.0/0','::/0' } | "
+                 "Select-Object DestinationPrefix,NextHop | ConvertTo-Json -Compress")
 
 
-def network_problems(route_text: str | None, ipconfig_text: str | None) -> list[str]:
-    """Why the VM does not look network-isolated. Empty list = no non-loopback address and no default route.
-    Fail-closed: missing output or unparsable content is itself a problem."""
+def _json_items(text: str) -> list | None:
+    text = text.strip()
+    if not text:
+        return []
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return None
+    if isinstance(value, dict):
+        return [value]
+    return value if isinstance(value, list) else None
+
+
+def network_problems(addresses_json: str | None, routes_json: str | None) -> list[str]:
+    """Why the VM does not look network-isolated. Empty list = only loopback / link-local addresses and no IPv4 or IPv6 default
+    route. Fail-closed: missing, empty-address or unparseable output is itself a problem."""
+    import ipaddress
     problems: list[str] = []
-    if route_text is None or ipconfig_text is None:
+    if addresses_json is None or routes_json is None:
         return ["network state could not be read"]
-    for line in route_text.splitlines():
-        parts = line.split()
-        if len(parts) >= 3 and parts[0] == "0.0.0.0" and parts[1] == "0.0.0.0" and parts[2] != "0.0.0.0":
-            problems.append("default route present")
-            break
-    for line in ipconfig_text.splitlines():
-        lowered = line.lower()
-        if "address" not in lowered or ":" not in line or "mac" in lowered or "physical" in lowered:
+    addresses = _json_items(addresses_json)
+    routes = _json_items(routes_json)
+    if addresses is None or routes is None or not all(isinstance(item, dict) for item in addresses + routes):
+        return ["network state could not be parsed"]
+    if not addresses:
+        problems.append("no addresses reported (not even loopback)")
+    for item in addresses:
+        text = item.get("IPAddress")
+        try:
+            ip = ipaddress.ip_address(str(text).split("%", 1)[0])
+        except ValueError:
+            problems.append("unparseable address")
             continue
-        match = _IPV4.search(line.split(":", 1)[1])
-        if not match:
-            if re.search(r"[0-9a-f]{1,4}:[0-9a-f:]+", line.split(":", 1)[1].strip(), re.I) and "ipv6" in lowered                     and not line.split(":", 1)[1].strip().lower().startswith(("::1", "fe80")):
-                problems.append("non-loopback ipv6 address")
-            continue
-        first, second = int(match.group(1)), int(match.group(2))
-        if first != 127 and not (first == 169 and second == 254):
-            problems.append("non-loopback ipv4 address")
-    if not route_text.strip() and not ipconfig_text.strip():
-        problems.append("network state output was empty")
+        if not (ip.is_loopback or ip.is_link_local):
+            problems.append("non-loopback ipv6 address" if ip.version == 6 else "non-loopback ipv4 address")
+    if routes:
+        problems.append("default route present")
     return sorted(set(problems))
 
 
@@ -105,8 +122,16 @@ def process_job(job_dir: str, executor, *, sandbox_root: str, tokens: dict[str, 
             if in_bundle is None:
                 raise jobcore.SpecError("input bundle too large")
         before = snapshot() if snapshot else {}
-        result, out_bundle = jobcore.run_job(spec, in_bundle, sandbox_root, executor, sep="\\", pathsep=";", tokens=tokens,
-                                             passthrough_env=passthrough, mirror=mirror)
+        prepared = False
+        try:
+            if hasattr(executor, "prepare"):
+                executor.prepare()  # e.g. create the per-job unprivileged user; a failure here refuses the job
+                prepared = True
+            result, out_bundle = jobcore.run_job(spec, in_bundle, sandbox_root, executor, sep="\\", pathsep=";", tokens=tokens,
+                                                 passthrough_env=passthrough, mirror=mirror)
+        finally:
+            if prepared:
+                executor.finish()  # kills the user's processes, deletes its tasks and the account (adds to executor.dirty on failure)
         reasons = list(getattr(executor, "dirty", []))
         if hasattr(executor, "dirty"):
             executor.dirty.clear()
@@ -137,7 +162,7 @@ def pending_jobs(jobs_dir: str, done: set[str]) -> list[str]:
     for name in names:
         path = os.path.join(jobs_dir, name)
         if (name in done or not JOB_ID.match(name) or os.path.islink(path) or not os.path.isdir(path)
-                or not os.path.isfile(os.path.join(path, "spec.json")) or os.path.exists(os.path.join(path, "result.json"))):
+                or not os.path.isfile(os.path.join(path, "spec.json"))):  # a result file written by a job never hides a job
             continue
         found.append(path)
     return found

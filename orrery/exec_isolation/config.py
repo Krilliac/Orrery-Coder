@@ -43,7 +43,8 @@ TOOLCHAIN_EXES: dict[str, dict[str, str]] = {
 }
 _ALLOWED_TOOLCHAIN_KEYS = {"host_path", "exes", "env", "tfm", "version"}
 _ALLOWED_WSB_KEYS = {"memory_mb", "boot_timeout_s", "lock_timeout_s", "max_batch_jobs", "exchange_root", "toolchains",
-                     "cli_config_mode", "job_memory_mb", "max_processes", "trusted_input_batching", "cli_networking_value"}
+                     "cli_config_mode", "job_memory_mb", "max_processes", "trusted_input_batching", "cli_networking_value", "cli_disable_value",
+                     "cli_element_values", "job_user", "min_free_mb"}
 _ALLOWED_WSL_KEYS = {"distro", "max_batch_jobs", "wsl_exe", "rlimits", "runner_sha256", "lock_timeout_s"}
 
 
@@ -77,6 +78,10 @@ class WsbConfig:
     # tamper with later jobs (see README "Threat model"), so model- or policy-produced code must never run batched.
     trusted_input_batching: bool = False
     cli_networking_value: str = "Disabled"  # wsb CLI spelling; the .wsb XML schema spells it "Disable"
+    cli_disable_value: str = "Disabled"  # spelling of every other "off" element under the CLI driver (VGpu, clipboard, ...)
+    cli_element_values: dict = field(default_factory=dict)  # per-element override of the two settings above
+    job_user: bool = True  # every job runs as a fresh unprivileged local user; False only for debugging, never for models
+    min_free_mb: int = 2048  # the exchange volume must have this much free space before every job
     exchange_root: Path = field(default_factory=lambda: Path(tempfile.gettempdir()))
     cli_config_mode: str = "xml"
     job_memory_mb: int = 2048
@@ -138,6 +143,15 @@ def check_exe_override(value: str, name: str) -> str:
     return value
 
 
+XML_OFF_ELEMENTS = ("VGpu", "Networking", "AudioInput", "VideoInput", "PrinterRedirection", "ClipboardRedirection")
+
+
+def _element_values(value) -> dict:
+    if not isinstance(value, dict) or set(value) - set(XML_OFF_ELEMENTS) or not all(v in ("Disabled", "Disable") for v in value.values()):
+        raise ExecutionRefused("exec isolation config: cli_element_values must map known .wsb elements to 'Disabled' or 'Disable'")
+    return dict(value)
+
+
 def _str_map(value, name: str) -> dict[str, str]:
     if not isinstance(value, dict) or not all(type(k) is str and type(v) is str for k, v in value.items()):
         raise ExecutionRefused(f"exec isolation config: {name} must map strings to strings")
@@ -187,6 +201,10 @@ def parse_config(data: object, source: Path | None = None) -> ExecConfig:
         max_batch_jobs=_int(raw_wsb.get("max_batch_jobs", 25), "max_batch_jobs", 1, 100000),
         trusted_input_batching=_bool(raw_wsb.get("trusted_input_batching", False), "trusted_input_batching"),
         cli_networking_value=_networking(raw_wsb.get("cli_networking_value", "Disabled")),
+        cli_disable_value=_networking(raw_wsb.get("cli_disable_value", "Disabled")),
+        cli_element_values=_element_values(raw_wsb.get("cli_element_values", {})),
+        job_user=_bool(raw_wsb.get("job_user", True), "job_user"),
+        min_free_mb=_int(raw_wsb.get("min_free_mb", 2048), "min_free_mb", 0, 10_000_000),
         exchange_root=Path(exchange_root) if exchange_root.strip() else Path(tempfile.gettempdir()),
         cli_config_mode=mode,
         job_memory_mb=_int(raw_wsb.get("job_memory_mb", 2048), "job_memory_mb", 128, 65536),
@@ -237,7 +255,8 @@ def template_dict() -> dict:
                    "toolchain's guest root, e.g. RUSTUP_HOME or LIB/INCLUDE for MSVC.",
                    "The file is machine specific and must not be committed."],
         "windows_sandbox": {"memory_mb": 4096, "boot_timeout_s": 180, "lock_timeout_s": 600, "max_batch_jobs": 25,
-                            "trusted_input_batching": False, "cli_networking_value": "Disabled", "exchange_root": "", "cli_config_mode": "xml",
+                            "trusted_input_batching": False, "cli_networking_value": "Disabled", "cli_disable_value": "Disabled",
+                            "cli_element_values": {}, "job_user": True, "min_free_mb": 2048, "exchange_root": "", "cli_config_mode": "xml",
                             "job_memory_mb": 2048, "max_processes": 256, "toolchains": tools},
         "wsl": {"distro": "orrery-exec", "max_batch_jobs": 50, "wsl_exe": "wsl.exe", "runner_sha256": "", "rlimits": {}},
     }

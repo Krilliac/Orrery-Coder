@@ -15,7 +15,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from orrery.exec_isolation import config, mapping, wire, wsb, wsl  # noqa: E402
+from orrery.exec_isolation import config, langspec, mapping, wire, wsb, wsl  # noqa: E402
 from orrery.exec_isolation.guest import bundle, exchange, linux_runner, seccomp  # noqa: E402
 from orrery.execution_guard import ExecutionRefused  # noqa: E402
 from orrery.tests.exec_isolation_fakes import (VM_ID, FakeVmDriver, FakeWslTransport, ScriptedExecutor,  # noqa: E402
@@ -38,6 +38,11 @@ def make_session(tmp_path):
     yield factory
     for session in sessions:
         session.close()
+
+
+def is_untrusted(outcomes) -> bool:
+    compile_outcome, run_outcome = outcomes
+    return compile_outcome is not None and compile_outcome.launch_error == "untrusted_result" and run_outcome is None
 
 
 def run_py(session, **kw):
@@ -63,8 +68,7 @@ def test_early_self_written_result_is_ignored_until_the_runner_authenticates(mak
 
 def test_result_with_a_wrong_mac_is_refused_and_the_vm_replaced(make_session):
     session, driver = make_session(tamper=lambda host, clone: (clone / "result.mac").write_bytes(b"\0" * 32), sign=False)
-    with pytest.raises(wire.UntrustedData, match="not authenticated"):
-        run_py(session)
+    assert is_untrusted(run_py(session, timeout=0.2, compile_timeout=0.2))
     session.ensure_ready()
     assert len(driver.configs) == 2
 
@@ -80,8 +84,7 @@ def test_a_result_authenticated_for_another_job_is_refused(make_session):
             (clone / "result.mac").write_bytes(captured[0][1])
     session, driver = make_session(cfg_overrides={"trusted_input_batching": True}, tamper=tamper, sign=False)
     run_py(session)
-    with pytest.raises(wire.UntrustedData, match="not authenticated"):
-        run_py(session)
+    assert is_untrusted(run_py(session, timeout=0.2, compile_timeout=0.2))
     session.ensure_ready()
     assert len(driver.configs) == 2  # the poisoned batch is thrown away
 
@@ -228,7 +231,7 @@ def test_the_legacy_driver_uses_logon_command_and_the_wsb_networking_spelling(ma
 
 def test_legacy_stop_is_confirmed_by_the_host_process_table_not_the_launcher():
     state = {"names": {"windowssandboxclient.exe", "explorer.exe"}}
-    driver = wsb.LegacyDriver("WindowsSandbox.exe", process_lister=lambda: state["names"])
+    driver = wsb.LegacyDriver("WindowsSandbox.exe", process_lister=lambda: state["names"], grace_s=0, hcs_lister=lambda: None)
     assert driver.list_running() == ["windowssandboxclient.exe"]  # the launcher is long gone, the VM is not
     state["names"] = {"explorer.exe"}
     assert driver.list_running() == []
@@ -238,7 +241,7 @@ def test_legacy_stop_is_confirmed_by_the_host_process_table_not_the_launcher():
 
 def test_legacy_stuck_vm_keeps_the_lock(tmp_path):
     names = {"windowssandboxserver.exe"}
-    driver = wsb.LegacyDriver("WindowsSandbox.exe", process_lister=lambda: names)
+    driver = wsb.LegacyDriver("WindowsSandbox.exe", process_lister=lambda: names, grace_s=0, hcs_lister=lambda: None)
     driver.start = lambda xml, f, t: "legacy-client"  # type: ignore[method-assign]
     session = wsb.WsbSession(wsb_config(tmp_path), driver, poll_s=0.001)
     session._handle = "legacy-client"
@@ -249,21 +252,6 @@ def test_legacy_stuck_vm_keeps_the_lock(tmp_path):
     with pytest.raises(ExecutionRefused, match="could not be confirmed stopped"):
         session._start()
     session._closed = True
-
-
-NO_NET_ROUTE = "IPv4 Route Table\n===\nActive Routes:\nNetwork Destination Netmask Gateway Interface Metric\n127.0.0.0 255.0.0.0 On-link 127.0.0.1 331\n"
-NO_NET_IPCONFIG = "Windows IP Configuration\n\nEthernet adapter Ethernet:\n   Autoconfiguration IPv4 Address. . : 169.254.7.7\n   Physical Address. . . : 00-15-5D-00-00-01\n"
-
-
-@pytest.mark.parametrize("route,ipconfig,expected", [
-    (NO_NET_ROUTE, NO_NET_IPCONFIG, []),
-    (NO_NET_ROUTE + "0.0.0.0 0.0.0.0 192.168.1.1 192.168.1.50 25\n", NO_NET_IPCONFIG, ["default route present"]),
-    (NO_NET_ROUTE, NO_NET_IPCONFIG + "   IPv4 Address. . . . : 192.168.1.50\n", ["non-loopback ipv4 address"]),
-    (None, NO_NET_IPCONFIG, ["network state could not be read"]),
-    (NO_NET_ROUTE, None, ["network state could not be read"]),
-])
-def test_network_off_parser(route, ipconfig, expected):
-    assert exchange.network_problems(route, ipconfig) == expected
 
 
 def test_a_wrong_networking_spelling_fails_closed_through_the_runtime_check(make_session):
@@ -382,6 +370,41 @@ def test_seccomp_denies_nested_user_namespaces(arch):
     assert _call(prog, arch, 0) == seccomp.RET_ALLOW  # some unrelated syscall
 
 
+REQUIRED_DENIED = {"io_uring_setup", "io_uring_enter", "io_uring_register", "setns", "bpf", "perf_event_open", "userfaultfd",
+                   "keyctl", "add_key", "request_key", "kexec_load", "kexec_file_load", "init_module", "finit_module",
+                   "delete_module", "open_by_handle_at", "name_to_handle_at", "mount", "umount2", "pivot_root", "fsopen",
+                   "fsmount", "move_mount", "open_tree", "fsconfig", "fspick", "ptrace", "process_vm_readv",
+                   "process_vm_writev", "mount_setattr", "quotactl", "swapon", "swapoff", "reboot", "acct", "lookup_dcookie", "clone3"}
+
+
+@pytest.mark.parametrize("arch", ARCHS)
+def test_seccomp_denies_every_listed_syscall_with_the_right_errno(arch):
+    prog = seccomp.build_filter(arch)
+    table = seccomp.denied_actions(arch)
+    expected = REQUIRED_DENIED | ({"iopl", "ioperm"} if arch == "x86_64" else set())
+    assert set(table) == expected  # iopl/ioperm exist on x86_64 only
+    for name, (nr, errno) in table.items():
+        assert seccomp.evaluate(prog, arch, nr, (0, 0, 0)) == 0x00050000 | errno, name
+        assert errno == (seccomp.ENOSYS if name.startswith("io_uring") or name == "clone3" else seccomp.EPERM), name
+    assert len({nr for nr, _ in table.values()}) == len(table)  # no two names share a number
+    assert seccomp.evaluate(prog, arch, 1000, ()) == seccomp.RET_ALLOW  # unlisted syscalls stay allowed
+
+
+@pytest.mark.parametrize("arch", ARCHS)
+def test_socketpair_only_allows_unix_inet_domains(arch):
+    prog = seccomp.build_filter(arch)
+    nr = seccomp.ARCHES[arch]["socketpair"]
+    assert seccomp.evaluate(prog, arch, nr, (40, 1, 0)) == 0x00050000 | seccomp.EAFNOSUPPORT
+    assert seccomp.evaluate(prog, arch, nr, (seccomp.AF_UNIX, 1, 0)) == seccomp.RET_ALLOW
+
+
+def test_the_known_x86_64_numbers_are_the_documented_ones():
+    table = seccomp.denied_actions("x86_64")
+    assert table["io_uring_setup"][0] == 425 and table["io_uring_enter"][0] == 426 and table["io_uring_register"][0] == 427
+    assert table["setns"][0] == 308 and table["ptrace"][0] == 101 and table["mount"][0] == 165 and table["bpf"][0] == 321
+    assert seccomp.denied_actions("aarch64")["io_uring_setup"][0] == 425 and seccomp.denied_actions("aarch64")["mount"][0] == 40
+
+
 def test_seccomp_kills_foreign_abis():
     prog = seccomp.build_filter("x86_64")
     import struct
@@ -419,7 +442,7 @@ def test_the_filter_is_delivered_through_a_pipe_fd():
 
 def test_selfcheck_probes_the_hardening_and_the_host_knows_every_check():
     source = (ROOT / "orrery" / "exec_isolation" / "guest" / "linux_runner.py").read_text(encoding="utf-8")
-    for name in ("bwrap_hardening_flags", "seccomp_blocks_vsock", "no_nested_userns"):
+    for name in ("bwrap_hardening_flags", "seccomp_blocks_vsock", "no_nested_userns", "io_uring_denied", "io_uring_sysctl"):
         assert name in source and name in wsl.EXPECTED_CHECKS
 
 
@@ -436,11 +459,11 @@ def test_a_bwrap_without_the_hardening_flags_refuses_the_batch(tmp_path, monkeyp
 
 # ====================================================================================================== S5 / S6 / bootstrap
 def test_the_loader_runs_the_hosts_own_sources_from_stdin(tmp_path):
-    done = subprocess.run([sys.executable, "-B", "-c", linux_runner.BOOTSTRAP, "--capabilities"], input=wsl.runner_blob(),
+    done = subprocess.run([sys.executable, "-I", "-B", "-c", linux_runner.BOOTSTRAP, "--capabilities"], input=wsl.runner_blob(),
                           capture_output=True, timeout=60, cwd=str(tmp_path))
     assert done.returncode == 0, done.stderr
     assert wsl._last_json_line(done.stdout) == {"languages": {}, "shells": {}} or "languages" in wsl._last_json_line(done.stdout)
-    truncated = subprocess.run([sys.executable, "-B", "-c", linux_runner.BOOTSTRAP, "--capabilities"],
+    truncated = subprocess.run([sys.executable, "-I", "-B", "-c", linux_runner.BOOTSTRAP, "--capabilities"],
                                input=wsl.runner_blob()[:50], capture_output=True, timeout=60, cwd=str(tmp_path))
     assert truncated.returncode == 97
 
@@ -554,3 +577,406 @@ def test_backend_sources_compile_without_warnings():
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             compile(path.read_bytes(), str(path), "exec")
+
+
+def test_the_wsl_bootstrap_runs_python_isolated(tmp_path):
+    transport = FakeWslTransport(tmp_path)
+    session = wsl.WslSession(wsl_config(), transport)
+    assert session._argv("--run")[:4] == [wsl.PYTHON, "-I", "-B", "-c"]
+
+
+# ====================================================================================================== round 3: B-2
+def test_a_forged_mac_before_the_real_one_loses_to_the_runners_result(make_session):
+    def early(host: Path):
+        (host / "result.json").write_bytes(b'{"forged": 1}')
+        (host / "result.mac").write_bytes(b"\0" * 32)
+    session, _ = make_session(early=early)
+    compile_outcome, run_outcome = run_py(session)
+    assert compile_outcome is None and run_outcome.returncode == 0 and run_outcome.stdout.startswith(b"ORRERY_COMPLETE_")
+
+
+def test_a_forged_only_result_fails_that_sample_and_the_run_continues(make_session):
+    session, driver = make_session(tamper=lambda host, clone: (clone / "result.mac").write_bytes(b"\1" * 32), sign=False)
+    assert is_untrusted(run_py(session, timeout=0.2, compile_timeout=0.2))  # failed, flagged, nothing raised, never a pass
+    driver.tamper = None
+    driver.guest_options["sign"] = True
+    compile_outcome, run_outcome = run_py(session)  # the next sample runs on a fresh VM
+    assert run_outcome is not None and run_outcome.returncode == 0
+
+
+def test_an_unexpected_file_fails_that_sample_and_the_run_continues(make_session):
+    session, driver = make_session(tamper=lambda host, clone: (host / "payload.exe").write_bytes(b"MZ"))
+    assert is_untrusted(run_py(session, timeout=0.2, compile_timeout=0.2))
+    driver.tamper = None
+    _, run_outcome = run_py(session)
+    assert run_outcome.returncode == 0
+
+
+def test_an_untrusted_sample_is_never_a_pass_through_the_eval_layer(make_session, tmp_path, monkeypatch):
+    sys.path.insert(0, str(ROOT / "orrery-zero" / "eval" / "multilang"))
+    import executors as ex
+    monkeypatch.setenv("ORRERY_EXEC_ISOLATION", "windows-sandbox")
+    session, _ = make_session(tamper=lambda host, clone: (clone / "result.mac").write_bytes(b"\2" * 32), sign=False)
+    wsb.set_session(session)
+    try:
+        result = ex.run_program("py", "x = 1\n", timeout=1.0, compile_timeout=1.0)
+    finally:
+        wsb.set_session(None)
+    assert result.passed is False and result.status != ex.STATUS_PASS  # no exception: the eval would continue
+
+
+def test_keyboard_interrupt_does_not_start_a_background_restart(make_session):
+    session, driver = make_session()
+    run_py(session)
+    session.ensure_ready()
+    boots = len(driver.configs)
+    session._schedule_restart = lambda: pytest.fail("restart thread started on KeyboardInterrupt")
+    with pytest.raises(KeyboardInterrupt):
+        session.execute(lambda job: langspec.win_multilang(session.cfg, multilang_request("py"), job),
+                        lambda plan: (_ for _ in ()).throw(KeyboardInterrupt()))
+    assert len(driver.configs) == boots and session._needs_restart is True
+
+
+# ====================================================================================================== round 3: S-a per-job user
+from orrery.exec_isolation.guest import winuser  # noqa: E402
+
+
+class FakeUserApi:
+    def __init__(self, fail_on=None, tasks_before=("\\Microsoft\\Windows\\Defrag",), tasks_after=("\\Microsoft\\Windows\\Defrag", "\\evil")):
+        self.calls, self.fail_on = [], fail_on
+        self._tasks = [set(tasks_before), set(tasks_after)]
+        self.users = {}
+
+    def _do(self, name, *args):
+        self.calls.append((name, *args))
+        if self.fail_on == name:
+            raise winuser.JobUserError(name + " failed")
+
+    def task_names(self):
+        self._do("task_names")
+        return set(self._tasks[0] if sum(1 for c in self.calls if c[0] == "task_names") == 1 else self._tasks[1])
+
+    def create_user(self, name, password):
+        self._do("create_user", name, password)
+        self.users[name] = password
+
+    def delete_user(self, name):
+        self._do("delete_user", name)
+        self.users.pop(name, None)
+
+    def add_to_users_group(self, name):
+        self._do("add_to_users_group", name)
+
+    def sid_of(self, name):
+        self._do("sid_of", name)
+        return "S-1-5-21-1-2-3-1001"
+
+    def logon(self, name, password):
+        self._do("logon", name)
+        return 4242
+
+    def close_token(self, token):
+        self._do("close_token", token)
+
+    def grant(self, path, sid):
+        self._do("grant", path, sid)
+
+    def deny(self, path, sid):
+        self._do("deny", path, sid)
+
+    def revoke(self, path, sid):
+        self._do("revoke", path, sid)
+
+    def kill_user_processes(self, name):
+        self._do("kill_user_processes", name)
+
+    def delete_task(self, task):
+        self._do("delete_task", task)
+
+    def delete_profile(self, sid):
+        self._do("delete_profile", sid)
+
+
+def manager(api):
+    return winuser.JobUserManager(api, work_paths=["WORK"], protected_paths=["EXCHANGE", "RUNNER"])
+
+
+def test_job_user_is_standard_random_confined_and_gets_a_token_only_after_the_acls():
+    api = FakeUserApi()
+    user = manager(api).create()
+    names = [c[0] for c in api.calls]
+    assert names.index("create_user") < names.index("add_to_users_group") < names.index("sid_of") < names.index("deny") \
+        < names.index("grant") < names.index("logon")
+    assert ("deny", "EXCHANGE", user.sid) in api.calls and ("deny", "RUNNER", user.sid) in api.calls
+    assert ("grant", "WORK", user.sid) in api.calls and ("grant", "EXCHANGE", user.sid) not in api.calls
+    assert user.token == 4242 and not any("admin" in str(c).lower() for c in api.calls)  # the Users group only
+    other = manager(FakeUserApi()).create()
+    assert other.name != user.name and other.password != user.password
+    p = user.password
+    assert len(p) >= 24 and any(c.isupper() for c in p) and any(c.islower() for c in p) and any(c.isdigit() for c in p) \
+        and any(not c.isalnum() for c in p) and len(user.name) <= 20
+
+
+@pytest.mark.parametrize("step", ["create_user", "add_to_users_group", "sid_of", "deny", "grant", "logon"])
+def test_a_failed_step_removes_the_half_built_user_and_refuses_the_job(step):
+    api = FakeUserApi(fail_on=step)
+    with pytest.raises(winuser.JobUserError):
+        manager(api).create()
+    if step != "create_user":
+        assert any(c[0] == "delete_user" for c in api.calls) and not api.users  # no half-built account is left
+
+
+def test_destroy_kills_removes_tasks_acls_account_and_reports_leftovers():
+    api = FakeUserApi()
+    mgr = manager(api)
+    user = mgr.create()
+    assert mgr.destroy(user) == []
+    names = [c[0] for c in api.calls]
+    assert ("kill_user_processes", user.name) in api.calls and ("delete_task", "\\evil") in api.calls
+    assert ("delete_task", "\\Microsoft\\Windows\\Defrag") not in api.calls  # only tasks created during the job
+    assert names.index("kill_user_processes") < names.index("delete_task") < names.index("delete_user")
+    assert not api.users and ("revoke", "EXCHANGE", user.sid) in api.calls and ("delete_profile", user.sid) in api.calls
+    api2 = FakeUserApi()
+    mgr2 = manager(api2)
+    user2 = mgr2.create()
+    api2.fail_on = "delete_user"
+    assert "delete-user" in mgr2.destroy(user2)  # the VM is then dirty and gets replaced
+
+
+class UserExecutor:
+    def __init__(self, fail_prepare=False):
+        self.events, self.fail_prepare, self.dirty = [], fail_prepare, []
+
+    def prepare(self):
+        self.events.append("prepare")
+        if self.fail_prepare:
+            raise winuser.JobUserError("no user")
+
+    def finish(self):
+        self.events.append("finish")
+
+    def run(self, argv, cwd, env, timeout, max_out, max_err, tail):
+        self.events.append("run")
+        return jobcore.StepOutcome(0, stdout=b"ok")
+
+
+def _run_exchange_job(tmp_path, executor):
+    job = "a" * 32
+    job_dir = tmp_path / "jobs" / job
+    job_dir.mkdir(parents=True)
+    from orrery.exec_isolation import langspec
+    plan = langspec.win_multilang(wsb_config(tmp_path), multilang_request("py"), job)
+    (job_dir / "spec.json").write_bytes(__import__("json").dumps(plan.spec).encode())
+    exchange.process_job(str(job_dir), executor, sandbox_root=str(tmp_path / "sb"), tokens={"SystemRoot": "C:"}, passthrough={},
+                         settle_s=0, key=b"k" * 32)
+    return job_dir
+
+
+from orrery.exec_isolation.guest import jobcore  # noqa: E402
+
+
+def test_the_exchange_loop_creates_and_always_removes_the_job_user(tmp_path):
+    executor = UserExecutor()
+    _run_exchange_job(tmp_path, executor)
+    assert executor.events[0] == "prepare" and executor.events[-1] == "finish" and "run" in executor.events
+
+
+def test_a_job_whose_user_cannot_be_created_never_runs(tmp_path):
+    executor = UserExecutor(fail_prepare=True)
+    job_dir = _run_exchange_job(tmp_path, executor)
+    assert executor.events == ["prepare"]  # no run, no fallback to the runner's own identity
+    import json
+    assert json.loads((job_dir / "result.json").read_bytes())["status"] != "ok"
+
+
+def test_the_host_requires_the_runner_to_report_a_job_user(make_session):
+    session, _ = make_session(job_user=False)
+    with pytest.raises(ExecutionRefused, match="per-job user"):
+        run_py(session)
+    session2, _ = make_session(cfg_overrides={"job_user": False}, job_user=False)
+    assert run_py(session2)[1].returncode == 0  # explicit opt-out for debugging only
+
+
+def test_runner_command_carries_the_opt_out_only_when_configured(tmp_path):
+    assert "--no-job-user" not in wsb.runner_command(wsb_config(tmp_path))
+    assert wsb.runner_command(wsb_config(tmp_path, job_user=False)).endswith("--no-job-user")
+    assert config.parse_config({"version": 1}).wsb.job_user is True
+
+
+def test_win_runner_never_falls_back_when_the_manager_cannot_be_built():
+    source = (ROOT / "orrery" / "exec_isolation" / "guest" / "win_runner.py").read_text(encoding="utf-8")
+    assert "build_manager" in source and "return refuse(exchange_dir" in source and '"--no-job-user" not in argv' in source
+
+
+# ====================================================================================================== round 3: S-b / S-c / S-e / S-f / S-g / NITs
+def test_the_exchange_volume_needs_free_space_before_each_job(make_session, monkeypatch):
+    session, _ = make_session()
+    run_py(session)
+    session.ensure_ready()
+    monkeypatch.setattr(wsb.shutil, "disk_usage", lambda p: type("U", (), {"free": 1 << 20})())
+    with pytest.raises(ExecutionRefused, match="free disk space"):
+        run_py(session)
+
+
+GERMAN_IPV6_ONLY = '[{"IPAddress":"2001:db8::5"},{"IPAddress":"::1"},{"IPAddress":"fe80::1%12"}]'
+
+
+@pytest.mark.parametrize("addresses,routes,expected", [
+    ('[{"IPAddress":"127.0.0.1"},{"IPAddress":"::1"},{"IPAddress":"169.254.7.7"},{"IPAddress":"fe80::1%5"}]', "", []),
+    ('{"IPAddress":"127.0.0.1"}', "", []),
+    (GERMAN_IPV6_ONLY, "", ["non-loopback ipv6 address"]),
+    ('[{"IPAddress":"192.168.1.5"},{"IPAddress":"127.0.0.1"}]', "", ["non-loopback ipv4 address"]),
+    ('[{"IPAddress":"127.0.0.1"}]', '{"DestinationPrefix":"::/0","NextHop":"fe80::1"}', ["default route present"]),
+    ('[{"IPAddress":"127.0.0.1"}]', '[{"DestinationPrefix":"0.0.0.0/0","NextHop":"0.0.0.0"}]', ["default route present"]),
+    ("", "", ["no addresses reported (not even loopback)"]),
+    ("not json", "", ["network state could not be parsed"]),
+    ("[1,2]", "", ["network state could not be parsed"]),
+    (None, "", ["network state could not be read"]),
+    ('[{"IPAddress":"127.0.0.1"}]', None, ["network state could not be read"]),
+])
+def test_network_check_is_locale_independent_json(addresses, routes, expected):
+    assert exchange.network_problems(addresses, routes) == expected
+
+
+def test_the_network_probe_commands_ask_for_both_families_and_both_default_routes():
+    assert "IPv4,IPv6" in exchange.ADDRESS_COMMAND and "0.0.0.0/0" in exchange.ROUTE_COMMAND and "::/0" in exchange.ROUTE_COMMAND
+    source = (ROOT / "orrery" / "exec_isolation" / "guest" / "win_runner.py").read_text(encoding="utf-8")
+    assert "ipconfig" not in source and "route.exe" not in source  # no localized text is parsed any more
+
+
+def test_wsb_list_raw_filters_on_running_state():
+    raw = ('[{"Id":"11111111-2222-3333-4444-555555555555","State":"Running"},'
+           '{"Id":"aaaaaaaa-2222-3333-4444-555555555555","State":"Stopped"},'
+           '{"Id":"bbbbbbbb-2222-3333-4444-555555555555","State":"Starting"}]')
+    assert wsb.parse_raw_list(raw) == ["11111111-2222-3333-4444-555555555555", "bbbbbbbb-2222-3333-4444-555555555555"]
+    assert wsb.parse_raw_list('{"Sandboxes":[{"id":"11111111-2222-3333-4444-555555555555","status":"stopped"}]}') == []
+    assert wsb.parse_raw_list("[]") == []
+    assert wsb.parse_raw_list("not json") is None and wsb.parse_raw_list('[{"Id":"nope","State":"Running"}]') is None
+
+
+def test_cli_driver_uses_raw_list_and_falls_back_to_every_guid():
+    driver = wsb.WsbCliDriver("wsb.exe")
+    seen = []
+
+    def fake_run(args, timeout):
+        seen.append(args)
+        if args == ["list", "--raw"]:
+            return 0, '[{"Id":"11111111-2222-3333-4444-555555555555","State":"Stopped"}]'
+        return 0, "ids: 99999999-2222-3333-4444-555555555555"
+    driver._run = fake_run  # type: ignore[method-assign]
+    assert driver.list_running() == [] and seen == [["list", "--raw"]]
+    driver._run = lambda args, timeout: (1, "unknown option") if args == ["list", "--raw"] else (0, "99999999-2222-3333-4444-555555555555 stopped")
+    assert driver.list_running() == ["99999999-2222-3333-4444-555555555555"]  # fallback is conservative
+
+
+def test_legacy_stop_needs_a_quiet_grace_period_and_no_hcs_sandbox():
+    now = {"t": 100.0}
+    state = {"names": {"windowssandboxserver.exe"}, "hcs": "container id: abc\n"}
+    driver = wsb.LegacyDriver("x", process_lister=lambda: state["names"], grace_s=3.0, hcs_lister=lambda: state["hcs"], clock=lambda: now["t"])
+    assert driver.list_running() == ["windowssandboxserver.exe"]
+    state["names"] = {"explorer.exe"}
+    now["t"] += 1
+    assert driver.list_running() == ["recently-seen"]  # processes vanished but the grace period has not passed
+    now["t"] += 5
+    assert driver.list_running() == []
+    state["hcs"] = "Windows Sandbox compute system\n"
+    assert driver.list_running() == ["hcs-compute-system"]
+    state["hcs"] = "unreadable"
+    assert driver.list_running() == ["hcs-compute-system"]
+    assert "vmmemwindowssandbox" in wsb.SANDBOX_PROCESSES
+
+
+def test_cli_xml_spells_every_off_element_with_the_drivers_verified_spelling(tmp_path):
+    cfg = wsb_config(tmp_path)
+    driver = wsb.WsbCliDriver("wsb.exe", "xml", "Disabled", "Disabled", {"ClipboardRedirection": "Disable"})
+    xml = wsb.build_wsb_xml(cfg, tmp_path, {}, networking="Disabled", values=driver.xml_values())
+    for element in ("VGpu", "Networking", "AudioInput", "VideoInput", "PrinterRedirection"):
+        assert f"<{element}>Disabled</{element}>" in xml, element
+    assert "<ClipboardRedirection>Disable</ClipboardRedirection>" in xml  # per-element override
+    legacy = wsb.build_wsb_xml(cfg, tmp_path, {})
+    assert "Disabled" not in legacy and legacy.count(">Disable<") == 6
+    with pytest.raises(ExecutionRefused):
+        config.parse_config({"version": 1, "windows_sandbox": {"cli_element_values": {"Bogus": "Disable"}}})
+
+
+class _StartScript:
+    def __init__(self, listing):
+        self.listing, self.calls = listing, []
+
+    def __call__(self, args, timeout):
+        self.calls.append(args)
+        if args[0] == "start":
+            return 0, "started but no id printed"
+        if args[0] == "list":
+            if isinstance(self.listing, Exception):
+                raise self.listing
+            return 0, self.listing
+        return 0, ""
+
+
+def test_an_unclear_start_stops_what_it_can_and_marks_the_session_stuck_otherwise(tmp_path):
+    driver = wsb.WsbCliDriver("wsb.exe")
+    script = _StartScript("")
+    driver._run = script  # type: ignore[method-assign]
+    with pytest.raises(ExecutionRefused, match="exactly one"):
+        driver.start("<x/>", tmp_path / "x.wsb", 5)
+    assert driver.start_unconfirmed is False
+    driver2 = wsb.WsbCliDriver("wsb.exe")
+    driver2._run = _StartScript(ExecutionRefused("wsb list failed"))  # type: ignore[method-assign]
+    with pytest.raises(ExecutionRefused, match="stuck"):
+        driver2.start("<x/>", tmp_path / "x.wsb", 5)
+    assert driver2.start_unconfirmed is True
+
+
+def test_a_stuck_start_blocks_further_starts(make_session):
+    class Unclear(FakeVmDriver):
+        start_unconfirmed = True
+
+        def start(self, xml, wsb_file, timeout):
+            raise ExecutionRefused("wsb start failed or did not report exactly one sandbox id; a sandbox may still be running")
+    session, driver = make_session(driver_cls=Unclear)
+    with pytest.raises(ExecutionRefused, match="exactly one"):
+        run_py(session)
+    assert session._stuck is True
+    with pytest.raises(ExecutionRefused):
+        run_py(session)
+
+
+@pytest.mark.parametrize("rel", ["ssh_host_rsa_key", "ssh_host_ed25519_key", "server.pem", "cert.pfx", "x.p12", "vault.kdbx",
+                                 ".pypirc", ".env", ".env.local"])
+def test_more_secret_files_are_refused(tmp_path, rel):
+    tool = tmp_path / "tool"
+    tool.mkdir()
+    (tool / rel).write_bytes(b"secret")
+    with pytest.raises(ExecutionRefused):
+        mapping.check_mapping_path(tool, [], home=tmp_path / "elsewhere")
+
+
+def test_public_ca_bundles_are_not_secrets(tmp_path):
+    tool = tmp_path / "tool"
+    tool.mkdir()
+    (tool / "cacert.pem").write_bytes(b"public")
+    assert mapping.check_mapping_path(tool, [], home=tmp_path / "elsewhere") == tool.resolve()
+
+
+def test_hardlinked_files_are_refused(tmp_path):
+    tool = tmp_path / "tool"
+    tool.mkdir()
+    (tool / "a.txt").write_text("x")
+    try:
+        os.link(tool / "a.txt", tool / "b.txt")
+    except OSError:
+        pytest.skip("hard links unavailable")
+    with pytest.raises(ExecutionRefused, match="hard-linked"):
+        mapping.check_mapping_path(tool, [], home=tmp_path / "elsewhere")
+
+
+def test_other_users_profiles_are_never_mapped(tmp_path):
+    users = tmp_path / "Users"
+    mine, theirs = users / "me", users / "other"
+    for path in (mine / "AppData" / "Local" / "Programs" / "Py", theirs / "AppData" / "Local" / "Programs" / "Py", users / "Public"):
+        path.mkdir(parents=True)
+    assert mapping.check_mapping_path(mine / "AppData" / "Local" / "Programs" / "Py", [], home=mine, scan=False)
+    for bad in (theirs / "AppData" / "Local" / "Programs" / "Py", users / "Public"):
+        with pytest.raises(ExecutionRefused, match="profile"):
+            mapping.check_mapping_path(bad, [], home=mine, scan=False)

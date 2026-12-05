@@ -178,3 +178,30 @@ def test_memory_bomb_is_bounded_by_rlimits_and_the_distro_survives(backend):
     out = run_bash(adapter, "python3 -c 'x = bytearray(40 * 1024**3)' 2>&1; echo rc=$?", timeout_s=20)
     assert "rc=0" not in out["stdout"]
     assert "alive" in run_bash(adapter, "echo alive")["stdout"]
+
+
+def test_io_uring_cannot_be_used_and_io_uring_socket_vsock_fails_at_setup(backend):
+    """IORING_OP_SOCKET creates AF_VSOCK sockets in-kernel and bypasses socket(); io_uring_setup must fail before any SQE."""
+    program = ("import ctypes, sys\n"
+               "libc = ctypes.CDLL(None, use_errno=True)\n"
+               "params = ctypes.create_string_buffer(120)\n"
+               "r = libc.syscall(425, 8, params)  # io_uring_setup(entries, params)\n"
+               "if r >= 0:\n    sys.exit('io_uring_setup succeeded: AF_VSOCK via IORING_OP_SOCKET (domain 40) would be possible')\n"
+               "sys.exit(0 if ctypes.get_errno() in (38, 1) else 'unexpected errno %d' % ctypes.get_errno())\n")
+    assert run_lang("py", program).passed
+
+
+def test_kernel_io_uring_sysctl_is_disabled(backend):
+    adapter, caps, session = backend
+    out = run_bash(adapter, "cat /proc/sys/kernel/io_uring_disabled 2>&1")
+    assert out["stdout"].strip() == "2", out["stdout"]
+
+
+def test_other_dangerous_syscalls_are_denied_in_a_job(backend):
+    program = ("import ctypes, platform, sys\n"
+               "if platform.machine() != 'x86_64':\n    sys.exit(0)  # the numbers below are x86_64; the fake-layer tests cover aarch64\n"
+               "libc = ctypes.CDLL(None, use_errno=True)\n"
+               "for name, nr in (('setns', 308), ('bpf', 321), ('perf_event_open', 298), ('userfaultfd', 323), ('mount', 165), ('ptrace', 101)):\n"
+               "    r = libc.syscall(nr, 0, 0, 0, 0)\n"
+               "    if r != -1 or ctypes.get_errno() != 1:\n        sys.exit('%s not denied (r=%d errno=%d)' % (name, r, ctypes.get_errno()))\n")
+    assert run_lang("py", program).passed

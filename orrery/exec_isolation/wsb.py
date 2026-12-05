@@ -29,6 +29,7 @@ from orrery.execution_guard import ExecutionRefused
 from . import langspec, wire
 from .config import (GUEST_EXCHANGE, GUEST_RUNNER_DIR, GUEST_TOOLCHAINS, RUNNER_SOURCE_DIR, ExecConfig, WsbConfig,
                      load_config)
+from . import config
 from .guest import bundle
 from .mapping import check_mapping_path
 
@@ -36,7 +37,31 @@ _GUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}
 _BAD_XML_CHARS = re.compile(r"[\x00-\x1f<>\"|?*]")
 MAX_READY_BYTES = 4096
 SANDBOX_PROCESSES = frozenset({"windowssandbox.exe", "windowssandboxclient.exe", "windowssandboxserver.exe",
-                               "windowssandboxremotesession.exe", "windowssandboxcontainer.exe"})
+                               "windowssandboxremotesession.exe", "windowssandboxcontainer.exe", "vmmemwindowssandbox"})
+_STOPPED_STATES = frozenset({"stopped", "terminated", "exited", "closed", "shutdown", "off"})
+
+
+def parse_raw_list(text: str) -> list[str] | None:
+    """Running sandbox ids from ``wsb list --raw`` JSON; None when the output is not the expected shape (caller falls back)."""
+    try:
+        value = json.loads(text.strip().splitlines()[-1] if text.strip() and not text.strip().startswith(("[", "{")) else text)
+    except ValueError:
+        return None
+    if isinstance(value, dict):
+        value = next((value[k] for k in ("Sandboxes", "sandboxes", "Items", "items") if isinstance(value.get(k), list)), None)
+    if not isinstance(value, list):
+        return None
+    running = []
+    for item in value:
+        if not isinstance(item, dict):
+            return None
+        ident = next((str(item[k]) for k in ("Id", "id", "ID") if k in item), "")
+        state = next((str(item[k]) for k in ("State", "state", "Status", "status") if k in item), "")
+        if not _GUID.fullmatch(ident):
+            return None
+        if state.strip().lower() not in _STOPPED_STATES:
+            running.append(ident)
+    return sorted(set(running))
 
 
 class GuestUnresponsive(Exception):
@@ -124,9 +149,19 @@ class WsbCliDriver:
     name = "wsb-cli"
     runs_runner_itself = False  # the runner is started with ``wsb exec -r System`` (see start_runner), not a LogonCommand
 
-    def __init__(self, exe: str, config_mode: str = "xml", networking_value: str = "Disabled") -> None:
+    def __init__(self, exe: str, config_mode: str = "xml", networking_value: str = "Disabled", disable_value: str = "Disabled",
+                 element_values: dict | None = None) -> None:
         self.exe, self.config_mode, self.networking_value = exe, config_mode, networking_value
+        self.disable_value, self.element_values = disable_value, dict(element_values or {})
         self._runner: subprocess.Popen | None = None
+        self.start_unconfirmed = False
+
+    def xml_values(self) -> dict:
+        """The spelling of every "off" element for this driver (one verified spelling, overridable per element)."""
+        values = {element: self.disable_value for element in config.XML_OFF_ELEMENTS}
+        values["Networking"] = self.networking_value
+        values.update(self.element_values)
+        return values
 
     def start_runner(self, handle: str, command: str) -> None:
         """Start the in-VM runner as System (not the logon user). UNVERIFIED on this host: needs a running sandbox."""
@@ -145,11 +180,12 @@ class WsbCliDriver:
         return done.returncode, text
 
     @classmethod
-    def probe(cls, config_mode: str, networking_value: str = "Disabled") -> "WsbCliDriver | None":
+    def probe(cls, config_mode: str, networking_value: str = "Disabled", disable_value: str = "Disabled",
+              element_values: dict | None = None) -> "WsbCliDriver | None":
         exe = _find_exe("wsb.exe")
         if exe is None:
             return None
-        driver = cls(exe, config_mode, networking_value)
+        driver = cls(exe, config_mode, networking_value, disable_value, element_values)
         try:
             code, text = driver._run(["--help"], 20)
         except ExecutionRefused:
@@ -157,6 +193,13 @@ class WsbCliDriver:
         return driver if code == 0 and "start" in text.lower() and "stop" in text.lower() else None
 
     def list_running(self) -> list[str]:
+        """Ids of sandboxes that are not explicitly stopped. ``wsb list --raw`` gives JSON; if that is unavailable or does not
+        look as expected, every GUID in the plain ``list`` output counts as running (the safe direction)."""
+        code, text = self._run(["list", "--raw"], 30)
+        if code == 0:
+            parsed = parse_raw_list(text)
+            if parsed is not None:
+                return parsed
         code, text = self._run(["list"], 30)
         if code != 0:
             raise ExecutionRefused("wsb list failed; cannot confirm that no other sandbox is running")
@@ -167,8 +210,20 @@ class WsbCliDriver:
         code, text = self._run(["start", "--config", config], timeout)
         ids = _GUID.findall(text)
         if code != 0 or len(set(ids)) != 1:
-            raise ExecutionRefused("wsb start failed or did not report exactly one sandbox id")
+            self._stop_everything_after_unclear_start()
+            raise ExecutionRefused("wsb start failed or did not report exactly one sandbox id"
+                                   + ("; a sandbox may still be running (session marked stuck)" if self.start_unconfirmed else ""))
         return ids[0]
+
+    def _stop_everything_after_unclear_start(self) -> None:
+        """A sandbox may have been launched even though no single id came back: stop every sandbox that lists as running (the
+        host lock guarantees none of them is another Orrery process's). If that cannot be confirmed, the session is stuck."""
+        try:
+            for handle in self.list_running():
+                self.stop(handle)
+            self.start_unconfirmed = bool(self.list_running())
+        except ExecutionRefused:
+            self.start_unconfirmed = True
 
     def stop(self, handle: str, timeout: float = 60) -> None:
         try:
@@ -188,10 +243,26 @@ class LegacyDriver:
     runs_runner_itself = True  # LogonCommand in the .wsb starts the runner (as the sandbox's logon user, not System)
     networking_value = "Disable"
 
-    def __init__(self, exe: str, process_lister: Callable[[], "set[str] | None"] | None = None) -> None:
+    def __init__(self, exe: str, process_lister: Callable[[], "set[str] | None"] | None = None, *, grace_s: float = 3.0,
+                 hcs_lister: Callable[[], "str | None"] | None = None, clock: Callable[[], float] = time.monotonic) -> None:
         self.exe = exe
         self._proc: subprocess.Popen | None = None
         self._lister = process_lister or self._tasklist
+        self._hcs = hcs_lister or self._hcsdiag
+        self._grace, self._clock = grace_s, clock
+        self._last_seen: float | None = None
+
+    @staticmethod
+    def _hcsdiag() -> "str | None":
+        """Output of ``hcsdiag list`` (compute systems) when that tool exists, else None."""
+        exe = _find_exe("hcsdiag.exe")
+        if exe is None:
+            return None
+        try:
+            done = subprocess.run([exe, "list"], capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            return "unreadable"
+        return done.stdout.decode("utf-8", "replace") if done.returncode == 0 else "unreadable"
 
     @staticmethod
     def _tasklist() -> "set[str] | None":
@@ -222,7 +293,17 @@ class LegacyDriver:
         names = self._lister()
         if names is None:
             return ["unknown-process-state"]
-        return sorted(n for n in names if n in SANDBOX_PROCESSES)
+        found = sorted(n for n in names if n in SANDBOX_PROCESSES)
+        hcs = self._hcs()  # a compute system owned by the sandbox service also counts when the process names look clean
+        if hcs is not None and ("sandbox" in hcs.lower() or hcs == "unreadable"):
+            found.append("hcs-compute-system")
+        now = self._clock()
+        if found:
+            self._last_seen = now
+            return found
+        if self._last_seen is not None and now - self._last_seen < self._grace:
+            return ["recently-seen"]  # heuristic grace period: process tables lag the VM teardown
+        return []
 
     def start(self, xml: str, wsb_file: Path, timeout: float) -> str:
         try:
@@ -244,7 +325,8 @@ class LegacyDriver:
 
 
 def select_driver(cfg: WsbConfig) -> object:
-    driver = WsbCliDriver.probe(cfg.cli_config_mode, cfg.cli_networking_value) or LegacyDriver.probe()
+    driver = (WsbCliDriver.probe(cfg.cli_config_mode, cfg.cli_networking_value, cfg.cli_disable_value, cfg.cli_element_values)
+              or LegacyDriver.probe())
     if driver is None:
         raise ExecutionRefused("Windows Sandbox is not available (neither wsb.exe nor WindowsSandbox.exe was found); "
                                "enable the optional feature Containers-DisposableClientVM and reboot")
@@ -255,11 +337,16 @@ def select_driver(cfg: WsbConfig) -> object:
 def runner_command(cfg: WsbConfig) -> str:
     """Command line of the in-VM runner (LogonCommand for the legacy driver, ``wsb exec -r System`` for the CLI)."""
     python = cfg.toolchains["python"].guest_exe("python")
-    return f'"{python}" -B "{GUEST_RUNNER_DIR}\\win_runner.py" "{GUEST_EXCHANGE}"'
+    return f'"{python}" -B "{GUEST_RUNNER_DIR}\\win_runner.py" "{GUEST_EXCHANGE}"' + ("" if cfg.job_user else " --no-job-user")
 
 
 def build_wsb_xml(cfg: WsbConfig, exchange_host: Path, tool_paths: dict[str, Path], *, networking: str = "Disable",
-                  logon_command: bool = True) -> str:
+                  logon_command: bool = True, values: dict | None = None) -> str:
+    """``values`` maps each "off" element (VGpu, Networking, AudioInput, ...) to the spelling the driver verified; elements not
+    given use ``Disable`` (the .wsb schema), Networking uses ``networking``."""
+    off = {element: "Disable" for element in config.XML_OFF_ELEMENTS}
+    off["Networking"] = networking
+    off.update(values or {})
     folders = [(RUNNER_SOURCE_DIR, GUEST_RUNNER_DIR, True)]
     folders += [(path, f"{GUEST_TOOLCHAINS}\\{name}", True) for name, path in sorted(tool_paths.items())]
     folders.append((exchange_host, GUEST_EXCHANGE, False))
@@ -267,9 +354,10 @@ def build_wsb_xml(cfg: WsbConfig, exchange_host: Path, tool_paths: dict[str, Pat
         f"<MappedFolder><HostFolder>{escape(str(host))}</HostFolder><SandboxFolder>{escape(guest)}</SandboxFolder>"
         f"<ReadOnly>{'true' if readonly else 'false'}</ReadOnly></MappedFolder>" for host, guest, readonly in folders)
     command = runner_command(cfg)
-    return (f"<Configuration><VGpu>Disable</VGpu><Networking>{networking}</Networking><AudioInput>Disable</AudioInput>"
-            "<VideoInput>Disable</VideoInput><PrinterRedirection>Disable</PrinterRedirection>"
-            "<ClipboardRedirection>Disable</ClipboardRedirection><ProtectedClient>Enable</ProtectedClient>"
+    return (f"<Configuration><VGpu>{off['VGpu']}</VGpu><Networking>{off['Networking']}</Networking>"
+            f"<AudioInput>{off['AudioInput']}</AudioInput><VideoInput>{off['VideoInput']}</VideoInput>"
+            f"<PrinterRedirection>{off['PrinterRedirection']}</PrinterRedirection>"
+            f"<ClipboardRedirection>{off['ClipboardRedirection']}</ClipboardRedirection><ProtectedClient>Enable</ProtectedClient>"
             f"<MemoryInMB>{cfg.memory_mb}</MemoryInMB><MappedFolders>{mapped}</MappedFolders>"
             + (f"<LogonCommand><Command>{escape(command)}</Command></LogonCommand>" if logon_command else "")
             + "</Configuration>")
@@ -331,7 +419,7 @@ class WsbSession:
             self._write_new(exchange / "boot.nonce", self._nonce.encode("ascii"))
             runs_itself = getattr(self.driver, "runs_runner_itself", True)
             xml = build_wsb_xml(cfg, exchange.resolve(), tools, networking=getattr(self.driver, "networking_value", "Disable"),
-                                logon_command=runs_itself)
+                                logon_command=runs_itself, values=getattr(self.driver, "xml_values", lambda: None)())
             wsb_file = base / "vm.wsb"
             wsb_file.write_text(xml, encoding="utf-8")
             began = self._clock()
@@ -342,6 +430,8 @@ class WsbSession:
             self._wait_ready(began)
             self.boots.append(self._clock() - began)
         except BaseException:
+            if getattr(self.driver, "start_unconfirmed", False):
+                self._stuck = True  # a sandbox may be running that we hold no id for: never start another
             self._teardown()
             if not self._stuck and self._host_lock is not None:
                 self._host_lock.release()  # nothing is running: let another process have the one sandbox slot
@@ -361,8 +451,10 @@ class WsbSession:
             if os.path.lexists(ready):
                 data = wire.parse_json(wire.read_untrusted_file(str(ready), MAX_READY_BYTES))
                 if not isinstance(data, dict) or data.get("proto") != 1 or data.get("runner") != "windows" or type(data.get("pid")) is not int \
-                        or set(data) != {"proto", "runner", "pid", "net_problems", "key_proof"}:
+                        or set(data) != {"proto", "runner", "pid", "net_problems", "key_proof", "job_user"}:
                     raise ExecutionRefused("the in-VM runner announced itself incorrectly")
+                if self.cfg.job_user and data["job_user"] is not True:
+                    raise ExecutionRefused("the in-VM runner does not confine jobs to a per-job user; refusing")
                 if data["net_problems"] != []:
                     raise ExecutionRefused("the sandbox is not network-isolated; refusing to use it")
                 proof = data["key_proof"]
@@ -459,10 +551,12 @@ class WsbSession:
         self.ensure_ready()  # may wait for a background restart, so it must not run under the state lock
         with self._state:
             self._ready_locked()
-            job = secrets.token_hex(16)
-            plan = build(job)
             exchange = self._exchange
             assert exchange is not None
+            if shutil.disk_usage(exchange).free < self.cfg.min_free_mb << 20:  # the exchange is on the host's disk
+                raise ExecutionRefused("not enough free disk space on the exchange volume; free space or lower min_free_mb")
+            job = secrets.token_hex(16)
+            plan = build(job)
             jobs = exchange / "jobs"
             wire.check_real_dir(str(jobs))
             job_dir = jobs / job
@@ -482,9 +576,14 @@ class WsbSession:
                     self._needs_restart = True
                     self._schedule_restart()
                     return None, None, plan
-            except BaseException:
+                except wire.UntrustedData:  # hostile output of THIS job: it fails, the run goes on on a fresh VM
+                    self._needs_restart = True
+                    self._schedule_restart()
+                    return wire.UNTRUSTED, None, plan
+            except BaseException as exc:
                 self._needs_restart = True
-                self._schedule_restart()
+                if not isinstance(exc, KeyboardInterrupt):  # an interrupt must not start a VM behind the user's back
+                    self._schedule_restart()
                 raise
             self._jobs_run += 1
             if (result.dirty or result.status != "ok" or any(s.timed_out for s in result.steps)
@@ -505,27 +604,45 @@ class WsbSession:
             self._restart_thread.start()
 
     def _await(self, job: str, job_dir: Path, plan: langspec.Plan, budget: float) -> tuple[wire.JobResult, bytes | None]:
-        result_path = job_dir / "result.json"
-        mac_path = job_dir / "result.mac"  # the runner's completion marker; result.json alone is never trusted
+        """Wait for the runner's authenticated result. A missing, invalid or unexpected file or MAC is not an error by itself:
+        a hostile job can write those first, so keep polling until the runner's valid ``result.mac`` arrives or the deadline
+        passes. Raises GuestUnresponsive (nothing valid ever existed) or UntrustedData (something existed, nothing valid)."""
+        mac_path = job_dir / "result.mac"
         deadline = self._clock() + budget
         next_check = self._clock() + self._liveness
-        while not os.path.lexists(mac_path):
+        saw_invalid = False
+        while True:
+            if os.path.lexists(mac_path):
+                try:
+                    return self._accept(job, job_dir, plan)
+                except _NotYet:
+                    saw_invalid = True
             now = self._clock()
             if now >= deadline:
+                if saw_invalid:
+                    raise wire.UntrustedData("the guest never produced an authenticated result for this job")
                 raise GuestUnresponsive()
             if now >= next_check:
                 next_check = now + self._liveness
                 if self._handle is not None and self._handle not in self.driver.list_running():
                     raise GuestUnresponsive()
             self._sleep(self._poll)
-        wire.check_job_dir(str(job_dir))
-        limits = plan.spec["limits"]
-        raw = wire.read_untrusted_file(str(result_path), wire.MAX_RESULT_JSON)
-        mac = wire.read_untrusted_file(str(mac_path), 32)
+
+    def _accept(self, job: str, job_dir: Path, plan: langspec.Plan) -> tuple[wire.JobResult, bytes | None]:
+        try:
+            wire.check_job_dir(str(job_dir))
+            raw = wire.read_untrusted_file(str(job_dir / "result.json"), wire.MAX_RESULT_JSON)
+            mac = wire.read_untrusted_file(str(job_dir / "result.mac"), 32)
+        except wire.UntrustedData:
+            raise _NotYet() from None
+        except OSError:
+            raise _NotYet() from None
         if len(mac) != 32 or not hmac.compare_digest(mac, wire.result_mac(self._key, job, raw)):
-            raise wire.UntrustedData("the guest result is not authenticated for this job")
-        result = wire.validate_result(raw, job=job,
-                                      steps=plan.steps, max_stdout=limits["max_stdout_bytes"], max_stderr=limits["max_stderr_bytes"])
+            raise _NotYet()
+        # Authenticated by the runner: anything wrong from here on is final for this sample.
+        limits = plan.spec["limits"]
+        result = wire.validate_result(raw, job=job, steps=plan.steps, max_stdout=limits["max_stdout_bytes"],
+                                      max_stderr=limits["max_stderr_bytes"])
         out = None
         if result.bundle_present:
             if not plan.return_tree:
@@ -534,6 +651,10 @@ class WsbSession:
         elif os.path.lexists(job_dir / "out.bundle"):
             raise wire.UntrustedData("guest left an undeclared bundle")
         return result, out
+
+
+class _NotYet(Exception):
+    """The result files are not (yet) a valid, authenticated result."""
 
 
 # ------------------------------------------------------------------------------------------------ adapter
@@ -576,7 +697,14 @@ def run_tooluse(session: WsbSession, request: dict) -> dict:
                                          request["limits"].get("wall_time_s"))
     if result is None:
         return {"exit": -1, "stdout": b"", "stderr": b"", "truncated": False, "timed_out": True}
+    if result is wire.UNTRUSTED:
+        return untrusted_tooluse()
     return finish_tooluse(root, result, out, request["limits"]["max_stderr_bytes"])
+
+
+def untrusted_tooluse() -> dict:
+    return {"exit": -1, "stdout": b"", "stderr": b"[sandbox: " + wire.UNTRUSTED_FLAG.encode() + b"]", "truncated": False,
+            "timed_out": False}
 
 
 def finish_tooluse(root: Path, result: wire.JobResult, out: bytes | None, max_stderr: int) -> dict:
@@ -587,7 +715,10 @@ def finish_tooluse(root: Path, result: wire.JobResult, out: bytes | None, max_st
     stderr = step.stderr
     truncated = step.truncated
     if out is not None:
-        wire.apply_tree(root, wire.verify_bundle_bytes(out, result))
+        try:
+            wire.apply_tree(root, wire.verify_bundle_bytes(out, result))
+        except wire.UntrustedData:
+            return untrusted_tooluse()
     if result.bundle_overflow or result.bundle_dropped:
         note = (b"\n[sandbox: some files could not be returned and were dropped]" if result.bundle_dropped else
                 b"\n[sandbox: the work directory exceeded the transfer limit; its changes were discarded]")
@@ -600,6 +731,8 @@ def proc_outcomes(result: wire.JobResult | None, outcome_type) -> tuple:
     """Map a guest result to executors' ``(compile_outcome, run_outcome)`` pair."""
     if result is None:
         return None, outcome_type(None, b"", b"", True, 0.0, None, False)
+    if result is wire.UNTRUSTED:  # flagged, never a pass; the eval keeps going
+        return outcome_type(None, b"", b"", False, 0.0, wire.UNTRUSTED_FLAG, False), None
     if result.status != "ok":
         raise ExecutionRefused("the guest could not run the job")
 

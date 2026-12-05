@@ -397,10 +397,18 @@ def selfcheck() -> dict:
         checks["bwrap_works"] = False
     probes = {
         "seccomp_blocks_vsock": "import socket,sys\ntry:\n socket.socket(40,socket.SOCK_STREAM)\nexcept OSError:\n sys.exit(0)\nsys.exit(1)\n",
+        "io_uring_denied": ("import ctypes,sys\nlibc=ctypes.CDLL(None,use_errno=True)\n"
+                            "r=libc.syscall(425,1,ctypes.create_string_buffer(120))\n"
+                            "sys.exit(0 if r==-1 and ctypes.get_errno()==38 else 1)\n"),
         "no_nested_userns": "import ctypes,sys\nsys.exit(1 if ctypes.CDLL(None,use_errno=True).unshare(0x10000000)==0 else 0)\n",
     }
     for name, code in probes.items():
         checks[name] = _hardened_probe(code)
+    try:  # defence in depth outside the job filter: the kernel itself refuses io_uring (kernel.io_uring_disabled=2)
+        with open("/proc/sys/kernel/io_uring_disabled", encoding="ascii") as handle:
+            checks["io_uring_sysctl"] = handle.read().strip() == "2"
+    except OSError:
+        checks["io_uring_sysctl"] = False
     checks["bwrap_hardening_flags"] = _hardened_probe("pass\n")
     return {"checks": checks, "ok": all(checks.values())}
 

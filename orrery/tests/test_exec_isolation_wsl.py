@@ -218,8 +218,8 @@ def forged(mutator):
 ])
 def test_hostile_reply_frames_are_refused(make_session, name, mutator):
     session, transport = make_session(reply_mutator=forged(mutator))
-    with pytest.raises(wire.UntrustedData):
-        wsl.wsl_backend(**multilang_request("py"))
+    compile_outcome, run_outcome = wsl.wsl_backend(**multilang_request("py"))  # the sample fails; the run goes on
+    assert compile_outcome.launch_error == "untrusted_result" and run_outcome is None
     assert session._verified_jobs is None  # the distro is verified again before the next job
 
 
@@ -233,8 +233,8 @@ def test_a_reply_cannot_smuggle_files_outside_the_sandbox_tree(make_session, tmp
         return frame(spec, result, escape)
     make_session(reply_mutator=forged(mutate))
     root = make_sandbox_root(tmp_path, {"keep.txt": "k"})
-    with pytest.raises(wire.UntrustedData):
-        wsl.wsl_backend(**tooluse_request(root))
+    outcome = wsl.wsl_backend(**tooluse_request(root))
+    assert outcome["exit"] == -1 and b"untrusted_result" in outcome["stderr"]
     assert (root / "work" / "keep.txt").exists()
 
 

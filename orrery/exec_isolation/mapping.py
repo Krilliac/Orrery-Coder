@@ -7,6 +7,7 @@ locations listed in ``DENY_DIRS`` / ``DENY_FILES``.
 """
 from __future__ import annotations
 
+import fnmatch
 import os
 import re
 import stat
@@ -22,6 +23,8 @@ MAX_SCAN_DEPTH = 40
 DENY_DIRS = frozenset({".ssh", ".aws", ".azure", ".gnupg", ".kube", "user data", "profiles", ".docker"})
 DENY_FILES = frozenset({".git-credentials", ".netrc", "_netrc", "login data", "cookies", "id_rsa", "id_ed25519",
                         "credentials.json", "logins.json", "key4.db"})
+DENY_FILE_PATTERNS = ("ssh_host_*_key", "ssh_host_*_key.pub", "*.pem", "*.pfx", "*.p12", "*.kdbx", ".pypirc", ".env", ".env.*")
+ALLOWED_PUBLIC_FILES = frozenset({"cacert.pem", "ca-bundle.pem", "ca-certificates.pem", "cert.pem"})  # public CA bundles shipped by toolchains
 _NPM_TOKEN = re.compile(rb"(_authToken|_auth\b|_password)", re.I)
 _NETWORK_PREFIXES = ("\\\\", "//")
 
@@ -39,9 +42,10 @@ def _under(path: Path, root: Path) -> bool:
 
 
 def profile_allowed(resolved: Path, home: Path) -> bool:
-    """Inside the user profile only ``AppData/Local/Programs/<tool>`` and ``.rustup/toolchains/<tool>`` may be mapped."""
+    """Inside the user profile only ``AppData/Local/Programs/<tool>`` and ``.rustup/toolchains/<tool>`` may be mapped. Other
+    users' profiles (siblings of the profile under ``Users``) are never allowed."""
     if not _under(resolved, home):
-        return True
+        return not (home.parent.name.lower() == "users" and _under(resolved, home.parent))
     for prefix in (home / "AppData" / "Local" / "Programs", home / ".rustup" / "toolchains"):
         if _under(resolved, prefix) and resolved != prefix:
             return True
@@ -69,7 +73,7 @@ def _scan(root: Path) -> None:
             if count > MAX_SCAN_ENTRIES:
                 raise ExecutionRefused("a mapped toolchain tree is too large to scan; refusing")
             name = entry.name.lower()
-            info = entry.stat(follow_symlinks=False)
+            info = os.lstat(entry.path)  # DirEntry.stat omits st_nlink on Windows
             if bundle.is_link_like(info):
                 raise ExecutionRefused("a mapped toolchain tree contains a link or junction; refusing")
             if stat.S_ISDIR(info.st_mode):
@@ -79,6 +83,10 @@ def _scan(root: Path) -> None:
                 continue
             if name in DENY_FILES or (name.startswith("credentials") and parent == ".cargo"):
                 raise ExecutionRefused("a mapped toolchain tree contains a credentials file")
+            if name not in ALLOWED_PUBLIC_FILES and any(fnmatch.fnmatch(name, pattern) for pattern in DENY_FILE_PATTERNS):
+                raise ExecutionRefused("a mapped toolchain tree contains a key, certificate, password-store or .env file")
+            if getattr(info, "st_nlink", 1) > 1:
+                raise ExecutionRefused("a mapped toolchain tree contains a hard-linked file (it may alias a file elsewhere)")
             if name == ".npmrc":
                 try:
                     with open(entry.path, "rb") as handle:

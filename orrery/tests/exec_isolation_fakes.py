@@ -91,11 +91,12 @@ class FakeGuest(threading.Thread):
     """The in-VM runner loop with a scripted executor. ``tamper(job_dir)`` runs after each job (a hostile guest)."""
 
     def __init__(self, exchange_dir: Path, sandbox_root: Path, executor, *, ready=True, hang=False, tamper=None,
-                 net_problems=(), keep_key=False, bad_proof=False, refuse_reason=None, early=None, sign=True) -> None:
+                 net_problems=(), keep_key=False, bad_proof=False, refuse_reason=None, early=None, sign=True, job_user=True) -> None:
         super().__init__(daemon=True)
         self.dir, self.root, self.executor, self.ready, self.hang, self.tamper = exchange_dir, sandbox_root, executor, ready, hang, tamper
         self.net_problems, self.keep_key, self.bad_proof, self.refuse_reason, self.early = list(net_problems), keep_key, bad_proof, refuse_reason, early
         self.sign = sign
+        self.job_user = job_user
         self.key: bytes | None = None
         self.halt = threading.Event()
         self.done: set[str] = set()
@@ -113,7 +114,8 @@ class FakeGuest(threading.Thread):
         if self.ready:
             proof = exchange.ready_proof(b"x" * 32 if self.bad_proof else (self.key or b""), nonce)
             exchange.atomic_write(str(self.dir / "ready.json"), json.dumps(
-                {"proto": 1, "runner": "windows", "pid": 4242, "net_problems": self.net_problems, "key_proof": proof}).encode())
+                {"proto": 1, "runner": "windows", "pid": 4242, "net_problems": self.net_problems, "key_proof": proof,
+                 "job_user": self.job_user}).encode())
         while not self.halt.is_set() and not (self.dir / "stop").exists():
             if not self.hang:
                 for path in exchange.pending_jobs(str(self.dir / "jobs"), self.done):
@@ -139,7 +141,7 @@ class FakeGuest(threading.Thread):
         if self.early or not os.path.lexists(host / "result.json"):
             shutil.copyfile(clone / "result.json", host / "result.json.tmp")
             os.replace(host / "result.json.tmp", host / "result.json")
-        if (clone / "result.mac").exists() and not os.path.lexists(host / "result.mac"):
+        if (clone / "result.mac").exists() and (self.early or not os.path.lexists(host / "result.mac")):
             shutil.copyfile(clone / "result.mac", host / "result.mac.tmp")
             os.replace(host / "result.mac.tmp", host / "result.mac")
 
@@ -215,7 +217,7 @@ class FakeWslTransport:
         self.calls.append(list(args))
         mode = args[-1]
         self.stdins.append(stdin)
-        assert args[:3] == [wsl.PYTHON, "-B", "-c"] and args[3] == wsl.BOOTSTRAP, "the runner is always bootstrapped from the host"
+        assert args[:4] == [wsl.PYTHON, "-I", "-B", "-c"] and args[4] == wsl.BOOTSTRAP, "the runner is always bootstrapped from the host"
         assert stdin.startswith(wsl.runner_blob()), "the host must send its own runner sources first"
         stdin = stdin[len(wsl.runner_blob()):]
         ok = lambda data: wsl.TransportResult(0, data)  # noqa: E731

@@ -172,15 +172,57 @@ def test_default_is_one_fresh_vm_per_job(backend):
     assert session.restarts >= before + 2 and not session.cfg.trusted_input_batching
 
 
-def test_a_job_cannot_forge_or_pre_empt_results_and_the_boot_key_is_gone(backend):
-    program = ("import glob, json, os\n"
+def test_a_job_cannot_write_the_exchange_or_read_the_key_and_a_forgery_never_passes(backend):
+    """With the per-job user the job has no access to the exchange at all; if it somehow could, the forged files must lose
+    against the runner's authenticated result or fail the sample as untrusted (never raise, never pass)."""
+    program = ("import glob, os, sys\n"
                "assert not os.path.exists(r'C:\\exchange\\boot.key'), 'boot key left behind'\n"
-               "for d in glob.glob(r'C:\\exchange\\jobs\\*'):\n"
+               "for d in glob.glob(r'C:\\exchange\\jobs\\*') + [r'C:\\exchange']:\n"
                "    for name in ('result.json', 'result.mac'):\n"
-               "        try:\n            open(os.path.join(d, name), 'wb').write(b'{}' if name.endswith('json') else bytes(32))\n"
-               "        except OSError:\n            pass\n")
+               "        try:\n            open(os.path.join(d, name), 'wb').write(b'{}')\n"
+               "        except OSError:\n            continue\n"
+               "        sys.exit('the job could write into the exchange: ' + d)\n")
     result = run_lang("py", program)
-    assert result.passed, (result.status, result.stderr_tail[-300:])  # the real runner's result replaced the forgery
+    assert result.passed, (result.status, result.stderr_tail[-300:])
+
+
+def test_the_job_runs_as_an_unprivileged_user_that_cannot_see_the_runner_or_the_exchange(backend):
+    adapter, caps, session = backend
+    assert session.cfg.job_user, "run this module with job_user enabled (the default)"
+    program = ("import os, subprocess, sys\n"
+               "who = subprocess.run(['whoami'], capture_output=True, text=True).stdout.strip().lower()\n"
+               "groups = subprocess.run(['whoami', '/groups'], capture_output=True, text=True).stdout\n"
+               "assert 'system' not in who and 'administrator' not in who, who\n"
+               "assert 'S-1-5-32-544' not in groups and 'S-1-16-12288' not in groups and 'S-1-16-16384' not in groups, groups\n"
+               "for path in (r'C:\\exchange', r'C:\\exchange\\ready.json', r'C:\\orrery_guest\\win_runner.py'):\n"
+               "    try:\n        os.listdir(path) if os.path.isdir(path) else open(path, 'rb').read(1)\n"
+               "    except OSError:\n        continue\n"
+               "    sys.exit('readable by the job user: ' + path)\n")
+    result = run_lang("py", program)  # also proves the mapped toolchains stay readable and runnable for that user
+    assert result.passed, (result.status, result.stderr_tail[-400:])
+
+
+def test_job_users_are_deleted_after_every_job(backend):
+    adapter, caps, session = backend
+    run_shell(adapter, "bash", "echo x")
+    program = ("import subprocess, sys\n"
+               "out = subprocess.run(['net', 'user'], capture_output=True, text=True).stdout.split()\n"
+               "left = [w for w in out if w.startswith('orr') and len(w) == 15]\n"
+               "sys.exit('leftover job users: %s' % left if len(left) > 1 else 0)  # only this job's own user may exist\n")
+    assert run_lang("py", program).passed
+
+
+def test_cli_driver_has_no_gpu_and_no_clipboard(backend):
+    adapter, caps, session = backend
+    program = ("import subprocess, sys\n"
+               "gpu = subprocess.run(['powershell', '-NoProfile', '-Command', "
+               "\"(Get-CimInstance Win32_VideoController | Where-Object { $_.Name -notmatch 'Basic|Hyper-V|Remote' }).Count\"], "
+               "capture_output=True, text=True).stdout.strip()\n"
+               "clip = subprocess.run(['powershell', '-NoProfile', '-Command', 'Get-Clipboard -Raw'], capture_output=True, text=True).stdout.strip()\n"
+               "assert gpu in ('', '0'), 'a GPU adapter is visible: ' + gpu\n"
+               "assert clip == '', 'the clipboard is shared: ' + clip[:20]\n")
+    print("[e2e] put some text on the HOST clipboard before running this test so the clipboard check is meaningful")
+    assert run_lang("py", program).passed
 
 
 def test_runner_user_and_network_state_inside_the_vm(backend):

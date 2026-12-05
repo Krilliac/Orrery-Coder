@@ -79,6 +79,7 @@ Invoke-Wsl -WslArgs @('--import', $DistroName, $InstallDir, $RootfsPath, '--vers
 $wslConf = @"
 [boot]
 systemd=false
+command=sysctl --system
 [interop]
 enabled=false
 appendWindowsPath=false
@@ -92,6 +93,10 @@ default=orrery
 "@
 $confB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($wslConf -replace "`r`n", "`n")))
 Invoke-InDistro "printf '%s' '$confB64' | base64 -d > /etc/wsl.conf"
+# io_uring can create AF_VSOCK sockets in-kernel (IORING_OP_SOCKET) and bypasses the per-job seccomp socket() rule: turn it off
+# for the whole distro as defence in depth (applied at every start by the [boot] command above; the self-check reports it).
+Invoke-InDistro "mkdir -p /etc/sysctl.d && printf 'kernel.io_uring_disabled=2
+' > /etc/sysctl.d/99-orrery.conf"
 Invoke-InDistro "rm -f /etc/resolv.conf && printf 'nameserver $DnsServer\n' > /etc/resolv.conf"
 Invoke-Wsl -WslArgs @('--terminate', $DistroName) | Out-Null
 

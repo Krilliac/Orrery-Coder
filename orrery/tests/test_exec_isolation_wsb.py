@@ -48,6 +48,11 @@ def only_exchange_dirs(tmp_path):
     return sorted(p.name for p in (tmp_path / "xroot").iterdir() if p.name.startswith("orrery_wsb_") and not p.name.endswith(".lock"))
 
 
+def is_untrusted(outcomes) -> bool:
+    compile_outcome, run_outcome = outcomes
+    return compile_outcome is not None and compile_outcome.launch_error == "untrusted_result" and run_outcome is None
+
+
 def run_py(session, **kw):
     compile_outcome, run_outcome = wsb.run_multilang(session, multilang_request("py", **kw))
     return compile_outcome, run_outcome
@@ -203,8 +208,7 @@ def rewrite_result(mutator):
 ])
 def test_malicious_result_json_is_refused_and_the_vm_replaced(make_session, mutator):
     session, driver = make_session(tamper=rewrite_result(mutator))
-    with pytest.raises(wire.UntrustedData):
-        run_py(session)
+    assert is_untrusted(run_py(session))  # the sample fails, flagged; nothing is raised and nothing is passed
     driver.tamper = None
     run_py(session)
     assert len(driver.configs) == 2
@@ -213,15 +217,13 @@ def test_malicious_result_json_is_refused_and_the_vm_replaced(make_session, muta
 def test_raw_garbage_and_duplicate_keys_are_refused(make_session):
     for payload in (b"\xff\xfe\x00", b'{"proto": 1, "proto": 1}', b"x" * (2 << 20)):
         session, driver = make_session(tamper=lambda host, clone, payload=payload: (clone / "result.json").write_bytes(payload))
-        with pytest.raises(wire.UntrustedData):
-            run_py(session)
+        assert is_untrusted(run_py(session))
         session.close()
 
 
 def test_unexpected_files_in_the_job_directory_are_refused(make_session):
     session, _ = make_session(tamper=lambda host, clone: (host / "payload.exe").write_bytes(b"MZ"))
-    with pytest.raises(wire.UntrustedData, match="unexpected"):
-        run_py(session)
+    assert is_untrusted(run_py(session, timeout=0.2, compile_timeout=0.2))
 
 
 def test_symlink_or_junction_instead_of_result_is_refused(make_session, tmp_path):
@@ -236,8 +238,7 @@ def test_symlink_or_junction_instead_of_result_is_refused(make_session, tmp_path
     def tamper(host: Path, clone: Path):
         os.symlink(clone / "result.json", host / "result.json")  # a link to a good result instead of the file itself
     session, _ = make_session(tamper=tamper)
-    with pytest.raises(wire.UntrustedData, match="link|regular"):
-        run_py(session)
+    assert is_untrusted(run_py(session, timeout=0.2, compile_timeout=0.2))
 
 
 def test_replaced_jobs_directory_is_refused(tmp_path):
@@ -263,8 +264,8 @@ def test_bundle_with_escaping_names_is_never_applied(make_session, tmp_path):
         (clone / "result.json").write_text(json.dumps(data))
     session, _ = make_session(tamper=tamper)
     root = make_sandbox_root(tmp_path, {"keep.txt": "keep"})
-    with pytest.raises(wire.UntrustedData):
-        wsb.run_tooluse(session, tooluse_request(root))
+    outcome = wsb.run_tooluse(session, tooluse_request(root))
+    assert outcome["exit"] == -1 and b"untrusted_result" in outcome["stderr"] and not outcome["timed_out"]
     assert (root / "work" / "keep.txt").read_text() == "keep" and not (tmp_path / "escaped.txt").exists()
 
 

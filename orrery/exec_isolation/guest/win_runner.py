@@ -26,13 +26,15 @@ import time
 from ctypes import wintypes
 
 try:
-    from . import exchange, jobcore
+    from . import exchange, jobcore, winuser
 except ImportError:  # run as a script inside the VM
     import exchange  # type: ignore[no-redef]
     import jobcore  # type: ignore[no-redef]
+    import winuser  # type: ignore[no-redef]
 
 SANDBOX_ROOT = r"C:\sandbox"
 MIRROR_ROOT = r"C:\orrery_mirrors"
+RUNNER_DIR = r"C:\orrery_guest"
 _PASSTHROUGH = ("SystemRoot", "windir", "SystemDrive", "COMSPEC", "PATHEXT", "PROCESSOR_ARCHITECTURE",
                 "NUMBER_OF_PROCESSORS", "OS", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "CommonProgramFiles",
                 "ProgramData", "ALLUSERSPROFILE")
@@ -120,10 +122,23 @@ def _drain(stream, limit: int, tail: bool, sink: dict) -> None:
 class WindowsExecutor:
     """Runs one step inside a fresh job object. ``dirty`` collects reasons the VM should not be reused."""
 
-    def __init__(self, job_memory_mb: int = 2048, max_processes: int = 256) -> None:
+    def __init__(self, job_memory_mb: int = 2048, max_processes: int = 256, manager=None) -> None:
         self.job_memory_mb = job_memory_mb
         self.max_processes = max_processes
         self.dirty: list[str] = []
+        self.manager = manager  # winuser.JobUserManager: every job runs as a fresh unprivileged user; None = as the runner
+        self._user = None
+
+    def prepare(self) -> None:
+        """Called by the exchange loop before a job: create the job's unprivileged user. Raises (the job is refused)."""
+        if self.manager is not None:
+            os.makedirs(SANDBOX_ROOT, exist_ok=True)
+            self._user = self.manager.create()
+
+    def finish(self) -> None:
+        user, self._user = self._user, None
+        if user is not None:
+            self.dirty.extend(self.manager.destroy(user))
 
     def _new_job(self):
         job = k32.CreateJobObjectW(None, None)
@@ -146,13 +161,16 @@ class WindowsExecutor:
             return jobcore.StepOutcome(None, launch_error="OSError: job object unavailable", seconds=0.0)
         proc = None
         try:
-            proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, creationflags=0x4 | 0x8000000 | 0x200)  # suspended
+            if self._user is not None:
+                proc = self.manager.api.spawn(self._user.token, argv, cwd, env)  # suspended, under the job user's token
+            else:
+                proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, creationflags=0x4 | 0x8000000 | 0x200)  # suspended
             if not k32.AssignProcessToJobObject(job, int(proc._handle)):  # noqa: SLF001
                 proc.kill()
                 raise OSError("assign failed")
             ntdll.NtResumeProcess(int(proc._handle))  # noqa: SLF001
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, winuser.JobUserError) as exc:
             if proc is not None:
                 proc.kill()
             k32.CloseHandle(job)
@@ -185,6 +203,8 @@ class WindowsExecutor:
                 pass
         if timed_out:
             self.dirty.append("timeout")
+        if hasattr(proc, "close"):
+            proc.close()
         out = sinks[0].get("data", b"")
         err = sinks[1].get("data", b"")
         truncated = sinks[0].get("total", 0) > max_out
@@ -233,6 +253,8 @@ def process_job(job_dir: str, executor, key: bytes | None = None) -> None:
 
 def _command_output(name: str, args: list[str]) -> str | None:
     exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", name)
+    if name == "powershell.exe":
+        exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "WindowsPowerShell", "v1.0", name)
     try:
         done = subprocess.run([exe, *args], capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
@@ -241,7 +263,37 @@ def _command_output(name: str, args: list[str]) -> str | None:
 
 
 def network_problems() -> list[str]:
-    return exchange.network_problems(_command_output("route.exe", ["print", "-4"]), _command_output("ipconfig.exe", ["/all"]))
+    base = ["-NoProfile", "-NonInteractive", "-Command"]
+    return exchange.network_problems(_command_output("powershell.exe", base + [exchange.ADDRESS_COMMAND]),
+                                     _command_output("powershell.exe", base + [exchange.ROUTE_COMMAND]))
+
+
+def build_manager(exchange_dir: str):
+    """The per-job user manager, with a preflight: create a user, run ``whoami /groups`` as it, check it is not an administrator,
+    delete it. Returns (manager, None) or (None, reason): the runner then refuses to start instead of running jobs as itself."""
+    try:
+        api = winuser.Win32UserApi()
+        manager = winuser.JobUserManager(api, work_paths=[SANDBOX_ROOT], protected_paths=[exchange_dir, RUNNER_DIR])
+        os.makedirs(SANDBOX_ROOT, exist_ok=True)
+        user = manager.create()
+        problems: list[str] = []
+        try:
+            whoami = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "whoami.exe")
+            proc = api.spawn(user.token, [whoami, "/groups"], SANDBOX_ROOT, {"SystemRoot": os.environ.get("SystemRoot", "")})
+            ntdll.NtResumeProcess(proc._handle)  # noqa: SLF001
+            proc.wait(30)
+            text = proc.stdout.read().decode("utf-8", "replace")
+            proc.close()
+            if proc.returncode != 0 or "S-1-5-32-544" in text or "S-1-16-12288" in text or "S-1-16-16384" in text:
+                problems.append("whoami")
+        except Exception:
+            problems.append("spawn")
+        problems += manager.destroy(user)
+        if problems:
+            return None, "the per-job user preflight failed: " + ",".join(problems)[:100]
+        return manager, None
+    except Exception as exc:
+        return None, "per-job users are unavailable: " + type(exc).__name__
 
 
 def refuse(exchange_dir: str, reason: str) -> int:
@@ -261,9 +313,14 @@ def main(argv: list[str]) -> int:
     problems = network_problems()
     if problems:  # fail closed: the host also checks, but a runner that sees a network never says "ready"
         return refuse(exchange_dir, "network is not isolated: " + ", ".join(problems)[:200])
-    executor = WindowsExecutor()
+    manager = None
+    if "--no-job-user" not in argv:  # the default; a config flag turns it off explicitly, never a failure
+        manager, why = build_manager(exchange_dir)
+        if manager is None:
+            return refuse(exchange_dir, why or "per-job users are unavailable")
+    executor = WindowsExecutor(manager=manager)
     exchange.atomic_write(os.path.join(exchange_dir, "ready.json"), json.dumps({
-        "proto": jobcore.PROTO, "runner": "windows", "pid": os.getpid(), "net_problems": [],
+        "proto": jobcore.PROTO, "runner": "windows", "pid": os.getpid(), "net_problems": [], "job_user": manager is not None,
         "key_proof": exchange.ready_proof(key, nonce_value)}).encode())
     while True:
         if os.path.isfile(os.path.join(exchange_dir, "stop")):

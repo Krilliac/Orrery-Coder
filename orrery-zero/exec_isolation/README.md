@@ -105,28 +105,43 @@ Untrusted: the model's code, everything the guest returns, files it creates.
 * The Hyper-V boundary (windows-sandbox) or, for wsl, the shared WSL2 utility VM and Linux kernel plus bubblewrap/user namespaces/seccomp are
   what stand between a job and the host. A kernel escape in WSL reaches the other distros' memory, not the Windows host; a Hyper-V
   escape would reach the host. WSL's NAT network is irrelevant inside `--unshare-net`.
-* **Windows Sandbox: jobs run as an administrator inside the VM, and there is no per-job user.** With the `wsb` CLI the runner (and so every
-  job) runs as System; with the legacy driver as the sandbox logon user (administrator). A job can therefore read the runner's memory
-  (including the per-boot result key), the exchange folder and the other jobs' files of the same VM, persist (scheduled task, service, WMI,
-  replaced runner) and forge anything the host later reads from that VM. What the host does about it:
-  1. the default is one fresh VM per job, so there is no later job to attack; batching (`trusted_input_batching: true`) is for trusted
-     inputs only (oracle and ground-truth runs) and this README no longer recommends it for models, hostile or not;
-  2. results are authenticated with the per-boot key (see "How it works"), which stops a job that cannot read the key (early or foreign
-     results, writes by a job into another job's directory) but NOT an administrator job that reads the runner's memory: that is only
-     possible with the per-job unprivileged user below, which is **not implemented** (it needs `LogonUser`/`CreateProcessAsUser` and ACL work that
-     can only be validated in a running guest);
-  3. a failed authentication, an invalid result or any dirty flag replaces the VM and discards the batch.
-  The defence in depth that is missing: run each job as a fresh standard local user created by the runner (System), with no access to the
-  exchange, the runner files or other jobs, delete the user, its processes and tasks after the job. Per-job mirror directories (no shared
-  `orrery_mirrors` cache) are in place.
+* **Windows Sandbox guest user.** The runner itself runs as System (`wsb` CLI) or the sandbox logon administrator (legacy driver), but
+  every job runs as a **fresh local standard user** created by the runner for that job (random name and password, `Users` group only,
+  never Administrators): the runner denies that user the exchange folder and the runner files, grants it only `C:\sandbox`, starts the job
+  under its token inside the kill-on-close job object, and afterwards kills its processes, deletes the scheduled tasks created meanwhile,
+  revokes the ACL entries and deletes the account. The runner does all exchange I/O itself, so a job cannot read the per-boot key (it is
+  in System memory), cannot write `result.json`/`result.mac`, and cannot reach other jobs. Before saying ready the runner creates a test
+  user, runs `whoami /groups` as it and refuses to start if the user is an administrator or high-integrity; any later failure refuses the
+  job. There is no fallback to running as the runner: `windows_sandbox.job_user` (default true) can be switched off for debugging only and
+  the host refuses a runner that does not report an active job user while it is on. UNVERIFIED until the e2e run: ACLs on the mapped
+  (shared) folders, `LogonUser` interactive logon in the sandbox, `CreateProcessAsUser` from the runner, readability of the read-only
+  toolchain mappings by that user.
+  The remaining exposures are the hypervisor boundary and kernel bugs reachable by a standard user. Default is still one fresh VM per job;
+  `trusted_input_batching` is for oracle runs only.
+* Disk: the exchange folder lives on the host (`exchange_root`, default the temp dir). A job no longer writes there (job user), the
+  runner's own output is bounded by the bundle limits, and the host refuses to start a job when the exchange volume has less than
+  `min_free_mb` (default 2048) free. For hostile or large workloads put `exchange_root` on a dedicated volume or VHD so a full disk cannot
+  affect the host system volume.
+* Network-off is checked at runtime in a locale independent way (PowerShell JSON: `Get-NetIPAddress` for IPv4 and IPv6 and the two default
+  routes); IPv6-only networks, non-English Windows and unparseable output all count as "not isolated". The CLI driver spells every "off"
+  element with one verified spelling (`cli_disable_value`, default `Disabled`; Networking has `cli_networking_value`; any element can be
+  overridden in `cli_element_values`); the legacy `.wsb` file uses `Disable`.
+* "VM stopped" (legacy `WindowsSandbox.exe`) is a heuristic: no Windows Sandbox host process (including `vmmemWindowsSandbox`), no
+  Sandbox compute system in `hcsdiag list` (when that tool exists), and a 3 s quiet grace period. With the `wsb` CLI the answer comes from
+  `wsb list --raw` (JSON, running states only; any other output counts every listed id as running). An unclear `wsb start` stops every
+  sandbox that lists as running, otherwise the session is marked stuck.
 * A completion token can still be printed by the program itself (it is part of the source it runs); isolation does not change that.
 * Exchange folder: the host parses guest-controlled bytes (see above). A parser bug is the remaining exposure; the parsers are small, strict
   and covered by hostile-input tests, but they run in the host Python process. Deleting guest-writable trees is only done after the VM is
   confirmed stopped, and never follows a link; if a deletion cannot finish, the tree is left in place.
 * WSL jobs: bubblewrap runs with `--unshare-all --disable-userns`, a seccomp filter passed with `--seccomp` (only AF_UNIX/AF_INET/AF_INET6
   sockets, so no `AF_VSOCK` to the Hyper-V host or other VMs; no `clone`/`unshare` with `CLONE_NEWUSER`; `clone3` answers ENOSYS; foreign
-  syscall ABIs are denied) and a refusal at batch start if the installed bubblewrap does not understand those flags or the probes fail.
+  syscall ABIs are denied; also denied with EPERM/ENOSYS: io_uring (its IORING_OP_SOCKET makes AF_VSOCK sockets in-kernel and never passes socket()),
+  setns, bpf, perf_event_open, userfaultfd, keyrings, kexec, module loading, handle syscalls, the whole mount family, ptrace, process_vm_*, iopl/ioperm,
+  quotactl, swap, reboot, acct, lookup_dcookie, and `socketpair` outside AF_UNIX/AF_INET/AF_INET6; everything else stays allowed on purpose, an
+  allowlist would break the toolchains) and a refusal at batch start if the installed bubblewrap does not understand those flags or the probes fail.
   The runner itself (outside bubblewrap) is the unprivileged `orrery` user and keeps its own sockets; the filter applies to jobs only.
+  Provisioning also sets `kernel.io_uring_disabled=2` (sysctl.d, applied by the `[boot]` command) and the self-check reports it.
 * Shared CPU/RAM/disk: `/tmp` and `/dev/shm` inside a job are tmpfs limited to 64 MiB each, and the job directory is watched against a
   256 MiB quota (checked every 0.2 s: a fast writer can overshoot it briefly, the per-file `RLIMIT_FSIZE` and the tmpfs sizes bound the
   rest). wsl rlimits (CPU, AS, NPROC, FSIZE, NOFILE) are per process, not a cgroup, so a fork storm of many small processes is bounded by
@@ -176,7 +191,7 @@ written from documentation and fake-layer tests only and need the e2e runs: `wsb
 runner reaching ready); the `Networking` spelling the CLI accepts (`Disabled` vs `Disable`); whether WSL2 honours the registry flags and
 `wsl.conf` settings; that the installed bubblewrap supports `--seccomp`, `--disable-userns` and `--size` (the batch refuses otherwise); the
 real `AF_VSOCK` and `unshare -U` denial; the Windows Sandbox process names used to confirm a legacy stop; that `route print`/`ipconfig` parse
-as the network check expects in the guest; the exact `wsb start/list/stop` output (an id is any GUID in
+as the network check expects in the guest; the exact `wsb start/list/stop` output and the `wsb list --raw` JSON shape (an id is any GUID in
 the text) and whether `--config` takes XML text or a file path (`cli_config_mode`); `<VGpu>` and the other `.wsb` element names; offline
 `dotnet restore` in the VM; the msys/Git Bash path behaviour in the guest; bubblewrap under WSL2's kernel; `/proc/mounts` contents used by
 the WSL self-check. Unit tests: `orrery/tests/test_exec_isolation_*.py` (fake layers only; no VM, no WSL, no model code).
