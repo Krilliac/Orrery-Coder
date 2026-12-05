@@ -170,6 +170,45 @@ def choose_heldout_repos(
     return sorted(chosen), info
 
 
+SPLIT_SCHEMA = "orrery-multilang-split-v1"
+
+
+def load_heldout_pin(path: Path, langs: Sequence[str], label_root: Path) -> dict[str, Any]:
+    """Read a previous split manifest and return its held-out repo lists for ``langs``.
+
+    Fails loudly (ValueError) on an unexpected schema/format, a missing language, or a malformed or empty list.
+    Returns {"label", "sha256", "repos": {lang: sorted list}}.
+    """
+    path = checked_path(Path(path))
+    raw = path.read_bytes()
+    try:
+        man = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError(f"--heldout-repos-from {path}: not valid JSON ({exc})") from exc
+    if not isinstance(man, dict) or man.get("schema") != SPLIT_SCHEMA or man.get("format") != FORMAT_MARKER:
+        raise ValueError(
+            f"--heldout-repos-from {path}: expected schema={SPLIT_SCHEMA!r} format={FORMAT_MARKER!r}, "
+            f"got schema={man.get('schema') if isinstance(man, dict) else type(man).__name__!r} "
+            f"format={man.get('format') if isinstance(man, dict) else None!r}"
+        )
+    by_lang = man.get("languages")
+    if not isinstance(by_lang, dict):
+        raise ValueError(f"--heldout-repos-from {path}: 'languages' is not an object")
+    missing = [lang for lang in langs if lang not in by_lang]
+    if missing:
+        raise ValueError(f"--heldout-repos-from {path}: manifest has no languages {missing}")
+    repos: dict[str, list[str]] = {}
+    for lang in langs:
+        entry = by_lang[lang]
+        lst = entry.get("heldout_repos_list") if isinstance(entry, dict) else None
+        if not isinstance(lst, list) or not lst or not all(isinstance(r, str) and r for r in lst):
+            raise ValueError(f"--heldout-repos-from {path}: {lang}: heldout_repos_list must be a non-empty list of repo names")
+        if len(set(lst)) != len(lst):
+            raise ValueError(f"--heldout-repos-from {path}: {lang}: duplicate repos in heldout_repos_list")
+        repos[lang] = sorted(lst)
+    return {"label": portable_path(path, label_root), "sha256": hashlib.sha256(raw).hexdigest(), "repos": repos}
+
+
 def solve_repo_cap(repo_bytes: Iterable[int], frac: float) -> int | None:
     """Per-repo byte cap c with c = frac * sum(min(b, c)); None when there are too few repos for it to bind.
 
@@ -234,9 +273,11 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
         "near_dup_removed_docs": 0,
         "near_dup_removed_bytes": 0,
     }
+    raw_repos: set[str] = set()
     for row in _iter_jsonl(raw_path):
         raw_text = row.get("text") or ""
         st["docs_in"] += 1
+        raw_repos.add(_source_repository(row))
         text, stripped = strip_metadata_line(raw_text)
         st["metadata_lines_stripped"] += int(stripped)
         try:
@@ -278,14 +319,34 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
         repo_bytes[k[0]] = repo_bytes.get(k[0], 0) + k[6]
     st["repos_after_near_dup"] = len(repo_bytes)
 
-    held_repos, held_info = choose_heldout_repos(
-        repo_bytes,
-        lang=lang,
-        seed=seed,
-        frac=float(task["heldout_frac"]),
-        min_bytes=int(task["heldout_min_bytes"]),
-        max_bytes=int(task["heldout_max_bytes"]),
-    )
+    pinned = task.get("pinned_repos")
+    pin_stats: dict[str, int] | None = None
+    if pinned is None:
+        held_repos, held_info = choose_heldout_repos(
+            repo_bytes,
+            lang=lang,
+            seed=seed,
+            frac=float(task["heldout_frac"]),
+            min_bytes=int(task["heldout_min_bytes"]),
+            max_bytes=int(task["heldout_max_bytes"]),
+        )
+    else:
+        absent = sorted(set(pinned) - raw_repos)
+        if absent:
+            raise ValueError(
+                f"{lang}: {len(absent)} of {len(pinned)} pinned held-out repos are not in the raw input "
+                f"(first: {absent[:5]})"
+            )
+        held_repos = sorted(pinned)
+        held_info = {
+            "pinned": True,
+            "heldout_bytes": sum(repo_bytes.get(r, 0) for r in held_repos),
+        }
+        pin_stats = {
+            "pinned": len(held_repos),
+            "found": len(held_repos),  # all present in raw (absence raised above)
+            "found_after_near_dup": sum(1 for r in held_repos if r in repo_bytes),
+        }
     held_set = set(held_repos)
     train_idx = [i for i, k in enumerate(kept) if k[0] not in held_set]
     train_repo_bytes: dict[str, int] = {}
@@ -332,6 +393,7 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
             "heldout_repo_list_sha256": _sha256_text("\n".join(held_repos)),
             "heldout_repo_list": held_repos,
             "heldout_selection": held_info,
+            "heldout_pin": pin_stats,
             "repo_cap_bytes": cap,
             "repo_cap_applied": cap is not None,
             "repos_capped": len(capped_repos),
@@ -383,6 +445,7 @@ def run_split(
     heldout_min_bytes: int = DEFAULT_HELDOUT_MIN_BYTES,
     heldout_max_bytes: int = DEFAULT_HELDOUT_MAX_BYTES,
     repo_cap_frac: float = DEFAULT_REPO_CAP_FRAC,
+    heldout_repos_from: Path | None = None,
 ) -> dict[str, Any]:
     """Publish a complete split generation. Serialize rebuilds with readers using older snapshots."""
     split_dir = Path(split_dir)
@@ -394,7 +457,7 @@ def run_split(
             raw_dir=raw_dir, split_dir=staging, seed=seed, langs=langs, workers=workers,
             near_dup_threshold=near_dup_threshold, heldout_frac=heldout_frac,
             heldout_min_bytes=heldout_min_bytes, heldout_max_bytes=heldout_max_bytes,
-            repo_cap_frac=repo_cap_frac, manifest_dir=split_dir,
+            repo_cap_frac=repo_cap_frac, manifest_dir=split_dir, heldout_repos_from=heldout_repos_from,
         )
         _publish_generation(staging, split_dir, manifest, SPLIT_MANIFEST_NAME)
     return manifest
@@ -413,6 +476,7 @@ def _build_split(
     heldout_max_bytes: int = DEFAULT_HELDOUT_MAX_BYTES,
     repo_cap_frac: float = DEFAULT_REPO_CAP_FRAC,
     manifest_dir: Path | None = None,
+    heldout_repos_from: Path | None = None,
 ) -> dict[str, Any]:
     t0 = time.time()
     raw_dir, split_dir = checked_path(Path(raw_dir)), Path(split_dir)
@@ -433,6 +497,7 @@ def _build_split(
         language_path(final_dir / "heldout", n, for_write=True)
     checked_path(final_dir / "heldout" / "heldout_clean.jsonl", for_write=True)
     checked_path(final_dir / SPLIT_MANIFEST_NAME, for_write=True)
+    pin = load_heldout_pin(Path(heldout_repos_from), names, final_dir) if heldout_repos_from is not None else None
     tasks = [
         {
             "lang": n,
@@ -444,6 +509,7 @@ def _build_split(
             "heldout_min_bytes": heldout_min_bytes,
             "heldout_max_bytes": heldout_max_bytes,
             "repo_cap_frac": repo_cap_frac,
+            "pinned_repos": pin["repos"][n] if pin is not None else None,
         }
         for n in sorted(names, key=lambda n: -raw_paths[n].stat().st_size)  # biggest first
     ]
@@ -466,6 +532,11 @@ def _build_split(
             "heldout_max_language_fraction": MAX_HELDOUT_LANG_FRACTION,
             "repo_cap_frac": repo_cap_frac,
             "strips_metadata_first_line": list(META_PREFIXES),
+        },
+        "heldout_pin": None if pin is None else {
+            "source": pin["label"],
+            "source_sha256": pin["sha256"],
+            "languages": {n: by_lang[n]["heldout_pin"] for n in names},
         },
         "heldout_repo_list_sha256": _sha256_text("\n".join(all_held_repos)),
         "heldout_clean": {"file": "heldout/heldout_clean.jsonl", **combined},
@@ -1234,6 +1305,8 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--heldout-min-bytes", type=int, default=DEFAULT_HELDOUT_MIN_BYTES)
     p.add_argument("--heldout-max-bytes", type=int, default=DEFAULT_HELDOUT_MAX_BYTES)
     p.add_argument("--repo-cap-frac", type=float, default=DEFAULT_REPO_CAP_FRAC)
+    p.add_argument("--heldout-repos-from", type=Path, default=None,
+                   help="previous split_manifest.json: pin held-out repos to its per-language lists (split stage)")
     p.add_argument("--tokenizer-dir", type=Path, default=None)
     p.add_argument("--out-dir", type=Path, default=None)
     p.add_argument("--alpha", type=float, default=0.5)
@@ -1268,6 +1341,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             heldout_min_bytes=a.heldout_min_bytes,
             heldout_max_bytes=a.heldout_max_bytes,
             repo_cap_frac=a.repo_cap_frac,
+            heldout_repos_from=a.heldout_repos_from,
         )
         print(f"{'lang':12s} {'trainMB':>9s} {'heldMB':>8s} {'dupDocs':>9s} {'dupMB':>8s} {'repos':>6s} {'hoRepos':>7s} {'capped':>6s} {'capTruncMB':>10s}")
         for lang, r in m["languages"].items():
