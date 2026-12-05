@@ -79,6 +79,23 @@ Set-Location $REPO
   --execute
 ```
 
+### Step C2 - 1B calibration on `h200` / `rtx-pro-6000` (D1 recipe, shard subset, spend ledger)
+
+```powershell
+# Stage only the first 20 train shards (+ val, tokenizer, derived manifest). Dry-run lists files and bytes.
+& $PY orrery-zero/hf_cloud/orrery_cloud_train.py stage `
+  --staging-repo "$USER/orrery-zero-staging" --data-dir $DATA --tokenizer $TOK --max-train-shards 20
+
+# 12 minute job, 4 minute measured window (setup and the checkpoint upload must fit in the rest), no --compile.
+& $PY orrery-zero/hf_cloud/orrery_cloud_train.py launch --profile core-1b-gqa --preset zero-core-1b-gqa `
+  --flavor h200 --max-minutes 12 --calibrate-minutes 4 --no-compile --recipe d1 --total-tokens 100000000
+```
+
+- `--max-train-shards N` writes a derived `data/manifest.json` (kept shards, recomputed train token count and doc range, a `subset` record with the source manifest SHA-256). Held-out `*.jsonl` files are not staged in subset mode. The proof file is staged as given; check that it covers the corpus being staged.
+- `--recipe d1` pins `--normuon --normuon-beta2 0.95 --attn-value-residual --intra-doc-mask --doc-shuffle`, `--muon-lr 0.001 --lr 6e-4 --seq-len 2048 --warmup 20`. `--train-flag=--grad-checkpoint` / `--train-flag=--no-batched-ns` add allowlisted flags (see `TRAIN_FLAG_ALLOWLIST`); anything else is refused by the controller and again by the worker.
+- The calibration receipt records tokens/s, warm tokens/s, peak VRAM (allocated/reserved), the recipe and the train flags.
+- `launch` keeps a local spend ledger outside the repo (`WORK/orrery-zero/hf_cloud_state/hf_jobs_spend_ledger.json`, or `--spend-ledger`). A launch is refused when its estimate plus the recorded spend exceeds `--credit-cap-usd`; each executed launch is recorded.
+
 ### Step D — `status`, `logs`, `cancel`, `pull`
 
 ```powershell

@@ -636,6 +636,12 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 _HF_CLOUD_DIR = REPO_ROOT / "orrery-zero" / "hf_cloud"
 
 
+@pytest.fixture(autouse=True)
+def _isolated_spend_ledger(tmp_path, monkeypatch):
+    """Executed fake launches must never write the real local spend ledger."""
+    monkeypatch.setenv("ORRERY_HF_SPEND_LEDGER", str(tmp_path / "spend-ledger.json"))
+
+
 def _load_module_from_path(mod_name: str, file_path: Path):
     import importlib.util
 
@@ -776,7 +782,7 @@ def test_hf_jobs_burst_dry_run_default_and_flavors():
     ct = _load_module_from_path("_test_ct_parsers", _HF_CLOUD_DIR / "orrery_cloud_train.py")
     from orrery import train_lm
 
-    expected_19_flavors = {
+    expected_flavors = {
         "cpu-upgrade": 0.03,
         "t4-small": 0.40,
         "t4-medium": 0.60,
@@ -796,10 +802,14 @@ def test_hf_jobs_burst_dry_run_default_and_flavors():
         "rtx-pro-6000x2": 5.50,
         "rtx-pro-6000x4": 11.00,
         "rtx-pro-6000x8": 22.00,
+        "h200": 5.00,
+        "h200x2": 10.00,
+        "h200x4": 20.00,
+        "h200x8": 40.00,
     }
     table = {row["flavor"]: row for row in burst.pricing_table()}
-    assert set(table) == set(expected_19_flavors)
-    for flavor, rate in expected_19_flavors.items():
+    assert set(table) == set(expected_flavors)
+    for flavor, rate in expected_flavors.items():
         assert table[flavor]["hourly_usd_est"] == pytest.approx(rate, abs=1e-6)
         assert table[flavor]["hf_flavor"] == flavor
 
@@ -1091,7 +1101,7 @@ def test_cloud_train_setup_md_and_preflight(tmp_path, monkeypatch):
     assert missing_pre["ready"] is False
     assert missing_pre["proof_verified"] is False
     assert missing_pre["recommended_flavor"] == "rtx-pro-6000"
-    assert len(missing_pre["pricing_table"]) == 19
+    assert len(missing_pre["pricing_table"]) == 23
 
     # T3: Run all 6 training preflight checks on CPU and emit JSON receipt
     _, proof_path, _ = _make_factory_fixture(tmp_path, blocked_hits=0)
@@ -1903,7 +1913,7 @@ def test_t1_hf_jobs_burst_main_refuses_execute(capsys):
     assert res["executed"] is False
 
 
-def test_new1_allow_multi_gpu_refused_and_new6_total_tokens_required():
+def test_new1_allow_multi_gpu_refused_and_new6_total_tokens_required(tmp_path):
     ct = _load_module_from_path("_test_cloud_new1_new6", _HF_CLOUD_DIR / "orrery_cloud_train.py")
     with pytest.raises(ValueError, match="allow-multi-gpu"):
         ct.launch_cloud_training(profile="free-credit-smoke", flavor="rtx-pro-6000x2", allow_multi_gpu=True)
@@ -1924,7 +1934,9 @@ def test_new1_allow_multi_gpu_refused_and_new6_total_tokens_required():
     )
     assert ok["executed"] is True
     # Dry runs do not need a horizon, but carry it through when given
-    dry = ct.launch_cloud_training(profile="free-credit-smoke", total_tokens=7_000_000)
+    dry = ct.launch_cloud_training(
+        profile="free-credit-smoke", total_tokens=7_000_000, spend_ledger_path=tmp_path / "fresh-ledger.json"
+    )
     args = dry["run_uv_job_kwargs"]["script_args"]
     assert args[args.index("--total-tokens") + 1] == "7000000"
 

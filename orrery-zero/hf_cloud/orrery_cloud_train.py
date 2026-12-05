@@ -64,6 +64,176 @@ DEFAULT_PROOF_REL = Path("orrery-zero/factory/DECONTAMINATION-PROOF-ZERO.json")
 DEFAULT_MANIFEST_REL = Path("orrery-zero/factory/FACTORY-MANIFEST.json")
 DEFAULT_SIZING_PLAN_REL = Path("orrery-zero/sizing/DUAL-NODE-SIZING-PLAN.json")
 
+# train_lm flags the controller may forward to the worker. Allowlist only: a name that is not listed here is
+# refused, in the controller and again in the worker. Value is None for a boolean flag, "float" for a numeric one.
+TRAIN_FLAG_ALLOWLIST: dict[str, str | None] = {
+    "--normuon": None,
+    "--normuon-beta2": "float",
+    "--attn-value-residual": None,
+    "--intra-doc-mask": None,
+    "--doc-shuffle": None,
+    "--grad-checkpoint": None,
+    "--no-batched-ns": None,
+}
+
+# Named recipes: the flags plus the scalar settings that go with them. ``d1`` is the local D1 recipe.
+TRAIN_RECIPES: dict[str, dict[str, Any]] = {
+    "d1": {
+        "flags": (
+            "--normuon",
+            "--normuon-beta2=0.95",
+            "--attn-value-residual",
+            "--intra-doc-mask",
+            "--doc-shuffle",
+        ),
+        "muon_lr": 1e-3,
+        "lr": 6e-4,
+        "seq_len": 2048,
+        "warmup": 20,
+    },
+}
+
+
+def normalize_train_flags(items: Sequence[str] | None) -> list[str]:
+    """Validate allowlisted train_lm flags and return canonical ``--flag`` / ``--flag=value`` strings.
+
+    Refuses unknown names, a value on a boolean flag, a missing/non-finite value on a numeric flag, and two
+    different values for the same flag. An identical repeat is dropped.
+    """
+    out: dict[str, str] = {}
+    for raw in items or ():
+        item = str(raw).strip()
+        name, eq, value = item.partition("=")
+        if name not in TRAIN_FLAG_ALLOWLIST:
+            raise ValueError(
+                f"Refusing train_lm flag {item!r}: not in the allowlist {sorted(TRAIN_FLAG_ALLOWLIST)}"
+            )
+        kind = TRAIN_FLAG_ALLOWLIST[name]
+        if kind is None:
+            if eq:
+                raise ValueError(f"Train flag {name} takes no value, got {item!r}")
+            canonical = name
+        else:
+            if not eq or not value:
+                raise ValueError(f"Train flag {name} needs a value as {name}=VALUE, got {item!r}")
+            try:
+                num = float(value)
+            except ValueError as exc:
+                raise ValueError(f"Train flag {name} needs a number, got {item!r}") from exc
+            if not math.isfinite(num):
+                raise ValueError(f"Train flag {name} needs a finite number, got {item!r}")
+            canonical = f"{name}={value}"
+        if name in out and out[name] != canonical:
+            raise ValueError(f"Conflicting values for train flag {name}: {out[name]!r} vs {canonical!r}")
+        out[name] = canonical
+    return list(out.values())
+
+
+def train_flag_argv(flags: Sequence[str]) -> list[str]:
+    """Expand canonical flags (already validated) into train_lm argv tokens."""
+    argv: list[str] = []
+    for item in normalize_train_flags(flags):
+        name, eq, value = item.partition("=")
+        argv.append(name)
+        if eq:
+            argv.append(value)
+    return argv
+
+
+DEFAULT_SPEND_LEDGER_PATH: Path | None = (
+    WORK_ROOT / "orrery-zero" / "hf_cloud_state" / "hf_jobs_spend_ledger.json" if WORK_ROOT is not None else None
+)
+
+
+def _resolve_spend_ledger(path: Path | None) -> Path | None:
+    env_path = os.environ.get("ORRERY_HF_SPEND_LEDGER")
+    p = Path(path) if path is not None else (Path(env_path) if env_path else DEFAULT_SPEND_LEDGER_PATH)
+    if p is None:
+        return None
+    if REPO_ROOT is not None and _is_within(p, REPO_ROOT):
+        raise ValueError(f"spend ledger must live outside the repository, got {p}")
+    return p
+
+
+def load_spend_ledger(path: Path | None = None) -> dict[str, Any]:
+    """Load the local HF Jobs spend ledger (an empty one when the file does not exist yet)."""
+    p = _resolve_spend_ledger(path)
+    if p is None or not p.is_file():
+        return {"schema": "orrery-zero-hf-jobs-spend-ledger-v1", "entries": []}
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+        raise ValueError(f"Corrupt HF Jobs spend ledger format in {p}")
+    return data
+
+
+def recorded_spend_usd(path: Path | None = None) -> float:
+    """Sum of the estimated cost of every launch recorded in the ledger."""
+    return round(sum(float(e["estimated_usd"]) for e in load_spend_ledger(path)["entries"]), 4)
+
+
+def record_spend(
+    *, estimated_usd: float, flavor: str, max_minutes: int, job_id: str | None, path: Path | None = None
+) -> Path:
+    """Append one executed launch to the ledger (atomic replace)."""
+    p = _resolve_spend_ledger(path)
+    if p is None:
+        raise RuntimeError("No spend ledger location: WORK root not found; pass --spend-ledger")
+    data = load_spend_ledger(p)
+    data["entries"].append(
+        {
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "job_id": job_id,
+            "flavor": flavor,
+            "max_minutes": int(max_minutes),
+            "estimated_usd": round(float(estimated_usd), 4),
+        }
+    )
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+    return p
+
+
+def _derive_subset_manifest(manifest: dict[str, Any], max_train_shards: int, source_sha256: str) -> tuple[dict[str, Any], list[str]]:
+    """Return (derived manifest, dropped train shard filenames) for the first ``max_train_shards`` shards.
+
+    The derived manifest satisfies ``data_pipeline.verify_manifest``: shard list, ``token_counts.train``,
+    ``doc_ranges.train`` and ``target_train_tokens`` describe the kept shards, and a ``subset`` record names the
+    source manifest by SHA-256.
+    """
+    if isinstance(max_train_shards, bool) or not isinstance(max_train_shards, int) or max_train_shards < 1:
+        raise ValueError(f"max_train_shards must be a positive integer, got {max_train_shards!r}")
+    listed = (manifest.get("shards") or {}).get("train_shards")
+    if not isinstance(listed, list) or not listed:
+        raise ValueError("--max-train-shards needs a sharded manifest (shards.train_shards)")
+    if max_train_shards >= len(listed):
+        raise ValueError(
+            f"--max-train-shards {max_train_shards} is not smaller than the {len(listed)} train shards; omit it to stage all"
+        )
+    kept = [dict(info) for info in listed[:max_train_shards]]
+    dropped = [str(info["filename"]) for info in listed[max_train_shards:]]
+    derived = json.loads(json.dumps(manifest))
+    derived["shards"]["train_shards"] = kept
+    kept_tokens = sum(int(info["num_tokens"]) for info in kept)
+    derived.setdefault("token_counts", {})["train"] = kept_tokens
+    derived["target_train_tokens"] = kept_tokens
+    derived["complete"] = True
+    derived.setdefault("doc_ranges", {})["train"] = [int(kept[0]["doc_range"][0]), int(kept[-1]["doc_range"][1])]
+    counts = derived.get("doc_counts")
+    if isinstance(counts, dict):
+        for key, field in (("train_raw_docs", "raw_docs"), ("train_nonempty_docs", "nonempty_docs")):
+            if key in counts:
+                counts[key] = sum(int(info[field]) for info in kept)
+    derived["subset"] = {
+        "kind": "first-n-train-shards",
+        "train_shards_kept": len(kept),
+        "train_shards_source": len(listed),
+        "source_train_tokens": int((manifest.get("token_counts") or {}).get("train", 0)),
+        "source_manifest_sha256": source_sha256,
+    }
+    return derived, dropped
+
 WORKER_DEPENDENCIES: tuple[str, ...] = (
     "torch==2.14.1",
     'triton-windows==3.9.0.post30; sys_platform == "win32"',
@@ -346,6 +516,8 @@ def _collect_staging_files(
     tokenizer_path: Path | None,
     data_dir: Path | None,
     snapshot_dir: Path | None = None,
+    data_manifest_override: Path | None = None,
+    include_data_names: frozenset[str] | None = None,
 ) -> dict[str, Path]:
     _, hf_pro_stream = _import_controller_deps(repo_root)
     files: dict[str, tuple[Path, Path]] = {}
@@ -420,9 +592,14 @@ def _collect_staging_files(
             if fname.startswith(".") or fname.startswith(("tmp", "work-")):
                 continue
             rel = p.relative_to(dd)
+            if include_data_names is not None and rel.as_posix() not in include_data_names:
+                continue
             if rel.name in allowed_names or p.suffix.lower() in allowed_exts:
                 _assert_not_link_or_reparse(p)
                 files[f"data/{rel.as_posix()}"] = (p, dd)
+        if data_manifest_override is not None:
+            ov = Path(data_manifest_override)
+            files["data/manifest.json"] = (ov, ov.parent)
 
     return _checked_files(files, snapshot_dir)
 
@@ -987,8 +1164,14 @@ def stage_training_bundle(
     token: str | None = None,
     api: Any | None = None,
     repo_root: Path | None = None,
+    max_train_shards: int | None = None,
 ) -> dict[str, Any]:
-    """Validate decontamination proof + required tokenizer/manifest SHA-256 and stage bundle."""
+    """Validate decontamination proof + required tokenizer/manifest SHA-256 and stage bundle.
+
+    ``max_train_shards`` stages only the first N train shards and a derived ``data/manifest.json`` that
+    describes them (and names the source manifest by SHA-256); val, held-out files, proof and tokenizer are
+    staged in full.
+    """
     _, hf_pro_stream = _import_controller_deps(repo_root)
     if not isinstance(staging_repo, str) or not staging_repo.strip():
         raise ValueError("staging_repo must be a non-empty Hub repo id like 'user/orrery-zero-staging'")
@@ -1011,7 +1194,31 @@ def stage_training_bundle(
         cand = root / DEFAULT_MANIFEST_REL
         eff_manifest = cand if cand.is_file() else None
 
-    with (nullcontext() if dry_run else tempfile.TemporaryDirectory(prefix="orrery-stage-")) as snapshot:
+    if max_train_shards is not None and data_dir is None:
+        raise ValueError("--max-train-shards needs --data-dir")
+    subset_info: dict[str, Any] | None = None
+    with tempfile.TemporaryDirectory(prefix="orrery-stage-derived-") as derived_dir, (
+        nullcontext() if dry_run else tempfile.TemporaryDirectory(prefix="orrery-stage-")
+    ) as snapshot:
+        manifest_override: Path | None = None
+        include_names: frozenset[str] | None = None
+        if max_train_shards is not None:
+            src_manifest = Path(data_dir) / "manifest.json"
+            if not src_manifest.is_file():
+                raise FileNotFoundError(f"--max-train-shards needs {src_manifest}")
+            src_bytes = src_manifest.read_bytes()
+            src_sha = hashlib.sha256(src_bytes).hexdigest()
+            derived, _dropped = _derive_subset_manifest(json.loads(src_bytes.decode("utf-8")), int(max_train_shards), src_sha)
+            manifest_override = Path(derived_dir) / "manifest.json"
+            manifest_override.write_text(json.dumps(derived, separators=(",", ":")), encoding="utf-8")
+            # Subset mode stages only what the worker reads: the kept train shards, val and the derived manifest.
+            # Held-out jsonl files are evaluation data the worker never opens, so they stay local.
+            include_names = frozenset(
+                [str(info["filename"]) for info in derived["shards"]["train_shards"]]
+                + [str(derived["shards"]["val"]["filename"])]
+            )
+            subset_info = dict(derived["subset"])
+            subset_info["staged_manifest_sha256"] = _sha256_file(manifest_override)
         file_map = _collect_staging_files(
             repo_root=root,
             proof_path=eff_proof,
@@ -1019,6 +1226,8 @@ def stage_training_bundle(
             tokenizer_path=tokenizer_path,
             data_dir=data_dir,
             snapshot_dir=Path(snapshot) if snapshot is not None else None,
+            data_manifest_override=manifest_override,
+            include_data_names=include_names,
         )
         proof = hf_pro_stream._verify_decontamination_proof(file_map["DECONTAMINATION-PROOF-ZERO.json"])
         if "tokenizer/tokenizer.json" not in file_map:
@@ -1047,6 +1256,7 @@ def stage_training_bundle(
             "blocked_hits": int(proof["blocked_hits"]),
             "eval_sources_checked_count": proof.get("eval_sources_checked_count"),
             "tokenizer_json_sha256": tok_sha,
+            "subset": subset_info,
             "file_count": len(ordered_names),
             "files": ordered_names,
             "total_bytes": total_bytes,
@@ -1134,6 +1344,10 @@ def launch_cloud_training(
     token: str | None = None,
     api: Any | None = None,
     launch_epoch: float | None = None,
+    recipe: str | None = None,
+    train_flags: Sequence[str] = (),
+    warmup: int | None = None,
+    spend_ledger_path: Path | None = None,
 ) -> dict[str, Any]:
     """Single launch path via hf_jobs_burst enforcing credit cap, single-GPU & max_params."""
     hf_jobs_burst, _ = _import_controller_deps()
@@ -1167,6 +1381,15 @@ def launch_cloud_training(
     chosen_max_params = max_params if max_params is not None else prof.get("default_max_params")
     eff_cap = hf_jobs_burst.DEFAULT_CREDIT_CAP_USD if credit_cap_usd is None else float(credit_cap_usd)
     eff_launch_ts = float(launch_epoch) if launch_epoch is not None else time.time()
+
+    recipe_flags: list[str] = []
+    if recipe is not None:
+        if recipe not in TRAIN_RECIPES:
+            raise ValueError(f"Unknown recipe {recipe!r}; valid choices: {sorted(TRAIN_RECIPES)}")
+        rc = TRAIN_RECIPES[recipe]
+        muon_lr, lr, seq_len, warmup = rc["muon_lr"], rc["lr"], rc["seq_len"], rc["warmup"]
+        recipe_flags = list(rc["flags"])
+    eff_train_flags = normalize_train_flags([*recipe_flags, *train_flags])
 
     worker_args = [
         "--remote-worker",
@@ -1205,6 +1428,12 @@ def launch_cloud_training(
         "--deltanet-backend",
         deltanet_backend,
     ]
+    if warmup is not None:
+        worker_args.extend(["--warmup", str(int(warmup))])
+    if recipe is not None:
+        worker_args.extend(["--recipe", recipe])
+    for tf in eff_train_flags:
+        worker_args.append(f"--train-flag={tf}")
     if total_tokens is not None:
         worker_args.extend(["--total-tokens", str(int(total_tokens))])
     if chosen_max_params is not None:
@@ -1252,13 +1481,30 @@ def launch_cloud_training(
         allow_multi_gpu=allow_multi_gpu,
     )
 
+    # Cumulative check: this launch's estimate plus everything already recorded must fit the credit cap.
+    ledger_file = _resolve_spend_ledger(spend_ledger_path)
+    prior_spend = recorded_spend_usd(ledger_file) if ledger_file is not None else 0.0
+    cumulative = round(prior_spend + float(spec["estimated_cost_usd"]), 4)
+    if cumulative > eff_cap and not force_high_cost:
+        raise ValueError(
+            f"Cumulative spend ${cumulative:.2f} (recorded ${prior_spend:.2f} + this launch "
+            f"${float(spec['estimated_cost_usd']):.2f}) exceeds credit cap ${eff_cap:.2f}. "
+            f"Raise --credit-cap-usd or pass --force-high-cost to override."
+        )
+    if execute and ledger_file is None:
+        raise RuntimeError("--execute needs a spend ledger location (WORK root not found); pass --spend-ledger")
+
     if not execute:
         dry = hf_jobs_burst.submit_hf_burst_job(spec, execute=False, mode="uv")
+        dry["recorded_spend_usd"] = prior_spend
+        dry["cumulative_spend_usd"] = cumulative
         dry["profile"] = profile
         dry["preset"] = chosen_preset
         dry["max_params"] = chosen_max_params
         dry["staging_repo"] = eff_staging
         dry["checkpoint_repo"] = eff_checkpoint
+        dry["recipe"] = recipe
+        dry["train_flags"] = eff_train_flags
         dry["run_uv_job_kwargs"] = spec["run_uv_job_kwargs"]
         return dry
 
@@ -1275,10 +1521,19 @@ def launch_cloud_training(
     kw["secrets"] = {"HF_TOKEN": eff_token}
     kw["token"] = eff_token
     job_info = api_obj.run_uv_job(**kw)
+    record_spend(
+        estimated_usd=float(spec["estimated_cost_usd"]),
+        flavor=str(spec["hf_flavor"]),
+        max_minutes=int(spec["max_minutes"]),
+        job_id=getattr(job_info, "id", None),
+        path=ledger_file,
+    )
     return {
         "executed": True,
         "dry_run": False,
         "mode": "uv",
+        "recorded_spend_usd": prior_spend,
+        "cumulative_spend_usd": cumulative,
         "profile": profile,
         "preset": chosen_preset,
         "max_params": chosen_max_params,
@@ -1847,9 +2102,13 @@ def run_remote_worker(
     downloader: Any | None = None,
     file_downloader: Any | None = None,
     force_single_process: bool = False,
+    train_flags: Sequence[str] = (),
+    recipe: str | None = None,
 ) -> dict[str, Any]:
     """Bootstrap worker: pull staged bundle -> verify manifest/tokenizer -> resume -> train_lm -> upload."""
     eff_launch_epoch = float(launch_epoch) if launch_epoch is not None else time.time()
+    eff_train_flags = normalize_train_flags(train_flags)
+    extra_train_argv = train_flag_argv(eff_train_flags)
     eff_token = token if token is not None else (os.environ.get("HF_TOKEN") or None)
     eff_work = Path(work_dir) if work_dir is not None else Path(tempfile.mkdtemp(prefix="orrery_cloud_"))
     staged_dir = eff_work / "staged"
@@ -1943,6 +2202,8 @@ def run_remote_worker(
             cmd.append("--allow-epochs")
         if allow_legacy_tokenizer:
             cmd.append("--allow-legacy-tokenizer")
+        for tf in eff_train_flags:
+            cmd.append(f"--train-flag={tf}")
         proc = subprocess.run(cmd, check=False)
         if proc.returncode != 0:
             raise RuntimeError(f"torchrun DDP worker exited with code {proc.returncode}")
@@ -2034,6 +2295,7 @@ def run_remote_worker(
         base_trial_argv.append("--allow-epochs")
     if allow_legacy_tokenizer:
         base_trial_argv.append("--allow-legacy-tokenizer")
+    base_trial_argv.extend(extra_train_argv)
     if lr_sweep and is_main_rank and remote_resume_info is None:
         chosen_muon_lr, chosen_adam_lr, lr_sweep_table = _run_worker_lr_sweep(
             train_lm=train_lm,
@@ -2086,6 +2348,7 @@ def run_remote_worker(
         train_argv.append("--allow-legacy-tokenizer")
     if compile:
         train_argv.append("--compile")
+    train_argv.extend(extra_train_argv)
     if ddp or env_world > 1:
         train_argv.append("--ddp")
     if remote_resume_info is not None:
@@ -2163,6 +2426,19 @@ def run_remote_worker(
             "tokens_per_usd": round(tok_per_usd, 2),
             "implied_tflops": round(implied_tflops, 4),
             "active_params_per_token": active_params,
+            "warm_tokens_per_sec": metrics.get("warm_tokens_per_sec"),
+            "peak_vram_allocated_mb": metrics.get("peak_vram_allocated_mb"),
+            "peak_vram_reserved_mb": metrics.get("peak_vram_reserved_mb"),
+            "recipe": recipe,
+            "train_flags": list(eff_train_flags),
+            "seq_len": int(seq_len),
+            "batch_size": int(batch_size),
+            "grad_accum": int(grad_accum),
+            "warmup": int(warmup),
+            "optimizer": optimizer,
+            "muon_lr": chosen_muon_lr,
+            "adam_lr": chosen_adam_lr,
+            "compiled": bool(metrics.get("compiled", False)),
             "min_tokens_per_usd": min_tokens_per_usd,
             "aborted_below_plan": bool(
                 min_tokens_per_usd is not None
@@ -2182,6 +2458,10 @@ def run_remote_worker(
         "world_size": int(metrics.get("world_size", env_world)),
         "device": metrics.get("device"),
         "deltanet_backend": deltanet_backend,
+        "recipe": recipe,
+        "train_flags": list(eff_train_flags),
+        "peak_vram_allocated_mb": metrics.get("peak_vram_allocated_mb"),
+        "peak_vram_reserved_mb": metrics.get("peak_vram_reserved_mb"),
         "compile_requested": bool(compile),
         "compiled": bool(metrics.get("compiled", False)) and str(metrics.get("device") or "").startswith("cuda"),
         "lr_choice": {"muon_lr": chosen_muon_lr, "adam_lr": chosen_adam_lr, "source": lr_source},
@@ -2300,6 +2580,10 @@ def _build_remote_worker_parser() -> argparse.ArgumentParser:
     wp.add_argument("--fp8", action="store_true")
     wp.add_argument("--allow-epochs", action="store_true")
     wp.add_argument("--allow-legacy-tokenizer", action="store_true")
+    wp.add_argument("--recipe", choices=tuple(TRAIN_RECIPES), default=None, help="Label only; the values arrive as explicit flags")
+    wp.add_argument(
+        "--train-flag", action="append", default=[], help="Allowlisted train_lm flag (--flag or --flag=VALUE); repeatable"
+    )
     wp.add_argument("--seed", type=int, default=1337)
     wp.add_argument("--device", type=str, default="auto")
     return wp
@@ -2347,6 +2631,8 @@ def main(argv: list[str] | None = None) -> Any:
             fp8=wargs.fp8,
             allow_epochs=wargs.allow_epochs,
             allow_legacy_tokenizer=wargs.allow_legacy_tokenizer,
+            train_flags=wargs.train_flag,
+            recipe=wargs.recipe,
             seed=wargs.seed,
             device_spec=wargs.device,
             ddp=wargs.ddp,
@@ -2386,6 +2672,12 @@ def main(argv: list[str] | None = None) -> Any:
     sp_stage.add_argument("--proof", type=Path, default=None)
     sp_stage.add_argument("--manifest", type=Path, default=None)
     sp_stage.add_argument("--tokenizer", type=Path, required=True, help="Required tokenizer dir/file verified against manifest.json (T2)")
+    sp_stage.add_argument(
+        "--max-train-shards",
+        type=int,
+        default=None,
+        help="Stage only the first N train shards plus a derived manifest that records the subset (needs --data-dir)",
+    )
     sp_stage.add_argument("--public", action="store_true")
     sp_stage.add_argument("--execute", action="store_true", help="Upload staged bundle (dry-run by default)")
 
@@ -2427,6 +2719,25 @@ def main(argv: list[str] | None = None) -> Any:
         default=None,
         help="Pass --compile to train_lm (default: on for GPU flavors)",
     )
+    sp_launch.add_argument(
+        "--recipe",
+        choices=tuple(TRAIN_RECIPES),
+        default=None,
+        help="Named train_lm recipe; d1 pins its flags plus --muon-lr 0.001 --lr 6e-4 --seq-len 2048 --warmup 20",
+    )
+    sp_launch.add_argument(
+        "--train-flag",
+        action="append",
+        default=[],
+        help=f"Extra allowlisted train_lm flag, e.g. --train-flag=--grad-checkpoint; allowed: {', '.join(TRAIN_FLAG_ALLOWLIST)}",
+    )
+    sp_launch.add_argument(
+        "--spend-ledger",
+        type=Path,
+        default=None,
+        help="Local spend ledger (default: WORK/orrery-zero/hf_cloud_state/hf_jobs_spend_ledger.json, outside the repo)",
+    )
+    sp_launch.add_argument("--warmup", type=int, default=None, help="LR warmup steps (worker default 60)")
     sp_launch.add_argument("--lr-sweep", action="store_true")
     sp_launch.add_argument("--fp8", action="store_true")
     sp_launch.add_argument("--allow-epochs", action="store_true")
@@ -2493,6 +2804,7 @@ def main(argv: list[str] | None = None) -> Any:
             tokenizer_path=args.tokenizer,
             private=not args.public,
             dry_run=not args.execute,
+            max_train_shards=args.max_train_shards,
         )
         print(json.dumps(res, indent=2))
         return res
@@ -2531,6 +2843,10 @@ def main(argv: list[str] | None = None) -> Any:
             name=args.name,
             namespace=args.namespace,
             execute=args.execute,
+            recipe=args.recipe,
+            train_flags=args.train_flag,
+            warmup=args.warmup,
+            spend_ledger_path=args.spend_ledger,
         )
         print(json.dumps(res, indent=2))
         return res
