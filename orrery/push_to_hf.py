@@ -10,6 +10,17 @@ Before uploading a model release:
     feature the checkpoint does not have (`engram`, `flexolmo`, `gated-deltanet`, `orrery-v3`,
     `span-delta`, `boundary-deliberation`, `line-critic`, `key-ridge-vault`) is refused.
 
+Upload safety:
+  - A linked or reparse-point release folder, and any linked, hardlinked, outside-folder or swapped
+    file (including `--include-gguf`), is refused before any network call; dry runs check the same.
+  - A real upload sends verified copies, and the content checks above are re-run on those copies.
+    The copies need about the release's size in free disk space next to `--dir` (next to the .gguf
+    for the artifact), or in `--snapshot-dir` (a new, nonexistent directory); they are removed afterwards.
+  - The snapshot location must support private (owner-only) access lists; if the default is refused as
+    not private (for example on NTFS under an inheriting parent), pass `--snapshot-dir`.
+  - Dataset mode: a different in-folder file named like the proof or manifest refuses the publish, and
+    excluded directories are listed as `name/`.
+
 Usage:
   python orrery/push_to_hf.py --dir orrery/hf_release/orrery-tiny --repo-id YOUR_USER/orrery-tiny
   python orrery/push_to_hf.py --dir WORK/orrery-zero/data --repo-id YOUR_USER/orrery-zero-data --repo-type dataset --dry-run
@@ -17,6 +28,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 from pathlib import Path
 import struct
@@ -26,6 +38,7 @@ import sys
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from orrery import safe_upload
 from orrery.release_hygiene import audit_release_json
 
 # Feature tags a card may carry only when the checkpoint really has the feature.
@@ -337,6 +350,42 @@ def release_upload_files(release_dir: Path) -> list[str]:
     return names
 
 
+def _check_release_folder(release_dir: Path, *, skip_card_check: bool) -> list[str] | None:
+    """Required files, release-JSON audit and (unless skipped) card-tag check of a release folder.
+
+    Returns the card tags, or None when the card check is skipped. Run on the source folder and again on
+    the verified snapshot copy, so the checks cover the bytes that are uploaded.
+    """
+    required = [
+        "config.json",
+        "configuration_orrery.py",
+        "modeling_orrery.py",
+        "tokenizer.json",
+        "README.md",
+    ]
+    missing = [f for f in required if not (release_dir / f).is_file()]
+    config_path = release_dir / "config.json"
+    if config_path.is_file():
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        for sibling in required_sibling_files(config):
+            if sibling not in missing and not (release_dir / sibling).is_file():
+                missing.append(sibling)
+    missing.extend(_verify_safetensors_weights(release_dir))
+    if missing:
+        raise FileNotFoundError(f"Release dir {release_dir} is missing required HF files: {missing}")
+
+    problems = audit_release_json(release_dir)
+    if problems:
+        raise ValueError(
+            f"Refusing to upload {release_dir}: remote-code pointers in the release JSON ({'; '.join(problems)}). "
+            f"Regenerate the release with train_lm/grow_model/merge_experts, or remove the entries."
+        )
+
+    if skip_card_check:
+        return None
+    return check_model_card(release_dir)
+
+
 def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dir", type=Path, required=True, help="Packaged HF release or dataset directory")
@@ -373,6 +422,12 @@ def main(argv: list[str] | None = None):
         default=None,
         help="Optional path to FACTORY-MANIFEST.json when --repo-type dataset",
     )
+    parser.add_argument(
+        "--snapshot-dir",
+        type=Path,
+        default=None,
+        help="Fresh, nonexistent directory for verified upload copies (default: a new sibling of --dir, removed afterwards; must be private - pass this if the default is refused)",
+    )
     args = parser.parse_args(argv)
 
     if args.private and args.public:
@@ -390,6 +445,7 @@ def main(argv: list[str] | None = None):
             manifest_path=args.manifest,
             private=not args.public,
             dry_run=args.dry_run,
+            snapshot_dir=args.snapshot_dir,
         )
         files = result["files"]
         print(
@@ -408,44 +464,24 @@ def main(argv: list[str] | None = None):
     if not args.dir.is_dir():
         raise FileNotFoundError(f"Release directory does not exist: {args.dir}")
 
-    required = [
-        "config.json",
-        "configuration_orrery.py",
-        "modeling_orrery.py",
-        "tokenizer.json",
-        "README.md",
-    ]
-    missing = [f for f in required if not (args.dir / f).is_file()]
-    config_path = args.dir / "config.json"
-    if config_path.is_file():
-        config = json.loads(config_path.read_text(encoding="utf-8"))
-        for sibling in required_sibling_files(config):
-            if sibling not in missing and not (args.dir / sibling).is_file():
-                missing.append(sibling)
-    missing.extend(_verify_safetensors_weights(args.dir))
-    if missing:
-        raise FileNotFoundError(f"Release dir {args.dir} is missing required HF files: {missing}")
-
-    problems = audit_release_json(args.dir)
-    if problems:
-        raise ValueError(
-            f"Refusing to upload {args.dir}: remote-code pointers in the release JSON ({'; '.join(problems)}). "
-            f"Regenerate the release with train_lm/grow_model/merge_experts, or remove the entries."
-        )
-
-    if not args.skip_card_check:
-        tags = check_model_card(args.dir)
+    tags = _check_release_folder(args.dir, skip_card_check=args.skip_card_check)
+    if tags is not None:
         print(f"Model card tags match the checkpoint config: {tags}")
 
     files = release_upload_files(args.dir)
-    upload_entries: list[tuple[str, str]] = [(name, str(args.dir / name)) for name in files]
+    # Refuse links, hardlinks, reparse points and out-of-root files before any network call.
+    release_items = {name: (args.dir / name, args.dir) for name in files}
+    safe_upload.snapshot_files(release_items, None)
+    gguf_item = None
     if args.include_gguf is not None:
         gguf_info = verify_gguf_artifact(args.include_gguf)
         gguf_name = gguf_info["name"]
+        # Same containment as the release files; the root is the artifact's own directory.
+        gguf_item = {gguf_name: (args.include_gguf, Path(args.include_gguf).parent)}
+        safe_upload.snapshot_files(gguf_item, None)
         if gguf_name in files:
             raise ValueError(f"GGUF filename {gguf_name!r} collides with release file in {args.dir}")
         files.append(gguf_name)
-        upload_entries.append((gguf_name, str(args.include_gguf.resolve())))
         print(
             f"Verified GGUF artifact {gguf_name} "
             f"(v{gguf_info['version']}, tensors={gguf_info['tensor_count']}, bytes={gguf_info['bytes']})"
@@ -462,13 +498,32 @@ def main(argv: list[str] | None = None):
     from huggingface_hub import CommitOperationAdd, HfApi
 
     api = HfApi()
-    api.create_repo(repo_id=args.repo_id, repo_type="model", private=args.private, exist_ok=True)
-    operations = [CommitOperationAdd(path_in_repo=name, path_or_fileobj=src) for name, src in upload_entries]
-    info = api.create_commit(
-        repo_id=args.repo_id,
-        repo_type="model",
-        operations=operations,
-        commit_message="Upload Orrery release files",
-    )
+    with contextlib.ExitStack() as stack:
+        # Upload verified snapshot copies on the source volume; the original paths are never re-opened.
+        release_snap = stack.enter_context(safe_upload.snapshot_directory(args.dir, args.snapshot_dir))
+        snapshots = safe_upload.snapshot_files(release_items, release_snap, by_name=True)
+        if gguf_item is not None:
+            gguf_snap = release_snap if args.snapshot_dir is not None else stack.enter_context(
+                safe_upload.snapshot_directory(args.include_gguf)
+            )
+            snapshots.update(safe_upload.snapshot_files(gguf_item, gguf_snap, by_name=True))
+            copied = verify_gguf_artifact(snapshots[gguf_name])
+            if (copied["bytes"], copied["version"], copied["tensor_count"], copied["kv_count"]) != (
+                gguf_info["bytes"], gguf_info["version"], gguf_info["tensor_count"], gguf_info["kv_count"],
+            ):
+                raise ValueError("GGUF artifact changed between verification and snapshot")
+        # Re-run the content checks on the exact bytes about to be uploaded.
+        _check_release_folder(release_snap, skip_card_check=args.skip_card_check)
+        api.create_repo(repo_id=args.repo_id, repo_type="model", private=args.private, exist_ok=True)
+        operations = [
+            CommitOperationAdd(path_in_repo=name, path_or_fileobj=str(snapshots[name]))
+            for name in files
+        ]
+        info = api.create_commit(
+            repo_id=args.repo_id,
+            repo_type="model",
+            operations=operations,
+            commit_message="Upload Orrery release files",
+        )
     print(f"Uploaded {len(files)} files: {files}")
     print(f"Uploaded successfully: {getattr(info, 'commit_url', info)}")
