@@ -340,8 +340,8 @@ def test_the_confinement_probes_run_in_a_child_process_and_pass_only_when_every_
     run = _probe_run(ALL_DENIED)
     assert mgr.access_problems(user, run, python="py.exe", probes=PROBES) == []
     argv = run.seen[0]
-    assert argv[:4] == ["py.exe", "-I", "-B", "-c"] and argv[4] == winuser.ACCESS_PROBE_CODE  # a fixed program, run like a job
-    assert json.loads(argv[5]) == [list(p) for p in PROBES]
+    assert argv[:5] == ["py.exe", "-I", "-B", "-S", "-c"] and argv[5] == winuser.ACCESS_PROBE_CODE  # a fixed program, run like a job
+    assert json.loads(argv[6]) == [list(p) for p in PROBES]
     for label in ALL_DENIED:  # each probe on its own: only ACCESS_DENIED counts
         for bad in ("allowed", "error:2", "error:None"):
             assert mgr.access_problems(user, _probe_run({**ALL_DENIED, label: bad}), python="p", probes=PROBES) == [f"access-{label}:{bad}"[:40]]
@@ -365,24 +365,45 @@ def test_a_probe_file_that_got_created_is_removed_by_the_runner():
     assert problems == ["access-exchange:allowed:X/orrery_probe_1234abcd"[:40]] and removed == ["X/orrery_probe_1234abcd"]
 
 
-def test_the_probe_program_itself_reports_denied_allowed_and_errors(tmp_path):
-    """Run the real fixed probe program (this repo's code, stdlib only) on files in tmp: a read-only file is ACCESS_DENIED for write and
-    delete, a writable one is allowed, a missing one is an error, never 'denied'."""
-    locked, free = tmp_path / "locked.txt", tmp_path / "free.txt"
-    locked.write_text("x")
+def _run_probe(probes):
+    done = subprocess.run([sys.executable, "-I", "-B", "-S", "-c", winuser.ACCESS_PROBE_CODE, json.dumps(probes)], capture_output=True, timeout=60)
+    return json.loads(done.stdout)
+
+
+def test_the_probe_program_reports_allowed_and_errors_and_never_calls_an_error_denied(tmp_path):
+    free = tmp_path / "free.txt"
     free.write_text("x")
-    os.chmod(locked, 0o444)
-    probes = [["w", "write", str(locked)], ["d", "delete", str(locked)], ["r", "read", str(free)], ["l", "list", str(tmp_path)],
-              ["c", "create", str(tmp_path)], ["m", "read", str(tmp_path / "missing.txt")]]
-    try:
-        done = subprocess.run([sys.executable, "-I", "-B", "-c", winuser.ACCESS_PROBE_CODE, json.dumps(probes)], capture_output=True, timeout=60)
-        verdicts = json.loads(done.stdout)
-    finally:
-        os.chmod(locked, 0o666)
-    assert verdicts["r"] == "allowed" and verdicts["l"] == "allowed" and verdicts["c"].startswith("allowed:") and os.path.exists(verdicts["c"][8:])
-    assert verdicts["m"].startswith("error:") and verdicts["m"] != "denied"
+    verdicts = _run_probe([["r", "read", str(free)], ["w", "write", str(free)], ["l", "list", str(tmp_path)], ["c", "create", str(tmp_path)],
+                           ["m", "read", str(tmp_path / "missing.txt")], ["n", "rename", str(tmp_path / "missing.txt")]])
+    assert verdicts["r"] == "allowed" and verdicts["w"] == "allowed" and verdicts["l"] == "allowed"
+    assert verdicts["c"].startswith("allowed:") and os.path.exists(verdicts["c"][8:])
+    assert verdicts["m"].startswith("error:") and verdicts["n"].startswith("error:")
     if os.name == "nt":
-        assert verdicts["w"] == "denied" and verdicts["d"] == "denied"  # winerror 5
+        assert verdicts["m"] == "error:2" and verdicts["n"] == "error:2"  # file not found: the real Win32 code, not 'denied'
+
+
+@pytest.mark.skipif(os.name != "nt", reason="needs the Win32 error codes")
+def test_only_win32_access_denied_counts_as_denied_and_a_sharing_violation_is_an_error(tmp_path):
+    import _winapi
+    busy, directory = tmp_path / "busy.txt", tmp_path / "dir"
+    busy.write_text("x")
+    directory.mkdir()
+    held = _winapi.CreateFile(str(busy), 0x80000000 | 0x40000000, 0, 0, 3, 0x80, 0)  # GENERIC_READ|WRITE, share mode 0: nobody else may open it
+    try:
+        verdicts = _run_probe([["read-busy", "read", str(busy)], ["write-busy", "write", str(busy)], ["delete-busy", "delete", str(busy)],
+                               ["dir-as-file", "read", str(directory)]])
+    finally:
+        _winapi.CloseHandle(held)
+    assert verdicts["read-busy"] == "error:32" and verdicts["write-busy"] == "error:32" and verdicts["delete-busy"] == "error:32"
+    assert verdicts["dir-as-file"] == "denied"  # CreateFile on a directory without backup semantics is ERROR_ACCESS_DENIED (5)
+    assert _run_probe([["read-busy", "read", str(busy)]]) == {"read-busy": "allowed"}  # released: it is only the sharing mode that failed it
+
+
+def test_the_probe_program_maps_a_permission_error_to_denied_only_where_win32_codes_do_not_exist():
+    """On Windows ``_winapi`` supplies the code and a PermissionError without winerror 5 is an error; elsewhere (unit tests only)
+    errno stands in. The source must say so explicitly, so a refactor cannot make 'any PermissionError' count as denied."""
+    code = winuser.ACCESS_PROBE_CODE
+    assert "code(exc) == 5" in code and "_winapi is None and isinstance(exc, PermissionError)" in code
 
 
 class _Run:
@@ -458,10 +479,10 @@ def test_the_runner_preflight_probes_the_exchange_jobs_and_a_host_created_file_a
     calls = runner["api"].calls
     probe_argv = runner["runs"][2][0]
     jobs, nonce = os.path.join("X:/exchange", "jobs"), os.path.join("X:/exchange", "boot.nonce")
-    assert json.loads(probe_argv[5]) == [["exchange", "create", "X:/exchange"], ["jobs", "create", jobs], ["nonce-read", "read", nonce],
+    assert json.loads(probe_argv[6]) == [["exchange", "create", "X:/exchange"], ["jobs", "create", jobs], ["nonce-read", "read", nonce],
                                          ["nonce-write", "write", nonce], ["nonce-rename", "rename", nonce],
                                          ["nonce-delete", "delete", nonce]]  # create / read / open-for-write / rename / delete
-    assert probe_argv[4] == runner["module"].winuser.ACCESS_PROBE_CODE and runner["runs"][2][2]  # under the job user's token
+    assert probe_argv[:5] == [probe_argv[0], "-I", "-B", "-S", "-c"] and probe_argv[5] == runner["module"].winuser.ACCESS_PROBE_CODE and runner["runs"][2][2]  # under the job user's token
     assert any(c[0] == "set_quota" and c[2] == runner["module"].JOB_QUOTA_BYTES for c in calls)
     assert any(c[0] == "delete_user" for c in calls) and not runner["api"].users
     denies = [c[1] for c in calls if c[0] == "deny"]
@@ -552,7 +573,7 @@ def test_the_windows_executor_flags_dirty_and_refuses_the_tree_when_the_user_can
     executor._user = _user(mgr)
     executor.quiesce()
     assert executor.dirty == []  # quiet at once
-    api.process_script = [[7]]  # a process that survives every kill
+    api.process_script = [[7]]  # a process of the user that survives every kill
     mgr.quiesce = lambda user, **kw: winuser.JobUserManager.quiesce(mgr, user, sleep=lambda s: None)  # type: ignore[method-assign]
     with pytest.raises(jobcore.NotQuiet):
         executor.quiesce()

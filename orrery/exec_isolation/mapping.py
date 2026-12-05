@@ -27,16 +27,26 @@ DENY_FILES = frozenset({".git-credentials", ".netrc", "_netrc", "login data", "c
 # (``id_rsa_work``, ``id_ed25519_sk``, ...) are denied by prefix, any extension; ``.env*`` covers ``.envrc`` and friends.
 DENY_FILE_PATTERNS = ("ssh_host_*_key", "ssh_host_*_key.pub", "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "id_xmss*", "*.key",
                       "*.ppk", "*.pfx", "*.p12", "*.jks", "*.keystore", "*.kdbx", "*.p8", "*.pk8", ".pypirc", ".env*")
-# Any other ``id_<something>`` is an SSH identity when it has no extension or a key-ish one (a toolchain's ``id_id.msg`` locale file is not).
-_IDENTITY_EXTENSIONS = frozenset({"", ".pub", ".pem", ".key", ".old", ".bak", ".txt", ".json", ".backup", ".orig"})
+# Every other ``id_<something>`` is an SSH identity too, whatever its extension, except this small allowlist (a toolchain's ``id_id.msg``
+# locale file).
+_IDENTITY_ALLOWED_EXTENSIONS = frozenset({".msg"})
 CONTENT_SCAN_SUFFIXES = frozenset({".pem", ".crt", ".cer", ".asc", ".der"})
 MAX_CONTENT_SCAN_BYTES = 64 << 20  # a scanned-suffix file larger than this is REFUSED (never skipped)
 SCAN_CHUNK = 1 << 20
 SCAN_OVERLAP = 256  # longer than the longest header the pattern below can match (about 80 bytes)
-_PRIVATE_KEY = re.compile(rb"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----|PuTTY-User-Key-File-\d|openssh-key-v1\x00", re.I)
+# PEM ("-----BEGIN ... PRIVATE KEY-----"), RFC 4716 ("---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----"), PuTTY and OpenSSH new-format keys. The same
+# pattern is also run over the UTF-16 decodings of every window (PowerShell 5.1 ``Out-File`` writes UTF-16LE).
+_PRIVATE_KEY = re.compile(rb"-{4,5} ?BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)? ?-{4,5}|PuTTY-User-Key-File-\d|openssh-key-v1\x00", re.I)
+_PRIVATE_KEY_TEXT = re.compile(_PRIVATE_KEY.pattern.decode("latin-1"), re.I)
 # DER private keys have no text header: PKCS#8, RSAPrivateKey, DSA and EC private keys all start SEQUENCE { INTEGER 0|1|2, ... }, while
 # an X.509 certificate or request starts SEQUENCE { SEQUENCE ... }.
-_DER_PRIVATE_KEY = re.compile(rb"\A\x30(?:\x82..|\x81.|[\x00-\x7f])\x02\x01[\x00\x01\x02]", re.S)
+_DER_LENGTH = rb"(?:\x82..|\x81.|[\x00-\x7f])"
+# Version 0-3: PKCS#8 / RSA / DSA / EC private keys (0, 1, 2) and PKCS#12 (3). EncryptedPrivateKeyInfo is SEQUENCE { SEQUENCE { OID ... } }
+# with a PBE algorithm: PBES2 and the other PKCS#5 schemes 1.2.840.113549.1.5.1-13, the PKCS#12 PBEs 1.2.840.113549.1.12.1.1-6. (A public
+# key or a certificate has a different first OID or no OID there.)
+_DER_PRIVATE_KEY = re.compile(
+    rb"\A\x30" + _DER_LENGTH + rb"(?:\x02\x01[\x00-\x03]|\x30" + _DER_LENGTH
+    + rb"\x06[\x09\x0a]\x2a\x86\x48\x86\xf7\x0d\x01(?:\x05[\x01-\x0d]|\x0c\x01[\x01-\x06]))", re.S)
 # The standard library's own test data (stock Python ships throw-away private keys under Lib/test/certdata). The content scan is
 # skipped there only when the mapped root IS a CPython install (python.exe and Lib/os.py), and only at exactly these places.
 TEST_DATA_TREES = (("lib", "test"), ("lib", "idlelib", "idle_test"))
@@ -129,7 +139,7 @@ def contains_private_key(path: str) -> bool:
     read completely in chunks that overlap by SCAN_OVERLAP bytes, so a header cannot hide on a chunk boundary or after a long CA chain).
     Raises OSError when it cannot be read."""
     with open(path, "rb") as handle:
-        if _DER_PRIVATE_KEY.match(handle.read(32)):
+        if _DER_PRIVATE_KEY.match(handle.read(64)):
             return True
         handle.seek(0)
         tail = b""
@@ -137,13 +147,25 @@ def contains_private_key(path: str) -> bool:
             chunk = handle.read(SCAN_CHUNK)
             if not chunk:
                 return False
-            if _PRIVATE_KEY.search(tail + chunk):
+            window = tail + chunk
+            if _PRIVATE_KEY.search(window) or _utf16_private_key(window):
                 return True
-            tail = chunk[-SCAN_OVERLAP:]
+            tail = window[-SCAN_OVERLAP:]  # (tail + chunk) keeps the overlap correct even when a read comes back short
+
+
+def _utf16_private_key(window: bytes) -> bool:
+    """The header patterns over ``window`` decoded as UTF-16 (both byte orders and both alignments)."""
+    for offset in (0, 1):
+        part = window[offset:]
+        part = part[:len(part) // 2 * 2]
+        for encoding in ("utf-16-le", "utf-16-be"):
+            if _PRIVATE_KEY_TEXT.search(part.decode(encoding, "ignore")):
+                return True
+    return False
 
 
 def _is_ssh_identity(name: str) -> bool:
-    return name.startswith("id_") and os.path.splitext(name)[1] in _IDENTITY_EXTENSIONS
+    return name.startswith("id_") and os.path.splitext(name)[1] not in _IDENTITY_ALLOWED_EXTENSIONS
 
 
 def _is_cpython_install(root: Path) -> bool:

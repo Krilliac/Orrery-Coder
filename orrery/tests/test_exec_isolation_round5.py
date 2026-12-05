@@ -123,6 +123,13 @@ def _mgr(api):
     return winuser.JobUserManager(api, work_paths=["WORK"], protected_paths=["EXCHANGE"])
 
 
+JOB_SID = "S-1-5-21-1-2-3-1001"  # what FakeUserApi gives the job user
+
+
+def _calls(api):
+    return [c[0] for c in api.calls]
+
+
 def test_quiesce_loops_until_no_process_runs_under_the_users_sid():
     api = FakeUserApi()
     api.process_script = [[11, 12], [12], []]
@@ -130,20 +137,39 @@ def test_quiesce_loops_until_no_process_runs_under_the_users_sid():
     user = mgr.create()
     sleeps = []
     assert mgr.quiesce(user, sleep=sleeps.append) == []
-    calls = [c[0] for c in api.calls]
-    assert calls.count("user_process_ids") == 3 and calls.count("kill_user_processes") == 2 and len(sleeps) == 2
-    assert ("user_process_ids", user.sid) in api.calls  # enumerated by the user's token SID, not by a name filter
+    names = _calls(api)
+    assert names.count("list_processes") == 1 + 3 and names.count("kill_user_processes") == 3 and len(sleeps) == 2  # 1 baseline + 3 passes
 
 
-def test_quiesce_deletes_the_users_new_tasks_before_and_after_the_kill_loop():
+def test_quiesce_enumerates_the_processes_after_the_last_task_deletion():
+    """B2: the final task deletion used to run after quiet was declared. A pass is quiet only when it found no new task, so the pass
+    that deleted a task is never the last one, and an enumeration follows every deletion."""
     api = FakeUserApi()
     api.process_script = [[5], []]
     mgr = _mgr(api)
     user = mgr.create()
-    mgr.quiesce(user, sleep=lambda s: None)
-    names = [c[0] for c in api.calls]
-    first, last = names.index("delete_task"), len(names) - 1 - names[::-1].index("delete_task")
-    assert first < names.index("kill_user_processes") < last and ("delete_task", "\\evil") in api.calls
+    assert mgr.quiesce(user, sleep=lambda s: None) == []
+    names = _calls(api)
+    last_delete = len(names) - 1 - names[::-1].index("delete_task")
+    last_enumeration = len(names) - 1 - names[::-1].index("list_processes")
+    assert ("delete_task", "\\evil") in api.calls and last_enumeration > last_delete
+    assert names[-4:] == ["task_names", "list_processes", "kill_user_processes", "task_names"]  # the quiet pass: no task, no process, a closing listing
+
+
+def test_a_task_registered_between_the_listing_and_the_enumeration_makes_that_pass_not_quiet():
+    api = FakeUserApi()
+    mgr = _mgr(api)
+    user = mgr.create()
+    api._current_tasks = {"\\Microsoft\\Windows\\Defrag"}  # nothing new at the first listing
+    original = api.list_processes
+
+    def sneaky():
+        if len([c for c in api.calls if c[0] == "list_processes"]) == 1:  # during the first pass a new task appears
+            api._current_tasks.add("\\late")
+        return original()
+    api.list_processes = sneaky  # type: ignore[method-assign]
+    assert mgr.quiesce(user, sleep=lambda s: None) == []
+    assert ("delete_task", "\\late") in api.calls  # the closing listing saw it, the next pass deleted it and ran clean
 
 
 def test_quiesce_gives_up_after_bounded_attempts_and_reports_not_quiet():
@@ -153,10 +179,10 @@ def test_quiesce_gives_up_after_bounded_attempts_and_reports_not_quiet():
     user = mgr.create()
     sleeps = []
     assert "not-quiet" in mgr.quiesce(user, sleep=sleeps.append, attempts=4)
-    assert [c[0] for c in api.calls].count("user_process_ids") == 4 and len(sleeps) == 4
+    assert _calls(api).count("list_processes") == 1 + 4 and len(sleeps) == 4
 
 
-@pytest.mark.parametrize("fail", ["user_process_ids", "kill_user_processes"])
+@pytest.mark.parametrize("fail", ["list_processes", "kill_user_processes"])
 def test_quiesce_that_cannot_enumerate_or_kill_is_not_quiet(fail):
     api = FakeUserApi()
     api.process_script = [[9]]
@@ -164,7 +190,82 @@ def test_quiesce_that_cannot_enumerate_or_kill_is_not_quiet(fail):
     user = mgr.create()
     api.fail_on = fail
     problems = mgr.quiesce(user, sleep=lambda s: None, attempts=3)
-    assert "not-quiet" in problems and ("enumerate-processes" in problems if fail == "user_process_ids" else "kill-user-processes" in problems)
+    assert "not-quiet" in problems and ("enumerate-processes" in problems if fail == "list_processes" else "kill-user-processes" in problems)
+
+
+@pytest.mark.parametrize("fail,label", [("task_names", "list-tasks"), ("delete_task", "delete-task")])
+def test_a_task_listing_or_deletion_failure_is_never_quiet(fail, label):
+    api = FakeUserApi()
+    mgr = _mgr(api)
+    user = mgr.create()
+    api.fail_on = fail
+    problems = mgr.quiesce(user, sleep=lambda s: None, attempts=3)
+    assert label in problems and "not-quiet" in problems
+
+
+def test_quiesce_kills_the_users_processes_on_every_pass_even_when_none_was_seen():
+    api = FakeUserApi()
+    api.process_script = [[]]
+    mgr = _mgr(api)
+    user = mgr.create()
+    api.baseline_processes = {1: "S-1-5-18"}
+    assert mgr.quiesce(user, sleep=lambda s: None) == []
+    names = _calls(api)
+    assert names.count("kill_user_processes") == names.count("list_processes") - 1 >= 1  # one kill per pass, with or without a sighting
+
+
+# ---- B1: whose process is it? (baseline pids are {pid: owner})
+def _quiesce_with(entries, baseline=None, attempts=2):
+    api = FakeUserApi()
+    if baseline is not None:
+        api.baseline_processes = baseline
+    api.process_script = [entries]
+    mgr = _mgr(api)
+    user = mgr.create()
+    return mgr.quiesce(user, sleep=lambda s: None, attempts=attempts), api
+
+
+def test_a_process_whose_owner_cannot_be_read_and_is_not_in_the_baseline_is_alive():
+    problems, _ = _quiesce_with({50: None})
+    assert "not-quiet" in problems
+
+
+def test_an_unreadable_baseline_process_that_is_still_unreadable_is_ignored():
+    problems, _ = _quiesce_with({4: None}, baseline={4: None})  # pid 4 was unreadable before the job and still is
+    assert problems == []
+
+
+def test_a_process_of_another_readable_owner_outside_the_baseline_is_not_the_jobs():
+    problems, _ = _quiesce_with({60: "S-1-5-21-9-9-9-500"})
+    assert problems == []
+
+
+def test_a_process_that_really_exited_is_ignored():
+    problems, _ = _quiesce_with({})  # the api omits a pid whose OpenProcess says invalid parameter
+    assert problems == []
+
+
+def test_a_baseline_pid_reused_by_the_job_is_alive():
+    """A baseline process exited and the job's process got its pid: it is owned by the job SID now, so the baseline never exempts it."""
+    problems, _ = _quiesce_with({7: JOB_SID}, baseline={7: "S-1-5-18"})
+    assert "not-quiet" in problems
+
+
+def test_a_baseline_pid_whose_owner_changed_to_another_non_job_owner_is_alive():
+    problems, _ = _quiesce_with({7: "S-1-5-21-9-9-9-500"}, baseline={7: "S-1-5-18"})
+    assert "not-quiet" in problems
+    problems, _ = _quiesce_with({7: None}, baseline={7: "S-1-5-18"})  # readable before, unreadable now
+    assert "not-quiet" in problems
+
+
+def test_a_baseline_pid_still_owned_by_its_baseline_owner_stays_exempt():
+    problems, _ = _quiesce_with({7: "S-1-5-18"}, baseline={7: "S-1-5-18"})
+    assert problems == []
+
+
+def test_a_baseline_pid_owned_by_the_job_sid_in_the_baseline_itself_is_never_exempt():
+    problems, _ = _quiesce_with({7: JOB_SID}, baseline={7: JOB_SID})  # the owner condition comes first: the job SID is never exempt
+    assert "not-quiet" in problems
 
 
 def test_a_job_that_cannot_be_made_quiet_returns_no_tree_and_an_error_result(tmp_path, monkeypatch):
@@ -204,8 +305,9 @@ def test_the_real_enumeration_finds_this_process_by_its_own_token_sid():
     api = winuser.Win32UserApi()
     sid = api._process_user_sid(os.getpid())
     assert sid and sid.startswith("S-1-5-")
-    assert os.getpid() in api.user_process_ids(sid)
-    assert os.getpid() not in api.user_process_ids("S-1-5-21-1-2-3-9999")
+    found = api.list_processes()
+    assert found.get(os.getpid()) == sid  # listed with its owner's token SID
+    assert all(owner is None or owner.startswith("S-1-") for owner in found.values())
 
 
 # ====================================================================================================== S2: no impersonation

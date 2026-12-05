@@ -131,6 +131,33 @@ def patient(session) -> None:
     session._sleep = sleep
 
 
+def virtual_clock(session) -> dict:
+    """An injected clock for a guest that never answers. Time moves only while a job directory exists (by exactly the amount
+    the host asked to sleep, with no real waiting) and is frozen otherwise, so boot and locking behave as usual and a
+    deadline is crossed after a fixed number of polls however loaded the machine is. Returns the state: ``state["job_time"]``
+    is the virtual time spent waiting with a job in flight."""
+    state = {"now": 1000.0, "job_time": 0.0}
+
+    def job_exists() -> bool:
+        exchange_dir = session._exchange
+        if exchange_dir is None:
+            return False
+        try:
+            return bool(os.listdir(exchange_dir / "jobs"))
+        except OSError:
+            return False
+
+    def sleep(seconds: float) -> None:
+        time.sleep(0.001)
+        if job_exists():
+            state["now"] += seconds
+            state["job_time"] += seconds
+
+    session._clock = lambda: state["now"]
+    session._sleep = sleep
+    return state
+
+
 class FakeGuest(threading.Thread):
     """The in-VM runner loop with a scripted executor. ``tamper(job_dir)`` runs after each job (a hostile guest)."""
 

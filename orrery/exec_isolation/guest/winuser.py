@@ -28,32 +28,48 @@ ADMINS_GROUP_SID = "S-1-5-32-544"
 # It prints {label: "denied" | "allowed" | "allowed:<created file>" | "error:<winerror>"}.
 ACCESS_PROBE_CODE = """
 import json, os, secrets, sys
+try:
+    import _winapi
+except ImportError:  # not Windows (only the unit tests run the program elsewhere): errno stands in for the Win32 error
+    _winapi = None
 out = {}
+
+
+def code(exc):
+    value = getattr(exc, "winerror", None)
+    return 5 if value is None and _winapi is None and isinstance(exc, PermissionError) else value
+
+
+def touch(path, access, disposition):
+    # CreateFile reports the REAL Win32 error (ACCESS_DENIED is 5, a sharing violation 32); the C runtime's open() reports no winerror
+    # for either, so it cannot tell a denial from a busy file.
+    if _winapi is None:
+        os.close(os.open(path, (os.O_WRONLY if access else os.O_RDONLY) | (os.O_CREAT | os.O_EXCL if disposition == 1 else 0)))
+        return
+    handle = _winapi.CreateFile(path, access or 0x80000000, 7, 0, disposition, 0x80, 0)  # share read|write|delete, NORMAL
+    _winapi.CloseHandle(handle)
+
+
 for label, kind, path in json.loads(sys.argv[1]):
     try:
         if kind == "create":
             made = os.path.join(path, "orrery_probe_" + secrets.token_hex(4))
-            os.close(os.open(made, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600))
+            touch(made, 0x40000000, 1)  # GENERIC_WRITE, CREATE_NEW
             out[label] = "allowed:" + made
             continue
         if kind == "list":
             os.listdir(path)
         elif kind == "read":
-            with open(path, "rb") as handle:
-                handle.read(1)
+            touch(path, 0, 3)  # GENERIC_READ, OPEN_EXISTING
         elif kind == "write":
-            os.close(os.open(path, os.O_WRONLY | getattr(os, "O_BINARY", 0)))
+            touch(path, 0x40000000, 3)  # GENERIC_WRITE, OPEN_EXISTING (nothing is written)
         elif kind == "rename":
             os.rename(path, path + ".orrery_probe")
         elif kind == "delete":
             os.unlink(path)
         out[label] = "allowed"
-    except PermissionError as exc:
-        # ACCESS_DENIED is winerror 5 from the Win32 calls (listdir, unlink, rename) and no winerror (errno EACCES) from the C runtime's
-        # open(); any other PermissionError (a sharing violation is winerror 32) is an error, not a proof.
-        out[label] = "denied" if getattr(exc, "winerror", None) in (5, None) else "error:%s" % getattr(exc, "winerror", None)
     except OSError as exc:
-        out[label] = "error:%s" % getattr(exc, "winerror", None)
+        out[label] = "denied" if code(exc) == 5 else "error:%s" % code(exc)
 print(json.dumps(out))
 """
 
@@ -80,7 +96,7 @@ class JobUserManager:
     """``api`` interface (all methods raise JobUserError on failure):
     create_user(name, password), delete_user(name), add_to_users_group(name), sid_of(name) -> str, logon(name, password) -> token,
     close_token(token), grant(path, sid), deny(path, sid), revoke(path, sid), kill_user_processes(name), task_names() -> set[str],
-    delete_task(task), delete_profile(sid), set_quota(name, limit_bytes), user_process_ids(sid) -> list[int].
+    delete_task(task), delete_profile(sid), set_quota(name, limit_bytes), list_processes() -> dict[pid, owner SID or None].
 
     ``quota_bytes`` (when set) is a per-user disk quota on the guest volume; failing to set it refuses the job."""
 
@@ -89,6 +105,7 @@ class JobUserManager:
         self.api, self.work_paths, self.protected_paths, self._rand = api, list(work_paths), list(protected_paths), rand
         self.quota_bytes = quota_bytes
         self._baseline_tasks: set[str] = set()
+        self._baseline_pids: dict[int, str | None] = {}
 
     def create(self) -> JobUser:
         name, password = random_credentials(self._rand)
@@ -98,6 +115,7 @@ class JobUserManager:
         applied: list[tuple[str, str]] = []
         try:
             self._baseline_tasks = set(api.task_names())
+            self._baseline_pids = dict(api.list_processes())  # {pid: owner}: what already runs is not the job's
             api.create_user(name, password)
             created = True
             api.add_to_users_group(name)  # the Users group only; never Administrators
@@ -147,40 +165,64 @@ class JobUserManager:
         step("delete-profile", api.delete_profile, user.sid)
         return problems
 
+    def _alive(self, user: JobUser) -> list[int]:
+        """Processes that may belong to the job. The baseline is {pid: owner}, because a pid can be reused by the job once a
+        baseline process exits: a baseline pid is exempt only while its owner is NOT the job user and is still the owner recorded
+        in the baseline (both unreadable counts as the same). Outside the baseline a process is alive when the job user owns it or
+        nobody can read its owner (fail closed); only a process that has really gone is ignored (the api omits it)."""
+        found = []
+        for pid, owner in self.api.list_processes().items():
+            if pid in self._baseline_pids:
+                if owner != user.sid and owner == self._baseline_pids[pid]:
+                    continue
+                found.append(pid)
+            elif owner is None or owner == user.sid:
+                found.append(pid)
+        return sorted(found)
+
     def quiesce(self, user: JobUser, sleep=time.sleep, attempts: int = 10) -> list[str]:
-        """After the job's last step and BEFORE its files are read back: delete the tasks it created and kill its processes, repeating
-        until enumerating the processes that run under the user's SID finds none (bounded). ``"not-quiet"`` in the result means the
-        user is still active (or could not be enumerated): the caller must not read the work tree back."""
+        """After the job's last step and BEFORE its files are read back, repeat (bounded): delete the tasks the job created, enumerate
+        the processes, kill what is left. A pass is quiet only when it found no new task, had no task error and found no process; the
+        enumeration always comes AFTER the task deletion of the same pass. Any task-listing or deletion failure, and any pass limit
+        reached without a quiet pass, yields ``"not-quiet"``: the caller must not read the work tree back."""
         api = self.api
         problems: set[str] = set()
-
-        def delete_new_tasks() -> None:
-            try:
-                for task in sorted(set(api.task_names()) - self._baseline_tasks):
-                    try:
-                        api.delete_task(task)
-                    except Exception:
-                        problems.add("delete-task")
-            except Exception:
-                problems.add("list-tasks")
-        delete_new_tasks()
         quiet = False
         for _attempt in range(max(1, attempts)):
+            clean = True
             try:
-                alive = api.user_process_ids(user.sid)
+                new_tasks = sorted(set(api.task_names()) - self._baseline_tasks)
+            except Exception:
+                problems.add("list-tasks")
+                new_tasks, clean = [], False
+            for task in new_tasks:
+                clean = False
+                try:
+                    api.delete_task(task)
+                except Exception:
+                    problems.add("delete-task")
+            try:
+                alive = self._alive(user)
             except Exception:
                 problems.add("enumerate-processes")
                 break
-            if not alive:
-                quiet = True
-                break
-            try:
+            if alive:
+                clean = False
+            try:  # every pass, not only after a sighting: a process the enumeration could not see is still the user's
                 api.kill_user_processes(user.name)
             except Exception:
                 problems.add("kill-user-processes")
+            try:  # a process killed just now may have registered a task after this pass's listing: that is a not-quiet pass too
+                if set(api.task_names()) - self._baseline_tasks:
+                    clean = False
+            except Exception:
+                problems.add("list-tasks")
+                clean = False
+            if clean:
+                quiet = True
+                break
             sleep(0.2)
-        delete_new_tasks()  # a task that was running when the first pass looked is created before the processes die
-        if not quiet:
+        if not quiet or problems & {"list-tasks", "delete-task"}:
             problems.add("not-quiet")
         return sorted(problems)
 
@@ -190,7 +232,7 @@ class JobUserManager:
         are applied by us, never assumed (mapped-folder DACLs may not be enforced), and the probes run in a CHILD PROCESS under the
         job's own primary token (``run(argv)`` is the same path a job takes), not by impersonating on a runner thread."""
         try:
-            outcome = run([python, "-I", "-B", "-c", ACCESS_PROBE_CODE, json.dumps([list(p) for p in probes])])
+            outcome = run([python, "-I", "-B", "-S", "-c", ACCESS_PROBE_CODE, json.dumps([list(p) for p in probes])])
             if outcome.exit != 0 or outcome.timed_out or outcome.launch_error:
                 return ["access-probe-failed"]
             verdicts = json.loads(bytes(outcome.stdout).decode("utf-8", "replace"))
@@ -290,6 +332,17 @@ class Win32UserApi:
         self.advapi.GetTokenInformation.restype = wintypes.BOOL
         self.k32.K32EnumProcesses.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
         self.k32.K32EnumProcesses.restype = wintypes.BOOL
+        self.k32.GetCurrentProcess.argtypes = []
+        self.k32.GetCurrentProcess.restype = wintypes.HANDLE
+        self.advapi.LookupPrivilegeValueW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p]
+        self.advapi.LookupPrivilegeValueW.restype = wintypes.BOOL
+        self.advapi.AdjustTokenPrivileges.argtypes = [wintypes.HANDLE, wintypes.BOOL, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p,
+                                                      ctypes.c_void_p]
+        self.advapi.AdjustTokenPrivileges.restype = wintypes.BOOL
+        try:  # best effort: lets the runner read the owner of (almost) every process; the result is logged by the runner
+            self.debug_privilege = self._enable_debug_privilege()
+        except Exception:
+            self.debug_privilege = False
         self.advapi.CreateProcessAsUserW.argtypes = [wintypes.HANDLE, wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p,
                                                      ctypes.c_void_p, wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p,
                                                      wintypes.LPCWSTR, ctypes.c_void_p, ctypes.c_void_p]
@@ -421,28 +474,53 @@ class Win32UserApi:
         self._run([fsutil, "quota", "modify", drive, str(int(limit_bytes)), str(int(limit_bytes)),
                    f"{computer}\\{name}" if computer else name])
 
-    def _process_user_sid(self, pid: int) -> str | None:
-        """The user SID in the token of process ``pid`` (None when it cannot be opened or queried)."""
+    def _enable_debug_privilege(self) -> bool:
+        """Try to enable SeDebugPrivilege in the runner's token. False when the token does not hold it (not an error)."""
         ct, wt = self.ct, self.wt
+
+        class Luid(ct.Structure):
+            _fields_ = [("low", wt.DWORD), ("high", wt.LONG)]
+
+        class TokenPrivileges(ct.Structure):
+            _fields_ = [("count", wt.DWORD), ("luid", Luid), ("attributes", wt.DWORD)]
+        token = wt.HANDLE()
+        if not self.advapi.OpenProcessToken(self.k32.GetCurrentProcess(), 0x20 | 0x8, ct.byref(token)):  # ADJUST_PRIVILEGES | QUERY
+            return False
+        try:
+            luid = Luid()
+            if not self.advapi.LookupPrivilegeValueW(None, "SeDebugPrivilege", ct.byref(luid)):
+                return False
+            privileges = TokenPrivileges(1, luid, 0x2)  # SE_PRIVILEGE_ENABLED
+            ct.set_last_error(0)
+            ok = self.advapi.AdjustTokenPrivileges(token, False, ct.byref(privileges), ct.sizeof(privileges), None, None)
+            return bool(ok) and ct.get_last_error() == 0  # ERROR_NOT_ALL_ASSIGNED (1300) means the token does not hold it
+        finally:
+            self.k32.CloseHandle(token)
+
+    def _process_owner(self, pid: int) -> tuple[str, str | None]:
+        """``("gone", None)`` when the process has really exited (OpenProcess fails with ERROR_INVALID_PARAMETER), ``("ok", sid)`` with
+        the user SID of its token, or ``("unreadable", None)`` for a process that exists but whose owner could not be read."""
+        ct, wt = self.ct, self.wt
+        ct.set_last_error(0)
         process = self.k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
         if not process:
-            return None
+            return ("gone", None) if ct.get_last_error() == 87 else ("unreadable", None)
         try:
             token = wt.HANDLE()
             if not self.advapi.OpenProcessToken(process, 0x8, ct.byref(token)):  # TOKEN_QUERY
-                return None
+                return "unreadable", None
             try:
                 size = wt.DWORD()
                 self.advapi.GetTokenInformation(token, 1, None, 0, ct.byref(size))  # TokenUser
                 buf = ct.create_string_buffer(max(size.value, 64))
                 if not self.advapi.GetTokenInformation(token, 1, buf, len(buf), ct.byref(size)):
-                    return None
+                    return "unreadable", None
                 sid = ct.c_void_p.from_buffer(buf).value  # TOKEN_USER.User.Sid is the first field
                 text = wt.LPWSTR()
                 if not sid or not self.advapi.ConvertSidToStringSidW(sid, ct.byref(text)):
-                    return None
+                    return "unreadable", None
                 try:
-                    return text.value
+                    return "ok", text.value
                 finally:
                     self.k32.LocalFree(ct.cast(text, ct.c_void_p))
             finally:
@@ -450,8 +528,13 @@ class Win32UserApi:
         finally:
             self.k32.CloseHandle(process)
 
-    def user_process_ids(self, sid: str) -> list[int]:
-        """Process ids whose token belongs to ``sid``. Raises JobUserError when the process list cannot be read."""
+    def _process_user_sid(self, pid: int) -> str | None:
+        state, sid = self._process_owner(pid)
+        return sid if state == "ok" else None
+
+    def list_processes(self) -> dict[int, str | None]:
+        """Every running process id -> the SID of its owner, or None when it exists but the owner cannot be read (never dropped:
+        an unreadable process must count as possibly the job's). Raises JobUserError when the process list cannot be read."""
         ct, wt = self.ct, self.wt
         capacity = 4096
         while True:
@@ -462,10 +545,13 @@ class Win32UserApi:
             if needed.value < ct.sizeof(pids) or capacity >= 1 << 20:
                 break
             capacity *= 4
-        found = []
+        found: dict[int, str | None] = {}
         for pid in pids[:needed.value // ct.sizeof(wt.DWORD)]:
-            if pid and self._process_user_sid(int(pid)) == sid:
-                found.append(int(pid))
+            if not pid:
+                continue
+            state, sid = self._process_owner(int(pid))
+            if state != "gone":
+                found[int(pid)] = sid
         return found
 
     # -- clean-up

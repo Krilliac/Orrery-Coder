@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT))
 from orrery.exec_isolation import config, langspec, mapping, wire, wsb, wsl  # noqa: E402
 from orrery.exec_isolation.guest import bundle, exchange, linux_runner, seccomp  # noqa: E402
 from orrery.execution_guard import ExecutionRefused  # noqa: E402
-from orrery.tests.exec_isolation_fakes import (VM_ID, FakeVmDriver, FakeWslTransport, ScriptedExecutor, patient,  # noqa: E402
+from orrery.tests.exec_isolation_fakes import (VM_ID, FakeVmDriver, FakeWslTransport, ScriptedExecutor, patient, virtual_clock,  # noqa: E402
                                                echo_token_script, fake_home, multilang_request, wsb_config, wsl_config)
 from orrery.tests.test_exec_isolation_core import _try_link  # noqa: E402
 
@@ -578,10 +578,12 @@ def test_more_windows_reserved_names_are_refused(name):
 
 def test_a_sample_that_overruns_the_wall_budget_fails_that_sample_only(make_session):
     session, driver = make_session(hang=True)
+    clock = virtual_clock(session)
     request = multilang_request("py", timeout=0.3, compile_timeout=0.3)
-    started = __import__("time").monotonic()
     compile_outcome, run_outcome = wsb.run_multilang(session, request)
-    assert run_outcome.timed_out is True and __import__("time").monotonic() - started < request["limits"]["wall_time_s"]
+    assert run_outcome.timed_out is True
+    budget = request["limits"]["wall_time_s"]
+    assert 0 < clock["job_time"] <= budget + session._poll * 2  # the virtual time spent waiting is the budget plus at most a poll
 
 
 def test_no_native_privileges_warning_when_an_isolation_backend_is_selected(monkeypatch, capsys):
@@ -671,8 +673,12 @@ from orrery.exec_isolation.guest import winuser  # noqa: E402
 class FakeUserApi:
     def __init__(self, fail_on=None, tasks_before=("\\Microsoft\\Windows\\Defrag",), tasks_after=("\\Microsoft\\Windows\\Defrag", "\\evil")):
         self.calls, self.fail_on = [], fail_on
-        self.process_script = []
+        self.process_script = []  # per list_processes() call after create(): a list of the user's pids or {pid: owner sid or None}
+        self.baseline_processes = {1: "S-1-5-18", 4: None}  # what runs before the job (a system process whose owner is unreadable too)
+        self._process_calls = 0
         self._tasks = [set(tasks_before), set(tasks_after)]
+        self._current_tasks = set(tasks_after)  # what the scheduler holds now: a deleted task is gone
+        self._first_tasks = True
         self.users = {}
 
     def _do(self, name, *args):
@@ -682,7 +688,10 @@ class FakeUserApi:
 
     def task_names(self):
         self._do("task_names")
-        return set(self._tasks[0] if sum(1 for c in self.calls if c[0] == "task_names") == 1 else self._tasks[1])
+        if self._first_tasks:  # the baseline taken when the user is created
+            self._first_tasks = False
+            return set(self._tasks[0])
+        return set(self._current_tasks)
 
     def create_user(self, name, password):
         self._do("create_user", name, password)
@@ -720,6 +729,7 @@ class FakeUserApi:
 
     def delete_task(self, task):
         self._do("delete_task", task)
+        self._current_tasks.discard(task)
 
     def delete_profile(self, sid):
         self._do("delete_profile", sid)
@@ -727,13 +737,16 @@ class FakeUserApi:
     def set_quota(self, name, limit_bytes):
         self._do("set_quota", name, limit_bytes)
 
-    process_script: list = []  # one pid list per user_process_ids() call (the last repeats); empty = nothing runs
-
-    def user_process_ids(self, sid):
-        self._do("user_process_ids", sid)
-        if not self.process_script:
-            return []
-        return list(self.process_script.pop(0) if len(self.process_script) > 1 else self.process_script[0])
+    def list_processes(self):
+        self._do("list_processes")
+        self._process_calls += 1
+        if self._process_calls == 1:  # create(): the baseline
+            return dict(self.baseline_processes)
+        entry = {}
+        if self.process_script:
+            raw = self.process_script.pop(0) if len(self.process_script) > 1 else self.process_script[0]
+            entry = dict(raw) if isinstance(raw, dict) else {pid: "S-1-5-21-1-2-3-1001" for pid in raw}
+        return {**self.baseline_processes, **entry}
 
 
 def manager(api):

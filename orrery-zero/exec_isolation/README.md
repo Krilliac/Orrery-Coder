@@ -39,10 +39,15 @@ falls back to native execution.
    Mapping guard (allowlist plus deny scan, `orrery/exec_isolation/mapping.py`): refused are UNC, extended-length (`\\?\`) and `\\localhost\C$`
    aliases, drive roots, folders that contain the user profile, the temp folder or this repository, links/junctions inside the tree, and
    trees that hold `.ssh`, `.aws`, `.azure`, `.config\gh`, `.cache\huggingface`, `.cargo\credentials*`, `.git-credentials`, `.netrc`, an `.npmrc` with a
-   token, browser profiles or `AppData\Roaming`; files named `id_*` (an SSH identity: `id_rsa_work`, `id_ed25519_sk`, ... any suffix; a locale file such as `id_id.msg` is not), `*.key`, `*.ppk`, `*.pfx`,
+   token, browser profiles or `AppData\Roaming`; files named `id_*` (an SSH identity: `id_rsa_work`, `id_work.2024`, ... every `id_` name and any suffix is refused; the one allowlisted extension is `.msg`, the stock locale file `id_id.msg`), `*.key`, `*.ppk`, `*.pfx`,
    `*.p12`, `*.jks`, `*.p8`, `*.pk8`, `*.kdbx`, `ssh_host_*_key`, `.pypirc`, `.env*` (so `.envrc` too); and any `.pem`/`.crt`/`.cer`/`.asc`/`.der`
-   file that holds a private key: the WHOLE file is read in overlapping chunks (a key appended after a long CA chain is found), a DER private key is
-   recognised by its ASN.1 prefix, and a scanned-suffix file larger than 64 MiB is refused, never skipped. Certificates and public CA bundles are
+   file that holds a private key: the WHOLE file is read in overlapping chunks (a key appended after a long CA chain is found) and searched for the
+   PEM header (`-----BEGIN ... PRIVATE KEY-----`, encrypted or not), the RFC 4716 header (`---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----`), PuTTY and
+   OpenSSH new-format markers, in plain bytes AND as UTF-16 text (LE or BE, with or without a BOM: PowerShell 5.1 and Notepad write UTF-16); a DER
+   file is recognised by its ASN.1 prefix, whatever its suffix: an unencrypted PKCS#8 / RSA / DSA / EC private key, an EncryptedPrivateKeyInfo
+   whose algorithm is PBES2 or another PKCS#5 / PKCS#12 PBE (OIDs 1.2.840.113549.1.5.1-13 and 1.2.840.113549.1.12.1.1-6), and a PKCS#12 file (version 3)
+   under a `.cer`/`.der` name. Only those forms are detected; other encodings (base64 inside another format, compressed or archived keys) are not,
+   which is why the next paragraph matters. A scanned-suffix file larger than 64 MiB is refused, never skipped. Certificates and public CA bundles are
    fine, so a stock Python and Git for Windows pass; the one exception is the standard library's own test data under `Lib\test` and
    `Lib\idlelib\idle_test`, which holds throw-away keys, and only when the mapped folder is a CPython install (`python.exe` and `Lib\os.py`).
    **The deny list cannot catch every secret format** (a service-account JSON, a key pasted into a `.txt`, an `.ovpn` profile, `secring.gpg`, ...):
@@ -127,9 +132,16 @@ Untrusted: the model's code, everything the guest returns, files it creates.
   administrator or high-integrity token, and the mapped `python -I -c 1` must start (toolchain readable, desktop usable); otherwise it refuses to
   start. Each job user also gets an NTFS disk quota of 2 GiB on the guest's system volume (`fsutil quota`); if the quota cannot be set the job is
   refused. The job process inherits only its three standard handles (a handle list), nothing else the runner holds open. After the last step the
-  user's tasks are deleted and its processes are killed in a loop BEFORE the work tree is read back, until enumerating the processes under the
-  user's SID finds none (bounded); if it never goes quiet no tree is returned and that sample fails as untrusted (`untrusted_result`), the VM is
-  replaced and the eval goes on. Any later failure refuses the job. With `trusted_input_batching` each job leaves one deny entry (for its deleted
+  user's tasks are deleted and its processes are killed in a loop BEFORE the work tree is read back. The runner records every process and its
+  owner (`{pid: owner SID}`) before the user exists; each pass deletes the user's new tasks, then enumerates the processes (after the deletion),
+  kills the user's processes (on every pass, seen or not) and lists the tasks once more. A pass is quiet only when it found no new task, had no task
+  error and no process: a process owned by the job user is alive, so is one whose owner cannot be read (fail closed), and so is a pid that was in the baseline
+  but is now owned by the job user or by a different owner than before (a reused pid); only a process that has really exited is ignored. The runner
+  also tries to enable `SeDebugPrivilege` so that owners can be read, and writes whether it got it to `runner.log` in the exchange folder
+  (`debug_privilege=True|False`). The loop is bounded; if it never goes quiet, or a task listing or deletion fails, no tree is returned and that
+  sample fails as untrusted (`untrusted_result`), the VM is replaced and the eval goes on. The number of such samples is counted per run
+  (`WsbSession.summary()["not_quiet_samples"]`) and logged as a warning when the session closes; it never aborts the run. Not done: accounting
+  through a persistent Windows job object (each step has its own job object, closed with the step), so the process list is the only evidence. Any later failure refuses the job. With `trusted_input_batching` each job leaves one deny entry (for its deleted
   user) on the exchange folder, so `max_batch_jobs` is capped at 200. There is no fallback to running as the runner: `windows_sandbox.job_user` (default true) can be switched off for debugging only and
   the host refuses a runner that does not report an active job user while it is on. UNVERIFIED until the e2e run: ACLs on the mapped
   (shared) folders, `LogonUser` interactive logon in the sandbox, `CreateProcessAsUser` from the runner, readability of the read-only
@@ -139,7 +151,7 @@ Untrusted: the model's code, everything the guest returns, files it creates.
 * Disk: the exchange folder lives on the host (`exchange_root`, default the temp dir). A job no longer writes there (job user), the
   runner's own output is bounded by the bundle limits, and the host refuses to start a job when the exchange volume has less than
   `min_free_mb` (default 2048) free. It also checks the volume that holds the Windows Sandbox's own disk, taken to be the one with `%ProgramData%`
-  (UNVERIFIED: the differencing disk is documented under `ProgramData\Microsoft\Windows\Containers`; no VM was available to confirm it). For hostile or large workloads put `exchange_root` on a dedicated volume or VHD so a full disk cannot
+  (UNVERIFIED: the differencing disk is documented under `ProgramData\Microsoft\Windows\Containers`; no VM was available to confirm it). When that folder cannot be found, a warning is logged once per session and only the exchange volume is checked. For hostile or large workloads put `exchange_root` on a dedicated volume or VHD so a full disk cannot
   affect the host system volume.
 * Network-off is checked at runtime in a locale independent way (PowerShell JSON: `Get-NetIPAddress` for IPv4 and IPv6 and the two default
   routes); IPv6-only networks, non-English Windows and unparseable output all count as "not isolated". The CLI driver spells every "off"

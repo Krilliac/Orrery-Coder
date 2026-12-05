@@ -10,6 +10,7 @@ host). A background thread may restart the VM between batches; the next job wait
 from __future__ import annotations
 
 import atexit
+import logging
 import hmac
 import json
 import os
@@ -406,6 +407,8 @@ class WsbSession:
         self._stuck = False
         self.boots: list[float] = []
         self.restarts = 0
+        self.not_quiet_samples = 0  # jobs that could not be stopped: failed as untrusted, VM replaced (counted, never an abort)
+        self._warned_disk = False
         self._closed = False
         atexit.register(self.close)
 
@@ -519,11 +522,19 @@ class WsbSession:
         if base is not None:
             wire.safe_rmtree(base)  # only here: the VM is confirmed stopped, so the guest cannot race the deletion
 
+    def summary(self) -> dict:
+        """Counters for the run report."""
+        return {"boots": len(self.boots), "restarts": self.restarts, "not_quiet_samples": self.not_quiet_samples}
+
     def close(self) -> None:
         with self._state:
             if self._closed:
                 return
             self._closed = True
+            if self.not_quiet_samples:
+                logging.getLogger("orrery.exec_isolation").warning(
+                    "windows-sandbox: %d sample(s) could not be stopped inside the guest and failed as untrusted_result (the VM was "
+                    "replaced each time)", self.not_quiet_samples)
             thread = self._restart_thread
         if thread is not None:
             thread.join(timeout=120)  # outside the state lock: the thread needs it to notice that we are closed
@@ -584,6 +595,11 @@ class WsbSession:
             if shutil.disk_usage(exchange).free < self.cfg.min_free_mb << 20:  # the exchange is on the host's disk
                 raise ExecutionRefused("not enough free disk space on the exchange volume; free space or lower min_free_mb")
             vhd = sandbox_disk_volume()
+            if vhd is None and not self._warned_disk:
+                self._warned_disk = True
+                logging.getLogger("orrery.exec_isolation").warning(
+                    "windows-sandbox: the volume that holds the Windows Sandbox disk could not be found (ProgramData is not set or "
+                    "missing), so only the exchange volume's free space is checked")
             if vhd is not None and shutil.disk_usage(vhd).free < self.cfg.min_free_mb << 20:  # the VM's own disk grows on the host too
                 raise ExecutionRefused("not enough free disk space on the volume that holds the Windows Sandbox disk; free space or "
                                        "lower min_free_mb")
@@ -613,6 +629,7 @@ class WsbSession:
                     self._schedule_restart()
                     return wire.UNTRUSTED, None, plan
                 if result.status == "error" and result.error == "job-not-quiet":  # the runner could not stop the job: its tree is not returned
+                    self.not_quiet_samples += 1
                     self._needs_restart = True
                     self._schedule_restart()
                     return wire.UNTRUSTED, None, plan

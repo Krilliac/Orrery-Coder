@@ -339,6 +339,9 @@ def main(argv: list[str]) -> int:
         manager, why = build_manager(exchange_dir)
         if manager is None:
             return refuse(exchange_dir, why or "per-job users are unavailable")
+    if manager is not None:  # best-effort SeDebugPrivilege (lets the quiesce check read every process owner): record whether it was granted
+        exchange.atomic_write(os.path.join(exchange_dir, "runner.log"),
+                              f"debug_privilege={bool(getattr(manager.api, 'debug_privilege', False))}\n".encode("ascii"))
     executor = WindowsExecutor(manager=manager)
     exchange.atomic_write(os.path.join(exchange_dir, "ready.json"), json.dumps({
         "proto": jobcore.PROTO, "runner": "windows", "pid": os.getpid(), "net_problems": [], "job_user": manager is not None,
