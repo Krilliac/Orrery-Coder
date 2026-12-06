@@ -29,11 +29,13 @@ name instead (``bash: line 3: jq: command not found``).
 from __future__ import annotations
 
 import functools
+import logging
 import os
 import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -222,14 +224,18 @@ def _mirror_without(directory: str, hidden: frozenset[str], dest: Path, index: i
     """A directory with the same executables as ``directory`` minus ``hidden`` names (hard links, else copies).
 
     Only built when the directory really contains one of the hidden tools, so hiding something that is not
-    installed costs nothing. Refuses huge directories (a system directory) instead of mirroring thousands of files.
+    installed costs nothing. Refuses huge directories (a system directory) instead of mirroring thousands of files,
+    and a directory it cannot list (``SandboxError``), so hiding never silently leaves the tool on PATH.
     """
     src = Path(directory)
     try:
         entries = list(src.iterdir())
-    except OSError:
-        return directory
-    pathext = {e.lower() for e in os.environ.get("PATHEXT", ".EXE;.CMD;.BAT").split(";")} if IS_WINDOWS else set()
+    except OSError as exc:
+        # Fail closed: a directory that cannot be inspected cannot be shown to lack the hidden tools.
+        raise SandboxError(f"cannot hide {sorted(hidden)}: listing {directory} failed ({type(exc).__name__})") from None
+    # Windows' own executable suffixes always count, whatever PATHEXT says (unset, it used to omit .COM).
+    pathext = ({".com", ".exe", ".bat", ".cmd"} | {e.lower() for e in os.environ.get("PATHEXT", "").split(";") if e}
+               if IS_WINDOWS else set())
 
     def is_hidden(entry: Path) -> bool:
         name = entry.name.lower()
@@ -489,10 +495,13 @@ class Sandbox:
         self.needs = tuple(needs)
         self._path_override = list(path_dirs) if path_dirs is not None else None
         self.hide = frozenset(h.lower() for h in hide)
+        self._mirror_dirs: dict[str, str] = {}
+        self._mirror_builds = 0
         self.max_output = int(max_output)
         self._counter = 0
         self._bytes_written = 0
         self._closed = False
+        self.cleanup_leftovers: list[str] = []
         try:
             for relative, content in (files or {}).items():
                 self.write_file(relative, content)
@@ -508,9 +517,14 @@ class Sandbox:
 
     # -- life cycle ---------------------------------------------------------------------------------------------
     def close(self) -> None:
+        """Delete the sandbox root. Never raises; whatever cannot be deleted is logged and kept in ``cleanup_leftovers``."""
         if not self._closed:
             self._closed = True
-            shutil.rmtree(self.root, ignore_errors=True)
+            self.cleanup_leftovers = _remove_tree(self.root)
+            if self.cleanup_leftovers:
+                logging.getLogger(__name__).warning("sandbox cleanup left %d path(s) under %s, first %s",
+                                                    len(self.cleanup_leftovers), anonymize(str(self.root)),
+                                                    anonymize(self.cleanup_leftovers[0]))
 
     def __enter__(self) -> "Sandbox":
         return self
@@ -602,7 +616,23 @@ class Sandbox:
         base = self._path_override if self._path_override is not None else default_path_dirs(shell, self.needs)
         if not self.hide:
             return list(base)
-        return [_mirror_without(d, self.hide, self._mirrors, i) for i, d in enumerate(base)]
+        return [self._mirror_of(d) for d in base]
+
+    def _mirror_of(self, directory: str) -> str:
+        """The hide-mirror of ``directory``: built on first use, then reused by every later run of this sandbox.
+
+        Rebuilding it per run re-copied every file of the directory before each script (all of Git's ``usr/bin``, about
+        90 MB, where hard links are refused); where hard links do work, the second build raised instead, because the
+        first build's links were already there. Each build gets its own directory, so two source directories (or a
+        retried build) never share one.
+        """
+        mirror = self._mirror_dirs.get(directory)
+        if mirror is None:
+            index = self._mirror_builds  # path0, path1, ... in first-use order, as before for a sandbox's first shell
+            self._mirror_builds += 1
+            mirror = _mirror_without(directory, self.hide, self._mirrors, index)
+            self._mirror_dirs[directory] = mirror
+        return mirror
 
     def build_env(self, shell: str, extra: Mapping[str, str] | None = None) -> dict[str, str]:
         env = {
@@ -732,6 +762,55 @@ class Sandbox:
             "truncated": bool(out_state["truncated"] or err_state["truncated"]),
             "timed_out": timed_out,
         }
+
+
+def _remove_tree(root: Path) -> list[str]:
+    """``shutil.rmtree`` that clears read-only bits and retries, so git's read-only ``.git/objects`` files (Windows) and
+    read-only directories (POSIX) do not leak the sandbox. Returns the paths still present afterwards; never raises.
+
+    A link (symlink, other reparse point, or a file with more than one hard link) is never chmod'ed, because that would
+    change a file that can lie outside the sandbox; a parent directory is only chmod'ed inside ``root``. Two passes: the first makes directories
+    readable, so the second can descend into them.
+    """
+    root_text = os.path.abspath(root)
+    failed: list[str] = []
+
+    def make_writable(target: str, directory_bits: bool) -> None:
+        info = os.lstat(target)
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:  # FILE_ATTRIBUTE_REPARSE_POINT
+            return
+        if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:  # a hard link shares its mode with a file outside
+            return
+        extra = stat.S_IWRITE | stat.S_IREAD
+        if directory_bits or stat.S_ISDIR(info.st_mode):
+            extra |= stat.S_IEXEC
+        os.chmod(target, stat.S_IMODE(info.st_mode) | extra)
+
+    def retry(func, path, exc) -> None:
+        if isinstance(exc, FileNotFoundError):
+            return
+        try:
+            make_writable(path, False)
+            parent = os.path.dirname(os.path.abspath(path))
+            if os.path.commonpath([parent, root_text]) == root_text:  # root or below, never the host temp folder
+                make_writable(parent, True)
+            if func in (os.unlink, os.remove, os.rmdir):  # an open/scandir/lstat failure is retried by the next pass
+                func(path)
+        except (OSError, ValueError):
+            failed.append(os.fspath(path))
+
+    for _ in range(2):
+        if not os.path.lexists(root_text):
+            return []
+        failed.clear()
+        try:
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(root_text, onexc=retry)
+            else:
+                shutil.rmtree(root_text, onerror=lambda func, path, info: retry(func, path, info[1]))
+        except OSError as exc:  # rmtree itself refused (e.g. root became a link); report, never raise from close()
+            failed.append(f"{root_text}: {exc}")
+    return (failed or [root_text]) if os.path.lexists(root_text) else []
 
 
 def _drain_capped(stream, limit: int, sink: list[bytes], state: dict) -> None:

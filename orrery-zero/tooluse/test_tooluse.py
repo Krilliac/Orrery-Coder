@@ -25,6 +25,8 @@ HAS_BASH = sb.find_shell("bash") is not None
 HAS_PWSH = sb.find_shell("pwsh") is not None
 needs_bash = pytest.mark.skipif(not HAS_BASH, reason="no bash")
 needs_pwsh = pytest.mark.skipif(not HAS_PWSH, reason="no pwsh")
+NATIVE = None  # execution_backend=None: these tests run the fixed canonical scripts natively, on purpose
+commit_heavy = pytest.mark.commit_heavy  # skipped on low host commit headroom: tooluse/conftest.py (F17)
 UNAVAILABLE = {f for f in T.FAMILIES if not T.family_available(f)}
 
 
@@ -57,12 +59,14 @@ def test_sandbox_timeout_kills_and_output_is_capped():
     with sb.Sandbox(max_output=1000) as box:
         slow = box.run("bash", "echo start; sleep 30", timeout_s=1)
         assert slow["timed_out"] and slow["exit"] == -1 and slow["stdout"].startswith("start")
-        big = box.run("bash", "yes | head -c 300000")
+        # Only the 1 s run above is about the deadline; the rest use the sandbox ceiling as a hang guard (ledger F22).
+        big = box.run("bash", "yes | head -c 300000", timeout_s=sb.MAX_TIMEOUT_S)
         detail = {key: (big[key] if key != "stdout" else len(big[key])) for key in ("exit", "timed_out", "truncated", "stdout")}
         assert big["exit"] == 0 and not big["timed_out"], f"pipeline did not finish cleanly: {detail} stderr={big['stderr'][:200]!r}"
         assert big["truncated"], f"output was not reported as truncated: {detail}"
         assert len(big["stdout"]) <= 1000, f"stdout cap not applied: {detail}"
-        bad = box.run("bash", "echo 'unterminated")
+        bad = box.run("bash", "echo 'unterminated", timeout_s=sb.MAX_TIMEOUT_S)
+        assert not bad["timed_out"], bad
         assert bad["exit"] != 0 and "unexpected EOF" in bad["stderr"] and "script" not in bad["stderr"]
 
 
@@ -75,6 +79,44 @@ def test_hide_makes_a_tool_really_missing_and_leaves_the_rest():
         assert box.run("bash", "echo ok | sed 's/ok/fine/'")["stdout"].strip() == "fine"
     with sb.Sandbox() as box:
         assert box.run("bash", "echo 3 | awk '{print $1+1}'")["stdout"].strip() == "4"
+
+
+def test_close_removes_read_only_files_like_gits_objects():
+    # Ledger F44: git makes .git/objects/* read-only on Windows, and rmtree(ignore_errors=True) silently left them.
+    import stat
+    box = sb.Sandbox()
+    obj = box.workdir / "repo" / ".git" / "objects" / "ab" / "cdef01"
+    obj.parent.mkdir(parents=True)
+    obj.write_bytes(b"blob")
+    os.chmod(obj, stat.S_IREAD)
+    if os.name != "nt":
+        os.chmod(obj.parent, stat.S_IREAD | stat.S_IEXEC)   # a read-only directory blocks unlinking on POSIX
+    root = box.root
+    box.close()
+    assert not root.exists(), sorted(str(p) for p in root.rglob("*"))
+    assert box.cleanup_leftovers == []
+
+
+def test_close_never_makes_a_hard_linked_outside_file_writable(tmp_path):
+    # Clearing the read-only bit of a hard link would clear it on the file outside the sandbox too.
+    import stat
+    outside = tmp_path / "host.txt"
+    outside.write_bytes(b"keep me read-only")
+    os.chmod(outside, stat.S_IREAD)
+    box = sb.Sandbox(root=tmp_path)
+    try:
+        os.link(outside, box.workdir / "linked.txt")
+    except OSError as exc:
+        box.close()
+        pytest.skip(f"hard links unavailable here: {exc}")
+    root = box.root
+    try:
+        box.close()
+        assert not os.access(outside, os.W_OK) and outside.read_bytes() == b"keep me read-only"
+        if root.exists():
+            assert box.cleanup_leftovers   # what could not be removed is reported, not hidden
+    finally:
+        os.chmod(outside, stat.S_IREAD | stat.S_IWRITE)
 
 
 @needs_bash
@@ -147,7 +189,7 @@ def test_a_failed_build_reveals_neither_the_compiler_install_path_nor_the_accoun
         task = _task("build_run", seed)
         for shell in task.shells():
             try:
-                first = B.build_trajectory(task, shell, "wrong_path", 0)
+                first = B.build_trajectory(task, shell, "wrong_path", 0, execution_backend=NATIVE)
             except B.Dropped:
                 continue
             checked += 1
@@ -213,6 +255,7 @@ def test_sandbox_output_never_names_the_root_or_the_account():
 
 
 @needs_pwsh
+@commit_heavy
 def test_pwsh_recovery_trajectories_carry_no_account_name_and_are_deterministic():
     account = sb._host_user().lower()
     seen_placeholder = False
@@ -222,8 +265,8 @@ def test_pwsh_recovery_trajectories_carry_no_account_name_and_are_deterministic(
             task = _task(family, seed)
             for flavor in range(T.FAILURE_FLAVORS["wrong_path"]):
                 try:
-                    first = B.build_trajectory(task, "pwsh", "wrong_path", flavor)
-                    second = B.build_trajectory(task, "pwsh", "wrong_path", flavor)
+                    first = B.build_trajectory(task, "pwsh", "wrong_path", flavor, execution_backend=NATIVE)
+                    second = B.build_trajectory(task, "pwsh", "wrong_path", flavor, execution_backend=NATIVE)
                 except B.Dropped:
                     continue
                 checked += 1
@@ -304,12 +347,41 @@ def test_a_left_behind_background_job_does_not_stall_or_survive_the_run():
 
 @needs_bash
 def test_pipelines_and_background_jobs_work_while_a_tool_is_hidden():
+    # This test is about behaviour, not speed, so its deadline is the sandbox's own ceiling (a hang guard), not the
+    # 10 s DEFAULT_TIMEOUT_S that budgets a model's script. Under parallel load a just-started bash.exe has been seen
+    # blocked for over 10 s before running (no CPU time used); with the default that read as exit -1 and empty output
+    # (ledger F22). Timeouts themselves are covered by test_sandbox_timeout_kills_and_output_is_capped.
+    def run(script: str) -> dict:
+        result = box.run("bash", script, timeout_s=sb.MAX_TIMEOUT_S)
+        assert not result["timed_out"], f"no result within {sb.MAX_TIMEOUT_S} s: {result}"
+        return result
+
     with sb.Sandbox(hide=["awk"]) as box:
-        piped = box.run("bash", "printf 'a b\\nc d\\n' | sed 's/a/z/' | cut -d' ' -f1 | sort -r")
+        piped = run("printf 'a b\\nc d\\n' | sed 's/a/z/' | cut -d' ' -f1 | sort -r")
         assert piped["exit"] == 0 and piped["stdout"].split() == ["z", "c"], piped
-        bg = box.run("bash", "(sleep 0.2; echo from-bg) & wait; echo after")
+        bg = run("(sleep 0.2; echo from-bg) & wait; echo after")
         assert bg["exit"] == 0 and bg["stdout"].split() == ["from-bg", "after"], bg
-        assert box.run("bash", "echo 1 | awk '{print}'")["exit"] == 127
+        assert run("echo 1 | awk '{print}'")["exit"] == 127
+
+
+@needs_bash
+def test_hide_mirror_is_built_once_and_reused_by_later_runs(tmp_path, monkeypatch):
+    # Rebuilding the mirror for every run re-copied the whole directory before each script (all of Git's usr/bin where
+    # hard links are refused); where hard links work, the second build collided with the first one's links and raised.
+    builds = []
+    real_mirror_without = sb._mirror_without
+    monkeypatch.setattr(sb, "_mirror_without", lambda *args: builds.append(args[0]) or real_mirror_without(*args))
+    src = tmp_path / "bin"
+    src.mkdir()
+    for name in ("awk", "kept"):
+        (src / f"{name}{sb.EXE_SUFFIX}").write_bytes(b"not a real tool\n")
+    with sb.Sandbox(path_dirs=[str(src)], hide=["awk"]) as box:
+        for _ in range(3):
+            result = box.run("bash", "command -v awk || echo gone")
+            assert result["exit"] == 0 and result["stdout"].strip() == "gone", result
+        (mirror,) = box._path_dirs("bash")
+        assert Path(mirror) != src and sorted(p.name for p in Path(mirror).iterdir()) == [f"kept{sb.EXE_SUFFIX}"]
+    assert builds == [str(src)]
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -328,16 +400,44 @@ def test_split_is_disjoint_and_deterministic():
 
 @needs_bash
 @pytest.mark.parametrize("family", sorted(T.FAMILIES))
+@commit_heavy
 def test_family_canonical_bash_solution_passes_its_checker(family):
     for seed in ((0,) if family in ("git_query", "build_run") else (0, 1)):
         task = _task(family, seed)
-        trajectory = B.build_trajectory(task, "bash")          # executes every step and verifies the final answer
+        trajectory = B.build_trajectory(task, "bash", execution_backend=NATIVE)          # executes every step and verifies the final answer
         assert trajectory["messages"][-1]["content"].startswith("<tool_call>")
         assert trajectory["rows"] and all(r["target_format"] == "tool" for r in trajectory["rows"])
 
 
 @needs_bash
+def test_canonical_steps_execute_under_the_hang_guard_but_teach_the_policy_call(monkeypatch):
+    # Ledger F43: a canonical step slow only because the machine is loaded must not drop the trajectory, and the
+    # longer deadline it runs under must never leak into the call the model is trained to make.
+    executed = []
+    real_execute_call = protocol.execute_call
+
+    def spy(box, name, arguments, **kwargs):
+        executed.append((name, dict(arguments)))
+        return real_execute_call(box, name, arguments, **kwargs)
+
+    monkeypatch.setattr(protocol, "execute_call", spy)
+    task = _task("missing_tool", 0)
+    trajectory = B.build_trajectory(task, "bash", execution_backend=NATIVE)
+    run_steps = [step for step in task.steps["bash"] if step["op"] == "run"]
+    runs = [arguments for name, arguments in executed if name == "run"]
+    assert run_steps and len(runs) == len(run_steps)
+    assert all(arguments["timeout_s"] == max(step.get("timeout_s", 0), B.CANONICAL_TIMEOUT_S)
+               for arguments, step in zip(runs, run_steps))
+    taught = [m["content"] for m in trajectory["messages"] if m["role"] == "assistant"]
+    for step in run_steps:
+        assert protocol.render_call("run", B._step_call(step)[1]) in taught
+    assert all("timeout_s" not in step for step in run_steps)  # so no taught call may carry one
+    assert not any("timeout_s" in text for text in taught)
+
+
+@needs_bash
 @pytest.mark.parametrize("family", sorted(T.FAMILIES))
+@commit_heavy
 def test_checker_rejects_a_wrong_answer_and_a_no_op(family):
     task = _task(family, 3)
     with task.sandbox() as box:
@@ -350,9 +450,10 @@ def test_checker_rejects_a_wrong_answer_and_a_no_op(family):
 
 @needs_pwsh
 @pytest.mark.parametrize("family", sorted(T.FAMILIES))
+@commit_heavy
 def test_family_canonical_pwsh_solution_passes_its_checker(family):
     task = _task(family, 2)
-    trajectory = B.build_trajectory(task, "pwsh")
+    trajectory = B.build_trajectory(task, "pwsh", execution_backend=NATIVE)
     assert trajectory["rows"][-1]["response"].startswith("<tool_call>")
 
 
@@ -367,7 +468,7 @@ def test_missing_tool_family_really_hides_the_tool_and_falls_back():
         assert "not installed" in probe["stdout"]
         again = box.run("bash", "jq --version")
         assert again["exit"] == 127 and "command not found" in again["stderr"]
-    trajectory = B.build_trajectory(task, "bash")
+    trajectory = B.build_trajectory(task, "bash", execution_backend=NATIVE)
     assert len(trajectory["rows"]) == 3  # probe, fallback, final
     assert "not installed" in trajectory["messages"][3]["content"]
 
@@ -378,13 +479,14 @@ def test_missing_tool_family_really_hides_the_tool_and_falls_back():
 
 @needs_bash
 @pytest.mark.parametrize("kind,needle", [("wrong_path", "No such file or directory"), ("wrong_flag", "option"), ("quoting", "")])
+@commit_heavy
 def test_failure_recovery_trajectory_has_real_stderr_and_a_corrected_call(kind, needle):
     last_reason = ""
     for seed in range(40):
         task = T.generate("log_agg", seed)
         for flavor in range(T.FAILURE_FLAVORS[kind]):
             try:
-                trajectory = B.build_trajectory(task, "bash", kind, flavor)
+                trajectory = B.build_trajectory(task, "bash", kind, flavor, execution_backend=NATIVE)
                 break
             except B.Dropped as exc:
                 last_reason = str(exc)
@@ -414,7 +516,7 @@ def test_build_refuses_seed_ranges_that_would_overlap(tmp_path):
 def test_injection_that_does_not_fail_is_dropped():
     task = next(t for t in (T.generate("env_query", s) for s in range(30)) if t.variant == "value")
     with pytest.raises(B.Dropped):
-        B.build_trajectory(task, "bash", "wrong_path")
+        B.build_trajectory(task, "bash", "wrong_path", execution_backend=NATIVE)
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -444,6 +546,7 @@ def test_render_call_is_a_single_parseable_v1_block_and_escapes_only_when_needed
 
 
 @needs_bash
+@commit_heavy
 def test_build_writes_posttrain_schema_and_the_loader_accepts_it(tmp_path):
     torch = pytest.importorskip("torch")
     from orrery import posttrain_code as pc, tool_protocol as tp
@@ -452,7 +555,8 @@ def test_build_writes_posttrain_schema_and_the_loader_accepts_it(tmp_path):
     shells = ["bash"] + (["pwsh"] if HAS_PWSH else [])
     out = tmp_path / "sft"
     manifest = B.build(out, train_seeds=3, val_seeds=1, heldout_seeds=1, shells=shells, recovery_rate=0.5,
-                       families=["csv_sum", "missing_tool", "delete_tmp", "text_transform"], workers=2, tokenizer_dir=folder)
+                       families=["csv_sum", "missing_tool", "delete_tmp", "text_transform"], workers=2, tokenizer_dir=folder,
+                       allow_unsandboxed_exec=True)
     assert manifest["validated_with_posttrain_code"] and manifest["encoded_with_tokenizer"]
     assert manifest["rows"]["train"] > 20 and manifest["rows"]["validation"] > 0
     assert manifest["distinct_prompts"]["train"] <= manifest["trajectories"]["train"]
@@ -488,6 +592,7 @@ def test_build_writes_posttrain_schema_and_the_loader_accepts_it(tmp_path):
 
 
 @needs_bash
+@commit_heavy
 def test_written_files_carry_no_account_name_home_path_or_hostname(tmp_path):
     import getpass
     import socket
@@ -495,7 +600,8 @@ def test_written_files_carry_no_account_name_home_path_or_hostname(tmp_path):
     shells = ["bash"] + (["pwsh"] if HAS_PWSH else [])
     out = tmp_path / "sft"
     manifest = B.build(out, train_seeds=2, val_seeds=1, heldout_seeds=1, shells=shells, recovery_rate=0.5,
-                       families=["csv_sum", "missing_tool", "text_transform"], workers=2, validate=False)
+                       families=["csv_sum", "missing_tool", "text_transform"], workers=2, validate=False,
+                       allow_unsandboxed_exec=True)
     report = tmp_path / "eval.json"
     assert E.main(["--policy", "noop", "--per-family", "1", "--out", str(report)]) == 0
     files = sorted(out.iterdir()) + [report]
@@ -553,6 +659,7 @@ def _eval_tasks() -> list[T.Task]:
 
 
 @needs_bash
+@commit_heavy
 def test_oracle_policy_scores_100_percent_and_noop_scores_0():
     tasks = _eval_tasks()
     assert {t.family for t in tasks} >= {"dup_cleanup", "config_edit", "delete_tmp"}
@@ -593,6 +700,7 @@ def test_oracle_tells_apart_tasks_that_share_a_prompt():
 
 
 @needs_bash
+@commit_heavy
 def test_oracle_stays_at_100_percent_with_many_in_distribution_seeds():
     tasks = E.heldout_tasks(12, families=("env_query",))
     summary, episodes = E.evaluate(E.oracle_policy(tasks, "bash"), tasks)
@@ -644,6 +752,7 @@ def test_eval_loop_handles_garbage_unknown_tools_and_budget():
 
 
 @needs_bash
+@commit_heavy
 def test_heldout_and_train_families_never_overlap_in_evaluate_heldout():
     report = E.evaluate_heldout(E.noop_policy, per_family=1, in_distribution=1)
     assert set(report["heldout"]["by_family"]) <= set(T.HELDOUT_FAMILIES)
@@ -662,3 +771,186 @@ def test_tool_call_and_observation_json_match_the_serving_serialiser():
     legacy = formats.dumps_json({"tool": "final", "args": args})  # the pre-v1 action text to_hermes converts
     assert call == tp.to_hermes(legacy) == formats.render_tool_call("final", args)
     assert formats.parse_tool_calls(call)[0]["arguments"] == args
+
+
+# --------------------------------------------------------------------------------------------------------------
+# F17: fewer process starts, and a commit-headroom guard for the heavy tests
+# --------------------------------------------------------------------------------------------------------------
+
+def test_tool_version_probes_each_interpreter_once_with_one_pipe(monkeypatch):
+    import subprocess
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 0, stdout="GNU bash, version 5.2.37(1)-release\n", stderr=None)
+
+    B._tool_version.cache_clear()
+    monkeypatch.setattr(B.subprocess, "run", fake_run)
+    try:
+        exe = str(Path("C:/fake-tools/bash.exe"))
+        assert B._tool_version(exe) == "bash 5.2.37"
+        assert B._tool_version(exe) == "bash 5.2.37"
+        assert len(calls) == 1
+        kwargs = calls[0][1]
+        assert kwargs["stdout"] is subprocess.PIPE and kwargs["stderr"] is subprocess.STDOUT
+        assert "capture_output" not in kwargs and kwargs["stdin"] is subprocess.DEVNULL
+        assert B._tool_version(None) is None and len(calls) == 1
+    finally:
+        B._tool_version.cache_clear()   # never leave the fake result cached for later tests
+
+
+def test_commit_guard_skips_below_the_threshold_and_fails_open():
+    from tooluse import conftest as guard
+    gb = guard.GB
+
+    reason, warning = guard.commit_skip_reason({}, reader=lambda: 5 * gb)
+    assert reason and "5.0 GB" in reason and "6 GB" in reason and guard.MIN_COMMIT_ENV in reason and warning is None
+    assert guard.commit_skip_reason({}, reader=lambda: 6 * gb) == (None, None)
+    assert guard.commit_skip_reason({guard.MIN_COMMIT_ENV: "8"}, reader=lambda: 7 * gb)[0]
+    assert guard.commit_skip_reason({guard.MIN_COMMIT_ENV: "0"}, reader=lambda: 0) == (None, None)
+
+    def broken():
+        raise OSError(5, "denied")
+
+    for reader in (lambda: None, broken):          # unknown headroom: run the tests, say the guard is off
+        reason, warning = guard.commit_skip_reason({}, reader=reader)
+        assert reason is None and warning and "inactive" in warning
+    for bad in ("lots", "-1", "nan", "inf"):
+        with pytest.raises(ValueError):
+            guard.min_commit_gb({guard.MIN_COMMIT_ENV: bad})
+
+    measured = guard.available_commit_bytes()
+    assert (measured is None) if os.name != "nt" else (isinstance(measured, int) and measured > 0)
+
+
+# --------------------------------------------------------------------------------------------------------------
+# execution permission: eval main preflight, the oracle exemption, native setup commands (s1 PATH-04/15)
+# --------------------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("policy", ["oracle", "tooluse.eval_tooluse:noop_policy"])
+def test_eval_main_refuses_before_generating_tasks_or_importing_a_policy(monkeypatch, policy):
+    from orrery.execution_guard import ExecutionRefused
+    monkeypatch.delenv("ORRERY_EXEC_ISOLATION", raising=False)
+    monkeypatch.setattr(E, "heldout_tasks", lambda *a, **k: pytest.fail("tasks generated before the permission check"))
+    monkeypatch.setattr(E, "_load_policy", lambda *a, **k: pytest.fail("policy loaded before the permission check"))
+    with pytest.raises(ExecutionRefused, match="allow-unsandboxed-exec"):
+        E.main(["--policy", policy, "--per-family", "1"])
+
+
+def test_eval_main_noop_needs_no_permission_but_still_checks_the_selection(monkeypatch, capsys):
+    from orrery.execution_guard import ExecutionRefused
+    monkeypatch.delenv("ORRERY_EXEC_ISOLATION", raising=False)
+    assert E.main(["--policy", "noop", "--per-family", "0"]) == 0
+    assert json.loads(capsys.readouterr().out)["heldout"]["tasks"] == 0
+    monkeypatch.setenv("ORRERY_EXEC_ISOLATION", "no-such-backend")
+    with pytest.raises(ExecutionRefused, match="unsupported"):
+        E.main(["--policy", "noop", "--per-family", "0"])
+
+
+def test_oracle_exemption_covers_only_canonical_scripts_of_generated_tasks(monkeypatch):
+    import dataclasses
+    from orrery.execution_guard import ExecutionRefused
+    monkeypatch.delenv("ORRERY_EXEC_ISOLATION", raising=False)
+    task = _task("csv_sum", 0)
+    edited = dataclasses.replace(task, steps={"bash": [{"op": "run", "shell": "bash", "script": "echo not-a-fixture"}]})
+    native = []
+    monkeypatch.setattr(sb.Sandbox, "run", lambda self, *a, **k: native.append(a) or pytest.fail("ran natively"))
+    with pytest.raises(ExecutionRefused, match="allow-unsandboxed-exec"):
+        E.run_episode(E.oracle_policy([edited], "bash"), edited)
+    assert native == []
+
+
+@needs_bash
+def test_setup_commands_run_only_for_generated_fixture_tasks():
+    import dataclasses
+    task = _task("git_query", 0)
+    assert any("argv" in step for step in task.setup)
+    with task.sandbox() as box:                         # the project fixture still builds its repository
+        assert box.exists(".git")
+    edited = dataclasses.replace(task, setup=task.setup + [{"argv": ["git", "tag", "not-a-fixture"]}])
+    with pytest.raises(sb.SandboxError, match="generated by tasks.generate"):
+        edited.sandbox()
+    assert T.generated_fixture(task) is not None and T.generated_fixture(edited) is None
+    files_only = dataclasses.replace(task, setup=[{"write": {"path": "x.txt", "content": "x"}}])
+    with files_only.sandbox() as box:                   # write steps run no command and stay allowed
+        assert box.exists("x.txt")
+
+
+# --------------------------------------------------------------------------------------------------------------
+# execution permission: build_sft (s1 PATH-05; explicit backend at every execute_call site, PATH-01/02)
+# --------------------------------------------------------------------------------------------------------------
+
+_SMALL_BUILD = dict(train_seeds=1, val_seeds=0, heldout_seeds=0, shells=["bash"], families=["csv_sum"], workers=1,
+                    validate=False)
+
+
+@needs_bash
+def test_build_refuses_native_execution_without_the_flag(monkeypatch, tmp_path):
+    from orrery.execution_guard import ExecutionRefused
+    monkeypatch.delenv("ORRERY_EXEC_ISOLATION", raising=False)
+    monkeypatch.setattr(T, "generate", lambda *a: pytest.fail("a task was generated before the permission check"))
+    with pytest.raises(ExecutionRefused, match="allow-unsandboxed-exec"):
+        B.build(tmp_path / "sft", recovery_rate=0.0, **_SMALL_BUILD)
+    with pytest.raises(ExecutionRefused, match="allow-unsandboxed-exec"):
+        B.main(["--out", str(tmp_path / "cli"), "--train-seeds", "1", "--val-seeds", "0", "--heldout-seeds", "0",
+                "--shells", "bash", "--families", "csv_sum", "--workers", "1", "--no-validate"])
+    assert not (tmp_path / "sft").exists() and not (tmp_path / "cli").exists()
+
+
+@needs_bash
+def test_build_hands_the_selected_backend_to_every_execute_call(monkeypatch, tmp_path):
+    from orrery import execution_guard as guard
+    sentinel_calls = []
+
+    def backend(**request):                              # never reached: the spy below runs the fixture natively
+        pytest.fail("the spy should have intercepted this call")
+
+    monkeypatch.setenv("ORRERY_EXEC_ISOLATION", "fixture")
+    monkeypatch.setitem(guard.ISOLATION_BACKENDS, "fixture", backend)
+    real_execute_call = protocol.execute_call
+
+    def spy(box, name, arguments, **kwargs):
+        sentinel_calls.append((name, arguments.get("script"), kwargs.get("execution_backend", "MISSING")))
+        return real_execute_call(box, name, arguments, execution_backend=None)
+
+    monkeypatch.setattr(protocol, "execute_call", spy)
+    manifest = B.build(tmp_path / "sft", recovery_rate=1.0, **_SMALL_BUILD)   # no flag: the backend is the permission
+    assert sum(manifest["trajectories"].values()) == 1, manifest["dropped"]
+    runs = [call for call in sentinel_calls if call[0] == "run"]
+    assert len({script for _, script, _ in runs}) >= 2            # the injected failure and the canonical step
+    assert all(passed is backend for _, _, passed in sentinel_calls), sentinel_calls
+
+
+# --------------------------------------------------------------------------------------------------------------
+# hide fails closed (s2 M6)
+# --------------------------------------------------------------------------------------------------------------
+
+def test_hide_refuses_a_directory_it_cannot_list(monkeypatch, tmp_path):
+    src = tmp_path / "bin"
+    src.mkdir()
+    (src / f"awk{sb.EXE_SUFFIX}").write_bytes(b"x")
+    real_iterdir = sb.Path.iterdir
+
+    def iterdir(self):
+        if self == src:
+            raise PermissionError(13, "denied", str(self))
+        return real_iterdir(self)
+
+    monkeypatch.setattr(sb.Path, "iterdir", iterdir)
+    with pytest.raises(sb.SandboxError, match="cannot hide"):
+        sb._mirror_without(str(src), frozenset({"awk"}), tmp_path / "mirrors", 0)
+    with sb.Sandbox(path_dirs=[str(src)], hide=["awk"]) as box:
+        with pytest.raises(sb.SandboxError, match="cannot hide"):
+            box.build_env("bash")                        # never a PATH that still contains the unmasked directory
+
+
+@pytest.mark.skipif(os.name != "nt", reason="PATHEXT suffixes are a Windows notion")
+def test_hide_knows_windows_executable_suffixes_even_without_pathext(monkeypatch, tmp_path):
+    monkeypatch.delenv("PATHEXT", raising=False)
+    src = tmp_path / "bin"
+    src.mkdir()
+    for name in ("awk.com", "awk.cmd", "kept.exe"):
+        (src / name).write_bytes(b"x")
+    mirror = Path(sb._mirror_without(str(src), frozenset({"awk"}), tmp_path / "mirrors", 0))
+    assert sorted(p.name for p in mirror.iterdir()) == ["kept.exe"]

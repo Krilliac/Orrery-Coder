@@ -20,11 +20,15 @@ Output (``--out DIR``), in the schema ``orrery/posttrain_code.py --tool-dialogue
 * ``manifest.json``: counts, drop reasons, hashes and the machine the data was executed on.
 
 Run with the tool schemas the data uses via ``posttrain_tooluse.py`` (see ``protocol.posttrain_shim``).
+
+Execution: the scripts run in the isolation backend selected by ``ORRERY_EXEC_ISOLATION`` when one is set; otherwise
+natively, which ``build`` refuses unless ``--allow-unsandboxed-exec`` (``allow_unsandboxed_exec=True``) is given.
 """
 from __future__ import annotations
 
 import argparse
 import concurrent.futures as futures
+import functools
 import hashlib
 import json
 import platform
@@ -34,6 +38,7 @@ import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
+from typing import Callable
 
 _HERE = Path(__file__).resolve().parent
 for _p in (str(_HERE.parent), str(_HERE.parent.parent)):
@@ -41,6 +46,7 @@ for _p in (str(_HERE.parent), str(_HERE.parent.parent)):
         sys.path.insert(0, _p)
 
 from tooluse import protocol, sandbox as sb, tasks as T  # noqa: E402
+from orrery.execution_guard import require_execution_permission  # noqa: E402
 from orrery.artifact_paths import portable_value  # noqa: E402
 
 VAL_SEED0 = 10_000
@@ -55,7 +61,19 @@ class Dropped(Exception):
 
 
 class TimedOut(Dropped):
-    """A canonical step hit its timeout (a loaded machine, not a wrong solution): worth one more attempt."""
+    """A canonical step ran past ``CANONICAL_TIMEOUT_S`` (most likely a hang): worth one more attempt, then dropped."""
+
+
+# Deadline for EXECUTING a trusted canonical step (and its injected failure) while building data. It is a hang guard,
+# not the model's budget: the rendered call keeps the step's own arguments, so the model is still taught the 10 s
+# DEFAULT_TIMEOUT_S (or the step's explicit ``timeout_s``). A fixed solution that is slow only because the machine is
+# loaded (process start-up under parallel load has stalled for over 10 s; ledger F22/F43) must not drop the trajectory.
+CANONICAL_TIMEOUT_S = sb.MAX_TIMEOUT_S
+
+
+def _executed(args: dict) -> dict:
+    """``args`` for a ``run`` call as executed while building: the hang-guard deadline, never below the step's own."""
+    return dict(args, timeout_s=max(float(args.get("timeout_s", sb.DEFAULT_TIMEOUT_S)), CANONICAL_TIMEOUT_S))
 
 
 def _step_call(step: dict) -> tuple[str, dict]:
@@ -71,8 +89,12 @@ def _step_call(step: dict) -> tuple[str, dict]:
     raise ValueError(f"not a tool step: {step['op']}")
 
 
-def build_trajectory(task: T.Task, shell: str, failure: str | None = None, flavor: int = 0, hint: bool = False) -> dict:
+def build_trajectory(task: T.Task, shell: str, failure: str | None = None, flavor: int = 0, hint: bool = False, *,
+                     execution_backend: Callable | None) -> dict:
     """Execute ``task``'s canonical ``shell`` solution (optionally preceded by an injected failure).
+
+    ``execution_backend`` is required and explicit: the adapter ``require_execution_permission`` returned, or None for
+    native execution, which only a caller holding that permission (``build``) or a test may choose.
 
     Returns ``{"messages", "rows", "task", "shell", "failure", "tool_calls"}``; raises ``Dropped`` with the reason when the
     trajectory fails any check. Every shell script is executed for real.
@@ -112,7 +134,7 @@ def build_trajectory(task: T.Task, shell: str, failure: str | None = None, flavo
                         raise Dropped(f"failure kind {failure} does not apply")
                     bad_args = dict(args, script=bad)
                     emit(protocol.render_call("run", bad_args), train=False)
-                    payload = protocol.execute_call(box, "run", bad_args)
+                    payload = protocol.execute_call(box, "run", _executed(bad_args), execution_backend=execution_backend)
                     messages.append(protocol.tool_message("run", payload))
                     tool_calls += 1
                     broke = bool(payload.get("stderr", "").strip()) and (
@@ -121,7 +143,8 @@ def build_trajectory(task: T.Task, shell: str, failure: str | None = None, flavo
                         raise Dropped("injected failure did not fail")
                     injected = True
             emit(protocol.render_call(name, args))
-            payload = protocol.execute_call(box, name, args)
+            payload = protocol.execute_call(box, name, _executed(args) if op == "run" else args,
+                                            execution_backend=execution_backend)
             messages.append(protocol.tool_message(name, payload))
             tool_calls += 1
             if op == "run":
@@ -149,7 +172,8 @@ def build_trajectory(task: T.Task, shell: str, failure: str | None = None, flavo
             "prompt": messages[1]["content"]}
 
 
-def _one(family: str, seed: int, shell: str, recovery_rate: float, hint: bool) -> tuple[dict | None, str, tuple]:
+def _one(family: str, seed: int, shell: str, recovery_rate: float, hint: bool,
+         execution_backend: Callable | None) -> tuple[dict | None, str, tuple]:
     """Worker: one trajectory attempt. Returns ``(trajectory|None, drop_reason, key)``."""
     key = (family, shell)
     try:
@@ -167,9 +191,9 @@ def _one(family: str, seed: int, shell: str, recovery_rate: float, hint: bool) -
     for kind, flavor in options + [(None, 0)]:
         try:
             try:
-                return build_trajectory(task, shell, kind, flavor, hint), "", key
+                return build_trajectory(task, shell, kind, flavor, hint, execution_backend=execution_backend), "", key
             except TimedOut:
-                return build_trajectory(task, shell, kind, flavor, hint), "", key
+                return build_trajectory(task, shell, kind, flavor, hint, execution_backend=execution_backend), "", key
         except Dropped as exc:
             reason = sb.anonymize(("timed out twice: " if isinstance(exc, TimedOut) else "") + str(exc))
         except sb.SandboxError as exc:
@@ -201,15 +225,20 @@ def validate_rows(rows: list[dict], tokenizer=None) -> list[str]:
     return problems
 
 
+@functools.lru_cache(maxsize=None)
 def _tool_version(exe: str | None) -> str | None:
-    """``"<basename> <version>"`` for an interpreter, never its path (the path can hold the account name)."""
+    """``"<basename> <version>"`` for an interpreter, never its path (the path can hold the account name).
+
+    Probed once per interpreter per process, with stderr folded into stdout (one pipe, so ``communicate`` starts one
+    reader thread, not two): each process start under host commit exhaustion risks the F17 access violation.
+    """
     if not exe:
         return None
     name = Path(exe).stem.lower()
     try:
-        done = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL,
-                              encoding="utf-8", errors="replace")
-        match = re.search(r"\d+(?:\.\d+)+", (done.stdout or "") + " " + (done.stderr or ""))
+        done = subprocess.run([exe, "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=20,
+                              stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace")
+        match = re.search(r"\d+(?:\.\d+)+", done.stdout or "")
     except (OSError, subprocess.SubprocessError):
         match = None
     return f"{name} {match.group(0)}" if match else name
@@ -236,12 +265,17 @@ def _write_jsonl(path: Path, rows: list[dict]) -> str:
 
 def build(out: Path, *, train_seeds: int, val_seeds: int, heldout_seeds: int, shells: list[str], recovery_rate: float,
           families: list[str] | None = None, workers: int = 4, tokenizer_dir: Path | None = None, validate: bool = True,
-          both_shells: bool = False) -> dict:
-    """Build the whole data set; returns the manifest (also written to ``out/manifest.json``)."""
+          both_shells: bool = False, allow_unsandboxed_exec: bool = False) -> dict:
+    """Build the whole data set; returns the manifest (also written to ``out/manifest.json``).
+
+    Scripts run in the selected isolation backend; without one this raises ``ExecutionRefused`` before anything is
+    generated or executed unless ``allow_unsandboxed_exec`` permits native execution.
+    """
     if not (0 <= train_seeds <= VAL_SEED0 and 0 <= val_seeds * VAL_CANDIDATE_FACTOR <= HELDOUT_SEED0 - VAL_SEED0 and heldout_seeds >= 0):
         # train uses seeds [0, train), validation [VAL_SEED0, VAL_SEED0 + val) and eval_tooluse's in-distribution reference
         # starts at HELDOUT_SEED0: the ranges only stay disjoint inside these bounds.
         raise ValueError(f"seed ranges overlap: need train_seeds <= {VAL_SEED0} and val_seeds <= {(HELDOUT_SEED0 - VAL_SEED0) // VAL_CANDIDATE_FACTOR}")
+    execution_backend = require_execution_permission(allow_unsandboxed_exec)
     out.mkdir(parents=True, exist_ok=True)
     train_families = [f for f in (families or T.TRAIN_FAMILIES) if f in T.TRAIN_FAMILIES]
     if families and set(families) - set(T.TRAIN_FAMILIES):
@@ -267,7 +301,8 @@ def build(out: Path, *, train_seeds: int, val_seeds: int, heldout_seeds: int, sh
     kept: Counter = Counter()
     unavailable: set[str] = set()
     with futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        submitted = [(pool.submit(_one, f, seed, shell, recovery_rate, hint), split, f, seed, shell) for f, seed, shell, split, hint in jobs]
+        submitted = [(pool.submit(_one, f, seed, shell, recovery_rate, hint, execution_backend), split, f, seed, shell)
+                     for f, seed, shell, split, hint in jobs]
         for future, split, family, seed, shell in submitted:
             trajectory, reason, key = future.result()
             if trajectory is None:
@@ -356,10 +391,13 @@ def main(argv=None) -> int:
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--tokenizer", type=Path, help="a tokenizer folder: also encode every row with posttrain_code.encode_conversation")
     p.add_argument("--no-validate", action="store_true", help="skip the posttrain_code validation (imports torch/transformers)")
+    p.add_argument("--allow-unsandboxed-exec", action="store_true",
+                   help="run the scripts natively when no isolation backend (ORRERY_EXEC_ISOLATION) is selected")
     args = p.parse_args(argv)
     manifest = build(args.out, train_seeds=args.train_seeds, val_seeds=args.val_seeds, heldout_seeds=args.heldout_seeds,
                      shells=[s for s in args.shells.split(",") if s], recovery_rate=args.recovery_rate, families=args.families,
-                     workers=args.workers, tokenizer_dir=args.tokenizer, validate=not args.no_validate, both_shells=args.both_shells)
+                     workers=args.workers, tokenizer_dir=args.tokenizer, validate=not args.no_validate, both_shells=args.both_shells,
+                     allow_unsandboxed_exec=args.allow_unsandboxed_exec)
     print(json.dumps({k: manifest[k] for k in ("rows", "trajectories", "unavailable_families", "heldout_tasks")}, indent=2))
     return 0
 
