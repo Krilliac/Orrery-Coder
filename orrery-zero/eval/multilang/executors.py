@@ -26,10 +26,18 @@ resulting dll with ``dotnet app.dll``.  Build servers/node reuse are disabled so
 job object.
 
 Public API: ``run_program(lang, source, ...) -> ExecResult``, ``detect_toolchains()``, ``LANGS``.
-Status values: pass, fail, compile_error, timeout, skipped_toolchain.
+Status values: pass, fail, compile_error, timeout, skipped_toolchain, infra_error.  ``infra_error`` means the harness
+could not launch the job (process launch refused, isolation backend failure); it is never a model result and reports
+must keep it out of every rate.
+
+Java: MultiPL-E Java programs declare a non-public ``class Problem`` and import ``org.javatuples``.  The class holding
+``main`` is detected and the sample is written to ``<Class>.java``; the javatuples jar comes from
+``ORRERY_JAVATUPLES_JAR`` (or ``<cache>/orrery/multilang/javatuples-1.2.jar``), optionally pinned by
+``ORRERY_JAVATUPLES_SHA256``; without the jar Java is reported as unavailable (never scored).
 """
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import contextvars
@@ -61,6 +69,12 @@ STATUS_FAIL = "fail"
 STATUS_COMPILE_ERROR = "compile_error"
 STATUS_TIMEOUT = "timeout"
 STATUS_SKIPPED = "skipped_toolchain"
+STATUS_INFRA_ERROR = "infra_error"
+
+# Allowance for VM start/exchange/parse overhead around an isolation-backend call, on top of timeout + compile_timeout.
+_BACKEND_OVERHEAD_S = 5.0
+# A fresh GOCACHE rebuilds the standard library inside the compile phase, so Go never gets less than this.
+_GO_MIN_COMPILE_TIMEOUT = 180.0
 
 IS_WINDOWS = os.name == "nt"
 
@@ -241,14 +255,27 @@ class Toolchain(NamedTuple):
     extra: dict
 
 
+_PROBE_FAILED = "probe failed"
+
+
 def _probe(argv: list, timeout: float = 30.0) -> str:
+    """First line of the tool's version output; failures (launch error or non-zero exit) start with ``probe failed``."""
     try:
         r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
                            env=scrub_env(extra_allow=("DOTNET_CLI_HOME",)))
     except Exception as exc:
-        return f"probe failed: {type(exc).__name__}"
+        return f"{_PROBE_FAILED}: {type(exc).__name__}"
     text = (r.stdout.strip() or r.stderr.strip()).splitlines()
-    return text[0].strip() if text else f"rc={r.returncode}"
+    line = text[0].strip() if text else f"rc={r.returncode}"
+    if r.returncode != 0:
+        return f"{_PROBE_FAILED}: rc={r.returncode}: {line}"
+    return line
+
+
+def _probe_checked(argv: list, timeout: float = 30.0) -> tuple:
+    """``(ok, text)`` wrapper over ``_probe`` (looked up at call time so tests can replace ``_probe``)."""
+    text = _probe(argv, timeout)
+    return not text.startswith(_PROBE_FAILED), text
 
 
 def find_git_bash() -> Optional[str]:
@@ -272,6 +299,40 @@ def _node_version_tuple(text: str) -> tuple:
     return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
 
 
+def _cache_base() -> str:
+    return os.environ.get("ORRERY_MULTILANG_CACHE_DIR") or os.environ.get("LOCALAPPDATA") or str(Path.home() / ".cache")
+
+
+def find_javatuples_jar() -> tuple:
+    """Locate the javatuples jar MultiPL-E Java programs import; returns ``(path or None, sha256, error)``.
+
+    Trusted discovery only: ``ORRERY_JAVATUPLES_JAR`` or ``<cache>/orrery/multilang/javatuples-1.2.jar``.  When
+    ``ORRERY_JAVATUPLES_SHA256`` is set the jar must match it (the pin); the digest is always returned so reports can
+    record which jar scored the run.
+    """
+    explicit = os.environ.get("ORRERY_JAVATUPLES_JAR")
+    path = Path(explicit) if explicit else Path(_cache_base()) / "orrery" / "multilang" / "javatuples-1.2.jar"
+    if not path.is_file():
+        return None, "", f"javatuples jar missing (set ORRERY_JAVATUPLES_JAR; looked at {path})"
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    pin = os.environ.get("ORRERY_JAVATUPLES_SHA256", "").strip().lower()
+    if pin and pin != digest:
+        return None, digest, f"javatuples jar sha256 {digest[:12]} does not match ORRERY_JAVATUPLES_SHA256"
+    return str(path.resolve()), digest, ""
+
+
+def java_main_class(source: str) -> str:
+    """Name of the class that declares ``main`` (MultiPL-E uses a non-public ``class Problem``)."""
+    if re.search(r"\bclass\s+Problem\b", source):
+        return "Problem"
+    m = re.search(r"static\s+void\s+main\s*\(", source)
+    if m:
+        classes = re.findall(r"\bclass\s+([A-Za-z_]\w*)", source[:m.start()])
+        if classes:
+            return classes[-1]
+    return "Problem"
+
+
 _TOOLCHAIN_CACHE: Optional[dict] = None
 _TOOLCHAIN_LOCK = threading.Lock()
 
@@ -288,7 +349,9 @@ def detect_toolchains(refresh: bool = False) -> dict:
             for name in exe_names:
                 exe = shutil.which(name)
                 if exe:
-                    tc[lang] = Toolchain(True, _probe([exe] + ver_args), exe, dict(extra))
+                    ok, text = _probe_checked([exe] + ver_args)
+                    # A toolchain that is found but cannot even print its version must not be scored as the model's.
+                    tc[lang] = Toolchain(ok, text, exe if ok else None, dict(extra) if ok else {})
                     return
             tc[lang] = Toolchain(False, f"toolchain missing ({'/'.join(exe_names)} not on PATH)", None, {})
 
@@ -299,14 +362,24 @@ def detect_toolchains(refresh: bool = False) -> dict:
         # during trusted discovery so generated programs can receive a fresh HOME.
         rustup = shutil.which("rustup")
         if rustup and tc["rs"].available:
+            reason = ""
             try:
                 resolved = subprocess.run([rustup, "which", "rustc"], capture_output=True, text=True,
                                           timeout=15, stdin=subprocess.DEVNULL, check=False, env=scrub_env())
                 compiler = resolved.stdout.strip()
-                if resolved.returncode == 0 and Path(compiler).is_file():
+                if resolved.returncode == 0 and compiler and Path(compiler).is_file():
                     tc["rs"] = Toolchain(True, tc["rs"].version, compiler, {})
-            except (OSError, subprocess.SubprocessError):
-                pass
+                else:
+                    reason = f"rc={resolved.returncode}"
+            except (OSError, subprocess.SubprocessError) as exc:
+                reason = type(exc).__name__
+            if reason:
+                # The rustup proxy cannot find a toolchain under the per-sample HOME, so keeping it would turn every
+                # Rust sample into a compile_error.  A rustc that is NOT the proxy (different directory) is still fine.
+                same_dir = (os.path.normcase(os.path.dirname(os.path.abspath(tc["rs"].exe)))
+                            == os.path.normcase(os.path.dirname(os.path.abspath(rustup))))
+                if same_dir:
+                    tc["rs"] = Toolchain(False, f"rustup could not resolve rustc: {reason}", None, {})
         simple("js", ("node",), ["--version"])
         simple("py", (), [])  # replaced below
         tc["py"] = Toolchain(True, "Python " + sys.version.split()[0], sys.executable, {})
@@ -316,15 +389,23 @@ def detect_toolchains(refresh: bool = False) -> dict:
         simple("go", ("go",), ["version"])
         javac, java = shutil.which("javac"), shutil.which("java")
         if javac and java:
-            tc["java"] = Toolchain(True, _probe([javac, "-version"]), javac, {"java": java})
+            ok, text = _probe_checked([javac, "-version"])
+            jar, jar_sha, jar_err = find_javatuples_jar() if ok else (None, "", "")
+            if not ok:
+                tc["java"] = Toolchain(False, text, None, {})
+            elif jar is None:
+                tc["java"] = Toolchain(False, f"{text}; {jar_err}", None, {})
+            else:
+                tc["java"] = Toolchain(True, f"{text} (javatuples sha256 {jar_sha[:12]})", javac,
+                                       {"java": java, "jar": jar, "jar_sha256": jar_sha})
         else:
             tc["java"] = Toolchain(False, "toolchain missing (javac/java not on PATH)", None, {})
         simple("ps1", ("pwsh",), ["--version"])
         # dotnet
         dn = shutil.which("dotnet")
         if dn:
-            ver = _probe([dn, "--version"])
-            m = re.match(r"(\d+)\.", ver)
+            probe_ok, ver = _probe_checked([dn, "--version"])
+            m = re.match(r"(\d+)\.", ver) if probe_ok else None
             tc["cs"] = Toolchain(bool(m), ver if m else f"dotnet unusable: {ver}", dn,
                                  {"tfm": f"net{m.group(1)}.0" if m else None})
         else:
@@ -340,7 +421,8 @@ def detect_toolchains(refresh: bool = False) -> dict:
         # Git Bash
         gb = find_git_bash()
         if gb:
-            tc["sh"] = Toolchain(True, _probe([gb, "--version"]), gb, {})
+            sh_ok, sh_text = _probe_checked([gb, "--version"])
+            tc["sh"] = Toolchain(sh_ok, sh_text, gb if sh_ok else None, {})
         else:
             tc["sh"] = Toolchain(False, "toolchain missing (Git Bash bash.exe not found under Program Files\\Git)", None, {})
         _TOOLCHAIN_CACHE = tc
@@ -413,30 +495,49 @@ def prepare_template_dir(d: Path, tfm: str) -> None:
     (d / "Directory.Build.targets").write_text(_EMPTY_PROJECT, encoding="utf-8")
 
 
+_CS_RESTORE_ATTEMPTS = 3
+_CS_RESTORE_BACKOFF_S = 2.0
+_CS_ERROR_COOLDOWN_S = 60.0
+_CS_ERR_RETRY_AT: Optional[float] = None  # monotonic time after which a transient restore failure is retried
+
+
 def ensure_cs_template() -> tuple:
-    """Restore the C# template once; returns (path or None, error or None)."""
-    global _CS_TEMPLATE, _CS_TEMPLATE_ERR
+    """Restore the C# template once; returns (path or None, error or None).
+
+    A missing toolchain is cached for the life of the process.  A failed restore is retried (``_CS_RESTORE_ATTEMPTS``
+    tries with backoff) and, if it still fails, re-attempted by a later call once ``_CS_ERROR_COOLDOWN_S`` has passed,
+    so one transient failure cannot skip every C# sample of a long eval.
+    """
+    global _CS_TEMPLATE, _CS_TEMPLATE_ERR, _CS_ERR_RETRY_AT
     with _CS_LOCK:
-        if _CS_TEMPLATE is not None or _CS_TEMPLATE_ERR is not None:
-            return _CS_TEMPLATE, _CS_TEMPLATE_ERR
+        if _CS_TEMPLATE is not None:
+            return _CS_TEMPLATE, None
+        if _CS_TEMPLATE_ERR is not None and (_CS_ERR_RETRY_AT is None or time.monotonic() < _CS_ERR_RETRY_AT):
+            return None, _CS_TEMPLATE_ERR
         tc = detect_toolchains()["cs"]
         if not tc.available:
-            _CS_TEMPLATE_ERR = tc.version
+            _CS_TEMPLATE_ERR, _CS_ERR_RETRY_AT = tc.version, None
             return None, _CS_TEMPLATE_ERR
         d = cs_template_dir(tc.extra["tfm"])
-        try:
-            prepare_template_dir(d, tc.extra["tfm"])
-        except OSError as exc:
-            _CS_TEMPLATE_ERR = f"cannot prepare template dir {d}: {exc}"
-            return None, _CS_TEMPLATE_ERR
-        out = run_process([tc.exe, "restore", "app.csproj", "-nologo"], cwd=str(d), env=_dotnet_env(str(d)),
-                          timeout=300)
-        if out.returncode != 0 or not (d / "obj" / "project.assets.json").is_file():
-            _CS_TEMPLATE_ERR = f"dotnet restore failed: {out.stderr[-300:] or out.stdout[-300:] or out.launch_error}"
-            return None, _CS_TEMPLATE_ERR
-        (d / "Program.cs").unlink()
-        _CS_TEMPLATE = d
-        return d, None
+        err = ""
+        for attempt in range(max(1, _CS_RESTORE_ATTEMPTS)):
+            if attempt:
+                time.sleep(_CS_RESTORE_BACKOFF_S * attempt)
+            try:
+                prepare_template_dir(d, tc.extra["tfm"])
+            except OSError as exc:
+                err = f"cannot prepare template dir {d}: {exc}"
+                continue
+            out = run_process([tc.exe, "restore", "app.csproj", "-nologo"], cwd=str(d), env=_dotnet_env(str(d)),
+                              timeout=300)
+            if out.returncode == 0 and (d / "obj" / "project.assets.json").is_file():
+                (d / "Program.cs").unlink()
+                _CS_TEMPLATE, _CS_TEMPLATE_ERR, _CS_ERR_RETRY_AT = d, None, None
+                return d, None
+            err = f"dotnet restore failed: {out.stderr[-300:] or out.stdout[-300:] or out.launch_error}"
+        _CS_TEMPLATE_ERR = err
+        _CS_ERR_RETRY_AT = time.monotonic() + _CS_ERROR_COOLDOWN_S
+        return None, err
 
 
 # --------------------------------------------------------------------------------------------------
@@ -451,7 +552,7 @@ def _finish(compile_out: Optional[ProcOutcome], run_out: Optional[ProcOutcome], 
     secs = time.monotonic() - total_start
     if compile_out is not None:
         if compile_out.launch_error:
-            return ExecResult(False, STATUS_COMPILE_ERROR, "", compile_out.launch_error, secs)
+            return ExecResult(False, STATUS_INFRA_ERROR, "", compile_out.launch_error, secs)
         if compile_out.timed_out:
             return ExecResult(False, STATUS_TIMEOUT, compile_out.stdout, "[compile timeout] " + compile_out.stderr, secs)
         if compile_out.returncode != 0:
@@ -459,7 +560,7 @@ def _finish(compile_out: Optional[ProcOutcome], run_out: Optional[ProcOutcome], 
     if run_out is None:
         raise ValueError("missing execution outcome")
     if run_out.launch_error:
-        return ExecResult(False, STATUS_FAIL, "", run_out.launch_error, secs)
+        return ExecResult(False, STATUS_INFRA_ERROR, "", run_out.launch_error, secs)
     if run_out.timed_out:
         return ExecResult(False, STATUS_TIMEOUT, run_out.stdout, run_out.stderr, secs)
     if run_out.truncated:
@@ -572,9 +673,12 @@ def _exec_rb(src, work, tc, rt, ct, tail):
 
 
 def _exec_java(src, work, tc, rt, ct, tail):
-    f = Path(work, "Main.java"); _write(f, src)
+    cls = java_main_class(src)
+    f = Path(work, cls + ".java"); _write(f, src)
     env = scrub_env(tmp_dir=work)
-    return _compile_then_run([tc["java"].exe, "Main.java"], [tc["java"].extra["java"], "-ea", "-cp", work, "Main"],
+    jar = tc["java"].extra["jar"]
+    return _compile_then_run([tc["java"].exe, "-cp", jar, f.name],
+                             [tc["java"].extra["java"], "-ea", "-cp", work + os.pathsep + jar, cls],
                              work, env, rt, ct, tail)
 
 
@@ -583,8 +687,9 @@ def _exec_go(src, work, tc, rt, ct, tail):
     _write(Path(work, "main_test.go"), src)
     env = scrub_env(tmp_dir=work, extra_set={"GOFLAGS": "-mod=readonly", "GOPROXY": "off", "GOSUMDB": "off", "GOTOOLCHAIN": "local", "GOCACHE": os.path.join(work, ".gocache"), "GOPATH": os.path.join(work, ".gopath")})
     out = _exe(work, "tests")
+    # The empty per-sample GOCACHE rebuilds the standard library inside the compile phase.
     return _compile_then_run([tc["go"].exe, "test", "-mod=readonly", "-c", "-o", out, "."], [out],
-                             work, env, rt, ct, tail)
+                             work, env, rt, max(ct, _GO_MIN_COMPILE_TIMEOUT), tail)
 
 
 def _exec_cs(src, work, tc, rt, ct, tail):
@@ -628,11 +733,21 @@ def execution_toolchains(*, allow_unsandboxed_exec: bool = False) -> dict[str, T
             for lang in LANGS}
 
 
+_LUA_UNIT_EXIT_RE = re.compile(r"os\.exit\(\s*(?P<run>lu\.LuaUnit\.run\(\s*\))\s*\)\s*;?\s*$")
+_RUBY_TEST_UNIT_RE = re.compile(r"""^\s*require\s*\(?\s*['"]test/unit['"]""", re.MULTILINE)
+
+
 def append_completion_token(lang: str, source: str, token: str) -> str:
     """Print a fresh marker only after the trusted appended assertions complete.
 
-    Native code in this same process can read the source/token and forge output.
-    This detects early termination, while adversarial authenticity requires isolation.
+    The marker is part of the program the sample itself runs, so sample code can read it (for example its own
+    script file) and forge a pass, in every execution mode: an isolation backend hides the marker from the host
+    process only, not from the sandboxed program.  This detects early termination and accidental output, not an
+    adversarial candidate.
+
+    Lua (luaunit) and Ruby (test/unit) test files end in ``os.exit(...)`` or run at process exit, so a plain
+    trailing print would never be the last output line; those endings are rewritten to print the marker only
+    when the framework reports success.
     """
     if lang == "php" and source.rstrip().endswith("?>"):
         source = source.rstrip()[:-2]
@@ -642,6 +757,18 @@ def append_completion_token(lang: str, source: str, token: str) -> str:
         "sh": f"printf '%s\\n' '{token}'", "ps1": f"[Console]::WriteLine('{token}')",
         "rb": f"puts '{token}'", "php": f'echo "{token}\\n";',
     }
+    if lang == "lua":
+        wrapped, count = _LUA_UNIT_EXIT_RE.subn(
+            lambda m: (f"local __orrery_rc = {m['run']}; if __orrery_rc == 0 then print('{token}') end; "
+                       "os.exit(__orrery_rc)\n"), source, count=1)
+        if count:
+            return wrapped
+    if lang == "rb" and _RUBY_TEST_UNIT_RE.search(source):
+        # test/unit would run its own summary at exit, after any marker printed here: run it explicitly instead.
+        return (source + "\nTest::Unit::AutoRunner.need_auto_run = false\n"
+                "__orrery_ok = Test::Unit::AutoRunner.run\n"
+                f"puts '{token}' if __orrery_ok\n"
+                "exit(__orrery_ok ? 0 : 1)\n")
     if lang in statements:
         # set -e preserves the last shell assertion's failure instead of masking it.
         prefix = "set -e\n" if lang == "sh" else ""
@@ -673,11 +800,28 @@ def append_completion_token(lang: str, source: str, token: str) -> str:
     return before + "\n" + statement + "\n" + after
 
 
+def _backend_reuses_vm() -> bool:
+    """True when the isolation config lets a VM serve several jobs (``trusted_input_batching``)."""
+    try:
+        from orrery.exec_isolation.config import load_config
+        return bool(load_config().wsb.trusted_input_batching)
+    except ExecutionRefused:
+        return False  # no readable config: the backend itself refuses the job
+
+
 def run_program(lang: str, source: str, *, timeout: float = DEFAULT_RUN_TIMEOUT,
                 compile_timeout: float = DEFAULT_COMPILE_TIMEOUT, output_tail: int = DEFAULT_OUTPUT_TAIL,
-                allow_unsandboxed_exec: bool = False) -> ExecResult:
-    """Compile (if needed) and run ``source``; returns ``ExecResult(passed, status, stdout_tail, stderr_tail, seconds)``."""
+                allow_unsandboxed_exec: bool = False, trusted_input: bool = False) -> ExecResult:
+    """Compile (if needed) and run ``source``; returns ``ExecResult(passed, status, stdout_tail, stderr_tail, seconds)``.
+
+    ``trusted_input`` declares that ``source`` is oracle / canonical / negative-control text, never model output.  With an
+    isolation backend whose config enables VM reuse (``trusted_input_batching``), untrusted input is refused: a job in a
+    reused VM can tamper with later jobs.
+    """
     execution_backend = require_execution_permission(allow_unsandboxed_exec)
+    if execution_backend is not None and not trusted_input and _backend_reuses_vm():
+        raise ExecutionRefused("exec isolation: trusted_input_batching is enabled, so only trusted input may run; "
+                               "model-generated samples need a fresh VM per job")
     if timeout <= 0 or compile_timeout <= 0 or not math.isfinite(timeout + compile_timeout):
         raise ValueError("run and compile timeouts must have a finite, positive wall budget")
     lang = normalize_lang(lang)
@@ -716,7 +860,7 @@ def run_program(lang: str, source: str, *, timeout: float = DEFAULT_RUN_TIMEOUT,
                 raise  # carries the backend's own reason, e.g. "language 'ps1' needs windows-sandbox"
             except Exception:
                 raise ExecutionRefused("isolation backend execution failed") from None
-            if time.monotonic() - started > wall_limit:
+            if time.monotonic() - started > wall_limit + _BACKEND_OVERHEAD_S:
                 raise ExecutionRefused("isolation backend exceeded the wall time limit")
             if not isinstance(outcomes, tuple) or len(outcomes) != 2:
                 raise ExecutionRefused("isolation backend returned invalid process outcomes")

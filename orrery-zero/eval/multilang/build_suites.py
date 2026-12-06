@@ -14,10 +14,11 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 
+# -cne: string comparison must be ordinal and case-sensitive (plain -ne ignores case, so an unchanged input would pass).
 PS_HELPER = r"""
 function Assert-Equal {
     param($Actual, $Expected)
-    if ("$Actual" -ne "$Expected") {
+    if ("$Actual" -cne "$Expected") {
         [Console]::Error.WriteLine("FAIL: expected [$Expected] got [$Actual]")
         exit 1
     }

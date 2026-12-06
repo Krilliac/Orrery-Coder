@@ -8,7 +8,16 @@ Modes
   * oracle eval:  --oracle-file completions.jsonl --langs cpp   (no model; rows {"name":..., "completion":...};
                   only problems named in the file are run -- exercises the pipeline end to end)
   * self-check:   --self-check                                  (runs the canonical solutions of the hand suites and
-                  requires every one to pass, plus a negative control with empty completions that must all fail)
+                  requires every one to pass, plus a negative control with empty completions that must all fail;
+                  exits non-zero on a canonical failure OR a negative-control survivor)
+
+Oracle rows may carry a ``language`` field ({"language": "cpp", "name":..., "completion":...}); rows without one are
+only accepted when a single language is run (MultiPL-E uses the same problem names in every language).
+
+Infrastructure failures (process launch refused, isolation backend errors) are reported as ``infra_error``, never as a
+model failure: those samples are left out of every rate, listed in the entry, and a run of consecutive infra errors
+stops the language early.  The report and ``--dump-samples`` file are rewritten after every language, and
+``--completions-cache`` makes model generation resumable.
 
 Language keys: MultiPL-E datasets are read from ``--data-dir`` (``fetch_multipl_e.py`` output): cpp cs js ts rs sh
 lua java go php rb (aliases accepted, e.g. csharp, bash).  The hand suites are ``powershell_suite`` (alias ps1,
@@ -21,10 +30,12 @@ Generated code is untrusted; see executors.py for the (non-)sandbox caveats.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -48,7 +59,10 @@ SUITES = {
     "powershell_suite": ("ps1", HERE / "powershell_suite.jsonl"),
     "bash_suite": ("sh", HERE / "bash_suite.jsonl"),
 }
-STATUSES = ("pass", "fail", "compile_error", "timeout", "skipped")
+STATUSES = ("pass", "fail", "compile_error", "timeout", "skipped", "infra_error")
+INFRA_RETRIES = 2  # extra attempts for one sample after the backend raised
+INFRA_RETRY_DELAY_S = 1.0
+MAX_CONSECUTIVE_INFRA = 5  # then the rest of the language is marked infra_error: a dead backend fails fast
 
 
 # --------------------------------------------------------------------------------------------------
@@ -99,6 +113,108 @@ def load_problems(path: Path) -> list:
             if line.strip():
                 rows.append(json.loads(line))
     return rows
+
+
+def load_oracle(path: Path, targets: Sequence[str]) -> dict:
+    """Oracle completions keyed by ``(exec_lang or None, name)``.
+
+    MultiPL-E reuses problem names across languages, so a row either names its ``language`` or the run must be
+    single-language.  Duplicate keys are refused instead of silently overwriting each other.
+    """
+    exec_langs = []
+    for target in targets:
+        lang = resolve_target(target)[1]
+        if lang not in exec_langs:
+            exec_langs.append(lang)
+    oracle: dict = {}
+    for row in load_problems(path):
+        raw = row.get("language")
+        if raw is None:
+            if len(exec_langs) != 1:
+                raise ValueError("oracle rows without a 'language' field are only accepted for a single --langs entry "
+                                 "(problem names repeat across languages)")
+            lang = None
+        else:
+            lang = resolve_target(str(raw))[1]
+        key = (lang, row["name"])
+        if key in oracle:
+            raise ValueError(f"duplicate oracle row for language={lang!r} name={row['name']!r}")
+        oracle[key] = row["completion"]
+    return oracle
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def dataset_provenance(path: Path, lang: str, data_dir: Optional[Path]) -> tuple:
+    """``(info, error)`` for one dataset file.
+
+    ``info`` always carries the file's sha256.  For a MultiPL-E file (``data_dir`` given) the sha256 is compared with the
+    fetch manifest: a manifest that exists but has no entry for ``lang``, or an entry with a different digest, is an
+    error (the file is stale or edited).  Without a manifest the file is accepted but recorded ``verified: False``.
+    """
+    info = {"path": str(path), "sha256": sha256_file(path), "revision": None, "verified": False}
+    if data_dir is None:
+        return info, None
+    manifest_path = Path(data_dir) / "manifest.json"
+    if not manifest_path.is_file():
+        return info, None
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        files = manifest.get("files") or {}
+    except (OSError, ValueError, AttributeError):
+        return info, f"{manifest_path} is unreadable"
+    info["revision"] = manifest.get("revision")
+    entry = files.get(lang) if isinstance(files, dict) else None
+    if not isinstance(entry, dict) or not entry.get("sha256"):
+        return info, f"{manifest_path} has no recorded sha256 for {lang!r} (stale file or failed fetch)"
+    if entry["sha256"] != info["sha256"]:
+        return info, f"sha256 of {path.name} differs from {manifest_path.name} (edited or from another revision)"
+    info["verified"] = True
+    return info, None
+
+
+class CompletionCache:
+    """Append-only JSONL cache of generated completions, so a crashed model eval resumes without regenerating.
+
+    A row is keyed by the generation settings (``context``), the language, the problem name and the prompt digest.
+    Not thread safe by itself: generation is serial in ``main``.
+    """
+
+    def __init__(self, path: Optional[Path], context: dict) -> None:
+        self.path = path
+        self._context = dict(context)
+        self._rows: dict = {}
+        if path is not None and Path(path).is_file():
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        row = json.loads(line)
+                        self._rows[row["key"]] = list(row["completions"])
+                    except (ValueError, KeyError, TypeError):
+                        continue  # a torn last line from a crash
+
+    def key(self, lang: str, problem: dict) -> str:
+        digest = hashlib.sha256(str(problem.get("prompt", "")).encode("utf-8")).hexdigest()
+        return json.dumps({**self._context, "lang": lang, "name": problem["name"], "prompt_sha256": digest},
+                          sort_keys=True, default=str)
+
+    def get(self, lang: str, problem: dict) -> Optional[list]:
+        return self._rows.get(self.key(lang, problem))
+
+    def put(self, lang: str, problem: dict, completions: list) -> None:
+        key = self.key(lang, problem)
+        self._rows[key] = list(completions)
+        if self.path is not None:
+            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+            with open(self.path, "a", encoding="utf-8", newline="\n") as f:
+                f.write(json.dumps({"key": key, "completions": list(completions)}) + "\n")
+                f.flush()
 
 
 def _status_bucket(status: str) -> str:
@@ -155,16 +271,28 @@ def build_generator(args: argparse.Namespace) -> tuple:
                     "pad_token_id": tok.pad_token_id, "stopping_criteria": StoppingCriteriaList([StopOnTokens(plen, stops)])}
         if getattr(tok, "eos_token_id", None) is not None:
             kw["eos_token_id"] = tok.eos_token_id
-        if sampling:
-            kw.update(do_sample=True, temperature=float(args.temperature), top_p=float(args.top_p), num_return_sequences=n)
-        else:
+        if not sampling:
             kw["do_sample"] = False
-        torch.manual_seed(args.seed + index)
-        if device.type == "cuda":
-            torch.cuda.manual_seed_all(args.seed + index)
-        with torch.no_grad():
-            seq = model.generate(**kw)
-        return [tok.decode(seq[r, plen:].tolist(), skip_special_tokens=True) for r in range(seq.shape[0])]
+            torch.manual_seed(args.seed + index)
+            if device.type == "cuda":
+                torch.cuda.manual_seed_all(args.seed + index)
+            with torch.no_grad():
+                seq = model.generate(**kw)
+            return [tok.decode(seq[r, plen:].tolist(), skip_special_tokens=True) for r in range(seq.shape[0])]
+        # Sampling: the n samples are drawn in chunks so the KV cache never holds more than --sample-batch sequences.
+        batch = max(1, int(args.sample_batch))
+        out: list = []
+        for start in range(0, n, batch):
+            kw.update(do_sample=True, temperature=float(args.temperature), top_p=float(args.top_p),
+                      num_return_sequences=min(batch, n - start))
+            seed = args.seed + index + start * 1_000_003
+            torch.manual_seed(seed)
+            if device.type == "cuda":
+                torch.cuda.manual_seed_all(seed)
+            with torch.no_grad():
+                seq = model.generate(**kw)
+            out.extend(tok.decode(seq[r, plen:].tolist(), skip_special_tokens=True) for r in range(seq.shape[0]))
+        return out
 
     return generate, meta
 
@@ -177,19 +305,33 @@ def empty_counts() -> dict:
 
 
 def summarize_language(report_key: str, exec_lang: str, problems: list, per_problem: list, n: int,
-                       note: Optional[str], tool: ex.Toolchain, ks: Sequence[int]) -> dict:
+                       note: Optional[str], tool: ex.Toolchain, ks: Sequence[int], *, skip_reasons: Sequence[str] = (),
+                       infra_reasons: Sequence[str] = (), dataset: Optional[dict] = None) -> dict:
     counts = empty_counts()
     for rec in per_problem:
         for s in rec["statuses"]:
             counts[_status_bucket(s)] += 1
-    executed_problems = [r for r in per_problem if any(s != ex.STATUS_SKIPPED for s in r["statuses"])]
+    lost = (ex.STATUS_SKIPPED, ex.STATUS_INFRA_ERROR)
+    # A problem is scored only when every one of its samples really ran; skipped or infra-failed samples are not model results.
+    executed_problems = [r for r in per_problem if r["statuses"] and not any(s in lost for s in r["statuses"])]
+    infra_problems = [r for r in per_problem if any(s == ex.STATUS_INFRA_ERROR for s in r["statuses"])]
     entry: dict = {"language": report_key, "exec_language": exec_lang, "toolchain": tool.version,
                    "problems_loaded": len(problems), "problems_executed": len(executed_problems), "counts": counts}
+    if dataset is not None:
+        entry["dataset"] = dataset
     if note:
         entry["note"] = note
+    if infra_problems:
+        entry["problems_infra_error"] = len(infra_problems)
+        entry["infra_error_reason"] = next((r for r in infra_reasons if r), "infrastructure failure (no detail)")
     if not executed_problems:
-        entry["status"] = "SKIPPED"
-        entry["reason"] = tool.version if not tool.available else "no problems executed"
+        if infra_problems:
+            entry["status"] = "INFRA_ERROR"
+            entry["reason"] = entry["infra_error_reason"]
+        else:
+            entry["status"] = "SKIPPED"
+            entry["reason"] = (tool.version if not tool.available
+                               else next((r for r in skip_reasons if r), "no problems executed"))
         return entry
     entry["status"] = "ok"
     entry["samples_per_problem"] = n
@@ -203,17 +345,38 @@ def summarize_language(report_key: str, exec_lang: str, problems: list, per_prob
     return entry
 
 
+def run_sample(lang: str, program: str, *, tool_timeout: float, compile_timeout: float, allow_unsandboxed_exec: bool,
+               trusted_input: bool, retries: int = INFRA_RETRIES) -> ex.ExecResult:
+    """Execute one program; a backend failure is retried, then returned as ``infra_error`` instead of raised."""
+    reason = ""
+    for attempt in range(retries + 1):
+        if attempt:
+            time.sleep(INFRA_RETRY_DELAY_S * attempt)
+        try:
+            return ex.run_program(lang, program, timeout=tool_timeout, compile_timeout=compile_timeout,
+                                  allow_unsandboxed_exec=allow_unsandboxed_exec, trusted_input=trusted_input)
+        except Exception as exc:  # noqa: BLE001 - KeyboardInterrupt/SystemExit still propagate
+            reason = f"{type(exc).__name__}: {str(exc)[:300]}"
+    return ex.ExecResult(False, ex.STATUS_INFRA_ERROR, "", reason, 0.0)
+
+
 def evaluate_language(target: str, *, data_dir: Path, limit: Optional[int], n: int, tool_timeout: float,
                       compile_timeout: float, workers: int, completions_for: Callable[[dict, int], Optional[list]],
                       only_names: Optional[set], ks: Sequence[int], dump: Optional[list],
-                      allow_unsandboxed_exec: bool = False) -> dict:
+                      allow_unsandboxed_exec: bool = False, trusted_input: bool = False,
+                      max_consecutive_infra: int = MAX_CONSECUTIVE_INFRA) -> dict:
     report_key, exec_lang, path, note = resolve_target(target)
     tool = ex.execution_toolchains(allow_unsandboxed_exec=allow_unsandboxed_exec)[exec_lang]
-    if path is None:
+    from_data_dir = path is None
+    if from_data_dir:
         path = data_dir / f"{exec_lang}.jsonl"
     if not path.is_file():
         return {"language": report_key, "status": "SKIPPED", "reason": f"dataset file missing: {path}",
                 "counts": empty_counts(), "problems_loaded": 0, "problems_executed": 0}
+    dataset, integrity_error = dataset_provenance(path, exec_lang, data_dir if from_data_dir else None)
+    if integrity_error:
+        return {"language": report_key, "status": "SKIPPED", "reason": f"dataset integrity: {integrity_error}",
+                "counts": empty_counts(), "problems_loaded": 0, "problems_executed": 0, "dataset": dataset}
     problems = load_problems(path)
     if only_names is not None:
         problems = [p for p in problems if p["name"] in only_names]
@@ -224,7 +387,7 @@ def evaluate_language(target: str, *, data_dir: Path, limit: Optional[int], n: i
             raise ValueError("evaluation problem requires a nonempty trusted test harness")
     if not tool.available:
         per = [{"name": p["name"], "statuses": [ex.STATUS_SKIPPED]} for p in problems]
-        return summarize_language(report_key, exec_lang, problems, per, n, note, tool, ks)
+        return summarize_language(report_key, exec_lang, problems, per, n, note, tool, ks, dataset=dataset)
 
     jobs = []  # (problem_idx, sample_idx, program)
     for pi, p in enumerate(problems):
@@ -232,22 +395,41 @@ def evaluate_language(target: str, *, data_dir: Path, limit: Optional[int], n: i
         for si, c in enumerate(comps or []):
             jobs.append((pi, si, p["name"], c, assemble_program(p, c)))
 
+    abort = threading.Event()
+    streak = {"n": 0}
+    streak_lock = threading.Lock()
+
     def run(job):
         pi, si, name, completion, program = job
-        return job, ex.run_program(exec_lang, program, timeout=tool_timeout, compile_timeout=compile_timeout,
-                                  allow_unsandboxed_exec=allow_unsandboxed_exec)
+        if abort.is_set():
+            return job, ex.ExecResult(False, ex.STATUS_INFRA_ERROR, "",
+                                      f"not run: {max_consecutive_infra} consecutive infrastructure errors", 0.0)
+        res = run_sample(exec_lang, program, tool_timeout=tool_timeout, compile_timeout=compile_timeout,
+                         allow_unsandboxed_exec=allow_unsandboxed_exec, trusted_input=trusted_input)
+        with streak_lock:  # counted as samples finish, so a dead backend stops the queue without waiting for the reader
+            streak["n"] = streak["n"] + 1 if res.status == ex.STATUS_INFRA_ERROR else 0
+            if max_consecutive_infra > 0 and streak["n"] >= max_consecutive_infra:
+                abort.set()
+        return job, res
 
     statuses: list = [[] for _ in problems]
+    skip_reasons: list = []
+    infra_reasons: list = []
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         for job, res in pool.map(run, jobs):
             pi, si, name, completion, _ = job
             statuses[pi].append(res.status)
+            if res.status == ex.STATUS_SKIPPED:
+                skip_reasons.append(res.stderr_tail)
+            if res.status == ex.STATUS_INFRA_ERROR:
+                infra_reasons.append(res.stderr_tail)
             if dump is not None:
                 dump.append({"language": report_key, "name": name, "sample": si, "status": res.status,
                              "seconds": round(res.seconds, 3), "completion": completion,
                              "stderr_tail": res.stderr_tail[-500:]})
     per = [{"name": p["name"], "statuses": statuses[i] or [ex.STATUS_SKIPPED]} for i, p in enumerate(problems)]
-    return summarize_language(report_key, exec_lang, problems, per, n, note, tool, ks)
+    return summarize_language(report_key, exec_lang, problems, per, n, note, tool, ks, skip_reasons=skip_reasons,
+                              infra_reasons=infra_reasons, dataset=dataset)
 
 
 def run_self_check(workers: int, run_timeout: float, compile_timeout: float, *, allow_unsandboxed_exec: bool = False) -> dict:
@@ -264,8 +446,9 @@ def run_self_check(workers: int, run_timeout: float, compile_timeout: float, *, 
         def run(item):
             mode, p = item
             comp = p["canonical"] if mode == "canonical" else ""
-            return mode, p["name"], ex.run_program(lang, assemble_program(p, comp), timeout=run_timeout,
-                                                   compile_timeout=compile_timeout, allow_unsandboxed_exec=allow_unsandboxed_exec)
+            return mode, p["name"], run_sample(lang, assemble_program(p, comp), tool_timeout=run_timeout,
+                                               compile_timeout=compile_timeout,
+                                               allow_unsandboxed_exec=allow_unsandboxed_exec, trusted_input=True)
 
         items = [(m, p) for m in ("canonical", "negative_control") for p in problems]
         with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
@@ -278,8 +461,8 @@ def run_self_check(workers: int, run_timeout: float, compile_timeout: float, *, 
         survivors = [n for _, n, r in neg if r.passed]
         out["suites"][key] = {"status": "ok", "tasks": len(problems), "canonical_pass": canon_pass,
                               "canonical_failed": failed, "negative_control_fail": neg_fail,
-                              "negative_control_survivors": survivors}
-        if canon_pass != len(problems):
+                              "negative_control_survivors": survivors, "sha256": sha256_file(path)}
+        if canon_pass != len(problems) or survivors:
             out["ok"] = False
     return out
 
@@ -305,7 +488,14 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
     ap.add_argument("--workers", type=int, default=4, help="parallel executions")
     ap.add_argument("--timeout", type=float, default=ex.DEFAULT_RUN_TIMEOUT)
     ap.add_argument("--compile-timeout", type=float, default=ex.DEFAULT_COMPILE_TIMEOUT)
-    ap.add_argument("--oracle-file", type=Path, default=None, help="jsonl {name, completion}; skips the model")
+    ap.add_argument("--oracle-file", type=Path, default=None,
+                    help="jsonl {name, completion[, language]}; skips the model. Rows without 'language' need a single --langs entry")
+    ap.add_argument("--sample-batch", type=int, default=20,
+                    help="sequences per model.generate call when sampling (bounds KV-cache memory for large --n-samples)")
+    ap.add_argument("--completions-cache", type=Path, default=None,
+                    help="append-only jsonl of generated completions; reruns with the same settings reuse them (resume)")
+    ap.add_argument("--max-infra-errors", type=int, default=MAX_CONSECUTIVE_INFRA,
+                    help="consecutive infrastructure errors that stop a language early (0 = never)")
     ap.add_argument("--allow-unsandboxed-exec", action="store_true")
     ap.add_argument("--isolation", choices=("windows-sandbox", "wsl", "auto"), default=None,
                     help="run samples in an isolation backend (sets ORRERY_EXEC_ISOLATION); see exec_isolation/README.md")
@@ -337,6 +527,8 @@ def main(argv: Optional[list] = None) -> dict:
                       f"{s['negative_control_fail']}/{s['tasks']} fail")
                 for f in s["canonical_failed"]:
                     print("  CANONICAL FAIL", f["name"], f["status"], f["stderr"].strip()[:160])
+                for name in s["negative_control_survivors"]:
+                    print("  NEGATIVE CONTROL SURVIVOR", name)
             else:
                 print(f"{key}: SKIPPED ({s['reason']})")
         total = sum(s.get("canonical_pass", 0) for s in sc["suites"].values())
@@ -348,13 +540,12 @@ def main(argv: Optional[list] = None) -> dict:
             raise SystemExit(1)
         return report
 
-    only_names: Optional[set] = None
     oracle: dict = {}
+    oracle_mode = args.oracle_file is not None
     generate = None
-    if args.oracle_file is not None:
-        for row in load_problems(args.oracle_file):
-            oracle[row["name"]] = row["completion"]
-        only_names = set(oracle)
+    cache: Optional[CompletionCache] = None
+    if oracle_mode:
+        oracle = load_oracle(args.oracle_file, args.langs)
         report["mode"] = "oracle"
     else:
         if not args.checkpoint:
@@ -362,37 +553,73 @@ def main(argv: Optional[list] = None) -> dict:
         generate, meta = build_generator(args)
         report.update(mode="model", checkpoint=args.checkpoint, model_meta={k: str(v) for k, v in meta.items()},
                       temperature=args.temperature, n_samples=args.n_samples, max_new_tokens=args.max_new_tokens)
+        cache = CompletionCache(args.completions_cache, {
+            "checkpoint": args.checkpoint, "tokenizer_dir": args.tokenizer_dir, "data_manifest": args.data_manifest,
+            "seed": args.seed, "temperature": args.temperature, "top_p": args.top_p, "n_samples": args.n_samples,
+            "max_new_tokens": args.max_new_tokens, "sample_batch": args.sample_batch})
 
-    n = 1 if oracle else args.n_samples
+    n = 1 if oracle_mode else args.n_samples
     dump: Optional[list] = [] if args.dump_samples else None
     ks = (1, 10, 100)
     results = {}
-    for target in args.langs:
-        _, exec_lang, _, _ = resolve_target(target)
+    report["complete"] = False
 
-        def completions_for(problem: dict, index: int, extension: str = exec_lang) -> Optional[list]:
-            name = problem["name"]
-            if oracle:
-                return [oracle[name]]
-            return generate(problem["prompt"], problem.get("stop_tokens") or [], index, path=f"{name}.{extension}")
+    def write_report() -> None:
+        revisions = sorted({str(e["dataset"]["revision"]) for e in results.values()
+                            if e.get("dataset", {}).get("revision")})
+        report["dataset_revisions"] = revisions
+        report["results"] = results
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(portable_value(report, REPO_ROOT), indent=2) + "\n", encoding="utf-8")
 
-        entry = evaluate_language(target, data_dir=args.data_dir, limit=args.limit, n=n, tool_timeout=args.timeout,
-                                  compile_timeout=args.compile_timeout, workers=args.workers,
-                                  completions_for=completions_for, only_names=only_names, ks=ks, dump=dump,
-                                  allow_unsandboxed_exec=args.allow_unsandboxed_exec)
-        results[entry["language"]] = entry
-        c = entry["counts"]
-        head = (f"{entry['language']}: SKIPPED ({entry['reason']})" if entry["status"] == "SKIPPED"
-                else f"{entry['language']}: pass@1={entry['pass_at_1']:.4f} over {entry['problems_executed']} problems")
-        print(f"{head}  counts={json.dumps(c)}")
-    report["results"] = results
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(portable_value(report, REPO_ROOT), indent=2) + "\n", encoding="utf-8")
-    if dump is not None:
+    def flush_dump(first: bool) -> None:
+        if dump is None:
+            return
         args.dump_samples.parent.mkdir(parents=True, exist_ok=True)
-        with open(args.dump_samples, "w", encoding="utf-8") as f:
+        with open(args.dump_samples, "w" if first else "a", encoding="utf-8") as f:
             for r in dump:
                 f.write(json.dumps(r) + "\n")
+        dump.clear()
+
+    flush_dump(True)
+    try:
+        for target in args.langs:
+            _, exec_lang, _, _ = resolve_target(target)
+            only_names = {name for (lang, name) in oracle if lang in (None, exec_lang)} if oracle_mode else None
+
+            def completions_for(problem: dict, index: int, extension: str = exec_lang) -> Optional[list]:
+                name = problem["name"]
+                if oracle_mode:
+                    key = (extension, name) if (extension, name) in oracle else (None, name)
+                    return [oracle[key]]
+                cached = cache.get(extension, problem)
+                if cached is not None:
+                    return cached
+                fresh = generate(problem["prompt"], problem.get("stop_tokens") or [], index, path=f"{name}.{extension}")
+                cache.put(extension, problem, fresh)
+                return fresh
+
+            entry = evaluate_language(target, data_dir=args.data_dir, limit=args.limit, n=n, tool_timeout=args.timeout,
+                                      compile_timeout=args.compile_timeout, workers=args.workers,
+                                      completions_for=completions_for, only_names=only_names, ks=ks, dump=dump,
+                                      allow_unsandboxed_exec=args.allow_unsandboxed_exec, trusted_input=oracle_mode,
+                                      max_consecutive_infra=args.max_infra_errors)
+            results[entry["language"]] = entry
+            c = entry["counts"]
+            head = (f"{entry['language']}: {entry['status']} ({entry['reason']})" if entry["status"] != "ok"
+                    else f"{entry['language']}: pass@1={entry['pass_at_1']:.4f} over {entry['problems_executed']} problems")
+            if entry.get("problems_infra_error") and entry["status"] == "ok":
+                head += f"  WARNING {entry['problems_infra_error']} problems excluded: infra_error ({entry['infra_error_reason']})"
+            print(f"{head}  counts={json.dumps(c)}")
+            write_report()
+            flush_dump(False)
+    except BaseException as exc:
+        report["aborted"] = type(exc).__name__
+        write_report()
+        flush_dump(False)
+        raise
+    report["complete"] = True
+    write_report()
     return report
 
 
