@@ -296,7 +296,7 @@ def load_heldout_pin(path: Path, langs: Sequence[str], label_root: Path, *, allo
     """Read and verify a previous split manifest; return its held-out repo lists for ``langs``.
 
     Raises ValueError on: invalid JSON, unexpected schema/format, a malformed language entry, a list that is empty,
-    has non-string, blank/``unknown`` or exactly duplicated entries, a list whose sha256 does not match the one
+    has non-string or blank/``unknown`` entries, or entries that repeat after case/whitespace normalization, a list whose sha256 does not match the one
     recorded in the manifest (per language and overall), a missing/modified source held-out file, or a built
     language the source does not contain (unless ``allow_new_langs``; those languages use normal selection).
     """
@@ -665,48 +665,56 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
     return st
 
 
-def exclude_cross_language(split_dir: Path, names: Sequence[str], by_lang: dict[str, dict[str, Any]], *, record_zero: bool) -> None:
+def exclude_cross_language(split_dir: Path, names: Sequence[str], by_lang: dict[str, dict[str, Any]]) -> None:
     """Drop every held-out repository (by canonical identity, all languages' held-out sets) from EVERY language's train.
 
     ``split_language`` already keeps a language's own held-out repos out of its train; a repo held out in one
     language can still have files in another language's train. Held-out files are not touched. Train files that
-    contain such rows are rewritten, and that language's train stats and sha256 are recomputed. The repo cap was
-    solved before this exclusion and is not re-solved. Repos without an identity (``unknown``) are never excluded.
+    contain such rows are rewritten (checked paths, temp file removed on failure), and that language's train
+    stats are recomputed; the new sha256 is taken while writing, so the rewritten file is not read again. Every
+    language records ``cross_language_excluded`` (zeros when nothing was dropped), so the manifest reconciles:
+    ``docs_after_near_dup == train_docs + heldout_docs + repo_cap_truncated_docs + cross_language_excluded.docs``
+    (likewise for bytes). The repo cap was solved before this exclusion and is not re-solved. Repos without an
+    identity (``unknown``) are never excluded.
     """
     union = {c for lang in names for r in by_lang[lang]["heldout_repo_list"] if (c := repository_id(r)) is not None}
     for lang in names:
         r = by_lang[lang]
         hit = set(r["train_canon_repos"]) & union
         if not hit:
-            if record_zero:
-                r["cross_language_excluded"] = {"docs": 0, "bytes": 0, "repos": 0}
+            r["cross_language_excluded"] = {"docs": 0, "bytes": 0, "repos": 0}
             continue
         path = language_path(Path(split_dir) / "train", lang, for_write=True)
-        tmp = path.with_name(path.name + ".xlang-tmp")
+        tmp = checked_path(path.with_name(path.name + ".xlang-tmp"), for_write=True)
         docs = nbytes = dropped_docs = dropped_bytes = 0
         kept_repo_bytes: dict[str, int] = {}
-        with path.open("rb") as src, tmp.open("wb") as dst:
-            for line in src:
-                if not line.strip():
-                    continue
-                row = json.loads(line)
-                b = len(str(row.get("text") or "").encode("utf-8"))
-                c = _canon(_source_repository(row))
-                if c in hit:
-                    dropped_docs += 1
-                    dropped_bytes += b
-                    continue
-                dst.write(line)
-                docs += 1
-                nbytes += b
-                kept_repo_bytes[c] = kept_repo_bytes.get(c, 0) + b
-        os.replace(tmp, path)
+        digest = hashlib.sha256()
+        try:
+            with checked_path(path).open("rb") as src, tmp.open("wb") as dst:
+                for line in src:
+                    if not line.strip():
+                        continue
+                    row = json.loads(line)
+                    b = len(str(row.get("text") or "").encode("utf-8"))
+                    c = _canon(_source_repository(row))
+                    if c in hit:
+                        dropped_docs += 1
+                        dropped_bytes += b
+                        continue
+                    dst.write(line)
+                    digest.update(line)
+                    docs += 1
+                    nbytes += b
+                    kept_repo_bytes[c] = kept_repo_bytes.get(c, 0) + b
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)  # no-op after a successful replace; removes the partial temp on any failure
         r.update(
             train_docs=docs,
             train_bytes=nbytes,
             train_repos=len(kept_repo_bytes),
             max_repo_share_of_train=(max(kept_repo_bytes.values()) / nbytes) if nbytes else None,
-            train_sha256=compute_file_sha256(path),
+            train_sha256=digest.hexdigest(),
             train_canon_repos=sorted(kept_repo_bytes),
             cross_language_excluded={"docs": dropped_docs, "bytes": dropped_bytes, "repos": len(hit)},
         )
@@ -864,7 +872,7 @@ def _build_split(
     ]
     results = _map(split_language, tasks, workers)
     by_lang = {r["lang"]: r for r in results}
-    exclude_cross_language(split_dir, names, by_lang, record_zero=pin is not None)
+    exclude_cross_language(split_dir, names, by_lang)
     combined = write_combined_heldout(split_dir / "heldout", names, combined_path)
     all_held_repos = sorted(f"{lang}:{repo}" for lang in names for repo in by_lang[lang]["heldout_repo_list"])
     manifest = {
@@ -902,7 +910,7 @@ def _build_split(
         "wall_seconds": round(time.time() - t0, 1),
     }
     cross = [by_lang[n]["cross_language_excluded"] for n in names if "cross_language_excluded" in by_lang[n]]
-    if cross and (pin is not None or any(c["docs"] for c in cross)):
+    if cross:
         manifest["totals"]["cross_language_excluded_docs"] = sum(c["docs"] for c in cross)
         manifest["totals"]["cross_language_excluded_bytes"] = sum(c["bytes"] for c in cross)
     if pin is not None:
@@ -1913,6 +1921,17 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return args
 
 
+def heldout_limit_warnings(manifest: dict[str, Any]) -> list[str]:
+    """One line per language whose unpinned held-out grew past its hard limit after adding repo spelling variants."""
+    out = []
+    for lang, r in manifest["languages"].items():
+        sel = r.get("heldout_selection") or {}
+        if sel.get("over_hard_limit"):
+            out.append(f"{lang}: held-out is {sel['heldout_bytes']} bytes, above the {sel['hard_limit_bytes']}-byte "
+                       f"limit after adding repo spelling variants")
+    return out
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     a = _parse_args(argv)
     if a.stage == "split":
@@ -1932,6 +1951,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             strict_pin=a.strict_pin,
             pin_allow_new_langs=a.pin_allow_new_langs,
         )
+        for w in heldout_limit_warnings(m):
+            print("HELDOUT WARNING:", w)
         for w in m.get("heldout_pin", {}).get("warnings", []):
             print("PIN WARNING:", w)
         if "heldout_pin" in m:
