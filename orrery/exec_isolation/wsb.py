@@ -66,7 +66,27 @@ def parse_raw_list(text: str) -> list[str] | None:
 
 
 class GuestUnresponsive(Exception):
-    """The guest produced no result before the deadline (treated as a timeout of the job, VM is replaced)."""
+    """The guest produced no result before the deadline (treated as a timeout of the job, VM is replaced). ``vm_lost`` = the liveness check
+    found the VM gone (or the listing tool failing repeatedly): that is host trouble and is reported as an infrastructure failure."""
+
+    def __init__(self, *args, vm_lost: bool = False) -> None:
+        super().__init__(*args)
+        self.vm_lost = vm_lost
+
+
+LIVENESS_FAILURES = 3  # consecutive failed ``wsb list`` calls (timeout, no start, non-zero exit) that count as the VM being gone
+
+
+class _InfraFailure:
+    """Sentinel result: the VM died or the host could not even list it while this job ran. The sample is reported with ``launch_error``
+    ``guest_unresponsive`` (never as a candidate timeout) and counted in ``vm_lost_samples``; the run goes on on a fresh VM."""
+
+    def __repr__(self) -> str:
+        return "INFRA_FAILURE"
+
+
+INFRA_FAILURE = _InfraFailure()
+INFRA_FLAG = "guest_unresponsive"
 
 
 # ------------------------------------------------------------------------------------------------ host-wide lock
@@ -405,10 +425,15 @@ class WsbSession:
         self._restart_thread: threading.Thread | None = None
         self._restart_error: ExecutionRefused | None = None
         self._stuck = False
+        self._list_failures = 0
+        self._counter_lock = threading.Lock()
         self.boots: list[float] = []
         self.restarts = 0
         self.untrusted_tooluse_samples = 0  # tool-use calls that failed as untrusted (unpackable tree, hostile result): counted, never an abort
         self.not_quiet_samples = 0  # jobs that could not be stopped: failed as untrusted, VM replaced (counted, never an abort)
+        self.untrusted_multilang_samples = 0  # multilang jobs whose guest result was refused (flagged untrusted_result): counted, never an abort
+        self.unresponsive_samples = 0  # jobs the guest never answered (deadline passed or the VM vanished): host trouble, counted apart from the model
+        self.vm_lost_samples = 0  # the subset of those where the liveness check found the VM gone: reported as an infrastructure failure
         self._warned_disk = False
         self._closed = False
         atexit.register(self.close)
@@ -533,7 +558,9 @@ class WsbSession:
     def summary(self) -> dict:
         """Counters for the run report."""
         return {"boots": len(self.boots), "restarts": self.restarts, "not_quiet_samples": self.not_quiet_samples,
-                "untrusted_tooluse_samples": self.untrusted_tooluse_samples}
+                "untrusted_tooluse_samples": self.untrusted_tooluse_samples,
+                "untrusted_multilang_samples": self.untrusted_multilang_samples,
+                "unresponsive_samples": self.unresponsive_samples, "vm_lost_samples": self.vm_lost_samples}
 
     def close(self) -> None:
         with self._state:
@@ -548,6 +575,10 @@ class WsbSession:
                 logging.getLogger("orrery.exec_isolation").warning(
                     "windows-sandbox: %d tool-use call(s) failed as untrusted (the tree could not be sent, or the guest's result was refused)",
                     self.untrusted_tooluse_samples)
+            if self.unresponsive_samples:
+                logging.getLogger("orrery.exec_isolation").warning(
+                    "windows-sandbox: %d sample(s) got no answer from the guest (%d of them because the VM was gone); they are host trouble, "
+                    "not model results", self.unresponsive_samples, self.vm_lost_samples)
             thread = self._restart_thread
         if thread is not None:
             thread.join(timeout=120)  # outside the state lock: the thread needs it to notice that we are closed
@@ -555,6 +586,12 @@ class WsbSession:
             self._teardown()
             if self._host_lock is not None and not self._stuck:
                 self._host_lock.release()
+
+    def count_untrusted_multilang(self) -> None:
+        """Count one multilang job that failed as untrusted. Its own small lock, NOT ``_state``: the background restart that the same job
+        scheduled holds ``_state`` for the whole restart, and the caller must not wait for it."""
+        with self._counter_lock:
+            self.untrusted_multilang_samples += 1
 
     def _restart_now(self) -> None:
         self.restarts += 1
@@ -633,9 +670,13 @@ class WsbSession:
                     budget = min(budget, max(0.5, wall_s - 0.5))
                 try:
                     result, out = self._await(job, job_dir, plan, budget)
-                except GuestUnresponsive:
+                except GuestUnresponsive as gone:
+                    self.unresponsive_samples += 1
                     self._needs_restart = True
                     self._schedule_restart()
+                    if gone.vm_lost:  # the VM vanished: an infrastructure failure, not a run timeout of the candidate
+                        self.vm_lost_samples += 1
+                        return INFRA_FAILURE, None, plan
                     return None, None, plan
                 except wire.UntrustedData:  # hostile output of THIS job: it fails, the run goes on on a fresh VM
                     self._needs_restart = True
@@ -674,6 +715,7 @@ class WsbSession:
         a hostile job can write those first, so keep polling until the runner's valid ``result.mac`` arrives or the deadline
         passes. Raises GuestUnresponsive (nothing valid ever existed) or UntrustedData (something existed, nothing valid)."""
         mac_path = job_dir / "result.mac"
+        self._list_failures = 0
         deadline = self._clock() + budget
         next_check = self._clock() + self._liveness
         saw_invalid = False
@@ -690,9 +732,21 @@ class WsbSession:
                 raise GuestUnresponsive()
             if now >= next_check:
                 next_check = now + self._liveness
-                if self._handle is not None and not self._guest_alive():
-                    raise GuestUnresponsive()
+                if self._handle is not None and not self._probe_alive():
+                    raise GuestUnresponsive(vm_lost=True)
             self._sleep(self._poll)
+
+    def _probe_alive(self) -> bool:
+        """The liveness check, tolerant of the listing tool itself failing: one ``wsb list`` that times out or exits non-zero says nothing
+        about the VM, so it is retried (``LIVENESS_FAILURES`` in a row, counted across polls, count as the VM being gone). A result that
+        was already accepted never depends on this; only an answer that has not arrived yet does."""
+        try:
+            alive = self._guest_alive()
+        except ExecutionRefused:
+            self._list_failures += 1
+            return self._list_failures < LIVENESS_FAILURES
+        self._list_failures = 0
+        return alive
 
     def _guest_alive(self) -> bool:
         """Is the VM still there? Drivers that list instance ids are asked for ours; the legacy driver only lists host
@@ -774,6 +828,8 @@ def run_tooluse(session: WsbSession, request: dict) -> dict:
         return {"exit": -1, "stdout": b"", "stderr": b"", "truncated": False, "timed_out": True}
     if result is wire.UNTRUSTED:
         return untrusted_tooluse(session)
+    if result is INFRA_FAILURE:
+        return {"exit": -1, "stdout": b"", "stderr": b"[sandbox: " + INFRA_FLAG.encode() + b"]", "truncated": False, "timed_out": False}
     return finish_tooluse(root, result, out, request["limits"]["max_stderr_bytes"], session)
 
 
@@ -814,6 +870,8 @@ def proc_outcomes(result: wire.JobResult | None, outcome_type) -> tuple:
     """Map a guest result to executors' ``(compile_outcome, run_outcome)`` pair."""
     if result is None:
         return None, outcome_type(None, b"", b"", True, 0.0, None, False)
+    if result is INFRA_FAILURE:  # host trouble, never a pass and never a candidate timeout; the eval keeps going
+        return outcome_type(None, b"", b"", False, 0.0, INFRA_FLAG, False), None
     if result is wire.UNTRUSTED:  # flagged, never a pass; the eval keeps going
         return outcome_type(None, b"", b"", False, 0.0, wire.UNTRUSTED_FLAG, False), None
     if result.status != "ok":
@@ -835,6 +893,8 @@ def run_multilang(session: WsbSession, request: dict) -> tuple:
         raise ExecutionRefused("multilang request does not carry its outcome type")
     result, _out, _plan = session.execute(lambda job: langspec.win_multilang(session.cfg, request, job), lambda plan: None,
                                           request["limits"].get("wall_time_s"))
+    if result is wire.UNTRUSTED:
+        session.count_untrusted_multilang()
     return proc_outcomes(result, outcome_type)
 
 

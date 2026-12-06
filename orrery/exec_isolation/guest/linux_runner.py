@@ -42,12 +42,16 @@ BWRAP = "/usr/bin/bwrap"
 SANDBOX = "/sandbox"
 RO_BINDS = ("/usr", "/etc/alternatives", "/etc/ld.so.cache", "/etc/passwd", "/etc/group", "/etc/nsswitch.conf",
             "/etc/localtime", "/etc/java-17-openjdk", "/etc/java-21-openjdk", "/etc/ssl", "/etc/php", "/etc/lua")
+# The probe runs EXACTLY the absolute paths ``langspec.linux_multilang`` puts in its argv (/usr/bin/<tool>), never a PATH lookup or a
+# versioned name: a language is advertised only when the very executable the job will exec exists and exits 0 (audit #37/#27).
 LANG_BINARIES = {
-    "cpp": (("g++", "--version"),), "c": (("gcc", "--version"),), "rs": (("rustc", "--version"),),
-    "js": (("node", "--version"),), "sh": (("bash", "--version"),), "py": (("python3", "--version"),),
-    "lua": (("lua5.4", "-v"), ("lua", "-v")), "php": (("php", "--version"),), "rb": (("ruby", "--version"),),
-    "java": (("javac", "-version"),), "go": (("go", "version"),),
+    "cpp": (("/usr/bin/g++", "--version"),), "c": (("/usr/bin/gcc", "--version"),), "rs": (("/usr/bin/rustc", "--version"),),
+    "js": (("/usr/bin/node", "--version"),), "sh": (("/usr/bin/bash", "--version"),), "py": (("/usr/bin/python3", "--version"),),
+    "lua": (("/usr/bin/lua", "-v"),), "php": (("/usr/bin/php", "--version"),), "rb": (("/usr/bin/ruby", "--version"),),
+    "java": (("/usr/bin/javac", "-version"),), "go": (("/usr/bin/go", "version"),),
 }
+# Further executables a language's job runs besides the one probed above; every one must also work for the language to be advertised.
+LANG_ALSO = {"java": (("/usr/bin/java", "-version"),)}
 MASKED_DIRS = ("/usr/lib/wsl",)
 RUNNER_FILES = ("seccomp.py", "bundle.py", "jobcore.py", "linux_runner.py")  # bootstrap order; the host sends exactly these
 # The only code that exists in the distro for this backend is this loader: it reads RUNNER_FILES from stdin (u32 length +
@@ -255,10 +259,14 @@ class BwrapExecutor:
     def _limits(self, timeout: float):
         import resource  # Linux only; imported here so the module also loads on a Windows test host
         r = self.rlimits
+        # RLIMIT_CPU sums the CPU seconds of every thread, so a multithreaded JVM, node or rustc can burn ``timeout`` x cores CPU seconds
+        # inside ``timeout`` wall seconds. The wall-clock kill in ``run`` is the deadline; this is only a loose backstop for a runaway
+        # that somehow escapes it, so it scales with the core count (audit #61) instead of equalling the wall budget.
+        cpu_s = int(timeout * max(os.cpu_count() or 1, 1)) + 10
 
         def apply() -> None:
             os.setsid()
-            resource.setrlimit(resource.RLIMIT_CPU, (int(timeout) + 2, int(timeout) + 2))
+            resource.setrlimit(resource.RLIMIT_CPU, (cpu_s, cpu_s))
             resource.setrlimit(resource.RLIMIT_AS, (r["as_mb"] << 20, r["as_mb"] << 20))
             resource.setrlimit(resource.RLIMIT_NPROC, (r["nproc"], r["nproc"]))
             resource.setrlimit(resource.RLIMIT_FSIZE, (r["fsize_mb"] << 20, r["fsize_mb"] << 20))
@@ -505,13 +513,16 @@ def _version(commands) -> str | None:
             done = subprocess.run([exe, *argv[1:]], capture_output=True, text=True, timeout=20, env={}, stdin=subprocess.DEVNULL)
         except (OSError, subprocess.SubprocessError):
             continue
+        if done.returncode != 0:  # present but broken (e.g. javac behind a dead alternatives link): not provisioned
+            continue
         lines = (done.stdout.strip() or done.stderr.strip()).splitlines()
         return lines[0].strip()[:200] if lines else "unknown"
     return None
 
 
 def capabilities() -> dict:
-    languages = {lang: v for lang, cmds in LANG_BINARIES.items() if (v := _version(cmds))}
+    languages = {lang: v for lang, cmds in LANG_BINARIES.items()
+                 if (v := _version(cmds)) and all(_version((also,)) for also in LANG_ALSO.get(lang, ()))}
     node = languages.get("js", "")
     parts = node.lstrip("v").split(".")
     try:
@@ -520,7 +531,7 @@ def capabilities() -> dict:
     except (ValueError, IndexError):
         pass
     shells = {}
-    if (v := _version((("bash", "--version"),))):
+    if (v := _version((("/usr/bin/bash", "--version"),))):
         shells["bash"] = v
     return {"languages": languages, "shells": shells}
 

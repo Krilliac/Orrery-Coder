@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 
 from orrery.execution_guard import ExecutionRefused
 from .config import GUEST_SANDBOX, Toolchain, WsbConfig
+from .wire import MAX_RESULT_JSON
 
 SHELLS = ("bash", "pwsh", "cmd")
 NEEDS_WINDOWS_LANGS = frozenset({"ps1", "cs"})
@@ -40,6 +41,16 @@ _CSPROJ = """<Project Sdk="Microsoft.NET.Sdk">
 """
 _EMPTY_PROJECT = "<Project />\n"
 MAX_TIMEOUT = 3600.0
+# A guest's result.json carries every step's stdout and stderr as base64 (4/3 of the bytes), and the host refuses a result larger than
+# ``MAX_RESULT_JSON``. The most steps a job has is 3 (dotnet restore, build, run); 4 leaves room. The output limits are therefore bounded so that
+# the worst case still fits, instead of letting a large limit turn into a refused (untrusted) result of an honest program.
+MAX_JOB_STEPS = 4
+RESULT_JSON_OVERHEAD = 64 << 10  # keys, labels, exit codes, error text
+
+
+def result_json_bound(out: int, err: int) -> int:
+    """Upper bound of the result JSON of a job whose every step may print ``out`` stdout and ``err`` stderr bytes."""
+    return MAX_JOB_STEPS * ((4 * (out + err) + 2) // 3 + 2 * 8 + 512) + RESULT_JSON_OVERHEAD
 
 
 @dataclass
@@ -59,6 +70,8 @@ def _limits(request: dict) -> tuple[int, int, float]:
     out, err, wall = limits.get("max_stdout_bytes"), limits.get("max_stderr_bytes"), limits.get("wall_time_s")
     if type(out) is not int or type(err) is not int or not 1 <= out <= 4 << 20 or not 1 <= err <= 4 << 20:
         raise ExecutionRefused("request output limits are invalid")
+    if result_json_bound(out, err) > MAX_RESULT_JSON:
+        raise ExecutionRefused("request output limits are too large for the result transfer cap (%d bytes of base64 JSON)" % MAX_RESULT_JSON)
     if isinstance(wall, bool) or not isinstance(wall, (int, float)) or not math.isfinite(wall) or not 0 < wall <= MAX_TIMEOUT:
         raise ExecutionRefused("request wall limit is invalid")
     return out, err, float(wall)
@@ -74,6 +87,13 @@ def margin(total_s: float) -> float:
     """Time reserved inside the host's wall budget for transfer, polling and the kill of the guest process tree. The host
     refuses an adapter that overruns ``wall_time_s``, so the guest's own deadline must end earlier."""
     return min(2.0, 0.25 * total_s)
+
+
+def run_timeout(run_t: float, wall: float, compile_total: float) -> float:
+    """The run step's guest deadline: the requested ``run_t``, shortened only as far as the host's wall budget needs. The wall budget has
+    to cover the compile steps, the run step and ``margin(wall)``; whatever is left over caps the run step. (Subtracting the margin from
+    ``run_t`` itself turned a 2 s run in a 40 s budget into 0.1 s.)"""
+    return max(0.1, min(run_t, wall - margin(wall) - compile_total))
 
 
 def _b64(data: bytes) -> str:
@@ -308,7 +328,7 @@ def win_multilang(cfg: WsbConfig, request: dict, job: str) -> Plan:
     for index, argv in enumerate(compile_steps):
         limit = compile_timeouts[index] if compile_timeouts else compile_t
         steps.append({"label": "compile", "argv": argv, "cwd": "work", "timeout_s": limit, "requires_ok": index > 0})
-    steps.append({"label": "run", "argv": run_argv, "cwd": "work", "timeout_s": max(0.1, run_t - margin(wall)),
+    steps.append({"label": "run", "argv": run_argv, "cwd": "work", "timeout_s": run_timeout(run_t, wall, sum(s["timeout_s"] for s in steps)),
                   "requires_ok": bool(compile_steps)})
     files = [{"path": "work/" + name, "b64": _b64(data)} for name, data in text_files.items()]
     spec = {"proto": 1, "job": job, "kind": "multilang", "steps": steps, "path": path, "env": env, "hide": [],
@@ -413,7 +433,7 @@ def linux_multilang(request: dict, job: str, capabilities: dict, rlimits: dict) 
     steps: list[dict] = []
     if compile_argv:
         steps.append({"label": "compile", "argv": compile_argv, "cwd": "work", "timeout_s": compile_t, "requires_ok": False})
-    steps.append({"label": "run", "argv": run_argv, "cwd": "work", "timeout_s": max(0.1, run_t - margin(wall)),
+    steps.append({"label": "run", "argv": run_argv, "cwd": "work", "timeout_s": run_timeout(run_t, wall, sum(s["timeout_s"] for s in steps)),
                   "requires_ok": bool(compile_argv)})
     spec = {"proto": 1, "job": job, "kind": "multilang", "steps": steps, "path": list(LINUX_PATH), "env": env, "hide": [],
             "extra_files": [{"path": "work/" + n, "b64": _b64(d)} for n, d in text.items()], "scrub": [], "scrub_with": "",
