@@ -273,9 +273,11 @@ def _long(prefix="", suffix=""):
     return prefix + "".join(f"value_{i} = compute_{i}(argument_{i}) + {i}\n" for i in range(120)) + suffix
 
 
-@pytest.mark.parametrize("footer", ["# Licensed under the AGPLv3", "// released under GPLv3", "/* GPLv3 */", "-- This file is GPLv2+"])
-def test_bare_copyleft_token_in_a_footer_comment_drops(footer):
-    res = FileLicenceScanner(LicencePolicy()).scan(_long(suffix=footer + "\n"), "python")
+@pytest.mark.parametrize("footer,lang", [("# Licensed under the AGPLv3", "python"), ("// released under GPLv3", "c"),
+                                         ("/* GPLv3 */", "c"), ("-- This file is GPLv2+", "sql")])
+def test_bare_copyleft_token_in_a_footer_comment_drops(footer, lang):
+    # each footer in its own language's comment syntax: the body scan follows ``lang``
+    res = FileLicenceScanner(LicencePolicy()).scan(_long(suffix=footer + "\n"), lang)
     assert res.drop_reason == "copyleft_header", footer
 
 

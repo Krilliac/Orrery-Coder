@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from .framework import Gate, GateResult, Row, RunContext, Verdict
+from .langscope import _FAMILY as _COMMENT_FAMILY
+from .langscope import canonical_from_label, comment_spans
 
 HERE = Path(__file__).resolve().parent
 LICENCE_DATA = HERE / "licence_data"
@@ -330,8 +332,8 @@ _PERMISSIVE_HEADERS = (
     ("MIT", re.compile(r"permission\s{1,8}is\s{1,8}hereby\s{1,8}granted,?\s{1,8}free\s{1,8}of\s{1,8}charge", re.I)),
     ("BSD", re.compile(r"redistribution\s{1,8}and\s{1,8}use\s{1,8}in\s{1,8}source\s{1,8}and\s{1,8}binary\s{1,8}forms", re.I)),
 )
-# Comment starts for the body scan. A lone ``*`` is a comment continuation only inside a ``/* ... */`` block (tracked by
-# the scan): outside one it is code (``*mpl = 0;``, ``*GPL, rest = parts``).
+# Line-comment starts for the body scan of a language with no known comment syntax (no block tracking there). A lone
+# ``*`` is never a comment start: outside a real ``/* ... */`` comment it is code (``*mpl = 0;``, ``*GPL, rest = parts``).
 _BODY_COMMENT_START = ("//", "#", "/*", "--", "<!--", "rem ")
 # The body scan (comment lines after the leading block) is stricter than the leading-block scan: tokens in capitals only
 # (``mpl``/``gpl`` are ordinary identifiers in commented-out code), and each hit needs a version on or right after the
@@ -340,6 +342,34 @@ _BARE_TOKEN_BODY = re.compile(_BARE_TOKEN.pattern)
 _BODY_VERSION_AFTER = re.compile(r"[ \t]{0,2}(?:-|v|version[ \t]{1,2})?[ \t]{0,2}[0-9]", re.IGNORECASE)
 _BODY_CONTEXT = re.compile(r"\b(?:licen[cs]e[ds]?|released|under)\b", re.IGNORECASE)
 _COMMENT_START = ("//", "#", "/*", "*", "--", "<!--", ";", "rem ", "'", "\"\"\"", "'''", "%")
+
+
+def _body_comment_lines(text: str, lang: Optional[str], parsers: Any = None) -> list[str]:
+    """The comment lines the body bare-token scan searches, using the comment syntax of ``lang`` only.
+
+    A language with a known comment syntax (Python, or a key in ``langscope._FAMILY``) goes through
+    ``langscope.comment_spans``: the parser registry's grammar when one is loaded (tree-sitter knows strings), else
+    the lexical scanner, which uses only that language's own line/block markers and skips delimiters inside simple
+    quoted strings. So ``glob("**/*.py")`` or ``"/api/*"`` never opens a block comment, and Python/shell/Ruby have
+    no ``/* */`` at all. An empty grammar result is re-checked lexically (a tree-sitter timeout also returns no
+    spans). Python docstrings are not comments here (only ``#`` spans are kept). Any other language (unknown,
+    Markdown, JSON): whole lines that start with a line-comment marker, with no block tracking.
+
+    Pure function; allocates one string per comment line.
+    """
+    key = canonical_from_label(lang) if lang else None
+    if key is not None and (key == "python" or key in _COMMENT_FAMILY):
+        spans = comment_spans(key, text, parsers)
+        if not spans and parsers is not None:
+            spans = comment_spans(key, text, None)
+        out: list[str] = []
+        for a, b in spans:
+            chunk = text[a:b]
+            if key == "python" and not chunk.lstrip().startswith("#"):
+                continue
+            out.extend(chunk.split("\n"))
+        return out
+    return [line for line in text.split("\n") if line.lstrip().lower().startswith(_BODY_COMMENT_START)]
 
 
 def leading_comment_block(text: str, max_lines: int = 60) -> str:
@@ -450,7 +480,16 @@ class FileLicenceScanner:
                 return ("copyleft_header" if reason == "copyleft_spdx" else reason), value[:80]
         return None
 
-    def scan(self, text: str, lang: Optional[str] = None) -> FileLicence:
+    def scan(self, text: str, lang: Optional[str] = None, parsers: Any = None) -> FileLicence:
+        """``lang`` selects the comment syntax of the body bare-token scan (see ``_body_comment_lines``); ``parsers``
+        is an optional ``ParserRegistry`` whose grammars locate comments exactly.
+
+        Body-scan recall trade-off: a bare token in a comment after the leading block drops the file only when it is
+        in capitals and carries a version (``GPL-3.0``, ``GPLv2``, ``GPL version 3``) or a licence context word on
+        its line (``licensed``, ``released``, ``under``). A capital token with no version or context in a body
+        comment (``# see GPL``) no longer drops; the leading-comment-block scan still catches such tokens in a
+        leading header, and SPDX lines, header phrases, licence keys and embedded licence text are scanned everywhere.
+        """
         res = FileLicence()
         # 1. SPDX identifier lines. A drop reason wins; an id the policy cannot classify quarantines the file.
         for m in _SPDX_LINE.finditer(text):
@@ -501,16 +540,7 @@ class FileLicenceScanner:
                         res.copyleft_hits.append(f"leading:{m.group(0)}")
                         res.drop_reason = "copyleft_header"
                         return res
-        in_block = False
-        for line in text.split("\n"):
-            is_comment = in_block or line.lstrip().lower().startswith(_BODY_COMMENT_START)
-            opened, closed = line.rfind("/*"), line.rfind("*/")
-            if opened > closed:
-                in_block = True
-            elif closed >= 0:
-                in_block = False
-            if not is_comment:
-                continue
+        for line in _body_comment_lines(text, lang, parsers):
             context = _BODY_CONTEXT.search(line) is not None
             for rx in (_BARE_TOKEN_BODY, _BARE_TOKEN_CS):
                 for m in rx.finditer(line):
@@ -607,7 +637,7 @@ class FileLicenceGate(Gate):
         for rx, reason in self.extra:
             if rx.search(row.text):
                 return self.drop(reason)
-        scan = self.scanner.scan(row.text, row.lang)
+        scan = self.scanner.scan(row.text, row.lang, ctx.parsers)
         row.licence_meta["file_scan"] = {
             "spdx_ids": scan.spdx_ids, "copyleft_hits": scan.copyleft_hits,
             "no_training_hits": scan.no_training_hits, "permissive_ids": scan.permissive_ids,
