@@ -13,7 +13,7 @@ Turnkey guide for running **single-GPU** Orrery-Zero training bursts on Hugging 
    ```powershell
    $env:HF_TOKEN = "hf_YOUR_TOKEN_HERE"
    # OR store persistently in ~/.cache/huggingface/token via:
-   C:\Users\Nathan\Desktop\astra_construct0\.venv-cuda\Scripts\hf.exe auth login
+   & "$env:USERPROFILE\Desktop\astra_construct0\.venv-cuda\Scripts\hf.exe" auth login   # path to hf.exe in your venv
    ```
 
 ## 2. Flavor & Honest FLOP-Grounded Budget Quick Reference
@@ -27,9 +27,9 @@ Recommended default flavor: **`rtx-pro-6000`** (`$2.75/hr`, `23 vCPU`, `256 GB R
 Set convenience paths once per PowerShell session:
 
 ```powershell
-$PY = "C:\Users\Nathan\Desktop\astra_construct0\.venv-cuda\Scripts\python.exe"
-$REPO = "C:\Users\Nathan\Documents\Codex\2026-12-01\https-chatgpt-com-share-6b0f0f01-e980\publish-orrery\repository"
-$WORK = "C:\Users\Nathan\Documents\Codex\2026-12-01\https-chatgpt-com-share-6b0f0f01-e980"
+$PY = "$env:USERPROFILE\Desktop\astra_construct0\.venv-cuda\Scripts\python.exe"   # your CUDA venv's python.exe
+$REPO = "<path-to-your-checkout>\publish-orrery\repository"
+$WORK = "<path-to-your-working-folder>"
 $USER = "YOUR_HF_USERNAME"
 Set-Location $REPO
 ```
@@ -76,8 +76,11 @@ Set-Location $REPO
   --profile core-150m-gqa `
   --calibrate-minutes 5 `
   --lr-sweep `
+  --job-token-env ORRERY_JOB_HF_TOKEN `
   --execute
 ```
+
+`--execute` refuses unless the job gets a credential decision. Pass `--job-token-env NAME` (the name of an environment variable holding a fine-grained token: read on the staging repo, read and write on the checkpoint repo) so the container never sees your login token. Before the ledger entry and the submit, the launcher checks that the checkpoint repo exists and is private, with both your login token and the job token (read access only; write access cannot be probed cheaply and is checked by the job's first upload). `--allow-owner-token-in-job` instead hands the job your login token as `HF_TOKEN` (it can write to every repo you own and start paid jobs); use it only when you accept that. The first burst of a run, when the checkpoint repo does not exist yet, needs `--fresh-run`; later bursts refuse a missing checkpoint repo as a likely typo. On that first burst there is nothing to read yet, so the job token's ability to create the checkpoint repo is not probed: if it cannot, the job fails at its first upload. The launcher also refuses a `--job-token-env` token identical to your login token (pass `--allow-owner-token-in-job` to accept that) and checks that the job token can read the staging dataset repo.
 
 ### Step C2 - 1B calibration on `h200` / `rtx-pro-6000` (D1 recipe, shard subset, spend ledger)
 

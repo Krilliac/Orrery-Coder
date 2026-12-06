@@ -193,6 +193,9 @@ def test_push_to_hf_retains_delta_v3_zero_allowlisted_files(tmp_path, monkeypatc
         def create_repo(self, **kw):
             captured["create_repo"] = kw
 
+        def list_repo_files(self, **kw):
+            return []
+
         def create_commit(self, repo_id, operations, **kw):
             captured["repo_id"] = repo_id
             captured["repo_type"] = kw.get("repo_type")
@@ -1116,6 +1119,9 @@ def _build_fake_hub_state():
             repos.setdefault(kw["repo_id"], {})
             commit_log.append({"op": "create_repo", **kw})
 
+        def repo_info(self, repo_id, repo_type=None, token=None):
+            return type("RepoInfo", (), {"private": True})()
+
         def create_commit(self, **kw):
             if self.commit_sleep_s > 0:
                 import time
@@ -1124,6 +1130,10 @@ def _build_fake_hub_state():
             repo = repos.setdefault(kw["repo_id"], {})
             op_paths: list[str] = []
             for op in kw["operations"]:
+                if type(op).__name__ == "CommitOperationDelete":
+                    repo.pop(op.path_in_repo, None)
+                    op_paths.append(f"-{op.path_in_repo}")
+                    continue
                 src = op.path_or_fileobj
                 if isinstance(src, (str, Path)):
                     data = Path(src).read_bytes()
@@ -1272,6 +1282,12 @@ def test_cloud_train_stage_and_launch_dry_run_and_execute(tmp_path):
         def create_repo(self, **kw):
             stage_calls.append({"create_repo": kw})
 
+        def list_repo_files(self, **kw):
+            return []
+
+        def repo_info(self, **kw):
+            return type("Info", (), {"private": True})()
+
         def create_commit(self, **kw):
             stage_calls.append({"create_commit": kw})
             return type("Commit", (), {"commit_url": "https://huggingface.co/datasets/u/orrery-zero-staging/commit/1"})()
@@ -1329,6 +1345,7 @@ def test_cloud_train_stage_and_launch_dry_run_and_execute(tmp_path):
         token=secret_tok,
         api=FakeApi(),
         spend_ledger_override=True,
+        allow_owner_token_in_job=True,
     )
     assert exec_launch["executed"] is True
     assert secret_tok not in json.dumps(exec_launch)
@@ -1627,6 +1644,9 @@ def test_b2_b3_real_trainer_resume_and_ignore_minus100(tmp_path, monkeypatch):
         assert got == pytest.approx(ref, abs=1e-5), f"step {s_idx}: got={got}, ref={ref}"
 
 
+_B4_RANK_DEADLINE_S = 600
+
+
 def _b4_cleanup_ranks(processes):
     errors = []
 
@@ -1683,7 +1703,8 @@ def test_b4_two_rank_gloo_cpu_ddp_matches_parameters(tmp_path, monkeypatch):
             )
             for rank in range(2)
         ]
-        deadline = time.monotonic() + 120
+        # Hang guard only: each spawned rank imports torch+transformers+fla (30-150 s on a loaded Windows box).
+        deadline = time.monotonic() + _B4_RANK_DEADLINE_S
         failures = []
         interrupted = False
 
@@ -1705,7 +1726,7 @@ def test_b4_two_rank_gloo_cpu_ddp_matches_parameters(tmp_path, monkeypatch):
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    failures.append("DDP ranks exceeded the shared 120 second deadline")
+                    failures.append(f"DDP ranks exceeded the shared {_B4_RANK_DEADLINE_S} second deadline")
                     break
                 for sentinel in wait(list(pending), timeout=min(0.1, remaining)):
                     if pending[sentinel].exitcode is not None:
@@ -1996,16 +2017,20 @@ def test_new1_allow_multi_gpu_refused_and_new6_total_tokens_required(tmp_path):
         ct.main(["launch", "--profile", "free-credit-smoke", "--allow-multi-gpu"])
 
     class Api:
+        def repo_info(self, **kw):
+            return type("Info", (), {"private": True})()
+
         def run_uv_job(self, **kw):
             return type("Job", (), {"id": "j", "url": "u"})()
 
     with pytest.raises(ValueError, match="--total-tokens"):
         ct.launch_cloud_training(
-            staging_repo="u/s", checkpoint_repo="u/c", execute=True, token="hf_TotalTok123456", api=Api()
+            staging_repo="u/s", checkpoint_repo="u/c", execute=True, token="hf_TotalTok123456", api=Api(),
+            allow_owner_token_in_job=True,
         )
     ok = ct.launch_cloud_training(
         staging_repo="u/s", checkpoint_repo="u/c", total_tokens=5_000_000, execute=True,
-        token="hf_TotalTok123456", api=Api(), spend_ledger_override=True,
+        token="hf_TotalTok123456", api=Api(), spend_ledger_override=True, allow_owner_token_in_job=True,
     )
     assert ok["executed"] is True
     # Dry runs do not need a horizon, but carry it through when given
@@ -2143,13 +2168,13 @@ def test_new2_lr_sweep_choice_persisted_in_latest_json_and_reused_on_resume(tmp_
     ptr2 = json.loads(repos["u/lr"]["latest.json"].decode("utf-8"))
     assert ptr2["lr_choice"]["source"] == "resumed_lr_sweep"
 
-    # Flag off (real worker path, lr_sweep=False) => pointer has exactly the previous schema
+    # Flag off (real worker path, lr_sweep=False) => pointer has the previous schema plus the run fingerprint
     off_common = {k: v for k, v in common.items() if k not in ("lr_sweep", "muon_lr_grid", "adam_lr_grid")}
     off_common["checkpoint_repo"] = "u/off"
     off = ct.run_remote_worker(steps=2, work_dir=tmp_path / "burst_off", lr_sweep=False, **off_common)
     assert off["lr_choice"]["source"] == "cli"
     assert set(json.loads(repos["u/off"]["latest.json"].decode("utf-8"))) == {
-        "step", "run_id", "path", "sha256", "size_bytes", "updated_utc",
+        "step", "run_id", "path", "sha256", "size_bytes", "updated_utc", "run_fingerprint",
     }
 
 

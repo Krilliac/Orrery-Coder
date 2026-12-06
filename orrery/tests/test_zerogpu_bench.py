@@ -352,15 +352,19 @@ def test_charge_if_under_cap_is_atomic_across_threads(zb, tmp_path):
     zh = zb.zh
     ledger = tmp_path / "ledger.json"
     accepted: list[int] = []
+    errors: list[BaseException] = []
 
     def work():
         n = 0
-        for _ in range(10):
-            try:
-                zh.charge_if_under_cap(50.0, 1.0, 2160.0, ledger_path=ledger)
-                n += 1
-            except zh.ZeroGPUQuotaExceeded:
-                pass
+        try:
+            for _ in range(10):
+                try:
+                    zh.charge_if_under_cap(50.0, 1.0, 2160.0, ledger_path=ledger)
+                    n += 1
+                except zh.ZeroGPUQuotaExceeded:
+                    pass
+        except BaseException as exc:  # noqa: BLE001 - a thread that died must fail the test, not shrink the count
+            errors.append(exc)
         accepted.append(n)
 
     threads = [threading.Thread(target=work) for _ in range(8)]
@@ -368,6 +372,7 @@ def test_charge_if_under_cap_is_atomic_across_threads(zb, tmp_path):
         t.start()
     for t in threads:
         t.join(timeout=300)
+    assert errors == [] and len(accepted) == 8
     assert sum(accepted) == 43  # 80 attempts of 50 s against 2160 s: exactly 43 fit
     assert zh.get_daily_usage_seconds(ledger) == pytest.approx(43 * 50.0)
     assert len(zh.load_ledger(ledger)["burst_log"]) == 43
@@ -651,10 +656,12 @@ def test_bench_run_charges_nothing_when_the_client_cannot_be_built(zb, tmp_path,
 
 @pytest.mark.parametrize("patch", [
     {"gate": 0}, {"gate": _DROP}, {"python_files_sha256": {"app.py": "0" * 64, "bench_core.py": "0" * 64}},
-    {"server_time_unix": time.time() + 120.0}, {"server_time_unix": float("nan")},
+    {"server_time_unix": "SKEW-120S"}, {"server_time_unix": float("nan")},
     {"endpoint_sizes": {"/bench_large": "large", "/bench_xlarge": "tiny"}}, {"endpoint_sizes": {}},
 ], ids=["no-gate-0", "no-gate-key", "hash-mismatch", "skew-120s", "skew-nan", "unknown-size", "no-sizes"])
 def test_verify_space_refuses_before_charging(zb, tmp_path, monkeypatch, patch):
+    if patch.get("server_time_unix") == "SKEW-120S":
+        patch = {"server_time_unix": time.time() + 120.0}  # evaluated now, not at collection, so long runs cannot erode it
     ledger = tmp_path / "ledger.json"
     fake = _FakeClient(zb, json.dumps({"metrics": {}, "config": {}}), info_patch=patch)
     monkeypatch.setattr(zb, "_client", lambda space_id: fake)
@@ -1150,6 +1157,50 @@ def test_a_missing_ledger_whose_lock_file_exists_is_refused(zb, tmp_path):
     assert not ledger.exists()
 
 
+def test_the_missing_ledger_grace_starts_when_the_ledger_is_first_seen_missing_not_when_the_lock_wait_began(
+    zb, tmp_path, monkeypatch
+):
+    import os
+    import threading
+
+    zh = zb.zh
+    ledger = tmp_path / "state" / "ledger.json"
+    ledger.parent.mkdir(parents=True)
+    lock_file = zh._lock_path(ledger)
+    lock_file.write_bytes(b"\x00")  # the creator opened the lock file; its ledger does not exist yet
+    monkeypatch.setattr(zh, "LEDGER_MISSING_GRACE_S", 0.5)
+
+    fd = os.open(str(lock_file), os.O_RDWR)
+    if os.name == "nt":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def release_then_create():
+        time.sleep(0.9)  # longer than the grace: the waiter spends it all waiting for the lock
+        if os.name == "nt":
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+        time.sleep(0.15)  # the creator finishes shortly after the waiter first sees the ledger missing
+        zh.save_ledger({"burst_log": []}, ledger)
+
+    thread = threading.Thread(target=release_then_create)
+    thread.start()
+    try:
+        with zh.ledger_lock(ledger, timeout=10.0):  # used to raise ZeroGPULedgerMissing straight after the lock wait
+            assert ledger.is_file()
+    finally:
+        thread.join()
+
+
 def test_a_first_use_ledger_is_fine_and_reads_leave_no_files(zb, tmp_path):
     zh = zb.zh
     ledger = tmp_path / "state" / "ledger.json"
@@ -1231,6 +1282,8 @@ def test_the_studio_event_is_not_exposed_through_the_api():
     src = (_HF_CLOUD_DIR / "space_zerogpu" / "app.py").read_text(encoding="utf-8")
     block = re.search(r"\.click\(\s*fn=studio_generate,.*?\n            \)", src, re.S)
     assert block and "api_name=False" in block.group(0)
+    # api_name=False hides the endpoint from the generated API; it is not access control, and the comment must not claim so.
+    assert "never the API" not in block.group(0) and "NOT access control" in block.group(0)
 
 
 @pytest.mark.parametrize("gate", [True, 1.0, "1", 2])
