@@ -135,10 +135,12 @@ class FamilyWriter:
 
     def add_quarantined(self, row: dict[str, Any]) -> None:
         self._count_date(row)
-        text = row["text"]
+        # Quarantined text is measured (tokens) and kept for a later decision, never trained on; it is PII-redacted
+        # exactly like kept text so that nothing written under this generation carries an unredacted address.
+        text, pii = finalize_pii(row["text"], self.comment_map)
         lang = row["lang"]
         rec = build_record(row, self.spec, text=text, gate_version=GATE_VERSION, gate_config_sha256=self.cfg_sha,
-                           v4_index_sha256=self.v4_sha, eval_freeze_sha256=self.freeze_sha, pii={},
+                           v4_index_sha256=self.v4_sha, eval_freeze_sha256=self.freeze_sha, pii=pii,
                            cutoff=self.spec.date_policy.cutoff.isoformat())
         rec["verdict"] = "quarantine"
         rec["reason"] = f"{row.get('gate')}:{row.get('reason')}"
@@ -187,7 +189,10 @@ def publish_manifest(family_dir: Path, gen_dir: Path, spec: Any, *, extra: dict[
         "source": spec.name, "family": spec.family.value, "dataset_id": spec.dataset_id, "revision": spec.revision,
         "dataset_licence": spec.dataset_licence, "licence_class": spec.dataset_licence_class, "licence_url": spec.licence_url,
         "title": spec.title, "author": spec.author, "attribution_text": spec.attribution_text,
-        "unverified_fields": list(spec.unverified_fields), "files": files, **extra,
+        "unverified_fields": list(spec.unverified_fields),
+        "quarantine_policy": {"excluded_from_training": True, "pii_redacted": True,
+                              "note": "quarantine/ rows are measured only; the shard builder reads text/ and nothing else"},
+        "files": files, **extra,
     }
     reuse.atomic_write_json(Path(family_dir) / "FAMILY-MANIFEST.json", manifest)
     return manifest

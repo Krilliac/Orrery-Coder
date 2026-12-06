@@ -106,10 +106,13 @@ def band_hashes(sig: np.ndarray) -> np.ndarray:
 class LSHBandIndex:
     """Sorted per-band arrays (``band_XX.h.npy`` uint64 keys, ``band_XX.i.npy`` uint32 doc ids), memmap-loadable."""
 
-    MAX_PER_BAND = 64
+    MAX_PER_BAND = 256  # buckets larger than this are strided, never cut to a fixed prefix (see ``candidates``)
 
     def __init__(self, keys: list[np.ndarray], ids: list[np.ndarray]):
         self.keys, self.ids = keys, ids
+        self.lookups = 0            # candidate lookups made
+        self.strided_buckets = 0    # lookups that hit a bucket larger than MAX_PER_BAND
+        self.strided_members = 0    # members of those buckets that were not compared
 
     @classmethod
     def build(cls, signatures: np.ndarray) -> "LSHBandIndex":
@@ -138,15 +141,30 @@ class LSHBandIndex:
         return cls(keys, ids)
 
     def candidates(self, sig: np.ndarray) -> np.ndarray:
+        """Doc ids sharing a band key with ``sig``. A bucket of more than ``MAX_PER_BAND`` members is sampled with an
+        even stride over the whole bucket (the same members for the same bucket, so the result is deterministic),
+        instead of its first members: ids are stored in document order, so a prefix would always be the same oldest
+        documents. The members that were not compared are counted in ``strided_members``."""
         bh = band_hashes(sig)[0]
         found: list[np.ndarray] = []
+        self.lookups += 1
         for b in range(BANDS):
             k = self.keys[b]
             lo = int(np.searchsorted(k, bh[b], side="left"))
             hi = int(np.searchsorted(k, bh[b], side="right"))
             if hi > lo:
-                found.append(np.asarray(self.ids[b][lo:min(hi, lo + self.MAX_PER_BAND)]))
+                n = hi - lo
+                if n <= self.MAX_PER_BAND:
+                    found.append(np.asarray(self.ids[b][lo:hi]))
+                else:
+                    pos = lo + (np.arange(self.MAX_PER_BAND, dtype=np.int64) * n) // self.MAX_PER_BAND
+                    found.append(np.asarray(self.ids[b])[pos])
+                    self.strided_buckets += 1
+                    self.strided_members += n - self.MAX_PER_BAND
         return np.unique(np.concatenate(found)) if found else np.zeros(0, dtype=np.uint32)
+
+    def truncation_report(self) -> dict[str, int]:
+        return {"lookups": self.lookups, "strided_buckets": self.strided_buckets, "strided_members": self.strided_members}
 
 
 def best_match(sig: np.ndarray, index: LSHBandIndex, signatures: np.ndarray) -> tuple[Optional[int], float]:
@@ -176,14 +194,35 @@ class UnionFind:
             self.p[max(ra, rb)] = min(ra, rb)
 
 
-def cluster_pairs(signatures: np.ndarray, threshold: float) -> list[list[int]]:
-    """Clusters (size >= 2) of rows whose band keys collide and whose estimated Jaccard >= ``threshold``."""
+LARGE_BUCKET = 64
+
+
+def cluster_pairs(signatures: np.ndarray, threshold: float, stats: Optional[dict[str, int]] = None) -> list[list[int]]:
+    """Clusters (size >= 2) of rows whose band keys collide and whose estimated Jaccard >= ``threshold``.
+
+    A bucket of up to ``LARGE_BUCKET`` rows is compared pairwise. A larger bucket (rows that all share one band, so
+    mostly one near-duplicate family) is never cut: every member is compared with the bucket leader and with its
+    neighbour in the bucket, which is linear and still links a family that is transitively similar. ``stats`` receives
+    the number of large buckets and the rows in them.
+    """
     n = len(signatures)
+    if stats is not None:
+        stats.setdefault("large_buckets", 0)
+        stats.setdefault("large_bucket_rows", 0)
     if n < 2:
         return []
     bh = band_hashes(signatures)
     uf = UnionFind(n)
     seen: set[tuple[int, int]] = set()
+
+    def link(a: int, c: int) -> None:
+        key = (min(a, c), max(a, c))
+        if key in seen:
+            return
+        seen.add(key)
+        if estimate_jaccard(signatures[a], signatures[c]) >= threshold:
+            uf.union(a, c)
+
     for b in range(BANDS):
         order = np.argsort(bh[:, b], kind="stable")
         sk = bh[order, b]
@@ -192,17 +231,20 @@ def cluster_pairs(signatures: np.ndarray, threshold: float) -> list[list[int]]:
             end = start + 1
             while end < n and sk[end] == sk[start]:
                 end += 1
-            if end - start > 1:
-                grp = order[start:end][:512]
-                for i in range(len(grp)):
-                    for j in range(i + 1, len(grp)):
-                        a, c = int(grp[i]), int(grp[j])
-                        key = (min(a, c), max(a, c))
-                        if key in seen:
-                            continue
-                        seen.add(key)
-                        if estimate_jaccard(signatures[a], signatures[c]) >= threshold:
-                            uf.union(a, c)
+            size = end - start
+            if size > 1:
+                grp = [int(x) for x in order[start:end]]
+                if size <= LARGE_BUCKET:
+                    for i in range(size):
+                        for j in range(i + 1, size):
+                            link(grp[i], grp[j])
+                else:
+                    if stats is not None:
+                        stats["large_buckets"] += 1
+                        stats["large_bucket_rows"] += size
+                    for i in range(1, size):
+                        link(grp[0], grp[i])
+                        link(grp[i - 1], grp[i])
             start = end
     groups: dict[int, list[int]] = {}
     for i in range(n):

@@ -12,13 +12,14 @@ import numpy as np
 
 from . import (EXIT_ANOMALY, EXIT_CANARY_SURVIVED, EXIT_EVAL_FREEZE, EXIT_LOCK, EXIT_OK, EXIT_USAGE, GATE_IDS,
                GATE_VERSION, gate_bit, reuse)
-from .canary import CanarySurvived, canary_rows, run_canaries, runtime_canaries
+from .canary import CanarySurvived, CanaryUnavailable, canary_rows, decon_canaries, run_canaries, runtime_canaries
 from .caps import apply_problem_cap, repo_cap_drops
 from .dates import DateResolver
 from .dedup import SortedDigestIndex, V4Index, row_signature
 from .decon import DeconSuite
 from .framework import GateChain, GateCounters, Row, RunContext, Verdict, find_anomalies
 from .intake import SchemaError
+from .langscope import canonical_from_label, canonical_from_path
 from .minhash import DEFAULT_SEED, LSHBandIndex, MinHasher, best_match, cluster_pairs
 from .parsing import ParserRegistry
 from .pipeline import GateConfig, build_chain
@@ -57,13 +58,12 @@ class Job:
 class RunOptions:
     seed: int = 1337
     sample_rows: Optional[int] = None
-    sample_rate: float = 1.0
+    sample_rate: Optional[float] = None   # None: derived from the adapter's row estimate (see effective_sample_rate)
     max_rows: Optional[int] = None
     ack: dict[str, str] = field(default_factory=dict)
     canaries: bool = True
     against_family: list[Path] = field(default_factory=list)
     v4_index: Optional[V4Index] = None
-    v4_raw_dir: Optional[Path] = None
     decon: Optional[DeconSuite] = None
     parsers: Optional[ParserRegistry] = None
     anomaly_min_rows: int = 50
@@ -108,6 +108,40 @@ def _prior_signatures(dirs: Iterable[Path]) -> np.ndarray:
     return np.concatenate(parts) if parts else np.zeros((0, 128), dtype=np.uint32)
 
 
+SAMPLE_OVERSAMPLE = 3.0
+
+
+def effective_sample_rate(job: "Job", opts: "RunOptions") -> float:
+    """Seeded thinning rate of the S13 sample. An explicit ``sample_rate`` wins. Otherwise it is
+    ``SAMPLE_OVERSAMPLE * sample_rows / estimated_rows`` when the adapter can estimate its size, so the sample is spread
+    over the whole input by the seeded row hash and the per-language quota only trims it; an adapter without an estimate
+    gets 1.0, which makes the sample the first rows of each language in unit order (reported as ``prefix``)."""
+    if opts.sample_rate is not None:
+        return float(opts.sample_rate)
+    est = getattr(job.adapter, "estimated_rows", None)
+    n = est() if callable(est) else None
+    if opts.sample_rows and n:
+        return min(1.0, SAMPLE_OVERSAMPLE * opts.sample_rows / float(n))
+    return 1.0
+
+
+def sample_stratum(row: Row) -> str:
+    """Language of a row for the sample quota, resolved the way the language gate will resolve it (``row.lang`` is None
+    for sources that carry no language column, which would otherwise put the whole sample in one bucket)."""
+    return canonical_from_label(row.lang) or canonical_from_path(row.path) or "_"
+
+
+def build_canaries(spec: SourceSpec, opts: "RunOptions") -> list[tuple[Row, str]]:
+    """Every canary a run must pass: the synthetic set, the v4-index-sampled dedup/overlap set, and the eval-seeded
+    decontamination set. Raises ``CanaryUnavailable`` when a protection that is present cannot be proven."""
+    cs = canary_rows(spec)
+    if opts.v4_index is not None:
+        cs += runtime_canaries(opts.v4_index, spec)
+    if opts.decon is not None:
+        cs += decon_canaries(spec, opts.decon)
+    return cs
+
+
 def make_context(job: Job, cfg: GateConfig, opts: RunOptions) -> RunContext:
     providers = job.adapter.date_providers() if hasattr(job.adapter, "date_providers") else []
     return RunContext(
@@ -132,7 +166,7 @@ def _stage_row(row: Row, out: Any, sig_idx: Optional[int]) -> dict[str, Any]:
 
 def _identity(job: Job, cfg: GateConfig, opts: RunOptions, mode: str) -> dict[str, Any]:
     return {"source": job.spec.name, "revision": job.spec.revision, "gate_version": GATE_VERSION, "gate_config": cfg.sha256(),
-            "seed": opts.seed, "mode": mode, "sample_rows": opts.sample_rows, "sample_rate": opts.sample_rate,
+            "seed": opts.seed, "mode": mode, "sample_rows": opts.sample_rows, "sample_rate": effective_sample_rate(job, opts),
             "max_rows": opts.max_rows, "v4_index": opts.v4_index.sha256 if opts.v4_index else None,
             "eval_freeze": opts.eval_freeze_sha256}
 
@@ -145,6 +179,7 @@ def phase_a(job: Job, cfg: GateConfig, opts: RunOptions, chain: GateChain, ctx: 
         if rec["verdict"] == int(Verdict.KEEP) and rec["upstream"].get("k2"):
             ctx.run_k2[bytes.fromhex(rec["upstream"]["k2"])] = rec["row_id"]
     quota = None
+    rate = effective_sample_rate(job, opts)
     if opts.sample_rows:
         quota = math.ceil(opts.sample_rows / max(1, len(job.spec.languages)))
     sample_counts: dict[str, int] = dict(journal.data["extra"].get("sample_counts", {}))
@@ -163,9 +198,9 @@ def phase_a(job: Job, cfg: GateConfig, opts: RunOptions, chain: GateChain, ctx: 
             if opts.max_rows is not None and rows_seen >= opts.max_rows:
                 break
             if quota is not None:
-                lang_key = (row.lang or "_").lower()
+                lang_key = sample_stratum(row)
                 if sample_counts.get(lang_key, 0) >= quota or \
-                        _seeded(opts.seed, "sample", row.row_id) / float(1 << 64) >= opts.sample_rate:
+                        _seeded(opts.seed, "sample", row.row_id) / float(1 << 64) >= rate:
                     continue
                 sample_counts[lang_key] = sample_counts.get(lang_key, 0) + 1
             rows_seen += 1
@@ -197,7 +232,8 @@ def _load_sigs(journal: UnitJournal) -> np.ndarray:
     return np.frombuffer(raw, dtype=np.uint32).reshape(-1, 128) if raw else np.zeros((0, 128), dtype=np.uint32)
 
 
-def phase_b(entries: list[dict[str, Any]], cfg: GateConfig, opts: RunOptions) -> dict[int, dict[int, tuple[str, str]]]:
+def phase_b(entries: list[dict[str, Any]], cfg: GateConfig, opts: RunOptions,
+            lsh_stats: Optional[dict[str, int]] = None) -> dict[int, dict[int, tuple[str, str]]]:
     """Global decisions over kept rows of every job. Returns {job_idx: {sig_idx: (gate, reason)}}."""
     drops: dict[int, dict[int, tuple[str, str]]] = {i: {} for i in range(len(entries))}
     flat: list[tuple[int, int, dict[str, Any]]] = []  # (job_idx, sig_idx, meta)
@@ -223,7 +259,7 @@ def phase_b(entries: list[dict[str, Any]], cfg: GateConfig, opts: RunOptions) ->
     # B1: near duplicates within the import set (winner: source priority, older provable date, seeded hash)
     meta_by_g = {gidx[(ji, si)]: (ji, si, m) for ji, si, m in flat}
     order = sorted(meta_by_g)
-    for cluster in cluster_pairs(all_sigs[order], cfg.near_dup_threshold):
+    for cluster in cluster_pairs(all_sigs[order], cfg.near_dup_threshold, lsh_stats):
         gs = [order[c] for c in cluster]
 
         def key(g: int) -> tuple[Any, ...]:
@@ -285,6 +321,8 @@ def run_import(jobs: list[Job], cfg: GateConfig, opts: RunOptions) -> RunResult:
         problems = []
         if opts.v4_index is None:
             problems.append("no v4 index (exact dedup, held-out overlap and near-duplicate protection cannot run)")
+        if opts.v4_index is not None and opts.v4_index.heldout_docs == 0:
+            problems.append("the v4 index has no held-out documents (held-out overlap protection would pass everything)")
         if opts.decon is None:
             problems.append("no eval freeze / decontamination suite")
         off = sorted(set(REQUIRED_PUBLISH_GATES) & set(cfg.disabled))
@@ -315,11 +353,10 @@ def run_import(jobs: list[Job], cfg: GateConfig, opts: RunOptions) -> RunResult:
             ctxs.append(ctx)
             chains.append(chain)
             if opts.canaries:
-                cs = canary_rows(job.spec)
-                if opts.v4_raw_dir:
-                    cs += runtime_canaries(opts.v4_raw_dir, job.spec, opts.seed)
                 try:
-                    canary_reports[job.spec.name] = run_canaries(chain, ctx, cs)
+                    canary_reports[job.spec.name] = run_canaries(chain, ctx, build_canaries(job.spec, opts))
+                except CanaryUnavailable as exc:
+                    return RunResult(EXIT_USAGE, f"{job.spec.name}: refusing to run, protections cannot be proven: {exc}")
                 except CanarySurvived as exc:
                     return RunResult(EXIT_CANARY_SURVIVED, str(exc))
             else:
@@ -331,7 +368,8 @@ def run_import(jobs: list[Job], cfg: GateConfig, opts: RunOptions) -> RunResult:
             except SchemaError as exc:
                 return RunResult(EXIT_USAGE, f"{job.spec.name}: schema error: {exc}")
             entries.append({"job": job, "spec": job.spec, "journal": journal, "counters": counters})
-        drops = phase_b(entries, cfg, opts)
+        lsh_stats: dict[str, int] = {}
+        drops = phase_b(entries, cfg, opts, lsh_stats)
         # book Phase B drops, then judge anomalies per job
         any_anomaly = False
         for ji, e in enumerate(entries):
@@ -370,7 +408,11 @@ def run_import(jobs: list[Job], cfg: GateConfig, opts: RunOptions) -> RunResult:
             report = {"mode": mode, "gate_version": GATE_VERSION, "source": spec.name, "counters": counters.to_json(),
                       "per_gate": counters.per_gate_totals(spec.name), "phase_b": e["phase_b"],
                       "anomalies": e["anomalies"], "acks": {a["gate"]: opts.ack[a["gate"]] for a in e["anomalies"]},
-                      "canaries": canary_reports[spec.name], "unverified_fields": list(spec.unverified_fields)}
+                      "canaries": canary_reports[spec.name], "unverified_fields": list(spec.unverified_fields),
+                      "lsh": {"phase_b": lsh_stats, "v4": opts.v4_index.lsh_report() if opts.v4_index else None},
+                      "sample": {"rows": opts.sample_rows, "rate": effective_sample_rate(job, opts),
+                                 "mode": ("seeded" if effective_sample_rate(job, opts) < 1.0 else "prefix")
+                                 if opts.sample_rows else None}}
             comment_map = cfg.language_policy.get("starpii_comment_map")
             w = FamilyWriter(job.family_dir, spec, gate_config_sha256=cfg.sha256(),
                              v4_index_sha256=opts.v4_index.sha256 if opts.v4_index else None,

@@ -4,6 +4,19 @@ The gate composes the existing ``OrreryZeroDecontaminator`` (15-grams, strict AS
 names, test I/O signatures) with: a 13-gram index over every language, a token-AST hash for non-Python code,
 MultiPL-E prompt-shell regexes, problem title/id lists, and shell skeletons (tldr). Behavioural decontamination
 (running eval tests) is sandbox execution and belongs to stage 2.
+
+Schema of the public-set exports (``evalsets/<set>/problems.jsonl``, one JSON object per line; written by a separate
+preparation step from the official sources). Every key is optional except where a tier needs it; unknown keys are still
+walked for their strings (13-gram index), so a richer export only adds coverage:
+
+* id tier:     ``question_id`` / ``frontend_question_id`` (LeetCode numbers; an int or a digit string). Other ids
+               (``task_id``, ``id``, ``problem_id``) are NOT matched by number: MBPP, APPS and similar sets number
+               their problems 1..N, and ordinary prose such as "there is no 2nd argument" would then drop files.
+* title tier:  ``title``, ``problem_title``, ``question_title``, ``title_slug``, ``slug``, ``titleSlug`` (CJK titles too).
+* shell tier:  ``bash``, ``command``, ``cmd``, ``shell``, ``ground_truth``, ``gold`` (skeletons for the shell sets).
+* canary seeds (see ``canary.decon_canaries``): ``humaneval``: ``prompt`` (a ``def`` line) + ``canonical_solution`` (or
+               ``solution``), optional ``entry_point``; ``mbpp``: ``text`` or ``prompt`` of at least 20 words;
+               ``multipl_e``: a C# ``prompt`` (``class Problem`` with the ``using`` block), optional.
 """
 from __future__ import annotations
 
@@ -177,7 +190,9 @@ def _walk_strings(v: Any, key: str = "") -> Iterator[tuple[str, str]]:
 
 _WORDS = re.compile(r"\w+", re.UNICODE)
 _CJK = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
-_ID_KEYS = {"task_id", "id", "problem_id", "question_id", "frontend_question_id"}
+_NUMBERED_KEYS = {"question_id", "frontend_question_id"}   # real public problem numbers (LeetCode); see the module doc
+_WORD_TOK = re.compile(r"[^\W_]+", re.UNICODE)
+_CJK_RUN = re.compile(r"[㐀-鿿豈-﫿]{3,}")
 _TITLE_KEYS = {"title", "problem_title", "question_title", "title_slug", "slug", "titleslug"}
 _SHELL_KEYS = {"bash", "command", "cmd", "shell", "ground_truth", "gold", "canonical_solution_sh"}
 
@@ -264,24 +279,137 @@ _EXERCISE_REPO = re.compile(r"(?:eval|bench|leetcode|exercise|exercism|solutions
                             r"codeforces|agent|kata|interview|algorithms?)", re.I)
 
 
+_HE_DEF = re.compile(r"(?m)^def[ \t]+(\w+)[ \t]*\([^\n]*:[ \t]*$")
+
+
+def _set_name(entry: dict[str, Any]) -> Optional[str]:
+    """``humaneval`` for the entry ``evalsets:humaneval/problems.jsonl``; None for the repo/scratch eval files."""
+    if entry.get("root") != "evalsets":
+        return None
+    return _norm_slash(entry["path"]).split("/")[0]
+
+
+def _synthetic_cs_shell() -> str:
+    """The MultiPL-E C# prompt shell as ``multipl_e_shell`` describes it (UNVERIFIED, see above): the ``using`` block
+    and ``class Problem``. Used so the shell regex itself is exercised even when the export has no C# record."""
+    usings = "".join(f"using {u};\n" for u in _CS_USINGS)
+    return usings + "class Problem {\n    public static long Solve(long n) {\n        return n * 2;\n    }\n}\n"
+
+
+def _collect_canary_seed(seeds: dict[str, Any], set_name: str, val: dict[str, Any]) -> None:
+    """Keeps the first usable record of each kind (see the module doc for the export schema)."""
+    if set_name == "humaneval" and "humaneval" not in seeds:
+        prompt, sol = val.get("prompt"), val.get("canonical_solution") or val.get("solution")
+        if isinstance(prompt, str) and isinstance(sol, str) and len(sol.split()) >= 12:
+            defs = _HE_DEF.findall(prompt)
+            entry = val.get("entry_point") if isinstance(val.get("entry_point"), str) else (defs[-1] if defs else None)
+            if entry and entry in defs:
+                sig = next(m.group(0) for m in _HE_DEF.finditer(prompt) if m.group(1) == entry)
+                seeds["humaneval"] = {"entry_point": entry, "signature": sig, "solution": sol}
+    elif set_name == "mbpp" and "mbpp" not in seeds:
+        text = val.get("text") or val.get("prompt")
+        if isinstance(text, str) and len(text.split()) >= 20:
+            seeds["mbpp"] = {"prompt": text}
+    elif set_name == "multipl_e" and "multipl_e_csharp" not in seeds:
+        prompt = val.get("prompt")
+        if isinstance(prompt, str) and "class Problem" in prompt and multipl_e_shell(prompt, "csharp") == "csharp":
+            seeds["multipl_e_csharp"] = {"text": prompt}
+
+
+class TitleIndex:
+    """Problem titles matched without testing every title against every file.
+
+    A Latin title is normalised to its words (``[^\\W_]+``, casefolded, joined by one space) and indexed by its first two
+    words (one word for a one-word title); a CJK run of three or more characters is indexed by its first three. A file is
+    normalised the same way once, its word pairs / CJK trigrams are intersected with the index (set operations), and only
+    the titles whose anchor occurs are verified as a whole-word substring. Cost is linear in the file, not in the number
+    of titles times the file length."""
+
+    def __init__(self, titles: Iterable[str] = ()):
+        self.latin: dict[tuple[str, ...], list[str]] = {}
+        self.cjk: dict[str, list[str]] = {}
+        self.size = 0
+        for t in titles:
+            self.add(t)
+
+    def add(self, title: str) -> None:
+        low = title.casefold()
+        runs = _CJK_RUN.findall(low)
+        for run in runs:
+            self.cjk.setdefault(run[:3], []).append(run)
+            self.size += 1
+        rest = _CJK_RUN.sub(" ", low)
+        words = _WORD_TOK.findall(rest)
+        if words and len(" ".join(words)) >= 6:
+            self.latin.setdefault(tuple(words[:2]), []).append(" ".join(words))
+            self.size += 1
+
+    def __len__(self) -> int:
+        return self.size
+
+    def search(self, text_low: str) -> Optional[str]:
+        """The first indexed title found in the casefolded ``text_low``, else None."""
+        if not self.size:
+            return None
+        if self.cjk:
+            runs = _CJK_RUN.findall(text_low)
+            for run in runs:
+                for i in range(len(run) - 2):
+                    for cand in self.cjk.get(run[i:i + 3], ()):
+                        if cand in run[i:]:
+                            return cand
+        if self.latin:
+            words = _WORD_TOK.findall(_CJK_RUN.sub(" ", text_low))
+            if words:
+                joined = " " + " ".join(words) + " "
+                keys = set(zip(words, words[1:]))
+                keys.update((w,) for w in set(words))
+                for k in keys & self.latin.keys():
+                    for cand in self.latin[k]:
+                        if " " + cand + " " in joined:
+                            return cand
+        return None
+
+
 class DeconSuite:
-    """Everything the gate checks against, built once from a freeze (or from explicit parts in tests)."""
+    """Everything the gate checks against, built once from a freeze (or from explicit parts in tests).
+
+    ``canary_seeds`` holds one usable record per canary kind taken from the frozen eval sets, and ``canary_required`` is
+    True for a suite built from a freeze: such a suite must be able to supply them (``canary.decon_canaries``)."""
+
+    # A number on its own is not a problem id. A site name before it is enough ("LeetCode 2", "lc-2"). "problem" and
+    # "question" need punctuation around the number ("question_1", "problem #2", "Problem 2: two sum"); a bare "problem
+    # 2 of the sheet" is prose. "no" is too common a word: it only counts before an id of at least three digits
+    # ("no. 724"), never for "there is no 2nd argument" or "no 2".
+    _STRONG = r"(?:leetcode|lintcode|lc)[ _#:\-.]{0,3}0*(?:@IDS@)(?![A-Za-z0-9])"
+    _PUNCT = (r"(?:problem|question)(?:[ ]{0,2}[#_\-:.][ ]{0,2}0*(?:@IDS@)(?![A-Za-z0-9])"
+              r"|[ ]{1,2}0*(?:@IDS@)(?=[ ]{0,1}[:.)\-](?:[ ]|$)))")
+    _WEAK = r"no[ _#:\-.]{0,3}0*(?:@IDS@)(?![A-Za-z0-9])"
 
     def __init__(self, *, base: Any = None, ngrams13: Optional[set[int]] = None, token_ast: Optional[set[int]] = None,
                  titles: Optional[set[str]] = None, numeric_ids: Optional[set[str]] = None,
                  skeletons: Optional[set[str]] = None, freeze_sha256: Optional[str] = None,
-                 problem_id_strings: Optional[set[str]] = None):
+                 problem_id_strings: Optional[set[str]] = None, canary_seeds: Optional[dict[str, Any]] = None,
+                 canary_required: bool = False):
         self.base = base
         self.ngrams13 = ngrams13 or set()
         self.token_ast = token_ast or set()
         self.titles = titles or set()
+        self.title_index = TitleIndex(self.titles)
         self.id_strings = problem_id_strings or set()
         self.numeric_ids = numeric_ids or set()
         self.skeletons = skeletons or set()
         self.freeze_sha256 = freeze_sha256
-        self._num_rx = (re.compile(r"(?i)\b(?:leetcode|lintcode|lc|problem|no|question)[ _#:\-.]{0,3}0*(" +
-                                   "|".join(sorted(map(re.escape, self.numeric_ids))) + r")(?!\d)")
-                        if self.numeric_ids else None)
+        self.canary_seeds = canary_seeds or {}
+        self.canary_required = canary_required
+        self._num_rx = None
+        if self.numeric_ids:
+            alt = lambda ids: "|".join(sorted(map(re.escape, ids), key=lambda x: (-len(x), x)))  # noqa: E731
+            ids3 = [i for i in self.numeric_ids if len(i) >= 3]
+            parts = [self._STRONG.replace("@IDS@", alt(self.numeric_ids)), self._PUNCT.replace("@IDS@", alt(self.numeric_ids))]
+            if ids3:
+                parts.append(self._WEAK.replace("@IDS@", alt(ids3)))
+            self._num_rx = re.compile(r"(?i)\b(?:" + "|".join(parts) + ")")
 
     @classmethod
     def from_freeze(cls, freeze: dict[str, Any], registry_path: Path, *, parsers: Any = None,
@@ -298,12 +426,13 @@ class DeconSuite:
         id_strings: set[str] = set()
         nums: set[str] = set()
         skel: set[str] = set()
+        seeds: dict[str, Any] = {}
         for p, e in files:
             for val in _iter_json_values(p):
                 for key, s in _walk_strings(val):
                     ng |= ngram_hashes(s)
                     lk = key.lower()
-                    if lk in _ID_KEYS and s.isdigit():
+                    if lk in _NUMBERED_KEYS and s.isdigit():
                         nums.add(str(int(s)))
                     if lk in _TITLE_KEYS and (len(s) >= 6 or len(_CJK.findall(s)) >= 3):
                         titles.add(s.casefold())
@@ -312,12 +441,17 @@ class DeconSuite:
                     if e.get("lang") and parsers is not None and len(s) > 80:
                         tast |= token_ast_hashes(e["lang"], s, parsers)
                 if isinstance(val, dict):
-                    for k in ("question_id", "frontend_question_id", "problem_id", "id"):
+                    for k in _NUMBERED_KEYS:
                         v = val.get(k)
                         if isinstance(v, int) and not isinstance(v, bool):
                             nums.add(str(v))
+                    set_name = _set_name(e)
+                    if set_name:
+                        _collect_canary_seed(seeds, set_name, val)
+        seeds.setdefault("multipl_e_csharp_synthetic", {"text": _synthetic_cs_shell()})
         return cls(base=base, ngrams13=ng, token_ast=tast, titles=titles, numeric_ids=nums, skeletons=skel,
-                   freeze_sha256=freeze["eval_freeze_sha256"], problem_id_strings=id_strings)
+                   freeze_sha256=freeze["eval_freeze_sha256"], problem_id_strings=id_strings,
+                   canary_seeds=seeds, canary_required=True)
 
     def check(self, row: Row, parsers: Any = None) -> Optional[str]:
         text = row.text or ""
@@ -334,7 +468,7 @@ class DeconSuite:
         if shell:
             return "multipl_e_shell"
         low = text.casefold() + "\n" + (row.path or "").casefold()
-        if any(t in low for t in self.titles):
+        if self.title_index.search(low) is not None:
             return "problem_id"
         if self._num_rx is not None and self._num_rx.search(low):
             return "problem_id"

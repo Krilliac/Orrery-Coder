@@ -136,8 +136,10 @@ def read_jsonl(p: Path) -> list[dict[str, Any]]:
 
 def tiny_v4_index(root: Path, texts: Optional[list[str]] = None) -> Path:
     """A real (tiny) v4 index built through build_v4_index, for tests that need the protection to be present."""
+    # the third row is a PII-redacted v4 row, so the index carries every runtime-canary sample kind
+    default = [body("v4a"), body("v4b"), body("v4c", extra="    # contact <EMAIL> for details\n")]
     raw, held = write_v4_fixture(root / "v4", {"python": [{"text": t, "repo": f"v/r{i}", "path": f"p{i}.py"}
-                                                          for i, t in enumerate(texts or [body("v4a"), body("v4b")])]},
+                                                          for i, t in enumerate(texts or default)]},
                                  heldout=[body("held")])
     build_v4_index(raw, root / "v4idx", held)
     return root / "v4idx"

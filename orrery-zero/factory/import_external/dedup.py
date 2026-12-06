@@ -10,6 +10,7 @@ K3  git blob id (sha1 of ``blob <n>\\0`` + bytes) of the metadata-stripped v4 te
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import os
 import re
@@ -76,6 +77,13 @@ class SortedDigestIndex:
         return cls(np.unique(np.frombuffer(b"".join(ds), dtype="S20")))
 
     @classmethod
+    def from_array(cls, arr: np.ndarray) -> "SortedDigestIndex":
+        """Sorted unique digests of an existing ``S20`` array (no per-digest Python objects)."""
+        if arr.dtype != np.dtype("S20"):
+            raise ValueError("digest array must have dtype S20")
+        return cls(np.unique(arr))
+
+    @classmethod
     def from_flat_file(cls, path: Path, committed_bytes: Optional[int] = None) -> "SortedDigestIndex":
         raw = Path(path).read_bytes()
         n = len(raw) if committed_bytes is None else committed_bytes
@@ -121,17 +129,65 @@ def _sha256_file(p: Path) -> str:
 
 
 def _committed_lines(path: Path, size: Optional[int]) -> Iterator[bytes]:
+    """Non-blank lines of ``path`` within its first ``size`` committed bytes, read one line at a time (the file is
+    never held in memory; a v4 language file is gigabytes)."""
+    read = 0
     with open(path, "rb") as fh:
-        data = fh.read(size) if size is not None else fh.read()
-    if size is not None and len(data) < size:
-        raise V4IndexError(f"{path} is shorter than its committed size {size}")
-    for line in data.split(b"\n"):
-        if line.strip():
-            yield line
+        for line in fh:
+            if size is not None:
+                room = size - read
+                if room <= 0:
+                    return
+                if len(line) > room:
+                    line = line[:room]
+                read += len(line)
+            if line.strip():
+                yield line
+        if size is not None and read < size:
+            raise V4IndexError(f"{path} is shorter than its committed size {size}")
+
+
+CANARY_SAMPLES_SCHEMA = "orrery-import-canary-samples-v1"
+CANARY_MIN_CHARS = 160
+CANARY_MAX_CHARS = 60_000
+CANARY_TRAIN = 5
+CANARY_PII = 2
+CANARY_HELDOUT = 2
+
+
+class _TopN:
+    """The ``n`` entries with the smallest key, in O(n) memory: an entry's payload is only built when it is retained."""
+
+    def __init__(self, n: int):
+        self.n = n
+        self._heap: list[tuple[int, int, Any]] = []   # (-key, seq, payload): the root is the largest retained key
+        self._seq = 0
+
+    def wants(self, key: int) -> bool:
+        return len(self._heap) < self.n or key < -self._heap[0][0]
+
+    def add(self, key: int, payload: Any) -> None:
+        self._seq += 1
+        item = (-key, self._seq, payload)
+        if len(self._heap) < self.n:
+            heapq.heappush(self._heap, item)
+        elif key < -self._heap[0][0]:
+            heapq.heapreplace(self._heap, item)
+
+    def items(self) -> list[Any]:
+        return [p for _k, _s, p in sorted(self._heap, key=lambda t: (-t[0], t[1]))]
+
+
+def _canary_key(seed: int, kind: str, lang: str, ordinal: int) -> int:
+    return int.from_bytes(hashlib.sha256(f"{seed}|{kind}|{lang}|{ordinal}".encode()).digest()[:8], "big")
+
+
+def _canary_eligible(text: str) -> bool:
+    return CANARY_MIN_CHARS <= len(text) <= CANARY_MAX_CHARS
 
 
 def build_v4_index(raw_dir: Path, out_dir: Path, heldout_files: Iterable[Path] = (), *,
-                   hasher: Optional[MinHasher] = None, log=lambda m: None) -> dict[str, Any]:
+                   hasher: Optional[MinHasher] = None, canary_seed: int = 1337, log=lambda m: None) -> dict[str, Any]:
     """One pass over the v4 raw jsonl files (see module doc). Hard errors on any inconsistency.
 
     Accepts the legacy fetcher ``state.json`` (absolute ``dedup_path``, no ``source_identities``): only
@@ -155,6 +211,7 @@ def build_v4_index(raw_dir: Path, out_dir: Path, heldout_files: Iterable[Path] =
     files = sorted(raw_dir.glob("*.jsonl"))
     if not files:
         raise V4IndexError(f"no <lang>.jsonl files in {raw_dir}")
+    heldout_files = [Path(h) for h in heldout_files]
     counts = {p.stem: sum(1 for _ in _committed_lines(p, sizes.get(p.stem) if state else None)) for p in files}
     total = sum(counts.values())
     if total != n_digests:
@@ -166,22 +223,35 @@ def build_v4_index(raw_dir: Path, out_dir: Path, heldout_files: Iterable[Path] =
 
     sigs = np.lib.format.open_memmap(out_dir / "signatures_train.npy", mode="w+", dtype=np.uint32,
                                      shape=(total, NUM_PERM))
-    k2s: list[bytes] = []
-    k3s: list[bytes] = []
+    k2s = np.empty(total, dtype="S20")
+    k3s = np.empty(total, dtype="S20")
+    n3 = 0
     row = 0
+    # Runtime canaries are sampled here, in the pass that already reads every row: a bounded top-n by seeded key, so
+    # the run never has to re-read the v4 raw files (and never holds them) to prove its dedup gates work.
+    top_train, top_pii, top_held = _TopN(CANARY_TRAIN), _TopN(CANARY_PII), _TopN(CANARY_HELDOUT)
     for p in files:
         for line in _committed_lines(p, sizes.get(p.stem) if state else None):
-            text = json.loads(line)["text"]
-            k2s.append(k2(text))
+            rec = json.loads(line)
+            text = rec["text"]
+            k2s[row] = k2(text)
             d3 = k3_of_v4_text(text)
             if d3 is not None:
-                k3s.append(d3)
+                k3s[n3] = d3
+                n3 += 1
             sigs[row] = hasher.signature(strip_meta(text))
+            if _canary_eligible(text):
+                key = _canary_key(canary_seed, "train", p.stem, row)
+                if top_train.wants(key):
+                    top_train.add(key, {"lang": p.stem, "path": rec.get("path", "x"), "text": text})
+                if ("<EMAIL>" in text or "<IP_ADDRESS>" in text) and top_pii.wants(key):
+                    top_pii.add(key, {"lang": p.stem, "path": rec.get("path", "x"), "text": text})
             row += 1
         log(f"v4 index: {p.stem} done ({row}/{total})")
     sigs.flush()
-    SortedDigestIndex.from_digests(k2s).save(out_dir / "k2_train.npy")
-    SortedDigestIndex.from_digests(k3s).save(out_dir / "k3_blob.npy")
+    SortedDigestIndex.from_array(k2s).save(out_dir / "k2_train.npy")
+    SortedDigestIndex.from_array(k3s[:n3]).save(out_dir / "k3_blob.npy")
+    del k2s, k3s
     LSHBandIndex.build(np.asarray(sigs)).save(out_dir / "bands_train")
     del sigs
 
@@ -194,22 +264,31 @@ def build_v4_index(raw_dir: Path, out_dir: Path, heldout_files: Iterable[Path] =
             h_k2.append(k2(text))
             h_lines.update(line_hashes(strip_meta(text)))
             h_sigs.append(hasher.signature(strip_meta(text)))
+            if _canary_eligible(text):
+                key = _canary_key(canary_seed, "heldout", "", len(h_sigs))
+                if top_held.wants(key):
+                    top_held.add(key, {"lang": None, "path": "heldout", "text": text})
     SortedDigestIndex.from_digests(h_k2).save(out_dir / "k2_heldout.npy")
     np.save(out_dir / "heldout_lines.npy", np.array(sorted(h_lines), dtype=np.uint64))
     hs = np.stack(h_sigs) if h_sigs else np.zeros((0, NUM_PERM), dtype=np.uint32)
     np.save(out_dir / "signatures_heldout.npy", hs)
     LSHBandIndex.build(hs).save(out_dir / "bands_heldout")
 
+    samples = {"schema": CANARY_SAMPLES_SCHEMA, "seed": canary_seed, "train": top_train.items(), "pii": top_pii.items(),
+               "heldout": top_held.items()}
+    reuse.atomic_write_json(out_dir / "canary_samples.json", samples)
+
     manifest: dict[str, Any] = {
         "schema": V4_INDEX_SCHEMA, "gate_version": GATE_VERSION, "minhash": hasher.params(),
         "rows": total, "digests": n_digests, "heldout_docs": int(hs.shape[0]),
+        "canary_samples": {k: len(samples[k]) for k in ("train", "pii", "heldout")},
         "per_language_rows": counts,
         "inputs": {"dedup_sha1.bin": _sha256_file(dedup_p),
                    **{p.name: _sha256_file(p) for p in files},
                    **{Path(h).name: _sha256_file(Path(h)) for h in heldout_files}},
         "files": {},
     }
-    for p in sorted(out_dir.rglob("*.npy")):
+    for p in sorted(list(out_dir.rglob("*.npy")) + [out_dir / "canary_samples.json"]):
         manifest["files"][p.relative_to(out_dir).as_posix()] = _sha256_file(p)
     manifest["v4_index_sha256"] = hashlib.sha256(
         json.dumps({k: v for k, v in manifest.items() if k != "v4_index_sha256"}, sort_keys=True).encode()
@@ -241,6 +320,16 @@ class V4Index:
         self.bands_heldout = LSHBandIndex.load(d / "bands_heldout")
         p = self.manifest["minhash"]
         self.hasher = MinHasher(p["seed"], p["num_perm"])
+        cs = d / "canary_samples.json"
+        self.canary_samples: Optional[dict[str, Any]] = json.loads(cs.read_text(encoding="utf-8")) if cs.is_file() else None
+
+    @property
+    def heldout_docs(self) -> int:
+        return int(self.manifest.get("heldout_docs", 0))
+
+    def lsh_report(self) -> dict[str, Any]:
+        """Candidate lookups that hit an oversized bucket (members not compared are counted, never silently skipped)."""
+        return {"train": self.bands_train.truncation_report(), "heldout": self.bands_heldout.truncation_report()}
 
     def heldout_overlap(self, text: str) -> float:
         hs = line_hashes(text)

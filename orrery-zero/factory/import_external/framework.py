@@ -347,6 +347,7 @@ def find_anomalies(counters: GateCounters, source: str, expected_zero: frozenset
         bad = t["dropped"] + t["quarantined"]
         if bad == 0:
             out.append({"gate": g, "kind": "zero_drop", "seen": t["seen"]})
-        elif t["dropped"] == t["seen"]:
-            out.append({"gate": g, "kind": "full_drop", "seen": t["seen"]})
+        elif bad >= t["seen"]:  # nothing passed: dropped, quarantined, or a mix of both
+            kind = "full_drop" if t["dropped"] == t["seen"] else ("full_quarantine" if t["quarantined"] == t["seen"] else "full_no_pass")
+            out.append({"gate": g, "kind": kind, "seen": t["seen"]})
     return out

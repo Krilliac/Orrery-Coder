@@ -280,12 +280,29 @@ _RESTRICTED_PATTERNS: tuple[tuple[str, "re.Pattern[str]"], ...] = tuple(
         ("cc_by_nc_nd", r"\bcc[\s\-]{1,3}by[\s\-]{1,3}n[cd]\b|creativecommons\.org/licenses/by-n[cd]"
                         r"|creative\s{1,8}commons\s{1,8}attribution[\s\-]{1,4}(?:non[\s\-]?commercial|no[\s\-]?deriv)"),
     ))
-# A line that says the code is merely compatible with a copyleft licence is not itself copyleft.
+# A match that is itself the object of a compatibility remark ("GPL-compatible", "compatible with the GPL", "non-GPL",
+# "not GPL") is not copyleft. The exemption looks only at the words immediately around the match, never at the whole
+# line: a real statement such as "under the GNU General Public License v3 (compatible with Apache)" must still drop.
+_COMPAT_BEFORE = re.compile(
+    r"(?:compatib\w{0,8}[ \t]{1,4}(?:with|to|under)[ \t]{1,4}(?:the[ \t]{1,4}|a[ \t]{1,4})?(?:gnu[ \t]{1,4})?"
+    r"|\bnon[ \t\-]{0,2}|\bnot[ \t]{1,4}(?:a[ \t]{1,4}|under[ \t]{1,4}the[ \t]{1,4})?)$", re.IGNORECASE)
+_COMPAT_AFTER = re.compile(r"^(?:[ \t\-]{0,2}compatib|[ \t]?-[ \t]?free\b)", re.IGNORECASE)
+# Value-level remark inside a ``License: X`` value: the whole value is the remark.
 _COMPAT = re.compile(r"compatib|\bnon[\s\-]?gpl\b|\bgpl[\s\-]?free\b|\bnot\s{1,4}(?:a\s{1,4})?gpl", re.IGNORECASE)
 # ``@license X`` docblock tags and ``License: X`` comment keys (PHP/WordPress/Drupal style headers).
 _LICENSE_KV = re.compile(
     r"^[ \t]{0,20}(?:/\*{1,3}|\*|//{1,2}|#{1,3}|--|;{1,2}|<!--|\"\"\"|''')?[ \t]{0,4}"
     r"(?:@licen[cs]e[ \t]{0,3}:?|licen[cs]e[ \t]{0,3}:)[ \t]{1,4}([^\r\n]{1,100})", re.IGNORECASE | re.MULTILINE)
+# Machine-readable declarations: JSON/TOML/YAML keys (``"license": "GPL-3.0"``, ``"licenses": ["MIT", "GPL-2.0"]``),
+# assignments (``__license__ = 'GPL'``, ``setup(license='GPL-3.0')``, gemspec ``s.license = ...``, Cargo ``license = ...``).
+# The key must stand alone (``sublicense``/``license_file`` do not match); every quoted value is classified separately.
+_LICENSE_DECL = re.compile(
+    r"""(?<![A-Za-z0-9])(?:__)?licen[cs]e(?P<pl>s)?(?:__)?(?P<q>["'])?[ \t]{0,8}(?::|=>|:=|=)[ \t\r\n]{0,12}"""
+    r"""(?:\[[ \t\r\n]{0,12})?(?:\{[ \t\r\n]{0,12}["']?(?:type|name|spdx|id|text)["']?[ \t]{0,8}(?::|=)[ \t]{0,8})?"""
+    r"""(?P<vals>(?:["'][^"'\r\n]{1,100}["'](?![ \t]{0,8}:)(?:[ \t\r\n]{0,12},[ \t\r\n]{0,12})?){1,8})""", re.IGNORECASE)
+_QUOTED = re.compile(r"""["']([^"'\r\n]{1,100})["']""")
+# XML: <license>GPL-3.0</license>, <licenses><license><name>GNU ...</name>
+_LICENSE_XML = re.compile(r"<licen[cs]es?>[ \t\r\n]{0,8}(?:<name>[ \t]{0,4})?([^<\r\n]{1,100})<", re.IGNORECASE)
 _KV_TAIL = re.compile(r"(?:\*/|-->|\"\"\"|''')[\s\S]{0,8}$")
 # Lines that may precede the licence comment without being code: tags, package/module lines, encoding cookies.
 _PREAMBLE = re.compile(
@@ -293,7 +310,10 @@ _PREAMBLE = re.compile(
     r"|\#\s{0,4}-\*-[^\n]{0,80}-\*-|\#[^\n]{0,40}coding[:=][^\n]{0,40}|[\"']use strict[\"'];?|//\s{0,4}\+build[^\n]{0,80}"
     r"|//go:build[^\n]{0,80}|@file:[^\n]{0,100}|declare\(strict_types=1\);?)")
 _PHP_OPEN = re.compile(r"<\?(?:php|=)?[ \t]{0,4}", re.IGNORECASE)
-_BARE_TOKEN = re.compile(r"\b(?:A|L)?GPL(?:v?[23](?:\.[01])?)?\+?(?![A-Za-z0-9])|\bMPL(?:-?2\.0)?\b|\bEUPL\b")
+_BARE_TOKEN = re.compile(r"\b(?:A|L)?GPL(?:v?[23](?:\.[01])?)?\+?(?![A-Za-z0-9])|\bMPL(?:-?[12]\.[01])?\b|\bEUPL(?:-?1\.[0-2])?\b",
+                         re.IGNORECASE)
+# Short forms that are ordinary words when lower-case (cpl, epl, osl) are matched in capitals only.
+_BARE_TOKEN_CS = re.compile(r"\b(?:EPL|OSL|CDDL|CPL|GFDL|SSPL|ODbL|MS-RL|CeCILL(?:-[A-C0-9.]{1,4})?)(?:-?[0-9](?:\.[0-9])?)?(?![A-Za-z0-9])")
 _SPDX_LINE = re.compile(r"SPDX-License-Identifier[ \t]{0,4}:[ \t]{0,4}([^\r\n]{1,300})", re.IGNORECASE)
 _SPDX_TAIL = re.compile(r"(?:\*/|-->|\"\"\"|'''|#}|\*\))\s{0,8}$")
 _NO_TRAIN = tuple(re.compile(rx, re.IGNORECASE) for rx in (
@@ -391,15 +411,29 @@ class FileLicenceScanner:
         self.texts = texts if texts is not None else load_pinned_texts()
 
     def _line_is_compat(self, text: str, start: int, end: int) -> bool:
-        ls = text.rfind("\n", 0, start) + 1
-        le = text.find("\n", end)
-        line = text[ls: le if le != -1 else len(text)]
-        return len(line) <= 400 and _COMPAT.search(line) is not None
+        """True when the match is itself the object of a compatibility remark (see ``_COMPAT_BEFORE``)."""
+        before = text[max(0, start - 48):start]
+        after = text[end:end + 16]
+        return _COMPAT_BEFORE.search(before) is not None or _COMPAT_AFTER.match(after) is not None
+
+    def _kv_values(self, text: str) -> Iterable[str]:
+        for m in _LICENSE_KV.finditer(text):
+            yield _KV_TAIL.sub("", m.group(1)).strip(" \t*#/")
+        for m in _LICENSE_DECL.finditer(text):
+            # a plural bare name (``LICENSES = ['MIT', 'GPL']``) is a licence picker in code, not a declaration; the
+            # plural counts only as a quoted key (``"licenses": [...]``) or an attribute (``spec.licenses = [...]``)
+            if m.group("pl") and not m.group("q") and (m.start() == 0 or text[m.start() - 1] != "."):
+                continue
+            for q in _QUOTED.finditer(m.group("vals")):
+                yield q.group(1).strip()
+        for m in _LICENSE_XML.finditer(text):
+            yield m.group(1).strip()
 
     def _kv_reason(self, text: str) -> Optional[tuple[str, str]]:
-        """``@license X`` / ``License: X`` keys: the value is classified through the policy (compatibility remarks skipped)."""
-        for m in _LICENSE_KV.finditer(text):
-            value = _KV_TAIL.sub("", m.group(1)).strip(" \t*#/")
+        """``@license X`` / ``License: X`` comment keys and machine-readable declarations (JSON/TOML/YAML keys,
+        ``license = ...`` assignments, XML elements): each value is classified through the policy (compatibility
+        remarks skipped)."""
+        for value in self._kv_values(text):
             if not value or _COMPAT.search(value):
                 continue
             reason, _ids = self.policy.evaluate_file_expression(value)
@@ -450,11 +484,12 @@ class FileLicenceScanner:
         # bare tokens, only in the leading comment block (after any tag/package/encoding preamble)
         lead = leading_comment_block(text)
         if lead:
-            for m in _BARE_TOKEN.finditer(lead):
-                if not self._line_is_compat(lead, m.start(), m.end()):
-                    res.copyleft_hits.append(f"leading:{m.group(0)}")
-                    res.drop_reason = "copyleft_header"
-                    return res
+            for rx in (_BARE_TOKEN, _BARE_TOKEN_CS):
+                for m in rx.finditer(lead):
+                    if not self._line_is_compat(lead, m.start(), m.end()):
+                        res.copyleft_hits.append(f"leading:{m.group(0)}")
+                        res.drop_reason = "copyleft_header"
+                        return res
         # 3. embedded licence text by 8-word shingle containment
         if self.texts and len(text) >= 200:
             fs = _shingles(text)

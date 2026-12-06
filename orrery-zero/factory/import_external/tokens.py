@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+from array import array
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -38,12 +39,52 @@ def _iter_jsonl(p: Path) -> Iterator[dict[str, Any]]:
                 yield json.loads(line)
 
 
+BATCH = 256
+
+
 def _encode_all(tok: Any, sep_id: Optional[int], docs: list[tuple[str, str]]) -> list[np.ndarray]:
     bms = reuse.build_multilang_shards()
     out: list[np.ndarray] = []
-    for i in range(0, len(docs), 256):
-        out.extend(bms.encode_documents(tok, docs[i:i + 256], sep_id))
+    for i in range(0, len(docs), BATCH):
+        out.extend(bms.encode_documents(tok, docs[i:i + BATCH], sep_id))
     return out
+
+
+def _batched(rows: Iterator[dict[str, Any]], n: int = BATCH) -> Iterator[list[dict[str, Any]]]:
+    batch: list[dict[str, Any]] = []
+    for r in rows:
+        batch.append(r)
+        if len(batch) >= n:
+            yield batch
+            batch = []
+    if batch:
+        yield batch
+
+
+def verify_generation_files(gen: Path, fam: dict[str, Any], prefixes: tuple[str, ...]) -> int:
+    """The sha256 of every file of the generation under ``prefixes`` must equal FAMILY-MANIFEST ``files``: text edited
+    after publication would otherwise be tokenised and sharded without question. Returns the number of files checked."""
+    n = 0
+    files = fam.get("files") or {}
+    for rel, want in sorted(files.items()):
+        if not rel.startswith(prefixes):
+            continue
+        p = gen / rel
+        if not p.is_file():
+            raise TokenError(f"{rel} is listed in FAMILY-MANIFEST but missing from {gen.name}")
+        h = hashlib.sha256()
+        with open(p, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 22), b""):
+                h.update(chunk)
+        if h.hexdigest() != want:
+            raise TokenError(f"{rel} does not match its FAMILY-MANIFEST sha256: edited after publication")
+        n += 1
+    for prefix in prefixes:
+        on_disk = {p.relative_to(gen).as_posix() for p in (gen / prefix.rstrip("/")).rglob("*") if p.is_file()}
+        extra = sorted(on_disk - set(files))
+        if extra:
+            raise TokenError(f"{extra[:3]} are not listed in FAMILY-MANIFEST: added after publication")
+    return n
 
 
 def _ext(path: str) -> str:
@@ -61,24 +102,25 @@ def token_report(family_dir: Path, tokenizer_dir: Path, *, v4_manifest: Optional
     per_lang: dict[str, Any] = {}
     docs_cfg = 0
     total_kept = 0
+    verify_generation_files(gen, fam, ("text/", "quarantine/"))
     for kind in ("text", "quarantine"):
         for p in sorted((gen / kind).glob("*.jsonl")):
             lang = p.stem
-            rows = list(_iter_jsonl(p))
-            arrs = _encode_all(tok, sep_id, [(r.get("path", ""), r["text"]) for r in rows])
             ent = per_lang.setdefault(lang, {"kept": {"docs": 0, "utf8_bytes": 0, "tokens": 0}, "quarantine": {}})
-            for r, a in zip(rows, arrs):
-                nb = len(r["text"].encode("utf-8", "surrogatepass"))
-                if kind == "text":
-                    tgt = ent["kept"]
-                    total_kept += len(a)
-                    if _ext(r.get("path", "")) in DOC_EXTS:
-                        docs_cfg += len(a)
-                else:
-                    tgt = ent["quarantine"].setdefault(r.get("reason", "unknown"), {"docs": 0, "utf8_bytes": 0, "tokens": 0})
-                tgt["docs"] += 1
-                tgt["utf8_bytes"] += nb
-                tgt["tokens"] += int(len(a))
+            for rows in _batched(_iter_jsonl(p)):  # bounded memory: one batch of documents at a time
+                arrs = _encode_all(tok, sep_id, [(r.get("path", ""), r["text"]) for r in rows])
+                for r, a in zip(rows, arrs):
+                    nb = len(r["text"].encode("utf-8", "surrogatepass"))
+                    if kind == "text":
+                        tgt = ent["kept"]
+                        total_kept += len(a)
+                        if _ext(r.get("path", "")) in DOC_EXTS:
+                            docs_cfg += len(a)
+                    else:
+                        tgt = ent["quarantine"].setdefault(r.get("reason", "unknown"), {"docs": 0, "utf8_bytes": 0, "tokens": 0})
+                    tgt["docs"] += 1
+                    tgt["utf8_bytes"] += nb
+                    tgt["tokens"] += int(len(a))
     gate_rep = json.loads((gen / "GATE-REPORT.json").read_text(encoding="utf-8"))
     drops: dict[str, dict[str, int]] = {}
     for lang_d in gate_rep["counters"]["gates"].get(fam["source"], {}).values():
@@ -110,41 +152,106 @@ def token_report(family_dir: Path, tokenizer_dir: Path, *, v4_manifest: Optional
     return report
 
 
+def _shard_record(cur: dict[str, Any], digest: Any, cursor: int) -> dict[str, Any]:
+    return {"filename": cur["filename"], "num_tokens": cur["tokens"], "num_bytes": cur["tokens"] * 2, "sha256": digest.hexdigest(),
+            "doc_range": [cur["start"], cursor], "raw_docs": cur["docs"], "nonempty_docs": cur["docs"]}
+
+
 def build_shards(family_dir: Path, tokenizer_dir: Path, *, val_frac: float = 0.01, shard_tokens: int = 4_000_000,
                  seed: int = 1337) -> dict[str, Any]:
     """Format-2 uint16 shards (train + val) for the kept text of one family; manifest passes ``verify_manifest``."""
     from orrery.data_pipeline import compute_tokenizer_sha256
     bms = reuse.build_multilang_shards()
-    bpc = reuse.build_pretrain_corpus()
     gen = current_generation(family_dir)
     fam = json.loads((Path(family_dir) / "FAMILY-MANIFEST.json").read_text(encoding="utf-8"))
     tok = bms.load_tokenizer(tokenizer_dir)
     sep_id = bms.file_sep_token_id(tok)
-    rows: list[dict[str, Any]] = []
-    for p in sorted((gen / "text").glob("*.jsonl")):
-        rows.extend(_iter_jsonl(p))
-    if not rows:
+    verify_generation_files(gen, fam, ("text/",))
+    # Pass 1 reads every kept row once and keeps only (shuffle key, file, byte offset, is_val): a few dozen bytes per
+    # document, never the text or the tokens. Pass 2 re-reads documents in shuffled order, a batch at a time, and writes
+    # the packed uint16 tokens straight to the shard files.
+    files = sorted((gen / "text").glob("*.jsonl"))
+    keys, file_idx, offsets, val_flags = array("Q"), array("H"), array("Q"), array("B")
+    for fi, p in enumerate(files):
+        pos = 0
+        with open(p, "rb") as fh:
+            for line in fh:
+                if line.strip():
+                    r = json.loads(line)
+                    keys.append(bms._seeded_key(seed, "shard", r["prov_id"]))
+                    file_idx.append(fi)
+                    offsets.append(pos)
+                    val_flags.append(1 if bms._unit_key(r["sha1"]) < val_frac else 0)
+                pos += len(line)
+    n_rows = len(keys)
+    if n_rows == 0:
         raise TokenError("no kept rows to shard")
-    rows.sort(key=lambda r: (bms._seeded_key(seed, "shard", r["prov_id"]), r["prov_id"]))
-    arrs = _encode_all(tok, sep_id, [(r["path"], r["text"]) for r in rows])
-    is_val = [bms._unit_key(r["sha1"]) < val_frac for r in rows]
-    if not any(is_val):
-        is_val[0] = True  # verify_manifest needs a non-empty validation range
-    if all(is_val) and len(rows) > 1:
-        is_val[-1] = False
-    val = [a for a, v in zip(arrs, is_val) if v]
-    train = [a for a, v in zip(arrs, is_val) if not v]
-    if not train:
-        train, val = val, val[:1]
+    order = np.lexsort((np.arange(n_rows, dtype=np.int64), np.frombuffer(keys, dtype=np.uint64)))
+    flags = np.frombuffer(val_flags, dtype=np.uint8).astype(bool)
+    if not flags.any():
+        flags[order[0]] = True  # verify_manifest needs a non-empty validation range
+    if flags.all() and n_rows > 1:
+        flags[order[-1]] = False
+    val_order = [int(i) for i in order[flags[order]]]
+    train_order = [int(i) for i in order[~flags[order]]]
+    if not train_order:
+        raise TokenError(f"{n_rows} kept row(s) leave no training documents after the validation split: "
+                         f"refusing to reuse validation documents as training data")
+    handles = [open(p, "rb") for p in files]
+
+    def read_batches(idxs: list[int]) -> Iterator[list[np.ndarray]]:
+        for i in range(0, len(idxs), BATCH):
+            docs: list[tuple[str, str]] = []
+            for j in idxs[i:i + BATCH]:
+                fh = handles[file_idx[j]]
+                fh.seek(offsets[j])
+                r = json.loads(fh.readline())
+                docs.append((r["path"], r["text"]))
+            yield bms.encode_documents(tok, docs, sep_id)
+
     shard_dir = Path(family_dir) / "shards"
     tmp = Path(family_dir) / f".shards-{gen.name}"
     if tmp.exists():
         shutil.rmtree(tmp)
     tmp.mkdir(parents=True)
-    n_val = len(val)
-    records, train_total = bpc._write_train_shards(tmp, [({}, a.tolist()) for a in train], shard_tokens, n_val)
-    val_raw = b"".join(bpc._pack_u16(a.tolist()) for a in val)
-    (tmp / "val.bin").write_bytes(val_raw)
+    n_val = len(val_order)
+    val_hash = hashlib.sha256()
+    val_tokens = 0
+    with open(tmp / "val.bin", "wb") as vf:
+        for arrs in read_batches(val_order):
+            for a in arrs:
+                raw = a.astype("<u2", copy=False).tobytes()
+                vf.write(raw)
+                val_hash.update(raw)
+                val_tokens += len(a)
+    records: list[dict[str, Any]] = []
+    train_total = 0
+    cursor = n_val
+    cur_fh = None
+    cur_hash = None
+    cur: dict[str, Any] = {}
+    for arrs in read_batches(train_order):
+        for a in arrs:
+            if cur_fh is not None and cur["tokens"] >= shard_tokens:   # same cut rule as build_pretrain_corpus._write_train_shards
+                cur_fh.close()
+                records.append(_shard_record(cur, cur_hash, cursor))
+                cur_fh = None
+            if cur_fh is None:
+                fname = f"train_{len(records):03d}.bin"
+                cur_fh, cur_hash = open(tmp / fname, "wb"), hashlib.sha256()
+                cur = {"filename": fname, "tokens": 0, "docs": 0, "start": cursor}
+            raw = a.astype("<u2", copy=False).tobytes()
+            cur_fh.write(raw)
+            cur_hash.update(raw)
+            cur["tokens"] += len(a)
+            cur["docs"] += 1
+            train_total += len(a)
+            cursor += 1
+    if cur_fh is not None:
+        cur_fh.close()
+        records.append(_shard_record(cur, cur_hash, cursor))
+    for fh in handles:
+        fh.close()
     shard_dir.mkdir(exist_ok=True)
     for r in records:
         new = f"{gen.name}-{r['filename']}"
@@ -153,7 +260,6 @@ def build_shards(family_dir: Path, tokenizer_dir: Path, *, val_frac: float = 0.0
     val_name = f"{gen.name}-val.bin"
     shutil.move(str(tmp / "val.bin"), str(shard_dir / val_name))
     shutil.rmtree(tmp)
-    val_tokens = sum(len(a) for a in val)
     manifest = {
         "format_version": 2, "format": bms.FORMAT_MARKER, "dtype": "uint16", "dataset": f"orrery-import/{fam['source']}",
         "config": "import-gate", "split": "train", "text_field": "text", "document_format": "<|file_sep|>{path}\\n{code}<eos>",
@@ -161,13 +267,13 @@ def build_shards(family_dir: Path, tokenizer_dir: Path, *, val_frac: float = 0.0
         "tokenizer_dir": Path(tokenizer_dir).name, "tokenizer_json_sha256": compute_tokenizer_sha256(tokenizer_dir),
         "vocab_size": len(tok), "bos_token_id": tok.bos_token_id, "eos_token_id": tok.eos_token_id,
         "pad_token_id": tok.pad_token_id, "unk_token_id": tok.unk_token_id,
-        "doc_ranges": {"tokenizer_skip": [0, 0], "val": [0, n_val], "train": [n_val, n_val + len(train)]},
+        "doc_ranges": {"tokenizer_skip": [0, 0], "val": [0, n_val], "train": [n_val, n_val + len(train_order)]},
         "doc_counts": {"tokenizer_skip": 0, "val_raw_docs": n_val, "val_nonempty_docs": n_val,
-                       "train_raw_docs": len(train), "train_nonempty_docs": len(train)},
+                       "train_raw_docs": len(train_order), "train_nonempty_docs": len(train_order)},
         "token_counts": {"val": int(val_tokens), "train": int(train_total)}, "target_train_tokens": int(train_total),
         "shuffle": {"seed": seed, "scope": "global_train_docs"}, "complete": True,
         "shards": {"val": {"filename": val_name, "num_tokens": int(val_tokens), "num_bytes": int(val_tokens) * 2,
-                           "sha256": hashlib.sha256(val_raw).hexdigest()}, "train_shards": records},
+                           "sha256": val_hash.hexdigest()}, "train_shards": records},
         "import_gate": {"gate_version": GATE_VERSION, "generation": gen.name, "source": fam["source"], "family": fam["family"],
                         "revision": fam["revision"], "gate_config_sha256": fam["gate_config_sha256"],
                         "v4_index_sha256": fam.get("v4_index_sha256"), "eval_freeze_sha256": fam.get("eval_freeze_sha256")},

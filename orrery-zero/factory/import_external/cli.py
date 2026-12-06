@@ -11,8 +11,9 @@ import sys
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
-from . import (EXIT_ANOMALY, EXIT_BLOCKED, EXIT_EVAL_FREEZE, EXIT_OK, EXIT_USAGE, GATE_VERSION, reuse)
+from . import (EXIT_ANOMALY, EXIT_BLOCKED, EXIT_CANARY_SURVIVED, EXIT_EVAL_FREEZE, EXIT_OK, EXIT_USAGE, GATE_VERSION, reuse)
 from .adapters.base import SchemaError
+from .canary import CanarySurvived
 from .decon import DeconSuite, EvalFreezeError, freeze_evals, verify_freeze
 from .dedup import V4Index, V4IndexError, build_v4_index
 from .intake import SchemaError as _SchemaError  # noqa: F401
@@ -76,13 +77,13 @@ def _parser() -> argparse.ArgumentParser:
         p.add_argument("--revision", required=True)
         p.add_argument("--v4-index", type=Path, required=True,
                        help="v4 index built by build-v4-index (exact dedup, held-out and near-duplicate protection need it)")
-        p.add_argument("--v4-raw", type=Path, help="v4 raw dir for runtime canaries")
         p.add_argument("--eval-freeze", type=Path, required=True)
         p.add_argument("--eval-registry", type=Path, default=CONFIG_DIR / "eval_registry.json")
         p.add_argument("--out", type=Path)
         p.add_argument("--against-family", type=Path, action="append", default=[])
         p.add_argument("--sample-rows", type=int)
-        p.add_argument("--sample-rate", type=float, default=1.0)
+        p.add_argument("--sample-rate", type=float, default=None,
+                       help="seeded row thinning rate of the sample; default: derived from the input size so the sample spans the input")
         p.add_argument("--audit-all-gates", action="store_true")
         p.add_argument("--seed", type=int, default=1337)
         p.add_argument("--max-rows", type=int)
@@ -144,15 +145,19 @@ def _cmd_run(a: argparse.Namespace) -> int:
     out_root = a.out or default_imports_root()
     cfg = GateConfig.load(CONFIG_DIR, audit_all=a.audit_all_gates)
     opts = RunOptions(seed=a.seed, sample_rows=a.sample_rows, sample_rate=a.sample_rate, max_rows=a.max_rows, ack=acks,
-                      against_family=list(a.against_family), v4_index=v4, v4_raw_dir=a.v4_raw, decon=suite, parsers=parsers,
+                      against_family=list(a.against_family), v4_index=v4, decon=suite, parsers=parsers,
                       eval_freeze_sha256=freeze["eval_freeze_sha256"])
     job = Job(spec, make_adapter(spec, a.input), out_root)
     if a.cmd == "canary":
-        from .canary import canary_rows, run_canaries
+        from .canary import CanaryUnavailable, run_canaries
         from .pipeline import build_chain
-        from .runner import make_context
+        from .runner import build_canaries, make_context
         chain = build_chain(cfg, path_blocklist=getattr(job.adapter, "path_blocklist", ()))
-        rep = run_canaries(chain, make_context(job, cfg, opts), canary_rows(spec))
+        try:
+            rep = run_canaries(chain, make_context(job, cfg, opts), build_canaries(spec, opts))
+        except CanaryUnavailable as exc:
+            print(f"error: protections cannot be proven: {exc}", file=sys.stderr)
+            return EXIT_USAGE
         print(json.dumps(rep, indent=2, sort_keys=True))
         return EXIT_OK
     res = run_import([job], cfg, opts)
@@ -164,6 +169,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     a = _parser().parse_args(argv)
     try:
         if a.cmd == "build-v4-index":
+            if not a.v4_heldout:
+                print("warning: no --v4-heldout files: the index will have no held-out protection and `run` will refuse it",
+                      file=sys.stderr)
             m = build_v4_index(a.v4_raw, a.out, a.v4_heldout, log=print)
             print(f"v4 index: {m['rows']} rows, sha256 {m['v4_index_sha256']}")
         elif a.cmd == "freeze-evals":
@@ -217,6 +225,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                    for p in sorted(Path(root).glob(f"*/*/{GATE_VERSION}/*/GATE-REPORT.json"))}
             print(json.dumps(agg, indent=2, sort_keys=True))
         return EXIT_OK
+    except CanarySurvived as exc:
+        print(f"canary: {exc}", file=sys.stderr)
+        return EXIT_CANARY_SURVIVED
     except SourceBlocked as exc:
         print(f"blocked: {exc}", file=sys.stderr)
         return EXIT_BLOCKED

@@ -7,11 +7,9 @@ whether a grammar exists is environment-dependent, so those are exercised in tes
 from __future__ import annotations
 
 import copy
-import hashlib
-import json
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 from . import reuse
@@ -129,34 +127,112 @@ def canary_rows(spec: Any, *, source_lang_ok: Optional[Callable[[str], bool]] = 
     return out
 
 
-def runtime_canaries(v4_raw_dir: Path, spec: Any, seed: int, n: int = 5) -> list[tuple[Row, str]]:
-    """Rows sampled by seeded hash from v4 raw: exact duplicates (plain, metadata-line, PII-redacted, mutated)."""
-    rows: list[tuple[Row, dict[str, Any]]] = []
-    files = sorted(Path(v4_raw_dir).glob("*.jsonl"))
-    cands: list[tuple[int, str, dict[str, Any]]] = []
-    for p in files:
-        with open(p, "rb") as fh:
-            for line in fh:
-                if line.strip():
-                    d = json.loads(line)
-                    key = int.from_bytes(hashlib.sha256(f"{seed}|{p.stem}|{d.get('sha1', '')}|{len(cands)}".encode()).digest()[:8], "big")
-                    cands.append((key, p.stem, d))
-    cands.sort(key=lambda t: t[0])
+class CanaryUnavailable(Exception):
+    """The inputs a canary needs (v4 index samples, eval-set records) are missing, so the gate it exists to test cannot be
+    proven. The run is refused (exit 2): a protection that was not exercised must not be assumed to work."""
+
+
+MUST_DROP = "canary_must_drop"  # row.upstream key: the gate that must DROP this row when every gate is evaluated
+_EMAIL = "canary.user@example.org"
+_IPV4 = "8.8.4.4"
+
+
+def _mutate(text: str) -> str:
+    """A near duplicate: the text with its first two lines appended again. Only the few shingles across the seam are
+    new, so the estimated Jaccard with the original stays far above every threshold, while the exact keys differ."""
+    head = "\n".join(text.split("\n")[:2])
+    return text.rstrip("\n") + "\n" + head + "\n"
+
+
+def _v4_row(spec: Any, cid: str, lang: Optional[str], path: str, text: str, must_drop: str) -> Row:
+    r = Row(row_id=f"{spec.name}:canary:{cid}", source=spec.name, lang=lang, path=path, repo="canary/v4", text=text,
+            canary=cid, upstream={MUST_DROP: must_drop},
+            licence_meta={"license_type": "permissive", "detected_licenses": []},
+            date_evidence=[_PRE], utf8_bytes_meta=len(text.encode("utf-8")))
+    r.raw_k1 = reuse.dedup_digest(text)
+    return r
+
+
+def runtime_canaries(index: Any, spec: Any) -> list[tuple[Row, str]]:
+    """Canaries built from the rows ``build_v4_index`` sampled into the index (``canary_samples.json``).
+
+    Each is evaluated with every gate (see ``run_canaries``) and must be DROPPED by the dedup / overlap gate it targets,
+    whatever earlier gates think of the sampled v4 file:
+      train sample  -> exact copy, copy behind a ``<gh_stars>`` metadata line, whitespace-only change   (exact_dedup)
+                       near duplicate (two lines re-appended)                                           (near_dup_v4)
+      PII sample    -> the raw text a redacted v4 row came from (email / public IP restored)             (exact_dedup)
+      held-out      -> exact copy (exact_dedup), near duplicate (heldout_overlap)
+    Raises ``CanaryUnavailable`` when the index carries no samples (built before this protection existed, or from a
+    v4 with no eligible row), because then these gates would run unproven.
+    """
+    samples = getattr(index, "canary_samples", None)
+    if not samples:
+        raise CanaryUnavailable("the v4 index has no canary samples: rebuild it with build-v4-index")
+    missing = [k for k in ("train", "pii", "heldout") if not samples.get(k)]
+    if missing:
+        raise CanaryUnavailable(f"the v4 index has no eligible canary sample for {missing}: the dedup gates cannot be "
+                                f"proven (rebuild the index with held-out files and a v4 with PII-redacted rows)")
     out: list[tuple[Row, str]] = []
-    for k, (_key, lang, d) in enumerate(cands[:n]):
-        text = d["text"]
-        variants = [("exact", text)]
-        if k == 0:
-            variants.append(("metadata_line", "<gh_stars>0\n" + text))
-        if k == 1 and text.endswith("\n"):
-            variants.append(("trailing_ws", text + "\n\n"))
-        for kind, t in variants:
-            r = Row(row_id=f"{spec.name}:canary:v4_{kind}_{k}", source=spec.name, lang=lang, path=d.get("path", "x"),
-                    repo="canary/v4", text=t, canary=f"v4_{kind}_{k}",
-                    licence_meta={"license_type": "permissive", "detected_licenses": []},
-                    date_evidence=[_PRE], utf8_bytes_meta=len(t.encode("utf-8")))
-            r.raw_k1 = reuse.dedup_digest(t)
-            out.append((r, "drop"))
+    for k, smp in enumerate(samples["train"]):
+        text, lang, path = smp["text"], smp["lang"], smp.get("path", "x")
+        out.append((_v4_row(spec, f"v4_exact_{k}", lang, path, text, "exact_dedup"), "drop"))
+        out.append((_v4_row(spec, f"v4_metadata_line_{k}", lang, path, "<gh_stars>0\n" + text, "exact_dedup"), "drop"))
+        out.append((_v4_row(spec, f"v4_whitespace_{k}", lang, path, text.rstrip("\n") + "\n\n\n", "exact_dedup"), "drop"))
+        out.append((_v4_row(spec, f"v4_near_dup_{k}", lang, path, _mutate(text), "near_dup_v4"), "drop"))
+    for k, smp in enumerate(samples["pii"]):
+        raw = smp["text"].replace("<EMAIL>", _EMAIL).replace("<IP_ADDRESS>", _IPV4)
+        if reuse.redact_pii(raw)[0] != smp["text"]:
+            raise CanaryUnavailable(f"PII canary {k} does not redact back to its v4 row: the sample cannot prove anything")
+        out.append((_v4_row(spec, f"v4_pii_raw_{k}", smp["lang"], smp.get("path", "x"), raw, "exact_dedup"), "drop"))
+    for k, smp in enumerate(samples["heldout"]):
+        out.append((_v4_row(spec, f"heldout_exact_{k}", "python", "heldout.py", smp["text"], "exact_dedup"), "drop"))
+        out.append((_v4_row(spec, f"heldout_near_dup_{k}", "python", "heldout.py", _mutate(smp["text"]), "heldout_overlap"), "drop"))
+    return out
+
+
+def _rename_function(source: str, old: str, new: str) -> str:
+    return re.sub(r"\b" + re.escape(old) + r"\b", new, source)
+
+
+def decon_canaries(spec: Any, suite: Any) -> list[tuple[Row, str]]:
+    """Decontamination canaries built from records of the frozen eval sets (``DeconSuite.canary_seeds``), so they follow
+    the freeze: a HumanEval function renamed with its body kept, a 15-gram of an MBPP prompt, and a MultiPL-E C# shell.
+    Each must be DROPPED by the ``decon`` gate. A suite built from a freeze (``canary_required``) that cannot supply a seed
+    raises ``CanaryUnavailable``; a hand-built suite without seeds contributes none."""
+    seeds: dict[str, Any] = getattr(suite, "canary_seeds", None) or {}
+    required = bool(getattr(suite, "canary_required", False))
+    out: list[tuple[Row, str]] = []
+
+    def row(cid: str, lang: str, path: str, text: str) -> Row:
+        r = Row(row_id=f"{spec.name}:canary:{cid}", source=spec.name, lang=lang, path=path, repo="canary/decon", text=text,
+                canary=cid, upstream={MUST_DROP: "decon"},
+                licence_meta={"license_type": "permissive", "detected_licenses": []},
+                date_evidence=[_PRE], utf8_bytes_meta=len(text.encode("utf-8")))
+        r.raw_k1 = reuse.dedup_digest(text)
+        return r
+
+    he = seeds.get("humaneval")
+    if he:
+        name = he["entry_point"]
+        sig = he["signature"]
+        text = _rename_function(sig + "\n" + he["solution"].rstrip("\n") + "\n", name, name + "_renamed_by_canary")
+        out.append((row("decon_humaneval_renamed", "python", "pkg/he.py", text), "drop"))
+    mb = seeds.get("mbpp")
+    if mb:
+        words = mb["prompt"].split()[:20]
+        out.append((row("decon_mbpp_15gram", "python", "pkg/mb.py", "# " + " ".join(words) + "\n" + _body("mbpp")), "drop"))
+    cs = seeds.get("multipl_e_csharp")
+    if cs:
+        out.append((row("decon_multipl_e_csharp_record", "csharp", "Problem.cs", cs["text"]), "drop"))
+    syn = seeds.get("multipl_e_csharp_synthetic")
+    if syn:
+        out.append((row("decon_multipl_e_csharp_shell", "csharp", "Shell.cs", syn["text"]), "drop"))
+    if required:
+        missing = [k for k in ("humaneval", "mbpp", "multipl_e_csharp_synthetic") if not seeds.get(k)]
+        if missing:
+            raise CanaryUnavailable(
+                f"the frozen eval sets gave no usable canary seed for {missing}: decontamination cannot be proven "
+                f"(see the evalsets/<set>/problems.jsonl schema in decon.py)")
     return out
 
 
@@ -172,23 +248,36 @@ def run_canaries(chain: GateChain, ctx: RunContext, canaries: Iterable[tuple[Row
     """Run canaries through a clone of the context (fresh run-dedup state). Returns a report; raises
     ``CanarySurvived`` when any canary is kept and ``CanaryMismatch`` when its verdict class differs from the expected
     one or the deciding gate is not the gate the canary targets (a canary that another gate happens to stop proves
-    nothing about the targeted gate)."""
+    nothing about the targeted gate).
+
+    A canary that names its target in ``upstream[MUST_DROP]`` is evaluated with every gate (``all`` mode) and must be
+    DROPPED by that gate itself, whatever earlier gates decided: sampled v4 files and eval records are arbitrary code, so
+    the first gate to object need not be the one under test. A target gate absent from the chain is reported as skipped
+    (a run that publishes enforces every required gate, so this only happens for a deliberately reduced test chain)."""
     cctx = copy.copy(ctx)
     cctx.run_k2 = {}
-    report: dict[str, Any] = {"total": 0, "results": {}}
+    present = {g.id for g in chain.gates}
+    report: dict[str, Any] = {"total": 0, "results": {}, "skipped": []}
     survivors: list[str] = []
     mismatches: list[str] = []
     for row, expect in canaries:
         want_gate = row.upstream.get("canary_gate")
-        out = chain.run(row, cctx, "first_fail")
+        must_drop = row.upstream.get(MUST_DROP)
         name = row.canary or row.row_id
+        if must_drop is not None and must_drop not in present:
+            report["skipped"].append(name)
+            continue
+        out = chain.run(row, cctx, "all" if must_drop else "first_fail")
         report["total"] += 1
         report["results"][name] = {"verdict": out.verdict.name, "gate": out.gate, "reason": out.reason,
-                                   "expected": expect, "expected_gate": want_gate}
+                                   "expected": expect, "expected_gate": want_gate or must_drop}
         if out.verdict is Verdict.KEEP:  # a quarantine also keeps the row out of text/, so it does not survive
             survivors.append(name)
         elif out.verdict.name.lower() != expect:
             mismatches.append(f"{name}: expected {expect}, got {out.verdict.name.lower()} at {out.gate}")
+        elif must_drop is not None:
+            if not any(g == must_drop and v is Verdict.DROP for g, v, _r in out.all_reasons):
+                mismatches.append(f"{name}: gate {must_drop} did not drop it (decided by {out.gate}: {out.reason})")
         elif want_gate is not None and out.gate != want_gate:
             mismatches.append(f"{name}: expected gate {want_gate}, stopped by {out.gate} ({out.reason})")
     report["survivors"] = survivors

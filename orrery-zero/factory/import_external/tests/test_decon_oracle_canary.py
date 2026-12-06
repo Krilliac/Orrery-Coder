@@ -233,20 +233,20 @@ def test_no_model_in_gate_import_graph():
     assert offenders == []
 
 
-def test_runtime_canaries_from_v4_raw_are_all_dropped(tmp_path):
+def test_runtime_canaries_from_v4_index_are_all_dropped_by_their_own_gate(tmp_path):
     from import_external.canary import runtime_canaries
-    from import_external.dedup import V4Index, build_v4_index
-    from .helpers import write_v4_fixture
-    raw, _held = write_v4_fixture(tmp_path / "v4", {"python": [{"text": body(i), "repo": f"v/r{i}", "path": f"p{i}.py"} for i in range(8)]})
-    build_v4_index(raw, tmp_path / "idx")
+    from import_external.dedup import V4Index
     spec = make_spec()
     cfg = GateConfig.load(disabled={"decon"})
     chain = build_chain(cfg)
-    ctx = ctx_for(spec, cfg, v4_index=V4Index(tmp_path / "idx"), run_k2={})
-    cs = runtime_canaries(raw, spec, seed=7)
-    assert len(cs) >= 6                                   # five sampled rows plus the metadata-line and trailing-whitespace variants
+    index = V4Index(tiny_v4_index(tmp_path))
+    ctx = ctx_for(spec, cfg, v4_index=index, run_k2={})
+    cs = runtime_canaries(index, spec)
+    kinds = {r.canary.rsplit("_", 1)[0] for r, _ in cs}
+    assert {"v4_exact", "v4_metadata_line", "v4_whitespace", "v4_near_dup", "v4_pii_raw", "heldout_exact", "heldout_near_dup"} <= kinds
     report = run_canaries(chain, ctx, cs)
-    assert report["survivors"] == [] and report["total"] == len(cs)
+    assert report["survivors"] == [] and report["total"] == len(cs) and report["skipped"] == []
     assert {v["verdict"] for v in report["results"].values()} == {"DROP"}
-    again = [r.canary for r, _ in runtime_canaries(raw, spec, seed=7)]
-    assert again == [r.canary for r, _ in cs]             # seeded: stable across calls
+    assert {v["expected_gate"] for v in report["results"].values()} == {"exact_dedup", "near_dup_v4", "heldout_overlap"}
+    again = [r.canary for r, _ in runtime_canaries(V4Index(tmp_path / "v4idx"), spec)]
+    assert again == [r.canary for r, _ in cs]             # the samples are fixed in the index: stable across calls

@@ -50,6 +50,10 @@ class UltraDataStackV3L2Adapter:
             out.extend(f"{p.relative_to(self.dir).as_posix()}#{i}" for i in range(pq.ParquetFile(p).num_row_groups))
         return out
 
+    def estimated_rows(self) -> int:
+        """Rows in the input (parquet footers only), used to spread the S13 sample over the whole input."""
+        return sum(pq.ParquetFile(p).metadata.num_rows for p in sorted(self.dir.rglob("*.parquet")))
+
     def date_providers(self) -> list[Any]:
         return [UltraDataFileTimestampProvider()]
 
