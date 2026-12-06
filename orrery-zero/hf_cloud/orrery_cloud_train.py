@@ -923,6 +923,8 @@ def _verify_proof_or_report(proof_path: Path) -> tuple[bool, dict[str, Any]]:
 # so a word glued to a home-like prefix stays quiet while a mount-prefixed path with a trailing separator is still
 # caught by the separator branch. The WSL drive mount (mnt/<letter>) and the /var/home form (ostree systems) count as
 # path prefixes rather than glued words, and a trailing percent sign ends the segment. A bare segment that starts with a dot is a dotfile under a sandbox home, not a user.
+# Known limits: the bare branch needs >= 2 characters in the user segment (so /mnt/c/Users/x is not caught while
+# C:\Users\x is); a UNC path such as \srv\Users\x and a trailing $ on the segment are not covered.
 _HOME_PATH = re.compile(
     rb"(?i)(?:[a-z]:[\\/]{1,4}users[/\\]{1,4}[^\\/<>%$\x00\s\"']"
     rb"|[/\\](?:home|users)[/\\]{1,4}[^\\/<>%$\x00\s\"']{2,}[/\\]"
@@ -2752,6 +2754,8 @@ _PENDING_EXIT_CODE = 0
 _PHASE_PRE = False
 # True when the first SIGTERM arrived while _PHASE_PRE was set (only used to word the log line accurately).
 _SIGTERM_WAS_PRE = False
+# True when train_lm's own handler took the SIGTERM during training and train_lm returned stopped_by_signal.
+_SIGTERM_HANDLED_BY_TRAIN = False
 _RETRY_SLICE_S = 0.05
 _RETRY_TLS = threading.local()
 _TAIL_SIGTERM_RESTORE: list[Any] = [None]
@@ -2777,11 +2781,12 @@ def _note_sigterm() -> None:
     global _SIGTERM_LOGGED
     if _SIGTERM_COUNT > 0 and not _SIGTERM_LOGGED:
         _SIGTERM_LOGGED = True
-        where = (
-            "before train_lm.main returned (training was unwound; the state flush and failure receipt follow)"
-            if _SIGTERM_WAS_PRE
-            else "during the post-training tail"
-        )
+        if _SIGTERM_HANDLED_BY_TRAIN:
+            where = "during training (handled by train_lm)"
+        elif _SIGTERM_WAS_PRE:
+            where = "before train_lm.main returned (training was unwound)"
+        else:
+            where = "during the post-training tail"
         print(f"WARNING: SIGTERM received {where}; no further retries", file=sys.stderr, flush=True)
 
 
@@ -2804,7 +2809,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 
 def _enter_critical() -> None:
-    """Start a critical section: a second SIGTERM is recorded and raised by ``_leave_critical`` instead. Must be
+    """Kept for tests only: no production caller (production sites set the flag inline). Start a critical section: a second SIGTERM is recorded and raised by ``_leave_critical`` instead. Must be
     the first statement of the section, before any serialisation or path work it protects. Production call sites
     that cannot afford even the call-entry window set ``_IN_CRITICAL_WRITE = True`` inline instead (one store, no
     function call). Whether CPython 3.12 checks for pending signals at function entry (RESUME) or only at
@@ -2910,8 +2915,9 @@ def _with_upload_retry(
 
 def _reset_sigterm_state() -> None:
     global _WORKER_STOP, _SIGTERM_COUNT, _SIGTERM_LOGGED, _IN_CRITICAL_WRITE, _PENDING_EXIT_CODE, _PHASE_PRE
-    global _SIGTERM_WAS_PRE
+    global _SIGTERM_WAS_PRE, _SIGTERM_HANDLED_BY_TRAIN
     _SIGTERM_WAS_PRE = False
+    _SIGTERM_HANDLED_BY_TRAIN = False
     _WORKER_STOP = False
     _SIGTERM_COUNT = 0
     _SIGTERM_LOGGED = False
@@ -2931,9 +2937,11 @@ def _end_pre_phase() -> None:
 def _mark_stopped_by_signal() -> None:
     """Record a SIGTERM that ``train_lm`` already handled, so the tail skips backoffs (and a further SIGTERM is
     a second one)."""
-    global _WORKER_STOP, _SIGTERM_COUNT
+    global _WORKER_STOP, _SIGTERM_COUNT, _SIGTERM_HANDLED_BY_TRAIN
     _WORKER_STOP = True
     _SIGTERM_COUNT = max(_SIGTERM_COUNT, 1)
+    # The signal reached train_lm's handler, i.e. it came before train_lm.main returned.
+    _SIGTERM_HANDLED_BY_TRAIN = True
 
 
 def _install_tail_sigterm_handler() -> Any:
@@ -2969,7 +2977,7 @@ def _install_tail_sigterm_handler() -> Any:
             raise SystemExit(128 + int(signum))
 
     try:
-        previous = signal.signal(sigterm, _handler)
+        previous = signal.getsignal(sigterm)
     except (ValueError, OSError):
         return lambda: None
 
@@ -2979,9 +2987,14 @@ def _install_tail_sigterm_handler() -> Any:
         except (ValueError, OSError):
             pass
 
-    # Registered here, not by the caller, so a SIGTERM raised right after signal.signal returns still leaves
-    # run_remote_worker's finally able to put the previous handler back.
+    # Registered BEFORE signal.signal (previous is read with getsignal first), so a SIGTERM raised right after
+    # signal.signal returns still leaves run_remote_worker's finally able to put the previous handler back.
     _TAIL_SIGTERM_RESTORE[0] = _restore
+    try:
+        signal.signal(sigterm, _handler)
+    except (ValueError, OSError):
+        _TAIL_SIGTERM_RESTORE[0] = None
+        return lambda: None
     return _restore
 
 
@@ -4186,6 +4199,7 @@ def _run_remote_worker_impl(
         _install_tail_sigterm_handler()
         metrics = train_lm.main(train_argv)
     except BaseException as train_exc:
+        _note_sigterm()
         _end_pre_phase()
         # Training failed: still try to flush the last state, but never let a flush failure mask the original error.
         if uploader is not None:

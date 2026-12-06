@@ -2192,6 +2192,25 @@ def test_note_sigterm_wording_follows_the_phase_of_the_first_signal(ct, capsys):
     assert signal.getsignal(signal.SIGTERM) == prev
 
 
+def test_note_sigterm_wording_for_a_signal_handled_by_train_lm(ct, capsys):
+    import signal
+
+    if not hasattr(signal, "SIGTERM"):
+        pytest.skip("no SIGTERM")
+    prev = signal.getsignal(signal.SIGTERM)
+    restore = ct._install_tail_sigterm_handler()
+    try:
+        ct._end_pre_phase()
+        ct._mark_stopped_by_signal()
+        ct._note_sigterm()
+        err = capsys.readouterr().err
+        assert "during training (handled by train_lm)" in err and "post-training tail" not in err
+    finally:
+        restore()
+        ct._reset_sigterm_state()
+    assert signal.getsignal(signal.SIGTERM) == prev
+
+
 def test_sigterm_between_handler_install_and_the_try_body_still_writes_the_failure_receipt(ct, tmp_path, monkeypatch):
     repos, calls, delays, kw = _flaky_worker(ct, tmp_path, monkeypatch, kind="release", fail_times=None)
     from orrery import train_lm
