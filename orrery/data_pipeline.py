@@ -35,9 +35,10 @@ import sys
 import tempfile
 import time
 import warnings
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Collection, Iterable, Iterator, Sequence
+from typing import Any, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 
 import numpy as np
 import torch
@@ -1916,6 +1917,40 @@ class EpochWrapError(RuntimeError):
     """Raised when a loader reaches the end of its data and ``allow_epochs`` is False."""
 
 
+@dataclass(frozen=True)
+class SidecarSpec:
+    """One per-token sidecar of a shard set: a ``uint8`` array with one byte per token of the matching shard.
+
+    ``paths`` are the sidecar files in shard order (``paths[i]`` holds exactly one byte per token of shard ``i``);
+    ``sha256`` optionally pins each file's digest (hex, same order), else the loader hashes the files itself.
+    ``fill_inserted`` is the value at positions the FIM rewrite inserted (the ``<pre>``/``<suf>``/``<mid>``
+    sentinels have no source token) and ``fill_pad`` the value at padding positions of a best-fit packed row.
+    Immutable; safe to share between loaders.
+    """
+
+    paths: tuple[Path, ...]
+    sha256: tuple[str, ...] | None = None
+    dtype: str = "uint8"
+    fill_inserted: int = 0
+    fill_pad: int = 0
+
+    def __post_init__(self) -> None:
+        raw = (self.paths,) if isinstance(self.paths, (str, os.PathLike)) else tuple(self.paths)
+        if not raw:
+            raise ValueError("SidecarSpec needs at least one file.")
+        object.__setattr__(self, "paths", tuple(Path(p).resolve() for p in raw))
+        if self.sha256 is not None:
+            digests = (self.sha256,) if isinstance(self.sha256, str) else tuple(self.sha256)
+            if len(digests) != len(self.paths):
+                raise ValueError(f"SidecarSpec sha256 has {len(digests)} entries for {len(self.paths)} files.")
+            object.__setattr__(self, "sha256", tuple(str(d) for d in digests))
+        if self.dtype != "uint8":
+            raise ValueError(f"SidecarSpec dtype must be 'uint8', got {self.dtype!r}")
+        for name in ("fill_inserted", "fill_pad"):
+            if not (0 <= int(getattr(self, name)) <= 0xFF):
+                raise ValueError(f"SidecarSpec {name} must fit uint8, got {getattr(self, name)}")
+
+
 def apply_fim_row(
     row: np.ndarray,
     rng: np.random.Generator,
@@ -1926,7 +1961,8 @@ def apply_fim_row(
     bos_id: int = 1,
     eos_id: int | None = 2,
     min_segment: int = 16,
-) -> np.ndarray:
+    return_src_index: bool = False,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     """Fill-in-the-middle rewrite of one token row; the result has the same length and dtype as ``row``.
 
     The row is split into segments, each starting at a ``bos_id`` token (tokens before the first BOS form
@@ -1946,10 +1982,17 @@ def apply_fim_row(
     ``row`` is not modified; when nothing is rewritten ``row`` itself is returned. ``rng`` is consumed in a
     fixed order (one draw per eligible segment, plus the cut points and SPM draw on a rewrite), so a
     per-row seed makes the result deterministic.
+
+    ``return_src_index=True`` returns ``(new_row, src)`` instead, where ``src`` is an int64 array of the row's
+    length holding, for each output position, the index of the input position it was copied from (``-1`` at the
+    ``<pre>``/``<suf>``/``<mid>`` sentinels the rewrite inserted). Any per-token sidecar row is gathered with the
+    same permutation: ``side_out = where(src >= 0, side[src], fill)``. The random stream and the returned tokens
+    are identical with and without the flag.
     """
     n = int(row.shape[0])
+    track = bool(return_src_index)
     if fim_rate <= 0.0 or n < min_segment:
-        return row
+        return (row, np.arange(n, dtype=np.int64)) if track else row
     pre_id, suf_id, mid_id = (int(t) for t in fim_ids)
     bos_pos = np.flatnonzero(row == bos_id)
     starts = bos_pos.tolist()
@@ -1958,6 +2001,9 @@ def apply_fim_row(
     starts.append(n)
 
     pieces: list[np.ndarray] = []
+    src_all = np.arange(n, dtype=np.int64) if track else None
+    src_pieces: list[np.ndarray] = []
+    minus_one = np.full(1, -1, dtype=np.int64)
     changed = False
     for s, e in zip(starts[:-1], starts[1:]):
         has_bos = int(row[s]) == bos_id
@@ -1966,6 +2012,8 @@ def apply_fim_row(
         length = body_end - body_start
         if length < min_segment or rng.random() >= fim_rate:
             pieces.append(row[s:e])
+            if track:
+                src_pieces.append(src_all[s:e])
             continue
         cuts = np.sort(rng.integers(0, length + 1, size=2))
         a = body_start + int(cuts[0])
@@ -1980,10 +2028,22 @@ def apply_fim_row(
             pieces += [sent(pre_id), sent(suf_id), suffix, sent(mid_id), prefix, middle, tail]
         else:
             pieces += [sent(pre_id), prefix, sent(suf_id), suffix, sent(mid_id), middle, tail]
+        if track:
+            if has_bos:
+                src_pieces.append(src_all[s:body_start])
+            sp, sm, ss = src_all[body_start:a], src_all[a:b], src_all[b:body_end]
+            st = src_all[body_end:e]
+            if spm:
+                src_pieces += [minus_one, minus_one, ss, minus_one, sp, sm, st]
+            else:
+                src_pieces += [minus_one, sp, minus_one, ss, minus_one, sm, st]
         changed = True
     if not changed:
-        return row
-    return np.concatenate(pieces)[:n]
+        return (row, np.arange(n, dtype=np.int64)) if track else row
+    out = np.concatenate(pieces)[:n]
+    if track:
+        return out, np.concatenate(src_pieces)[:n]
+    return out
 
 
 class PinnedShardLoader:
@@ -2010,6 +2070,14 @@ class PinnedShardLoader:
     reused), one or two mmap-to-host copies, one event wait (normally already complete) and one event
     record per call. With ``doc_shuffle`` there is one copy per document piece, and with ``fim_rate > 0``
     a ``default_rng`` and an ``np.concatenate`` per row; both run synchronously in the caller.
+
+    Sidecars (``sidecars={name: SidecarSpec}``): per-token ``uint8`` arrays that are memory-mapped with the same
+    slice, document-permutation, ring and epoch logic as the tokens, so ``side[name][r, t]`` always describes
+    ``x[r, t]``. The FIM rewrite gathers them with the source index of ``apply_fim_row`` (inserted sentinels take
+    ``fill_inserted``). With sidecars ``next_batch`` returns ``(x, y, side)`` where ``side`` maps each name to a
+    ``uint8`` tensor shaped like ``x`` on the target device (allocated per call); without them the 2-tuple
+    ``(x, y)`` API and every produced batch are unchanged. Each sidecar file must hold exactly one byte per token
+    of its shard; its SHA-256 goes into ``state_dict`` and a mismatch on restore refuses.
     """
 
     def __init__(
@@ -2032,6 +2100,7 @@ class PinnedShardLoader:
         fim_spm_rate: float = 0.5,
         fim_ids: Sequence[int] = (10, 11, 12),
         eos_id: int | None = 2,
+        sidecars: Mapping[str, SidecarSpec] | None = None,
     ) -> None:
         if seq_len < 1:
             raise ValueError(f"seq_len must be >= 1, got {seq_len}")
@@ -2080,6 +2149,10 @@ class PinnedShardLoader:
         # One CUDA event per ring slot, recorded after the slot's last non-blocking copy (None: no copy pending).
         self._ring_events: list[Any] = [None] * int(ring_size)
         self._ring_device: torch.device | None = None
+        self._sidecar_specs: dict[str, SidecarSpec] = {}
+        self._sidecar_mmaps: dict[str, list[np.memmap | None]] = {}
+        self.sidecar_sha256: dict[str, str] = {}
+        self._side_bufs: dict[str, np.ndarray] = {}
         try:
             for path in self.bin_paths:
                 if not path.is_file():
@@ -2130,6 +2203,8 @@ class PinnedShardLoader:
                     self._mmaps.append(mm)
                 else:
                     self._mmaps.append(None)
+            if sidecars:
+                self._open_sidecars(sidecars)
         except BaseException:
             self.close()
             raise
@@ -2175,6 +2250,54 @@ class PinnedShardLoader:
         # Reusable host int64 staging ring (lazily allocated per target device type & shape)
         self._ring_pinned: bool = False
         self._ring_idx: int = 0
+
+    def _open_sidecars(self, sidecars: Mapping[str, SidecarSpec]) -> None:
+        """Verify and map every sidecar like the token shards (only the shards overlapping this worker's slice)."""
+        for name, spec in sidecars.items():
+            if not isinstance(name, str) or not name:
+                raise ValueError(f"sidecar names must be non-empty strings, got {name!r}")
+            if not isinstance(spec, SidecarSpec):
+                raise TypeError(f"sidecar {name!r} must be a SidecarSpec, got {type(spec).__name__}")
+            if len(spec.paths) != len(self.bin_paths):
+                raise ValueError(
+                    f"sidecar {name!r} has {len(spec.paths)} files for {len(self.bin_paths)} shard files."
+                )
+            for i, path in enumerate(spec.paths):
+                if not path.is_file():
+                    raise FileNotFoundError(f"Sidecar {name!r} file not found: {path}")
+                got = path.stat().st_size
+                if got != self._sizes[i]:
+                    raise ValueError(
+                        f"Sidecar {name!r} file {path} has {got} bytes but shard {self.bin_paths[i]} has "
+                        f"{self._sizes[i]} tokens (one byte per token required)."
+                    )
+            digests = (
+                list(spec.sha256) if spec.sha256 is not None else [compute_file_sha256(p) for p in spec.paths]
+            )
+            if spec.sha256 is not None:
+                # Like ``known_sha256``, a pinned digest is trusted: the caller that verified the manifest
+                # already hashed the file, so only its shape is checked here.
+                for path, want in zip(spec.paths, digests):
+                    if len(want) != 64 or any(c not in "0123456789abcdef" for c in want):
+                        raise ValueError(f"sidecar {name!r} sha256 for {path} is not a hex digest: {want!r}")
+            maps: list[np.memmap | None] = []
+            for i, path in enumerate(spec.paths):
+                if self._bounds[i] < self.shard_end and self._bounds[i + 1] > self.shard_start:
+                    mm = np.memmap(path, dtype=np.uint8, mode="r")
+                    if int(mm.shape[0]) != self._sizes[i]:
+                        raise ValueError(f"Sidecar {path} changed size while the loader was opening it.")
+                    maps.append(mm)
+                else:
+                    maps.append(None)
+            self._sidecar_specs[name] = spec
+            self._sidecar_mmaps[name] = maps
+            self.sidecar_sha256[name] = (
+                digests[0] if len(digests) == 1 else hashlib.sha256("\n".join(digests).encode("ascii")).hexdigest()
+            )
+
+    @property
+    def sidecar_names(self) -> tuple[str, ...]:
+        return tuple(self._sidecar_specs)
 
     @property
     def cursor(self) -> int:
@@ -2268,7 +2391,7 @@ class PinnedShardLoader:
         self._perm_end = np.cumsum(self._perm_len)
         self._perm_key = key
 
-    def _read_perm(self, start: int, n: int, out: np.ndarray) -> None:
+    def _read_perm(self, start: int, n: int, out: np.ndarray, mmaps: list | None = None) -> None:
         """Copy ``n`` tokens of the permuted-document stream of the current epoch starting at ``start``."""
         self._ensure_perm()
         assert self._perm_src is not None and self._perm_len is not None and self._perm_end is not None
@@ -2281,7 +2404,7 @@ class PinnedShardLoader:
             seg_begin = int(self._perm_end[i] - self._perm_len[i])
             within = pos - seg_begin
             take = min(n - done, int(self._perm_len[i]) - within)
-            self._read_linear(int(self._perm_src[i]) + within, take, out[done : done + take])
+            self._read_linear(int(self._perm_src[i]) + within, take, out[done : done + take], mmaps)
             done += take
             pos += take
 
@@ -2316,11 +2439,16 @@ class PinnedShardLoader:
         except (OSError, ValueError):
             pass
 
-    def _read_linear(self, start: int, n: int, out: np.ndarray) -> None:
-        """Copy ``n`` tokens starting ``start`` tokens into the worker slice (no wrap) into ``out``."""
+    def _read_linear(self, start: int, n: int, out: np.ndarray, mmaps: list | None = None) -> None:
+        """Copy ``n`` tokens starting ``start`` tokens into the worker slice (no wrap) into ``out``.
+
+        ``mmaps`` selects the parallel per-shard maps to read (a sidecar's); the default is the token shards.
+        """
         if n <= 0:
             return
-        assert self._mmaps is not None
+        if mmaps is None:
+            mmaps = self._mmaps
+        assert mmaps is not None
         pos = self.shard_start + start
         # Index of the shard file holding ``pos`` (O(log S) across multi-shard corpora).
         idx = bisect.bisect_right(self._bounds, pos) - 1
@@ -2328,26 +2456,37 @@ class PinnedShardLoader:
         while done < n:
             local = pos - self._bounds[idx]
             take = min(n - done, self._sizes[idx] - local)
-            mm = self._mmaps[idx]
+            mm = mmaps[idx]
             assert mm is not None, "read outside the worker slice"
             out[done : done + take] = mm[local : local + take]
             done += take
             pos += take
             idx += 1
 
-    def _read_ring(self, consumed: int, n: int, out: np.ndarray) -> None:
+    def _read_ring(self, consumed: int, n: int, out: np.ndarray, mmaps: list | None = None) -> None:
         """Copy ``n`` tokens of the current epoch, starting after ``consumed`` tokens, into ``out``."""
         start = (self._epoch_offset + consumed) % self.shard_len
         if self.doc_shuffle:
-            self._read_perm(start, n, out)
+            self._read_perm(start, n, out, mmaps)
             return
         first = min(n, self.shard_len - start)
-        self._read_linear(start, first, out[:first])
+        self._read_linear(start, first, out[:first], mmaps)
         if first < n:
-            self._read_linear(0, n - first, out[first:])
+            self._read_linear(0, n - first, out[first:], mmaps)
 
-    def next_batch(self, device: torch.device | str) -> tuple[torch.Tensor, torch.Tensor]:
+    def _read_ring_all(self, consumed: int, n: int, lo: int, host_np: np.ndarray) -> None:
+        """Read ``n`` tokens of the current epoch into ``host_np[lo:lo+n]`` and every sidecar's buffer likewise."""
+        self._read_ring(consumed, n, host_np[lo : lo + n])
+        for name, maps in self._sidecar_mmaps.items():
+            self._read_ring(consumed, n, self._side_bufs[name][lo : lo + n], maps)
+
+    def next_batch(
+        self, device: torch.device | str
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
         """Return ``(x, y)`` of shape ``(batch_size, seq_len)`` where ``y`` aliases ``x`` (no clone).
+
+        With ``sidecars`` the result is ``(x, y, side)``, ``side`` mapping each sidecar name to a ``uint8`` tensor
+        shaped like ``x`` (see the class doc).
 
         Uses reusable pinned host int64 buffers and ``non_blocking=True`` DMA on CUDA.
         On CPU, returns a detached copy from the staging buffer so callers holding multiple
@@ -2383,16 +2522,21 @@ class PinnedShardLoader:
         if slot_event is not None:
             slot_event.synchronize()
 
+        for name in self._sidecar_mmaps:
+            buf = self._side_bufs.get(name)
+            if buf is None or buf.shape[0] != need:
+                self._side_bufs[name] = np.empty(need, dtype=np.uint8)
+
         if need <= remaining:
-            self._read_ring(self._cursor, need, host_np)
+            self._read_ring_all(self._cursor, need, 0, host_np)
             self._cursor += need
         else:
             # Finish this epoch, then continue the same batch from the next epoch's offset.
             if remaining > 0:
-                self._read_ring(self._cursor, remaining, host_np[:remaining])
+                self._read_ring_all(self._cursor, remaining, 0, host_np)
             self._begin_next_epoch()
             rest = need - remaining
-            self._read_ring(0, rest, host_np[remaining:])
+            self._read_ring_all(0, rest, remaining, host_np)
             self._cursor = rest
 
         self._tokens_yielded += need
@@ -2410,7 +2554,18 @@ class PinnedShardLoader:
                     fim_ids=self.fim_ids,
                     bos_id=self.bos_id,
                     eos_id=self.eos_id,
+                    return_src_index=bool(self._side_bufs),
                 )
+                if self._side_bufs:
+                    new, src = new
+                    if new is not row:
+                        inserted = src < 0
+                        gather = np.where(inserted, 0, src)
+                        for name, buf in self._side_bufs.items():
+                            srow = buf.reshape(self.batch_size, self.seq_len)[r]
+                            moved = srow[gather]
+                            moved[inserted] = self._sidecar_specs[name].fill_inserted
+                            srow[:] = moved
                 if new is not row:
                     row[:] = new
         self._rows_yielded += self.batch_size
@@ -2424,7 +2579,13 @@ class PinnedShardLoader:
                     slot_event = torch.cuda.Event()
                     self._ring_events[slot] = slot_event
                 slot_event.record(torch.cuda.current_stream(dev))
-        return x, x
+        if not self._sidecar_mmaps:
+            return x, x
+        side: dict[str, torch.Tensor] = {}
+        for name, buf in self._side_bufs.items():
+            t = torch.from_numpy(buf.reshape(self.batch_size, self.seq_len).copy())
+            side[name] = t if dev.type == "cpu" else t.to(dev)
+        return x, x, side
 
     def state_dict(self) -> dict[str, Any]:
         """Return exact serializable cursor/epoch/worker/shard-integrity state."""
@@ -2454,6 +2615,8 @@ class PinnedShardLoader:
         if self.fim_rate > 0.0:
             state["fim_rate"] = self.fim_rate
             state["rows_yielded"] = self._rows_yielded
+        if self.sidecar_sha256:
+            state["sidecars"] = dict(self.sidecar_sha256)
         return state
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
@@ -2517,6 +2680,11 @@ class PinnedShardLoader:
                 f"fim_rate mismatch on loader restore: checkpoint={state.get('fim_rate', 0.0)}, "
                 f"current={self.fim_rate}"
             )
+        saved_side = state.get("sidecars") or {}
+        if dict(saved_side) != self.sidecar_sha256:
+            raise ValueError(
+                f"Sidecar mismatch on loader restore: checkpoint={dict(saved_side)}, current={self.sidecar_sha256}"
+            )
         # "randomize_first_epoch" in the state is informational: the epoch-0 offset it produced is
         # restored through epoch_offset, and later epochs do not depend on the flag.
         rows_yielded = int(state["rows_yielded"]) if "rows_yielded" in state else tokens_yielded // self.seq_len
@@ -2549,6 +2717,17 @@ class PinnedShardLoader:
                     except Exception:
                         pass
             self._mmaps = None
+        side_maps = getattr(self, "_sidecar_mmaps", None)
+        if side_maps:
+            for maps in side_maps.values():
+                for arr in maps:
+                    mm = getattr(arr, "_mmap", None)
+                    if mm is not None:
+                        try:
+                            mm.close()
+                        except Exception:
+                            pass
+            self._sidecar_mmaps = {}
         self._ring = None
         self._ring_np = None
         self._ring_device = None
