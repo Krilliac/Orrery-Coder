@@ -897,6 +897,96 @@ def verify_canonical_oracles(
     }
 
 
+TOKENIZER_TAG_AUTO_BOS = "v2-bos"
+TOKENIZER_TAG_NO_AUTO_BOS = "no-auto-bos"
+TOKENIZER_TAG_OTHER = "other-post-processor"
+
+
+def _post_processor_tag(post_processor: Any) -> str:
+    """Tag a tokenizer.json ``post_processor`` by whether it inserts special tokens automatically.
+
+    ``v2-bos``: the frozen tok32k_ml_v2 style (a processor whose template adds a special token, i.e.
+    the automatic ``<bos>`` that ``add_special_tokens=True`` prepends). ``no-auto-bos``: ``null`` or a
+    ByteLevel-only processor. Anything else is tagged ``other-post-processor`` so it never silently
+    compares with either.
+    """
+    if post_processor is None:
+        return TOKENIZER_TAG_NO_AUTO_BOS
+    if not isinstance(post_processor, dict):
+        return TOKENIZER_TAG_OTHER
+    kind = post_processor.get("type")
+    if kind == "ByteLevel":
+        return TOKENIZER_TAG_NO_AUTO_BOS
+    if kind == "Sequence":
+        tags = {_post_processor_tag(p) for p in post_processor.get("processors", [])}
+        if TOKENIZER_TAG_AUTO_BOS in tags:
+            return TOKENIZER_TAG_AUTO_BOS
+        return TOKENIZER_TAG_OTHER if TOKENIZER_TAG_OTHER in tags else TOKENIZER_TAG_NO_AUTO_BOS
+    if kind == "TemplateProcessing":
+        single = post_processor.get("single") or []
+        if any(isinstance(item, dict) and "SpecialToken" in item for item in single):
+            return TOKENIZER_TAG_AUTO_BOS
+        return TOKENIZER_TAG_NO_AUTO_BOS
+    if kind in ("BertProcessing", "RobertaProcessing"):
+        return TOKENIZER_TAG_AUTO_BOS
+    return TOKENIZER_TAG_OTHER
+
+
+def tokenizer_provenance(tokenizer: Any, *, tokenizer_dir: Path | None, model_spec: str) -> dict[str, Any]:
+    """``{tokenizer_json_sha256, tag, sha_source}`` for an E1 receipt entry.
+
+    The sha is over the on-disk ``tokenizer.json`` (``--tokenizer-dir`` first, then a local
+    ``model_spec`` directory) so it equals ``data.tokenizer_json_sha256`` in ladder receipts. When no
+    file exists (hub model) the sha is over the loaded tokenizer's serialisation and ``sha_source`` says so.
+    """
+    import hashlib
+
+    candidates = [Path(tokenizer_dir) / "tokenizer.json"] if tokenizer_dir is not None else []
+    spec_path = Path(model_spec)
+    if spec_path.is_dir():
+        candidates.append(spec_path / "tokenizer.json")
+    for cand in candidates:
+        if cand.is_file():
+            raw = cand.read_bytes()
+            try:
+                post = json.loads(raw.decode("utf-8")).get("post_processor")
+            except (ValueError, UnicodeDecodeError):
+                post = {"type": "unparseable"}
+            return {
+                "tokenizer_json_sha256": hashlib.sha256(raw).hexdigest(),
+                "tag": _post_processor_tag(post),
+                "sha_source": "file",
+            }
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is not None:
+        text = backend.to_str()
+        return {
+            "tokenizer_json_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            "tag": _post_processor_tag(json.loads(text).get("post_processor")),
+            "sha_source": "serialized",
+        }
+    return {"tokenizer_json_sha256": None, "tag": None, "sha_source": None}
+
+
+def receipt_tokenizer_tag(entry: dict[str, Any]) -> str:
+    """Tag of an E1 model entry; a v2-era orrery receipt without the field counts as ``v2-bos``."""
+    tok = entry.get("tokenizer")
+    if isinstance(tok, dict) and tok.get("tag"):
+        return str(tok["tag"])
+    meta = entry.get("meta") or {}
+    if str(meta.get("source_kind", "")).startswith("orrery"):
+        return TOKENIZER_TAG_AUTO_BOS
+    return "untagged"
+
+
+def e1_entries_comparable(a: dict[str, Any], b: dict[str, Any]) -> tuple[bool, str]:
+    """False when two E1 entries differ in tokenizer tag (v2-bos scores are never compared with v2r1 ones)."""
+    ta, tb = receipt_tokenizer_tag(a), receipt_tokenizer_tag(b)
+    if ta != tb:
+        return False, f"tokenizer tag differs: {ta!r} vs {tb!r}"
+    return True, "ok"
+
+
 def evaluate_model(
     model_spec: str,
     *,
@@ -938,6 +1028,7 @@ def evaluate_model(
         local_files_only=local_files_only,
     )
     is_orrery = model_meta["source_kind"].startswith("orrery")
+    tokenizer_info = tokenizer_provenance(tok, tokenizer_dir=tokenizer_dir, model_spec=model_spec)
     manifest = json.loads(Path(data_manifest).read_text(encoding="utf-8")) if data_manifest is not None else None
     doc_start = resolve_checkpoint_doc_start(
         tok, model.config, manifest=manifest, recorded=model_meta.get("document_start"),
@@ -960,6 +1051,7 @@ def evaluate_model(
         "model": model_spec,
         "status": "MEASURED",
         "meta": model_meta,
+        "tokenizer": tokenizer_info,
         "is_subset_smoke": bool(limit_problems is not None or max_bpb_docs is not None),
     }
 
