@@ -842,17 +842,65 @@ def _pack_to_uint16_bytes(token_ids: list[int]) -> bytes:
     return arr64.astype(np.dtype("<u2"), copy=False).tobytes()
 
 
-def _resolve_dataset_revision(dataset: str, revision: str | None) -> str | None:
-    """Return the dataset git revision to pin: the explicit one, else the Hub's current commit, else None."""
+# A legacy single train.bin shuffled with ``shuffle_seed`` holds every packed document in RAM until the end.
+LEGACY_SHUFFLE_MAX_TOKENS = 500_000_000
+
+
+def _resolve_dataset_revision(
+    dataset: str,
+    revision: str | None,
+    *,
+    attempts: int = 3,
+    backoff_seconds: float = 2.0,
+) -> str | None:
+    """Return the dataset git revision to pin: the explicit one, else the Hub's current commit, else None.
+
+    A failed Hub lookup is retried ``attempts`` times (``backoff_seconds`` * attempt number apart). If every
+    attempt fails the stream is NOT pinned, and a loud warning says so; the manifest then records
+    ``dataset_revision: null``, which ``prepare_shards`` refuses to resume (see ``_recorded_dataset_revision``).
+    """
     if revision:
         return str(revision)
-    try:
-        from huggingface_hub import HfApi
+    last_error: Exception | None = None
+    for attempt in range(1, max(1, int(attempts)) + 1):
+        try:
+            from huggingface_hub import HfApi
 
-        sha = HfApi().dataset_info(dataset).sha
-        return str(sha) if sha else None
-    except Exception:
-        return None
+            sha = HfApi().dataset_info(dataset).sha
+            return str(sha) if sha else None
+        except Exception as exc:  # noqa: BLE001 - network, rate limit, auth: all mean "could not pin"; retried then reported
+            last_error = exc
+            if attempt < attempts:
+                time.sleep(float(backoff_seconds) * attempt)
+    print(
+        f"WARNING: could not resolve the Hub revision of {dataset!r} after {attempts} attempts ({last_error!r}); "
+        f"the stream is UNPINNED (latest revision) and the manifest will record dataset_revision=null. "
+        f"Pass --dataset-revision to pin it.",
+        file=sys.stderr,
+        flush=True,
+    )
+    return None
+
+
+_NO_RECORDED_REVISION = object()
+
+
+def _recorded_dataset_revision(out_path: Path, dataset: str) -> Any:
+    """The ``dataset_revision`` of the earlier prep's manifest in ``out_path`` (``None`` if it was unpinned).
+
+    Returns ``_NO_RECORDED_REVISION`` when there is no readable earlier manifest for ``dataset``; resume
+    validation (``_load_resumable_prep``) then reports whatever is wrong with it.
+    """
+    manifest_path = out_path / "manifest.json"
+    if not manifest_path.is_file():
+        return _NO_RECORDED_REVISION
+    try:
+        prev = load_manifest(manifest_path)
+    except (OSError, ValueError):
+        return _NO_RECORDED_REVISION
+    if not isinstance(prev, dict) or prev.get("dataset") != dataset or "dataset_revision" not in prev:
+        return _NO_RECORDED_REVISION
+    return prev.get("dataset_revision")
 
 
 def _iter_encoded_docs(
@@ -1011,11 +1059,12 @@ def finalize_exhausted_prep(
             "and prep does not record exhaustion for a stream, so an interrupted prep cannot be told from an exhausted one."
         )
 
+    if data_files is None:
+        raise ValueError("--data-files is required: exhaustion is proven against the source parquet files.")
+
     # Existence, sizes, full SHA-256 of every shard and val.bin, plus the structural manifest checks.
     verify_manifest(manifest_path, allow_incomplete=True, progress=say)
 
-    if data_files is None:
-        raise ValueError("--data-files is required: exhaustion is proven against the source parquet files.")
     source_rows = _prove_parquet_source_exhausted(manifest, data_files)
     say(f"source exhausted: train shards cover all {source_rows:,} non-excluded rows")
 
@@ -1258,6 +1307,13 @@ def prepare_shards(
     sharded = shard_tokens is not None
     if resume and not sharded:
         raise ValueError("resume=True requires multi-shard output (shard_tokens).")
+    if not sharded and shuffle_seed is not None and train_tokens > LEGACY_SHUFFLE_MAX_TOKENS:
+        raise ValueError(
+            f"A single train.bin with shuffle_seed buffers the whole train set in memory ({train_tokens:,} tokens "
+            f"is about {train_tokens * 2 / 1e9:.0f} GB packed, more than the {LEGACY_SHUFFLE_MAX_TOKENS:,}-token "
+            f"limit). Use shard_tokens (--shard-tokens N, the shuffle window is then one shard) or disable the "
+            f"shuffle (shuffle_seed=None, --shuffle-seed -1)."
+        )
 
     out_path = Path(out_dir)
     tok_path = Path(tokenizer_dir)
@@ -1293,11 +1349,31 @@ def prepare_shards(
     elif dataset_iter is None:
         from datasets import load_dataset
 
+        if resume and not dataset_revision:
+            # A resume continues the earlier prep's stream: reuse the revision it recorded instead of asking the
+            # Hub again (a different answer, or a failed lookup, would otherwise make the resume refuse or unpin).
+            recorded = _recorded_dataset_revision(out_path, dataset)
+            if recorded is None:
+                raise ValueError(
+                    f"Cannot resume {out_path / 'manifest.json'}: the earlier prep streamed {dataset!r} without a "
+                    f"pinned dataset_revision (the Hub lookup failed), so the stream may have changed since and the "
+                    f"skipped rows cannot be shown to be the documents the kept shards were built from. Start a "
+                    f"new --out-dir with --dataset-revision, or pass the same revision explicitly if you know it."
+                )
+            if recorded is not _NO_RECORDED_REVISION:
+                dataset_revision = str(recorded)
         dataset_revision = _resolve_dataset_revision(dataset, dataset_revision)
         stream = load_dataset(dataset, config, split=split, streaming=True, revision=dataset_revision)
         ds_it = iter(stream)
     else:
         ds_it = iter(dataset_iter)
+        if resume:
+            print(
+                "WARNING: resuming from a caller-supplied dataset_iter: the source identity is not recorded, so the "
+                "rows skipped on resume are assumed to be the same documents the kept shards were built from.",
+                file=sys.stderr,
+                flush=True,
+            )
 
     # Where the tokenizer's documents end, and whether val/train can be shown to start after them.
     tok_build = load_tokenizer_build_record(tok_path)
@@ -1773,6 +1849,16 @@ def prepare_shards(
 
             if shard_written == 0 or shard_first_doc is None:
                 shard_tmp.unlink()
+                if sharded and shard_first_doc is not None and train_records:
+                    # Only empty/null rows followed the last full shard. Fold them into that shard's record (its
+                    # bytes are unchanged) so the doc ranges still cover the source and the prep can be finalized.
+                    last = dict(train_records[-1])
+                    last["doc_range"] = [int(last["doc_range"][0]), shard_end_doc]
+                    last["raw_docs"] = int(last["raw_docs"]) + shard_raw_docs
+                    train_records[-1] = last
+                    _atomic_write_json(
+                        out_path / "manifest.json", _build_manifest(train_records, total_written >= train_tokens)
+                    )
                 break
 
             record = {
@@ -1838,6 +1924,7 @@ def apply_fim_row(
     fim_spm_rate: float = 0.5,
     fim_ids: Sequence[int] = (10, 11, 12),
     bos_id: int = 1,
+    eos_id: int | None = 2,
     min_segment: int = 16,
 ) -> np.ndarray:
     """Fill-in-the-middle rewrite of one token row; the result has the same length and dtype as ``row``.
@@ -1849,6 +1936,12 @@ def apply_fim_row(
     ``<pre> prefix <suf> suffix <mid> middle`` (PSM) or, with probability ``fim_spm_rate``,
     ``<pre> <suf> suffix <mid> prefix middle`` (SPM). ``fim_ids`` is ``(pre, suf, mid)``. A leading BOS stays
     in place. Each rewrite adds 3 tokens, so the row is truncated back to its original length.
+
+    A document's trailing ``eos_id`` (the last token of a segment, when it is ``eos_id``) is not part of the
+    rewritten body: it is moved back after the middle, so a segment reads ``... <mid> middle <eos>`` and
+    ``<eos>`` is never placed before ``<mid>``. ``eos_id=None`` disables this (the legacy layout). The default
+    ``2`` is ``formats.EOS_ID``; pass the tokenizer's ``eos_token_id`` when it differs. A segment cut by the
+    row's end has no ``<eos>`` and is rewritten as before.
 
     ``row`` is not modified; when nothing is rewritten ``row`` itself is returned. ``rng`` is consumed in a
     fixed order (one draw per eligible segment, plus the cut points and SPM draw on a rewrite), so a
@@ -1869,7 +1962,8 @@ def apply_fim_row(
     for s, e in zip(starts[:-1], starts[1:]):
         has_bos = int(row[s]) == bos_id
         body_start = s + 1 if has_bos else s
-        length = e - body_start
+        body_end = e - 1 if (eos_id is not None and e > body_start and int(row[e - 1]) == eos_id) else e
+        length = body_end - body_start
         if length < min_segment or rng.random() >= fim_rate:
             pieces.append(row[s:e])
             continue
@@ -1877,14 +1971,15 @@ def apply_fim_row(
         a = body_start + int(cuts[0])
         b = body_start + int(cuts[1])
         spm = bool(rng.random() < fim_spm_rate)
-        prefix, middle, suffix = row[body_start:a], row[a:b], row[b:e]
+        prefix, middle, suffix = row[body_start:a], row[a:b], row[b:body_end]
+        tail = row[body_end:e]
         if has_bos:
             pieces.append(row[s:body_start])
         sent = lambda t: np.array([t], dtype=row.dtype)  # noqa: E731
         if spm:
-            pieces += [sent(pre_id), sent(suf_id), suffix, sent(mid_id), prefix, middle]
+            pieces += [sent(pre_id), sent(suf_id), suffix, sent(mid_id), prefix, middle, tail]
         else:
-            pieces += [sent(pre_id), prefix, sent(suf_id), suffix, sent(mid_id), middle]
+            pieces += [sent(pre_id), prefix, sent(suf_id), suffix, sent(mid_id), middle, tail]
         changed = True
     if not changed:
         return row
@@ -1936,6 +2031,7 @@ class PinnedShardLoader:
         fim_rate: float = 0.0,
         fim_spm_rate: float = 0.5,
         fim_ids: Sequence[int] = (10, 11, 12),
+        eos_id: int | None = 2,
     ) -> None:
         if seq_len < 1:
             raise ValueError(f"seq_len must be >= 1, got {seq_len}")
@@ -1943,6 +2039,8 @@ class PinnedShardLoader:
             raise ValueError(f"batch_size must be >= 1, got {batch_size}")
         if not (0 <= int(bos_id) <= 0xFFFF):
             raise ValueError(f"bos_id must fit uint16, got {bos_id}")
+        if eos_id is not None and not (0 <= int(eos_id) <= 0xFFFF):
+            raise ValueError(f"eos_id must fit uint16 (or be None), got {eos_id}")
         if not (0.0 <= float(fim_rate) <= 1.0):
             raise ValueError(f"fim_rate must be in [0, 1], got {fim_rate}")
         if not (0.0 <= float(fim_spm_rate) <= 1.0):
@@ -1974,7 +2072,8 @@ class PinnedShardLoader:
                 f"known_sha256 has {len(known_sha256)} entries for {len(self.bin_paths)} shard files."
             )
 
-        self._mmaps: list[np.memmap] | None = []
+        # ``None`` entries are shards that do not overlap this worker's slice (no map, no descriptor held).
+        self._mmaps: list[np.memmap | None] | None = []
         self._sizes: list[int] = []
         self._ring: list[torch.Tensor] | None = None
         self._ring_np: list[np.ndarray] | None = None
@@ -1990,9 +2089,7 @@ class PinnedShardLoader:
                     raise ValueError(
                         f"Shard {path} must have non-zero even byte length (uint16), got {file_bytes}"
                     )
-                mm = np.memmap(path, dtype=np.dtype("<u2"), mode="r")
-                self._mmaps.append(mm)
-                self._sizes.append(int(mm.shape[0]))
+                self._sizes.append(file_bytes // 2)
 
             # ``known_sha256`` lets a caller that has just verified the manifest skip a second full read.
             self.shard_sha256s: list[str] = (
@@ -2022,6 +2119,17 @@ class PinnedShardLoader:
                     f"Worker rank {worker_rank}/{world_size} shard has {self.shard_len} tokens, "
                     f"which is smaller than one batch ({batch_size} * {seq_len} = {batch_size * seq_len})."
                 )
+
+            # Map only the shards that overlap the worker slice: every rank used to hold one mmap (and, on POSIX,
+            # one file descriptor) per shard in the corpus, which hits RLIMIT_NOFILE with thousands of shards.
+            for i, path in enumerate(self.bin_paths):
+                if self._bounds[i] < self.shard_end and self._bounds[i + 1] > self.shard_start:
+                    mm = np.memmap(path, dtype=np.dtype("<u2"), mode="r")
+                    if int(mm.shape[0]) != self._sizes[i]:
+                        raise ValueError(f"Shard {path} changed size while the loader was opening it.")
+                    self._mmaps.append(mm)
+                else:
+                    self._mmaps.append(None)
         except BaseException:
             self.close()
             raise
@@ -2040,6 +2148,7 @@ class PinnedShardLoader:
         self.randomize_first_epoch = bool(randomize_first_epoch)
         self.doc_shuffle = bool(doc_shuffle)
         self.bos_id = int(bos_id)
+        self.eos_id = None if eos_id is None else int(eos_id)
         self.fim_rate = float(fim_rate)
         self.fim_spm_rate = float(fim_spm_rate)
         self.fim_ids = fim_ids_t
@@ -2134,6 +2243,8 @@ class PinnedShardLoader:
         chunk = 1 << 23
         found: list[np.ndarray] = [np.zeros(1, dtype=np.int64)]
         for idx, mm in enumerate(self._mmaps):
+            if mm is None:
+                continue  # no overlap with the worker slice
             lo = max(self.shard_start, self._bounds[idx])
             hi = min(self.shard_end, self._bounds[idx + 1])
             for c0 in range(lo, hi, chunk):
@@ -2217,7 +2328,9 @@ class PinnedShardLoader:
         while done < n:
             local = pos - self._bounds[idx]
             take = min(n - done, self._sizes[idx] - local)
-            out[done : done + take] = self._mmaps[idx][local : local + take]
+            mm = self._mmaps[idx]
+            assert mm is not None, "read outside the worker slice"
+            out[done : done + take] = mm[local : local + take]
             done += take
             pos += take
             idx += 1
@@ -2296,6 +2409,7 @@ class PinnedShardLoader:
                     fim_spm_rate=self.fim_spm_rate,
                     fim_ids=self.fim_ids,
                     bos_id=self.bos_id,
+                    eos_id=self.eos_id,
                 )
                 if new is not row:
                     row[:] = new

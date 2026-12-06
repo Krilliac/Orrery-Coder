@@ -273,3 +273,113 @@ def test_future_file_sep_tokenizer_has_no_bos_postprocessor(tmp_path, split):
     assert report["tokenizers"][report["chosen"]]["checks"]["bos_post_processor"] is False
     loaded = build_or_load_tokenizer(out, "unused", "unused", allow_legacy=False)
     assert loaded.encode("x", add_special_tokens=True) == loaded.encode("x", add_special_tokens=False)
+
+
+# ---- API-audit regressions (datapipe lane, 2026-12-06) -------------------------------------------------------
+
+
+def test_unencodable_rows_are_counted_apart_from_empty_rows(tmp_path: Path):
+    """Finding 73: a lone-surrogate row is 'unencodable', not 'empty'."""
+    path = tmp_path / "x.jsonl"
+    rows = [{"text": "a = 1\n", "path": "a.py"}, {"text": "   ", "path": "b.py"},
+            {"text": "bad \ud800 surrogate", "path": "c.py"}, {"text": "b = 2\n", "path": "d.py"}]
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    docs, st = T.sample_language(path, 10_000, path.stat().st_size, seed=1, lang="python", salt="train",
+                                 max_doc_bytes=1000)
+    assert len(docs) == 2
+    assert st["rejected_empty"] == 1 and st["rejected_unencodable"] == 1
+
+
+def test_unencodable_count_reaches_the_sample_report(tmp_path: Path):
+    split = _write_split(tmp_path, {"python": 30})
+    bad = {"text": "bad \ud800", "lang": "python", "repo": "r", "path": "src/x.py"}
+    train = split / "train" / "python.jsonl"
+    train.write_text(json.dumps(bad) + "\n" + train.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+    _, report = T.build_training_sample(split, ["python"], sample_bytes=10 ** 9, alpha=1, min_lang_bytes=0, seed=1,
+                                        max_doc_bytes=50_000)
+    assert report["per_language"]["python"]["rejected_unencodable"] == 1
+
+
+def test_force_keeps_the_pinned_tokenizer_when_the_retrain_fails(tmp_path: Path, split: Path, monkeypatch):
+    """Finding 90: --force must not delete the existing tokenizer before the replacement has passed its checks."""
+    args = _args(tmp_path, split)
+    args.vocab_sizes = [1024]
+    T.run(args)
+    out = tmp_path / "out" / "tok1k_ml_v2"
+    pinned = (out / "tokenizer.json").read_bytes()
+    args.force = True
+
+    def boom(*a, **k):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(T, "check_tokenizer", boom)
+    with pytest.raises(RuntimeError, match="boom"):
+        T.run(args)
+    assert (out / "tokenizer.json").read_bytes() == pinned
+    assert not (tmp_path / "out" / "tok1k_ml_v2.tmp").exists() and not (tmp_path / "out" / "tok1k_ml_v2.bak").exists()
+
+    monkeypatch.undo()
+    monkeypatch.setattr(T, "load_reference_tokenizer", lambda model=T.REFERENCE_MODEL: None)
+    report = T.run(args)
+    assert report["chosen"] == "tok1k_ml_v2"
+    assert (out / T.TOKENIZER_MANIFEST_NAME).is_file()
+    assert not (tmp_path / "out" / "tok1k_ml_v2.tmp").exists() and not (tmp_path / "out" / "tok1k_ml_v2.bak").exists()
+
+
+def test_replace_dir_restores_the_old_directory_if_the_swap_fails(tmp_path: Path, monkeypatch):
+    old, work = tmp_path / "tok", tmp_path / "tok.tmp"
+    old.mkdir()
+    (old / "f").write_text("old", encoding="utf-8")
+    work.mkdir()
+    (work / "f").write_text("new", encoding="utf-8")
+    real_rename = Path.rename
+
+    def flaky(self, target):
+        if self == work:
+            raise OSError("swap failed")
+        return real_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", flaky)
+    with pytest.raises(OSError):
+        T._replace_dir(work, old)
+    monkeypatch.undo()
+    assert (old / "f").read_text(encoding="utf-8") == "old"
+
+
+def test_interrupted_swap_is_recovered(tmp_path: Path):
+    out = tmp_path / "tok"
+    backup = tmp_path / "tok.bak"
+    backup.mkdir()
+    (backup / "tokenizer.json").write_text("pinned", encoding="utf-8")
+    T._recover_replace(out)  # crash between "old -> .bak" and "tmp -> out"
+    assert (out / "tokenizer.json").read_text(encoding="utf-8") == "pinned" and not backup.exists()
+
+
+def test_round_trip_failures_raise_in_check_tokenizer(tmp_path: Path, split: Path, monkeypatch):
+    """Finding 11: a result that reports failures must not be accepted."""
+    args = _args(tmp_path, split)
+    args.vocab_sizes = [1024]
+    T.run(args)
+    out = tmp_path / "out" / "tok1k_ml_v2"
+    from transformers import PreTrainedTokenizerFast
+
+    fast = PreTrainedTokenizerFast.from_pretrained(out, local_files_only=True)
+    eval_texts = T.load_eval_texts(split, ["python"], 5000, 1, 50_000)
+    monkeypatch.setattr(T._ct, "verify_round_trip", lambda *a, **k: {"checked": 10, "passed": 9, "failed": 1})
+    with pytest.raises(RuntimeError, match="round-trip failed"):
+        T.check_tokenizer(out, fast, eval_texts, 1, 10, "llama3")
+
+
+def test_split_snapshot_is_idempotent_on_a_published_generation(tmp_path: Path):
+    """Finding 9: resolving the snapshot again on the already-resolved directory changes nothing."""
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    rows = [{"text": _doc("python", i), "repo": f"repo{i}", "path": f"f{i}.py"} for i in range(12)]
+    (raw / "python.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    split = tmp_path / "split"
+    manifest = T._bms.run_split(raw_dir=raw, split_dir=split, workers=1, heldout_frac=0.25, heldout_min_bytes=0)
+    gen, first = T._split_snapshot(split)
+    again_dir, again = T._split_snapshot(gen)
+    assert gen != split and again_dir == gen and again == first
+    expected = manifest["languages"]["python"]["train_bytes"]
+    assert T.train_language_bytes(split, ["python"]) == T.train_language_bytes(gen, ["python"]) == {"python": expected}
