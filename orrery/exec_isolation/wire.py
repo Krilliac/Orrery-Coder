@@ -315,7 +315,9 @@ def apply_tree(root: Path, entries: list[Entry]) -> None:
     staging, trash = root / f".stage_{tag}", root / f".old_{tag}"
     os.mkdir(staging)
     os.mkdir(trash)
-    moved: list[str] = []
+    moved: list[str] = []  # names whose NEW tree is in place under root
+    evacuated: list[str] = []  # names whose OLD tree was moved into trash (set the moment that rename succeeds, even if the swap then fails)
+    keep_trash = False  # True when an old tree could not be put back: trash is then the only copy, so it is not deleted
     try:
         try:
             bundle.write_entries(entries, staging)
@@ -330,8 +332,9 @@ def apply_tree(root: Path, entries: list[Entry]) -> None:
         for name in TREE_DIRS:
             for attempt in range(5):
                 try:
-                    if (root / name).exists():
+                    if name not in evacuated and (root / name).exists():
                         os.rename(root / name, trash / name)
+                        evacuated.append(name)
                     os.rename(staging / name, root / name)
                     moved.append(name)
                     break
@@ -340,18 +343,26 @@ def apply_tree(root: Path, entries: list[Entry]) -> None:
                         raise
                     time.sleep(0.1)
     except BaseException as failure:
-        for name in moved:  # roll back what was swapped so a failure leaves the previous state
+        for name in reversed(moved):  # put the guest's new trees back into staging ...
             try:
                 os.rename(root / name, staging / name)
-                os.rename(trash / name, root / name)
             except OSError:
                 pass
+        for name in evacuated:  # ... and every old tree back, including one whose own swap failed half way (it is in trash, root has no such name)
+            try:
+                if not os.path.lexists(root / name):
+                    os.rename(trash / name, root / name)
+            except OSError:
+                pass
+            if os.path.lexists(trash / name):
+                keep_trash = True
         if isinstance(failure, UntrustedData):
             raise
         raise ExecutionRefused("could not store the guest's work tree on the host") from None
     finally:
-        for leftover in (staging, trash):
-            safe_rmtree(leftover)
+        safe_rmtree(staging)
+        if not keep_trash:
+            safe_rmtree(trash)
 
 
 _NAME_ERRNOS = frozenset({errno.ENAMETOOLONG, errno.EEXIST, errno.EINVAL})  # only a name can cause these

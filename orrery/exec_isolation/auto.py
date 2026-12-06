@@ -8,15 +8,22 @@
 """
 from __future__ import annotations
 
+import logging
+
 from orrery.execution_guard import ExecutionRefused
 from . import langspec, wsb, wsl
 
 
 def _safe(call):
+    """One backend's capability probe. ANY failure of it (not only a refusal) leaves that backend out of the answer: an unexpected error
+    while probing Windows Sandbox must not abort a job that only needs the distro, or the other way round."""
     try:
         return call(), None
     except ExecutionRefused as exc:
         return None, str(exc)
+    except Exception as exc:
+        logging.getLogger("orrery.exec_isolation").warning("auto isolation: a backend capability probe failed unexpectedly", exc_info=True)
+        return None, "unexpected %s while probing" % type(exc).__name__
 
 
 def auto_backend(**request):
@@ -43,8 +50,16 @@ def auto_backend(**request):
     raise ExecutionRefused("unsupported request kind for auto isolation")
 
 
-def _warm() -> None:
-    auto_backend(kind="capabilities")
+def _warm(kind: str | None = None, lang: str | None = None) -> None:
+    """Prepare the backend that will run the job, before the caller's wall clock starts. With the job's ``kind`` (and ``lang``) only that
+    backend is booted or restarted (tool-use and ``ps1``/``cs`` -> windows-sandbox, every other multilang job -> wsl); a failure there is
+    the job's refusal. Without them (the zero-argument call callers make today) both backends are probed through ``capabilities``."""
+    if kind == "tooluse" or (kind == "multilang" and lang in langspec.NEEDS_WINDOWS_LANGS):
+        wsb.get_session().ensure_ready()
+    elif kind == "multilang":
+        wsl.get_session().ensure_ready()
+    else:
+        auto_backend(kind="capabilities")
 
 
 auto_backend.warm_up = _warm  # type: ignore[attr-defined]
