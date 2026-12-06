@@ -32,8 +32,9 @@ must keep it out of every rate.
 
 Java: MultiPL-E Java programs declare a non-public ``class Problem`` and import ``org.javatuples``.  The class holding
 ``main`` is detected and the sample is written to ``<Class>.java``; the javatuples jar comes from
-``ORRERY_JAVATUPLES_JAR`` (or ``<cache>/orrery/multilang/javatuples-1.2.jar``), optionally pinned by
-``ORRERY_JAVATUPLES_SHA256``; without the jar Java is reported as unavailable (never scored).
+``ORRERY_JAVATUPLES_JAR`` (or ``<cache>/orrery/multilang/javatuples-1.2.jar``) and must hash to the Maven Central
+javatuples-1.2 digest (``JAVATUPLES_SHA256``) unless ``ORRERY_JAVATUPLES_SHA256`` names another pin; without a matching
+jar Java is reported as unavailable (never scored).  The full digest is recorded in the toolchain version string.
 """
 from __future__ import annotations
 
@@ -89,6 +90,8 @@ class BackendWallExceeded(ExecutionRefused):
     def __init__(self, message: str, seconds: float = 0.0) -> None:
         super().__init__(message)
         self.seconds = seconds
+
+
 # A fresh GOCACHE rebuilds the standard library inside the compile phase, so Go never gets less than this.
 _GO_MIN_COMPILE_TIMEOUT = 180.0
 
@@ -322,21 +325,28 @@ def _cache_base() -> str:
     return os.environ.get("ORRERY_MULTILANG_CACHE_DIR") or os.environ.get("LOCALAPPDATA") or str(Path.home() / ".cache")
 
 
+# sha256 of org.javatuples:javatuples:1.2 from Maven Central (its published .sha1 is 507312ac4b601204a72a83380badbca82683dd36).
+JAVATUPLES_SHA256 = "2eda5b19d9820e1cc2f69fcd01639a715a673c11f8507e3d1ed593cf765d5e0a"
+
+
 def find_javatuples_jar() -> tuple:
     """Locate the javatuples jar MultiPL-E Java programs import; returns ``(path or None, sha256, error)``.
 
-    Trusted discovery only: ``ORRERY_JAVATUPLES_JAR`` or ``<cache>/orrery/multilang/javatuples-1.2.jar``.  When
-    ``ORRERY_JAVATUPLES_SHA256`` is set the jar must match it (the pin); the digest is always returned so reports can
-    record which jar scored the run.
+    Trusted discovery only: ``ORRERY_JAVATUPLES_JAR`` or ``<cache>/orrery/multilang/javatuples-1.2.jar``.  The jar must
+    match the pin: ``ORRERY_JAVATUPLES_SHA256`` when set, otherwise the shipped ``JAVATUPLES_SHA256`` (the
+    org.javatuples:javatuples:1.2 artifact on Maven Central, whose published SHA-1 507312ac4b601204a72a83380badbca82683dd36
+    it matches).  The digest is always returned so reports can record which jar scored the run.
     """
     explicit = os.environ.get("ORRERY_JAVATUPLES_JAR")
     path = Path(explicit) if explicit else Path(_cache_base()) / "orrery" / "multilang" / "javatuples-1.2.jar"
     if not path.is_file():
         return None, "", f"javatuples jar missing (set ORRERY_JAVATUPLES_JAR; looked at {path})"
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    pin = os.environ.get("ORRERY_JAVATUPLES_SHA256", "").strip().lower()
-    if pin and pin != digest:
-        return None, digest, f"javatuples jar sha256 {digest[:12]} does not match ORRERY_JAVATUPLES_SHA256"
+    env_pin = os.environ.get("ORRERY_JAVATUPLES_SHA256", "").strip().lower()
+    pin = env_pin or JAVATUPLES_SHA256
+    if pin != digest:
+        source = "ORRERY_JAVATUPLES_SHA256" if env_pin else "the shipped javatuples-1.2 sha256"
+        return None, digest, f"javatuples jar sha256 {digest[:12]} does not match {source}"
     return str(path.resolve()), digest, ""
 
 
@@ -420,7 +430,7 @@ def detect_toolchains(refresh: bool = False) -> dict:
             elif jar is None:
                 tc["java"] = Toolchain(False, f"{text}; {jar_err}", None, {})
             else:
-                tc["java"] = Toolchain(True, f"{text} (javatuples sha256 {jar_sha[:12]})", javac,
+                tc["java"] = Toolchain(True, f"{text} (javatuples sha256 {jar_sha})", javac,
                                        {"java": java, "jar": jar, "jar_sha256": jar_sha})
         else:
             tc["java"] = Toolchain(False, "toolchain missing (javac/java not on PATH)", None, {})
@@ -576,11 +586,24 @@ def _write(path: Path, text: str) -> None:
         f.write(text)
 
 
+def _launch_failure(out: ProcOutcome, secs: float) -> ExecResult:
+    """Grade a ``launch_error`` outcome.
+
+    The isolation backend's per-sample hostile-output sentinel (``wire.UNTRUSTED_FLAG``: forged, unauthenticated or
+    malformed guest result, or a job that could not be stopped) is caused by the sample, so it is a failure that stays in
+    the rate and out of the infrastructure streak.  Every other launch error means the harness could not start the job.
+    """
+    from orrery.exec_isolation import wire
+    if out.launch_error == wire.UNTRUSTED_FLAG:
+        return ExecResult(False, STATUS_FAIL, "", f"[sandbox: {wire.UNTRUSTED_FLAG}]", secs)
+    return ExecResult(False, STATUS_INFRA_ERROR, "", out.launch_error, secs)
+
+
 def _finish(compile_out: Optional[ProcOutcome], run_out: Optional[ProcOutcome], total_start: float) -> ExecResult:
     secs = time.monotonic() - total_start
     if compile_out is not None:
         if compile_out.launch_error:
-            return ExecResult(False, STATUS_INFRA_ERROR, "", compile_out.launch_error, secs)
+            return _launch_failure(compile_out, secs)
         if compile_out.timed_out:
             return ExecResult(False, STATUS_TIMEOUT, compile_out.stdout, "[compile timeout] " + compile_out.stderr, secs)
         if compile_out.returncode != 0:
@@ -588,7 +611,7 @@ def _finish(compile_out: Optional[ProcOutcome], run_out: Optional[ProcOutcome], 
     if run_out is None:
         raise ValueError("missing execution outcome")
     if run_out.launch_error:
-        return ExecResult(False, STATUS_INFRA_ERROR, "", run_out.launch_error, secs)
+        return _launch_failure(run_out, secs)
     if run_out.timed_out:
         return ExecResult(False, STATUS_TIMEOUT, run_out.stdout, run_out.stderr, secs)
     if run_out.truncated:
@@ -833,13 +856,46 @@ def append_completion_token(lang: str, source: str, token: str) -> str:
     return before + "\n" + statement + "\n" + after
 
 
-def _backend_reuses_vm() -> bool:
-    """True when the isolation config lets a VM serve several jobs (``trusted_input_batching``)."""
+_REUSE_CACHE: dict = {}
+
+
+def _live_session_reuses_vm() -> Optional[bool]:
+    """``trusted_input_batching`` of the live Windows Sandbox session, or None when no session exists yet.
+
+    The session caches the config it was built with, and ``set_session`` can install any config, so the session is the
+    authority on whether it reuses VMs; the file on disk is only the fallback before the first session.  (The WSL
+    session has no VM-reuse option.)  The module is looked up in ``sys.modules`` so nothing heavy is imported.
+    """
+    wsb = sys.modules.get("orrery.exec_isolation.wsb")
+    session = getattr(wsb, "_SESSION", None)
+    if session is None:
+        return None
+    flag = getattr(getattr(session, "cfg", None), "trusted_input_batching", None)
+    return None if flag is None else bool(flag)
+
+
+def _config_reuses_vm() -> bool:
+    """The on-disk isolation config's ``trusted_input_batching``, re-parsed only when the file changes."""
+    from orrery.exec_isolation.config import config_path, load_config
+    path = config_path()
     try:
-        from orrery.exec_isolation.config import load_config
-        return bool(load_config().wsb.trusted_input_batching)
-    except ExecutionRefused:
-        return False  # no readable config: the backend itself refuses the job
+        st = os.stat(path)
+        stamp = (str(path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        stamp = (str(path), None, None)
+    if _REUSE_CACHE.get("stamp") != stamp:
+        try:
+            _REUSE_CACHE["value"] = bool(load_config(path).wsb.trusted_input_batching)
+        except ExecutionRefused:
+            _REUSE_CACHE["value"] = False  # no readable config: the backend itself refuses the job
+        _REUSE_CACHE["stamp"] = stamp
+    return _REUSE_CACHE["value"]
+
+
+def _backend_reuses_vm() -> bool:
+    """True when the backend that will run the job lets a VM serve several jobs (``trusted_input_batching``)."""
+    live = _live_session_reuses_vm()
+    return live if live is not None else _config_reuses_vm()
 
 
 def run_program(lang: str, source: str, *, timeout: float = DEFAULT_RUN_TIMEOUT,

@@ -608,11 +608,26 @@ def test_javatuples_jar_discovery(monkeypatch, tmp_path):
     jar.write_bytes(b"jar bytes")
     monkeypatch.setenv("ORRERY_JAVATUPLES_JAR", str(jar))
     path, digest, err = ex.find_javatuples_jar()
+    assert path is None and digest == hashlib.sha256(b"jar bytes").hexdigest() and "shipped" in err  # default pin applies
+    monkeypatch.setenv("ORRERY_JAVATUPLES_SHA256", digest)  # an explicit operator pin replaces the shipped one
+    path, digest, err = ex.find_javatuples_jar()
     assert path == str(jar.resolve()) and digest == hashlib.sha256(b"jar bytes").hexdigest() and not err
-    monkeypatch.setenv("ORRERY_JAVATUPLES_SHA256", digest)
-    assert ex.find_javatuples_jar()[0] is not None
     monkeypatch.setenv("ORRERY_JAVATUPLES_SHA256", "0" * 64)
     assert ex.find_javatuples_jar()[0] is None
+
+
+def test_javatuples_default_pin_is_the_maven_central_artifact(monkeypatch, tmp_path):
+    """The shipped digest is javatuples-1.2 from Maven Central (published sha1 507312ac4b601204a72a83380badbca82683dd36)."""
+    assert ex.JAVATUPLES_SHA256 == "2eda5b19d9820e1cc2f69fcd01639a715a673c11f8507e3d1ed593cf765d5e0a"
+    monkeypatch.delenv("ORRERY_JAVATUPLES_SHA256", raising=False)
+    monkeypatch.setattr(ex, "JAVATUPLES_SHA256", hashlib.sha256(b"known jar").hexdigest())
+    jar = tmp_path / "javatuples-1.2.jar"
+    jar.write_bytes(b"known jar")
+    monkeypatch.setenv("ORRERY_JAVATUPLES_JAR", str(jar))
+    assert ex.find_javatuples_jar()[0] == str(jar.resolve())
+    jar.write_bytes(b"tampered jar")
+    path, digest, err = ex.find_javatuples_jar()
+    assert path is None and digest == hashlib.sha256(b"tampered jar").hexdigest() and "does not match" in err
 
 
 def test_java_without_the_jar_is_unavailable_not_scored(monkeypatch, tmp_path):
@@ -883,3 +898,121 @@ def test_resumed_run_does_not_reuse_completions_of_an_overwritten_checkpoint(mon
     ckpt.write_bytes(b"version two")
     rme.main(argv)
     assert generated == ["a.py", "a.py"]  # overwritten in place: regenerated
+
+
+# ---------------------------------------------------------------------------------------------- review round 2
+def _untrusted_adapter(**request):
+    from orrery.exec_isolation import wire
+    return ex.ProcOutcome(None, "", "", False, 0.0, wire.UNTRUSTED_FLAG, False), None
+
+
+def test_untrusted_result_flag_is_a_model_failure_not_infra(monkeypatch):
+    """The backend's per-sample hostile-output sentinel (``wire.UNTRUSTED_FLAG``) must grade as a failure."""
+    from orrery.exec_isolation import wire
+    monkeypatch.setattr(ex, "_backend_reuses_vm", lambda: False)
+    monkeypatch.setenv("ORRERY_EXEC_ISOLATION", "fixture")
+    monkeypatch.setitem(guard.ISOLATION_BACKENDS, "fixture", _untrusted_adapter)
+    result = ex.run_program("py", "assert True", trusted_input=True)
+    assert result.status == ex.STATUS_FAIL and not result.passed
+    assert result.stderr_tail == f"[sandbox: {wire.UNTRUSTED_FLAG}]"
+    # a genuine launch error in the same slot is still infrastructure
+    assert ex._finish(ex.ProcOutcome(None, "", "", False, 0.0, "OSError: boom"), None, 0.0).status == ex.STATUS_INFRA_ERROR
+    ok_compile = ex.ProcOutcome(0, "", "", False, 0.0, None)
+    flagged = ex.ProcOutcome(None, "", "", False, 0.0, wire.UNTRUSTED_FLAG)
+    assert ex._finish(ok_compile, flagged, 0.0).status == ex.STATUS_FAIL
+
+
+def test_untrusted_samples_never_abort_the_language_or_flag_infra(monkeypatch, tmp_path):
+    monkeypatch.setattr(rme, "INFRA_RETRY_DELAY_S", 0.0)
+    monkeypatch.setattr(ex, "execution_toolchains", all_langs_available)
+    monkeypatch.setattr(ex, "_backend_reuses_vm", lambda: False)
+    monkeypatch.setenv("ORRERY_EXEC_ISOLATION", "fixture")
+    seen = []
+
+    def adapter(**request):
+        seen.append(1)
+        if "HOSTILE" in request["source"]:
+            return _untrusted_adapter(**request)
+        token = ex.re.search(r"ORRERY_COMPLETE_[0-9a-f]+", request["source"])[0]
+        return None, ex.ProcOutcome(0, token + "\n", "", False, 0, None)
+
+    monkeypatch.setitem(guard.ISOLATION_BACKENDS, "fixture", adapter)
+    names = [f"h{i}" for i in range(4)] + ["good"]
+    write_rows(tmp_path / "py.jsonl", [problem(n, prompt="# HOSTILE\n" if n.startswith("h") else "") for n in names])
+    entry = evaluate(tmp_path, max_consecutive_infra=2)
+    assert len(seen) == 5  # nothing after the hostile samples was skipped as "not run"
+    assert entry["status"] == "ok" and entry["counts"]["infra_error"] == 0 and entry["counts"]["fail"] == 4
+    assert entry["pass_at_1"] == 0.2 and "problems_infra_error" not in entry and "infra_incomplete" not in entry
+
+
+def test_main_does_not_exit_nonzero_for_untrusted_samples(monkeypatch, tmp_path):
+    monkeypatch.setattr(ex, "execution_toolchains", all_langs_available)
+    monkeypatch.setattr(ex, "_backend_reuses_vm", lambda: False)
+    monkeypatch.setenv("ORRERY_EXEC_ISOLATION", "fixture")
+    monkeypatch.setitem(guard.ISOLATION_BACKENDS, "fixture", _untrusted_adapter)
+    write_rows(tmp_path / "py.jsonl", [problem("n")])
+    write_rows(tmp_path / "oracle.jsonl", [{"name": "n", "completion": "x"}])
+    report = rme.main(["--oracle-file", str(tmp_path / "oracle.jsonl"), "--data-dir", str(tmp_path), "--langs", "py",
+                       "--out", str(tmp_path / "out.json")])
+    assert report["results"]["py"]["counts"]["fail"] == 1 and report["infra_error_languages"] == []
+
+
+def test_partially_skipped_problems_stay_in_the_denominator_and_trip_the_exit(monkeypatch, tmp_path):
+    tool = ex.Toolchain(True, "stub", None, {})
+    per = [{"name": "a", "statuses": ["pass", "pass"]}, {"name": "b", "statuses": ["skipped_toolchain", "pass"]},
+           {"name": "c", "statuses": ["skipped_toolchain", "skipped_toolchain"]}, {"name": "d", "statuses": ["pass", "pass"]}]
+    entry = rme.summarize_language("cs", "cs", per, per, 2, None, tool, (1,), skip_reasons=["dotnet restore failed"])
+    assert entry["status"] == "ok" and entry["problems_executed"] == 2
+    assert entry["skipped_incomplete"] is True and entry["problems_skipped"] == 2
+    assert entry["skipped_reason"] == "dotnet restore failed"
+    assert entry["problems_scored"] == 4
+    assert entry["pass_at_1"] == round((1.0 + 0.5 + 0.0 + 1.0) / 4, 6)  # not the 1.0 of the executed subset
+    assert entry["pass_at_k_executed_only"]["pass@1"] == 1.0
+    assert "infra_incomplete" not in entry
+
+    monkeypatch.setattr(ex, "execution_toolchains", all_langs_available)
+    results = iter(["skipped_toolchain", "pass"])
+    monkeypatch.setattr(ex, "run_program", lambda *a, **kw: ex.ExecResult(False, next(results), "", "no dotnet", 0.0))
+    write_rows(tmp_path / "py.jsonl", [problem("p1"), problem("p2")])
+    write_rows(tmp_path / "oracle.jsonl", [{"name": "p1", "completion": "x"}, {"name": "p2", "completion": "x"}])
+    argv = ["--oracle-file", str(tmp_path / "oracle.jsonl"), "--data-dir", str(tmp_path), "--langs", "py",
+            "--out", str(tmp_path / "out.json")]
+    with pytest.raises(SystemExit) as exc:
+        rme.main(argv)
+    assert exc.value.code == 2
+    report = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))
+    assert report["infra_error_languages"] == ["py"] and report["results"]["py"]["skipped_incomplete"] is True
+
+
+def test_vm_reuse_guard_asks_the_live_session_before_the_file(monkeypatch, tmp_path):
+    from orrery.exec_isolation import wsb
+    cfg_file = tmp_path / "exec.json"
+    cfg_file.write_text(json.dumps({"version": 1, "windows_sandbox": {"trusted_input_batching": True}}), encoding="utf-8")
+    monkeypatch.setenv("ORRERY_EXEC_CONFIG", str(cfg_file))
+    monkeypatch.setattr(wsb, "_SESSION", None)
+    monkeypatch.setattr(ex, "_REUSE_CACHE", {})
+    assert ex._backend_reuses_vm() is True  # no session yet: the file decides
+
+    live = SimpleNamespace(cfg=SimpleNamespace(trusted_input_batching=False))
+    monkeypatch.setattr(wsb, "_SESSION", live)
+    assert ex._backend_reuses_vm() is False  # the live session's own config wins over the file
+    live.cfg.trusted_input_batching = True
+    cfg_file.write_text(json.dumps({"version": 1}), encoding="utf-8")
+    assert ex._backend_reuses_vm() is True  # a session that reuses VMs refuses untrusted input whatever the file says
+
+
+def test_vm_reuse_guard_parses_the_file_only_when_it_changes(monkeypatch, tmp_path):
+    from orrery.exec_isolation import config as cfgmod, wsb
+    cfg_file = tmp_path / "exec.json"
+    cfg_file.write_text(json.dumps({"version": 1}), encoding="utf-8")
+    monkeypatch.setenv("ORRERY_EXEC_CONFIG", str(cfg_file))
+    monkeypatch.setattr(wsb, "_SESSION", None)
+    monkeypatch.setattr(ex, "_REUSE_CACHE", {})
+    parses = []
+    real = cfgmod.load_config
+    monkeypatch.setattr(cfgmod, "load_config", lambda *a, **k: parses.append(1) or real(*a, **k))
+    assert [ex._backend_reuses_vm() for _ in range(5)] == [False] * 5 and len(parses) == 1
+    cfg_file.write_text(json.dumps({"version": 1, "windows_sandbox": {"trusted_input_batching": True}}), encoding="utf-8")
+    assert ex._backend_reuses_vm() is True and len(parses) == 2
+    monkeypatch.setenv("ORRERY_EXEC_CONFIG", str(tmp_path / "missing.json"))
+    assert ex._backend_reuses_vm() is False  # unreadable config: the backend itself refuses the job

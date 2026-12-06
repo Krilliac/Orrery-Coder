@@ -18,7 +18,9 @@ Infrastructure failures (process launch refused, transient isolation backend err
 never as a model failure.  Their problems are counted as failures in the rate (a lower bound, so a flaky backend can never
 raise a score; the executed-only rate is recorded next to it as ``pass_at_k_executed_only``), the entry carries
 ``infra_incomplete``, a run of consecutive infra errors stops the language early, and ``main`` exits 2 after writing the
-report unless ``--allow-infra-errors`` is given.  A backend that overruns the wall limit is a ``timeout`` (a model
+report unless ``--allow-infra-errors`` is given.  Problems with skipped samples (a toolchain that came back mid-run) are
+kept in the denominator the same way (``skipped_incomplete``, ``problems_skipped``) and trip the same exit.  A sandbox
+``untrusted_result`` (hostile or unstoppable sample output) is the sample's own failure, never infra.  A backend that overruns the wall limit is a ``timeout`` (a model
 failure), and refusals that no retry can change (permission, untrusted input with VM reuse, bad timeouts) abort the run.
 The report and ``--dump-samples`` file are rewritten after every language, and ``--completions-cache`` makes model
 generation resumable.
@@ -347,6 +349,10 @@ def summarize_language(report_key: str, exec_lang: str, problems: list, per_prob
     # A problem is scored only when every one of its samples really ran; skipped or infra-failed samples are not model results.
     executed_problems = [r for r in per_problem if r["statuses"] and not any(s in lost for s in r["statuses"])]
     infra_problems = [r for r in per_problem if any(s == ex.STATUS_INFRA_ERROR for s in r["statuses"])]
+    # Problems with a skipped sample (e.g. the C# restore failed for a while) are not model results either, but dropping
+    # them would score a silent subset; they stay in the denominator like infra problems.
+    skipped_problems = [r for r in per_problem if any(s == ex.STATUS_SKIPPED for s in r["statuses"])
+                        and not any(s == ex.STATUS_INFRA_ERROR for s in r["statuses"])]
     entry: dict = {"language": report_key, "exec_language": exec_lang, "toolchain": tool.version,
                    "problems_loaded": len(problems), "problems_executed": len(executed_problems), "counts": counts}
     if dataset is not None:
@@ -356,6 +362,10 @@ def summarize_language(report_key: str, exec_lang: str, problems: list, per_prob
     if infra_problems:
         entry["problems_infra_error"] = len(infra_problems)
         entry["infra_error_reason"] = next((r for r in infra_reasons if r), "infrastructure failure (no detail)")
+    if skipped_problems and executed_problems:
+        entry["problems_skipped"] = len(skipped_problems)
+        entry["skipped_incomplete"] = True
+        entry["skipped_reason"] = next((r for r in skip_reasons if r), "toolchain unavailable for some samples")
     if not executed_problems:
         if infra_problems:
             entry["status"] = "INFRA_ERROR"
@@ -369,7 +379,7 @@ def summarize_language(report_key: str, exec_lang: str, problems: list, per_prob
     entry["samples_per_problem"] = n
     # Conservative: a problem whose samples hit an infrastructure error stays in the denominator, scored only on the
     # samples that really passed, so infrastructure trouble can lower a rate but never raise it.
-    scored = executed_problems + infra_problems
+    scored = executed_problems + infra_problems + skipped_problems
     pk, executed_only = {}, {}
     for k in ks:
         if k <= n:
@@ -381,6 +391,7 @@ def summarize_language(report_key: str, exec_lang: str, problems: list, per_prob
     entry["pass_at_1"] = pk.get("pass@1")
     if infra_problems:
         entry["infra_incomplete"] = True
+    if infra_problems or skipped_problems:
         entry["problems_scored"] = len(scored)
         entry["pass_at_k_executed_only"] = executed_only
     return entry
@@ -671,6 +682,9 @@ def main(argv: Optional[list] = None) -> dict:
                     else f"{entry['language']}: pass@1={entry['pass_at_1']:.4f} over {entry['problems_executed']} problems")
             if entry.get("problems_infra_error") and entry["status"] == "ok":
                 head += f"  WARNING {entry['problems_infra_error']} problems excluded: infra_error ({entry['infra_error_reason']})"
+            if entry.get("skipped_incomplete"):
+                head += (f"  WARNING {entry['problems_skipped']} problems not fully run: skipped, counted as failures "
+                         f"({entry['skipped_reason']})")
             print(f"{head}  counts={json.dumps(c)}")
             write_report()
             flush_dump(False)
@@ -681,11 +695,12 @@ def main(argv: Optional[list] = None) -> dict:
         raise
     report["complete"] = True
     infra_languages = sorted(k for k, e in results.items()
-                             if e.get("status") == "INFRA_ERROR" or e.get("problems_infra_error"))
+                             if e.get("status") == "INFRA_ERROR" or e.get("problems_infra_error")
+                             or e.get("skipped_incomplete"))
     report["infra_error_languages"] = infra_languages
     write_report()
     if infra_languages and not args.allow_infra_errors:
-        print(f"FAILED: infrastructure errors in {', '.join(infra_languages)}; the rates above are lower bounds or absent "
+        print(f"FAILED: infrastructure errors or skipped samples in {', '.join(infra_languages)}; the rates above are lower bounds or absent "
               "(rerun, or pass --allow-infra-errors to accept)", file=sys.stderr)
         raise SystemExit(2)
     return report

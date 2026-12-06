@@ -645,6 +645,7 @@ def test_an_untrusted_sample_is_never_a_pass_through_the_eval_layer(make_session
     sys.path.insert(0, str(ROOT / "orrery-zero" / "eval" / "multilang"))
     import executors as ex
     monkeypatch.setenv("ORRERY_EXEC_ISOLATION", "windows-sandbox")
+    monkeypatch.setenv("ORRERY_EXEC_CONFIG", str(tmp_path / "no-such-exec-isolation.json"))  # never the machine's config
     session, _ = make_session(tamper=lambda host, clone: (clone / "result.mac").write_bytes(b"\2" * 32), sign=False)
     patient(session)
     wsb.set_session(session)
@@ -654,7 +655,8 @@ def test_an_untrusted_sample_is_never_a_pass_through_the_eval_layer(make_session
         result = ex.run_program("py", "x = 1\n", timeout=60.0, compile_timeout=60.0)
     finally:
         wsb.set_session(None)
-    assert result.passed is False and result.status != ex.STATUS_PASS  # no exception: the eval would continue
+    assert result.passed is False and result.status == ex.STATUS_FAIL  # no exception, and not infra: the eval would continue
+    assert "untrusted_result" in result.stderr_tail
 
 
 def test_keyboard_interrupt_does_not_start_a_background_restart(make_session):
