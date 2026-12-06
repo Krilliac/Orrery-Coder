@@ -574,6 +574,7 @@ def preflight_checkpoint_repo(
     fresh_run: bool,
     calibrate: bool,
     job_token: str | None = None,
+    staging_repo: str | None = None,
 ) -> None:
     """Controller-side refusals that would otherwise fire inside the paid job: a checkpoint repo that does not exist
     (a typo; only a first burst, ``fresh_run``, or a calibration may create it) and one that is not private. Read-only.
@@ -583,36 +584,48 @@ def preflight_checkpoint_repo(
     kw: dict[str, Any] = {"repo_id": checkpoint_repo, "repo_type": "model"}
     if token is not None:
         kw["token"] = token
+    info: Any = None
     try:
         info = api_obj.repo_info(**kw)
     except Exception as exc:  # noqa: BLE001
         if type(exc).__name__ not in ("RepositoryNotFoundError", "RevisionNotFoundError"):
             raise
-        if fresh_run or calibrate:
-            return
-        raise RuntimeError(
-            f"Refusing --execute: checkpoint repo {checkpoint_repo!r} does not exist or this token cannot read it, so the "
-            f"job would train from step 0. Check --checkpoint-repo for a typo, or pass --fresh-run on the first burst of "
-            f"a run."
-        ) from exc
-    if getattr(info, "private", None) is not True:
+        if not (fresh_run or calibrate):
+            raise RuntimeError(
+                f"Refusing --execute: checkpoint repo {checkpoint_repo!r} does not exist or this token cannot read it, so "
+                f"the job would train from step 0. Check --checkpoint-repo for a typo, or pass --fresh-run on the first "
+                f"burst of a run."
+            ) from exc
+    # A first burst (fresh_run / calibrate) with a missing repo has nothing to read: the job token's ability to create
+    # it is not probed here, but the staging read below still runs.
+    checkpoint_exists = info is not None
+    if checkpoint_exists and getattr(info, "private", None) is not True:
         raise RuntimeError(
             f"Refusing --execute: checkpoint repo {checkpoint_repo!r} is not private, and the job would upload training "
             f"state and weights to it. Make it private on the Hub (or use another repo)."
         )
     if job_token is not None and job_token != token:
-        job_kw: dict[str, Any] = {"repo_id": checkpoint_repo, "repo_type": "model", "token": job_token}
-        try:
-            job_info = api_obj.repo_info(**job_kw)
-        except Exception as exc:  # noqa: BLE001
-            raise RuntimeError(
-                f"Refusing --execute: the --job-token-env token cannot read checkpoint repo {checkpoint_repo!r} "
-                f"({type(exc).__name__}); grant it read and write on that repo, or the job would fail after it starts."
-            ) from exc
-        if getattr(job_info, "private", None) is not True:
-            raise RuntimeError(
-                f"Refusing --execute: checkpoint repo {checkpoint_repo!r} is not private as seen by the job token."
-            )
+        if checkpoint_exists:
+            job_kw: dict[str, Any] = {"repo_id": checkpoint_repo, "repo_type": "model", "token": job_token}
+            try:
+                job_info = api_obj.repo_info(**job_kw)
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError(
+                    f"Refusing --execute: the --job-token-env token cannot read checkpoint repo {checkpoint_repo!r} "
+                    f"({type(exc).__name__}); grant it read and write on that repo, or the job would fail after it starts."
+                ) from exc
+            if getattr(job_info, "private", None) is not True:
+                raise RuntimeError(
+                    f"Refusing --execute: checkpoint repo {checkpoint_repo!r} is not private as seen by the job token."
+                )
+        if staging_repo:
+            try:
+                api_obj.repo_info(repo_id=staging_repo, repo_type="dataset", token=job_token)
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError(
+                    f"Refusing --execute: the --job-token-env token cannot read staging dataset repo {staging_repo!r} "
+                    f"({type(exc).__name__}); grant it read on that repo, or the job would fail after it starts."
+                ) from exc
 
 
 def _derive_subset_manifest(manifest: dict[str, Any], max_train_shards: int, source_sha256: str) -> tuple[dict[str, Any], list[str]]:
@@ -905,10 +918,14 @@ def _verify_proof_or_report(proof_path: Path) -> tuple[bool, dict[str, Any]]:
 # Match the prefix in plain text, JSON-escaped strings and common binary metadata.
 # A /home or /Users form needs a user segment of at least two characters followed by a separator, so single-letter
 # sandbox fixture users and prose such as 'work' + 'home' + 'tmp' (no user segment) are not flagged; the drive-letter
-# Users form and /root keep their one-character rule.
+# Users form and /root keep their one-character rule. A bare home directory (no trailing separator: end of data,
+# whitespace, quote, comma, semicolon, bracket or NUL) is flagged too, but only when not preceded by a word character,
+# so a word glued to a home-like prefix stays quiet while a mount-prefixed path with a trailing separator is still
+# caught by the separator branch. A bare segment that starts with a dot is a dotfile under a sandbox home, not a user.
 _HOME_PATH = re.compile(
     rb"(?i)(?:[a-z]:[\\/]{1,4}users[/\\]{1,4}[^\\/<>%$\x00\s\"']"
     rb"|[/\\](?:home|users)[/\\]{1,4}[^\\/<>%$\x00\s\"']{2,}[/\\]"
+    rb"|(?<!\w)[/\\](?:home|users)[/\\]{1,4}(?!\.)[^\\/<>%$\x00\s\"']{2,}(?=[\s\"',;)<>\x00]|\Z)"
     rb"|/root[/\\]{1,4}[^\\/<>%$\x00\s\"'])"
 )
 
@@ -2507,9 +2524,15 @@ def launch_cloud_training(
         job_token = (os.environ.get(job_token_env) or "").strip()
         if not job_token:
             raise RuntimeError(f"--job-token-env {job_token_env}: that environment variable is empty or unset")
+        if job_token == eff_token and not allow_owner_token_in_job:
+            raise RuntimeError(
+                f"--job-token-env {job_token_env} holds the same token as the owner login token, so the job would run "
+                f"with full owner access; create a separate fine-grained token, or pass --allow-owner-token-in-job to "
+                f"accept that explicitly."
+            )
     preflight_checkpoint_repo(
         api_obj, eff_checkpoint, eff_token, fresh_run=fresh_run, calibrate=calibrate,
-        job_token=job_token if job_token_env else None,
+        job_token=job_token if job_token_env else None, staging_repo=eff_staging,
     )
     kw["secrets"] = {"HF_TOKEN": job_token}
     kw["token"] = eff_token

@@ -656,10 +656,12 @@ def test_bench_run_charges_nothing_when_the_client_cannot_be_built(zb, tmp_path,
 
 @pytest.mark.parametrize("patch", [
     {"gate": 0}, {"gate": _DROP}, {"python_files_sha256": {"app.py": "0" * 64, "bench_core.py": "0" * 64}},
-    {"server_time_unix": time.time() + 120.0}, {"server_time_unix": float("nan")},
+    {"server_time_unix": "SKEW-120S"}, {"server_time_unix": float("nan")},
     {"endpoint_sizes": {"/bench_large": "large", "/bench_xlarge": "tiny"}}, {"endpoint_sizes": {}},
 ], ids=["no-gate-0", "no-gate-key", "hash-mismatch", "skew-120s", "skew-nan", "unknown-size", "no-sizes"])
 def test_verify_space_refuses_before_charging(zb, tmp_path, monkeypatch, patch):
+    if patch.get("server_time_unix") == "SKEW-120S":
+        patch = {"server_time_unix": time.time() + 120.0}  # evaluated now, not at collection, so long runs cannot erode it
     ledger = tmp_path / "ledger.json"
     fake = _FakeClient(zb, json.dumps({"metrics": {}, "config": {}}), info_patch=patch)
     monkeypatch.setattr(zb, "_client", lambda space_id: fake)

@@ -77,17 +77,28 @@ def _private_branch_files(root, base, cloud):
 
 
 # Files that legitimately contain home-path-shaped text because they ARE the home-path detector's patterns or test
-# vectors. Reviewed by hand; keyed by repo-relative path. Anything else that matches fails the test.
+# vectors. Reviewed by hand; keyed by repo-relative path to (number of lines that match, why). The count pins the
+# reviewed content: a new home path added to one of these files changes the count and fails the test.
 _HOME_PATH_DETECTOR_FILES = {
-    "orrery-zero/hf_cloud/zerogpu_bench.py": "the harvester's own refusal text and regex describing the forbidden path forms",
-    "orrery/tests/test_zerogpu_bench.py": "test vectors (UTF-16 and mixed-case drive paths) for the harvester's home-path refusal",
-    "orrery/tests/test_exec_isolation_core.py": "a regex that scans the guest sources for host home paths",
+    "orrery-zero/hf_cloud/zerogpu_bench.py": (
+        1, "the harvester's own refusal text and regex describing the forbidden path forms"),
+    "orrery/tests/test_zerogpu_bench.py": (
+        1, "test vectors (UTF-16 and mixed-case drive paths) for the harvester's home-path refusal"),
+    "orrery/tests/test_exec_isolation_core.py": (
+        1, "a regex that scans the guest sources for host home paths"),
 }
 
 
 def test_branch_added_files_do_not_embed_home_paths(cloud):
-    hits = [h for h in _private_branch_files(ROOT, "899ddd4", cloud) if h not in _HOME_PATH_DETECTOR_FILES]
-    assert not hits, hits
+    hits = _private_branch_files(ROOT, "899ddd4", cloud)
+    assert not [h for h in hits if h not in _HOME_PATH_DETECTOR_FILES], hits
+
+
+def test_the_home_path_allowlist_is_pinned_to_the_reviewed_matching_lines(cloud):
+    for name, (expected, _why) in _HOME_PATH_DETECTOR_FILES.items():
+        lines = (ROOT / name).read_bytes().splitlines()
+        matching = [line for line in lines if cloud._contains_home_path(line)]
+        assert len(matching) == expected, (name, len(matching), expected)
 
 
 def test_untracked_home_path_uses_the_upload_policy(tmp_path, cloud):
@@ -415,12 +426,27 @@ def test_home_path_detector_still_flags_real_paths(cloud, text):
     assert cloud._contains_home_path(('{"p": "' + text.replace("\\", "\\\\") + '"}').encode("utf-8"))
 
 
+@pytest.mark.parametrize("data", [
+    _SEP.join(("", "home", "nathan")),
+    '{"home": "' + _SEP.join(("", "home", "nathan")) + '"}',
+    "HOME=" + _SEP.join(("", "home", "nathan")) + "\n",
+    "dir is " + _SEP.join(("", "home", "alice")),
+    _SEP.join(("", "Users", "carol")),
+    "'" + _SEP.join(("", "Users", "carol")) + "'",
+    "a, " + _SEP.join(("", "home", "alice")) + ", b",
+])
+def test_home_path_detector_flags_a_bare_home_directory_without_a_trailing_separator(cloud, data):
+    assert cloud._contains_home_path(data.encode("utf-8"))
+    assert cloud._contains_home_path(data.encode("utf-16-le"))
+
+
 @pytest.mark.parametrize("text", [
     _SEP.join(("", "home", "u", ".bashrc")),
     "cat " + _SEP.join(("", "home", "u", ".bashrc")),
     "work" + _SEP.join(("", "home", "tmp")),
     "work" + _SEP.join(("", "home", "tmp")) + " is the scratch area",
     "LX" + _SEP.join(("", "home", ".gitconfig")),
+    'LX + "' + _SEP.join(("", "home", ".gitconfig")) + '"',
     _SEP.join(("", "home")),
     _SEP.join(("", "Users")),
 ])

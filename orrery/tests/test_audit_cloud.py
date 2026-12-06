@@ -368,6 +368,74 @@ def test_the_job_token_is_also_checked_against_the_checkpoint_repo_before_any_sp
     assert len(ok.submitted) == 1 and "hf_ScopedJobToken000" in ok.info_tokens
 
 
+class _JobTokenFailsApi(_OkApi):
+    """The job token's read of one repo type raises ``exc``; everything else answers like _OkApi."""
+
+    def __init__(self, exc, fail_repo_type):
+        super().__init__()
+        self.exc, self.fail_repo_type, self.calls = exc, fail_repo_type, []
+
+    def repo_info(self, repo_id, repo_type=None, token=None):
+        self.calls.append((repo_id, repo_type, token))
+        if token == "hf_ScopedJobToken000" and repo_type == self.fail_repo_type:
+            raise self.exc
+        if token == "hf_ScopedJobToken000":
+            return type("Info", (), {"private": True})()
+        return super().repo_info(repo_id, repo_type=repo_type, token=token)
+
+
+class _StubResponse:
+    status_code = 503
+    request = None
+    headers: dict = {}
+    text = ""
+
+    def json(self):
+        return {}
+
+
+def _http_error():
+    from huggingface_hub.errors import HfHubHTTPError
+
+    return HfHubHTTPError("503 Service Unavailable", response=_StubResponse())
+
+
+@pytest.mark.parametrize("make_exc", [lambda: OSError("connection reset"), _http_error], ids=["oserror", "http-error"])
+@pytest.mark.parametrize("fail_repo_type,match", [("model", "cannot read checkpoint repo"),
+                                                  ("dataset", "cannot read staging dataset repo")])
+def test_the_job_token_preflight_fails_closed_on_any_error(ct, tmp_path, monkeypatch, make_exc, fail_repo_type, match):
+    monkeypatch.setenv("ORRERY_TEST_JOB_TOKEN", "hf_ScopedJobToken000")
+    api = _JobTokenFailsApi(make_exc(), fail_repo_type)
+    with pytest.raises(RuntimeError, match=match):
+        _plain_launch(ct, tmp_path, api=api, execute=True, token="hf_OwnerLoginToken1", staging_repo="u/s",
+                      checkpoint_repo="u/c", total_tokens=10**9, job_token_env="ORRERY_TEST_JOB_TOKEN",
+                      override_cumulative_cap=True)
+    assert api.submitted == []
+    assert not (tmp_path / "spend.json").exists() or "pending" not in (tmp_path / "spend.json").read_text(encoding="utf-8")
+
+
+def test_the_job_token_also_reads_the_staging_dataset_repo(ct, tmp_path, monkeypatch):
+    monkeypatch.setenv("ORRERY_TEST_JOB_TOKEN", "hf_ScopedJobToken000")
+    api = _JobTokenFailsApi(OSError("unused"), "none")
+    _plain_launch(ct, tmp_path, api=api, execute=True, token="hf_OwnerLoginToken1", staging_repo="u/s",
+                  checkpoint_repo="u/c", total_tokens=10**9, job_token_env="ORRERY_TEST_JOB_TOKEN",
+                  override_cumulative_cap=True)
+    assert ("u/s", "dataset", "hf_ScopedJobToken000") in api.calls and len(api.submitted) == 1
+
+
+def test_a_job_token_that_is_the_owner_token_is_refused_unless_allowed(ct, tmp_path, monkeypatch):
+    monkeypatch.setenv("ORRERY_TEST_JOB_TOKEN", "hf_OwnerLoginToken1")
+    kw = dict(execute=True, token="hf_OwnerLoginToken1", staging_repo="u/s", checkpoint_repo="u/c", total_tokens=10**9,
+              job_token_env="ORRERY_TEST_JOB_TOKEN", override_cumulative_cap=True)
+    refused = _OkApi()
+    with pytest.raises(RuntimeError, match="same token as the owner"):
+        _plain_launch(ct, tmp_path, api=refused, **kw)
+    assert refused.submitted == []
+    allowed = _OkApi()
+    _plain_launch(ct, tmp_path, api=allowed, allow_owner_token_in_job=True, **kw)
+    assert len(allowed.submitted) == 1
+
+
 def test_the_cloud_tests_do_not_depend_on_how_full_the_temp_volume_is(tmp_path):
     assert shutil.disk_usage(tmp_path).free >= 8 * 1024**3  # conftest.py: the 256 MB snapshot margin never trips by accident
 
