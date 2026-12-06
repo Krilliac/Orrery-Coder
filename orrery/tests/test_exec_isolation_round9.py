@@ -105,8 +105,14 @@ def test_write_file_refuses_names_the_bundle_refuses(tmp_path, path):
     with _box(tmp_path) as box:
         out = protocol.execute_call(box, "write_file", {"path": path, "content": "x"})
         assert out["ok"] is False
-        if not (os.name == "nt" and path in ("a:b.txt", "q?.txt")):  # only these two are rejected by Windows itself, before the name rule
-            assert "not allowed" in out["error"], out
+        if os.name == "nt" and path == "a:b.txt":
+            # Windows reads "a:" as a drive, so the sandbox's own drive check in resolve() refuses it before the name rule
+            assert "absolute path not allowed" in out["error"], out
+        elif os.name == "nt" and path == "q?.txt":
+            # resolve() looks at the path before the name rule, and Windows itself refuses "?" in a name (ERROR_INVALID_NAME)
+            assert "WinError 123" in out["error"], out
+        else:
+            assert "not allowed in the sandbox" in out["error"], out  # the name rule
         assert not any(p.name == Path(path).name for p in box.workdir.rglob("*"))
 
 
@@ -157,50 +163,6 @@ def test_pack_sandbox_tree_names_the_model_content_as_untrusted_and_a_host_error
 
 
 # ====================================================================================================== BLOCKING 3: vanishing files
-def test_a_file_that_vanishes_between_the_listing_and_the_look_is_not_over_quota(tmp_path, monkeypatch):
-    (tmp_path / "keep").write_bytes(b"x" * 7)
-    (tmp_path / "gone").write_bytes(b"y" * 9)
-    real = os.lstat
-
-    def lstat(path, *a, **k):
-        if os.path.basename(str(path)) == "gone":
-            raise FileNotFoundError(errno.ENOENT, "vanished")
-        return real(path, *a, **k)
-    monkeypatch.setattr(linux_runner.os, "lstat", lstat)
-    assert linux_runner._tree_bytes(str(tmp_path)) == 7
-
-
-def test_a_directory_that_vanishes_during_the_walk_is_not_over_quota(tmp_path, monkeypatch):
-    (tmp_path / "keep").write_bytes(b"x" * 7)
-    real_walk = os.walk
-
-    def walk(path, onerror=None, **kw):
-        yield from real_walk(path, onerror=onerror, **kw)
-        onerror(FileNotFoundError(errno.ENOENT, "scandir: the directory is gone"))
-    monkeypatch.setattr(linux_runner.os, "walk", walk)
-    assert linux_runner._tree_bytes(str(tmp_path)) == 7
-
-
-@pytest.mark.parametrize("code", [errno.EACCES, errno.EPERM, errno.EIO])
-def test_other_errors_still_count_as_unreadable(tmp_path, monkeypatch, code):
-    (tmp_path / "keep").write_bytes(b"x")
-    real_walk, real_lstat = os.walk, os.lstat
-
-    def walk(path, onerror=None, **kw):
-        yield from real_walk(path, onerror=onerror, **kw)
-        onerror(OSError(code, "denied"))
-    monkeypatch.setattr(linux_runner.os, "walk", walk)
-    assert linux_runner._tree_bytes(str(tmp_path)) == linux_runner.UNREADABLE_TREE
-    monkeypatch.undo()
-
-    def lstat(path, *a, **k):
-        if os.path.basename(str(path)) == "keep":
-            raise OSError(code, "denied")
-        return real_lstat(path, *a, **k)
-    monkeypatch.setattr(linux_runner.os, "lstat", lstat)
-    assert linux_runner._tree_bytes(str(tmp_path)) == linux_runner.UNREADABLE_TREE
-
-
 # ====================================================================================================== SHOULD: the job parent
 def _posix_stat(monkeypatch, parent, *, mode=stat.S_IFDIR | 0o700, uid=1000):
     """Make ``lstat(parent)`` answer like a Linux directory (the fakes run on Windows too) and the runner believe it is on POSIX."""
@@ -354,20 +316,6 @@ def test_windows_storage_errors_by_winerror(tmp_path, monkeypatch, winerror, exp
 
 
 # ====================================================================================================== SHOULD: tests for the surviving mutations
-def test_the_watcher_verdict_combines_the_walk_and_the_disk(tmp_path):
-    (tmp_path / "f").write_bytes(b"x" * 10)
-    limit = 100
-    assert linux_runner._quota_exceeded(str(tmp_path), limit, 10_000, 10_000) is False
-    assert linux_runner._quota_exceeded(str(tmp_path), limit, 10_000, 10_000 - 3 * limit) is True  # small walk, big disk loss
-    assert linux_runner._quota_exceeded(str(tmp_path), 5, 10_000, 10_000) is True  # big walk, no disk loss
-    assert linux_runner._quota_exceeded(str(tmp_path), limit, None, None) is False  # no free-space reading: the walk decides
-
-
-def test_the_watcher_thread_uses_that_verdict():
-    source = (ROOT / "orrery" / "exec_isolation" / "guest" / "linux_runner.py").read_text(encoding="utf-8")
-    assert "if _quota_exceeded(self.job_root, limit, free_at_start, _free_bytes(self.job_root), misses):" in source
-
-
 def test_the_wsb_session_hands_its_inside_roots_to_the_mapping_check(make_session, tmp_path, monkeypatch):
     sentinel = tmp_path / "nowhere"
     monkeypatch.setattr(wsb.WsbSession, "_forbidden_inside", lambda self: [sentinel])  # fake_home stubs it to []; this test does not

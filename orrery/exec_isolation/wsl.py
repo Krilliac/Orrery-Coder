@@ -35,7 +35,7 @@ PYTHON = "/usr/bin/python3"
 EXPECTED_CHECKS = frozenset({"no_wsl_interop_binfmt", "no_mnt_c", "no_windows_drive_mounts", "cmd_exe_not_runnable",
                              "cmd_exe_not_on_path", "wsl_conf_locked_down", "not_root", "no_sudo_group", "bwrap_works",
                              "bwrap_hardening_flags", "seccomp_blocks_vsock", "no_nested_userns", "io_uring_denied",
-                             "io_uring_sysctl"})
+                             "io_uring_sysctl", "job_quota", "read_only_root"})
 # WSL_DISTRIBUTION_FLAGS: ENABLE_INTEROP | APPEND_NT_PATH | ENABLE_DRIVE_MOUNTING
 LXSS_UNSAFE_FLAGS = 0x1 | 0x2 | 0x4
 LXSS_KEY = r"Software\Microsoft\Windows\CurrentVersion\Lxss"
@@ -230,6 +230,12 @@ class WslSession:
                 logging.getLogger("orrery.exec_isolation").warning(
                     "wsl: %d tool-use call(s) failed as untrusted (the tree could not be sent, or the guest's result was refused)",
                     self.untrusted_tooluse_samples)
+            if self._terminate_first and not self._identity_ok:
+                # A restart is owed, but the last verification did not get past the identity checks, so this may not be the dedicated
+                # distro: it is not terminated. Said out loud; the next session restarts the distro before its first verification anyway.
+                logging.getLogger(__name__).warning(
+                    "wsl: a distro restart was owed at close but skipped (the last verification did not pass the identity checks); "
+                    "the next session restarts it first")
             if self._terminate_first and self._identity_ok:  # a suspicious job ran and the distro was never restarted: do it now
                 self._terminate_first = False
                 try:

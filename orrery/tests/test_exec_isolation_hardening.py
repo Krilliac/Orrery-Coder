@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT))
 from orrery.exec_isolation import config, langspec, mapping, wire, wsb, wsl  # noqa: E402
 from orrery.exec_isolation.guest import bundle, exchange, linux_runner, seccomp  # noqa: E402
 from orrery.execution_guard import ExecutionRefused  # noqa: E402
-from orrery.tests.exec_isolation_fakes import (VM_ID, FakeVmDriver, FakeWslTransport, ScriptedExecutor, patient, virtual_clock,  # noqa: E402
+from orrery.tests.exec_isolation_fakes import (VM_ID, FakeJobQuota, FakeVmDriver, FakeWslTransport, ScriptedExecutor, patient, virtual_clock,  # noqa: E402
                                                echo_token_script, fake_home, multilang_request, wsb_config, wsl_config)
 from orrery.tests.test_exec_isolation_core import _try_link  # noqa: E402
 
@@ -558,7 +558,8 @@ def test_leftover_job_files_mark_the_result_dirty(tmp_path, monkeypatch):
     plan = langspec.linux_multilang(multilang_request("py"), "ab" * 16, transport.caps, {})
     plan.spec["nonce"] = "cd" * 16
     out = io.BytesIO()
-    linux_runner.handle(plan.spec, data, out, executor_factory=lambda root, limits: transport.executor, job_parent=str(tmp_path))
+    linux_runner.handle(plan.spec, data, out, executor_factory=lambda root, limits: transport.executor, job_parent=str(tmp_path),
+                        quota_factory=FakeJobQuota)
     result, _bundle = wsl.WslSession._parse_reply(out.getvalue(), "cd" * 16, "ab" * 16, plan)
     assert result.dirty is True
 

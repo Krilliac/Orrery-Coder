@@ -79,7 +79,8 @@ def test_network_fails_inside_a_job(backend):
 
 
 def test_writes_outside_the_job_directory_fail(backend):
-    program = ("import os\nfor path in ('/usr/orrery_probe', '/etc/orrery_probe', '/opt/orrery_probe', '/proc/sys/kernel/hostname'):\n"
+    program = ("import os\nfor path in ('/usr/orrery_probe', '/etc/orrery_probe', '/opt/orrery_probe', '/proc/sys/kernel/hostname',\n"
+               "             '/orrery_probe', '/dev/orrery_probe'):\n"
                "    try:\n        open(path, 'w').write('x')\n    except OSError:\n        continue\n"
                "    raise SystemExit('writable: ' + path)\n")
     assert run_lang("py", program).passed
@@ -153,6 +154,18 @@ def test_tmp_and_dev_shm_are_size_bounded(backend):
     out = run_bash(adapter, "dd if=/dev/zero of=/tmp/fill bs=1M count=300 2>&1 | tail -1; "
                             "dd if=/dev/zero of=/dev/shm/fill bs=1M count=300 2>&1 | tail -1; echo done")
     assert "No space left" in out["stdout"] and out["stdout"].count("No space left") >= 2, out["stdout"]
+
+
+def test_the_job_tree_quota_is_enforced_by_the_kernel(backend):
+    """The job tree is a capped tmpfs: past its size, or past its file cap, a write fails with ENOSPC, renames or not; the step is over quota."""
+    adapter, caps, session = backend
+    fill = run_bash(adapter, "mkdir -p a/b c; dd if=/dev/zero of=a/b/fill bs=1M count=300 2>&1 | tail -1; "
+                             "for i in $(seq 1 50); do mv a x && mv x a; mv a/b c/b && mv c/b a/b; done; echo moved")
+    assert "No space left" in fill["stdout"] and fill["truncated"] is True, fill
+    many = run_bash(adapter, "n=0; while : > f$n 2>/dev/null; do n=$((n+1)); [ $n -gt 70000 ] && break; done; echo n=$n")
+    assert many["truncated"] is True and "n=70001" not in many["stdout"], many["stdout"]
+    small = run_bash(adapter, "dd if=/dev/zero of=ok bs=1M count=8 2>&1 | tail -1")
+    assert small["truncated"] is False, small
 
 
 def test_registry_flags_of_the_distro_have_interop_append_path_and_automount_cleared(backend):

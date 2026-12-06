@@ -23,7 +23,7 @@ sys.path.insert(0, str(ROOT / "orrery-zero" / "eval" / "multilang"))
 from orrery.exec_isolation import mapping, wire, wsb, wsl  # noqa: E402
 from orrery.exec_isolation.guest import bundle, jobcore, linux_runner, seccomp, winuser  # noqa: E402
 from orrery.execution_guard import ExecutionRefused  # noqa: E402
-from orrery.tests.exec_isolation_fakes import fake_home  # noqa: E402,F401
+from orrery.tests.exec_isolation_fakes import FakeJobQuota, fake_home  # noqa: E402,F401
 from orrery.tests.test_exec_isolation_hardening import FakeUserApi  # noqa: E402
 from orrery.tests.test_exec_isolation_round4 import elsewhere, tree  # noqa: E402
 from orrery.tests.test_exec_isolation_round5 import _mgr  # noqa: E402
@@ -115,28 +115,6 @@ def test_wsl_jobs_live_on_the_distros_disk_not_in_ram():
     assert linux_runner.JOB_PARENT == "/var/tmp/orrery-jobs" and not linux_runner.JOB_PARENT.startswith("/dev/shm")
 
 
-def test_a_directory_the_walk_cannot_enter_counts_as_over_quota(tmp_path, monkeypatch):
-    (tmp_path / "a").mkdir()
-    (tmp_path / "a" / "f").write_bytes(b"x" * 10)
-    assert linux_runner._tree_bytes(str(tmp_path)) == 10
-
-    real_walk = os.walk
-
-    def walk(path, onerror=None, **kw):
-        yield from real_walk(path, onerror=onerror, **kw)
-        if onerror is not None:
-            onerror(PermissionError("scandir denied"))  # what os.walk does for a 0300 directory
-    monkeypatch.setattr(linux_runner.os, "walk", walk)
-    assert linux_runner._tree_bytes(str(tmp_path)) == linux_runner.UNREADABLE_TREE > 1 << 40
-
-
-def test_space_held_by_unlinked_open_files_is_noticed():
-    limit = 256 << 20
-    assert linux_runner._space_drained(10 << 30, (10 << 30) - 2 * limit - 1, limit) is True
-    assert linux_runner._space_drained(10 << 30, (10 << 30) - limit, limit) is False
-    assert linux_runner._space_drained(None, 5, limit) is False and linux_runner._space_drained(5, None, limit) is False
-
-
 @pytest.mark.parametrize("arch,number", [("x86_64", 319), ("aarch64", 279)])
 def test_memfd_create_is_denied(arch, number):
     table = seccomp.denied_actions(arch)
@@ -172,7 +150,7 @@ def test_the_job_parent_is_created_with_owner_only_mode(tmp_path):
             return jobcore.StepOutcome(0)
     spec = _spec()
     spec["nonce"] = "n" * 32
-    linux_runner.handle(spec, b"", Out(), executor_factory=lambda root, rl: Executor(), job_parent=str(parent))
+    linux_runner.handle(spec, b"", Out(), executor_factory=lambda root, rl: Executor(), job_parent=str(parent), quota_factory=FakeJobQuota)
     assert parent.is_dir() and out
 
 

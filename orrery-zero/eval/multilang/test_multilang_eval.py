@@ -34,6 +34,7 @@ def test_model_eval_uses_task_and_language_file_header(tmp_path, monkeypatch):
     from orrery import code_tokenizer, formats
     from orrery.tests.tokenizer_fixture import shard_prompt_tokens
 
+    monkeypatch.delenv("ORRERY_EXEC_ISOLATION", raising=False)  # an isolation backend set in the caller's shell must not reroute the stubs
     tok = code_tokenizer.train_code_tokenizer(tmp_path / "tok", ["def f():\n    pass\n"], vocab_size=400)
     sep = tok.get_vocab()[formats.FILE_SEP]
     model = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=128))
@@ -70,6 +71,7 @@ def test_model_eval_refuses_a_problem_without_a_trusted_harness(tmp_path, monkey
     import run_e1_harness as harness
     from orrery import code_tokenizer, formats
 
+    monkeypatch.delenv("ORRERY_EXEC_ISOLATION", raising=False)  # an isolation backend set in the caller's shell must not reroute the stubs
     tok = code_tokenizer.train_code_tokenizer(tmp_path / "tok", ["def f():\n    pass\n"], vocab_size=400)
     sep = tok.get_vocab()[formats.FILE_SEP]
     model = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=128), generate=lambda input_ids, **kw: input_ids)

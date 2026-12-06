@@ -35,7 +35,8 @@ except ImportError:  # run as a script inside the distro
 REQUEST_MAGIC = b"ORRIN001"
 MAX_JSON = 1 << 20
 MAX_BUNDLE = 48 << 20
-# On the distro's disk, not /dev/shm: /dev/shm is RAM of the shared WSL2 VM and has no size cap of its own. The per-job tree quota below still applies.
+# Holds the job MOUNT POINTS (on the distro's disk). Each job's tree is a size- and inode-capped tmpfs mounted over its directory in a
+# private namespace (PrivateTmpfs): RAM of the shared WSL2 VM, but never more than max_tree_mb of it; never the uncapped /dev/shm.
 JOB_PARENT = "/var/tmp/orrery-jobs"
 BWRAP = "/usr/bin/bwrap"
 SANDBOX = "/sandbox"
@@ -106,78 +107,126 @@ def seccomp_pipe() -> int:
     return read_fd
 
 
-UNREADABLE_TREE = 1 << 60  # what _tree_bytes reports when it cannot look into the tree: over any quota
+TMPFS_INODES = 65536  # inode cap of the job filesystem: a flood of empty files (no bytes, so no size) stops here; kernel memory for 64k inodes is bounded
+PROBE_TREE_BYTES = 8 << 20  # job filesystem of the self-check probes (they write next to nothing)
+CLONE_NEWNS = 0x00020000
+CLONE_NEWUSER = 0x10000000
+MS_NOSUID = 2
+MS_NODEV = 4
+MS_REC = 0x4000
+MS_PRIVATE = 1 << 18
+MNT_DETACH = 2
 
 
-MAX_CONSECUTIVE_MISSES = 3  # polls in a row in which a DIRECTORY vanished under the same parent even after a re-walk
+class QuotaUnavailable(OSError):
+    """The size-capped job filesystem could not be set up: the job is refused, never run on an unbounded directory."""
 
 
-def _scan(path: str) -> tuple[int, list[str], list[str]]:
-    """One walk: (bytes, parents of directories that vanished mid-walk, other problems). A FILE that vanished between the listing and the
-    look (a compiler's or the interpreter's temp file, which TMPDIR makes common) counts for nothing and is not a miss: the files a
-    job could hide that way are caught by the disk-free backstop (``_space_drained``). A directory that cannot be listed (ENOENT) is a
-    miss, recorded by its parent."""
-    total = 0
-    vanished: list[str] = []
-    unreadable: list[str] = []
-
-    def walk_error(error: OSError) -> None:
-        if error.errno == errno.ENOENT:
-            vanished.append(os.path.dirname(error.filename) if error.filename else path)
-        else:
-            unreadable.append(str(error))
-
-    for base, _dirs, files in os.walk(path, onerror=walk_error):
-        for name in files:
-            try:
-                total += os.lstat(os.path.join(base, name)).st_size
-            except FileNotFoundError:
-                continue
-            except OSError:
-                unreadable.append(name)
-    return total, vanished, unreadable
+def _libc():
+    """libc with the prototypes of the three calls used here (``mount`` takes an ``unsigned long`` flags argument: an untyped ctypes call
+    would pass a C int, which the x86-64 ABI does not widen)."""
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.unshare.argtypes, libc.unshare.restype = [ctypes.c_int], ctypes.c_int
+    libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_char_p]
+    libc.mount.restype = ctypes.c_int
+    libc.umount2.argtypes, libc.umount2.restype = [ctypes.c_char_p, ctypes.c_int], ctypes.c_int
+    return libc
 
 
-def _tree_bytes(path: str, misses: dict[str, int] | None = None) -> int:
-    """Bytes under ``path``. A directory (or file) that cannot be read counts as over quota: a job that makes a directory it cannot
-    list (mode 0300) must not hide what is in it from the watcher. A file that vanished mid-walk counts for nothing. A DIRECTORY that
-    vanished mid-walk (renamed away by a job, or removed) is walked for again once, at once: a rename within the tree is then counted
-    under its new name. If the second walk loses a directory again, that is a miss, keyed by the parent directory (the stable part;
-    a job rotating the names cannot dodge it), and ``misses`` carries the count between the watcher's polls: the same parent losing a
-    directory in ``MAX_CONSECUTIVE_MISSES`` polls in a row is over quota."""
-    total, vanished, unreadable = _scan(path)
-    if vanished:
-        total, vanished, unreadable = _scan(path)  # the re-walk: a directory renamed within the tree shows up under its new name now
-    if misses is not None:
-        keys = {os.path.relpath(parent, path) for parent in vanished}
-        for key in list(misses):
-            if key not in keys:
-                del misses[key]  # it did not vanish this time: the run of misses is over
-        for key in keys:
-            misses[key] = misses.get(key, 0) + 1
-            if misses[key] >= MAX_CONSECUTIVE_MISSES:
-                unreadable.append(key)
-    return UNREADABLE_TREE if unreadable else total
+def _errno_text() -> str:
+    import ctypes
+    return os.strerror(ctypes.get_errno())
 
 
-def _space_drained(free_at_start: int | None, free_now: int | None, limit: int) -> bool:
-    """More than twice the tree quota gone from the disk: space held by files unlinked while still open (the walk cannot see them)."""
-    return free_at_start is not None and free_now is not None and free_at_start - free_now > 2 * limit
-
-
-def _quota_exceeded(job_root: str, limit: int, free_at_start: int | None, free_now: int | None,
-                    misses: dict[str, int] | None = None) -> bool:
-    """The watcher's verdict: the tree walk is over ``limit`` (or cannot be read), or the disk lost more than twice the limit."""
-    # space held by files a job unlinked while keeping them open is not in the walk, but it is gone from the disk
-    return _space_drained(free_at_start, free_now, limit) or _tree_bytes(job_root, misses) > limit
-
-
-def _free_bytes(path: str) -> int | None:
+def _write_proc(path: str, text: str) -> None:
+    """One write(2) call: the kernel accepts a uid_map/gid_map only as a single write."""
+    data = text.encode("ascii")
+    fd = os.open(path, os.O_WRONLY)
     try:
-        stat = os.statvfs(path)
-    except (OSError, AttributeError):
+        if os.write(fd, data) != len(data):
+            raise OSError(errno.EIO, "short write", path)
+    finally:
+        os.close(fd)
+
+
+class PrivateTmpfs:
+    """The job's writable tree: a tmpfs capped at ``size_bytes`` and ``inodes`` that only this runner process (and the bwrap job under it)
+    can see. The KERNEL enforces the quota: a write past the size, or a file past the inode cap, fails with ENOSPC inside the job, whatever
+    the job does with names, parents, renames, hard links or files it unlinked while keeping them open (their pages stay charged to the
+    filesystem until the last descriptor closes). Nothing is walked to enforce it.
+
+    Privilege: the runner is the unprivileged ``orrery`` user (no sudo), so it cannot ``mount`` in the distro's namespace. ``mount`` makes a
+    private user + mount namespace for this process (``unshare(CLONE_NEWUSER | CLONE_NEWNS)``, its uid and gid mapped to themselves: no new
+    identity, and its capabilities exist only inside that namespace; they are dropped at the ``execve`` of bwrap because the mapped uid is not
+    0) and mounts the tmpfs over the job directory there. The same kernel facility (an unprivileged user namespace mounting a sized tmpfs) is
+    what bwrap's own ``--size --tmpfs`` already needs. The mount exists only in this namespace, so it vanishes with the runner on every exit
+    path (normal, timeout, kill), and its pages are RAM of the WSL2 VM bounded by ``size_bytes``.
+
+    Thread affinity: the kernel refuses ``unshare(CLONE_NEWUSER)`` in a multi-threaded process, so ``mount`` runs on the main thread before any
+    worker thread exists (it checks). The process stays in the new namespaces for the rest of its life: one ``mount`` per process.
+    Ownership: created, mounted and cleaned up by ``handle`` (cleanup in ``finally``); not shared across threads."""
+
+    def __init__(self, path: str, size_bytes: int, inodes: int = TMPFS_INODES) -> None:
+        self.path = path
+        self.size_bytes = int(size_bytes)
+        self.inodes = int(inodes)
+        self.mounted = False
+        if self.size_bytes <= 0 or self.inodes <= 0:
+            raise QuotaUnavailable("the job filesystem needs a positive size and inode cap")  # tmpfs reads size=0 as "no limit"
+
+    def mount(self) -> None:
+        if threading.active_count() != 1:
+            raise QuotaUnavailable("the job filesystem must be mounted before any thread starts")
+        libc = _libc()
+        uid, gid = os.geteuid(), os.getegid()
+        if libc.unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0:
+            raise QuotaUnavailable("cannot create a private mount namespace: " + _errno_text())
+        try:
+            _write_proc("/proc/self/setgroups", "deny")  # required before an unprivileged gid_map
+            _write_proc("/proc/self/uid_map", f"{uid} {uid} 1\n")
+            _write_proc("/proc/self/gid_map", f"{gid} {gid} 1\n")
+        except OSError as exc:
+            raise QuotaUnavailable("cannot map the private namespace: " + str(exc.strerror or exc.errno)) from None
+        if libc.mount(None, b"/", None, MS_REC | MS_PRIVATE, None) != 0:
+            raise QuotaUnavailable("cannot make the mounts private: " + _errno_text())
+        options = f"size={self.size_bytes},nr_inodes={self.inodes},mode=0700,uid={uid},gid={gid}".encode("ascii")
+        if libc.mount(b"orrery-job", os.fsencode(self.path), b"tmpfs", MS_NOSUID | MS_NODEV, options) != 0:
+            raise QuotaUnavailable("cannot mount the job filesystem: " + _errno_text())
+        self.mounted = True
+
+    def cleanup(self) -> bool:
+        """Unmount. True = it is still mounted (the caller marks the result dirty). The namespace dies with the process anyway."""
+        if not self.mounted:
+            return False
+        if _libc().umount2(os.fsencode(self.path), MNT_DETACH) == 0:
+            self.mounted = False
+        return self.mounted
+
+
+def _job_fs(job_root: str):
+    try:
+        return os.statvfs(job_root)
+    except (OSError, AttributeError):  # AttributeError: not a POSIX host (the fake-layer tests)
         return None
-    return stat.f_bavail * stat.f_frsize
+
+
+def _quota_hit(job_root: str) -> bool:
+    """The kernel's own accounting of the job filesystem: no free block or no free inode left, i.e. the job is getting ENOSPC. Names and
+    renames cannot change these counters, so this is the verdict; there is no tree walk and no miss rule."""
+    info = _job_fs(job_root)
+    return info is not None and (info.f_bavail == 0 or info.f_favail == 0)
+
+
+def _quota_note(job_root: str) -> bytes:
+    """The over-quota line appended to the step's stderr, with the filesystem's own figures (not a walk, which a job could race)."""
+    info = _job_fs(job_root)
+    if info is None:
+        return b"\n[orrery] job filesystem full: over quota\n"
+    used = (info.f_blocks - info.f_bfree) * info.f_frsize
+    files = info.f_files - info.f_ffree
+    return (f"\n[orrery] job filesystem full ({used} of {info.f_blocks * info.f_frsize} bytes, {files} of {info.f_files} files): "
+            "over quota\n").encode("ascii")
 
 
 def _kill_session(sid: int) -> None:
@@ -226,19 +275,29 @@ class BwrapExecutor:
         for path in RO_BINDS:
             cmd += ["--ro-bind-try", path, path]
         # WSL itself mounts the Windows driver store under /usr/lib/wsl even with automount disabled: hide it from jobs.
-        for masked in MASKED_DIRS:
-            if os.path.isdir(masked):
-                cmd += ["--tmpfs", masked]
+        masks = [masked for masked in MASKED_DIRS if os.path.isdir(masked)]
+        for masked in masks:
+            cmd += ["--tmpfs", masked]
         if seccomp_fd is not None:
             cmd += ["--seccomp", str(seccomp_fd)]
         # /tmp and /dev/shm are RAM: size-limited so a job cannot fill the distro's memory through them.
         cmd += ["--proc", "/proc", "--dev", "/dev", "--size", tmpfs_bytes, "--tmpfs", "/tmp", "--size", tmpfs_bytes,
-                "--tmpfs", "/dev/shm", "--bind", self.job_root, SANDBOX, "--chdir", cwd]
+                "--tmpfs", "/dev/shm", "--bind", self.job_root, SANDBOX]
+        # bwrap's own root, its /dev and the masks are tmpfs mounts WITHOUT a size cap that the job's uid owns (bubblewrap 0.9.0 source):
+        # read-only, after every other mount, so a job can write only to the capped job filesystem (/sandbox) and the sized /tmp and
+        # /dev/shm. --remount-ro is not recursive: the mounts below these paths keep their own flags. The self-check probes this.
+        for path in ("/", "/dev", *masks):
+            cmd += ["--remount-ro", path]
+        cmd += ["--chdir", cwd]
         for key, value in env.items():
             cmd += ["--setenv", key, value]
         return cmd + ["--"] + argv
 
     def run(self, argv, cwd, env, timeout, max_out, max_err, tail) -> jobcore.StepOutcome:
+        """One step under bwrap. Over quota = the job filesystem was full (no free block or no free inode) at a 50 ms poll or when the step
+        ended; the session is killed at once then. A job that hits ENOSPC and frees the space again between two polls is not reported: the
+        kernel refused the write, so it never held more than the cap. Thread affinity: called on the main thread; starts two pipe readers
+        and the watcher, which only reads ``statvfs`` and kills the session."""
         started = time.monotonic()
         sandbox_cwd = SANDBOX + cwd[len(self.job_root):].replace(os.sep, "/")
         try:
@@ -264,11 +323,8 @@ class BwrapExecutor:
         stop = threading.Event()
 
         def watch() -> None:
-            limit = self.rlimits["max_tree_mb"] << 20
-            free_at_start = _free_bytes(self.job_root)
-            misses: dict[str, int] = {}
-            while not stop.wait(0.2):
-                if _quota_exceeded(self.job_root, limit, free_at_start, _free_bytes(self.job_root), misses):
+            while not stop.wait(0.05):
+                if _quota_hit(self.job_root):
                     over_quota.set()
                     _kill_session(proc.pid)
                     return
@@ -280,6 +336,8 @@ class BwrapExecutor:
         except subprocess.TimeoutExpired:
             timed_out = True
         stop.set()
+        if _quota_hit(self.job_root):  # a job that filled the filesystem and exited before the next poll
+            over_quota.set()
         _kill_session(proc.pid)  # bwrap's session: the whole namespace goes
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -295,9 +353,13 @@ class BwrapExecutor:
                 self.dirty.append("output-pipe-held-open")
         jobcore.close_idle_streams((proc.stdout, proc.stderr), readers)
         code = None if timed_out else proc.returncode
+        err = sinks[1].get("data", b"")
+        if over_quota.is_set():
+            note = _quota_note(self.job_root)
+            err = (err + note)[-max_err:] if tail else (err if len(err) >= max_err else (err + note)[:max_err])
         return jobcore.StepOutcome(code, timed_out,
                                    sinks[0].get("total", 0) > max_out or sinks[1].get("total", 0) > max_err or over_quota.is_set(),
-                                   sinks[0].get("data", b""), sinks[1].get("data", b""), time.monotonic() - started)
+                                   sinks[0].get("data", b""), err, time.monotonic() - started)
 
 
 def mirror_without(directory: str, hidden: set[str], index: int, job_root: str) -> str:
@@ -372,7 +434,7 @@ def ensure_job_parent(job_parent: str, *, now: float | None = None) -> None:
             continue
 
 
-def handle(spec: dict, in_bundle: bytes, stdout, *, executor_factory=None, job_parent: str = JOB_PARENT) -> None:
+def handle(spec: dict, in_bundle: bytes, stdout, *, executor_factory=None, job_parent: str = JOB_PARENT, quota_factory=None) -> None:
     nonce = str(spec.get("nonce", "")).encode("ascii", "replace")
     job = str(spec.get("job", ""))
     if len(nonce) != 32:
@@ -380,9 +442,17 @@ def handle(spec: dict, in_bundle: bytes, stdout, *, executor_factory=None, job_p
     ensure_job_parent(job_parent)
     job_root = os.path.join(job_parent, "orrery-" + os.urandom(8).hex())
     os.mkdir(job_root, 0o700)
+    quota = None
+    still_mounted = False
     try:
+        rlimits = spec.get("rlimits", {}) if isinstance(spec.get("rlimits"), dict) else {}
+        limit = int({**DEFAULT_RLIMITS, **rlimits}["max_tree_mb"]) << 20
+        quota = (quota_factory or PrivateTmpfs)(job_root, limit)
+        # From here on the kernel enforces the tree quota (size and inodes). Mounted BEFORE the inputs are written and before any thread
+        # starts; a mount that fails raises, so the job is refused (error result), never run on the unbounded disk directory.
+        quota.mount()
         factory = executor_factory or BwrapExecutor
-        executor = factory(job_root, spec.get("rlimits", {}) if isinstance(spec.get("rlimits"), dict) else {})
+        executor = factory(job_root, rlimits)
         result, out_bundle = jobcore.run_job(
             spec, in_bundle or None, job_root, executor, sep="/", pathsep=":", tokens={}, passthrough_env={},
             mirror=lambda d, h, i: mirror_without(d, h, i, job_root))
@@ -391,10 +461,16 @@ def handle(spec: dict, in_bundle: bytes, stdout, *, executor_factory=None, job_p
     except Exception as exc:
         result, out_bundle = jobcore.error_result(job, type(exc).__name__), None
     finally:
-        leftover = _remove_job_root(job_root)
+        if quota is not None:
+            try:
+                still_mounted = quota.cleanup()
+            except Exception:
+                still_mounted = True
+        leftover = _remove_job_root(job_root) if not still_mounted else True
     if leftover:  # unreadable or undeletable files a job left behind: the distro is not clean, so verify it again
+        reason = "job-filesystem-still-mounted" if still_mounted else "leftover-job-files"
         result["dirty"] = True
-        result["dirty_reasons"] = sorted(set(result.get("dirty_reasons", [])) | {"leftover-job-files"})[:8]
+        result["dirty_reasons"] = sorted(set(result.get("dirty_reasons", [])) | {reason})[:8]
     write_reply(stdout, nonce, result, out_bundle)
 
 
@@ -449,6 +525,55 @@ def capabilities() -> dict:
     return {"languages": languages, "shells": shells}
 
 
+# Run AS A JOB (under bwrap, in a 1 MiB / 64-inode job filesystem): a 4 MiB write and a flood of empty files must both end in ENOSPC.
+QUOTA_PROBE = (
+    "import errno,os,sys\n"
+    "def full(fn):\n"
+    " try:\n  fn()\n"
+    " except OSError as exc:\n  return exc.errno in (errno.ENOSPC,errno.EDQUOT)\n"
+    " return False\n"
+    "def big():\n"
+    " with open('/sandbox/big','wb') as out:\n"
+    "  for _ in range(64):\n   out.write(b'x'*65536)\n"
+    "def many():\n"
+    " for i in range(1000):\n  open('/sandbox/f%d'%i,'wb').close()\n"
+    "a=full(big)\n"
+    "os.unlink('/sandbox/big')\n"
+    "sys.exit(0 if a and full(many) else 1)\n")
+QUOTA_PROBE_BYTES = 1 << 20
+QUOTA_PROBE_INODES = 64
+# Run AS A JOB: bwrap's root, /dev and the masks refuse a new file; /sandbox, /tmp and /dev/shm take one.
+READ_ONLY_PROBE = (
+    "import os,sys\n"
+    "bad=[]\n"
+    "for p in ('/orrery-probe','/dev/orrery-probe','/usr/lib/wsl/orrery-probe'):\n"
+    " if p.startswith('/usr/lib/wsl') and not os.path.isdir('/usr/lib/wsl'):\n  continue\n"
+    " try:\n  open(p,'wb').close()\n  bad.append(p)\n"
+    " except OSError:\n  pass\n"
+    "for p in ('/sandbox/ok','/tmp/ok','/dev/shm/ok'):\n"
+    " try:\n  open(p,'wb').close()\n"
+    " except OSError:\n  bad.append(p)\n"
+    "sys.exit(1 if bad else 0)\n")
+
+
+def _in_job_namespace(job_root: str, size_bytes: int, inodes: int, work) -> bool:
+    """Run ``work()`` (returns True for a pass) in a forked child that first mounts the job filesystem over ``job_root`` exactly as ``handle``
+    does, so the probes see the namespace and the bwrap nesting real jobs get. The child always leaves through ``os._exit``. The caller is
+    single-threaded (the self-check), so the fork is safe."""
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            PrivateTmpfs(job_root, size_bytes, inodes).mount()
+            code = 0 if work() else 1
+        except BaseException:
+            code = 1
+        finally:
+            os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    return os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+
+
 def selfcheck() -> dict:
     checks: dict[str, bool] = {}
     binfmt = glob.glob("/proc/sys/fs/binfmt_misc/*")
@@ -497,6 +622,9 @@ def selfcheck() -> dict:
         checks["bwrap_works"] = probe.returncode == 0
     except (OSError, subprocess.SubprocessError):
         checks["bwrap_works"] = False
+    # the kernel-enforced tree quota, from inside a job: refused (ENOSPC) at its size and at its inode cap
+    checks["job_quota"] = _hardened_probe(QUOTA_PROBE, size_bytes=QUOTA_PROBE_BYTES, inodes=QUOTA_PROBE_INODES)
+    checks["read_only_root"] = _hardened_probe(READ_ONLY_PROBE)
     probes = {
         "seccomp_blocks_vsock": "import socket,sys\ntry:\n socket.socket(40,socket.SOCK_STREAM)\nexcept OSError:\n sys.exit(0)\nsys.exit(1)\n",
         "io_uring_denied": ("import ctypes,sys\nlibc=ctypes.CDLL(None,use_errno=True)\n"
@@ -515,26 +643,26 @@ def selfcheck() -> dict:
     return {"checks": checks, "ok": all(checks.values())}
 
 
-def _hardened_probe(code: str) -> bool:
-    """Run ``python3 -c code`` under the very command line jobs use (seccomp filter, --disable-userns, sized tmpfs);
-    True only when it exits 0. A bwrap that does not understand --seccomp/--disable-userns/--size fails here, which makes
-    the batch refuse to start."""
+def _hardened_probe(code: str, *, size_bytes: int = PROBE_TREE_BYTES, inodes: int = TMPFS_INODES) -> bool:
+    """Run ``python3 -c code`` exactly as a job runs: in the runner's private namespace over a size-capped job filesystem, under the very
+    command line jobs use (seccomp filter, --disable-userns, sized tmpfs, read-only root). True only when it exits 0. A kernel that refuses
+    the job filesystem, or a bwrap that does not understand --seccomp/--disable-userns/--size/--remount-ro, fails here, which makes the
+    batch refuse to start."""
     job_root = os.path.join(JOB_PARENT, "orrery-probe-" + os.urandom(6).hex())
-    try:
-        ensure_job_parent(JOB_PARENT)
-        os.mkdir(job_root, 0o700)
-        executor = BwrapExecutor(job_root, {})
+
+    def work() -> bool:
+        fd = seccomp_pipe()
         try:
-            fd = seccomp_pipe()
-        except (OSError, ValueError):
-            return False
-        try:
-            cmd = executor.command(["/usr/bin/python3", "-B", "-c", code], {}, SANDBOX, fd)
+            cmd = BwrapExecutor(job_root, {}).command(["/usr/bin/python3", "-B", "-c", code], {}, SANDBOX, fd)
             done = subprocess.run(cmd, capture_output=True, timeout=30, env={}, stdin=subprocess.DEVNULL, pass_fds=(fd,))
         finally:
             os.close(fd)
         return done.returncode == 0
-    except (OSError, subprocess.SubprocessError):
+    try:
+        ensure_job_parent(JOB_PARENT)
+        os.mkdir(job_root, 0o700)
+        return _in_job_namespace(job_root, size_bytes, inodes, work)
+    except (OSError, ValueError, subprocess.SubprocessError):
         return False
     finally:
         shutil.rmtree(job_root, ignore_errors=True)

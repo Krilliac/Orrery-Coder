@@ -1,5 +1,6 @@
-"""Round 11 of the isolation lane: the quota walk's miss rule against temp-file churn, the WSL terminate after every identity check, the
-run-report counters, and the review's small items. Fake layers only; no guest is started."""
+"""Round 11 of the isolation lane: the WSL terminate after every identity check, the run-report counters, and the review's small items.
+(Round 11's quota-walk miss rule is gone: round 12 replaced the walk with a kernel-enforced job filesystem, see
+test_exec_isolation_round12.py.) Fake layers only; no guest is started."""
 from __future__ import annotations
 
 import errno
@@ -7,6 +8,7 @@ import logging
 import os
 import sys
 import threading
+import time
 import types
 from pathlib import Path
 
@@ -25,104 +27,6 @@ from orrery.tests.test_exec_isolation_hardening import make_session as wsb_sessi
 from orrery.tests.test_exec_isolation_round10 import _wsl  # noqa: E402
 
 pytestmark = pytest.mark.usefixtures("fake_home")
-
-
-# ====================================================================================================== 1: temp-file churn is not hiding
-def test_sustained_temp_file_churn_never_produces_an_over_quota_verdict(tmp_path):
-    root = tmp_path / "job"
-    (root / "tmp").mkdir(parents=True)
-    (root / "work").mkdir()
-    (root / "work" / "main.c").write_bytes(b"x" * 100)
-    stop = threading.Event()
-    failures = []
-
-    def churn():  # a compiler or interpreter creating and removing its temp files as fast as it can
-        counter = 0
-        while not stop.is_set():
-            path = root / "tmp" / f"t{counter % 40}"
-            try:
-                path.write_bytes(b"y")
-                path.unlink()
-            except OSError as exc:
-                failures.append(exc)
-            counter += 1
-    worker = threading.Thread(target=churn, daemon=True)
-    worker.start()
-    try:
-        misses: dict[str, int] = {}
-        for _ in range(100):
-            assert linux_runner._tree_bytes(str(root), misses) < linux_runner.UNREADABLE_TREE
-            assert linux_runner._quota_exceeded(str(root), 1 << 20, None, None, misses) is False
-    finally:
-        stop.set()
-        worker.join(timeout=5)
-    assert not failures
-
-
-def test_a_file_missing_at_every_poll_is_still_not_an_over_quota_verdict(tmp_path, monkeypatch):
-    (tmp_path / "keep").write_bytes(b"x" * 5)
-    real = os.lstat
-
-    def lstat(path, *a, **k):
-        if os.path.basename(str(path)) == "t0":
-            raise FileNotFoundError(errno.ENOENT, "gone")
-        return real(path, *a, **k)
-    (tmp_path / "t0").write_bytes(b"y")
-    monkeypatch.setattr(linux_runner.os, "lstat", lstat)
-    misses: dict[str, int] = {}
-    assert [linux_runner._tree_bytes(str(tmp_path), misses) for _ in range(100)] == [5] * 100 and misses == {}
-
-
-def test_a_directory_renamed_within_the_tree_is_counted_under_its_new_name_by_the_rewalk(monkeypatch):
-    scans = iter([(5, ["/job/tmp"], []), (1005, [], [])])  # first walk lost the directory, the immediate re-walk finds it renamed
-    monkeypatch.setattr(linux_runner, "_scan", lambda path: next(scans))
-    misses: dict[str, int] = {}
-    assert linux_runner._tree_bytes("/job", misses) == 1005 and misses == {}
-
-
-def test_renaming_a_large_directory_away_under_rotating_names_is_caught_by_its_parent(tmp_path, monkeypatch):
-    (tmp_path / "tmp").mkdir()
-    (tmp_path / "keep").write_bytes(b"x" * 5)
-    real_walk = os.walk
-    state = {"n": 0}
-
-    def walk(path, onerror=None, **kw):
-        yield from real_walk(path, onerror=onerror, **kw)
-        state["n"] += 1
-        # the hider is always one step ahead: whatever name the directory had when it was listed, it is gone when entered
-        onerror(FileNotFoundError(errno.ENOENT, "gone", os.path.join(path, "tmp", f"big{state['n']}")))
-    monkeypatch.setattr(linux_runner.os, "walk", walk)
-    misses: dict[str, int] = {}
-    results = [linux_runner._tree_bytes(str(tmp_path), misses) for _ in range(3)]
-    assert results[:2] == [5, 5] and results[2] == linux_runner.UNREADABLE_TREE  # keyed by the parent, not by the rotating name
-    assert misses == {"tmp": 3}
-
-
-def test_misses_under_different_parents_do_not_add_up(tmp_path, monkeypatch):
-    for name in ("a", "b", "c"):
-        (tmp_path / name).mkdir()
-    real_walk = os.walk
-    state = {"n": 0}
-
-    def walk(path, onerror=None, **kw):
-        yield from real_walk(path, onerror=onerror, **kw)
-        # both walks of a poll (the walk and its re-walk) lose a directory, under a different parent each poll: a, b, c, a, b, c ...
-        onerror(FileNotFoundError(errno.ENOENT, "gone", os.path.join(path, "abc"[state["n"] // 2 % 3], "x")))
-        state["n"] += 1
-    monkeypatch.setattr(linux_runner.os, "walk", walk)
-    misses: dict[str, int] = {}
-    assert [linux_runner._tree_bytes(str(tmp_path), misses) for _ in range(9)] == [0] * 9
-    assert set(misses) <= {"a", "b", "c"} and max(misses.values()) == 1
-
-
-def test_the_disk_backstop_still_catches_hidden_space(tmp_path):
-    assert linux_runner._quota_exceeded(str(tmp_path), 100, 10_000, 10_000 - 300, {}) is True
-
-
-def test_the_readme_describes_the_real_miss_rule():
-    text = (ROOT / "orrery-zero" / "exec_isolation" / "README.md").read_text(encoding="utf-8")
-    assert "vanishes during the quota walk" in text and "parent directory" in text and "re-walk" in text
-    assert "top-level entry of the job tree that vanishes" not in text
 
 
 # ====================================================================================================== 2: terminate after every identity check
@@ -281,18 +185,45 @@ def test_the_untrusted_counter_is_incremented_under_the_session_lock():
     assert session._state.entered == 1 and session.untrusted_tooluse_samples == 1
 
 
+class _SlowCounter:
+    """A session whose counter read and write are apart (the read sleeps, so the GIL is handed to another thread in between): unless the
+    increment holds the session lock, concurrent increments overwrite each other and counts are lost. A bare ``+= 1`` on a plain int
+    attribute almost never loses one under the GIL, so a test built on it could not fail."""
+
+    def __init__(self, lock) -> None:
+        self._state = lock
+        self._value = 0
+
+    @property
+    def untrusted_tooluse_samples(self) -> int:
+        value = self._value
+        time.sleep(0.0005)
+        return value
+
+    @untrusted_tooluse_samples.setter
+    def untrusted_tooluse_samples(self, value: int) -> None:
+        self._value = value
+
+
+def _hammer(session, threads: int = 8, each: int = 25) -> int:
+    def work():
+        for _ in range(each):
+            wsb.untrusted_tooluse(session)
+    workers = [threading.Thread(target=work) for _ in range(threads)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    return session._value
+
+
 def test_concurrent_untrusted_results_are_all_counted(wsb_sessions):
     session, _driver = wsb_sessions()
+    assert _hammer(_SlowCounter(session._state)) == 200  # the real session's lock: nothing lost
 
-    def work():
-        for _ in range(300):
-            wsb.untrusted_tooluse(session)
-    threads = [threading.Thread(target=work) for _ in range(8)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    assert session.untrusted_tooluse_samples == 2400
+
+def test_the_concurrency_test_can_fail_without_the_lock():
+    assert _hammer(_SlowCounter(None)) < 200  # the same load with no lock (untrusted_tooluse's lock-less branch) loses counts
 
 
 def test_verify_owner_wraps_an_lstat_failure(tmp_path, monkeypatch):
