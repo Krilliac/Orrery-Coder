@@ -1284,3 +1284,32 @@ def test_estimate_never_below_billed_actual_for_every_flavor_and_minute(ct, tmp_
             with pytest.raises(ValueError, match="exceeds the entry's estimate"):
                 ct.finalize_spend_from_evidence(ledger_path=ledger2, evidence_path=over, entry_id="e1")
             assert ledger2.read_bytes() == before
+
+
+class _FakeCp1252Stdout:
+    encoding = "cp1252"
+
+    def __init__(self) -> None:
+        self.chunks: list[str] = []
+
+    def write(self, text: str) -> int:
+        text.encode(self.encoding)  # like a real cp1252 console: raises on unencodable text
+        self.chunks.append(text)
+        return len(text)
+
+
+def test_print_console_safe_replaces_unencodable_progress_glyphs(ct):
+    out = _FakeCp1252Stdout()
+    ct.print_console_safe("12%|\u2588\u2588\u258f   | 3/25 [00:01<00:07]", stream=out)
+    text = "".join(out.chunks)
+    assert text == "12%|???   | 3/25 [00:01<00:07]\n"
+    assert "\u2588" not in text and "\u258f" not in text
+    assert "?" in text and text.endswith("\n")
+
+
+def test_logs_command_prints_via_safe_helper(ct, monkeypatch):
+    fake = _FakeCp1252Stdout()
+    monkeypatch.setattr(ct.sys, "stdout", fake)
+    monkeypatch.setattr(ct, "job_logs", lambda **kw: ["\u2588 step 1 \u258f"])
+    ct.main(["logs", "--job-id", "job123"])
+    assert "".join(fake.chunks) == "? step 1 ?\n"

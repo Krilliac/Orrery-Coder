@@ -3391,6 +3391,21 @@ def _build_remote_worker_parser() -> argparse.ArgumentParser:
     return wp
 
 
+def print_console_safe(text: object, *, stream: Any = None) -> None:
+    """Print remote text without raising on consoles whose encoding cannot represent it.
+
+    Characters the stream encoding cannot encode (e.g. progress-bar block glyphs on a
+    cp1252 Windows console) are replaced instead of raising UnicodeEncodeError.
+    """
+    out = stream if stream is not None else sys.stdout
+    encoding = getattr(out, "encoding", None) or "utf-8"
+    try:
+        safe = str(text).encode(encoding, errors="replace").decode(encoding, errors="replace")
+    except LookupError:
+        safe = str(text).encode("ascii", errors="replace").decode("ascii")
+    out.write(safe + "\n")
+
+
 def main(argv: list[str] | None = None) -> Any:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if "--remote-worker" in raw_argv:
@@ -3730,7 +3745,7 @@ def main(argv: list[str] | None = None) -> Any:
     if args.command == "logs":
         lines = job_logs(job_id=args.job_id, tail=args.tail, follow=args.follow, namespace=args.namespace)
         for line in lines:
-            print(line)
+            print_console_safe(line)
         return lines
 
     if args.command == "cancel":
