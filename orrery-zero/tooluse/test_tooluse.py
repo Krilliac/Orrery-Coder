@@ -57,12 +57,14 @@ def test_sandbox_timeout_kills_and_output_is_capped():
     with sb.Sandbox(max_output=1000) as box:
         slow = box.run("bash", "echo start; sleep 30", timeout_s=1)
         assert slow["timed_out"] and slow["exit"] == -1 and slow["stdout"].startswith("start")
-        big = box.run("bash", "yes | head -c 300000")
+        # Only the 1 s run above is about the deadline; the rest use the sandbox ceiling as a hang guard (ledger F22).
+        big = box.run("bash", "yes | head -c 300000", timeout_s=sb.MAX_TIMEOUT_S)
         detail = {key: (big[key] if key != "stdout" else len(big[key])) for key in ("exit", "timed_out", "truncated", "stdout")}
         assert big["exit"] == 0 and not big["timed_out"], f"pipeline did not finish cleanly: {detail} stderr={big['stderr'][:200]!r}"
         assert big["truncated"], f"output was not reported as truncated: {detail}"
         assert len(big["stdout"]) <= 1000, f"stdout cap not applied: {detail}"
-        bad = box.run("bash", "echo 'unterminated")
+        bad = box.run("bash", "echo 'unterminated", timeout_s=sb.MAX_TIMEOUT_S)
+        assert not bad["timed_out"], bad
         assert bad["exit"] != 0 and "unexpected EOF" in bad["stderr"] and "script" not in bad["stderr"]
 
 
@@ -75,6 +77,44 @@ def test_hide_makes_a_tool_really_missing_and_leaves_the_rest():
         assert box.run("bash", "echo ok | sed 's/ok/fine/'")["stdout"].strip() == "fine"
     with sb.Sandbox() as box:
         assert box.run("bash", "echo 3 | awk '{print $1+1}'")["stdout"].strip() == "4"
+
+
+def test_close_removes_read_only_files_like_gits_objects():
+    # Ledger F44: git makes .git/objects/* read-only on Windows, and rmtree(ignore_errors=True) silently left them.
+    import stat
+    box = sb.Sandbox()
+    obj = box.workdir / "repo" / ".git" / "objects" / "ab" / "cdef01"
+    obj.parent.mkdir(parents=True)
+    obj.write_bytes(b"blob")
+    os.chmod(obj, stat.S_IREAD)
+    if os.name != "nt":
+        os.chmod(obj.parent, stat.S_IREAD | stat.S_IEXEC)   # a read-only directory blocks unlinking on POSIX
+    root = box.root
+    box.close()
+    assert not root.exists(), sorted(str(p) for p in root.rglob("*"))
+    assert box.cleanup_leftovers == []
+
+
+def test_close_never_makes_a_hard_linked_outside_file_writable(tmp_path):
+    # Clearing the read-only bit of a hard link would clear it on the file outside the sandbox too.
+    import stat
+    outside = tmp_path / "host.txt"
+    outside.write_bytes(b"keep me read-only")
+    os.chmod(outside, stat.S_IREAD)
+    box = sb.Sandbox(root=tmp_path)
+    try:
+        os.link(outside, box.workdir / "linked.txt")
+    except OSError as exc:
+        box.close()
+        pytest.skip(f"hard links unavailable here: {exc}")
+    root = box.root
+    try:
+        box.close()
+        assert not os.access(outside, os.W_OK) and outside.read_bytes() == b"keep me read-only"
+        if root.exists():
+            assert box.cleanup_leftovers   # what could not be removed is reported, not hidden
+    finally:
+        os.chmod(outside, stat.S_IREAD | stat.S_IWRITE)
 
 
 @needs_bash
@@ -363,6 +403,32 @@ def test_family_canonical_bash_solution_passes_its_checker(family):
         trajectory = B.build_trajectory(task, "bash")          # executes every step and verifies the final answer
         assert trajectory["messages"][-1]["content"].startswith("<tool_call>")
         assert trajectory["rows"] and all(r["target_format"] == "tool" for r in trajectory["rows"])
+
+
+@needs_bash
+def test_canonical_steps_execute_under_the_hang_guard_but_teach_the_policy_call(monkeypatch):
+    # Ledger F43: a canonical step slow only because the machine is loaded must not drop the trajectory, and the
+    # longer deadline it runs under must never leak into the call the model is trained to make.
+    executed = []
+    real_execute_call = protocol.execute_call
+
+    def spy(box, name, arguments, **kwargs):
+        executed.append((name, dict(arguments)))
+        return real_execute_call(box, name, arguments, **kwargs)
+
+    monkeypatch.setattr(protocol, "execute_call", spy)
+    task = _task("missing_tool", 0)
+    trajectory = B.build_trajectory(task, "bash")
+    run_steps = [step for step in task.steps["bash"] if step["op"] == "run"]
+    runs = [arguments for name, arguments in executed if name == "run"]
+    assert run_steps and len(runs) == len(run_steps)
+    assert all(arguments["timeout_s"] == max(step.get("timeout_s", 0), B.CANONICAL_TIMEOUT_S)
+               for arguments, step in zip(runs, run_steps))
+    taught = [m["content"] for m in trajectory["messages"] if m["role"] == "assistant"]
+    for step in run_steps:
+        assert protocol.render_call("run", B._step_call(step)[1]) in taught
+    assert all("timeout_s" not in step for step in run_steps)  # so no taught call may carry one
+    assert not any("timeout_s" in text for text in taught)
 
 
 @needs_bash

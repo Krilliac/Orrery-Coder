@@ -55,7 +55,19 @@ class Dropped(Exception):
 
 
 class TimedOut(Dropped):
-    """A canonical step hit its timeout (a loaded machine, not a wrong solution): worth one more attempt."""
+    """A canonical step ran past ``CANONICAL_TIMEOUT_S`` (most likely a hang): worth one more attempt, then dropped."""
+
+
+# Deadline for EXECUTING a trusted canonical step (and its injected failure) while building data. It is a hang guard,
+# not the model's budget: the rendered call keeps the step's own arguments, so the model is still taught the 10 s
+# DEFAULT_TIMEOUT_S (or the step's explicit ``timeout_s``). A fixed solution that is slow only because the machine is
+# loaded (process start-up under parallel load has stalled for over 10 s; ledger F22/F43) must not drop the trajectory.
+CANONICAL_TIMEOUT_S = sb.MAX_TIMEOUT_S
+
+
+def _executed(args: dict) -> dict:
+    """``args`` for a ``run`` call as executed while building: the hang-guard deadline, never below the step's own."""
+    return dict(args, timeout_s=max(float(args.get("timeout_s", sb.DEFAULT_TIMEOUT_S)), CANONICAL_TIMEOUT_S))
 
 
 def _step_call(step: dict) -> tuple[str, dict]:
@@ -112,7 +124,7 @@ def build_trajectory(task: T.Task, shell: str, failure: str | None = None, flavo
                         raise Dropped(f"failure kind {failure} does not apply")
                     bad_args = dict(args, script=bad)
                     emit(protocol.render_call("run", bad_args), train=False)
-                    payload = protocol.execute_call(box, "run", bad_args)
+                    payload = protocol.execute_call(box, "run", _executed(bad_args))
                     messages.append(protocol.tool_message("run", payload))
                     tool_calls += 1
                     broke = bool(payload.get("stderr", "").strip()) and (
@@ -121,7 +133,7 @@ def build_trajectory(task: T.Task, shell: str, failure: str | None = None, flavo
                         raise Dropped("injected failure did not fail")
                     injected = True
             emit(protocol.render_call(name, args))
-            payload = protocol.execute_call(box, name, args)
+            payload = protocol.execute_call(box, name, _executed(args) if op == "run" else args)
             messages.append(protocol.tool_message(name, payload))
             tool_calls += 1
             if op == "run":

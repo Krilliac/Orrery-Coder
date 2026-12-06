@@ -29,11 +29,13 @@ name instead (``bash: line 3: jq: command not found``).
 from __future__ import annotations
 
 import functools
+import logging
 import os
 import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -495,6 +497,7 @@ class Sandbox:
         self._counter = 0
         self._bytes_written = 0
         self._closed = False
+        self.cleanup_leftovers: list[str] = []
         try:
             for relative, content in (files or {}).items():
                 self.write_file(relative, content)
@@ -510,9 +513,14 @@ class Sandbox:
 
     # -- life cycle ---------------------------------------------------------------------------------------------
     def close(self) -> None:
+        """Delete the sandbox root. Never raises; whatever cannot be deleted is logged and kept in ``cleanup_leftovers``."""
         if not self._closed:
             self._closed = True
-            shutil.rmtree(self.root, ignore_errors=True)
+            self.cleanup_leftovers = _remove_tree(self.root)
+            if self.cleanup_leftovers:
+                logging.getLogger(__name__).warning("sandbox cleanup left %d path(s) under %s, first %s",
+                                                    len(self.cleanup_leftovers), anonymize(str(self.root)),
+                                                    anonymize(self.cleanup_leftovers[0]))
 
     def __enter__(self) -> "Sandbox":
         return self
@@ -750,6 +758,55 @@ class Sandbox:
             "truncated": bool(out_state["truncated"] or err_state["truncated"]),
             "timed_out": timed_out,
         }
+
+
+def _remove_tree(root: Path) -> list[str]:
+    """``shutil.rmtree`` that clears read-only bits and retries, so git's read-only ``.git/objects`` files (Windows) and
+    read-only directories (POSIX) do not leak the sandbox. Returns the paths still present afterwards; never raises.
+
+    A link (symlink, other reparse point, or a file with more than one hard link) is never chmod'ed, because that would
+    change a file that can lie outside the sandbox; a parent directory is only chmod'ed inside ``root``. Two passes: the first makes directories
+    readable, so the second can descend into them.
+    """
+    root_text = os.path.abspath(root)
+    failed: list[str] = []
+
+    def make_writable(target: str, directory_bits: bool) -> None:
+        info = os.lstat(target)
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:  # FILE_ATTRIBUTE_REPARSE_POINT
+            return
+        if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:  # a hard link shares its mode with a file outside
+            return
+        extra = stat.S_IWRITE | stat.S_IREAD
+        if directory_bits or stat.S_ISDIR(info.st_mode):
+            extra |= stat.S_IEXEC
+        os.chmod(target, stat.S_IMODE(info.st_mode) | extra)
+
+    def retry(func, path, exc) -> None:
+        if isinstance(exc, FileNotFoundError):
+            return
+        try:
+            make_writable(path, False)
+            parent = os.path.dirname(os.path.abspath(path))
+            if os.path.commonpath([parent, root_text]) == root_text:  # root or below, never the host temp folder
+                make_writable(parent, True)
+            if func in (os.unlink, os.remove, os.rmdir):  # an open/scandir/lstat failure is retried by the next pass
+                func(path)
+        except (OSError, ValueError):
+            failed.append(os.fspath(path))
+
+    for _ in range(2):
+        if not os.path.lexists(root_text):
+            return []
+        failed.clear()
+        try:
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(root_text, onexc=retry)
+            else:
+                shutil.rmtree(root_text, onerror=lambda func, path, info: retry(func, path, info[1]))
+        except OSError as exc:  # rmtree itself refused (e.g. root became a link); report, never raise from close()
+            failed.append(f"{root_text}: {exc}")
+    return (failed or [root_text]) if os.path.lexists(root_text) else []
 
 
 def _drain_capped(stream, limit: int, sink: list[bytes], state: dict) -> None:
