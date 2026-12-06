@@ -30,6 +30,8 @@ from orrery.artifact_paths import portable_path
 from build_pretrain_corpus import line_overlap_fraction, substantive_lines  # noqa: E402
 
 DEFAULT_THRESHOLD = 0.20
+STRICT_THRESHOLD = 0.80
+EVAL_SUBSET_NAME = "heldout_eval_excl_ge0.8.jsonl"
 
 
 def iter_shard_docs(shards_dir: Path, tokenizer: Any, *, decode_batch: int = 256, unique: bool = False) -> Iterator[str]:
@@ -123,17 +125,22 @@ def split_heldout(
     out_dir: Path,
     *,
     threshold: float = DEFAULT_THRESHOLD,
+    strict_threshold: float = STRICT_THRESHOLD,
 ) -> dict[str, Any]:
     """Write heldout_clean.jsonl / heldout_overlap.jsonl / heldout_overlap_summary.json; returns the summary."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     counts = {"clean": {"docs": 0, "tokens": 0, "chars": 0}, "overlap": {"docs": 0, "tokens": 0, "chars": 0}}
+    strict = {"excluded": {"docs": 0, "chars": 0}, "kept": {"docs": 0, "chars": 0}}
+    tokens_known = True
     fractions: list[float] = []
     by_repo: dict[str, dict[str, int]] = {}
     digest = hashlib.sha256()
     with Path(heldout_jsonl).open("rb") as src, (out_dir / "heldout_clean.jsonl").open(
         "w", encoding="utf-8", newline="\n"
-    ) as clean_fh, (out_dir / "heldout_overlap.jsonl").open("w", encoding="utf-8", newline="\n") as overlap_fh:
+    ) as clean_fh, (out_dir / "heldout_overlap.jsonl").open("w", encoding="utf-8", newline="\n") as overlap_fh, (
+        out_dir / EVAL_SUBSET_NAME
+    ).open("w", encoding="utf-8", newline="\n") as eval_fh:
         for line in src:
             digest.update(line)
             if not line.strip():
@@ -145,11 +152,26 @@ def split_heldout(
             (overlap_fh if kind == "overlap" else clean_fh).write(json.dumps(row, ensure_ascii=False) + "\n")
             c = counts[kind]
             c["docs"] += 1
-            c["tokens"] += int(row.get("num_tokens") or 0)
-            c["chars"] += len(str(row.get("text", "")))
+            if isinstance(row.get("num_tokens"), int):
+                c["tokens"] += row["num_tokens"]
+            else:
+                tokens_known = False
+            nchars = len(str(row.get("text", "")))
+            c["chars"] += nchars
+            if frac >= strict_threshold:
+                strict["excluded"]["docs"] += 1
+                strict["excluded"]["chars"] += nchars
+            else:
+                strict["kept"]["docs"] += 1
+                strict["kept"]["chars"] += nchars
+                eval_fh.write(json.dumps(row, ensure_ascii=False) + "\n")
             fractions.append(frac)
             repo = str(row.get("repo") or row.get("source") or "unknown")
             by_repo.setdefault(repo, {"clean": 0, "overlap": 0})[kind] += 1
+    if not tokens_known:  # held-out rows without num_tokens: report tokens as unmeasured, never as 0
+        for c in counts.values():
+            c["tokens"] = None
+    chars_total = counts["overlap"]["chars"] + counts["clean"]["chars"]
     summary = {
         "heldout_jsonl": portable_path(heldout_jsonl, out_dir),
         "heldout_sha256": digest.hexdigest(),
@@ -161,12 +183,21 @@ def split_heldout(
         "overlap": counts["overlap"],
         "overlap_token_fraction": round(
             counts["overlap"]["tokens"] / max(1, counts["overlap"]["tokens"] + counts["clean"]["tokens"]), 6
+        ) if tokens_known else None,
+        "overlap_char_fraction": round(counts["overlap"]["chars"] / max(1, chars_total), 6),
+        "strict_threshold": strict_threshold,
+        "strict": strict,
+        "note": (
+            f"heldout_clean.jsonl / heldout_overlap.jsonl use a {threshold:.0%} verbatim-line threshold that boilerplate "
+            f"(imports, licences, config lines) easily crosses: it is NOT a contamination signal. {EVAL_SUBSET_NAME} drops "
+            f"only docs with >= {strict_threshold:.0%} of their lines in train."
         ),
         "mean_overlap_fraction": round(sum(fractions) / max(1, len(fractions)), 6),
         "by_repo": dict(sorted(by_repo.items())),
         "outputs": {
             "clean": "heldout_clean.jsonl",
             "overlap": "heldout_overlap.jsonl",
+            "eval_subset_excluding_strict_overlap": EVAL_SUBSET_NAME,
         },
     }
     (out_dir / "heldout_overlap_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -181,6 +212,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--tokenizer-dir", type=Path, default=work / "orrery-zero" / "tokenizer" / "tok32k_code_v2")
     ap.add_argument("--out-dir", type=Path, default=None, help="default: <shards-dir>/../heldout_split (never inside the shard set)")
     ap.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD)
+    ap.add_argument("--strict-threshold", type=float, default=STRICT_THRESHOLD)
     args = ap.parse_args(argv)
 
     from transformers import PreTrainedTokenizerFast
@@ -195,7 +227,7 @@ def main(argv: list[str] | None = None) -> int:
     tok = PreTrainedTokenizerFast.from_pretrained(str(args.tokenizer_dir))
     # Only held-out lines can ever match, so keep just those train lines (full-corpus line sets do not fit in memory).
     lines = build_train_line_set(iter_shard_docs(args.shards_dir, tok, unique=True), only=heldout_line_set(held))
-    summary = split_heldout(held, lines, out_dir, threshold=args.threshold)
+    summary = split_heldout(held, lines, out_dir, threshold=args.threshold, strict_threshold=args.strict_threshold)
     print(json.dumps({k: v for k, v in summary.items() if k != "by_repo"}, indent=2))
     return 0
 

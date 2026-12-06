@@ -106,3 +106,47 @@ def test_unique_skips_repeated_documents_and_only_filters_lines(tmp_path):
     assert len(list(H.iter_shard_docs(tmp_path, tok, unique=True))) == 2
     lines = H.build_train_line_set(H.iter_shard_docs(tmp_path, tok, unique=True), only={"repeated_line_body = compute(1)"})
     assert lines == {"repeated_line_body = compute(1)"}
+
+
+def test_summary_reports_unmeasured_tokens_as_null_and_writes_strict_subset(tmp_path):
+    shared = "shared_function_body = compute(alpha, beta)\nsecond_shared_line = other(gamma)\n"
+    part = "shared_function_body = compute(alpha, beta)\nbrand_new_unique_line = 5\nanother_new_unique_line = 6\nthird_new_unique_line = 7\n"
+    tok = _write_shards(tmp_path / "s", [("a.py", shared)]) if (tmp_path / "s").mkdir() is None else None
+    lines = H.build_train_line_set(H.iter_shard_docs(tmp_path / "s", tok))
+    rows = [{"text": shared, "repo": "r/full"}, {"text": part, "repo": "r/part"},
+            {"text": "completely_unique_text = 1\nanother_unique_line = 2\n", "repo": "r/new"}]
+    held = tmp_path / "held.jsonl"
+    held.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    summary = H.split_heldout(held, lines, tmp_path / "out")
+    assert summary["clean"]["tokens"] is None and summary["overlap"]["tokens"] is None
+    assert summary["overlap_token_fraction"] is None and 0 < summary["overlap_char_fraction"] < 1
+    assert summary["strict"]["excluded"]["docs"] == 1 and summary["strict"]["kept"]["docs"] == 2  # only the full copy
+    kept = [json.loads(x)["repo"] for x in (tmp_path / "out" / H.EVAL_SUBSET_NAME).read_text(encoding="utf-8").splitlines()]
+    assert kept == ["r/part", "r/new"]
+    assert "NOT a contamination signal" in summary["note"]
+    with_tokens = tmp_path / "held_tok.jsonl"
+    with_tokens.write_text("".join(json.dumps(dict(r, num_tokens=10)) + "\n" for r in rows), encoding="utf-8")
+    s2 = H.split_heldout(with_tokens, lines, tmp_path / "out2")
+    assert s2["overlap"]["tokens"] + s2["clean"]["tokens"] == 30 and s2["overlap_token_fraction"] is not None
+
+
+def test_main_verifies_manifest_and_keeps_only_heldout_lines(tmp_path, monkeypatch):
+    import orrery.data_pipeline as dp
+    import transformers
+
+    shared = "shared_function_body = compute(alpha, beta)\nsecond_shared_line = other(gamma)\n"
+    only_train = "train_only_noise_line_one = 1\ntrain_only_noise_line_two = 2\n"
+    tok = _write_shards(tmp_path / "s", [("a.py", shared), ("b.py", only_train)]) if (tmp_path / "s").mkdir() is None else None
+    held = tmp_path / "held.jsonl"
+    held.write_text(json.dumps({"text": shared, "repo": "r/dup"}) + "\n", encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(dp, "verify_manifest", lambda *a, **k: calls.append(a) or {})
+    monkeypatch.setattr(transformers.PreTrainedTokenizerFast, "from_pretrained", classmethod(lambda cls, *a, **k: tok))
+    rc = H.main(["--shards-dir", str(tmp_path / "s"), "--heldout-jsonl", str(held), "--tokenizer-dir", str(tmp_path),
+                 "--out-dir", str(tmp_path / "out")])
+    assert rc == 0 and len(calls) == 1  # verify_manifest was called
+    summary = json.loads((tmp_path / "out" / "heldout_overlap_summary.json").read_text(encoding="utf-8"))
+    # only train lines that also occur in held-out docs are kept (2), not all train lines (4)
+    assert summary["train_unique_substantive_lines"] == 2
+    assert summary["overlap"]["docs"] == 1
+
