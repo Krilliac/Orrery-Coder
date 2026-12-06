@@ -1203,7 +1203,7 @@ def _assert_zero_ngram_overlap(
     *,
     n: int = 8,
     stats: dict[str, int] | None = None,
-    min_measured_fraction: float = MIN_GRAM_MEASURED_FRACTION,
+    min_measured_fraction: float | None = None,
 ) -> float:
     """Raise if any dev row shares an `n`-gram of its `response` with a train row; return the overlap rate.
 
@@ -1211,8 +1211,14 @@ def _assert_zero_ngram_overlap(
     has fewer than `n` words has no grams and cannot overlap, so the gate also refuses to pass when fewer than
     `min_measured_fraction` of the rows on a non-empty side have grams (in particular none at all): that would be
     a gate that looks clean without having checked most of the rows.
+    `min_measured_fraction` defaults to MIN_GRAM_MEASURED_FRACTION, resolved in the body so the function stays
+    self-contained (the optimized-Python security test compiles it without this module's globals). The floor
+    guards against a missing or renamed `response` key, not content length: real rows hold compact JSON tool
+    calls whose envelope words alone exceed `n`.
     `stats` (if given) receives how many rows were actually measured.
     """
+    if min_measured_fraction is None:
+        min_measured_fraction = 0.5
     def _grams(s: str) -> set[tuple[str, ...]]:
         words = re.findall(r"[A-Za-z0-9_]+", s.lower())
         if len(words) < n:

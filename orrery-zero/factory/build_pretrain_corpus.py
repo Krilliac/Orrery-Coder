@@ -276,15 +276,16 @@ def _write_train_shards(
 
     A shard that has reached ``shard_tokens`` keeps taking documents while the tokens still left are under
     ``TAIL_ABSORB_FRACTION`` of ``shard_tokens``, so the corpus never ends in a tiny stub shard.
+    This applies to every mode: when the final shard would hold under that fraction, shard boundaries differ from a
+    plain split at ``shard_tokens``, so a rebuild does not reproduce an older shard layout byte for byte.
     """
     records: list[dict[str, Any]] = []
     total = 0
     cursor = doc_start
     idx = 0
-    # remaining_after[i] = tokens held by pairs[i:], so the tail test is O(1) per document.
-    remaining_after = [0] * (len(pairs) + 1)
-    for i in range(len(pairs) - 1, -1, -1):
-        remaining_after[i] = remaining_after[i + 1] + len(pairs[i][1])
+    # Tokens still unwritten (documents idx..end), kept as a running difference so the tail test is O(1) per
+    # document without a per-document list.
+    tokens_left = sum(len(ids) for _, ids in pairs)
     tail_limit = shard_tokens * TAIL_ABSORB_FRACTION
     while idx < len(pairs):
         fname = f"train_{len(records):03d}.bin"
@@ -294,12 +295,13 @@ def _write_train_shards(
         start_doc = cursor
         with (out_dir / fname).open("wb") as sf:
             while idx < len(pairs) and (
-                shard_toks < shard_tokens or shard_docs == 0 or remaining_after[idx] < tail_limit
+                shard_toks < shard_tokens or shard_docs == 0 or tokens_left < tail_limit
             ):
                 raw = _pack_u16(pairs[idx][1])
                 sf.write(raw)
                 hasher.update(raw)
                 shard_toks += len(pairs[idx][1])
+                tokens_left -= len(pairs[idx][1])
                 shard_docs += 1
                 cursor += 1
                 idx += 1
@@ -457,6 +459,9 @@ def build_pretrain_corpus(
     ``verify_manifest`` and ``PinnedShardLoader``, and only then swapped into ``out_dir``. A failure at any
     point before the swap leaves a previous shard set in ``out_dir`` untouched. ``out_dir`` is therefore the
     shard set's own directory: unrelated files in it are carried over, but the tokenizer must not live inside it.
+    The old and new shard sets coexist on disk during the swap (``out_dir`` plus its ``.prev`` backup), so peak disk
+    need is about double the shard set. On Windows an open handle inside ``out_dir`` (a tee'd log, a running trainer)
+    makes the swap fail only after the whole build has run; close such handles first.
 
     ``planned_train_tokens`` (optional) is the training budget the owner intends to spend; when given, the
     manifest records whether it fits within ``BUDGET_EPOCH_FACTOR`` epochs of the unique train tokens.

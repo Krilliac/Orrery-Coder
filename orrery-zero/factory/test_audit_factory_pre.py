@@ -551,3 +551,29 @@ def test_audit_2_gate_fails_when_too_few_rows_were_measured(Z):
     mostly = _rows(_LONG_A, _LONG_A + " extra words here", "Done.")  # 2 of 3 measured, above the 50% floor
     assert Z._assert_zero_ngram_overlap(mostly, _rows(_LONG_B), n=8, stats=stats) == 0.0
     assert stats["train_rows_measured"] == 2 and stats["train_rows"] == 3
+
+
+def test_audit_2_gate_is_self_contained_and_default_matches_constant(Z):
+    # The security suite compiles the gate with only `re` and `Any` in scope, so its default must not read module globals.
+    import ast
+    import re as _re
+    from typing import Any
+
+    src = Path(Z.__file__).read_text(encoding="utf-8")
+    gate = next(f for f in ast.parse(src).body if getattr(f, "name", "") == "_assert_zero_ngram_overlap")
+    scope: dict = {"Any": Any, "re": _re}
+    exec(compile(ast.Module(body=[gate], type_ignores=[]), "gate", "exec", optimize=2), scope)
+    train = _rows(_LONG_A, "Done.", "Fixed.", "ok")
+    with pytest.raises(ValueError, match="too few rows"):
+        scope[gate.name](train, _rows(_LONG_B), n=8)
+    # 0.5 default in the standalone body is the module constant.
+    assert Z.MIN_GRAM_MEASURED_FRACTION == 0.5
+
+
+def test_audit_29_tail_absorption_matches_reference_with_running_total(tmp_path):
+    # Reference: tail test over a precomputed suffix-sum list must equal the running-total implementation.
+    pairs = [({"id": f"d{i}"}, list(range(n))) for i, n in enumerate([30, 30, 30, 30, 5, 5])]
+    records, total = B._write_train_shards(tmp_path, pairs, 60, 0)
+    assert total == sum(len(p[1]) for p in pairs) == 130
+    # shard 0 = 60 tokens; remaining 70 >= 6 so shard 1 closes at 60; remaining 10 > 6 -> third shard of 10 tokens
+    assert [r["num_tokens"] for r in records] == [60, 60, 10]
