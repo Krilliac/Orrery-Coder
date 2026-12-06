@@ -144,6 +144,11 @@ def _mutate(text: str) -> str:
     return text.rstrip("\n") + "\n" + head + "\n"
 
 
+def _unique_text(tag: str) -> str:
+    """Text that shares no line, shingle or digest with any indexed row: only the repository can condemn it."""
+    return "".join(f"{tag}_line_{i} = produce_{tag}_{i}(source_{i}, {i * 13})" + chr(10) for i in range(40))
+
+
 def _v4_row(spec: Any, cid: str, lang: Optional[str], path: str, text: str, must_drop: str) -> Row:
     r = Row(row_id=f"{spec.name}:canary:{cid}", source=spec.name, lang=lang, path=path, repo="canary/v4", text=text,
             canary=cid, upstream={MUST_DROP: must_drop},
@@ -184,6 +189,15 @@ def runtime_canaries(index: Any, spec: Any) -> list[tuple[Row, str]]:
         if reuse.redact_pii(raw)[0] != smp["text"]:
             raise CanaryUnavailable(f"PII canary {k} does not redact back to its v4 row: the sample cannot prove anything")
         out.append((_v4_row(spec, f"v4_pii_raw_{k}", smp["lang"], smp.get("path", "x"), raw, "exact_dedup"), "drop"))
+    repos = sorted(getattr(index, "heldout_repos", None) or ())
+    if not repos:
+        raise CanaryUnavailable("the v4 index has no held-out repositories (held-out jsonl rows carry no 'repo'): the "
+                                "repository exclusion cannot be proven")
+    for k, repo in enumerate(repos[:2]):
+        # a spelling variant (case + surrounding whitespace) of the held-out repo, with text that is in no index
+        r = _v4_row(spec, f"heldout_repo_{k}", "python", "repo_canary.py", _unique_text(f"repo_canary_{k}"), "heldout_overlap")
+        r.repo = f"  {repo.upper()} "
+        out.append((r, "drop"))
     for k, smp in enumerate(samples["heldout"]):
         out.append((_v4_row(spec, f"heldout_exact_{k}", "python", "heldout.py", smp["text"], "exact_dedup"), "drop"))
         out.append((_v4_row(spec, f"heldout_near_dup_{k}", "python", "heldout.py", _mutate(smp["text"]), "heldout_overlap"), "drop"))
@@ -224,11 +238,18 @@ def decon_canaries(spec: Any, suite: Any) -> list[tuple[Row, str]]:
     cs = seeds.get("multipl_e_csharp")
     if cs:
         out.append((row("decon_multipl_e_csharp_record", "csharp", "Problem.cs", cs["text"]), "drop"))
+    ta = seeds.get("token_ast")
+    if ta:
+        ext = {"javascript": "js", "typescript": "ts", "csharp": "cs", "cpp": "cpp", "rust": "rs", "shell": "sh"}.get(ta["lang"], ta["lang"])
+        out.append((row("decon_token_ast_renamed", ta["lang"], f"pkg/ast.{ext}", ta["text"]), "drop"))
     syn = seeds.get("multipl_e_csharp_synthetic")
     if syn:
         out.append((row("decon_multipl_e_csharp_shell", "csharp", "Shell.cs", syn["text"]), "drop"))
     if required:
-        missing = [k for k in ("humaneval", "mbpp", "multipl_e_csharp_synthetic") if not seeds.get(k)]
+        need = ["humaneval", "mbpp", "multipl_e_csharp_synthetic"]
+        if getattr(suite, "token_ast", None):
+            need.append("token_ast")  # a live token-AST tier must be proven by a renamed non-Python solution
+        missing = [k for k in need if not seeds.get(k)]
         if missing:
             raise CanaryUnavailable(
                 f"the frozen eval sets gave no usable canary seed for {missing}: decontamination cannot be proven "

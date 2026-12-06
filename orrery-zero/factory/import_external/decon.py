@@ -163,13 +163,19 @@ def _iter_json_values(p: Path) -> Iterator[Any]:
     text = p.read_text(encoding="utf-8", errors="replace")
     stripped = text.lstrip()
     if p.suffix == ".jsonl" or (stripped[:1] == "{" and "\n{" in stripped):
-        for line in text.splitlines():
+        bad: list[int] = []
+        for no, line in enumerate(text.splitlines(), 1):
             line = line.strip()
             if line:
                 try:
-                    yield json.loads(line)
+                    val = json.loads(line)
                 except ValueError:
+                    bad.append(no)
                     continue
+                yield val
+        if bad:  # an unparsed record is an unprotected eval problem: fail closed once every good line has been read
+            raise EvalFreezeError(f"{p}: {len(bad)} malformed JSONL line(s) (first at line {bad[0]}): an eval record that "
+                                  f"cannot be read cannot be decontaminated against")
     else:
         try:
             yield json.loads(text)
@@ -240,39 +246,49 @@ def multipl_e_shell(text: str, lang: Optional[str]) -> Optional[str]:
     return None
 
 
-_FUNC_TYPES = frozenset({"function_definition", "function_declaration", "method_declaration", "function_item",
-                         "method_definition", "local_function_statement", "constructor_declaration"})
-_ID_TYPES = frozenset({"identifier", "type_identifier", "field_identifier", "property_identifier",
-                       "namespace_identifier", "variable_name", "name"})
+class DeconAstTierError(EvalFreezeError):
+    """The token-AST decontamination tier cannot work (no hashes, or a parser that cannot hash): the run is refused
+    instead of letting a silently inert tier read as protection (exit 8 like any other freeze problem)."""
 
 
 def token_ast_hashes(lang: str, text: str, parsers: Any, min_tokens: int = 30) -> set[int]:
-    """Hashes of function bodies (identifiers -> ID, comments dropped, >= ``min_tokens`` tokens). Needs tree-sitter."""
+    """Hashes of function bodies (identifiers -> ID, comments dropped, >= ``min_tokens`` tokens).
+
+    Python is covered by the base decontaminator's AST check, so it yields nothing here. A language with no parser at all
+    yields nothing (the suite refuses to build when that leaves the tier empty); a parser that exists but lacks the public
+    ``function_ast_hashes`` method raises ``DeconAstTierError``.
+    """
+    if lang == "python":
+        return set()
     parser = parsers.get(lang) if parsers is not None else None
-    if parser is None or not hasattr(parser, "_tree"):
+    if parser is None:
         return set()
-    tree, state, data = parser._tree(text)
-    if state["timed_out"]:
-        return set()
-    out: set[int] = set()
-    stack = [tree.root_node]
-    while stack:
-        n = stack.pop()
-        if n.type in _FUNC_TYPES:
-            toks: list[str] = []
-            inner = [n]
-            while inner:
-                m = inner.pop()
-                if "comment" in m.type:
-                    continue
-                if not m.children:
-                    toks.append("ID" if m.type in _ID_TYPES else data[m.start_byte:m.end_byte].decode("utf-8", "replace"))
-                else:
-                    inner.extend(reversed(m.children))
-            if len(toks) >= min_tokens:
-                out.add(int.from_bytes(hashlib.blake2b(" ".join(toks).encode("utf-8"), digest_size=8).digest(), "big"))
-        stack.extend(n.children)
-    return out
+    fn = getattr(parser, "function_ast_hashes", None)
+    if fn is None:
+        raise DeconAstTierError(f"the {lang} parser ({getattr(parser, 'name', type(parser).__name__)}) has no "
+                                f"function_ast_hashes(): the token-AST decontamination tier cannot use it")
+    return set(fn(text, min_tokens))
+
+
+_LANG_ALIASES = {"js": "javascript", "node": "javascript", "ts": "typescript", "cs": "csharp", "c#": "csharp",
+                 "c++": "cpp", "rs": "rust", "rb": "ruby", "sh": "shell", "bash": "shell", "py": "python",
+                 "kt": "kotlin", "golang": "go"}
+_REC_LANG_KEYS = ("language", "lang", "programming_language")
+
+
+def _record_lang(val: Any, entry_lang: Optional[str]) -> Optional[str]:
+    """The language of one eval record (MultiPL-E mixes languages inside one file); the registry entry's ``lang`` is the
+    fallback."""
+    if isinstance(val, dict):
+        for k in _REC_LANG_KEYS:
+            v = val.get(k)
+            if isinstance(v, str) and v.strip():
+                c = v.strip().casefold()
+                return _LANG_ALIASES.get(c, c)
+    if isinstance(entry_lang, str) and entry_lang.strip():
+        c = entry_lang.strip().casefold()
+        return _LANG_ALIASES.get(c, c)
+    return None
 
 
 _EXERCISE_REPO = re.compile(r"(?:eval|bench|leetcode|exercise|exercism|solutions?|swe-?bench|humaneval|mbpp|"
@@ -280,6 +296,18 @@ _EXERCISE_REPO = re.compile(r"(?:eval|bench|leetcode|exercise|exercism|solutions
 
 
 _HE_DEF = re.compile(r"(?m)^def[ \t]+(\w+)[ \t]*\([^\n]*:[ \t]*$")
+
+
+def _renamed_ast_seed(lang: str, text: str, hashes: set[int], parsers: Any) -> Optional[dict[str, Any]]:
+    """An eval string with every identifier renamed, kept only when it still hashes into ``hashes`` (self-checking)."""
+    parser = parsers.get(lang)
+    rename = getattr(parser, "rename_identifiers", None)
+    if rename is None:
+        return None
+    renamed = rename(text, "canary_renamed_")
+    if renamed == text or hashes.isdisjoint(token_ast_hashes(lang, renamed, parsers)):
+        return None
+    return {"lang": lang, "text": renamed}
 
 
 def _set_name(entry: dict[str, Any]) -> Optional[str]:
@@ -390,8 +418,9 @@ class DeconSuite:
                  titles: Optional[set[str]] = None, numeric_ids: Optional[set[str]] = None,
                  skeletons: Optional[set[str]] = None, freeze_sha256: Optional[str] = None,
                  problem_id_strings: Optional[set[str]] = None, canary_seeds: Optional[dict[str, Any]] = None,
-                 canary_required: bool = False):
+                 canary_required: bool = False, token_ast_required: bool = False):
         self.base = base
+        self.token_ast_required = token_ast_required
         self.ngrams13 = ngrams13 or set()
         self.token_ast = token_ast or set()
         self.titles = titles or set()
@@ -413,7 +442,12 @@ class DeconSuite:
 
     @classmethod
     def from_freeze(cls, freeze: dict[str, Any], registry_path: Path, *, parsers: Any = None,
-                    with_base: bool = True) -> "DeconSuite":
+                    with_base: bool = True, require_token_ast: Optional[bool] = None) -> "DeconSuite":
+        """Builds the suite from a verified freeze. ``parsers`` enables the token-AST tier; with parsers given (the default
+        for ``require_token_ast``) a suite whose AST hash set comes out empty is refused with ``DeconAstTierError``, because
+        an inert tier is indistinguishable from a passing one. Passing ``parsers=None`` builds without the tier."""
+        if require_token_ast is None:
+            require_token_ast = parsers is not None
         verify_freeze(freeze, registry_path)
         files = [(_resolve(e, Path(registry_path), freeze), e) for e in freeze["entries"]]
         base = None
@@ -427,8 +461,10 @@ class DeconSuite:
         nums: set[str] = set()
         skel: set[str] = set()
         seeds: dict[str, Any] = {}
+        ast_langs: set[str] = set()
         for p, e in files:
             for val in _iter_json_values(p):
+                rec_lang = _record_lang(val, e.get("lang"))
                 for key, s in _walk_strings(val):
                     ng |= ngram_hashes(s)
                     lk = key.lower()
@@ -438,8 +474,15 @@ class DeconSuite:
                         titles.add(s.casefold())
                     if lk in _SHELL_KEYS and s.strip():
                         skel.add(shell_skeleton(s))
-                    if e.get("lang") and parsers is not None and len(s) > 80:
-                        tast |= token_ast_hashes(e["lang"], s, parsers)
+                    if rec_lang and parsers is not None and len(s) > 80:
+                        hs = token_ast_hashes(rec_lang, s, parsers)
+                        if hs:
+                            tast |= hs
+                            ast_langs.add(rec_lang)
+                            if "token_ast" not in seeds:
+                                ren = _renamed_ast_seed(rec_lang, s, hs, parsers)
+                                if ren is not None:
+                                    seeds["token_ast"] = ren
                 if isinstance(val, dict):
                     for k in _NUMBERED_KEYS:
                         v = val.get(k)
@@ -448,10 +491,15 @@ class DeconSuite:
                     set_name = _set_name(e)
                     if set_name:
                         _collect_canary_seed(seeds, set_name, val)
+        if require_token_ast and not tast:
+            raise DeconAstTierError(
+                "the token-AST decontamination tier has no hashes: no non-Python eval record yielded a function body "
+                "(missing 'lang' on the registry entry/record, no tree-sitter grammar installed, or bodies shorter than the "
+                "token floor). Refusing to run with an inert tier.")
         seeds.setdefault("multipl_e_csharp_synthetic", {"text": _synthetic_cs_shell()})
         return cls(base=base, ngrams13=ng, token_ast=tast, titles=titles, numeric_ids=nums, skeletons=skel,
                    freeze_sha256=freeze["eval_freeze_sha256"], problem_id_strings=id_strings,
-                   canary_seeds=seeds, canary_required=True)
+                   canary_seeds=seeds, canary_required=True, token_ast_required=bool(require_token_ast))
 
     def check(self, row: Row, parsers: Any = None) -> Optional[str]:
         text = row.text or ""
@@ -490,6 +538,8 @@ class DeconGate(Gate):
             return self.skip("no_text")
         if suite is None:
             raise RuntimeError("decon gate configured without an eval freeze: refusing to run (fail closed)")
+        if suite.token_ast_required and not suite.token_ast:
+            raise DeconAstTierError("the token-AST decontamination tier is required but empty: refusing to run (fail closed)")
         r = suite.check(row, ctx.parsers)
         if r:
             row.upstream["decon_repo_like"] = bool(_EXERCISE_REPO.search((row.repo or "") + "/" + (row.path or "")))

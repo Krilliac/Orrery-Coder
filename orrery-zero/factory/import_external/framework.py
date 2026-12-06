@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal, Mapping, Optional
 
-from . import GATE_IDS, gate_bit
+from . import GATE_IDS, RUN_ORDER, gate_bit
 
 
 class Verdict(enum.IntEnum):
@@ -122,7 +122,7 @@ class RowOutcome:
 
 
 class GateChain:
-    """Runs gates in ``GATE_IDS`` order.
+    """Runs gates in ``RUN_ORDER`` (bit numbers stay those of ``GATE_IDS``).
 
     ``first_fail`` (production): stops at the first DROP; a QUARANTINE does not stop the chain, later gates still
     run (a quarantined row is measured and may still be dropped by a later gate).
@@ -137,7 +137,7 @@ class GateChain:
             if g.id in seen:
                 raise ValueError(f"duplicate gate {g.id!r}")
             seen.add(g.id)
-        self.gates = sorted(gates, key=lambda g: g.bit)
+        self.gates = sorted(gates, key=lambda g: RUN_ORDER.index(g.id))
 
     def run(self, row: Row, ctx: RunContext, mode: Literal["first_fail", "all"] = "first_fail") -> RowOutcome:
         results: list[GateResult] = []

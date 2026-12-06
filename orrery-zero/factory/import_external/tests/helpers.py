@@ -109,7 +109,7 @@ def write_v4_fixture(root: Path, rows_by_lang: dict[str, list[dict[str, Any]]], 
     held = []
     if heldout is not None:
         hp = root / "heldout.jsonl"
-        hp.write_text("".join(json.dumps({"text": t}) + "\n" for t in heldout), encoding="utf-8")
+        hp.write_text("".join(json.dumps({"text": t, "repo": f"Held/Repo{i}"}) + "\n" for i, t in enumerate(heldout)), encoding="utf-8")
         held = [hp]
     return raw, held
 

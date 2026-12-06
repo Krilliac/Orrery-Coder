@@ -6,6 +6,7 @@ are NOT run in stage 1; see ``FrontEndChecker``.
 from __future__ import annotations
 
 import ast
+import hashlib
 import importlib
 import json
 import sys
@@ -33,6 +34,24 @@ class Parser(Protocol):
 
     def check(self, text: str) -> Optional[str]:
         """None when the text parses cleanly, else a reason (``syntax_error`` / ``parse_timeout``)."""
+
+
+class AstHashingParser(Protocol):
+    """Optional capability used by the decontamination token-AST tier. A parser that cannot provide it must not be
+    asked: the tier raises instead of silently matching nothing."""
+    name: str
+
+    def function_ast_hashes(self, text: str, min_tokens: int = 30) -> set[int]:
+        """Identifier-renamed hashes of every function body with at least ``min_tokens`` tokens."""
+
+    def rename_identifiers(self, text: str, prefix: str = "renamed_") -> str:
+        """``text`` with every identifier replaced by a distinct fresh one (same syntax tree shape)."""
+
+
+_FUNC_TYPES = frozenset({"function_definition", "function_declaration", "method_declaration", "function_item",
+                         "method_definition", "local_function_statement", "constructor_declaration"})
+_ID_TYPES = frozenset({"identifier", "type_identifier", "field_identifier", "property_identifier",
+                       "namespace_identifier", "variable_name", "name"})
 
 
 class PythonAstParser:
@@ -94,6 +113,53 @@ class TreeSitterParser:
         if state["timed_out"]:
             return "parse_timeout"
         return "syntax_error" if tree.root_node.has_error else None
+
+    def function_ast_hashes(self, text: str, min_tokens: int = 30) -> set[int]:
+        """Hashes of function bodies (identifiers -> ID, comments dropped, >= ``min_tokens`` tokens)."""
+        tree, state, data = self._tree(text)
+        if state["timed_out"]:
+            return set()
+        out: set[int] = set()
+        stack = [tree.root_node]
+        while stack:
+            n = stack.pop()
+            if n.type in _FUNC_TYPES:
+                toks: list[str] = []
+                inner = [n]
+                while inner:
+                    m = inner.pop()
+                    if "comment" in m.type:
+                        continue
+                    if not m.children:
+                        toks.append("ID" if m.type in _ID_TYPES else data[m.start_byte:m.end_byte].decode("utf-8", "replace"))
+                    else:
+                        inner.extend(reversed(m.children))
+                if len(toks) >= min_tokens:
+                    out.add(int.from_bytes(hashlib.blake2b(" ".join(toks).encode("utf-8"), digest_size=8).digest(), "big"))
+            stack.extend(n.children)
+        return out
+
+    def rename_identifiers(self, text: str, prefix: str = "renamed_") -> str:
+        tree, state, data = self._tree(text)
+        if state["timed_out"]:
+            return text
+        spans: list[tuple[int, int]] = []
+        stack = [tree.root_node]
+        while stack:
+            n = stack.pop()
+            if not n.children:
+                if n.type in _ID_TYPES:
+                    spans.append((n.start_byte, n.end_byte))
+            else:
+                stack.extend(n.children)
+        spans.sort()
+        out = bytearray()
+        pos = 0
+        for k, (sb, eb) in enumerate(spans):
+            out += data[pos:sb] + f"{prefix}{k}".encode()
+            pos = eb
+        out += data[pos:]
+        return out.decode("utf-8", "replace")
 
     def comment_spans(self, text: str) -> list[tuple[int, int]]:
         tree, state, data = self._tree(text)

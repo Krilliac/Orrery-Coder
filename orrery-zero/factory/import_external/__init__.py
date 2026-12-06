@@ -32,6 +32,14 @@ GATE_IDS: tuple[str, ...] = (
 )
 
 
+# Run order. Separate from the bit numbers above: a new gate takes the next free bit (append to GATE_IDS, published
+# pass_bits stay valid) and is slotted anywhere here.
+RUN_ORDER: tuple[str, ...] = GATE_IDS
+
+if sorted(RUN_ORDER) != sorted(GATE_IDS):  # pragma: no cover - import-time invariant
+    raise ImportError("RUN_ORDER must list exactly the gates in GATE_IDS")
+
+
 def gate_bit(gate_id: str) -> int:
     return GATE_IDS.index(gate_id)
 

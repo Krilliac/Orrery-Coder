@@ -247,6 +247,11 @@ def _manifest(tmp_path, items):
     return p
 
 
+class _MitResolver:
+    def resolve(self, owner, repo, commit_sha):
+        return ["mit"]
+
+
 def test_midtool_manifest_sha256_match_required(tmp_path):
     good, bad = body(1).encode(), body(2).encode()
     items = [{"owner": "o", "repo": "r", "path": "src/a.py", "commit_sha": "c" * 40, "sha256": hashlib.sha256(good).hexdigest(), "size": len(good)},
@@ -256,7 +261,8 @@ def test_midtool_manifest_sha256_match_required(tmp_path):
         def fetch(self, row):
             return good  # the second row's bytes do not match its recorded sha256
 
-    ad = MidtoolCodeAdapter(_manifest(tmp_path, items), fetcher=GH(), commit_date=lambda o, r, s: datetime(2020, 1, 1, tzinfo=timezone.utc))
+    ad = MidtoolCodeAdapter(_manifest(tmp_path, items), fetcher=GH(), commit_date=lambda o, r, s: datetime(2020, 1, 1, tzinfo=timezone.utc),
+                            licences=_MitResolver())
     res, gen = _run(tmp_path / "o", "midtool_code", ad)
     c = _counters(res, "midtool_code")["rows"]["midtool_code"]["python"]
     assert c["kept"] == 1 and c["dropped"] == {"fetch_verify_decode:hash_mismatch": 1}
@@ -275,7 +281,8 @@ def test_midtool_blocked_paths(tmp_path):
             calls.append(row.path)
             return data
 
-    ad = MidtoolCodeAdapter(_manifest(tmp_path, items), fetcher=GH(), commit_date=lambda o, r, s: datetime(2020, 1, 1, tzinfo=timezone.utc))
+    ad = MidtoolCodeAdapter(_manifest(tmp_path, items), fetcher=GH(), commit_date=lambda o, r, s: datetime(2020, 1, 1, tzinfo=timezone.utc),
+                            licences=_MitResolver())
     res, gen = _run(tmp_path / "o", "midtool_code", ad)
     assert calls == ["src/fine.py"]
     drops = _counters(res, "midtool_code")["rows"]["midtool_code"]["python"]["dropped"]
@@ -309,7 +316,10 @@ def test_tldr_dirty_tree_or_wrong_head_refused(tmp_path, partial_eval_coverage):
     base = ["run", "--source", "tldr_pages", "--input", str(repo), "--revision", sha, "--out", str(tmp_path / "cli_out"),
             "--v4-index", str(tiny_v4_index(tmp_path))]
     assert cli.main(base + ["--eval-freeze", str(tmp_path / "none.json")]) == 8       # no freeze: fail closed before any adapter work
-    (tmp_path / "ev.jsonl").write_text(json.dumps({"task_id": "T/1", "prompt": "def f():\n    return 1\n"}) + "\n", encoding="utf-8")
+    pytest.importorskip("tree_sitter_cpp")  # the token-AST tier is refused when it has nothing to hash: give it a C++ record
+    from .test_review3_fixes import CPP_SOL
+    (tmp_path / "ev.jsonl").write_text(json.dumps({"task_id": "T/1", "prompt": "def f():\n    return 1\n"}) + "\n"
+                                       + json.dumps({"name": "T/2", "language": "cpp", "canonical_solution": CPP_SOL}) + "\n", encoding="utf-8")
     reg = tmp_path / "registry.json"
     reg.write_text(json.dumps({"schema": "orrery-eval-registry-v1",
                                "entries": [{"id": "e1", "path": "ev.jsonl", "kind": "jsonl", "lang": None}]}), encoding="utf-8")

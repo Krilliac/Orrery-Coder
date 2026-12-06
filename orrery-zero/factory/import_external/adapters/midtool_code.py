@@ -80,8 +80,14 @@ class MidtoolCodeAdapter:
                 if up["commit_date"] is not None:
                     up["commit_date"] = up["commit_date"].isoformat()
             lic = self._licences.resolve(owner, repo, d["commit_sha"]) if self._licences and d.get("commit_sha") else None
+            if lic is None:
+                label = "unknown"  # no resolver, no commit, or the resolver could not tell: quarantined, never "no_license"
+            elif not lic:
+                label = "no_license"  # the resolver looked and found no licence
+            else:
+                label = "permissive"
             size = d.get("size") or d.get("size_bytes") or d.get("length_bytes")
             yield Row(row_id=f"{self.name}:{owner}/{repo}@{d.get('commit_sha')}:{d.get('path')}", source=self.name, lang=None,
                       path=str(d.get("path", "")), repo=f"{owner}/{repo}", text=None, upstream=up,
-                      licence_meta={"license_type": "no_license" if not lic else "permissive", "detected_licenses": lic or []},
+                      licence_meta={"license_type": label, "detected_licenses": lic or []},
                       utf8_bytes_meta=int(size) if size is not None else None)

@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from . import GATE_VERSION, GATE_IDS
+from . import GATE_VERSION, GATE_IDS, RUN_ORDER
 from .dates import DateGate
 from .decon import DeconGate
 from .dedup import ExactDedupGate, HeldoutOverlapGate, NearDupV4Gate, PrefetchDedupGate
@@ -47,7 +47,7 @@ class GateConfig:
         return cls(lp, lang, FileLicenceScanner(lp), frozenset(disabled), audit_all)
 
     def sha256(self) -> str:
-        return config_sha256(GATE_VERSION, GATE_IDS, self.language_policy, self.licence_policy.copyleft_disjunction,
+        return config_sha256(GATE_VERSION, GATE_IDS, RUN_ORDER, self.language_policy, self.licence_policy.copyleft_disjunction,
                              sorted(self.licence_policy.exact.items()), MinHasher().params(), self.near_dup_threshold,
                              self.problem_cap, self.repo_cap_frac, sorted(self.disabled))
 

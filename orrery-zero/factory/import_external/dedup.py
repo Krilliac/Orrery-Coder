@@ -25,11 +25,23 @@ from .minhash import (DEFAULT_SEED, LSHBandIndex, MinHasher, NUM_PERM, best_matc
 
 _WS = re.compile(r"\s+")
 _PII_TOKENS = re.compile(r"<(?:EMAIL|IP_ADDRESS|NAME|KEY|PASSWORD)>")
-V4_INDEX_SCHEMA = "orrery-import-v4-index-v1"
+V4_INDEX_SCHEMA = "orrery-import-v4-index-v2"
+HELDOUT_REPOS_FILE = "heldout_repos.json"
 
 
 class V4IndexError(RuntimeError):
     """The v4 inputs are inconsistent; a truncated index would silently pass duplicates, so this is hard."""
+
+
+def canon_repo(repo: Optional[str]) -> Optional[str]:
+    """Repository identity used by the v4 split (``build_multilang_shards._canon``: strip + casefold); None for no repo.
+
+    Blank values have no identity and never match. The split's own function is used, not a copy, so the two cannot
+    drift (tests pin the equality).
+    """
+    if not isinstance(repo, str) or not repo.strip():
+        return None
+    return reuse.build_multilang_shards()._canon(repo)
 
 
 def strip_meta(text: str) -> str:
@@ -255,12 +267,17 @@ def build_v4_index(raw_dir: Path, out_dir: Path, heldout_files: Iterable[Path] =
     LSHBandIndex.build(np.asarray(sigs)).save(out_dir / "bands_train")
     del sigs
 
+    h_repos: set[str] = set()
     h_k2: list[bytes] = []
     h_lines: set[int] = set()
     h_sigs: list[np.ndarray] = []
     for hp in heldout_files:
         for line in _committed_lines(Path(hp), None):
-            text = json.loads(line).get("text", "")
+            hrec = json.loads(line)
+            text = hrec.get("text", "")
+            hc = canon_repo(hrec.get("repo"))
+            if hc is not None:
+                h_repos.add(hc)
             h_k2.append(k2(text))
             h_lines.update(line_hashes(strip_meta(text)))
             h_sigs.append(hasher.signature(strip_meta(text)))
@@ -273,6 +290,7 @@ def build_v4_index(raw_dir: Path, out_dir: Path, heldout_files: Iterable[Path] =
     hs = np.stack(h_sigs) if h_sigs else np.zeros((0, NUM_PERM), dtype=np.uint32)
     np.save(out_dir / "signatures_heldout.npy", hs)
     LSHBandIndex.build(hs).save(out_dir / "bands_heldout")
+    reuse.atomic_write_json(out_dir / HELDOUT_REPOS_FILE, {"schema": "orrery-import-heldout-repos-v1", "repos": sorted(h_repos)})
 
     samples = {"schema": CANARY_SAMPLES_SCHEMA, "seed": canary_seed, "train": top_train.items(), "pii": top_pii.items(),
                "heldout": top_held.items()}
@@ -280,7 +298,7 @@ def build_v4_index(raw_dir: Path, out_dir: Path, heldout_files: Iterable[Path] =
 
     manifest: dict[str, Any] = {
         "schema": V4_INDEX_SCHEMA, "gate_version": GATE_VERSION, "minhash": hasher.params(),
-        "rows": total, "digests": n_digests, "heldout_docs": int(hs.shape[0]),
+        "rows": total, "digests": n_digests, "heldout_docs": int(hs.shape[0]), "heldout_repos": len(h_repos),
         "canary_samples": {k: len(samples[k]) for k in ("train", "pii", "heldout")},
         "per_language_rows": counts,
         "inputs": {"dedup_sha1.bin": _sha256_file(dedup_p),
@@ -288,7 +306,7 @@ def build_v4_index(raw_dir: Path, out_dir: Path, heldout_files: Iterable[Path] =
                    **{Path(h).name: _sha256_file(Path(h)) for h in heldout_files}},
         "files": {},
     }
-    for p in sorted(list(out_dir.rglob("*.npy")) + [out_dir / "canary_samples.json"]):
+    for p in sorted(list(out_dir.rglob("*.npy")) + [out_dir / "canary_samples.json", out_dir / HELDOUT_REPOS_FILE]):
         manifest["files"][p.relative_to(out_dir).as_posix()] = _sha256_file(p)
     manifest["v4_index_sha256"] = hashlib.sha256(
         json.dumps({k: v for k, v in manifest.items() if k != "v4_index_sha256"}, sort_keys=True).encode()
@@ -320,6 +338,10 @@ class V4Index:
         self.bands_heldout = LSHBandIndex.load(d / "bands_heldout")
         p = self.manifest["minhash"]
         self.hasher = MinHasher(p["seed"], p["num_perm"])
+        hr = d / HELDOUT_REPOS_FILE
+        if not hr.is_file() or HELDOUT_REPOS_FILE not in self.manifest["files"]:
+            raise V4IndexError(f"v4 index has no {HELDOUT_REPOS_FILE}: held-out repositories cannot be excluded; rebuild it")
+        self.heldout_repos: frozenset[str] = frozenset(json.loads(hr.read_text(encoding="utf-8"))["repos"])
         cs = d / "canary_samples.json"
         self.canary_samples: Optional[dict[str, Any]] = json.loads(cs.read_text(encoding="utf-8")) if cs.is_file() else None
 
@@ -330,6 +352,10 @@ class V4Index:
     def lsh_report(self) -> dict[str, Any]:
         """Candidate lookups that hit an oversized bucket (members not compared are counted, never silently skipped)."""
         return {"train": self.bands_train.truncation_report(), "heldout": self.bands_heldout.truncation_report()}
+
+    def is_heldout_repo(self, repo: Optional[str]) -> bool:
+        c = canon_repo(repo)
+        return c is not None and c in self.heldout_repos
 
     def heldout_overlap(self, text: str) -> float:
         hs = line_hashes(text)
@@ -398,7 +424,8 @@ class ExactDedupGate(Gate):
 
 
 class HeldoutOverlapGate(Gate):
-    """Gate 15: protects the held-out bpb metric."""
+    """Gate 15: protects the held-out bpb metric. Rows from a v4 held-out repository (canonical id) are dropped
+    whatever their text; then line overlap and near duplicates."""
     id = "heldout_overlap"
 
     def __init__(self, line_threshold: float = 0.20, jaccard: float = 0.5):
@@ -406,6 +433,8 @@ class HeldoutOverlapGate(Gate):
 
     def check(self, row: Row, ctx: RunContext) -> GateResult:
         v4: Optional[V4Index] = ctx.v4_index
+        if v4 is not None and v4.is_heldout_repo(row.repo):
+            return self.drop("heldout_repo", repo=canon_repo(row.repo))
         if row.text is None or v4 is None:
             return self.skip("no_index_or_text")
         frac = v4.heldout_overlap(row.text)

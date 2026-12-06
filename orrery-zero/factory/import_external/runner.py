@@ -15,7 +15,7 @@ from . import (EXIT_ANOMALY, EXIT_CANARY_SURVIVED, EXIT_EVAL_FREEZE, EXIT_LOCK, 
 from .canary import CanarySurvived, CanaryUnavailable, canary_rows, decon_canaries, run_canaries, runtime_canaries
 from .caps import apply_problem_cap, repo_cap_drops
 from .dates import DateResolver
-from .dedup import SortedDigestIndex, V4Index, row_signature
+from .dedup import SortedDigestIndex, V4Index, canon_repo, row_signature
 from .decon import DeconSuite
 from .framework import GateChain, GateCounters, Row, RunContext, Verdict, find_anomalies
 from .intake import SchemaError
@@ -210,7 +210,7 @@ def phase_a(job: Job, cfg: GateConfig, opts: RunOptions, chain: GateChain, ctx: 
                 rejects.append(json.dumps({"row_id": row.row_id, "lang": row.lang, "gate": out.gate, "reason": out.reason,
                                            "bytes": row.text_bytes(), "pass_bits": out.pass_bits}, sort_keys=True))
                 if out.gate == "decon" and row.upstream.get("decon_repo_like") and row.repo:
-                    decon_repos.add(f"{job.spec.name}\x1f{row.repo}")
+                    decon_repos.add(f"{job.spec.name}\x1f{canon_repo(row.repo) or row.repo}")
                 continue
             sig_idx = None
             if out.verdict is Verdict.KEEP:
@@ -296,7 +296,7 @@ def phase_b(entries: list[dict[str, Any]], cfg: GateConfig, opts: RunOptions,
     # repos of eval/exercise style that triggered a decon hit are dropped whole
     flagged = {r for e in entries for r in e["journal"].data["extra"].get("decon_repos", [])}
     for g, (ji, si, m) in meta_by_g.items():
-        if g not in dropped_g and f"{entries[ji]['spec'].name}\x1f{m['repo']}" in flagged:
+        if g not in dropped_g and f"{entries[ji]['spec'].name}\x1f{canon_repo(m['repo']) or m['repo']}" in flagged:
             mark(ji, si, "decon", "decon:repo")
     return drops
 

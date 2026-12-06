@@ -330,6 +330,7 @@ _PERMISSIVE_HEADERS = (
     ("MIT", re.compile(r"permission\s{1,8}is\s{1,8}hereby\s{1,8}granted,?\s{1,8}free\s{1,8}of\s{1,8}charge", re.I)),
     ("BSD", re.compile(r"redistribution\s{1,8}and\s{1,8}use\s{1,8}in\s{1,8}source\s{1,8}and\s{1,8}binary\s{1,8}forms", re.I)),
 )
+_BODY_COMMENT_START = ("//", "#", "/*", "*", "--", "<!--", "rem ")
 _COMMENT_START = ("//", "#", "/*", "*", "--", "<!--", ";", "rem ", "'", "\"\"\"", "'''", "%")
 
 
@@ -481,13 +482,24 @@ class FileLicenceScanner:
             res.copyleft_hits.append(f"key:{kv[1]}")
             res.drop_reason = kv[0]
             return res
-        # bare tokens, only in the leading comment block (after any tag/package/encoding preamble)
+        # bare tokens: anywhere in the leading comment block (after any tag/package/encoding preamble), and on any
+        # comment line of the rest of the file (a footer such as "# Licensed under GPLv3"). Code lines and string
+        # literals (licence pickers, constants) are not searched, and compatibility remarks are skipped.
         lead = leading_comment_block(text)
         if lead:
             for rx in (_BARE_TOKEN, _BARE_TOKEN_CS):
                 for m in rx.finditer(lead):
                     if not self._line_is_compat(lead, m.start(), m.end()):
                         res.copyleft_hits.append(f"leading:{m.group(0)}")
+                        res.drop_reason = "copyleft_header"
+                        return res
+        for line in text.split("\n"):
+            if not line.lstrip().lower().startswith(_BODY_COMMENT_START):
+                continue
+            for rx in (_BARE_TOKEN, _BARE_TOKEN_CS):
+                for m in rx.finditer(line):
+                    if not self._line_is_compat(line, m.start(), m.end()):
+                        res.copyleft_hits.append(f"body:{m.group(0)}")
                         res.drop_reason = "copyleft_header"
                         return res
         # 3. embedded licence text by 8-word shingle containment
@@ -569,7 +581,7 @@ class FileLicenceGate(Gate):
 
     def __init__(self, scanner: FileLicenceScanner, *, extra_drop_markers: tuple[tuple[str, str], ...] = ()):
         self.scanner = scanner
-        self.extra = tuple((re.compile(rx), reason) for rx, reason in extra_drop_markers)
+        self.extra = tuple((re.compile(rx, re.IGNORECASE), reason) for rx, reason in extra_drop_markers)
 
     def check(self, row: Row, ctx: RunContext) -> GateResult:
         if row.text is None:
