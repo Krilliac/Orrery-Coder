@@ -425,3 +425,115 @@ def test_ast_fallback_share_warns_once_above_half(shards):
                 ld.next_batch("cpu")
         assert len([w for w in rec if "fell back" in str(w.message)]) == 1
         assert ld.fim_ast_fallback_share == 1.0
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# C4-4: loss-mask sidecar
+# ---------------------------------------------------------------------------------------------------------------
+def lossmask_for(tokens: np.ndarray) -> np.ndarray:
+    """Every third document (by its id token 1000 + i) has the tokens with ``tok % 4 == 0`` unsupervised."""
+    mask = np.ones(tokens.shape[0], dtype=np.uint8)
+    starts = np.flatnonzero(tokens == BOS)
+    ends = np.append(starts[1:], tokens.shape[0])
+    for s0, e0 in zip(starts.tolist(), ends.tolist()):
+        if e0 - s0 >= 2 and (int(tokens[s0 + 1]) - 1000) % 3 == 0:
+            seg = tokens[s0:e0]
+            mask[s0:e0] = (seg % 4 != 0).astype(np.uint8)
+    return mask
+
+
+def write_mask_sidecars(paths: list[Path]) -> list[Path]:
+    out = []
+    for p in paths:
+        q = p.with_suffix(".lossmask.bin")
+        lossmask_for(np.fromfile(p, dtype="<u2")).tofile(q)
+        out.append(q)
+    return out
+
+
+def _mask_loader(paths, seed=0, **kw) -> PinnedShardLoader:
+    kw.setdefault("fim_rate", 0.5)
+    return PinnedShardLoader(
+        paths, seq_len=SSEQ, batch_size=SBATCH, pin_memory=False, allow_epochs=True, epoch_seed=seed,
+        sidecars={"echo": SidecarSpec(write_echo_sidecars(paths), fill_inserted=FILL_INS),
+                  "mask": SidecarSpec(write_mask_sidecars(paths), fill_inserted=1)},
+        loss_mask_sidecar="mask", fim_ids=FIM_IDS, eos_id=EOS, **kw,
+    )
+
+
+def test_apply_fim_row_no_fim_skips_without_consuming_random_draws():
+    row = _doc_row(40, 3)
+    flags = np.zeros(40, dtype=bool)
+    flags[20] = True
+    r1, r2 = np.random.default_rng(5), np.random.default_rng(5)
+    out = apply_fim_row(row, r1, fim_rate=1.0, fim_ids=FIM_IDS, eos_id=EOS, no_fim=flags)
+    assert out is row
+    assert r1.random() == r2.random(), "a skipped segment must not touch the random stream"
+    flags[:] = False
+    assert apply_fim_row(row, np.random.default_rng(5), fim_rate=1.0, fim_ids=FIM_IDS, eos_id=EOS, no_fim=flags) is not row
+
+
+@pytest.mark.parametrize("doc_shuffle", [False, True])
+def test_labels_are_minus_100_exactly_at_mask_zero_and_masked_docs_skip_fim(shards, doc_shuffle):
+    saw_masked_doc = saw_fim = 0
+    with _mask_loader(shards, 2, doc_shuffle=doc_shuffle) as ld:
+        for _ in range(60):
+            x, y, side = ld.next_batch("cpu")
+            m = side["mask"]
+            assert y is not x and y.dtype == x.dtype
+            assert ((y == -100) == (m == 0)).all() and (y[m == 1] == x[m == 1]).all()
+            inserted = np.isin(x.numpy(), FIM_IDS)
+            assert (m.numpy()[inserted] == 1).all(), "inserted sentinels are supervised"
+            assert np.array_equal(side["echo"].numpy()[~inserted], echo_of(x.numpy()[~inserted]))
+            saw_fim += int(inserted.any())
+            for row, mrow in zip(x.tolist(), m.tolist()):
+                for a, b in _seg_bounds(row):
+                    if 0 in mrow[a:b]:
+                        saw_masked_doc += 1
+                        assert not set(row[a:b]) & set(FIM_IDS), "a document with an unsupervised token is never FIM'd"
+    assert saw_masked_doc > 0 and saw_fim > 0
+
+
+def _seg_bounds(row: list[int]) -> list[tuple[int, int]]:
+    cuts = [i for i, t in enumerate(row) if t == BOS]
+    if not cuts or cuts[0] != 0:
+        cuts.insert(0, 0)
+    return list(zip(cuts, cuts[1:] + [len(row)]))
+
+
+def test_loss_mask_resume_is_exact_and_without_mask_batches_match_baseline(shards):
+    with _mask_loader(shards, 6) as full:
+        want = [tuple(t.numpy().copy() if hasattr(t, "numpy") else t for t in full.next_batch("cpu")[:2]) for _ in range(40)]
+    with _mask_loader(shards, 6) as a:
+        for _ in range(11):
+            a.next_batch("cpu")
+        state = a.state_dict()
+    assert state["loss_mask_sidecar"] == "mask"
+    with _mask_loader(shards, 6) as b:
+        b.load_state_dict(state)
+        for k in range(11, 40):
+            x, y, _ = b.next_batch("cpu")
+            assert np.array_equal(x.numpy(), want[k][0]) and np.array_equal(y.numpy(), want[k][1])
+    with PinnedShardLoader(shards, seq_len=SSEQ, batch_size=SBATCH, pin_memory=False, allow_epochs=True, fim_rate=0.5,
+                           fim_ids=FIM_IDS, eos_id=EOS, loss_mask_sidecar=None,
+                           sidecars={"echo": SidecarSpec(write_echo_sidecars(shards), fill_inserted=FILL_INS),
+                                     "mask": SidecarSpec(write_mask_sidecars(shards), fill_inserted=1)}) as c:
+        with pytest.raises(ValueError, match="loss_mask_sidecar mismatch"):
+            c.load_state_dict(state)
+    assert batch_hash(plain_batches(shards, 1, **GOLDEN_CONFIGS["doc_shuffle_fim"])) == GOLDEN["doc_shuffle_fim/1"]
+
+
+def test_loss_mask_refusals(shards):
+    side = {"echo": SidecarSpec(write_echo_sidecars(shards))}
+    with pytest.raises(ValueError, match="names a sidecar that was not given"):
+        PinnedShardLoader(shards, seq_len=SSEQ, batch_size=SBATCH, pin_memory=False, sidecars=side,
+                          loss_mask_sidecar="mask")
+    with pytest.raises(ValueError, match="names a sidecar that was not given"):
+        PinnedShardLoader(shards, seq_len=SSEQ, batch_size=SBATCH, pin_memory=False, loss_mask_sidecar="mask")
+    with pytest.raises(ValueError, match="loss-mask sidecar"):
+        PinnedShardLoader(shards, seq_len=SSEQ, batch_size=SBATCH, pin_memory=False, sidecars=side,
+                          manifest_kind="midtrain-structured")
+    masks = {"mask": SidecarSpec(write_mask_sidecars(shards), fill_inserted=0)}
+    with pytest.raises(ValueError, match="fill_inserted=1"):
+        PinnedShardLoader(shards, seq_len=SSEQ, batch_size=SBATCH, pin_memory=False, sidecars=masks,
+                          loss_mask_sidecar="mask", fim_rate=0.5)

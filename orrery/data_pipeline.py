@@ -1918,6 +1918,7 @@ class EpochWrapError(RuntimeError):
 
 
 FIM_MODES = ("random", "ast")
+MIDTRAIN_STRUCTURED_KIND = "midtrain-structured"
 AST_START_MASK = 0x07  # bits 0-2 of an AST-span sidecar byte: kind (1..7) of the span that STARTS at this token
 AST_END_SHIFT = 3  # bits 3-5: kind (1..7) of the span that ENDS at this token (inclusive)
 # bit 6 marks the first code token of a document and bit 7 a token of a parsed document (builder bookkeeping).
@@ -1947,6 +1948,31 @@ def ast_spans_in_marks(marks: np.ndarray) -> list[tuple[int, int]]:
             if not (st == 0 and pos + 1 == n):
                 spans.append((st, pos + 1))
     return spans
+
+
+def sidecar_specs_from_manifest(manifest: Mapping[str, Any], shard_dir: str | Path) -> dict[str, SidecarSpec]:
+    """``SidecarSpec`` per entry of a shard manifest's ``sidecars`` table, digests pinned from the manifest.
+
+    ``manifest["sidecars"][name]`` is ``{"train_shards": [{"filename", "sha256"}, ...], "fill_inserted": int,
+    "fill_pad": int}`` in train-shard order (written by ``build_midtrain_shards`` / ``build_ast_spans``); the files
+    live in ``shard_dir``. A table whose file count differs from the train shard count refuses.
+    """
+    base = Path(shard_dir)
+    n_train = len(manifest_train_shards(dict(manifest)))
+    out: dict[str, SidecarSpec] = {}
+    for name, entry in (manifest.get("sidecars") or {}).items():
+        files = entry.get("train_shards")
+        if not isinstance(files, list) or len(files) != n_train:
+            raise ValueError(f"manifest sidecar {name!r} lists {None if files is None else len(files)} files for {n_train} train shards")
+        for rec in files:
+            require_plain_shard_name(rec.get("filename"), base / "manifest.json")
+        out[name] = SidecarSpec(
+            [base / rec["filename"] for rec in files],
+            sha256=[rec["sha256"] for rec in files],
+            fill_inserted=int(entry.get("fill_inserted", 0)),
+            fill_pad=int(entry.get("fill_pad", 0)),
+        )
+    return out
 
 
 @dataclass(frozen=True)
@@ -1998,6 +2024,7 @@ def apply_fim_row(
     ast_fraction: float = 0.9,
     ast_marks: np.ndarray | None = None,
     stats: dict[str, int] | None = None,
+    no_fim: np.ndarray | None = None,
 ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     """Fill-in-the-middle rewrite of one token row; the result has the same length and dtype as ``row``.
 
@@ -2031,6 +2058,9 @@ def apply_fim_row(
     with no usable span falls back to random cuts. ``stats`` (if given) accumulates ``ast_attempts`` (segments that
     chose AST) and ``ast_fallbacks`` (of those, the ones without a span). ``fim_mode="random"`` consumes ``rng``
     exactly as before and is bit-identical.
+
+    ``no_fim`` (C4-4) is a boolean array over the row: a segment containing any ``True`` position is never rewritten
+    and consumes no random draws (a mid-train document with an unsupervised span must keep its layout).
     """
     if fim_mode not in FIM_MODES:
         raise ValueError(f"fim_mode must be one of {FIM_MODES}, got {fim_mode!r}")
@@ -2063,7 +2093,7 @@ def apply_fim_row(
         body_start = s + 1 if has_bos else s
         body_end = e - 1 if (eos_id is not None and e > body_start and int(row[e - 1]) == eos_id) else e
         length = body_end - body_start
-        if length < min_segment or rng.random() >= fim_rate:
+        if length < min_segment or (no_fim is not None and bool(no_fim[s:e].any())) or rng.random() >= fim_rate:
             pieces.append(row[s:e])
             if track:
                 src_pieces.append(src_all[s:e])
@@ -2170,6 +2200,8 @@ class PinnedShardLoader:
         fim_mode: str = "random",
         fim_ast_fraction: float = 0.9,
         fim_ast_sidecar: str = "ast",
+        loss_mask_sidecar: str | None = None,
+        manifest_kind: str | None = None,
     ) -> None:
         if seq_len < 1:
             raise ValueError(f"seq_len must be >= 1, got {seq_len}")
@@ -2197,6 +2229,22 @@ class PinnedShardLoader:
                 f"fim_mode='ast' needs the AST-span sidecar {fim_ast_sidecar!r} in sidecars= "
                 f"(got {sorted(sidecars) if sidecars else 'no sidecars'}); build it with build_ast_spans.py"
             )
+        if manifest_kind == MIDTRAIN_STRUCTURED_KIND and loss_mask_sidecar is None:
+            raise ValueError(
+                f"a {MIDTRAIN_STRUCTURED_KIND!r} shard set must be loaded with its loss-mask sidecar "
+                f"(loss_mask_sidecar=...); training on it unmasked would put tool output in the loss"
+            )
+        if loss_mask_sidecar is not None:
+            if not sidecars or loss_mask_sidecar not in sidecars:
+                raise ValueError(
+                    f"loss_mask_sidecar={loss_mask_sidecar!r} names a sidecar that was not given "
+                    f"(have {sorted(sidecars) if sidecars else 'none'})"
+                )
+            if float(fim_rate) > 0.0 and sidecars[loss_mask_sidecar].fill_inserted != 1:
+                raise ValueError(
+                    f"the loss-mask sidecar {loss_mask_sidecar!r} needs fill_inserted=1 with FIM on: "
+                    "inserted <pre>/<suf>/<mid> sentinels are supervised"
+                )
         if world_size < 1:
             raise ValueError(f"world_size must be >= 1, got {world_size}")
         if not (0 <= worker_rank < world_size):
@@ -2308,6 +2356,7 @@ class PinnedShardLoader:
         self.fim_mode = str(fim_mode)
         self.fim_ast_fraction = float(fim_ast_fraction)
         self.fim_ast_sidecar = str(fim_ast_sidecar)
+        self.loss_mask_sidecar = None if loss_mask_sidecar is None else str(loss_mask_sidecar)
         self.fim_ast_stats: dict[str, int] = {"ast_attempts": 0, "ast_fallbacks": 0}
         self._ast_warned = False
         self._cursor: int = 0
@@ -2377,6 +2426,21 @@ class PinnedShardLoader:
             self.sidecar_sha256[name] = (
                 digests[0] if len(digests) == 1 else hashlib.sha256("\n".join(digests).encode("ascii")).hexdigest()
             )
+
+    def _no_fim_row(self, row: np.ndarray, r: int) -> np.ndarray | None:
+        """Positions that forbid rewriting their segment under a loss mask (``None`` without one).
+
+        A segment with an unsupervised (mask 0) token is skipped, and so is a segment this row cuts (it starts without
+        ``bos_id`` or ends without ``eos_id``), because its unsupervised part may lie outside the row.
+        """
+        if self.loss_mask_sidecar is None:
+            return None
+        flags = self._side_bufs[self.loss_mask_sidecar].reshape(self.batch_size, self.seq_len)[r] == 0
+        if int(row[0]) != self.bos_id:
+            flags[0] = True
+        if self.eos_id is not None and int(row[-1]) != self.eos_id:
+            flags[-1] = True
+        return flags
 
     @property
     def fim_ast_fallback_share(self) -> float:
@@ -2662,6 +2726,7 @@ class PinnedShardLoader:
                         else None
                     ),
                     stats=self.fim_ast_stats if self.fim_mode == "ast" else None,
+                    no_fim=self._no_fim_row(row, r),
                 )
                 if self._side_bufs:
                     new, src = new
@@ -2694,7 +2759,10 @@ class PinnedShardLoader:
         for name, buf in self._side_bufs.items():
             t = torch.from_numpy(buf.reshape(self.batch_size, self.seq_len).copy())
             side[name] = t if dev.type == "cpu" else t.to(dev)
-        return x, x, side
+        if self.loss_mask_sidecar is None:
+            return x, x, side
+        # Labels: -100 (ignored by the loss) wherever the mask is 0; y no longer aliases x.
+        return x, x.masked_fill(side[self.loss_mask_sidecar] == 0, -100), side
 
     def state_dict(self) -> dict[str, Any]:
         """Return exact serializable cursor/epoch/worker/shard-integrity state."""
@@ -2726,6 +2794,8 @@ class PinnedShardLoader:
             state["rows_yielded"] = self._rows_yielded
         if self.sidecar_sha256:
             state["sidecars"] = dict(self.sidecar_sha256)
+        if self.loss_mask_sidecar is not None:
+            state["loss_mask_sidecar"] = self.loss_mask_sidecar
         if self.fim_mode == "ast":
             state["fim_mode"] = "ast"
             state["fim_ast_fraction"] = self.fim_ast_fraction
@@ -2798,6 +2868,11 @@ class PinnedShardLoader:
         if dict(saved_side) != self.sidecar_sha256:
             raise ValueError(
                 f"Sidecar mismatch on loader restore: checkpoint={dict(saved_side)}, current={self.sidecar_sha256}"
+            )
+        if state.get("loss_mask_sidecar") != self.loss_mask_sidecar:
+            raise ValueError(
+                f"loss_mask_sidecar mismatch on loader restore: checkpoint={state.get('loss_mask_sidecar')}, "
+                f"current={self.loss_mask_sidecar}"
             )
         if str(state.get("fim_mode", "random")) != self.fim_mode:
             raise ValueError(
