@@ -403,10 +403,14 @@ class OrreryCache(Cache):
         if (
             bufs is None
             or bufs[0].shape[2] < new_t
+            # buffers allocated under torch.inference_mode() cannot be written in place outside it
+            or (bufs[0].is_inference() and not torch.is_inference_mode_enabled())
             or not self._is_prefix_view(prev_k, bufs[0])
             or not self._is_prefix_view(prev_v, bufs[1])
         ):
             # Geometric headroom (x1.5, at least 64 rows): total copy traffic over N decode steps is O(N), not O(N^2).
+            # The price is up to ~50% extra KV memory per slot (and a 64-row floor for short sequences) versus the
+            # exact-size torch.cat it replaced.
             cap = new_t + max(64, new_t // 2)
             kbuf = prev_k.new_empty(prev_k.shape[0], prev_k.shape[1], cap, prev_k.shape[3])
             vbuf = prev_v.new_empty(prev_v.shape[0], prev_v.shape[1], cap, prev_v.shape[3])
@@ -1263,6 +1267,25 @@ def _block_mask_compile(device: torch.device) -> bool:
     return device.type == "cuda" and not (hasattr(torch, "compiler") and torch.compiler.is_compiling())
 
 
+_COMPILED_CREATE_BLOCK_MASK: Any = None
+
+
+def _get_create_block_mask(compiled: bool):
+    """``create_block_mask``; with ``compiled`` a ``torch.compile`` wrapper built once per process.
+
+    This replaces ``create_block_mask(..., _compile=True)``, which is deprecated (DeprecationWarning, to be removed) and
+    builds a fresh ``torch.compile`` wrapper on every call, i.e. on every CUDA forward.
+    """
+    global _COMPILED_CREATE_BLOCK_MASK
+    from torch.nn.attention.flex_attention import create_block_mask
+
+    if not compiled:
+        return create_block_mask
+    if _COMPILED_CREATE_BLOCK_MASK is None:
+        _COMPILED_CREATE_BLOCK_MASK = torch.compile(create_block_mask)
+    return _COMPILED_CREATE_BLOCK_MASK
+
+
 class _AttnForwardCtx:
     """Per-forward state shared by the GQA layers of one OrreryModel.forward call (never stored on a module).
 
@@ -1313,8 +1336,6 @@ class _AttnForwardCtx:
     def block_mask(self):
         """flex_attention BlockMask with the same rule as ``dense_mask``."""
         if self._block_mask is None:
-            from torch.nn.attention.flex_attention import create_block_mask
-
             doc = self.doc_ids
             valid = self.kv_valid
 
@@ -1325,8 +1346,10 @@ class _AttnForwardCtx:
                 return ok
 
             bsz, t = doc.shape
-            # _compile=True builds the block-granular mask without materialising the dense [B, 1, T, T] grid (and its
-            # int64 doc-id gathers) that the eager path does; only worth (and safe) on CUDA outside a compile trace.
+            # The compiled create_block_mask builds the block-granular mask without materialising the dense [B, 1, T, T]
+            # grid (and its int64 doc-id gathers) that the eager path does; only worth (and safe) on CUDA outside a
+            # compile trace.
+            create_block_mask = _get_create_block_mask(_block_mask_compile(doc.device))
             self._block_mask = create_block_mask(
                 mask_mod,
                 B=bsz,
@@ -1334,7 +1357,6 @@ class _AttnForwardCtx:
                 Q_LEN=t,
                 KV_LEN=t,
                 device=doc.device,
-                _compile=_block_mask_compile(doc.device),
             )
         return self._block_mask
 
@@ -2725,6 +2747,7 @@ def _chunked_lm_loss(
         and not z_loss
         and torch.is_grad_enabled()
         and _fused_ce_device(flat_h)
+        and getattr(torch.version, "hip", None) is None  # ROCm also reports "cuda"; fla is not expected there
         and not (hasattr(torch, "compiler") and torch.compiler.is_compiling())
     ):
         _warn_fla_fallback_once("Fused linear cross-entropy", ("FusedLinearCrossEntropyLoss",))

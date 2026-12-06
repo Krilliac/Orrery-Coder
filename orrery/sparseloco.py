@@ -235,7 +235,11 @@ class SparseLoCoCoordinator:
         self._weights_cache: tuple[int, bytes] | None = None  # (version, blob), dropped when the version advances
 
     def serialize_weights(self) -> tuple[int, bytes]:
-        """``(version, bf16 torch.save blob)``; one build per version, shared by every pull of that version."""
+        """``(version, bf16 torch.save blob)``; one build per version, shared by every pull of that version.
+
+        Memory: the cached blob keeps a bf16 copy of the whole model (2 bytes per parameter) in coordinator RAM between
+        pulls, until the version advances; before the cache it was a transient per request.
+        """
         with self.lock:
             cached = self._weights_cache
             if cached is not None and cached[0] == self.version:
@@ -374,21 +378,43 @@ class SparseLoCoCoordinator:
                 else:
                     self.send_error(404)
 
+            def _refuse_push(self, code: int, message: str) -> None:
+                """Reply to a refused /push: discard a bounded part of the unread body, then drop the connection.
+
+                Closing a socket that still holds unread request bytes makes the OS send a reset, which can destroy
+                the reply before the client reads it. The drain is bounded in bytes (``_REJECT_DRAIN_BYTES``) and in
+                time (5 s per read), so an unauthenticated client that announces a body and never sends it cannot
+                hold the handler thread.
+                """
+                try:
+                    declared = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    declared = 0
+                to_drain = max(0, min(declared, _REJECT_DRAIN_BYTES))
+                try:
+                    self.connection.settimeout(5.0)
+                    while to_drain > 0:
+                        chunk = self.rfile.read(min(65536, to_drain))
+                        if not chunk:
+                            break
+                        to_drain -= len(chunk)
+                except OSError:
+                    pass
+                self.close_connection = True
+                self.send_error(code, message)
+
             def do_POST(self):
                 if self.path == "/push":
-                    # Refused before the body is read; the connection is dropped so unread bytes cannot be reused.
+                    # Refused before the body is parsed; the connection is dropped so unread bytes cannot be reused.
                     if not _authorised(self.headers):
-                        self.close_connection = True
-                        self.send_error(403, "Missing or invalid X-Orrery-Auth")
+                        self._refuse_push(403, "Missing or invalid X-Orrery-Auth")
                         return
                     if self.headers.get("Origin") is not None:
-                        self.close_connection = True
-                        self.send_error(403, "Browser-originated pushes (Origin header) are refused")
+                        self._refuse_push(403, "Browser-originated pushes (Origin header) are refused")
                         return
                     content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
                     if content_type != "application/octet-stream":
-                        self.close_connection = True
-                        self.send_error(415, "Content-Type must be application/octet-stream")
+                        self._refuse_push(415, "Content-Type must be application/octet-stream")
                         return
                     raw_length = self.headers.get("Content-Length")
                     try:
@@ -401,14 +427,7 @@ class SparseLoCoCoordinator:
                         return
                     if length > push_limit:
                         # Discard a bounded part of the body so the client can read the reply, then drop the link.
-                        to_drain = min(length, _REJECT_DRAIN_BYTES)
-                        while to_drain > 0:
-                            chunk = self.rfile.read(min(65536, to_drain))
-                            if not chunk:
-                                break
-                            to_drain -= len(chunk)
-                        self.close_connection = True
-                        self.send_error(413, f"Push body of {length} bytes exceeds the {push_limit}-byte limit")
+                        self._refuse_push(413, f"Push body of {length} bytes exceeds the {push_limit}-byte limit")
                         return
                     blob = self.rfile.read(length)
                     if len(blob) != length:

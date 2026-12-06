@@ -374,15 +374,24 @@ def _strip_state_keys(state_dict: dict[str, Any], keys: tuple[str, ...]) -> dict
     return out
 
 
+try:  # resolved once: this guard runs for every Muon parameter on every step
+    from torch.distributed.tensor import DTensor as _DTensor
+except Exception:  # torch built without torch.distributed, or an older torch without the public DTensor module
+    _DTensor = None
+
+
 def _is_sharded_param(p: torch.Tensor) -> bool:
-    """True for an FSDP1 ``FlatParameter`` or an FSDP2/tensor-parallel ``DTensor`` (a shard, not the whole matrix)."""
-    if type(p).__name__ in ("DTensor", "FlatParameter"):
+    """True for an FSDP1 flat parameter or sharded view, or an FSDP2/tensor-parallel ``DTensor`` (a shard, not the whole matrix).
+
+    A real FSDP1 ``FlatParameter`` is built with ``nn.Parameter.__new__`` and so reports ``type(p).__name__ ==
+    'Parameter'``; it is recognised by the ``_is_flat_param`` flag its metaclass tests. ``use_orig_params=True`` sharded
+    views are plain Parameters marked ``_fsdp_flattened`` (torch.distributed.fsdp._common_utils.FSDP_FLATTENED).
+    """
+    if getattr(p, "_is_flat_param", False) or getattr(p, "_fsdp_flattened", False):
         return True
-    try:
-        from torch.distributed.tensor import DTensor
-    except Exception:
-        return False
-    return isinstance(p, DTensor)
+    if type(p).__name__ == "DTensor":
+        return True
+    return _DTensor is not None and isinstance(p, _DTensor)
 
 
 def _plain(value: Any) -> Any:
@@ -916,7 +925,9 @@ class HybridMuonAdamW(Optimizer):
         }
         return sd
 
-    _RESUME_GROUP_KEYS = ("weight_decay", "momentum", "nesterov", "ns_steps", "betas", "eps")
+    # weight_decay is not warned about: train_lm re-applies this run's per-group weight decay after every resume, so a
+    # changed --weight-decay is the intended behaviour and a warning would fire on every such resume.
+    _RESUME_GROUP_KEYS = ("momentum", "nesterov", "ns_steps", "betas", "eps")
 
     def _warn_on_resume_mismatches(
         self, state_dict: dict[str, Any], current_groups: list[dict[str, Any]]

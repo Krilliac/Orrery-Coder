@@ -92,18 +92,24 @@ def test_audit_muon7_per_bucket_application_matches_the_unbatched_path():
 
 
 def test_audit_muon24_sharded_parameters_are_refused_not_silently_orthogonalised_per_shard():
-    class FlatParameter(torch.nn.Parameter):  # the FSDP1 shard container is recognised by class name
-        pass
+    from torch.distributed.fsdp._flat_param import FlatParameter
 
-    shard = FlatParameter(torch.randn(48, 64))
-    shard.grad = torch.randn(48, 64)
-    for batched in (True, False):
-        opt = _muon_opt([shard], batched_ns=batched)
-        with pytest.raises(NotImplementedError, match="sharded parameter"):
-            opt.step()
+    # a real FSDP1 FlatParameter reports type 'Parameter' (it is built with nn.Parameter.__new__ and flagged _is_flat_param)
+    flat = FlatParameter(torch.randn(48, 64))
+    assert type(flat).__name__ == "Parameter"
+    # FSDP1 use_orig_params=True hands the optimizer plain Parameters marked _fsdp_flattened
+    view = torch.nn.Parameter(torch.randn(48, 64))
+    view._fsdp_flattened = True
+    for shard in (flat, view):
+        shard.grad = torch.randn(48, 64)
+        for batched in (True, False):
+            opt = _muon_opt([shard], batched_ns=batched)
+            with pytest.raises(NotImplementedError, match="sharded parameter"):
+                opt.step()
     plain = _muon_params([(48, 64)])
     plain[0].grad = torch.randn(48, 64)
     _muon_opt(plain).step()  # replicated (DDP) parameters are untouched by the guard
+    assert not muon_mod._is_sharded_param(plain[0])
 
 
 def _two_step_opt(seed=0, **kw):
@@ -195,7 +201,8 @@ def test_audit_muon22_25_resume_warns_when_options_or_group_hyperparameters_chan
         other.load_state_dict(copy.deepcopy(sd))
     text = " ".join(str(w.message) for w in caught)
     assert "normuon" in text and "cautious_wd" in text
-    assert "weight_decay" in text and "momentum" in text
+    assert "momentum" in text
+    assert "weight_decay" not in text  # train_lm re-applies this run's weight decay, so it is not warned about
 
     # a state written before optimizer_options existed loads silently
     legacy = {k: v for k, v in sd.items() if k != "optimizer_options"}
@@ -280,6 +287,32 @@ def test_audit_model89_kv_cache_survives_batch_reordering_and_grad_tracked_updat
     assert not g_cache._kv_buf
 
 
+def test_audit_model89_cache_built_under_inference_mode_can_be_extended_outside_it():
+    cache = OrreryCache()
+    ks, vs = [], []
+    with torch.inference_mode():
+        for n in (4, 1, 1):  # the second update allocates the in-place buffers as inference tensors
+            k, v = torch.randn(1, 2, n, 8), torch.randn(1, 2, n, 8)
+            ks.append(k.clone())
+            vs.append(v.clone())
+            cache.update_kv(0, k, v)
+    assert cache._kv_buf[0][0].is_inference()
+    with torch.no_grad():  # outside inference mode an in-place write into an inference tensor would raise
+        k, v = torch.randn(1, 2, 1, 8), torch.randn(1, 2, 1, 8)
+        ks.append(k)
+        vs.append(v)
+        out_k, out_v = cache.update_kv(0, k, v)
+        k2, v2 = torch.randn(1, 2, 2, 8), torch.randn(1, 2, 2, 8)
+        ks.append(k2)
+        vs.append(v2)
+        out_k, out_v = cache.update_kv(0, k2, v2)
+    assert torch.equal(out_k, torch.cat(ks, dim=2)) and torch.equal(out_v, torch.cat(vs, dim=2))
+    # and the reverse (a normal cache extended inside inference mode) keeps working
+    with torch.inference_mode():
+        out_k, _ = cache.update_kv(0, torch.randn(1, 2, 1, 8), torch.randn(1, 2, 1, 8))
+    assert out_k.shape[2] == 10
+
+
 def test_audit_model89_generation_still_matches_full_recompute_with_the_in_place_cache():
     torch.manual_seed(1)
     model = OrreryForCausalLM(tiny_cfg(trunk_layer_types=["gqa", "gqa", "gqa"])).eval()
@@ -307,10 +340,21 @@ def test_audit_model43_block_mask_is_compiled_on_cuda_only_and_never_while_traci
         captured.update(kw)
         return "mask"
 
+    compiled_calls = []
+
+    def fake_compile(fn):
+        compiled_calls.append(fn)
+        return fn
+
     monkeypatch.setattr(flex, "create_block_mask", fake_create)
+    monkeypatch.setattr(torch, "compile", fake_compile)
+    monkeypatch.setattr(modeling, "_COMPILED_CREATE_BLOCK_MASK", None)
     monkeypatch.setattr(modeling, "_block_mask_compile", lambda device: True)
-    ctx = modeling._AttnForwardCtx(doc_ids=torch.zeros(1, 4, dtype=torch.long))
-    assert ctx.block_mask() == "mask" and captured["_compile"] is True
+    for _ in range(2):  # the deprecated _compile=True flag is not used, and the compiled wrapper is built once
+        ctx = modeling._AttnForwardCtx(doc_ids=torch.zeros(1, 4, dtype=torch.long))
+        assert ctx.block_mask() == "mask"
+        assert "_compile" not in captured
+    assert compiled_calls == [fake_create]
 
 
 def test_audit_model43_dense_fallback_warns_once_for_long_sequences(monkeypatch, caplog):
@@ -525,6 +569,21 @@ def test_audit_sl94_push_refuses_browser_origin_and_wrong_content_type_even_with
         assert coord.version == 0
         assert _raw_request(url, method="POST", data=blob, headers=octet)[0] == 200
         assert coord.version == 1
+    finally:
+        coord.stop_http()
+
+
+def test_audit_sl94_refused_push_drains_the_body_so_the_client_reads_the_reply():
+    coord = sl.SparseLoCoCoordinator(_Toy(), outer_lr=1.0, outer_momentum=0.0)
+    host, port = coord.start_http("127.0.0.1", 0, auth_token="s3cret")
+    try:
+        url = _url(host, port) + "/push"
+        big = b"x" * (600 * 1024)  # several socket buffers: an undrained close would reset the connection
+        for _ in range(3):
+            assert _raw_request(url, method="POST", data=big, headers={"Content-Type": "application/octet-stream"})[0] == 403
+            bad_type = {"Content-Type": "text/plain", "X-Orrery-Auth": "s3cret"}
+            assert _raw_request(url, method="POST", data=big, headers=bad_type)[0] == 415
+        assert coord.version == 0
     finally:
         coord.stop_http()
 
