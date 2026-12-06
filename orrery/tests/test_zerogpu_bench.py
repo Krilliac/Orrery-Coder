@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
+from pathlib import Path
 
 import pytest
 
@@ -266,3 +267,304 @@ def test_app_repairs_dynamo_cuda_interface_captured_while_patched(bench_app, mon
     fixed = bench_app._repair_dynamo_cuda_interface()
     assert "synchronize" in fixed
     assert di.CudaInterface.synchronize is torch.cuda.synchronize
+
+
+# ------------------------------------------------------------ review fixes: stamping, locking, caps, end time, deploy
+
+
+class _FakeDatetime(datetime):
+    """``datetime`` whose ``now`` reads ``current`` (patched into the harvest module to cross midnight)."""
+
+    current = datetime(2026, 12, 4, 23, 50, tzinfo=timezone.utc)
+
+    @classmethod
+    def now(cls, tz=None):
+        return cls.current if tz is None else cls.current.astimezone(tz)
+
+
+def test_run_crossing_midnight_stamps_each_burst_with_the_real_time(zb, tmp_path, monkeypatch):
+    """RED on the fixed-date clock: bursts after midnight were stamped 23:59:59 of the run's first day."""
+    zh = zb.zh
+    ledger = tmp_path / "ledger.json"
+    monkeypatch.setattr(zh, "datetime", _FakeDatetime)
+    _FakeDatetime.current = datetime(2026, 12, 4, 23, 50, tzinfo=timezone.utc)
+
+    def caller(endpoint, args):
+        _FakeDatetime.current += timedelta(minutes=20)  # the call itself takes 20 minutes
+        return _score_caller(endpoint, args)
+
+    res = zh.harvest_zerogpu_daily(
+        space_id="u/s", model_repo_id="u/m", mode="score", batch_size=1, burst_seconds=75.0,
+        items=[{"id": f"d{i}", "text": "x = 1"} for i in range(3)], out_dir=tmp_path / "out",
+        ledger_path=ledger, space_client=caller,
+    )
+    assert res["bursts_completed"] == 3
+    log = zh.load_ledger(ledger)["burst_log"]
+    starts = [datetime.fromisoformat(b["time_utc"]) for b in log]
+    assert starts == [datetime(2026, 12, 4, 23, 50, tzinfo=timezone.utc), datetime(2026, 12, 5, 0, 10, tzinfo=timezone.utc),
+                      datetime(2026, 12, 5, 0, 30, tzinfo=timezone.utc)]
+    assert [b["utc_date"] for b in log] == ["2026-12-04", "2026-12-05", "2026-12-05"]
+    # the last two bursts are still inside the window 24 h (and a bit) after the third one started
+    probe = datetime(2026, 12, 6, 0, 32, tzinfo=timezone.utc)
+    assert zh.get_daily_usage_seconds(ledger, now=probe) == pytest.approx(150.0)
+
+
+def test_record_never_stamps_a_shifted_date(zb, tmp_path):
+    zh = zb.zh
+    ledger = tmp_path / "ledger.json"
+    before = datetime.now(timezone.utc)
+    zh.record_burst_usage(10.0, ledger_path=ledger, utc_date="2026-12-01")
+    stamp = datetime.fromisoformat(zh.load_ledger(ledger)["burst_log"][0]["time_utc"])
+    assert before <= stamp <= datetime.now(timezone.utc)
+    assert zh.get_daily_usage_seconds(ledger, now=stamp + timedelta(hours=23)) == pytest.approx(10.0)
+
+
+def test_each_ledger_write_uses_its_own_tmp_name(zb, tmp_path, monkeypatch):
+    import threading
+
+    zh = zb.zh
+    names: list[str] = []
+    real = zh.os.replace
+
+    def spy(src, dst):
+        names.append(Path(src).name)
+        real(src, dst)
+
+    monkeypatch.setattr(zh.os, "replace", spy)
+    data = zh.load_ledger(tmp_path / "l.json")
+    zh.save_ledger(data, tmp_path / "l.json")
+    zh.save_ledger(data, tmp_path / "l.json")
+    t = threading.Thread(target=zh.save_ledger, args=(data, tmp_path / "l.json"))
+    t.start()
+    t.join()
+    assert len(names) == 3 and len(set(names)) == 3
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["l.json"]
+
+
+def test_charge_if_under_cap_is_atomic_across_threads(zb, tmp_path):
+    import threading
+
+    zh = zb.zh
+    ledger = tmp_path / "ledger.json"
+    accepted: list[int] = []
+
+    def work():
+        n = 0
+        for _ in range(10):
+            try:
+                zh.charge_if_under_cap(50.0, 1.0, 2160.0, ledger_path=ledger)
+                n += 1
+            except zh.ZeroGPUQuotaExceeded:
+                pass
+        accepted.append(n)
+
+    threads = [threading.Thread(target=work) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=300)
+    assert sum(accepted) == 43  # 80 attempts of 50 s against 2160 s: exactly 43 fit
+    assert zh.get_daily_usage_seconds(ledger) == pytest.approx(43 * 50.0)
+    assert len(zh.load_ledger(ledger)["burst_log"]) == 43
+
+
+def test_two_processes_charging_concurrently_lose_nothing_and_respect_the_cap(zb, tmp_path):
+    import multiprocessing as mp
+
+    zh = zb.zh
+    ledger = tmp_path / "state" / "ledger.json"
+    ctx = mp.get_context("spawn")
+    barrier = ctx.Barrier(2)
+    queue = ctx.Queue()
+    from orrery.tests import _zgb_mp_worker
+
+    procs = [ctx.Process(target=_zgb_mp_worker.charge_many,
+                         args=(str(_HF_CLOUD_DIR), str(ledger), 30, 50.0, 2160.0, barrier, queue)) for _ in range(2)]
+    for p in procs:
+        p.start()
+    accepted = [queue.get(timeout=300) for _ in procs]
+    for p in procs:
+        p.join(timeout=60)
+        assert p.exitcode == 0
+    total = sum(accepted)
+    assert total == 43  # 60 attempts of 50 s against 2160 s: exactly 43 fit, whatever the interleaving
+    used = zh.get_daily_usage_seconds(ledger)
+    assert used == pytest.approx(total * 50.0) and used <= 2160.0
+    assert len(zh.load_ledger(ledger)["burst_log"]) == total
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), 0.0, -5.0])
+def test_bad_caps_are_refused_everywhere(zb, tmp_path, bad):
+    zh = zb.zh
+    ledger = tmp_path / "ledger.json"
+    log = tmp_path / "calls.jsonl"
+    with pytest.raises(ValueError):
+        zb.guard_and_charge("large", 60, label="x", max_daily_minutes=bad, ledger_path=ledger, call_log=log)
+    with pytest.raises(ValueError):
+        zh.charge_if_under_cap(60.0, 1.0, bad * 60.0, ledger_path=ledger)
+    with pytest.raises(ValueError):
+        zh.effective_daily_cap_seconds(max_daily_minutes=bad)
+    with pytest.raises(SystemExit):  # argparse rejects it before anything runs
+        zb.main(["run", "--space-id", "ns/s", "--config", "{}", "--duration", "60", f"--max-daily-minutes={bad}"])
+    assert not log.exists() and zh.get_daily_usage_seconds(ledger) == 0.0
+
+
+def test_hard_pro_cap_is_checked_independently_of_the_given_cap(zb, tmp_path):
+    zh = zb.zh
+    ledger = tmp_path / "ledger.json"
+    zh.record_burst_usage(2350.0, ledger_path=ledger)
+    with pytest.raises(zh.ZeroGPUQuotaExceeded):
+        zh.charge_if_under_cap(100.0, 1.0, 1e9, ledger_path=ledger)  # a huge cap_s cannot authorise past 40 min
+    assert zh.get_daily_usage_seconds(ledger) == pytest.approx(2350.0)
+    rec = zh.charge_if_under_cap(100.0, 1.0, 1e9, ledger_path=ledger, allow_paid_overage=True)
+    assert rec["overage"] is True
+
+
+def test_burst_end_time_extends_its_window(zb, tmp_path):
+    zh = zb.zh
+    ledger = tmp_path / "ledger.json"
+    t0 = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
+    rec = zh.charge_if_under_cap(600.0, 1.0, 2160.0, now=t0, ledger_path=ledger)
+    at = t0 + timedelta(hours=24, minutes=10)
+    assert zh.get_daily_usage_seconds(ledger, now=at) == 0.0  # no end stamp yet: it left the window
+    assert zh.finish_burst(rec["burst_id"], ledger_path=ledger, now=t0 + timedelta(minutes=30)) is True
+    assert zh.get_daily_usage_seconds(ledger, now=at) == pytest.approx(600.0)
+    assert zh.get_daily_usage_seconds(ledger, now=t0 + timedelta(hours=24, minutes=40)) == 0.0
+    assert zh.finish_burst("no-such-burst", ledger_path=ledger) is False
+
+
+class _FakeClient:
+    def __init__(self, outcome):
+        self.outcome = outcome
+
+    def predict(self, *args, **kwargs):
+        if isinstance(self.outcome, BaseException):
+            raise self.outcome
+        return self.outcome
+
+
+@pytest.mark.parametrize("outcome", [TimeoutError("queue timeout"), json.dumps({"metrics": {}, "config": {}})])
+def test_bench_run_stamps_the_burst_end_on_success_and_on_error(zb, tmp_path, monkeypatch, outcome):
+    ledger = tmp_path / "ledger.json"
+    monkeypatch.setattr(zb, "_client", lambda space_id: _FakeClient(outcome))
+    kwargs = dict(execute=True, ledger_path=ledger, call_log=tmp_path / "calls.jsonl", results_dir=tmp_path / "res")
+    if isinstance(outcome, BaseException):
+        with pytest.raises(RuntimeError):
+            zb.run("ns/space", "large", {"label": "t"}, 60, **kwargs)
+    else:
+        zb.run("ns/space", "large", {"label": "t"}, 60, **kwargs)
+    (burst,) = zb.zh.load_ledger(ledger)["burst_log"]
+    assert datetime.fromisoformat(burst["time_utc_end"]) >= datetime.fromisoformat(burst["time_utc"])
+
+
+def test_bench_run_stamps_the_burst_end_when_the_client_cannot_be_built(zb, tmp_path, monkeypatch):
+    ledger = tmp_path / "ledger.json"
+
+    def boom(space_id):
+        raise RuntimeError("no HF token")
+
+    monkeypatch.setattr(zb, "_client", boom)
+    with pytest.raises(RuntimeError):
+        zb.run("ns/space", "large", {"label": "t"}, 60, execute=True, ledger_path=ledger,
+               call_log=tmp_path / "calls.jsonl", results_dir=tmp_path / "res")
+    (burst,) = zb.zh.load_ledger(ledger)["burst_log"]
+    assert burst.get("time_utc_end")
+
+
+def test_future_dated_bursts_are_logged_and_still_counted(zb, tmp_path, caplog):
+    zh = zb.zh
+    ledger = tmp_path / "ledger.json"
+    now = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
+    zh.record_burst_usage(100.0, ledger_path=ledger, now=now + timedelta(hours=2))
+    with caplog.at_level("WARNING"):
+        assert zh.get_daily_usage_seconds(ledger, now=now) == pytest.approx(100.0)
+    assert any("future-dated" in r.getMessage() for r in caplog.records)
+
+
+# ------------------------------------------------------------------------------------------------------- deploy
+
+
+class _FakeApi:
+    uploads: list[dict] = []
+
+    def repo_exists(self, *a, **k):
+        return False
+
+    def create_repo(self, *a, **k):
+        return None
+
+    def space_info(self, *a, **k):
+        return type("I", (), {"private": True})()
+
+    def upload_folder(self, **kwargs):
+        _FakeApi.uploads.append(kwargs)
+        return type("C", (), {"oid": "0" * 40})()
+
+    def get_space_runtime(self, *a, **k):
+        return type("R", (), {"stage": "BUILDING", "hardware": "zero-a10g", "requested_hardware": "zero-a10g"})()
+
+
+@pytest.fixture()
+def fake_hub(monkeypatch):
+    import huggingface_hub
+
+    _FakeApi.uploads = []
+    monkeypatch.setattr(huggingface_hub, "HfApi", _FakeApi)
+    return _FakeApi
+
+
+def _make_stage(zb, root):
+    (root / "orrery").mkdir(parents=True)
+    (root / "data" / "shards").mkdir(parents=True)
+    (root / "data" / "tokenizer").mkdir(parents=True)
+    for name in zb.SPACE_FILES:
+        (root / name).write_text("print('ok')\n", encoding="utf-8")
+    (root / "orrery" / "__init__.py").write_text("", encoding="utf-8")
+    (root / "data" / "shards" / "val.bin").write_bytes(bytes(range(256)) * 64)
+    (root / "data" / "tokenizer" / "tokenizer.json").write_text("{}", encoding="utf-8")
+    return root
+
+
+def test_deploy_uploads_only_the_allow_list_and_never_bytecode_or_stray_files(zb, tmp_path, fake_hub):
+    from pathlib import Path as P
+
+    stage = _make_stage(zb, tmp_path / "stage")
+    home = str(P.home())
+    (stage / "__pycache__").mkdir()
+    (stage / "__pycache__" / "app.cpython-313.pyc").write_bytes(b"\x00\x01" + home.encode("utf-8"))
+    (stage / "orrery" / "__pycache__").mkdir()
+    (stage / "orrery" / "__pycache__" / "x.pyc").write_bytes(home.encode("utf-16-le"))
+    (stage / "notes.txt").write_text(f"scratch in {home}\n", encoding="utf-8")
+    rels = sorted(str(p.relative_to(stage)).replace("\\", "/") for p in zb.deploy_files(stage))
+    assert rels == ["README.md", "app.py", "bench_core.py", "data/shards/val.bin", "data/tokenizer/tokenizer.json",
+                    "orrery/__init__.py", "requirements.txt"]
+    zb.deploy("ns/space", stage, execute=True)
+    (call,) = fake_hub.uploads
+    assert call["allow_patterns"] == list(zb.DEPLOY_ALLOW_PATTERNS)
+    assert "*.pyc" in call["ignore_patterns"] and "__pycache__/*" in call["ignore_patterns"]
+
+
+@pytest.mark.parametrize("where", ["app.py", "data/shards/val.bin", "orrery/__init__.py"])
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16-le"])
+def test_deploy_refuses_a_file_that_contains_the_home_path(zb, tmp_path, fake_hub, where, encoding):
+    from pathlib import Path as P
+
+    stage = _make_stage(zb, tmp_path / "stage")
+    with (stage / where).open("ab") as fh:
+        fh.write(b"\x00\xff" + str(P.home()).encode(encoding) + b"\x01")
+    with pytest.raises(RuntimeError, match="refusing to deploy"):
+        zb.deploy("ns/space", stage, execute=True)
+    with pytest.raises(RuntimeError, match="refusing to deploy"):
+        zb.deploy("ns/space", stage, execute=False)
+    assert fake_hub.uploads == []
+
+
+def test_deploy_refuses_the_user_name_and_host_name(zb, tmp_path, fake_hub):
+    import getpass
+    import socket
+
+    for needle in (getpass.getuser(), socket.gethostname()):
+        stage = _make_stage(zb, tmp_path / f"stage_{abs(hash(needle))}")
+        (stage / "bench_core.py").write_bytes(b"x = 1  # " + needle.upper().encode("utf-8") + b"\n")
+        with pytest.raises(RuntimeError, match="refusing to deploy"):
+            zb.deploy("ns/space", stage)

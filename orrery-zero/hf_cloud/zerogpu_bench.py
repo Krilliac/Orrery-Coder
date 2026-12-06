@@ -6,16 +6,19 @@ Subcommands:
   deploy  - create the Space PRIVATE with ZeroGPU hardware (refuses an existing public Space) and upload the stage.
   info    - call ``/info`` (no GPU, no quota).
   run     - call ``/bench_large`` or ``/bench_xlarge`` with a JSON config, under the quota guard below.
-  ledger  - print today's quota use.
+  ledger  - print the rolling-24h quota use.
 
 Quota guard (free quota only, never paid overage). HF bills ZeroGPU use past the included daily quota against
 pre-paid credits automatically, so this client is the only brake:
   - Each call is charged at its DECLARED lease times the size factor (large 1x, xlarge 2x) and recorded BEFORE the
-    call, with a timestamp, in the shared ``zerogpu_daily_harvest`` ledger, and in this bench's own call log.
+    call, with a timestamp, in the shared ``zerogpu_daily_harvest`` ledger (one locked check-and-record step,
+    ``charge_if_under_cap``), and in this bench's own call log. When the call ends (success, error or timeout) the
+    burst's end time is stamped too, and the burst counts until 24 h after the later of its start and end.
   - A call is refused if the charge would take the shared ledger's rolling-24-hour total (the same window the
     daily harvester checks, bench and harvest bursts together) past ``--max-daily-minutes`` (default 36, never above
     the 40-minute PRO quota). HF resets the quota 24 h after the first use, not at UTC midnight, hence the rolling
-    window. The call log is an audit trail only; it is not a second accounting.
+    window. The call log is an audit trail only; it is not a second accounting. A cap that is not finite and > 0
+    is refused, and the hard 40-minute PRO quota is always checked on its own as well.
   - There is no paid-overage switch here.
 
 The HF token is read with ``huggingface_hub.get_token()`` and only passed to the client; it is never printed or
@@ -24,12 +27,15 @@ written. Needs ``gradio_client`` (use a separate venv; see the ZeroGPU throughpu
 from __future__ import annotations
 
 import argparse
+import getpass
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import sys
 import time
 from typing import Any
@@ -128,13 +134,87 @@ def stage(out_dir: Path = DEFAULT_STAGE_DIR, *, data_dir: Path = DEFAULT_DATA_DI
 
 
 # ---------------------------------------------------------------------------------------------------------- deploy
+# What deploy may upload: the stage's own source files, by explicit name. Anything else in the stage folder
+# (bytecode, notes, editor leftovers) is never sent.
+DEPLOY_ALLOW_PATTERNS = (
+    *SPACE_FILES,
+    *(f"orrery/{name}" for name in ORRERY_MODULES),
+    "data/shards/*",
+    "data/tokenizer/*.json",
+)
+DEPLOY_IGNORE_PATTERNS = ("__pycache__/*", "*/__pycache__/*", "*.pyc", "*.pyo")
+_USER_PATH_BYTES_RE = re.compile(rb"[A-Za-z]:[\\/]+Users[\\/]")
+_TOKEN_BYTES_RE = re.compile(rb"hf_[A-Za-z0-9]{30,}")
+_SCAN_CHUNK = 8 * 1024 * 1024
+
+
+def deploy_files(stage_dir: Path) -> list[Path]:
+    """The files ``deploy`` uploads: the allow list minus the ignore list, relative to ``stage_dir`` (sorted)."""
+    from huggingface_hub.utils import filter_repo_objects
+
+    root = Path(stage_dir)
+    rels = sorted(str(p.relative_to(root)).replace(os.sep, "/") for p in root.rglob("*") if p.is_file())
+    kept = filter_repo_objects(rels, allow_patterns=list(DEPLOY_ALLOW_PATTERNS),
+                               ignore_patterns=list(DEPLOY_IGNORE_PATTERNS))
+    return [root / rel for rel in kept]
+
+
+def _identity_needles() -> list[bytes]:
+    """Byte strings that identify this machine/user: home dir, username, hostname (derived at runtime), as UTF-8 and
+    UTF-16-LE, lowercased (the scan lowercases the data)."""
+    texts: set[str] = set()
+    home = str(Path.home())
+    texts.update({home, home.replace("\\", "/"), home.replace("/", "\\")})
+    for getter in (getpass.getuser, lambda: Path.home().name, socket.gethostname):
+        try:
+            texts.add(str(getter()))
+        except Exception:  # noqa: BLE001 - an unavailable identity source just contributes nothing
+            pass
+    needles: set[bytes] = set()
+    for t in texts:
+        t = t.strip().lower()
+        if t:
+            needles.add(t.encode("utf-8"))
+            needles.add(t.encode("utf-16-le"))
+    return sorted(needles)
+
+
+def scan_for_leaks(files: list[Path], root: Path) -> list[str]:
+    """Relative names of ``files`` (any type, binary included) that contain the home dir, user name or host name of
+    this machine, an absolute ``X:\\Users\\`` path, or an HF token. Chunked, so large shards do not load whole."""
+    needles = _identity_needles()
+    overlap = max([len(n) for n in needles] + [64]) - 1
+    leaks: list[str] = []
+    for path in files:
+        hit = False
+        tail = b""
+        with Path(path).open("rb") as fh:
+            while not hit:
+                block = fh.read(_SCAN_CHUNK)
+                if not block:
+                    break
+                window = tail + block
+                low = window.lower()
+                hit = (any(n in low for n in needles) or _USER_PATH_BYTES_RE.search(window) is not None
+                       or _TOKEN_BYTES_RE.search(window) is not None)
+                tail = window[-overlap:]
+        if hit:
+            leaks.append(str(Path(path).relative_to(root)).replace(os.sep, "/"))
+    return leaks
+
+
 def deploy(space_id: str, stage_dir: Path = DEFAULT_STAGE_DIR, *, execute: bool = False) -> dict[str, Any]:
+    stage_dir = Path(stage_dir)
+    files = deploy_files(stage_dir)
+    leaks = scan_for_leaks(files, stage_dir)
+    if leaks:  # refused before any Hub call, dry run included
+        raise RuntimeError(f"refusing to deploy: files to upload contain a personal path, user/host name or token: {leaks}")
     from huggingface_hub import HfApi
 
     api = HfApi()
     exists = api.repo_exists(space_id, repo_type="space")
     plan = {"space_id": space_id, "exists": exists, "stage_dir": str(stage_dir), "hardware": ZEROGPU_HARDWARE,
-            "private": True, "execute": execute}
+            "private": True, "execute": execute, "upload_files": len(files)}
     if exists:
         info = api.space_info(space_id)
         plan["existing_private"] = bool(info.private)
@@ -149,7 +229,10 @@ def deploy(space_id: str, stage_dir: Path = DEFAULT_STAGE_DIR, *, execute: bool 
     if not info.private:
         raise RuntimeError(f"Space {space_id} is not private after create; stop.")
     commit = api.upload_folder(repo_id=space_id, repo_type="space", folder_path=str(stage_dir),
-                               commit_message="orrery-zero zerogpu bench", delete_patterns=["*.py", "orrery/*.py"])
+                               commit_message="orrery-zero zerogpu bench",
+                               allow_patterns=list(DEPLOY_ALLOW_PATTERNS),
+                               ignore_patterns=list(DEPLOY_IGNORE_PATTERNS),
+                               delete_patterns=["*.py", "orrery/*.py"])
     runtime = api.get_space_runtime(space_id)
     plan.update({"commit": getattr(commit, "oid", str(commit))[:12], "runtime_stage": str(runtime.stage),
                  "runtime_hardware": str(runtime.hardware), "requested_hardware": str(runtime.requested_hardware)})
@@ -190,26 +273,24 @@ def quota_status(*, ledger_path: Path | None = None, call_log: Path = DEFAULT_CA
 
 
 def guard_and_charge(size: str, duration_s: int, *, label: str, max_daily_minutes: float = DEFAULT_MAX_DAILY_MINUTES,
-                     ledger_path: Path | None = None, call_log: Path = DEFAULT_CALL_LOG) -> dict[str, Any]:
-    """Refuse (ZeroGPUQuotaExceeded) or record the charge for one call. Recorded before the call is made."""
+                     ledger_path: Path | None = None, call_log: Path = DEFAULT_CALL_LOG,
+                     now: datetime | None = None) -> dict[str, Any]:
+    """Refuse (ZeroGPUQuotaExceeded) or record the charge for one call. Recorded before the call is made.
+
+    The check and the record are the shared ledger's single locked step (``charge_if_under_cap``). The returned
+    record carries ``burst_id``: call ``zh.finish_burst`` with it when the call ends."""
     if size not in SIZE_FACTOR:
         raise ValueError(f"size must be one of {sorted(SIZE_FACTOR)}")
     if not MIN_DURATION_S <= duration_s <= MAX_DURATION_S:
         raise ValueError(f"duration must be in [{MIN_DURATION_S}, {MAX_DURATION_S}] s")
-    cap_s = min(float(max_daily_minutes), zh.PRO_DAILY_ZEROGPU_MINUTES) * 60.0
-    charge = float(duration_s) * SIZE_FACTOR[size]
-    now = datetime.now(timezone.utc)
-    used = zh.get_daily_usage_seconds(ledger_path, now=now)  # shared rolling 24h sum (bench + harvest bursts)
-    worst = used
-    if used + charge > cap_s:
-        raise zh.ZeroGPUQuotaExceeded(
-            f"ZeroGPU bench guard: rolling-24h used {used:.0f}s + charge {charge:.0f}s > cap {cap_s:.0f}s. "
-            "Wait until the oldest burst leaves the window."
-        )
-    zh.record_burst_usage(charge, ledger_path=ledger_path, overage=False, now=now)
-    rec = {"event": "charge", "time_utc": now.isoformat(), "size": size,
-           "declared_duration_s": duration_s, "charge_s": charge, "label": label,
-           "used_before_s": worst, "cap_s": cap_s}
+    max_daily_minutes = float(max_daily_minutes)
+    if not math.isfinite(max_daily_minutes) or max_daily_minutes <= 0:
+        raise ValueError(f"max_daily_minutes must be finite and > 0, got {max_daily_minutes}")
+    cap_s = min(max_daily_minutes, zh.PRO_DAILY_ZEROGPU_MINUTES) * 60.0
+    got = zh.charge_if_under_cap(float(duration_s), SIZE_FACTOR[size], cap_s, now=now, ledger_path=ledger_path)
+    rec = {"event": "charge", "time_utc": got["time_utc"], "size": size, "burst_id": got["burst_id"],
+           "declared_duration_s": duration_s, "charge_s": got["charge_s"], "label": label,
+           "used_before_s": got["used_before_s"], "cap_s": cap_s}
     _append_call(call_log, rec)
     return rec
 
@@ -244,12 +325,15 @@ def run(space_id: str, size: str, config: dict[str, Any], duration_s: int, *, ex
         return plan
     charge = guard_and_charge(size, duration_s, label=label, max_daily_minutes=max_daily_minutes,
                               ledger_path=ledger_path, call_log=call_log)
-    client = _client(space_id)
     t0 = time.time()
     outcome: dict[str, Any] = {"event": "result", "time_utc": None, "label": label, "size": size,
                                "charge_time_utc": charge["time_utc"]}
     try:
-        raw = client.predict(json.dumps(cfg), float(duration_s), api_name=SIZE_ENDPOINT[size])
+        try:
+            client = _client(space_id)
+            raw = client.predict(json.dumps(cfg), float(duration_s), api_name=SIZE_ENDPOINT[size])
+        finally:  # success, error or timeout: the burst's end time, so queue and cold start cannot shorten it
+            zh.finish_burst(charge["burst_id"], ledger_path=ledger_path)
         result = json.loads(raw)
         outcome["ok"] = "error" not in result
         outcome["error"] = result.get("error")
@@ -309,7 +393,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--size", choices=sorted(SIZE_FACTOR), default="large")
     r.add_argument("--config", required=True, help="JSON object (bench_core.CONFIG_SPEC keys)")
     r.add_argument("--duration", type=int, required=True, help="declared GPU lease in seconds (30..300)")
-    r.add_argument("--max-daily-minutes", type=float, default=DEFAULT_MAX_DAILY_MINUTES)
+    r.add_argument("--max-daily-minutes", type=zh.positive_finite_float, default=DEFAULT_MAX_DAILY_MINUTES)
     r.add_argument("--execute", action="store_true")
     sub.add_parser("ledger")
     a = p.parse_args(argv)

@@ -21,6 +21,10 @@ Strict 40-min/day Pro free-quota guardrail:
     per-UTC-date count could let two bursts either side of midnight spend ~2x the quota inside one HF window.
     Legacy per-date entries (no timestamps) count as if they happened at the end of that date, and are included
     when that date is the clock's date or the day before (over-counting is fine, under-counting is not).
+    Records are always stamped with the real current time (or an explicit ``now=`` in tests), never a shifted
+    date, and a burst's end time is stamped after its call returns (``finish_burst``): a burst counts until 24 h
+    after the LATER of its start and its end. The ledger is read-modify-written under an exclusive OS file lock
+    (``<ledger>.lock``); ``charge_if_under_cap`` is the only way callers check the cap and record a charge.
   - Stops cleanly / refuses before exceeding the daily cap unless
     ``--allow-paid-overage`` (``allow_paid_overage=True``) is explicitly passed.
   - Dry-run by default in CLI (``--execute`` required to run live bursts); strictly
@@ -29,15 +33,27 @@ Strict 40-min/day Pro free-quota guardrail:
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+import contextlib
 from datetime import datetime, timedelta, timezone
 import json
+import logging
+import math
 import os
 from pathlib import Path
 import re
 import sys
+import threading
+import time
 from typing import Any
 import uuid
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+_LOG = logging.getLogger(__name__)
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
@@ -56,8 +72,10 @@ MAX_BURST_SECONDS = 75.0
 # that long, so the ledger records at least this much per call: it can only over-count, never under-count.
 ENDPOINT_DURATION_SECONDS = {"/run_v3_batch": 75.0, "/score_v3_batch": 75.0}
 
-# HF's quota window is 24 h from first use. The margin widens our window a little so a burst we stamped just
-# before its GPU lease began (queueing, clock skew between us and HF) can never fall out of the window early.
+# HF's quota window is 24 h from first use. A burst is stamped BEFORE its call (the safe side) and its end time is
+# stamped after the call returns (success, error or timeout); a burst counts until 24 h after the later of the two,
+# so queueing and cold start, however long, cannot let it leave the window early. The margin only covers clock
+# skew between us and HF.
 ROLLING_WINDOW = timedelta(hours=24)
 WINDOW_SAFETY_MARGIN = timedelta(minutes=5)
 
@@ -86,19 +104,39 @@ def _utc_today_str(utc_date: str | None = None) -> str:
 
 
 def _clock(utc_date: str | None = None, now: datetime | None = None) -> datetime:
-    """The instant a usage check or record is made at (aware UTC).
+    """The instant a usage READ is made at (aware UTC); records use ``_stamp`` instead.
 
-    ``now`` wins. Otherwise the real clock, except that an explicit ``utc_date`` other than today pins the clock to
-    the last instant of that date (replays and tests). The real clock is never moved earlier than reality for
-    today's date, so the window can only over-cover.
+    ``now`` wins. Otherwise the real clock, except that an explicit ``utc_date`` before today pins the clock to the
+    last instant of that date (replays and tests). That is never later than the real clock, and an earlier clock
+    only widens the window, so a read can over-cover but not under-cover. Nothing is ever STAMPED with this value.
     """
     if now is not None:
         return now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
     real = datetime.now(timezone.utc)
-    if utc_date is None or _utc_today_str(utc_date) == real.strftime("%Y-%m-%d"):
+    if utc_date is None:
         return real
     d = datetime.strptime(_utc_today_str(utc_date), "%Y-%m-%d").replace(tzinfo=timezone.utc)
-    return d + timedelta(days=1) - timedelta(microseconds=1)
+    return min(real, d + timedelta(days=1) - timedelta(microseconds=1))
+
+
+def _stamp(now: datetime | None = None) -> datetime:
+    """The timestamp a record carries: the explicit ``now`` (tests) or the real current time. Never shifted."""
+    if now is not None:
+        return now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc)
+
+
+def positive_finite_float(text: Any) -> float:
+    """argparse ``type=`` for a cap in minutes: refuses nan, inf, zero and negatives."""
+    import argparse
+
+    try:
+        value = float(text)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from None
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(f"must be a finite number > 0, got {text!r}")
+    return value
 
 
 def _parse_utc(text: Any) -> datetime | None:
@@ -139,17 +177,73 @@ def load_ledger(ledger_path: Path | None = None) -> dict[str, Any]:
     return data
 
 
-def save_ledger(data: Mapping[str, Any], ledger_path: Path | None = None) -> Path:
-    """Persist the daily UTC ZeroGPU quota ledger JSON outside REPO."""
+LOCK_TIMEOUT_SECONDS = 120.0
+
+
+def _lock_path(ledger_path: Path) -> Path:
+    return ledger_path.with_name(ledger_path.name + ".lock")
+
+
+@contextlib.contextmanager
+def ledger_lock(ledger_path: Path | None = None, *, timeout: float = LOCK_TIMEOUT_SECONDS) -> Iterator[None]:
+    """Exclusive cross-process (and cross-thread) lock on the ledger, held for a whole read-check-write.
+
+    ``msvcrt.locking`` on Windows, ``fcntl.flock`` on POSIX, on ``<ledger>.lock`` next to the ledger. The OS drops
+    the lock when the holder's handle closes or the process dies, so there is no stale-lock case. Every acquisition
+    opens its own handle, so two threads of one process exclude each other too. Raises ``TimeoutError`` (fail
+    closed: the caller must not spend quota) if the lock cannot be taken within ``timeout`` seconds.
+    """
     p = _assert_outside_repo(ledger_path or DEFAULT_LEDGER_PATH, "ledger_path")
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + f".{os.getpid()}.tmp")
+    fd = os.open(str(_lock_path(p)), os.O_RDWR | os.O_CREAT, 0o600)
+    locked = False
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                if os.name == "nt":
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"could not lock the ZeroGPU ledger {p} within {timeout:.0f}s") from None
+                time.sleep(0.02)
+        yield
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+def save_ledger(data: Mapping[str, Any], ledger_path: Path | None = None) -> Path:
+    """Persist the ZeroGPU quota ledger JSON outside REPO (atomic replace; callers hold ``ledger_lock``)."""
+    p = _assert_outside_repo(ledger_path or DEFAULT_LEDGER_PATH, "ledger_path")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + f".{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}.tmp")
     try:
         with tmp.open("w", encoding="utf-8", newline="\n") as handle:
             handle.write(json.dumps(dict(data), indent=2) + "\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp, p)
+        for attempt in range(40):
+            try:
+                os.replace(tmp, p)
+                break
+            except PermissionError:  # Windows: an unlocked reader has the target open for a moment
+                if attempt == 39:
+                    raise
+                time.sleep(0.025)
     finally:
         if tmp.exists():
             tmp.unlink()
@@ -160,7 +254,8 @@ def rolling_usage_seconds(data: Mapping[str, Any], clock: datetime) -> float:
     """Sum of recorded ZeroGPU seconds inside the 24 h window ending at ``clock`` (plus safety margin).
 
     Timestamped bursts count when their time is after ``clock - 24h - margin`` (no upper bound: a burst stamped
-    after ``clock`` still counts). A legacy per-date entry (seconds in ``dates`` not covered by timestamped bursts of
+    after ``clock`` still counts, and one stamped more than a minute after it is logged as future-dated). A burst
+    with a ``time_utc_end`` counts until 24 h after the later of its start and its end. A legacy per-date entry (seconds in ``dates`` not covered by timestamped bursts of
     that date) counts as if it happened at the end of its date, so it is included whenever its date is the clock's
     date, the day before, or later. An unparsable timestamp or date is counted, never skipped.
     """
@@ -171,6 +266,11 @@ def rolling_usage_seconds(data: Mapping[str, Any], clock: datetime) -> float:
         secs = float(b.get("seconds", 0.0))
         stamped_by_date[str(b.get("utc_date"))] = stamped_by_date.get(str(b.get("utc_date")), 0.0) + secs
         t = _parse_utc(b.get("time_utc"))
+        t_end = _parse_utc(b.get("time_utc_end")) if b.get("time_utc_end") else None
+        if t is not None and t_end is not None and t_end > t:
+            t = t_end
+        if t is not None and t > clock + timedelta(minutes=1):
+            _LOG.warning("ZeroGPU ledger burst is future-dated (%s > clock %s); counting it", t.isoformat(), clock.isoformat())
         if t is None or t > lower:
             total += secs
     earliest_date = (clock - timedelta(days=1)).strftime("%Y-%m-%d")
@@ -188,7 +288,34 @@ def get_daily_usage_seconds(
     now: datetime | None = None,
 ) -> float:
     """Return recorded ZeroGPU seconds in the rolling 24 h window ending now (see ``_clock`` for ``utc_date``)."""
-    return rolling_usage_seconds(load_ledger(ledger_path), _clock(utc_date, now))
+    with ledger_lock(ledger_path):
+        return rolling_usage_seconds(load_ledger(ledger_path), _clock(utc_date, now))
+
+
+def _append_burst(
+    data: dict[str, Any], seconds: float, *, utc_date: str | None, overage: bool, now: datetime | None
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Add one stamped burst to the loaded ledger ``data`` (caller holds the lock and saves). Returns (entry, burst)."""
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError(f"seconds must be finite and >= 0, got {seconds}")
+    stamp = _stamp(now)
+    day = _utc_today_str(utc_date) if utc_date is not None else stamp.strftime("%Y-%m-%d")
+    entry = dict(data["dates"].get(day) or {"used_seconds": 0.0, "bursts": 0, "overage_seconds": 0.0})
+    entry["used_seconds"] = round(float(entry.get("used_seconds", 0.0)) + float(seconds), 3)
+    entry["bursts"] = int(entry.get("bursts", 0)) + 1
+    if overage:
+        entry["overage_seconds"] = round(float(entry.get("overage_seconds", 0.0)) + float(seconds), 3)
+    entry["last_updated_utc"] = datetime.now(timezone.utc).isoformat()
+    data["dates"][day] = entry
+    burst = {
+        "id": uuid.uuid4().hex,
+        "time_utc": stamp.isoformat(),
+        "seconds": round(float(seconds), 3),
+        "utc_date": day,
+        "overage": bool(overage),
+    }
+    data["burst_log"].append(burst)
+    return entry, burst
 
 
 def record_burst_usage(
@@ -199,27 +326,77 @@ def record_burst_usage(
     overage: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Record ``seconds`` of ZeroGPU burst usage with its timestamp (and in the per-date summary entry).
+    """Record ``seconds`` of ZeroGPU burst usage (stamped with the real time or ``now``) under the ledger lock.
 
-    ``seconds`` must already be weighted by any size factor. Returns the per-date summary entry.
+    ``utc_date`` only picks the per-date summary entry; it never shifts the burst's timestamp. ``seconds`` must
+    already be weighted by any size factor. Returns the per-date summary entry. Callers that also CHECK a cap must
+    use ``charge_if_under_cap`` so the check and the record are one atomic step.
     """
-    if seconds < 0:
-        raise ValueError(f"seconds must be >= 0, got {seconds}")
-    clock = _clock(utc_date, now)
-    day = _utc_today_str(utc_date) if utc_date is not None else clock.strftime("%Y-%m-%d")
-    data = load_ledger(ledger_path)
-    entry = dict(data["dates"].get(day) or {"used_seconds": 0.0, "bursts": 0, "overage_seconds": 0.0})
-    entry["used_seconds"] = round(float(entry.get("used_seconds", 0.0)) + float(seconds), 3)
-    entry["bursts"] = int(entry.get("bursts", 0)) + 1
-    if overage:
-        entry["overage_seconds"] = round(float(entry.get("overage_seconds", 0.0)) + float(seconds), 3)
-    entry["last_updated_utc"] = datetime.now(timezone.utc).isoformat()
-    data["dates"][day] = entry
-    data["burst_log"].append(
-        {"time_utc": clock.isoformat(), "seconds": round(float(seconds), 3), "utc_date": day, "overage": bool(overage)}
-    )
-    save_ledger(data, ledger_path)
+    with ledger_lock(ledger_path):
+        data = load_ledger(ledger_path)
+        entry, _burst = _append_burst(data, seconds, utc_date=utc_date, overage=overage, now=now)
+        save_ledger(data, ledger_path)
     return entry
+
+
+def charge_if_under_cap(
+    seconds: float,
+    size_factor: float,
+    cap_s: float,
+    *,
+    now: datetime | None = None,
+    ledger_path: Path | None = None,
+    utc_date: str | None = None,
+    allow_paid_overage: bool = False,
+) -> dict[str, Any]:
+    """Atomically check the rolling-24h cap and record ``seconds * size_factor``, or raise ``ZeroGPUQuotaExceeded``.
+
+    The ledger lock is held across load, check, record and save, so concurrent callers (threads or processes)
+    cannot both pass the check on a stale total. ``cap_s`` must be finite and > 0. Unless ``allow_paid_overage``
+    the hard PRO quota (``PRO_DAILY_ZEROGPU_MINUTES``) is ALSO checked on its own, so a larger or broken ``cap_s``
+    can never authorise paid usage. Returns ``{"burst_id", "time_utc", "charge_s", "used_before_s", "cap_s",
+    "overage"}``; pass ``burst_id`` to ``finish_burst`` once the call has ended.
+    """
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError(f"seconds must be finite and >= 0, got {seconds}")
+    if not math.isfinite(size_factor) or size_factor <= 0:
+        raise ValueError(f"size_factor must be finite and > 0, got {size_factor}")
+    if not math.isfinite(cap_s) or cap_s <= 0:
+        raise ValueError(f"cap_s must be finite and > 0, got {cap_s}")
+    charge = float(seconds) * float(size_factor)
+    pro_cap_s = PRO_DAILY_ZEROGPU_MINUTES * 60.0
+    with ledger_lock(ledger_path):
+        data = load_ledger(ledger_path)
+        used = rolling_usage_seconds(data, _clock(utc_date, now))
+        over_free = used + charge > pro_cap_s
+        if used + charge > cap_s or (over_free and not allow_paid_overage):
+            raise ZeroGPUQuotaExceeded(
+                f"ZeroGPU guard: rolling-24h used {used:.0f}s + charge {charge:.0f}s > cap "
+                f"{(cap_s if allow_paid_overage else min(cap_s, pro_cap_s)):.0f}s. "
+                "Wait until the oldest burst leaves the window."
+            )
+        _entry, burst = _append_burst(data, charge, utc_date=utc_date, overage=over_free, now=now)
+        save_ledger(data, ledger_path)
+    return {"burst_id": burst["id"], "time_utc": burst["time_utc"], "charge_s": charge, "used_before_s": used,
+            "cap_s": cap_s, "overage": over_free}
+
+
+def finish_burst(burst_id: str, *, ledger_path: Path | None = None, now: datetime | None = None) -> bool:
+    """Stamp a burst's ``time_utc_end`` (real time, or ``now``) once its call has ended, under the ledger lock.
+
+    Queueing and cold start can make the GPU lease begin well after the pre-call stamp; the rolling window counts a
+    burst until 24 h after the later of its start and end. Returns False if the burst id is not in the ledger.
+    """
+    end = _stamp(now)
+    with ledger_lock(ledger_path):
+        data = load_ledger(ledger_path)
+        for b in data["burst_log"]:
+            if b.get("id") == burst_id:
+                prev = _parse_utc(b.get("time_utc_end")) if b.get("time_utc_end") else None
+                b["time_utc_end"] = max(end, prev).isoformat() if prev is not None else end.isoformat()
+                save_ledger(data, ledger_path)
+                return True
+    return False
 
 
 def effective_daily_cap_seconds(
@@ -228,8 +405,8 @@ def effective_daily_cap_seconds(
     allow_paid_overage: bool = False,
 ) -> float:
     """Compute effective daily quota ceiling in seconds."""
-    if max_daily_minutes <= 0:
-        raise ValueError(f"max_daily_minutes must be > 0, got {max_daily_minutes}")
+    if not math.isfinite(max_daily_minutes) or max_daily_minutes <= 0:
+        raise ValueError(f"max_daily_minutes must be finite and > 0, got {max_daily_minutes}")
     if allow_paid_overage:
         return float(max_daily_minutes) * 60.0
     return min(float(max_daily_minutes), PRO_DAILY_ZEROGPU_MINUTES) * 60.0
@@ -365,7 +542,7 @@ def harvest_zerogpu_daily(
     batches = [loaded_items[i : i + batch_size] for i in range(0, len(loaded_items), batch_size)]
     endpoint = "/run_v3_batch" if mode == "rollouts" else "/score_v3_batch"
     burst_seconds = max(float(burst_seconds), DEFAULT_BURST_SECONDS, ENDPOINT_DURATION_SECONDS[endpoint])
-    used_before = get_daily_usage_seconds(eff_ledger, utc_date=day)
+    used_before = get_daily_usage_seconds(eff_ledger, utc_date=utc_date)
     cap_seconds = effective_daily_cap_seconds(
         max_daily_minutes=max_daily_minutes,
         allow_paid_overage=allow_paid_overage,
@@ -433,27 +610,33 @@ def harvest_zerogpu_daily(
             run_handles.append(_open_run_file(path))
         for batch in batches:
             starts = [len(rows) for rows in row_lists]
-            cur_used = get_daily_usage_seconds(eff_ledger, utc_date=day)
-            projected = cur_used + float(burst_seconds)
-            over_free_cap = projected > (PRO_DAILY_ZEROGPU_MINUTES * 60.0)
-            over_eff_cap = projected > cap_seconds
-
-            if (over_eff_cap or over_free_cap) and not allow_paid_overage:
+            # Check the rolling cap and record the estimated burst in ONE locked step, BEFORE the call: a timeout,
+            # a 5xx or an unparsable reply after the GPU ran still spends quota. Records carry the real time.
+            try:
+                charge = charge_if_under_cap(
+                    float(burst_seconds),
+                    1.0,
+                    cap_seconds,
+                    ledger_path=eff_ledger,
+                    utc_date=utc_date,
+                    allow_paid_overage=allow_paid_overage,
+                )
+            except ZeroGPUQuotaExceeded as quota_exc:
                 if bursts_completed == 0:
                     raise ZeroGPUQuotaExceeded(
-                        f"ZeroGPU daily free quota guard triggered on {day}: used={cur_used:.1f}s + "
-                        f"burst={burst_seconds:.1f}s > cap={min(cap_seconds, PRO_DAILY_ZEROGPU_MINUTES * 60.0):.1f}s. "
+                        f"ZeroGPU daily free quota guard triggered on {day}: {quota_exc} "
                         "Pass --allow-paid-overage to override."
-                    )
+                    ) from None
                 stopped_due_to_quota = True
                 warnings.append(
                     f"Stopped gracefully after {bursts_completed} bursts to stay within {cap_seconds / 60.0:.1f}m/day cap."
                 )
                 break
-
-            if over_free_cap and allow_paid_overage:
+            over_free_cap = bool(charge["overage"])
+            if over_free_cap:
                 warnings.append(
-                    f"PAID OVERAGE WARNING: {projected / 60.0:.2f}m exceeds Pro 40.0m/day free ZeroGPU quota."
+                    f"PAID OVERAGE WARNING: {(charge['used_before_s'] + charge['charge_s']) / 60.0:.2f}m exceeds "
+                    "Pro 40.0m/day free ZeroGPU quota."
                 )
 
             try:
@@ -462,18 +645,13 @@ def harvest_zerogpu_daily(
                         {"id": str(it.get("id") or f"task-{idx}"), "prompt": str(it["prompt"])}
                         for idx, it in enumerate(batch)
                     ]
-                    # Record the estimated burst BEFORE the call: a timeout, a 5xx or an unparsable reply
-                    # after the GPU ran still spends quota, so it must count against the daily cap.
-                    record_burst_usage(
-                        float(burst_seconds),
-                        ledger_path=eff_ledger,
-                        utc_date=day,
-                        overage=over_free_cap,
-                    )
-                    raw_resp = caller(
-                        "/run_v3_batch",
-                        [json.dumps(payload), model_repo_id, int(k), int(max_new_tokens)],
-                    )
+                    try:
+                        raw_resp = caller(
+                            "/run_v3_batch",
+                            [json.dumps(payload), model_repo_id, int(k), int(max_new_tokens)],
+                        )
+                    finally:
+                        finish_burst(charge["burst_id"], ledger_path=eff_ledger)
                     parsed = _decode_json_response(raw_resp)
                     bursts_completed += 1
 
@@ -532,18 +710,13 @@ def harvest_zerogpu_daily(
                         }
                         for idx, it in enumerate(batch)
                     ]
-                    # Record the estimated burst BEFORE the call: a timeout, a 5xx or an unparsable reply
-                    # after the GPU ran still spends quota, so it must count against the daily cap.
-                    record_burst_usage(
-                        float(burst_seconds),
-                        ledger_path=eff_ledger,
-                        utc_date=day,
-                        overage=over_free_cap,
-                    )
-                    raw_resp = caller(
-                        "/score_v3_batch",
-                        [json.dumps(payload), model_repo_id, int(max_length)],
-                    )
+                    try:
+                        raw_resp = caller(
+                            "/score_v3_batch",
+                            [json.dumps(payload), model_repo_id, int(max_length)],
+                        )
+                    finally:
+                        finish_burst(charge["burst_id"], ledger_path=eff_ledger)
                     parsed = _decode_json_response(raw_resp)
                     bursts_completed += 1
 
@@ -579,7 +752,7 @@ def harvest_zerogpu_daily(
 
     output_files = [str(path) for path in run_paths]
 
-    used_after = get_daily_usage_seconds(eff_ledger, utc_date=day)
+    used_after = get_daily_usage_seconds(eff_ledger, utc_date=utc_date)
     return {
         "dry_run": False,
         "executed": True,
@@ -617,7 +790,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     parser.add_argument("--max-length", type=int, default=2048)
     parser.add_argument("--max-ppl", type=float, default=50.0)
     parser.add_argument("--burst-seconds", type=float, default=DEFAULT_BURST_SECONDS)
-    parser.add_argument("--max-daily-minutes", type=float, default=DEFAULT_MAX_DAILY_MINUTES)
+    parser.add_argument("--max-daily-minutes", type=positive_finite_float, default=DEFAULT_MAX_DAILY_MINUTES)
     parser.add_argument("--allow-paid-overage", action="store_true")
     parser.add_argument("--execute", action="store_true", help="Run live Space bursts (dry-run is default)")
     args = parser.parse_args(argv)

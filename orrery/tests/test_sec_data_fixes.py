@@ -164,7 +164,7 @@ def test_h6_ledger_save_is_atomic(harvest, tmp_path, monkeypatch):
     with pytest.raises(OSError):
         harvest.record_burst_usage(20.0, ledger_path=ledger, utc_date="2026-12-03")
     assert ledger.read_text(encoding="utf-8") == before
-    assert [p.name for p in ledger.parent.iterdir()] == ["ledger.json"]
+    assert sorted(p.name for p in ledger.parent.iterdir()) == ["ledger.json", "ledger.json.lock"]  # no stray .tmp
 
 
 # ------------------------------------------------------------------ H8: benchmark filter gaps
