@@ -207,7 +207,7 @@ def test_the_runner_logs_whether_it_got_debug_privilege(tmp_path, monkeypatch, g
 def test_the_readme_claims_exactly_what_the_scan_detects():
     text = (ROOT / "orrery-zero" / "exec_isolation" / "README.md").read_text(encoding="utf-8")
     for needle in ("UTF-16", "RFC 4716", "SSH2 ENCRYPTED PRIVATE KEY", "PBES2", "1.2.840.113549.1.12.1.1-6", "PKCS#12", "`.msg`",
-                   "{pid: owner SID}", "SeDebugPrivilege", "runner.log", "not_quiet_samples", "once per session", "Not done"):
+                   "creation time", "SeDebugPrivilege", "runner.log", "not_quiet_samples", "once per session", "Not done"):
         assert needle in text, needle
 
 

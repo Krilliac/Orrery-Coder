@@ -648,7 +648,9 @@ def test_an_untrusted_sample_is_never_a_pass_through_the_eval_layer(make_session
     patient(session)
     wsb.set_session(session)
     try:
-        result = ex.run_program("py", "x = 1\n", timeout=1.0, compile_timeout=1.0)
+        # The host's budget runs on the session's virtual clock (patient); the eval layer's own real-time check gets a limit that a
+        # loaded machine cannot reach, so what is under test is only what the host does with an unauthenticated result.
+        result = ex.run_program("py", "x = 1\n", timeout=60.0, compile_timeout=60.0)
     finally:
         wsb.set_session(None)
     assert result.passed is False and result.status != ex.STATUS_PASS  # no exception: the eval would continue
@@ -676,6 +678,10 @@ class FakeUserApi:
         self.process_script = []  # per list_processes() call after create(): a list of the user's pids or {pid: owner sid or None}
         self.baseline_processes = {1: "S-1-5-18", 4: None}  # what runs before the job (a system process whose owner is unreadable too)
         self._process_calls = 0
+        self.debug_privilege = True  # the runner holds SeDebugPrivilege: an unreadable baseline owner may be exempt
+        self.start_times = {}  # pid -> creation time override (default 1000 + pid): a changed value is a different process on a reused pid
+        self.task_file_names = set()  # task definition files the scheduler does not list
+        self._last_pids = set()
         self._tasks = [set(tasks_before), set(tasks_after)]
         self._current_tasks = set(tasks_after)  # what the scheduler holds now: a deleted task is gone
         self._first_tasks = True
@@ -730,6 +736,7 @@ class FakeUserApi:
     def delete_task(self, task):
         self._do("delete_task", task)
         self._current_tasks.discard(task)
+        self.task_file_names.discard(task)
 
     def delete_profile(self, sid):
         self._do("delete_profile", sid)
@@ -746,7 +753,20 @@ class FakeUserApi:
         if self.process_script:
             raw = self.process_script.pop(0) if len(self.process_script) > 1 else self.process_script[0]
             entry = dict(raw) if isinstance(raw, dict) else {pid: "S-1-5-21-1-2-3-1001" for pid in raw}
-        return {**self.baseline_processes, **entry}
+        found = {**self.baseline_processes, **entry}
+        self._last_pids = set(found)
+        return found
+
+    def process_start_times(self):
+        self._do("process_start_times")
+        return {pid: self.start_times.get(pid, 1000 + pid) for pid in self._last_pids | set(self.baseline_processes)}
+
+    def task_files(self):
+        self._do("task_files")
+        return set(self.task_file_names)
+
+    def disable_user(self, name):
+        self._do("disable_user", name)
 
 
 def manager(api):

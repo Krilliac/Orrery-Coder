@@ -73,6 +73,9 @@ k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
 k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
 k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
 k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+k32.TerminateJobObject.restype = wintypes.BOOL
+k32.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p]
+k32.QueryInformationJobObject.restype = wintypes.BOOL
 k32.CloseHandle.argtypes = [wintypes.HANDLE]
 k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
 k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
@@ -120,6 +123,21 @@ def _drain(stream, limit: int, tail: bool, sink: dict) -> None:
         sink["total"] = total
 
 
+class _Accounting(ctypes.Structure):
+    """JOBOBJECT_BASIC_ACCOUNTING_INFORMATION"""
+    _fields_ = [("TotalUserTime", ctypes.c_longlong), ("TotalKernelTime", ctypes.c_longlong), ("ThisPeriodTotalUserTime", ctypes.c_longlong),
+                ("ThisPeriodTotalKernelTime", ctypes.c_longlong), ("TotalPageFaultCount", wintypes.DWORD), ("TotalProcesses", wintypes.DWORD),
+                ("ActiveProcesses", wintypes.DWORD), ("TotalTerminatedProcesses", wintypes.DWORD)]
+
+
+def _active_processes(job) -> int | None:
+    """ActiveProcesses of the job object; None when it cannot be queried."""
+    info = _Accounting()
+    if not k32.QueryInformationJobObject(job, 1, ctypes.byref(info), ctypes.sizeof(info), None):  # JobObjectBasicAccountingInformation
+        return None
+    return int(info.ActiveProcesses)
+
+
 class WindowsExecutor:
     """Runs one step inside a fresh job object. ``dirty`` collects reasons the VM should not be reused."""
 
@@ -163,6 +181,25 @@ class WindowsExecutor:
             raise OSError("SetInformationJobObject failed")
         return job
 
+    def _end_job(self, job, wait_s: float = 3.0) -> list[str]:
+        """Terminate the job object, then ask it how many processes are still active BEFORE closing the handle (closing it is the last
+        thing that could still kill them). Returns the reasons the VM is not clean: a failed terminate, a count that cannot be read, or
+        processes still active after ``wait_s``."""
+        problems: list[str] = []
+        if not k32.TerminateJobObject(job, 1):
+            problems.append("terminate-job-failed")
+        deadline = time.monotonic() + wait_s
+        while True:
+            active = _active_processes(job)
+            if active == 0:
+                break
+            if time.monotonic() >= deadline:
+                problems.append("job-processes-active" if active else "job-accounting-unreadable")
+                break
+            time.sleep(0.05)
+        k32.CloseHandle(job)
+        return problems
+
     def run(self, argv, cwd, env, timeout, max_out, max_err, tail) -> jobcore.StepOutcome:
         started = time.monotonic()
         try:
@@ -196,8 +233,7 @@ class WindowsExecutor:
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
-        k32.TerminateJobObject(job, 1)  # always: nothing may outlive its step
-        k32.CloseHandle(job)
+        self.dirty.extend(self._end_job(job))  # always: nothing may outlive its step
         try:
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:

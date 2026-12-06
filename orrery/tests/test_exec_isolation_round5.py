@@ -27,7 +27,7 @@ pytestmark = pytest.mark.usefixtures("fake_home")
 
 # ====================================================================================================== B1: names
 @pytest.mark.parametrize("name", ["id_ed25519_github", "id_rsa_work", "id_ed25519_sk", "id_ecdsa_sk", "id_rsa.pub", "id_rsa", "id_dsa",
-                                  "id_ecdsa", "id_ed25519", "id_xmss", "id_rsa.old", "id_rsa.copy", "id_foo", "id_deploy", "id_work.pem", "id_ci.bak",
+                                  "id_ecdsa", "id_ed25519", "id_xmss", "id_rsa.old", "id_rsa.copy", "id_foo", "id_deploy", "id_work.pem", "id_ci.bak", "bid_rsa",
                                   ".envrc", ".env", ".env.production", ".env.local", ".environment", ".env_backup"])
 def test_ssh_identities_and_env_files_are_refused_by_name(tmp_path, name):
     root = tree(tmp_path, {"data/" + name: b"x"})
@@ -35,7 +35,7 @@ def test_ssh_identities_and_env_files_are_refused_by_name(tmp_path, name):
         mapping.check_mapping_path(root, [], home=elsewhere(tmp_path))
 
 
-@pytest.mark.parametrize("name", ["id_id.msg", "idea.txt", "identity.py", "ide.exe", "bid_rsa", "env", "my.env.txt", "environment.py"])
+@pytest.mark.parametrize("name", ["id_id.msg", "idea.txt", "identity.py", "ide.exe", "env", "my.env.txt", "environment.py"])
 def test_names_that_merely_look_similar_are_not_refused(tmp_path, name):
     root = tree(tmp_path, {"data/" + name: b"x"})
     assert mapping.check_mapping_path(root, [], home=elsewhere(tmp_path)) == root.resolve()
@@ -138,7 +138,7 @@ def test_quiesce_loops_until_no_process_runs_under_the_users_sid():
     sleeps = []
     assert mgr.quiesce(user, sleep=sleeps.append) == []
     names = _calls(api)
-    assert names.count("list_processes") == 1 + 3 and names.count("kill_user_processes") == 3 and len(sleeps) == 2  # 1 baseline + 3 passes
+    assert names.count("list_processes") == 1 + 4 and names.count("kill_user_processes") == 2 and len(sleeps) == 1  # 1 baseline + 2 passes of 2 looks each
 
 
 def test_quiesce_enumerates_the_processes_after_the_last_task_deletion():
@@ -153,7 +153,8 @@ def test_quiesce_enumerates_the_processes_after_the_last_task_deletion():
     last_delete = len(names) - 1 - names[::-1].index("delete_task")
     last_enumeration = len(names) - 1 - names[::-1].index("list_processes")
     assert ("delete_task", "\\evil") in api.calls and last_enumeration > last_delete
-    assert names[-4:] == ["task_names", "list_processes", "kill_user_processes", "task_names"]  # the quiet pass: no task, no process, a closing listing
+    last = lambda name: len(names) - 1 - names[::-1].index(name)  # noqa: E731
+    assert last("list_processes") > last("task_names") > last("kill_user_processes") > last("delete_task")  # the final look follows everything
 
 
 def test_a_task_registered_between_the_listing_and_the_enumeration_makes_that_pass_not_quiet():
@@ -179,7 +180,7 @@ def test_quiesce_gives_up_after_bounded_attempts_and_reports_not_quiet():
     user = mgr.create()
     sleeps = []
     assert "not-quiet" in mgr.quiesce(user, sleep=sleeps.append, attempts=4)
-    assert _calls(api).count("list_processes") == 1 + 4 and len(sleeps) == 4
+    assert _calls(api).count("list_processes") == 1 + 8 and len(sleeps) == 4  # two looks per pass
 
 
 @pytest.mark.parametrize("fail", ["list_processes", "kill_user_processes"])
@@ -211,7 +212,7 @@ def test_quiesce_kills_the_users_processes_on_every_pass_even_when_none_was_seen
     api.baseline_processes = {1: "S-1-5-18"}
     assert mgr.quiesce(user, sleep=lambda s: None) == []
     names = _calls(api)
-    assert names.count("kill_user_processes") == names.count("list_processes") - 1 >= 1  # one kill per pass, with or without a sighting
+    assert names.count("kill_user_processes") == (names.count("list_processes") - 1) // 2 >= 1  # one kill per pass, with or without a sighting
 
 
 # ---- B1: whose process is it? (baseline pids are {pid: owner})

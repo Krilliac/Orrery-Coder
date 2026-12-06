@@ -395,7 +395,7 @@ def test_only_win32_access_denied_counts_as_denied_and_a_sharing_violation_is_an
     finally:
         _winapi.CloseHandle(held)
     assert verdicts["read-busy"] == "error:32" and verdicts["write-busy"] == "error:32" and verdicts["delete-busy"] == "error:32"
-    assert verdicts["dir-as-file"] == "denied"  # CreateFile on a directory without backup semantics is ERROR_ACCESS_DENIED (5)
+    assert verdicts["dir-as-file"] == "allowed"  # opened with BACKUP_SEMANTICS: "a directory is not a file" is no longer ACCESS_DENIED, so it cannot pass for a DACL denial
     assert _run_probe([["read-busy", "read", str(busy)]]) == {"read-busy": "allowed"}  # released: it is only the sharing mode that failed it
 
 
@@ -430,7 +430,7 @@ def test_the_user_processes_must_run_unprivileged_and_the_mapped_python_must_sta
     user = _user(mgr)
     run = _Run([_ok(WHOAMI_OK), _ok()])
     assert mgr.process_problems(user, run, whoami="whoami.exe", python="py.exe") == []
-    assert run.argvs == [["whoami.exe", "/groups"], ["py.exe", "-I", "-B", "-c", "1"]]
+    assert run.argvs == [["whoami.exe", "/groups"], ["py.exe", "-I", "-B", "-S", "-c", "1"]]
 
 
 @pytest.mark.parametrize("marker", [b"S-1-5-32-544", b"S-1-16-12288", b"S-1-16-16384"])
@@ -502,7 +502,7 @@ def test_the_runner_refuses_to_start_when_the_mapped_python_does_not_start_as_th
     manager, why = runner["module"].build_manager("X:/exchange")
     assert manager is None and "python-as-user" in why
     argvs = [r[0] for r in runner["runs"]]
-    assert argvs[0][1:] == ["/groups"] and argvs[1][1:] == ["-I", "-B", "-c", "1"] and argvs[1][0] == sys.executable
+    assert argvs[0][1:] == ["/groups"] and argvs[1][1:] == ["-I", "-B", "-S", "-c", "1"] and argvs[1][0] == sys.executable
     assert all(r[2] for r in runner["runs"])  # both ran under the job user's token
 
 
@@ -717,3 +717,16 @@ def test_provisioning_writes_io_uring_disabled_without_procps_or_a_literal_newli
 def test_the_readme_names_the_residual_exposures_added_in_round_4():
     text = (ROOT / "orrery-zero" / "exec_isolation" / "README.md").read_text(encoding="utf-8")
     assert "AF_HYPERV" in text and "hvsocket" in text and "EVERY WSL2 distro" in text and "legacy driver is refused" in text
+
+
+@pytest.mark.skipif(os.name != "nt", reason="needs the Win32 error codes")
+def test_a_read_only_file_is_not_mistaken_for_a_dacl_denial(tmp_path):
+    locked, free = tmp_path / "locked.txt", tmp_path / "free.txt"
+    locked.write_text("x")
+    free.write_text("x")
+    os.chmod(locked, 0o444)
+    try:
+        verdicts = _run_probe([["w", "write", str(locked)], ["d", "delete", str(locked)], ["ok", "write", str(free)]])
+    finally:
+        os.chmod(locked, 0o666)
+    assert verdicts["w"] == "error:readonly" and verdicts["d"] == "error:readonly" and verdicts["ok"] == "allowed"

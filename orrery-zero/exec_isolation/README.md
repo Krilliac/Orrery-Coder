@@ -40,13 +40,13 @@ falls back to native execution.
    aliases, drive roots, folders that contain the user profile, the temp folder or this repository, links/junctions inside the tree, and
    trees that hold `.ssh`, `.aws`, `.azure`, `.config\gh`, `.cache\huggingface`, `.cargo\credentials*`, `.git-credentials`, `.netrc`, an `.npmrc` with a
    token, browser profiles or `AppData\Roaming`; files named `id_*` (an SSH identity: `id_rsa_work`, `id_work.2024`, ... every `id_` name and any suffix is refused; the one allowlisted extension is `.msg`, the stock locale file `id_id.msg`), `*.key`, `*.ppk`, `*.pfx`,
-   `*.p12`, `*.jks`, `*.p8`, `*.pk8`, `*.kdbx`, `ssh_host_*_key`, `.pypirc`, `.env*` (so `.envrc` too); and any `.pem`/`.crt`/`.cer`/`.asc`/`.der`
-   file that holds a private key: the WHOLE file is read in overlapping chunks (a key appended after a long CA chain is found) and searched for the
+   `*.p12`, `*.jks`, `*.p8`, `*.pk8`, `*.kdbx`, `ssh_host_*_key`, `*_rsa`, `*_ed25519`, `*_ecdsa`, `*_dsa`, `deploy_key*`, `.pypirc`, `.env*` (so `.envrc` too); any `.pem`/`.crt`/`.cer`/`.asc`/`.der`
+   file that holds a private key (and, scanned the same way, any file of up to 64 KiB with no extension or a `.json`, `.txt` or `.bak` one; a larger file of those kinds is neither scanned nor refused): the WHOLE file is read in overlapping chunks (a key appended after a long CA chain is found) and searched for the
    PEM header (`-----BEGIN ... PRIVATE KEY-----`, encrypted or not), the RFC 4716 header (`---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----`), PuTTY and
    OpenSSH new-format markers, in plain bytes AND as UTF-16 text (LE or BE, with or without a BOM: PowerShell 5.1 and Notepad write UTF-16); a DER
-   file is recognised by its ASN.1 prefix, whatever its suffix: an unencrypted PKCS#8 / RSA / DSA / EC private key, an EncryptedPrivateKeyInfo
+   file is recognised by its ASN.1 prefix (short, 1-3 byte and BER indefinite lengths); this check runs only on the scanned suffixes and small files above, whatever their name within those: an unencrypted PKCS#8 / RSA / DSA / EC private key, an EncryptedPrivateKeyInfo
    whose algorithm is PBES2 or another PKCS#5 / PKCS#12 PBE (OIDs 1.2.840.113549.1.5.1-13 and 1.2.840.113549.1.12.1.1-6), and a PKCS#12 file (version 3)
-   under a `.cer`/`.der` name. Only those forms are detected; other encodings (base64 inside another format, compressed or archived keys) are not,
+   under a `.cer`/`.der` name. In the small files a JSON private key is found too: `"private_key":` (a service-account file) or a JWK that has both `"kty"` and `"d"`. Only those forms are detected; other encodings (base64 inside another format, compressed or archived keys) are not,
    which is why the next paragraph matters. A scanned-suffix file larger than 64 MiB is refused, never skipped. Certificates and public CA bundles are
    fine, so a stock Python and Git for Windows pass; the one exception is the standard library's own test data under `Lib\test` and
    `Lib\idlelib\idle_test`, which holds throw-away keys, and only when the mapped folder is a CPython install (`python.exe` and `Lib\os.py`).
@@ -128,22 +128,26 @@ Untrusted: the model's code, everything the guest returns, files it creates.
   in System memory), cannot write `result.json`/`result.mac`, and cannot reach other jobs. Before saying ready the runner creates a test
   user and PROVES the confinement as that user: creating a file in the exchange folder and in its `jobs` folder
   must each fail with ACCESS_DENIED, as must reading, opening for write, renaming and deleting a host-created file in it (mapped-folder ACLs may not be
-  enforced, so nothing is assumed; the probes run in a child process under the job's own token, the path a job takes), `whoami /groups` must show no
-  administrator or high-integrity token, and the mapped `python -I -c 1` must start (toolchain readable, desktop usable); otherwise it refuses to
+  enforced, so nothing is assumed; the probes run in a child process under the job's own token, the path a job takes, and open files and directories with backup semantics, so a read-only file reads as `error:readonly` and "a directory is not a file" is no denial), `whoami /groups` must show no
+  administrator or high-integrity token, and the mapped `python -I -B -S -c 1` must start (toolchain readable, desktop usable); otherwise it refuses to
   start. Each job user also gets an NTFS disk quota of 2 GiB on the guest's system volume (`fsutil quota`); if the quota cannot be set the job is
   refused. The job process inherits only its three standard handles (a handle list), nothing else the runner holds open. After the last step the
-  user's tasks are deleted and its processes are killed in a loop BEFORE the work tree is read back. The runner records every process and its
-  owner (`{pid: owner SID}`) before the user exists; each pass deletes the user's new tasks, then enumerates the processes (after the deletion),
-  kills the user's processes (on every pass, seen or not) and lists the tasks once more. A pass is quiet only when it found no new task, had no task
-  error and no process: a process owned by the job user is alive, so is one whose owner cannot be read (fail closed), and so is a pid that was in the baseline
-  but is now owned by the job user or by a different owner than before (a reused pid); only a process that has really exited is ignored. The runner
-  also tries to enable `SeDebugPrivilege` so that owners can be read, and writes whether it got it to `runner.log` in the exchange folder
-  (`debug_privilege=True|False`). The loop is bounded; if it never goes quiet, or a task listing or deletion fails, no tree is returned and that
+  user's account is disabled (`UF_ACCOUNTDISABLE`) and the runner's copy of its token closed, then its tasks are deleted and its processes are killed
+  in a loop BEFORE the work tree is read back. The runner records every process with its owner SID and its creation time (from
+  `NtQuerySystemInformation`, which needs no process handle) before the user exists; each pass lists the tasks (the scheduler's list AND the files under
+  `System32\Tasks`, which also shows a task the scheduler hides; a directory listing needs no read access to them), deletes the new ones, enumerates the processes
+  (after the deletion), kills the user's processes (on every pass, seen or not), lists the tasks once more and enumerates the processes a last time. A pass is
+  quiet only when it found no new task, had no task or kill error and no process: a process owned by the job user is alive, so is one whose owner cannot be read
+  (fail closed), and so is a baseline pid whose owner is now the job user or differs from before. A baseline pid is exempt only while its creation time is
+  unchanged (a reused pid is a new process); an unreadable owner is exempt only when SeDebugPrivilege is held; only a process that has really exited is ignored.
+  The runner enables `SeDebugPrivilege` only while it lists processes (and switches it off again) so that owners can be read, and writes whether it got it to `runner.log` in the exchange folder
+  (`debug_privilege=True|False`). The process list raises rather than truncate. At the end of each step the job object is terminated and its active-process count must be 0 before
+  the handle is closed (otherwise the VM is marked dirty). Listing `System32\Tasks` needs the runner to be System or an administrator (it is in both drivers); where it cannot, the sample fails as not quiet. A task Windows itself registers during a job also makes that sample not quiet and is counted. The loop is bounded; if it never goes quiet, or a task listing, deletion, kill or the account disable fails, no tree is returned and that
   sample fails as untrusted (`untrusted_result`), the VM is replaced and the eval goes on. The number of such samples is counted per run
   (`WsbSession.summary()["not_quiet_samples"]`) and logged as a warning when the session closes; it never aborts the run. Not done: accounting
   through a persistent Windows job object (each step has its own job object, closed with the step), so the process list is the only evidence. Any later failure refuses the job. With `trusted_input_batching` each job leaves one deny entry (for its deleted
   user) on the exchange folder, so `max_batch_jobs` is capped at 200. There is no fallback to running as the runner: `windows_sandbox.job_user` (default true) can be switched off for debugging only and
-  the host refuses a runner that does not report an active job user while it is on. UNVERIFIED until the e2e run: ACLs on the mapped
+  the host refuses a runner that does not report an active job user while it is on. The job token is an INTERACTIVE logon (`LOGON32_LOGON_INTERACTIVE`), so it carries the INTERACTIVE SID: a COM server registered `RunAs=Interactive User` could be activated for it. Switching to a batch logon (`LOGON32_LOGON_BATCH`) needs `SeBatchLogonRight` granted to the account (Users do not hold it by default) and could not be proven safe without a guest run, so it was not done; the preflight (`python -I -B -S -c 1` as the user) would refuse to start if it broke. UNVERIFIED until the e2e run: ACLs on the mapped
   (shared) folders, `LogonUser` interactive logon in the sandbox, `CreateProcessAsUser` from the runner, readability of the read-only
   toolchain mappings by that user.
   The remaining exposures are the hypervisor boundary and kernel bugs reachable by a standard user. Default is still one fresh VM per job;

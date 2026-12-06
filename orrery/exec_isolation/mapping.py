@@ -26,12 +26,17 @@ DENY_FILES = frozenset({".git-credentials", ".netrc", "_netrc", "login data", "c
 # with stock Python and Git, so ``.pem``/``.crt``/... files are judged by their CONTENT (a private-key block), below. SSH identities
 # (``id_rsa_work``, ``id_ed25519_sk``, ...) are denied by prefix, any extension; ``.env*`` covers ``.envrc`` and friends.
 DENY_FILE_PATTERNS = ("ssh_host_*_key", "ssh_host_*_key.pub", "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "id_xmss*", "*.key",
-                      "*.ppk", "*.pfx", "*.p12", "*.jks", "*.keystore", "*.kdbx", "*.p8", "*.pk8", ".pypirc", ".env*")
+                      "*.ppk", "*.pfx", "*.p12", "*.jks", "*.keystore", "*.kdbx", "*.p8", "*.pk8", ".pypirc", ".env*",
+                      "*_rsa", "*_ed25519", "*_ecdsa", "*_dsa", "deploy_key*")
 # Every other ``id_<something>`` is an SSH identity too, whatever its extension, except this small allowlist (a toolchain's ``id_id.msg``
 # locale file).
 _IDENTITY_ALLOWED_EXTENSIONS = frozenset({".msg"})
 CONTENT_SCAN_SUFFIXES = frozenset({".pem", ".crt", ".cer", ".asc", ".der"})
 MAX_CONTENT_SCAN_BYTES = 64 << 20  # a scanned-suffix file larger than this is REFUSED (never skipped)
+# Small files with no extension, or a .json/.txt/.bak one, are scanned too (a key saved as ``deploy``, ``key.txt``, ``sa.json``); a larger
+# file of those kinds is not scanned and not refused (it is not a key in any common format, and stock toolchains ship big ones).
+SMALL_SCAN_SUFFIXES = frozenset({"", ".json", ".txt", ".bak"})
+SMALL_SCAN_BYTES = 64 << 10
 SCAN_CHUNK = 1 << 20
 SCAN_OVERLAP = 256  # longer than the longest header the pattern below can match (about 80 bytes)
 # PEM ("-----BEGIN ... PRIVATE KEY-----"), RFC 4716 ("---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----"), PuTTY and OpenSSH new-format keys. The same
@@ -40,7 +45,7 @@ _PRIVATE_KEY = re.compile(rb"-{4,5} ?BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?
 _PRIVATE_KEY_TEXT = re.compile(_PRIVATE_KEY.pattern.decode("latin-1"), re.I)
 # DER private keys have no text header: PKCS#8, RSAPrivateKey, DSA and EC private keys all start SEQUENCE { INTEGER 0|1|2, ... }, while
 # an X.509 certificate or request starts SEQUENCE { SEQUENCE ... }.
-_DER_LENGTH = rb"(?:\x82..|\x81.|[\x00-\x7f])"
+_DER_LENGTH = rb"(?:\x83...|\x82..|\x81.|\x80|[\x00-\x7f])"  # long forms up to 3 length bytes, BER indefinite (0x80), short
 # Version 0-3: PKCS#8 / RSA / DSA / EC private keys (0, 1, 2) and PKCS#12 (3). EncryptedPrivateKeyInfo is SEQUENCE { SEQUENCE { OID ... } }
 # with a PBE algorithm: PBES2 and the other PKCS#5 schemes 1.2.840.113549.1.5.1-13, the PKCS#12 PBEs 1.2.840.113549.1.12.1.1-6. (A public
 # key or a certificate has a different first OID or no OID there.)
@@ -153,6 +158,19 @@ def contains_private_key(path: str) -> bool:
             tail = window[-SCAN_OVERLAP:]  # (tail + chunk) keeps the overlap correct even when a read comes back short
 
 
+# A service-account JSON ("private_key": "-----BEGIN ...") and a JSON Web Key with its private part ("kty" together with "d").
+_JSON_PRIVATE_KEY = re.compile(rb'"private_key"\s*:', re.I)
+_JWK_KTY = re.compile(rb'"kty"\s*:', re.I)
+_JWK_PRIVATE = re.compile(rb'"d"\s*:', re.I)
+
+
+def contains_json_key(path: str) -> bool:
+    """True when a small file looks like a JSON private key. Raises OSError when it cannot be read."""
+    with open(path, "rb") as handle:
+        data = handle.read(SMALL_SCAN_BYTES + 1)
+    return bool(_JSON_PRIVATE_KEY.search(data) or (_JWK_KTY.search(data) and _JWK_PRIVATE.search(data)))
+
+
 def _utf16_private_key(window: bytes) -> bool:
     """The header patterns over ``window`` decoded as UTF-16 (both byte orders and both alignments)."""
     for offset in (0, 1):
@@ -209,11 +227,13 @@ def _scan(root: Path) -> None:
                 raise ExecutionRefused("a mapped toolchain tree contains a credentials file")
             if _is_ssh_identity(name) or any(fnmatch.fnmatch(name, pattern) for pattern in DENY_FILE_PATTERNS):
                 raise ExecutionRefused("a mapped toolchain tree contains a key, keystore, password-store or .env file")
-            if not test_data and os.path.splitext(name)[1] in CONTENT_SCAN_SUFFIXES:
+            suffix = os.path.splitext(name)[1]
+            small = suffix in SMALL_SCAN_SUFFIXES and info.st_size <= SMALL_SCAN_BYTES
+            if not test_data and (suffix in CONTENT_SCAN_SUFFIXES or small):
                 if info.st_size > MAX_CONTENT_SCAN_BYTES:
                     raise ExecutionRefused("a mapped certificate or key file is too large to scan for private keys; refusing")
                 try:
-                    found_key = contains_private_key(entry.path)
+                    found_key = contains_private_key(entry.path) or (small and contains_json_key(entry.path))
                 except OSError:
                     raise ExecutionRefused("a mapped certificate or key file could not be read; refusing") from None
                 if found_key:
