@@ -39,6 +39,7 @@ import sys
 import tempfile
 import time
 import uuid
+import warnings
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -170,6 +171,86 @@ def choose_heldout_repos(
     return sorted(chosen), info
 
 
+SPLIT_SCHEMA = "orrery-multilang-split-v1"
+
+
+def _canon(repo: str) -> str:
+    """Repository identity used for every held-out/train decision: ``repository_id`` (strip + casefold).
+
+    Repos with no identity (``unknown``/blank) only ever match themselves exactly, as before.
+    """
+    return repository_id(repo) or repo
+
+
+def load_heldout_pin(path: Path, langs: Sequence[str], label_root: Path, *, allow_new_langs: bool = False) -> dict[str, Any]:
+    """Read and verify a previous split manifest; return its held-out repo lists for ``langs``.
+
+    Raises ValueError on: invalid JSON, unexpected schema/format, a malformed language entry, a list that is empty,
+    has non-string, blank/``unknown`` or exactly duplicated entries, a list whose sha256 does not match the one
+    recorded in the manifest (per language and overall), a missing/modified source held-out file, or a built
+    language the source does not contain (unless ``allow_new_langs``; those languages use normal selection).
+    """
+    path = checked_path(Path(path))
+    raw = path.read_bytes()
+    where = f"--heldout-repos-from {path}"
+    try:
+        man = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError(f"{where}: not valid JSON ({exc})") from exc
+    if not isinstance(man, dict) or man.get("schema") != SPLIT_SCHEMA or man.get("format") != FORMAT_MARKER:
+        raise ValueError(
+            f"{where}: expected schema={SPLIT_SCHEMA!r} format={FORMAT_MARKER!r}, "
+            f"got schema={man.get('schema') if isinstance(man, dict) else type(man).__name__!r} "
+            f"format={man.get('format') if isinstance(man, dict) else None!r}"
+        )
+    by_lang = man.get("languages")
+    if not isinstance(by_lang, dict) or not by_lang:
+        raise ValueError(f"{where}: 'languages' is not a non-empty object")
+    lists: dict[str, list[str]] = {}
+    for lang, entry in by_lang.items():
+        lst = entry.get("heldout_repos_list") if isinstance(entry, dict) else None
+        if not isinstance(lst, list) or not lst:
+            raise ValueError(f"{where}: {lang}: heldout_repos_list must be a non-empty list of repo names")
+        bad = [r for r in lst if not isinstance(r, str) or repository_id(r) is None]
+        if bad:
+            raise ValueError(f"{where}: {lang}: non-string, blank or 'unknown' entries in heldout_repos_list: {bad[:5]!r}")
+        if len({repository_id(r) for r in lst}) != len(lst):
+            raise ValueError(f"{where}: {lang}: duplicate repos (after case/whitespace normalization) in heldout_repos_list")
+        if entry.get("heldout_repo_list_sha256") != _sha256_text("\n".join(lst)):
+            raise ValueError(f"{where}: {lang}: heldout_repos_list does not match its recorded heldout_repo_list_sha256")
+        lists[lang] = list(lst)
+    overall = _sha256_text("\n".join(sorted(f"{lang}:{repo}" for lang in lists for repo in lists[lang])))
+    if man.get("heldout_repo_list_sha256") != overall:
+        raise ValueError(f"{where}: held-out lists do not match the manifest's heldout_repo_list_sha256")
+    missing = [lang for lang in langs if lang not in lists]
+    if missing and not allow_new_langs:
+        raise ValueError(f"{where}: manifest has no languages {missing} (pass --pin-allow-new-langs to select those normally)")
+    try:
+        gen_root = split_generation_dir(path.parent, man)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{where}: source split files are missing or invalid ({exc})") from exc
+    source_heldout: dict[str, dict[str, str]] = {}
+    for lang in langs:
+        if lang not in lists:
+            continue
+        held_file = language_path(gen_root / "heldout", lang)
+        if not held_file.is_file():
+            raise ValueError(f"{where}: source held-out file for {lang} not found: {held_file}")
+        digest = compute_file_sha256(held_file)
+        if digest != by_lang[lang].get("heldout_sha256"):
+            raise ValueError(f"{where}: {lang}: source held-out file does not match its recorded heldout_sha256")
+        source_heldout[lang] = {"path": str(held_file), "sha256": digest}
+    return {
+        "label": portable_path(path, label_root),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "source_heldout_repo_list_sha256": overall,
+        "source_generation_dir": man.get("generation_dir"),
+        "repos": {lang: sorted(lists[lang]) for lang in langs if lang in lists},
+        "source_heldout": source_heldout,
+        "unpinned": [lang for lang in langs if lang not in lists],
+    }
+
+
 def solve_repo_cap(repo_bytes: Iterable[int], frac: float) -> int | None:
     """Per-repo byte cap c with c = frac * sum(min(b, c)); None when there are too few repos for it to bind.
 
@@ -223,7 +304,7 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
     t0 = time.time()
 
     seen: set[int] = set()
-    kept: list[tuple[str, str, str, str, str, str, int]] = []  # repo, path, text, sha1, license, source, nbytes
+    kept: list[tuple[str, str, str, str, str, str, int, str | None]] = []  # repo, path, text, sha1, license, source, nbytes, revision
     st = {
         "docs_in": 0,
         "bytes_in": 0,
@@ -234,9 +315,14 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
         "near_dup_removed_docs": 0,
         "near_dup_removed_bytes": 0,
     }
+    pinned = task.get("pinned_repos")
+    pin_active = bool(task.get("pin_active"))
+    raw_repos: set[str] = set()  # canonical identities seen in the raw input; only needed when pinning
     for row in _iter_jsonl(raw_path):
         raw_text = row.get("text") or ""
         st["docs_in"] += 1
+        if pinned is not None:
+            raw_repos.add(_canon(_source_repository(row)))
         text, stripped = strip_metadata_line(raw_text)
         st["metadata_lines_stripped"] += int(stripped)
         try:
@@ -267,6 +353,7 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
                 str(row.get("license") or ""),
                 str(row.get("source") or ""),
                 nbytes,
+                row["revision"] if isinstance(row.get("revision"), str) and row["revision"] else None,
             )
         )
     del seen
@@ -278,29 +365,66 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
         repo_bytes[k[0]] = repo_bytes.get(k[0], 0) + k[6]
     st["repos_after_near_dup"] = len(repo_bytes)
 
-    held_repos, held_info = choose_heldout_repos(
-        repo_bytes,
-        lang=lang,
-        seed=seed,
-        frac=float(task["heldout_frac"]),
-        min_bytes=int(task["heldout_min_bytes"]),
-        max_bytes=int(task["heldout_max_bytes"]),
-    )
-    held_set = set(held_repos)
+    pin_warnings: list[str] = []
+    if pinned is None:
+        held_repos, held_info = choose_heldout_repos(
+            repo_bytes,
+            lang=lang,
+            seed=seed,
+            frac=float(task["heldout_frac"]),
+            min_bytes=int(task["heldout_min_bytes"]),
+            max_bytes=int(task["heldout_max_bytes"]),
+        )
+        held_canon = {_canon(r) for r in held_repos}
+    else:
+        held_canon = {_canon(r) for r in pinned}
+        absent = sorted(r for r in pinned if _canon(r) not in raw_repos)
+        if absent:
+            raise ValueError(
+                f"{lang}: {len(absent)} of {len(pinned)} pinned held-out repos are not in the raw input "
+                f"(first: {absent[:5]})"
+            )
+        held_repos = sorted(pinned)
+    # Every spelling of a held-out repo (case/whitespace variants) is held out; none may reach train.
+    held_set = {r for r in repo_bytes if _canon(r) in held_canon}
+    variant_repos = sorted(held_set - set(held_repos))
+    if variant_repos and pinned is None:
+        held_info["heldout_bytes"] = sum(repo_bytes[r] for r in held_set)  # include the added spellings
+        if held_info["heldout_bytes"] > held_info["hard_limit_bytes"]:
+            held_info["over_hard_limit"] = True
+            warnings.warn(f"{lang}: held-out is {held_info['heldout_bytes']} bytes after adding repo spelling variants, "
+                          f"above the {held_info['hard_limit_bytes']}-byte limit")
+    if pinned is not None:
+        total_b = sum(repo_bytes.values())
+        hard = min(int(task["heldout_max_bytes"]), int(total_b * MAX_HELDOUT_LANG_FRACTION))
+        target = min(max(int(math.ceil(total_b * float(task["heldout_frac"]))), int(task["heldout_min_bytes"])), hard)
+        held_b = sum(repo_bytes[r] for r in held_set)
+        held_info = {
+            "pinned": True,
+            "target_bytes": target,
+            "hard_limit_bytes": hard,
+            "heldout_bytes": held_b,
+            "below_floor": held_b < min(int(task["heldout_min_bytes"]), hard),
+        }
+        if held_b > hard:
+            pin_warnings.append(f"{lang}: pinned held-out is {held_b} bytes, above the {hard}-byte limit for this corpus")
     train_idx = [i for i, k in enumerate(kept) if k[0] not in held_set]
     train_repo_bytes: dict[str, int] = {}
     for i in train_idx:
-        train_repo_bytes[kept[i][0]] = train_repo_bytes.get(kept[i][0], 0) + kept[i][6]
+        c = _canon(kept[i][0])  # the cap is per repository identity, not per spelling
+        train_repo_bytes[c] = train_repo_bytes.get(c, 0) + kept[i][6]
 
     cap = solve_repo_cap(train_repo_bytes.values(), float(task["repo_cap_frac"]))
     dropped_by_cap: set[int] = set()
     capped_repos: list[str] = []
     if cap is not None:
-        dropped_by_cap = apply_repo_cap([(i, kept[i][0], kept[i][6], kept[i][3]) for i in train_idx], cap, seed=seed, lang=lang)
+        dropped_by_cap = apply_repo_cap([(i, _canon(kept[i][0]), kept[i][6], kept[i][3]) for i in train_idx], cap, seed=seed, lang=lang)
         capped_repos = sorted({kept[i][0] for i in dropped_by_cap})
 
-    def _row(k: tuple[str, str, str, str, str, str, int]) -> bytes:
+    def _row(k: tuple[str, str, str, str, str, str, int, str | None]) -> bytes:
         obj = {"text": k[2], "lang": lang, "repo": k[0], "path": k[1], "license": k[4], "source": k[5], "sha1": k[3]}
+        if k[7] is not None:  # per-row provenance from the fetcher (source dataset commit); older corpora have none
+            obj["revision"] = k[7]
         return (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
 
     train_path = language_path(split_dir / "train", lang, for_write=True)
@@ -309,17 +433,79 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
     held_path.parent.mkdir(parents=True, exist_ok=True)
     tr_docs = tr_bytes = ho_docs = ho_bytes = 0
     tr_repo_bytes: dict[str, int] = {}
+    held_by_canon: dict[str, list[int]] = {}  # pinned only: canonical repo -> [docs, bytes]
+    held_text_hashes: set[str] = set()
     with train_path.open("wb") as ft, held_path.open("wb") as fh:
         for i, k in enumerate(kept):
             if k[0] in held_set:
                 fh.write(_row(k))
                 ho_docs += 1
                 ho_bytes += k[6]
+                if pinned is not None:
+                    c = held_by_canon.setdefault(_canon(k[0]), [0, 0])
+                    c[0] += 1
+                    c[1] += k[6]
+                    held_text_hashes.add(hashlib.sha256(k[2].encode("utf-8")).hexdigest())
             elif i not in dropped_by_cap:
                 ft.write(_row(k))
                 tr_docs += 1
                 tr_bytes += k[6]
-                tr_repo_bytes[k[0]] = tr_repo_bytes.get(k[0], 0) + k[6]
+                tr_repo_bytes[_canon(k[0])] = tr_repo_bytes.get(_canon(k[0]), 0) + k[6]
+    pin_stats = None
+    if pinned is not None:
+        src_repo_docs: dict[str, int] = {}
+        src_hashes: set[str] = set()
+        for row in _iter_jsonl(Path(task["pin_source_heldout"])):
+            c = _canon(_source_repository(row))
+            src_repo_docs[c] = src_repo_docs.get(c, 0) + 1
+            src_hashes.add(hashlib.sha256(str(row.get("text") or "").encode("utf-8")).hexdigest())
+        repos_detail: dict[str, dict[str, int]] = {}
+        short: list[str] = []
+        for r in held_repos:
+            docs, nbytes = held_by_canon.get(_canon(r), [0, 0])
+            src_docs = src_repo_docs.get(_canon(r), 0)
+            repos_detail[r] = {"docs": docs, "bytes": nbytes, "source_docs": src_docs}
+            if docs < src_docs:
+                short.append(r)
+        missing_docs = len(src_hashes - held_text_hashes)
+        if short:
+            pin_warnings.append(f"{lang}: {len(short)} pinned repos have fewer held-out docs than the source (first: {short[:5]})")
+        if missing_docs:
+            pin_warnings.append(f"{lang}: {missing_docs} of {len(src_hashes)} source held-out docs are not in the new held-out")
+        if task.get("strict_pin") and (short or missing_docs):
+            raise ValueError("strict pin: " + "; ".join(w for w in pin_warnings if "source" in w))
+        pin_stats = {
+            "pinned": len(held_repos),
+            "found": len(held_repos),  # every pinned repo is present in raw (absence raised above)
+            "found_after_near_dup": sum(1 for r in held_repos if _canon(r) in held_by_canon),
+            "heldout_docs": ho_docs,
+            "heldout_bytes": ho_bytes,
+            "repos": repos_detail,
+            "repos_with_doc_shortfall": len(short),
+            "source_heldout_sha256": task["pin_source_heldout_sha256"],
+            "source_heldout_docs": len(src_hashes),
+            "source_heldout_docs_present": len(src_hashes & held_text_hashes),
+            "source_heldout_docs_missing": missing_docs,
+        }
+    if pin_active:
+        # Held-out docs whose substantive lines appear in train at/above the near-dup threshold. Measured, never dropped.
+        held_hs = [[_line_hash(ln) for ln in substantive_lines(k[2])] for k in kept if k[0] in held_set]
+        held_line_set = {h for hs in held_hs for h in hs}
+        in_train: set[int] = set()
+        for i, k in enumerate(kept):
+            if k[0] not in held_set and i not in dropped_by_cap:
+                for ln in substantive_lines(k[2]):
+                    h = _line_hash(ln)
+                    if h in held_line_set:
+                        in_train.add(h)
+        exposed = [j for j, hs in enumerate(held_hs) if hs and sum(1 for h in hs if h in in_train) / len(hs) >= threshold]
+        held_sizes = [k[6] for k in kept if k[0] in held_set]
+        st["heldout_near_dup_in_train"] = {
+            "threshold": threshold,
+            "heldout_docs": len(held_hs),
+            "docs": len(exposed),
+            "bytes": sum(held_sizes[j] for j in exposed),
+        }
     st.update(
         {
             "lang": lang,
@@ -332,6 +518,8 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
             "heldout_repo_list_sha256": _sha256_text("\n".join(held_repos)),
             "heldout_repo_list": held_repos,
             "heldout_selection": held_info,
+            "pin_warnings": pin_warnings,
+            "train_canon_repos": sorted(tr_repo_bytes),
             "repo_cap_bytes": cap,
             "repo_cap_applied": cap is not None,
             "repos_capped": len(capped_repos),
@@ -344,7 +532,58 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
             "seconds": round(time.time() - t0, 1),
         }
     )
+    if variant_repos:
+        st["heldout_variant_repos_list"] = variant_repos
+    if pin_stats is not None:
+        st["heldout_pin"] = pin_stats
     return st
+
+
+def exclude_cross_language(split_dir: Path, names: Sequence[str], by_lang: dict[str, dict[str, Any]], *, record_zero: bool) -> None:
+    """Drop every held-out repository (by canonical identity, all languages' held-out sets) from EVERY language's train.
+
+    ``split_language`` already keeps a language's own held-out repos out of its train; a repo held out in one
+    language can still have files in another language's train. Held-out files are not touched. Train files that
+    contain such rows are rewritten, and that language's train stats and sha256 are recomputed. The repo cap was
+    solved before this exclusion and is not re-solved. Repos without an identity (``unknown``) are never excluded.
+    """
+    union = {c for lang in names for r in by_lang[lang]["heldout_repo_list"] if (c := repository_id(r)) is not None}
+    for lang in names:
+        r = by_lang[lang]
+        hit = set(r["train_canon_repos"]) & union
+        if not hit:
+            if record_zero:
+                r["cross_language_excluded"] = {"docs": 0, "bytes": 0, "repos": 0}
+            continue
+        path = language_path(Path(split_dir) / "train", lang, for_write=True)
+        tmp = path.with_name(path.name + ".xlang-tmp")
+        docs = nbytes = dropped_docs = dropped_bytes = 0
+        kept_repo_bytes: dict[str, int] = {}
+        with path.open("rb") as src, tmp.open("wb") as dst:
+            for line in src:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                b = len(str(row.get("text") or "").encode("utf-8"))
+                c = _canon(_source_repository(row))
+                if c in hit:
+                    dropped_docs += 1
+                    dropped_bytes += b
+                    continue
+                dst.write(line)
+                docs += 1
+                nbytes += b
+                kept_repo_bytes[c] = kept_repo_bytes.get(c, 0) + b
+        os.replace(tmp, path)
+        r.update(
+            train_docs=docs,
+            train_bytes=nbytes,
+            train_repos=len(kept_repo_bytes),
+            max_repo_share_of_train=(max(kept_repo_bytes.values()) / nbytes) if nbytes else None,
+            train_sha256=compute_file_sha256(path),
+            train_canon_repos=sorted(kept_repo_bytes),
+            cross_language_excluded={"docs": dropped_docs, "bytes": dropped_bytes, "repos": len(hit)},
+        )
 
 
 def _map(fn, tasks: list[Any], workers: int, init=None) -> list[Any]:
@@ -383,6 +622,9 @@ def run_split(
     heldout_min_bytes: int = DEFAULT_HELDOUT_MIN_BYTES,
     heldout_max_bytes: int = DEFAULT_HELDOUT_MAX_BYTES,
     repo_cap_frac: float = DEFAULT_REPO_CAP_FRAC,
+    heldout_repos_from: Path | None = None,
+    strict_pin: bool = False,
+    pin_allow_new_langs: bool = False,
 ) -> dict[str, Any]:
     """Publish a complete split generation. Serialize rebuilds with readers using older snapshots."""
     split_dir = Path(split_dir)
@@ -394,7 +636,8 @@ def run_split(
             raw_dir=raw_dir, split_dir=staging, seed=seed, langs=langs, workers=workers,
             near_dup_threshold=near_dup_threshold, heldout_frac=heldout_frac,
             heldout_min_bytes=heldout_min_bytes, heldout_max_bytes=heldout_max_bytes,
-            repo_cap_frac=repo_cap_frac, manifest_dir=split_dir,
+            repo_cap_frac=repo_cap_frac, manifest_dir=split_dir, heldout_repos_from=heldout_repos_from,
+            strict_pin=strict_pin, pin_allow_new_langs=pin_allow_new_langs,
         )
         _publish_generation(staging, split_dir, manifest, SPLIT_MANIFEST_NAME)
     return manifest
@@ -413,6 +656,9 @@ def _build_split(
     heldout_max_bytes: int = DEFAULT_HELDOUT_MAX_BYTES,
     repo_cap_frac: float = DEFAULT_REPO_CAP_FRAC,
     manifest_dir: Path | None = None,
+    heldout_repos_from: Path | None = None,
+    strict_pin: bool = False,
+    pin_allow_new_langs: bool = False,
 ) -> dict[str, Any]:
     t0 = time.time()
     raw_dir, split_dir = checked_path(Path(raw_dir)), Path(split_dir)
@@ -433,6 +679,10 @@ def _build_split(
         language_path(final_dir / "heldout", n, for_write=True)
     checked_path(final_dir / "heldout" / "heldout_clean.jsonl", for_write=True)
     checked_path(final_dir / SPLIT_MANIFEST_NAME, for_write=True)
+    if heldout_repos_from is None and (strict_pin or pin_allow_new_langs):
+        raise ValueError("--strict-pin and --pin-allow-new-langs need --heldout-repos-from")
+    pin = (load_heldout_pin(Path(heldout_repos_from), names, final_dir, allow_new_langs=pin_allow_new_langs)
+           if heldout_repos_from is not None else None)
     tasks = [
         {
             "lang": n,
@@ -444,11 +694,17 @@ def _build_split(
             "heldout_min_bytes": heldout_min_bytes,
             "heldout_max_bytes": heldout_max_bytes,
             "repo_cap_frac": repo_cap_frac,
+            "pinned_repos": pin["repos"].get(n) if pin is not None else None,
+            "pin_source_heldout": pin["source_heldout"][n]["path"] if pin is not None and n in pin["source_heldout"] else None,
+            "pin_source_heldout_sha256": pin["source_heldout"][n]["sha256"] if pin is not None and n in pin["source_heldout"] else None,
+            "pin_active": pin is not None,
+            "strict_pin": strict_pin,
         }
         for n in sorted(names, key=lambda n: -raw_paths[n].stat().st_size)  # biggest first
     ]
     results = _map(split_language, tasks, workers)
     by_lang = {r["lang"]: r for r in results}
+    exclude_cross_language(split_dir, names, by_lang, record_zero=pin is not None)
     combined = write_combined_heldout(split_dir / "heldout", names, combined_path)
     all_held_repos = sorted(f"{lang}:{repo}" for lang in names for repo in by_lang[lang]["heldout_repo_list"])
     manifest = {
@@ -470,7 +726,7 @@ def _build_split(
         "heldout_repo_list_sha256": _sha256_text("\n".join(all_held_repos)),
         "heldout_clean": {"file": "heldout/heldout_clean.jsonl", **combined},
         "languages": {
-            lang: {k: v for k, v in by_lang[lang].items() if k not in ("heldout_repo_list", "repos_capped_list")}
+            lang: {k: v for k, v in by_lang[lang].items() if k not in ("heldout_repo_list", "repos_capped_list", "pin_warnings", "train_canon_repos")}
             | {"heldout_repos_list": by_lang[lang]["heldout_repo_list"], "repos_capped_list": by_lang[lang]["repos_capped_list"]}
             for lang in names
         },
@@ -485,6 +741,28 @@ def _build_split(
         },
         "wall_seconds": round(time.time() - t0, 1),
     }
+    cross = [by_lang[n]["cross_language_excluded"] for n in names if "cross_language_excluded" in by_lang[n]]
+    if cross and (pin is not None or any(c["docs"] for c in cross)):
+        manifest["totals"]["cross_language_excluded_docs"] = sum(c["docs"] for c in cross)
+        manifest["totals"]["cross_language_excluded_bytes"] = sum(c["bytes"] for c in cross)
+    if pin is not None:
+        warnings_all = [w for lang in names for w in by_lang[lang]["pin_warnings"]]
+        manifest["heldout_pin"] = {
+            "source": pin["label"],
+            "source_sha256": pin["sha256"],
+            "source_heldout_repo_list_sha256": pin["source_heldout_repo_list_sha256"],
+            "source_generation_dir": pin["source_generation_dir"],
+            "strict": strict_pin,
+            "allow_new_langs": pin_allow_new_langs,
+            "unpinned_languages": pin["unpinned"],
+            "languages": {
+                n: ({k: by_lang[n]["heldout_pin"][k] for k in ("pinned", "found", "found_after_near_dup")}
+                    if "heldout_pin" in by_lang[n] else None)
+                for n in names
+            },
+            "heldout_near_dup_in_train_docs": sum(by_lang[n]["heldout_near_dup_in_train"]["docs"] for n in names),
+            "warnings": warnings_all,
+        }
     _write_json(split_dir / SPLIT_MANIFEST_NAME, manifest)
     return manifest
 
@@ -933,6 +1211,22 @@ def run_shards(
     return manifest
 
 
+def _verify_split_files(split_dir: Path, split_manifest: dict[str, Any], languages: Sequence[str]) -> None:
+    """Refuse to build shards from split files that differ from what the split manifest recorded."""
+    expected = [
+        (split_dir / side / f"{lang}.jsonl", split_manifest["languages"][lang].get(key), f"{lang} {side}")
+        for lang in languages for side, key in (("train", "train_sha256"), ("heldout", "heldout_sha256"))
+    ]
+    clean = split_manifest.get("heldout_clean")
+    if isinstance(clean, dict):
+        expected.append((split_dir / "heldout" / "heldout_clean.jsonl", clean.get("sha256"), "heldout_clean"))
+    for path, digest, label in expected:
+        if not isinstance(digest, str) or not digest:
+            raise ValueError(f"split manifest records no sha256 for {label}; refusing to read unverified files")
+        if compute_file_sha256(path) != digest:
+            raise ValueError(f"{label}: {path} does not match the sha256 in the split manifest")
+
+
 def _build_shards(
     *,
     split_dir: Path,
@@ -969,6 +1263,7 @@ def _build_shards(
         checked_path(out_dir / f"heldout_{lang}.jsonl", for_write=True)
     checked_path(out_dir / "heldout_clean.jsonl", for_write=True)
     checked_path(split_dir / "heldout" / "heldout_clean.jsonl")
+    _verify_split_files(split_dir, split_manifest, split_languages)
     if not (0.0 < sample_fraction <= 1.0):
         raise ValueError("sample_fraction must be in (0, 1]")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1234,6 +1529,16 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--heldout-min-bytes", type=int, default=DEFAULT_HELDOUT_MIN_BYTES)
     p.add_argument("--heldout-max-bytes", type=int, default=DEFAULT_HELDOUT_MAX_BYTES)
     p.add_argument("--repo-cap-frac", type=float, default=DEFAULT_REPO_CAP_FRAC)
+    p.add_argument("--heldout-repos-from", type=Path, default=None,
+                   help="previous split_manifest.json: pin each language's held-out REPOS to its list (split stage). "
+                        "This fixes repos, not documents: held-out docs can differ from the source's (near-dup order, "
+                        "corpus changes). Cross-run comparisons must evaluate both models on the same held-out "
+                        "directory (the source's), because run_ladder requires equal per-language held-out sha256.")
+    p.add_argument("--strict-pin", action="store_true",
+                   help="with --heldout-repos-from: fail if a pinned repo has fewer held-out docs than the source, "
+                        "or any source held-out doc is missing from the new held-out")
+    p.add_argument("--pin-allow-new-langs", action="store_true",
+                   help="with --heldout-repos-from: languages absent from the source use normal selection (refused by default)")
     p.add_argument("--tokenizer-dir", type=Path, default=None)
     p.add_argument("--out-dir", type=Path, default=None)
     p.add_argument("--alpha", type=float, default=0.5)
@@ -1268,7 +1573,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             heldout_min_bytes=a.heldout_min_bytes,
             heldout_max_bytes=a.heldout_max_bytes,
             repo_cap_frac=a.repo_cap_frac,
+            heldout_repos_from=a.heldout_repos_from,
+            strict_pin=a.strict_pin,
+            pin_allow_new_langs=a.pin_allow_new_langs,
         )
+        for w in m.get("heldout_pin", {}).get("warnings", []):
+            print("PIN WARNING:", w)
+        if "heldout_pin" in m:
+            print("PIN near-dup held-out docs in train:", m["heldout_pin"]["heldout_near_dup_in_train_docs"])
         print(f"{'lang':12s} {'trainMB':>9s} {'heldMB':>8s} {'dupDocs':>9s} {'dupMB':>8s} {'repos':>6s} {'hoRepos':>7s} {'capped':>6s} {'capTruncMB':>10s}")
         for lang, r in m["languages"].items():
             print(
