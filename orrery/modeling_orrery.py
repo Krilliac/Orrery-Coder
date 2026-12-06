@@ -118,20 +118,27 @@ try:
 except Exception:  # pragma: no cover
     Cache = object  # type: ignore
 
+# flash-linear-attention kernels are optional. A failed import is recorded here (kernel name -> "ExcType: message")
+# instead of being swallowed, so a slow fallback on CUDA can name its cause (see _warn_fla_fallback_once).
+_FLA_IMPORT_ERRORS: dict[str, str] = {}
+
 try:
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule as _FLA_CHUNK_GDN
-except Exception:  # pragma: no cover
+except Exception as _fla_exc:  # pragma: no cover
     _FLA_CHUNK_GDN = None
+    _FLA_IMPORT_ERRORS["chunk_gated_delta_rule"] = f"{type(_fla_exc).__name__}: {_fla_exc}"
 
 try:
     from fla.ops.gated_delta_rule import fused_recurrent_gated_delta_rule as _FLA_RECURRENT_GDN
-except Exception:  # pragma: no cover
+except Exception as _fla_exc:  # pragma: no cover
     _FLA_RECURRENT_GDN = None
+    _FLA_IMPORT_ERRORS["fused_recurrent_gated_delta_rule"] = f"{type(_fla_exc).__name__}: {_fla_exc}"
 
 try:
     from fla.modules import FusedLinearCrossEntropyLoss as _FLA_FLCE
-except Exception:  # pragma: no cover
+except Exception as _fla_exc:  # pragma: no cover
     _FLA_FLCE = None
+    _FLA_IMPORT_ERRORS["FusedLinearCrossEntropyLoss"] = f"{type(_fla_exc).__name__}: {_fla_exc}"
 
 
 class RMSNorm(nn.Module):
@@ -252,7 +259,10 @@ class OrreryCache(Cache):
                 super().__init__()
             except Exception:
                 pass
+        # Per slot: exact-length (K, V). After the first decode step these are prefix views of the over-allocated
+        # buffers in ``_kv_buf``, so appending a token writes in place instead of re-copying the whole history.
         self.kv_cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._kv_buf: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self.delta_state: dict[int, torch.Tensor] = {}
         self.conv_state: dict[int, torch.Tensor] = {}
         # GQA K/V short-conv history (config.kv_short_conv = k): per execution slot, the last k-1
@@ -325,6 +335,7 @@ class OrreryCache(Cache):
     def reset(self) -> None:
         """Clear all cached KV, recurrent, conv, Engram, and Orrery-Delta states."""
         self.kv_cache.clear()
+        self._kv_buf.clear()
         self.delta_state.clear()
         self.conv_state.clear()
         self.kvconv_state.clear()
@@ -340,13 +351,77 @@ class OrreryCache(Cache):
         self._seen_tokens = 0
         self._num_slots = None
 
+    @staticmethod
+    def _is_prefix_view(view: torch.Tensor, buf: torch.Tensor) -> bool:
+        """True when ``view`` is exactly ``buf[:, :, :view.shape[2]]`` (same storage, offset and strides)."""
+        return (
+            view.dim() == 4
+            and buf.dim() == 4
+            and view.untyped_storage().data_ptr() == buf.untyped_storage().data_ptr()
+            and view.data_ptr() == buf.data_ptr()
+            and view.stride() == buf.stride()
+            and view.shape[0] == buf.shape[0]
+            and view.shape[1] == buf.shape[1]
+            and view.shape[3] == buf.shape[3]
+            and view.shape[2] <= buf.shape[2]
+        )
+
     def update_kv(
         self, slot_idx: int, key_states: torch.Tensor, value_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if slot_idx in self.kv_cache:
-            prev_k, prev_v = self.kv_cache[slot_idx]
+        prev = self.kv_cache.get(slot_idx)
+        if prev is None:
+            self._kv_buf.pop(slot_idx, None)
+            self.kv_cache[slot_idx] = (key_states, value_states)
+            return key_states, value_states
+        prev_k, prev_v = prev
+        grad_tracked = torch.is_grad_enabled() and (key_states.requires_grad or value_states.requires_grad)
+        in_place = (
+            not grad_tracked
+            and key_states.dim() == 4
+            and value_states.dim() == 4
+            and prev_k.dtype == key_states.dtype
+            and prev_v.dtype == value_states.dtype
+            and prev_k.device == key_states.device
+            and prev_v.device == value_states.device
+            and prev_k.shape[:2] == key_states.shape[:2]
+            and prev_v.shape[:2] == value_states.shape[:2]
+            and prev_k.shape[3] == key_states.shape[3]
+            and prev_v.shape[3] == value_states.shape[3]
+        )
+        if not in_place:
+            # Autograd-tracked states (an in-place write into a buffer would invalidate saved views) or a layout this
+            # path does not own: plain concatenation, as before.
+            self._kv_buf.pop(slot_idx, None)
             key_states = torch.cat([prev_k, key_states], dim=2)
             value_states = torch.cat([prev_v, value_states], dim=2)
+            self.kv_cache[slot_idx] = (key_states, value_states)
+            return key_states, value_states
+        old_t = prev_k.shape[2]
+        new_t = old_t + key_states.shape[2]
+        bufs = self._kv_buf.get(slot_idx)
+        if (
+            bufs is None
+            or bufs[0].shape[2] < new_t
+            # buffers allocated under torch.inference_mode() cannot be written in place outside it
+            or (bufs[0].is_inference() and not torch.is_inference_mode_enabled())
+            or not self._is_prefix_view(prev_k, bufs[0])
+            or not self._is_prefix_view(prev_v, bufs[1])
+        ):
+            # Geometric headroom (x1.5, at least 64 rows): total copy traffic over N decode steps is O(N), not O(N^2).
+            # The price is up to ~50% extra KV memory per slot (and a 64-row floor for short sequences) versus the
+            # exact-size torch.cat it replaced.
+            cap = new_t + max(64, new_t // 2)
+            kbuf = prev_k.new_empty(prev_k.shape[0], prev_k.shape[1], cap, prev_k.shape[3])
+            vbuf = prev_v.new_empty(prev_v.shape[0], prev_v.shape[1], cap, prev_v.shape[3])
+            kbuf[:, :, :old_t] = prev_k
+            vbuf[:, :, :old_t] = prev_v
+            bufs = (kbuf, vbuf)
+            self._kv_buf[slot_idx] = bufs
+        kbuf, vbuf = bufs
+        kbuf[:, :, old_t:new_t] = key_states
+        vbuf[:, :, old_t:new_t] = value_states
+        key_states, value_states = kbuf[:, :, :new_t], vbuf[:, :, :new_t]
         self.kv_cache[slot_idx] = (key_states, value_states)
         return key_states, value_states
 
@@ -376,6 +451,7 @@ class OrreryCache(Cache):
             self._num_slots = None
 
     def batch_repeat_interleave(self, repeats: int):
+        self._kv_buf.clear()  # the repeated tensors are fresh; the old over-allocated buffers must not outlive them
         for k, (ks, vs) in list(self.kv_cache.items()):
             self.kv_cache[k] = (
                 ks.repeat_interleave(repeats, dim=0),
@@ -405,6 +481,7 @@ class OrreryCache(Cache):
             self.v3_cont_keys = self.v3_cont_keys.repeat_interleave(repeats, dim=0)
 
     def batch_select_indices(self, indices: torch.Tensor):
+        self._kv_buf.clear()
         for k, (ks, vs) in list(self.kv_cache.items()):
             idx = indices.to(device=ks.device)
             self.kv_cache[k] = (ks[idx], vs[idx])
@@ -543,11 +620,45 @@ _AUTO_CUDA_DELTANET_PREFERENCE = "fla"
 _LOGGED_AUTO_BACKENDS: set[tuple[str, str]] = set()
 
 
+_WARNED_FLA_FALLBACKS: set[str] = set()
+
+
+def _warn_fla_fallback_once(feature: str, kernels: tuple[str, ...]) -> None:
+    """One WARNING per ``feature`` naming why the fla kernels in ``kernels`` are unavailable (CUDA fallbacks only)."""
+    if feature in _WARNED_FLA_FALLBACKS:
+        return
+    _WARNED_FLA_FALLBACKS.add(feature)
+    reasons = "; ".join(f"{k}: {_FLA_IMPORT_ERRORS.get(k, 'not imported')}" for k in kernels)
+    _LOGGER.warning(
+        "%s is running on its slow fallback path because flash-linear-attention could not be used (%s). "
+        "Throughput will be below the calibrated figure; call require_fla() to fail fast instead.",
+        feature,
+        reasons,
+    )
+
+
+def require_fla() -> None:
+    """Raise RuntimeError unless every fla kernel this module can use imported (fail-fast for paid CUDA runs)."""
+    available = {
+        "chunk_gated_delta_rule": _FLA_CHUNK_GDN,
+        "fused_recurrent_gated_delta_rule": _FLA_RECURRENT_GDN,
+        "FusedLinearCrossEntropyLoss": _FLA_FLCE,
+    }
+    missing = [name for name, fn in available.items() if fn is None]
+    if missing:
+        detail = "; ".join(f"{n}: {_FLA_IMPORT_ERRORS.get(n, 'not imported')}" for n in missing)
+        raise RuntimeError(f"flash-linear-attention kernels unavailable ({detail})")
+
+
 def _log_auto_deltanet_backend_once(device: torch.device, resolved_name: str) -> None:
     key = (str(device), str(resolved_name))
     if key not in _LOGGED_AUTO_BACKENDS:
         _LOGGED_AUTO_BACKENDS.add(key)
         _LOGGER.info("GatedDeltaNet backend 'auto' on %s resolved to %r", device, resolved_name)
+        if device.type == "cuda" and str(resolved_name).startswith("eager") and _FLA_CHUNK_GDN is None:
+            _warn_fla_fallback_once(
+                "GatedDeltaNet", ("chunk_gated_delta_rule", "fused_recurrent_gated_delta_rule")
+            )
 
 
 DELTANET_BACKENDS = ("auto", "orrery_fused", "fla", "eager")
@@ -625,7 +736,9 @@ class GatedDeltaNetAttention(nn.Module):
         self.inner_dim = self.num_heads * self.head_dim
         self.chunk_size = config.deltanet_chunk_size
         self._config_name_or_path = getattr(config, "_name_or_path", None)
-        # Default to legacy 'logsigmoid' only if an older config omits the attribute; new configs default to 'mamba2'.
+        # OrreryConfig always carries the attribute (default 'mamba2'), so the 'logsigmoid' fallback only serves a
+        # duck-typed config object. An old checkpoint whose config.json omits the key therefore builds the mamba2
+        # layout; OrreryForCausalLM.from_pretrained refuses that mismatch (see _refuse_deltanet_decay_mismatch).
         self.decay_mode = str(getattr(config, "deltanet_decay_mode", "logsigmoid"))
 
         self.qkv_proj = nn.Linear(self.hidden_size, 3 * self.inner_dim, bias=False)
@@ -1144,6 +1257,35 @@ def set_intra_doc_backend(model: nn.Module, name: str) -> int:
     return count
 
 
+# Above this sequence length the dense SDPA fallback mask ([B, 1, T, T] bool) is a real memory cost.
+_DENSE_DOC_MASK_WARN_T = 8192
+_WARNED_DENSE_DOC_MASK: set[int] = set()
+
+
+def _block_mask_compile(device: torch.device) -> bool:
+    """Whether ``create_block_mask`` should build its mask through ``torch.compile`` (CUDA, not already tracing)."""
+    return device.type == "cuda" and not (hasattr(torch, "compiler") and torch.compiler.is_compiling())
+
+
+_COMPILED_CREATE_BLOCK_MASK: Any = None
+
+
+def _get_create_block_mask(compiled: bool):
+    """``create_block_mask``; with ``compiled`` a ``torch.compile`` wrapper built once per process.
+
+    This replaces ``create_block_mask(..., _compile=True)``, which is deprecated (DeprecationWarning, to be removed) and
+    builds a fresh ``torch.compile`` wrapper on every call, i.e. on every CUDA forward.
+    """
+    global _COMPILED_CREATE_BLOCK_MASK
+    from torch.nn.attention.flex_attention import create_block_mask
+
+    if not compiled:
+        return create_block_mask
+    if _COMPILED_CREATE_BLOCK_MASK is None:
+        _COMPILED_CREATE_BLOCK_MASK = torch.compile(create_block_mask)
+    return _COMPILED_CREATE_BLOCK_MASK
+
+
 class _AttnForwardCtx:
     """Per-forward state shared by the GQA layers of one OrreryModel.forward call (never stored on a module).
 
@@ -1171,6 +1313,19 @@ class _AttnForwardCtx:
         if self._dense is None:
             doc = self.doc_ids
             t = doc.shape[1]
+            if (
+                t > _DENSE_DOC_MASK_WARN_T
+                and t not in _WARNED_DENSE_DOC_MASK
+                and not (hasattr(torch, "compiler") and torch.compiler.is_compiling())
+            ):
+                _WARNED_DENSE_DOC_MASK.add(t)
+                _LOGGER.warning(
+                    "intra_doc_mask is using the dense SDPA fallback at T=%d: it materialises a [B, 1, T, T] bool mask "
+                    "(%.1f GB at B=%d). Use the flex_attention backend for long sequences.",
+                    t,
+                    doc.shape[0] * t * t / 1e9,
+                    doc.shape[0],
+                )
             idx = torch.arange(t, device=doc.device)
             allowed = (idx.unsqueeze(1) >= idx.unsqueeze(0)).unsqueeze(0) & (doc.unsqueeze(2) == doc.unsqueeze(1))
             if self.kv_valid is not None:
@@ -1181,8 +1336,6 @@ class _AttnForwardCtx:
     def block_mask(self):
         """flex_attention BlockMask with the same rule as ``dense_mask``."""
         if self._block_mask is None:
-            from torch.nn.attention.flex_attention import create_block_mask
-
             doc = self.doc_ids
             valid = self.kv_valid
 
@@ -1193,7 +1346,18 @@ class _AttnForwardCtx:
                 return ok
 
             bsz, t = doc.shape
-            self._block_mask = create_block_mask(mask_mod, B=bsz, H=None, Q_LEN=t, KV_LEN=t, device=doc.device)
+            # The compiled create_block_mask builds the block-granular mask without materialising the dense [B, 1, T, T]
+            # grid (and its int64 doc-id gathers) that the eager path does; only worth (and safe) on CUDA outside a
+            # compile trace.
+            create_block_mask = _get_create_block_mask(_block_mask_compile(doc.device))
+            self._block_mask = create_block_mask(
+                mask_mod,
+                B=bsz,
+                H=None,
+                Q_LEN=t,
+                KV_LEN=t,
+                device=doc.device,
+            )
         return self._block_mask
 
 
@@ -1943,6 +2107,10 @@ def _dir_weights_sha256(ckpt_dir: Path) -> str | None:
 
 
 class OrreryModel(OrreryPreTrainedModel):
+    # intra_doc_mask sanity check (runtime-only, never serialised): set once a batch with a document start was seen.
+    _intra_doc_bos_seen: bool = False
+    _intra_doc_bos_warned: bool = False
+
     def __init__(self, config: OrreryConfig):
         normalize_v3_config(config)
         normalize_delta_config(config)
@@ -2196,6 +2364,7 @@ class OrreryModel(OrreryPreTrainedModel):
         num_recursions: int | None = None,
         force_recurrent: bool = False,
         return_dict: bool | None = True,
+        packed_doc_mask: bool | None = None,
         **kwargs,
     ) -> BaseModelOutputWithPast:
         if "cache" in kwargs and past_key_values is None:
@@ -2278,13 +2447,19 @@ class OrreryModel(OrreryPreTrainedModel):
                     f"attention_mask length {am.shape[1]} does not match past_len+seq_len ({past_len + seq_len}) or seq_len ({seq_len})"
                 )
 
-        # Training-only packed-row attention: each document (starting at a BOS token) attends only to itself, and its
-        # RoPE positions restart at 0. Eval/generation run the ordinary causal path, so a model trained with
-        # intra_doc_mask still decodes normally.
+        # Packed-row attention: each document (starting at a BOS token) attends only to itself, and its RoPE positions
+        # restart at 0. By default it is training-only (``packed_doc_mask=None`` follows ``self.training``), so
+        # eval/generation run the ordinary causal path and a model trained with intra_doc_mask still decodes normally.
+        # A validation loop that scores packed multi-document rows passes ``packed_doc_mask=True`` to measure the same
+        # regime the model trains in (still refused with a cache); ``False`` forces the plain causal path in training.
         attn_ctx: _AttnForwardCtx | None = None
         doc_positions: torch.Tensor | None = None
         use_value_residual_mix = bool(getattr(self.config, "attn_value_residual", False))
-        if bool(getattr(self.config, "intra_doc_mask", False)) and self.training:
+        intra_doc_cfg = bool(getattr(self.config, "intra_doc_mask", False))
+        if packed_doc_mask and not intra_doc_cfg:
+            raise ValueError("packed_doc_mask=True needs a config with intra_doc_mask=True.")
+        use_doc_mask = self.training if packed_doc_mask is None else bool(packed_doc_mask)
+        if intra_doc_cfg and use_doc_mask:
             if use_cache or had_past_key_values:
                 raise ValueError(
                     "intra_doc_mask=True is a training-time packed-row mask: it cannot be used with use_cache=True "
@@ -2300,6 +2475,19 @@ class OrreryModel(OrreryPreTrainedModel):
             if bos_id is None:
                 raise ValueError("intra_doc_mask=True needs config.bos_token_id to mark document starts.")
             is_bos = input_ids == bos_id
+            if not self._intra_doc_bos_seen and not (hasattr(torch, "compiler") and torch.compiler.is_compiling()):
+                # Until a batch with a document start is seen, check each one (one host sync); a whole batch with none
+                # means the mask is a plain causal mask, almost always a packer/tokenizer id mismatch.
+                if bool(is_bos.any()):
+                    self._intra_doc_bos_seen = True
+                elif not self._intra_doc_bos_warned:
+                    self._intra_doc_bos_warned = True
+                    _LOGGER.warning(
+                        "intra_doc_mask=True but no token in this batch equals config.bos_token_id=%s: the mask is "
+                        "a plain causal mask and RoPE positions do not restart. Check that the packer's document-start "
+                        "id matches config.bos_token_id.",
+                        bos_id,
+                    )
             doc_ids = is_bos.long().cumsum(dim=-1)
             idx = torch.arange(seq_len, device=x.device).unsqueeze(0).expand_as(doc_ids)
             doc_start = torch.cummax(torch.where(is_bos, idx, torch.zeros_like(idx)), dim=-1).values
@@ -2554,6 +2742,15 @@ def _chunked_lm_loss(
     """
     flat_h = hidden_states.reshape(-1, hidden_states.size(-1))
     flat_y = target_ids.reshape(-1)
+    if (
+        _FLA_FLCE is None
+        and not z_loss
+        and torch.is_grad_enabled()
+        and _fused_ce_device(flat_h)
+        and getattr(torch.version, "hip", None) is None  # ROCm also reports "cuda"; fla is not expected there
+        and not (hasattr(torch, "compiler") and torch.compiler.is_compiling())
+    ):
+        _warn_fla_fallback_once("Fused linear cross-entropy", ("FusedLinearCrossEntropyLoss",))
     # FLA's fused loss runs the CE backward and the weight-gradient matmuls inside its forward, so it is only
     # worth using when gradients are wanted; validation (no_grad) takes the forward-only chunked path below.
     if (
@@ -2688,6 +2885,30 @@ def _delta_aux_terms_from_chunk(
     return copy_sum, copy_cnt, mut_sum, mut_cnt
 
 
+_DELTANET_DECAY_PARAM_SUFFIXES = (".mixer.A_log", ".mixer.dt_bias", ".mixer.alpha_proj.bias")
+
+
+def _refuse_deltanet_decay_mismatch(loading_info: dict[str, Any], decay_mode: str | None) -> None:
+    """Raise when a checkpoint's DeltaNet decay parameters do not match the layout the config built.
+
+    OrreryConfig defaults ``deltanet_decay_mode`` to ``"mamba2"``, so a checkpoint written before that field existed
+    (``alpha_proj.bias``, no ``A_log``/``dt_bias``) would otherwise load "successfully" as a different model: the
+    saved ``alpha_proj.bias`` dropped as an unexpected key and ``A_log``/``dt_bias`` freshly initialised.
+    """
+
+    def hits(keys: Any) -> list[str]:
+        return sorted(k for k in (keys or ()) if any(str(k).endswith(sfx) and ".mixer." in str(k) for sfx in _DELTANET_DECAY_PARAM_SUFFIXES))
+
+    bad = hits(loading_info.get("missing_keys")) + hits(loading_info.get("unexpected_keys"))
+    if bad:
+        raise ValueError(
+            f"Checkpoint DeltaNet decay parameters do not match config.deltanet_decay_mode={decay_mode!r} "
+            f"(missing or unexpected: {bad[:4]}{' ...' if len(bad) > 4 else ''}). A checkpoint written before the "
+            "field existed uses 'logsigmoid': set \"deltanet_decay_mode\": \"logsigmoid\" in its config.json, or pass "
+            "allow_deltanet_decay_mismatch=True to load it knowingly with re-initialised decay parameters."
+        )
+
+
 class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
     config_class = OrreryConfig
     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
@@ -2748,7 +2969,13 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
 
     @classmethod
     def from_pretrained(cls, pretrained_model_name_or_path, *model_args, **kwargs):
-        model = super().from_pretrained(pretrained_model_name_or_path, *model_args, **kwargs)
+        want_info = bool(kwargs.pop("output_loading_info", False))
+        allow_decay_mismatch = bool(kwargs.pop("allow_deltanet_decay_mismatch", False))
+        model, loading_info = super().from_pretrained(
+            pretrained_model_name_or_path, *model_args, output_loading_info=True, **kwargs
+        )
+        if not allow_decay_mismatch:
+            _refuse_deltanet_decay_mismatch(loading_info, getattr(model.config, "deltanet_decay_mode", None))
         inner = getattr(model, "model", model)
         pkm = getattr(inner, "pkm", None)
         if pkm is not None:
@@ -2763,7 +2990,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                         torch.load(vault_path, map_location="cpu", weights_only=True),
                         expected_checkpoint_sha256=ckpt_sha,
                     )
-        return model
+        return (model, loading_info) if want_info else model
 
     def write_verified_episode(
         self,

@@ -358,6 +358,53 @@ def _extract_raw_state_tensors(
     return saved
 
 
+def _strip_state_keys(state_dict: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+    """A shallow copy of ``state_dict`` whose per-parameter entries lack the tensor entries named in ``keys``.
+
+    ``Optimizer.load_state_dict`` casts every floating state tensor to the parameter's dtype and device, which for
+    bf16 optimizer state would materialise a full fp32 copy of it only for the caller to replace it again. Handing
+    it this stripped copy (after ``_extract_raw_state_tensors`` captured the originals) avoids that transient. The
+    caller's dict and tensors are not modified.
+    """
+    out = dict(state_dict)
+    out["state"] = {
+        pid: ({k: v for k, v in entry.items() if not (k in keys and isinstance(v, torch.Tensor))} if isinstance(entry, dict) else entry)
+        for pid, entry in state_dict.get("state", {}).items()
+    }
+    return out
+
+
+try:  # resolved once: this guard runs for every Muon parameter on every step
+    from torch.distributed.tensor import DTensor as _DTensor
+except Exception:  # torch built without torch.distributed, or an older torch without the public DTensor module
+    _DTensor = None
+
+
+def _is_sharded_param(p: torch.Tensor) -> bool:
+    """True for an FSDP1 flat parameter or sharded view, or an FSDP2/tensor-parallel ``DTensor`` (a shard, not the whole matrix).
+
+    A real FSDP1 ``FlatParameter`` is built with ``nn.Parameter.__new__`` and so reports ``type(p).__name__ ==
+    'Parameter'``; it is recognised by the ``_is_flat_param`` flag its metaclass tests. ``use_orig_params=True`` sharded
+    views are plain Parameters marked ``_fsdp_flattened`` (torch.distributed.fsdp._common_utils.FSDP_FLATTENED).
+    """
+    if getattr(p, "_is_flat_param", False) or getattr(p, "_fsdp_flattened", False):
+        return True
+    if type(p).__name__ == "DTensor":
+        return True
+    return _DTensor is not None and isinstance(p, _DTensor)
+
+
+def _plain(value: Any) -> Any:
+    """``value`` with lists turned into tuples, so a checkpoint round-tripped through JSON compares equal."""
+    return tuple(value) if isinstance(value, (list, tuple)) else value
+
+
+def _install_state_tensor(src: torch.Tensor, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    """``src`` on ``device`` as ``dtype``, owned by the optimizer: copied only if ``.to`` did not already copy."""
+    t = src.to(device=device, dtype=dtype)
+    return t.clone() if t is src else t
+
+
 def _step_sparse_engram_params(
     params: list[torch.nn.Parameter],
     state: dict[torch.nn.Parameter, dict[str, Any]],
@@ -506,28 +553,45 @@ class SparseEngramAdamW(Optimizer):
         return [p for g in self.param_groups for p in g["params"]]
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
-        raw = _extract_raw_state_tensors(
-            self.param_groups, state_dict, ("exp_avg", "exp_avg_sq", "row_step")
-        )
-        super().load_state_dict(state_dict)
+        keys = ("exp_avg", "exp_avg_sq", "row_step")
+        raw = _extract_raw_state_tensors(self.param_groups, state_dict, keys)
+        super().load_state_dict(_strip_state_keys(state_dict, keys))
         occupied = 0
         has_sparse = False
         for g_idx, group in enumerate(self.param_groups):
             for p_idx, p in enumerate(group["params"]):
                 st = self.state.get(p)
-                if not st:
+                if st is None:
                     continue
                 kept = raw.get((g_idx, p_idx), {})
                 if "exp_avg" in kept:
-                    st["exp_avg"] = kept["exp_avg"].to(device=p.device, dtype=torch.float32).clone()
+                    st["exp_avg"] = _install_state_tensor(kept["exp_avg"], p.device, torch.float32)
                 if "exp_avg_sq" in kept:
-                    st["exp_avg_sq"] = kept["exp_avg_sq"].to(device=p.device, dtype=torch.float32).clone()
+                    st["exp_avg_sq"] = _install_state_tensor(kept["exp_avg_sq"], p.device, torch.float32)
                 if "row_step" in kept:
-                    st["row_step"] = kept["row_step"].to(device=p.device, dtype=torch.int64).clone()
+                    st["row_step"] = _install_state_tensor(kept["row_step"], p.device, torch.int64)
                     occupied += int((st["row_step"] > 0).sum().item())
                     has_sparse = True
         self._occupied_buckets = occupied
         self._has_cpu_sparse_rows = has_sparse
+        tel = state_dict.get("telemetry") or {}
+        self._engram_steps = int(tel.get("engram_steps", 0))
+        self._total_step_ms = float(tel.get("total_step_ms", 0.0))
+        self._last_step_ms = float(tel.get("last_step_ms", 0.0))
+        self._total_unique_rows = int(tel.get("total_unique_rows", 0))
+        self._last_unique_rows = int(tel.get("last_unique_rows", 0))
+
+    def state_dict(self) -> dict[str, Any]:
+        sd = super().state_dict()
+        # Step-time / unique-row counters, so the means reported after a resume cover the whole run.
+        sd["telemetry"] = {
+            "engram_steps": self._engram_steps,
+            "total_step_ms": self._total_step_ms,
+            "last_step_ms": self._last_step_ms,
+            "total_unique_rows": self._total_unique_rows,
+            "last_unique_rows": self._last_unique_rows,
+        }
+        return sd
 
     def optimizer_state_bytes(self, device_type: str | None = None) -> int:
         total = 0
@@ -840,15 +904,81 @@ class HybridMuonAdamW(Optimizer):
                 for dev_type, devs in by_type.items()
                 for n, dev in enumerate(devs)
             }
+        # Instance-level update-rule options (not param-group keys): recorded so a resume can say when the launcher
+        # no longer matches the run that wrote the state.
+        sd["optimizer_options"] = {
+            "normuon": self.normuon,
+            "normuon_beta2": self.normuon_beta2,
+            "ns_coeffs": self.ns_coeffs,
+            "cautious_wd": self.cautious_wd,
+            "state_dtype": str(self.state_dtype),
+        }
+        # Step-time / unique-row counters, so the means reported after a resume cover the whole run (DualOptimizer
+        # persists its own the same way).
+        sd["telemetry"] = {
+            "core_steps": self._core_steps,
+            "total_core_step_ms": self._total_core_step_ms,
+            "engram_steps": self._engram_steps,
+            "total_engram_step_ms": self._total_engram_step_ms,
+            "total_unique_rows": self._total_unique_rows,
+            "last_unique_rows": self._last_unique_rows,
+        }
         return sd
 
+    # weight_decay is not warned about: train_lm re-applies this run's per-group weight decay after every resume, so a
+    # changed --weight-decay is the intended behaviour and a warning would fire on every such resume.
+    _RESUME_GROUP_KEYS = ("momentum", "nesterov", "ns_steps", "betas", "eps")
+
+    def _warn_on_resume_mismatches(
+        self, state_dict: dict[str, Any], current_groups: list[dict[str, Any]]
+    ) -> None:
+        """Warn (never raise) when a resume silently swaps recipe settings.
+
+        Two directions: the saved ``optimizer_options`` differ from this run's instance options (the saved moments are
+        then interpreted by a different update rule), and ``Optimizer.load_state_dict`` has just replaced this run's
+        group hyperparameters (``current_groups`` is the snapshot from before the load) with the checkpoint's.
+        ``lr`` is excluded: the scheduler owns it.
+        """
+        saved_opts = state_dict.get("optimizer_options")
+        if isinstance(saved_opts, dict):
+            now = {
+                "normuon": self.normuon,
+                "normuon_beta2": self.normuon_beta2,
+                "ns_coeffs": self.ns_coeffs,
+                "cautious_wd": self.cautious_wd,
+                "state_dtype": str(self.state_dtype),
+            }
+            diff = {k: (saved_opts[k], now[k]) for k in now if k in saved_opts and saved_opts[k] != now[k]}
+            if diff:
+                detail = ", ".join(f"{k}: checkpoint={a!r} this run={b!r}" for k, (a, b) in diff.items())
+                warnings.warn(
+                    f"optimizer resume: update-rule options differ from the run that wrote this state ({detail}); "
+                    "the restored moments will be used under this run's options",
+                    RuntimeWarning,
+                    stacklevel=3,
+                )
+        changed: list[str] = []
+        for g_idx, (before, group) in enumerate(zip(current_groups, self.param_groups)):
+            for key in self._RESUME_GROUP_KEYS:
+                if key in before and key in group and _plain(before[key]) != _plain(group[key]):
+                    changed.append(f"group {g_idx} {key}: this run={before[key]!r} checkpoint={group[key]!r}")
+        if changed:
+            warnings.warn(
+                "optimizer resume: the checkpoint's group hyperparameters replaced this run's ("
+                + "; ".join(changed)
+                + "); re-apply the values you want after load_state_dict",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
-        raw = _extract_raw_state_tensors(
-            self.param_groups,
-            state_dict,
-            ("momentum_buffer", "normuon_v", "exp_avg", "exp_avg_sq", "row_step"),
-        )
-        super().load_state_dict(state_dict)
+        keys = ("momentum_buffer", "normuon_v", "exp_avg", "exp_avg_sq", "row_step")
+        raw = _extract_raw_state_tensors(self.param_groups, state_dict, keys)
+        current_groups = [{k: g[k] for k in self._RESUME_GROUP_KEYS if k in g} for g in self.param_groups]
+        # The moment tensors are installed below from the exact saved copies, so they are withheld from the stock
+        # loader (which would first cast each to the parameter dtype: a transient fp32 copy of all bf16 state).
+        super().load_state_dict(_strip_state_keys(state_dict, keys))
+        self._warn_on_resume_mismatches(state_dict, current_groups)
         if self.state_dtype != torch.float32:
             # Map each saved stream onto this process's own devices of the same type (in index order); streams of
             # a type with no local device (a GPU checkpoint on a CPU-only host) are skipped, and no generator or
@@ -874,7 +1004,7 @@ class HybridMuonAdamW(Optimizer):
             is_muon = bool(group.get("use_muon", False))
             for p_idx, p in enumerate(group["params"]):
                 st = self.state.get(p)
-                if not st:
+                if st is None:
                     continue
                 kept = raw.get((g_idx, p_idx), {})
                 # A saved buffer of the other dtype is converted to this optimizer's (fp32 -> bf16 rounds to nearest,
@@ -882,19 +1012,31 @@ class HybridMuonAdamW(Optimizer):
                 sparse_state = bool(group.get("sparse_engram", False)) or "row_step" in kept
                 moment_dtype = torch.float32 if sparse_state else self.state_dtype
                 if is_muon and "momentum_buffer" in kept:
-                    st["momentum_buffer"] = kept["momentum_buffer"].to(device=p.device, dtype=self.state_dtype).clone()
+                    st["momentum_buffer"] = _install_state_tensor(kept["momentum_buffer"], p.device, self.state_dtype)
                 if is_muon and "normuon_v" in kept:
-                    st["normuon_v"] = kept["normuon_v"].to(device=p.device, dtype=self.state_dtype).clone()
+                    st["normuon_v"] = _install_state_tensor(kept["normuon_v"], p.device, self.state_dtype)
                 if "exp_avg" in kept:
-                    st["exp_avg"] = kept["exp_avg"].to(device=p.device, dtype=moment_dtype).clone()
+                    st["exp_avg"] = _install_state_tensor(kept["exp_avg"], p.device, moment_dtype)
                 if "exp_avg_sq" in kept:
-                    st["exp_avg_sq"] = kept["exp_avg_sq"].to(device=p.device, dtype=moment_dtype).clone()
+                    st["exp_avg_sq"] = _install_state_tensor(kept["exp_avg_sq"], p.device, moment_dtype)
                 if "row_step" in kept:
-                    st["row_step"] = kept["row_step"].to(device=p.device, dtype=torch.int64).clone()
+                    st["row_step"] = _install_state_tensor(kept["row_step"], p.device, torch.int64)
                     occupied += int((st["row_step"] > 0).sum().item())
                     has_sparse = True
+                # A Muon-only moment saved in a non-Muon group has no counterpart here; keep what the stock loader
+                # would have produced (the parameter's dtype and device) rather than dropping it.
+                for k in ("momentum_buffer", "normuon_v"):
+                    if not is_muon and k in kept:
+                        st[k] = _install_state_tensor(kept[k], p.device, p.dtype)
         self._occupied_buckets = occupied
         self._has_cpu_sparse_rows = has_sparse
+        tel = state_dict.get("telemetry") or {}
+        self._core_steps = int(tel.get("core_steps", 0))
+        self._total_core_step_ms = float(tel.get("total_core_step_ms", 0.0))
+        self._engram_steps = int(tel.get("engram_steps", 0))
+        self._total_engram_step_ms = float(tel.get("total_engram_step_ms", 0.0))
+        self._total_unique_rows = int(tel.get("total_unique_rows", 0))
+        self._last_unique_rows = int(tel.get("last_unique_rows", 0))
 
     def optimizer_state_bytes(self, device_type: str | None = None) -> int:
         total = 0
@@ -976,6 +1118,14 @@ class HybridMuonAdamW(Optimizer):
         ns_steps = group["ns_steps"]
         coeffs = self.ns_coeffs
 
+        for p in group["params"]:
+            if p.grad is not None and _is_sharded_param(p):
+                raise NotImplementedError(
+                    "Muon orthogonalises whole matrices from each rank's local p.grad and p.shape; a sharded parameter "
+                    f"({type(p).__name__}, local shape {tuple(p.shape)}) would be orthogonalised per shard with shard-shaped "
+                    "scaling, a silently different update. Use DDP (replicated parameters) or an AdamW optimizer."
+                )
+
         if not self.batched_ns:
             for p in group["params"]:
                 if p.grad is None:
@@ -1008,76 +1158,57 @@ class HybridMuonAdamW(Optimizer):
             return
 
         # Shape-batched Muon: split fused projections (e.g. qkv_proj -> Q, K, V) and batch NS5 by chunk shape.
-        buckets: dict[tuple[torch.device, torch.dtype, torch.dtype, int, int], list[tuple[int, int, torch.Tensor]]] = defaultdict(list)
-        param_meta: dict[int, tuple[torch.nn.Parameter, torch.dtype, float, int]] = {}
-        orth_parts: dict[int, list[torch.Tensor | None]] = {}
-
+        # Memory: only the cheap (parameter, split) membership is collected up front. Each shape bucket then computes
+        # its own momentum updates, stacks them, runs NS5 (+ NorMuon), applies the weight update and drops every
+        # transient before the next bucket starts, so the peak extra memory is one bucket's updates + stacked copy +
+        # NS output, not a copy of every Muon parameter. (The momentum update is always fp32: fp32 state updates in
+        # fp32, bf16 state is advanced in an fp32 temporary.) With bf16 state the stochastic-rounding draws are now
+        # taken bucket by bucket instead of all up front: still deterministic and resumable, a different stream order
+        # than before this change.
+        buckets: dict[tuple[torch.device, torch.dtype, int, int], list[tuple[torch.nn.Parameter, int]]] = defaultdict(list)
         for p in group["params"]:
             if p.grad is None:
                 continue
-            update = self._momentum_update(p, p.grad, mom, nesterov)
-
-            pid = id(p)
             split_n = int(getattr(p, "_muon_split_dim0", group.get("split_dim0", 1)))
             if split_n > 1 and p.ndim == 2 and p.shape[0] % split_n == 0:
-                sub_rows = p.shape[0] // split_n
-                scale = 0.2 * math.sqrt(max(sub_rows, p.shape[1]))
-                param_meta[pid] = (p, p.dtype, scale, split_n)
-                orth_parts[pid] = [None] * split_n
-                for part_idx, chunk in enumerate(update.chunk(split_n, dim=0)):
-                    key = (p.device, p.dtype, update.dtype, sub_rows, p.shape[1])
-                    buckets[key].append((pid, part_idx, chunk))
+                key = (p.device, p.dtype, p.shape[0] // split_n, p.shape[1])
             else:
-                scale = 0.2 * math.sqrt(max(p.shape[0], p.shape[1]))
-                param_meta[pid] = (p, p.dtype, scale, 1)
-                orth_parts[pid] = [None]
-                key = (p.device, p.dtype, update.dtype, p.shape[0], p.shape[1])
-                buckets[key].append((pid, 0, update))
+                split_n = 1
+                key = (p.device, p.dtype, p.shape[0], p.shape[1])
+            buckets[key].append((p, split_n))
 
-        def nm_views(items: list[tuple[int, int, torch.Tensor]]) -> list[torch.Tensor]:
-            # One [rows, 1] second-moment view per (parameter, chunk) item, in bucket order.
-            views_cache: dict[int, list[torch.Tensor]] = {}
-            out: list[torch.Tensor] = []
-            for pid_i, part_i, _ in items:
-                if pid_i not in views_cache:
-                    p_i, _, _, split_i = param_meta[pid_i]
-                    views_cache[pid_i] = self._normuon_views(p_i, split_i)
-                out.append(views_cache[pid_i][part_i])
-            return out
-
-        for (_, p_dtype, _, _, _), items in buckets.items():
-            if len(items) == 1:
-                pid, part_idx, u_chunk = items[0]
-                orth_batch = newton_schulz_5_batched(
-                    u_chunk.unsqueeze(0), steps=ns_steps, compiled=self.compile_ns, coeffs=coeffs
-                )
-                if self.normuon:  # on the NS output's own dtype, like the unbatched path, before the cast
-                    orth_batch = self._normuon(orth_batch, nm_views(items))
-                orth_batch = orth_batch.to(p_dtype)
-                orth_parts[pid][part_idx] = orth_batch.squeeze(0)
-            else:
-                stacked = torch.stack([u_c for _, _, u_c in items], dim=0)
-                orth_batch = newton_schulz_5_batched(
-                    stacked, steps=ns_steps, compiled=self.compile_ns, coeffs=coeffs
-                )
+        for (_, p_dtype, sub_rows, n_cols), members in buckets.items():
+            # Every chunk of a bucket has the same shape, hence the same Moonlight scale.
+            scale = 0.2 * math.sqrt(max(sub_rows, n_cols))
+            chunk_list: list[torch.Tensor] = []
+            views: list[torch.Tensor] = []
+            for p, split_n in members:
+                update = self._momentum_update(p, p.grad, mom, nesterov)
+                if split_n > 1:
+                    chunk_list.extend(update.chunk(split_n, dim=0))
+                else:
+                    chunk_list.append(update)
                 if self.normuon:
-                    orth_batch = self._normuon(orth_batch, nm_views(items))
-                orth_batch = orth_batch.to(p_dtype)
-                for (pid, part_idx, _), o_chunk in zip(items, orth_batch.unbind(0)):
-                    orth_parts[pid][part_idx] = o_chunk
+                    views.extend(self._normuon_views(p, split_n))
+            del update
+            stacked = chunk_list[0].unsqueeze(0) if len(chunk_list) == 1 else torch.stack(chunk_list, dim=0)
+            del chunk_list  # the updates are now referenced only by `stacked` (a copy, or the single update's view)
+            orth_batch = newton_schulz_5_batched(stacked, steps=ns_steps, compiled=self.compile_ns, coeffs=coeffs)
+            del stacked
+            if self.normuon:  # on the NS output's own dtype, like the unbatched path, before the cast
+                orth_batch = self._normuon(orth_batch, views)
+            orth_batch = orth_batch.to(p_dtype)
+            orth_chunks = orth_batch.unbind(0)
+            orth_list: list[torch.Tensor] = []
+            ps: list[torch.nn.Parameter] = []
+            pos = 0
+            for p, split_n in members:
+                parts = orth_chunks[pos : pos + split_n]
+                pos += split_n
+                orth_list.append(parts[0] if split_n == 1 else torch.cat(parts, dim=0))
+                ps.append(p)
+            del orth_chunks, orth_batch
 
-        apply_buckets: dict[tuple[torch.device, torch.dtype, float], tuple[list[torch.nn.Parameter], list[torch.Tensor]]] = {}
-        for pid, (p, p_dtype, scale, split_n) in param_meta.items():
-            parts = orth_parts[pid]
-            orth_full = parts[0] if split_n == 1 else torch.cat(parts, dim=0)  # type: ignore[arg-type]
-            assert orth_full is not None
-            ak = (p.device, p_dtype, scale)
-            if ak not in apply_buckets:
-                apply_buckets[ak] = ([], [])
-            apply_buckets[ak][0].append(p)
-            apply_buckets[ak][1].append(orth_full)
-
-        for (_, _, scale), (ps, orth_list) in apply_buckets.items():
             if wd != 0.0 and self.cautious_wd:
                 _cautious_decay_foreach_(ps, orth_list, lr * wd)
             if len(ps) == 1:
@@ -1088,6 +1219,7 @@ class HybridMuonAdamW(Optimizer):
                 if wd != 0.0 and not self.cautious_wd:
                     torch._foreach_mul_(ps, 1.0 - lr * wd)
                 torch._foreach_add_(ps, orth_list, alpha=-lr * scale)
+            del orth_list, ps
 
     def _step_adamw_group(self, group: dict[str, Any]) -> None:
         lr = group["lr"]
@@ -1446,12 +1578,37 @@ class DualOptimizer:
             },
         }
 
-    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
-        for optimizer, saved in (
-            (self.core_optimizer, state_dict.get("core")),
-            (self.engram_optimizer, state_dict.get("engram")),
+    def load_state_dict(self, state_dict: dict[str, Any], allow_partial: bool = False) -> None:
+        """Restore both sub-optimizers; refuse a checkpoint that does not hold state for one of them.
+
+        A state dict written by another optimizer type (``HybridMuonAdamW``, a plain AdamW) or without the core or
+        engram half this optimizer has would otherwise leave that half at zero moments with no message. Pass
+        ``allow_partial=True`` to accept the second case deliberately (a warning is emitted instead of an error); the
+        first, a foreign state dict, is always refused. A dict with no ``"type"`` marker but a ``"core"`` or
+        ``"engram"`` entry is accepted as before.
+        """
+        saved_type = state_dict.get("type")
+        if (saved_type is not None and saved_type != "DualOptimizer") or (
+            "core" not in state_dict and "engram" not in state_dict
         ):
-            if optimizer is None or saved is None:
+            raise ValueError(
+                f"DualOptimizer.load_state_dict: not a DualOptimizer state dict (type={saved_type!r}, "
+                f"keys={sorted(str(k) for k in state_dict)[:6]}); refusing to resume with fresh moments"
+            )
+        for label, optimizer, saved in (
+            ("core", self.core_optimizer, state_dict.get("core")),
+            ("engram", self.engram_optimizer, state_dict.get("engram")),
+        ):
+            if optimizer is None:
+                continue
+            if saved is None:
+                message = (
+                    f"DualOptimizer.load_state_dict: the checkpoint has no {label} optimizer state but this "
+                    f"optimizer has a {label} half; it would start from zero moments"
+                )
+                if not allow_partial:
+                    raise ValueError(message + " (pass allow_partial=True to accept that)")
+                warnings.warn(message, RuntimeWarning, stacklevel=2)
                 continue
             if isinstance(optimizer, torch.optim.AdamW) and any(
                 p.device.type == "privateuseone" for group in optimizer.param_groups for p in group["params"]
