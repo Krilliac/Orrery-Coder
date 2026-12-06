@@ -241,7 +241,9 @@ def decon_canaries(spec: Any, suite: Any) -> list[tuple[Row, str]]:
     ta = seeds.get("token_ast")
     if ta:
         ext = {"javascript": "js", "typescript": "ts", "csharp": "cs", "cpp": "cpp", "rust": "rs", "shell": "sh"}.get(ta["lang"], ta["lang"])
-        out.append((row("decon_token_ast_renamed", ta["lang"], f"pkg/ast.{ext}", ta["text"]), "drop"))
+        r = row("decon_token_ast_renamed", ta["lang"], f"pkg/ast.{ext}", ta["text"])
+        r.upstream["canary_reason"] = "decon:token_ast"  # the 13-gram/base tiers must not be what stops it
+        out.append((r, "drop"))
     syn = seeds.get("multipl_e_csharp_synthetic")
     if syn:
         out.append((row("decon_multipl_e_csharp_shell", "csharp", "Shell.cs", syn["text"]), "drop"))
@@ -284,6 +286,7 @@ def run_canaries(chain: GateChain, ctx: RunContext, canaries: Iterable[tuple[Row
     for row, expect in canaries:
         want_gate = row.upstream.get("canary_gate")
         must_drop = row.upstream.get(MUST_DROP)
+        want_reason = row.upstream.get("canary_reason")
         name = row.canary or row.row_id
         if must_drop is not None and must_drop not in present:
             report["skipped"].append(name)
@@ -299,6 +302,10 @@ def run_canaries(chain: GateChain, ctx: RunContext, canaries: Iterable[tuple[Row
         elif must_drop is not None:
             if not any(g == must_drop and v is Verdict.DROP for g, v, _r in out.all_reasons):
                 mismatches.append(f"{name}: gate {must_drop} did not drop it (decided by {out.gate}: {out.reason})")
+            elif want_reason is not None and not any(
+                    g == must_drop and v is Verdict.DROP and r == want_reason for g, v, r in out.all_reasons):
+                got = [r for g, v, r in out.all_reasons if g == must_drop]
+                mismatches.append(f"{name}: gate {must_drop} dropped it with {got}, not {want_reason}")
         elif want_gate is not None and out.gate != want_gate:
             mismatches.append(f"{name}: expected gate {want_gate}, stopped by {out.gate} ({out.reason})")
     report["survivors"] = survivors

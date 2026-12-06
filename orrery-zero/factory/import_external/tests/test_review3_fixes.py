@@ -11,7 +11,7 @@ from import_external import GATE_IDS, reuse
 from import_external import framework
 from import_external.adapters.midtool_code import MidtoolCodeAdapter
 from import_external.canary import CanarySurvived, CanaryUnavailable, decon_canaries, run_canaries, runtime_canaries
-from import_external.decon import DeconAstTierError, DeconGate, DeconSuite, EvalFreezeError, freeze_evals, token_ast_hashes
+from import_external.decon import DeconAstTierError, DeconGate, DeconSuite, EvalFreezeError, freeze_evals, token_ast_hashes, ngram_hashes
 from import_external.dedup import HeldoutOverlapGate, V4Index, V4IndexError, build_v4_index, canon_repo
 from import_external.framework import Gate, GateChain, Row, Verdict
 from import_external.licence import FileLicenceGate, FileLicenceScanner, LicencePolicy, RowLicenceGate
@@ -147,6 +147,23 @@ def test_decon_canary_with_a_renamed_non_python_solution(tmp_path, partial_eval_
         run_canaries(build_chain(cfg), ctx, cs)
 
 
+def test_token_ast_canary_is_not_satisfied_by_the_13gram_tier(tmp_path, partial_eval_coverage):
+    parsers = _cpp_registry()
+    reg = _registry(tmp_path, [{"name": "p1", "language": "cpp", "canonical_solution": CPP_SOL}])
+    suite = DeconSuite.from_freeze(freeze_evals(reg), reg, parsers=parsers, with_base=False)
+    suite.canary_required = False
+    cs = [(r, e) for r, e in decon_canaries(make_spec(), suite) if r.canary == "decon_token_ast_renamed"]
+    assert cs[0][0].upstream["canary_reason"] == "decon:token_ast"
+    # the seed's own 13-grams are now in the frozen set, and the AST tier is inert: the 13-gram tier stops the row first
+    suite.ngrams13 = set(suite.ngrams13) | ngram_hashes(cs[0][0].text)
+    suite.token_ast = set()
+    suite.token_ast_required = False
+    cfg = GateConfig.load()
+    ctx = ctx_for(make_spec(), cfg, decon=suite, parsers=parsers)
+    with pytest.raises(CanarySurvived, match="decon:token_ast"):
+        run_canaries(build_chain(cfg), ctx, cs)
+
+
 def test_ast_tier_with_no_hashes_is_refused_by_name(tmp_path, partial_eval_coverage):
     parsers = _cpp_registry()
     only_python = _registry(tmp_path, [{"name": "p", "language": "python", "canonical_solution": "def f(a):\n    return a\n" * 8}])
@@ -272,7 +289,6 @@ def test_bare_copyleft_token_false_positives_stay_kept():
 # ---------------------------------------------------------------- S5 whole-repo decon drop uses the canonical repo
 
 def test_decon_repo_drop_matches_case_and_whitespace_variants(tmp_path):
-    from import_external.decon import ngram_hashes
     prompt = ("Write a function that takes a list of integers and returns the sum of the squares of every element that is strictly "
               "greater than the arithmetic mean of the whole list, rounding the final result to two decimal places.")
     suite = DeconSuite(ngrams13=ngram_hashes(prompt), freeze_sha256="f" * 64)

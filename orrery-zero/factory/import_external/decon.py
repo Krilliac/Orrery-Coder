@@ -462,6 +462,7 @@ class DeconSuite:
         skel: set[str] = set()
         seeds: dict[str, Any] = {}
         ast_langs: set[str] = set()
+        ast_candidates: list[dict[str, Any]] = []
         for p, e in files:
             for val in _iter_json_values(p):
                 rec_lang = _record_lang(val, e.get("lang"))
@@ -479,10 +480,9 @@ class DeconSuite:
                         if hs:
                             tast |= hs
                             ast_langs.add(rec_lang)
-                            if "token_ast" not in seeds:
-                                ren = _renamed_ast_seed(rec_lang, s, hs, parsers)
-                                if ren is not None:
-                                    seeds["token_ast"] = ren
+                            ren = _renamed_ast_seed(rec_lang, s, hs, parsers)
+                            if ren is not None:
+                                ast_candidates.append(ren)
                 if isinstance(val, dict):
                     for k in _NUMBERED_KEYS:
                         v = val.get(k)
@@ -491,6 +491,15 @@ class DeconSuite:
                     set_name = _set_name(e)
                     if set_name:
                         _collect_canary_seed(seeds, set_name, val)
+        for ren in ast_candidates:
+            # the seed must reach the token-AST tier: DeconSuite.check tries the base and 13-gram tiers first, so a renamed
+            # text that either of them already catches would pass with an inert AST tier
+            if not ng.isdisjoint(ngram_hashes(ren["text"])):
+                continue
+            if base is not None and base.check_document(ren["text"]):
+                continue
+            seeds["token_ast"] = ren
+            break
         if require_token_ast and not tast:
             raise DeconAstTierError(
                 "the token-AST decontamination tier has no hashes: no non-Python eval record yielded a function body "
