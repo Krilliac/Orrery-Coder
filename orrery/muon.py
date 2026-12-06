@@ -2,8 +2,11 @@
 
 Features:
   - Muon (MomentUm Orthogonalized by Newton-Schulz) for 2D hidden matrices:
-    uses a SINGLE BF16 momentum buffer (halving optimizer VRAM vs AdamW) with
-    Moonlight RMS aspect scaling `0.2 * sqrt(max(m, n))`.
+    uses a SINGLE momentum buffer (half the state of AdamW; float32 by default, bf16 with
+    `state_dtype="bf16"`, see below) with Moonlight RMS aspect scaling `0.2 * sqrt(max(m, n))`.
+  - `state_dtype="bf16"` (opt-in): Muon momentum, the NorMuon second moment and the AdamW
+    `exp_avg`/`exp_avg_sq` of the non-Muon dense parameters are stored in bf16, written back by unbiased
+    stochastic rounding; every update is computed in fp32. The sparse Engram tables stay fp32.
   - Shape-batched 5-step quintic Newton-Schulz (`batched_ns=True`, optional
     `compile_ns=True`): groups 2D Muon parameters by identical `(rows, cols)` shape
     and orthogonalizes each group in a single batched `bmm` pass.
@@ -171,6 +174,51 @@ def newton_schulz_5_batched(
 
 _NORMUON_EPS = 1e-8
 
+OPTIM_STATE_DTYPES: dict[str, torch.dtype] = {"fp32": torch.float32, "bf16": torch.bfloat16}
+_SR_CHUNK_ELEMS = 1 << 24  # bounds the fp32/int32 temporaries of a stochastic-rounding store to ~64 MB each
+
+
+def resolve_state_dtype(value: Any) -> torch.dtype:
+    """``"fp32"`` / ``"bf16"`` (or the matching ``torch.dtype``) -> the dtype of the optimizer's moment buffers."""
+    if isinstance(value, torch.dtype):
+        if value in OPTIM_STATE_DTYPES.values():
+            return value
+    elif value in OPTIM_STATE_DTYPES:
+        return OPTIM_STATE_DTYPES[value]
+    raise ValueError(f"optimizer state dtype must be one of {sorted(OPTIM_STATE_DTYPES)}, got {value!r}")
+
+
+@torch.no_grad()
+def store_state_(dst: torch.Tensor, src: torch.Tensor, generator: torch.Generator | None = None) -> None:
+    """Write the fp32 ``src`` into the moment buffer ``dst``. A same-dtype ``dst`` is a plain copy; a bf16 ``dst``
+    is written with unbiased stochastic rounding.
+
+    Round-to-nearest into bf16 (8 significant bits) is biased for an EMA: ``v <- b v + (1-b) x`` changes ``v`` by
+    far less than half an ulp once ``x`` is close to ``v``, so it sticks, and a slowly decaying buffer rounds back
+    up. Stochastic rounding adds a uniform 16-bit integer below the bf16 mantissa to the fp32 bit pattern and
+    truncates, so the stored value is correct in expectation. ``src`` is not modified; ``dst`` must be contiguous.
+
+    Non-finite elements (inf, NaN of any payload) are copied through unperturbed: the noise is zeroed there so the
+    integer add can never carry into the sign bit (or overflow int32), and the rounded result is discarded for them
+    (a payload held only in the low 16 bits would otherwise be truncated to inf). A finite value within one bf16 ulp
+    of the largest finite number rounds to +/-inf, as round-to-nearest would.
+    """
+    if dst.dtype == src.dtype or dst.dtype != torch.bfloat16 or src.dtype != torch.float32:
+        dst.copy_(src)
+        return
+    flat_dst = dst.view(-1)
+    flat_src = src.reshape(-1)
+    for i in range(0, flat_src.numel(), _SR_CHUNK_ELEMS):
+        original = flat_src[i : i + _SR_CHUNK_ELEMS]
+        chunk = original.clone()
+        nonfinite = ~torch.isfinite(original)
+        bits = chunk.view(torch.int32)
+        noise = torch.randint(0, 1 << 16, bits.shape, dtype=torch.int32, device=chunk.device, generator=generator)
+        noise.masked_fill_(nonfinite, 0)
+        bits.add_(noise).bitwise_and_(-(1 << 16))  # keep the sign, exponent and top 7 mantissa bits
+        # exact for finite values: the low 16 bits are already zero; non-finite ones keep their own bits (NaN stays NaN)
+        flat_dst[i : i + _SR_CHUNK_ELEMS].copy_(torch.where(nonfinite, original, chunk))
+
 
 @torch.no_grad()
 def normuon_normalize_(
@@ -178,20 +226,22 @@ def normuon_normalize_(
     v_views: list[torch.Tensor],
     beta2: float,
     eps: float = _NORMUON_EPS,
+    generator: torch.Generator | None = None,
 ) -> torch.Tensor:
     """NorMuon: per-neuron (row) second-moment normalisation of orthogonalised updates.
 
-    ``orth`` is ``[N, R, C]``; ``v_views`` holds ``N`` float32 buffers of shape ``[R, 1]`` (one per matrix,
-    updated in place): ``v <- beta2 v + (1 - beta2) mean_cols(orth^2)``. Each row is divided by ``sqrt(v) + eps``
+    ``orth`` is ``[N, R, C]``; ``v_views`` holds ``N`` buffers of shape ``[R, 1]`` (one per matrix, updated in
+    place; float32, or bf16 written back by stochastic rounding with ``generator`` while the update math stays
+    fp32): ``v <- beta2 v + (1 - beta2) mean_cols(orth^2)``. Each row is divided by ``sqrt(v) + eps``
     and every matrix is rescaled back to its pre-normalisation Frobenius norm, so only the *distribution* of
     update magnitude over neurons changes, not the overall step size. No bias correction is applied: it would
     multiply all rows by one scalar, which the norm-preserving rescale removes anyway.
     """
     o = orth.float()
-    v = torch.stack(v_views, dim=0)
+    v = torch.stack(v_views, dim=0).float()  # no copy-cast for float32 buffers beyond the stack itself
     v.lerp_(o.square().mean(dim=-1, keepdim=True), 1.0 - beta2)
     for view, new in zip(v_views, v.unbind(0)):
-        view.copy_(new)
+        store_state_(view, new, generator)
     out = o / (v.sqrt() + eps)
     before = o.norm(dim=(-2, -1), keepdim=True)
     after = out.norm(dim=(-2, -1), keepdim=True)
@@ -575,6 +625,7 @@ class HybridMuonAdamW(Optimizer):
         normuon_beta2: float = 0.95,
         ns_coeffs: str = "default",
         cautious_wd: bool = False,
+        state_dtype: str | torch.dtype = "fp32",
     ):
         if ns_coeffs not in NS_COEFF_SCHEDULES:
             raise ValueError(f"ns_coeffs must be one of {NS_COEFF_SCHEDULES}, got {ns_coeffs!r}")
@@ -603,6 +654,12 @@ class HybridMuonAdamW(Optimizer):
         self.ns_coeffs = str(ns_coeffs)  # Newton-Schulz coefficient schedule: "default" | "polar_express"
         self.cautious_wd = bool(cautious_wd)  # decoupled weight decay only where sign(update) == sign(param)
         self.sync_timing: bool = False  # see _timing_sync
+        # Storage dtype of the Muon momentum, the NorMuon second moment and the dense AdamW moments.
+        self.state_dtype: torch.dtype = resolve_state_dtype(state_dtype)
+        # Private rounding streams (the global RNG is untouched), one per device, all seeded identically. Under DDP
+        # every rank sees the same all-reduced gradients and draws the same amounts, so ranks stay in lockstep and
+        # round identically; this relies on identical gradients on every rank.
+        self._sr_generators: dict[torch.device, torch.Generator] = {}
 
         # Live telemetry
         self._occupied_buckets: int = 0
@@ -615,6 +672,17 @@ class HybridMuonAdamW(Optimizer):
         self._total_core_step_ms: float = 0.0
         self._engram_steps: int = 0
         self._core_steps: int = 0
+
+    def _sr_generator(self, device: torch.device) -> torch.Generator | None:
+        """The stochastic-rounding stream of ``device`` (None for fp32 state, which never rounds)."""
+        if self.state_dtype == torch.float32:
+            return None
+        gen = self._sr_generators.get(device)
+        if gen is None:
+            gen = torch.Generator(device=device)
+            gen.manual_seed(0x0BF16)
+            self._sr_generators[device] = gen
+        return gen
 
     @classmethod
     def from_model(
@@ -634,6 +702,7 @@ class HybridMuonAdamW(Optimizer):
         cautious_wd: bool = False,
         embed_lr_mult: float = 1.0,
         lm_head_lr_mult: float = 1.0,
+        optim_state_dtype: str | torch.dtype = "fp32",
     ) -> "HybridMuonAdamW":
         """Automatically partition parameters into Muon (2D hidden), AdamW (rest), and Sparse Engram.
 
@@ -755,7 +824,23 @@ class HybridMuonAdamW(Optimizer):
             normuon_beta2=normuon_beta2,
             ns_coeffs=ns_coeffs,
             cautious_wd=cautious_wd,
+            state_dtype=optim_state_dtype,
         )
+
+    def state_dict(self) -> dict[str, Any]:
+        sd = super().state_dict()
+        if self._sr_generators:  # bf16 state: the rounding streams, so a resumed run continues them bit for bit
+            # Keyed "<type>:<ordinal among this process's devices of that type>", never by absolute device index:
+            # under DDP rank r runs on cuda:r but only rank 0 saves, and every rank must restore the same stream.
+            by_type: dict[str, list[torch.device]] = defaultdict(list)
+            for dev in sorted(self._sr_generators, key=lambda d: (d.type, d.index or 0)):
+                by_type[dev.type].append(dev)
+            sd["sr_generator_states"] = {
+                f"{dev_type}:{n}": self._sr_generators[dev].get_state()
+                for dev_type, devs in by_type.items()
+                for n, dev in enumerate(devs)
+            }
+        return sd
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         raw = _extract_raw_state_tensors(
@@ -764,6 +849,25 @@ class HybridMuonAdamW(Optimizer):
             ("momentum_buffer", "normuon_v", "exp_avg", "exp_avg_sq", "row_step"),
         )
         super().load_state_dict(state_dict)
+        if self.state_dtype != torch.float32:
+            # Map each saved stream onto this process's own devices of the same type (in index order); streams of
+            # a type with no local device (a GPU checkpoint on a CPU-only host) are skipped, and no generator or
+            # CUDA context is created for a device this optimizer does not use.
+            saved: dict[str, list[tuple[int, torch.Tensor]]] = defaultdict(list)
+            for key, gen_state in (state_dict.get("sr_generator_states") or {}).items():
+                dev = torch.device(key)
+                saved[dev.type].append((dev.index or 0, gen_state))
+            local: dict[str, set[torch.device]] = defaultdict(set)
+            for group in self.param_groups:
+                if not group.get("sparse_engram", False):
+                    for p in group["params"]:
+                        local[p.device.type].add(p.device)
+            for dev_type, entries in saved.items():
+                devices = sorted(local.get(dev_type, ()), key=lambda d: d.index or 0)
+                for (_, gen_state), dev in zip(sorted(entries, key=lambda e: e[0]), devices):
+                    gen = self._sr_generator(dev)
+                    if gen is not None:
+                        gen.set_state(gen_state.cpu())
         occupied = 0
         has_sparse = False
         for g_idx, group in enumerate(self.param_groups):
@@ -773,14 +877,18 @@ class HybridMuonAdamW(Optimizer):
                 if not st:
                     continue
                 kept = raw.get((g_idx, p_idx), {})
+                # A saved buffer of the other dtype is converted to this optimizer's (fp32 -> bf16 rounds to nearest,
+                # bf16 -> fp32 is exact); row-sparse (Engram) Adam state is always fp32.
+                sparse_state = bool(group.get("sparse_engram", False)) or "row_step" in kept
+                moment_dtype = torch.float32 if sparse_state else self.state_dtype
                 if is_muon and "momentum_buffer" in kept:
-                    st["momentum_buffer"] = kept["momentum_buffer"].to(device=p.device, dtype=torch.float32).clone()
+                    st["momentum_buffer"] = kept["momentum_buffer"].to(device=p.device, dtype=self.state_dtype).clone()
                 if is_muon and "normuon_v" in kept:
-                    st["normuon_v"] = kept["normuon_v"].to(device=p.device, dtype=torch.float32).clone()
+                    st["normuon_v"] = kept["normuon_v"].to(device=p.device, dtype=self.state_dtype).clone()
                 if "exp_avg" in kept:
-                    st["exp_avg"] = kept["exp_avg"].to(device=p.device, dtype=torch.float32).clone()
+                    st["exp_avg"] = kept["exp_avg"].to(device=p.device, dtype=moment_dtype).clone()
                 if "exp_avg_sq" in kept:
-                    st["exp_avg_sq"] = kept["exp_avg_sq"].to(device=p.device, dtype=torch.float32).clone()
+                    st["exp_avg_sq"] = kept["exp_avg_sq"].to(device=p.device, dtype=moment_dtype).clone()
                 if "row_step" in kept:
                     st["row_step"] = kept["row_step"].to(device=p.device, dtype=torch.int64).clone()
                     occupied += int((st["row_step"] > 0).sum().item())
@@ -828,8 +936,37 @@ class HybridMuonAdamW(Optimizer):
         """The per-chunk ``[rows, 1]`` second-moment views of ``p`` (``split_n`` equal row blocks), created lazily."""
         st = self.state[p]
         if "normuon_v" not in st:
-            st["normuon_v"] = torch.zeros(p.shape[0], 1, dtype=torch.float32, device=p.device)
+            st["normuon_v"] = torch.zeros(p.shape[0], 1, dtype=self.state_dtype, device=p.device)
         return list(st["normuon_v"].chunk(split_n, dim=0)) if split_n > 1 else [st["normuon_v"]]
+
+    def _normuon(self, orth: torch.Tensor, v_views: list[torch.Tensor]) -> torch.Tensor:
+        return normuon_normalize_(orth, v_views, self.normuon_beta2, generator=self._sr_generator(orth.device))
+
+    def _momentum_update(self, p: torch.nn.Parameter, g: torch.Tensor, mom: float, nesterov: bool) -> torch.Tensor:
+        """Advance ``p``'s momentum buffer with ``g`` and return the (Nesterov) update to orthogonalise.
+
+        fp32 state is updated in place exactly as before. bf16 state is read into an fp32 temporary, advanced there
+        and stored back by stochastic rounding, so the update itself never sees rounded moments of this step."""
+        st = self.state[p]
+        if self.state_dtype == torch.float32:
+            if "momentum_buffer" not in st:
+                st["momentum_buffer"] = torch.zeros_like(p, dtype=torch.float32)
+            buf = st["momentum_buffer"]
+            g_buf = g.to(buf.dtype)
+            buf.mul_(mom).add_(g_buf)
+            return g_buf.add(buf, alpha=mom) if nesterov else buf
+        if "momentum_buffer" not in st:
+            st["momentum_buffer"] = torch.zeros(p.shape, dtype=self.state_dtype, device=p.device)
+        buf = st["momentum_buffer"]
+        g32 = g.float()
+        b32 = buf.float()
+        b32.mul_(mom).add_(g32)
+        # With nesterov=False the returned update IS b32: in the batched path it stays alive until the end of the step
+        # (one fp32 copy per Muon parameter), unlike the nesterov path where b32 dies here. Use nesterov (the
+        # default and the recipe) when memory is tight.
+        update = g32.add(b32, alpha=mom) if nesterov else b32
+        store_state_(buf, b32, self._sr_generator(p.device))
+        return update
 
     def _step_muon_group(self, group: dict[str, Any]) -> None:
         lr = group["lr"]
@@ -843,13 +980,7 @@ class HybridMuonAdamW(Optimizer):
             for p in group["params"]:
                 if p.grad is None:
                     continue
-                g = p.grad
-                st = self.state[p]
-                if "momentum_buffer" not in st:
-                    st["momentum_buffer"] = torch.zeros_like(p, dtype=torch.float32)
-                buf = st["momentum_buffer"]
-                buf.mul_(mom).add_(g.to(buf.dtype))
-                update = g.to(buf.dtype).add(buf, alpha=mom) if nesterov else buf
+                update = self._momentum_update(p, p.grad, mom, nesterov)
                 split_n = int(getattr(p, "_muon_split_dim0", group.get("split_dim0", 1)))
                 if split_n > 1 and p.ndim == 2 and p.shape[0] % split_n == 0:
                     sub_rows = p.shape[0] // split_n
@@ -859,16 +990,14 @@ class HybridMuonAdamW(Optimizer):
                     ]
                     if self.normuon:
                         chunks = list(
-                            normuon_normalize_(
-                                torch.stack(chunks, dim=0), self._normuon_views(p, split_n), self.normuon_beta2
-                            ).unbind(0)
+                            self._normuon(torch.stack(chunks, dim=0), self._normuon_views(p, split_n)).unbind(0)
                         )
                     orth = torch.cat(chunks, dim=0)
                     scale = 0.2 * math.sqrt(max(sub_rows, p.shape[1]))
                 else:
                     orth = newton_schulz_5(update, steps=ns_steps, compiled=self.compile_ns, coeffs=coeffs)
                     if self.normuon:
-                        orth = normuon_normalize_(orth.unsqueeze(0), self._normuon_views(p, 1), self.normuon_beta2)[0]
+                        orth = self._normuon(orth.unsqueeze(0), self._normuon_views(p, 1))[0]
                     scale = 0.2 * math.sqrt(max(p.shape[0], p.shape[1]))
                 if wd != 0.0:
                     if self.cautious_wd:
@@ -886,14 +1015,7 @@ class HybridMuonAdamW(Optimizer):
         for p in group["params"]:
             if p.grad is None:
                 continue
-            g = p.grad
-            st = self.state[p]
-            if "momentum_buffer" not in st:
-                st["momentum_buffer"] = torch.zeros_like(p, dtype=torch.float32)
-            buf = st["momentum_buffer"]
-            g_buf = g.to(buf.dtype)
-            buf.mul_(mom).add_(g_buf)
-            update = g_buf.add(buf, alpha=mom) if nesterov else buf
+            update = self._momentum_update(p, p.grad, mom, nesterov)
 
             pid = id(p)
             split_n = int(getattr(p, "_muon_split_dim0", group.get("split_dim0", 1)))
@@ -903,13 +1025,13 @@ class HybridMuonAdamW(Optimizer):
                 param_meta[pid] = (p, p.dtype, scale, split_n)
                 orth_parts[pid] = [None] * split_n
                 for part_idx, chunk in enumerate(update.chunk(split_n, dim=0)):
-                    key = (p.device, p.dtype, buf.dtype, sub_rows, p.shape[1])
+                    key = (p.device, p.dtype, update.dtype, sub_rows, p.shape[1])
                     buckets[key].append((pid, part_idx, chunk))
             else:
                 scale = 0.2 * math.sqrt(max(p.shape[0], p.shape[1]))
                 param_meta[pid] = (p, p.dtype, scale, 1)
                 orth_parts[pid] = [None]
-                key = (p.device, p.dtype, buf.dtype, p.shape[0], p.shape[1])
+                key = (p.device, p.dtype, update.dtype, p.shape[0], p.shape[1])
                 buckets[key].append((pid, 0, update))
 
         def nm_views(items: list[tuple[int, int, torch.Tensor]]) -> list[torch.Tensor]:
@@ -930,7 +1052,7 @@ class HybridMuonAdamW(Optimizer):
                     u_chunk.unsqueeze(0), steps=ns_steps, compiled=self.compile_ns, coeffs=coeffs
                 )
                 if self.normuon:  # on the NS output's own dtype, like the unbatched path, before the cast
-                    orth_batch = normuon_normalize_(orth_batch, nm_views(items), self.normuon_beta2)
+                    orth_batch = self._normuon(orth_batch, nm_views(items))
                 orth_batch = orth_batch.to(p_dtype)
                 orth_parts[pid][part_idx] = orth_batch.squeeze(0)
             else:
@@ -939,7 +1061,7 @@ class HybridMuonAdamW(Optimizer):
                     stacked, steps=ns_steps, compiled=self.compile_ns, coeffs=coeffs
                 )
                 if self.normuon:
-                    orth_batch = normuon_normalize_(orth_batch, nm_views(items), self.normuon_beta2)
+                    orth_batch = self._normuon(orth_batch, nm_views(items))
                 orth_batch = orth_batch.to(p_dtype)
                 for (pid, part_idx, _), o_chunk in zip(items, orth_batch.unbind(0)):
                     orth_parts[pid][part_idx] = o_chunk
@@ -1013,10 +1135,19 @@ class HybridMuonAdamW(Optimizer):
 
             if "step" not in st:
                 st["step"] = 0
-                st["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
-                st["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+                if self.state_dtype == torch.float32:
+                    st["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
+                    st["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+                else:
+                    st["exp_avg"] = torch.zeros(p.shape, dtype=self.state_dtype, device=p.device)
+                    st["exp_avg_sq"] = torch.zeros(p.shape, dtype=self.state_dtype, device=p.device)
             st["step"] += 1
-            if p.dtype == torch.float32 and p.grad.dtype == torch.float32:
+            if (
+                p.dtype == torch.float32
+                and p.grad.dtype == torch.float32
+                and st["exp_avg"].dtype == torch.float32
+                and st["exp_avg_sq"].dtype == torch.float32
+            ):
                 key = (p.device, int(st["step"]))
                 if key not in foreach_buckets:
                     foreach_buckets[key] = ([], [], [], [])
@@ -1048,7 +1179,11 @@ class HybridMuonAdamW(Optimizer):
         for p in scalar_params:
             g = p.grad.float()
             st = self.state[p]
-            m, v = st["exp_avg"], st["exp_avg_sq"]
+            m_store, v_store = st["exp_avg"], st["exp_avg_sq"]
+            low_precision_state = m_store.dtype != torch.float32 or v_store.dtype != torch.float32
+            # fp32 state is updated in place; bf16 state is advanced in fp32 temporaries and stored back rounded.
+            m = m_store.float() if low_precision_state else m_store
+            v = v_store.float() if low_precision_state else v_store
             m.mul_(beta1).add_(g, alpha=1.0 - beta1)
             v.mul_(beta2).addcmul_(g, g, value=1.0 - beta2)
             bc1 = 1.0 - beta1 ** st["step"]
@@ -1060,6 +1195,10 @@ class HybridMuonAdamW(Optimizer):
                     p.mul_(1.0 - lr * wd)
             denom = (v.sqrt() / math.sqrt(bc2)).add_(eps)
             p.add_((m / denom).to(p.dtype), alpha=-(lr / bc1))
+            if low_precision_state:
+                gen = self._sr_generator(p.device)
+                store_state_(m_store, m, gen)
+                store_state_(v_store, v, gen)
 
     @torch.no_grad()
     def step(self, closure=None):

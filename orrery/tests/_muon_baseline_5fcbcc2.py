@@ -1,0 +1,1519 @@
+# FROZEN COPY of orrery/muon.py at commit 5fcbcc2 (before --optim-state-dtype). Test fixture only: proves the fp32
+# default path of the live optimizer is bit-identical to this baseline. Do not edit or import from production code.
+"""Hybrid Muon + AdamW + Sparse Row-Only CPU Engram optimizer for consumer-VRAM training.
+
+Features:
+  - Muon (MomentUm Orthogonalized by Newton-Schulz) for 2D hidden matrices:
+    uses a SINGLE BF16 momentum buffer (halving optimizer VRAM vs AdamW) with
+    Moonlight RMS aspect scaling `0.2 * sqrt(max(m, n))`.
+  - Shape-batched 5-step quintic Newton-Schulz (`batched_ns=True`, optional
+    `compile_ns=True`): groups 2D Muon parameters by identical `(rows, cols)` shape
+    and orthogonalizes each group in a single batched `bmm` pass.
+  - Standard decoupled AdamW for 1D parameters, embeddings, and small gates
+    (accelerated with `_foreach` multi-tensor kernels on FP32 tensors).
+  - Sparse Row-Only Lazy AdamW for CPU-resident Engram Conditional Memory tables:
+    updates ONLY the unique bucket rows touched during the step (with per-row step
+    counters for exact bias correction), making 250M-2B Host-RAM Engram tables
+    ~50x-500x faster to step on CPU.
+  - `build_fused_adamw_with_sparse_engram` / `DualOptimizer`: pairs PyTorch's native
+    `torch.optim.AdamW(..., fused=True)` on GPU core parameters with the exact same
+    sparse row-only CPU Engram Adam policy for apples-to-apples Muon vs. AdamW studies.
+  - Live telemetry (`engram_stats()`, `optimizer_state_bytes(device_type=...)`).
+"""
+from __future__ import annotations
+
+import math
+import time
+import warnings
+from collections import defaultdict
+from typing import Any, Iterable
+
+import torch
+from torch.optim import Optimizer
+
+
+_COMPILED_NS5_SINGLE: dict[tuple[int, str], Any] = {}
+_COMPILED_NS5_BATCHED: dict[tuple[int, str], Any] = {}
+
+_DEFAULT_NS_COEFFS: tuple[float, float, float] = (3.4445, -4.7750, 2.0315)
+# Per-iteration quintic coefficients (a, b, c) of Polar Express (Amsel et al. 2025): iteration i applies
+# X <- a_i X + b_i X^3 + c_i X^5 (on the singular values), each polynomial being the minimax-optimal odd quintic
+# for the interval left by the previous one, designed for singular values in [1e-3, 1]. As in the reference
+# implementation every polynomial but the last is divided by a 1.01 safety factor (a/s, b/s^3, c/s^5) to absorb
+# bf16 rounding; the last entry is the fixed point of the schedule and is reused when more steps are requested.
+# The values were transcribed from the published schedule without access to the paper at write time; they are
+# therefore checked numerically rather than trusted (tests/test_muon_options.py: five iterations map every
+# singular value in [1e-3, 1] into [0.8, 1.2]).
+_POLAR_EXPRESS_BASE: tuple[tuple[float, float, float], ...] = (
+    (8.28721201814563, -23.595886519098837, 17.300387312530933),
+    (4.107059111542203, -2.9478499167379106, 0.5448431082926601),
+    (3.9486908534822946, -2.908902115962949, 0.5518191394370137),
+    (3.3184196573706015, -2.488488024314874, 0.51004894012372),
+    (2.300652019954817, -1.6689039845747493, 0.4188073119525673),
+    (1.891301407787398, -1.2679958271945868, 0.37680408948524835),
+    (1.8750014808534479, -1.2500016453999487, 0.3750001645474248),
+    (1.875, -1.25, 0.375),
+)
+_POLAR_EXPRESS_SAFETY = 1.01
+NS_COEFF_SCHEDULES = ("default", "polar_express")
+
+
+def ns_coeff_schedule(name: str, steps: int) -> tuple[tuple[float, float, float], ...]:
+    """Return the ``steps`` per-iteration ``(a, b, c)`` quintic coefficients for schedule ``name``."""
+    if name == "default":
+        return (_DEFAULT_NS_COEFFS,) * int(steps)
+    if name == "polar_express":
+        s = _POLAR_EXPRESS_SAFETY
+        scaled = [(a / s, b / s**3, c / s**5) for a, b, c in _POLAR_EXPRESS_BASE[:-1]]
+        scaled.append(_POLAR_EXPRESS_BASE[-1])
+        return tuple(scaled[min(i, len(scaled) - 1)] for i in range(int(steps)))
+    raise ValueError(f"ns_coeffs must be one of {NS_COEFF_SCHEDULES}, got {name!r}")
+
+
+def _ns_norm_inflation(coeffs: str) -> float:
+    """Factor on ``||X||`` in the initial normalisation. The Polar Express reference divides by
+    ``||X||_F * 1.01 + eps`` (its coefficient safety factor covers the same bf16 slack); "default" keeps ``||X|| + eps``."""
+    return _POLAR_EXPRESS_SAFETY if coeffs == "polar_express" else 1.0
+
+
+def _ns5_single_core(G: torch.Tensor, steps: int = 5, eps: float = 1e-7, coeffs: str = "default") -> torch.Tensor:
+    assert G.ndim == 2
+    schedule = ns_coeff_schedule(coeffs, steps)
+    compute_dtype = torch.bfloat16 if G.device.type in ("cuda", "xpu") else torch.float32
+    X = G.to(compute_dtype)
+    transposed = X.size(0) > X.size(1)
+    if transposed:
+        X = X.T
+    inflate = _ns_norm_inflation(coeffs)
+    norm = X.norm()
+    X = X / ((norm * inflate if inflate != 1.0 else norm) + eps)
+    for a, b, c in schedule:
+        A = X @ X.T
+        B = b * A + c * (A @ A)
+        X = a * X + B @ X
+    if transposed:
+        X = X.T
+    return X.to(G.dtype)
+
+
+def _ns5_batched_core(G: torch.Tensor, steps: int = 5, eps: float = 1e-7, coeffs: str = "default") -> torch.Tensor:
+    assert G.ndim == 3
+    schedule = ns_coeff_schedule(coeffs, steps)
+    compute_dtype = torch.bfloat16 if G.device.type in ("cuda", "xpu") else torch.float32
+    X = G.to(compute_dtype)
+    transposed = X.size(1) > X.size(2)
+    if transposed:
+        X = X.transpose(-2, -1)
+    inflate = _ns_norm_inflation(coeffs)
+    norm = X.norm(dim=(-2, -1), keepdim=True)
+    X = X / ((norm * inflate if inflate != 1.0 else norm) + eps)
+    for a, b, c in schedule:
+        A = torch.bmm(X, X.transpose(-2, -1))
+        B = b * A + c * torch.bmm(A, A)
+        X = a * X + torch.bmm(B, X)
+    if transposed:
+        X = X.transpose(-2, -1)
+    return X.to(G.dtype)
+
+
+def _get_compiled_ns5_single(steps: int, coeffs: str = "default"):
+    fn = _COMPILED_NS5_SINGLE.get((steps, coeffs))
+    if fn is None:
+        def _fixed(G: torch.Tensor, eps: float = 1e-7) -> torch.Tensor:
+            return _ns5_single_core(G, steps=steps, eps=eps, coeffs=coeffs)
+
+        fn = torch.compile(_fixed)
+        _COMPILED_NS5_SINGLE[(steps, coeffs)] = fn
+    return fn
+
+
+def _get_compiled_ns5_batched(steps: int, coeffs: str = "default"):
+    fn = _COMPILED_NS5_BATCHED.get((steps, coeffs))
+    if fn is None:
+        def _fixed(G: torch.Tensor, eps: float = 1e-7) -> torch.Tensor:
+            return _ns5_batched_core(G, steps=steps, eps=eps, coeffs=coeffs)
+
+        fn = torch.compile(_fixed)
+        _COMPILED_NS5_BATCHED[(steps, coeffs)] = fn
+    return fn
+
+
+@torch.no_grad()
+def _newton_schulz_5_impl(G: torch.Tensor, steps: int = 5, eps: float = 1e-7) -> torch.Tensor:
+    """5-step quintic Newton-Schulz iteration approximating the polar factor U V^T."""
+    return _ns5_single_core(G, steps=steps, eps=eps)
+
+
+@torch.no_grad()
+def newton_schulz_5(
+    G: torch.Tensor,
+    steps: int = 5,
+    eps: float = 1e-7,
+    compiled: bool = False,
+    coeffs: str = "default",
+) -> torch.Tensor:
+    if compiled and G.device.type in ("cuda", "xpu"):
+        return _get_compiled_ns5_single(steps, coeffs)(G, eps=eps)
+    return _ns5_single_core(G, steps=steps, eps=eps, coeffs=coeffs)
+
+
+@torch.no_grad()
+def newton_schulz_5_batched(
+    G: torch.Tensor,
+    steps: int = 5,
+    eps: float = 1e-7,
+    compiled: bool = False,
+    coeffs: str = "default",
+) -> torch.Tensor:
+    """Shape-batched 5-step quintic Newton-Schulz over `[N, R, C]` via batched `bmm`."""
+    if compiled and G.device.type in ("cuda", "xpu"):
+        return _get_compiled_ns5_batched(steps, coeffs)(G, eps=eps)
+    return _ns5_batched_core(G, steps=steps, eps=eps, coeffs=coeffs)
+
+
+_NORMUON_EPS = 1e-8
+
+
+@torch.no_grad()
+def normuon_normalize_(
+    orth: torch.Tensor,
+    v_views: list[torch.Tensor],
+    beta2: float,
+    eps: float = _NORMUON_EPS,
+) -> torch.Tensor:
+    """NorMuon: per-neuron (row) second-moment normalisation of orthogonalised updates.
+
+    ``orth`` is ``[N, R, C]``; ``v_views`` holds ``N`` float32 buffers of shape ``[R, 1]`` (one per matrix,
+    updated in place): ``v <- beta2 v + (1 - beta2) mean_cols(orth^2)``. Each row is divided by ``sqrt(v) + eps``
+    and every matrix is rescaled back to its pre-normalisation Frobenius norm, so only the *distribution* of
+    update magnitude over neurons changes, not the overall step size. No bias correction is applied: it would
+    multiply all rows by one scalar, which the norm-preserving rescale removes anyway.
+    """
+    o = orth.float()
+    v = torch.stack(v_views, dim=0)
+    v.lerp_(o.square().mean(dim=-1, keepdim=True), 1.0 - beta2)
+    for view, new in zip(v_views, v.unbind(0)):
+        view.copy_(new)
+    out = o / (v.sqrt() + eps)
+    before = o.norm(dim=(-2, -1), keepdim=True)
+    after = out.norm(dim=(-2, -1), keepdim=True)
+    out = out * (before / after.clamp_min(1e-30))
+    return out.to(orth.dtype)
+
+
+@torch.no_grad()
+def _cautious_decay_(p: torch.Tensor, direction: torch.Tensor, lr_wd: float) -> None:
+    """Decoupled weight decay applied only where the update agrees with the parameter's sign.
+
+    ``direction`` is the quantity the optimizer SUBTRACTS (times lr) from ``p``; where ``sign(direction) ==
+    sign(p)`` the step itself moves the weight toward zero, so decay is consistent with it, elsewhere the
+    update is growing |p| and decay is skipped (Cautious Weight Decay). Must run before ``p`` is updated.
+    """
+    mask = (p * direction.to(p.dtype)) > 0
+    p.sub_(p * mask.to(p.dtype), alpha=lr_wd)
+
+
+@torch.no_grad()
+def _cautious_decay_foreach_(
+    params: list[torch.Tensor], directions: list[torch.Tensor], lr_wd: float
+) -> None:
+    """``_cautious_decay_`` over a list of same-device, same-dtype parameters in four foreach launches instead of
+    three kernels per parameter. ``directions`` must already be in the parameters' dtype. Identical to the
+    per-parameter form except for NaN products (the per-parameter form skips them, this one propagates NaN into
+    ``p``, which the NaN direction would do on the very next ``p.add_`` anyway)."""
+    if not params:
+        return
+    mask = torch._foreach_mul(params, directions)
+    torch._foreach_sign_(mask)
+    torch._foreach_clamp_min_(mask, 0.0)  # 1 where sign(p) == sign(direction), else 0
+    torch._foreach_mul_(mask, params)
+    torch._foreach_add_(params, mask, alpha=-lr_wd)
+
+
+def _timing_sync(enabled: bool) -> None:
+    """Wait for queued CUDA work so a ``perf_counter`` interval measures the work, not its launch.
+
+    Optimizer step timers (``core_step_ms`` / ``engram_step_ms``) are unsynchronised by default: CUDA
+    kernels are asynchronous, so they then report launch time only and under-count GPU work. Set
+    ``optimizer.sync_timing = True`` (``train_lm.py --sync-optimizer-timing``) to bracket each timed
+    region with ``torch.cuda.synchronize()``. That costs two host syncs per timed region and changes
+    no update maths.
+    """
+    if enabled and torch.cuda.is_available() and torch.cuda.is_initialized():
+        torch.cuda.synchronize()
+
+
+def _find_engram_module(model: torch.nn.Module) -> Any:
+    raw = getattr(model, "_orig_mod", model)
+    inner = getattr(raw, "model", raw)
+    inner = getattr(inner, "_orig_mod", inner)
+    return getattr(inner, "engram", None)
+
+
+def core_parameters(model: torch.nn.Module) -> list[torch.nn.Parameter]:
+    """Return trainable GPU/core parameters excluding CPU-offloaded Engram tables (for fast grad clipping)."""
+    out = []
+    seen: set[int] = set()
+    for name, p in model.named_parameters():
+        if not p.requires_grad or id(p) in seen:
+            continue
+        seen.add(id(p))
+        if "engram.table" in name.lower() and p.device.type == "cpu":
+            continue
+        out.append(p)
+    return out
+
+
+def engram_cpu_grads_finite(model: torch.nn.Module) -> bool:
+    """False if a CPU-offloaded Engram table holds a non-finite gradient in a row the optimizer will update.
+
+    ``core_parameters`` (and so the gradient-norm guard) leaves the CPU table out, so this covers it. Only
+    the rows touched this step are read (the sparse optimizer reads no others), through CPU tensors only:
+    no CUDA synchronisation and no scan of the whole table. Call before ``optimizer.step()`` (which drains
+    the touched-row list). True when there is no CPU table or no gradient. A sparse gradient, or a dense one with no touched-row
+    list, is scanned in full (that is what the optimizer would then read).
+    """
+    engram = _find_engram_module(model)
+    table = getattr(engram, "table", None)
+    weight = getattr(table, "weight", None)
+    if weight is None or weight.device.type != "cpu" or weight.grad is None:
+        return True
+    grad = weight.grad
+    if grad.is_sparse:
+        return bool(torch.isfinite(grad.coalesce().values()).all())
+    chunks = getattr(engram, "_touched_bucket_chunks", None)
+    if not chunks:
+        # No row list: the optimizer would fall back to a dense update, so scan the whole gradient.
+        return bool(torch.isfinite(grad).all())
+    rows = torch.unique(torch.cat(chunks)).to(device=grad.device, dtype=torch.int64)
+    return bool(torch.isfinite(grad.index_select(0, rows)).all())
+
+
+def _extract_raw_state_tensors(
+    param_groups: list[dict[str, Any]],
+    state_dict: dict[str, Any],
+    keys: tuple[str, ...],
+) -> dict[tuple[int, int], dict[str, torch.Tensor]]:
+    """Capture exact-dtype state tensors before PyTorch's Optimizer.load_state_dict casts them."""
+    saved: dict[tuple[int, int], dict[str, torch.Tensor]] = {}
+    sd_state = state_dict.get("state", {})
+    sd_groups = state_dict.get("param_groups", [])
+    for g_idx, (grp, sd_grp) in enumerate(zip(param_groups, sd_groups)):
+        sd_pids = sd_grp.get("params", [])
+        for p_idx, pid in enumerate(sd_pids):
+            entry = sd_state.get(pid)
+            if not isinstance(entry, dict):
+                continue
+            kept = {k: entry[k] for k in keys if k in entry and isinstance(entry[k], torch.Tensor)}
+            if kept:
+                saved[(g_idx, p_idx)] = kept
+    return saved
+
+
+def _step_sparse_engram_params(
+    params: list[torch.nn.Parameter],
+    state: dict[torch.nn.Parameter, dict[str, Any]],
+    lr: float,
+    beta1: float,
+    beta2: float,
+    eps: float,
+    touched_idx: torch.Tensor | None,
+) -> tuple[int, int]:
+    """Shared Sparse Row-Only Lazy CPU Engram Adam (with GPU/dense fallback).
+
+    Returns `(newly_occupied_buckets, unique_rows_this_step)`.
+    """
+    newly_occupied = 0
+    unique_rows = 0
+    for p in params:
+        if p.grad is None:
+            continue
+        if p.grad.is_sparse:
+            g_sp = p.grad.coalesce()
+            if g_sp._nnz() == 0:
+                continue
+            idx = g_sp.indices()[0]
+            g_rows = g_sp.values().float()
+            st = state[p]
+            if "exp_avg" not in st:
+                st["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
+                st["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+                st["row_step"] = torch.zeros(p.size(0), dtype=torch.int64, device=p.device)
+            unique_rows += int(idx.numel())
+            m_rows = st["exp_avg"].index_select(0, idx)
+            v_rows = st["exp_avg_sq"].index_select(0, idx)
+            prev_steps = st["row_step"].index_select(0, idx)
+            newly_occupied += int((prev_steps == 0).sum().item())
+            r_steps = prev_steps + 1
+            m_rows.mul_(beta1).add_(g_rows, alpha=1.0 - beta1)
+            v_rows.mul_(beta2).addcmul_(g_rows, g_rows, value=1.0 - beta2)
+            r_f = r_steps.float().unsqueeze(-1)
+            bc1 = 1.0 - (beta1 ** r_f)
+            bc2 = 1.0 - (beta2 ** r_f)
+            denom = (v_rows.sqrt() / bc2.sqrt()).add_(eps)
+            delta = (m_rows / denom) * (-lr / bc1)
+            st["exp_avg"].index_copy_(0, idx, m_rows)
+            st["exp_avg_sq"].index_copy_(0, idx, v_rows)
+            st["row_step"].index_copy_(0, idx, r_steps)
+            p.index_add_(0, idx, delta.to(p.dtype))
+            continue
+        if p.device.type == "cpu" and touched_idx is not None and touched_idx.numel() > 0:
+            st = state[p]
+            if "exp_avg" not in st:
+                st["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
+                st["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+                st["row_step"] = torch.zeros(p.size(0), dtype=torch.int64, device=p.device)
+
+            idx = touched_idx.to(device=p.device, dtype=torch.int64)
+            unique_rows += int(idx.numel())
+
+            g_rows = p.grad.index_select(0, idx).float()
+            m_rows = st["exp_avg"].index_select(0, idx)
+            v_rows = st["exp_avg_sq"].index_select(0, idx)
+            prev_steps = st["row_step"].index_select(0, idx)
+            newly_occupied += int((prev_steps == 0).sum().item())
+            r_steps = prev_steps + 1
+
+            m_rows.mul_(beta1).add_(g_rows, alpha=1.0 - beta1)
+            v_rows.mul_(beta2).addcmul_(g_rows, g_rows, value=1.0 - beta2)
+
+            r_f = r_steps.float().unsqueeze(-1)
+            bc1 = 1.0 - (beta1 ** r_f)
+            bc2 = 1.0 - (beta2 ** r_f)
+            denom = (v_rows.sqrt() / bc2.sqrt()).add_(eps)
+            delta = (m_rows / denom) * (-lr / bc1)
+
+            st["exp_avg"].index_copy_(0, idx, m_rows)
+            st["exp_avg_sq"].index_copy_(0, idx, v_rows)
+            st["row_step"].index_copy_(0, idx, r_steps)
+            p.index_add_(0, idx, delta.to(p.dtype))
+        else:
+            # Dense fallback when Engram table is GPU-resident or no sparse indices were recorded
+            g = p.grad.float()
+            st = state[p]
+            if "step" not in st:
+                st["step"] = 0
+                st["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
+                st["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+            st["step"] += 1
+            m, v = st["exp_avg"], st["exp_avg_sq"]
+            m.mul_(beta1).add_(g, alpha=1.0 - beta1)
+            v.mul_(beta2).addcmul_(g, g, value=1.0 - beta2)
+            bc1 = 1.0 - beta1 ** st["step"]
+            bc2 = 1.0 - beta2 ** st["step"]
+            denom = (v.sqrt() / math.sqrt(bc2)).add_(eps)
+            p.add_((m / denom).to(p.dtype), alpha=-(lr / bc1))
+
+    return newly_occupied, unique_rows
+
+
+def _count_occupied_buckets(
+    params: Iterable[torch.nn.Parameter],
+    state: dict[torch.nn.Parameter, dict[str, Any]],
+) -> tuple[int, int, int | None]:
+    """Compute `(occupied_buckets, total_buckets, live_grad_unique_rows_or_None)` lazily."""
+    occupied = 0
+    total = 0
+    live_rows: int | None = None
+    for p in params:
+        if p.ndim >= 2:
+            total += int(p.size(0))
+        st = state.get(p)
+        if st:
+            if "row_step" in st and isinstance(st["row_step"], torch.Tensor):
+                occupied += int((st["row_step"] > 0).sum().item())
+            elif "exp_avg_sq" in st and isinstance(st["exp_avg_sq"], torch.Tensor) and st["exp_avg_sq"].ndim >= 2:
+                occupied += int((st["exp_avg_sq"].detach().sum(dim=-1) > 0).sum().item())
+        if p.grad is not None and p.grad.ndim >= 2 and p.device.type != "cpu":
+            rows = int((p.grad.detach().abs().sum(dim=-1) > 0).sum().item())
+            live_rows = rows if live_rows is None else (live_rows + rows)
+    return occupied, total, live_rows
+
+
+class SparseEngramAdamW(Optimizer):
+    """Standalone Sparse Row-Only Lazy CPU Engram AdamW (exact same policy as HybridMuonAdamW)."""
+
+    def __init__(
+        self,
+        param_groups: Iterable[dict[str, Any]],
+        lr: float = 1.2e-3,
+        betas: tuple[float, float] = (0.9, 0.95),
+        eps: float = 1e-8,
+        weight_decay: float = 0.0,
+        engram_module: Any = None,
+    ):
+        defaults = dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay)
+        super().__init__(param_groups, defaults)
+        self._engram_module = engram_module
+        self._occupied_buckets: int = 0
+        self._has_cpu_sparse_rows: bool = False
+        self._last_unique_rows: int = 0
+        self._total_unique_rows: int = 0
+        self._engram_steps: int = 0
+        self._last_step_ms: float = 0.0
+        self._total_step_ms: float = 0.0
+        self.sync_timing: bool = False  # see _timing_sync
+
+    def _all_params(self) -> list[torch.nn.Parameter]:
+        return [p for g in self.param_groups for p in g["params"]]
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        raw = _extract_raw_state_tensors(
+            self.param_groups, state_dict, ("exp_avg", "exp_avg_sq", "row_step")
+        )
+        super().load_state_dict(state_dict)
+        occupied = 0
+        has_sparse = False
+        for g_idx, group in enumerate(self.param_groups):
+            for p_idx, p in enumerate(group["params"]):
+                st = self.state.get(p)
+                if not st:
+                    continue
+                kept = raw.get((g_idx, p_idx), {})
+                if "exp_avg" in kept:
+                    st["exp_avg"] = kept["exp_avg"].to(device=p.device, dtype=torch.float32).clone()
+                if "exp_avg_sq" in kept:
+                    st["exp_avg_sq"] = kept["exp_avg_sq"].to(device=p.device, dtype=torch.float32).clone()
+                if "row_step" in kept:
+                    st["row_step"] = kept["row_step"].to(device=p.device, dtype=torch.int64).clone()
+                    occupied += int((st["row_step"] > 0).sum().item())
+                    has_sparse = True
+        self._occupied_buckets = occupied
+        self._has_cpu_sparse_rows = has_sparse
+
+    def optimizer_state_bytes(self, device_type: str | None = None) -> int:
+        total = 0
+        for st in self.state.values():
+            for v in st.values():
+                if isinstance(v, torch.Tensor):
+                    if device_type is None or v.device.type == device_type:
+                        total += v.numel() * v.element_size()
+        return total
+
+    def engram_stats(self) -> dict[str, Any]:
+        params = self._all_params()
+        total_buckets = sum(int(p.size(0)) for p in params if p.ndim >= 2)
+        if self._has_cpu_sparse_rows:
+            occupied = self._occupied_buckets
+            last_rows = self._last_unique_rows
+        else:
+            occupied, total_buckets, live_rows = _count_occupied_buckets(params, self.state)
+            last_rows = live_rows if live_rows is not None else self._last_unique_rows
+        steps = max(1, self._engram_steps)
+        return {
+            "occupied_buckets": int(occupied),
+            "total_buckets": int(total_buckets),
+            "last_unique_rows": int(last_rows),
+            "mean_unique_rows": round(self._total_unique_rows / steps, 2) if self._engram_steps else 0.0,
+            "engram_step_ms": round(self._last_step_ms, 4),
+            "core_step_ms": 0.0,
+            "mean_engram_step_ms": round(self._total_step_ms / steps, 4) if self._engram_steps else 0.0,
+            "mean_core_step_ms": 0.0,
+        }
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        _timing_sync(self.sync_timing)
+        t0 = time.perf_counter()
+        touched_idx = (
+            self._engram_module.pop_touched_buckets()
+            if self._engram_module is not None and hasattr(self._engram_module, "pop_touched_buckets")
+            else None
+        )
+        step_unique_rows = 0
+        step_newly_occupied = 0
+        ran_any = False
+        for group in self.param_groups:
+            lr = group["lr"]
+            beta1, beta2 = group["betas"]
+            eps = group["eps"]
+            has_grad = any(p.grad is not None for p in group["params"])
+            if not has_grad:
+                continue
+            ran_any = True
+            new_occ, u_rows = _step_sparse_engram_params(
+                group["params"], self.state, lr, beta1, beta2, eps, touched_idx
+            )
+            step_newly_occupied += new_occ
+            step_unique_rows += u_rows
+            if u_rows > 0:
+                self._has_cpu_sparse_rows = True
+
+        _timing_sync(self.sync_timing)
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        self._last_step_ms = dt_ms
+        if ran_any:
+            self._engram_steps += 1
+            self._total_step_ms += dt_ms
+            self._occupied_buckets += step_newly_occupied
+            self._last_unique_rows = step_unique_rows
+            self._total_unique_rows += step_unique_rows
+        return loss
+
+
+class HybridMuonAdamW(Optimizer):
+    """Single optimizer combining Muon (2D hidden), AdamW (1D/embeddings), and Sparse CPU Engram Adam."""
+
+    def __init__(
+        self,
+        param_groups: Iterable[dict[str, Any]],
+        lr: float = 3e-4,
+        muon_lr: float = 2e-3,
+        momentum: float = 0.95,
+        nesterov: bool = True,
+        ns_steps: int = 5,
+        betas: tuple[float, float] = (0.9, 0.95),
+        eps: float = 1e-8,
+        weight_decay: float = 0.05,
+        engram_module: Any = None,
+        batched_ns: bool = True,
+        compile_ns: bool = False,
+        normuon: bool = False,
+        normuon_beta2: float = 0.95,
+        ns_coeffs: str = "default",
+        cautious_wd: bool = False,
+    ):
+        if ns_coeffs not in NS_COEFF_SCHEDULES:
+            raise ValueError(f"ns_coeffs must be one of {NS_COEFF_SCHEDULES}, got {ns_coeffs!r}")
+        if not (0.0 <= float(normuon_beta2) < 1.0):
+            raise ValueError(f"normuon_beta2 must be in [0, 1), got {normuon_beta2!r}")
+        defaults = dict(
+            lr=lr,
+            muon_lr=muon_lr,
+            momentum=momentum,
+            nesterov=nesterov,
+            ns_steps=ns_steps,
+            betas=betas,
+            eps=eps,
+            weight_decay=weight_decay,
+            use_muon=False,
+            sparse_engram=False,
+        )
+        super().__init__(param_groups, defaults)
+        self._engram_module = engram_module
+        self.batched_ns = bool(batched_ns)
+        self.compile_ns = bool(compile_ns)
+        # Training-dynamics options (all default to the original behaviour). Instance attributes, not param-group
+        # keys, so optimizer state dicts written before they existed still load.
+        self.normuon = bool(normuon)  # per-neuron second-moment normalisation of the Muon update
+        self.normuon_beta2 = float(normuon_beta2)
+        self.ns_coeffs = str(ns_coeffs)  # Newton-Schulz coefficient schedule: "default" | "polar_express"
+        self.cautious_wd = bool(cautious_wd)  # decoupled weight decay only where sign(update) == sign(param)
+        self.sync_timing: bool = False  # see _timing_sync
+
+        # Live telemetry
+        self._occupied_buckets: int = 0
+        self._has_cpu_sparse_rows: bool = False
+        self._last_unique_rows: int = 0
+        self._total_unique_rows: int = 0
+        self._engram_step_ms: float = 0.0
+        self._core_step_ms: float = 0.0
+        self._total_engram_step_ms: float = 0.0
+        self._total_core_step_ms: float = 0.0
+        self._engram_steps: int = 0
+        self._core_steps: int = 0
+
+    @classmethod
+    def from_model(
+        cls,
+        model: torch.nn.Module,
+        adam_lr: float = 6e-4,
+        muon_lr: float = 4e-3,
+        weight_decay: float = 0.05,
+        engram_lr: float | None = None,
+        batched_ns: bool = True,
+        compile_ns: bool = False,
+        betas: tuple[float, float] = (0.9, 0.95),
+        eps: float = 1e-8,
+        normuon: bool = False,
+        normuon_beta2: float = 0.95,
+        ns_coeffs: str = "default",
+        cautious_wd: bool = False,
+        embed_lr_mult: float = 1.0,
+        lm_head_lr_mult: float = 1.0,
+    ) -> "HybridMuonAdamW":
+        """Automatically partition parameters into Muon (2D hidden), AdamW (rest), and Sparse Engram.
+
+        ``embed_lr_mult`` / ``lm_head_lr_mult`` scale the Adam learning rate of the input embedding table and of an
+        untied output head. A multiplier of exactly 1.0 keeps the parameter in the shared no-decay group (the
+        original layout); any other value moves it into its own group (still no weight decay). With tied
+        embeddings the shared tensor is a single parameter and takes ``embed_lr_mult``.
+        """
+        if embed_lr_mult <= 0.0 or lm_head_lr_mult <= 0.0:
+            raise ValueError("embed_lr_mult and lm_head_lr_mult must be > 0")
+        muon_params, adam_decay, adam_nodecay, engram_params = [], [], [], []
+        embed_params: list[torch.nn.Parameter] = []
+        head_params: list[torch.nn.Parameter] = []
+        seen: set[int] = set()
+        # the input embedding table by identity (a name match on "embed" would also take model.value_embeds.*)
+        in_emb = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
+        input_embed_id = id(in_emb.weight) if in_emb is not None and getattr(in_emb, "weight", None) is not None else None
+        for name, p in model.named_parameters():
+            if not p.requires_grad or id(p) in seen:
+                continue
+            seen.add(id(p))
+            lname = name.lower()
+            if "engram.table" in lname or getattr(p, "_orrery_sparse_embed", False):
+                engram_params.append(p)
+            elif "kv_conv" in lname or "short_conv" in lname or "router" in lname:
+                # Identity-initialised conv taps & routing gates never go to Muon and are exempt from weight decay.
+                adam_nodecay.append(p)
+            elif (
+                p.ndim == 2
+                and "embed" not in lname
+                and "lm_head" not in lname
+                and "sub_keys" not in lname
+                and "alpha_proj" not in lname
+                and "beta_proj" not in lname
+                and min(p.shape) >= 32
+            ):
+                if "qkv_proj" in lname and p.shape[0] % 3 == 0:
+                    p._muon_split_dim0 = 3
+                muon_params.append(p)
+            elif p.ndim >= 2 and "embed" not in lname and "lm_head" not in lname:
+                adam_decay.append(p)
+            elif embed_lr_mult != 1.0 and p.ndim == 2 and id(p) == input_embed_id:
+                embed_params.append(p)
+            elif lm_head_lr_mult != 1.0 and p.ndim == 2 and "lm_head" in lname:
+                head_params.append(p)
+            else:
+                adam_nodecay.append(p)
+
+        if lm_head_lr_mult != 1.0 and not head_params:
+            warnings.warn(
+                f"lm_head_lr_mult={lm_head_lr_mult} has no effect: there is no separate lm_head parameter "
+                "(tied embeddings use embed_lr_mult)",
+                stacklevel=2,
+            )
+        engram_mod = _find_engram_module(model)
+        groups = []
+        if muon_params:
+            groups.append(
+                {
+                    "params": muon_params,
+                    "use_muon": True,
+                    "sparse_engram": False,
+                    "lr": muon_lr,
+                    "weight_decay": weight_decay,
+                }
+            )
+        if adam_decay:
+            groups.append(
+                {
+                    "params": adam_decay,
+                    "use_muon": False,
+                    "sparse_engram": False,
+                    "lr": adam_lr,
+                    "weight_decay": weight_decay,
+                }
+            )
+        if adam_nodecay:
+            groups.append(
+                {
+                    "params": adam_nodecay,
+                    "use_muon": False,
+                    "sparse_engram": False,
+                    "lr": adam_lr,
+                    "weight_decay": 0.0,
+                }
+            )
+        for mult, params in ((embed_lr_mult, embed_params), (lm_head_lr_mult, head_params)):
+            if params:
+                groups.append(
+                    {
+                        "params": params,
+                        "use_muon": False,
+                        "sparse_engram": False,
+                        "lr": adam_lr * mult,
+                        "weight_decay": 0.0,
+                    }
+                )
+        if engram_params:
+            groups.append(
+                {
+                    "params": engram_params,
+                    "use_muon": False,
+                    "sparse_engram": True,
+                    "lr": engram_lr if engram_lr is not None else adam_lr * 2.0,
+                    "weight_decay": 0.0,
+                }
+            )
+        return cls(
+            groups,
+            lr=adam_lr,
+            muon_lr=muon_lr,
+            betas=betas,
+            eps=eps,
+            weight_decay=weight_decay,
+            engram_module=engram_mod,
+            batched_ns=batched_ns,
+            compile_ns=compile_ns,
+            normuon=normuon,
+            normuon_beta2=normuon_beta2,
+            ns_coeffs=ns_coeffs,
+            cautious_wd=cautious_wd,
+        )
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        raw = _extract_raw_state_tensors(
+            self.param_groups,
+            state_dict,
+            ("momentum_buffer", "normuon_v", "exp_avg", "exp_avg_sq", "row_step"),
+        )
+        super().load_state_dict(state_dict)
+        occupied = 0
+        has_sparse = False
+        for g_idx, group in enumerate(self.param_groups):
+            is_muon = bool(group.get("use_muon", False))
+            for p_idx, p in enumerate(group["params"]):
+                st = self.state.get(p)
+                if not st:
+                    continue
+                kept = raw.get((g_idx, p_idx), {})
+                if is_muon and "momentum_buffer" in kept:
+                    st["momentum_buffer"] = kept["momentum_buffer"].to(device=p.device, dtype=torch.float32).clone()
+                if is_muon and "normuon_v" in kept:
+                    st["normuon_v"] = kept["normuon_v"].to(device=p.device, dtype=torch.float32).clone()
+                if "exp_avg" in kept:
+                    st["exp_avg"] = kept["exp_avg"].to(device=p.device, dtype=torch.float32).clone()
+                if "exp_avg_sq" in kept:
+                    st["exp_avg_sq"] = kept["exp_avg_sq"].to(device=p.device, dtype=torch.float32).clone()
+                if "row_step" in kept:
+                    st["row_step"] = kept["row_step"].to(device=p.device, dtype=torch.int64).clone()
+                    occupied += int((st["row_step"] > 0).sum().item())
+                    has_sparse = True
+        self._occupied_buckets = occupied
+        self._has_cpu_sparse_rows = has_sparse
+
+    def optimizer_state_bytes(self, device_type: str | None = None) -> int:
+        total = 0
+        for st in self.state.values():
+            for v in st.values():
+                if isinstance(v, torch.Tensor):
+                    if device_type is None or v.device.type == device_type:
+                        total += v.numel() * v.element_size()
+        return total
+
+    def engram_stats(self) -> dict[str, Any]:
+        engram_params = [
+            p for g in self.param_groups if g.get("sparse_engram", False) for p in g["params"]
+        ]
+        total_buckets = sum(int(p.size(0)) for p in engram_params if p.ndim >= 2)
+        if not engram_params:
+            occupied = 0
+            last_rows = 0
+        elif self._has_cpu_sparse_rows:
+            occupied = self._occupied_buckets
+            last_rows = self._last_unique_rows
+        else:
+            occupied, total_buckets, live_rows = _count_occupied_buckets(engram_params, self.state)
+            last_rows = live_rows if live_rows is not None else self._last_unique_rows
+        e_steps = max(1, self._engram_steps)
+        c_steps = max(1, self._core_steps)
+        return {
+            "occupied_buckets": int(occupied),
+            "total_buckets": int(total_buckets),
+            "last_unique_rows": int(last_rows),
+            "mean_unique_rows": round(self._total_unique_rows / e_steps, 2) if self._engram_steps else 0.0,
+            "engram_step_ms": round(self._engram_step_ms, 4),
+            "core_step_ms": round(self._core_step_ms, 4),
+            "mean_engram_step_ms": round(self._total_engram_step_ms / e_steps, 4) if self._engram_steps else 0.0,
+            "mean_core_step_ms": round(self._total_core_step_ms / c_steps, 4) if self._core_steps else 0.0,
+        }
+
+    def _normuon_views(self, p: torch.nn.Parameter, split_n: int) -> list[torch.Tensor]:
+        """The per-chunk ``[rows, 1]`` second-moment views of ``p`` (``split_n`` equal row blocks), created lazily."""
+        st = self.state[p]
+        if "normuon_v" not in st:
+            st["normuon_v"] = torch.zeros(p.shape[0], 1, dtype=torch.float32, device=p.device)
+        return list(st["normuon_v"].chunk(split_n, dim=0)) if split_n > 1 else [st["normuon_v"]]
+
+    def _step_muon_group(self, group: dict[str, Any]) -> None:
+        lr = group["lr"]
+        wd = group["weight_decay"]
+        mom = group["momentum"]
+        nesterov = group["nesterov"]
+        ns_steps = group["ns_steps"]
+        coeffs = self.ns_coeffs
+
+        if not self.batched_ns:
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                g = p.grad
+                st = self.state[p]
+                if "momentum_buffer" not in st:
+                    st["momentum_buffer"] = torch.zeros_like(p, dtype=torch.float32)
+                buf = st["momentum_buffer"]
+                buf.mul_(mom).add_(g.to(buf.dtype))
+                update = g.to(buf.dtype).add(buf, alpha=mom) if nesterov else buf
+                split_n = int(getattr(p, "_muon_split_dim0", group.get("split_dim0", 1)))
+                if split_n > 1 and p.ndim == 2 and p.shape[0] % split_n == 0:
+                    sub_rows = p.shape[0] // split_n
+                    chunks = [
+                        newton_schulz_5(chunk, steps=ns_steps, compiled=self.compile_ns, coeffs=coeffs)
+                        for chunk in update.chunk(split_n, dim=0)
+                    ]
+                    if self.normuon:
+                        chunks = list(
+                            normuon_normalize_(
+                                torch.stack(chunks, dim=0), self._normuon_views(p, split_n), self.normuon_beta2
+                            ).unbind(0)
+                        )
+                    orth = torch.cat(chunks, dim=0)
+                    scale = 0.2 * math.sqrt(max(sub_rows, p.shape[1]))
+                else:
+                    orth = newton_schulz_5(update, steps=ns_steps, compiled=self.compile_ns, coeffs=coeffs)
+                    if self.normuon:
+                        orth = normuon_normalize_(orth.unsqueeze(0), self._normuon_views(p, 1), self.normuon_beta2)[0]
+                    scale = 0.2 * math.sqrt(max(p.shape[0], p.shape[1]))
+                if wd != 0.0:
+                    if self.cautious_wd:
+                        _cautious_decay_(p, orth, lr * wd)
+                    else:
+                        p.mul_(1.0 - lr * wd)
+                p.add_(orth.to(p.dtype), alpha=-lr * scale)
+            return
+
+        # Shape-batched Muon: split fused projections (e.g. qkv_proj -> Q, K, V) and batch NS5 by chunk shape.
+        buckets: dict[tuple[torch.device, torch.dtype, torch.dtype, int, int], list[tuple[int, int, torch.Tensor]]] = defaultdict(list)
+        param_meta: dict[int, tuple[torch.nn.Parameter, torch.dtype, float, int]] = {}
+        orth_parts: dict[int, list[torch.Tensor | None]] = {}
+
+        for p in group["params"]:
+            if p.grad is None:
+                continue
+            g = p.grad
+            st = self.state[p]
+            if "momentum_buffer" not in st:
+                st["momentum_buffer"] = torch.zeros_like(p, dtype=torch.float32)
+            buf = st["momentum_buffer"]
+            g_buf = g.to(buf.dtype)
+            buf.mul_(mom).add_(g_buf)
+            update = g_buf.add(buf, alpha=mom) if nesterov else buf
+
+            pid = id(p)
+            split_n = int(getattr(p, "_muon_split_dim0", group.get("split_dim0", 1)))
+            if split_n > 1 and p.ndim == 2 and p.shape[0] % split_n == 0:
+                sub_rows = p.shape[0] // split_n
+                scale = 0.2 * math.sqrt(max(sub_rows, p.shape[1]))
+                param_meta[pid] = (p, p.dtype, scale, split_n)
+                orth_parts[pid] = [None] * split_n
+                for part_idx, chunk in enumerate(update.chunk(split_n, dim=0)):
+                    key = (p.device, p.dtype, buf.dtype, sub_rows, p.shape[1])
+                    buckets[key].append((pid, part_idx, chunk))
+            else:
+                scale = 0.2 * math.sqrt(max(p.shape[0], p.shape[1]))
+                param_meta[pid] = (p, p.dtype, scale, 1)
+                orth_parts[pid] = [None]
+                key = (p.device, p.dtype, buf.dtype, p.shape[0], p.shape[1])
+                buckets[key].append((pid, 0, update))
+
+        def nm_views(items: list[tuple[int, int, torch.Tensor]]) -> list[torch.Tensor]:
+            # One [rows, 1] second-moment view per (parameter, chunk) item, in bucket order.
+            views_cache: dict[int, list[torch.Tensor]] = {}
+            out: list[torch.Tensor] = []
+            for pid_i, part_i, _ in items:
+                if pid_i not in views_cache:
+                    p_i, _, _, split_i = param_meta[pid_i]
+                    views_cache[pid_i] = self._normuon_views(p_i, split_i)
+                out.append(views_cache[pid_i][part_i])
+            return out
+
+        for (_, p_dtype, _, _, _), items in buckets.items():
+            if len(items) == 1:
+                pid, part_idx, u_chunk = items[0]
+                orth_batch = newton_schulz_5_batched(
+                    u_chunk.unsqueeze(0), steps=ns_steps, compiled=self.compile_ns, coeffs=coeffs
+                )
+                if self.normuon:  # on the NS output's own dtype, like the unbatched path, before the cast
+                    orth_batch = normuon_normalize_(orth_batch, nm_views(items), self.normuon_beta2)
+                orth_batch = orth_batch.to(p_dtype)
+                orth_parts[pid][part_idx] = orth_batch.squeeze(0)
+            else:
+                stacked = torch.stack([u_c for _, _, u_c in items], dim=0)
+                orth_batch = newton_schulz_5_batched(
+                    stacked, steps=ns_steps, compiled=self.compile_ns, coeffs=coeffs
+                )
+                if self.normuon:
+                    orth_batch = normuon_normalize_(orth_batch, nm_views(items), self.normuon_beta2)
+                orth_batch = orth_batch.to(p_dtype)
+                for (pid, part_idx, _), o_chunk in zip(items, orth_batch.unbind(0)):
+                    orth_parts[pid][part_idx] = o_chunk
+
+        apply_buckets: dict[tuple[torch.device, torch.dtype, float], tuple[list[torch.nn.Parameter], list[torch.Tensor]]] = {}
+        for pid, (p, p_dtype, scale, split_n) in param_meta.items():
+            parts = orth_parts[pid]
+            orth_full = parts[0] if split_n == 1 else torch.cat(parts, dim=0)  # type: ignore[arg-type]
+            assert orth_full is not None
+            ak = (p.device, p_dtype, scale)
+            if ak not in apply_buckets:
+                apply_buckets[ak] = ([], [])
+            apply_buckets[ak][0].append(p)
+            apply_buckets[ak][1].append(orth_full)
+
+        for (_, _, scale), (ps, orth_list) in apply_buckets.items():
+            if wd != 0.0 and self.cautious_wd:
+                _cautious_decay_foreach_(ps, orth_list, lr * wd)
+            if len(ps) == 1:
+                if wd != 0.0 and not self.cautious_wd:
+                    ps[0].mul_(1.0 - lr * wd)
+                ps[0].add_(orth_list[0], alpha=-lr * scale)
+            else:
+                if wd != 0.0 and not self.cautious_wd:
+                    torch._foreach_mul_(ps, 1.0 - lr * wd)
+                torch._foreach_add_(ps, orth_list, alpha=-lr * scale)
+
+    def _step_adamw_group(self, group: dict[str, Any]) -> None:
+        lr = group["lr"]
+        wd = group["weight_decay"]
+        beta1, beta2 = group["betas"]
+        eps = group["eps"]
+
+        # Fast-path foreach buckets for same-device FP32 params at the same step
+        foreach_buckets: dict[tuple[torch.device, int], tuple[list, list, list, list]] = {}
+        scalar_params: list[torch.nn.Parameter] = []
+
+        for p in group["params"]:
+            if p.grad is None:
+                continue
+            st = self.state[p]
+            if p.grad.is_sparse:
+                g_sp = p.grad.coalesce()
+                if g_sp._nnz() == 0:
+                    continue
+                idx = g_sp.indices()[0]
+                g_rows = g_sp.values().float()
+                if "exp_avg" not in st:
+                    st["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
+                    st["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+                    st["row_step"] = torch.zeros(p.size(0), dtype=torch.int64, device=p.device)
+                m_rows = st["exp_avg"].index_select(0, idx)
+                v_rows = st["exp_avg_sq"].index_select(0, idx)
+                r_steps = st["row_step"].index_select(0, idx) + 1
+                m_rows.mul_(beta1).add_(g_rows, alpha=1.0 - beta1)
+                v_rows.mul_(beta2).addcmul_(g_rows, g_rows, value=1.0 - beta2)
+                r_f = r_steps.float().unsqueeze(-1)
+                bc1 = 1.0 - (beta1 ** r_f)
+                bc2 = 1.0 - (beta2 ** r_f)
+                denom = (v_rows.sqrt() / bc2.sqrt()).add_(eps)
+                delta = (m_rows / denom) * (-lr / bc1)
+                if wd != 0.0:
+                    p_rows = p.index_select(0, idx).float()
+                    decay_rows = p_rows * ((m_rows * p_rows) > 0).to(p_rows.dtype) if self.cautious_wd else p_rows
+                    delta = delta - (lr * wd) * decay_rows
+                st["exp_avg"].index_copy_(0, idx, m_rows)
+                st["exp_avg_sq"].index_copy_(0, idx, v_rows)
+                st["row_step"].index_copy_(0, idx, r_steps)
+                p.index_add_(0, idx, delta.to(p.dtype))
+                continue
+
+            if "step" not in st:
+                st["step"] = 0
+                st["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
+                st["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+            st["step"] += 1
+            if p.dtype == torch.float32 and p.grad.dtype == torch.float32:
+                key = (p.device, int(st["step"]))
+                if key not in foreach_buckets:
+                    foreach_buckets[key] = ([], [], [], [])
+                ps, gs, ms, vs = foreach_buckets[key]
+                ps.append(p)
+                gs.append(p.grad)
+                ms.append(st["exp_avg"])
+                vs.append(st["exp_avg_sq"])
+            else:
+                scalar_params.append(p)
+
+        for (_, step_val), (ps, gs, ms, vs) in foreach_buckets.items():
+            torch._foreach_mul_(ms, beta1)
+            torch._foreach_add_(ms, gs, alpha=1.0 - beta1)
+            torch._foreach_mul_(vs, beta2)
+            torch._foreach_addcmul_(vs, gs, gs, value=1.0 - beta2)
+            bc1 = 1.0 - beta1 ** step_val
+            bc2 = 1.0 - beta2 ** step_val
+            if wd != 0.0:
+                if self.cautious_wd:
+                    _cautious_decay_foreach_(ps, ms, lr * wd)
+                else:
+                    torch._foreach_mul_(ps, 1.0 - lr * wd)
+            denom = torch._foreach_sqrt(vs)
+            torch._foreach_div_(denom, math.sqrt(bc2))
+            torch._foreach_add_(denom, eps)
+            torch._foreach_addcdiv_(ps, ms, denom, value=-(lr / bc1))
+
+        for p in scalar_params:
+            g = p.grad.float()
+            st = self.state[p]
+            m, v = st["exp_avg"], st["exp_avg_sq"]
+            m.mul_(beta1).add_(g, alpha=1.0 - beta1)
+            v.mul_(beta2).addcmul_(g, g, value=1.0 - beta2)
+            bc1 = 1.0 - beta1 ** st["step"]
+            bc2 = 1.0 - beta2 ** st["step"]
+            if wd != 0.0:
+                if self.cautious_wd:
+                    _cautious_decay_(p, m, lr * wd)
+                else:
+                    p.mul_(1.0 - lr * wd)
+            denom = (v.sqrt() / math.sqrt(bc2)).add_(eps)
+            p.add_((m / denom).to(p.dtype), alpha=-(lr / bc1))
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        core_ms = 0.0
+        engram_ms = 0.0
+        ran_core = False
+        ran_engram = False
+        step_unique_rows = 0
+        step_newly_occupied = 0
+
+        for group in self.param_groups:
+            if group.get("use_muon", False):
+                _timing_sync(self.sync_timing)
+                t0 = time.perf_counter()
+                self._step_muon_group(group)
+                _timing_sync(self.sync_timing)
+                core_ms += (time.perf_counter() - t0) * 1000.0
+                ran_core = True
+
+            elif group.get("sparse_engram", False):
+                _timing_sync(self.sync_timing)
+                t0 = time.perf_counter()
+                touched_idx = (
+                    self._engram_module.pop_touched_buckets()
+                    if self._engram_module is not None and hasattr(self._engram_module, "pop_touched_buckets")
+                    else None
+                )
+                has_grad = any(p.grad is not None for p in group["params"])
+                if has_grad:
+                    beta1, beta2 = group["betas"]
+                    new_occ, u_rows = _step_sparse_engram_params(
+                        group["params"],
+                        self.state,
+                        group["lr"],
+                        beta1,
+                        beta2,
+                        group["eps"],
+                        touched_idx,
+                    )
+                    step_newly_occupied += new_occ
+                    step_unique_rows += u_rows
+                    if u_rows > 0:
+                        self._has_cpu_sparse_rows = True
+                    ran_engram = True
+                _timing_sync(self.sync_timing)
+                engram_ms += (time.perf_counter() - t0) * 1000.0
+
+            else:
+                _timing_sync(self.sync_timing)
+                t0 = time.perf_counter()
+                self._step_adamw_group(group)
+                _timing_sync(self.sync_timing)
+                core_ms += (time.perf_counter() - t0) * 1000.0
+                ran_core = True
+
+        self._core_step_ms = core_ms
+        self._engram_step_ms = engram_ms
+        if ran_core:
+            self._core_steps += 1
+            self._total_core_step_ms += core_ms
+        if ran_engram:
+            self._engram_steps += 1
+            self._total_engram_step_ms += engram_ms
+            self._occupied_buckets += step_newly_occupied
+            self._last_unique_rows = step_unique_rows
+            self._total_unique_rows += step_unique_rows
+
+        return loss
+
+
+class _DirectMLAdamW(torch.optim.AdamW):
+    """Scalar FP32 AdamW using device-supported multiply/add first-moment updates.
+
+    Native AdamW's ``lerp_`` first-moment update falls back to CPU in torch-directml
+    0.2.5. The state layout stays compatible with native AdamW checkpoints.
+    """
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        for group in self.param_groups:
+            if any(group.get(flag, False) for flag in ("capturable", "differentiable", "fused", "foreach")):
+                raise ValueError("DirectML AdamW requires scalar, non-capturable updates")
+            if isinstance(group["lr"], torch.Tensor):
+                raise ValueError("DirectML AdamW requires a numeric learning rate")
+            for param in group["params"]:
+                if param.dtype != torch.float32:
+                    raise ValueError("DirectML AdamW requires FP32 parameters")
+                if param.grad is not None and param.grad.is_sparse:
+                    raise RuntimeError("AdamW does not support sparse gradients")
+
+        for group in self.param_groups:
+            beta1, beta2 = group["betas"]
+            for param in group["params"]:
+                if param.grad is None:
+                    continue
+                grad = -param.grad if group["maximize"] else param.grad
+                state = self.state[param]
+                if not state:
+                    state["step"] = torch.tensor(0.0, device="cpu")
+                    state["exp_avg"] = torch.zeros_like(param, memory_format=torch.preserve_format)
+                    state["exp_avg_sq"] = torch.zeros_like(param, memory_format=torch.preserve_format)
+                    if group["amsgrad"]:
+                        state["max_exp_avg_sq"] = torch.zeros_like(param, memory_format=torch.preserve_format)
+
+                state["step"].add_(1)
+                step = state["step"].item()
+                param.mul_(1.0 - group["lr"] * group["weight_decay"])
+                exp_avg, exp_avg_sq = state["exp_avg"], state["exp_avg_sq"]
+                exp_avg.mul_(beta1).add_(grad, alpha=1.0 - beta1)
+                exp_avg_sq.mul_(beta2).addcmul_(grad, grad, value=1.0 - beta2)
+                variance = exp_avg_sq
+                if group["amsgrad"]:
+                    variance = state["max_exp_avg_sq"]
+                    torch.maximum(variance, exp_avg_sq, out=variance)
+                denom = (variance.sqrt() / math.sqrt(1.0 - beta2 ** step)).add_(group["eps"])
+                param.addcdiv_(exp_avg, denom, value=-(group["lr"] / (1.0 - beta1 ** step)))
+        return loss
+
+
+class DualOptimizer:
+    """Thin wrapper pairing a native fused GPU core optimizer with sparse row-only CPU Engram AdamW.
+
+    Exposes the full optimizer contract expected by `train_lm.py` and `checkpointing.py`:
+    `param_groups`, `zero_grad`, `step`, `state_dict`, `load_state_dict`,
+    `optimizer_state_bytes`, and `engram_stats`.
+    """
+
+    def __init__(
+        self,
+        core_optimizer: Optimizer | None,
+        engram_optimizer: Optimizer | None = None,
+        engram_module: Any = None,
+    ):
+        self.core_optimizer = core_optimizer
+        self.engram_optimizer = engram_optimizer
+        self._engram_module = engram_module
+        self._core_step_ms: float = 0.0
+        self._engram_step_ms: float = 0.0
+        self._total_core_step_ms: float = 0.0
+        self._total_engram_step_ms: float = 0.0
+        self._core_steps: int = 0
+        self._engram_steps: int = 0
+        self._sync_timing: bool = False  # see _timing_sync
+
+    @property
+    def sync_timing(self) -> bool:
+        return self._sync_timing
+
+    @sync_timing.setter
+    def sync_timing(self, enabled: bool) -> None:
+        self._sync_timing = bool(enabled)
+        if isinstance(self.engram_optimizer, SparseEngramAdamW):
+            self.engram_optimizer.sync_timing = self._sync_timing
+
+    @property
+    def param_groups(self) -> list[dict[str, Any]]:
+        groups: list[dict[str, Any]] = []
+        if self.core_optimizer is not None:
+            groups.extend(self.core_optimizer.param_groups)
+        if self.engram_optimizer is not None:
+            groups.extend(self.engram_optimizer.param_groups)
+        return groups
+
+    @property
+    def defaults(self) -> dict[str, Any]:
+        if self.core_optimizer is not None:
+            return self.core_optimizer.defaults
+        if self.engram_optimizer is not None:
+            return self.engram_optimizer.defaults
+        return {}
+
+    @property
+    def state(self) -> dict[torch.nn.Parameter, dict[str, Any]]:
+        merged: dict[torch.nn.Parameter, dict[str, Any]] = {}
+        if self.core_optimizer is not None:
+            merged.update(self.core_optimizer.state)
+        if self.engram_optimizer is not None:
+            merged.update(self.engram_optimizer.state)
+        return merged
+
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        if self.core_optimizer is not None:
+            self.core_optimizer.zero_grad(set_to_none=set_to_none)
+        if self.engram_optimizer is not None:
+            self.engram_optimizer.zero_grad(set_to_none=set_to_none)
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        core_ms = 0.0
+        if self.core_optimizer is not None:
+            _timing_sync(self.sync_timing)
+            t0 = time.perf_counter()
+            self.core_optimizer.step()
+            _timing_sync(self.sync_timing)
+            core_ms = (time.perf_counter() - t0) * 1000.0
+            self._core_steps += 1
+            self._total_core_step_ms += core_ms
+        self._core_step_ms = core_ms
+
+        engram_ms = 0.0
+        if self.engram_optimizer is not None:
+            if isinstance(self.engram_optimizer, SparseEngramAdamW):
+                self.engram_optimizer.sync_timing = self._sync_timing
+                self.engram_optimizer.step()
+                engram_ms = self.engram_optimizer._last_step_ms
+            else:
+                _timing_sync(self._sync_timing)
+                t0 = time.perf_counter()
+                self.engram_optimizer.step()
+                _timing_sync(self._sync_timing)
+                engram_ms = (time.perf_counter() - t0) * 1000.0
+            self._engram_steps += 1
+            self._total_engram_step_ms += engram_ms
+        self._engram_step_ms = engram_ms
+
+        return loss
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "type": "DualOptimizer",
+            "core": self.core_optimizer.state_dict() if self.core_optimizer is not None else None,
+            "engram": self.engram_optimizer.state_dict() if self.engram_optimizer is not None else None,
+            "telemetry": {
+                "core_step_ms": self._core_step_ms,
+                "engram_step_ms": self._engram_step_ms,
+                "total_core_step_ms": self._total_core_step_ms,
+                "total_engram_step_ms": self._total_engram_step_ms,
+                "core_steps": self._core_steps,
+                "engram_steps": self._engram_steps,
+            },
+        }
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        for optimizer, saved in (
+            (self.core_optimizer, state_dict.get("core")),
+            (self.engram_optimizer, state_dict.get("engram")),
+        ):
+            if optimizer is None or saved is None:
+                continue
+            if isinstance(optimizer, torch.optim.AdamW) and any(
+                p.device.type == "privateuseone" for group in optimizer.param_groups for p in group["params"]
+            ):
+                # A CUDA checkpoint may restore fused/capturable flags and device step
+                # counters. Keep DirectML on scalar AdamW before PyTorch casts the state.
+                saved = dict(saved)
+                groups = [dict(group) for group in saved["param_groups"]]
+                states = dict(saved["state"])
+                for current_group, saved_group in zip(optimizer.param_groups, groups):
+                    if any(p.device.type == "privateuseone" for p in current_group["params"]):
+                        saved_group.update(fused=False, foreach=False, capturable=False)
+                        for param_id in saved_group["params"]:
+                            entry = states.get(param_id)
+                            if isinstance(entry, dict) and isinstance(entry.get("step"), torch.Tensor):
+                                entry = dict(entry)
+                                entry["step"] = entry["step"].detach().cpu()
+                                states[param_id] = entry
+                saved["param_groups"] = groups
+                saved["state"] = states
+            optimizer.load_state_dict(saved)
+        tel = state_dict.get("telemetry") or {}
+        self._core_step_ms = float(tel.get("core_step_ms", 0.0))
+        self._engram_step_ms = float(tel.get("engram_step_ms", 0.0))
+        self._total_core_step_ms = float(tel.get("total_core_step_ms", 0.0))
+        self._total_engram_step_ms = float(tel.get("total_engram_step_ms", 0.0))
+        self._core_steps = int(tel.get("core_steps", 0))
+        self._engram_steps = int(tel.get("engram_steps", 0))
+
+    def optimizer_state_bytes(self, device_type: str | None = None) -> int:
+        total = 0
+        for opt in (self.core_optimizer, self.engram_optimizer):
+            if opt is None:
+                continue
+            if hasattr(opt, "optimizer_state_bytes"):
+                total += int(opt.optimizer_state_bytes(device_type=device_type))
+            else:
+                for st in opt.state.values():
+                    for v in st.values():
+                        if isinstance(v, torch.Tensor):
+                            if device_type is None or v.device.type == device_type:
+                                total += v.numel() * v.element_size()
+        return total
+
+    def engram_stats(self) -> dict[str, Any]:
+        c_steps = max(1, self._core_steps)
+        e_steps = max(1, self._engram_steps)
+        if self.engram_optimizer is None:
+            return {
+                "occupied_buckets": 0,
+                "total_buckets": 0,
+                "last_unique_rows": 0,
+                "mean_unique_rows": 0.0,
+                "engram_step_ms": 0.0,
+                "core_step_ms": round(self._core_step_ms, 4),
+                "mean_engram_step_ms": 0.0,
+                "mean_core_step_ms": round(self._total_core_step_ms / c_steps, 4) if self._core_steps else 0.0,
+            }
+
+        if isinstance(self.engram_optimizer, SparseEngramAdamW):
+            stats = self.engram_optimizer.engram_stats()
+            stats["core_step_ms"] = round(self._core_step_ms, 4)
+            stats["mean_core_step_ms"] = (
+                round(self._total_core_step_ms / c_steps, 4) if self._core_steps else 0.0
+            )
+            return stats
+
+        # GPU-resident fused AdamW Engram optimizer
+        engram_params = [p for g in self.engram_optimizer.param_groups for p in g["params"]]
+        occupied, total_buckets, live_rows = _count_occupied_buckets(
+            engram_params, self.engram_optimizer.state
+        )
+        return {
+            "occupied_buckets": int(occupied),
+            "total_buckets": int(total_buckets),
+            "last_unique_rows": int(live_rows) if live_rows is not None else 0,
+            "mean_unique_rows": 0.0,
+            "engram_step_ms": round(self._engram_step_ms, 4),
+            "core_step_ms": round(self._core_step_ms, 4),
+            "mean_engram_step_ms": round(self._total_engram_step_ms / e_steps, 4) if self._engram_steps else 0.0,
+            "mean_core_step_ms": round(self._total_core_step_ms / c_steps, 4) if self._core_steps else 0.0,
+        }
+
+
+def build_fused_adamw_with_sparse_engram(
+    model: torch.nn.Module,
+    lr: float = 6e-4,
+    weight_decay: float = 0.05,
+    engram_lr: float | None = None,
+    betas: tuple[float, float] = (0.9, 0.95),
+    eps: float = 1e-8,
+    fused: bool | None = None,
+) -> DualOptimizer:
+    """Pair native AdamW on core params with sparse CPU Engram Adam.
+
+    CUDA core params use fused AdamW by default. DirectML (``privateuseone``) params
+    use scalar AdamW updates with ``foreach=False`` for its portable FP32 path.
+
+    Parameter decay policy matches `HybridMuonAdamW.from_model` exactly:
+      - 2D+ core weights (excluding embeddings & lm_head) get `weight_decay`.
+      - 1D norms/biases/gates, embeddings, lm_head and the K/V short-conv taps (`kv_conv`) get `weight_decay=0.0`.
+      - `engram.table` gets `weight_decay=0.0`, `lr=engram_lr or lr * 2.0`, and uses
+        the exact same sparse row-only CPU Adam update when pinned on CPU.
+    """
+    adam_decay: list[torch.nn.Parameter] = []
+    adam_nodecay: list[torch.nn.Parameter] = []
+    engram_params: list[torch.nn.Parameter] = []
+    seen: set[int] = set()
+    for name, p in model.named_parameters():
+        if not p.requires_grad or id(p) in seen:
+            continue
+        seen.add(id(p))
+        lname = name.lower()
+        if "engram.table" in lname or getattr(p, "_orrery_sparse_embed", False):
+            engram_params.append(p)
+        elif "kv_conv" in lname or "short_conv" in lname or "router" in lname:
+            adam_nodecay.append(p)  # conv taps & routing weights: exempt from weight decay
+        elif p.ndim >= 2 and "embed" not in lname and "lm_head" not in lname:
+            adam_decay.append(p)
+        else:
+            adam_nodecay.append(p)
+
+    core_groups: list[dict[str, Any]] = []
+    if adam_decay:
+        core_groups.append({"params": adam_decay, "lr": lr, "weight_decay": weight_decay})
+    if adam_nodecay:
+        core_groups.append({"params": adam_nodecay, "lr": lr, "weight_decay": 0.0})
+
+    core_all = adam_decay + adam_nodecay
+    core_foreach = False if any(p.device.type == "privateuseone" for p in core_all) else None
+    core_optimizer_cls = _DirectMLAdamW if core_foreach is False else torch.optim.AdamW
+    if fused is None:
+        use_fused_core = bool(core_all) and all(p.device.type == "cuda" for p in core_all)
+    else:
+        use_fused_core = bool(fused)
+
+    core_opt: Optimizer | None = None
+    if core_groups:
+        try:
+            core_opt = core_optimizer_cls(
+                core_groups,
+                lr=lr,
+                betas=betas,
+                eps=eps,
+                weight_decay=weight_decay,
+                fused=use_fused_core,
+                foreach=core_foreach,
+            )
+        except RuntimeError:
+            core_opt = core_optimizer_cls(
+                core_groups,
+                lr=lr,
+                betas=betas,
+                eps=eps,
+                weight_decay=weight_decay,
+                fused=False,
+                foreach=core_foreach,
+            )
+
+    engram_mod = _find_engram_module(model)
+    eng_lr = engram_lr if engram_lr is not None else lr * 2.0
+    engram_opt: Optimizer | None = None
+    if engram_params:
+        if any(p.device.type == "cpu" or getattr(p, "_orrery_sparse_embed", False) for p in engram_params):
+            engram_opt = SparseEngramAdamW(
+                [{"params": engram_params, "lr": eng_lr, "weight_decay": 0.0}],
+                lr=eng_lr,
+                betas=betas,
+                eps=eps,
+                weight_decay=0.0,
+                engram_module=engram_mod,
+            )
+        else:
+            use_fused_eng = all(p.device.type == "cuda" for p in engram_params) if fused is None else bool(fused)
+            engram_foreach = False if any(p.device.type == "privateuseone" for p in engram_params) else None
+            engram_optimizer_cls = _DirectMLAdamW if engram_foreach is False else torch.optim.AdamW
+            try:
+                engram_opt = engram_optimizer_cls(
+                    [{"params": engram_params, "lr": eng_lr, "weight_decay": 0.0}],
+                    lr=eng_lr,
+                    betas=betas,
+                    eps=eps,
+                    weight_decay=0.0,
+                    fused=use_fused_eng,
+                    foreach=engram_foreach,
+                )
+            except RuntimeError:
+                engram_opt = engram_optimizer_cls(
+                    [{"params": engram_params, "lr": eng_lr, "weight_decay": 0.0}],
+                    lr=eng_lr,
+                    betas=betas,
+                    eps=eps,
+                    weight_decay=0.0,
+                    fused=False,
+                    foreach=engram_foreach,
+                )
+
+    return DualOptimizer(
+        core_optimizer=core_opt,
+        engram_optimizer=engram_opt,
+        engram_module=engram_mod,
+    )
