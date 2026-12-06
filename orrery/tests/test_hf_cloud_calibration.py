@@ -778,3 +778,49 @@ def test_reconcile_marks_pending_entries_and_never_lowers_spend(ct, tmp_path):
     # idempotent: the claimed job is not matched twice
     assert ct.reconcile_spend_ledger(ledger_path=ledger, api=ListApi())["matched"] == []
     assert not (tmp_path / "ledger.json.lock").exists()
+
+
+def _write_proof(tmp_path, **extra):
+    p = tmp_path / "proof.json"
+    p.write_text(json.dumps({"blocked_hits": 0, **extra}), encoding="utf-8")
+    return p
+
+
+def test_worker_proof_check_rejects_nested_blocked_hits(ct, tmp_path):
+    ct._verify_decontamination_proof_file(_write_proof(tmp_path))  # clean proof passes
+    with pytest.raises(ValueError, match="cpt_sample_audit"):
+        ct._verify_decontamination_proof_file(_write_proof(tmp_path, cpt_sample_audit={"blocked_hits": 2}))
+    with pytest.raises(ValueError, match="x.jsonl"):
+        ct._verify_decontamination_proof_file(
+            _write_proof(tmp_path, files={"x.jsonl": {"blocked_hits": 1}, "y.jsonl": {"blocked_hits": 0}})
+        )
+
+
+def _remote_state(tmp_path, meta):
+    """Fake downloader serving a latest.json (meta) and a small state file."""
+    state = b"state-bytes"
+    meta = dict(meta)
+    meta.setdefault("path", "state/step_000001/training_state.pt")
+
+    def dl(*, repo_id, filename, local_dir, repo_type, token=None):
+        out = Path(local_dir) / filename
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(json.dumps(meta).encode() if filename == "latest.json" else state)
+        return str(out)
+
+    return dl, hashlib.sha256(state).hexdigest()
+
+
+def test_pull_latest_remote_state_requires_sha256(ct, tmp_path):
+    dl, good = _remote_state(tmp_path, {"step": 1})  # no sha256 at all
+    with pytest.raises(ValueError, match="no sha256"):
+        ct._pull_latest_remote_state(checkpoint_repo="u/c", dest_dir=tmp_path / "a", token=None, file_downloader=dl)
+    dl, good = _remote_state(tmp_path, {"step": 1, "sha256": ""})
+    with pytest.raises(ValueError, match="no sha256"):
+        ct._pull_latest_remote_state(checkpoint_repo="u/c", dest_dir=tmp_path / "b", token=None, file_downloader=dl)
+    dl, good = _remote_state(tmp_path, {"step": 1, "sha256": "0" * 64})
+    with pytest.raises(ValueError, match="mismatch"):
+        ct._pull_latest_remote_state(checkpoint_repo="u/c", dest_dir=tmp_path / "c", token=None, file_downloader=dl)
+    dl, good = _remote_state(tmp_path, {"step": 1, "sha256": hashlib.sha256(b"state-bytes").hexdigest()})
+    got = ct._pull_latest_remote_state(checkpoint_repo="u/c", dest_dir=tmp_path / "d", token=None, file_downloader=dl)
+    assert got["step"] == 1

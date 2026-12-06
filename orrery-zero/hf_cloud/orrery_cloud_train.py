@@ -573,6 +573,18 @@ def _verify_decontamination_proof_file(proof_path: Path) -> dict[str, Any]:
     hits = int(proof["blocked_hits"])
     if hits != 0:
         raise ValueError(f"Decontamination gate failed ({p}): blocked_hits={hits} != 0")
+    cpt_audit = proof.get("cpt_sample_audit")
+    if isinstance(cpt_audit, dict) and "blocked_hits" in cpt_audit:
+        cpt_hits = int(cpt_audit["blocked_hits"])
+        if cpt_hits != 0:
+            raise ValueError(f"Decontamination gate failed ({p}): cpt_sample_audit blocked_hits={cpt_hits} != 0")
+    files_section = proof.get("files")
+    if isinstance(files_section, dict):
+        for fname, meta in files_section.items():
+            if isinstance(meta, dict) and "blocked_hits" in meta and int(meta["blocked_hits"]) != 0:
+                raise ValueError(
+                    f"Decontamination gate failed ({p}): file {fname!r} blocked_hits={meta['blocked_hits']} != 0"
+                )
     return proof
 
 
@@ -2166,10 +2178,11 @@ def _pull_latest_remote_state(
     if not state_local.is_file():
         raise FileNotFoundError(f"Remote latest.json points to missing checkpoint file: {rel_state}")
     expected_sha = meta.get("sha256")
-    if isinstance(expected_sha, str) and expected_sha:
-        actual_sha = _sha256_file(state_local)
-        if actual_sha != expected_sha:
-            raise ValueError(f"Remote state SHA-256 mismatch for {rel_state}: expected {expected_sha}, got {actual_sha}")
+    if not isinstance(expected_sha, str) or not expected_sha:
+        raise ValueError(f"Remote latest.json has no sha256 for {rel_state}; refusing to resume from an unverified state")
+    actual_sha = _sha256_file(state_local)
+    if actual_sha != expected_sha:
+        raise ValueError(f"Remote state SHA-256 mismatch for {rel_state}: expected {expected_sha}, got {actual_sha}")
 
     lr_choice = meta.get("lr_choice")
     return {
