@@ -40,7 +40,8 @@ def test_planted_near_dup_is_found_and_unique_docs_are_not(hasher):
     r = A.analyse_docs("python", _docs(base, _near(base), _py(2), _py(3)), None, hasher)
     nd = r["near_dup"]
     assert nd["clusters"] == 1 and nd["remaining_docs"] == 1 and nd["largest_cluster"] == 2
-    assert nd["remaining_bytes"] == len(_near(base).encode()) or nd["remaining_bytes"] == len(base.encode())
+    # sha1 order keeps the first (base); the removed document is the near copy
+    assert nd["remaining_bytes"] == len(_near(base).encode())
     assert 0 < nd["bytes_share"] < 0.5
 
 
@@ -132,7 +133,8 @@ def test_decision_rules_fire_and_stay_quiet():
     assert A.decide(over_all, {"python": 0.5}, sampled=False)["rule1_rebuild"]["status"] == "FIRES"
     # 2% overall (no fire) but 4% in a language with repeat > 1 -> fires; same 4% with repeat <= 1 -> quiet
     mixed = [_result("lua", 10, 1000, 40), _result("python", 10, 100000, 0)]
-    assert A.decide(mixed, {"lua": 1.5, "python": 0.6}, False)["rule1_rebuild"]["languages_over_3pct_with_repeat_gt_1"] == ["lua"]
+    dm = A.decide(mixed, {"lua": 1.5, "python": 0.6}, False)["rule1_rebuild"]
+    assert dm["languages_over_3pct_with_repeat_gt_1"] == ["lua"] and dm["status"] == "FIRES"
     big = [_result("lua", 10, 1000, 40), _result("python", 10, 1000000, 0)]
     assert A.decide(big, {"lua": 0.9}, False)["rule1_rebuild"]["status"] == "does not fire"
     sampled = [dict(_result("python", 10, 1000, 0), sampled=True)]
@@ -156,19 +158,72 @@ def test_sampling_is_deterministic_and_rate_bounded():
     assert all(A.in_sample(d, 1.0) for d in docs)
 
 
-def test_end_to_end_on_a_tiny_split(tmp_path):
+def _tiny(tmp_path):
     split = tmp_path / "split"
     gen = split / "gen-x"
     (gen / "train").mkdir(parents=True)
-    (gen / "heldout").mkdir(parents=True)
     base = _py(21)
     rows = [{"text": base, "sha1": "00000001"}, {"text": _near(base), "sha1": "00000002"}, {"text": _py(22), "sha1": "00000003"}]
     (gen / "train" / "python.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
-    (gen / "heldout" / "python.jsonl").write_text("", encoding="utf-8")
+    other = [{"text": "all:\n\techo hi\n" + "\n".join(f"t{i}:\n\techo {i}" for i in range(15)) + "\n", "sha1": "00000009"}]
+    (gen / "train" / "makefile.jsonl").write_text("".join(json.dumps(r) + "\n" for r in other), encoding="utf-8")
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    a = "\n".join(f"statement_number_{i} = compute({i})" for i in range(12)) + "\n"
+    raw_rows = [{"text": base}, {"text": _py(22)}, {"text": base + "# extra\n"}, {"text": a}]
+    (raw / "python.jsonl").write_text("".join(json.dumps(r) + "\n" for r in raw_rows), encoding="utf-8")
+    return split, raw
+
+
+def _common(split, raw, tmp_path, out):
+    return ["--split-dir", str(split), "--raw-dir", str(raw), "--out", str(out),
+            "--shard-manifest", str(tmp_path / "none.json")]
+
+
+def _stable(out):
+    rep = json.loads((out / "report-full.json").read_text(encoding="utf-8"))
+    for k in ("wall_seconds", "peak_rss_bytes", "timing", "workers"):
+        rep.pop(k)
+    md = "\n".join(l for l in (out / "report-full.md").read_text(encoding="utf-8").splitlines() if not l.startswith("- wall:"))
+    return json.dumps(rep, sort_keys=True), md
+
+
+def test_end_to_end_on_a_tiny_split_with_the_b_branch(tmp_path):
+    split, raw = _tiny(tmp_path)
     out = tmp_path / "out"
-    rc = A.main(["--split-dir", str(split), "--out", str(out), "--langs", "python", "--removal-langs",
-                 "--shard-manifest", str(tmp_path / "none.json")])
+    rc = A.main(_common(split, raw, tmp_path, out) + ["--langs", "python", "--removal-langs", "python"])
     assert rc == 0
     rep = json.loads((out / "report-full.json").read_text(encoding="utf-8"))
-    assert rep["languages"][0]["near_dup"]["remaining_docs"] == 1 and rep["peak_rss_bytes"] >= 0
+    py = rep["languages"][0]
+    assert py["near_dup"]["remaining_docs"] == 1 and rep["peak_rss_bytes"] >= 0
+    rm = py["removals"]
+    assert rm["removed_docs"] == 1 and rm["index"] == "line-rule replay kept set" and rm["index_docs"] == 3
+    assert rm["with_partner_docs"] == 1 and rm["no_partner_docs"] == 0
     assert (out / "report-full.md").read_text(encoding="utf-8").startswith("# C2-1")
+
+
+def test_full_mode_defaults_removal_langs_to_every_language_with_a_raw_file(tmp_path):
+    split, raw = _tiny(tmp_path)
+    out = tmp_path / "out"
+    assert A.main(_common(split, raw, tmp_path, out)) == 0
+    rep = json.loads((out / "report-full.json").read_text(encoding="utf-8"))
+    by = {r["lang"]: r for r in rep["languages"]}
+    assert rep["removal_langs"] == ["python"] and by["python"]["removals"]["removed_docs"] == 1
+    assert "removals" not in by["makefile"] and rep["langs_without_removal_data"] == ["makefile"]
+    assert rep["decisions"]["rule2_minhash_only"]["not_evaluated_for"] == ["makefile"]
+    assert "not evaluated" in (out / "report-full.md").read_text(encoding="utf-8")
+
+
+def test_paths_are_required(tmp_path, monkeypatch):
+    for k in ("ORRERY_SPLIT_DIR", "ORRERY_RAW_DIR", "ORRERY_SHARD_MANIFEST", "ORRERY_AUDIT_OUT"):
+        monkeypatch.delenv(k, raising=False)
+    with pytest.raises(SystemExit):
+        A.main(["--out", str(tmp_path)])
+
+
+def test_workers_output_matches_single_worker(tmp_path):
+    split, raw = _tiny(tmp_path)
+    o1, o2 = tmp_path / "o1", tmp_path / "o2"
+    assert A.main(_common(split, raw, tmp_path, o1) + ["--workers", "1"]) == 0
+    assert A.main(_common(split, raw, tmp_path, o2) + ["--workers", "2"]) == 0
+    assert _stable(o1) == _stable(o2)

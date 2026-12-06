@@ -6,7 +6,8 @@ Reads the v4 train split and reports, per language:
     ``import_external.minhash``) over the train documents; one document per cluster is kept (most stars, then lowest
     sha1) and the rest are counted as remaining near-dups, as a share of documents and of bytes;
 (b) for the documents the line rule removed (replayed from the raw corpus with the split builder's own code), the
-    share that has a MinHash partner among the kept documents (train + held-out) and the share that has none;
+    share that has a MinHash partner among the documents the same replay KEPT (the docs that passed the line rule;
+    this is the replay's kept set, not the train + held-out split files) and the share that has none;
 (c) parse-failure rate by documents and by lexical tokens, for languages that have a parser (``parsing``).
 
 It prints which of the proposed C2 decision rules fire. Nothing here executes corpus code: documents are only tokenised
@@ -19,13 +20,23 @@ used when a row has one (fixtures do); otherwise every document counts as 0 star
 Sampling: ``--sample-rate r`` keeps the documents whose sha1 hashes below ``r``. Cluster partners are then also thinned
 by about ``r``, so (a) from a sample is biased LOW; a rule that fires on a sample fires on the corpus, a rule that does
 not fire is reported ``undecided``. Languages in ``--removal-langs`` are read in full (rate 1.0) so (b) is valid.
+``--removal-langs`` defaults to every language that has a raw file when the run is full (``--sample-rate`` 1.0 or
+absent) and to ``DEFAULT_REMOVAL_LANGS`` when sampling. The report lists every language without (b) (no raw file, or the
+line rule removed nothing) and rule 2 is printed as "not evaluated" for them.
 
-Memory is bounded: one language at a time, documents streamed, only (n, 128) uint32 signatures and small per-document
-scalars held. Single process, single thread (the MinHash memo is not shared).
+Memory is bounded: one language at a time per worker, documents streamed, only (n, 128) uint32 signatures and small
+per-document scalars held, a fresh MinHasher per language and a capped token memo. ``--workers N`` runs one language
+per task in a spawn process pool; results are merged sorted by language so the JSON (timing keys aside) does not depend
+on N. Peak working set per task is printed.
+
+Full run (placeholders, no real paths):
+    python audit_v4_corpus_gates.py --raw-dir <RAW_DIR> --split-dir <SPLIT_DIR> --shard-manifest <SHARD_MANIFEST> --out <OUT_DIR> --workers 4
 """
 from __future__ import annotations
 
 import argparse
+import concurrent.futures as cf
+import multiprocessing as mp
 import hashlib
 import json
 import os
@@ -52,10 +63,7 @@ REBUILD_BYTES_SHARE = 0.01        # rule 1: remaining near-dup bytes over train 
 REBUILD_BYTES_SHARE_REPEATED = 0.03   # rule 1b: same, in a language with effective_repeat > 1
 NO_PARTNER_SHARE = 0.30           # rule 2: share of line-rule removals with no MinHash partner
 LINE_RULE_THRESHOLD = 0.8         # v4 split manifest params.near_dup_threshold
-DEFAULT_SPLIT = Path("D:/OrreryData/split_ml_v4")
-DEFAULT_SHARD_MANIFEST = Path("D:/OrreryData/pretrain_shards_ml_v4/manifest.json")
-DEFAULT_RAW = Path("C:/Users/Nathan/Documents/Codex/2026-12-01/https-chatgpt-com-share-6b0f0f01-e980/orrery-zero/corpus_ml/raw")
-DEFAULT_OUT = Path("D:/OrreryAudit/c2-1-2026-12-06")
+MEMO_LIMIT = 1_000_000            # MinHasher token memo is cleared above this many entries
 DEFAULT_REMOVAL_LANGS = ("css", "lua", "makefile", "batch", "dockerfile", "cmake")
 
 
@@ -117,6 +125,12 @@ def iter_docs(path: Path) -> Iterator[Doc]:
             yield Doc(row.get("text") or "", str(row.get("sha1") or ""), int(stars) if isinstance(stars, int) else 0)
 
 
+def bound_memo(hasher: MinHasher) -> None:
+    """The token memo only grows; clear it above MEMO_LIMIT entries so a long language cannot grow it without bound."""
+    if len(hasher._memo) > MEMO_LIMIT:
+        hasher._memo.clear()
+
+
 def token_count(text: str) -> int:
     return len(_TOKEN.findall(text))
 
@@ -139,6 +153,7 @@ def analyse_docs(lang: str, docs: Iterable[Doc], parser: Any, hasher: MinHasher,
     errors: dict[str, int] = {}
     for d in docs:
         nb = len(d.text.encode("utf-8", "surrogatepass"))
+        bound_memo(hasher)
         sigs.append(hasher.signature(d.text))
         nbytes.append(nb)
         sha1s.append(d.sha1)
@@ -202,16 +217,18 @@ def analyse_docs(lang: str, docs: Iterable[Doc], parser: Any, hasher: MinHasher,
     return out
 
 
-def partner_stats(removed: Iterable[tuple[str, int]], index_sigs: np.ndarray, hasher: MinHasher,
+def partner_stats(removed: Iterable[tuple[Any, int]], index_sigs: np.ndarray, hasher: MinHasher,
                   threshold: float = DEFAULT_THRESHOLD) -> dict[str, Any]:
-    """(b): for each removed (text, nbytes), is there a document in ``index_sigs`` with estimated Jaccard >= threshold?"""
+    """(b): for each removed (text or precomputed signature, nbytes), is there a document in ``index_sigs`` with
+    estimated Jaccard >= threshold?"""
     index = LSHBandIndex.build(index_sigs)
     docs = bytes_ = with_p = with_p_bytes = 0
     for text, nb in removed:
         docs += 1
         bytes_ += nb
         if len(index_sigs):
-            _i, j = best_match(hasher.signature(text), index, index_sigs)
+            sig = text if isinstance(text, np.ndarray) else hasher.signature(text)
+            _i, j = best_match(sig, index, index_sigs)
             if j >= threshold:
                 with_p += 1
                 with_p_bytes += nb
@@ -223,9 +240,9 @@ def partner_stats(removed: Iterable[tuple[str, int]], index_sigs: np.ndarray, ha
     }
 
 
-def iter_line_rule_removals(raw_path: Path, threshold: float = LINE_RULE_THRESHOLD) -> Iterator[tuple[str, int]]:
+def iter_line_rule(raw_path: Path, threshold: float = LINE_RULE_THRESHOLD) -> Iterator[tuple[str, int, bool]]:
     """Replays the split builder's line rule (``build_multilang_shards.split_language``, same helpers, file order) over
-    a raw language file and yields (text, utf-8 bytes) of each document the rule removes."""
+    a raw language file and yields (text, utf-8 bytes, removed) for every document that reaches the rule."""
     import hashlib as _h
     from build_multilang_shards import _HashSet64, _MALWARE_RE, _line_hash, strip_metadata_line  # noqa: PLC0415
     from build_pretrain_corpus import substantive_lines  # noqa: PLC0415
@@ -252,9 +269,35 @@ def iter_line_rule_removals(raw_path: Path, threshold: float = LINE_RULE_THRESHO
                 is_dup = digest in seen_trivial
                 seen_trivial.add(digest)
             if is_dup:
-                yield text, nbytes
+                yield text, nbytes, True
                 continue
             seen.update(hs)
+            yield text, nbytes, False
+
+
+def iter_line_rule_removals(raw_path: Path, threshold: float = LINE_RULE_THRESHOLD) -> Iterator[tuple[str, int]]:
+    """(text, utf-8 bytes) of each document the line rule removes."""
+    for text, nbytes, removed in iter_line_rule(raw_path, threshold):
+        if removed:
+            yield text, nbytes
+
+
+def replay_partner_stats(raw_path: Path, hasher: MinHasher, threshold: float = DEFAULT_THRESHOLD) -> dict[str, Any]:
+    """(b) against the replay's own kept set: signatures of kept docs form the index, removed docs are looked up in it."""
+    kept: list[np.ndarray] = []
+    removed: list[tuple[np.ndarray, int]] = []
+    for text, nbytes, was_removed in iter_line_rule(raw_path):
+        bound_memo(hasher)
+        sig = hasher.signature(text)
+        if was_removed:
+            removed.append((sig, nbytes))
+        else:
+            kept.append(sig)
+    index_sigs = np.vstack(kept) if kept else np.zeros((0, NUM_PERM), np.uint32)
+    del kept
+    stats = partner_stats(removed, index_sigs, hasher, threshold)
+    stats["index"] = "line-rule replay kept set"
+    return stats
 
 
 def effective_repeats(shard_manifest: Path) -> dict[str, float]:
@@ -283,8 +326,9 @@ def decide(results: list[dict[str, Any]], repeats: dict[str, float], sampled: bo
                     for r in results if r.get("removals") and r["removals"]["removed_docs"]
                     and r["removals"]["no_partner_share"] > NO_PARTNER_SHARE]
     checked = [r["lang"] for r in results if r.get("removals") and r["removals"]["removed_docs"]]
+    unevaluated = [r["lang"] for r in results if r["lang"] not in checked]
     rule2 = {"rule": "language goes MinHash-only if > 30% of its line-rule removals have no MinHash partner",
-             "languages_checked": checked, "fires_for": minhash_only,
+             "languages_checked": checked, "not_evaluated_for": unevaluated, "fires_for": minhash_only,
              "status": "FIRES" if minhash_only else ("does not fire for the checked languages" if checked else "not evaluated (no removal data)")}
     headroom = []
     for r in results:
@@ -319,11 +363,13 @@ def render_markdown(report: dict[str, Any]) -> str:
                  f"{_pct(nd['docs_share'])} | {_pct(nd['bytes_share'])} | {nd['exact_dup_docs_by_sha1']} | "
                  f"{rm['removed_docs'] if rm else '-'} | {_pct(rm['no_partner_share']) if rm and rm['removed_docs'] else '-'} | "
                  f"{p['parser'] if p else 'none'} | {_pct(p['fail_rate_docs']) if p else '-'} | {_pct(p['fail_rate_tokens']) if p else '-'} |")
-    L += ["", "`*` = sampled (near-dup shares are biased low).", "", "## Decision rules"]
+    L += ["", "(b) index = the line-rule replay's kept set (docs that passed the line rule), not train + held-out.",
+          "", "`*` = sampled (near-dup shares are biased low).", "", "## Decision rules"]
     d = report["decisions"]
     L += [f"- Rule 1 (rebuild): **{d['rule1_rebuild']['status']}**; overall dup bytes {_pct(d['rule1_rebuild']['overall_bytes_share'])}; "
           f"languages over 3% with repeat > 1: {d['rule1_rebuild']['languages_over_3pct_with_repeat_gt_1'] or 'none'}",
-          f"- Rule 2 (MinHash-only): **{d['rule2_minhash_only']['status']}**; fires for {d['rule2_minhash_only']['fires_for'] or 'none'}",
+          f"- Rule 2 (MinHash-only): **{d['rule2_minhash_only']['status']}**; fires for {d['rule2_minhash_only']['fires_for'] or 'none'}; "
+          f"not evaluated (no removals data, (b) absent) for: {', '.join(d['rule2_minhash_only']['not_evaluated_for']) or 'none'}",
           f"- Rule 3 (parse headroom): enforceable {d['rule3_parse_headroom']['enforceable'] or 'none'}; "
           f"not enforceable {d['rule3_parse_headroom']['not_enforceable'] or 'none'}"]
     if report["errors"]:
@@ -338,71 +384,119 @@ def find_generation(split_dir: Path) -> Path:
     return gens[-1]
 
 
+_REGISTRY: Optional[ParserRegistry] = None
+
+
+def _registry() -> ParserRegistry:
+    global _REGISTRY
+    if _REGISTRY is None:
+        _REGISTRY = ParserRegistry().with_tree_sitter().with_powershell()
+    return _REGISTRY
+
+
+def audit_language(task: dict[str, Any]) -> dict[str, Any]:
+    """One language, one task (runs in the parent for --workers 1, in a spawned worker otherwise). Returns plain data."""
+    lang = task["lang"]
+    tl = time.time()
+    hasher = MinHasher()
+    rate = 1.0 if task["full"] else task["sample_rate"]
+    errors: list[str] = []
+    try:
+        docs = (d for d in iter_docs(Path(task["train"])) if in_sample(d, rate))
+        r = analyse_docs(lang, docs, _registry().get(lang), hasher, task["threshold"])
+    except AuditError as e:
+        return {"lang": lang, "result": None, "errors": [str(e)], "seconds": round(time.time() - tl, 1), "peak": peak_rss_bytes(),
+                "line": f"ERROR {e}"}
+    r["sampled"] = not task["full"]
+    if task["want_b"]:
+        raw = Path(task["raw"])
+        if raw.is_file():
+            hasher = MinHasher()
+            r["removals"] = replay_partner_stats(raw, hasher, task["threshold"])
+        elif task["require_b"]:
+            errors.append(f"{lang}: raw file {raw} not found, (b) not computed")
+    seconds = round(time.time() - tl, 1)
+    peak = peak_rss_bytes()
+    nd, p = r["near_dup"], r["parse"]
+    line = (f"{lang:11s} docs={r['docs']:8d} dup={_pct(nd['bytes_share'])} "
+            f"parse_fail_tok={_pct(p['fail_rate_tokens']) if p else 'n/a'} "
+            f"removed={r['removals']['removed_docs'] if r.get('removals') else '-'} {seconds}s "
+            f"worker_peak={peak / 2**30:.2f}GiB pid={os.getpid()}")
+    return {"lang": lang, "result": r, "errors": errors, "seconds": seconds, "peak": peak, "line": line}
+
+
 def run(args: argparse.Namespace) -> dict[str, Any]:
     t0 = time.time()
-    split_dir = Path(args.split_dir)
-    gen = find_generation(split_dir)
-    registry = ParserRegistry().with_tree_sitter().with_powershell()
-    hasher = MinHasher()
+    gen = find_generation(Path(args.split_dir))
     repeats = effective_repeats(Path(args.shard_manifest))
-    removal_langs = set(args.removal_langs)
-    langs = sorted(args.langs or [p.stem for p in (gen / "train").glob("*.jsonl")])
-    results: list[dict[str, Any]] = []
-    errors: list[str] = []
-    for lang in langs:
-        tl = time.time()
-        full = lang in removal_langs or args.sample_rate >= 1.0
-        rate = 1.0 if full else args.sample_rate
-        parser = registry.get(lang)
-        try:
-            docs = (d for d in iter_docs(gen / "train" / f"{lang}.jsonl") if in_sample(d, rate))
-            r = analyse_docs(lang, docs, parser, hasher, args.threshold, keep_signatures=lang in removal_langs)
-        except AuditError as e:
-            errors.append(str(e))
-            print(f"ERROR {e}", flush=True)
-            continue
-        r["sampled"] = not full
-        sigs = r.pop("_signatures", None)
-        if lang in removal_langs:
-            held = gen / "heldout" / f"{lang}.jsonl"
-            hsig = [hasher.signature(d.text) for d in iter_docs(held)] if held.is_file() else []
-            index_sigs = np.vstack([sigs] + ([np.vstack(hsig)] if hsig else [])) if sigs is not None else np.zeros((0, NUM_PERM), np.uint32)
-            raw = Path(args.raw_dir) / f"{lang}.jsonl"
-            if raw.is_file():
-                r["removals"] = partner_stats(iter_line_rule_removals(raw), index_sigs, hasher, args.threshold)
-            else:
-                errors.append(f"{lang}: raw file {raw} not found, (b) not computed")
-        r["seconds"] = round(time.time() - tl, 1)
-        results.append(r)
-        nd, p = r["near_dup"], r["parse"]
-        print(f"{lang:11s} docs={r['docs']:8d} dup={_pct(nd['bytes_share'])} "
-              f"parse_fail_tok={_pct(p['fail_rate_tokens']) if p else 'n/a'} "
-              f"removed={r['removals']['removed_docs'] if r.get('removals') else '-'} {r['seconds']}s "
-              f"peak={peak_rss_bytes() / 2**30:.2f}GiB", flush=True)
     sampled = args.sample_rate < 1.0
+    langs = sorted(args.langs or [p.stem for p in (gen / "train").glob("*.jsonl")])
+    raw_dir = Path(args.raw_dir)
+    if args.removal_langs is not None:
+        removal_langs = set(args.removal_langs)
+        explicit = True
+    elif sampled:
+        removal_langs = set(DEFAULT_REMOVAL_LANGS)
+        explicit = False
+    else:
+        removal_langs = {l for l in langs if (raw_dir / f"{l}.jsonl").is_file()}
+        explicit = False
+    tasks = [{"lang": l, "train": str(gen / "train" / f"{l}.jsonl"), "raw": str(raw_dir / f"{l}.jsonl"),
+              "full": l in removal_langs or not sampled, "want_b": l in removal_langs,
+              "require_b": explicit and l in removal_langs, "sample_rate": args.sample_rate, "threshold": args.threshold}
+             for l in langs]
+    outs: list[dict[str, Any]] = []
+    if args.workers <= 1:
+        for t in tasks:
+            o = audit_language(t)
+            print(o["line"], flush=True)
+            outs.append(o)
+    else:
+        with cf.ProcessPoolExecutor(max_workers=args.workers, mp_context=mp.get_context("spawn")) as ex:
+            for fut in cf.as_completed([ex.submit(audit_language, t) for t in tasks]):
+                o = fut.result()
+                print(o["line"], flush=True)
+                outs.append(o)
+    outs.sort(key=lambda o: o["lang"])
+    results = [o["result"] for o in outs if o["result"] is not None]
+    errors = [e for o in outs for e in o["errors"]]
+    no_b = [r["lang"] for r in results if not (r.get("removals") and r["removals"]["removed_docs"])]
     report = {
         "mode": "sample" if sampled else "full", "split_dir": str(gen), "sample_rate": args.sample_rate,
         "threshold": args.threshold, "full_read_langs": sorted(removal_langs & set(langs)) if sampled else langs,
+        "removal_langs": sorted(removal_langs & set(langs)), "langs_without_removal_data": no_b, "workers": args.workers,
         "languages": results, "decisions": decide(results, repeats, sampled), "errors": errors,
-        "wall_seconds": time.time() - t0, "peak_rss_bytes": peak_rss_bytes(),
+        "timing": {"per_language_seconds": {o["lang"]: o["seconds"] for o in outs},
+                   "per_language_worker_peak_bytes": {o["lang"]: o["peak"] for o in outs}},
+        "wall_seconds": time.time() - t0,
+        "peak_rss_bytes": max([peak_rss_bytes()] + [o["peak"] for o in outs]),
         "notes": ["train rows carry no star count (metadata line stripped); keeper = lowest sha1",
-                  "(a) is biased low on sampled languages" if sampled else "full read"],
+                  "(a) is biased low on sampled languages" if sampled else "full read",
+                  "(b) index = line-rule replay kept set"],
     }
     return report
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--split-dir", default=str(DEFAULT_SPLIT))
-    ap.add_argument("--raw-dir", default=str(DEFAULT_RAW))
-    ap.add_argument("--shard-manifest", default=str(DEFAULT_SHARD_MANIFEST))
-    ap.add_argument("--out", default=str(DEFAULT_OUT))
+    ap.add_argument("--split-dir", default=os.environ.get("ORRERY_SPLIT_DIR"))
+    ap.add_argument("--raw-dir", default=os.environ.get("ORRERY_RAW_DIR"))
+    ap.add_argument("--shard-manifest", default=os.environ.get("ORRERY_SHARD_MANIFEST"))
+    ap.add_argument("--out", default=os.environ.get("ORRERY_AUDIT_OUT"))
+    ap.add_argument("--workers", type=int, default=1, help="languages processed in parallel (spawn process pool)")
     ap.add_argument("--sample-rate", type=float, default=1.0)
     ap.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD)
     ap.add_argument("--langs", nargs="*", default=None)
-    ap.add_argument("--removal-langs", nargs="*", default=list(DEFAULT_REMOVAL_LANGS))
+    ap.add_argument("--removal-langs", nargs="*", default=None,
+                    help="default: every language with a raw file in full mode, DEFAULT_REMOVAL_LANGS when sampling")
     ap.add_argument("--tag", default=None, help="report file stem (default report-sample / report-full)")
     args = ap.parse_args(argv)
+    for flag, val in (("--split-dir", args.split_dir), ("--raw-dir", args.raw_dir),
+                      ("--shard-manifest", args.shard_manifest), ("--out", args.out)):
+        if not val:
+            ap.error(f"{flag} is required (or its ORRERY_* environment variable)")
+    if args.workers < 1:
+        ap.error("--workers must be >= 1")
     if not 0.0 < args.sample_rate <= 1.0:
         ap.error("--sample-rate must be in (0, 1]")
     report = run(args)
