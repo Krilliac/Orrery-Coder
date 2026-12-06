@@ -82,6 +82,17 @@ def commit_skip_reason(environ: Mapping[str, str],
 _warned: set[str] = set()
 
 
+@pytest.fixture(autouse=True)
+def _pin_exec_config(monkeypatch, tmp_path_factory):
+    """Never read the machine's real exec isolation config.
+
+    ``executors.run_program`` (multilang) consults ``trusted_input_batching`` from that config for untrusted input, so a
+    checkout whose ``exec_isolation.json`` enables VM reuse would fail the fixture-backend tests spuriously.  Tests that
+    need a config set ``ORRERY_EXEC_CONFIG`` themselves after this runs.
+    """
+    monkeypatch.setenv("ORRERY_EXEC_CONFIG", str(tmp_path_factory.getbasetemp() / "no-such-exec-isolation.json"))
+
+
 def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line("markers", "commit_heavy: skipped while host commit headroom is below "
                                        f"{MIN_COMMIT_ENV} (default {DEFAULT_MIN_COMMIT_GB:g} GB); see tooluse/conftest.py")
