@@ -275,11 +275,12 @@ def build(out: Path, *, train_seeds: int, val_seeds: int, heldout_seeds: int, sh
         # train uses seeds [0, train), validation [VAL_SEED0, VAL_SEED0 + val) and eval_tooluse's in-distribution reference
         # starts at HELDOUT_SEED0: the ranges only stay disjoint inside these bounds.
         raise ValueError(f"seed ranges overlap: need train_seeds <= {VAL_SEED0} and val_seeds <= {(HELDOUT_SEED0 - VAL_SEED0) // VAL_CANDIDATE_FACTOR}")
-    execution_backend = require_execution_permission(allow_unsandboxed_exec)
-    out.mkdir(parents=True, exist_ok=True)
     train_families = [f for f in (families or T.TRAIN_FAMILIES) if f in T.TRAIN_FAMILIES]
     if families and set(families) - set(T.TRAIN_FAMILIES):
         raise ValueError(f"held-out or unknown families may not be used for SFT: {sorted(set(families) - set(T.TRAIN_FAMILIES))}")
+    # Pure argument checks first (they generate and run nothing), then the permission gate, before any task exists.
+    execution_backend = require_execution_permission(allow_unsandboxed_exec)
+    out.mkdir(parents=True, exist_ok=True)
     shells = [s for s in shells if sb.find_shell(s)]
     if not shells:
         raise sb.SandboxError("none of the requested shells is available")

@@ -36,6 +36,8 @@ HAS_BASH = sb.find_shell("bash") is not None
 HAS_PWSH = sb.find_shell("pwsh") is not None
 needs_bash = pytest.mark.skipif(not HAS_BASH, reason="bash shell is not available")
 needs_pwsh = pytest.mark.skipif(not HAS_PWSH, reason="pwsh shell is not available")
+commit_heavy = pytest.mark.commit_heavy  # skipped on low host commit headroom: tooluse/conftest.py (F17)
+NATIVE = None  # explicit native execution: these run only project-authored canonical scripts
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -92,22 +94,24 @@ def test_json_config_query_hides_jq_and_does_not_invoke_it():
 # --------------------------------------------------------------------------------------------------------------
 
 @needs_bash
+@commit_heavy
 @pytest.mark.parametrize("family", ALL_NEW_FAMILIES)
 def test_canonical_bash_solution_passes_checker(family):
     for seed in range(3):
         task = T.generate(family, seed)
-        trajectory = B.build_trajectory(task, "bash")
+        trajectory = B.build_trajectory(task, "bash", execution_backend=NATIVE)
         assert trajectory["rows"] and all(r["target_format"] == "tool" for r in trajectory["rows"])
         assert trajectory["tool_calls"] >= 3
         assert trajectory["messages"][-1]["content"].startswith("<tool_call>")
 
 
 @needs_pwsh
+@commit_heavy
 @pytest.mark.parametrize("family", ALL_NEW_FAMILIES)
 def test_canonical_pwsh_solution_passes_checker(family):
     for seed in range(3):
         task = T.generate(family, seed)
-        trajectory = B.build_trajectory(task, "pwsh")
+        trajectory = B.build_trajectory(task, "pwsh", execution_backend=NATIVE)
         assert trajectory["rows"] and all(r["target_format"] == "tool" for r in trajectory["rows"])
         assert trajectory["tool_calls"] >= 3
         assert trajectory["messages"][-1]["content"].startswith("<tool_call>")
@@ -182,6 +186,7 @@ def test_bulk_rename_never_overwrites_colliding_target():
 # --------------------------------------------------------------------------------------------------------------
 
 @needs_bash
+@commit_heavy
 @pytest.mark.parametrize("family", NEW_TRAIN_FAMILIES)
 def test_new_train_families_support_failure_injection_bash(family):
     for kind in T.FAILURE_KINDS:
@@ -190,7 +195,7 @@ def test_new_train_families_support_failure_injection_bash(family):
             task = T.generate(family, seed)
             for flavor in range(T.FAILURE_FLAVORS[kind]):
                 try:
-                    traj = B.build_trajectory(task, "bash", kind, flavor)
+                    traj = B.build_trajectory(task, "bash", kind, flavor, execution_backend=NATIVE)
                 except B.Dropped:
                     continue
                 assert traj["failure"] == kind
@@ -215,6 +220,7 @@ def test_build_sft_rejects_heldout_families_in_train_split(tmp_path):
                     families=[held], workers=1, validate=False)
 
 
+@commit_heavy
 def test_build_sft_keeps_heldout_out_of_train_and_validation(tmp_path):
     shells = [s for s in ("bash", "pwsh") if sb.find_shell(s)]
     if not shells:
@@ -230,6 +236,7 @@ def test_build_sft_keeps_heldout_out_of_train_and_validation(tmp_path):
         families=list(NEW_TRAIN_FAMILIES),
         workers=2,
         validate=False,
+        allow_unsandboxed_exec=True,
     )
     train_rows = [json.loads(line) for line in (out / "train.jsonl").read_text(encoding="utf-8").splitlines() if line]
     val_rows = [json.loads(line) for line in (out / "validation.jsonl").read_text(encoding="utf-8").splitlines() if line]
