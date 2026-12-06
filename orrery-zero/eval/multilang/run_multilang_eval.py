@@ -5,6 +5,10 @@ Native execution in all modes requires explicit --allow-unsandboxed-exec; the is
 
 Modes
   * model eval:   --checkpoint CKPT --langs cpp js ...        (generates with per-problem stop tokens, executes)
+  * server eval:  --backend llamacpp-server --server-url URL --tokenizer-dir DIR --langs ...   (same as model eval, but
+                  the completions come from a running llama-server /completion; prompts are tokenized here, exactly as
+                  on the HF path, and sent as token ids with cache_prompt=false; the server's reported prompt-token
+                  count must equal what was sent, else AntiCacheViolation and the run is void)
   * oracle eval:  --oracle-file completions.jsonl --langs cpp   (no model; rows {"name":..., "completion":...};
                   only problems named in the file are run -- exercises the pipeline end to end)
   * self-check:   --self-check                                  (runs the canonical solutions of the hand suites and
@@ -47,6 +51,9 @@ import os
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
@@ -258,7 +265,102 @@ def _status_bucket(status: str) -> str:
 # --------------------------------------------------------------------------------------------------
 # generation (lazy torch import; reuses the E1 harness loaders)
 # --------------------------------------------------------------------------------------------------
+class AntiCacheViolation(RuntimeError):
+    """The server's reported prompt-token count differs from the prompt that was sent: prompt caching or a hidden
+    prompt rewrite made the run unreliable, so every result of that run is void (C13-C)."""
+
+
+def reported_prompt_tokens(response: dict) -> int:
+    """Prompt tokens a llama-server ``/completion`` response says it evaluated.
+
+    ``timings.prompt_n`` is the field the plan names; ``tokens_evaluated`` is the older top-level field. When both are
+    present they must agree. UNVERIFIED against the pinned runtime build (see the C13 plan); a response with neither
+    field raises, so an unknown runtime fails closed.
+    """
+    timings = response.get("timings")
+    values = []
+    if isinstance(timings, dict) and isinstance(timings.get("prompt_n"), int):
+        values.append(int(timings["prompt_n"]))
+    if isinstance(response.get("tokens_evaluated"), int):
+        values.append(int(response["tokens_evaluated"]))
+    if not values:
+        raise AntiCacheViolation("server response reports no prompt-token count (timings.prompt_n / tokens_evaluated)")
+    if len(set(values)) != 1:
+        raise AntiCacheViolation(f"server response reports conflicting prompt-token counts {values}")
+    return values[0]
+
+
+class LlamaServerClient:
+    """Minimal blocking client for llama-server ``/completion`` (http/https only, no proxies, one request at a time)."""
+
+    def __init__(self, base_url: str, *, timeout: float = 600.0) -> None:
+        parsed = urllib.parse.urlparse(base_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"--server-url must be an http(s) URL, got {base_url!r}")
+        self.base_url = base_url.rstrip("/")
+        self.timeout = float(timeout)
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def post(self, path: str, payload: dict) -> dict:
+        req = urllib.request.Request(self.base_url + path, data=json.dumps(payload).encode("utf-8"),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        with self._opener.open(req, timeout=self.timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def complete(self, prompt_ids: Sequence[int], *, n_predict: int, stops: Sequence[str], seed: int,
+                 temperature: float, top_p: float) -> dict:
+        """One completion. Raises ``AntiCacheViolation`` unless the server evaluated exactly ``len(prompt_ids)`` tokens."""
+        ids = [int(t) for t in prompt_ids]
+        response = self.post("/completion", {
+            "prompt": ids, "n_predict": int(n_predict), "stop": [s for s in stops if s], "cache_prompt": False,
+            "seed": int(seed), "temperature": float(temperature), "top_p": float(top_p), "stream": False})
+        reported = reported_prompt_tokens(response)
+        if reported != len(ids):
+            raise AntiCacheViolation(f"sent {len(ids)} prompt tokens but the server evaluated {reported}")
+        if not isinstance(response.get("content"), str):
+            raise AntiCacheViolation("server response has no text 'content'")
+        return response
+
+
+def build_server_generator(args: argparse.Namespace) -> tuple:
+    """Generator with the same ``generate(prompt, stops, index, *, path)`` shape as the HF path, backed by llama-server."""
+    from orrery.document_prompts import encode_document_prompt, resolve_checkpoint_doc_start
+    from transformers import PreTrainedTokenizerFast
+
+    if not args.server_url:
+        raise SystemExit("--backend llamacpp-server requires --server-url")
+    if not args.tokenizer_dir:
+        raise SystemExit("--backend llamacpp-server requires --tokenizer-dir (prompts are tokenized here, as on the HF path)")
+    tok = PreTrainedTokenizerFast.from_pretrained(str(args.tokenizer_dir), local_files_only=True)
+    manifest = json.loads(args.data_manifest.read_text(encoding="utf-8")) if args.data_manifest is not None else None
+    doc_start = resolve_checkpoint_doc_start(tok, None, manifest=manifest)
+    sampling = args.temperature > 0
+    n = args.n_samples
+    if n > 1 and not sampling:
+        raise SystemExit("--n-samples > 1 requires --temperature > 0")
+    client = LlamaServerClient(args.server_url, timeout=float(getattr(args, "server_timeout", 600.0)))
+    meta: dict = {"backend": "llamacpp-server", "server_url": args.server_url, "cache_prompt": False}
+    if doc_start is not None:
+        meta.update(doc_start_id=doc_start[0], doc_start_kind=doc_start[1])
+
+    def generate(prompt: str, stops: Sequence[str], index: int, *, path: str = "") -> list:
+        if doc_start is not None:
+            ids = encode_document_prompt(tok, prompt, doc_start, path=path)
+        else:
+            ids = tok(prompt, add_special_tokens=True)["input_ids"]
+        out = []
+        for k in range(n):
+            seed = args.seed + index + k * 1_000_003
+            out.append(client.complete(ids, n_predict=args.max_new_tokens, stops=stops, seed=seed,
+                                       temperature=float(args.temperature), top_p=float(args.top_p))["content"])
+        return out
+
+    return generate, meta
+
+
 def build_generator(args: argparse.Namespace) -> tuple:
+    if getattr(args, "backend", "hf") == "llamacpp-server":
+        return build_server_generator(args)
     import torch
     import run_e1_harness as H  # reuse device/dtype resolution and checkpoint loading
     from orrery.document_prompts import resolve_checkpoint_doc_start
@@ -534,6 +636,11 @@ def run_self_check(workers: int, run_timeout: float, compile_timeout: float, *, 
 def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--checkpoint", default=None, help="HF id / Orrery release dir / .pt state (see run_e1_harness)")
+    ap.add_argument("--backend", choices=("hf", "llamacpp-server"), default="hf",
+                    help="where completions come from: the in-process HF path, or a running llama-server (needs --server-url "
+                         "and --tokenizer-dir; --checkpoint is then not used)")
+    ap.add_argument("--server-url", default=None, help="llama-server base URL, e.g. http://127.0.0.1:8080")
+    ap.add_argument("--server-timeout", type=float, default=600.0, help="seconds per /completion request")
     ap.add_argument("--tokenizer-dir", type=Path, default=None)
     ap.add_argument("--data-manifest", type=Path, default=None, help="Training document format for model prompts")
     ap.add_argument("--langs", nargs="+", default=["cpp", "cs", "js", "ts", "rs", "sh", "powershell_suite", "bash_suite"])
@@ -617,18 +724,26 @@ def main(argv: Optional[list] = None) -> dict:
         oracle = load_oracle(args.oracle_file, args.langs)
         report["mode"] = "oracle"
     else:
-        if not args.checkpoint:
-            raise SystemExit("--checkpoint is required unless --oracle-file or --self-check is used")
+        serving = args.backend == "llamacpp-server"
+        if not serving and not args.checkpoint:
+            raise SystemExit("--checkpoint is required unless --oracle-file, --self-check or --backend llamacpp-server is used")
         generate, meta = build_generator(args)
         report.update(mode="model", checkpoint=args.checkpoint, model_meta={k: str(v) for k, v in meta.items()},
                       temperature=args.temperature, n_samples=args.n_samples, max_new_tokens=args.max_new_tokens)
-        cache = CompletionCache(args.completions_cache, {
+        context = {
             "checkpoint": args.checkpoint, "tokenizer_dir": args.tokenizer_dir, "data_manifest": args.data_manifest,
             "checkpoint_fingerprint": path_fingerprint(args.checkpoint),
             "tokenizer_fingerprint": path_fingerprint(args.tokenizer_dir),
             "data_manifest_fingerprint": path_fingerprint(args.data_manifest),
             "seed": args.seed, "temperature": args.temperature, "top_p": args.top_p, "n_samples": args.n_samples,
-            "max_new_tokens": args.max_new_tokens, "sample_batch": args.sample_batch})
+            "max_new_tokens": args.max_new_tokens, "sample_batch": args.sample_batch}
+        if serving:  # a server's model is not identified by a path: a cache from another server must not be reused
+            context.update(backend=args.backend, server_url=args.server_url)
+            cache = CompletionCache(None, context)
+            if args.completions_cache is not None:
+                raise SystemExit("--completions-cache is not supported with --backend llamacpp-server (the served model is not identified)")
+        else:
+            cache = CompletionCache(args.completions_cache, context)
 
     n = 1 if oracle_mode else args.n_samples
     dump: Optional[list] = [] if args.dump_samples else None
