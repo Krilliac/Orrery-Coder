@@ -1,12 +1,15 @@
-"""Offline tests for the ZeroGPU throughput bench (orrery-zero/hf_cloud/space_zerogpu_bench + zerogpu_bench.py).
+"""Offline tests for the ZeroGPU throughput bench (orrery-zero/hf_cloud/space_zerogpu_bench + zerogpu_bench.py) and
+the shared billing guard in zerogpu_daily_harvest.py.
 
 Nothing here contacts the Hub or a Space: config validation, argv parity with the paid worker's d1 recipe and
-train_lm's parser, and the quota guard (charge before the call, size factor, UTC-day and rolling-24h caps)."""
+train_lm's parser, the quota guard (charge before the call, factor 2.0 plus the lease overhead, rolling-24h caps,
+gate-bounded ledger entries and their floors), and the server-side deadline gate of both Space apps."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import time
 
 import pytest
 
@@ -99,15 +102,16 @@ def test_steady_state_uses_step_deltas(bc, tmp_path):
 
 
 def test_quota_guard_charges_before_and_refuses_past_cap(zb, tmp_path):
+    """Every charge is 2 x (declared lease + 10 s), whatever the size."""
     ledger = tmp_path / "ledger.json"
     log = tmp_path / "calls.jsonl"
-    rec = zb.guard_and_charge("xlarge", 100, label="a", max_daily_minutes=10, ledger_path=ledger, call_log=log)
-    assert rec["charge_s"] == 200.0
-    assert zb.quota_status(ledger_path=ledger, call_log=log)["ledger_used_s"] == 200.0
-    zb.guard_and_charge("large", 300, label="b", max_daily_minutes=10, ledger_path=ledger, call_log=log)
+    rec = zb.guard_and_charge("xlarge", 100, label="a", max_daily_minutes=20, ledger_path=ledger, call_log=log)
+    assert rec["charge_s"] == 220.0
+    assert zb.quota_status(ledger_path=ledger, call_log=log)["ledger_used_s"] == 220.0
+    zb.guard_and_charge("large", 300, label="b", max_daily_minutes=20, ledger_path=ledger, call_log=log)  # 620
     with pytest.raises(zb.zh.ZeroGPUQuotaExceeded):
-        zb.guard_and_charge("large", 101, label="c", max_daily_minutes=10, ledger_path=ledger, call_log=log)
-    assert zb.quota_status(ledger_path=ledger, call_log=log)["ledger_used_s"] == 500.0  # refused call not charged
+        zb.guard_and_charge("large", 180, label="c", max_daily_minutes=20, ledger_path=ledger, call_log=log)  # 380
+    assert zb.quota_status(ledger_path=ledger, call_log=log)["ledger_used_s"] == 840.0  # refused call not charged
 
 
 def test_quota_guard_never_exceeds_pro_quota(zb, tmp_path):
@@ -125,9 +129,9 @@ def test_quota_guard_rolling_window_spans_utc_midnight(zb, tmp_path):
     zb.zh.record_burst_usage(550.0, ledger_path=ledger, now=datetime.now(timezone.utc) - timedelta(hours=3))
     with pytest.raises(zb.zh.ZeroGPUQuotaExceeded):
         zb.guard_and_charge("large", 60, label="x", max_daily_minutes=10, ledger_path=ledger, call_log=log)
-    ledger.unlink()
-    zb.zh.record_burst_usage(550.0, ledger_path=ledger, now=datetime.now(timezone.utc) - timedelta(hours=25))
-    zb.guard_and_charge("large", 60, label="y", max_daily_minutes=10, ledger_path=ledger, call_log=log)
+    older = tmp_path / "older.json"  # a fresh ledger: deleting a used one is refused (lock file without ledger)
+    zb.zh.record_burst_usage(550.0, ledger_path=older, now=datetime.now(timezone.utc) - timedelta(hours=25))
+    zb.guard_and_charge("large", 60, label="y", max_daily_minutes=10, ledger_path=older, call_log=log)
 
 
 def test_bench_guard_reads_the_shared_ledger_not_its_own_log(zb, tmp_path):
@@ -138,10 +142,10 @@ def test_bench_guard_reads_the_shared_ledger_not_its_own_log(zb, tmp_path):
     with pytest.raises(zb.zh.ZeroGPUQuotaExceeded):
         zb.guard_and_charge("large", 60, label="x", max_daily_minutes=10, ledger_path=ledger, call_log=log)
     assert zb.quota_status(ledger_path=ledger, call_log=log)["ledger_used_s"] == 550.0
-    ledger.unlink()
+    fresh = tmp_path / "fresh.json"
     log.write_text(json.dumps({"event": "charge", "time_utc": datetime.now(timezone.utc).isoformat(),
                                "charge_s": 550.0}) + "\n", encoding="utf-8")
-    zb.guard_and_charge("large", 60, label="y", max_daily_minutes=10, ledger_path=ledger, call_log=log)
+    zb.guard_and_charge("large", 60, label="y", max_daily_minutes=10, ledger_path=fresh, call_log=log)
 
 
 # ------------------------------------------------------------ shared rolling-24h ledger (zerogpu_daily_harvest)
@@ -221,14 +225,15 @@ def test_paid_overage_stays_off_by_default(zb):
 
     sig = inspect.signature(zb.zh.harvest_zerogpu_daily)
     assert sig.parameters["allow_paid_overage"].default is False
-    assert zb.zh.effective_daily_cap_seconds() == 36.0 * 60.0
+    assert zb.zh.effective_daily_cap_seconds() == 30.0 * 60.0
+    assert zb.zh.DEFAULT_MAX_DAILY_MINUTES == 30.0 and zb.DEFAULT_MAX_DAILY_MINUTES == 30.0
 
 
 def test_run_dry_run_charges_nothing(zb, tmp_path):
     ledger = tmp_path / "ledger.json"
     log = tmp_path / "calls.jsonl"
     plan = zb.run("ns/space", "xlarge", {"label": "dry"}, 120, execute=False, call_log=log, ledger_path=ledger)
-    assert plan["dry_run"] and plan["charge_s"] == 240.0
+    assert plan["dry_run"] and plan["charge_s"] == 260.0
     assert not log.exists() and zb.quota_status(ledger_path=ledger, call_log=log)["ledger_used_s"] == 0.0
 
 
@@ -306,7 +311,7 @@ def test_run_crossing_midnight_stamps_each_burst_with_the_real_time(zb, tmp_path
     assert [b["utc_date"] for b in log] == ["2026-12-04", "2026-12-05", "2026-12-05"]
     # the last two bursts are still inside the window 24 h (and a bit) after the third one started
     probe = datetime(2026, 12, 6, 0, 32, tzinfo=timezone.utc)
-    assert zh.get_daily_usage_seconds(ledger, now=probe) == pytest.approx(150.0)
+    assert zh.get_daily_usage_seconds(ledger, now=probe) == pytest.approx(340.0)  # 2 bursts x 2 x (75 + 10)
 
 
 def test_record_never_stamps_a_shifted_date(zb, tmp_path):
@@ -421,60 +426,217 @@ def test_hard_pro_cap_is_checked_independently_of_the_given_cap(zb, tmp_path):
 
 
 def test_burst_end_time_extends_its_window(zb, tmp_path):
+    """The finish stamp is informational: it can extend the stored bound, never shorten it."""
     zh = zb.zh
     ledger = tmp_path / "ledger.json"
     t0 = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
     rec = zh.charge_if_under_cap(600.0, 1.0, 2160.0, now=t0, ledger_path=ledger)
-    # a burst whose real end is 30 minutes after its start is still counted at start + 24 h 10 m
-    assert zh.finish_burst(rec["burst_id"], ledger_path=ledger, now=t0 + timedelta(minutes=30)) is True
-    assert zh.get_daily_usage_seconds(ledger, now=t0 + timedelta(hours=24, minutes=10)) == pytest.approx(600.0)
-    # a late real end (queue + cold start) extends it; an early finish never shortens the provisional floor
+    bound = t0 + timedelta(seconds=zh.GATE_WINDOW_S + zh.ACQUIRE_BOUND_S + 600.0)  # 25 minutes
+    assert datetime.fromisoformat(rec["bound_end_utc"]) == bound
+    # an early finish (30 minutes in is after the bound; 10 minutes in is before it) never shortens the bound
+    assert zh.finish_burst(rec["burst_id"], ledger_path=ledger, now=t0 + timedelta(minutes=10)) is True
+    assert datetime.fromisoformat(zh.load_ledger(ledger)["burst_log"][0]["time_utc_end"]) == bound
+    assert zh.get_daily_usage_seconds(ledger, now=t0 + timedelta(hours=24, minutes=29)) == pytest.approx(600.0)
+    # a late real end (queue + cold start) extends it
     zh.finish_burst(rec["burst_id"], ledger_path=ledger, now=t0 + timedelta(hours=3))
     assert zh.get_daily_usage_seconds(ledger, now=t0 + timedelta(hours=27)) == pytest.approx(600.0)
     assert zh.get_daily_usage_seconds(ledger, now=t0 + timedelta(hours=27, minutes=10)) == 0.0
     assert zh.finish_burst("no-such-burst", ledger_path=ledger) is False
 
 
-def test_burst_with_no_end_stamp_still_counts_at_start_plus_24h20m(zb, tmp_path):
-    """Provisional end on every charge, and a legacy burst with no end counts MAX_QUEUE_WAIT_S longer."""
+def _write_ledger(path: Path, bursts: list[dict], dates: dict | None = None) -> Path:
+    path.write_text(json.dumps({"schema": "orrery-zero-zerogpu-ledger-v1", "daily_free_cap_minutes": 40.0,
+                                "dates": dates or {}, "burst_log": bursts}), encoding="utf-8")
+    return path
+
+
+def _burst(t0: datetime, seconds: float, **extra) -> dict:
+    return {"id": "b" + str(abs(hash((t0, seconds, tuple(extra))))), "time_utc": t0.isoformat(), "seconds": seconds,
+            "utc_date": t0.strftime("%Y-%m-%d"), "overage": False, **extra}
+
+
+def _date_total(bursts: list[dict]) -> dict:
+    out: dict = {}
+    for b in bursts:
+        e = out.setdefault(b["utc_date"], {"used_seconds": 0.0, "bursts": 0, "overage_seconds": 0.0})
+        e["used_seconds"] += b["seconds"]
+        e["bursts"] += 1
+    return out
+
+
+def test_gated_floor_is_pinned_to_the_second(zb, tmp_path):
+    """Large, 60 s: charge 2 x (60 + 10) = 140, stored end t0 + 600 + 300 + 140 = t0 + 1040 s, counted to the second."""
+    zh = zb.zh
+    ledger = tmp_path / "ledger.json"
+    t0 = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
+    rec = zb.guard_and_charge("large", 60, label="x", ledger_path=ledger, call_log=tmp_path / "calls.jsonl", now=t0)
+    assert rec["charge_s"] == 140.0
+    assert rec["not_after_unix"] == t0.timestamp() + 600.0
+    (burst,) = zh.load_ledger(ledger)["burst_log"]
+    assert burst["gate"] == 1 and "kind" not in burst
+    assert datetime.fromisoformat(burst["time_utc_end"]) == t0 + timedelta(seconds=1040)
+    edge = t0 + timedelta(hours=24, minutes=5, seconds=1040)
+    assert zh.get_daily_usage_seconds(ledger, now=edge - timedelta(seconds=1)) == pytest.approx(140.0)
+    assert zh.get_daily_usage_seconds(ledger, now=edge + timedelta(seconds=1)) == 0.0
+
+
+@pytest.mark.parametrize("end", ["before_start", "unparsable"])
+def test_a_gated_entry_with_a_bad_end_still_counts_until_start_plus_floor(zb, tmp_path, end):
     zh = zb.zh
     t0 = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
-    at = t0 + timedelta(hours=24, minutes=20)
-    legacy = tmp_path / "legacy.json"
-    zh.record_burst_usage(600.0, ledger_path=legacy, now=t0)  # no end stamp of any kind
-    assert zh.get_daily_usage_seconds(legacy, now=at) == pytest.approx(600.0)
-    assert zh.get_daily_usage_seconds(legacy, now=t0 + timedelta(hours=25)) == 0.0
-    charged = tmp_path / "charged.json"
-    zh.charge_if_under_cap(600.0, 1.0, 2160.0, now=t0, ledger_path=charged)  # finish_burst never ran
-    assert zh.get_daily_usage_seconds(charged, now=at) == pytest.approx(600.0)
-    assert zh.get_daily_usage_seconds(charged, now=t0 + timedelta(hours=25)) == 0.0
+    bad_end = (t0 - timedelta(hours=1)).isoformat() if end == "before_start" else "not-a-time"
+    bursts = [_burst(t0, 140.0, gate=1, time_utc_end=bad_end)]
+    ledger = _write_ledger(tmp_path / "ledger.json", bursts, _date_total(bursts))
+    edge = t0 + timedelta(hours=24, minutes=5, seconds=1040)
+    assert zh.get_daily_usage_seconds(ledger, now=edge - timedelta(seconds=1)) == pytest.approx(140.0)
+    assert zh.get_daily_usage_seconds(ledger, now=edge + timedelta(seconds=1)) == 0.0
 
 
-class _FakeClient:
-    def __init__(self, outcome):
-        self.outcome = outcome
+@pytest.mark.parametrize("where,bad", [("burst", float("nan")), ("burst", float("inf")), ("burst", -5.0),
+                                       ("legacy", float("nan")), ("legacy", -5.0)])
+def test_invalid_ledger_values_raise_and_leave_the_ledger_unchanged(zb, tmp_path, where, bad):
+    zh = zb.zh
+    t0 = datetime.now(timezone.utc) - timedelta(hours=1)
+    if where == "burst":
+        bursts = [_burst(t0, bad, gate=1, time_utc_end=None)]
+        ledger = _write_ledger(tmp_path / "ledger.json", bursts, {})
+    else:
+        ledger = _write_ledger(tmp_path / "ledger.json", [], {t0.strftime("%Y-%m-%d"): {"used_seconds": bad}})
+    before = ledger.read_bytes()
+    with pytest.raises(ValueError):
+        zh.charge_if_under_cap(60.0, 2.0, 1800.0, ledger_path=ledger)
+    with pytest.raises(ValueError):
+        zh.get_daily_usage_seconds(ledger)
+    assert ledger.read_bytes() == before
 
-    def predict(self, *args, **kwargs):
+
+def test_a_ledger_without_a_seconds_value_raises(zb, tmp_path):
+    zh = zb.zh
+    t0 = datetime.now(timezone.utc)
+    ledger = _write_ledger(tmp_path / "ledger.json", [{"id": "x", "time_utc": t0.isoformat(), "utc_date": "2026-12-03"}])
+    with pytest.raises(ValueError):
+        zh.get_daily_usage_seconds(ledger)
+
+
+def test_legacy_ungated_entries_count_48h_and_manual_entries_keep_the_30_minute_floor(zb, tmp_path):
+    zh = zb.zh
+    t0 = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
+    # no gate, no kind: written before the gate existed; floor 48 h
+    bursts = [_burst(t0, 600.0, time_utc_end=None)]
+    legacy = _write_ledger(tmp_path / "legacy.json", bursts, _date_total(bursts))
+    assert zh.get_daily_usage_seconds(legacy, now=t0 + timedelta(hours=72, minutes=4)) == pytest.approx(600.0)
+    assert zh.get_daily_usage_seconds(legacy, now=t0 + timedelta(hours=72, minutes=6)) == 0.0
+    # record_burst_usage writes kind=manual: floor 30 minutes
+    manual = tmp_path / "manual.json"
+    zh.record_burst_usage(600.0, ledger_path=manual, now=t0)
+    (burst,) = zh.load_ledger(manual)["burst_log"]
+    assert burst["kind"] == "manual" and burst["time_utc_end"] is None and "gate" not in burst
+    assert zh.get_daily_usage_seconds(manual, now=t0 + timedelta(hours=24, minutes=34)) == pytest.approx(600.0)
+    assert zh.get_daily_usage_seconds(manual, now=t0 + timedelta(hours=24, minutes=36)) == 0.0
+    assert zh.MAX_QUEUE_WAIT_S == 30 * 60.0 and zh.LEGACY_UNGATED_FLOOR_S == 48 * 3600.0
+
+
+def test_every_charge_is_taken_at_factor_two_plus_the_lease_overhead(zb, tmp_path):
+    zh = zb.zh
+    assert zh.ZEROGPU_MAX_SIZE_FACTOR == 2.0 and zh.LEASE_OVERHEAD_S == 10.0
+    ledger = tmp_path / "ledger.json"
+    rec = zb.guard_and_charge("large", 100, label="x", ledger_path=ledger, call_log=tmp_path / "calls.jsonl")
+    assert rec["charge_s"] == 220.0
+    assert zb.guard_and_charge("xlarge", 100, label="y", ledger_path=ledger,
+                               call_log=tmp_path / "calls.jsonl")["charge_s"] == 220.0
+    harvest_ledger = tmp_path / "harvest.json"
+    _harvest_once(zh, tmp_path, harvest_ledger, None)  # one 75 s score burst
+    assert zh.get_daily_usage_seconds(harvest_ledger) == pytest.approx(170.0)
+    plan = zh.harvest_zerogpu_daily(space_id="u/s", model_repo_id="u/m", mode="score", dry_run=True,
+                                    items=[{"id": f"d{i}", "text": "x"} for i in range(3)], batch_size=1,
+                                    out_dir=tmp_path / "out", ledger_path=tmp_path / "dry.json")
+    assert plan["projected_seconds_total"] == pytest.approx(3 * 170.0)
+
+
+# ------------------------------------------------------------------------------------------------ fakes for run()
+
+
+class _FakeJob:
+    def __init__(self, client, api_name, outcome):
+        self.client, self.api_name, self.outcome = client, api_name, outcome
+        self.timeout = None
+        self.cancelled = False
+
+    def result(self, timeout=None):
+        self.timeout = timeout
         if isinstance(self.outcome, BaseException):
             raise self.outcome
         return self.outcome
+
+    def cancel(self):
+        self.cancelled = True
+        if self.client.cancel_raises:
+            raise RuntimeError("cancel failed")
+        return True
+
+
+class _FakeClient:
+    """A gradio_client stand-in: ``/info`` answers from ``info``; the bench endpoint answers ``outcome``.
+    ``predict`` records the call and raises (it must never be on a live path: it has no timeout)."""
+
+    def __init__(self, zb, outcome=None, *, info_patch=None, cancel_raises=False):
+        self.zb = zb
+        self.outcome = outcome
+        self.info_patch = info_patch or {}
+        self.cancel_raises = cancel_raises
+        self.predict_calls = 0
+        self.submits: list[tuple[tuple, str | None]] = []
+        self.jobs: list[_FakeJob] = []
+
+    def good_info(self) -> dict:
+        src = self.zb.SPACE_SRC
+        return {"gate": 1, "server_time_unix": time.time(),
+                "python_files_sha256": {n: self.zb._sha256_file(src / n) for n in ("app.py", "bench_core.py")},
+                "endpoint_sizes": {"/bench_large": "large", "/bench_xlarge": "xlarge"}}
+
+    def submit(self, *args, api_name=None, **kwargs):
+        self.submits.append((args, api_name))
+        if api_name == "/info":
+            info = {**self.good_info(), **self.info_patch}
+            info = {k: v for k, v in info.items() if v is not _DROP}
+            job = _FakeJob(self, api_name, json.dumps(info))
+        else:
+            job = _FakeJob(self, api_name, self.outcome)
+        self.jobs.append(job)
+        return job
+
+    def predict(self, *args, **kwargs):
+        self.predict_calls += 1
+        raise AssertionError("predict() has no timeout and must never be on a live call path")
+
+
+_DROP = object()
+
+
+def _run_kwargs(tmp_path, ledger):
+    return dict(execute=True, ledger_path=ledger, call_log=tmp_path / "calls.jsonl", results_dir=tmp_path / "res")
 
 
 @pytest.mark.parametrize("outcome", [TimeoutError("queue timeout"), json.dumps({"metrics": {}, "config": {}})])
 def test_bench_run_stamps_the_burst_end_on_success_and_on_error(zb, tmp_path, monkeypatch, outcome):
     ledger = tmp_path / "ledger.json"
-    monkeypatch.setattr(zb, "_client", lambda space_id: _FakeClient(outcome))
-    kwargs = dict(execute=True, ledger_path=ledger, call_log=tmp_path / "calls.jsonl", results_dir=tmp_path / "res")
+    fake = _FakeClient(zb, outcome)
+    monkeypatch.setattr(zb, "_client", lambda space_id: fake)
     if isinstance(outcome, BaseException):
         with pytest.raises(RuntimeError):
-            zb.run("ns/space", "large", {"label": "t"}, 60, **kwargs)
+            zb.run("ns/space", "large", {"label": "t"}, 60, **_run_kwargs(tmp_path, ledger))
     else:
-        zb.run("ns/space", "large", {"label": "t"}, 60, **kwargs)
+        zb.run("ns/space", "large", {"label": "t"}, 60, **_run_kwargs(tmp_path, ledger))
     (burst,) = zb.zh.load_ledger(ledger)["burst_log"]
     assert datetime.fromisoformat(burst["time_utc_end"]) >= datetime.fromisoformat(burst["time_utc"])
+    assert fake.predict_calls == 0
+    # the call carries the gate deadline as its last input
+    (args, api) = fake.submits[-1]
+    assert api == "/bench_large" and args[-1] == pytest.approx(
+        datetime.fromisoformat(burst["time_utc"]).timestamp() + 600.0, abs=1e-3)
 
 
-def test_bench_run_stamps_the_burst_end_when_the_client_cannot_be_built(zb, tmp_path, monkeypatch):
+def test_bench_run_charges_nothing_when_the_client_cannot_be_built(zb, tmp_path, monkeypatch):
     ledger = tmp_path / "ledger.json"
 
     def boom(space_id):
@@ -482,10 +644,82 @@ def test_bench_run_stamps_the_burst_end_when_the_client_cannot_be_built(zb, tmp_
 
     monkeypatch.setattr(zb, "_client", boom)
     with pytest.raises(RuntimeError):
-        zb.run("ns/space", "large", {"label": "t"}, 60, execute=True, ledger_path=ledger,
-               call_log=tmp_path / "calls.jsonl", results_dir=tmp_path / "res")
+        zb.run("ns/space", "large", {"label": "t"}, 60, **_run_kwargs(tmp_path, ledger))
+    assert not ledger.exists() and not (tmp_path / "ledger.json.lock").exists()
+    assert not (tmp_path / "calls.jsonl").exists()
+
+
+@pytest.mark.parametrize("patch", [
+    {"gate": 0}, {"gate": _DROP}, {"python_files_sha256": {"app.py": "0" * 64, "bench_core.py": "0" * 64}},
+    {"server_time_unix": time.time() + 120.0}, {"server_time_unix": float("nan")},
+    {"endpoint_sizes": {"/bench_large": "large", "/bench_xlarge": "tiny"}}, {"endpoint_sizes": {}},
+], ids=["no-gate-0", "no-gate-key", "hash-mismatch", "skew-120s", "skew-nan", "unknown-size", "no-sizes"])
+def test_verify_space_refuses_before_charging(zb, tmp_path, monkeypatch, patch):
+    ledger = tmp_path / "ledger.json"
+    fake = _FakeClient(zb, json.dumps({"metrics": {}, "config": {}}), info_patch=patch)
+    monkeypatch.setattr(zb, "_client", lambda space_id: fake)
+    with pytest.raises(RuntimeError):
+        zb.run("ns/space", "large", {"label": "t"}, 60, **_run_kwargs(tmp_path, ledger))
+    assert not ledger.exists() and not (tmp_path / "ledger.json.lock").exists()  # the ledger was never touched
+    assert not (tmp_path / "calls.jsonl").exists()
+    assert [api for _args, api in fake.submits] == ["/info"]  # no bench call was submitted
+    assert fake.predict_calls == 0
+
+
+def test_verify_space_accepts_the_real_sources_and_a_close_clock(zb):
+    info = _FakeClient(zb).good_info()
+    fake = _FakeClient(zb, info_patch={"server_time_unix": time.time() + 30.0})
+    assert zb._verify_space(fake)["gate"] == info["gate"]
+
+
+def test_a_hanging_call_times_out_cancels_and_stays_bounded_in_the_ledger(zb, tmp_path, monkeypatch):
+    ledger = tmp_path / "ledger.json"
+    secret = "hf_ThisIsATokenThatMustNeverAppear123"
+    fake = _FakeClient(zb, TimeoutError(f"queue timeout for {secret}"), cancel_raises=True)
+    monkeypatch.setattr(zb, "_client", lambda space_id: fake)
+    with pytest.raises(RuntimeError, match="TimeoutError") as err:
+        zb.run("ns/space", "large", {"label": "t"}, 60, **_run_kwargs(tmp_path, ledger))
+    job = fake.jobs[-1]
+    assert job.cancelled is True  # cancel was tried, and its own failure did not mask the timeout
+    assert job.timeout is not None and 1.0 <= job.timeout <= 600.0 + 300.0 + 60.0 + 120.0
+    assert err.value.__cause__ is None and err.value.__suppress_context__
+    import traceback
+
+    text = "".join(traceback.format_exception(err.value))
+    assert secret not in text and secret not in str(err.value)
     (burst,) = zb.zh.load_ledger(ledger)["burst_log"]
-    assert burst.get("time_utc_end")
+    start = datetime.fromisoformat(burst["time_utc"])
+    assert datetime.fromisoformat(burst["time_utc_end"]) >= start + timedelta(seconds=900 + burst["seconds"])
+    assert fake.predict_calls == 0
+
+
+def test_submit_and_wait_raises_timeout_from_none_and_never_calls_predict(zb):
+    zh = zb.zh
+    secret = "hf_AnotherSecretToken99999"
+    fake = _FakeClient(zb, TimeoutError(secret))
+    with pytest.raises(TimeoutError) as err:
+        zh.submit_and_wait(fake, "/x", ("a", 1.0, time.time() + 600.0), not_after_unix=time.time() + 600.0, lease_s=75.0)
+    assert err.value.__cause__ is None and err.value.__suppress_context__ and secret not in str(err.value)
+    assert fake.jobs[0].cancelled and fake.predict_calls == 0
+    # an already-expired deadline still gets a finite timeout of at least one second
+    assert zh.result_timeout_seconds(time.time() - 5000.0, 75.0) >= 1.0
+    assert zh.result_timeout_seconds(time.time() + 600.0, 75.0) <= 600.0 + 300.0 + 75.0 + 120.0 + 1.0
+
+
+def test_the_live_paths_never_call_predict(zb):
+    root = _HF_CLOUD_DIR
+    for name in ("zerogpu_bench.py", "zerogpu_daily_harvest.py"):
+        assert ".predict(" not in (root / name).read_text(encoding="utf-8"), name
+
+
+def test_bench_run_stamps_the_burst_end_even_when_the_call_fails_after_submit(zb, tmp_path, monkeypatch):
+    ledger = tmp_path / "ledger.json"
+    fake = _FakeClient(zb, RuntimeError("500 from the Space"))
+    monkeypatch.setattr(zb, "_client", lambda space_id: fake)
+    with pytest.raises(RuntimeError):
+        zb.run("ns/space", "large", {"label": "t"}, 60, **_run_kwargs(tmp_path, ledger))
+    (burst,) = zb.zh.load_ledger(ledger)["burst_log"]
+    assert burst.get("time_utc_end") and burst["gate"] == 1
 
 
 def test_future_dated_bursts_are_logged_and_still_counted(zb, tmp_path, caplog):
@@ -515,26 +749,27 @@ def test_a_failing_end_stamp_never_masks_the_result_or_the_error(zb, tmp_path, m
 
     monkeypatch.setattr(zh, "finish_burst", boom)
     ok_ledger = tmp_path / "ok.json"
-    monkeypatch.setattr(zb, "_client", lambda space_id: _FakeClient(json.dumps({"metrics": {}, "config": {}})))
+    monkeypatch.setattr(zb, "_client", lambda space_id: _FakeClient(zb, json.dumps({"metrics": {}, "config": {}})))
     out = zb.run("ns/space", "large", {"label": "t"}, 60, execute=True, ledger_path=ok_ledger,
                  call_log=tmp_path / "calls_ok.jsonl", results_dir=tmp_path / "res")
     assert Path(out["result_file"]).is_file()  # the result is returned and written
     (burst,) = zh.load_ledger(ok_ledger)["burst_log"]
     start = datetime.fromisoformat(burst["time_utc"])
-    assert zh.get_daily_usage_seconds(ok_ledger, now=start + timedelta(hours=24, minutes=20)) == pytest.approx(60.0)
+    # the bound written at charge time still holds when the finish stamp fails: 2 x (60 + 10) = 140 s counted
+    assert zh.get_daily_usage_seconds(ok_ledger, now=start + timedelta(hours=24, minutes=10)) == pytest.approx(140.0)
 
     bad_ledger = tmp_path / "bad.json"
     bad_log = tmp_path / "calls_bad.jsonl"
-    monkeypatch.setattr(zb, "_client", lambda space_id: _FakeClient(TimeoutError("queue timeout")))
+    monkeypatch.setattr(zb, "_client", lambda space_id: _FakeClient(zb, TimeoutError("queue timeout")))
     with pytest.raises(RuntimeError, match="TimeoutError") as err:
         zb.run("ns/space", "large", {"label": "t"}, 60, execute=True, ledger_path=bad_ledger, call_log=bad_log,
                results_dir=tmp_path / "res")
-    assert isinstance(err.value.__cause__, TimeoutError)  # the real error stays primary, not the PermissionError
+    assert err.value.__cause__ is None  # raised from None: the original may carry text we must not echo
     events = [json.loads(ln) for ln in bad_log.read_text(encoding="utf-8").splitlines()]
     assert "TimeoutError" in events[-1]["error"] and events[-1]["end_stamped"] is False
     (burst,) = zh.load_ledger(bad_ledger)["burst_log"]
     start = datetime.fromisoformat(burst["time_utc"])
-    assert zh.get_daily_usage_seconds(bad_ledger, now=start + timedelta(hours=24, minutes=20)) == pytest.approx(60.0)
+    assert zh.get_daily_usage_seconds(bad_ledger, now=start + timedelta(hours=24, minutes=10)) == pytest.approx(140.0)
 
 
 def test_harvest_survives_a_failing_end_stamp(zb, tmp_path, monkeypatch):
@@ -663,3 +898,282 @@ def test_leak_scan_catches_tokens_and_user_paths_in_any_case_and_utf16(zb, tmp_p
     clean = tmp_path / "clean.bin"
     clean.write_bytes(bytes(range(256)) * 32)
     assert zb.scan_for_leaks([clean], tmp_path) == []
+
+
+# ------------------------------------------------------------------------- server-side deadline gate (both Spaces)
+
+
+@pytest.fixture()
+def harvest_app():
+    return _load_module_from_path("_test_zgb_harvest_app", _HF_CLOUD_DIR / "space_zerogpu" / "app.py")
+
+
+_BAD_DEADLINES = [
+    pytest.param(lambda: time.time() - 1.0, id="past"),
+    pytest.param(lambda: float("nan"), id="nan"),
+    pytest.param(lambda: float("inf"), id="inf"),
+    pytest.param(lambda: float("-inf"), id="-inf"),
+    pytest.param(lambda: None, id="none"),
+    pytest.param(lambda: "soon", id="string"),
+    pytest.param(lambda: True, id="bool"),
+    pytest.param(lambda: time.time() + 10_000.0, id="too-far-ahead"),
+]
+
+
+def test_gate_constants_match_the_client(zb, bench_app, harvest_app):
+    zh = zb.zh
+    for app in (bench_app, harvest_app):
+        assert app.GATE_VERSION == zh.GATE_VERSION == 1
+        assert app.GATE_WINDOW_S == zh.GATE_WINDOW_S
+        assert app.MAX_CLOCK_SKEW_S == zh.MAX_CLOCK_SKEW_S
+
+
+@pytest.mark.parametrize("make_deadline", _BAD_DEADLINES)
+@pytest.mark.parametrize("which", ["bench_large", "bench_xlarge"])
+def test_bench_wrappers_refuse_a_bad_deadline_without_calling_the_gpu_function(bench_app, monkeypatch, which, make_deadline):
+    assert bench_app.HAS_SPACES is False  # the wrappers, not the spaces decorator, are what is under test
+    calls: list[tuple] = []
+    monkeypatch.setattr(bench_app, "_bench_large_gpu", lambda *a: calls.append(("large", a)) or "{}")
+    monkeypatch.setattr(bench_app, "_bench_xlarge_gpu", lambda *a: calls.append(("xlarge", a)) or "{}")
+    with pytest.raises(ValueError):
+        getattr(bench_app, which)("{}", 60.0, make_deadline())
+    assert calls == []
+
+
+@pytest.mark.parametrize("which,size", [("bench_large", "large"), ("bench_xlarge", "xlarge")])
+def test_bench_wrappers_accept_a_valid_deadline_and_forward_to_the_gpu_function(bench_app, monkeypatch, which, size):
+    calls: list[tuple] = []
+    monkeypatch.setattr(bench_app, "_bench_large_gpu", lambda *a: calls.append(("large", a)) or "L")
+    monkeypatch.setattr(bench_app, "_bench_xlarge_gpu", lambda *a: calls.append(("xlarge", a)) or "X")
+    out = getattr(bench_app, which)("{}", 60.0, time.time() + 300.0)
+    assert out == ("L" if size == "large" else "X") and calls == [(size, ("{}", 60.0))]
+
+
+def test_bench_gpu_functions_keep_the_lease_signature(bench_app):
+    import inspect
+
+    for name in ("_bench_large_gpu", "_bench_xlarge_gpu"):
+        assert list(inspect.signature(getattr(bench_app, name)).parameters) == ["config_json", "duration_s"]
+    assert bench_app._lease("{}", 77) == 77  # the spaces decorator calls duration(config_json, duration_s)
+
+
+def test_bench_info_reports_the_gate_clock_and_sizes(zb, bench_app):
+    info = json.loads(bench_app.info())
+    assert info["gate"] == 1
+    assert abs(info["server_time_unix"] - time.time()) < 30.0
+    assert info["endpoint_sizes"] == {"/bench_large": "large", "/bench_xlarge": "xlarge"}
+    assert {"app.py", "bench_core.py"} <= set(info["python_files_sha256"])
+    # the Space's own reply passes the client's checks (hashes are of this very source tree)
+    fake = _FakeClient(zb)
+    fake.good_info = lambda: json.loads(bench_app.info())  # the Space's own /info, served through the fake client
+    assert zb._verify_space(fake)["gate"] == 1
+
+
+@pytest.mark.parametrize("make_deadline", _BAD_DEADLINES)
+@pytest.mark.parametrize("which", ["rollouts", "score"])
+def test_harvest_wrappers_refuse_a_bad_deadline_without_calling_the_gpu_function(harvest_app, monkeypatch, which, make_deadline):
+    calls: list[str] = []
+    monkeypatch.setattr(harvest_app, "run_v3_batch", lambda *a, **k: calls.append("rollouts") or "{}")
+    monkeypatch.setattr(harvest_app, "score_v3_batch", lambda *a, **k: calls.append("score") or "{}")
+    with pytest.raises(ValueError):
+        if which == "rollouts":
+            harvest_app._gradio_batch_rollouts("[]", "u/m", 4, 16, make_deadline())
+        else:
+            harvest_app._gradio_batch_score("[]", "u/m", 128, make_deadline())
+    assert calls == []
+
+
+def test_harvest_wrappers_accept_a_valid_deadline(harvest_app, monkeypatch):
+    calls: list[tuple] = []
+    monkeypatch.setattr(harvest_app, "run_v3_batch", lambda *a, **k: calls.append(("rollouts", a, k)) or "R")
+    monkeypatch.setattr(harvest_app, "score_v3_batch", lambda *a, **k: calls.append(("score", a, k)) or "S")
+    deadline = time.time() + 300.0
+    assert harvest_app._gradio_batch_rollouts("[]", "u/m", 4, 16, deadline) == "R"
+    assert harvest_app._gradio_batch_score("[]", "u/m", 128, deadline) == "S"
+    assert [c[0] for c in calls] == ["rollouts", "score"]
+
+
+def test_harvest_meta_reports_the_gate_and_passes_the_client_check(zb, harvest_app):
+    zh = zb.zh
+    meta = harvest_app.zerogpu_meta()
+    assert meta["gate"] == 1 and abs(meta["server_time_unix"] - time.time()) < 30.0
+    assert set(meta["endpoints"]) == set(zh.ENDPOINT_DURATION_SECONDS)
+    zh.check_harvest_meta(meta)
+    for patch in ({"gate": 0}, {"server_time_unix": time.time() + 120.0}, {"endpoints": {}},
+                  {"endpoints": {n: {"duration": 600, "size": "large"} for n in zh.ENDPOINT_DURATION_SECONDS}},
+                  {"endpoints": {n: {"duration": 75, "size": "tiny"} for n in zh.ENDPOINT_DURATION_SECONDS}}):
+        with pytest.raises(RuntimeError):
+            zh.check_harvest_meta({**meta, **patch})
+
+
+def test_default_space_caller_checks_meta_first_and_never_uses_predict(zb, harvest_app, tmp_path, monkeypatch):
+    import sys
+    import types
+
+    zh = zb.zh
+    created: list[_HarvestFakeClient] = []
+
+    class _HarvestFakeClient:
+        def __init__(self, space_id, token=None):
+            self.meta = harvest_app.zerogpu_meta()
+            self.submits: list[tuple] = []
+            self.predict_calls = 0
+            self.jobs: list[_FakeJob] = []
+            self.cancel_raises = False
+            created.append(self)
+
+        def submit(self, *args, api_name=None, **kw):
+            self.submits.append((args, api_name))
+            outcome = json.dumps(self.meta) if api_name == "/zerogpu_meta" else json.dumps({"results": []})
+            job = _FakeJob(self, api_name, outcome)
+            self.jobs.append(job)
+            return job
+
+        def predict(self, *a, **k):
+            self.predict_calls += 1
+            raise AssertionError("predict must not be called")
+
+    monkeypatch.setitem(sys.modules, "gradio_client", types.SimpleNamespace(Client=_HarvestFakeClient))
+    call = zh._default_space_caller("u/s", token="tok")
+    (client,) = created
+    assert [api for _a, api in client.submits] == ["/zerogpu_meta"]
+    deadline = time.time() + 600.0
+    assert call("/score_v3_batch", ["[]", "u/m", 128, deadline]) == json.dumps({"results": []})
+    assert client.submits[-1] == (("[]", "u/m", 128, deadline), "/score_v3_batch")
+    assert client.jobs[-1].timeout <= 600.0 + 300.0 + zh.MAX_BURST_SECONDS + 120.0 and client.predict_calls == 0
+
+    # a Space that does not report the gate is refused BEFORE any charge: the ledger is never touched
+    ledger = tmp_path / "state" / "ledger.json"
+
+    class _NoGate(_HarvestFakeClient):
+        def __init__(self, space_id, token=None):
+            super().__init__(space_id, token)
+            self.meta = {**self.meta, "gate": 0}
+
+    monkeypatch.setitem(sys.modules, "gradio_client", types.SimpleNamespace(Client=_NoGate))
+    with pytest.raises(RuntimeError, match="gate"):
+        zh.harvest_zerogpu_daily(space_id="u/s", model_repo_id="u/m", mode="score", items=[{"id": "a", "text": "x"}],
+                                 out_dir=tmp_path / "out", ledger_path=ledger, token="tok")
+    assert not ledger.exists() and not (ledger.parent / "ledger.json.lock").exists()
+
+
+def test_default_space_caller_refuses_when_the_meta_call_fails_without_echoing_the_token(zb, tmp_path, monkeypatch):
+    import sys
+    import types
+
+    secret = "hf_MetaFailureSecret123456"
+
+    class _Broken:
+        def __init__(self, space_id, token=None):
+            pass
+
+        def submit(self, *a, **k):
+            raise ConnectionError(f"cannot reach the Space with {secret}")
+
+    monkeypatch.setitem(sys.modules, "gradio_client", types.SimpleNamespace(Client=_Broken))
+    with pytest.raises(RuntimeError) as err:
+        zb.zh._default_space_caller("u/s", token="tok")
+    assert secret not in str(err.value) and err.value.__cause__ is None
+
+
+def test_harvest_error_never_carries_the_token_or_a_cause(zb, tmp_path):
+    zh = zb.zh
+    secret = "hf_HarvestFailureSecret99999"
+
+    def broken(api_name, args):
+        raise RuntimeError(f"auth failed with {secret}")
+
+    with pytest.raises(RuntimeError) as err:
+        zh.harvest_zerogpu_daily(space_id="u/s", model_repo_id="u/m", mode="score", items=[{"id": "a", "text": "x"}],
+                                 out_dir=tmp_path / "out", ledger_path=tmp_path / "ledger.json", space_client=broken)
+    import traceback
+
+    assert secret not in "".join(traceback.format_exception(err.value)) and err.value.__cause__ is None
+
+
+def test_harvest_callers_receive_the_gate_deadline_as_the_last_argument(zb, tmp_path):
+    zh = zb.zh
+    seen: list[tuple[str, list]] = []
+
+    def caller(api_name, args):
+        seen.append((api_name, args))
+        return json.dumps({"results": []})
+
+    judge = type("J", (), {"check": lambda self, *a: {"status": "failed"}})()
+    zh.harvest_zerogpu_daily(space_id="u/s", model_repo_id="u/m", mode="rollouts", items=[{"id": "a", "prompt": "p"}],
+                             out_dir=tmp_path / "out", ledger_path=tmp_path / "l1.json", space_client=caller,
+                             judge_pool=judge)
+    zh.harvest_zerogpu_daily(space_id="u/s", model_repo_id="u/m", mode="score", items=[{"id": "a", "text": "x"}],
+                             out_dir=tmp_path / "out", ledger_path=tmp_path / "l2.json", space_client=caller)
+    assert [a for a, _ in seen] == ["/run_v3_batch", "/score_v3_batch"]
+    for (_api, args), name in zip(seen, ("l1.json", "l2.json")):
+        (burst,) = zh.load_ledger(tmp_path / name)["burst_log"]
+        assert args[-1] == pytest.approx(datetime.fromisoformat(burst["time_utc"]).timestamp() + 600.0, abs=1e-3)
+        assert burst["gate"] == 1
+
+
+# --------------------------------------------------------------------------------- kill simulation, S1 and S3
+
+
+def test_a_process_killed_between_charge_and_submit_leaves_a_counted_bounded_burst(zb, tmp_path):
+    import multiprocessing as mp
+
+    zh = zb.zh
+    ledger = tmp_path / "state" / "ledger.json"
+    ctx = mp.get_context("spawn")
+    from orrery.tests import _zgb_mp_worker
+
+    proc = ctx.Process(target=_zgb_mp_worker.charge_then_die, args=(str(_HF_CLOUD_DIR), str(ledger), 60.0, 1800.0))
+    proc.start()
+    proc.join(timeout=120)
+    assert proc.exitcode == 1  # os._exit(1) ran: no finally block, no finish stamp, no submit
+    (burst,) = zh.load_ledger(ledger)["burst_log"]
+    assert burst["gate"] == 1 and burst["seconds"] == 140.0
+    start = datetime.fromisoformat(burst["time_utc"])
+    edge = start + timedelta(hours=24, minutes=5, seconds=900 + 140)
+    assert zh.get_daily_usage_seconds(ledger, now=start + timedelta(minutes=1)) == pytest.approx(140.0)
+    assert zh.get_daily_usage_seconds(ledger, now=edge - timedelta(seconds=1)) == pytest.approx(140.0)
+    assert zh.get_daily_usage_seconds(ledger, now=edge + timedelta(seconds=1)) == 0.0
+
+
+def test_a_missing_ledger_whose_lock_file_exists_is_refused(zb, tmp_path):
+    zh = zb.zh
+    ledger = tmp_path / "state" / "ledger.json"
+    zh.charge_if_under_cap(60.0, 2.0, 1800.0, ledger_path=ledger)
+    ledger.unlink()  # deleted by hand: reading it as empty would forget the burst
+    with pytest.raises(zh.ZeroGPULedgerMissing):
+        zh.charge_if_under_cap(60.0, 2.0, 1800.0, ledger_path=ledger)
+    with pytest.raises(zh.ZeroGPULedgerMissing):
+        zh.get_daily_usage_seconds(ledger)
+    with pytest.raises(zh.ZeroGPULedgerMissing):
+        zh.record_burst_usage(10.0, ledger_path=ledger)
+    assert not ledger.exists()
+
+
+def test_a_first_use_ledger_is_fine_and_reads_leave_no_files(zb, tmp_path):
+    zh = zb.zh
+    ledger = tmp_path / "state" / "ledger.json"
+    assert zh.get_daily_usage_seconds(ledger) == 0.0
+    assert not ledger.exists() and not (tmp_path / "state").exists()  # a read of an unused ledger creates nothing
+    with pytest.raises(zh.ZeroGPUQuotaExceeded):  # the very first charge is refused (cap below the charge)
+        zh.charge_if_under_cap(600.0, 2.0, 100.0, ledger_path=ledger)
+    assert ledger.is_file()  # the lock and the ledger come into being together, so the next call is not refused
+    assert zh.load_ledger(ledger)["burst_log"] == []
+    zh.charge_if_under_cap(60.0, 2.0, 1800.0, ledger_path=ledger)
+    assert len(zh.load_ledger(ledger)["burst_log"]) == 1
+
+
+def test_ledger_add_cli_records_a_manual_entry(zb, tmp_path, monkeypatch, capsys):
+    zh = zb.zh
+    ledger = tmp_path / "state" / "ledger.json"
+    monkeypatch.setattr(zh, "DEFAULT_LEDGER_PATH", ledger)
+    assert zb.main(["ledger", "add", "--seconds", "300"]) == 0
+    (burst,) = zh.load_ledger(ledger)["burst_log"]
+    assert burst["kind"] == "manual" and burst["seconds"] == 300.0 and "gate" not in burst
+    out = json.loads(capsys.readouterr().out)
+    assert out["recorded_manual_s"] == 300.0 and out["ledger_used_s"] == 300.0
+    for bad in ("nan", "inf", "0", "-3"):
+        with pytest.raises(SystemExit):
+            zb.main(["ledger", "add", f"--seconds={bad}"])
+    assert zb.main(["ledger"]) == 0  # plain `ledger` still prints the status
+    assert json.loads(capsys.readouterr().out)["ledger_used_s"] == 300.0

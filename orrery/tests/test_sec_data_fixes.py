@@ -149,7 +149,7 @@ def test_h6_failed_burst_still_counts_against_the_daily_ledger(harvest, tmp_path
 
     with pytest.raises(RuntimeError, match="burst failed"):
         harvest.harvest_zerogpu_daily(**_score_args(tmp_path, ledger, day), space_client=caller)
-    assert harvest.get_daily_usage_seconds(ledger, utc_date=day) == pytest.approx(75.0)
+    assert harvest.get_daily_usage_seconds(ledger, utc_date=day) == pytest.approx(170.0)  # 2 x (75 + 10)
 
 
 def test_h6_ledger_save_is_atomic(harvest, tmp_path, monkeypatch):
@@ -655,7 +655,7 @@ def test_h6_failure_at_burst_n_keeps_the_earlier_bursts(harvest, tmp_path):
     rows = [json.loads(ln) for ln in files[0].read_text(encoding="utf-8").splitlines() if ln.strip()]
     assert [r["id"] for r in rows] == ["d0"]
     # Both bursts (the finished one and the one that failed after the GPU ran) are on the ledger.
-    assert harvest.get_daily_usage_seconds(ledger, utc_date=day) == pytest.approx(2 * 75.0)
+    assert harvest.get_daily_usage_seconds(ledger, utc_date=day) == pytest.approx(2 * 170.0)
 
 
 def test_h6_a_second_same_day_run_does_not_overwrite_the_first(harvest, tmp_path):
@@ -689,7 +689,8 @@ def test_h6_ledger_burst_is_at_least_the_endpoint_gpu_duration(harvest, tmp_path
         return json.dumps({"results": []})
 
     harvest.harvest_zerogpu_daily(**args, space_client=caller)
-    assert harvest.get_daily_usage_seconds(ledger, utc_date="2026-12-03") == pytest.approx(max(durations))
+    assert harvest.get_daily_usage_seconds(ledger, utc_date="2026-12-03") == pytest.approx(
+        (max(durations) + harvest.LEASE_OVERHEAD_S) * harvest.ZEROGPU_MAX_SIZE_FACTOR)
 
 
 def test_l3b_unparseable_code_still_hits_the_function_name_block(decon):

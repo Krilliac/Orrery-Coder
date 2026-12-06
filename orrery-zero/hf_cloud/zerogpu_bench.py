@@ -6,16 +6,24 @@ Subcommands:
   deploy  - create the Space PRIVATE with ZeroGPU hardware (refuses an existing public Space) and upload the stage.
   info    - call ``/info`` (no GPU, no quota).
   run     - call ``/bench_large`` or ``/bench_xlarge`` with a JSON config, under the quota guard below.
-  ledger  - print the rolling-24h quota use.
+  ledger  - print the rolling-24h quota use; ``ledger add --seconds N`` records N seconds of usage made elsewhere
+            (browser, other Spaces; already weighted by size) as a manual ledger entry.
 
 Quota guard (free quota only, never paid overage). HF bills ZeroGPU use past the included daily quota against
-pre-paid credits automatically, so this client is the only brake:
-  - Each call is charged at its DECLARED lease times the size factor (large 1x, xlarge 2x) and recorded BEFORE the
-    call, with a timestamp, in the shared ``zerogpu_daily_harvest`` ledger (one locked check-and-record step,
-    ``charge_if_under_cap``), and in this bench's own call log. When the call ends (success, error or timeout) the
-    burst's end time is stamped too, and the burst counts until 24 h after the later of its start and end.
+pre-paid credits automatically, so this client is the only brake, and no client-side action can stop a request the
+Space has already accepted (``predict`` has no timeout, a cancel does not remove a queued event, and a started call
+runs on). So the bound is enforced SERVER SIDE:
+  - The Space's ``bench_large``/``bench_xlarge`` are plain CPU wrappers that refuse a call before the ``@spaces.GPU``
+    function if its ``not_after`` deadline has passed or is too far ahead. ``run`` first checks the Space (``/info``:
+    gate version, the sha256 of its ``app.py`` and ``bench_core.py`` against the local sources, its clock within 60 s
+    of ours, known sizes) and refuses BEFORE charging if any of that fails.
+  - Each call is charged ``(declared lease + LEASE_OVERHEAD_S) x 2.0`` (the largest size factor for both sizes: HF
+    can move a ``large`` call onto ``xlarge``), recorded BEFORE the call with the bounded end ``charge time + 600 s +
+    300 s + charge`` in the shared ``zerogpu_daily_harvest`` ledger (one locked check-and-record step,
+    ``charge_if_under_cap``) and in this bench's own call log. The call is sent with ``not_after = charge time + 600 s``
+    and waited on with a finite timeout; the end stamp after the call is informational and can only extend the bound.
   - A call is refused if the charge would take the shared ledger's rolling-24-hour total (the same window the
-    daily harvester checks, bench and harvest bursts together) past ``--max-daily-minutes`` (default 36, never above
+    daily harvester checks, bench and harvest bursts together) past ``--max-daily-minutes`` (default 30, never above
     the 40-minute PRO quota). HF resets the quota 24 h after the first use, not at UTC midnight, hence the rolling
     window. The call log is an audit trail only; it is not a second accounting. A cap that is not finite and > 0
     is refused, and the hard 40-minute PRO quota is always checked on its own as well.
@@ -29,6 +37,7 @@ from __future__ import annotations
 import argparse
 import getpass
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 import os
@@ -60,10 +69,10 @@ DEFAULT_DATA_DIR = WORK_ROOT / "orrery-zero" / "pretrain_shards_ml_v2"
 DEFAULT_TOKENIZER_DIR = WORK_ROOT / "orrery-zero" / "tokenizer" / "tok32k_ml_v2"
 SPACE_SRC = HERE / "space_zerogpu_bench"
 
-SIZE_FACTOR = {"large": 1.0, "xlarge": 2.0}
+SIZE_FACTOR = {"large": 1.0, "xlarge": 2.0}  # display only: every charge uses zh.ZEROGPU_MAX_SIZE_FACTOR
 SIZE_ENDPOINT = {"large": "/bench_large", "xlarge": "/bench_xlarge"}
 MIN_DURATION_S, MAX_DURATION_S = 30, 300
-DEFAULT_MAX_DAILY_MINUTES = 36.0
+DEFAULT_MAX_DAILY_MINUTES = 30.0
 ZEROGPU_HARDWARE = "zero-a10g"  # HF's hardware flavor name for ZeroGPU (free on PRO; the backing GPU is HF's choice)
 
 # orrery/ modules train_lm imports (directly or lazily on the bench path), plus the siblings modeling_orrery loads.
@@ -77,7 +86,8 @@ _TOKEN_RE = re.compile(r"hf_[A-Za-z0-9]{30,}")  # HF user tokens are hf_ + 34 ch
 
 
 def _redact(text: str) -> str:
-    return _TOKEN_RE.sub("[REDACTED]", text)
+    """Redact anything token-shaped (``hf_`` plus 6 or more characters); ``_TOKEN_RE`` stays the stricter leak scan."""
+    return zh._redact(text)
 
 
 def _outside_repo(path: Path, label: str) -> Path:
@@ -280,8 +290,10 @@ def guard_and_charge(size: str, duration_s: int, *, label: str, max_daily_minute
                      now: datetime | None = None) -> dict[str, Any]:
     """Refuse (ZeroGPUQuotaExceeded) or record the charge for one call. Recorded before the call is made.
 
-    The check and the record are the shared ledger's single locked step (``charge_if_under_cap``). The returned
-    record carries ``burst_id``: call ``zh.finish_burst`` with it when the call ends."""
+    The check and the record are the shared ledger's single locked step (``charge_if_under_cap``). The charge is
+    ``(duration_s + LEASE_OVERHEAD_S) * ZEROGPU_MAX_SIZE_FACTOR`` whatever the size. The returned record carries
+    ``burst_id`` (pass it to ``zh.safe_finish_burst`` when the call ends) and ``not_after_unix`` (the deadline to send
+    to the Space's gate)."""
     if size not in SIZE_FACTOR:
         raise ValueError(f"size must be one of {sorted(SIZE_FACTOR)}")
     if not MIN_DURATION_S <= duration_s <= MAX_DURATION_S:
@@ -290,10 +302,11 @@ def guard_and_charge(size: str, duration_s: int, *, label: str, max_daily_minute
     if not math.isfinite(max_daily_minutes) or max_daily_minutes <= 0:
         raise ValueError(f"max_daily_minutes must be finite and > 0, got {max_daily_minutes}")
     cap_s = min(max_daily_minutes, zh.PRO_DAILY_ZEROGPU_MINUTES) * 60.0
-    got = zh.charge_if_under_cap(float(duration_s), SIZE_FACTOR[size], cap_s, now=now, ledger_path=ledger_path)
+    got = zh.charge_if_under_cap(float(duration_s) + zh.LEASE_OVERHEAD_S, zh.ZEROGPU_MAX_SIZE_FACTOR, cap_s,
+                                 now=now, ledger_path=ledger_path)
     rec = {"event": "charge", "time_utc": got["time_utc"], "size": size, "burst_id": got["burst_id"],
            "declared_duration_s": duration_s, "charge_s": got["charge_s"], "label": label,
-           "used_before_s": got["used_before_s"], "cap_s": cap_s}
+           "used_before_s": got["used_before_s"], "cap_s": cap_s, "not_after_unix": got["not_after_unix"]}
     _append_call(call_log, rec)
     return rec
 
@@ -309,8 +322,48 @@ def _client(space_id: str):
     return Client(space_id, token=token, verbose=False)
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with Path(path).open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _fetch_info(client: Any) -> dict[str, Any]:
+    """``/info`` of the Space through ``submit().result(timeout=...)`` (``predict`` has no timeout)."""
+    return zh._as_meta_dict(client.submit(api_name="/info").result(timeout=zh.META_TIMEOUT_S))
+
+
 def call_info(space_id: str) -> dict[str, Any]:
-    return json.loads(_client(space_id).predict(api_name="/info"))
+    return _fetch_info(_client(space_id))
+
+
+def _verify_space(client: Any, *, space_src: Path | None = None, now_unix: float | None = None) -> dict[str, Any]:
+    """Prove the Space runs our gated code before anything is charged; ``RuntimeError`` otherwise.
+
+    Checks (from ``/info``): ``gate >= 1``; ``python_files_sha256`` of ``app.py`` and ``bench_core.py`` equal the
+    sha256 of the local ``space_zerogpu_bench`` sources; the Space clock is within ``MAX_CLOCK_SKEW_S`` of ours; each
+    endpoint's size is a known one. Messages are static or carry file and endpoint names only."""
+    src = Path(space_src) if space_src is not None else SPACE_SRC
+    try:
+        info = _fetch_info(client)
+    except Exception as exc:  # noqa: BLE001 - any failure to read the meta endpoint refuses the call
+        raise RuntimeError(_redact(f"ZeroGPU Space info check failed: {type(exc).__name__}: {exc}")) from None
+    zh.check_gate_meta(info, now_unix=now_unix)
+    hashes = info.get("python_files_sha256")
+    if not isinstance(hashes, dict):
+        raise RuntimeError("ZeroGPU Space refused: no file hashes in its /info reply")
+    for name in ("app.py", "bench_core.py"):
+        if hashes.get(name) != _sha256_file(src / name):
+            raise RuntimeError(f"ZeroGPU Space refused: {name} on the Space does not match the local source")
+    sizes = info.get("endpoint_sizes")
+    if not isinstance(sizes, dict):
+        raise RuntimeError("ZeroGPU Space refused: no endpoint sizes in its /info reply")
+    for endpoint in SIZE_ENDPOINT.values():
+        if sizes.get(endpoint) not in zh.KNOWN_SIZES:
+            raise RuntimeError(f"ZeroGPU Space refused: endpoint {endpoint} has an unknown GPU size")
+    return info
 
 
 def run(space_id: str, size: str, config: dict[str, Any], duration_s: int, *, execute: bool = False,
@@ -321,21 +374,27 @@ def run(space_id: str, size: str, config: dict[str, Any], duration_s: int, *, ex
 
     cfg = bench_core.validate_config(config)  # refuse a bad config before any quota is charged
     label = cfg["label"] or "unlabelled"
-    plan = {"space_id": space_id, "size": size, "duration_s": duration_s, "charge_s": duration_s * SIZE_FACTOR[size],
+    plan = {"space_id": space_id, "size": size, "duration_s": duration_s,
+            "charge_s": (duration_s + zh.LEASE_OVERHEAD_S) * zh.ZEROGPU_MAX_SIZE_FACTOR,
             "config": cfg, "quota": quota_status(ledger_path=ledger_path, call_log=call_log)}
     if not execute:
         plan["dry_run"] = True
         return plan
+    try:  # build the client and verify the Space BEFORE charging: a Space we cannot trust costs nothing
+        client = _client(space_id)
+        _verify_space(client)
+    except Exception as exc:  # noqa: BLE001 - re-raised redacted, without the original (it may carry the token)
+        raise RuntimeError(_redact(f"{type(exc).__name__}: {exc}")[:2000]) from None
     charge = guard_and_charge(size, duration_s, label=label, max_daily_minutes=max_daily_minutes,
                               ledger_path=ledger_path, call_log=call_log)
     t0 = time.time()
     outcome: dict[str, Any] = {"event": "result", "time_utc": None, "label": label, "size": size,
-                               "charge_time_utc": charge["time_utc"]}
+                               "charge_time_utc": charge["time_utc"], "not_after_unix": charge["not_after_unix"]}
     try:
         try:
-            client = _client(space_id)
-            raw = client.predict(json.dumps(cfg), float(duration_s), api_name=SIZE_ENDPOINT[size])
-        finally:  # success, error or timeout: the burst's end time; a failure here must not mask the call's outcome
+            raw = zh.submit_and_wait(client, SIZE_ENDPOINT[size], (json.dumps(cfg), float(duration_s), charge["not_after_unix"]),
+                                     not_after_unix=charge["not_after_unix"], lease_s=float(duration_s))
+        finally:  # success, error or timeout: informational end stamp; a failure here must not mask the call's outcome
             outcome["end_stamped"] = zh.safe_finish_burst(charge["burst_id"], ledger_path=ledger_path)
         result = json.loads(raw)
         outcome["ok"] = "error" not in result
@@ -345,7 +404,7 @@ def run(space_id: str, size: str, config: dict[str, Any], duration_s: int, *, ex
                         "client_seconds": round(time.time() - t0, 1),
                         "time_utc": datetime.now(timezone.utc).isoformat()})
         _append_call(call_log, outcome)
-        raise RuntimeError(outcome["error"]) from exc
+        raise RuntimeError(outcome["error"]) from None
     result["client_seconds"] = round(time.time() - t0, 1)
     result["charge"] = charge
     results_dir.mkdir(parents=True, exist_ok=True)
@@ -398,7 +457,11 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--duration", type=int, required=True, help="declared GPU lease in seconds (30..300)")
     r.add_argument("--max-daily-minutes", type=zh.positive_finite_float, default=DEFAULT_MAX_DAILY_MINUTES)
     r.add_argument("--execute", action="store_true")
-    sub.add_parser("ledger")
+    ld = sub.add_parser("ledger")
+    ld_sub = ld.add_subparsers(dest="ledger_cmd")
+    ld_add = ld_sub.add_parser("add", help="record usage made elsewhere (browser, other Spaces) as a manual entry")
+    ld_add.add_argument("--seconds", type=zh.positive_finite_float, required=True,
+                        help="GPU seconds used, already weighted by size factor")
     a = p.parse_args(argv)
     if a.cmd == "stage":
         out = stage(a.out, data_dir=a.data_dir, tokenizer_dir=a.tokenizer_dir, n_shards=a.shards)
@@ -409,6 +472,9 @@ def main(argv: list[str] | None = None) -> int:
     elif a.cmd == "run":
         out = run(a.space_id, a.size, json.loads(a.config), a.duration, execute=a.execute,
                   max_daily_minutes=a.max_daily_minutes)
+    elif getattr(a, "ledger_cmd", None) == "add":
+        zh.record_burst_usage(float(a.seconds))
+        out = {"recorded_manual_s": float(a.seconds), **quota_status()}
     else:
         out = quota_status()
     print(_redact(json.dumps(out, indent=2, default=str)))

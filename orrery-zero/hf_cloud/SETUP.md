@@ -123,10 +123,10 @@ Set-Location $REPO
 
 ## 4. Daily `$0-GPU` ZeroGPU Space Harvest (`zerogpu_daily_harvest.py`)
 
-Uses your HF Pro `40m/day` free ZeroGPU quota (default `--max-daily-minutes 36.0` cap with UTC ledger tracking at `WORK/orrery-zero/hf_cloud_state/zerogpu_ledger.json`) against a deployed `space_zerogpu` Space (`run_v3_batch` / `score_v3_batch`):
+Uses your HF Pro `40m/day` free ZeroGPU quota (default `--max-daily-minutes 30.0` cap with rolling-24h ledger tracking at `WORK/orrery-zero/hf_cloud_state/zerogpu_ledger.json`) against a deployed `space_zerogpu` Space (`run_v3_batch` / `score_v3_batch`). Every burst is charged `(lease + 10 s) x 2.0` and sent with a `not_after` deadline that the Space's server-side gate (`_check_gate`) enforces; redeploy the Space (it must report `gate >= 1` on `/zerogpu_meta`) before running `--execute`. Record usage made elsewhere (browser, other Spaces) with `zerogpu_bench.py ledger add --seconds N`:
 
 ```powershell
-# 1. Dry-run (default): checks daily 36m quota & planned <=60-75s ZeroGPU bursts
+# 1. Dry-run (default): checks daily 30m quota & planned <=60-75s ZeroGPU bursts
 & $PY orrery-zero/hf_cloud/zerogpu_daily_harvest.py `
   --space-id "$USER/orrery-zero-studio" `
   --model-repo-id "$USER/orrery-zero-checkpoints" `

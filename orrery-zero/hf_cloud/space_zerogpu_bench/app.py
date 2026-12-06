@@ -5,7 +5,10 @@ Endpoints (Gradio API names):
   /bench_large  - @spaces.GPU(size="large"): half an RTX Pro 6000 Blackwell, 1x quota.
   /bench_xlarge - @spaces.GPU(size="xlarge"): a full RTX Pro 6000 Blackwell, 2x quota.
 
-Each bench call takes (config_json, duration_s). ``config_json`` is validated by ``bench_core.validate_config`` (fixed
+Each bench call takes (config_json, duration_s, not_after). ``not_after`` is the caller's deadline (unix seconds):
+a plain CPU wrapper (``_check_gate``) refuses the call before it reaches the ``@spaces.GPU`` function if the deadline
+has passed or is too far ahead, so a request that sat in the queue past its window never starts a GPU lease. That is
+the server-side bound the caller's billing ledger relies on. ``config_json`` is validated by ``bench_core.validate_config`` (fixed
 train_lm knobs only); ``duration_s`` is the GPU lease the caller declared, clamped to [MIN, MAX]. train_lm's own
 ``--max-seconds`` is held at least ``LEASE_MARGIN_S`` under the lease so the call ends cleanly and still reports.
 
@@ -16,11 +19,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
 import sys
 import tempfile
+import time
 from typing import Any
 
 try:
@@ -44,6 +49,11 @@ SHIPPED_DATA = HERE / "data"
 MIN_DURATION_S = 30
 MAX_DURATION_S = 300
 LEASE_MARGIN_S = 20
+GATE_VERSION = 1
+GATE_WINDOW_S = 600.0
+MAX_CLOCK_SKEW_S = 60.0
+GATE_SLACK_S = 60.0
+ENDPOINT_SIZES = {"/bench_large": "large", "/bench_xlarge": "xlarge"}
 
 
 def _writable_data_copy() -> tuple[Path, Path]:
@@ -131,14 +141,40 @@ def _bench(config_json: str, duration_s: Any, size: str) -> str:
     return json.dumps(result)
 
 
+def _check_gate(not_after: Any) -> float:
+    """Refuse (ValueError) unless ``not_after`` is a finite number that has not passed and is not too far ahead.
+
+    Plain CPU code that runs BEFORE any ``@spaces.GPU`` function: a refused call never asks for a GPU. The upper
+    limit is ``GATE_WINDOW_S`` plus the clock-skew allowance and a slack, so a client cannot mint a deadline far
+    in the future. Returns the deadline."""
+    if isinstance(not_after, bool) or not isinstance(not_after, (int, float)) or not math.isfinite(not_after):
+        raise ValueError("not_after must be a finite unix time")
+    now = time.time()
+    if now > not_after:
+        raise ValueError("deadline passed: the call is refused before it reaches the GPU")
+    if not_after - now > GATE_WINDOW_S + MAX_CLOCK_SKEW_S + GATE_SLACK_S:
+        raise ValueError("deadline too far ahead: the call is refused before it reaches the GPU")
+    return float(not_after)
+
+
 @gpu("large")
-def bench_large(config_json: str, duration_s: float) -> str:
+def _bench_large_gpu(config_json: str, duration_s: float) -> str:
     return _bench(config_json, duration_s, "large")
 
 
 @gpu("xlarge")
-def bench_xlarge(config_json: str, duration_s: float) -> str:
+def _bench_xlarge_gpu(config_json: str, duration_s: float) -> str:
     return _bench(config_json, duration_s, "xlarge")
+
+
+def bench_large(config_json: str, duration_s: float, not_after: float) -> str:
+    _check_gate(not_after)
+    return _bench_large_gpu(config_json, duration_s)
+
+
+def bench_xlarge(config_json: str, duration_s: float, not_after: float) -> str:
+    _check_gate(not_after)
+    return _bench_xlarge_gpu(config_json, duration_s)
 
 
 def _sha256(path: Path) -> str:
@@ -162,6 +198,9 @@ def info() -> str:
                                  for p in DATA_DIR.parent.rglob("*") if p.is_file()),
             "config_spec": {k: [v[0].__name__, v[1]] for k, v in bench_core.CONFIG_SPEC.items()},
             "duration_bounds_s": [MIN_DURATION_S, MAX_DURATION_S],
+            "gate": GATE_VERSION,
+            "server_time_unix": time.time(),
+            "endpoint_sizes": dict(ENDPOINT_SIZES),
         }
     )
 
@@ -173,9 +212,10 @@ def build_demo():
         gr.Markdown("Private throughput bench. Use the API endpoints `/bench_large`, `/bench_xlarge`, `/info`.")
         cfg_box = gr.Textbox(label="config JSON", value="{}")
         dur_box = gr.Number(label="GPU lease seconds", value=120)
+        gate_box = gr.Number(label="not_after (unix time)", value=0, visible=False)
         out_box = gr.Textbox(label="result JSON")
-        gr.Button("bench large").click(bench_large, [cfg_box, dur_box], out_box, api_name="bench_large")
-        gr.Button("bench xlarge").click(bench_xlarge, [cfg_box, dur_box], out_box, api_name="bench_xlarge")
+        gr.Button("bench large").click(bench_large, [cfg_box, dur_box, gate_box], out_box, api_name="bench_large")
+        gr.Button("bench xlarge").click(bench_xlarge, [cfg_box, dur_box, gate_box], out_box, api_name="bench_xlarge")
         gr.Button("info").click(info, [], out_box, api_name="info")
     return blocks
 

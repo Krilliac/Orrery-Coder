@@ -13,7 +13,7 @@ Automates two daily workflows against a deployed ``Orrery-Zero`` ZeroGPU Space
 
 Strict 40-min/day Pro free-quota guardrail:
   - ``PRO_DAILY_ZEROGPU_MINUTES = 40.0``
-  - Default ``max_daily_minutes = 36.0`` (leaving a 4-minute buffer)
+  - Default ``max_daily_minutes = 30.0`` (leaving a 10-minute buffer: every charge is also over-counted, see below)
   - Tracks burst GPU-seconds inside a JSON ledger outside ``REPO``
     (default: ``WORK/orrery-zero/hf_cloud_state/zerogpu_ledger.json``). Every burst is stored with its UTC
     timestamp and its (size-weighted) seconds, and the cap is checked against the ROLLING 24-hour sum. HF resets
@@ -22,9 +22,15 @@ Strict 40-min/day Pro free-quota guardrail:
     Legacy per-date entries (no timestamps) count as if they happened at the end of that date, and are included
     when that date is the clock's date or the day before (over-counting is fine, under-counting is not).
     Records are always stamped with the real current time (or an explicit ``now=`` in tests), never a shifted
-    date, and a burst's end time is stamped after its call returns (``finish_burst``): a burst counts until 24 h
-    after the LATER of its start and its end. The ledger is read-modify-written under an exclusive OS file lock
-    (``<ledger>.lock``); ``charge_if_under_cap`` is the only way callers check the cap and record a charge.
+    date. The ledger is read-modify-written under an exclusive OS file lock (``<ledger>.lock``);
+    ``charge_if_under_cap`` is the only way callers check the cap and record a charge.
+  - The queue bound is ENFORCED, not assumed. The Space apps carry a server-side deadline gate (``_check_gate``):
+    a plain CPU wrapper that refuses the call before the ``@spaces.GPU`` function if the client's ``not_after``
+    has passed or is too far ahead. A charge stores ``time_utc_end = start + GATE_WINDOW_S + ACQUIRE_BOUND_S +
+    charge`` at charge time (under the lock, before any network call), so a burst counts until 24 h after that
+    bound whatever happens later (a kill, a hang, a cancel that the Space ignores). ``finish_burst`` can only
+    extend it and is informational. Every charge uses ``ZEROGPU_MAX_SIZE_FACTOR`` (2.0: HF may move a ``large``
+    call onto ``xlarge``) and adds ``LEASE_OVERHEAD_S`` to the declared lease.
   - Stops cleanly / refuses before exceeding the daily cap unless
     ``--allow-paid-overage`` (``allow_paid_overage=True``) is explicitly passed.
   - Dry-run by default in CLI (``--execute`` required to run live bursts); strictly
@@ -65,23 +71,38 @@ from orrery.artifact_paths import resolve_work_root  # noqa: E402
 WORK_ROOT = resolve_work_root(REPO_ROOT)
 
 PRO_DAILY_ZEROGPU_MINUTES = 40.0
-DEFAULT_MAX_DAILY_MINUTES = 36.0
+DEFAULT_MAX_DAILY_MINUTES = 30.0
 DEFAULT_BURST_SECONDS = 60.0
 MAX_BURST_SECONDS = 75.0
 # ``@spaces.GPU(duration=...)`` of each Space endpoint (space_zerogpu/app.py). A burst may hold the GPU for
 # that long, so the ledger records at least this much per call: it can only over-count, never under-count.
 ENDPOINT_DURATION_SECONDS = {"/run_v3_batch": 75.0, "/score_v3_batch": 75.0}
 
-# HF's quota window is 24 h from first use. A burst is stamped BEFORE its call (the safe side) and its end time is
-# stamped after the call returns (success, error or timeout); a burst counts until 24 h after the later of the two,
-# so queueing and cold start, however long, cannot let it leave the window early. The margin only covers clock
-# skew between us and HF.
+# HF's quota window is 24 h from first use. A charge is recorded BEFORE its call and carries the bounded end of the
+# burst (see the module docstring), so a burst counts until 24 h after that end however the call goes. The margin
+# only covers clock skew between us and HF.
 ROLLING_WINDOW = timedelta(hours=24)
-# Upper bound we assume for queueing + cold start before a burst's GPU lease begins (no client timeout exists for
-# ``gradio_client`` predict, so this is a conservative constant). A burst always carries a provisional end of
-# start + its charge + this bound, and a burst with no end stamp at all counts for this much longer, so a missing
-# or failed end stamp can only over-count.
+# Every charge is taken at the largest size factor: HF can move a ``large`` call that no longer fits onto
+# ``xlarge`` at 2x quota, and the lease is billed with a small overhead on top of the declared duration.
+ZEROGPU_MAX_SIZE_FACTOR = 2.0
+LEASE_OVERHEAD_S = 10.0
+KNOWN_SIZES = frozenset({"large", "xlarge"})
+# Server-side deadline gate. The client sends ``not_after = charge_time + GATE_WINDOW_S``; the Space refuses a call
+# whose deadline has passed or is too far ahead, so billing ends at most ``not_after + ACQUIRE_BOUND_S + lease``
+# (assumption: ``spaces`` waits at most ACQUIRE_BOUND_S for a GPU, and Space and client clocks agree within
+# MAX_CLOCK_SKEW_S).
+GATE_VERSION = 1
+GATE_WINDOW_S = 600.0
+ACQUIRE_BOUND_S = 300.0
+MAX_CLOCK_SKEW_S = 60.0
+CLIENT_SLACK_S = 120.0
+META_TIMEOUT_S = 60.0
+# Floor for a ``kind == "manual"`` entry (after-the-fact usage such as browser use): counts for this long past its
+# stamp. Gated entries use their gate bound instead.
 MAX_QUEUE_WAIT_S = 30 * 60.0
+# An entry with neither a gate nor a kind was written before the gate existed: nothing bounded its queue time, so it
+# counts for this long past its stamp (a heuristic; see the threat model, R4).
+LEGACY_UNGATED_FLOOR_S = 48 * 3600.0
 WINDOW_SAFETY_MARGIN = timedelta(minutes=5)
 
 DEFAULT_LEDGER_PATH = WORK_ROOT / "orrery-zero" / "hf_cloud_state" / "zerogpu_ledger.json"
@@ -94,6 +115,12 @@ _TOKEN_REDACT_RE = re.compile(r"hf_[A-Za-z0-9]{6,}")
 
 class ZeroGPUQuotaExceeded(RuntimeError):
     """Raised when a ZeroGPU burst would spill past the daily free quota cap."""
+
+
+class ZeroGPULedgerMissing(RuntimeError):
+    """Raised when the ledger file is gone but its lock file exists: the ledger was probably deleted, and treating
+    it as empty would forget every recorded burst (fail closed; restore the ledger or remove the ``.lock`` by hand
+    only if you know no burst is still counted)."""
 
 
 def _redact(text: str) -> str:
@@ -202,9 +229,15 @@ def ledger_lock(ledger_path: Path | None = None, *, timeout: float = LOCK_TIMEOU
     timeout and raises. Code inside the ``with`` must use the unlocked helpers (``load_ledger``, ``save_ledger``,
     ``rolling_usage_seconds``, ``_append_burst``), never ``get_daily_usage_seconds``, ``record_burst_usage``,
     ``charge_if_under_cap`` or ``finish_burst``.
+
+    The lock file and the ledger come into being together: if the lock file already existed but the ledger file is
+    missing, ``ZeroGPULedgerMissing`` is raised (a deleted ledger must not read as an empty one); when this call
+    creates the lock file and the body leaves no ledger behind (a refused first charge), an empty ledger is written
+    before the lock is released, so the next call does not mistake that for a deletion.
     """
     p = _assert_outside_repo(ledger_path or DEFAULT_LEDGER_PATH, "ledger_path")
     p.parent.mkdir(parents=True, exist_ok=True)
+    lock_existed = _lock_path(p).exists()
     fd = os.open(str(_lock_path(p)), os.O_RDWR | os.O_CREAT, 0o600)
     locked = False
     try:
@@ -222,9 +255,16 @@ def ledger_lock(ledger_path: Path | None = None, *, timeout: float = LOCK_TIMEOU
                 if time.monotonic() >= deadline:
                     raise TimeoutError(f"could not lock the ZeroGPU ledger {p} within {timeout:.0f}s") from None
                 time.sleep(0.02)
+        if lock_existed and not p.is_file():
+            raise ZeroGPULedgerMissing(f"ZeroGPU ledger {p} is missing but its lock file exists; refusing to treat it as empty")
         yield
     finally:
         if locked:
+            if not lock_existed and not p.is_file():
+                try:
+                    save_ledger(load_ledger(p), p)
+                except Exception:  # noqa: BLE001 - best effort; a missing ledger then refuses the next call (fail closed)
+                    pass
             try:
                 if os.name == "nt":
                     os.lseek(fd, 0, os.SEEK_SET)
@@ -260,36 +300,56 @@ def save_ledger(data: Mapping[str, Any], ledger_path: Path | None = None) -> Pat
     return p
 
 
+def _checked_seconds(value: Any, what: str) -> float:
+    """A ledger seconds value: finite and >= 0, else ValueError (fail closed: a bad ledger must not under-count)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"corrupt ZeroGPU ledger: {what} must be a finite number >= 0, got {value!r}")
+    return float(value)
+
+
+def _burst_floor_seconds(burst: Mapping[str, Any], secs: float) -> float:
+    """How long past its stamp a burst counts at least: its gate bound, the manual floor, or the legacy floor."""
+    if burst.get("gate") == GATE_VERSION:
+        return GATE_WINDOW_S + ACQUIRE_BOUND_S + secs
+    if burst.get("kind") == "manual":
+        return MAX_QUEUE_WAIT_S
+    return LEGACY_UNGATED_FLOOR_S
+
+
 def rolling_usage_seconds(data: Mapping[str, Any], clock: datetime) -> float:
     """Sum of recorded ZeroGPU seconds inside the 24 h window ending at ``clock`` (plus safety margin).
 
-    Timestamped bursts count when their time is after ``clock - 24h - margin`` (no upper bound: a burst stamped
-    after ``clock`` still counts; one stamped more than a minute after the REAL clock is logged as future-dated). A
-    burst with a ``time_utc_end`` counts until 24 h after the later of its start and its end; one with none
-    (a legacy or hand-written entry) counts as if it ended ``MAX_QUEUE_WAIT_S`` after its start. A legacy per-date entry (seconds in ``dates`` not covered by timestamped bursts of
-    that date) counts as if it happened at the end of its date, so it is included whenever its date is the clock's
-    date, the day before, or later. An unparsable timestamp or date is counted, never skipped.
+    Timestamped bursts count when their effective end is after ``clock - 24h - margin`` (no upper bound: a burst
+    stamped after ``clock`` still counts; one stamped more than a minute after the REAL clock is logged as
+    future-dated). The effective end is the LATER of ``start + floor`` and the stored ``time_utc_end``, where the
+    floor is ``GATE_WINDOW_S + ACQUIRE_BOUND_S + seconds`` for a gated charge, ``MAX_QUEUE_WAIT_S`` for a manual
+    entry and ``LEGACY_UNGATED_FLOOR_S`` for anything else; a missing, unparsable or earlier end therefore only
+    means ``start + floor``. A burst with an unparsable start counts always. A legacy per-date entry (seconds in
+    ``dates`` not covered by timestamped bursts of that date) counts as if it happened at the end of its date, so
+    it is included whenever its date is the clock's date, the day before, or later. An unparsable date is counted,
+    never skipped. A seconds value that is not finite and >= 0 raises ``ValueError`` (fail closed).
     """
     lower = clock - ROLLING_WINDOW - WINDOW_SAFETY_MARGIN
     total = 0.0
     stamped_by_date: dict[str, float] = {}
     for b in data.get("burst_log") or []:
-        secs = float(b.get("seconds", 0.0))
+        secs = _checked_seconds(b.get("seconds"), "burst seconds")
         stamped_by_date[str(b.get("utc_date"))] = stamped_by_date.get(str(b.get("utc_date")), 0.0) + secs
         t = _parse_utc(b.get("time_utc"))
         t_end = _parse_utc(b.get("time_utc_end")) if b.get("time_utc_end") else None
         if t is not None and t > datetime.now(timezone.utc) + timedelta(minutes=1):
             _LOG.warning("ZeroGPU ledger burst is future-dated (%s > real clock); counting it", t.isoformat())
         if t is not None:
-            if t_end is None:
-                t_end = t + timedelta(seconds=MAX_QUEUE_WAIT_S)
-            if t_end > t:
-                t = t_end
+            t_eff = t + timedelta(seconds=_burst_floor_seconds(b, secs))
+            if t_end is not None and t_end > t_eff:
+                t_eff = t_end
+            t = t_eff
         if t is None or t > lower:
             total += secs
     earliest_date = (clock - timedelta(days=1)).strftime("%Y-%m-%d")
     for day, entry in (data.get("dates") or {}).items():
-        legacy = max(0.0, float((entry or {}).get("used_seconds", 0.0)) - stamped_by_date.get(str(day), 0.0))
+        used = _checked_seconds((entry or {}).get("used_seconds"), f"used_seconds for {day}")
+        legacy = max(0.0, used - stamped_by_date.get(str(day), 0.0))
         if legacy and (not re.match(r"^\d{4}-\d{2}-\d{2}$", str(day)) or str(day) >= earliest_date):
             total += legacy
     return total
@@ -302,15 +362,22 @@ def get_daily_usage_seconds(
     now: datetime | None = None,
 ) -> float:
     """Return recorded ZeroGPU seconds in the rolling 24 h window ending now (see ``_clock`` for ``utc_date``)."""
+    p = _assert_outside_repo(ledger_path or DEFAULT_LEDGER_PATH, "ledger_path")
+    if not p.is_file() and not _lock_path(p).exists():  # never used: nothing recorded, and a read creates no files
+        return rolling_usage_seconds(load_ledger(p), _clock(utc_date, now))
     with ledger_lock(ledger_path):
         return rolling_usage_seconds(load_ledger(ledger_path), _clock(utc_date, now))
 
 
 def _append_burst(
     data: dict[str, Any], seconds: float, *, utc_date: str | None, overage: bool, now: datetime | None,
-    provisional_end: bool = False,
+    gate: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Add one stamped burst to the loaded ledger ``data`` (caller holds the lock and saves). Returns (entry, burst)."""
+    """Add one stamped burst to the loaded ledger ``data`` (caller holds the lock and saves). Returns (entry, burst).
+
+    ``gate=True`` (a charge for a call that goes through the Space's deadline gate) writes ``"gate": GATE_VERSION``
+    and the bounded end ``stamp + GATE_WINDOW_S + ACQUIRE_BOUND_S + seconds``. Otherwise the entry is ``"kind":
+    "manual"`` (usage recorded after the fact) with no end."""
     if not math.isfinite(seconds) or seconds < 0:
         raise ValueError(f"seconds must be finite and >= 0, got {seconds}")
     stamp = _stamp(now)
@@ -322,14 +389,21 @@ def _append_burst(
         entry["overage_seconds"] = round(float(entry.get("overage_seconds", 0.0)) + float(seconds), 3)
     entry["last_updated_utc"] = datetime.now(timezone.utc).isoformat()
     data["dates"][day] = entry
-    burst = {
+    burst: dict[str, Any] = {
         "id": uuid.uuid4().hex,
         "time_utc": stamp.isoformat(),
-        "time_utc_end": (stamp + timedelta(seconds=float(seconds) + MAX_QUEUE_WAIT_S)).isoformat() if provisional_end else None,
         "seconds": round(float(seconds), 3),
         "utc_date": day,
         "overage": bool(overage),
     }
+    if gate:
+        burst["gate"] = GATE_VERSION
+        burst["time_utc_end"] = (
+            stamp + timedelta(seconds=GATE_WINDOW_S + ACQUIRE_BOUND_S + burst["seconds"])
+        ).isoformat()
+    else:
+        burst["kind"] = "manual"
+        burst["time_utc_end"] = None
     data["burst_log"].append(burst)
     return entry, burst
 
@@ -342,7 +416,9 @@ def record_burst_usage(
     overage: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Record ``seconds`` of ZeroGPU burst usage (stamped with the real time or ``now``) under the ledger lock.
+    """Record ``seconds`` of ZeroGPU burst usage after the fact (``kind: manual``, e.g. browser use) under the lock.
+
+    The entry counts for ``MAX_QUEUE_WAIT_S`` past its stamp. Stamped with the real time or ``now``.
 
     ``utc_date`` only picks the per-date summary entry; it never shifts the burst's timestamp. ``seconds`` must
     already be weighted by any size factor. Returns the per-date summary entry. Callers that also CHECK a cap must
@@ -371,7 +447,10 @@ def charge_if_under_cap(
     cannot both pass the check on a stale total. ``cap_s`` must be finite and > 0. Unless ``allow_paid_overage``
     the hard PRO quota (``PRO_DAILY_ZEROGPU_MINUTES``) is ALSO checked on its own, so a larger or broken ``cap_s``
     can never authorise paid usage. Returns ``{"burst_id", "time_utc", "charge_s", "used_before_s", "cap_s",
-    "overage"}``; pass ``burst_id`` to ``finish_burst`` once the call has ended.
+    "overage", "not_after_unix", "bound_end_utc"}``. ``not_after_unix`` is the deadline to send to the Space's
+    deadline gate (``stamp + GATE_WINDOW_S``); ``bound_end_utc`` is the stored bounded end. Pass ``burst_id`` to
+    ``safe_finish_burst`` once the call has ended (informational). Raises ``ZeroGPUQuotaExceeded`` if the used
+    total is not finite, and ``ValueError`` on an invalid ledger value; the ledger is left unchanged on any refusal.
     """
     if not math.isfinite(seconds) or seconds < 0:
         raise ValueError(f"seconds must be finite and >= 0, got {seconds}")
@@ -384,6 +463,8 @@ def charge_if_under_cap(
     with ledger_lock(ledger_path):
         data = load_ledger(ledger_path)
         used = rolling_usage_seconds(data, _clock(utc_date, now))
+        if not math.isfinite(used):
+            raise ZeroGPUQuotaExceeded("ZeroGPU guard: the ledger total is not finite; refusing to charge.")
         over_free = used + charge > pro_cap_s
         if used + charge > cap_s or (over_free and not allow_paid_overage):
             raise ZeroGPUQuotaExceeded(
@@ -391,20 +472,22 @@ def charge_if_under_cap(
                 f"{(cap_s if allow_paid_overage else min(cap_s, pro_cap_s)):.0f}s. "
                 "Wait until the oldest burst leaves the window."
             )
-        _entry, burst = _append_burst(data, charge, utc_date=utc_date, overage=over_free, now=now,
-                                      provisional_end=True)
+        _entry, burst = _append_burst(data, charge, utc_date=utc_date, overage=over_free, now=now, gate=True)
         save_ledger(data, ledger_path)
+    start = _parse_utc(burst["time_utc"])
+    if start is None:  # cannot happen: _append_burst just wrote an isoformat stamp
+        raise RuntimeError("ZeroGPU ledger wrote an unparsable burst time")
     return {"burst_id": burst["id"], "time_utc": burst["time_utc"], "charge_s": charge, "used_before_s": used,
-            "cap_s": cap_s, "overage": over_free}
+            "cap_s": cap_s, "overage": over_free, "not_after_unix": start.timestamp() + GATE_WINDOW_S,
+            "bound_end_utc": burst["time_utc_end"]}
 
 
 def finish_burst(burst_id: str, *, ledger_path: Path | None = None, now: datetime | None = None) -> bool:
     """Stamp a burst's ``time_utc_end`` (real time, or ``now``) once its call has ended, under the ledger lock.
 
-    Queueing and cold start can make the GPU lease begin well after the pre-call stamp; the rolling window counts a
-    burst until 24 h after the later of its start and end. ``charge_if_under_cap`` already wrote a provisional end
-    (start + charge + ``MAX_QUEUE_WAIT_S``) as a floor: the stored end is the LATER of that and the real end, so
-    this never shortens the window. Returns False if the burst id is not in the ledger. May raise (lock timeout,
+    INFORMATIONAL: it is the Space's deadline gate that bounds a burst, and ``charge_if_under_cap`` already stored
+    that bound as the end (``start + GATE_WINDOW_S + ACQUIRE_BOUND_S + charge``). The stored end is the LATER of the
+    bound and the real end, so this can only extend the window, never shorten it. Returns False if the burst id is not in the ledger. May raise (lock timeout,
     ``PermissionError``): call sites use ``safe_finish_burst``.
     """
     end = _stamp(now)
@@ -423,7 +506,7 @@ def safe_finish_burst(burst_id: str, *, ledger_path: Path | None = None, now: da
     """``finish_burst`` that never raises: a failure is logged (redacted) and False is returned.
 
     Meant for ``finally`` blocks, where raising would replace the call's real error or lose its result. The burst
-    keeps its provisional end stamp, so a failed finish only over-counts."""
+    keeps the bounded end written at charge time, so a failed finish changes nothing that matters."""
     try:
         return finish_burst(burst_id, ledger_path=ledger_path, now=now)
     except Exception as exc:  # noqa: BLE001 - must not mask the caller's own exception or result
@@ -471,6 +554,72 @@ def _load_input_items(
     return rows
 
 
+def _as_meta_dict(raw: Any) -> dict[str, Any]:
+    """A Space meta reply (a JSON string or a mapping) as a dict, or ValueError."""
+    parsed = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(parsed, Mapping):
+        raise ValueError("Space meta reply is not an object")
+    return dict(parsed)
+
+
+def check_gate_meta(meta: Mapping[str, Any], *, now_unix: float | None = None) -> None:
+    """Common checks of a Space's no-GPU meta reply: ``gate >= GATE_VERSION`` and a clock within MAX_CLOCK_SKEW_S.
+
+    Raises ``RuntimeError`` (static text, nothing from the reply that could carry a token) when the Space does not
+    carry the deadline gate or its clock disagrees with ours, so the caller refuses BEFORE charging."""
+    gate = meta.get("gate")
+    if isinstance(gate, bool) or not isinstance(gate, (int, float)) or not gate >= GATE_VERSION:
+        raise RuntimeError("ZeroGPU Space refused: it does not report the deadline gate (gate >= 1)")
+    server = meta.get("server_time_unix")
+    if isinstance(server, bool) or not isinstance(server, (int, float)) or not math.isfinite(server):
+        raise RuntimeError("ZeroGPU Space refused: it reports no usable server time")
+    now = time.time() if now_unix is None else now_unix
+    if abs(float(server) - now) > MAX_CLOCK_SKEW_S:
+        raise RuntimeError(f"ZeroGPU Space refused: clock skew exceeds {MAX_CLOCK_SKEW_S:.0f}s")
+
+
+def check_harvest_meta(meta: Mapping[str, Any], *, now_unix: float | None = None) -> None:
+    """Check ``/zerogpu_meta`` of the harvest Space: gate, clock, and for each endpoint a duration no larger than
+    ``ENDPOINT_DURATION_SECONDS`` and a known size. ``RuntimeError`` on any failure."""
+    check_gate_meta(meta, now_unix=now_unix)
+    endpoints = meta.get("endpoints")
+    if not isinstance(endpoints, Mapping):
+        raise RuntimeError("ZeroGPU Space refused: no endpoint table in its meta reply")
+    for name, limit in ENDPOINT_DURATION_SECONDS.items():
+        entry = endpoints.get(name)
+        if not isinstance(entry, Mapping):
+            raise RuntimeError(f"ZeroGPU Space refused: endpoint {name} missing from its meta reply")
+        duration = entry.get("duration")
+        if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(duration) \
+                or not 0 < duration <= limit:
+            raise RuntimeError(f"ZeroGPU Space refused: endpoint {name} duration is not within {limit:.0f}s")
+        if entry.get("size") not in KNOWN_SIZES:
+            raise RuntimeError(f"ZeroGPU Space refused: endpoint {name} has an unknown GPU size")
+
+
+def result_timeout_seconds(not_after_unix: float, lease_s: float, *, now_unix: float | None = None) -> float:
+    """Client wait for a gated call: until the deadline, plus the acquire bound, the lease and a slack (>= 1 s)."""
+    now = time.time() if now_unix is None else now_unix
+    return max(1.0, float(not_after_unix) - now + ACQUIRE_BOUND_S + float(lease_s) + CLIENT_SLACK_S)
+
+
+def submit_and_wait(client: Any, api_name: str, args: Sequence[Any], *, not_after_unix: float, lease_s: float) -> Any:
+    """``client.submit(*args, api_name=...)`` then ``job.result(timeout=...)``; never ``predict`` (it has no timeout).
+
+    On a timeout the job is cancelled best effort (a Space may ignore it, which is why the ledger bound exists
+    independently) and a ``TimeoutError`` with a static message is raised ``from None``."""
+    job = client.submit(*args, api_name=api_name)
+    timeout = result_timeout_seconds(not_after_unix, lease_s)
+    try:
+        return job.result(timeout=timeout)
+    except TimeoutError:
+        try:
+            job.cancel()
+        except Exception:  # noqa: BLE001 - cancelling is best effort; the timeout is the error that matters
+            pass
+        raise TimeoutError(f"ZeroGPU call {api_name} timed out after {timeout:.0f}s (cancel requested)") from None
+
+
 def _default_space_caller(space_id: str, *, token: str | None = None) -> Callable[[str, list[Any]], Any]:
     try:
         from gradio_client import Client  # type: ignore[import-not-found]
@@ -481,9 +630,16 @@ def _default_space_caller(space_id: str, *, token: str | None = None) -> Callabl
         ) from exc
 
     client = Client(space_id, token=token) if token else Client(space_id)
+    try:
+        meta = _as_meta_dict(client.submit(api_name="/zerogpu_meta").result(timeout=META_TIMEOUT_S))
+    except Exception as exc:  # noqa: BLE001 - the Space must prove it carries the gate before anything is charged
+        raise RuntimeError(_redact(f"ZeroGPU Space meta check failed: {type(exc).__name__}: {exc}")) from None
+    check_harvest_meta(meta)
 
     def _call(api_name: str, args: list[Any]) -> Any:
-        return client.predict(*args, api_name=api_name)
+        """``args`` ends with the gate deadline (``not_after_unix``), which is sent as the last Space input."""
+        return submit_and_wait(client, api_name, args, not_after_unix=float(args[-1]),
+                               lease_s=MAX_BURST_SECONDS)
 
     return _call
 
@@ -582,7 +738,7 @@ def harvest_zerogpu_daily(
     remaining_seconds = max(0.0, cap_seconds - used_before)
 
     if dry_run:
-        projected = used_before + len(batches) * float(burst_seconds)
+        projected = used_before + len(batches) * (float(burst_seconds) + LEASE_OVERHEAD_S) * ZEROGPU_MAX_SIZE_FACTOR
         return {
             "dry_run": True,
             "executed": False,
@@ -646,8 +802,8 @@ def harvest_zerogpu_daily(
             # a 5xx or an unparsable reply after the GPU ran still spends quota. Records carry the real time.
             try:
                 charge = charge_if_under_cap(
-                    float(burst_seconds),
-                    1.0,
+                    float(burst_seconds) + LEASE_OVERHEAD_S,
+                    ZEROGPU_MAX_SIZE_FACTOR,
                     cap_seconds,
                     ledger_path=eff_ledger,
                     utc_date=utc_date,
@@ -680,7 +836,7 @@ def harvest_zerogpu_daily(
                     try:
                         raw_resp = caller(
                             "/run_v3_batch",
-                            [json.dumps(payload), model_repo_id, int(k), int(max_new_tokens)],
+                            [json.dumps(payload), model_repo_id, int(k), int(max_new_tokens), float(charge["not_after_unix"])],
                         )
                     finally:
                         safe_finish_burst(charge["burst_id"], ledger_path=eff_ledger)
@@ -745,7 +901,7 @@ def harvest_zerogpu_daily(
                     try:
                         raw_resp = caller(
                             "/score_v3_batch",
-                            [json.dumps(payload), model_repo_id, int(max_length)],
+                            [json.dumps(payload), model_repo_id, int(max_length), float(charge["not_after_unix"])],
                         )
                     finally:
                         safe_finish_burst(charge["burst_id"], ledger_path=eff_ledger)
@@ -775,7 +931,7 @@ def harvest_zerogpu_daily(
             except ZeroGPUQuotaExceeded:
                 raise
             except Exception as exc:
-                raise RuntimeError(_redact(f"ZeroGPU harvest burst failed: {type(exc).__name__}: {exc}")) from exc
+                raise RuntimeError(_redact(f"ZeroGPU harvest burst failed: {type(exc).__name__}: {exc}")) from None
     finally:
         for handle in run_handles:
             handle.close()

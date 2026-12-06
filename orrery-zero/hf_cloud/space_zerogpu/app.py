@@ -13,9 +13,11 @@ from collections import OrderedDict
 from functools import wraps
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 from threading import Lock
+import time
 from typing import Any, Callable
 
 from orrery.document_prompts import encode_document_prompt, resolve_checkpoint_doc_start, restore_release_document_start
@@ -37,6 +39,16 @@ except ImportError:
     HAS_GRADIO = False
 
 ZEROGPU_DURATION_SECONDS = 90
+
+# Server-side deadline gate for the batch endpoints (see ``_check_gate``). The caller's billing ledger stores a bound
+# that assumes a call is refused here once its ``not_after`` has passed, so these values must match the client's
+# (``zerogpu_daily_harvest.GATE_WINDOW_S`` and ``MAX_CLOCK_SKEW_S``).
+GATE_VERSION = 1
+GATE_WINDOW_S = 600.0
+MAX_CLOCK_SKEW_S = 60.0
+GATE_SLACK_S = 60.0
+BATCH_GPU_DURATION_S = 75
+BATCH_GPU_SIZE = "large"
 
 def _split_entry(entry: str) -> tuple[str, str | None]:
     """Split an operator allowlist entry ``owner/name`` or ``owner/name@revision``."""
@@ -503,11 +515,40 @@ def score_v3_batch(
     return json.dumps({"repo_id": str(target_repo), "results": results})
 
 
-def _gradio_batch_rollouts(prompts_json: str, repo_id: str, k: int, max_new_tokens: int) -> str:
+def _check_gate(not_after: Any) -> float:
+    """Refuse (ValueError) unless ``not_after`` is a finite number that has not passed and is not too far ahead.
+
+    Plain CPU code that runs BEFORE any ``@spaces.GPU`` function, so a refused call never asks for a GPU. The upper
+    limit is ``GATE_WINDOW_S`` plus the clock-skew allowance and a slack, so a client cannot mint a far-future
+    deadline. Returns the deadline."""
+    if isinstance(not_after, bool) or not isinstance(not_after, (int, float)) or not math.isfinite(not_after):
+        raise ValueError("not_after must be a finite unix time")
+    now = time.time()
+    if now > not_after:
+        raise ValueError("deadline passed: the call is refused before it reaches the GPU")
+    if not_after - now > GATE_WINDOW_S + MAX_CLOCK_SKEW_S + GATE_SLACK_S:
+        raise ValueError("deadline too far ahead: the call is refused before it reaches the GPU")
+    return float(not_after)
+
+
+def zerogpu_meta() -> dict[str, Any]:
+    """No-GPU endpoint (``/zerogpu_meta``): the gate version, this Space's clock and each batch endpoint's declared
+    GPU duration and size. The client checks it before it charges anything."""
+    entry = {"duration": BATCH_GPU_DURATION_S, "size": BATCH_GPU_SIZE}
+    return {
+        "gate": GATE_VERSION,
+        "server_time_unix": time.time(),
+        "endpoints": {"/run_v3_batch": dict(entry), "/score_v3_batch": dict(entry)},
+    }
+
+
+def _gradio_batch_rollouts(prompts_json: str, repo_id: str, k: int, max_new_tokens: int, not_after: float) -> str:
+    _check_gate(not_after)
     return run_v3_batch(prompts_json, repo_id=repo_id, k=int(k), max_new_tokens=int(max_new_tokens))
 
 
-def _gradio_batch_score(docs_json: str, repo_id: str, max_length: int) -> str:
+def _gradio_batch_score(docs_json: str, repo_id: str, max_length: int, not_after: float) -> str:
+    _check_gate(not_after)
     return score_v3_batch(docs_json, repo_id=repo_id, max_length=int(max_length))
 
 
@@ -565,11 +606,12 @@ def build_demo() -> Any:
             batch_repo = gr.Textbox(label="Model Repo ID", value=DEFAULT_MODEL_ID)
             batch_k = gr.Slider(1, 8, value=4, step=1, label="K Candidates")
             batch_max_tok = gr.Slider(16, 1024, value=256, step=16, label="Max New Tokens")
+            batch_gate = gr.Number(label="not_after (unix time)", value=0, visible=False)
             batch_btn = gr.Button("Run Batch Rollouts")
             batch_out = gr.Code(label="Rollouts JSON", language="json")
             batch_btn.click(
                 fn=_gradio_batch_rollouts,
-                inputs=[batch_prompts, batch_repo, batch_k, batch_max_tok],
+                inputs=[batch_prompts, batch_repo, batch_k, batch_max_tok, batch_gate],
                 outputs=[batch_out],
                 api_name="run_v3_batch",
             )
@@ -577,13 +619,19 @@ def build_demo() -> Any:
             score_docs = gr.Code(label="Docs JSON", language="json")
             score_repo = gr.Textbox(label="Model Repo ID", value=DEFAULT_MODEL_ID)
             score_maxlen = gr.Slider(128, 8192, value=2048, step=128, label="Max Length")
+            score_gate = gr.Number(label="not_after (unix time)", value=0, visible=False)
             score_btn = gr.Button("Score Documents")
             score_out = gr.Code(label="Scores JSON", language="json")
             score_btn.click(
                 fn=_gradio_batch_score,
-                inputs=[score_docs, score_repo, score_maxlen],
+                inputs=[score_docs, score_repo, score_maxlen, score_gate],
                 outputs=[score_out],
                 api_name="score_v3_batch",
+            )
+
+            meta_out = gr.JSON(label="Gate meta (no GPU)")
+            gr.Button("Gate meta (no GPU)").click(
+                fn=zerogpu_meta, inputs=[], outputs=[meta_out], api_name="zerogpu_meta"
             )
     return blocks
 
