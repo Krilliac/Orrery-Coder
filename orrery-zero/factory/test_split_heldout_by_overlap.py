@@ -97,3 +97,12 @@ def test_overlap_is_detected_on_file_sep_shards(tmp_path):
                     encoding="utf-8")
     summary = H.split_heldout(held, lines, tmp_path / "out")
     assert summary["overlap"]["docs"] == 1 and summary["clean"]["docs"] == 1
+
+
+def test_unique_skips_repeated_documents_and_only_filters_lines(tmp_path):
+    doc = ("a.py", "repeated_line_body = compute(1)\nonly_in_train_line = other(2)\n")
+    tok = _write_shards(tmp_path, [doc, doc, ("b.py", "different_doc_line = 3\n")])
+    assert len(list(H.iter_shard_docs(tmp_path, tok))) == 3
+    assert len(list(H.iter_shard_docs(tmp_path, tok, unique=True))) == 2
+    lines = H.build_train_line_set(H.iter_shard_docs(tmp_path, tok, unique=True), only={"repeated_line_body = compute(1)"})
+    assert lines == {"repeated_line_body = compute(1)"}

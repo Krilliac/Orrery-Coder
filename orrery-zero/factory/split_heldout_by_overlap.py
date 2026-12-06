@@ -32,13 +32,15 @@ from build_pretrain_corpus import line_overlap_fraction, substantive_lines  # no
 DEFAULT_THRESHOLD = 0.20
 
 
-def iter_shard_docs(shards_dir: Path, tokenizer: Any, *, decode_batch: int = 256) -> Iterator[str]:
+def iter_shard_docs(shards_dir: Path, tokenizer: Any, *, decode_batch: int = 256, unique: bool = False) -> Iterator[str]:
     """Yield decoded train document texts from the shards listed in ``manifest.json``.
 
     Two framings are understood: multilang file-sep shards (``[<|file_sep|>] path\\ncode <eos>``, no BOS; the
     manifest carries ``file_sep_encoding``) are split on ``eos``, and the leading path line is dropped; legacy
     ``[BOS ... EOS]`` shards are split on ``bos_token_id``. Fail-closed: raises ValueError when no train document
     is found or when a shard yields a different number of documents than its manifest ``raw_docs``.
+    With ``unique`` a document whose token sequence was already yielded (mix repeats) is skipped; the union of
+    lines, which is all the overlap check uses, is unchanged.
     """
     manifest = json.loads((Path(shards_dir) / "manifest.json").read_text(encoding="utf-8"))
     eos = int(manifest["eos_token_id"])
@@ -47,6 +49,7 @@ def iter_shard_docs(shards_dir: Path, tokenizer: Any, *, decode_batch: int = 256
     bos = None if file_sep_framing else int(manifest["bos_token_id"])
     pending: list[list[int]] = []
     total = 0
+    seen: set[bytes] = set()
 
     def flush(batch: list[list[int]]) -> Iterator[str]:
         for text in tokenizer.batch_decode(batch, skip_special_tokens=False):
@@ -81,6 +84,11 @@ def iter_shard_docs(shards_dir: Path, tokenizer: Any, *, decode_batch: int = 256
             raise ValueError(f"{rec['filename']}: found {len(docs)} documents, manifest says {expected}")
         for seg in docs:
             total += 1
+            if unique:
+                digest = hashlib.blake2b(seg.tobytes(), digest_size=16).digest()
+                if digest in seen:
+                    continue
+                seen.add(digest)
             pending.append(seg.astype(np.int64).tolist())
             if len(pending) >= decode_batch:
                 yield from flush(pending)
@@ -91,10 +99,21 @@ def iter_shard_docs(shards_dir: Path, tokenizer: Any, *, decode_batch: int = 256
         raise ValueError(f"no train documents found in {shards_dir}: refusing to treat every held-out doc as clean")
 
 
-def build_train_line_set(texts: Iterable[str]) -> set[str]:
+def build_train_line_set(texts: Iterable[str], only: set[str] | None = None) -> set[str]:
+    """Substantive lines of ``texts``; with ``only``, just those that also occur in ``only`` (bounded memory)."""
     lines: set[str] = set()
     for t in texts:
-        lines.update(substantive_lines(t))
+        found = substantive_lines(t)
+        lines.update(found if only is None else (ln for ln in found if ln in only))
+    return lines
+
+
+def heldout_line_set(heldout_jsonl: Path) -> set[str]:
+    lines: set[str] = set()
+    with Path(heldout_jsonl).open("rb") as src:
+        for line in src:
+            if line.strip():
+                lines.update(substantive_lines(str(json.loads(line).get("text", ""))))
     return lines
 
 
@@ -136,7 +155,7 @@ def split_heldout(
         "heldout_sha256": digest.hexdigest(),
         "threshold": threshold,
         "min_line_chars": 8,
-        "train_unique_substantive_lines": len(train_lines),
+        "train_unique_substantive_lines": len(train_lines),  # when built with ``only``: matching held-out lines only
         "docs_total": len(fractions),
         "clean": counts["clean"],
         "overlap": counts["overlap"],
@@ -174,7 +193,8 @@ def main(argv: list[str] | None = None) -> int:
 
     verify_manifest(args.shards_dir / "manifest.json", args.tokenizer_dir)
     tok = PreTrainedTokenizerFast.from_pretrained(str(args.tokenizer_dir))
-    lines = build_train_line_set(iter_shard_docs(args.shards_dir, tok))
+    # Only held-out lines can ever match, so keep just those train lines (full-corpus line sets do not fit in memory).
+    lines = build_train_line_set(iter_shard_docs(args.shards_dir, tok, unique=True), only=heldout_line_set(held))
     summary = split_heldout(held, lines, out_dir, threshold=args.threshold)
     print(json.dumps({k: v for k, v in summary.items() if k != "by_repo"}, indent=2))
     return 0
