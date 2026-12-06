@@ -118,6 +118,8 @@ RUN_DEFAULTS: dict[str, Any] = {
     "heldout_docs_mid": 64,  # intermediate evals score only the primary held-out set, this many docs
     "heldout_lang_dir": None,  # dir of <lang>.jsonl held-out files: per-language bpb in the final eval (None = off)
     "heldout_lang_tokens": 200_000,  # scored tokens per language (only used when heldout_lang_dir is set)
+    "tail_evals": None,  # {"count": K, "every_steps": E}: full evals at the last K points (E steps apart, the final one included)
+    "save_checkpoints": None,  # {"final": bool, "tail": bool}: save_pretrained into <out>/ckpt/<rung>__s<seed>/
     "recall_probes": None,  # synthetic recall probes (eval/recall_probes.py): None = off, else a config dict, see RECALL_PROBE_KEYS
     "seed": 1337,
     "rung": "adhoc",
@@ -125,6 +127,10 @@ RUN_DEFAULTS: dict[str, Any] = {
 RUN_KEYS = tuple(RUN_DEFAULTS)
 LANG_EVAL_KEYS = ("heldout_lang_dir", "heldout_lang_tokens")
 RECALL_EVAL_KEYS = ("recall_probes",)
+# Checkpoint / tail-eval seam (plan C5-CK): both None = off, and then absent from the spec hash.
+CKPT_SPEC_KEYS = ("tail_evals", "save_checkpoints")
+TAIL_EVAL_KEYS = ("count", "every_steps")
+SAVE_CHECKPOINT_KEYS = ("final", "tail")
 # ``recall_probes`` config keys with their defaults (the resolved config, not the sparse spec value, is what a run uses).
 RECALL_PROBE_DEFAULTS: dict[str, Any] = {
     "seed": 1337,
@@ -236,7 +242,52 @@ def validate_spec(spec: dict[str, Any]) -> None:
         if int(spec.get("heldout_lang_tokens", 0)) < 2:
             raise ValueError(f"{spec['rung']}: heldout_lang_tokens must be >= 2, got {spec.get('heldout_lang_tokens')!r}")
     validate_recall_probes(spec)
+    validate_checkpoint_options(spec)
     validate_optim_opts(spec["rung"], spec["optim_opts"])
+
+
+def validate_checkpoint_options(spec: dict[str, Any]) -> None:
+    """``tail_evals`` / ``save_checkpoints`` (plan C5-CK): unknown keys and wrong types are errors, never silently off."""
+    rung = spec["rung"]
+    tail, save = spec.get("tail_evals"), spec.get("save_checkpoints")
+    if tail is not None:
+        if not isinstance(tail, dict) or set(tail) != set(TAIL_EVAL_KEYS):
+            raise ValueError(f"{rung}: tail_evals must be an object with exactly {list(TAIL_EVAL_KEYS)}, got {tail!r}")
+        for key in TAIL_EVAL_KEYS:
+            if isinstance(tail[key], bool) or not isinstance(tail[key], int) or tail[key] < 1:
+                raise ValueError(f"{rung}: tail_evals.{key} must be an integer >= 1, got {tail[key]!r}")
+        if spec["eval"] != "full":
+            raise ValueError(f"{rung}: tail_evals needs eval='full' (throughput rungs run no evaluation)")
+    if save is not None:
+        if not isinstance(save, dict) or not save or set(save) - set(SAVE_CHECKPOINT_KEYS):
+            raise ValueError(f"{rung}: save_checkpoints must be a non-empty object with keys from {list(SAVE_CHECKPOINT_KEYS)}, got {save!r}")
+        for key, val in save.items():
+            if not isinstance(val, bool):
+                raise ValueError(f"{rung}: save_checkpoints.{key} must be a boolean, got {val!r}")
+        if save.get("tail") and tail is None:
+            raise ValueError(f"{rung}: save_checkpoints.tail needs tail_evals (it saves at the tail eval points)")
+
+
+def tail_eval_steps(total_steps: int, count: int, every_steps: int) -> list[int]:
+    """Steps of the last ``count`` evals, ``every_steps`` apart, ending at ``total_steps`` (the final eval, included)."""
+    steps = [total_steps - every_steps * i for i in range(int(count) - 1, -1, -1)]
+    if steps[0] < 1:
+        raise ValueError(
+            f"tail_evals count={count} every_steps={every_steps} starts at step {steps[0]} of a {total_steps}-step run"
+        )
+    return steps
+
+
+def save_run_checkpoint(model: Any, path: Path) -> dict[str, Any]:
+    """``save_pretrained`` of the current weights (blocks swapped back to eager, so no ``_orig_mod`` keys); returns the
+    record that goes into the receipt. Weights keep the training dtype (fp32 master weights under bf16 autocast)."""
+    path = Path(path)
+    path.mkdir(parents=True, exist_ok=True)
+    with eager_blocks(model):
+        model.save_pretrained(path, safe_serialization=True)
+    weights = path / "model.safetensors"
+    return {"weights_sha256": _sha256_file(weights) if weights.is_file() else None,
+            "weights_bytes": weights.stat().st_size if weights.is_file() else None}
 
 
 def _recall_probes_module():
@@ -429,6 +480,7 @@ def _hash_view(spec: dict[str, Any]) -> dict[str, Any]:
         out = {k: v for k, v in out.items() if k not in LANG_EVAL_KEYS}
     if spec.get("recall_probes") is None:
         out = {k: v for k, v in out.items() if k not in RECALL_EVAL_KEYS}
+    out = {k: v for k, v in out.items() if not (k in CKPT_SPEC_KEYS and v is None)}
     return out
 
 
@@ -1376,8 +1428,13 @@ def intermediate_eval_steps(total_steps: int, eval_points: int) -> list[int]:
 # --------------------------------------------------------------------------------------------------------------
 # one run
 # --------------------------------------------------------------------------------------------------------------
-def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = print) -> dict[str, Any]:
-    """Train + evaluate one (rung, seed). Returns the receipt body (raises on any failure)."""
+def run_one(
+    spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = print, ckpt_dir: Path | None = None
+) -> dict[str, Any]:
+    """Train + evaluate one (rung, seed). Returns the receipt body (raises on any failure).
+
+    ``ckpt_dir`` is where ``save_checkpoints`` writes (``execute_run`` passes ``<out>/ckpt/<rung>__s<seed>``).
+    """
     import torch
 
     from orrery.data_pipeline import PinnedShardLoader
@@ -1398,6 +1455,19 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
     total_steps = max(1, math.ceil(int(spec["tokens"]) / tokens_per_step))
     tokens_run = total_steps * tokens_per_step
     do_eval = spec["eval"] == "full"
+    save_opts = spec.get("save_checkpoints") or {}
+    tail_opts = spec.get("tail_evals")
+    tail_steps = tail_eval_steps(total_steps, tail_opts["count"], tail_opts["every_steps"]) if tail_opts else []
+    tail_set = set(tail_steps)
+    if (save_opts.get("final") or save_opts.get("tail")) and ckpt_dir is None:
+        raise ValueError("save_checkpoints is set but run_one got no ckpt_dir")
+    saved: list[dict[str, Any]] = []
+
+    def checkpoint(step: int, kind: str) -> None:
+        name = "final" if kind == "final" else f"step_{step:08d}"
+        rec = save_run_checkpoint(model, Path(ckpt_dir) / name)
+        saved.append({"step": step, "kind": kind, "path": f"ckpt/{Path(ckpt_dir).name}/{name}", **rec})
+        log(f"[{spec['rung']} s{seed}] saved {kind} checkpoint at step {step} -> {name}")
 
     prev_tf32 = (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32)
     torch.backends.cuda.matmul.allow_tf32 = bool(spec["tf32"])
@@ -1457,6 +1527,7 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
         recall_items = build_recall_items(ctx, spec) if (do_eval and recall_probe_config(spec) is not None) else None
         reset_resolved_deltanet_backends()
         mids = intermediate_eval_steps(total_steps, int(spec["eval_points"])) if do_eval else []
+        mids = [m for m in mids if m not in tail_set]  # a tail point is a full eval and replaces a cheap one at that step
         loss_buf = torch.zeros(total_steps, dtype=torch.float32, device=device)  # main-head CE only, MTP excluded
         use_mtp = int(cfg.mtp_steps) > 0
         mtp_buf = torch.zeros(total_steps, dtype=torch.float32, device=device) if use_mtp else None
@@ -1585,6 +1656,13 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
             if done in mids:
                 timer.close()
                 curve.append(run_eval(done, full=False))
+            elif done in tail_set and done != total_steps:
+                timer.close()
+                point = run_eval(done, full=True)
+                point["tail"] = True
+                curve.append(point)
+                if save_opts.get("tail"):
+                    checkpoint(done, "tail")
         timer.close()
         if not train_backends:
             train_backends.update(copy.deepcopy(resolved_deltanet_backends()))
@@ -1596,6 +1674,12 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
         train_ce_last = recent_train_ce(total_steps)
         if do_eval:
             curve.append(run_eval(total_steps, full=True))
+            if tail_opts:
+                curve[-1]["tail"] = True
+        if save_opts.get("final"):
+            checkpoint(total_steps, "final")
+        elif save_opts.get("tail") and total_steps in tail_set:
+            checkpoint(total_steps, "tail")
         final: dict[str, Any] = {"train_ce_last50": train_ce_last, "train_ce_window": min(LAST_N, total_steps)}
         if use_mtp:
             final["train_mtp_last50"] = recent_train_mtp(total_steps)
@@ -1615,6 +1699,16 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
             if "recall" in fin:
                 final["recall"] = fin["recall"]
                 final["recall_gain_macro"] = fin["recall"]["macro"]["recall_gain"]
+            if tail_opts:
+                final["tail_evals"] = [
+                    {
+                        "step": p["step"], "tokens_seen": p["tokens_seen"], "val_bpb": p["val_bpb"],
+                        "heldout_primary_bpb": (p["heldout"].get(ctx.heldout_primary) or {}).get("bpb") if ctx.heldout_primary else None,
+                        "lang_macro_bpb": (p.get("heldout_lang") or {}).get("macro_bpb"),
+                        "recall_gain_macro": ((p.get("recall") or {}).get("macro") or {}).get("recall_gain"),
+                    }
+                    for p in curve if p.get("tail")
+                ]
             final["heldout_primary_name"] = ctx.heldout_primary
             final["heldout_primary_bpb"] = ho[ctx.heldout_primary]["bpb"] if ctx.heldout_primary else None
             final["gap_val_minus_train_ce"] = fin["val_ce_nats"] - train_ce_last
@@ -1669,6 +1763,8 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
         if int(cfg.num_experts) > 1 or bool(cfg.use_pkm_memory):  # sparse layers: params a token reads != params stored
             model_block["params_active_per_token"] = int(model.parameter_summary()["active_params_per_token"])
             model_block["moe_aux_in_loss"] = bool(moe_aux)
+        if saved:
+            final["checkpoints"] = saved
         return {
             "model": model_block,
             "train": train_block,
@@ -1739,7 +1835,8 @@ def execute_run(
         "git": git_info(identity["code_sha256"]),
     }
     try:
-        body = run_one(spec, ctx, device, log=log)
+        body = run_one(spec, ctx, device, log=log,
+                       ckpt_dir=Path(out_dir) / "ckpt" / f"{spec['rung']}__s{int(spec['seed'])}")
         _assert_finite(body, "receipt")
         receipt.update(body)
         receipt["status"] = "MEASURED"
