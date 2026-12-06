@@ -42,7 +42,7 @@ def test_attribution_dataset_allowed_and_requires_notice(tmp_path):
     assert spec.notice_all_rows
     cfg = GateConfig.load(disabled={"decon"})
     rows = [mk_row(body(i), rid=f"stack_edu:{i}", path=f"p{i}/a.py") for i in range(3)]
-    r = run_import([Job(spec, ListAdapter({"u": rows}), tmp_path)], cfg, RunOptions(canaries=False, anomaly_min_rows=10 ** 9))
+    r = run_import([Job(spec, ListAdapter({"u": rows}), tmp_path)], cfg, RunOptions(enforce_required_gates=False, canaries=False, anomaly_min_rows=10 ** 9))
     assert r.exit_code == 0
     fam = r.published[0]
     gen = fam / json.loads((fam / "FAMILY-MANIFEST.json").read_text())["generation"]
@@ -91,7 +91,7 @@ def test_permissive_header_kept_and_attributed(tmp_path):
     spec = make_spec(dataset_licence="stack-v2-per-file", attribution_text="")
     cfg = GateConfig.load(disabled={"decon"})
     rows = [mk_row(text, rid="stack_edu:1")]
-    r = run_import([Job(spec, ListAdapter({"u": rows}), tmp_path)], cfg, RunOptions(canaries=False, anomaly_min_rows=10 ** 9))
+    r = run_import([Job(spec, ListAdapter({"u": rows}), tmp_path)], cfg, RunOptions(enforce_required_gates=False, canaries=False, anomaly_min_rows=10 ** 9))
     gen = r.published[0] / json.loads((r.published[0] / "FAMILY-MANIFEST.json").read_text())["generation"]
     import gzip
     attr = [json.loads(l) for l in gzip.open(gen / "per_file_attribution.jsonl.gz", "rt").read().splitlines()]

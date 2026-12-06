@@ -31,7 +31,7 @@ CFG = GateConfig.load(disabled={"decon"})
 
 def _run(tmp_path, name, adapter, **over):
     spec = load_source(CONFIG_DIR / "sources" / f"{name}.json", revision=REV)
-    res = run_import([Job(spec, adapter, tmp_path)], CFG, RunOptions(canaries=False, anomaly_min_rows=10 ** 9, **over))
+    res = run_import([Job(spec, adapter, tmp_path)], CFG, RunOptions(enforce_required_gates=False, canaries=False, anomaly_min_rows=10 ** 9, **over))
     assert res.exit_code == 0, res.message
     fam = res.published[0]
     gen = fam / json.loads((fam / "FAMILY-MANIFEST.json").read_text())["generation"]
@@ -295,7 +295,7 @@ def test_tldr_reads_english_pages_only_at_pinned_commit(tmp_path):
     assert len(kept) == 1 and "{{target.tar}}" in kept[0]["text"] and kept[0]["lang"] == "markdown"
 
 
-def test_tldr_dirty_tree_or_wrong_head_refused(tmp_path):
+def test_tldr_dirty_tree_or_wrong_head_refused(tmp_path, partial_eval_coverage):
     repo, sha = _tldr_repo(tmp_path, "2021-01-01T00:00:00+00:00")
     cutoff = datetime(2023, 1, 1).date()
     with pytest.raises(PinError):
@@ -305,7 +305,9 @@ def test_tldr_dirty_tree_or_wrong_head_refused(tmp_path):
         TldrPagesAdapter(repo, sha, cutoff)
     from import_external import cli
     from import_external.decon import freeze_evals
-    base = ["run", "--source", "tldr_pages", "--input", str(repo), "--revision", sha, "--out", str(tmp_path / "cli_out")]
+    from .helpers import tiny_v4_index
+    base = ["run", "--source", "tldr_pages", "--input", str(repo), "--revision", sha, "--out", str(tmp_path / "cli_out"),
+            "--v4-index", str(tiny_v4_index(tmp_path))]
     assert cli.main(base + ["--eval-freeze", str(tmp_path / "none.json")]) == 8       # no freeze: fail closed before any adapter work
     (tmp_path / "ev.jsonl").write_text(json.dumps({"task_id": "T/1", "prompt": "def f():\n    return 1\n"}) + "\n", encoding="utf-8")
     reg = tmp_path / "registry.json"

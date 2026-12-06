@@ -43,7 +43,7 @@ def test_date_post_cutoff_quarantined_and_excluded_from_text(tmp_path):
     rows = [mk_row(body(3), rid="stack_edu:3", dated=False), mk_row(body(4), rid="stack_edu:4")]
     rows[0].upstream["file_timestamp"] = _ts(2023, 1, 1)
     r = run_import([Job(spec, ListAdapter({"u": rows}, providers=[UltraDataFileTimestampProvider()]), tmp_path)], CFG,
-                   RunOptions(canaries=False, anomaly_min_rows=10 ** 9))
+                   RunOptions(enforce_required_gates=False, canaries=False, anomaly_min_rows=10 ** 9))
     gen = r.published[0] / json.loads((r.published[0] / "FAMILY-MANIFEST.json").read_text())["generation"]
     kept = (gen / "text" / "python.jsonl").read_text().splitlines()
     quar = (gen / "quarantine" / "python.jsonl").read_text().splitlines()

@@ -11,11 +11,11 @@ from typing import Any, Iterable, Optional
 import numpy as np
 
 from . import (EXIT_ANOMALY, EXIT_CANARY_SURVIVED, EXIT_EVAL_FREEZE, EXIT_LOCK, EXIT_OK, EXIT_USAGE, GATE_IDS,
-               GATE_VERSION, reuse)
+               GATE_VERSION, gate_bit, reuse)
 from .canary import CanarySurvived, canary_rows, run_canaries, runtime_canaries
 from .caps import apply_problem_cap, repo_cap_drops
 from .dates import DateResolver
-from .dedup import SortedDigestIndex, V4Index
+from .dedup import SortedDigestIndex, V4Index, row_signature
 from .decon import DeconSuite
 from .framework import GateChain, GateCounters, Row, RunContext, Verdict, find_anomalies
 from .intake import SchemaError
@@ -25,9 +25,21 @@ from .pipeline import GateConfig, build_chain
 from .provenance import text_sha256
 from .spec import SourceSpec
 from .state import GateOutDirLock, StateError, UnitJournal
-from .writer import FamilyWriter, cleanup_unpublished, publish_manifest
+from .writer import FamilyWriter, WriterError, cleanup_unpublished, publish_manifest
 
 MINHASH_BYTES = 128 * 4
+
+# Gates a published (KEEP) row must have evaluated. prefetch_dedup only applies to pointer rows and meta_size needs a
+# size from metadata or text; every other gate always judges a row that has text. A row that reaches publication
+# without the bit of one of these gates (gate disabled, index missing, skipped) is a protection that did not run.
+OPTIONAL_PUBLISH_GATES = frozenset({"prefetch_dedup", "meta_size"})
+REQUIRED_PUBLISH_GATES: tuple[str, ...] = tuple(g for g in GATE_IDS if g not in OPTIONAL_PUBLISH_GATES)
+REQUIRED_PUBLISH_MASK = sum(1 << gate_bit(g) for g in REQUIRED_PUBLISH_GATES)
+
+
+def missing_required_gates(gates_evaluated: int, pass_bits: int) -> list[str]:
+    return [g for g in REQUIRED_PUBLISH_GATES
+            if not ((gates_evaluated >> gate_bit(g)) & 1 and (pass_bits >> gate_bit(g)) & 1)]
 
 
 @dataclass
@@ -56,6 +68,10 @@ class RunOptions:
     parsers: Optional[ParserRegistry] = None
     anomaly_min_rows: int = 50
     eval_freeze_sha256: Optional[str] = None
+    # Production default. When True the run refuses to start without the v4 index and the decon suite, with a
+    # required gate disabled, and refuses to publish a row that skipped a required gate. Only tests that exercise a
+    # single gate in isolation switch it off; the CLI cannot.
+    enforce_required_gates: bool = True
 
 
 @dataclass
@@ -163,7 +179,7 @@ def phase_a(job: Job, cfg: GateConfig, opts: RunOptions, chain: GateChain, ctx: 
                 continue
             sig_idx = None
             if out.verdict is Verdict.KEEP:
-                sigs.append(hasher.signature(row.text or "").tobytes())
+                sigs.append(row_signature(row, hasher).tobytes())
                 sig_idx = kept_sigs
                 kept_sigs += 1
             survivors.append(json.dumps(_stage_row(row, out, sig_idx), sort_keys=True, default=str))
@@ -265,6 +281,17 @@ def _report_md(spec: SourceSpec, report: dict[str, Any]) -> str:
 def run_import(jobs: list[Job], cfg: GateConfig, opts: RunOptions) -> RunResult:
     mode = "all" if cfg.audit_all else "first_fail"
     result = RunResult(EXIT_OK)
+    if opts.enforce_required_gates:
+        problems = []
+        if opts.v4_index is None:
+            problems.append("no v4 index (exact dedup, held-out overlap and near-duplicate protection cannot run)")
+        if opts.decon is None:
+            problems.append("no eval freeze / decontamination suite")
+        off = sorted(set(REQUIRED_PUBLISH_GATES) & set(cfg.disabled))
+        if off:
+            problems.append(f"required gates disabled: {off}")
+        if problems:
+            return RunResult(EXIT_USAGE, "refusing to run: " + "; ".join(problems))
     hasher = opts.v4_index.hasher if opts.v4_index else MinHasher(DEFAULT_SEED)
     locks: list[GateOutDirLock] = []
     entries: list[dict[str, Any]] = []
@@ -328,6 +355,14 @@ def run_import(jobs: list[Job], cfg: GateConfig, opts: RunOptions) -> RunResult:
             result.exit_code = EXIT_ANOMALY
             result.message = f"gate anomalies not acknowledged: {json.dumps(result.anomalies, sort_keys=True)}"
             return result
+        if opts.enforce_required_gates:  # before anything is written: no partial publication across jobs
+            for e in entries:
+                for rec in e["journal"].iter_jsonl("survivors.jsonl"):
+                    if rec["verdict"] == int(Verdict.KEEP):
+                        gone = missing_required_gates(int(rec["gates_evaluated"]), int(rec["pass_bits"]))
+                        if gone:
+                            return RunResult(EXIT_USAGE, f"{e['spec'].name}: row {rec['row_id']} reached publication without "
+                                                         f"evaluating required gates {gone}; nothing published")
         for ji, e in enumerate(entries):
             job: Job = e["job"]
             spec = e["spec"]
@@ -339,26 +374,34 @@ def run_import(jobs: list[Job], cfg: GateConfig, opts: RunOptions) -> RunResult:
             comment_map = cfg.language_policy.get("starpii_comment_map")
             w = FamilyWriter(job.family_dir, spec, gate_config_sha256=cfg.sha256(),
                              v4_index_sha256=opts.v4_index.sha256 if opts.v4_index else None,
-                             eval_freeze_sha256=opts.eval_freeze_sha256, comment_map=comment_map)
+                             eval_freeze_sha256=opts.eval_freeze_sha256, comment_map=comment_map,
+                             required_gates=REQUIRED_PUBLISH_GATES if opts.enforce_required_gates else ())
             sigs = _load_sigs(e["journal"])
             b_rejects = []
-            for rec in e["journal"].iter_jsonl("survivors.jsonl"):
-                if rec["verdict"] == int(Verdict.QUARANTINE):
-                    w.add_quarantined(rec)
-                elif rec["verdict"] == int(Verdict.KEEP):
-                    d = drops[ji].get(rec["sig_idx"])
-                    if d:
-                        b_rejects.append({"row_id": rec["row_id"], "lang": rec["lang"], "gate": d[0], "reason": d[1],
-                                          "bytes": rec["bytes"]})
-                    else:
-                        w.add_kept(rec, sigs[rec["sig_idx"]])
+            try:
+                for rec in e["journal"].iter_jsonl("survivors.jsonl"):
+                    if rec["verdict"] == int(Verdict.QUARANTINE):
+                        w.add_quarantined(rec)
+                    elif rec["verdict"] == int(Verdict.KEEP):
+                        d = drops[ji].get(rec["sig_idx"])
+                        if d:
+                            b_rejects.append({"row_id": rec["row_id"], "lang": rec["lang"], "gate": d[0], "reason": d[1],
+                                              "bytes": rec["bytes"]})
+                        else:
+                            w.add_kept(rec, sigs[rec["sig_idx"]])
+            except WriterError as exc:
+                w.abort()
+                return RunResult(EXIT_USAGE, f"{spec.name}: {exc}")
             w.write_rejects(list(e["journal"].iter_jsonl("rejects.jsonl")) + b_rejects)
             report["date_buckets"] = dict(sorted(w.date_buckets.items()))
             gen = w.finish(report=report, report_md=_report_md(spec, report), canary_report=canary_reports[spec.name])
             publish_manifest(job.family_dir, gen, spec, extra={
                 "gate_config_sha256": cfg.sha256(), "eval_freeze_sha256": opts.eval_freeze_sha256,
                 "v4_index_sha256": opts.v4_index.sha256 if opts.v4_index else None, "seed": opts.seed, "mode": mode,
-                "anomaly_acks": report["acks"], "counters": report["counters"]["rows"].get(spec.name, {})})
+                "anomaly_acks": report["acks"], "counters": report["counters"]["rows"].get(spec.name, {}),
+                "required_gates": list(REQUIRED_PUBLISH_GATES) if opts.enforce_required_gates else None})
+            e["journal"].discard()
+            cleanup_unpublished(job.family_dir)  # the manifest now names the new generation: drop the superseded one
             result.published.append(job.family_dir)
             result.reports[spec.name] = report
         return result

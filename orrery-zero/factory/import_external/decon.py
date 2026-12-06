@@ -30,21 +30,85 @@ def _sha256_file(p: Path) -> str:
     return h.hexdigest()
 
 
-def _resolve(entry_path: str, registry_path: Path, env_name: Optional[str]) -> Path:
-    p = Path(entry_path)
+# Public benchmark sets named by the design (section 4.7) that must be registered next to the repo's own required
+# eval files. Each is a normalised local export (one JSON object per line) produced by a separate preparation step
+# from the official sources; the layout under the ``evalsets`` root is this package's convention, not upstream's.
+PUBLIC_EVAL_SETS: tuple[str, ...] = (
+    "humaneval", "humaneval_plus", "mbpp", "mbpp_plus", "multipl_e", "apps", "codecontests", "livecodebench", "ds1000",
+    "cruxeval", "bfcl", "tau2", "mcp_universe", "nl2sh_alfa", "intercode", "nl2bash", "shio")
+PUBLIC_EVAL_ROOT = "evalsets"
+
+
+def _norm_slash(p: Any) -> str:
+    return str(p).replace("\\", "/")
+
+
+def required_eval_keys() -> frozenset[str]:
+    """Every eval the gate must cover: ``root:relpath`` keys for ``default_required_eval_files()`` plus the public sets.
+
+    The repo roots are taken from the same module that defines the 37 files, so the list cannot drift from it.
+    """
+    from orrery import wasi_factory as wf
+    repo = _norm_slash(wf.REPO_ROOT).rstrip("/") + "/"
+    scratch = _norm_slash(wf.SCRATCH_EVAL_DIR.parent).rstrip("/") + "/"
+    keys: set[str] = set()
+    for p in wf.default_required_eval_files():
+        s = _norm_slash(p)
+        if s.startswith(repo):
+            keys.add("repo:" + s[len(repo):])
+        elif s.startswith(scratch):
+            keys.add("scratch:" + s[len(scratch):])
+        else:
+            raise EvalFreezeError(f"required eval file {p} is under no known root; update decon.required_eval_keys")
+    keys.update(f"{PUBLIC_EVAL_ROOT}:{name}/problems.jsonl" for name in PUBLIC_EVAL_SETS)
+    return frozenset(keys)
+
+
+def _entry_key(e: dict[str, Any]) -> str:
+    root = e.get("root")
+    return f"{root}:{_norm_slash(e['path'])}" if root else f"_:{_norm_slash(e['path'])}"
+
+
+def _check_coverage(entries: list[dict[str, Any]]) -> None:
+    missing = sorted(required_eval_keys() - {_entry_key(e) for e in entries})
+    if missing:
+        raise EvalFreezeError(f"eval registry does not cover {len(missing)} required evals, first: {missing[:5]}")
+
+
+def _roots_table(reg: dict[str, Any]) -> dict[str, Any]:
+    return reg.get("roots") or {}
+
+
+def _resolve(entry: dict[str, Any], registry_path: Path, reg: dict[str, Any]) -> Path:
+    """Entry path -> file. ``root`` names a root from the registry (env var, optional ``repo`` fallback); without a
+    root the legacy rule applies (absolute, else ``env_root`` env var, else next to the registry)."""
+    p = Path(entry["path"])
     if p.is_absolute():
         return p
-    root = os.environ.get(env_name or "")
+    root_name = entry.get("root")
+    if root_name:
+        spec = _roots_table(reg).get(root_name)
+        if spec is None:
+            raise EvalFreezeError(f"eval {entry.get('id')}: root {root_name!r} is not defined in the registry")
+        env = os.environ.get(spec.get("env") or "")
+        if env:
+            return Path(env) / p
+        if spec.get("fallback") == "repo":
+            return reuse.REPO_ROOT / p
+        raise EvalFreezeError(f"eval {entry.get('id')}: set the environment variable {spec.get('env')} for root {root_name!r}")
+    root = os.environ.get(reg.get("env_root") or "")
     return (Path(root) if root else registry_path.parent) / p
 
 
 def freeze_evals(registry_path: Path, out_path: Optional[Path] = None) -> dict[str, Any]:
-    """Hash every registered eval file. A missing file, an empty registry or a duplicate id fails closed."""
+    """Hash every registered eval file. A missing file, an empty registry, a duplicate id, or a registry that does not
+    cover every required eval (``required_eval_keys``) fails closed."""
     registry_path = Path(registry_path)
     reg = json.loads(registry_path.read_text(encoding="utf-8"))
     entries = reg.get("entries") or []
     if not entries:
         raise EvalFreezeError("eval registry has no entries: refusing to freeze an empty eval set")
+    _check_coverage(entries)
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
     for e in entries:
@@ -52,30 +116,33 @@ def freeze_evals(registry_path: Path, out_path: Optional[Path] = None) -> dict[s
         if eid in seen:
             raise EvalFreezeError(f"duplicate eval id {eid}")
         seen.add(eid)
-        p = _resolve(e["path"], registry_path, reg.get("env_root"))
+        p = _resolve(e, registry_path, reg)
         if not p.is_file():
             raise EvalFreezeError(f"required eval file missing: {eid} -> {p}")
-        out.append({"id": eid, "path": e["path"], "kind": e.get("kind", "jsonl"), "lang": e.get("lang"),
+        out.append({"id": eid, "path": e["path"], "root": e.get("root"), "kind": e.get("kind", "jsonl"), "lang": e.get("lang"),
                     "sha256": _sha256_file(p)})
     out.sort(key=lambda x: x["id"])
-    freeze = {"schema": "orrery-eval-freeze-v1", "env_root": reg.get("env_root"), "entries": out,
-              "eval_freeze_sha256": hashlib.sha256(
-                  json.dumps([(x["id"], x["path"], x["sha256"]) for x in out]).encode()).hexdigest()}
+    freeze = {"schema": "orrery-eval-freeze-v1", "env_root": reg.get("env_root"), "roots": _roots_table(reg), "entries": out,
+              "eval_freeze_sha256": _freeze_digest(out)}
     if out_path is not None:
         reuse.atomic_write_json(Path(out_path), freeze)
     return freeze
 
 
+def _freeze_digest(entries: list[dict[str, Any]]) -> str:
+    return hashlib.sha256(json.dumps([(x["id"], x["path"], x["sha256"]) for x in entries]).encode()).hexdigest()
+
+
 def verify_freeze(freeze: dict[str, Any], registry_path: Path) -> None:
-    """Fail closed when any frozen file is missing or changed since the freeze."""
+    """Fail closed when any frozen file is missing or changed since the freeze, or coverage is incomplete."""
+    _check_coverage(freeze["entries"])
     for e in freeze["entries"]:
-        p = _resolve(e["path"], Path(registry_path), freeze.get("env_root"))
+        p = _resolve(e, Path(registry_path), freeze)
         if not p.is_file():
             raise EvalFreezeError(f"frozen eval file missing: {e['id']} -> {p}")
         if _sha256_file(p) != e["sha256"]:
             raise EvalFreezeError(f"frozen eval file changed: {e['id']}")
-    want = hashlib.sha256(json.dumps([(x["id"], x["path"], x["sha256"]) for x in freeze["entries"]]).encode()).hexdigest()
-    if want != freeze["eval_freeze_sha256"]:
+    if _freeze_digest(freeze["entries"]) != freeze["eval_freeze_sha256"]:
         raise EvalFreezeError("eval_freeze_sha256 does not match its entries")
 
 
@@ -110,7 +177,7 @@ def _walk_strings(v: Any, key: str = "") -> Iterator[tuple[str, str]]:
 
 _WORDS = re.compile(r"\w+", re.UNICODE)
 _CJK = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
-_ID_KEYS = {"task_id", "id", "problem_id", "question_id", "frontend_question_id", "name"}
+_ID_KEYS = {"task_id", "id", "problem_id", "question_id", "frontend_question_id"}
 _TITLE_KEYS = {"title", "problem_title", "question_title", "title_slug", "slug", "titleslug"}
 _SHELL_KEYS = {"bash", "command", "cmd", "shell", "ground_truth", "gold", "canonical_solution_sh"}
 
@@ -212,7 +279,7 @@ class DeconSuite:
         self.numeric_ids = numeric_ids or set()
         self.skeletons = skeletons or set()
         self.freeze_sha256 = freeze_sha256
-        self._num_rx = (re.compile(r"(?i)(?:leetcode|lintcode|lc|problem|no|question)[ _#:\-.]{0,3}0*(" +
+        self._num_rx = (re.compile(r"(?i)\b(?:leetcode|lintcode|lc|problem|no|question)[ _#:\-.]{0,3}0*(" +
                                    "|".join(sorted(map(re.escape, self.numeric_ids))) + r")(?!\d)")
                         if self.numeric_ids else None)
 
@@ -220,7 +287,7 @@ class DeconSuite:
     def from_freeze(cls, freeze: dict[str, Any], registry_path: Path, *, parsers: Any = None,
                     with_base: bool = True) -> "DeconSuite":
         verify_freeze(freeze, registry_path)
-        files = [(_resolve(e["path"], Path(registry_path), freeze.get("env_root")), e) for e in freeze["entries"]]
+        files = [(_resolve(e, Path(registry_path), freeze), e) for e in freeze["entries"]]
         base = None
         if with_base:
             from orrery.wasi_factory import OrreryZeroDecontaminator
@@ -236,9 +303,7 @@ class DeconSuite:
                 for key, s in _walk_strings(val):
                     ng |= ngram_hashes(s)
                     lk = key.lower()
-                    if lk in _ID_KEYS and len(s) >= 4 and not s.isdigit():
-                        id_strings.add(s.casefold())
-                    elif lk in _ID_KEYS and s.isdigit():
+                    if lk in _ID_KEYS and s.isdigit():
                         nums.add(str(int(s)))
                     if lk in _TITLE_KEYS and (len(s) >= 6 or len(_CJK.findall(s)) >= 3):
                         titles.add(s.casefold())
@@ -269,7 +334,7 @@ class DeconSuite:
         if shell:
             return "multipl_e_shell"
         low = text.casefold() + "\n" + (row.path or "").casefold()
-        if any(t in low for t in self.titles) or any(s in low for s in self.id_strings):
+        if any(t in low for t in self.titles):
             return "problem_id"
         if self._num_rx is not None and self._num_rx.search(low):
             return "problem_id"

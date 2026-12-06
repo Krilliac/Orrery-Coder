@@ -74,7 +74,8 @@ def _parser() -> argparse.ArgumentParser:
         p.add_argument("--source", required=True)
         p.add_argument("--input", type=Path, required=True)
         p.add_argument("--revision", required=True)
-        p.add_argument("--v4-index", type=Path)
+        p.add_argument("--v4-index", type=Path, required=True,
+                       help="v4 index built by build-v4-index (exact dedup, held-out and near-duplicate protection need it)")
         p.add_argument("--v4-raw", type=Path, help="v4 raw dir for runtime canaries")
         p.add_argument("--eval-freeze", type=Path, required=True)
         p.add_argument("--eval-registry", type=Path, default=CONFIG_DIR / "eval_registry.json")
@@ -133,7 +134,7 @@ def _cmd_run(a: argparse.Namespace) -> int:
         raise EvalFreezeError(f"eval freeze file unreadable: {a.eval_freeze}: {exc}") from exc
     parsers = ParserRegistry().with_tree_sitter()
     suite = DeconSuite.from_freeze(freeze, a.eval_registry, parsers=parsers)  # verifies the freeze, fails closed
-    v4 = V4Index(a.v4_index) if a.v4_index else None
+    v4 = V4Index(a.v4_index)
     acks = {}
     for item in a.ack_anomaly:
         g, _, why = item.partition("=")

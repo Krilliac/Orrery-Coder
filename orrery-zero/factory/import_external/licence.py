@@ -114,6 +114,18 @@ def _ids_of(node: _Node) -> list[str]:
 
 # --------------------------------------------------------------------------- policy
 
+_NON_ALNUM = re.compile(r"[^a-z0-9]")
+# Applied to the alphanumeric-only lower-case form of an id, so "GPL v2+", "AGPLv3", "gnu-gpl" all reduce to one spelling.
+_LOOSE_COPYLEFT = re.compile(
+    r"(?:(?:gnu)?[al]?gpl|mpl|eupl|osl|epl|cddl|cpl|rpl|gfdl|sspl|odbl)(?:v?\d[0-9a-z]{0,12})?"
+    r"|cecill[0-9a-z]{0,6}")
+_LOOSE_CC_SA = re.compile(r"ccbysa[0-9a-z]{0,8}")
+_LOOSE_CC_NC_ND = re.compile(r"ccby(?:nc|nd)[0-9a-z]{0,10}")
+_EXPR_NOISE = frozenset({"gnu", "license", "licence", "licensed", "the", "version", "only", "later", "general", "public"})
+_OR_LATER = re.compile(r"[ \t]{1,4}(?:or|and)[ \t]{1,4}(?:any[ \t]{1,4})?(?:later|newer)(?:[ \t]{1,4}version)?[ \t]{0,4}$", re.IGNORECASE)
+_VERSION_TOKEN = re.compile(r"v?\d+(?:\.\d+){0,3}\+?")
+
+
 class LicencePolicy:
     def __init__(self, classes_path: Path | None = None, *, copyleft_disjunction: str = "drop"):
         if copyleft_disjunction not in ("drop", "allow_if_permissive_option"):
@@ -141,6 +153,19 @@ class LicencePolicy:
         for pre, cls in self.prefix:
             if key.startswith(pre) or full.startswith(pre):
                 return cls
+        return self.classify_loose(raw)
+
+    @staticmethod
+    def classify_loose(raw: str) -> str:
+        """Non-canonical spellings (``GPL``, ``GPLv2``, ``AGPLv3``, ``LGPL``, ``MPL``, ``CC BY-SA`` ...) on the
+        alphanumeric-only form. Returns a copyleft/restricted class or ``unknown``; never a permissive class."""
+        compact = _NON_ALNUM.sub("", raw.lower())
+        if not compact:
+            return "unknown"
+        if _LOOSE_COPYLEFT.fullmatch(compact) or _LOOSE_CC_SA.fullmatch(compact):
+            return "copyleft"
+        if _LOOSE_CC_NC_ND.fullmatch(compact):
+            return "restricted_other"
         return "unknown"
 
     def _rank(self, node: _Node) -> str:
@@ -165,11 +190,17 @@ class LicencePolicy:
         return self._rank(node), _ids_of(node)
 
     def evaluate_file_expression(self, expr: str) -> tuple[Optional[str], list[str]]:
-        """-> (drop reason or None, ids) for an SPDX-License-Identifier expression found in a file."""
+        """-> (reason or None, ids) for an SPDX-License-Identifier expression found in a file.
+
+        Reasons: ``copyleft_spdx``, ``copyleft_disjunction``, ``restricted_spdx``, ``no_training_terms`` (all drops) and
+        ``unknown_spdx`` (the file declares a licence this policy cannot classify: the caller quarantines it, it never
+        passes). A malformed expression is read token by token, so ``GPL v2 or later`` still drops.
+        """
+        expr = _OR_LATER.sub("+", expr)
         try:
             node = parse_spdx_expression(expr)
         except ValueError:
-            return None, []
+            return self._evaluate_malformed(expr)
         ids = _ids_of(node)
         classes = [self.classify_id(i) for i in ids]
         if "restricted_no_training" in classes:
@@ -177,6 +208,8 @@ class LicencePolicy:
         if "copyleft" not in classes:
             if any(c in BLOCKED_CLASSES for c in classes) and self._rank(node) in BLOCKED_CLASSES:
                 return "restricted_spdx", ids
+            if self._rank(node) == "unknown":
+                return "unknown_spdx", ids
             return None, ids
         best = self._rank(node)
         if best == "copyleft":
@@ -186,7 +219,25 @@ class LicencePolicy:
         # a copyleft id appears, but another alternative is allowed (disjunction)
         if self.copyleft_disjunction == "drop":
             return "copyleft_disjunction", ids
+        if best == "unknown":
+            return "unknown_spdx", ids
         return None, ids
+
+    def _evaluate_malformed(self, expr: str) -> tuple[Optional[str], list[str]]:
+        toks = [t for t in _TOKEN.findall(expr) if t not in ("(", ")") and t.upper() not in ("AND", "OR", "WITH")]
+        toks = [t for t in toks if t.lower() not in _EXPR_NOISE and not _VERSION_TOKEN.fullmatch(t.lower())]
+        classes = [self.classify_id(t) for t in toks]
+        if self.classify_loose(expr) == "copyleft":
+            classes.append("copyleft")
+        if "restricted_no_training" in classes:
+            return "no_training_terms", toks
+        if "copyleft" in classes:
+            return "copyleft_spdx", toks
+        if any(c in ("restricted_other",) for c in classes):
+            return "restricted_spdx", toks
+        if not toks or any(c == "unknown" for c in classes):
+            return "unknown_spdx", toks
+        return None, toks
 
     def check_dataset(self, expr: str) -> str:
         """Dataset-level preflight. Returns the class; raises SourceBlocked for copyleft/restricted/unknown."""
@@ -214,7 +265,8 @@ _HEADER_PATTERNS: tuple[tuple[str, "re.Pattern[str]"], ...] = tuple(
         ("mpl", r"mozilla\s{1,8}public\s{1,8}licen[cs]e|mozilla\.org/mpl"),
         ("eupl", r"european\s{1,8}union\s{1,8}public\s{1,8}licen[cs]e"),
         ("osl", r"open\s{1,8}software\s{1,8}licen[cs]e"),
-        ("cc_by_sa", r"creative\s{1,8}commons\s{1,8}attribution[\s\-]{1,4}sharealike|creativecommons\.org/licenses/by-sa"),
+        ("cc_by_sa", r"creative\s{1,8}commons\s{1,8}attribution[\s\-]{1,4}sharealike|creativecommons\.org/licenses/by-sa"
+                     r"|\bcc[\s\-]{1,3}by[\s\-]{1,3}sa\b"),
         ("epl", r"eclipse\s{1,8}public\s{1,8}licen[cs]e"),
         ("cddl", r"common\s{1,8}development\s{1,8}and\s{1,8}distribution\s{1,8}licen[cs]e"),
         ("cecill", r"\bcecill(?:-[a-z0-9.]{1,4})?\b"),
@@ -222,6 +274,25 @@ _HEADER_PATTERNS: tuple[tuple[str, "re.Pattern[str]"], ...] = tuple(
         ("odbl", r"open\s{1,8}database\s{1,8}licen[cs]e"),
         ("gfdl", r"gnu\s{1,8}free\s{1,8}documentation\s{1,8}licen[cs]e"),
     ))
+# Licence classes the owner decisions do not cover (CC BY-NC / BY-ND) are excluded by default (fail closed).
+_RESTRICTED_PATTERNS: tuple[tuple[str, "re.Pattern[str]"], ...] = tuple(
+    (name, re.compile(rx, re.IGNORECASE)) for name, rx in (
+        ("cc_by_nc_nd", r"\bcc[\s\-]{1,3}by[\s\-]{1,3}n[cd]\b|creativecommons\.org/licenses/by-n[cd]"
+                        r"|creative\s{1,8}commons\s{1,8}attribution[\s\-]{1,4}(?:non[\s\-]?commercial|no[\s\-]?deriv)"),
+    ))
+# A line that says the code is merely compatible with a copyleft licence is not itself copyleft.
+_COMPAT = re.compile(r"compatib|\bnon[\s\-]?gpl\b|\bgpl[\s\-]?free\b|\bnot\s{1,4}(?:a\s{1,4})?gpl", re.IGNORECASE)
+# ``@license X`` docblock tags and ``License: X`` comment keys (PHP/WordPress/Drupal style headers).
+_LICENSE_KV = re.compile(
+    r"^[ \t]{0,20}(?:/\*{1,3}|\*|//{1,2}|#{1,3}|--|;{1,2}|<!--|\"\"\"|''')?[ \t]{0,4}"
+    r"(?:@licen[cs]e[ \t]{0,3}:?|licen[cs]e[ \t]{0,3}:)[ \t]{1,4}([^\r\n]{1,100})", re.IGNORECASE | re.MULTILINE)
+_KV_TAIL = re.compile(r"(?:\*/|-->|\"\"\"|''')[\s\S]{0,8}$")
+# Lines that may precede the licence comment without being code: tags, package/module lines, encoding cookies.
+_PREAMBLE = re.compile(
+    r"(?:package\s{1,4}[\w.]{1,200};?|module\s{1,4}[\w.]{1,200}[^\n]{0,40}|namespace\s{1,4}[\w\\]{1,200};?"
+    r"|\#\s{0,4}-\*-[^\n]{0,80}-\*-|\#[^\n]{0,40}coding[:=][^\n]{0,40}|[\"']use strict[\"'];?|//\s{0,4}\+build[^\n]{0,80}"
+    r"|//go:build[^\n]{0,80}|@file:[^\n]{0,100}|declare\(strict_types=1\);?)")
+_PHP_OPEN = re.compile(r"<\?(?:php|=)?[ \t]{0,4}", re.IGNORECASE)
 _BARE_TOKEN = re.compile(r"\b(?:A|L)?GPL(?:v?[23](?:\.[01])?)?\+?(?![A-Za-z0-9])|\bMPL(?:-?2\.0)?\b|\bEUPL\b")
 _SPDX_LINE = re.compile(r"SPDX-License-Identifier[ \t]{0,4}:[ \t]{0,4}([^\r\n]{1,300})", re.IGNORECASE)
 _SPDX_TAIL = re.compile(r"(?:\*/|-->|\"\"\"|'''|#}|\*\))\s{0,8}$")
@@ -247,10 +318,13 @@ def leading_comment_block(text: str, max_lines: int = 60) -> str:
     out: list[str] = []
     started = False
     in_block = False
-    for i, line in enumerate(text.split("\n", max_lines + 8)[: max_lines + 8]):
+    for i, line in enumerate(text.split("\n", max_lines + 16)[: max_lines + 16]):
         s = line.strip()
         if not started:
-            if not s or (i == 0 and s.startswith("#!")):
+            m = _PHP_OPEN.match(s)
+            if m:  # "<?php /** License: ..." keeps the rest of the line
+                line = s = s[m.end():].strip()
+            if not s or (i == 0 and s.startswith("#!")) or _PREAMBLE.fullmatch(s):
                 continue
             started = True
         if in_block:
@@ -303,6 +377,8 @@ class FileLicence:
     notice_required: bool = False
     permissive_ids: list[str] = field(default_factory=list)
     drop_reason: Optional[str] = None
+    unknown_spdx: list[str] = field(default_factory=list)
+    quarantine_reason: Optional[str] = None
 
 
 class FileLicenceScanner:
@@ -314,14 +390,33 @@ class FileLicenceScanner:
         self.policy = policy
         self.texts = texts if texts is not None else load_pinned_texts()
 
+    def _line_is_compat(self, text: str, start: int, end: int) -> bool:
+        ls = text.rfind("\n", 0, start) + 1
+        le = text.find("\n", end)
+        line = text[ls: le if le != -1 else len(text)]
+        return len(line) <= 400 and _COMPAT.search(line) is not None
+
+    def _kv_reason(self, text: str) -> Optional[tuple[str, str]]:
+        """``@license X`` / ``License: X`` keys: the value is classified through the policy (compatibility remarks skipped)."""
+        for m in _LICENSE_KV.finditer(text):
+            value = _KV_TAIL.sub("", m.group(1)).strip(" \t*#/")
+            if not value or _COMPAT.search(value):
+                continue
+            reason, _ids = self.policy.evaluate_file_expression(value)
+            if reason in ("copyleft_spdx", "copyleft_disjunction", "restricted_spdx", "no_training_terms"):
+                return ("copyleft_header" if reason == "copyleft_spdx" else reason), value[:80]
+        return None
+
     def scan(self, text: str, lang: Optional[str] = None) -> FileLicence:
         res = FileLicence()
-        # 1. SPDX identifier lines
+        # 1. SPDX identifier lines. A drop reason wins; an id the policy cannot classify quarantines the file.
         for m in _SPDX_LINE.finditer(text):
             expr = _SPDX_TAIL.sub("", m.group(1).strip()).strip(" *#/")
             reason, ids = self.policy.evaluate_file_expression(expr)
             res.spdx_ids.extend(ids)
-            if reason is not None:
+            if reason == "unknown_spdx":
+                res.unknown_spdx.append(expr[:80])
+            elif reason is not None:
                 res.copyleft_hits.append(f"spdx:{expr[:80]}")
                 res.drop_reason = res.drop_reason or reason
             else:
@@ -330,23 +425,36 @@ class FileLicenceScanner:
                         res.permissive_ids.append(i)
         if res.drop_reason:
             return res
-        # 2. header phrases over the whole file. An SPDX line that policy already judged (for example a
-        # disjunction allowed by config) is not re-read as a bare licence token.
-        text = _SPDX_LINE.sub("", text) if res.spdx_ids else text
+        # 2. header phrases over the whole file. An SPDX line is only removed from the text before the header and
+        # token scans when every id on every SPDX line was classified: an unclassified line stays visible to them.
+        if res.spdx_ids and not res.unknown_spdx:
+            text = _SPDX_LINE.sub("", text)
         for name, rx in _HEADER_PATTERNS:
-            if rx.search(text):
-                res.copyleft_hits.append(f"header:{name}")
+            for m in rx.finditer(text):
+                if not self._line_is_compat(text, m.start(), m.end()):
+                    res.copyleft_hits.append(f"header:{name}")
+                    break
         if res.copyleft_hits:
             res.drop_reason = "copyleft_header"
             return res
-        # bare tokens, only in the leading comment block
+        for name, rx in _RESTRICTED_PATTERNS:
+            if rx.search(text):
+                res.copyleft_hits.append(f"restricted:{name}")
+                res.drop_reason = "restricted_licence"
+                return res
+        kv = self._kv_reason(text)
+        if kv is not None:
+            res.copyleft_hits.append(f"key:{kv[1]}")
+            res.drop_reason = kv[0]
+            return res
+        # bare tokens, only in the leading comment block (after any tag/package/encoding preamble)
         lead = leading_comment_block(text)
         if lead:
-            m = _BARE_TOKEN.search(lead)
-            if m:
-                res.copyleft_hits.append(f"leading:{m.group(0)}")
-                res.drop_reason = "copyleft_header"
-                return res
+            for m in _BARE_TOKEN.finditer(lead):
+                if not self._line_is_compat(lead, m.start(), m.end()):
+                    res.copyleft_hits.append(f"leading:{m.group(0)}")
+                    res.drop_reason = "copyleft_header"
+                    return res
         # 3. embedded licence text by 8-word shingle containment
         if self.texts and len(text) >= 200:
             fs = _shingles(text)
@@ -370,6 +478,8 @@ class FileLicenceScanner:
                 res.permissive_ids.append(name)
         res.permissive_ids = sorted(set(res.permissive_ids))
         res.notice_required = bool(res.permissive_ids)
+        if res.unknown_spdx:
+            res.quarantine_reason = "licence_unknown_spdx"
         return res
 
 
@@ -413,6 +523,8 @@ class RowLicenceGate(Gate):
                 return self.quarantine("licence_unknown", label=lab)
         if any(c == "unknown" for c in classes.values()):
             return self.quarantine("licence_unknown", ids=[i for i, c in classes.items() if c == "unknown"])
+        if any(c in ("permissive", "attribution") for c in classes.values()):
+            row.licence_meta["notice_required"] = True  # MIT/BSD/Apache/CC-BY terms require the notice to travel
         return self.keep(label=label, ids=list(ids))
 
 
@@ -433,8 +545,12 @@ class FileLicenceGate(Gate):
         scan = self.scanner.scan(row.text, row.lang)
         row.licence_meta["file_scan"] = {
             "spdx_ids": scan.spdx_ids, "copyleft_hits": scan.copyleft_hits,
-            "no_training_hits": scan.no_training_hits, "permissive_ids": scan.permissive_ids}
-        row.licence_meta["notice_required"] = bool(scan.notice_required)
+            "no_training_hits": scan.no_training_hits, "permissive_ids": scan.permissive_ids,
+            "unknown_spdx": scan.unknown_spdx}
+        # the row-level licence gate may already have required a notice (permissive id in the dataset metadata)
+        row.licence_meta["notice_required"] = bool(scan.notice_required) or bool(row.licence_meta.get("notice_required"))
         if scan.drop_reason:
             return self.drop(scan.drop_reason, hits=(scan.copyleft_hits or scan.no_training_hits)[:3])
-        return self.keep(notice_required=scan.notice_required)
+        if scan.quarantine_reason:
+            return self.quarantine(scan.quarantine_reason, spdx=scan.unknown_spdx[:3])
+        return self.keep(notice_required=row.licence_meta["notice_required"])

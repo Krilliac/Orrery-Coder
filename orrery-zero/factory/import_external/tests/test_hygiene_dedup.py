@@ -184,7 +184,7 @@ def test_minhash_estimate_matches_exact_jaccard():
 def _two_jobs(tmp_path, rows_a, rows_b, spec_a=None, spec_b=None, **opt):
     a = Job(spec_a or make_spec("stack_edu", priority=20), ListAdapter({"u": rows_a}), tmp_path)
     b = Job(spec_b or make_spec("ultradata_stack_v3_l2", priority=30), ListAdapter({"u": rows_b}), tmp_path)
-    return run_import([a, b], CFG, RunOptions(canaries=False, anomaly_min_rows=10 ** 9, **opt)), a, b
+    return run_import([a, b], CFG, RunOptions(enforce_required_gates=False, canaries=False, anomaly_min_rows=10 ** 9, **opt)), a, b
 
 
 def _kept(fam):
@@ -207,7 +207,7 @@ def test_near_dup_within_import_deterministic_winner(tmp_path):
     r2 = mk_row("\n".join(near) + "\n", rid="stack_edu:b", path="b/x.py")
     r2.date_evidence = [older]  # same source priority: the older provable date wins
     spec = make_spec()
-    out = run_import([Job(spec, ListAdapter({"u": [r1, r2]}), tmp_path)], CFG, RunOptions(canaries=False, anomaly_min_rows=10 ** 9))
+    out = run_import([Job(spec, ListAdapter({"u": [r1, r2]}), tmp_path)], CFG, RunOptions(enforce_required_gates=False, canaries=False, anomaly_min_rows=10 ** 9))
     kept = _kept(out.published[0])
     assert len(kept) == 1 and kept[0]["path"] == "b/x.py"
 

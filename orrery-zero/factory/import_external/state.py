@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
@@ -90,3 +91,12 @@ class UnitJournal:
         for line in data.split(b"\n"):
             if line.strip():
                 yield json.loads(line)
+
+    def discard(self) -> None:
+        """Remove the journal after a successful publication, so a later run into the same output directory (for
+        example a full run after a sample run) starts clean instead of failing the identity check."""
+        shutil.rmtree(self.stage, ignore_errors=True)
+        try:
+            self.path.unlink()
+        except FileNotFoundError:
+            pass

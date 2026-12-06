@@ -161,6 +161,13 @@ class GateChain:
             if hit is not None:
                 verdict, reason, gate_id = want, hit.reason, hit.gate
                 break
+        if verdict is not Verdict.KEEP:
+            # A row that is not admitted must not shadow a later admissible copy: release the in-run K2 it registered.
+            k2h = row.upstream.get("k2")
+            if k2h:
+                digest = bytes.fromhex(k2h)
+                if ctx.run_k2.get(digest) == row.row_id:
+                    del ctx.run_k2[digest]
         return RowOutcome(verdict, reason, gate_id, results, evaluated, passed, reasons)
 
 

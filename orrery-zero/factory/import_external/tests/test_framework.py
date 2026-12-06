@@ -86,11 +86,11 @@ def test_anomaly_exit7_unless_acked_and_ack_recorded(tmp_path):
     spec = make_spec(expected_zero_gates=[])
     cfg = GateConfig.load(disabled={"decon"})
     rows = _rows(60)
-    opts = RunOptions(canaries=False, anomaly_min_rows=50)
+    opts = RunOptions(enforce_required_gates=False, canaries=False, anomaly_min_rows=50)
     r = run_import([Job(spec, ListAdapter({"u0": rows}), tmp_path)], cfg, opts)
     assert r.exit_code == 7 and r.anomalies
     gates = {a["gate"] for a in r.anomalies["stack_edu"]}
-    opts2 = RunOptions(canaries=False, anomaly_min_rows=50, ack={g: "fixture has no hits" for g in gates})
+    opts2 = RunOptions(enforce_required_gates=False, canaries=False, anomaly_min_rows=50, ack={g: "fixture has no hits" for g in gates})
     r2 = run_import([Job(spec, ListAdapter({"u0": _rows(60)}), tmp_path)], cfg, opts2)
     assert r2.exit_code == 0
     man = json.loads((r2.published[0] / "FAMILY-MANIFEST.json").read_text())
@@ -115,7 +115,7 @@ def test_resume_after_crash_mid_unit_no_duplicates(tmp_path):
 def test_resume_full_run_skips_done_units(tmp_path):
     spec = make_spec()
     cfg = GateConfig.load(disabled={"decon"})
-    opts = RunOptions(canaries=False, anomaly_min_rows=10 ** 9)
+    opts = RunOptions(enforce_required_gates=False, canaries=False, anomaly_min_rows=10 ** 9)
 
     class Crash(ListAdapter):
         def rows(self, unit_id):
@@ -140,7 +140,7 @@ def test_deterministic_output_same_seed(tmp_path):
     cfg = GateConfig.load(disabled={"decon"})
     outs = []
     for k in range(2):
-        opts = RunOptions(canaries=False, anomaly_min_rows=10 ** 9, seed=7)
+        opts = RunOptions(enforce_required_gates=False, canaries=False, anomaly_min_rows=10 ** 9, seed=7)
         r = run_import([Job(spec, ListAdapter({"u0": _rows(8)}), tmp_path / f"o{k}")], cfg, opts)
         assert r.exit_code == 0
         fam = r.published[0]

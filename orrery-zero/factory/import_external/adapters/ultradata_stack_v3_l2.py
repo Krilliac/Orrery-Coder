@@ -66,7 +66,11 @@ class UltraDataStackV3L2Adapter:
         n = len(tbl["uuid"])
         metas = [(tbl["source_meta"][i] or {}) for i in range(n)]
         fmeta = [(m.get("file_meta") or {}) for m in metas]
-        sample = [i for i in range(min(n, 200)) if isinstance(tbl["content"][i], str) and fmeta[i].get("content_id")]
+        # The algorithm is measured per unit (never carried over from an earlier unit) on the first 200 rows that carry
+        # both content and content_id, wherever they sit in the unit. A unit with such rows and no known algorithm
+        # is refused; a unit without any has no content_id to verify.
+        self.algorithm = None
+        sample = [i for i in range(n) if isinstance(tbl["content"][i], str) and fmeta[i].get("content_id")][:200]
         if sample:
             tally: dict[str, int] = {}
             for i in sample:
@@ -76,6 +80,7 @@ class UltraDataStackV3L2Adapter:
             if best is None or tally[best] / len(sample) < 0.5:
                 raise SchemaError(f"{rel}: content_id matches neither sha1 nor git blob id on at least half of the sample")
             self.algorithm = best
+        algorithm = self.algorithm
         for i in range(n):
             content = tbl["content"][i]
             fm_ = fmeta[i]
@@ -88,9 +93,11 @@ class UltraDataStackV3L2Adapter:
             if not isinstance(content, str):
                 up["missing_fields"] = ["content"]
             else:
-                if self.algorithm and fm_.get("content_id") and self.algorithm not in _algo_matches(content, str(fm_["content_id"])) \
-                        and not STARPII.search(content):
-                    up["content_tampered"] = True
+                if fm_.get("content_id"):
+                    if algorithm is None:  # unreachable while the sample above finds these rows: a fail-closed guard
+                        raise SchemaError(f"{rel}: content_id present but the hash algorithm is unknown")
+                    if algorithm not in _algo_matches(content, str(fm_["content_id"])) and not STARPII.search(content):
+                        up["content_tampered"] = True
             lic = fm_.get("detected_licenses")
             row = Row(row_id=f"{self.name}:{tbl['uuid'][i]}", source=self.name, config=None, lang=None,
                       path=tbl["relative_path"][i] or "", repo=tbl["repo_name"][i],

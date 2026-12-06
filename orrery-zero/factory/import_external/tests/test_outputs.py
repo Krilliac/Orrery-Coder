@@ -24,7 +24,7 @@ CAPS = json.loads((CONFIG_DIR / "mix_caps.json").read_text())
 def _run(tmp_path: Path, n: int = 6, spec=None, extra_rows=()):
     spec = spec or make_spec()
     rows = [mk_row(body(i), rid=f"{spec.name}:{i}", path=f"p{i}/a.py", repo=f"r{i}", source=spec.name) for i in range(n)] + list(extra_rows)
-    res = run_import([Job(spec, ListAdapter({"u": rows}), tmp_path)], CFG, RunOptions(canaries=False, anomaly_min_rows=10 ** 9))
+    res = run_import([Job(spec, ListAdapter({"u": rows}), tmp_path)], CFG, RunOptions(enforce_required_gates=False, canaries=False, anomaly_min_rows=10 ** 9))
     assert res.exit_code == 0, res.message
     fam = res.published[0]
     return fam, fam / json.loads((fam / "FAMILY-MANIFEST.json").read_text())["generation"]
@@ -103,7 +103,7 @@ def test_family_removable_without_touching_v4(tmp_path):
     before = digest()
     from import_external.dedup import build_v4_index, V4Index
     build_v4_index(raw, tmp_path / "idx")
-    opts = RunOptions(canaries=False, anomaly_min_rows=10 ** 9, v4_index=V4Index(tmp_path / "idx"))
+    opts = RunOptions(enforce_required_gates=False, canaries=False, anomaly_min_rows=10 ** 9, v4_index=V4Index(tmp_path / "idx"))
     spec = make_spec()
     rows = [mk_row(body(i), rid=f"stack_edu:{i}", path=f"p{i}/a.py") for i in range(3)]
     res = run_import([Job(spec, ListAdapter({"u": rows}), tmp_path / "imp")], CFG, opts)
@@ -192,7 +192,7 @@ def test_model_card_fragment_lists_all_sources(tmp_path):
     for name in ("stack_edu", "ultradata_stack_v3_l2"):
         spec = make_spec(name)
         rows = [mk_row(body(i), rid=f"{name}:{i}", path=f"p{i}/a.py", source=name) for i in range(3)]
-        assert run_import([Job(spec, ListAdapter({"u": rows}), root)], CFG, RunOptions(canaries=False, anomaly_min_rows=10 ** 9)).exit_code == 0
+        assert run_import([Job(spec, ListAdapter({"u": rows}), root)], CFG, RunOptions(enforce_required_gates=False, canaries=False, anomaly_min_rows=10 ** 9)).exit_code == 0
     write_notices(root, tmp_path / "notices")
     card = (tmp_path / "notices" / "MODEL-CARD-DATA.md").read_text()
     for name in ("stack_edu", "ultradata_stack_v3_l2"):

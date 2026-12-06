@@ -19,7 +19,7 @@ from typing import Any, Iterable, Optional
 
 import numpy as np
 
-from . import GATE_VERSION, reuse
+from . import GATE_VERSION, gate_bit, reuse
 from .dedup import SortedDigestIndex
 from .hygiene import finalize_pii
 from .minhash import LSHBandIndex
@@ -54,14 +54,20 @@ def license_label(row: dict[str, Any]) -> str:
     return str(lm.get("license_type") or "no_license")
 
 
+class WriterError(RuntimeError):
+    """The writer refused a row (for example one that skipped a required gate)."""
+
+
 class FamilyWriter:
     """Writes one generation into ``<family_dir>/.staging-<uuid>`` and publishes it with an atomic rename."""
 
     def __init__(self, family_dir: Path, spec: Any, *, gate_config_sha256: str, v4_index_sha256: Optional[str],
-                 eval_freeze_sha256: Optional[str], comment_map: Optional[dict[str, str]] = None):
+                 eval_freeze_sha256: Optional[str], comment_map: Optional[dict[str, str]] = None,
+                 required_gates: tuple[str, ...] = ()):
         self.family_dir = Path(family_dir)
         self.spec, self.cfg_sha = spec, gate_config_sha256
         self.v4_sha, self.freeze_sha, self.comment_map = v4_index_sha256, eval_freeze_sha256, comment_map
+        self.required_gates = tuple(required_gates)
         self.gen_id = uuid.uuid4().hex[:12]
         self.staging = self.family_dir / f".staging-{self.gen_id}"
         self.gen_name = f"gen-{self.gen_id}"
@@ -77,6 +83,13 @@ class FamilyWriter:
         self.notice_rows: list[dict[str, Any]] = []
         self.date_buckets: dict[str, int] = defaultdict(int)  # join/provider coverage: pre_cutoff / post_cutoff / undated
 
+    def abort(self) -> None:
+        """Close and remove the staging directory of an unpublished generation."""
+        for fh in self._fh.values():
+            fh.close()
+        self._fh.clear()
+        shutil.rmtree(self.staging, ignore_errors=True)
+
     def _out(self, kind: str, lang: str):
         fh = self._fh.get((kind, lang))
         if fh is None:
@@ -90,6 +103,10 @@ class FamilyWriter:
                 self.date_buckets[t.split(":", 1)[1]] += 1
 
     def add_kept(self, row: dict[str, Any], sig: Optional[np.ndarray]) -> None:
+        for g in self.required_gates:  # belt and braces next to the runner's pre-publication pass
+            bit = 1 << gate_bit(g)
+            if not (int(row["gates_evaluated"]) & bit and int(row["pass_bits"]) & bit):
+                raise WriterError(f"{row['row_id']}: required gate {g!r} was not evaluated and passed; refusing to write it as kept")
         self._count_date(row)
         text, pii = finalize_pii(row["text"], self.comment_map)
         lang = row["lang"]

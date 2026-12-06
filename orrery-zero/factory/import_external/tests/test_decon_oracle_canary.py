@@ -18,7 +18,7 @@ from import_external.pipeline import CONFIG_DIR, GateConfig, build_chain
 from import_external.runner import Job, RunOptions, run_import
 from import_external.spec import load_source
 
-from .helpers import ListAdapter, REV, body, ctx_for, make_spec, mk_row, spec_dict
+from .helpers import ListAdapter, REV, body, ctx_for, make_spec, mk_row, spec_dict, tiny_v4_index
 
 HE_PROMPT = ("def has_close_elements(numbers, threshold):\n    \"\"\"Check if in given list of numbers, are any two numbers closer "
              "to each other than given threshold.\"\"\"\n")
@@ -49,7 +49,7 @@ def test_eval_freeze_missing_file_fails_closed(tmp_path):
     assert code == 8
 
 
-def test_eval_freeze_hash_changes_when_eval_changes(tmp_path):
+def test_eval_freeze_hash_changes_when_eval_changes(tmp_path, partial_eval_coverage):
     reg, f = _registry(tmp_path, [{"task_id": "T/1", "prompt": JS_PROMPT}])
     fr1 = freeze_evals(reg, tmp_path / "freeze.json")
     verify_freeze(fr1, reg)
@@ -59,12 +59,13 @@ def test_eval_freeze_hash_changes_when_eval_changes(tmp_path):
     fr2 = freeze_evals(reg)
     assert fr2["eval_freeze_sha256"] != fr1["eval_freeze_sha256"]
     # a run against the stale freeze exits 8 before reading any row
-    code = cli.main(["run", "--source", "stack_edu", "--input", str(tmp_path), "--revision", REV, "--eval-freeze", str(tmp_path / "freeze.json"),
+    code = cli.main(["run", "--source", "stack_edu", "--input", str(tmp_path), "--revision", REV, "--v4-index", str(tiny_v4_index(tmp_path)),
+                     "--eval-freeze", str(tmp_path / "freeze.json"),
                      "--eval-registry", str(reg), "--out", str(tmp_path / "out")])
     assert code == 8
 
 
-def test_humaneval_renamed_function_dropped(tmp_path):
+def test_humaneval_renamed_function_dropped(tmp_path, partial_eval_coverage):
     reg, _ = _registry(tmp_path, [{"task_id": "HumanEval/0", "prompt": HE_PROMPT, "canonical_solution": HE_SOL,
                                    "test": "assert has_close_elements([1.0, 2.0], 0.5) == False"}])
     suite = DeconSuite.from_freeze(freeze_evals(reg), reg, with_base=True)
@@ -75,7 +76,7 @@ def test_humaneval_renamed_function_dropped(tmp_path):
     assert res.verdict is Verdict.DROP and res.reason.startswith("decon:blocked") and "ast" in res.reason
 
 
-def test_13gram_overlap_non_python_dropped(tmp_path):
+def test_13gram_overlap_non_python_dropped(tmp_path, partial_eval_coverage):
     reg, _ = _registry(tmp_path, [{"task_id": "MultiPL-E/js_1", "prompt": JS_PROMPT}], lang="javascript")
     suite = DeconSuite.from_freeze(freeze_evals(reg), reg, with_base=False)
     js = "// " + JS_PROMPT + "\nfunction f(xs) { return xs.length; }\n"
@@ -94,7 +95,7 @@ def test_multipl_e_shell_pattern_dropped():
     assert multipl_e_shell("using System;\nclass Other {}\n", "csharp") is None
 
 
-def test_leetcode_cjk_title_and_id_blocked(tmp_path):
+def test_leetcode_cjk_title_and_id_blocked(tmp_path, partial_eval_coverage):
     reg, _ = _registry(tmp_path, [{"question_id": 724, "title": "寻找数组的中心下标 Find Pivot Index", "titleSlug": "find-pivot-index"}])
     suite = DeconSuite.from_freeze(freeze_evals(reg), reg, with_base=False)
     ctx = ctx_for(make_spec(), decon=suite)
@@ -110,7 +111,7 @@ def test_decon_repo_drop_for_eval_style_repo(tmp_path):
     other = mk_row(body(2), repo="alice/interview-prep", path="a/other.py", rid="stack_edu:other")
     clean = mk_row(body(3), repo="bob/webapp", path="b/ok.py", rid="stack_edu:ok")
     res = run_import([Job(make_spec(), ListAdapter({"u": [hit, other, clean]}), tmp_path)], GateConfig.load(),
-                     RunOptions(canaries=False, anomaly_min_rows=10 ** 9, decon=suite))
+                     RunOptions(enforce_required_gates=False, canaries=False, anomaly_min_rows=10 ** 9, decon=suite))
     kept = []
     fam = res.published[0]
     gen = fam / json.loads((fam / "FAMILY-MANIFEST.json").read_text())["generation"]
@@ -187,7 +188,7 @@ def test_oracle_gate_fail_closed_in_stage1():
 
 def test_canary_survival_fails_run(tmp_path):
     cfg = GateConfig.load(disabled={"decon", "file_licence", "ai_marker"})
-    res = run_import([Job(make_spec(), ListAdapter({"u": [mk_row(body(1))]}), tmp_path)], cfg, RunOptions(anomaly_min_rows=10 ** 9))
+    res = run_import([Job(make_spec(), ListAdapter({"u": [mk_row(body(1))]}), tmp_path)], cfg, RunOptions(enforce_required_gates=False, anomaly_min_rows=10 ** 9))
     assert res.exit_code == 6 and "survived" in res.message
     assert not list(tmp_path.rglob("FAMILY-MANIFEST.json"))
 
@@ -208,6 +209,9 @@ def test_canary_set_fully_dropped_for_each_stage1_adapter(name):
 
 
 def test_no_model_in_gate_import_graph():
+    """Static scan of the import statements of this package's own modules (tests excluded). It does NOT cover
+    transitive imports: the reused ``orrery`` helpers pull in torch. What it proves is narrower and is what matters for
+    decision 6: no module of the gate imports a model library or loads a model class, so no gate can call a model."""
     pkg = Path(__file__).resolve().parents[1]
     forbidden = {"torch", "sentence_transformers", "openai", "anthropic", "fasttext", "lingua", "transformers", "tensorflow", "onnxruntime"}
     offenders = []

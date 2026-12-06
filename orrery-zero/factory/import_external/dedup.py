@@ -252,6 +252,22 @@ class V4Index:
         return float(np.mean(np.asarray(self.heldout_lines)[pos] == arr))
 
 
+def row_signature(row: Row, hasher: Any) -> Any:
+    """MinHash signature of ``row.text``, computed once per row and reused by every later consumer.
+
+    The cache lives in ``row.upstream['_sig']`` (underscore keys are stripped before serialisation) and is valid only
+    for the hasher that produced it and for the text it was computed from.
+    """
+    text = row.text or ""
+    cached = row.upstream.get("_sig")
+    if cached is not None and row.upstream.get("_sig_key") == (id(hasher), len(text), hash(text)):
+        return cached
+    sig = hasher.signature(text)
+    row.upstream["_sig"] = sig
+    row.upstream["_sig_key"] = (id(hasher), len(text), hash(text))
+    return sig
+
+
 class PrefetchDedupGate(Gate):
     """Gate 7 (pointer sources): a blob id found in K3 drops the row so the file is never fetched."""
     id = "prefetch_dedup"
@@ -307,7 +323,7 @@ class HeldoutOverlapGate(Gate):
         if frac >= self.line_threshold:
             return self.drop("heldout_line_overlap", fraction=round(frac, 4))
         if v4.sig_heldout.shape[0]:
-            sig = v4.hasher.signature(row.text)
+            sig = row_signature(row, v4.hasher)
             _i, j = best_match(sig, v4.bands_heldout, v4.sig_heldout)
             if j >= self.jaccard:
                 return self.drop("heldout_near_dup", jaccard=round(j, 4))
@@ -323,10 +339,11 @@ class NearDupV4Gate(Gate):
 
     def check(self, row: Row, ctx: RunContext) -> GateResult:
         v4: Optional[V4Index] = ctx.v4_index
-        if row.text is None or v4 is None or v4.sig_train.shape[0] == 0:
+        if row.text is None or v4 is None:
             return self.skip("no_index_or_text")
-        sig = v4.hasher.signature(row.text)
-        row.upstream["_sig"] = sig  # reused by Phase B; stripped before serialisation
+        sig = row_signature(row, v4.hasher)  # reused by the held-out gate and by Phase B
+        if v4.sig_train.shape[0] == 0:  # an empty index has no neighbours: evaluated, nothing to match
+            return self.keep(jaccard=0.0)
         _i, j = best_match(sig, v4.bands_train, v4.sig_train)
         if j >= self.threshold:
             return self.drop("near_dup_v4", jaccard=round(j, 4))

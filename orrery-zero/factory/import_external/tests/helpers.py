@@ -132,3 +132,12 @@ def tiny_tokenizer(dir_: Path) -> Path:
 
 def read_jsonl(p: Path) -> list[dict[str, Any]]:
     return [json.loads(l) for l in p.read_bytes().split(b"\n") if l.strip()]
+
+
+def tiny_v4_index(root: Path, texts: Optional[list[str]] = None) -> Path:
+    """A real (tiny) v4 index built through build_v4_index, for tests that need the protection to be present."""
+    raw, held = write_v4_fixture(root / "v4", {"python": [{"text": t, "repo": f"v/r{i}", "path": f"p{i}.py"}
+                                                          for i, t in enumerate(texts or [body("v4a"), body("v4b")])]},
+                                 heldout=[body("held")])
+    build_v4_index(raw, root / "v4idx", held)
+    return root / "v4idx"
