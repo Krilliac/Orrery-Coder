@@ -5,8 +5,9 @@ punctuation) that occur verbatim in any train document is computed. Documents be
 (default 20%) go to ``heldout_clean.jsonl``; the rest to ``heldout_overlap.jsonl``. A small JSON
 summary is written alongside. Existing shards are only read, never modified.
 
-Train text is recovered by decoding the train shards of ``--shards-dir`` (native format-2 uint16,
-each document framed ``[BOS ... EOS]``) with the shard set's tokenizer.
+Train text is recovered by decoding the train shards of ``--shards-dir`` (native format-2 uint16; documents
+framed ``[BOS ... EOS]`` or, for multilang shards, ``<|file_sep|>path\\ncode<eos>``) with the shard set's tokenizer.
+The shard manifest is verified first, and a run that finds no train documents fails.
 """
 from __future__ import annotations
 
@@ -32,25 +33,62 @@ DEFAULT_THRESHOLD = 0.20
 
 
 def iter_shard_docs(shards_dir: Path, tokenizer: Any, *, decode_batch: int = 256) -> Iterator[str]:
-    """Yield decoded train document texts from the format-2 shards listed in ``manifest.json``."""
+    """Yield decoded train document texts from the shards listed in ``manifest.json``.
+
+    Two framings are understood: multilang file-sep shards (``[<|file_sep|>] path\\ncode <eos>``, no BOS; the
+    manifest carries ``file_sep_encoding``) are split on ``eos``, and the leading path line is dropped; legacy
+    ``[BOS ... EOS]`` shards are split on ``bos_token_id``. Fail-closed: raises ValueError when no train document
+    is found or when a shard yields a different number of documents than its manifest ``raw_docs``.
+    """
     manifest = json.loads((Path(shards_dir) / "manifest.json").read_text(encoding="utf-8"))
-    bos = int(manifest["bos_token_id"])
     eos = int(manifest["eos_token_id"])
+    file_sep_framing = "file_sep_encoding" in manifest
+    sep_id = manifest.get("file_sep_token_id") if manifest.get("file_sep_encoding") == "special-token-id" else None
+    bos = None if file_sep_framing else int(manifest["bos_token_id"])
     pending: list[list[int]] = []
+    total = 0
+
+    def flush(batch: list[list[int]]) -> Iterator[str]:
+        for text in tokenizer.batch_decode(batch, skip_special_tokens=False):
+            if file_sep_framing:
+                text = text.split("\n", 1)[1] if "\n" in text else ""  # drop the path line (and literal file_sep)
+            yield text
+
     for rec in manifest["shards"]["train_shards"]:
         arr = np.fromfile(Path(shards_dir) / rec["filename"], dtype="<u2")
-        starts = np.flatnonzero(arr == bos)
-        ends = np.append(starts[1:], arr.size)
-        for s, e in zip(starts, ends):
-            seg = arr[s + 1 : e]
-            if seg.size and int(seg[-1]) == eos:
-                seg = seg[:-1]
+        docs: list[np.ndarray] = []
+        if file_sep_framing:
+            ends = np.flatnonzero(arr == eos)
+            begin = 0
+            for e in ends:
+                seg = arr[begin:e]  # eos excluded
+                if sep_id is not None and seg.size and int(seg[0]) == int(sep_id):
+                    seg = seg[1:]
+                docs.append(seg)
+                begin = int(e) + 1
+            if begin != arr.size:
+                raise ValueError(f"{rec['filename']}: {arr.size - begin} trailing tokens after the last eos")
+        else:
+            starts = np.flatnonzero(arr == bos)
+            ends = np.append(starts[1:], arr.size)
+            for st, en in zip(starts, ends):
+                seg = arr[st + 1 : en]
+                if seg.size and int(seg[-1]) == eos:
+                    seg = seg[:-1]
+                docs.append(seg)
+        expected = rec.get("raw_docs")
+        if expected is not None and len(docs) != int(expected):
+            raise ValueError(f"{rec['filename']}: found {len(docs)} documents, manifest says {expected}")
+        for seg in docs:
+            total += 1
             pending.append(seg.astype(np.int64).tolist())
             if len(pending) >= decode_batch:
-                yield from tokenizer.batch_decode(pending, skip_special_tokens=False)
+                yield from flush(pending)
                 pending = []
     if pending:
-        yield from tokenizer.batch_decode(pending, skip_special_tokens=False)
+        yield from flush(pending)
+    if total == 0:
+        raise ValueError(f"no train documents found in {shards_dir}: refusing to treat every held-out doc as clean")
 
 
 def build_train_line_set(texts: Iterable[str]) -> set[str]:
@@ -132,6 +170,9 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = args.out_dir or args.shards_dir.parent / "heldout_split"
     if out_dir.resolve() == args.shards_dir.resolve():
         raise SystemExit("--out-dir must differ from --shards-dir (existing shards are never modified)")
+    from orrery.data_pipeline import verify_manifest
+
+    verify_manifest(args.shards_dir / "manifest.json", args.tokenizer_dir)
     tok = PreTrainedTokenizerFast.from_pretrained(str(args.tokenizer_dir))
     lines = build_train_line_set(iter_shard_docs(args.shards_dir, tok))
     summary = split_heldout(held, lines, out_dir, threshold=args.threshold)
