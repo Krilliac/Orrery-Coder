@@ -284,11 +284,13 @@ def test_cs_template_foreign_subdir_triggers_full_rmtree(tmp_path):
 
 
 # ---- suites -------------------------------------------------------------------------------------
+SUITE_SIZE = 100  # tasks per hand suite (bash, PowerShell); a truncated suite must fail here
+
 @pytest.mark.parametrize("key", ["powershell_suite", "bash_suite"])
 def test_suite_shape(key):
     rows = rme.load_problems(rme.SUITES[key][1])
-    assert len(rows) == 40
-    assert len({r["name"] for r in rows}) == 40
+    assert len(rows) == SUITE_SIZE
+    assert len({r["name"] for r in rows}) == SUITE_SIZE
     for r in rows:
         assert {"name", "prompt", "tests", "stop_tokens", "language", "canonical"} <= set(r)
         assert r["prompt"].endswith("\n") and r["canonical"].strip()
@@ -310,5 +312,5 @@ def test_suite_canonicals_pass_and_empty_fails(key, lang):
         empty = list(pool.map(run, [("", r) for r in rows]))
     failed = [r["name"] for r, res in zip(rows, canon) if not res.passed]
     assert not failed, failed
-    assert sum(1 for res in canon if res.passed) == 40
+    assert sum(1 for res in canon if res.passed) == SUITE_SIZE
     assert all(not res.passed for res in empty)

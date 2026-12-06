@@ -304,7 +304,7 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
     ap.add_argument("--compile-timeout", type=float, default=ex.DEFAULT_COMPILE_TIMEOUT)
     ap.add_argument("--oracle-file", type=Path, default=None, help="jsonl {name, completion}; skips the model")
     ap.add_argument("--allow-unsandboxed-exec", action="store_true")
-    ap.add_argument("--self-check", action="store_true", help="run canonical solutions of the hand suites (needs 80/80)")
+    ap.add_argument("--self-check", action="store_true", help="run canonical solutions of the hand suites (needs 200/200)")
     ap.add_argument("--dump-samples", type=Path, default=None)
     ap.add_argument("--out", type=Path, default=Path("multilang_report.json"))
     return ap.parse_args(argv)
