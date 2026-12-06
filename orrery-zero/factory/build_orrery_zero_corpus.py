@@ -36,20 +36,17 @@ import warnings
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
-WORK = REPO.parent.parent
 WASM_SITE = Path(r"D:\CodexScratch\orrery-coder-20261201\eval\wasm\runtime-env\Lib\site-packages")
 DEFAULT_WASI_RUNTIME = Path(r"D:\CodexScratch\orrery-coder-20261201\eval\wasm\runtime")
 SCRATCH_DATA = Path(r"D:\CodexScratch\orrery-coder-20261201\data")
 DEFAULT_FOUNDATION_DIR = SCRATCH_DATA / "foundation-03" / "release-004"
 DEFAULT_CPT_DIR = SCRATCH_DATA / "cpt-v2"
 DEFAULT_CURRICULUM_DIR = SCRATCH_DATA / "curriculum"
-DEFAULT_OUT_DIR = WORK / "orrery-zero" / "data"
-
 for _p in (str(REPO), str(WASM_SITE)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from orrery.artifact_paths import portable_value
+from orrery.artifact_paths import portable_value, resolve_work_root  # noqa: E402
 from orrery import ast_mutator_v2 as am2  # noqa: E402
 from orrery.wasi_factory import (  # noqa: E402
     OrreryZeroDecontaminator,
@@ -62,6 +59,9 @@ from orrery.wasi_factory import (  # noqa: E402
     norm_ws,
     strict_ast_family_hashes,
 )
+
+WORK = resolve_work_root(REPO, outside=REPO.parent.parent)
+DEFAULT_OUT_DIR = WORK / "orrery-zero" / "data"
 
 SAFE_CLOSURE_MODULES = frozenset({
     "math", "itertools", "functools", "collections", "re", "json",

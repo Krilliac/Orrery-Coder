@@ -32,6 +32,7 @@ import threading
 import time
 from typing import Any, Iterable
 
+from orrery.artifact_paths import resolve_work_root
 from orrery.ast_mutator_v2 import (
     diverging_substring,
     generate_mutations,
@@ -83,6 +84,10 @@ def ngrams15_hashes(text: str) -> list[bytes]:
     ]
 
 
+def _work_root() -> Path:
+    return resolve_work_root(REPO_ROOT, outside=REPO_ROOT.parent.parent)
+
+
 def _load_r13_module():
     """Load `build_r13_datasets` lazily so `R13Decontaminator` and `exclusions` resolve cleanly."""
     for p in (str(REPO_ROOT), str(R12_CORPUS_DIR)):
@@ -92,8 +97,9 @@ def _load_r13_module():
     cached = sys.modules.get(mod_name)
     if cached is not None:
         cached.REPO = REPO_ROOT
-        cached.WORK = REPO_ROOT.parent.parent
-        cached.R12_DIR = REPO_ROOT.parent.parent / "orrery-round12"
+        work = _work_root()
+        cached.WORK = work
+        cached.R12_DIR = work / "orrery-round12"
         return cached
     import types
 
@@ -127,8 +133,9 @@ def _load_r13_module():
 
     # Fix relative path resolution when build_r13_datasets.py resides inside REPO/orrery-round13/data
     mod.REPO = REPO_ROOT
-    mod.WORK = REPO_ROOT.parent.parent
-    mod.R12_DIR = REPO_ROOT.parent.parent / "orrery-round12"
+    work = _work_root()
+    mod.WORK = work
+    mod.R12_DIR = work / "orrery-round12"
     return mod
 
 

@@ -25,9 +25,11 @@ import torch
 import torch.nn.functional as F
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-WORK_ROOT = REPO_ROOT.parent.parent if REPO_ROOT.parent.name == "publish-orrery" else REPO_ROOT.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+
+from orrery.artifact_paths import resolve_work_root  # noqa: E402
+WORK_ROOT = resolve_work_root(REPO_ROOT)
 
 from orrery.document_prompts import (  # noqa: E402
     document_prompt_body,

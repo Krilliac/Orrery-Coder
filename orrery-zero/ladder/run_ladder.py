@@ -70,14 +70,13 @@ from typing import Any, Iterator, Sequence
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
-WORK_ROOT = REPO_ROOT.parent.parent if REPO_ROOT.parent.name == "publish-orrery" else REPO_ROOT.parent
-if os.environ.get("ORRERY_WORK_ROOT"):  # worktrees nested deeper (e.g. publish-orrery/lanes/<lane>) point at the data root
-    WORK_ROOT = Path(os.environ["ORRERY_WORK_ROOT"])
 for _p in (str(REPO_ROOT),):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from orrery.artifact_paths import portable_value
+from orrery.artifact_paths import portable_value, resolve_work_root
+
+WORK_ROOT = resolve_work_root(REPO_ROOT)
 
 DEFAULT_DATA_DIR = WORK_ROOT / "orrery-zero" / "pretrain_shards"
 DEFAULT_TOKENIZER_DIR = WORK_ROOT / "orrery-zero" / "tokenizer" / "tok32k_code_v2"

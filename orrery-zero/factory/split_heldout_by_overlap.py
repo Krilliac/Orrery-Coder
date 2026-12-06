@@ -25,7 +25,7 @@ for _p in (str(REPO_ROOT), str(HERE)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from orrery.artifact_paths import portable_path
+from orrery.artifact_paths import portable_path, resolve_work_root
 from build_pretrain_corpus import line_overlap_fraction, substantive_lines  # noqa: E402
 
 DEFAULT_THRESHOLD = 0.20
@@ -117,7 +117,7 @@ def split_heldout(
 
 
 def main(argv: list[str] | None = None) -> int:
-    work = REPO_ROOT.parent.parent
+    work = resolve_work_root(REPO_ROOT, outside=REPO_ROOT.parent.parent)
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--shards-dir", type=Path, default=work / "orrery-zero" / "pretrain_shards")
     ap.add_argument("--heldout-jsonl", type=Path, default=None, help="default: <shards-dir>/heldout_repo_split.jsonl")

@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -316,14 +317,25 @@ def test_no_per_step_host_sync_in_training(data_dir, tmp_path, monkeypatch):
 
 @needs_tok
 def test_eval_time_is_excluded_from_steady_seconds_and_warm_tok_s(data_dir, tmp_path, monkeypatch):
-    import time as _time
-
     real = L.eval_val_shard
+    clock = {"now": 0.0}
+
+    class FakeTime:
+        """Deterministic stand-in for the ``time`` module the ladder uses: each read ticks 1 ms, an eval adds 1.5 s."""
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+        @staticmethod
+        def perf_counter():
+            clock["now"] += 0.001
+            return clock["now"]
 
     def slow_eval(*a, **k):
-        _time.sleep(1.5)
+        clock["now"] += 1.5
         return real(*a, **k)
 
+    monkeypatch.setattr(L, "time", FakeTime())
     monkeypatch.setattr(L, "eval_val_shard", slow_eval)
     out = tmp_path / "runs"
     assert cli(tmp_path, tiny_rungs_doc(), data_dir, out) == 0

@@ -25,7 +25,7 @@ from typing import Any, Iterable
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, processors, trainers
 from transformers import PreTrainedTokenizerFast
 
-from orrery.artifact_paths import portable_value
+from orrery.artifact_paths import portable_value, resolve_work_root
 from orrery import formats
 from orrery.data_pipeline import compute_file_sha256
 from orrery.train_lm import build_special_tokens as _train_lm_special_tokens
@@ -617,7 +617,7 @@ def build_and_verify_tokenizer(
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     repo_default = Path(__file__).resolve().parent.parent
-    work_default = repo_default.parent.parent
+    work_default = resolve_work_root(repo_default, outside=repo_default.parent.parent)
     p = argparse.ArgumentParser(description="Train and verify tok32k_code_v2 tokenizer (B7).")
     p.add_argument("--repo-root", type=Path, default=repo_default)
     p.add_argument("--out-dir", type=Path, default=work_default / "orrery-zero" / "tokenizer" / "tok32k_code_v2")

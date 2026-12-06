@@ -23,11 +23,13 @@ import torch
 import torch.nn.functional as F
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-WORK_ROOT = REPO_ROOT.parent.parent if REPO_ROOT.parent.name == "publish-orrery" else REPO_ROOT.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from orrery.artifact_paths import portable_value
+from orrery.artifact_paths import portable_value, resolve_work_root  # noqa: E402
+
+WORK_ROOT = resolve_work_root(REPO_ROOT)
+
 from orrery.configuration_orrery import OrreryConfig
 from orrery.data_pipeline import PinnedShardLoader, manifest_train_shards, verify_manifest
 from orrery.modeling_orrery import OrreryForCausalLM, set_attention_backend, set_deltanet_backend

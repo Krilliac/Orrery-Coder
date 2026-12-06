@@ -20,7 +20,7 @@ for p in (str(REPO_ROOT), str(HERE)):
 
 import run_e1_harness as H  # noqa: E402
 
-WORK_ROOT = Path(os.environ.get("ORRERY_WORK_ROOT", REPO_ROOT.parent.parent))
+WORK_ROOT = H.WORK_ROOT
 TOKENIZER_DIR = WORK_ROOT / "orrery-zero" / "tokenizer" / "tok32k_code_v2"
 needs_tok = pytest.mark.skipif(not (TOKENIZER_DIR / "tokenizer.json").is_file(), reason="tok32k_code_v2 not available")
 

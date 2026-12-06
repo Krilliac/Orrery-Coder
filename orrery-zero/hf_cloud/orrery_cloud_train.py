@@ -54,11 +54,20 @@ def _find_repo_root(start: Path | None = None) -> Path | None:
 
 
 REPO_ROOT: Path | None = _find_repo_root()
-WORK_ROOT: Path | None = (
-    (REPO_ROOT.parents[1] if len(REPO_ROOT.parents) > 1 and REPO_ROOT.parent.name == "publish-orrery" else REPO_ROOT.parent)
-    if REPO_ROOT is not None
-    else None
-)
+
+
+def _resolve_controller_work_root(repo_root: Path | None) -> Path | None:
+    """Controller-only: reuse the shared resolver (the remote worker copy has no repo, so WORK_ROOT stays None)."""
+    if repo_root is None:
+        return None
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from orrery.artifact_paths import resolve_work_root  # type: ignore[import-not-found]
+
+    return resolve_work_root(repo_root)
+
+
+WORK_ROOT: Path | None = _resolve_controller_work_root(REPO_ROOT)
 
 DEFAULT_PROOF_REL = Path("orrery-zero/factory/DECONTAMINATION-PROOF-ZERO.json")
 DEFAULT_MANIFEST_REL = Path("orrery-zero/factory/FACTORY-MANIFEST.json")
