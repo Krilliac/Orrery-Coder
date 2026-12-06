@@ -119,6 +119,7 @@ from orrery.modeling_orrery import (  # noqa: E402
     set_attention_backend,
     set_deltanet_backend,
 )
+from orrery.optim_extras import apply_mu_centering, mu_loss  # noqa: E402
 from orrery.release_hygiene import copy_remote_code, scrub_release_files  # noqa: E402
 from orrery.muon import (  # noqa: E402
     HybridMuonAdamW,
@@ -2203,6 +2204,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Auxiliary z-loss on the LM-head logits: coef * mean(logsumexp(logits)^2) (training only; 0 disables; e.g. 1e-4)",
     )
     parser.add_argument(
+        "--mu-centering",
+        action="store_true",
+        help="C5-MU: after every optimizer step subtract the mean row from the tied input embedding / LM head (default off)",
+    )
+    parser.add_argument(
+        "--mu-loss-coef",
+        type=float,
+        default=0.0,
+        help="C5-MU: add coef * ||mean over vocab of the tied embedding||^2 to the training loss (0 disables; e.g. 1e-4)",
+    )
+    parser.add_argument(
         "--embed-lr-mult", type=float, default=1.0, help="Adam LR multiplier for the input embedding table (1.0 = shared group)"
     )
     parser.add_argument(
@@ -2446,6 +2458,14 @@ def optim_opts_from_args(args: argparse.Namespace) -> dict[str, Any]:
 _OPTIM_OPT_DEFAULTS: dict[str, Any] = optim_opts_from_args(argparse.Namespace())
 
 
+def mu_opts_from_args(args: argparse.Namespace) -> dict[str, Any]:
+    """The C5-MU options (default off), recorded in the run config next to ``optim_opts``."""
+    return {
+        "mu_centering": bool(getattr(args, "mu_centering", False)),
+        "mu_loss_coef": float(getattr(args, "mu_loss_coef", 0.0)),
+    }
+
+
 def _refuse_z_loss_with_delta_head(cfg: Any, z_loss_coef: float) -> None:
     """The z-loss is not implemented for the delta/span output heads (modeling raises on the first training
     forward); say so before the optimizer, data and the device copy are set up."""
@@ -2515,6 +2535,8 @@ def _validate_run_args(args: argparse.Namespace) -> None:
             "a --resume checkpoint keeps the config it was saved with"
         )
     opts = optim_opts_from_args(args)
+    if not getattr(args, "mu_loss_coef", 0.0) >= 0.0:
+        problems.append(f"--mu-loss-coef must be >= 0, got {args.mu_loss_coef}")
     if not 0.0 <= opts["normuon_beta2"] < 1.0:
         problems.append(f"--normuon-beta2 must be in [0, 1), got {opts['normuon_beta2']}")
     if not opts["z_loss_coef"] >= 0.0:
@@ -3190,6 +3212,11 @@ def _main_body(
     print(f"Orrery ({args.preset}) | opt={args.optimizer} | engram={engram_mode} | params: {json.dumps(p_summary)}", flush=True)
 
     optim_opts = optim_opts_from_args(args)
+    mu_opts = mu_opts_from_args(args)
+    if (mu_opts["mu_centering"] or mu_opts["mu_loss_coef"] > 0.0) and not getattr(
+        unwrap_model(model).config, "tie_word_embeddings", False
+    ):
+        raise ValueError("--mu-centering / --mu-loss-coef act on the tied embedding; this model has untied embeddings")
     unwrap_model(model).z_loss_coef = optim_opts["z_loss_coef"]
     if args.optimizer == "muon":
         optimizer: Any = HybridMuonAdamW.from_model(
@@ -3344,6 +3371,7 @@ def _main_body(
         "engram_lr": args.engram_lr,
         "weight_decay": args.weight_decay,
         "optim_opts": optim_opts,
+        "mu_opts": mu_opts,
         "train_expert": args.train_expert,
         "seed": args.seed,
         "architecture": {
@@ -4029,6 +4057,10 @@ def _main_body(
                         with training_autocast(device):
                             out = train_model(input_ids=x, labels=y)
                             loss = out.loss / args.grad_accum
+                            if mu_opts["mu_loss_coef"] > 0.0:
+                                loss = loss + mu_loss(
+                                    unwrap_model(model).get_input_embeddings().weight, mu_opts["mu_loss_coef"]
+                                ) / args.grad_accum
                         loss.backward()
                     step_loss_t = step_loss_t + loss.detach().float()
                     # Pure next-token CE, apart from any auxiliary terms folded into ``loss``.
@@ -4115,6 +4147,8 @@ def _main_body(
                     )
                 in_optimizer_step = True
                 optimizer.step()
+                if mu_opts["mu_centering"]:
+                    apply_mu_centering(unwrap_model(model).get_input_embeddings().weight)
                 # The new weights, step number, counters and loader cursor become the step boundary together. The
                 # state stays checkpoint-ineligible (still "inside the optimizer step") until all of them are
                 # published, so an interrupt in between saves nothing rather than new weights under the old label.
