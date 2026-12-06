@@ -1,0 +1,34 @@
+{
+  "attribution_text": "Stack-Edu (HuggingFaceTB), a filtered subset of The Stack v2 (BigCode). Per-file licences apply.",
+  "author": "Hugging Face TB / BigCode",
+  "dataset_id": "HuggingFaceTB/stack-edu",
+  "dataset_licence": "stack-v2-per-file",
+  "date_policy": {
+    "cutoff": "2022-06-01",
+    "mode": "require_provable"
+  },
+  "excluded_configs": [
+    "Markdown",
+    "Swift"
+  ],
+  "exercise_profile": "drop",
+  "expected_zero_gates": [
+    "oracle",
+    "intake_schema"
+  ],
+  "family": "human_model_selected",
+  "generator": "none",
+  "languages": "canonical_minus_markdown",
+  "licence_url": "https://huggingface.co/datasets/HuggingFaceTB/stack-edu",
+  "name": "stack_edu",
+  "parse_overrides": {},
+  "pointer_source": true,
+  "priority": 20,
+  "provenance": "human_model_selected",
+  "revision": null,
+  "selector": "Llama3.1-70B-Instruct labels -> StarEncoder classifier",
+  "title": "Stack-Edu",
+  "unverified_fields": [
+    "licence_url: dataset-card licence text not read; confirm the per-file licence policy token"
+  ]
+}

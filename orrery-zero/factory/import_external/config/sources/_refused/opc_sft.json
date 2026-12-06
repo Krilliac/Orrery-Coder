@@ -1,0 +1,16 @@
+{
+  "attribution_text": "n/a",
+  "dataset_id": "opc_sft",
+  "dataset_licence": "odc-by-1.0",
+  "date_policy": {
+    "cutoff": "2022-06-01"
+  },
+  "family": "model_generated",
+  "generator": "unknown",
+  "languages": "canonical_minus_markdown",
+  "licence_url": "https://opendatacommons.org/licenses/by/1-0/",
+  "name": "opc_sft",
+  "provenance": "model_generated",
+  "refusal": "model-generated: refused until an IndependentOracle is registered (owner decision 6)",
+  "revision": null
+}

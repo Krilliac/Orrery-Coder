@@ -1,0 +1,27 @@
+{
+  "files": {
+    "agpl-3.0.txt": {
+      "sha256": "92fec7a92d07a862751d8322b9aefe006bcaf798a517ec0d1241e5969416d275",
+      "spdx": "AGPL-3.0"
+    },
+    "gpl-2.0.txt": {
+      "sha256": "b0dbd1911acda7222221cd84951c37b79ad2df6a92b5217988796645bc56c8ac",
+      "spdx": "GPL-2.0"
+    },
+    "gpl-3.0.txt": {
+      "sha256": "406711c3e11c615923a54d23f04426ebaad13a7e6590f29bf8cf31e74c742f18",
+      "spdx": "GPL-3.0"
+    },
+    "lgpl-2.1.txt": {
+      "sha256": "e208691da17e1b26130f5cd5a63ba482f0220ad0da34f78bb2b5279f76a9f554",
+      "spdx": "LGPL-2.1"
+    },
+    "mpl-2.0.txt": {
+      "sha256": "ab381c21309362df7ecde5795af426bbf1dbef23858f3e2ca75afb158128e6c6",
+      "spdx": "MPL-2.0"
+    }
+  },
+  "license_list_data_commit": null,
+  "schema": "orrery-licence-texts-v1",
+  "status": "UNVERIFIED: standard notice paragraphs and definitions written from memory; NOT compared with SPDX license-list-data (no network in stage 1). Replace with the pinned full texts and record the license-list-data commit here before relying on recall."
+}

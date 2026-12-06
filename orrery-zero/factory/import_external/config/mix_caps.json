@@ -1,0 +1,57 @@
+{
+  "base_v4_manifest": null,
+  "docs_config": {
+    "exts": [
+      "md",
+      "rst",
+      "json",
+      "yaml",
+      "yml",
+      "toml",
+      "txt"
+    ],
+    "max_frac_of_import_tokens": 0.05
+  },
+  "families": {
+    "human_curated": {
+      "max_total_tokens": 5000000
+    },
+    "human_model_selected": {
+      "combined": true,
+      "max_frac_of_language_tokens": 0.25
+    },
+    "model_generated": {
+      "excluded_phases": [
+        "lr_decay",
+        "anneal"
+      ],
+      "max_frac_of_language_v4": 0.03,
+      "max_frac_of_total": 0.03
+    },
+    "sft": {
+      "max_frac_of_total": 0.02,
+      "stage": "sft_only"
+    }
+  },
+  "schema": "orrery-import-mixcaps-v1",
+  "sources": {
+    "midtool_code": {
+      "max_tokens": 300000000
+    },
+    "opc_annealing_human": {
+      "max_tokens": 500000000
+    },
+    "stack_edu": {
+      "language_priority": {
+        "java": "low"
+      },
+      "max_tokens": 1500000000
+    },
+    "tldr_pages": {
+      "max_tokens": 200000
+    },
+    "ultradata_stack_v3_l2": {
+      "max_tokens": null
+    }
+  }
+}

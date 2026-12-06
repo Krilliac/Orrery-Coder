@@ -1,0 +1,17 @@
+{
+  "dataset_id": "nl2bash",
+  "dataset_licence": "GPL-3.0-only",
+  "date_policy": {
+    "cutoff": "2022-06-01"
+  },
+  "family": "human_curated",
+  "generator": "none",
+  "languages": [
+    "shell"
+  ],
+  "licence_url": "https://www.gnu.org/licenses/gpl-3.0.html",
+  "name": "nl2bash",
+  "provenance": "human",
+  "refusal": "copyleft dataset licence (owner decision 3)",
+  "revision": null
+}

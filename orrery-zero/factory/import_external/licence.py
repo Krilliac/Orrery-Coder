@@ -1,0 +1,440 @@
+"""Licence policy, SPDX expression parser, row-level and file-level licence gates.
+
+No model, no ScanCode: classification is table and regex driven. Every regex uses bounded quantifiers or
+linear-time constructs, so a scan is linear in the input (tested on a 1 MB adversarial input).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterable, Optional
+
+from .framework import Gate, GateResult, Row, RunContext, Verdict
+
+HERE = Path(__file__).resolve().parent
+LICENCE_DATA = HERE / "licence_data"
+
+PER_FILE_TOKENS = frozenset({"stack-v2-per-file", "stack-v3-per-file", "odc-by+per-file", "refinecode-per-file"})
+ALLOWED_CLASSES = frozenset({"permissive", "attribution", "no_license"})
+BLOCKED_CLASSES = frozenset({"copyleft", "restricted_no_training", "restricted_other"})
+
+
+class SourceBlocked(Exception):
+    """A dataset-level licence or terms problem; maps to exit code 3."""
+
+
+# --------------------------------------------------------------------------- SPDX ids and expressions
+
+def _norm_id(raw: str) -> str:
+    s = raw.strip().lower().replace("_", "-") if raw.strip().lower() != "no_license" else "no_license"
+    if s.endswith("+") and len(s) > 1:
+        s = s[:-1] + "-or-later"
+    for suffix in ("-or-later", "-only"):
+        if s.endswith(suffix):
+            s = s[: -len(suffix)]
+    return s
+
+
+@dataclass
+class _Node:
+    op: str  # "id", "and", "or"
+    value: str = ""
+    kids: list["_Node"] = field(default_factory=list)
+
+
+_TOKEN = re.compile(r"\(|\)|[A-Za-z0-9.+_:\-]{1,128}")
+
+
+def parse_spdx_expression(expr: str) -> _Node:
+    """AND/OR/WITH and parentheses. Raises ValueError on malformed input (callers treat that as unknown)."""
+    toks = _TOKEN.findall(expr)
+    if not toks or len(toks) > 64:
+        raise ValueError("empty or oversized SPDX expression")
+    pos = 0
+
+    def peek() -> Optional[str]:
+        return toks[pos] if pos < len(toks) else None
+
+    def atom() -> _Node:
+        nonlocal pos
+        t = peek()
+        if t is None:
+            raise ValueError("unexpected end")
+        if t == "(":
+            pos += 1
+            n = or_expr()
+            if peek() != ")":
+                raise ValueError("missing )")
+            pos += 1
+            return n
+        if t == ")" or t.upper() in ("AND", "OR", "WITH"):
+            raise ValueError(f"unexpected {t}")
+        pos += 1
+        node = _Node("id", t)
+        if peek() is not None and peek().upper() == "WITH":  # type: ignore[union-attr]
+            pos += 1
+            if peek() is None:
+                raise ValueError("WITH without exception")
+            pos += 1  # exception id: carried by the licence id, not classified separately
+        return node
+
+    def and_expr() -> _Node:
+        nonlocal pos
+        kids = [atom()]
+        while peek() is not None and peek().upper() == "AND":  # type: ignore[union-attr]
+            pos += 1
+            kids.append(atom())
+        return kids[0] if len(kids) == 1 else _Node("and", kids=kids)
+
+    def or_expr() -> _Node:
+        nonlocal pos
+        kids = [and_expr()]
+        while peek() is not None and peek().upper() == "OR":  # type: ignore[union-attr]
+            pos += 1
+            kids.append(and_expr())
+        return kids[0] if len(kids) == 1 else _Node("or", kids=kids)
+
+    node = or_expr()
+    if pos != len(toks):
+        raise ValueError("trailing tokens")
+    return node
+
+
+def _ids_of(node: _Node) -> list[str]:
+    if node.op == "id":
+        return [node.value]
+    out: list[str] = []
+    for k in node.kids:
+        out.extend(_ids_of(k))
+    return out
+
+
+# --------------------------------------------------------------------------- policy
+
+class LicencePolicy:
+    def __init__(self, classes_path: Path | None = None, *, copyleft_disjunction: str = "drop"):
+        if copyleft_disjunction not in ("drop", "allow_if_permissive_option"):
+            raise ValueError("copyleft_disjunction must be 'drop' or 'allow_if_permissive_option'")
+        data = json.loads((classes_path or LICENCE_DATA / "spdx_classes.json").read_text(encoding="utf-8"))
+        self.exact: dict[str, str] = dict(data["exact"])
+        self.prefix: list[tuple[str, str]] = [(p, c) for p, c in data["prefix"]]
+        self.copyleft_disjunction = copyleft_disjunction
+        from . import reuse  # seed permissive ids with the fetcher's allow list
+        for lid in reuse.fm.ALLOWED_LICENSES:
+            self.exact.setdefault(lid, "permissive")
+
+    @classmethod
+    def from_config(cls, path: Path) -> "LicencePolicy":
+        cfg = json.loads(Path(path).read_text(encoding="utf-8"))
+        return cls(copyleft_disjunction=cfg.get("copyleft_disjunction", "drop"))
+
+    def classify_id(self, raw: str) -> str:
+        key = _norm_id(raw)
+        if key in self.exact:
+            return self.exact[key]
+        full = raw.strip().lower()
+        if full in self.exact:
+            return self.exact[full]
+        for pre, cls in self.prefix:
+            if key.startswith(pre) or full.startswith(pre):
+                return cls
+        return "unknown"
+
+    def _rank(self, node: _Node) -> str:
+        """Best-case class of an expression: OR picks the best alternative, AND the worst component."""
+        order = ["permissive", "attribution", "no_license", "unknown", "copyleft", "restricted_other",
+                 "restricted_no_training"]
+        if node.op == "id":
+            return self.classify_id(node.value)
+        ranks = [self._rank(k) for k in node.kids]
+        idx = [order.index(r) for r in ranks]
+        return order[min(idx)] if node.op == "or" else order[max(idx)]
+
+    def classify_expression(self, expr: str) -> tuple[str, list[str]]:
+        """-> (class, ids). For a malformed expression the class is 'unknown'."""
+        expr = expr.strip()
+        if expr.lower() in PER_FILE_TOKENS:
+            return "per_file", [expr.lower()]
+        try:
+            node = parse_spdx_expression(expr)
+        except ValueError:
+            return "unknown", []
+        return self._rank(node), _ids_of(node)
+
+    def evaluate_file_expression(self, expr: str) -> tuple[Optional[str], list[str]]:
+        """-> (drop reason or None, ids) for an SPDX-License-Identifier expression found in a file."""
+        try:
+            node = parse_spdx_expression(expr)
+        except ValueError:
+            return None, []
+        ids = _ids_of(node)
+        classes = [self.classify_id(i) for i in ids]
+        if "restricted_no_training" in classes:
+            return "no_training_terms", ids
+        if "copyleft" not in classes:
+            if any(c in BLOCKED_CLASSES for c in classes) and self._rank(node) in BLOCKED_CLASSES:
+                return "restricted_spdx", ids
+            return None, ids
+        best = self._rank(node)
+        if best == "copyleft":
+            return "copyleft_spdx", ids
+        if best in ("restricted_other", "restricted_no_training"):
+            return "restricted_spdx", ids
+        # a copyleft id appears, but another alternative is allowed (disjunction)
+        if self.copyleft_disjunction == "drop":
+            return "copyleft_disjunction", ids
+        return None, ids
+
+    def check_dataset(self, expr: str) -> str:
+        """Dataset-level preflight. Returns the class; raises SourceBlocked for copyleft/restricted/unknown."""
+        cls, _ids = self.classify_expression(expr)
+        if cls == "per_file" or cls in ALLOWED_CLASSES:
+            return cls
+        if cls == "copyleft":
+            raise SourceBlocked(f"dataset licence {expr!r} is copyleft/share-alike (owner decision 3)")
+        if cls in ("restricted_no_training", "restricted_other"):
+            raise SourceBlocked(f"dataset licence {expr!r} is restricted ({cls})")
+        raise SourceBlocked(f"dataset licence {expr!r} is unresolved")
+
+
+# --------------------------------------------------------------------------- file level
+
+def _words(w: str) -> str:
+    return r"\s{1,8}".join(w.split())
+
+
+_HEADER_PATTERNS: tuple[tuple[str, "re.Pattern[str]"], ...] = tuple(
+    (name, re.compile(rx, re.IGNORECASE)) for name, rx in (
+        ("gnu_gpl", r"gnu\s{1,8}(?:lesser\s{1,8}|library\s{1,8}|affero\s{1,8})?general\s{1,8}public\s{1,8}licen[cs]e"),
+        ("gpl_version_clause", _words("either version") + r"\s{1,8}[23](?:\.\d)?\s{1,8}" + _words("of the licen") + r"[cs]e"),
+        ("gnu_org_licenses", r"gnu\.org/licenses"),
+        ("mpl", r"mozilla\s{1,8}public\s{1,8}licen[cs]e|mozilla\.org/mpl"),
+        ("eupl", r"european\s{1,8}union\s{1,8}public\s{1,8}licen[cs]e"),
+        ("osl", r"open\s{1,8}software\s{1,8}licen[cs]e"),
+        ("cc_by_sa", r"creative\s{1,8}commons\s{1,8}attribution[\s\-]{1,4}sharealike|creativecommons\.org/licenses/by-sa"),
+        ("epl", r"eclipse\s{1,8}public\s{1,8}licen[cs]e"),
+        ("cddl", r"common\s{1,8}development\s{1,8}and\s{1,8}distribution\s{1,8}licen[cs]e"),
+        ("cecill", r"\bcecill(?:-[a-z0-9.]{1,4})?\b"),
+        ("ms_rl", r"microsoft\s{1,8}reciprocal\s{1,8}licen[cs]e"),
+        ("odbl", r"open\s{1,8}database\s{1,8}licen[cs]e"),
+        ("gfdl", r"gnu\s{1,8}free\s{1,8}documentation\s{1,8}licen[cs]e"),
+    ))
+_BARE_TOKEN = re.compile(r"\b(?:A|L)?GPL(?:v?[23](?:\.[01])?)?\+?(?![A-Za-z0-9])|\bMPL(?:-?2\.0)?\b|\bEUPL\b")
+_SPDX_LINE = re.compile(r"SPDX-License-Identifier[ \t]{0,4}:[ \t]{0,4}([^\r\n]{1,300})", re.IGNORECASE)
+_SPDX_TAIL = re.compile(r"(?:\*/|-->|\"\"\"|'''|#}|\*\))\s{0,8}$")
+_NO_TRAIN = tuple(re.compile(rx, re.IGNORECASE) for rx in (
+    r"\bnot\s{1,8}(?:be\s{1,8})?used\s{1,8}(?:to|for)\s{1,8}(?:train|training)\b",
+    r"\bmay\s{1,8}not\s{1,8}be\s{1,8}used\s{1,8}(?:to|for)\s{1,8}train",
+    r"\b(?:machine\s{1,8}learning|ai|a\.i\.)\s{1,8}training\s{1,8}(?:is\s{1,8})?(?:strictly\s{1,8})?(?:prohibited|not\s{1,8}permitted|forbidden)",
+    r"\b(?:no|do\s{1,4}not\s{1,8}use\s{1,8}for)\s{1,4}ai\s{1,8}training\b",
+    r"\bnoai\b",
+    r"\btext\s{1,8}and\s{1,8}data\s{1,8}mining\b[^\n]{0,80}\breserv",
+    r"\btdm[\s\-]{1,3}reservation\b",
+))
+_PERMISSIVE_HEADERS = (
+    ("Apache-2.0", re.compile(r"licensed\s{1,8}under\s{1,8}the\s{1,8}apache\s{1,8}licen[cs]e,?\s{1,8}version\s{1,8}2\.0", re.I)),
+    ("MIT", re.compile(r"permission\s{1,8}is\s{1,8}hereby\s{1,8}granted,?\s{1,8}free\s{1,8}of\s{1,8}charge", re.I)),
+    ("BSD", re.compile(r"redistribution\s{1,8}and\s{1,8}use\s{1,8}in\s{1,8}source\s{1,8}and\s{1,8}binary\s{1,8}forms", re.I)),
+)
+_COMMENT_START = ("//", "#", "/*", "*", "--", "<!--", ";", "rem ", "'", "\"\"\"", "'''", "%")
+
+
+def leading_comment_block(text: str, max_lines: int = 60) -> str:
+    """The first contiguous comment region (at most ``max_lines`` lines), after blanks and a shebang."""
+    out: list[str] = []
+    started = False
+    in_block = False
+    for i, line in enumerate(text.split("\n", max_lines + 8)[: max_lines + 8]):
+        s = line.strip()
+        if not started:
+            if not s or (i == 0 and s.startswith("#!")):
+                continue
+            started = True
+        if in_block:
+            out.append(line)
+            if "*/" in s or "-->" in s or s.endswith('"""') or s.endswith("'''"):
+                in_block = False
+        elif s.lower().startswith(_COMMENT_START):
+            out.append(line)
+            if (s.startswith("/*") and "*/" not in s) or (s.startswith("<!--") and "-->" not in s) or \
+                    (s[:3] in ('"""', "'''") and s.count(s[:3]) == 1):
+                in_block = True
+        elif not s:
+            if out:
+                break
+        else:
+            break
+        if len(out) >= max_lines:
+            break
+    return "\n".join(out)
+
+
+_WORD = re.compile(r"[a-z0-9]+")
+
+
+def _shingles(text: str, n: int = 8) -> set[int]:
+    words = _WORD.findall(text.casefold())
+    if len(words) < n:
+        return set()
+    return {hash(tuple(words[i:i + n])) for i in range(len(words) - n + 1)}
+
+
+def load_pinned_texts(directory: Path | None = None) -> dict[str, set[int]]:
+    """Shingle sets of the shipped licence texts; refuses a file whose sha256 differs from SOURCE.json."""
+    base = directory or LICENCE_DATA
+    meta = json.loads((base / "SOURCE.json").read_text(encoding="utf-8"))
+    out: dict[str, set[int]] = {}
+    for name, info in meta["files"].items():
+        raw = (base / "texts" / name).read_bytes().replace(b"\r\n", b"\n")
+        if hashlib.sha256(raw).hexdigest() != info["sha256"]:
+            raise ValueError(f"licence text {name} does not match its pinned sha256")
+        out[info["spdx"]] = _shingles(raw.decode("utf-8"))
+    return out
+
+
+@dataclass
+class FileLicence:
+    spdx_ids: list[str] = field(default_factory=list)
+    copyleft_hits: list[str] = field(default_factory=list)
+    no_training_hits: list[str] = field(default_factory=list)
+    notice_required: bool = False
+    permissive_ids: list[str] = field(default_factory=list)
+    drop_reason: Optional[str] = None
+
+
+class FileLicenceScanner:
+    """Scans raw text for licence evidence. Thread-safe after construction (read-only state)."""
+
+    CONTAINMENT = 0.5
+
+    def __init__(self, policy: LicencePolicy, texts: Optional[dict[str, set[int]]] = None):
+        self.policy = policy
+        self.texts = texts if texts is not None else load_pinned_texts()
+
+    def scan(self, text: str, lang: Optional[str] = None) -> FileLicence:
+        res = FileLicence()
+        # 1. SPDX identifier lines
+        for m in _SPDX_LINE.finditer(text):
+            expr = _SPDX_TAIL.sub("", m.group(1).strip()).strip(" *#/")
+            reason, ids = self.policy.evaluate_file_expression(expr)
+            res.spdx_ids.extend(ids)
+            if reason is not None:
+                res.copyleft_hits.append(f"spdx:{expr[:80]}")
+                res.drop_reason = res.drop_reason or reason
+            else:
+                for i in ids:
+                    if self.policy.classify_id(i) in ("permissive", "attribution"):
+                        res.permissive_ids.append(i)
+        if res.drop_reason:
+            return res
+        # 2. header phrases over the whole file. An SPDX line that policy already judged (for example a
+        # disjunction allowed by config) is not re-read as a bare licence token.
+        text = _SPDX_LINE.sub("", text) if res.spdx_ids else text
+        for name, rx in _HEADER_PATTERNS:
+            if rx.search(text):
+                res.copyleft_hits.append(f"header:{name}")
+        if res.copyleft_hits:
+            res.drop_reason = "copyleft_header"
+            return res
+        # bare tokens, only in the leading comment block
+        lead = leading_comment_block(text)
+        if lead:
+            m = _BARE_TOKEN.search(lead)
+            if m:
+                res.copyleft_hits.append(f"leading:{m.group(0)}")
+                res.drop_reason = "copyleft_header"
+                return res
+        # 3. embedded licence text by 8-word shingle containment
+        if self.texts and len(text) >= 200:
+            fs = _shingles(text)
+            if fs:
+                for spdx, ls in self.texts.items():
+                    if ls and len(ls & fs) / len(ls) >= self.CONTAINMENT:
+                        res.copyleft_hits.append(f"text:{spdx}")
+                        res.drop_reason = "copyleft_text"
+                        return res
+        # 4. explicit no-training terms
+        for rx in _NO_TRAIN:
+            m = rx.search(text)
+            if m:
+                res.no_training_hits.append(m.group(0)[:80])
+        if res.no_training_hits:
+            res.drop_reason = "no_training_terms"
+            return res
+        # 5. permissive notices
+        for name, rx in _PERMISSIVE_HEADERS:
+            if rx.search(text):
+                res.permissive_ids.append(name)
+        res.permissive_ids = sorted(set(res.permissive_ids))
+        res.notice_required = bool(res.permissive_ids)
+        return res
+
+
+class NoTrainingScanner:
+    """Dataset-level: scans licence/terms text for explicit no-training terms."""
+
+    @staticmethod
+    def hits(text: str) -> list[str]:
+        out: list[str] = []
+        for rx in _NO_TRAIN:
+            m = rx.search(text)
+            if m:
+                out.append(m.group(0)[:80])
+        return out
+
+
+# --------------------------------------------------------------------------- gates
+
+class RowLicenceGate(Gate):
+    """Gate 4: dataset metadata (``license_type`` / ``detected_licenses``)."""
+    id = "row_licence"
+
+    def check(self, row: Row, ctx: RunContext) -> GateResult:
+        policy: LicencePolicy = ctx.licence_policy
+        meta = row.licence_meta or {}
+        ids: Iterable[str] = meta.get("detected_licenses") or []
+        if isinstance(ids, str):
+            ids = [ids]
+        classes = {i: policy.classify_id(str(i)) for i in ids}
+        for i, c in classes.items():
+            if c == "copyleft":
+                return self.drop("copyleft_id", id=str(i))
+            if c in ("restricted_no_training", "restricted_other"):
+                return self.drop("restricted_id", id=str(i))
+        label = meta.get("license_type")
+        if isinstance(label, str):
+            lab = label.strip().lower()
+            if lab in ("copyleft", "weak_copyleft", "strong_copyleft"):
+                return self.drop("copyleft_id", id=lab)
+            if lab not in ("permissive", "no_license", "attribution", "per_file", ""):
+                return self.quarantine("licence_unknown", label=lab)
+        if any(c == "unknown" for c in classes.values()):
+            return self.quarantine("licence_unknown", ids=[i for i, c in classes.items() if c == "unknown"])
+        return self.keep(label=label, ids=list(ids))
+
+
+class FileLicenceGate(Gate):
+    """Gate 10: ``FileLicenceScanner`` on the raw text. Writes ``row.licence_meta['file_scan']``."""
+    id = "file_licence"
+
+    def __init__(self, scanner: FileLicenceScanner, *, extra_drop_markers: tuple[tuple[str, str], ...] = ()):
+        self.scanner = scanner
+        self.extra = tuple((re.compile(rx), reason) for rx, reason in extra_drop_markers)
+
+    def check(self, row: Row, ctx: RunContext) -> GateResult:
+        if row.text is None:
+            return self.skip("no_text")
+        for rx, reason in self.extra:
+            if rx.search(row.text):
+                return self.drop(reason)
+        scan = self.scanner.scan(row.text, row.lang)
+        row.licence_meta["file_scan"] = {
+            "spdx_ids": scan.spdx_ids, "copyleft_hits": scan.copyleft_hits,
+            "no_training_hits": scan.no_training_hits, "permissive_ids": scan.permissive_ids}
+        row.licence_meta["notice_required"] = bool(scan.notice_required)
+        if scan.drop_reason:
+            return self.drop(scan.drop_reason, hits=(scan.copyleft_hits or scan.no_training_hits)[:3])
+        return self.keep(notice_required=scan.notice_required)

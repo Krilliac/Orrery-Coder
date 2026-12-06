@@ -1,0 +1,333 @@
+"""Dedup keys K1/K2/K3, sorted digest indexes, the v4 index builder/loader, and the dedup/overlap gates.
+
+K1  dedup_digest(raw text): the exact key of v4's ``dedup_sha1.bin`` (raw starcoderdata content, before PII
+    redaction, including any ``<reponame>/<filename>/<gh_stars>`` first line).
+K2  sha1 of the whitespace-collapsed text after metadata-line strip, PII redaction and placeholder
+    normalisation: matches a v4 row whatever redaction/metadata state it was stored in.
+K3  git blob id (sha1 of ``blob <n>\\0`` + bytes) of the metadata-stripped v4 text, only for rows without
+    redaction tokens: lets pointer sources skip a fetch.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any, Iterable, Iterator, Optional
+
+import numpy as np
+
+from . import GATE_VERSION, reuse
+from .framework import Gate, GateResult, Row, RunContext
+from .minhash import (DEFAULT_SEED, LSHBandIndex, MinHasher, NUM_PERM, best_match, estimate_jaccard)
+
+_WS = re.compile(r"\s+")
+_PII_TOKENS = re.compile(r"<(?:EMAIL|IP_ADDRESS|NAME|KEY|PASSWORD)>")
+V4_INDEX_SCHEMA = "orrery-import-v4-index-v1"
+
+
+class V4IndexError(RuntimeError):
+    """The v4 inputs are inconsistent; a truncated index would silently pass duplicates, so this is hard."""
+
+
+def strip_meta(text: str) -> str:
+    return reuse.build_multilang_shards().strip_metadata_line(text)[0]
+
+
+def k1(raw_text: str) -> bytes:
+    return reuse.dedup_digest(raw_text)
+
+
+def normalise_for_k2(text: str) -> str:
+    t = strip_meta(text)
+    t, _e, _i = reuse.redact_pii(t)
+    t = _PII_TOKENS.sub("<PII>", t)
+    return _WS.sub(" ", t).strip()
+
+
+def k2(text: str) -> bytes:
+    return hashlib.sha1(normalise_for_k2(text).encode("utf-8", "surrogatepass")).digest()
+
+
+def sha1_git(data: bytes) -> bytes:
+    return hashlib.sha1(b"blob %d\x00" % len(data) + data).digest()
+
+
+def k3_of_v4_text(text: str) -> Optional[bytes]:
+    if _PII_TOKENS.search(text):
+        return None
+    return sha1_git(strip_meta(text).encode("utf-8", "surrogatepass"))
+
+
+class SortedDigestIndex:
+    """Sorted unique 20-byte digests (numpy 'S20'). Lookups are binary searches; works on a memmap."""
+
+    def __init__(self, arr: np.ndarray):
+        self.arr = arr
+
+    @classmethod
+    def from_digests(cls, digests: Iterable[bytes]) -> "SortedDigestIndex":
+        ds = list(digests)
+        if not ds:
+            return cls(np.zeros(0, dtype="S20"))
+        if any(len(d) != 20 for d in ds):
+            raise ValueError("digests must be 20 bytes")
+        return cls(np.unique(np.frombuffer(b"".join(ds), dtype="S20")))
+
+    @classmethod
+    def from_flat_file(cls, path: Path, committed_bytes: Optional[int] = None) -> "SortedDigestIndex":
+        raw = Path(path).read_bytes()
+        n = len(raw) if committed_bytes is None else committed_bytes
+        if n % 20 or n > len(raw):
+            raise V4IndexError(f"{path}: committed size {n} is not a multiple of 20 within {len(raw)} bytes")
+        return cls(np.unique(np.frombuffer(raw[:n], dtype="S20")))
+
+    @classmethod
+    def load(cls, path: Path) -> "SortedDigestIndex":
+        return cls(np.load(path, mmap_mode="r"))
+
+    def save(self, path: Path) -> None:
+        np.save(path, np.asarray(self.arr))
+
+    def __len__(self) -> int:
+        return int(self.arr.shape[0])
+
+    def contains(self, digest: bytes) -> bool:
+        a = self.arr
+        n = a.shape[0]
+        if n == 0:
+            return False
+        key = np.array(digest, dtype="S20")
+        i = int(np.searchsorted(a, key))
+        return i < n and bool(a[i] == key)
+
+
+def _line_hash(line: str) -> int:
+    return int.from_bytes(hashlib.blake2b(line.encode("utf-8", "surrogatepass"), digest_size=8).digest(), "big")
+
+
+def line_hashes(text: str) -> list[int]:
+    bpc = reuse.build_pretrain_corpus()
+    return [_line_hash(l) for l in bpc.substantive_lines(text)]
+
+
+def _sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with open(p, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 22), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _committed_lines(path: Path, size: Optional[int]) -> Iterator[bytes]:
+    with open(path, "rb") as fh:
+        data = fh.read(size) if size is not None else fh.read()
+    if size is not None and len(data) < size:
+        raise V4IndexError(f"{path} is shorter than its committed size {size}")
+    for line in data.split(b"\n"):
+        if line.strip():
+            yield line
+
+
+def build_v4_index(raw_dir: Path, out_dir: Path, heldout_files: Iterable[Path] = (), *,
+                   hasher: Optional[MinHasher] = None, log=lambda m: None) -> dict[str, Any]:
+    """One pass over the v4 raw jsonl files (see module doc). Hard errors on any inconsistency.
+
+    Accepts the legacy fetcher ``state.json`` (absolute ``dedup_path``, no ``source_identities``): only
+    ``committed_sizes`` and ``dedup_committed_bytes`` are read, the digest file is taken by name.
+    """
+    raw_dir, out_dir = Path(raw_dir), Path(out_dir)
+    hasher = hasher or MinHasher(DEFAULT_SEED)
+    state_p = raw_dir / "state.json"
+    state = json.loads(state_p.read_text(encoding="utf-8")) if state_p.exists() else None
+    dedup_p = raw_dir / "dedup_sha1.bin"
+    if not dedup_p.is_file():
+        raise V4IndexError(f"{dedup_p} not found")
+    size = dedup_p.stat().st_size
+    committed = int(state["dedup_committed_bytes"]) if state and "dedup_committed_bytes" in state else size
+    if size % 20 != 0 and (state is None or committed == size):
+        raise V4IndexError(f"{dedup_p} length {size} is not a multiple of 20")
+    if committed % 20 != 0 or committed > size:
+        raise V4IndexError(f"{dedup_p}: committed size {committed} invalid for a {size}-byte file")
+    n_digests = committed // 20
+    sizes = (state or {}).get("committed_sizes", {})
+    files = sorted(raw_dir.glob("*.jsonl"))
+    if not files:
+        raise V4IndexError(f"no <lang>.jsonl files in {raw_dir}")
+    counts = {p.stem: sum(1 for _ in _committed_lines(p, sizes.get(p.stem) if state else None)) for p in files}
+    total = sum(counts.values())
+    if total != n_digests:
+        raise V4IndexError(
+            f"digest count {n_digests} != committed jsonl rows {total}: refusing to build a truncated index")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    k1_idx = SortedDigestIndex.from_flat_file(dedup_p, committed)
+    k1_idx.save(out_dir / "k1_sorted.npy")
+
+    sigs = np.lib.format.open_memmap(out_dir / "signatures_train.npy", mode="w+", dtype=np.uint32,
+                                     shape=(total, NUM_PERM))
+    k2s: list[bytes] = []
+    k3s: list[bytes] = []
+    row = 0
+    for p in files:
+        for line in _committed_lines(p, sizes.get(p.stem) if state else None):
+            text = json.loads(line)["text"]
+            k2s.append(k2(text))
+            d3 = k3_of_v4_text(text)
+            if d3 is not None:
+                k3s.append(d3)
+            sigs[row] = hasher.signature(strip_meta(text))
+            row += 1
+        log(f"v4 index: {p.stem} done ({row}/{total})")
+    sigs.flush()
+    SortedDigestIndex.from_digests(k2s).save(out_dir / "k2_train.npy")
+    SortedDigestIndex.from_digests(k3s).save(out_dir / "k3_blob.npy")
+    LSHBandIndex.build(np.asarray(sigs)).save(out_dir / "bands_train")
+    del sigs
+
+    h_k2: list[bytes] = []
+    h_lines: set[int] = set()
+    h_sigs: list[np.ndarray] = []
+    for hp in heldout_files:
+        for line in _committed_lines(Path(hp), None):
+            text = json.loads(line).get("text", "")
+            h_k2.append(k2(text))
+            h_lines.update(line_hashes(strip_meta(text)))
+            h_sigs.append(hasher.signature(strip_meta(text)))
+    SortedDigestIndex.from_digests(h_k2).save(out_dir / "k2_heldout.npy")
+    np.save(out_dir / "heldout_lines.npy", np.array(sorted(h_lines), dtype=np.uint64))
+    hs = np.stack(h_sigs) if h_sigs else np.zeros((0, NUM_PERM), dtype=np.uint32)
+    np.save(out_dir / "signatures_heldout.npy", hs)
+    LSHBandIndex.build(hs).save(out_dir / "bands_heldout")
+
+    manifest: dict[str, Any] = {
+        "schema": V4_INDEX_SCHEMA, "gate_version": GATE_VERSION, "minhash": hasher.params(),
+        "rows": total, "digests": n_digests, "heldout_docs": int(hs.shape[0]),
+        "per_language_rows": counts,
+        "inputs": {"dedup_sha1.bin": _sha256_file(dedup_p),
+                   **{p.name: _sha256_file(p) for p in files},
+                   **{Path(h).name: _sha256_file(Path(h)) for h in heldout_files}},
+        "files": {},
+    }
+    for p in sorted(out_dir.rglob("*.npy")):
+        manifest["files"][p.relative_to(out_dir).as_posix()] = _sha256_file(p)
+    manifest["v4_index_sha256"] = hashlib.sha256(
+        json.dumps({k: v for k, v in manifest.items() if k != "v4_index_sha256"}, sort_keys=True).encode()
+    ).hexdigest()
+    reuse.atomic_write_json(out_dir / "V4-INDEX-MANIFEST.json", manifest)
+    return manifest
+
+
+class V4Index:
+    def __init__(self, directory: Path, *, verify: bool = True):
+        d = Path(directory)
+        self.dir = d
+        self.manifest = json.loads((d / "V4-INDEX-MANIFEST.json").read_text(encoding="utf-8"))
+        if self.manifest.get("schema") != V4_INDEX_SCHEMA:
+            raise V4IndexError("unknown v4 index schema")
+        if verify:
+            for rel, want in self.manifest["files"].items():
+                if _sha256_file(d / rel) != want:
+                    raise V4IndexError(f"v4 index file {rel} does not match its recorded sha256")
+        self.sha256 = self.manifest["v4_index_sha256"]
+        self.k1 = SortedDigestIndex.load(d / "k1_sorted.npy")
+        self.k2_train = SortedDigestIndex.load(d / "k2_train.npy")
+        self.k2_heldout = SortedDigestIndex.load(d / "k2_heldout.npy")
+        self.k3 = SortedDigestIndex.load(d / "k3_blob.npy")
+        self.heldout_lines = np.load(d / "heldout_lines.npy", mmap_mode="r")
+        self.sig_train = np.load(d / "signatures_train.npy", mmap_mode="r")
+        self.sig_heldout = np.load(d / "signatures_heldout.npy", mmap_mode="r")
+        self.bands_train = LSHBandIndex.load(d / "bands_train")
+        self.bands_heldout = LSHBandIndex.load(d / "bands_heldout")
+        p = self.manifest["minhash"]
+        self.hasher = MinHasher(p["seed"], p["num_perm"])
+
+    def heldout_overlap(self, text: str) -> float:
+        hs = line_hashes(text)
+        if not hs or self.heldout_lines.shape[0] == 0:
+            return 0.0
+        arr = np.array(hs, dtype=np.uint64)
+        pos = np.searchsorted(self.heldout_lines, arr)
+        pos[pos >= self.heldout_lines.shape[0]] = 0
+        return float(np.mean(np.asarray(self.heldout_lines)[pos] == arr))
+
+
+class PrefetchDedupGate(Gate):
+    """Gate 7 (pointer sources): a blob id found in K3 drops the row so the file is never fetched."""
+    id = "prefetch_dedup"
+
+    def check(self, row: Row, ctx: RunContext) -> GateResult:
+        if row.text is not None or ctx.v4_index is None:
+            return self.skip("not_pointer")
+        blob = row.upstream.get("sha1_git") or row.upstream.get("blob_id")
+        if isinstance(blob, str) and re.fullmatch(r"[0-9a-f]{40}", blob):
+            if ctx.v4_index.k3.contains(bytes.fromhex(blob)):
+                return self.drop("dup_v4_blob")
+        return self.keep()
+
+
+class ExactDedupGate(Gate):
+    """Gate 14. Order: v4 K1, v4 held-out K2, v4 train K2, published families, earlier row of this run."""
+    id = "exact_dedup"
+
+    def check(self, row: Row, ctx: RunContext) -> GateResult:
+        if row.text is None:
+            return self.skip("no_text")
+        v4: Optional[V4Index] = ctx.v4_index
+        d2 = k2(row.text)
+        row.upstream["k2"] = d2.hex()
+        if v4 is not None:
+            if row.raw_k1 is not None and v4.k1.contains(row.raw_k1):
+                return self.drop("dup_v4_k1")
+            if v4.k2_heldout.contains(d2):
+                return self.drop("dup_v4_heldout")
+            if v4.k2_train.contains(d2):
+                return self.drop("dup_v4_k2")
+        if ctx.prior_k2 is not None and ctx.prior_k2.contains(d2):
+            return self.drop("dup_prior_family")
+        first = ctx.run_k2.get(d2)
+        if first is not None and first != row.row_id:
+            return self.drop("dup_in_run", first=first)
+        ctx.run_k2[d2] = row.row_id
+        return self.keep()
+
+
+class HeldoutOverlapGate(Gate):
+    """Gate 15: protects the held-out bpb metric."""
+    id = "heldout_overlap"
+
+    def __init__(self, line_threshold: float = 0.20, jaccard: float = 0.5):
+        self.line_threshold, self.jaccard = line_threshold, jaccard
+
+    def check(self, row: Row, ctx: RunContext) -> GateResult:
+        v4: Optional[V4Index] = ctx.v4_index
+        if row.text is None or v4 is None:
+            return self.skip("no_index_or_text")
+        frac = v4.heldout_overlap(row.text)
+        if frac >= self.line_threshold:
+            return self.drop("heldout_line_overlap", fraction=round(frac, 4))
+        if v4.sig_heldout.shape[0]:
+            sig = v4.hasher.signature(row.text)
+            _i, j = best_match(sig, v4.bands_heldout, v4.sig_heldout)
+            if j >= self.jaccard:
+                return self.drop("heldout_near_dup", jaccard=round(j, 4))
+        return self.keep(fraction=round(frac, 4))
+
+
+class NearDupV4Gate(Gate):
+    """Gate 16: LSH candidates against the v4 train bands, then estimated J >= threshold."""
+    id = "near_dup_v4"
+
+    def __init__(self, threshold: float = 0.75):
+        self.threshold = threshold
+
+    def check(self, row: Row, ctx: RunContext) -> GateResult:
+        v4: Optional[V4Index] = ctx.v4_index
+        if row.text is None or v4 is None or v4.sig_train.shape[0] == 0:
+            return self.skip("no_index_or_text")
+        sig = v4.hasher.signature(row.text)
+        row.upstream["_sig"] = sig  # reused by Phase B; stripped before serialisation
+        _i, j = best_match(sig, v4.bands_train, v4.sig_train)
+        if j >= self.threshold:
+            return self.drop("near_dup_v4", jaccard=round(j, 4))
+        return self.keep(jaccard=round(j, 4))

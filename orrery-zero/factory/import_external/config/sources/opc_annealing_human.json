@@ -1,0 +1,31 @@
+{
+  "attribution_text": "OpenCoder annealing corpus (OpenCoder-LLM), human-written code shard; ODC-By 1.0.",
+  "author": "OpenCoder-LLM",
+  "dataset_id": "OpenCoder-LLM/opc-annealing-corpus",
+  "dataset_licence": "odc-by-1.0",
+  "date_policy": {
+    "cutoff": "2022-06-01",
+    "mode": "require_provable"
+  },
+  "excluded_configs": [],
+  "exercise_profile": "cap_not_drop",
+  "expected_zero_gates": [
+    "oracle",
+    "intake_schema"
+  ],
+  "family": "human_model_selected",
+  "generator": "none",
+  "languages": "canonical_minus_markdown",
+  "licence_url": "https://opendatacommons.org/licenses/by/1-0/",
+  "name": "opc_annealing_human",
+  "parse_overrides": {},
+  "pointer_source": false,
+  "priority": 40,
+  "provenance": "human_model_selected",
+  "revision": null,
+  "selector": "OpenCoder annealing data (human-written synthetic_qa config)",
+  "title": "opc-annealing-corpus",
+  "unverified_fields": [
+    "licence_url: dataset licence not read from the card"
+  ]
+}

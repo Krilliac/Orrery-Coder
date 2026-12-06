@@ -1,0 +1,6 @@
+{
+  "entries": [],
+  "env_root": "ORRERY_EVAL_ROOT",
+  "note": "Add one entry per required eval file: {\"id\": ..., \"path\": \"<absolute or relative to env_root>\", \"kind\": \"jsonl|json|text\"}. Stage 1 ships no paths: nothing is hard-coded.",
+  "schema": "orrery-eval-registry-v1"
+}
