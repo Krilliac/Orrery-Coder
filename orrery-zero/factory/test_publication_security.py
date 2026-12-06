@@ -427,9 +427,9 @@ def test_home_path_detector_still_flags_real_paths(cloud, text):
 
 
 @pytest.mark.parametrize("data", [
-    _SEP.join(("", "home", "nathan")),
-    '{"home": "' + _SEP.join(("", "home", "nathan")) + '"}',
-    "HOME=" + _SEP.join(("", "home", "nathan")) + "\n",
+    _SEP.join(("", "home", "carol")),
+    '{"home": "' + _SEP.join(("", "home", "carol")) + '"}',
+    "HOME=" + _SEP.join(("", "home", "carol")) + "\n",
     "dir is " + _SEP.join(("", "home", "alice")),
     _SEP.join(("", "Users", "carol")),
     "'" + _SEP.join(("", "Users", "carol")) + "'",
