@@ -172,7 +172,7 @@ def test_batch_limit_triggers_termination_and_reverification(make_session):
     session, transport = make_session(cfg=wsl_config(max_batch_jobs=2))
     for _ in range(3):
         wsl.wsl_backend(**multilang_request("py"))
-    assert session.verifications == 2 and transport.terminations == 1
+    assert session.verifications == 2 and transport.terminations == 2  # one when the new session starts, one at the batch limit
 
 
 def test_dirty_result_triggers_reverification(make_session):

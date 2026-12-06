@@ -10,8 +10,10 @@ Every failure raises ``JobUserError``: the caller refuses the job. There is no f
 """
 from __future__ import annotations
 
+import codecs
 import json
 import os
+import re
 import secrets
 import string
 import subprocess
@@ -102,6 +104,7 @@ def random_credentials(rand=secrets.token_bytes) -> tuple[str, str]:
     return name, body + "aZ9!"
 
 
+_ICACLS_FAILED = re.compile(r"Failed processing (\d+) files")  # English text only: the owner read-back is the real check
 _FATAL_QUIESCE_PROBLEMS = frozenset({"list-tasks", "delete-task", "new-task", "kill-user-processes", "disable-user"})
 
 
@@ -157,7 +160,8 @@ class JobUserManager:
 
     def adopt(self, user: JobUser) -> None:
         """Give the job user ownership of every file under the work paths (the runner wrote the inputs as System, and NTFS charges quota
-        to the owner). A failure raises JobUserError: the job must not run with files it could grow past its quota."""
+        to the owner). Every entry's owner is read back afterwards. A failure raises JobUserError: the job must not run with files it
+        could grow past its quota."""
         for path in self.work_paths:
             self.api.set_owner(path, user.sid)
 
@@ -522,8 +526,8 @@ class Win32UserApi:
             raise JobUserError("CloseHandle failed")
 
     # -- ACLs
-    def _icacls(self, path: str, *args: str) -> None:
-        self._run([self._system32("icacls.exe"), path, *args])
+    def _icacls(self, path: str, *args: str) -> str:
+        return self._run([self._system32("icacls.exe"), path, *args], encoding=self._oem_encoding())
 
     def grant(self, path: str, sid: str) -> None:
         self._icacls(path, "/grant", f"*{sid}:(OI)(CI)M")  # modify, not full control: no WRITE_DAC / take-ownership
@@ -533,7 +537,47 @@ class Win32UserApi:
         self._icacls(path, "/grant", "*S-1-3-4:(OI)(CI)M")
 
     def set_owner(self, path: str, sid: str) -> None:
-        self._icacls(path, "/setowner", f"*{sid}", "/T", "/C")  # the runner (System) may; /C continues, a non-zero exit still raises
+        """Make ``sid`` the owner of ``path`` and everything under it, or raise. icacls exits 0 with ``/C`` even when every file failed
+        (and says so only in its text, which is localized), so there is no ``/C`` and the English failure count is parsed as a first
+        look; the authority is the owner read back from every entry (``verify_owner``), which does not depend on any message."""
+        out = self._icacls(path, "/setowner", f"*{sid}", "/T") or ""
+        failed = _ICACLS_FAILED.search(out)
+        if failed and int(failed.group(1)) > 0:
+            raise JobUserError("icacls could not change the owner of " + failed.group(1) + " files")
+        self.verify_owner(path, sid)
+
+    def owner_sid(self, path: str) -> str:
+        """The owner SID text of a file or directory (GetNamedSecurityInfoW, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION)."""
+        ct, wt = self.ct, self.wt
+        fn = self.advapi.GetNamedSecurityInfoW
+        fn.argtypes = [wt.LPCWSTR, ct.c_int, wt.DWORD, ct.POINTER(ct.c_void_p), ct.POINTER(ct.c_void_p), ct.POINTER(ct.c_void_p),
+                       ct.POINTER(ct.c_void_p), ct.POINTER(ct.c_void_p)]
+        fn.restype = wt.DWORD
+        owner, descriptor = ct.c_void_p(), ct.c_void_p()
+        if fn(path, 1, 1, ct.byref(owner), None, None, None, ct.byref(descriptor)) != 0:
+            raise JobUserError("cannot read the owner of a work path")
+        try:
+            text = wt.LPWSTR()
+            if not self.advapi.ConvertSidToStringSidW(owner, ct.byref(text)):
+                raise JobUserError("ConvertSidToStringSid failed")
+            try:
+                return text.value or ""
+            finally:
+                self.k32.LocalFree(ct.cast(text, ct.c_void_p))
+        finally:
+            self.k32.LocalFree(descriptor)
+
+    def verify_owner(self, path: str, sid: str) -> None:
+        """Raise JobUserError unless ``path`` and every entry below it is owned by ``sid``."""
+        def refuse(error: OSError) -> None:
+            raise JobUserError("cannot list a work path to verify its owner")
+
+        if self.owner_sid(path) != sid:
+            raise JobUserError("a work path is not owned by the job user")
+        for base, dirs, files in os.walk(path, onerror=refuse):
+            for name in dirs + files:
+                if self.owner_sid(os.path.join(base, name)) != sid:
+                    raise JobUserError("a work path is not owned by the job user")
 
     def deny(self, path: str, sid: str) -> None:
         self._icacls(path, "/deny", f"*{sid}:(OI)(CI)F")
@@ -754,9 +798,11 @@ class Win32UserApi:
     def _oem_encoding(self) -> str:
         """schtasks writes the console's OEM code page when its output is redirected, not UTF-8."""
         try:
-            return "cp%d" % self.k32.GetOEMCP()
+            name = "cp%d" % self.k32.GetOEMCP()
+            codecs.lookup(name)  # Python may lack the code page (an unusual OEM locale)
+            return name
         except Exception:
-            return "utf-8"
+            return "cp437"  # decoded with errors="replace": task names stay readable enough to compare, never a LookupError
 
     def delete_profile(self, sid: str) -> None:
         self.userenv.DeleteProfileW.restype = self.wt.BOOL

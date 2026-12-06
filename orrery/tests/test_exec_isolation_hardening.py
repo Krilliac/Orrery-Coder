@@ -377,7 +377,8 @@ REQUIRED_DENIED = {"io_uring_setup", "io_uring_enter", "io_uring_register", "set
                    "delete_module", "open_by_handle_at", "name_to_handle_at", "mount", "umount2", "pivot_root", "fsopen",
                    "fsmount", "move_mount", "open_tree", "fsconfig", "fspick", "ptrace", "process_vm_readv",
                    "process_vm_writev", "mount_setattr", "quotactl", "swapon", "swapoff", "reboot", "acct", "lookup_dcookie", "clone3",
-                   "pidfd_getfd", "process_madvise", "quotactl_fd", "fanotify_init", "kcmp", "syslog", "memfd_create"}
+                   "pidfd_getfd", "process_madvise", "quotactl_fd", "fanotify_init", "kcmp", "syslog", "memfd_create",
+                   "memfd_secret", "shmget"}
 
 
 @pytest.mark.parametrize("arch", ARCHS)

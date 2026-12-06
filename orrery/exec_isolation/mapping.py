@@ -55,9 +55,11 @@ _DER_PRIVATE_KEY = re.compile(
 # The standard library's own test data (stock Python ships throw-away private keys under Lib/test/certdata). The content scan is
 # skipped there only when the mapped root IS a CPython install (python.exe and Lib/os.py), and only at exactly these places.
 TEST_DATA_TREES = (("lib", "test"), ("lib", "idlelib", "idle_test"))
-_NPM_TOKEN = re.compile(rb"(_authToken|_auth\b|_password)", re.I)
-_URL_CREDENTIALS = re.compile(rb"://[^/\s:@]+:[^/\s@]+@")  # an index or registry URL with user:password@host (pip.ini, pip.conf, .npmrc)
-CREDENTIAL_CONFIG_NAMES = frozenset({".npmrc", "npmrc", "pip.ini", "pip.conf"})
+_NPM_TOKEN = re.compile(rb"(_authToken|_auth\b|_password|npmAuth\w*|\bpassword\b|\btoken\b)", re.I)
+# Any userinfo in an index or registry URL is a credential: user:password@host, an empty password (https://TOKEN:@host) and a token used
+# as the user name (https://ghp_x@host) (pip.ini, pip.conf, .npmrc, .pypirc, .yarnrc.yml).
+_URL_CREDENTIALS = re.compile(rb"://[^/\s@]+@")
+CREDENTIAL_CONFIG_NAMES = frozenset({".npmrc", "npmrc", "pip.ini", "pip.conf", ".netrc", "_netrc", ".pypirc", ".yarnrc", ".yarnrc.yml"})
 _NETWORK_PREFIXES = ("\\\\", "//")
 
 

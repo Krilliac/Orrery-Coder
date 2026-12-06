@@ -758,7 +758,10 @@ def tree_root(workdir: object) -> Path:
 
 def run_tooluse(session: WsbSession, request: dict) -> dict:
     root = tree_root(request.get("workdir"))
-    payload = wire.pack_sandbox_tree(root)
+    try:
+        payload = wire.pack_sandbox_tree(root)
+    except wire.UntrustedData:  # the model's own files cannot be sent: that sample fails as untrusted, the run goes on
+        return untrusted_tooluse()
     result, out, _plan = session.execute(lambda job: langspec.win_tooluse(session.cfg, request, job), lambda plan: payload,
                                          request["limits"].get("wall_time_s"))
     if result is None:

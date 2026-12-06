@@ -12,6 +12,7 @@ from __future__ import annotations
 import atexit
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -200,6 +201,8 @@ class WslSession:
         self._state = threading.RLock()
         self._verified_jobs: int | None = None  # None = verification required
         self._terminate_first = False  # a suspicious job ran: restart the distro before verifying it again
+        self._never_started = True  # a new session restarts the distro before its first verification (a previous process may have died mid-job)
+        self.close_errors: list[str] = []  # a terminate that failed at close: recorded, the next session restarts the distro anyway
         self._capabilities: dict = {"languages": {}, "shells": {}}
         self.verifications = 0
         self._host_lock: HostLock | None = None
@@ -219,8 +222,11 @@ class WslSession:
                 self._terminate_first = False
                 try:
                     self.transport.terminate()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self._terminate_first = True  # still owed
+                    self.close_errors.append("terminate-failed: " + type(exc).__name__)
+                    logging.getLogger(__name__).warning("the wsl distro could not be terminated at close (%s); the next session restarts it first",
+                                                        type(exc).__name__)
             if self._host_lock is not None:
                 self._host_lock.release()
 
@@ -274,9 +280,10 @@ class WslSession:
     def ensure_ready(self) -> None:
         with self._state:
             if self._verified_jobs is None or self._verified_jobs >= self.cfg.max_batch_jobs:
-                if self._verified_jobs is not None or self._terminate_first:
+                if self._verified_jobs is not None or self._terminate_first or self._never_started:
                     self.transport.terminate()
                 self._terminate_first = False
+                self._never_started = False
                 self.verify()
 
     def capabilities(self) -> dict:
@@ -372,7 +379,10 @@ def wsl_backend(**request):
     rlimits = dict(session.cfg.rlimits)
     if kind == "tooluse":
         root = tree_root(request.get("workdir"))
-        payload = wire.pack_sandbox_tree(root)
+        try:
+            payload = wire.pack_sandbox_tree(root)
+        except wire.UntrustedData:  # the model's own files cannot be sent: that sample fails as untrusted, the run goes on
+            return untrusted_tooluse()
         result, out = session.execute(lambda job, caps: langspec.linux_tooluse(request, job, caps, rlimits), lambda: payload,
                                       request["limits"].get("wall_time_s"))
         if result is None:

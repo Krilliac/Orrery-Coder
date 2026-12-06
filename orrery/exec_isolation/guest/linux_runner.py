@@ -14,9 +14,11 @@ import configparser
 import glob
 import hashlib
 import json
+import errno
 import os
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -109,13 +111,21 @@ UNREADABLE_TREE = 1 << 60  # what _tree_bytes reports when it cannot look into t
 
 def _tree_bytes(path: str) -> int:
     """Bytes under ``path``. A directory (or file) that cannot be read counts as over quota: a job that makes a directory it cannot
-    list (mode 0300) must not hide what is in it from the watcher."""
+    list (mode 0300) must not hide what is in it from the watcher. One that VANISHED between the listing and the look (ENOENT: a
+    compiler's or the interpreter's temp file) is simply gone and counts for nothing."""
     total = 0
     unreadable = []
-    for base, _dirs, files in os.walk(path, onerror=unreadable.append):
+
+    def walk_error(error: OSError) -> None:
+        if error.errno != errno.ENOENT:
+            unreadable.append(error)
+
+    for base, _dirs, files in os.walk(path, onerror=walk_error):
         for name in files:
             try:
                 total += os.lstat(os.path.join(base, name)).st_size
+            except FileNotFoundError:
+                continue
             except OSError:
                 unreadable.append(name)
     return UNREADABLE_TREE if unreadable else total
@@ -124,6 +134,12 @@ def _tree_bytes(path: str) -> int:
 def _space_drained(free_at_start: int | None, free_now: int | None, limit: int) -> bool:
     """More than twice the tree quota gone from the disk: space held by files unlinked while still open (the walk cannot see them)."""
     return free_at_start is not None and free_now is not None and free_at_start - free_now > 2 * limit
+
+
+def _quota_exceeded(job_root: str, limit: int, free_at_start: int | None, free_now: int | None) -> bool:
+    """The watcher's verdict: the tree walk is over ``limit`` (or cannot be read), or the disk lost more than twice the limit."""
+    # space held by files a job unlinked while keeping them open is not in the walk, but it is gone from the disk
+    return _space_drained(free_at_start, free_now, limit) or _tree_bytes(job_root) > limit
 
 
 def _free_bytes(path: str) -> int | None:
@@ -221,10 +237,7 @@ class BwrapExecutor:
             limit = self.rlimits["max_tree_mb"] << 20
             free_at_start = _free_bytes(self.job_root)
             while not stop.wait(0.2):
-                free_now = _free_bytes(self.job_root)
-                # space held by files a job unlinked while keeping them open is not in the walk, but it is gone from the disk
-                drained = _space_drained(free_at_start, free_now, limit)
-                if drained or _tree_bytes(self.job_root) > limit:
+                if _quota_exceeded(self.job_root, limit, free_at_start, _free_bytes(self.job_root)):
                     over_quota.set()
                     _kill_session(proc.pid)
                     return
@@ -297,12 +310,43 @@ def write_reply(out, nonce: bytes, result: dict, out_bundle: bytes | None) -> No
     out.flush()
 
 
+STALE_JOB_S = 1800.0  # a job root older than this belongs to a runner that died: nothing legitimate runs that long
+
+
+def _is_posix() -> bool:
+    return os.name == "posix"  # the guest is Linux; the permission bits mean nothing on a Windows host running the fakes
+
+
+def ensure_job_parent(job_parent: str, *, now: float | None = None) -> None:
+    """Create the job parent (mode 0700) or verify the one that exists: a real directory (no link), ours, and not writable by group or
+    other (``makedirs(exist_ok=True)`` accepts whatever is already there, including a directory another user prepared). Job roots a
+    crashed runner left behind (older than ``STALE_JOB_S``) are removed, so they cannot fill the disk over many runs."""
+    os.makedirs(job_parent, mode=0o700, exist_ok=True)
+    info = os.lstat(job_parent)
+    if not stat.S_ISDIR(info.st_mode):
+        raise OSError("the job parent is not a directory")
+    if _is_posix():
+        if info.st_uid != os.geteuid():
+            raise OSError("the job parent is not owned by the runner")
+        if info.st_mode & 0o022:
+            raise OSError("the job parent is writable by group or other")
+    cutoff = (time.time() if now is None else now) - STALE_JOB_S
+    for name in os.listdir(job_parent):
+        path = os.path.join(job_parent, name)
+        try:
+            entry = os.lstat(path)
+            if name.startswith("orrery-") and stat.S_ISDIR(entry.st_mode) and entry.st_mtime < cutoff:
+                _remove_job_root(path)
+        except OSError:
+            continue
+
+
 def handle(spec: dict, in_bundle: bytes, stdout, *, executor_factory=None, job_parent: str = JOB_PARENT) -> None:
     nonce = str(spec.get("nonce", "")).encode("ascii", "replace")
     job = str(spec.get("job", ""))
     if len(nonce) != 32:
         return
-    os.makedirs(job_parent, mode=0o700, exist_ok=True)
+    ensure_job_parent(job_parent)
     job_root = os.path.join(job_parent, "orrery-" + os.urandom(8).hex())
     os.mkdir(job_root, 0o700)
     try:
@@ -446,7 +490,7 @@ def _hardened_probe(code: str) -> bool:
     the batch refuse to start."""
     job_root = os.path.join(JOB_PARENT, "orrery-probe-" + os.urandom(6).hex())
     try:
-        os.makedirs(JOB_PARENT, mode=0o700, exist_ok=True)
+        ensure_job_parent(JOB_PARENT)
         os.mkdir(job_root, 0o700)
         executor = BwrapExecutor(job_root, {})
         try:

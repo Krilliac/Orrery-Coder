@@ -4,6 +4,7 @@ schtasks decoding / profile / list probes) and PATH-07 (no host toolchain probin
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 import subprocess
 import sys
@@ -87,12 +88,13 @@ def test_a_job_whose_inputs_cannot_be_adopted_never_runs(tmp_path):
     assert ran == []
 
 
-def test_the_real_api_sets_the_owner_recursively_and_continues_past_errors():
+def test_the_real_api_sets_the_owner_recursively_and_never_continues_past_errors():
     api = winuser.Win32UserApi.__new__(winuser.Win32UserApi)
     captured = []
     api._icacls = lambda path, *args: captured.append((path, args))  # type: ignore[method-assign]
+    api.verify_owner = lambda path, sid: None  # type: ignore[method-assign]
     api.set_owner("C:\\sandbox", "S-1-5-21-1-2-3-1001")
-    assert captured == [("C:\\sandbox", ("/setowner", "*S-1-5-21-1-2-3-1001", "/T", "/C"))]
+    assert captured == [("C:\\sandbox", ("/setowner", "*S-1-5-21-1-2-3-1001", "/T"))]  # no /C: icacls would exit 0 whatever failed
 
 
 @pytest.mark.skipif(os.name != "nt", reason="win_runner binds ctypes.WinDLL")
@@ -221,7 +223,7 @@ def test_guest_data_that_cannot_be_stored_on_this_host_fails_the_sample_not_the_
     for name in ("work", "home", "tmp"):
         (root / name).mkdir(parents=True)
     (root / "work" / "keep.txt").write_text("before")
-    monkeypatch.setattr(bundle, "write_entries", lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError("path too long")))
+    monkeypatch.setattr(bundle, "write_entries", lambda *a, **k: (_ for _ in ()).throw(OSError(errno.ENAMETOOLONG, "path too long")))
     with pytest.raises(wire.UntrustedData):
         wire.apply_tree(root, [bundle.Entry(bundle.KIND_FILE, "work/" + "a" * 150, b"x")])
     assert (root / "work" / "keep.txt").read_text() == "before"  # the previous tree is intact

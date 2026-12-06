@@ -8,7 +8,7 @@ The filter denies, for the job and everything it spawns:
     passes the socket() rule), setns, bpf, perf_event_open, userfaultfd, keyrings, kexec, kernel modules, handle syscalls, the
     mount family (mount, umount2, pivot_root, fsopen/fsconfig/fsmount/fspick, open_tree, move_mount, mount_setattr), ptrace,
     process_vm_*, pidfd_getfd, process_madvise, kcmp, fanotify_init, syslog, iopl/ioperm/modify_ldt/uselib (x86_64),
-    quotactl and quotactl_fd, swap, reboot, acct and memfd_create (anonymous RAM that no tree walk counts);
+    quotactl and quotactl_fd, swap, reboot, acct, memfd_create and memfd_secret (anonymous RAM that no tree walk counts) and shmget (SysV shared memory, same reason);
   * every syscall of a foreign ABI (32-bit compat, x32).
 Everything else is allowed (deliberately: see the comment above ARCHES).
 Delivered to bwrap with ``--seccomp <fd>``; bwrap sets no_new_privs before loading it.
@@ -40,19 +40,22 @@ EPERM, ENOSYS, EAFNOSUPPORT = 1, 38, 97
 _COMMON_NEW = {"io_uring_setup": 425, "io_uring_enter": 426, "io_uring_register": 427,  # IORING_OP_SOCKET bypasses socket()
                "open_tree": 428, "move_mount": 429, "fsopen": 430, "fsconfig": 431, "fsmount": 432, "fspick": 433,
                "mount_setattr": 442,
-               "pidfd_getfd": 438, "process_madvise": 440, "quotactl_fd": 443}
+               "pidfd_getfd": 438, "process_madvise": 440, "quotactl_fd": 443,
+               "memfd_secret": 447}  # unified numbering since 5.14: memfd_secret is 447 on x86_64 and aarch64 (anonymous RAM, like memfd_create)
 _X86 = {"setns": 308, "bpf": 321, "perf_event_open": 298, "userfaultfd": 323, "keyctl": 250, "add_key": 248,
         "request_key": 249, "kexec_load": 246, "kexec_file_load": 320, "init_module": 175, "finit_module": 313,
         "delete_module": 176, "open_by_handle_at": 304, "name_to_handle_at": 303, "mount": 165, "umount2": 166,
         "pivot_root": 155, "ptrace": 101, "process_vm_readv": 310, "process_vm_writev": 311, "iopl": 172, "ioperm": 173,
         "quotactl": 179, "swapon": 167, "swapoff": 168, "reboot": 169, "acct": 163, "lookup_dcookie": 212,
-        "modify_ldt": 154, "syslog": 103, "uselib": 134, "fanotify_init": 300, "kcmp": 312, "memfd_create": 319}
+        "modify_ldt": 154, "syslog": 103, "uselib": 134, "fanotify_init": 300, "kcmp": 312, "memfd_create": 319,
+        "shmget": 29}  # arch/x86/entry/syscalls/syscall_64.tbl: 29 shmget (SysV shared memory is RAM no tree walk counts)
 _ARM = {"setns": 268, "bpf": 280, "perf_event_open": 241, "userfaultfd": 282, "keyctl": 219, "add_key": 217,
         "request_key": 218, "kexec_load": 104, "kexec_file_load": 294, "init_module": 105, "finit_module": 273,
         "delete_module": 106, "open_by_handle_at": 265, "name_to_handle_at": 264, "mount": 40, "umount2": 39,
         "pivot_root": 41, "ptrace": 117, "process_vm_readv": 270, "process_vm_writev": 271,  # no iopl/ioperm on aarch64
         "quotactl": 60, "swapon": 224, "swapoff": 225, "reboot": 142, "acct": 89, "lookup_dcookie": 18,
-        "syslog": 116, "fanotify_init": 262, "kcmp": 272, "memfd_create": 279}  # no modify_ldt / uselib on aarch64
+        "syslog": 116, "fanotify_init": 262, "kcmp": 272, "memfd_create": 279,
+        "shmget": 194}  # no modify_ldt / uselib on aarch64; include/uapi/asm-generic/unistd.h: __NR_shmget 194
 ENOSYS_NAMES = frozenset({"io_uring_setup", "io_uring_enter", "io_uring_register"})
 
 ARCHES = {

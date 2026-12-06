@@ -9,6 +9,7 @@ No path in a result is ever joined to a host path: bundle names are validated by
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import math
@@ -298,7 +299,9 @@ def pack_sandbox_tree(root: Path) -> bytes:
         raise ExecutionRefused("sandbox root is not a real directory")
     try:
         data, _ = bundle.pack_roots(root, TREE_DIRS, BUNDLE_LIMITS, on_link="refuse")
-    except (bundle.BundleError, OSError) as exc:
+    except bundle.BundleError as exc:  # what the MODEL left in the tree (a name or size the bundle refuses): this sample fails, the run goes on
+        raise UntrustedData("sandbox tree cannot be sent to the guest: " + str(exc)[:80]) from None
+    except OSError as exc:  # a host problem (permissions, disk): a refusal
         raise ExecutionRefused("sandbox tree cannot be sent to the guest: " + str(exc)[:80]) from None
     return data
 
@@ -316,8 +319,12 @@ def apply_tree(root: Path, entries: list[Entry]) -> None:
     try:
         try:
             bundle.write_entries(entries, staging)
-        except (OSError, bundle.BundleError):  # a path too long for this host, a short-name collision, ...: the GUEST's data is the cause
+        except bundle.BundleError:
             raise UntrustedData("the guest's work tree cannot be stored on this host") from None
+        except OSError as exc:
+            if _is_name_error(exc):  # a path too long for this host, a short-name collision, ...: the GUEST's data is the cause
+                raise UntrustedData("the guest's work tree cannot be stored on this host") from None
+            raise  # a full disk, a permission or a sharing violation is the HOST's problem: a refusal, not a verdict on the sample
         for name in TREE_DIRS:
             os.makedirs(staging / name, exist_ok=True)
         for name in TREE_DIRS:
@@ -345,6 +352,16 @@ def apply_tree(root: Path, entries: list[Entry]) -> None:
     finally:
         for leftover in (staging, trash):
             safe_rmtree(leftover)
+
+
+_NAME_ERRNOS = frozenset({errno.ENAMETOOLONG, errno.EEXIST, errno.EINVAL, errno.ENOENT, errno.ENOTDIR})
+_NAME_WINERRORS = frozenset({3, 123, 161, 183, 206, 267})  # path not found, invalid name, bad path, already exists, name too long, directory name invalid
+
+
+def _is_name_error(exc: OSError) -> bool:
+    """True only for errors a hostile or odd NAME can cause (too long, invalid, colliding). ENOSPC, EACCES, sharing violations and the like
+    are host conditions and stay refusals."""
+    return exc.errno in _NAME_ERRNOS or getattr(exc, "winerror", None) in _NAME_WINERRORS
 
 
 def safe_rmtree(path: str | os.PathLike, *, on_visit: Callable[[str], None] | None = None) -> bool:

@@ -156,7 +156,8 @@ class WindowsExecutor:
 
     def adopt_inputs(self) -> None:
         """After the input files are written and before the first step: make the job user the owner of everything under its work
-        paths, so the per-job disk quota (charged to the owner) covers files the job appends to. Raises (the job is refused)."""
+        paths, so the per-job disk quota (charged to the owner) covers files the job appends to. The owner of every entry is read back;
+        a failure raises (the job is refused)."""
         if self._user is not None:
             self.manager.adopt(self._user)
 
