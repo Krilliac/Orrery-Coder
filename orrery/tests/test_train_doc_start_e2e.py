@@ -103,8 +103,11 @@ def test_resume_of_a_bos_masking_checkpoint_on_file_sep_shards_is_refused(file_s
     ckpt = tmp_path / "bos_masking_ckpt"
     OrreryForCausalLM(cfg).save_pretrained(ckpt)
     assert OrreryForCausalLM.from_pretrained(ckpt).config.bos_token_id == BOS
+    argv = file_sep_env["argv"]("--steps", "3", "--resume", str(ckpt))
+    i = argv.index("--preset")
+    del argv[i : i + 2]  # --resume brings its own config; an explicit --preset would be refused (audit #87)
     with pytest.raises(ValueError, match="never open"):
-        train_lm.main(file_sep_env["argv"]("--steps", "3", "--resume", str(ckpt)))
+        train_lm.main(argv)
 
 
 def test_qualitative_samples_use_manifest_document_start(file_sep_env, monkeypatch):
