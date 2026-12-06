@@ -479,7 +479,7 @@ def test_cli_defaults_are_the_baseline_and_flags_round_trip():
     base = train_lm.optim_opts_from_args(parser.parse_args([]))
     assert base == {
         "normuon": False, "normuon_beta2": 0.95, "ns_coeffs": "default", "cautious_wd": False,
-        "z_loss_coef": 0.0, "embed_lr_mult": 1.0, "lm_head_lr_mult": 1.0,
+        "optim_state_dtype": "fp32", "z_loss_coef": 0.0, "embed_lr_mult": 1.0, "lm_head_lr_mult": 1.0,
     }
     args = parser.parse_args([
         "--normuon", "--normuon-beta2", "0.9", "--ns-coeffs", "polar_express", "--cautious-wd",
@@ -487,7 +487,7 @@ def test_cli_defaults_are_the_baseline_and_flags_round_trip():
     ])
     assert train_lm.optim_opts_from_args(args) == {
         "normuon": True, "normuon_beta2": 0.9, "ns_coeffs": "polar_express", "cautious_wd": True,
-        "z_loss_coef": 1e-4, "embed_lr_mult": 0.5, "lm_head_lr_mult": 2.0,
+        "optim_state_dtype": "fp32", "z_loss_coef": 1e-4, "embed_lr_mult": 0.5, "lm_head_lr_mult": 2.0,
     }
     train_lm._validate_run_args(args)  # muon optimizer: all accepted
 

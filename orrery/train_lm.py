@@ -2059,6 +2059,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Cautious weight decay: decay only where sign(update) == sign(param) (Muon and Adam groups of --optimizer muon)",
     )
     parser.add_argument(
+        "--optim-state-dtype",
+        choices=["fp32", "bf16"],
+        default="fp32",
+        help="Storage dtype of the Muon momentum, the NorMuon second moment and the AdamW moments of the dense "
+        "non-Muon parameters (--optimizer muon). bf16 halves that state (~3.2 GB -> ~1.6 GB momentum at 1B) and is "
+        "written back by stochastic rounding; the update math stays fp32. Sparse Engram tables stay fp32",
+    )
+    parser.add_argument(
         "--z-loss-coef",
         type=float,
         default=0.0,
@@ -2279,6 +2287,7 @@ def optim_opts_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "normuon_beta2": float(getattr(args, "normuon_beta2", 0.95)),
         "ns_coeffs": str(getattr(args, "ns_coeffs", "default")),
         "cautious_wd": bool(getattr(args, "cautious_wd", False)),
+        "optim_state_dtype": str(getattr(args, "optim_state_dtype", "fp32")),
         "z_loss_coef": float(getattr(args, "z_loss_coef", 0.0)),
         "embed_lr_mult": float(getattr(args, "embed_lr_mult", 1.0)),
         "lm_head_lr_mult": float(getattr(args, "lm_head_lr_mult", 1.0)),
@@ -2365,6 +2374,7 @@ def _validate_run_args(args: argparse.Namespace) -> None:
                 ("--normuon-beta2", opts["normuon_beta2"] != 0.95),
                 ("--ns-coeffs", opts["ns_coeffs"] != "default"),
                 ("--cautious-wd", opts["cautious_wd"]),
+                ("--optim-state-dtype", opts["optim_state_dtype"] != "fp32"),
                 ("--embed-lr-mult", opts["embed_lr_mult"] != 1.0),
                 ("--lm-head-lr-mult", opts["lm_head_lr_mult"] != 1.0),
             )
