@@ -85,6 +85,9 @@ def run_episode(policy: Policy, task: T.Task, *, max_calls: int = 8, keep_transc
                 allow_unsandboxed_exec: bool = False) -> Episode:
     """Run ``policy`` on one task in a fresh sandbox."""
     selected = selected_execution_backend()
+    # The trusted-oracle exemption covers exactly the canonical scripts of a project-generated fixture task, so neither a
+    # hand-built or edited task nor an altered oracle can use it to run something else natively.
+    fixture = T.generated_fixture(task) if policy in _TRUSTED_ORACLES else None
     episode = Episode(task.id, task.family)
     messages: list[dict] = [{"role": "system", "content": protocol.SYSTEM_PROMPT}, {"role": "user", "content": task.prompt}]
     approved = False
@@ -126,7 +129,7 @@ def run_episode(policy: Policy, task: T.Task, *, max_calls: int = 8, keep_transc
                 break
             script = arguments.get("script", "") if name == "run" and isinstance(arguments.get("script"), str) else ""
             execution_backend = selected
-            if name == "run" and policy not in _TRUSTED_ORACLES:
+            if name == "run" and not _canonical_run(fixture, arguments):
                 execution_backend = require_execution_permission(allow_unsandboxed_exec)
             before = _count_files(box)
             payload = protocol.execute_call(box, name, arguments, execution_backend=execution_backend)
@@ -145,6 +148,21 @@ def run_episode(policy: Policy, task: T.Task, *, max_calls: int = 8, keep_transc
     if keep_transcript:
         episode.transcript = messages
     return episode
+
+
+def _canonical_run(fixture: T.Task | None, arguments: dict) -> bool:
+    """Whether ``arguments`` is exactly one of ``fixture``'s canonical ``run`` steps (False without a fixture)."""
+    if fixture is None:
+        return False
+    for steps in fixture.steps.values():
+        for step in steps:
+            if step["op"] == "run":
+                canonical = {"shell": step["shell"], "script": step["script"]}
+                if "timeout_s" in step:
+                    canonical["timeout_s"] = step["timeout_s"]
+                if arguments == canonical:
+                    return True
+    return False
 
 
 def summarize(episodes: Sequence[Episode]) -> dict:
@@ -267,7 +285,8 @@ def oracle_policy(tasks: Iterable[T.Task], shell: str | None = None) -> Policy:
         current[:] = [task]
 
     policy.start_task = start_task  # type: ignore[attr-defined]
-    # Only this factory's canonical project solutions are trusted ground truth.
+    # Only this factory's canonical project solutions are trusted ground truth, and run_episode applies the exemption
+    # only to run calls that equal a canonical step of a project-generated task (``_canonical_run``).
     _TRUSTED_ORACLES.add(policy)
     return policy
 
@@ -292,10 +311,12 @@ def main(argv=None) -> int:
     p.add_argument("--out", type=Path)
     p.add_argument("--allow-unsandboxed-exec", action="store_true")
     args = p.parse_args(argv)
-    if args.allow_unsandboxed_exec:
-        require_execution_permission(True)
-    else:
+    # Fail fast, before tasks are generated or a policy module is imported. Only 'noop' never runs a script; it still
+    # refuses a bad ORRERY_EXEC_ISOLATION value. The oracle needs the same permission as any policy here.
+    if args.policy == "noop":
         selected_execution_backend()
+    else:
+        require_execution_permission(args.allow_unsandboxed_exec)
     held = heldout_tasks(args.per_family)
     reference = heldout_tasks(args.in_distribution, families=T.TRAIN_FAMILIES) if args.in_distribution else []
     policy = _load_policy(args.policy, held + reference)
