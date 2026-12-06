@@ -1604,3 +1604,231 @@ def test_release_file_hashes_come_from_the_snapshot_copy_not_a_second_read(ct, t
     assert "model.safetensors" not in reread and reread == []  # no state upload here, so nothing else hashes either
     entry = next(e for e in res["uploaded_files"] if e["path"] == "model.safetensors")
     assert entry["sha256"] == _sha(repos["u/cal"]["model.safetensors"])
+
+
+# ---------------------------------------------------------------- review follow-ups: non-retry rule, budget, stop-aware backoff
+
+
+def _hub_http_error(status: int, cls_name: str = "HfHubHTTPError"):
+    import httpx2
+    from huggingface_hub import errors as hub_errors
+
+    resp = httpx2.Response(status, request=httpx2.Request("GET", "https://huggingface.co/api/x"))
+    return getattr(hub_errors, cls_name)(f"HTTP {status}", response=resp)
+
+
+def _retry_probe(ct, monkeypatch, exc, *, succeed_after=None, deadline_in=10_000.0):
+    sleeps: list[float] = []
+    monkeypatch.setattr(ct, "_retry_sleep", sleeps.append)
+    calls = {"n": 0}
+
+    def fn():
+        calls["n"] += 1
+        if succeed_after is not None and calls["n"] > succeed_after:
+            return "ok"
+        raise exc
+
+    try:
+        out = ct._with_upload_retry(fn, what="probe", deadline_epoch=time.time() + deadline_in)
+    except BaseException as e:  # noqa: BLE001
+        out = e
+    return out, calls["n"], sleeps
+
+
+@pytest.mark.parametrize("exc", [ValueError("v"), TypeError("t"), KeyError("k")])
+def test_programming_errors_are_attempted_once_without_sleeping(ct, monkeypatch, exc):
+    out, n, sleeps = _retry_probe(ct, monkeypatch, exc)
+    assert out is exc and n == 1 and sleeps == []
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 422])
+def test_permanent_http_statuses_are_not_retried(ct, monkeypatch, status):
+    exc = _hub_http_error(status)
+    out, n, sleeps = _retry_probe(ct, monkeypatch, exc)
+    assert out is exc and n == 1 and sleeps == []
+
+
+@pytest.mark.parametrize("cls_name", ["RepositoryNotFoundError", "GatedRepoError", "RevisionNotFoundError", "DisabledRepoError"])
+def test_permanent_hub_exception_classes_are_not_retried(ct, monkeypatch, cls_name):
+    exc = _hub_http_error(404 if "NotFound" in cls_name else 403, cls_name)
+    out, n, sleeps = _retry_probe(ct, monkeypatch, exc)
+    assert out is exc and n == 1 and sleeps == []
+
+
+def test_permanent_error_with_no_response_status_is_classified_by_class_not_crashed(ct):
+    from huggingface_hub import errors as hub_errors
+
+    exc = hub_errors.RepositoryNotFoundError("gone", response=_hub_http_error(404).response)
+    exc.response = None
+    assert ct._is_permanent_hub_error(exc) is True
+    plain = hub_errors.HfHubHTTPError("x", response=_hub_http_error(500).response)
+    plain.response = None
+    assert ct._is_permanent_hub_error(plain) is False
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_transient_http_statuses_are_retried(ct, monkeypatch, status):
+    out, n, sleeps = _retry_probe(ct, monkeypatch, _hub_http_error(status), succeed_after=2)
+    assert out == "ok" and n == 3 and sleeps == [2.0, 4.0]
+
+
+def test_timeouts_and_connection_errors_are_retried(ct, monkeypatch):
+    for exc in (TimeoutError("slow"), ConnectionError("reset")):
+        out, n, sleeps = _retry_probe(ct, monkeypatch, exc, succeed_after=1)
+        assert out == "ok" and n == 2 and sleeps == [2.0]
+
+
+class _FakeClock:
+    def __init__(self, now=1000.0):
+        self.now = now
+
+    def time(self):
+        return self.now
+
+    def monotonic(self):
+        return self.now
+
+
+def test_last_attempt_is_budgeted_not_just_the_backoff(ct, monkeypatch):
+    clock = _FakeClock()
+    monkeypatch.setattr(ct, "time", clock)
+    sleeps: list[float] = []
+    monkeypatch.setattr(ct, "_retry_sleep", lambda s: (sleeps.append(s), setattr(clock, "now", clock.now + s))[1])
+    calls = {"n": 0}
+
+    def fn():
+        calls["n"] += 1
+        clock.now += 5.0  # every attempt takes 5 s
+        raise ConnectionError("503")
+
+    # Attempt 1 ends at 1005; backoff 2 s + a 5 s attempt = 1012. A deadline of 1010 passes the old check
+    # (1005 + 2 < 1010) but cannot fit another attempt.
+    with pytest.raises(ConnectionError):
+        ct._with_upload_retry(fn, what="p", deadline_epoch=1010.0)
+    assert calls["n"] == 1 and sleeps == []
+    # With room for the attempt it retries.
+    clock.now = 1000.0
+    calls["n"] = 0
+    with pytest.raises(ConnectionError):
+        ct._with_upload_retry(fn, what="p", deadline_epoch=1013.0)
+    assert calls["n"] >= 2 and sleeps[0] == 2.0
+
+
+def test_background_backoff_wakes_and_gives_up_when_stop_is_set(ct):
+    import threading
+
+    stop = threading.Event()
+    calls = {"n": 0}
+
+    def fn():
+        calls["n"] += 1
+        raise ConnectionError("503")
+
+    result: dict = {}
+
+    def run():
+        t0 = time.monotonic()
+        try:
+            ct._with_upload_retry(fn, what="bg", deadline_epoch=time.time() + 10_000, stop_event=stop)
+        except ConnectionError:
+            result["raised"] = True
+        result["elapsed"] = time.monotonic() - t0
+
+    th = threading.Thread(target=run)
+    th.start()
+    time.sleep(0.3)  # inside the 2 s backoff
+    assert th.is_alive()
+    stop.set()
+    th.join(timeout=1.5)
+    assert not th.is_alive() and result.get("raised") is True and result["elapsed"] < 1.5 and calls["n"] == 1
+
+
+def test_background_error_is_redacted_in_the_committed_receipt(ct, tmp_path, monkeypatch):
+    from orrery import train_lm
+
+    secret = "hf_AbCdEf0123456789SECRET"
+    seen = {"bg_failed": False}
+    real_sync = ct._BackgroundCheckpointUploader.sync_once
+
+    def sync(self, **k):
+        if k.get("background"):
+            seen["bg_failed"] = True
+            raise OSError(f"hub said no for {secret}")
+        return real_sync(self, **k)
+
+    monkeypatch.setattr(ct._BackgroundCheckpointUploader, "sync_once", sync)
+    inner = _fake_train_main(state=True, calibration=False)
+
+    def main(argv):
+        deadline = time.monotonic() + 5.0
+        while not seen["bg_failed"] and time.monotonic() < deadline:
+            time.sleep(0.02)
+        time.sleep(0.2)
+        return inner(argv)
+
+    monkeypatch.setitem(train_lm.PRESETS, "tiny", dict(_MICRO_PRESET_TEST))
+    monkeypatch.setattr(train_lm, "main", main)
+    tok_dir, data_dir = _make_cloud_shard_bundle(tmp_path / "shards")
+    repos, _, FakeHubApi, file_dl = _build_fake_hub_state()
+    kw = _worker_kw(
+        tmp_path, FakeHubApi, file_dl, _make_downloader(tok_dir, data_dir),
+        calibrate_minutes=None, total_tokens=None, min_tokens_per_usd=None, upload_every_minutes=0.0,
+    )
+    ct.run_remote_worker(**kw)
+    assert seen["bg_failed"]
+    committed = repos["u/cal"]["CLOUD-TRAIN-RECEIPT.json"].decode("utf-8")
+    assert secret not in committed and "AbCdEf0123456789SECRET" not in committed
+    assert any("[REDACTED]" in e for e in json.loads(committed)["upload_errors"])
+    local = (kw["work_dir"] / "train_out" / "release" / "CLOUD-TRAIN-RECEIPT.json").read_text()
+    assert secret not in local
+
+
+def test_tail_sigterm_handler_stops_retries_and_second_signal_exits(ct):
+    import signal
+
+    if not hasattr(signal, "SIGTERM"):
+        pytest.skip("no SIGTERM")
+    prev = signal.getsignal(signal.SIGTERM)
+    restore = ct._install_tail_sigterm_handler()
+    try:
+        handler = signal.getsignal(signal.SIGTERM)
+        assert handler is not prev and not ct._WORKER_STOP_EVT.is_set()
+        handler(signal.SIGTERM, None)  # first: recorded, no exit
+        assert ct._WORKER_STOP_EVT.is_set()
+        calls = {"n": 0}
+
+        def fn():
+            calls["n"] += 1
+            raise ConnectionError("503")
+
+        with pytest.raises(ConnectionError):  # retries stop at once
+            ct._with_upload_retry(fn, what="tail", deadline_epoch=time.time() + 10_000)
+        assert calls["n"] == 1
+        with pytest.raises(SystemExit):  # second: must exit
+            handler(signal.SIGTERM, None)
+    finally:
+        restore()
+        ct._WORKER_STOP_EVT.clear()
+    assert signal.getsignal(signal.SIGTERM) == prev
+
+
+def test_real_sigterm_during_the_final_flush_still_restores_the_receipt(ct, tmp_path, monkeypatch):
+    import os
+    import signal
+
+    if os.name != "posix":
+        pytest.skip("os.kill(SIGTERM) self-delivery is POSIX only")
+    repos, calls, delays, kw = _flaky_worker(ct, tmp_path, monkeypatch, kind="release", fail_times=None)
+
+    def kill_then_sleep(seconds):
+        delays.append(seconds)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    monkeypatch.setattr(ct, "_retry_sleep", kill_then_sleep)
+    prev = signal.getsignal(signal.SIGTERM)
+    with pytest.raises(ConnectionError):
+        ct.run_remote_worker(**kw)
+    assert calls["failed"] == 2 and len(delays) == 1  # the signal ended the retries
+    local = json.loads((kw["work_dir"] / "train_out" / "release" / "CLOUD-TRAIN-RECEIPT.json").read_text())
+    assert local["release_uploaded"] is False and local["uploaded_files"] == []
+    assert signal.getsignal(signal.SIGTERM) == prev

@@ -28,6 +28,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from decimal import ROUND_CEILING, Decimal
+import functools
 import hashlib
 import json
 import math
@@ -2379,21 +2380,77 @@ _UPLOAD_RETRY_BASE_S = 2.0
 _UPLOAD_RETRY_MAX_S = 30.0
 
 
+# Set by the post-training SIGTERM handler: every later retry gives up at once and any backoff in progress wakes.
+_WORKER_STOP_EVT = threading.Event()
+_RETRY_TLS = threading.local()
+_TAIL_SIGTERM_RESTORE: list[Any] = [None]
+_PERMANENT_HTTP_STATUSES = frozenset({400, 401, 403, 404, 409, 422})
+
+
 def _retry_sleep(seconds: float) -> None:
-    time.sleep(seconds)
+    """Backoff sleep. Wakes early when the worker stop event or this thread's stop event (set by
+    ``_with_upload_retry(stop_event=...)``) is set; the caller then notices the event and gives up."""
+    own = getattr(_RETRY_TLS, "stop_event", None)
+    if own is None:
+        _WORKER_STOP_EVT.wait(seconds)
+        return
+    end = time.monotonic() + max(0.0, float(seconds))
+    while not own.is_set() and not _WORKER_STOP_EVT.is_set():
+        remaining = end - time.monotonic()
+        if remaining <= 0.0:
+            return
+        own.wait(min(0.05, remaining))
 
 
-def _with_upload_retry(fn: Any, *, what: str, deadline_epoch: float) -> Any:
+def _is_permanent_hub_error(exc: BaseException) -> bool:
+    """True for Hub errors a retry cannot fix (bad request, auth, missing/gated/disabled repo, conflict)."""
+    try:
+        from huggingface_hub.errors import (
+            DisabledRepoError,
+            GatedRepoError,
+            HfHubHTTPError,
+            RepositoryNotFoundError,
+            RevisionNotFoundError,
+        )
+    except ImportError:
+        return False
+    if isinstance(exc, (RepositoryNotFoundError, GatedRepoError, RevisionNotFoundError, DisabledRepoError)):
+        return True
+    if isinstance(exc, HfHubHTTPError):
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        return isinstance(status, int) and status in _PERMANENT_HTTP_STATUSES
+    return False
+
+
+def _with_upload_retry(
+    fn: Any,
+    *,
+    what: str,
+    deadline_epoch: float,
+    stop_event: threading.Event | None = None,
+) -> Any:
+    """Retry ``fn`` on transient errors. A backoff is refused when it, plus one more attempt of the length the
+    previous attempt took, would not end before ``deadline_epoch``. ``stop_event`` (background uploader) and the
+    worker-wide stop event make a pending or future backoff give up immediately."""
     attempt = 0
     while True:
+        started = time.monotonic()
         try:
             return fn()
         except (ValueError, TypeError, KeyError):
             raise
         except Exception as exc:  # noqa: BLE001
+            if _is_permanent_hub_error(exc):
+                raise
+            est_attempt = max(0.0, time.monotonic() - started)
             attempt += 1
             delay = min(_UPLOAD_RETRY_MAX_S, _UPLOAD_RETRY_BASE_S * (2 ** (attempt - 1)))
-            if attempt >= _UPLOAD_RETRY_ATTEMPTS or time.time() + delay >= float(deadline_epoch):
+            if (
+                attempt >= _UPLOAD_RETRY_ATTEMPTS
+                or time.time() + delay + est_attempt >= float(deadline_epoch)
+                or _WORKER_STOP_EVT.is_set()
+                or (stop_event is not None and stop_event.is_set())
+            ):
                 raise
             print(
                 f"WARNING: {what} failed ({type(exc).__name__}: {_redact(str(exc))}); "
@@ -2401,7 +2458,46 @@ def _with_upload_retry(fn: Any, *, what: str, deadline_epoch: float) -> Any:
                 file=sys.stderr,
                 flush=True,
             )
-            _retry_sleep(delay)
+            _RETRY_TLS.stop_event = stop_event
+            try:
+                _retry_sleep(delay)
+            finally:
+                _RETRY_TLS.stop_event = None
+            if _WORKER_STOP_EVT.is_set() or (stop_event is not None and stop_event.is_set()):
+                raise
+
+
+def _install_tail_sigterm_handler() -> Any:
+    """Worker-level SIGTERM handler for the post-training tail (final flush, release commit, receipt).
+
+    ``train_lm`` restores the previous handlers when training ends, so without this a SIGTERM in the tail kills
+    the process before the receipt-restore logic runs. First SIGTERM: set ``_WORKER_STOP_EVT`` (retries stop at
+    once; the in-flight commit finishes or fails through the normal path). Second SIGTERM: SystemExit, which the
+    receipt-restore ``except BaseException`` still sees. Returns a callable restoring the previous handler. A
+    no-op where SIGTERM is unavailable or this is not the main thread."""
+    _WORKER_STOP_EVT.clear()
+    sigterm = getattr(signal, "SIGTERM", None)
+    if sigterm is None:
+        return lambda: None
+
+    def _handler(signum: int, frame: Any) -> None:  # noqa: ARG001
+        if _WORKER_STOP_EVT.is_set():
+            raise SystemExit(128 + int(signum))
+        _WORKER_STOP_EVT.set()
+        print("WARNING: SIGTERM received during the post-training tail; no further retries", file=sys.stderr, flush=True)
+
+    try:
+        previous = signal.signal(sigterm, _handler)
+    except (ValueError, OSError):
+        return lambda: None
+
+    def _restore() -> None:
+        try:
+            signal.signal(sigterm, previous if previous is not None else signal.SIG_DFL)
+        except (ValueError, OSError):
+            pass
+
+    return _restore
 
 
 def _upload_training_state_snapshot(
@@ -2672,6 +2768,7 @@ class _BackgroundCheckpointUploader:
         *,
         check_latest_json: bool = False,
         extra_candidate: tuple[int, str | None, Path] | None = None,
+        background: bool = False,
     ) -> dict[str, Any] | None:
         found = self._read_local_latest(
             check_latest_json=check_latest_json,
@@ -2705,6 +2802,10 @@ class _BackgroundCheckpointUploader:
                     ),
                     what=f"state upload step={int(step)}",
                     deadline_epoch=self.launch_epoch + self.total_budget_s,
+                    # Only the background thread gives up when stop is requested. The lock stays held across the
+                    # backoff on purpose: releasing it would let the final flush upload a newer step and the
+                    # retry then overwrite latest.json with an older one. Waking on stop bounds the hold instead.
+                    stop_event=self._stop_evt if background else None,
                 )
             finally:
                 try:
@@ -2733,9 +2834,9 @@ class _BackgroundCheckpointUploader:
             now = time.monotonic()
             if now >= next_due:
                 try:
-                    self.sync_once(check_latest_json=False)
+                    self.sync_once(check_latest_json=False, background=True)
                 except Exception as exc:  # noqa: BLE001
-                    self.errors.append(f"{type(exc).__name__}: {exc}")
+                    self.errors.append(f"{type(exc).__name__}: {_redact(str(exc))}")
                 next_due = time.monotonic() + self.upload_interval_s
             self._stop_evt.wait(timeout=min(0.15, self.upload_interval_s))
 
@@ -2807,7 +2908,7 @@ def _run_worker_lr_sweep(
     return best[1], best[2], table
 
 
-def run_remote_worker(
+def _run_remote_worker_impl(
     *,
     staging_repo: str,
     checkpoint_repo: str,
@@ -3219,6 +3320,7 @@ def run_remote_worker(
     try:
         metrics = train_lm.main(train_argv)
     except BaseException:
+        _TAIL_SIGTERM_RESTORE[0] = _install_tail_sigterm_handler()
         # Training failed: still try to flush the last state, but never let a flush failure mask the original error.
         if uploader is not None:
             try:
@@ -3232,6 +3334,7 @@ def run_remote_worker(
                 )
         raise
     else:
+        _TAIL_SIGTERM_RESTORE[0] = _install_tail_sigterm_handler()
         if uploader is not None:
             try:
                 final_upload_info = uploader.stop_and_flush(final_metrics=metrics)
@@ -3458,6 +3561,20 @@ def run_remote_worker(
             f"({tok_per_s:.1f} tok/s @ ${hourly_usd_est:.2f}/hr) < min_tokens_per_usd={min_tokens_per_usd:.0f}."
         )
     return receipt
+
+
+def run_remote_worker(**kwargs: Any) -> dict[str, Any]:
+    """Run the worker; always restore the SIGTERM handler the post-training tail installed."""
+    try:
+        return _run_remote_worker_impl(**kwargs)
+    finally:
+        restore = _TAIL_SIGTERM_RESTORE[0]
+        _TAIL_SIGTERM_RESTORE[0] = None
+        if restore is not None:
+            restore()
+
+
+run_remote_worker = functools.wraps(_run_remote_worker_impl)(run_remote_worker)
 
 
 def _build_remote_worker_parser() -> argparse.ArgumentParser:
