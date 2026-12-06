@@ -23,13 +23,18 @@ def launcher():
     return mod
 
 
-def test_defaults_set_no_rocm_env(launcher):
-    assert launcher.remote_env_lines(launcher.parse_args([])) == []
+def test_defaults_keep_aotriton_on_and_nothing_else(launcher):
+    # R13 numbers were measured with the flag on; a bare launch must keep it (E4: flash/efficient need it on gfx1200).
+    assert launcher.remote_env_lines(launcher.parse_args([])) == ["$env:TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL = '1'"]
+
+
+def test_no_aotriton_opt_out(launcher):
+    assert launcher.remote_env_lines(launcher.parse_args(["--no-aotriton-experimental"])) == []
 
 
 def test_all_options_become_env_lines(launcher):
     args = launcher.parse_args(
-        ["--aotriton-experimental", "--tunableop-file", r"D:\o'dd path\tune.csv", "--sdpa-selfcheck"]
+        ["--tunableop-file", r"D:\o'dd path\tune.csv", "--sdpa-selfcheck"]
     )
     lines = launcher.remote_env_lines(args)
     assert "$env:TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL = '1'" in lines

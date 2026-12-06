@@ -1347,9 +1347,16 @@ def intra_doc_selfcheck(
             out_f, grads_f = run(True)
             out_r, grads_r = run(False)
         errs = [rel(out_f, out_r)] + [rel(a, b) for a, b in zip(grads_f, grads_r)]
-        info["max_rel_err"] = max(errs)
-        info["ok"] = bool(info["max_rel_err"] <= rel_tol)
-        info["reason"] = None if info["ok"] else f"max relative error {info['max_rel_err']:.4g} > {rel_tol:g}"
+        worst = max(errs)
+        if worst == float("inf"):
+            # Non-finite output: keep the receipt strict-JSON (no Infinity token).
+            info["max_rel_err"] = None
+            info["ok"] = False
+            info["reason"] = "non-finite output in flex or reference path"
+        else:
+            info["max_rel_err"] = worst
+            info["ok"] = bool(worst <= rel_tol)
+            info["reason"] = None if info["ok"] else f"max relative error {worst:.4g} > {rel_tol:g}"
     except Exception as exc:  # flex compile/launch failures surface as many exception types
         info["ok"] = False
         info["reason"] = f"{type(exc).__name__}: {exc}"[:500]

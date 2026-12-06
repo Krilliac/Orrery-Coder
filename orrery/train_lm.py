@@ -3151,9 +3151,15 @@ def _main_body(
 
     n_attn = set_attention_backend(model, args.attn_backend)
     n_dn = set_deltanet_backend(model, args.deltanet_backend)
-    intra_doc_info = configure_intra_doc_backend(model, getattr(args, "intra_doc_backend", "auto"), device)
+    _intra_req = getattr(args, "intra_doc_backend", "auto")
+    if _intra_req == "flex" and device.type == "cpu" and getattr(model.config, "intra_doc_mask", False):
+        print("WARNING: --intra-doc-backend flex has no CPU backward; using sdpa on CPU.", flush=True)
+        _intra_req = "sdpa"
+    intra_doc_info = configure_intra_doc_backend(model, _intra_req, device)
+    _sc = intra_doc_info.get("selfcheck")
     print(
         f"Intra-doc attention backend: requested {intra_doc_info['requested']} -> {intra_doc_info['resolved']}"
+        + (f" (self-check ok={_sc.get('ok')}, max_rel_err={_sc.get('max_rel_err')})" if _sc else "")
         + (f" (fallback: {intra_doc_info['fallback_reason']})" if intra_doc_info["fallback_reason"] else ""),
         flush=True,
     )
@@ -4594,6 +4600,8 @@ def _main_body(
                 attn_backend=args.attn_backend,
                 intra_doc_backend=getattr(args, "intra_doc_backend", "auto"),
                 intra_doc_backend_resolved=intra_doc_info["resolved"],
+                intra_doc_selfcheck=intra_doc_info["selfcheck"],
+                intra_doc_fallback_reason=intra_doc_info["fallback_reason"],
                 final_val_linear=final_val_linear,
                 **{k: v for k, v in final_record.items() if k.startswith("val_")},
             )

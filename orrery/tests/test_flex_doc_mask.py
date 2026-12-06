@@ -1,6 +1,7 @@
 """C13-D: intra-document attention backend selection, ROCm flex self-check/fallback, receipt plumbing, flex-vs-SDPA parity."""
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -20,7 +21,9 @@ from orrery.modeling_orrery import (  # noqa: E402
     intra_doc_selfcheck,
     set_intra_doc_backend,
 )
+import orrery.train_lm as train_lm  # noqa: E402
 from orrery.tests.test_core_v2_model import _doc_model  # noqa: E402
+from orrery.tests.test_train_doc_start_e2e import file_sep_env, run_env  # noqa: E402,F401  (fixtures)
 
 
 def _backends(model):
@@ -97,7 +100,12 @@ def test_rocm_flex_selfcheck_failure_and_exception_fall_back(monkeypatch):
     model = _doc_model()
     bad = configure_intra_doc_backend(model, "flex", "cuda", selfcheck=lambda *a: {"ok": False, "reason": "mismatch"})
     assert bad["resolved"] == "sdpa" and "mismatch" in bad["fallback_reason"] and _backends(model) == {"sdpa"}
-    # The real self-check on CPU: flex has no CPU backward, so it errors and is reported, never raised.
+    # The real self-check with a flex path that fails to compile: reported, never raised.
+    def boom(device_type):
+        raise RuntimeError("flex unavailable")
+
+    monkeypatch.setattr(modeling, "_get_flex_attention", boom)
+
     def cpu_check(h, kv, d, device):
         return intra_doc_selfcheck(h, kv, d, "cpu", dtype=torch.float32, seq_len=32)
 
@@ -190,10 +198,35 @@ def test_cli_flag_parses_with_default_auto():
         p.parse_args(["--intra-doc-backend", "bogus"])
 
 
-def test_train_lm_records_resolved_backend_in_receipt_source():
-    src = (ROOT / "orrery" / "train_lm.py").read_text(encoding="utf-8")
-    assert src.count("intra_doc_backend_resolved") >= 2
-    assert "configure_intra_doc_backend(model" in src
+@pytest.mark.parametrize("backend,requested", [("sdpa", "sdpa"), ("auto", "auto"), ("flex", "flex")])
+def test_train_lm_cpu_run_records_backend_in_run_end(file_sep_env, backend, requested):
+    """End to end on CPU: the CLI value reaches the modules and the receipt records requested vs resolved.
+
+    ``flex`` on CPU is resolved to sdpa at startup (eager flex has no CPU backward)."""
+    from orrery.tests.test_training_fixes import _read_jsonl
+
+    env = file_sep_env
+    out_dir = env["out"].parent / f"run_{backend}"
+    train_lm.main(
+        env["argv"]("--out", str(out_dir), "--steps", "2", "--intra-doc-mask", "--doc-shuffle",
+                    "--intra-doc-backend", backend)
+    )
+    end = [e for e in _read_jsonl(out_dir / "metrics.jsonl") if e["event"] == "run_end"][0]
+    assert end["intra_doc_backend"] == requested
+    assert end["intra_doc_backend_resolved"] == "sdpa"
+    assert end["intra_doc_selfcheck"] is None
+    assert end["intra_doc_fallback_reason"] is None
+
+
+def test_selfcheck_nonfinite_reports_none_not_infinity(monkeypatch):
+    class _Nan:
+        def __call__(self, q, k, v, **kw):
+            return torch.full_like(q, float("nan"))
+
+    monkeypatch.setattr(modeling, "_get_flex_attention", lambda device_type: _Nan())
+    info = intra_doc_selfcheck(4, 2, 16, "cpu", dtype=torch.float32, seq_len=64, backward=False)
+    assert info["ok"] is False and info["max_rel_err"] is None
+    json.dumps(info, allow_nan=False)
 
 
 # --- GPU-only parity --------------------------------------------------------------------------------------------------

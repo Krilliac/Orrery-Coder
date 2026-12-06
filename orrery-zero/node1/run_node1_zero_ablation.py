@@ -164,13 +164,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument(
         "--aotriton-experimental",
-        action="store_true",
-        help="set TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 for the remote run (default: not set)",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="set TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 for the remote run (default: on; required for flash/"
+        "efficient SDPA on gfx1200, and the R13 numbers were measured with it). --no-aotriton-experimental "
+        "leaves it unset: SDPA then falls back to the math kernel and the R13 comparison is not like-for-like",
     )
     ap.add_argument(
         "--tunableop-file",
         default=None,
-        help="remote path of a TunableOp results file: sets PYTORCH_TUNABLEOP_ENABLED=1, PYTORCH_TUNABLEOP_TUNING=0 "
+        help="remote path of a TunableOp results file (PyTorch may insert the device ordinal into the name actually "
+        "read, e.g. tune.csv -> tune0.csv): sets PYTORCH_TUNABLEOP_ENABLED=1, PYTORCH_TUNABLEOP_TUNING=0 "
         "(replay only, no tuning) and PYTORCH_TUNABLEOP_FILENAME to this path",
     )
     ap.add_argument(
