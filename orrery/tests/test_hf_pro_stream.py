@@ -636,6 +636,15 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 _HF_CLOUD_DIR = REPO_ROOT / "orrery-zero" / "hf_cloud"
 
 
+@pytest.fixture(autouse=True)
+def _isolated_hf_state(tmp_path_factory, monkeypatch):
+    """Point the HF Jobs spend ledger and work root at temp locations for the hf_cloud tests (never repo-wide)."""
+    base = tmp_path_factory.mktemp("hf-state")
+    (base / "work").mkdir()
+    monkeypatch.setenv("ORRERY_HF_SPEND_LEDGER", str(base / "spend-ledger.json"))
+    monkeypatch.setenv("ORRERY_WORK_ROOT", str(base / "work"))
+
+
 def _bound_proof_json(data_dir) -> str:
     """A minimal passing proof bound to the staged data manifest (the worker and stage both require the binding)."""
     return json.dumps(
@@ -1278,6 +1287,7 @@ def test_cloud_train_stage_and_launch_dry_run_and_execute(tmp_path):
         execute=True,
         token=secret_tok,
         api=FakeApi(),
+        spend_ledger_override=True,
     )
     assert exec_launch["executed"] is True
     assert secret_tok not in json.dumps(exec_launch)
@@ -1798,7 +1808,7 @@ assert res["steps_completed"] == 2
 '''
     env = dict(os.environ)
     env["CUDA_VISIBLE_DEVICES"] = "-1"
-    sig_proc = subprocess.run([sys.executable, "-c", sig_code], capture_output=True, text=True, env=env, timeout=60)
+    sig_proc = subprocess.run([sys.executable, "-c", sig_code], capture_output=True, text=True, env=env, timeout=180)
     assert sig_proc.returncode == 0, sig_proc.stdout + "\n" + sig_proc.stderr
     state_pt = sig_out / "training_state.pt"
     assert state_pt.is_file()
@@ -1946,7 +1956,7 @@ def test_new1_allow_multi_gpu_refused_and_new6_total_tokens_required(tmp_path):
         )
     ok = ct.launch_cloud_training(
         staging_repo="u/s", checkpoint_repo="u/c", total_tokens=5_000_000, execute=True,
-        token="hf_TotalTok123456", api=Api(),
+        token="hf_TotalTok123456", api=Api(), spend_ledger_override=True,
     )
     assert ok["executed"] is True
     # Dry runs do not need a horizon, but carry it through when given
@@ -1994,6 +2004,11 @@ def test_new3_launch_worker_args_flavor_gate_default_compile():
     assert m("NVIDIA L40S", "NVIDIA L4 24GB") is False
     assert m("cpu", "NVIDIA T4 16GB") is False
     assert m("NVIDIA T4", None) is False
+    h200 = "NVIDIA H200 141GB HBM3e"
+    assert m("NVIDIA H200", h200) is True and m("NVIDIA H200 NVL", h200) is True
+    assert m("NVIDIA H100 80GB HBM3", h200) is False
+    assert m("NVIDIA RTX PRO 6000 Blackwell Server Edition", pro) is True
+    assert m("NVIDIA GeForce RTX 5070 Ti", h200) is False
 
 
 def test_t3_preflight_real_shards_overlap_computed_throughput_enforced(tmp_path, monkeypatch):

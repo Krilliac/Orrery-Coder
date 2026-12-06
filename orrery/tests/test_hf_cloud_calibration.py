@@ -11,8 +11,9 @@ from pathlib import Path
 
 import pytest
 
-from orrery.tests.test_hf_pro_stream import (
+from orrery.tests.test_hf_pro_stream import (  # noqa: F401  (_isolated_hf_state is an autouse fixture)
     _HF_CLOUD_DIR,
+    _isolated_hf_state,
     _MICRO_PRESET_TEST,
     _bind_proof,
     _bound_proof_json,
@@ -146,7 +147,13 @@ def test_launch_calibration_dry_run_defaults(ct, tmp_path):
     assert val("--save-every-minutes") == "0.0"
     assert "--compile" not in args and "--train-flag=--grad-checkpoint" not in args
     assert res["staging_repo"] == "YOUR_HF_USERNAME/orrery-zero-calib-staging"
-    assert res["checkpoint_repo"] == "YOUR_HF_USERNAME/orrery-zero-calib-ckpt-h200"
+    import re
+
+    assert re.fullmatch(r"YOUR_HF_USERNAME/orrery-zero-calib-ckpt-h200-\d{8}t\d{6}", res["checkpoint_repo"])
+    # a rerun gets a different repo (per-run id); an explicit launch_epoch makes it deterministic
+    a = _launch(ct, ledger, launch_epoch=1_800_000_000.0)["checkpoint_repo"]
+    b = _launch(ct, ledger, launch_epoch=1_800_000_100.0)["checkpoint_repo"]
+    assert a != b and a.endswith("20270115t080000")
     assert res["spend_ledger_path"] == str(ledger)
     assert not ledger.exists()  # a dry-run never writes the ledger
 
@@ -559,7 +566,7 @@ def test_calibration_clock_is_worker_relative_with_launch_hard_cap(ct, tmp_path,
         raise _Stop
 
     monkeypatch.setattr(train_lm, "main", spy)
-    for i, (launched_ago, expect_rel) in enumerate(((300.0, 240.0 + 30.0), (650.0, 720.0 - 650.0 - 90.0))):
+    for i, (launched_ago, expect_rel) in enumerate(((300.0, 240.0 + 30.0), (480.0, 720.0 - 480.0 - 90.0))):
         now = time.time()
         with pytest.raises(_Stop):
             ct.run_remote_worker(
@@ -606,3 +613,168 @@ def test_worker_refuses_unbound_proof_and_unattested_noncalibration(ct, tmp_path
     # calibration mode may use the unproven bundle, and marks its receipt
     with pytest.raises(_Stop):
         ct.run_remote_worker(**_worker_kw(tmp_path, FakeHubApi, file_dl, dl, work_dir=tmp_path / "w3"))
+
+
+# ---------------------------------------------------------------- device match, no-final-save, window guard, env, reconcile
+
+
+def test_device_matching_models_memory_words_and_architecture(ct):
+    m = ct._device_matches_flavor
+    h200 = "NVIDIA H200 141GB HBM3e"
+    pro = "NVIDIA RTX PRO 6000 Blackwell 96GB GDDR7"
+    assert m("NVIDIA H200", h200) and m("NVIDIA H200 NVL", h200)
+    assert not m("NVIDIA H100 80GB HBM3", h200) and not m("NVIDIA H100 NVL", h200)
+    assert m("NVIDIA RTX PRO 6000 Blackwell Workstation Edition", pro)
+    assert m("NVIDIA RTX PRO 6000 Blackwell Server Edition", pro)
+    assert not m("NVIDIA GeForce RTX 5070 Ti", pro) and not m("NVIDIA GeForce RTX 5070 Ti", h200)
+    assert m("NVIDIA H200", "2x NVIDIA H200 282GB HBM3e")  # count and capacity words are not model tokens
+
+
+def test_calibration_worker_without_projection_flag_on_matching_device(ct, tmp_path, monkeypatch, capsys):
+    from orrery import train_lm
+
+    monkeypatch.setitem(train_lm.PRESETS, "tiny", dict(_MICRO_PRESET_TEST))
+    monkeypatch.setattr(train_lm, "training_device_name", lambda device: "NVIDIA H200")
+    tok_dir, data_dir = _make_cloud_shard_bundle(tmp_path / "shards")
+    _, _, FakeHubApi, file_dl = _build_fake_hub_state()
+    kw = _worker_kw(
+        tmp_path, FakeHubApi, file_dl, _make_downloader(tok_dir, data_dir),
+        flavor="h200", flavor_gpu="NVIDIA H200 141GB HBM3e", allow_projected_calibration=False,
+    )
+    res = ct.run_remote_worker(**kw)
+    cal = res["calibration"]
+    assert cal["device_matches_flavor"] is True and cal["projected"] is False and "PROJECTED" not in cal["price_basis"]
+    printed = [ln for ln in capsys.readouterr().out.splitlines() if ln.startswith(ct.CALIBRATION_RECEIPT_MARKER)]
+    assert len(printed) == 1
+    assert "controller_clock_launch_to_worker_start_seconds" in cal and cal["worker_setup_seconds"] >= 0
+    # a mismatching device is still refused without the projection flag
+    monkeypatch.setattr(train_lm, "training_device_name", lambda device: "NVIDIA H100 80GB HBM3")
+    with pytest.raises(RuntimeError, match="PROJECTED"):
+        ct.run_remote_worker(**{**kw, "work_dir": tmp_path / "w_h100", "checkpoint_repo": "u/cal2"})
+
+
+def test_calibration_writes_no_weights_or_state_locally(ct, tmp_path, monkeypatch):
+    from orrery import train_lm
+
+    monkeypatch.setitem(train_lm.PRESETS, "tiny", dict(_MICRO_PRESET_TEST))
+    tok_dir, data_dir = _make_cloud_shard_bundle(tmp_path / "shards")
+    _, _, FakeHubApi, file_dl = _build_fake_hub_state()
+    seen: list[list[str]] = []
+    real_main = train_lm.main
+
+    def spy(argv):
+        seen.append(list(argv))
+        return real_main(argv)
+
+    monkeypatch.setattr(train_lm, "main", spy)
+    work = tmp_path / "w_local"
+    ct.run_remote_worker(**_worker_kw(tmp_path, FakeHubApi, file_dl, _make_downloader(tok_dir, data_dir), work_dir=work))
+    assert "--no-final-save" in seen[-1] and "--max-seconds" in seen[-1]
+    written = [p.name for p in (work / "train_out").rglob("*") if p.is_file()]
+    assert not [n for n in written if n.endswith((".safetensors", ".pt", ".bin"))], written
+
+
+def test_train_lm_no_final_save_requires_max_seconds(tmp_path):
+    from orrery import train_lm
+
+    with pytest.raises(ValueError, match="max-seconds"):
+        train_lm.main(["--preset", "tiny", "--out", str(tmp_path / "o"), "--no-final-save", "--steps", "1"])
+    assert "--no-final-save" in ct_allowlist()
+
+
+def ct_allowlist():
+    return _load_module_from_path("_test_cal_ct_allow", _HF_CLOUD_DIR / "orrery_cloud_train.py").TRAIN_FLAG_ALLOWLIST
+
+
+def test_insufficient_window_reports_and_exits_without_training(ct, tmp_path, monkeypatch, capsys):
+    from orrery import train_lm
+
+    monkeypatch.setitem(train_lm.PRESETS, "tiny", dict(_MICRO_PRESET_TEST))
+    tok_dir, data_dir = _make_cloud_shard_bundle(tmp_path / "shards")
+    repos, _, FakeHubApi, file_dl = _build_fake_hub_state()
+    called: list[object] = []
+    monkeypatch.setattr(train_lm, "main", lambda argv: called.append(argv))
+    res = ct.run_remote_worker(
+        **_worker_kw(
+            tmp_path, FakeHubApi, file_dl, _make_downloader(tok_dir, data_dir),
+            calibrate_minutes=4.0, launch_epoch=time.time() - 640.0,
+        )
+    )
+    assert called == [] and res["calibration"]["insufficient_window"] is True
+    assert res["calibration"]["window_seconds_left"] < 120.0 and "worker_setup_seconds" in res["calibration"]
+    marker = [ln for ln in capsys.readouterr().out.splitlines() if ln.startswith(ct.CALIBRATION_RECEIPT_MARKER)]
+    assert len(marker) == 1 and json.loads(marker[0].split(" ", 1)[1])["insufficient_window"] is True
+    assert not repos.get("u/cal")
+
+
+def test_execute_refuses_stray_ledger_env_var(ct, tmp_path, monkeypatch):
+    monkeypatch.setenv("ORRERY_HF_SPEND_LEDGER", str(tmp_path / "stray.json"))
+    api = _OkApi()
+    kw = dict(execute=True, token="tok", api=api, staging_repo="u/s", checkpoint_repo="u/c")
+    with pytest.raises(ValueError, match="ORRERY_HF_SPEND_LEDGER is set"):
+        _launch(ct, None, **kw)
+    assert api.submitted == []
+    # dry-run is unaffected; an explicit ledger or the override flag allows --execute
+    assert _launch(ct, None)["spend_ledger_path"] == str(tmp_path / "stray.json")
+    _launch(ct, tmp_path / "explicit.json", **kw)
+    _launch(ct, None, spend_ledger_override=True, flavor="rtx-pro-6000", **kw)
+    assert len(api.submitted) == 2
+
+
+def test_lock_file_removed_if_writing_it_fails(ct, tmp_path, monkeypatch):
+    real_write = ct.os.write
+
+    def boom(fd, data):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(ct.os, "write", boom)
+    with pytest.raises(OSError):
+        with ct._ledger_lock(tmp_path / "ledger.json"):
+            pass
+    monkeypatch.setattr(ct.os, "write", real_write)
+    assert not (tmp_path / "ledger.json.lock").exists()
+    with ct._ledger_lock(tmp_path / "ledger.json"):  # not blocked afterwards
+        pass
+
+
+def test_reconcile_marks_pending_entries_and_never_lowers_spend(ct, tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    ledger = tmp_path / "ledger.json"
+
+    class Boom(_OkApi):
+        def run_uv_job(self, **kw):
+            raise TimeoutError("ambiguous")
+
+    for flavor in ("h200", "rtx-pro-6000"):
+        with pytest.raises(TimeoutError):
+            _execute(ct, ledger, Boom(), flavor=flavor, credit_cap_usd=5.0)
+    data = json.loads(ledger.read_text(encoding="utf-8"))
+    assert [e["status"] for e in data["entries"]] == ["pending", "pending"]
+    ts = datetime.fromisoformat(data["entries"][0]["timestamp_utc"])
+    spend_before = ct.recorded_spend_usd(ledger)
+
+    class Stage:
+        def __init__(self, v):
+            self.stage = v
+
+    class FakeJob:
+        def __init__(self, jid, flavor, created):
+            self.id, self.flavor, self.created_at, self.status = jid, flavor, created, Stage("COMPLETED")
+
+    class ListApi:
+        def list_jobs(self, labels=None, namespace=None):
+            assert labels == {"project": "orrery-zero"}
+            return [FakeJob("job-h200", "h200", ts + timedelta(seconds=20)),
+                    FakeJob("job-other", "a100-large", ts + timedelta(seconds=20))]
+
+    res = ct.reconcile_spend_ledger(ledger_path=ledger, api=ListApi())
+    assert [m["job_id"] for m in res["matched"]] == ["job-h200"] and len(res["still_pending"]) == 1
+    after = json.loads(ledger.read_text(encoding="utf-8"))["entries"]
+    assert len(after) == 2 and after[0]["status"] == "submitted" and after[0]["job_id"] == "job-h200"
+    assert after[0]["job_stage"] == "COMPLETED"
+    assert after[1]["status"] == "pending" and "reconcile_note" in after[1]
+    assert ct.recorded_spend_usd(ledger) == spend_before  # spend never lowered, no entry deleted
+    # idempotent: the claimed job is not matched twice
+    assert ct.reconcile_spend_ledger(ledger_path=ledger, api=ListApi())["matched"] == []
+    assert not (tmp_path / "ledger.json.lock").exists()

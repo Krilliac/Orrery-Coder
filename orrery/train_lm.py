@@ -2020,6 +2020,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Train for this many tokens and key the LR schedule on tokens seen instead of steps",
     )
     parser.add_argument("--max-seconds", type=float, default=None, help="Optional total wall-clock cap (including startup, model build, eval)")
+    parser.add_argument(
+        "--no-final-save",
+        action="store_true",
+        help="Throughput calibration: write no training state (not on a deadline or signal either) and no release weights; "
+        "metrics are still returned. Requires --max-seconds.",
+    )
     parser.add_argument("--wall-deadline-epoch", type=float, default=None, help="Controller launch-based UNIX epoch hard stop deadline")
     parser.add_argument("--wall-margin-seconds", type=float, default=0.0, help="Stop this many seconds before --wall-deadline-epoch")
     parser.add_argument("--wall-deadline-file", type=Path, default=None, help="Optional file with dynamic stop_before_epoch timestamp")
@@ -2374,6 +2380,8 @@ def _validate_run_args(args: argparse.Namespace) -> None:
             problems.append(f"{', '.join(muon_only)} are options of --optimizer muon (got --optimizer {args.optimizer})")
     if args.max_seconds is not None and not args.max_seconds > 0:
         problems.append(f"--max-seconds must be > 0, got {args.max_seconds}")
+    if args.no_final_save and args.max_seconds is None:
+        problems.append("--no-final-save is only for time-capped calibration runs: pass --max-seconds")
     if args.wall_deadline_epoch is not None and (not math.isfinite(args.wall_deadline_epoch) or args.wall_deadline_epoch <= 0):
         problems.append(f"--wall-deadline-epoch must be > 0 and finite, got {args.wall_deadline_epoch}")
     if not 0 <= args.worker_rank < max(1, args.world_size):
@@ -2672,7 +2680,7 @@ def _main_body(
     planned_steps = args.steps
 
     # Training-state saves need the shard manifest; the streaming fallback cannot be resumed exactly.
-    can_save_state = (args.data_dir is not None) and is_main_process
+    can_save_state = (args.data_dir is not None) and is_main_process and not args.no_final_save
     save_every_s = max(0.0, float(args.save_every_minutes) * 60.0)
     saving_enabled = can_save_state and (args.save_state_every > 0 or save_every_s > 0 or args.milestone_every > 0)
     if is_main_process and args.data_dir is None and save_every_s > 0:
@@ -4081,7 +4089,8 @@ def _main_body(
         }
 
         if is_main_process:
-            package_hf_release(model, tokenizer, release_dir, metrics, samples)
+            if not args.no_final_save:
+                package_hf_release(model, tokenizer, release_dir, metrics, samples)
             _log_event(
                 "run_end",
                 step=steps_completed,
@@ -4096,7 +4105,7 @@ def _main_body(
                 final_val_linear=final_val_linear,
                 **{k: v for k, v in final_record.items() if k.startswith("val_")},
             )
-            if args.export_gguf is not None:
+            if args.export_gguf is not None and not args.no_final_save:
                 from orrery.export_gguf import export_orrery_to_gguf
 
                 gguf_path = release_dir / f"{release_dir.name}-{args.export_gguf}.gguf"

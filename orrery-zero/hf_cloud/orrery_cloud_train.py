@@ -83,6 +83,9 @@ WORK_ROOT: Path | None = _resolve_work_root(REPO_ROOT)
 # so it allows a little slack over the window and always stops CALIBRATION_FINAL_MARGIN_S before the job timeout
 # (final eval + receipt + small upload; no multi-GB weight upload happens in a calibration).
 LEDGER_LOCK_TIMEOUT_S = 10.0
+# A calibration whose clock leaves less than this (or less than the requested window, if smaller) when the worker is
+# ready to train is not worth the billed seconds: it reports "insufficient_window" and exits at once.
+CALIBRATION_MIN_WINDOW_S = 120.0
 CALIBRATION_RECEIPT_MARKER = "ORRERY_CALIBRATION_RECEIPT"
 CALIBRATION_MAX_UPLOAD_BYTES = 8 * 1024 * 1024
 CALIBRATION_FINAL_MARGIN_S = 90.0
@@ -102,6 +105,7 @@ TRAIN_FLAG_ALLOWLIST: dict[str, str | None] = {
     "--doc-shuffle": None,
     "--grad-checkpoint": None,
     "--no-batched-ns": None,
+    "--no-final-save": None,
 }
 
 # Half-open [low, high) range for numeric allowlisted flags.
@@ -252,7 +256,14 @@ def _ledger_lock(p: Path, timeout_s: float | None = None) -> Any:
             raise RuntimeError(f"Cannot take the spend ledger lock {lock}: {exc}") from exc
     try:
         os.write(fd, json.dumps({"pid": os.getpid(), "utc": datetime.now(timezone.utc).isoformat()}).encode("utf-8"))
-    finally:
+    except BaseException:
+        os.close(fd)
+        try:
+            os.unlink(lock)  # never leave a half-written lock behind: it would block every later launch
+        except OSError:
+            pass
+        raise
+    else:
         os.close(fd)
     try:
         yield
@@ -299,6 +310,67 @@ def finalize_spend(entry_id: str, job_id: str | None, path: Path | None = None) 
             _write_ledger(p, data)
             return
     raise RuntimeError(f"Pending ledger entry {entry_id} not found in {p}")
+
+
+def reconcile_spend_ledger(
+    *,
+    ledger_path: Path | None = None,
+    namespace: str | None = None,
+    token: str | None = None,
+    api: Any | None = None,
+    match_window_s: float = 900.0,
+) -> dict[str, Any]:
+    """Match pending ledger entries to real HF jobs (read-only API) and record the job id and stage.
+
+    A pending entry is matched to an unclaimed ``project=orrery-zero`` job of the same flavor created between 2 minutes
+    before the entry and ``match_window_s`` after it. Entries are never deleted and no ``estimated_usd`` is ever
+    changed; an unmatched entry stays pending and keeps counting.
+    """
+    p = _resolve_spend_ledger(ledger_path)
+    if p is None:
+        raise RuntimeError("No spend ledger location: WORK root not found; pass --spend-ledger")
+    api_obj = _make_hf_api(token=token, api=api)
+    jobs = list(api_obj.list_jobs(labels={"project": "orrery-zero"}, namespace=namespace))
+    with _ledger_lock(p):
+        data = load_spend_ledger(p)
+        before = recorded_spend_usd(p)
+        claimed = {e.get("job_id") for e in data["entries"] if e.get("job_id")}
+        matched: list[dict[str, Any]] = []
+        unmatched: list[str] = []
+        for entry in data["entries"]:
+            if entry.get("status") != "pending":
+                continue
+            ts = datetime.fromisoformat(str(entry["timestamp_utc"]))
+            best: Any = None
+            for job in jobs:
+                jid = getattr(job, "id", None)
+                created = getattr(job, "created_at", None)
+                jflavor = getattr(getattr(job, "flavor", None), "value", getattr(job, "flavor", None))
+                if not jid or jid in claimed or created is None or str(jflavor) != str(entry.get("flavor")):
+                    continue
+                if created.tzinfo is None:
+                    created = created.replace(tzinfo=timezone.utc)
+                delta = (created - ts).total_seconds()
+                if -120.0 <= delta <= float(match_window_s) and (best is None or created < best[0]):
+                    best = (created, job)
+            if best is None:
+                entry["reconcile_note"] = f"no matching job found at {datetime.now(timezone.utc).isoformat()}"
+                unmatched.append(str(entry.get("entry_id")))
+                continue
+            job = best[1]
+            status = getattr(job, "status", None)
+            entry["status"] = "submitted"
+            entry["job_id"] = getattr(job, "id", None)
+            entry["job_stage"] = str(getattr(getattr(status, "stage", None), "value", getattr(status, "stage", None)))
+            entry.pop("reconcile_note", None)
+            claimed.add(entry["job_id"])
+            matched.append({"entry_id": entry.get("entry_id"), "job_id": entry["job_id"], "job_stage": entry["job_stage"]})
+        # Fail closed: reconciling may only annotate entries, never change what counts against the cap.
+        after = round(sum(_entry_usd(e, p) for e in data["entries"]), 4)
+        if after != before:
+            raise RuntimeError(f"reconcile would change recorded spend ({before} -> {after}); refusing to write")
+        _write_ledger(p, data)
+    return {"spend_ledger_path": str(p), "recorded_spend_usd": after, "matched": matched, "still_pending": unmatched}
 
 
 def assert_calibration_repo_empty(api_obj: Any, repo_id: str, token: str | None = None) -> None:
@@ -423,6 +495,8 @@ def _check_proof_binding(proof: Mapping[str, Any], manifest: Mapping[str, Any], 
     covers every staged shard listed in the manifest.
     """
     subset = manifest.get("subset")
+    # NOTE: for a shard subset the worker cannot see the source manifest; it trusts the derived manifest's own
+    # ``subset.source_manifest_sha256`` (written by stage). verify_manifest still hashes every staged shard.
     source_sha = str(subset.get("source_manifest_sha256")) if isinstance(subset, dict) else manifest_file_sha256
     if proof.get("data_manifest_sha256") == source_sha:
         return "data_manifest_sha256"
@@ -881,8 +955,10 @@ def _char_ngram_set(text: str, n: int = 24) -> set[str]:
 def _device_matches_flavor(device_name: str | None, flavor_gpu: str | None) -> bool:
     """True when ``device_name`` (e.g. torch device name) is the GPU the launched flavor's catalog entry describes.
 
-    Every model token of the catalog GPU string (after dropping vendor, GPU-count, memory and vCPU words) must
-    appear as a whole word in the device name. CPU devices and unknown flavors never match.
+    Every model token of the catalog GPU string must appear as a whole word in the device name. Vendor, GPU-count,
+    capacity (``96GB``), memory-type (``GDDR7``, ``HBM3e``) and architecture words are not model tokens, because a
+    driver reports e.g. ``NVIDIA H200`` for the catalog's ``NVIDIA H200 141GB HBM3e``. CPU devices and unknown flavors
+    never match.
     """
     if not device_name or not flavor_gpu:
         return False
@@ -890,10 +966,13 @@ def _device_matches_flavor(device_name: str | None, flavor_gpu: str | None) -> b
     if dev.startswith("CPU") or "NO GPU" in flavor_gpu.upper():
         return False
     text = re.sub(r"\([^)]*\)", " ", flavor_gpu.upper())
+    non_model = (
+        r"\d+GB", r"\d+X", r"HBM\d*E?", r"GDDR\d+X?", r"BLACKWELL", r"HOPPER", r"AMPERE", r"ADA", r"LOVELACE",
+    )
     tokens = [
         t
         for t in re.findall(r"[A-Z0-9]+", text)
-        if t != "NVIDIA" and not re.fullmatch(r"\d+GB", t) and not re.fullmatch(r"\d+X", t) and t != "GDDR7"
+        if t != "NVIDIA" and not any(re.fullmatch(pat, t) for pat in non_model)
     ]
     dev_tokens = set(re.findall(r"[A-Z0-9]+", dev))
     return bool(tokens) and all(t in dev_tokens for t in tokens)
@@ -1583,6 +1662,7 @@ def launch_cloud_training(
     warmup: int | None = None,
     spend_ledger_path: Path | None = None,
     override_cumulative_cap: bool = False,
+    spend_ledger_override: bool = False,
 ) -> dict[str, Any]:
     """Single launch path via hf_jobs_burst enforcing credit cap, single-GPU & max_params.
 
@@ -1620,10 +1700,14 @@ def launch_cloud_training(
     chosen_flavor = flavor or str(prof.get("recommended_flavor", hf_jobs_burst.DEFAULT_FLAVOR))
     flavor_name, flavor_info = hf_jobs_burst.resolve_flavor(chosen_flavor)
 
+    eff_launch_ts = float(launch_epoch) if launch_epoch is not None else time.time()
     dry_ns = namespace.strip() if has_ns else "YOUR_HF_USERNAME"
     if calibrate:
         eff_staging = staging_repo if staging_repo is not None else f"{dry_ns}/orrery-zero-calib-staging"
-        eff_checkpoint = checkpoint_repo if checkpoint_repo is not None else f"{dry_ns}/orrery-zero-calib-ckpt-{flavor_name}"
+        run_id = datetime.fromtimestamp(eff_launch_ts, timezone.utc).strftime("%Y%m%dt%H%M%S")
+        eff_checkpoint = (
+            checkpoint_repo if checkpoint_repo is not None else f"{dry_ns}/orrery-zero-calib-ckpt-{flavor_name}-{run_id}"
+        )
     else:
         eff_staging = staging_repo if staging_repo is not None else f"{dry_ns}/orrery-zero-staging"
         eff_checkpoint = checkpoint_repo if checkpoint_repo is not None else f"{dry_ns}/orrery-zero-checkpoints"
@@ -1631,7 +1715,6 @@ def launch_cloud_training(
     chosen_preset = preset or str(prof.get("preset") or "zero-core-smoke-60m")
     chosen_max_params = max_params if max_params is not None else prof.get("default_max_params")
     eff_cap = hf_jobs_burst.DEFAULT_CREDIT_CAP_USD if credit_cap_usd is None else float(credit_cap_usd)
-    eff_launch_ts = float(launch_epoch) if launch_epoch is not None else time.time()
 
     # Scalar settings: explicit value > recipe (conflict refused) > profile default_args/keys > built-in default.
     prof_args = list(prof.get("default_args") or ())
@@ -1752,6 +1835,11 @@ def launch_cloud_training(
     )
 
     # Cumulative check: this launch's estimate plus everything already recorded must fit the credit cap.
+    if execute and spend_ledger_path is None and os.environ.get("ORRERY_HF_SPEND_LEDGER") and not spend_ledger_override:
+        raise ValueError(
+            "Refusing --execute: ORRERY_HF_SPEND_LEDGER is set, so spend would be recorded in a ledger other than the "
+            "default one and split the cap. Unset it, pass --spend-ledger, or pass --spend-ledger-override."
+        )
     ledger_file = _resolve_spend_ledger(spend_ledger_path)
     est_usd = float(spec["estimated_cost_usd"])
 
@@ -2580,6 +2668,27 @@ def run_remote_worker(
     else:
         stop_before = eff_launch_epoch + total_budget_s - base_margin_s
     deadline_file.write_text(json.dumps({"stop_before_epoch": stop_before}), encoding="utf-8")
+    if calibrate:
+        window_left_s = stop_before - time.time()
+        if window_left_s < min(CALIBRATION_MIN_WINDOW_S, cal_window_s):
+            # Not worth the billed seconds: report and let the job end now (billing stops when the process exits).
+            short = {
+                "schema": "orrery-zero-cloud-calibration-receipt-v1",
+                "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                "insufficient_window": True,
+                "preset": preset,
+                "flavor": flavor,
+                "calibrate_minutes": float(calibrate_minutes),
+                "window_seconds_left": round(window_left_s, 2),
+                "min_window_seconds": min(CALIBRATION_MIN_WINDOW_S, cal_window_s),
+                "worker_setup_seconds": round(time.time() - worker_start_epoch, 2),
+                "controller_clock_launch_to_worker_start_seconds": round(worker_start_epoch - eff_launch_epoch, 2),
+                "calibration_only": True,
+                "weights_uploaded": False,
+                "decontamination": decontamination_mark,
+            }
+            print(f"{CALIBRATION_RECEIPT_MARKER} {json.dumps(short, separators=(',', ':'))}", flush=True)
+            return {"calibration": short, "calibration_only": True, "uploaded": False, "decontamination": decontamination_mark}
 
     # NEW-3: refuse tokens/$ from one device's throughput priced with another flavor, unless explicitly projected.
     device_matches_flavor = False
@@ -2686,6 +2795,9 @@ def run_remote_worker(
     if compile:
         train_argv.append("--compile")
     train_argv.extend(extra_train_argv)
+    if calibrate and "--no-final-save" not in train_argv:
+        # No release weights, no deadline/signal state save: nothing multi-GB is written before the receipt prints.
+        train_argv.append("--no-final-save")
     if ddp or env_world > 1:
         train_argv.append("--ddp")
     if remote_resume_info is not None:
@@ -2713,6 +2825,7 @@ def run_remote_worker(
         (eff_work / "upload_stage").mkdir(parents=True, exist_ok=True)
         uploader.start()
 
+    train_start_epoch = time.time()
     metrics: dict[str, Any] | None = None
     final_upload_info: dict[str, Any] | None = None
     try:
@@ -2787,7 +2900,10 @@ def run_remote_worker(
             "decontamination": decontamination_mark,
             "stopped_by_clock": bool(metrics.get("stopped_by_clock", False)),
             "train_seconds": metrics.get("train_seconds"),
-            "worker_setup_seconds": round(worker_start_epoch - eff_launch_epoch, 2),
+            # Worker clock only: worker start until train_lm starts (download, verify, imports). The controller-clock
+            # figure below also contains queueing and the uv environment build; it is a different clock.
+            "worker_setup_seconds": round(train_start_epoch - worker_start_epoch, 2),
+            "controller_clock_launch_to_worker_start_seconds": round(worker_start_epoch - eff_launch_epoch, 2),
         }
         # The receipt is the product of a calibration: emit it the moment training stops, before any upload, so
         # it survives in the job logs even if the upload (or the job timeout) goes wrong.
@@ -3099,6 +3215,11 @@ def main(argv: list[str] | None = None) -> Any:
         default=None,
         help="Local spend ledger (default: WORK/orrery-zero/hf_cloud_state/hf_jobs_spend_ledger.json, outside the repo)",
     )
+    sp_launch.add_argument(
+        "--spend-ledger-override",
+        action="store_true",
+        help="Allow --execute while ORRERY_HF_SPEND_LEDGER is set (otherwise a stray env var is refused)",
+    )
     sp_launch.add_argument("--warmup", type=int, default=None, help="LR warmup steps (worker default 60)")
     sp_launch.add_argument("--lr-sweep", action="store_true")
     sp_launch.add_argument("--fp8", action="store_true")
@@ -3123,6 +3244,12 @@ def main(argv: list[str] | None = None) -> Any:
     sp_launch.add_argument("--name", type=str, default=None)
     sp_launch.add_argument("--namespace", type=str, default=None)
     sp_launch.add_argument("--execute", action="store_true", help="Submit HF Job (dry-run by default)")
+
+    sp_rec = sub.add_parser(
+        "reconcile", help="Match pending spend-ledger entries to real HF jobs (read-only API; never lowers spend)"
+    )
+    sp_rec.add_argument("--spend-ledger", type=Path, default=None)
+    sp_rec.add_argument("--namespace", type=str, default=None)
 
     sp_status = sub.add_parser("status", help="Inspect job or list orrery-zero jobs")
     sp_status.add_argument("--job-id", type=str, default=None)
@@ -3220,7 +3347,13 @@ def main(argv: list[str] | None = None) -> Any:
             warmup=args.warmup,
             spend_ledger_path=args.spend_ledger,
             override_cumulative_cap=args.override_cumulative_cap,
+            spend_ledger_override=args.spend_ledger_override,
         )
+        print(json.dumps(res, indent=2))
+        return res
+
+    if args.command == "reconcile":
+        res = reconcile_spend_ledger(ledger_path=args.spend_ledger, namespace=args.namespace)
         print(json.dumps(res, indent=2))
         return res
 
