@@ -22,13 +22,16 @@ from __future__ import annotations
 
 import argparse
 import ast
+import builtins
 from collections import Counter
 import doctest
 import hashlib
 import json
+import os
 from pathlib import Path
 import random
 import re
+import shutil
 import sys
 import time
 from typing import Any
@@ -42,9 +45,12 @@ SCRATCH_DATA = Path(r"D:\CodexScratch\orrery-coder-20261201\data")
 DEFAULT_FOUNDATION_DIR = SCRATCH_DATA / "foundation-03" / "release-004"
 DEFAULT_CPT_DIR = SCRATCH_DATA / "cpt-v2"
 DEFAULT_CURRICULUM_DIR = SCRATCH_DATA / "curriculum"
-for _p in (str(REPO), str(WASM_SITE)):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+# The repository must win over the unhashed scratch venv: put REPO first and only append WASM_SITE, so a stale
+# or foreign package in that venv can never shadow the reviewed `orrery` code (or anything else already importable).
+if sys.path[:1] != [str(REPO)]:
+    sys.path.insert(0, str(REPO))
+if str(WASM_SITE) not in sys.path:
+    sys.path.append(str(WASM_SITE))
 
 from orrery.artifact_paths import portable_value, resolve_work_root  # noqa: E402
 from orrery import ast_mutator_v2 as am2  # noqa: E402
@@ -352,7 +358,8 @@ def _extract_closure_from_module(txt: str) -> list[tuple[str, str, str | None, s
                     imports[a.asname or a.name] = (top_m, seg)
 
     lines = txt.splitlines(keepends=True)
-    builtins_set = set(dir(__builtins__)) | {"True", "False", "None"}
+    # `__builtins__` is the builtins module only in __main__ (a dict in any imported module), so use the module.
+    builtins_set = set(dir(builtins)) | {"True", "False", "None"}
     out: list[tuple[str, str, str | None, str | None, list[str], str]] = []
 
     for fn_name, fn_node in top_fns.items():
@@ -779,7 +786,7 @@ def _generate_domain_package_seeds(
                 f"    return best\n"
             )
             t4 = [
-                f"assert {fn4}([('10', '4'), ('2', '1'), ('3', '9'), ('4', '5')]) == {14 if min_len == 2 else (15 if min_len == 3 else 19)}",
+                f"assert {fn4}([('10', '4'), ('2', '1'), ('3', '9'), ('4', '5')]) == {14 if min_len == 2 else (18 if min_len == 3 else 19)}",
                 f"assert {fn4}([]) is None",
             ]
             _register(
@@ -1136,6 +1143,29 @@ def _assign_family_splits(
     return buckets
 
 
+def _drop_cross_split_ast_overlap(split_seeds: dict[str, list[dict[str, Any]]]) -> dict[str, int]:
+    """Drop dev / rl_pool seeds whose normalized code structure also occurs in a train seed.
+
+    Fixed-split seeds (authored domain packs, curriculum) bypass `_assign_family_splits`' family partition, so
+    two splits can hold the same function with only names and constants changed. The strict AST family hash
+    erases identifiers and constants, so a match means the dev / rl item is a near-copy of a train item. Only the
+    large hashes (whole module or functions of >= 18 AST nodes) are compared, so a shared tiny helper is not
+    enough to drop a seed. Mutates `split_seeds` in place and returns the number dropped per split.
+    """
+    def _large_hashes(seed_rec: dict[str, Any]) -> set[str]:
+        return strict_ast_family_hashes(seed_rec["code"])[1]
+
+    train_hashes: set[str] = set()
+    for seed_rec in split_seeds["train"]:
+        train_hashes |= _large_hashes(seed_rec)
+    dropped: dict[str, int] = {}
+    for split_name in ("dev", "rl_pool"):
+        kept = [sd for sd in split_seeds[split_name] if not (_large_hashes(sd) & train_hashes)]
+        dropped[split_name] = len(split_seeds[split_name]) - len(kept)
+        split_seeds[split_name] = kept
+    return dropped
+
+
 def _candidate_pool_for_seed(seed_rec: dict[str, Any], decon: OrreryZeroDecontaminator) -> list[dict[str, Any]]:
     """Collect AST mutations cleanly across helper/caller files OR standalone code."""
     del decon  # Checked on chosen candidates and again on full executed episodes
@@ -1160,7 +1190,15 @@ def _assert_zero_ngram_overlap(
     dev_rows: list[dict[str, Any]],
     *,
     n: int = 8,
+    stats: dict[str, int] | None = None,
 ) -> float:
+    """Raise if any dev row shares an `n`-gram of its `response` with a train row; return the overlap rate.
+
+    `response` is the trajectory's final assistant turn (set by `execute_workspace_episode`). A row whose response
+    has fewer than `n` words has no grams and cannot overlap, so the gate also refuses to pass when a non-empty
+    side measured no grams at all: that would be a gate that looks clean without having checked anything.
+    `stats` (if given) receives how many rows were actually measured.
+    """
     def _grams(s: str) -> set[tuple[str, ...]]:
         words = re.findall(r"[A-Za-z0-9_]+", s.lower())
         if len(words) < n:
@@ -1168,20 +1206,164 @@ def _assert_zero_ngram_overlap(
         return {tuple(words[i : i + n]) for i in range(len(words) - n + 1)}
 
     train_resp_grams: set[tuple[str, ...]] = set()
+    train_measured = 0
     for r in train_rows:
-        train_resp_grams.update(_grams(str(r.get("response") or "")))
+        g = _grams(str(r.get("response") or ""))
+        train_measured += 1 if g else 0
+        train_resp_grams.update(g)
 
     hits = 0
     total = 0
+    dev_measured = 0
     for r in dev_rows:
         resp_g = _grams(str(r.get("response") or ""))
         total += 1
+        dev_measured += 1 if resp_g else 0
         if resp_g & train_resp_grams:
             hits += 1
+    if stats is not None:
+        stats.update(
+            train_rows=len(train_rows), train_rows_measured=train_measured,
+            dev_rows=total, dev_rows_measured=dev_measured,
+        )
+    if (train_rows and train_measured == 0) or (total and dev_measured == 0):
+        raise ValueError(
+            f"{n}-gram response gate measured nothing (train {train_measured}/{len(train_rows)}, "
+            f"dev {dev_measured}/{total} rows had a response of >= {n} words); refusing to report it clean"
+        )
     rate = (hits / total) if total else 0.0
     if hits != 0:
         raise ValueError(f"Detected train/dev {n}-gram response overlap: {hits}/{total} rows")
     return rate
+
+
+def _stage_prove_publish(
+    *,
+    out_dir: Path,
+    paths_written: dict[str, tuple[Path, list[dict[str, Any]]]],
+    receipts: list[dict[str, Any]],
+    decon: Any,
+    proof_path: Path,
+    manifest_path: Path,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Write every output under `out_dir/.staging`, prove the staged copies clean, then publish them.
+
+    A failed proof (or any error before publishing) leaves the previous data, proof and manifest untouched. Once the
+    proof passes, the previous proof and manifest are removed before the data files are moved into place, so a
+    failure mid-publish leaves no stale `blocked_hits=0` claim beside different data. Returns `(file_stats, proof)`;
+    the caller writes the new proof (labels already point at the final paths) and the manifest.
+    """
+    stage_dir = out_dir / ".staging"
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir)
+    receipts_rel = "workspace_summary_receipts.jsonl"
+    try:
+        file_stats: dict[str, Any] = {}
+        staged_of: dict[str, Path] = {}
+        for rel, (fp, rows) in paths_written.items():
+            staged_of[rel] = stage_dir / rel
+            digest = write_jsonl(staged_of[rel], rows)
+            file_stats[rel] = {"path": str(fp), "rows": len(rows), "bytes": staged_of[rel].stat().st_size, "sha256": digest}
+
+        receipts_fp = out_dir / receipts_rel
+        staged_of[receipts_rel] = stage_dir / receipts_rel
+        receipts_sha = write_jsonl(staged_of[receipts_rel], receipts)
+        file_stats[receipts_rel] = {
+            "path": str(receipts_fp),
+            "rows": len(receipts),
+            "bytes": staged_of[receipts_rel].stat().st_size,
+            "sha256": receipts_sha,
+        }
+
+        # Post-write full decontamination proof (hard-asserts blocked_hits == 0!) on the staged files.
+        proof = decon.verify_zero_leakage([staged_of[rel] for rel in paths_written], strict_stems=True)
+        relabel = {str(staged_of[rel]): str(paths_written[rel][0]) for rel in paths_written}
+        proof["files"] = {relabel.get(label, label): entry for label, entry in proof["files"].items()}
+        proof = portable_value(proof, WORK)
+
+        proof_path.unlink(missing_ok=True)
+        manifest_path.unlink(missing_ok=True)
+        for rel, staged in staged_of.items():
+            final = out_dir / rel
+            final.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(staged, final)
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+    return file_stats, proof
+
+
+def _drop_dev_prompt_overlap(
+    accepted_by_split: dict[str, list[dict[str, Any]]],
+    final_mode_counts: Counter,
+    final_cat_counts: Counter,
+) -> int:
+    """Remove dev workspaces whose user prompt equals a train prompt, keeping every count in step.
+
+    Mutates `accepted_by_split["dev"]`, `final_mode_counts` and `final_cat_counts` and returns the number of
+    dropped workspaces. Done at the workspace level (before rows, receipts and manifest counts are assembled), so no
+    metric can count a dev episode that is never written.
+    """
+    def _user_prompt_key(row: dict[str, Any]) -> str:
+        return norm_ws(next(m["content"] for m in row["messages"] if m["role"] == "user"))
+
+    train_user_keys = {_user_prompt_key(r) for item in accepted_by_split["train"] for r in item["ep"]["mt_rows"]}
+    kept: list[dict[str, Any]] = []
+    dropped = 0
+    for item in accepted_by_split["dev"]:
+        if any(_user_prompt_key(r) in train_user_keys for r in item["ep"]["mt_rows"]):
+            dropped += 1
+            final_mode_counts[item["spec"].mode] -= 1
+            if item["spec"].defect_category != "none":
+                final_cat_counts[item["spec"].defect_category] -= 1
+        else:
+            kept.append(item)
+    accepted_by_split["dev"] = kept
+    for counter in (final_mode_counts, final_cat_counts):
+        for key in [k for k, v in counter.items() if v <= 0]:
+            del counter[key]
+    return dropped
+
+
+def _load_optin_tools03_seeds(opt_tools: Path, decon: OrreryZeroDecontaminator) -> list[dict[str, Any]]:
+    """Opt-in LLM-generated tools-03 seeds (`--allow-llm-generated-seeds`). A missing dir or zero seeds is an error."""
+    if not opt_tools.is_dir():
+        raise FileNotFoundError(f"allow_llm_generated_seeds is set but the tools-03 directory is missing: {opt_tools}")
+    seeds: list[dict[str, Any]] = []
+    for p in sorted(opt_tools.glob("debug-*.json"))[:600]:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        ref = str(d.get("reference") or "")
+        comp = am2.compact_v2(ref, max_chars=8000, max_funcs=16, max_ast_nodes=1800)
+        if not comp:
+            continue
+        try:
+            tree = ast.parse(comp)
+        except SyntaxError:
+            continue
+        fns = [n.name for n in tree.body if isinstance(n, ast.FunctionDef)]
+        if not fns or not _is_clean_identifier(fns[-1], decon):
+            continue
+        ts = [str(t).strip() for t in (d.get("upstream_tests") or []) if isinstance(t, str) and "assert " in t][:6]
+        if len(ts) < 2:
+            continue
+        seeds.append({
+            "origin": "optin-tools-03",
+            "seed_id": str(d.get("id") or p.stem),
+            "family": f"optin_tools:{p.stem}",
+            "fixed_split": "train",
+            "fn_name": fns[-1],
+            "prompt": str((d.get("before_files") or {}).get("README.md") or f"Implement {fns[-1]}"),
+            "code": comp,
+            "helper_code": None,
+            "caller_code": None,
+            "tests": ts,
+            "ast_hash": _seed_ast_hash(comp) or p.stem,
+        })
+    if not seeds:
+        raise ValueError(
+            f"allow_llm_generated_seeds is set but {opt_tools} yielded no usable debug-*.json seeds; "
+            "refusing to record LLM seeds as enabled when none were added"
+        )
+    return seeds
 
 
 def build_corpus(
@@ -1203,6 +1385,17 @@ def build_corpus(
     opencodeinstruct_dir: Path | None = None,
 ) -> dict[str, Any]:
     warnings.filterwarnings("ignore", category=SyntaxWarning)
+    unsupported_dirs = {
+        "verified_funcs_dir": verified_funcs_dir,
+        "instruct03_dir": instruct03_dir,
+        "opencodeinstruct_dir": opencodeinstruct_dir,
+    }
+    given = sorted(k for k, v in unsupported_dirs.items() if v is not None)
+    if given:
+        raise ValueError(
+            f"{', '.join(given)} {'is' if len(given) == 1 else 'are'} not supported: no loader reads them, so the "
+            "build would silently ignore them. Only tools03_dir is an opt-in LLM seed source."
+        )
     t0 = time.monotonic()
     rng = random.Random(seed)
 
@@ -1246,36 +1439,7 @@ def build_corpus(
 
     if allow_llm_generated_seeds:
         import pyarrow.parquet as pq  # noqa: F401
-        opt_tools = tools03_dir or (SCRATCH_DATA / "tools-03" / "outcomes")
-        for p in sorted(opt_tools.glob("debug-*.json"))[:600]:
-            d = json.loads(p.read_text(encoding="utf-8"))
-            ref = str(d.get("reference") or "")
-            comp = am2.compact_v2(ref, max_chars=8000, max_funcs=16, max_ast_nodes=1800)
-            if not comp:
-                continue
-            try:
-                tree = ast.parse(comp)
-            except SyntaxError:
-                continue
-            fns = [n.name for n in tree.body if isinstance(n, ast.FunctionDef)]
-            if not fns or not _is_clean_identifier(fns[-1], decon):
-                continue
-            ts = [str(t).strip() for t in (d.get("upstream_tests") or []) if isinstance(t, str) and "assert " in t][:6]
-            if len(ts) < 2:
-                continue
-            raw_seeds.append({
-                "origin": "optin-tools-03",
-                "seed_id": str(d.get("id") or p.stem),
-                "family": f"optin_tools:{p.stem}",
-                "fixed_split": "train",
-                "fn_name": fns[-1],
-                "prompt": str((d.get("before_files") or {}).get("README.md") or f"Implement {fns[-1]}"),
-                "code": comp,
-                "helper_code": None,
-                "caller_code": None,
-                "tests": ts,
-                "ast_hash": _seed_ast_hash(comp) or p.stem,
-            })
+        raw_seeds.extend(_load_optin_tools03_seeds(tools03_dir or (SCRATCH_DATA / "tools-03" / "outcomes"), decon))
 
     origin_raw_counts = dict(Counter(s["origin"] for s in raw_seeds))
     print(f"[OrreryZero-Factory] Loaded {len(raw_seeds)} raw decontaminated seeds: {origin_raw_counts}", flush=True)
@@ -1288,6 +1452,8 @@ def build_corpus(
 
         # Step 3: Partition seeds strictly by family into train / dev / rl_pool BEFORE building specs
         split_seeds = _assign_family_splits(verified_seeds, rng=rng)
+        cross_split_seed_drops = _drop_cross_split_ast_overlap(split_seeds)
+        print(f"[OrreryZero-Factory] Cross-split AST near-copy seeds dropped: {cross_split_seed_drops}", flush=True)
         for sp_name, sp_list in split_seeds.items():
             rng.shuffle(sp_list)
 
@@ -1553,6 +1719,9 @@ def build_corpus(
                 flush=True,
             )
 
+    # Dev workspaces whose prompt equals a train prompt are removed whole BEFORE any row, receipt or count is built (D9).
+    dev_dropped_prompt_overlap = _drop_dev_prompt_overlap(accepted_by_split, final_mode_counts, final_cat_counts)
+
     # Step 4: Assemble split outputs (no text duplication between MT, SE, Critic!)
     mt_train: list[dict[str, Any]] = []
     mt_dev: list[dict[str, Any]] = []
@@ -1607,13 +1776,9 @@ def build_corpus(
             "wasi_passed_sequence": [r.get("passed") for r in ep["wasi_results"]],
         })
 
-    # Verify zero prompt & 8-gram response leakage across train vs dev (D9)
-    train_user_keys = {norm_ws(next(m["content"] for m in r["messages"] if m["role"] == "user")) for r in mt_train}
-    mt_dev = [r for r in mt_dev if norm_ws(next(m["content"] for m in r["messages"] if m["role"] == "user")) not in train_user_keys]
-    dev_mt_ids = {r["id"] for r in mt_dev}
-    se_dev = [r for r in se_dev if r["view_of_mt_id"] in dev_mt_ids]
-    critic_dev = [r for r in critic_dev if r["view_of_mt_id"] in dev_mt_ids]
-    overlap_8gram_rate = _assert_zero_ngram_overlap(mt_train, mt_dev, n=8)
+    # Verify zero 8-gram response leakage across train vs dev (D9); prompt overlap was resolved above.
+    gram_stats: dict[str, int] = {}
+    overlap_8gram_rate = _assert_zero_ngram_overlap(mt_train, mt_dev, n=8, stats=gram_stats)
 
     # Step 5: Write JSONLs under WORK/orrery-zero/data/
     out_dir = out_dir.resolve()
@@ -1628,23 +1793,14 @@ def build_corpus(
         "rl_pools/se_pool.jsonl": (out_dir / "rl_pools" / "se_pool.jsonl", rl_se_pool),
     }
 
-    file_stats: dict[str, Any] = {}
-    for rel, (fp, rows) in paths_written.items():
-        digest = write_jsonl(fp, rows)
-        file_stats[rel] = {"path": str(fp), "rows": len(rows), "bytes": fp.stat().st_size, "sha256": digest}
-
-    receipts_fp = out_dir / "workspace_summary_receipts.jsonl"
-    receipts_sha = write_jsonl(receipts_fp, receipts)
-    file_stats["workspace_summary_receipts.jsonl"] = {
-        "path": str(receipts_fp),
-        "rows": len(receipts),
-        "bytes": receipts_fp.stat().st_size,
-        "sha256": receipts_sha,
-    }
-
-    # Step 6: Post-write full decontamination proof (hard-asserts blocked_hits == 0!)
-    proof = decon.verify_zero_leakage([fp for fp, _ in paths_written.values()], strict_stems=True)
-    proof = portable_value(proof, WORK)
+    file_stats, proof = _stage_prove_publish(
+        out_dir=out_dir,
+        paths_written=paths_written,
+        receipts=receipts,
+        decon=decon,
+        proof_path=proof_path,
+        manifest_path=manifest_path,
+    )
     write_json(proof_path, proof)
 
     # Step 7: Write accurate FACTORY-MANIFEST.json (D1, D4, D6, D10)
@@ -1725,6 +1881,9 @@ def build_corpus(
         },
         "split_disjointness": {
             "train_dev_8gram_response_overlap_rate": overlap_8gram_rate,
+            "train_dev_8gram_rows_measured": gram_stats,
+            "dev_dropped_prompt_overlap": dev_dropped_prompt_overlap,
+            "cross_split_ast_seed_drops": cross_split_seed_drops,
             "train_families": len({item["spec"].provenance.get("family", item["spec"].template_family) for item in accepted_by_split["train"]}),
             "dev_families": len({item["spec"].provenance.get("family", item["spec"].template_family) for item in accepted_by_split["dev"]}),
             "rl_families": len({item["spec"].provenance.get("family", item["spec"].template_family) for item in accepted_by_split["rl_pool"]}),
