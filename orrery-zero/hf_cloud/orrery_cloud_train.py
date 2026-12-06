@@ -567,10 +567,19 @@ def assert_calibration_repo_empty(api_obj: Any, repo_id: str, token: str | None 
 
 
 def preflight_checkpoint_repo(
-    api_obj: Any, checkpoint_repo: str, token: str | None, *, fresh_run: bool, calibrate: bool
+    api_obj: Any,
+    checkpoint_repo: str,
+    token: str | None,
+    *,
+    fresh_run: bool,
+    calibrate: bool,
+    job_token: str | None = None,
 ) -> None:
     """Controller-side refusals that would otherwise fire inside the paid job: a checkpoint repo that does not exist
-    (a typo; only a first burst, ``fresh_run``, or a calibration may create it) and one that is not private. Read-only."""
+    (a typo; only a first burst, ``fresh_run``, or a calibration may create it) and one that is not private. Read-only.
+    When ``job_token`` (the scoped token the job will run with) differs from ``token``, the same repo is also read with
+    it: a job token that cannot see the repo would fail inside the paid job. Write access is not checked (the Hub has no
+    cheap write probe); the job's own first upload is the check for that."""
     kw: dict[str, Any] = {"repo_id": checkpoint_repo, "repo_type": "model"}
     if token is not None:
         kw["token"] = token
@@ -591,6 +600,19 @@ def preflight_checkpoint_repo(
             f"Refusing --execute: checkpoint repo {checkpoint_repo!r} is not private, and the job would upload training "
             f"state and weights to it. Make it private on the Hub (or use another repo)."
         )
+    if job_token is not None and job_token != token:
+        job_kw: dict[str, Any] = {"repo_id": checkpoint_repo, "repo_type": "model", "token": job_token}
+        try:
+            job_info = api_obj.repo_info(**job_kw)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                f"Refusing --execute: the --job-token-env token cannot read checkpoint repo {checkpoint_repo!r} "
+                f"({type(exc).__name__}); grant it read and write on that repo, or the job would fail after it starts."
+            ) from exc
+        if getattr(job_info, "private", None) is not True:
+            raise RuntimeError(
+                f"Refusing --execute: checkpoint repo {checkpoint_repo!r} is not private as seen by the job token."
+            )
 
 
 def _derive_subset_manifest(manifest: dict[str, Any], max_train_shards: int, source_sha256: str) -> tuple[dict[str, Any], list[str]]:
@@ -881,7 +903,14 @@ def _verify_proof_or_report(proof_path: Path) -> tuple[bool, dict[str, Any]]:
 
 
 # Match the prefix in plain text, JSON-escaped strings and common binary metadata.
-_HOME_PATH = re.compile(rb"(?i)(?:[a-z]:[\\/]{1,4}users|[/\\](?:home|users)|/root)[/\\]{1,4}[^\\/<>%$\x00\s\"']")
+# A /home or /Users form needs a user segment of at least two characters followed by a separator, so single-letter
+# sandbox fixture users and prose such as 'work' + 'home' + 'tmp' (no user segment) are not flagged; the drive-letter
+# Users form and /root keep their one-character rule.
+_HOME_PATH = re.compile(
+    rb"(?i)(?:[a-z]:[\\/]{1,4}users[/\\]{1,4}[^\\/<>%$\x00\s\"']"
+    rb"|[/\\](?:home|users)[/\\]{1,4}[^\\/<>%$\x00\s\"']{2,}[/\\]"
+    rb"|/root[/\\]{1,4}[^\\/<>%$\x00\s\"'])"
+)
 
 
 def _contains_home_path(data: bytes) -> bool:
@@ -1765,31 +1794,16 @@ _STALE_SCOPE_DIRS = ("orrery/", "tokenizer/", "orrery-zero/")
 _STALE_SCOPE_FILES = ("DECONTAMINATION-PROOF-ZERO.json", "FACTORY-MANIFEST.json", "data/manifest.json", STAGING_MANIFEST_NAME)
 
 
-def _delete_stale_staged_files(api_obj: Any, staging_repo: str, *, keep: set[str], token: str | None) -> list[str]:
-    """Delete, in one commit, the files the worker would download by wildcard (code, tokenizer, proof, manifests) that
-    the current stage does not write. Data shards and files outside that scope (README, .gitattributes) are left alone.
-    Returns the deleted paths; a listing or commit error raises (the worker would refuse the stale files later)."""
-    from huggingface_hub import CommitOperationDelete
-
+def _find_stale_staged_files(api_obj: Any, staging_repo: str, *, keep: set[str], token: str | None) -> list[str]:
+    """List the files the worker would download by wildcard (code, tokenizer, proof, manifests) that the current stage
+    does not write. Data shards and files outside that scope (README, .gitattributes) are left alone. The caller deletes
+    them in the SAME commit that lands the manifests, so no reader sees the new manifests next to stale files. A
+    listing error raises (the worker would refuse the stale files later)."""
     list_kw: dict[str, Any] = {"repo_id": staging_repo, "repo_type": "dataset"}
     if token is not None:
         list_kw["token"] = token
     existing = [str(n) for n in api_obj.list_repo_files(**list_kw)]
-    stale = sorted(
-        n for n in existing if n not in keep and (n in _STALE_SCOPE_FILES or n.startswith(_STALE_SCOPE_DIRS))
-    )
-    if not stale:
-        return []
-    commit_kw: dict[str, Any] = {
-        "repo_id": staging_repo,
-        "repo_type": "dataset",
-        "operations": [CommitOperationDelete(path_in_repo=n) for n in stale],
-        "commit_message": f"Remove {len(stale)} file(s) the current stage no longer contains",
-    }
-    if token is not None:
-        commit_kw["token"] = token
-    api_obj.create_commit(**commit_kw)
-    return stale
+    return sorted(n for n in existing if n not in keep and (n in _STALE_SCOPE_FILES or n.startswith(_STALE_SCOPE_DIRS)))
 
 
 def _stage_commit_batches(file_map: Mapping[str, Path]) -> list[list[str]]:
@@ -2018,7 +2032,7 @@ def stage_training_bundle(
         if dry_run:
             return result
 
-        from huggingface_hub import CommitOperationAdd
+        from huggingface_hub import CommitOperationAdd, CommitOperationDelete
 
         api_obj = _make_hf_api(token=token, api=api)
         create_kw: dict[str, Any] = {
@@ -2044,10 +2058,19 @@ def stage_training_bundle(
                 ckpt_kw["token"] = token
             api_obj.create_repo(**ckpt_kw)
 
+        # The worker downloads code, tokenizer and proof by wildcard and refuses files its STAGING-MANIFEST does not
+        # list, so a reused staging repo must not keep files an earlier stage wrote (a removed or renamed module).
+        # The deletions ride in the LAST commit, with the manifests: a failed upload leaves the earlier complete bundle
+        # readable, and the new manifests never become visible next to stale files.
+        stale_files = _find_stale_staged_files(api_obj, staging_repo, keep=set(ordered_names), token=token)
         batches = _stage_commit_batches(file_map)
         info: Any = None
         for batch_no, batch in enumerate(batches, start=1):
-            ops = [CommitOperationAdd(path_in_repo=rel_name, path_or_fileobj=str(file_map[rel_name])) for rel_name in batch]
+            ops: list[Any] = [
+                CommitOperationAdd(path_in_repo=rel_name, path_or_fileobj=str(file_map[rel_name])) for rel_name in batch
+            ]
+            if batch_no == len(batches):
+                ops.extend(CommitOperationDelete(path_in_repo=n) for n in stale_files)
             commit_kw: dict[str, Any] = {
                 "repo_id": staging_repo,
                 "repo_type": "dataset",
@@ -2060,12 +2083,7 @@ def stage_training_bundle(
             if token is not None:
                 commit_kw["token"] = token
             info = api_obj.create_commit(**commit_kw)
-        # The worker downloads code, tokenizer and proof by wildcard and refuses files its STAGING-MANIFEST does not
-        # list, so a reused staging repo must not keep files an earlier stage wrote (a removed or renamed module).
-        # Done after the adds, so a failed upload leaves the earlier complete bundle readable.
-        result["deleted_stale_files"] = _delete_stale_staged_files(
-            api_obj, staging_repo, keep=set(ordered_names), token=token
-        )
+        result["deleted_stale_files"] = stale_files
         result["executed"] = True
         result["commit_count"] = len(batches)
         result["commit_url"] = getattr(info, "commit_url", info)
@@ -2483,13 +2501,16 @@ def launch_cloud_training(
     if calibrate:
         # Read-only: a calibration must start from an empty checkpoint repo (it never resumes or overwrites).
         assert_calibration_repo_empty(api_obj, eff_checkpoint, eff_token)
-    preflight_checkpoint_repo(api_obj, eff_checkpoint, eff_token, fresh_run=fresh_run, calibrate=calibrate)
     kw = dict(spec["run_uv_job_kwargs"])
     job_token = eff_token
     if job_token_env:
         job_token = (os.environ.get(job_token_env) or "").strip()
         if not job_token:
             raise RuntimeError(f"--job-token-env {job_token_env}: that environment variable is empty or unset")
+    preflight_checkpoint_repo(
+        api_obj, eff_checkpoint, eff_token, fresh_run=fresh_run, calibrate=calibrate,
+        job_token=job_token if job_token_env else None,
+    )
     kw["secrets"] = {"HF_TOKEN": job_token}
     kw["token"] = eff_token
 

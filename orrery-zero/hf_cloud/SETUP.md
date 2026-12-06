@@ -76,8 +76,11 @@ Set-Location $REPO
   --profile core-150m-gqa `
   --calibrate-minutes 5 `
   --lr-sweep `
+  --job-token-env ORRERY_JOB_HF_TOKEN `
   --execute
 ```
+
+`--execute` refuses unless the job gets a credential decision. Pass `--job-token-env NAME` (the name of an environment variable holding a fine-grained token: read on the staging repo, read and write on the checkpoint repo) so the container never sees your login token. Before the ledger entry and the submit, the launcher checks that the checkpoint repo exists and is private, with both your login token and the job token (read access only; write access cannot be probed cheaply and is checked by the job's first upload). `--allow-owner-token-in-job` instead hands the job your login token as `HF_TOKEN` (it can write to every repo you own and start paid jobs); use it only when you accept that. The first burst of a run, when the checkpoint repo does not exist yet, needs `--fresh-run`; later bursts refuse a missing checkpoint repo as a likely typo.
 
 ### Step C2 - 1B calibration on `h200` / `rtx-pro-6000` (D1 recipe, shard subset, spend ledger)
 

@@ -330,6 +330,44 @@ def test_31_40_56_the_launcher_refuses_a_missing_or_public_checkpoint_repo_befor
     assert len(first_burst.submitted) == 1  # --fresh-run: the worker creates the repo (private)
 
 
+class _TokenAwareApi(_OkApi):
+    """repo_info answers per token: the job token may be unable to see the checkpoint repo."""
+
+    def __init__(self, job_token_sees=True, job_token_private=True):
+        super().__init__()
+        self.job_token_sees, self.job_token_private, self.info_tokens = job_token_sees, job_token_private, []
+
+    def repo_info(self, repo_id, repo_type=None, token=None):
+        self.info_tokens.append(token)
+        if token == "hf_ScopedJobToken000":
+            if not self.job_token_sees:
+                from huggingface_hub.errors import RepositoryNotFoundError
+
+                exc = RepositoryNotFoundError.__new__(RepositoryNotFoundError)
+                Exception.__init__(exc, "404")
+                raise exc
+            return type("Info", (), {"private": self.job_token_private})()
+        return super().repo_info(repo_id, repo_type=repo_type, token=token)
+
+
+def test_the_job_token_is_also_checked_against_the_checkpoint_repo_before_any_spend(ct, tmp_path, monkeypatch):
+    monkeypatch.setenv("ORRERY_TEST_JOB_TOKEN", "hf_ScopedJobToken000")
+    kw = dict(execute=True, token="hf_OwnerLoginToken1", staging_repo="u/s", checkpoint_repo="u/c", total_tokens=10**9,
+              job_token_env="ORRERY_TEST_JOB_TOKEN", override_cumulative_cap=True)
+    blind = _TokenAwareApi(job_token_sees=False)
+    with pytest.raises(RuntimeError, match="job-token-env.*cannot read"):
+        _plain_launch(ct, tmp_path, api=blind, **kw)
+    assert blind.submitted == []
+    assert not (tmp_path / "spend.json").exists() or "pending" not in (tmp_path / "spend.json").read_text(encoding="utf-8")
+    public = _TokenAwareApi(job_token_private=False)
+    with pytest.raises(RuntimeError, match="not private"):
+        _plain_launch(ct, tmp_path, api=public, **kw)
+    assert public.submitted == []
+    ok = _TokenAwareApi()
+    _plain_launch(ct, tmp_path, api=ok, **kw)
+    assert len(ok.submitted) == 1 and "hf_ScopedJobToken000" in ok.info_tokens
+
+
 def test_the_cloud_tests_do_not_depend_on_how_full_the_temp_volume_is(tmp_path):
     assert shutil.disk_usage(tmp_path).free >= 8 * 1024**3  # conftest.py: the 256 MB snapshot margin never trips by accident
 
@@ -777,12 +815,11 @@ class _StageApi:
         return list(self.existing)
 
     def create_commit(self, **kw):
-        deletes = [op.path_in_repo for op in kw["operations"] if type(op).__name__ == "CommitOperationDelete"]
-        if deletes:
-            self.commits.append({"repo_id": kw["repo_id"], "paths": [], "deleted": deletes, "sources": {}})
-            return types.SimpleNamespace(commit_url="https://example.invalid/commit/delete")
-        self.commits.append({"repo_id": kw["repo_id"], "paths": [op.path_in_repo for op in kw["operations"]],
-                             "sources": {op.path_in_repo: Path(op.path_or_fileobj).read_bytes() for op in kw["operations"]
+        ops = kw["operations"]
+        deletes = [op.path_in_repo for op in ops if type(op).__name__ == "CommitOperationDelete"]
+        adds = [op for op in ops if type(op).__name__ == "CommitOperationAdd"]
+        self.commits.append({"repo_id": kw["repo_id"], "paths": [op.path_in_repo for op in adds], "deleted": deletes,
+                             "sources": {op.path_in_repo: Path(op.path_or_fileobj).read_bytes() for op in adds
                                          if op.path_in_repo.endswith(".json")}})
         return types.SimpleNamespace(commit_url=f"https://example.invalid/commit/{len(self.commits)}")
 
@@ -842,6 +879,7 @@ def test_81_stage_deletes_stale_code_and_tokenizer_files_from_a_reused_staging_r
     res = _stage(ct, fx, dry_run=False, api=api, token="hf_StageSecret111")
     deletes = [c for c in api.commits if c.get("deleted")]
     assert len(deletes) == 1
+    assert ct.STAGING_MANIFEST_NAME in deletes[0]["paths"] and "data/manifest.json" in deletes[0]["paths"]
     staged = set(res["files"])
     expected = sorted(n for n in api.existing if n not in staged and n.startswith(("orrery/", "tokenizer/", "orrery-zero/"))
                       or n == "FACTORY-MANIFEST.json" and n not in staged)
@@ -849,7 +887,8 @@ def test_81_stage_deletes_stale_code_and_tokenizer_files_from_a_reused_staging_r
     assert "orrery/removed_module.py" in expected and "tokenizer/special_tokens_map.json" in expected
     assert "README.md" not in expected and "data/shard_old.bin" not in expected  # outside the worker's wildcards
     assert "orrery/train_lm.py" not in expected  # still staged: never deleted
-    assert api.commits[-1] is deletes[0]  # the deletion comes after every add, so a failed upload leaves the old bundle
+    # One atomic commit: the deletions ride with the manifests (the last commit), never in a separate later commit.
+    assert api.commits[-1] is deletes[0]
 
 
 def test_81_a_clean_staging_repo_gets_no_deletion_commit(ct, tmp_path, shard_bundle):
@@ -857,6 +896,19 @@ def test_81_a_clean_staging_repo_gets_no_deletion_commit(ct, tmp_path, shard_bun
     api = _StageApi()
     res = _stage(ct, fx, dry_run=False, api=api, token="hf_StageSecret111")
     assert res["deleted_stale_files"] == [] and not [c for c in api.commits if c.get("deleted")]
+
+
+def test_81_stale_deletions_share_the_commit_with_the_manifests_even_when_the_stage_is_split(ct, tmp_path, shard_bundle,
+                                                                                         monkeypatch):
+    fx = _full_stage_fixture(tmp_path, shard_bundle)
+    monkeypatch.setattr(ct, "STAGE_COMMIT_MAX_FILES", 2)
+    api = _StageApi()
+    api.existing = ["orrery/removed_module.py"]
+    res = _stage(ct, fx, dry_run=False, api=api, token="hf_StageSecret111")
+    assert res["commit_count"] > 1
+    assert [c["deleted"] for c in api.commits[:-1]] == [[]] * (len(api.commits) - 1)  # no deletion before the last commit
+    assert api.commits[-1]["deleted"] == ["orrery/removed_module.py"]
+    assert ct.STAGING_MANIFEST_NAME in api.commits[-1]["paths"]
 
 
 def test_81_a_stale_root_level_identity_file_is_refused(ct, tmp_path):

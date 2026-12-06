@@ -76,8 +76,17 @@ def _private_branch_files(root, base, cloud):
     return sorted(hits)
 
 
+# Files that legitimately contain home-path-shaped text because they ARE the home-path detector's patterns or test
+# vectors. Reviewed by hand; keyed by repo-relative path. Anything else that matches fails the test.
+_HOME_PATH_DETECTOR_FILES = {
+    "orrery-zero/hf_cloud/zerogpu_bench.py": "the harvester's own refusal text and regex describing the forbidden path forms",
+    "orrery/tests/test_zerogpu_bench.py": "test vectors (UTF-16 and mixed-case drive paths) for the harvester's home-path refusal",
+    "orrery/tests/test_exec_isolation_core.py": "a regex that scans the guest sources for host home paths",
+}
+
+
 def test_branch_added_files_do_not_embed_home_paths(cloud):
-    hits = _private_branch_files(ROOT, "899ddd4", cloud)
+    hits = [h for h in _private_branch_files(ROOT, "899ddd4", cloud) if h not in _HOME_PATH_DETECTOR_FILES]
     assert not hits, hits
 
 
@@ -148,6 +157,9 @@ def test_upload_reads_the_checked_snapshot(tmp_path, cloud):
     observed = {}
 
     class Hub:
+        def list_repo_files(self, **kwargs):
+            return []
+
         def create_repo(self, **kwargs):
             # A benign source edit between collection and the mocked commit.
             tokenizer.write_text('{"late":true}', encoding="utf-8")
@@ -378,3 +390,37 @@ def test_seed_normalization_and_input_hashes(build_fixture, tmp_path):
     for name in ("provenance.json", "manifest.json"):
         text = (tmp_path / "out" / name).read_text(encoding="utf-8")
         assert str(tmp_path).replace("\\", "\\\\") not in text
+
+
+# Home-path detector precision. Vectors are assembled from pieces so this file never embeds a literal home path.
+_SEP = "/"
+_BSEP = "\\"
+
+
+@pytest.mark.parametrize("text", [
+    _SEP.join(("", "home", "alice", "x")),
+    _BSEP.join(("C:", "Users", "bob", "x")),
+    _SEP.join(("", "Users", "carol", "x")),
+    _SEP.join(("", "root", "x")),
+    _BSEP.join(("", "home", "alice", "x")),
+    _BSEP * 2 + _BSEP.join(("home", "alice", "x")),
+    _SEP.join(("C:", "Users", "b", "x")),
+])
+def test_home_path_detector_still_flags_real_paths(cloud, text):
+    assert cloud._contains_home_path(text.encode("utf-8"))
+    assert cloud._contains_home_path(text.encode("utf-16-le"))
+    assert cloud._contains_home_path(('{"p": "' + text.replace("\\", "\\\\") + '"}').encode("utf-8"))
+
+
+@pytest.mark.parametrize("text", [
+    _SEP.join(("", "home", "u", ".bashrc")),
+    "cat " + _SEP.join(("", "home", "u", ".bashrc")),
+    "work" + _SEP.join(("", "home", "tmp")),
+    "work" + _SEP.join(("", "home", "tmp")) + " is the scratch area",
+    "LX" + _SEP.join(("", "home", ".gitconfig")),
+    _SEP.join(("", "home")),
+    _SEP.join(("", "Users")),
+])
+def test_home_path_detector_ignores_sandbox_fixtures_and_prose(cloud, text):
+    assert not cloud._contains_home_path(text.encode("utf-8"))
+    assert not cloud._contains_home_path(text.encode("utf-16-le"))
