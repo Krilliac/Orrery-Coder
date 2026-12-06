@@ -224,14 +224,18 @@ def _mirror_without(directory: str, hidden: frozenset[str], dest: Path, index: i
     """A directory with the same executables as ``directory`` minus ``hidden`` names (hard links, else copies).
 
     Only built when the directory really contains one of the hidden tools, so hiding something that is not
-    installed costs nothing. Refuses huge directories (a system directory) instead of mirroring thousands of files.
+    installed costs nothing. Refuses huge directories (a system directory) instead of mirroring thousands of files,
+    and a directory it cannot list (``SandboxError``), so hiding never silently leaves the tool on PATH.
     """
     src = Path(directory)
     try:
         entries = list(src.iterdir())
-    except OSError:
-        return directory
-    pathext = {e.lower() for e in os.environ.get("PATHEXT", ".EXE;.CMD;.BAT").split(";")} if IS_WINDOWS else set()
+    except OSError as exc:
+        # Fail closed: a directory that cannot be inspected cannot be shown to lack the hidden tools.
+        raise SandboxError(f"cannot hide {sorted(hidden)}: listing {directory} failed ({type(exc).__name__})") from None
+    # Windows' own executable suffixes always count, whatever PATHEXT says (unset, it used to omit .COM).
+    pathext = ({".com", ".exe", ".bat", ".cmd"} | {e.lower() for e in os.environ.get("PATHEXT", "").split(";") if e}
+               if IS_WINDOWS else set())
 
     def is_hidden(entry: Path) -> bool:
         name = entry.name.lower()

@@ -920,3 +920,37 @@ def test_build_hands_the_selected_backend_to_every_execute_call(monkeypatch, tmp
     runs = [call for call in sentinel_calls if call[0] == "run"]
     assert len({script for _, script, _ in runs}) >= 2            # the injected failure and the canonical step
     assert all(passed is backend for _, _, passed in sentinel_calls), sentinel_calls
+
+
+# --------------------------------------------------------------------------------------------------------------
+# hide fails closed (s2 M6)
+# --------------------------------------------------------------------------------------------------------------
+
+def test_hide_refuses_a_directory_it_cannot_list(monkeypatch, tmp_path):
+    src = tmp_path / "bin"
+    src.mkdir()
+    (src / f"awk{sb.EXE_SUFFIX}").write_bytes(b"x")
+    real_iterdir = sb.Path.iterdir
+
+    def iterdir(self):
+        if self == src:
+            raise PermissionError(13, "denied", str(self))
+        return real_iterdir(self)
+
+    monkeypatch.setattr(sb.Path, "iterdir", iterdir)
+    with pytest.raises(sb.SandboxError, match="cannot hide"):
+        sb._mirror_without(str(src), frozenset({"awk"}), tmp_path / "mirrors", 0)
+    with sb.Sandbox(path_dirs=[str(src)], hide=["awk"]) as box:
+        with pytest.raises(sb.SandboxError, match="cannot hide"):
+            box.build_env("bash")                        # never a PATH that still contains the unmasked directory
+
+
+@pytest.mark.skipif(os.name != "nt", reason="PATHEXT suffixes are a Windows notion")
+def test_hide_knows_windows_executable_suffixes_even_without_pathext(monkeypatch, tmp_path):
+    monkeypatch.delenv("PATHEXT", raising=False)
+    src = tmp_path / "bin"
+    src.mkdir()
+    for name in ("awk.com", "awk.cmd", "kept.exe"):
+        (src / name).write_bytes(b"x")
+    mirror = Path(sb._mirror_without(str(src), frozenset({"awk"}), tmp_path / "mirrors", 0))
+    assert sorted(p.name for p in mirror.iterdir()) == ["kept.exe"]
