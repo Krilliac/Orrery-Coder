@@ -48,8 +48,8 @@ def test_model_eval_uses_task_and_language_file_header(tmp_path, monkeypatch):
     manifest = tmp_path / "training.json"
     manifest.write_text(json.dumps({"document_format": formats.FILE_SEP, "file_sep_token_id": sep}), encoding="utf-8")
     monkeypatch.setattr(harness, "load_eval_model_and_tokenizer", lambda *a, **kw: (model, tok, {}))
-    monkeypatch.setattr(ex, "detect_toolchains", lambda: {
-        lang: ex.Toolchain(True, "stub", None, {}) for lang in ("py", "js")
+    monkeypatch.setattr(ex, "execution_toolchains", lambda **kw: {
+        lang: ex.Toolchain(True, "stub", None, {}) for lang in ex.LANGS
     })
     monkeypatch.setattr(ex, "run_program", lambda *a, **kw: ex.ExecResult(True, "pass", "", "", 0.0))
     for lang, prompt in (("py", "def f():\n    # <eos>\n"), ("js", "function f() {// <eos>\n")):
@@ -75,7 +75,7 @@ def test_model_eval_refuses_a_problem_without_a_trusted_harness(tmp_path, monkey
     manifest = tmp_path / "training.json"
     manifest.write_text(json.dumps({"document_format": formats.FILE_SEP, "file_sep_token_id": sep}), encoding="utf-8")
     monkeypatch.setattr(harness, "load_eval_model_and_tokenizer", lambda *a, **kw: (model, tok, {}))
-    monkeypatch.setattr(ex, "detect_toolchains", lambda: {"py": ex.Toolchain(True, "stub", None, {})})
+    monkeypatch.setattr(ex, "execution_toolchains", lambda **kw: {lang: ex.Toolchain(True, "stub", None, {}) for lang in ex.LANGS})
     ran = []
     monkeypatch.setattr(ex, "run_program", lambda *a, **kw: ran.append(1) or ex.ExecResult(True, "pass", "", "", 0.0))
     problem = {"name": "task_7", "prompt": "def f():\n", "stop_tokens": []}
@@ -209,7 +209,7 @@ def test_missing_toolchain_is_skipped_not_scored(monkeypatch, tmp_path):
     assert r.status == "skipped_toolchain" and not r.passed
     data = tmp_path / "data"
     data.mkdir()
-    (data / "lua.jsonl").write_text(json.dumps({"name": "p1", "prompt": "", "tests": "", "stop_tokens": [], "language": "lua"}) + "\n")
+    (data / "lua.jsonl").write_text(json.dumps({"name": "p1", "prompt": "", "tests": "assert(true)", "stop_tokens": [], "language": "lua"}) + "\n")
     entry = rme.evaluate_language("lua", data_dir=data, limit=None, n=1, tool_timeout=5, compile_timeout=5, workers=1,
                                   completions_for=lambda p, i: ["x"], only_names=None, ks=(1,), dump=None, allow_unsandboxed_exec=True)
     assert entry["status"] == "SKIPPED"

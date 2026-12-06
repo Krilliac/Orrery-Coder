@@ -219,14 +219,15 @@ def evaluate_language(target: str, *, data_dir: Path, limit: Optional[int], n: i
         problems = [p for p in problems if p["name"] in only_names]
     if limit is not None:
         problems = problems[:limit]
+    for p in problems:  # refuse before anything else, so a missing harness is never hidden behind a skipped toolchain
+        if not isinstance(p.get("tests"), str) or not p["tests"].strip():
+            raise ValueError("evaluation problem requires a nonempty trusted test harness")
     if not tool.available:
         per = [{"name": p["name"], "statuses": [ex.STATUS_SKIPPED]} for p in problems]
         return summarize_language(report_key, exec_lang, problems, per, n, note, tool, ks)
 
     jobs = []  # (problem_idx, sample_idx, program)
     for pi, p in enumerate(problems):
-        if not isinstance(p.get("tests"), str) or not p["tests"].strip():
-            raise ValueError("evaluation problem requires a nonempty trusted test harness")
         comps = completions_for(p, pi)
         for si, c in enumerate(comps or []):
             jobs.append((pi, si, p["name"], c, assemble_program(p, c)))
