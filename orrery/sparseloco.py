@@ -17,18 +17,28 @@ State-dict keys are canonical on the wire: ``torch.compile`` ``_orig_mod`` segme
 both sides, so compiled and eager models interoperate. Tensors that share storage (the tied
 embedding / LM head) are stored and sent once under their first key.
 
-The HTTP endpoint has no authentication and binds 127.0.0.1 by default; ``/push`` bodies are capped
-by ``max_push_bytes``. Only expose it on a trusted link.
+The HTTP endpoint binds 127.0.0.1 by default and ``/push`` bodies are capped by ``max_push_bytes``. It is plain
+HTTP: give the coordinator and every worker the same shared secret (``auth_token=`` or the
+``ORRERY_SPARSELOCO_TOKEN`` environment variable) and ``/weights`` and ``/push`` then require it in an
+``X-Orrery-Auth`` header while the weights response carries an HMAC the worker verifies before loading it. The secret
+authenticates; it does not encrypt, so still only expose the port on a trusted link. With no secret configured,
+``/push`` still refuses browser-originated requests (an ``Origin`` header) and any body that is not
+``application/octet-stream``.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import io
 import json
+import logging
 import math
+import os
 import threading
 import time
 import urllib.request
 import zipfile
+from collections.abc import Iterable, Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -36,6 +46,26 @@ import numpy as np
 import torch
 
 from orrery.checkpointing import clean_state_dict, load_clean_model_state_dict, unwrap_model
+
+_LOGGER = logging.getLogger("orrery.sparseloco")
+AUTH_ENV_VAR = "ORRERY_SPARSELOCO_TOKEN"
+_AUTH_HEADER = "X-Orrery-Auth"
+_MAC_HEADER = "X-Orrery-Weights-MAC"
+
+
+def _resolve_token(explicit: str | None) -> str | None:
+    """The shared secret: the explicit argument, else the environment variable, else None (no authentication)."""
+    token = explicit if explicit is not None else os.environ.get(AUTH_ENV_VAR)
+    return token if token else None
+
+
+def _weights_mac(token: str, version: int, blob: bytes) -> str:
+    """Hex HMAC-SHA256 binding a /weights body to its version under the shared secret."""
+    mac = hmac.new(token.encode("utf-8"), digestmod=hashlib.sha256)
+    mac.update(f"{int(version)}\n".encode("ascii"))
+    mac.update(blob)
+    return mac.hexdigest()
+
 
 # Bytes of an over-limit /push body that are read and discarded so the client can receive the 413.
 _REJECT_DRAIN_BYTES = 1 << 20
@@ -64,14 +94,23 @@ def tied_state_aliases(model: torch.nn.Module) -> dict[str, str]:
 
 
 def pack_sparse_delta(
-    delta: dict[str, torch.Tensor],
+    delta: Mapping[str, torch.Tensor] | Iterable[tuple[str, torch.Tensor]],
     error_feedback: dict[str, torch.Tensor],
     density: float = 0.05,
+    new_error_feedback: dict[str, torch.Tensor] | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
-    """Compress pseudo-gradient dict via Top-k sparsification + int8 quantization + error feedback."""
+    """Compress pseudo-gradients via Top-k sparsification + int8 quantization + error feedback.
+
+    ``delta`` is a mapping or any iterable of ``(name, tensor)`` pairs; an iterator lets the caller produce one
+    tensor at a time instead of holding the whole fp32 model delta. The residual of each tensor is written to
+    ``new_error_feedback`` when given (``error_feedback`` is then only read, so a failed push can discard the new
+    residuals), else back into ``error_feedback`` as before.
+    """
     payload: dict[str, np.ndarray] = {}
     raw_bytes = 0
-    for name, d in delta.items():
+    residuals = error_feedback if new_error_feedback is None else new_error_feedback
+    items = delta.items() if isinstance(delta, Mapping) else delta
+    for name, d in items:
         df = d.detach().float().cpu().reshape(-1)
         raw_bytes += df.numel() * 2  # BF16 reference size
         if name in error_feedback:
@@ -83,7 +122,7 @@ def pack_sparse_delta(
                 raise ValueError(f"Non-finite pseudo-gradient delta for tensor {name!r}")
             # Tiny tensors (norms/biases): send exact fp16
             payload[f"{name}__dense"] = df.to(torch.float16).numpy()
-            error_feedback[name] = torch.zeros_like(df)
+            residuals[name] = torch.zeros_like(df)
             continue
 
         if not torch.isfinite(df).all():
@@ -102,7 +141,7 @@ def pack_sparse_delta(
             recon[idx] = q.float() * scale
 
         # Keep exact residual locally so zero signal is permanently discarded
-        error_feedback[name] = df - recon
+        residuals[name] = df - recon
         payload[f"{name}__idx"] = idx.to(torch.int32).numpy()
         payload[f"{name}__q"] = q.numpy()
         payload[f"{name}__scale"] = np.array([scale], dtype=np.float32)
@@ -193,15 +232,21 @@ class SparseLoCoCoordinator:
         self.history: list[dict[str, Any]] = []
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._weights_cache: tuple[int, bytes] | None = None  # (version, blob), dropped when the version advances
 
     def serialize_weights(self) -> tuple[int, bytes]:
+        """``(version, bf16 torch.save blob)``; one build per version, shared by every pull of that version."""
         with self.lock:
+            cached = self._weights_cache
+            if cached is not None and cached[0] == self.version:
+                return cached
             buf = io.BytesIO()
             torch.save(
                 {k: (v.to(torch.bfloat16) if v.is_floating_point() else v) for k, v in self.weights.items()},
                 buf,
             )
-            return self.version, buf.getvalue()
+            self._weights_cache = (self.version, buf.getvalue())
+            return self._weights_cache
 
     def apply_worker_delta(
         self,
@@ -244,6 +289,7 @@ class SparseLoCoCoordinator:
                 self.weights[k].add_(d + self.outer_momentum * m, alpha=-eff_lr)
 
             self.version += 1
+            self._weights_cache = None
             self.total_inner_steps += local_steps
             rec = {
                 "version": self.version,
@@ -272,16 +318,33 @@ class SparseLoCoCoordinator:
         host: str = "127.0.0.1",
         port: int = 8787,
         max_push_bytes: int | None = None,
+        auth_token: str | None = None,
     ) -> tuple[str, int]:
         """Serve ``/health``, ``/weights`` and ``/push`` on a daemon thread.
 
         ``/push`` requests whose ``Content-Length`` is missing, malformed or above ``max_push_bytes``
-        (default ``default_max_push_bytes()``) are refused without buffering the body.
+        (default ``default_max_push_bytes()``) are refused without buffering the body. A ``/push`` that carries an
+        ``Origin`` header (a browser) or a Content-Type other than ``application/octet-stream`` is refused too.
+        With a shared secret (``auth_token`` or ``ORRERY_SPARSELOCO_TOKEN``) ``/weights`` and ``/push`` also need a
+        matching ``X-Orrery-Auth`` header, checked before any body is read, and ``/weights`` carries an HMAC.
         """
         coord = self
         push_limit = int(max_push_bytes) if max_push_bytes is not None else self.default_max_push_bytes()
         if push_limit <= 0:
             raise ValueError(f"max_push_bytes must be > 0, got {push_limit}")
+        token = _resolve_token(auth_token)
+        if token is None and host not in ("127.0.0.1", "localhost", "::1"):
+            _LOGGER.warning(
+                "SparseLoCo coordinator is listening on %s without a shared secret: anyone who can reach the port can "
+                "read the weights and push deltas. Set %s (or pass auth_token=).",
+                host,
+                AUTH_ENV_VAR,
+            )
+
+        def _authorised(headers) -> bool:
+            if token is None:
+                return True
+            return hmac.compare_digest((headers.get(_AUTH_HEADER) or "").encode("utf-8"), token.encode("utf-8"))
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, format, *args):
@@ -296,10 +359,15 @@ class SparseLoCoCoordinator:
                     self.end_headers()
                     self.wfile.write(body)
                 elif self.path == "/weights":
+                    if not _authorised(self.headers):
+                        self.send_error(403, "Missing or invalid X-Orrery-Auth")
+                        return
                     ver, blob = coord.serialize_weights()
                     self.send_response(200)
                     self.send_header("Content-Type", "application/octet-stream")
                     self.send_header("X-Orrery-Version", str(ver))
+                    if token is not None:
+                        self.send_header(_MAC_HEADER, _weights_mac(token, ver, blob))
                     self.send_header("Content-Length", str(len(blob)))
                     self.end_headers()
                     self.wfile.write(blob)
@@ -308,6 +376,20 @@ class SparseLoCoCoordinator:
 
             def do_POST(self):
                 if self.path == "/push":
+                    # Refused before the body is read; the connection is dropped so unread bytes cannot be reused.
+                    if not _authorised(self.headers):
+                        self.close_connection = True
+                        self.send_error(403, "Missing or invalid X-Orrery-Auth")
+                        return
+                    if self.headers.get("Origin") is not None:
+                        self.close_connection = True
+                        self.send_error(403, "Browser-originated pushes (Origin header) are refused")
+                        return
+                    content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                    if content_type != "application/octet-stream":
+                        self.close_connection = True
+                        self.send_error(415, "Content-Type must be application/octet-stream")
+                        return
                     raw_length = self.headers.get("Content-Length")
                     try:
                         length = int(raw_length) if raw_length is not None else -1
@@ -379,7 +461,9 @@ class SparseLoCoWorker:
         worker_id: str,
         density: float = 0.05,
         timeout: float = 120.0,
+        auth_token: str | None = None,
     ):
+        self.auth_token = _resolve_token(auth_token)
         self.url = coordinator_url.rstrip("/")
         self.worker_id = worker_id
         self.density = density
@@ -390,9 +474,14 @@ class SparseLoCoWorker:
 
     def pull(self, model: torch.nn.Module) -> int:
         req = urllib.request.Request(f"{self.url}/weights", method="GET")
+        if self.auth_token is not None:
+            req.add_header(_AUTH_HEADER, self.auth_token)
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             ver = int(resp.headers.get("X-Orrery-Version", "0"))
+            mac = resp.headers.get(_MAC_HEADER)
             raw = resp.read()
+        if self.auth_token is not None:
+            self._verify_weights_mac(self.auth_token, ver, raw, mac)
         sd = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
         # The coordinator sends each tied tensor once; fill this model's alias keys from the primary.
         aliases = tied_state_aliases(model)
@@ -409,17 +498,27 @@ class SparseLoCoWorker:
         }
         return ver
 
+    @staticmethod
+    def _verify_weights_mac(token: str, version: int, raw: bytes, mac: str | None) -> None:
+        """Refuse a /weights body whose HMAC is absent or wrong, before it reaches ``torch.load``."""
+        if mac is None or not hmac.compare_digest(mac.encode("ascii", "replace"), _weights_mac(token, version, raw).encode("ascii")):
+            raise ValueError("SparseLoCo /weights response failed HMAC verification (wrong secret or tampered in transit)")
+
     def push_and_pull(self, model: torch.nn.Module, local_steps: int) -> dict[str, Any]:
         if not self.anchor:
             raise RuntimeError("SparseLoCoWorker.pull(model) must be called before push_and_pull(model).")
-        delta = {}
         cur = canonical_state_dict(model)
-        for k, prev in self.anchor.items():
-            # Pseudo-gradient = theta_anchor - theta_local
-            delta[k] = prev - cur[k].detach().float().cpu()
 
-        next_error_feedback = dict(self.error_feedback)
-        blob, comp_stats = pack_sparse_delta(delta, next_error_feedback, density=self.density)
+        def stream_delta():
+            # One fp32 pseudo-gradient tensor at a time (theta_anchor - theta_local), never the whole-model dict.
+            for k, prev in self.anchor.items():
+                yield k, prev - cur[k].detach().float().cpu()
+
+        # The new residuals go to a separate dict and replace self.error_feedback only after the push succeeded.
+        next_error_feedback: dict[str, torch.Tensor] = {}
+        blob, comp_stats = pack_sparse_delta(
+            stream_delta(), self.error_feedback, density=self.density, new_error_feedback=next_error_feedback
+        )
         req = urllib.request.Request(
             f"{self.url}/push",
             data=blob,
@@ -429,6 +528,7 @@ class SparseLoCoWorker:
                 "X-Orrery-Worker": self.worker_id,
                 "X-Orrery-Base-Version": str(self.base_version),
                 "X-Orrery-Local-Steps": str(local_steps),
+                **({_AUTH_HEADER: self.auth_token} if self.auth_token is not None else {}),
             },
         )
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:

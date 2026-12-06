@@ -900,9 +900,10 @@ def test_sparseloco_compiled_prefix_roundtrip_and_tied_embedding_sent_once():
         sent: dict[str, list[str]] = {}
         real_pack = sl.pack_sparse_delta
 
-        def spy(delta, error_feedback, density=0.05):
-            sent["keys"] = sorted(delta.keys())
-            return real_pack(delta, error_feedback, density=density)
+        def spy(delta, error_feedback, density=0.05, new_error_feedback=None):
+            items = list(delta.items() if hasattr(delta, "items") else delta)  # a mapping or a (name, tensor) stream
+            sent["keys"] = sorted(k for k, _ in items)
+            return real_pack(items, error_feedback, density=density, new_error_feedback=new_error_feedback)
 
         sl.pack_sparse_delta = spy
         try:
