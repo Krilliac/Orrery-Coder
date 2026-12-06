@@ -671,3 +671,25 @@ def test_token_docstring_does_not_claim_isolation_hides_the_marker():
     doc = " ".join(ex.append_completion_token.__doc__.split())
     assert "forge a pass" in doc and "not an adversarial candidate" in doc
     assert "adversarial authenticity requires isolation" not in doc
+
+
+# ---------------------------------------------------------------------------------------------- #26 luaunit
+def test_lua_without_luaunit_is_unavailable_and_lua_path_is_forwarded(monkeypatch, tmp_path):
+    which = {"lua": "/x/lua"}
+    monkeypatch.setattr(ex, "_TOOLCHAIN_CACHE", None)
+    monkeypatch.setattr(ex.shutil, "which", lambda name, *a, **k: which.get(name))
+    monkeypatch.setattr(ex, "find_git_bash", lambda: None)
+    monkeypatch.setattr(ex, "_probe", lambda argv, *a, **k: "probe failed: rc=1: module 'luaunit' not found" if "-e" in argv else "Lua 5.4")
+    try:
+        lua = ex.detect_toolchains(refresh=True)["lua"]
+        assert lua.available is False and "luaunit" in lua.version
+        monkeypatch.setattr(ex, "_TOOLCHAIN_CACHE", None)
+        monkeypatch.setattr(ex, "_probe", lambda argv, *a, **k: "Lua 5.4")
+        assert ex.detect_toolchains(refresh=True)["lua"].available is True
+    finally:
+        monkeypatch.setattr(ex, "_TOOLCHAIN_CACHE", None)
+    monkeypatch.setenv("LUA_PATH", "/opt/lua/?.lua;;")
+    seen = {}
+    monkeypatch.setattr(ex, "_run_only", lambda argv, work, env, rt, tail: seen.update(env=env))
+    ex._exec_lua("print(1)", str(tmp_path), {"lua": ex.Toolchain(True, "v", "lua", {})}, 5, 5, 100)
+    assert seen["env"]["LUA_PATH"] == "/opt/lua/?.lua;;"

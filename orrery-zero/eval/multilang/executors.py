@@ -256,13 +256,16 @@ class Toolchain(NamedTuple):
 
 
 _PROBE_FAILED = "probe failed"
+# luarocks installs are found through these; the scrubbed HOME hides the per-user tree, so a user-level luaunit is only
+# reachable when the trusted host environment names it here.
+_LUA_ENV_ALLOW = ("LUA_PATH", "LUA_CPATH", "LUA_PATH_5_4", "LUA_CPATH_5_4", "LUA_PATH_5_3", "LUA_CPATH_5_3")
 
 
-def _probe(argv: list, timeout: float = 30.0) -> str:
+def _probe(argv: list, timeout: float = 30.0, extra_allow: tuple = ()) -> str:
     """First line of the tool's version output; failures (launch error or non-zero exit) start with ``probe failed``."""
     try:
         r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
-                           env=scrub_env(extra_allow=("DOTNET_CLI_HOME",)))
+                           env=scrub_env(extra_allow=("DOTNET_CLI_HOME",) + tuple(extra_allow)))
     except Exception as exc:
         return f"{_PROBE_FAILED}: {type(exc).__name__}"
     text = (r.stdout.strip() or r.stderr.strip()).splitlines()
@@ -384,6 +387,11 @@ def detect_toolchains(refresh: bool = False) -> dict:
         simple("py", (), [])  # replaced below
         tc["py"] = Toolchain(True, "Python " + sys.version.split()[0], sys.executable, {})
         simple("lua", ("lua", "lua5.4", "lua54", "lua5.3", "luajit"), ["-v"])
+        if tc["lua"].available:
+            # MultiPL-E Lua tests start with require('luaunit'): without it every sample would fail as "module not found".
+            unit = _probe([tc["lua"].exe, "-e", "require('luaunit')"], extra_allow=_LUA_ENV_ALLOW)
+            if unit.startswith(_PROBE_FAILED):
+                tc["lua"] = Toolchain(False, f"luaunit module not loadable ({unit})", None, {})
         simple("php", ("php",), ["--version"])
         simple("rb", ("ruby",), ["--version"])
         simple("go", ("go",), ["version"])
@@ -635,7 +643,7 @@ def _exec_py(src, work, tc, rt, ct, tail):
 
 def _exec_lua(src, work, tc, rt, ct, tail):
     f = Path(work, "main.lua"); _write(f, src)
-    return _run_only([tc["lua"].exe, str(f)], work, scrub_env(tmp_dir=work), rt, tail)
+    return _run_only([tc["lua"].exe, str(f)], work, scrub_env(tmp_dir=work, extra_allow=_LUA_ENV_ALLOW), rt, tail)
 
 
 def _exec_sh(src, work, tc, rt, ct, tail):
