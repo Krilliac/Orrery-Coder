@@ -133,7 +133,8 @@ def test_msvc_verification_contains_every_process_and_clears_secrets(monkeypatch
 
     monkeypatch.setattr(cpp_mutator, "spawn_contained", spawn, raising=False)
     monkeypatch.setattr(cpp_mutator.subprocess, "run", lambda *a, **k: pytest.fail("native subprocess.run bypassed containment"))
-    result = cpp_mutator.verify_cpp_pair_with_msvc("return 0;", "return 1;", "0", "1", "", vcvars64=vcvars)
+    result = cpp_mutator.verify_cpp_pair_with_msvc("return 0;", "return 1;", "0", "1", "", vcvars64=vcvars,
+                                                  allow_unsandboxed_exec=True)
     assert result["verified"]
     assert len(calls) == len(closed) == 6
     assert all("ORRERY_FIXTURE_SECRET" not in kwargs["env"] for _, kwargs, _ in calls)

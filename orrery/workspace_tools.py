@@ -4,6 +4,12 @@ The host owns the session directory and must not let other processes mutate it
 concurrently. This is an action allowlist, not an OS sandbox. Project code is
 never executed here: a host-supplied trusted test runner owns that boundary.
 Shell inspection runs on an ephemeral copy containing only declared files.
+
+Accepted native-execution exception: ``_shell`` spawns a pinned host interpreter (powershell, bash or
+sh) via plain ``subprocess.run`` without the execution guard. Model text never becomes interpreter
+code: ``_inspection`` maps the action onto four read-only verbs (pwd, ls, cat, grep -F) with
+validated declared-file paths, and the interpreter runs fixed scripts with an empty environment on a
+staged copy under a wall-clock timeout. Any other argv is rejected before a process is created.
 """
 from __future__ import annotations
 

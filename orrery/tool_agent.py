@@ -111,6 +111,10 @@ def open_judge(assets):
     # It is selected by the session owner, never through a model tool argument.
     optional=assets/"wasm"/"runtime-env"/"Lib"/"site-packages"
     if optional.is_dir() and str(optional) not in sys.path:
+        # Never put a directory that resolves outside the assets bundle on the host import path.
+        base=assets.resolve()
+        if base not in optional.resolve().parents:
+            raise ValueError(f"{optional} resolves outside the assets directory {assets}")
         sys.path.append(str(optional))
     from orrery.wasm_python_eval import WasmPythonJudge
     return WasmPythonJudge(assets/"wasm"/"runtime")
