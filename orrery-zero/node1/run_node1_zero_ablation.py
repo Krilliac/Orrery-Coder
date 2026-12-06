@@ -28,7 +28,12 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 OZERO = HERE.parent
 REPO = OZERO.parent
-WORK = REPO.parent.parent
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from orrery.artifact_paths import resolve_work_root  # noqa: E402
+
+WORK = resolve_work_root(REPO, outside=REPO.parent.parent)
 
 REMOTE_ROOT = r"C:\NewBuild\workspaces\orrery-ensemble-r06\orrery-zero-node"
 REMOTE_R13 = r"C:\NewBuild\workspaces\orrery-ensemble-r06\orrery-round13-node"

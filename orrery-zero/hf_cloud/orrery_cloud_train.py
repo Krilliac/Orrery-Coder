@@ -54,6 +54,8 @@ def _find_repo_root(start: Path | None = None) -> Path | None:
 
 
 REPO_ROOT: Path | None = _find_repo_root()
+
+
 def _resolve_controller_work_root(repo_root: Path | None) -> Path | None:
     """Controller-only: reuse the shared resolver (the remote worker copy has no repo, so WORK_ROOT stays None)."""
     if repo_root is None:

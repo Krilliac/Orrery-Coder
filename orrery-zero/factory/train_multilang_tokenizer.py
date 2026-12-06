@@ -41,16 +41,15 @@ for _p in (str(REPO_ROOT), str(HERE)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from orrery.artifact_paths import resolve_work_root  # noqa: E402
+from orrery.artifact_paths import portable_path, resolve_work_root  # noqa: E402
 import build_multilang_shards as _bms  # noqa: E402
-
-WORK_DEFAULT = resolve_work_root(REPO_ROOT, outside=REPO_ROOT.parent.parent)  # folder containing ``publish-orrery``
 from orrery import code_tokenizer as _ct  # noqa: E402
-from orrery.artifact_paths import portable_path
 from orrery import formats  # noqa: E402
 from orrery.data_pipeline import compute_file_sha256  # noqa: E402
 from orrery.dataset_files import validate_language  # noqa: E402
 from orrery.train_lm import tokenizer_missing_byte_symbols  # noqa: E402
+
+WORK_DEFAULT = resolve_work_root(REPO_ROOT, outside=REPO_ROOT.parent.parent)  # folder containing ``publish-orrery``
 
 REPORT_NAME = "MULTILANG-TOKENIZER-REPORT.json"
 TOKENIZER_MANIFEST_NAME = "tokenizer_manifest.json"

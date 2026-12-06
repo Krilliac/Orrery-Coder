@@ -20,20 +20,29 @@ def _publish_orrery_parent(checkout: Path) -> Path | None:
     return None
 
 
+def _checked_work_root(value: str | Path, *, must_exist: bool, origin: str) -> Path:
+    """Shared validation for an explicit work root (argument or ``ORRERY_WORK_ROOT``)."""
+    candidate = Path(value).expanduser().absolute()
+    if _is_filesystem_root(candidate):
+        raise ValueError(f"Work root must not be a filesystem or drive root: {candidate} (from {origin})")
+    if must_exist and not candidate.is_dir():
+        raise ValueError(f"{origin} is not an existing directory: {candidate}")
+    return candidate
+
+
 def resolve_work_root(repo_root: str | Path, *, outside: str | Path | None = None) -> Path:
     """Shared work-folder resolver for scripts (holds ``orrery-zero/`` data, ``runs/``, ...).
 
-    1. ``ORRERY_WORK_ROOT`` if set: must be an existing directory, else ``ValueError`` (no silent fallback).
+    1. ``ORRERY_WORK_ROOT`` if set: must be an existing, non-root directory, else ``ValueError`` (no silent fallback).
     2. The parent of the nearest ``publish-orrery`` ancestor of ``repo_root``, so
        ``publish-orrery/<wt>``, ``publish-orrery/lanes/<wt>`` and deeper all resolve alike.
     3. Outside that layout: ``outside`` if given, else ``repo_root.parent``. Never raises here.
+
+    A repo folder that is itself named ``publish-orrery`` counts as the layout marker: the work root is its parent.
     """
     configured = os.environ.get("ORRERY_WORK_ROOT")
     if configured:
-        candidate = Path(configured).expanduser().absolute()
-        if not candidate.is_dir():
-            raise ValueError(f"ORRERY_WORK_ROOT is not an existing directory: {candidate}")
-        return candidate
+        return _checked_work_root(configured, must_exist=True, origin="ORRERY_WORK_ROOT")
     root = Path(repo_root)
     found = _publish_orrery_parent(root)
     if found is not None:
@@ -44,16 +53,14 @@ def resolve_work_root(repo_root: str | Path, *, outside: str | Path | None = Non
 def default_work_root(work_root: str | Path | None = None) -> Path:
     """External workspace used for local corpora and tokenizer artifacts.
 
-    Never resolves to a filesystem or drive root. Outside the known
+    Never resolves to a filesystem or drive root. An explicit argument or ``ORRERY_WORK_ROOT`` need not exist yet
+    (callers create output folders under it), unlike ``resolve_work_root``. Outside the known
     ``publish-orrery`` layout, requires an explicit ``work_root`` argument or
     ``ORRERY_WORK_ROOT`` environment variable.
     """
     configured = work_root if work_root is not None else os.environ.get("ORRERY_WORK_ROOT")
     if configured:
-        candidate = Path(configured).expanduser().absolute()
-        if _is_filesystem_root(candidate):
-            raise ValueError(f"Work root must not be a filesystem or drive root: {candidate}")
-        return candidate
+        return _checked_work_root(configured, must_exist=False, origin="work root")
     candidate = _publish_orrery_parent(Path(__file__).resolve().parents[1])
     if candidate is not None and not _is_filesystem_root(candidate):
         return candidate

@@ -97,8 +97,9 @@ def _load_r13_module():
     cached = sys.modules.get(mod_name)
     if cached is not None:
         cached.REPO = REPO_ROOT
-        cached.WORK = _work_root()
-        cached.R12_DIR = _work_root() / "orrery-round12"
+        work = _work_root()
+        cached.WORK = work
+        cached.R12_DIR = work / "orrery-round12"
         return cached
     import types
 
@@ -132,8 +133,9 @@ def _load_r13_module():
 
     # Fix relative path resolution when build_r13_datasets.py resides inside REPO/orrery-round13/data
     mod.REPO = REPO_ROOT
-    mod.WORK = _work_root()
-    mod.R12_DIR = _work_root() / "orrery-round12"
+    work = _work_root()
+    mod.WORK = work
+    mod.R12_DIR = work / "orrery-round12"
     return mod
 
 

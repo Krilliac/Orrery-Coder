@@ -182,3 +182,50 @@ def test_resolve_work_root_env_override_valid_and_invalid(tmp_path, monkeypatch)
     monkeypatch.setenv("ORRERY_WORK_ROOT", str(plain_file))
     with pytest.raises(ValueError, match="ORRERY_WORK_ROOT"):
         ap.resolve_work_root(repo)
+
+
+def test_work_root_env_rejects_filesystem_root_in_both_resolvers(monkeypatch):
+    fs_root = Path(ROOT.anchor)
+    monkeypatch.setenv("ORRERY_WORK_ROOT", str(fs_root))
+    with pytest.raises(ValueError, match="root"):
+        ap.resolve_work_root(ROOT)
+    with pytest.raises(ValueError, match="root"):
+        ap.default_work_root()
+
+
+def test_nonexistent_env_work_root_refused_by_resolve_but_accepted_by_default(tmp_path, monkeypatch):
+    missing = tmp_path / "not-created-yet"
+    monkeypatch.setenv("ORRERY_WORK_ROOT", str(missing))
+    with pytest.raises(ValueError, match="existing directory"):
+        ap.resolve_work_root(ROOT)
+    assert ap.default_work_root() == missing.absolute()  # callers create output folders under it (F19)
+
+
+_OUTSIDE_SITES = [
+    ("orrery/wasi_factory.py", "REPO_ROOT"),
+    ("orrery/code_tokenizer.py", "repo_default"),
+    ("orrery-zero/factory/split_heldout_by_overlap.py", "REPO_ROOT"),
+    ("orrery-zero/factory/train_multilang_tokenizer.py", "REPO_ROOT"),
+    ("orrery-zero/factory/build_orrery_zero_corpus.py", "REPO"),
+    ("orrery-zero/node1/run_node1_zero_ablation.py", "REPO"),
+]
+
+
+@pytest.mark.parametrize("rel,var", _OUTSIDE_SITES, ids=[s[0] for s in _OUTSIDE_SITES])
+def test_site_keeps_two_levels_up_outside_publish_orrery(tmp_path, monkeypatch, rel, var):
+    """Each site passes outside=<repo>.parent.parent, so a checkout outside publish-orrery behaves as before."""
+    monkeypatch.delenv("ORRERY_WORK_ROOT", raising=False)
+    tree = ast.parse((ROOT / rel).read_text(encoding="utf-8"))
+    calls = [
+        n for n in ast.walk(tree)
+        if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "resolve_work_root"
+    ]
+    assert len(calls) == 1, f"{rel}: expected exactly one resolve_work_root call"
+    call = calls[0]
+    assert isinstance(call.args[0], ast.Name) and call.args[0].id == var
+    outside = {kw.arg: kw.value for kw in call.keywords}.get("outside")
+    assert outside is not None, f"{rel}: outside= missing"
+    fake = tmp_path / "standalone" / "clone" / "repo"
+    expr = compile(ast.Expression(outside), rel, "eval")
+    outside_value = eval(expr, {var: fake})  # noqa: S307 - a literal Path expression from our own source
+    assert ap.resolve_work_root(fake, outside=outside_value) == fake.parent.parent
