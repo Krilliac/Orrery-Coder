@@ -2599,8 +2599,8 @@ def test_zerogpu_daily_harvest_quota_ledger_and_workflows(tmp_path):
     )
     assert roll_res["executed"] is True
     assert roll_res["bursts_completed"] == 2
-    # 2 bursts, each charged 2 x (75 s endpoint duration + 10 s lease overhead)
-    assert roll_res["used_seconds_today"] == pytest.approx(340.0)
+    # 2 bursts, each charged 2 x (75 s endpoint duration + 60 s lease overhead)
+    assert roll_res["used_seconds_today"] == pytest.approx(540.0)
     assert roll_res["dpo_pairs_count"] == 2
     assert roll_res["critic_rows_count"] == 4
     dpo_lines = [
@@ -2654,11 +2654,11 @@ def test_zerogpu_daily_harvest_quota_ledger_and_workflows(tmp_path):
     )
     assert score_res["scored_docs_count"] == 2
     assert score_res["accepted_docs_count"] == 1
-    assert score_res["used_seconds_today"] == pytest.approx(510.0)  # a third burst of 170 s
+    assert score_res["used_seconds_today"] == pytest.approx(810.0)  # a third burst of 270 s
 
     # Hard-stop before the 30m/40m cap, plus graceful mid-loop stop & --allow-paid-overage override
-    hv.record_burst_usage(1250.0, ledger_path=ledger, utc_date=day)  # total now 1760s = 29.3m
-    # With 40s remaining (< a 170s burst), 0 bursts fit -> ZeroGPUQuotaExceeded
+    hv.record_burst_usage(800.0, ledger_path=ledger, utc_date=day)  # total now 1610s = 26.8m
+    # With 190s remaining (< a 270s burst), 0 bursts fit -> ZeroGPUQuotaExceeded
     with pytest.raises(hv.ZeroGPUQuotaExceeded, match="allow-paid-overage"):
         hv.harvest_zerogpu_daily(
             space_id="u/orrery-zero-studio",
@@ -2681,7 +2681,7 @@ def test_zerogpu_daily_harvest_quota_ledger_and_workflows(tmp_path):
         out_dir=out_dir,
         ledger_path=ledger,
         batch_size=2,
-        burst_seconds=400.0,  # 1760 + 2 x (400 + 10) = 2580s = 43m > 40m
+        burst_seconds=400.0,  # 1610 + 2 x (400 + 60) = 2530s = 42m > 40m
         max_daily_minutes=60.0,
         allow_paid_overage=True,
         utc_date=day,
@@ -2690,7 +2690,7 @@ def test_zerogpu_daily_harvest_quota_ledger_and_workflows(tmp_path):
     assert overage_res["bursts_completed"] == 1
     assert any("PAID OVERAGE WARNING" in w for w in overage_res["warnings"])
     ledger_data = hv.load_ledger(ledger)
-    assert ledger_data["dates"][day]["overage_seconds"] == pytest.approx(820.0)
+    assert ledger_data["dates"][day]["overage_seconds"] == pytest.approx(920.0)
 
     # Secret redaction on Space failure
     secret = "hf_HarvestSecretLeak999"

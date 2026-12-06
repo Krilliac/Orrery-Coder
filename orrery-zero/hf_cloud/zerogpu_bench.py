@@ -19,7 +19,7 @@ runs on). So the bound is enforced SERVER SIDE:
     of ours, known sizes) and refuses BEFORE charging if any of that fails.
   - Each call is charged ``(declared lease + LEASE_OVERHEAD_S) x 2.0`` (the largest size factor for both sizes: HF
     can move a ``large`` call onto ``xlarge``), recorded BEFORE the call with the bounded end ``charge time + 600 s +
-    300 s + charge`` in the shared ``zerogpu_daily_harvest`` ledger (one locked check-and-record step,
+    60 s + 300 s + charge`` in the shared ``zerogpu_daily_harvest`` ledger (one locked check-and-record step,
     ``charge_if_under_cap``) and in this bench's own call log. The call is sent with ``not_after = charge time + 600 s``
     and waited on with a finite timeout; the end stamp after the call is informational and can only extend the bound.
   - A call is refused if the charge would take the shared ledger's rolling-24-hour total (the same window the

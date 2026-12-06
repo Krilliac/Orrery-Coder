@@ -26,7 +26,7 @@ Strict 40-min/day Pro free-quota guardrail:
     ``charge_if_under_cap`` is the only way callers check the cap and record a charge.
   - The queue bound is ENFORCED, not assumed. The Space apps carry a server-side deadline gate (``_check_gate``):
     a plain CPU wrapper that refuses the call before the ``@spaces.GPU`` function if the client's ``not_after``
-    has passed or is too far ahead. A charge stores ``time_utc_end = start + GATE_WINDOW_S + ACQUIRE_BOUND_S +
+    has passed or is too far ahead. A charge stores ``time_utc_end = start + GATE_WINDOW_S + MAX_CLOCK_SKEW_S + ACQUIRE_BOUND_S +
     charge`` at charge time (under the lock, before any network call), so a burst counts until 24 h after that
     bound whatever happens later (a kill, a hang, a cancel that the Space ignores). ``finish_burst`` can only
     extend it and is informational. Every charge uses ``ZEROGPU_MAX_SIZE_FACTOR`` (2.0: HF may move a ``large``
@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+import concurrent.futures
 import contextlib
 from datetime import datetime, timedelta, timezone
 import json
@@ -85,10 +86,12 @@ ROLLING_WINDOW = timedelta(hours=24)
 # Every charge is taken at the largest size factor: HF can move a ``large`` call that no longer fits onto
 # ``xlarge`` at 2x quota, and the lease is billed with a small overhead on top of the declared duration.
 ZEROGPU_MAX_SIZE_FACTOR = 2.0
-LEASE_OVERHEAD_S = 10.0
+# A community report says quota is charged while a call waits for a GPU (about 60 s), so the overhead covers that.
+LEASE_OVERHEAD_S = 60.0
 KNOWN_SIZES = frozenset({"large", "xlarge"})
 # Server-side deadline gate. The client sends ``not_after = charge_time + GATE_WINDOW_S``; the Space refuses a call
-# whose deadline has passed or is too far ahead, so billing ends at most ``not_after + ACQUIRE_BOUND_S + lease``
+# whose deadline has passed or is too far ahead, so billing ends at most ``not_after + MAX_CLOCK_SKEW_S +
+# ACQUIRE_BOUND_S + lease`` (the Space may think the deadline is up to a clock skew later than we do)
 # (assumption: ``spaces`` waits at most ACQUIRE_BOUND_S for a GPU, and Space and client clocks agree within
 # MAX_CLOCK_SKEW_S).
 GATE_VERSION = 1
@@ -309,8 +312,9 @@ def _checked_seconds(value: Any, what: str) -> float:
 
 def _burst_floor_seconds(burst: Mapping[str, Any], secs: float) -> float:
     """How long past its stamp a burst counts at least: its gate bound, the manual floor, or the legacy floor."""
-    if burst.get("gate") == GATE_VERSION:
-        return GATE_WINDOW_S + ACQUIRE_BOUND_S + secs
+    gate = burst.get("gate")
+    if type(gate) is int and gate == GATE_VERSION:  # not True, not 1.0
+        return GATE_WINDOW_S + MAX_CLOCK_SKEW_S + ACQUIRE_BOUND_S + secs
     if burst.get("kind") == "manual":
         return MAX_QUEUE_WAIT_S
     return LEGACY_UNGATED_FLOOR_S
@@ -322,7 +326,7 @@ def rolling_usage_seconds(data: Mapping[str, Any], clock: datetime) -> float:
     Timestamped bursts count when their effective end is after ``clock - 24h - margin`` (no upper bound: a burst
     stamped after ``clock`` still counts; one stamped more than a minute after the REAL clock is logged as
     future-dated). The effective end is the LATER of ``start + floor`` and the stored ``time_utc_end``, where the
-    floor is ``GATE_WINDOW_S + ACQUIRE_BOUND_S + seconds`` for a gated charge, ``MAX_QUEUE_WAIT_S`` for a manual
+    floor is ``GATE_WINDOW_S + MAX_CLOCK_SKEW_S + ACQUIRE_BOUND_S + seconds`` for a gated charge, ``MAX_QUEUE_WAIT_S`` for a manual
     entry and ``LEGACY_UNGATED_FLOOR_S`` for anything else; a missing, unparsable or earlier end therefore only
     means ``start + floor``. A burst with an unparsable start counts always. A legacy per-date entry (seconds in
     ``dates`` not covered by timestamped bursts of that date) counts as if it happened at the end of its date, so
@@ -376,7 +380,7 @@ def _append_burst(
     """Add one stamped burst to the loaded ledger ``data`` (caller holds the lock and saves). Returns (entry, burst).
 
     ``gate=True`` (a charge for a call that goes through the Space's deadline gate) writes ``"gate": GATE_VERSION``
-    and the bounded end ``stamp + GATE_WINDOW_S + ACQUIRE_BOUND_S + seconds``. Otherwise the entry is ``"kind":
+    and the bounded end ``stamp + GATE_WINDOW_S + MAX_CLOCK_SKEW_S + ACQUIRE_BOUND_S + seconds``. Otherwise the entry is ``"kind":
     "manual"`` (usage recorded after the fact) with no end."""
     if not math.isfinite(seconds) or seconds < 0:
         raise ValueError(f"seconds must be finite and >= 0, got {seconds}")
@@ -399,7 +403,7 @@ def _append_burst(
     if gate:
         burst["gate"] = GATE_VERSION
         burst["time_utc_end"] = (
-            stamp + timedelta(seconds=GATE_WINDOW_S + ACQUIRE_BOUND_S + burst["seconds"])
+            stamp + timedelta(seconds=GATE_WINDOW_S + MAX_CLOCK_SKEW_S + ACQUIRE_BOUND_S + burst["seconds"])
         ).isoformat()
     else:
         burst["kind"] = "manual"
@@ -486,7 +490,7 @@ def finish_burst(burst_id: str, *, ledger_path: Path | None = None, now: datetim
     """Stamp a burst's ``time_utc_end`` (real time, or ``now``) once its call has ended, under the ledger lock.
 
     INFORMATIONAL: it is the Space's deadline gate that bounds a burst, and ``charge_if_under_cap`` already stored
-    that bound as the end (``start + GATE_WINDOW_S + ACQUIRE_BOUND_S + charge``). The stored end is the LATER of the
+    that bound as the end (``start + GATE_WINDOW_S + MAX_CLOCK_SKEW_S + ACQUIRE_BOUND_S + charge``). The stored end is the LATER of the
     bound and the real end, so this can only extend the window, never shorten it. Returns False if the burst id is not in the ledger. May raise (lock timeout,
     ``PermissionError``): call sites use ``safe_finish_burst``.
     """
@@ -612,7 +616,7 @@ def submit_and_wait(client: Any, api_name: str, args: Sequence[Any], *, not_afte
     timeout = result_timeout_seconds(not_after_unix, lease_s)
     try:
         return job.result(timeout=timeout)
-    except TimeoutError:
+    except (TimeoutError, concurrent.futures.TimeoutError):  # distinct classes before Python 3.11
         try:
             job.cancel()
         except Exception:  # noqa: BLE001 - cancelling is best effort; the timeout is the error that matters

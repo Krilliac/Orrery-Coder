@@ -157,12 +157,12 @@ def _check_gate(not_after: Any) -> float:
     return float(not_after)
 
 
-@gpu("large")
+@gpu(ENDPOINT_SIZES["/bench_large"])
 def _bench_large_gpu(config_json: str, duration_s: float) -> str:
     return _bench(config_json, duration_s, "large")
 
 
-@gpu("xlarge")
+@gpu(ENDPOINT_SIZES["/bench_xlarge"])
 def _bench_xlarge_gpu(config_json: str, duration_s: float) -> str:
     return _bench(config_json, duration_s, "xlarge")
 

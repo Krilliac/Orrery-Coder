@@ -385,7 +385,7 @@ def _parse_batch_payload(payload: str | list[Any], *, item_key: str) -> list[dic
     return parsed
 
 
-@gpu_decorator(duration=75)
+@gpu_decorator(duration=BATCH_GPU_DURATION_S)
 def run_v3_batch(
     prompts_json: str | list[Any],
     *,
@@ -470,7 +470,7 @@ def run_v3_batch(
     )
 
 
-@gpu_decorator(duration=75)
+@gpu_decorator(duration=BATCH_GPU_DURATION_S)
 def score_v3_batch(
     docs_json: str | list[Any],
     *,
@@ -600,6 +600,7 @@ def build_demo() -> Any:
                     seed_num,
                 ],
                 outputs=[out_code, out_telemetry],
+                api_name=False,  # a GPU endpoint with no deadline gate: UI only, never the API
             )
         with gr.Tab("Batch Harvest API"):
             batch_prompts = gr.Code(label="Prompts JSON", language="json")
