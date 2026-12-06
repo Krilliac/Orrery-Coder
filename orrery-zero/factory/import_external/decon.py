@@ -29,6 +29,7 @@ from typing import Any, Iterable, Iterator, Optional
 
 from . import reuse
 from .framework import Gate, GateResult, Row, RunContext
+from .parsing import _TREE_SITTER_MODULES
 
 
 class EvalFreezeError(Exception):
@@ -251,12 +252,20 @@ class DeconAstTierError(EvalFreezeError):
     instead of letting a silently inert tier read as protection (exit 8 like any other freeze problem)."""
 
 
-def token_ast_hashes(lang: str, text: str, parsers: Any, min_tokens: int = 30) -> set[int]:
+# Languages the token-AST tier is meant to hash: every language with a tree-sitter grammar mapping, except Python (the base
+# decontaminator's AST check covers it). JSON (strict ``JsonParser``), markdown and other data formats are not covered.
+AST_TIER_LANGS: frozenset[str] = frozenset(_TREE_SITTER_MODULES) - {"python"}
+
+
+def token_ast_hashes(lang: str, text: str, parsers: Any, min_tokens: int = 30,
+                     covered: Iterable[str] = ()) -> set[int]:
     """Hashes of function bodies (identifiers -> ID, comments dropped, >= ``min_tokens`` tokens).
 
     Python is covered by the base decontaminator's AST check, so it yields nothing here. A language with no parser at all
-    yields nothing (the suite refuses to build when that leaves the tier empty); a parser that exists but lacks the public
-    ``function_ast_hashes`` method raises ``DeconAstTierError``.
+    yields nothing (the suite refuses to build when that leaves the tier empty). A parser without the public
+    ``function_ast_hashes`` method yields nothing for a language the tier does not cover (``JsonParser`` for ``json``), and
+    raises ``DeconAstTierError`` for a covered one: one in ``AST_TIER_LANGS`` or in ``covered`` (the languages a suite
+    actually hashed), where an inert parser would silently disable the tier.
     """
     if lang == "python":
         return set()
@@ -265,6 +274,8 @@ def token_ast_hashes(lang: str, text: str, parsers: Any, min_tokens: int = 30) -
         return set()
     fn = getattr(parser, "function_ast_hashes", None)
     if fn is None:
+        if lang not in AST_TIER_LANGS and lang not in covered:
+            return set()
         raise DeconAstTierError(f"the {lang} parser ({getattr(parser, 'name', type(parser).__name__)}) has no "
                                 f"function_ast_hashes(): the token-AST decontamination tier cannot use it")
     return set(fn(text, min_tokens))
@@ -418,9 +429,11 @@ class DeconSuite:
                  titles: Optional[set[str]] = None, numeric_ids: Optional[set[str]] = None,
                  skeletons: Optional[set[str]] = None, freeze_sha256: Optional[str] = None,
                  problem_id_strings: Optional[set[str]] = None, canary_seeds: Optional[dict[str, Any]] = None,
-                 canary_required: bool = False, token_ast_required: bool = False):
+                 canary_required: bool = False, token_ast_required: bool = False,
+                 token_ast_langs: Optional[set[str]] = None):
         self.base = base
         self.token_ast_required = token_ast_required
+        self.token_ast_langs = frozenset(token_ast_langs or ())  # languages whose eval records yielded AST hashes
         self.ngrams13 = ngrams13 or set()
         self.token_ast = token_ast or set()
         self.titles = titles or set()
@@ -461,8 +474,9 @@ class DeconSuite:
         nums: set[str] = set()
         skel: set[str] = set()
         seeds: dict[str, Any] = {}
-        ast_langs: set[str] = set()
-        ast_candidates: list[dict[str, Any]] = []
+        ast_langs: set[str] = set()  # languages that yielded hashes: a parser for them that cannot hash must raise
+        # (lang, text, hashes) of every eval string that hashed; renamed only after the loop, and only until one passes
+        ast_candidates: list[tuple[str, str, set[int]]] = []
         for p, e in files:
             for val in _iter_json_values(p):
                 rec_lang = _record_lang(val, e.get("lang"))
@@ -480,9 +494,7 @@ class DeconSuite:
                         if hs:
                             tast |= hs
                             ast_langs.add(rec_lang)
-                            ren = _renamed_ast_seed(rec_lang, s, hs, parsers)
-                            if ren is not None:
-                                ast_candidates.append(ren)
+                            ast_candidates.append((rec_lang, s, hs))
                 if isinstance(val, dict):
                     for k in _NUMBERED_KEYS:
                         v = val.get(k)
@@ -491,15 +503,18 @@ class DeconSuite:
                     set_name = _set_name(e)
                     if set_name:
                         _collect_canary_seed(seeds, set_name, val)
-        for ren in ast_candidates:
+        for c_lang, c_text, c_hashes in ast_candidates:
             # the seed must reach the token-AST tier: DeconSuite.check tries the base and 13-gram tiers first, so a renamed
-            # text that either of them already catches would pass with an inert AST tier
-            if not ng.isdisjoint(ngram_hashes(ren["text"])):
+            # text that either of them already catches would pass with an inert AST tier. Checked against the complete
+            # 13-gram set (hence after the loop); renaming stops at the first candidate that passes.
+            ren = _renamed_ast_seed(c_lang, c_text, c_hashes, parsers)
+            if ren is None or not ng.isdisjoint(ngram_hashes(ren["text"])):
                 continue
             if base is not None and base.check_document(ren["text"]):
                 continue
             seeds["token_ast"] = ren
             break
+        del ast_candidates
         if require_token_ast and not tast:
             raise DeconAstTierError(
                 "the token-AST decontamination tier has no hashes: no non-Python eval record yielded a function body "
@@ -508,7 +523,8 @@ class DeconSuite:
         seeds.setdefault("multipl_e_csharp_synthetic", {"text": _synthetic_cs_shell()})
         return cls(base=base, ngrams13=ng, token_ast=tast, titles=titles, numeric_ids=nums, skeletons=skel,
                    freeze_sha256=freeze["eval_freeze_sha256"], problem_id_strings=id_strings,
-                   canary_seeds=seeds, canary_required=True, token_ast_required=bool(require_token_ast))
+                   canary_seeds=seeds, canary_required=True, token_ast_required=bool(require_token_ast),
+                   token_ast_langs=ast_langs)
 
     def check(self, row: Row, parsers: Any = None) -> Optional[str]:
         text = row.text or ""
@@ -519,7 +535,7 @@ class DeconSuite:
         if self.ngrams13 and not self.ngrams13.isdisjoint(ngram_hashes(text)):
             return "13gram"
         if self.token_ast and row.lang and row.lang != "python":
-            if not self.token_ast.isdisjoint(token_ast_hashes(row.lang, text, parsers)):
+            if not self.token_ast.isdisjoint(token_ast_hashes(row.lang, text, parsers, covered=self.token_ast_langs)):
                 return "token_ast"
         shell = multipl_e_shell(text, row.lang)
         if shell:

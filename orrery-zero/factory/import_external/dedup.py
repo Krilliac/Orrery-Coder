@@ -15,7 +15,7 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Optional
+from typing import Any, Callable, Iterable, Iterator, Optional
 
 import numpy as np
 
@@ -33,15 +33,21 @@ class V4IndexError(RuntimeError):
     """The v4 inputs are inconsistent; a truncated index would silently pass duplicates, so this is hard."""
 
 
+_CANON: Optional[Callable[[str], str]] = None
+
+
 def canon_repo(repo: Optional[str]) -> Optional[str]:
     """Repository identity used by the v4 split (``build_multilang_shards._canon``: strip + casefold); None for no repo.
 
     Blank values have no identity and never match. The split's own function is used, not a copy, so the two cannot
     drift (tests pin the equality).
     """
+    global _CANON
     if not isinstance(repo, str) or not repo.strip():
         return None
-    return reuse.build_multilang_shards()._canon(repo)
+    if _CANON is None:  # resolved once: this runs per row in the held-out repository check
+        _CANON = reuse.build_multilang_shards()._canon
+    return _CANON(repo)
 
 
 def strip_meta(text: str) -> str:

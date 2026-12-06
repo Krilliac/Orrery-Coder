@@ -194,9 +194,10 @@ def runtime_canaries(index: Any, spec: Any) -> list[tuple[Row, str]]:
         raise CanaryUnavailable("the v4 index has no held-out repositories (held-out jsonl rows carry no 'repo'): the "
                                 "repository exclusion cannot be proven")
     for k, repo in enumerate(repos[:2]):
-        # a spelling variant (case + surrounding whitespace) of the held-out repo, with text that is in no index
+        # a spelling variant (case + surrounding whitespace) of the held-out repo, with text that is in no index. Only ASCII
+        # letters change case: str.upper() of a non-ASCII id (e.g. "ß" -> "SS") need not casefold back to the stored id
         r = _v4_row(spec, f"heldout_repo_{k}", "python", "repo_canary.py", _unique_text(f"repo_canary_{k}"), "heldout_overlap")
-        r.repo = f"  {repo.upper()} "
+        r.repo = "  " + "".join(ch.swapcase() if ch.isascii() else ch for ch in repo) + " "
         out.append((r, "drop"))
     for k, smp in enumerate(samples["heldout"]):
         out.append((_v4_row(spec, f"heldout_exact_{k}", "python", "heldout.py", smp["text"], "exact_dedup"), "drop"))

@@ -330,7 +330,15 @@ _PERMISSIVE_HEADERS = (
     ("MIT", re.compile(r"permission\s{1,8}is\s{1,8}hereby\s{1,8}granted,?\s{1,8}free\s{1,8}of\s{1,8}charge", re.I)),
     ("BSD", re.compile(r"redistribution\s{1,8}and\s{1,8}use\s{1,8}in\s{1,8}source\s{1,8}and\s{1,8}binary\s{1,8}forms", re.I)),
 )
-_BODY_COMMENT_START = ("//", "#", "/*", "*", "--", "<!--", "rem ")
+# Comment starts for the body scan. A lone ``*`` is a comment continuation only inside a ``/* ... */`` block (tracked by
+# the scan): outside one it is code (``*mpl = 0;``, ``*GPL, rest = parts``).
+_BODY_COMMENT_START = ("//", "#", "/*", "--", "<!--", "rem ")
+# The body scan (comment lines after the leading block) is stricter than the leading-block scan: tokens in capitals only
+# (``mpl``/``gpl`` are ordinary identifiers in commented-out code), and each hit needs a version on or right after the
+# token or a licence context word on the line.
+_BARE_TOKEN_BODY = re.compile(_BARE_TOKEN.pattern)
+_BODY_VERSION_AFTER = re.compile(r"[ \t]{0,2}(?:-|v|version[ \t]{1,2})?[ \t]{0,2}[0-9]", re.IGNORECASE)
+_BODY_CONTEXT = re.compile(r"\b(?:licen[cs]e[ds]?|released|under)\b", re.IGNORECASE)
 _COMMENT_START = ("//", "#", "/*", "*", "--", "<!--", ";", "rem ", "'", "\"\"\"", "'''", "%")
 
 
@@ -493,11 +501,21 @@ class FileLicenceScanner:
                         res.copyleft_hits.append(f"leading:{m.group(0)}")
                         res.drop_reason = "copyleft_header"
                         return res
+        in_block = False
         for line in text.split("\n"):
-            if not line.lstrip().lower().startswith(_BODY_COMMENT_START):
+            is_comment = in_block or line.lstrip().lower().startswith(_BODY_COMMENT_START)
+            opened, closed = line.rfind("/*"), line.rfind("*/")
+            if opened > closed:
+                in_block = True
+            elif closed >= 0:
+                in_block = False
+            if not is_comment:
                 continue
-            for rx in (_BARE_TOKEN, _BARE_TOKEN_CS):
+            context = _BODY_CONTEXT.search(line) is not None
+            for rx in (_BARE_TOKEN_BODY, _BARE_TOKEN_CS):
                 for m in rx.finditer(line):
+                    if not (context or any(ch.isdigit() for ch in m.group(0)) or _BODY_VERSION_AFTER.match(line, m.end())):
+                        continue
                     if not self._line_is_compat(line, m.start(), m.end()):
                         res.copyleft_hits.append(f"body:{m.group(0)}")
                         res.drop_reason = "copyleft_header"
