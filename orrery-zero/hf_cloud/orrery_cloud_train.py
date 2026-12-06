@@ -923,8 +923,10 @@ def _verify_proof_or_report(proof_path: Path) -> tuple[bool, dict[str, Any]]:
 # so a word glued to a home-like prefix stays quiet while a mount-prefixed path with a trailing separator is still
 # caught by the separator branch. The WSL drive mount (mnt/<letter>) and the /var/home form (ostree systems) count as
 # path prefixes rather than glued words, and a trailing percent sign ends the segment. A bare segment that starts with a dot is a dotfile under a sandbox home, not a user.
-# Known limits: the bare branch needs >= 2 characters in the user segment (so /mnt/c/Users/x is not caught while
-# C:\Users\x is); a UNC path such as \srv\Users\x and a trailing $ on the segment are not covered.
+# Known limits: the bare branch needs >= 2 characters in the user segment, so a WSL-mount Users path with a
+# one-character user is not caught while the drive-letter form with a one-character user is; a bare UNC path
+# (no trailing separator) or a one-character UNC user, and a trailing dollar sign on the segment, are not covered.
+# (Examples are described in words on purpose: a literal path here would trip this regex on its own file.)
 _HOME_PATH = re.compile(
     rb"(?i)(?:[a-z]:[\\/]{1,4}users[/\\]{1,4}[^\\/<>%$\x00\s\"']"
     rb"|[/\\](?:home|users)[/\\]{1,4}[^\\/<>%$\x00\s\"']{2,}[/\\]"
