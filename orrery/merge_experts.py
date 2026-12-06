@@ -27,7 +27,7 @@ import sys
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from orrery.release_hygiene import sanitize_config_dict, write_clean_json, write_derived_card
+from orrery.release_hygiene import copy_remote_code, sanitize_config_dict, write_clean_json, write_derived_card
 
 
 def _clean_key(key: str) -> str:
@@ -247,9 +247,7 @@ def merge_experts(
     save_file(base_tensors, str(output_dir / "model.safetensors"), metadata={"format": "pt"})
 
     # Copy config, trust_remote_code modules, tokenizer & metadata files
-    pkg = Path(__file__).resolve().parent
-    shutil.copy2(pkg / "configuration_orrery.py", output_dir / "configuration_orrery.py")
-    shutil.copy2(pkg / "modeling_orrery.py", output_dir / "modeling_orrery.py")
+    copy_remote_code(output_dir)
     out_cfg = sanitize_config_dict(cfg)  # canonical local auto_map; the base's remote-code pointers never survive
     if cfg_dtype_name is not None:
         out_cfg["dtype"] = cfg_dtype_name

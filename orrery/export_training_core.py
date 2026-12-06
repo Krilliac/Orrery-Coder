@@ -14,7 +14,7 @@ from orrery.configuration_orrery import OrreryConfig
 from orrery.data_pipeline import compute_tokenizer_sha256
 from orrery.document_prompts import resolve_checkpoint_doc_start, shuffled_document_id
 from orrery.modeling_orrery import OrreryForCausalLM
-from orrery.release_hygiene import scrub_release_files, audit_release_json
+from orrery.release_hygiene import scrub_release_files, audit_release_json, copy_remote_code
 
 
 def main():
@@ -54,8 +54,7 @@ def main():
         target = Path(scratch) / "export"
         model.save_pretrained(target, safe_serialization=True)
         tokenizer.save_pretrained(target)
-        for name in ("configuration_orrery.py", "modeling_orrery.py"):
-            shutil.copy2(Path(__file__).with_name(name), target / name)
+        copy_remote_code(target)
         scrub_release_files(target)
         problems = audit_release_json(target)
         if problems:

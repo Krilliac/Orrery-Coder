@@ -24,7 +24,7 @@ sys.path.insert(0, str(ROOT))
 from orrery import formats, tool_protocol
 from orrery.checkpointing import capture_rng_state, extract_clean_model_state_dict, find_non_finite_tensors, load_state_file, restore_rng_state
 from orrery.modeling_orrery import OrreryForCausalLM, set_attention_backend, unwrap_compiled_model
-from orrery.release_hygiene import audit_release_json, scrub_release_files
+from orrery.release_hygiene import audit_release_json, copy_remote_code, scrub_release_files
 from orrery.sparse_adapters import (base_model_identity, configure_sparse_expert_outputs,
                                    load_sparse_parameter_state, sparse_gradient_names,
                                    sparse_parameter_state, sparse_parameters_finite)
@@ -518,8 +518,7 @@ def export_model(model, tokenizer, directory: Path, metadata: dict):
         raw = unwrap_compiled_model(model)
         raw.save_pretrained(pending, safe_serialization=True)
         tokenizer.save_pretrained(pending)
-        for name in ("configuration_orrery.py", "modeling_orrery.py"):
-            shutil.copy2(Path(__file__).with_name(name), pending / name)
+        copy_remote_code(pending)
         scrub_release_files(pending)
         problems = audit_release_json(pending)
         if problems:

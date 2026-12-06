@@ -24,7 +24,7 @@ from safetensors import safe_open
 
 from orrery.configuration_orrery import OrreryConfig
 from orrery.modeling_orrery import OrreryForCausalLM
-from orrery.release_hygiene import audit_release_json, sanitize_config_dict, write_clean_json, write_derived_card
+from orrery.release_hygiene import audit_release_json, copy_remote_code, sanitize_config_dict, write_clean_json, write_derived_card
 
 DTYPES = {"F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16}
 SIZES = {"F32": 4, "F16": 2, "BF16": 2}
@@ -285,8 +285,7 @@ def stream_grow(src: Path, dst: Path, *, num_experts=5, top_k=2, engram_buckets=
             cfg = sanitize_config_dict(new.to_dict())
             cfg["dtype"] = str(DTYPES[dtype_name]).removeprefix("torch.")
             (pending/"config.json").write_text(json.dumps(cfg, indent=2)+"\n", encoding="utf8")
-            for name in ("configuration_orrery.py", "modeling_orrery.py"):
-                shutil.copy2(Path(__file__).with_name(name), pending/name)
+            copy_remote_code(pending)
             for name in ("generation_config.json", "tokenizer_build.json", "special_tokens_map.json",
                          "posttraining.json", "training_origin.json", "preferences.json"):
                 if (src/name).is_file():

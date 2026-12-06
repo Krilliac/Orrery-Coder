@@ -115,7 +115,7 @@ from orrery.modeling_orrery import (  # noqa: E402
     set_attention_backend,
     set_deltanet_backend,
 )
-from orrery.release_hygiene import scrub_release_files  # noqa: E402
+from orrery.release_hygiene import copy_remote_code, scrub_release_files  # noqa: E402
 from orrery.muon import (  # noqa: E402
     HybridMuonAdamW,
     build_fused_adamw_with_sparse_engram,
@@ -1741,8 +1741,7 @@ def package_hf_release(
     scrub_release_files(out_dir)  # config.json: canonical local auto_map; tokenizer_config.json: no auto_map
 
     pkg_dir = Path(__file__).resolve().parent
-    shutil.copy2(pkg_dir / "configuration_orrery.py", out_dir / "configuration_orrery.py")
-    shutil.copy2(pkg_dir / "modeling_orrery.py", out_dir / "modeling_orrery.py")
+    copy_remote_code(out_dir)
     (out_dir / "training_metrics.json").write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
 
     config = raw_model.config.to_dict()

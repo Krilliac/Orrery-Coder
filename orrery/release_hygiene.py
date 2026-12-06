@@ -8,6 +8,7 @@ package therefore goes through these helpers, and ``push_to_hf`` audits the fold
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,25 @@ CANONICAL_AUTO_MAP = {
 ALLOWED_REMOTE_MODULES = frozenset({"configuration_orrery", "modeling_orrery"})
 ALLOWED_TOKENIZER_CLASSES = ("PreTrainedTokenizerFast", "TokenizersBackend")
 REMOTE_POINTER_KEYS = ("auto_map", "custom_pipelines")
+
+# Code every release must carry. modeling_orrery.py statically imports the three siblings, which is what lets
+# transformers resolve them next to it under an explicit trust_remote_code=True; the loader refuses a bundle in
+# which one is missing. fused_deltanet_hip.py is the optional ROCm kernel that fused_deltanet.py loads by name.
+REMOTE_CODE_FILES = (
+    "configuration_orrery.py",
+    "modeling_orrery.py",
+    "delta_core.py",
+    "fused_deltanet.py",
+    "v3_core.py",
+    "fused_deltanet_hip.py",
+)
+
+
+def copy_remote_code(dst: Path) -> None:
+    """Copy the in-package modules a release needs for trust_remote_code loading into ``dst``."""
+    pkg = Path(__file__).resolve().parent
+    for name in REMOTE_CODE_FILES:
+        shutil.copy2(pkg / name, Path(dst) / name)
 
 
 def sanitize_config_dict(cfg: dict[str, Any]) -> dict[str, Any]:
