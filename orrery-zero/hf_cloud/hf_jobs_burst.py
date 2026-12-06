@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, Sequence
+from decimal import ROUND_CEILING, Decimal
 import json
 import math
 import os
@@ -60,8 +61,24 @@ WORKER_DEPENDENCIES: tuple[str, ...] = (
 # hid a Linux-only conflict (torch 2.14.1 requires triton>=3.8.0,<3.9 on Linux) until a paid job failed.
 LINUX_RESOLVE_PLATFORM = "x86_64-manylinux_2_28"
 LINUX_RESOLVE_TIMEOUT_S = 180.0
+LINUX_RESOLVE_INDEX_URL = "https://pypi.org/simple"
 _RESOLVE_ERROR_MAX_CHARS = 2000
 _RESOLVE_KEEP = ("torch", "triton", "flash-linear-attention", "fla-core")
+
+
+def ceil_usd(value: Any) -> float:
+    """Round a USD amount UP to 4 decimals (via Decimal of its shortest repr, so a value already at 4 decimals is
+    unchanged). Estimates use this and billed actuals use it too, so estimate >= true cost always holds."""
+    return float(Decimal(str(value)).quantize(Decimal("0.0001"), rounding=ROUND_CEILING))
+
+
+def estimate_cost_usd(max_minutes: Any, hourly_usd: Any) -> float:
+    """Worst-case cost of ``max_minutes`` at ``hourly_usd`` per hour, rounded up to 4 decimals."""
+    return float(
+        (Decimal(str(hourly_usd)) * Decimal(str(max_minutes)) / Decimal(60)).quantize(
+            Decimal("0.0001"), rounding=ROUND_CEILING
+        )
+    )
 
 
 class LinuxResolutionError(RuntimeError):
@@ -73,8 +90,13 @@ class UvNotFoundError(LinuxResolutionError):
 
 
 def _resolver_env() -> dict[str, str]:
-    """Environment for the resolver: the caller's, minus anything secret-named (no token reaches uv)."""
-    return {k: v for k, v in os.environ.items() if not _SECRET_KEY_RE.search(k)}
+    """Environment for the resolver: the caller's, minus secret-named and ``UV_*`` variables (no token reaches uv, and
+    local uv settings cannot make the preflight differ from the job, which runs with a clean uv)."""
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if not _SECRET_KEY_RE.search(k) and not k.upper().startswith("UV_")
+    }
 
 
 def _compact_resolver_error(text: str) -> str:
@@ -104,7 +126,8 @@ def resolve_linux_dependencies(
     if not uv:
         raise UvNotFoundError("uv was not found on PATH; cannot check that the job's dependencies resolve on Linux")
     cmd = [
-        uv, "pip", "compile", "-", "--python-platform", LINUX_RESOLVE_PLATFORM,
+        uv, "pip", "compile", "-", "--no-config", "--index-url", LINUX_RESOLVE_INDEX_URL,
+        "--python-platform", LINUX_RESOLVE_PLATFORM,
         "--python-version", str(python_version), "--no-header", "--no-annotate", "--color", "never",
     ]
     run = runner if runner is not None else subprocess.run
@@ -113,7 +136,8 @@ def resolve_linux_dependencies(
             cmd,
             input=chr(10).join(reqs) + chr(10),
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=float(timeout_s),
             env=_resolver_env(),
             check=False,
@@ -726,7 +750,7 @@ def build_burst_job_spec(
     clean_secrets = _validate_secret_names(secret_names)
 
     hourly = float(info["hourly_usd_est"])
-    estimated_cost = round((max_minutes / 60.0) * hourly, 4)
+    estimated_cost = estimate_cost_usd(max_minutes, hourly)
     safe_cap = int(info["safe_max_minutes"])
     cost_exceeded = estimated_cost > cap
     wall_exceeded = max_minutes > safe_cap

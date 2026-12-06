@@ -27,6 +27,7 @@ import argparse
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
+from decimal import ROUND_CEILING, Decimal
 import hashlib
 import json
 import math
@@ -303,6 +304,11 @@ def _ledger_lock(p: Path, timeout_s: float | None = None) -> Any:
             pass
 
 
+def _ceil_usd(value: Any) -> float:
+    """Round a USD amount UP to 4 decimals (a value already at 4 decimals is unchanged)."""
+    return float(Decimal(str(value)).quantize(Decimal("0.0001"), rounding=ROUND_CEILING))
+
+
 def add_pending_spend(*, estimated_usd: float, flavor: str, max_minutes: int, path: Path | None = None) -> str:
     """Record a launch BEFORE it is submitted. Returns the entry id; the entry counts from this moment on."""
     p = _resolve_spend_ledger(path)
@@ -321,7 +327,7 @@ def add_pending_spend(*, estimated_usd: float, flavor: str, max_minutes: int, pa
             "job_id": None,
             "flavor": flavor,
             "max_minutes": int(max_minutes),
-            "estimated_usd": round(est, 4),
+            "estimated_usd": _ceil_usd(est),
         }
     )
     _write_ledger(p, data)
@@ -463,7 +469,8 @@ def finalize_spend_from_evidence(
         raise ValueError(f"Evidence refused: unknown flavor ({exc})") from exc
     rate = float(flavor_info["hourly_usd_est"])
     billed_minutes = max(1, math.ceil((finished - created).total_seconds() / 60.0))
-    actual = round(billed_minutes * rate / 60.0, 4)
+    # Round UP to 4 decimals: recorded spend must never be understated.
+    actual = _ceil_usd(Decimal(str(rate)) * billed_minutes / Decimal(60))
     sha = hashlib.sha256(evidence_bytes).hexdigest()
 
     with _ledger_lock(p):
@@ -493,7 +500,7 @@ def finalize_spend_from_evidence(
         if not -EVIDENCE_MATCH_BEFORE_S <= delta <= EVIDENCE_MATCH_AFTER_S:
             raise ValueError(f"Evidence refused: job created {delta:.0f}s from the ledger entry, outside the match window")
         estimate = _entry_usd(entry, p)
-        if actual > estimate:
+        if Decimal(str(actual)) > Decimal(str(estimate)):
             raise ValueError(f"Evidence refused: actual ${actual:.4f} exceeds the entry's estimate ${estimate:.4f}")
         entry["status"] = EVIDENCE_FINALIZED_STATUS
         entry["actual_usd"] = actual
@@ -630,6 +637,44 @@ def calibration_step_cap(window_minutes: float, tokens_per_step: int, max_tok_s:
     if int(tokens_per_step) <= 0:
         raise ValueError("tokens_per_step must be positive")
     return int(math.ceil(calibration_token_cap(window_minutes, max_tok_s) / int(tokens_per_step)))
+
+
+# Calibration data floor. Real throughput is unknown until the job runs, so the staged train data must hold at least
+# this many tokens per second of window (well under the 500k ceiling above, over a plausible H200 rate) or the launch
+# is refused unless epoch wrapping is accepted explicitly. The worker always lets a calibration wrap epochs, so
+# exhaustion can never kill a paid window; the floor only keeps a wrapped-over tiny dataset from being a surprise.
+CALIBRATION_MIN_DATA_TOK_S: float = 300_000.0
+
+
+def validate_calibrate_minutes(value: Any) -> float:
+    """A calibration window must be a positive finite number of minutes (no bool, inf, NaN, zero or negative)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"calibrate_minutes must be a positive finite number, got {value!r}")
+    v = float(value)
+    if not math.isfinite(v) or v <= 0.0:
+        raise ValueError(f"calibrate_minutes must be a positive finite number, got {value!r}")
+    return v
+
+
+def calibration_staged_train_tokens(data_dir: Path, max_train_shards: int | None = None) -> int:
+    """Train tokens the staging step would upload from ``data_dir`` (its ``manifest.json``), with the same first-N
+    shard subset rule as ``stage --max-train-shards``. Reads only the manifest."""
+    manifest_file = Path(data_dir) / "manifest.json"
+    if not manifest_file.is_file():
+        raise FileNotFoundError(f"Calibration data check needs {manifest_file}")
+    manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    listed = (manifest.get("shards") or {}).get("train_shards")
+    if not isinstance(listed, list) or not listed:
+        raise ValueError(f"{manifest_file} is not a sharded manifest (shards.train_shards)")
+    if max_train_shards is not None:
+        if isinstance(max_train_shards, bool) or not isinstance(max_train_shards, int) or max_train_shards < 1:
+            raise ValueError(f"max_train_shards must be a positive integer, got {max_train_shards!r}")
+        if max_train_shards >= len(listed):
+            raise ValueError(
+                f"--max-train-shards {max_train_shards} is not smaller than the {len(listed)} train shards; omit it to stage all"
+            )
+        listed = listed[:max_train_shards]
+    return sum(int(info["num_tokens"]) for info in listed)
 
 
 _TOKEN_REDACT_RE = re.compile(r"hf_[A-Za-z0-9]{6,}")
@@ -1843,6 +1888,8 @@ def launch_cloud_training(
     override_cumulative_cap: bool = False,
     spend_ledger_override: bool = False,
     linux_resolver: Any | None = None,
+    calibration_data_dir: Path | None = None,
+    max_train_shards: int | None = None,
 ) -> dict[str, Any]:
     """Single launch path via hf_jobs_burst enforcing credit cap, single-GPU & max_params.
 
@@ -1854,9 +1901,23 @@ def launch_cloud_training(
     Before any launch (dry-run included) the exact ``--with`` list is resolved for Linux with ``uv pip compile``
     (``linux_resolver`` overrides the resolver, for tests); a failure refuses the launch. A missing uv refuses
     ``execute`` and only warns in a dry-run.
+    A calibration also checks its data: ``calibration_data_dir`` (+ ``max_train_shards``) names the local shard set that
+    ``stage`` uploads, and its train token count must reach ``CALIBRATION_MIN_DATA_TOK_S`` x window or the launch is
+    refused (dry-run and execute) unless ``allow_epochs`` accepts that the data wraps. ``execute`` without
+    ``calibration_data_dir`` is refused for the same reason unless ``allow_epochs``. The worker lets every calibration
+    wrap epochs so running out of data can never end the window early.
     """
     hf_jobs_burst, _ = _import_controller_deps()
     calibrate = calibrate_minutes is not None
+    if calibrate:
+        calibrate_minutes = validate_calibrate_minutes(calibrate_minutes)
+        if lr_sweep:
+            raise ValueError(
+                "--lr-sweep cannot be combined with --calibrate-minutes: the sweep trains extra runs inside the window and "
+                "would corrupt the throughput measurement"
+            )
+    elif calibration_data_dir is not None or max_train_shards is not None:
+        raise ValueError("--calibration-data-dir / --max-train-shards only apply to a calibration (--calibrate-minutes)")
     if staging_repo is not None and (not isinstance(staging_repo, str) or not staging_repo.strip()):
         raise ValueError("staging_repo must be non-empty")
     if checkpoint_repo is not None and (not isinstance(checkpoint_repo, str) or not checkpoint_repo.strip()):
@@ -1930,7 +1991,23 @@ def launch_cloud_training(
     eff_save_every = 0.0 if calibrate else float(save_every_minutes)
 
     cal_token_cap = 0
+    cal_data_check: dict[str, Any] | None = None
     if calibrate:
+        floor_tokens = int(math.ceil(float(calibrate_minutes) * 60.0 * CALIBRATION_MIN_DATA_TOK_S))
+        if calibration_data_dir is not None:
+            staged_tokens = calibration_staged_train_tokens(Path(calibration_data_dir), max_train_shards)
+            cal_data_check = {"staged_train_tokens": staged_tokens, "floor_tokens": floor_tokens, "wraps": staged_tokens < floor_tokens}
+            if staged_tokens < floor_tokens and not allow_epochs:
+                raise ValueError(
+                    f"Staged calibration data holds {staged_tokens:,} train tokens, below the floor of {floor_tokens:,} "
+                    f"({CALIBRATION_MIN_DATA_TOK_S:,.0f} tok/s x {float(calibrate_minutes):g} min); stage more shards or pass "
+                    "--allow-epochs to accept that the data wraps"
+                )
+        elif execute and not allow_epochs:
+            raise ValueError(
+                "Refusing --execute: the staged calibration data size is unknown. Pass --calibration-data-dir (and "
+                f"--max-train-shards as staged) so its token count can be checked against {floor_tokens:,}, or --allow-epochs"
+            )
         # The worker trains on whichever of steps / total_tokens ends first; neither may end before the window does.
         tokens_per_step = int(batch_size) * int(grad_accum) * int(seq_len)
         cal_token_cap = calibration_token_cap(float(calibrate_minutes))
@@ -2055,6 +2132,10 @@ def launch_cloud_training(
     except hf_jobs_burst.LinuxResolutionError as exc:
         raise RuntimeError(f"Refusing launch: {exc}") from exc
     spec["linux_resolution"] = linux_resolution
+    if calibrate and cal_data_check is None and not allow_epochs:
+        resolution_warnings.append(
+            "Staged calibration data size was NOT checked (no --calibration-data-dir); --execute would be refused"
+        )
     if resolution_warnings:
         spec["warnings"] = [*list(spec.get("warnings") or ()), *resolution_warnings]
 
@@ -2096,6 +2177,7 @@ def launch_cloud_training(
         dry["recipe"] = recipe
         dry["train_flags"] = eff_train_flags
         dry["calibration"] = calibrate
+        dry["calibration_data"] = cal_data_check
         dry["linux_resolution"] = linux_resolution
         dry["run_uv_job_kwargs"] = spec["run_uv_job_kwargs"]
         return dry
@@ -2138,6 +2220,7 @@ def launch_cloud_training(
         "cumulative_spend_usd": cumulative,
         "spend_ledger_path": ledger_str,
         "calibration": calibrate,
+        "calibration_data": cal_data_check,
         "linux_resolution": linux_resolution,
         "profile": profile,
         "preset": chosen_preset,
@@ -2715,6 +2798,8 @@ def run_remote_worker(
     worker_start_epoch = time.time()
     eff_launch_epoch = float(launch_epoch) if launch_epoch is not None else worker_start_epoch
     calibrate = calibrate_minutes is not None
+    if calibrate:
+        calibrate_minutes = validate_calibrate_minutes(calibrate_minutes)
     eff_train_flags = normalize_train_flags(train_flags)
     extra_train_argv = train_flag_argv(eff_train_flags)
     eff_token = token if token is not None else (os.environ.get("HF_TOKEN") or None)
@@ -2787,6 +2872,14 @@ def run_remote_worker(
             f"Staged bundle missing pretokenized shard manifest at {data_dir / 'manifest.json'} (B2/T2)."
         )
     verify_manifest(data_dir, tokenizer_dir=tok_dir)
+    staged_train_tokens: int | None = None
+    try:
+        _staged_manifest = json.loads((data_dir / "manifest.json").read_text(encoding="utf-8"))
+        staged_train_tokens = int(
+            sum(int(i["num_tokens"]) for i in _staged_manifest["shards"]["train_shards"])
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        staged_train_tokens = None
 
     # 4. Multi-GPU DDP spawn on CUDA when requested / multi-GPU node (B4).
     import torch
@@ -3015,7 +3108,9 @@ def run_remote_worker(
         train_argv.extend(["--max-seconds", str(max(0.5, float(calibrate_minutes) * 60.0))])
     if fp8:
         train_argv.append("--fp8")
-    if allow_epochs:
+    if allow_epochs or calibrate:
+        # A calibration is ended by --max-seconds (train_lm skips its epoch guard then), so the loader must wrap
+        # instead of raising EpochWrapError if the staged shards run out before the window does.
         train_argv.append("--allow-epochs")
     if allow_legacy_tokenizer:
         train_argv.append("--allow-legacy-tokenizer")
@@ -3103,6 +3198,13 @@ def run_remote_worker(
             "tokens_per_usd": round(tok_per_usd, 2),
             "implied_tflops": round(implied_tflops, 4),
             "active_params_per_token": active_params,
+            "staged_train_tokens": staged_train_tokens,
+            "tokens_seen": metrics.get("tokens_seen"),
+            "epochs_completed": metrics.get("epoch"),
+            "data_wrapped": bool(
+                (metrics.get("epoch") or 0) > 0
+                or (staged_train_tokens is not None and int(metrics.get("tokens_seen") or 0) > staged_train_tokens)
+            ),
             "warm_tokens_per_sec": metrics.get("warm_tokens_per_sec"),
             "peak_vram_allocated_mb": metrics.get("peak_vram_allocated_mb"),
             "peak_vram_reserved_mb": metrics.get("peak_vram_reserved_mb"),
@@ -3452,7 +3554,21 @@ def main(argv: list[str] | None = None) -> Any:
     sp_launch.add_argument("--warmup", type=int, default=None, help="LR warmup steps (worker default 60)")
     sp_launch.add_argument("--lr-sweep", action="store_true")
     sp_launch.add_argument("--fp8", action="store_true")
-    sp_launch.add_argument("--allow-epochs", action="store_true")
+    sp_launch.add_argument(
+        "--allow-epochs",
+        action="store_true",
+        help="Train over the data more than once; for a calibration, accept staged data below the token floor",
+    )
+    sp_launch.add_argument(
+        "--calibration-data-dir",
+        type=Path,
+        default=None,
+        help="Local shard dir (with manifest.json) that `stage` uploads; its train tokens are checked against the "
+        f"calibration floor ({CALIBRATION_MIN_DATA_TOK_S:,.0f} tok/s x window)",
+    )
+    sp_launch.add_argument(
+        "--max-train-shards", type=int, default=None, help="As given to `stage`: count only the first N train shards"
+    )
     sp_launch.add_argument("--allow-multi-gpu", action="store_true")
     sp_launch.add_argument(
         "--credit-cap-usd",
@@ -3585,11 +3701,17 @@ def main(argv: list[str] | None = None) -> Any:
             spend_ledger_path=args.spend_ledger,
             override_cumulative_cap=args.override_cumulative_cap,
             spend_ledger_override=args.spend_ledger_override,
+            calibration_data_dir=args.calibration_data_dir,
+            max_train_shards=args.max_train_shards,
         )
         print(json.dumps(res, indent=2))
         return res
 
     if args.command == "reconcile":
+        if args.entry_id is not None and args.evidence is None:
+            parser.error("reconcile: --entry-id only applies together with --evidence")
+        if args.namespace is not None and args.evidence is not None:
+            parser.error("reconcile: --namespace is not used with --evidence (evidence mode makes no API call)")
         if args.evidence is not None:
             res = finalize_spend_from_evidence(
                 ledger_path=args.spend_ledger, evidence_path=args.evidence, entry_id=args.entry_id
