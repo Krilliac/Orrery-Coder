@@ -1807,29 +1807,44 @@ def package_hf_release_atomically(
     metrics: dict,
     samples: list[dict],
     source_snapshot: dict[str, bytes] | None = None,
+    parent_run_id: str | None = None,
 ) -> None:
     """``package_hf_release`` into a sibling staging directory, moved to ``release_dir`` only when complete.
 
     A kill or error while the multi-GB ``model.safetensors`` is being written leaves ``release_dir`` as it was (absent,
     or the previous release) and no half-written weights under the final name; the staging directory is removed on
-    failure. An existing ``release_dir`` (a resumed run of the same lineage) is moved aside, then deleted after the swap.
+    failure. An existing ``release_dir`` is replaced only when it is empty or holds a release of this lineage
+    (``metrics["run_id"]`` or ``parent_run_id``, see ``_check_release_dir_free``); anything else is refused before
+    and again after the write, and is never moved or deleted. The replaced release is moved aside, then deleted after
+    the swap. If the swap itself fails (a file of the old release open elsewhere), the previous release is put back
+    and the complete new release stays in its staging directory, whose path is printed.
     """
     release_dir = Path(release_dir)
     token = f"{os.getpid()}-{secrets.token_hex(3)}"
     staging = release_dir.with_name(f"{release_dir.name}.partial-{token}")
     aside = release_dir.with_name(f"{release_dir.name}.replaced-{token}")
+    _check_release_dir_free(release_dir, metrics.get("run_id"), parent_run_id)
     try:
         package_hf_release(model, tokenizer, staging, metrics, samples, source_snapshot=source_snapshot)
-        if release_dir.exists():
-            os.replace(release_dir, aside)
-        try:
-            os.replace(staging, release_dir)
-        except BaseException:
-            if aside.exists() and not release_dir.exists():
-                os.replace(aside, release_dir)  # put the previous release back
-            raise
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
+        raise
+    try:
+        _check_release_dir_free(release_dir, metrics.get("run_id"), parent_run_id)
+        if release_dir.exists():
+            os.replace(release_dir, aside)
+        os.replace(staging, release_dir)
+    except BaseException:
+        if aside.exists() and not release_dir.exists():
+            try:
+                os.replace(aside, release_dir)  # put the previous release back
+            except OSError as restore_error:
+                print(f"WARNING: could not restore the previous release from {aside}: {restore_error}", flush=True)
+        print(
+            f"WARNING: the release could not be moved into place at {release_dir}; the complete new release is kept "
+            f"at {staging}",
+            flush=True,
+        )
         raise
     shutil.rmtree(aside, ignore_errors=True)
     print(f"Release directory complete: {release_dir}", flush=True)
@@ -1922,8 +1937,10 @@ RESUME_IGNORED_ARGS = (
     "attn_output_gate", "kv_short_conv", "embed_norm", "mtp_loss_weight",
 )
 # Flags with a non-None default: ``--resume`` refuses them only when written on the command line (see _RecordGiven).
-# With --resume-state as well, the state's saved preset must still match, so they stay meaningful there.
-RESUME_IGNORED_IF_GIVEN = ("preset", "mtp_steps")
+# ``preset`` is always ignored with --resume (the run is labelled RESUME_PRESET_LABEL, with or without --resume-state);
+# ``mtp_steps`` stays meaningful with --resume-state, where the state's saved value must match.
+RESUME_IGNORED_ALWAYS_IF_GIVEN = ("preset",)
+RESUME_IGNORED_IF_GIVEN = ("mtp_steps",)
 RESUME_PRESET_LABEL = "from-checkpoint"
 
 
@@ -1931,8 +1948,9 @@ def _refuse_overrides_with_resume(args: argparse.Namespace) -> None:
     if args.resume is None:
         return
     given = ["--" + name.replace("_", "-") for name in RESUME_IGNORED_ARGS if getattr(args, name, None) is not None]
+    explicit = set(getattr(args, "explicit_args", ()) or ())
+    given += ["--" + name.replace("_", "-") for name in RESUME_IGNORED_ALWAYS_IF_GIVEN if name in explicit]
     if getattr(args, "resume_state", None) is None:
-        explicit = set(getattr(args, "explicit_args", ()) or ())
         given += ["--" + name.replace("_", "-") for name in RESUME_IGNORED_IF_GIVEN if name in explicit]
     if given:
         raise ValueError(
@@ -2122,7 +2140,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Train for this many tokens and key the LR schedule on tokens seen instead of steps",
     )
-    parser.add_argument("--max-seconds", type=float, default=None, help="Optional total wall-clock cap (including startup, model build and in-loop evaluation; the final evaluation, samples and release packaging after the loop are not counted)")
+    parser.add_argument("--max-seconds", type=float, default=None, help="Optional total wall-clock cap (including startup, model build and in-loop evaluation). The cap stops the training loop and saves a state first; the final evaluation, samples, release and GGUF export then still run after the cap and are not counted in it")
     parser.add_argument(
         "--no-final-save",
         action="store_true",
@@ -2457,8 +2475,8 @@ def _validate_run_args(args: argparse.Namespace) -> None:
     at_least("--coda-layers", args.coda_layers, 0)
     at_least("--max-params", args.max_params, 1)
     at_least("--wall-margin-seconds", args.wall_margin_seconds, 0)
-    if not getattr(args, "ddp_timeout_minutes", 60.0) > 0:
-        problems.append(f"--ddp-timeout-minutes must be > 0, got {args.ddp_timeout_minutes}")
+    if not (getattr(args, "ddp_timeout_minutes", 60.0) > 0 and math.isfinite(getattr(args, "ddp_timeout_minutes", 60.0))):
+        problems.append(f"--ddp-timeout-minutes must be > 0 and finite, got {args.ddp_timeout_minutes}")
     if getattr(args, "coordinator", None) and getattr(args, "data_dir", None) is None:
         problems.append(
             "--coordinator needs --data-dir: the streaming fallback cannot partition data between workers, so every "
@@ -2578,9 +2596,19 @@ def _check_release_dir_free(release_dir: Path, run_id: str | None, parent_run_id
     """Refuse to write a release over one that another run produced (only reachable with an explicit --release-name).
 
     A release written by this run's direct parent (the run this one resumes) is the same lineage and may be replaced.
+    A directory that is not a release at all (no ``training_metrics.json``) is refused unless it is empty: the release
+    swap moves the old directory aside and deletes it, which must never reach a user's data or tokenizer folder.
     """
+    if release_dir.exists() and not release_dir.is_dir():
+        raise ValueError(f"Release path {release_dir} exists and is not a directory. Choose a different --release-name.")
     metrics_file = release_dir / "training_metrics.json"
     if not metrics_file.is_file():
+        if release_dir.is_dir() and any(release_dir.iterdir()):
+            raise ValueError(
+                f"Release directory {release_dir} already exists and is not a release (it has no "
+                f"training_metrics.json); it would be replaced and deleted. Choose a different --release-name, "
+                f"or omit it for a per-run directory."
+            )
         return
     try:
         existing = json.loads(metrics_file.read_text(encoding="utf-8")).get("run_id")
@@ -2703,6 +2731,11 @@ def _sync_stop_flag(flag: bool, *, ddp_active: bool, device: torch.device) -> bo
     Each rank reads its own clock and deadline file, so a cap boundary can fall between ranks; a rank that
     stops alone leaves its peers blocked in the next gradient all-reduce. One scalar MAX all-reduce per call.
     Every rank must call this the same number of times. A no-op without an initialised process group.
+
+    Covers the clock-cap and deadline-file paths only. The SIGTERM handler still raises on each rank on its own
+    outside the critical sections, so a signal that reaches one rank first is not rank-agreed; the cloud launcher
+    refuses DDP (orrery_cloud_train.py), so the paid run does not depend on it. Each call costs one blocking
+    all-reduce and one host sync per step (two calls per step: pre-step and post-step).
     """
     if not ddp_active or not dist.is_available() or not dist.is_initialized():
         return bool(flag)
@@ -3004,10 +3037,10 @@ def _main_body(
     if args.resume is not None:
         model = OrreryForCausalLM.from_pretrained(args.resume)
         cfg = model.config
-        if args.resume_state is None:
-            # The architecture comes from the checkpoint, not from --preset (default 'tiny', refused when given):
-            # label the run so the release name, receipt and card do not claim a preset that was not used.
-            args.preset = RESUME_PRESET_LABEL
+        # The architecture comes from the checkpoint, not from --preset (default 'tiny', refused when given): label the
+        # run so the release name, receipt and card do not claim a preset that was not used. The label is the same with
+        # and without --resume-state, so a state written by this run resumes under either command (_check_resume).
+        args.preset = RESUME_PRESET_LABEL
         _refuse_z_loss_with_delta_head(cfg, optim_opts_from_args(args)["z_loss_coef"])
         _refuse_intra_doc_start_mismatch(cfg, doc_start)
         if getattr(cfg, "intra_doc_mask", False) and manifest_info is not None and doc_start is not None:
@@ -3402,6 +3435,12 @@ def _main_body(
                         resume_lr_changes.append(f"{lr_key}: saved={saved_cfg[lr_key]!r}, now={run_config[lr_key]!r}")
                     saved_cfg.pop(lr_key, None)
                 current_cfg = {k: v for k, v in run_config.items() if k not in ("end_step", "warmup_tokens")}
+                if RESUME_PRESET_LABEL in (saved_cfg.get("preset"), current_cfg.get("preset")):
+                    # A run started with --resume <HF dir> has no preset (its shape came from the checkpoint), so
+                    # there is nothing to compare; the architecture record below still must match. States written
+                    # before the label existed recorded 'tiny' or the --preset given, and resume the same way.
+                    saved_cfg.pop("preset", None)
+                    current_cfg.pop("preset", None)
                 if legacy_steps:
                     # States written before ``end_step`` existed recorded the run length their arguments
                     # derived (min(--steps, tokens-derived)) as ``steps``: compare like with like.
@@ -4481,6 +4520,7 @@ def _main_body(
             "engram_stats": engram_telemetry,
             "initial_val": init_val,
             "final_val": final_record,
+            "final_val_step": final_record.get("step"),
             "final_val_linear": final_val_linear,
             "history": history,
         }
@@ -4488,7 +4528,8 @@ def _main_body(
         if is_main_process:
             if not args.no_final_save and not skip_post_loop_work:
                 package_hf_release_atomically(
-                    model, tokenizer, release_dir, metrics, samples, source_snapshot=source_snapshot
+                    model, tokenizer, release_dir, metrics, samples, source_snapshot=source_snapshot,
+                    parent_run_id=run_parent.get("run_id") if run_parent is not None else None,
                 )
             _log_event(
                 "run_end",

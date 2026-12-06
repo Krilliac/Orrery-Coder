@@ -519,6 +519,10 @@ def load_training_state(
         opt_sd = ckpt.get("optimizer_state_dict")
         if opt_sd is None:
             raise ValueError(f"Checkpoint {ckpt_path} has no optimizer_state_dict to restore.")
+        # With mmap on (the Linux default) Optimizer.load_state_dict keeps the mmap-backed tensors (MAP_PRIVATE) as the
+        # state of CPU-resident parameters (the Engram table), because .to() is a no-op for them. That is safe only
+        # because no state file is ever rewritten in place (_link_or_copy writes a temp file and os.replace()s it);
+        # truncating or overwriting a state file that a live run loaded would SIGBUS the process on its next page-in.
         optimizer.load_state_dict(opt_sd)
 
     if loader is not None:

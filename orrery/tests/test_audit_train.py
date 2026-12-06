@@ -195,6 +195,13 @@ def test_nonpositive_ddp_timeout_is_refused():
         train_lm._validate_run_args(train_lm.build_arg_parser().parse_args(["--ddp-timeout-minutes", "0"]))
 
 
+@pytest.mark.parametrize("value", ["inf", "nan", "-1"])
+def test_non_finite_ddp_timeout_is_refused_up_front(value):
+    # timedelta(minutes=inf) raises OverflowError inside init_process_group, after the launch already started
+    with pytest.raises(ValueError, match="--ddp-timeout-minutes"):
+        train_lm._validate_run_args(train_lm.build_arg_parser().parse_args(["--ddp-timeout-minutes", value]))
+
+
 # --------------------------------------------------------------------------------------
 # #127 SparseLoCo workers need a data partition
 # --------------------------------------------------------------------------------------
@@ -329,6 +336,38 @@ def test_resume_from_hf_checkpoint_does_not_claim_the_default_preset(run_env, tm
     assert f"Orrery (`{train_lm.RESUME_PRESET_LABEL}`)" in (resumed_release / "README.md").read_text(encoding="utf-8")
     run_start = _events(tmp_path / "out_resumed", "run_start")[0]["run_config"]
     assert run_start["preset"] == train_lm.RESUME_PRESET_LABEL and run_start["mtp_steps"] == 0
+
+
+def test_state_written_by_an_hf_resume_run_resumes_with_and_without_the_hf_dir(run_env, tmp_path):
+    """The label must be the same with and without --resume-state: a state saved by ``--resume <HF dir>`` records it,
+    and the continuation must not need --allow-resume-mismatch (which would also hide real mismatches)."""
+    first = train_lm.main(run_env["argv"]("--steps", "2", "--save-state-every", "0"))
+    release = Path(first["release_dir"])
+    out2 = tmp_path / "out_resumed"
+    base = _without(run_env["argv"]("--steps", "2", "--save-state-every", "1"), "--preset")
+    base = _without(base, "--out") + ["--out", str(out2)]
+    train_lm.main(base + ["--resume", str(release)])
+    state = out2 / "training_state.pt"
+    assert state.is_file()
+    saved = _load_state(state)["extra"]["run_config"]
+    assert saved["preset"] == train_lm.RESUME_PRESET_LABEL
+    # (a) both flags: the checkpoint dir again plus the state it produced
+    again = train_lm.main(base + ["--resume", str(release), "--resume-state", str(state)])
+    assert again["preset"] == train_lm.RESUME_PRESET_LABEL
+    # (b) the state alone, with --preset naming the architecture (no --resume): the label on the saved side is skipped
+    alone = train_lm.main(run_env["argv"]("--steps", "2", "--save-state-every", "1", "--out", str(out2), "--resume-state", str(state)))
+    assert alone["preset"] == "tiny"
+
+
+def test_resume_with_state_still_refuses_an_explicit_preset():
+    with pytest.raises(ValueError, match="cannot be combined with --resume"):
+        train_lm.main(["--resume", "some_checkpoint_dir", "--resume-state", "latest", "--preset", "tiny"])
+
+
+def test_a_real_mismatch_is_still_refused_next_to_the_label():
+    saved = {"preset": train_lm.RESUME_PRESET_LABEL, "seed": 1}
+    with pytest.raises(checkpointing.ResumeMismatchError, match="seed"):
+        checkpointing.validate_resume_config(saved, {"preset": "tiny", "seed": 2})
 
 
 # --------------------------------------------------------------------------------------
@@ -522,6 +561,7 @@ def test_sigterm_skips_release_packaging_samples_and_extra_evaluations(run_env, 
     assert metrics["stopped_by_signal"] == "SIGTERM" and metrics["post_loop_work_skipped"] == "signal"
     assert metrics["final_state_saved"] is True and metrics["final_val_linear"] == "not_measured_after_signal"
     assert evals["n"] == 1, "only the start-up evaluation may run"
+    assert metrics["final_val_step"] == metrics["final_val"]["step"], "final_val must say which step it measured"
     assert not list(run_env["out"].glob("orrery-*")), "no release is written after a signal"
     assert _events(run_env["out"], "run_end")[0]["release_skipped"] is True
 
@@ -543,6 +583,109 @@ def test_complete_release_replaces_an_existing_one_without_leftovers(run_env):
     assert (release / "model.safetensors").is_file() and (release / "training_metrics.json").is_file()
     names = sorted(p.name for p in run_env["out"].iterdir() if p.name.startswith("rel"))
     assert names == ["rel"]
+
+
+def _fake_package(monkeypatch, files):
+    """``package_hf_release`` that writes ``files`` (name -> text) into the directory it is given."""
+    calls = []
+
+    def fake(model, tokenizer, out_dir, metrics, samples, source_snapshot=None):
+        calls.append(Path(out_dir))
+        Path(out_dir).mkdir(parents=True)
+        for name, text in files.items():
+            (Path(out_dir) / name).write_text(text, encoding="utf-8")
+
+    monkeypatch.setattr(train_lm, "package_hf_release", fake)
+    return calls
+
+
+def _old_release(path: Path, run_id: str) -> Path:
+    path.mkdir(parents=True)
+    (path / "training_metrics.json").write_text(json.dumps({"run_id": run_id}), encoding="utf-8")
+    (path / "old.txt").write_text("old", encoding="utf-8")
+    return path
+
+
+def _siblings(path: Path) -> list[str]:
+    return sorted(p.name for p in path.parent.iterdir())
+
+
+def test_atomic_release_replaces_a_release_of_the_same_lineage(tmp_path, monkeypatch):
+    rel = _old_release(tmp_path / "rel", "PARENT")
+    _fake_package(monkeypatch, {"new.txt": "new", "training_metrics.json": "{}"})
+    train_lm.package_hf_release_atomically(None, None, rel, {"run_id": "CHILD"}, [], parent_run_id="PARENT")
+    assert (rel / "new.txt").is_file() and not (rel / "old.txt").exists()
+    assert _siblings(rel) == ["rel"], "staging or aside directory left behind"
+
+
+def test_atomic_release_into_an_empty_or_absent_directory(tmp_path, monkeypatch):
+    _fake_package(monkeypatch, {"new.txt": "new"})
+    (tmp_path / "empty").mkdir()
+    train_lm.package_hf_release_atomically(None, None, tmp_path / "empty", {"run_id": "R"}, [])
+    train_lm.package_hf_release_atomically(None, None, tmp_path / "absent", {"run_id": "R"}, [])
+    assert (tmp_path / "empty" / "new.txt").is_file() and (tmp_path / "absent" / "new.txt").is_file()
+    assert _siblings(tmp_path / "empty") == ["absent", "empty"]
+
+
+def test_atomic_release_never_deletes_a_directory_that_is_not_a_release(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "train.bin").write_bytes(b"precious")
+    calls = _fake_package(monkeypatch, {"new.txt": "new"})
+    with pytest.raises(ValueError, match="not a release"):
+        train_lm.package_hf_release_atomically(None, None, data, {"run_id": "R"}, [])
+    assert (data / "train.bin").read_bytes() == b"precious" and not calls
+    assert _siblings(data) == ["data"]
+    other = _old_release(tmp_path / "other", "SOMEONE-ELSE")
+    with pytest.raises(ValueError, match="another run"):
+        train_lm.package_hf_release_atomically(None, None, other, {"run_id": "R"}, [], parent_run_id="P")
+    assert (other / "old.txt").is_file() and not calls
+
+
+def test_main_refuses_an_explicit_release_name_that_is_a_non_release_directory(run_env):
+    data = run_env["out"] / "mydata"
+    data.mkdir(parents=True)
+    (data / "keep.txt").write_text("keep", encoding="utf-8")
+    with pytest.raises(ValueError, match="not a release"):
+        train_lm.main(run_env["argv"]("--steps", "2", "--save-state-every", "0", "--release-name", "mydata"))
+    assert (data / "keep.txt").read_text(encoding="utf-8") == "keep"
+    assert not (run_env["out"] / "runs").exists(), "no orphan run directory for a refused launch"
+
+
+@pytest.mark.parametrize("failing", ["move_aside", "move_in"])
+def test_failed_swap_restores_the_old_release_and_keeps_the_new_one_staged(tmp_path, monkeypatch, capsys, failing):
+    rel = _old_release(tmp_path / "rel", "R")
+    _fake_package(monkeypatch, {"new.txt": "new"})
+    real_replace = os.replace
+
+    def flaky(src, dst, *a, **kw):
+        src_name = Path(src).name
+        if (failing == "move_aside" and src_name == "rel") or (failing == "move_in" and ".partial-" in src_name):
+            raise PermissionError("file of the old release is open in another process")
+        return real_replace(src, dst, *a, **kw)
+
+    monkeypatch.setattr(os, "replace", flaky)
+    with pytest.raises(PermissionError):
+        train_lm.package_hf_release_atomically(None, None, rel, {"run_id": "R"}, [])
+    assert (rel / "old.txt").read_text(encoding="utf-8") == "old" and not (rel / "new.txt").exists(), "old release not restored"
+    staged = [p for p in tmp_path.iterdir() if ".partial-" in p.name]
+    assert len(staged) == 1 and (staged[0] / "new.txt").read_text(encoding="utf-8") == "new", "the complete new release was thrown away"
+    assert str(staged[0]) in capsys.readouterr().out, "the staging path must be printed"
+    assert not [p for p in tmp_path.iterdir() if ".replaced-" in p.name]
+
+
+def test_write_failure_still_removes_the_staging_directory_and_keeps_the_old_release(tmp_path, monkeypatch):
+    rel = _old_release(tmp_path / "rel", "R")
+
+    def boom(model, tokenizer, out_dir, metrics, samples, source_snapshot=None):
+        Path(out_dir).mkdir(parents=True)
+        (Path(out_dir) / "model.safetensors").write_bytes(b"half")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(train_lm, "package_hf_release", boom)
+    with pytest.raises(OSError, match="disk full"):
+        train_lm.package_hf_release_atomically(None, None, rel, {"run_id": "R"}, [])
+    assert _siblings(rel) == ["rel"] and (rel / "old.txt").is_file()
 
 
 # --------------------------------------------------------------------------------------
