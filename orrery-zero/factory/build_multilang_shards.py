@@ -35,6 +35,7 @@ import os
 import re
 import stat
 import shutil
+import socket
 import struct
 import sys
 import tempfile
@@ -558,7 +559,7 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
     tr_repo_bytes: dict[str, int] = {}
     held_by_canon: dict[str, list[int]] = {}  # pinned only: canonical repo -> [docs, bytes]
     held_text_hashes: set[str] = set()
-    with train_path.open("wb") as ft, held_path.open("wb") as fh, raw_path.open("rb") as raw_f:
+    with train_path.open("wb") as ft, held_path.open("wb") as fh, checked_path(raw_path).open("rb") as raw_f:
         for i, k in enumerate(kept):
             if k.repo in held_set:
                 text = _kept_text(raw_f, k)
@@ -613,7 +614,7 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
         }
     if pin_active:
         # Held-out docs whose substantive lines appear in train at/above the near-dup threshold. Measured, never dropped.
-        with raw_path.open("rb") as raw_f:
+        with checked_path(raw_path).open("rb") as raw_f:
             held_hs = [[_line_hash(ln) for ln in substantive_lines(_kept_text(raw_f, k))] for k in kept if k.repo in held_set]
             held_line_set = {h for hs in held_hs for h in hs}
             in_train: set[int] = set()
@@ -717,8 +718,30 @@ def _map(fn, tasks: list[Any], workers: int, init=None) -> list[Any]:
     # ProcessPoolExecutor, not multiprocessing.Pool: when a worker is killed (for example by the OOM killer)
     # Pool.imap waits forever for the lost task, while the executor raises BrokenProcessPool.
     ctx = mp.get_context("spawn")
-    with ProcessPoolExecutor(max_workers=min(workers, len(tasks)), mp_context=ctx, initializer=init) as pool:
+    pool = ProcessPoolExecutor(max_workers=min(workers, len(tasks)), mp_context=ctx, initializer=init)
+    try:
         return list(pool.map(fn, tasks, chunksize=1))
+    except BaseException:
+        # The context-manager exit would wait for every queued and running language to finish before the error
+        # surfaces (hours). Drop the queue and stop the workers first, as Pool's terminate() did.
+        pool.shutdown(wait=False, cancel_futures=True)
+        _terminate_workers(pool)
+        raise
+    finally:
+        pool.shutdown(wait=True)
+
+
+def _terminate_workers(pool: ProcessPoolExecutor) -> None:
+    """Kill the pool's worker processes (``terminate_workers`` on 3.14+, the worker table before that)."""
+    terminate = getattr(pool, "terminate_workers", None)
+    if terminate is not None:
+        terminate()
+        return
+    for proc in list((getattr(pool, "_processes", None) or {}).values()):
+        try:
+            proc.terminate()
+        except (OSError, ValueError):
+            pass
 
 
 def write_combined_heldout(held_dir: Path, langs: Sequence[str], dest: Path) -> dict[str, Any]:
@@ -1267,6 +1290,7 @@ def _recover_publication(root: Path, name: str) -> None:
 
 
 _STAGING_OWNER = ".owner.json"
+_TWIN_TAIL = 8  # trailing tokens compared before a train document is hashed against the validation set
 
 
 def _pid_alive(pid: int) -> bool:
@@ -1313,8 +1337,9 @@ def _dir_size(path: Path) -> int:
 def reclaim_stale_staging(dest: Path) -> list[Path]:
     """Remove ``.<dest>.staging-*`` siblings left behind by a killed build and return them.
 
-    Each live staging directory carries ``.owner.json`` with its builder's pid. A directory whose owner is no
-    longer running is deleted; one without an owner file (written by an older version) cannot be attributed, so it
+    Each live staging directory carries ``.owner.json`` with its builder's pid and host name. A directory whose
+    owner pid is no longer running on this host is deleted; one owned by another host (a shared filesystem) is
+    never touched, because its pid cannot be checked from here; one without an owner file (written by an older version) cannot be attributed, so it
     is only reported with its size. Only real directories are considered; links are never followed or removed.
     """
     dest = Path(dest)
@@ -1324,15 +1349,20 @@ def reclaim_stale_staging(dest: Path) -> list[Path]:
             continue
         owner = entry / _STAGING_OWNER
         pid = None
+        host = None
         if _entry_type(owner) == "file":
             try:
-                value = json.loads(owner.read_bytes()).get("pid")
+                meta = json.loads(owner.read_bytes())
+                value = meta.get("pid")
                 pid = value if isinstance(value, int) else None
-            except (OSError, ValueError):
+                host = meta.get("host") if isinstance(meta.get("host"), str) else None
+            except (OSError, ValueError, AttributeError):
                 pid = None
         if pid is None:
             warnings.warn(f"{entry} has no owner file ({_dir_size(entry) / 1e9:.2f} GB); delete it by hand if no build is running")
             continue
+        if host is not None and host != socket.gethostname():
+            continue  # another machine's builder: its liveness cannot be judged from this host
         if _pid_alive(pid):
             continue
         shutil.rmtree(entry, ignore_errors=True)
@@ -1355,7 +1385,8 @@ class _staging_dir:
         reclaim_stale_staging(self._dest)
         self._inner = tempfile.TemporaryDirectory(prefix=f".{self._dest.name}.staging-", dir=self._dest.parent)
         try:
-            Path(self._inner.name, _STAGING_OWNER).write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+            Path(self._inner.name, _STAGING_OWNER).write_text(
+                json.dumps({"pid": os.getpid(), "host": socket.gethostname()}), encoding="utf-8")
         except BaseException:
             self._inner.cleanup()
             raise
@@ -1607,7 +1638,18 @@ def _build_shards(
         if val_digests and len(train_ent):
             candidates = np.unique(train_ent)
             candidates = candidates[np.isin(lens_all[candidates], np.unique(lens_all[val_gids]))]
-            twins = np.asarray([g for g in candidates.tolist() if doc_digest(g) in val_digests], dtype=np.int64)
+            # Cheap prefilter before hashing whole documents: a twin has the same length and the same last
+            # ``_TWIN_TAIL`` tokens, so only train docs sharing (length, tail) with some validation doc are hashed.
+            def tail_key(g: int) -> tuple[int, bytes]:
+                end = int(local_start[g]) + int(lens_all[g])
+                tail = np.asarray(toks[langs[int(lang_of_gid[g])]][max(end - _TWIN_TAIL, int(local_start[g])) : end])
+                return int(lens_all[g]), tail.tobytes()
+
+            val_tails = {tail_key(int(g)) for g in val_gids}
+            twins = np.asarray(
+                [g for g in candidates.tolist() if tail_key(g) in val_tails and doc_digest(g) in val_digests],
+                dtype=np.int64,
+            )
             if len(twins):
                 drop = np.isin(train_ent, twins)
                 cross_removed_docs = int(len(twins))

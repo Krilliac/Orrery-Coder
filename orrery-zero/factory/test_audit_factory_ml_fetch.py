@@ -51,6 +51,17 @@ MUST_DROP = [
     "path = '" + _p("home", "alice", "project", "file.py") + "'",
     "path = '" + _p("root", "work", "file.py") + "'",
     "path = '" + _p("Users", "alice", "project", "file.py") + "'",
+    # review round 2: flat .properties keys, quoted Pwd, CLI flags, path lists, file:// URLs, bare HOME values
+    "spring.datasource.password=letmein123",
+    "db.password=letmein123",
+    "jdbc.password = hunter2xyz",
+    'pwd = "hunter2xx"',
+    "mysql -u root --password=hunter2secret mydb",
+    "PATH=" + _p("usr", "bin") + ":" + _p("home", "alice", "bin"),
+    "url = 'file://" + _p("home", "alice", "notes.txt") + "'",
+    "open('file://" + _p("Users", "Bob", "x", "") + "')",
+    "HOME=" + _p("home", "alice"),
+    "HOME=" + _p("Users", "Bob"),
 ]
 
 MUST_KEEP = [
@@ -72,6 +83,8 @@ MUST_KEEP = [
     'cfg = "${PREFIX}' + _p("home", "dev", "x") + '"',
     "secret = None",
     "password = ''",
+    "route = '" + _p("home", "feed") + "'",
+    "mysql --password=$DB_PASS mydb",
 ]
 
 
@@ -91,6 +104,9 @@ def test_filter_keeps_ordinary_code(snippet):
     "go get example.com/foo/bar@v1.2.3",
     "y = self.a@self.b.T",
     "z = a@b.T",
+    "attn = q@k.transpose(-2, -1)",
+    "y = W@x.mean()",
+    "z = a@b.reshape(3)",
     'assembly: AssemblyVersion("1.0.0.0")',
     'assembly: AssemblyFileVersion("2.1.3.4")',
 ])
@@ -106,6 +122,12 @@ def test_pii_redaction_still_redacts_real_addresses():
     assert (n_email, n_ip) == (2, 1)
 
 
+@pytest.mark.parametrize("addr", ["alice@163.com", "bob@126.com", "x@1und1.de", "me@v2.example.org"])
+def test_pii_redaction_covers_digit_first_mail_hosts(addr):
+    out, n_email, _ = fm.redact_pii("contact " + addr + " now\n")
+    assert out == "contact <EMAIL> now\n" and n_email == 1
+
+
 def test_new_secret_rules_are_linear_time():
     import time
     cases = [
@@ -116,6 +138,9 @@ def test_new_secret_rules_are_linear_time():
         ";" + "Password=" * 50_000,
         "/home/" + "a" * 200_000,
         "/Users/" + "a" * 200_000,
+        "=/home/" + "a" * 200_000,
+        "--password=" + "a" * 200_000,
+        "a@" + "b." * 100_000,
         "github_pat_" + "a" * 200_000,
     ]
     t0 = time.perf_counter()

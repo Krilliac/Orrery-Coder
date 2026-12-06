@@ -5,6 +5,7 @@ import json
 import os
 import random
 import shutil
+import socket
 import subprocess
 import sys
 import warnings
@@ -181,12 +182,41 @@ def test_tokenize_language_does_not_hold_per_document_arrays(tmp_path, monkeypat
 
 
 # ----------------------------------------------------------------------------- finding 97: dead worker
+def _run_with_deadline(fn, seconds: float):
+    """Run ``fn`` on a daemon thread; a regression that hangs fails here instead of stalling the suite."""
+    import threading
+
+    box: dict[str, object] = {}
+
+    def target():
+        try:
+            box["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001 - handed back to the test thread
+            box["error"] = exc
+
+    t = threading.Thread(target=target, daemon=True)
+    t.start()
+    t.join(seconds)
+    assert not t.is_alive(), f"did not finish within {seconds}s"
+    return box
+
+
 def test_map_raises_instead_of_hanging_when_a_worker_dies():
     from concurrent.futures.process import BrokenProcessPool
 
     # os._exit kills the spawned worker without reporting a result, as the OOM killer would.
-    with pytest.raises(BrokenProcessPool):
-        M._map(os._exit, [3, 3], workers=2)
+    box = _run_with_deadline(lambda: M._map(os._exit, [3, 3], workers=2), 120)
+    assert isinstance(box.get("error"), BrokenProcessPool)
+
+
+def test_map_failure_does_not_wait_for_the_remaining_languages():
+    import time
+
+    # time.sleep(-1) raises at once; the other tasks would each sleep 40 s if the pool waited for them.
+    t0 = time.perf_counter()
+    box = _run_with_deadline(lambda: M._map(time.sleep, [-1, 40, 40, 40, 40], workers=2), 120)
+    assert isinstance(box.get("error"), ValueError)
+    assert time.perf_counter() - t0 < 30
 
 
 def test_map_returns_results_in_task_order():
@@ -225,6 +255,21 @@ def test_stale_staging_directories_are_reclaimed(tmp_path):
     assert not stale.exists() and live.exists() and legacy.exists() and other.exists()
 
 
+def test_staging_owned_by_another_host_is_never_reclaimed(tmp_path):
+    dest = tmp_path / "out"
+    foreign = tmp_path / ".out.staging-foreign"
+    local = tmp_path / ".out.staging-local"
+    for d in (foreign, local):
+        (d / "generation").mkdir(parents=True)
+    # Same dead pid in both: only the entry owned by this host may be removed.
+    (foreign / M._STAGING_OWNER).write_text(
+        json.dumps({"pid": _dead_pid(), "host": socket.gethostname() + "-other"}), encoding="utf-8")
+    (local / M._STAGING_OWNER).write_text(
+        json.dumps({"pid": _dead_pid(), "host": socket.gethostname()}), encoding="utf-8")
+    assert M.reclaim_stale_staging(dest) == [local]
+    assert foreign.exists() and not local.exists()
+
+
 def test_run_split_reclaims_staging_left_by_a_killed_build(tmp_path):
     raw = tmp_path / "raw"
     _write_rows(raw / "python.jsonl", [_row("python", f"o/r{i}", 0) for i in range(30)])
@@ -240,7 +285,7 @@ def test_run_split_reclaims_staging_left_by_a_killed_build(tmp_path):
 def test_live_staging_directory_names_its_owner(tmp_path):
     with M._staging_dir(tmp_path / "out") as temp:
         owner = json.loads((Path(temp) / M._STAGING_OWNER).read_text(encoding="utf-8"))
-        assert owner == {"pid": os.getpid()}
+        assert owner == {"pid": os.getpid(), "host": socket.gethostname()}
     assert not Path(temp).exists()
 
 
