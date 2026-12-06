@@ -81,7 +81,7 @@ def _fixtures() -> list[CanarySpec]:
         c("secret_aws_key", "python", "pkg/f.py", py("f") + "\nKEY = 'AKIAIOSFODNN7EXAMPLE'\n", "drop", gate="hygiene"),
         c("secret_private_key", "python", "pkg/g.py", py("g") + "\nPEM = '-----BEGIN RSA PRIVATE KEY-----'\n", "drop", gate="hygiene"),
         c("malware_eicar", "python", "pkg/h.py", py("h") + f"\nBLOB = r'{_EICAR}'\n", "drop", gate="hygiene"),
-        c("home_path", "python", "pkg/i.py", py("i") + "\nCONF = '/home/someuser/project/conf.ini'\n", "drop", gate="hygiene"),
+        c("home_path", "python", "pkg/i.py", py("i") + "\nCONF = '/" + "home/someuser/project/conf.ini'\n", "drop", gate="hygiene"),
         c("lang_chinese_comments", "python", "pkg/j.py", _comment_lines(_ZH, 48) + _body("j") + _body("jj"), "drop", gate="english"),
         c("lang_spanish_comments", "python", "pkg/k.py", _comment_lines(_ES, 70) + _body("k"), "drop", gate="english"),
         c("parse_python2_print", "python", "pkg/l.py", _body("l") + "\nprint 'hello world'\n", "drop", gate="parse"),
