@@ -25,6 +25,7 @@ HAS_BASH = sb.find_shell("bash") is not None
 HAS_PWSH = sb.find_shell("pwsh") is not None
 needs_bash = pytest.mark.skipif(not HAS_BASH, reason="no bash")
 needs_pwsh = pytest.mark.skipif(not HAS_PWSH, reason="no pwsh")
+NATIVE = None  # execution_backend=None: these tests run the fixed canonical scripts natively, on purpose
 commit_heavy = pytest.mark.commit_heavy  # skipped on low host commit headroom: tooluse/conftest.py (F17)
 UNAVAILABLE = {f for f in T.FAMILIES if not T.family_available(f)}
 
@@ -188,7 +189,7 @@ def test_a_failed_build_reveals_neither_the_compiler_install_path_nor_the_accoun
         task = _task("build_run", seed)
         for shell in task.shells():
             try:
-                first = B.build_trajectory(task, shell, "wrong_path", 0)
+                first = B.build_trajectory(task, shell, "wrong_path", 0, execution_backend=NATIVE)
             except B.Dropped:
                 continue
             checked += 1
@@ -264,8 +265,8 @@ def test_pwsh_recovery_trajectories_carry_no_account_name_and_are_deterministic(
             task = _task(family, seed)
             for flavor in range(T.FAILURE_FLAVORS["wrong_path"]):
                 try:
-                    first = B.build_trajectory(task, "pwsh", "wrong_path", flavor)
-                    second = B.build_trajectory(task, "pwsh", "wrong_path", flavor)
+                    first = B.build_trajectory(task, "pwsh", "wrong_path", flavor, execution_backend=NATIVE)
+                    second = B.build_trajectory(task, "pwsh", "wrong_path", flavor, execution_backend=NATIVE)
                 except B.Dropped:
                     continue
                 checked += 1
@@ -403,7 +404,7 @@ def test_split_is_disjoint_and_deterministic():
 def test_family_canonical_bash_solution_passes_its_checker(family):
     for seed in ((0,) if family in ("git_query", "build_run") else (0, 1)):
         task = _task(family, seed)
-        trajectory = B.build_trajectory(task, "bash")          # executes every step and verifies the final answer
+        trajectory = B.build_trajectory(task, "bash", execution_backend=NATIVE)          # executes every step and verifies the final answer
         assert trajectory["messages"][-1]["content"].startswith("<tool_call>")
         assert trajectory["rows"] and all(r["target_format"] == "tool" for r in trajectory["rows"])
 
@@ -421,7 +422,7 @@ def test_canonical_steps_execute_under_the_hang_guard_but_teach_the_policy_call(
 
     monkeypatch.setattr(protocol, "execute_call", spy)
     task = _task("missing_tool", 0)
-    trajectory = B.build_trajectory(task, "bash")
+    trajectory = B.build_trajectory(task, "bash", execution_backend=NATIVE)
     run_steps = [step for step in task.steps["bash"] if step["op"] == "run"]
     runs = [arguments for name, arguments in executed if name == "run"]
     assert run_steps and len(runs) == len(run_steps)
@@ -452,7 +453,7 @@ def test_checker_rejects_a_wrong_answer_and_a_no_op(family):
 @commit_heavy
 def test_family_canonical_pwsh_solution_passes_its_checker(family):
     task = _task(family, 2)
-    trajectory = B.build_trajectory(task, "pwsh")
+    trajectory = B.build_trajectory(task, "pwsh", execution_backend=NATIVE)
     assert trajectory["rows"][-1]["response"].startswith("<tool_call>")
 
 
@@ -467,7 +468,7 @@ def test_missing_tool_family_really_hides_the_tool_and_falls_back():
         assert "not installed" in probe["stdout"]
         again = box.run("bash", "jq --version")
         assert again["exit"] == 127 and "command not found" in again["stderr"]
-    trajectory = B.build_trajectory(task, "bash")
+    trajectory = B.build_trajectory(task, "bash", execution_backend=NATIVE)
     assert len(trajectory["rows"]) == 3  # probe, fallback, final
     assert "not installed" in trajectory["messages"][3]["content"]
 
@@ -485,7 +486,7 @@ def test_failure_recovery_trajectory_has_real_stderr_and_a_corrected_call(kind, 
         task = T.generate("log_agg", seed)
         for flavor in range(T.FAILURE_FLAVORS[kind]):
             try:
-                trajectory = B.build_trajectory(task, "bash", kind, flavor)
+                trajectory = B.build_trajectory(task, "bash", kind, flavor, execution_backend=NATIVE)
                 break
             except B.Dropped as exc:
                 last_reason = str(exc)
@@ -515,7 +516,7 @@ def test_build_refuses_seed_ranges_that_would_overlap(tmp_path):
 def test_injection_that_does_not_fail_is_dropped():
     task = next(t for t in (T.generate("env_query", s) for s in range(30)) if t.variant == "value")
     with pytest.raises(B.Dropped):
-        B.build_trajectory(task, "bash", "wrong_path")
+        B.build_trajectory(task, "bash", "wrong_path", execution_backend=NATIVE)
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -554,7 +555,8 @@ def test_build_writes_posttrain_schema_and_the_loader_accepts_it(tmp_path):
     shells = ["bash"] + (["pwsh"] if HAS_PWSH else [])
     out = tmp_path / "sft"
     manifest = B.build(out, train_seeds=3, val_seeds=1, heldout_seeds=1, shells=shells, recovery_rate=0.5,
-                       families=["csv_sum", "missing_tool", "delete_tmp", "text_transform"], workers=2, tokenizer_dir=folder)
+                       families=["csv_sum", "missing_tool", "delete_tmp", "text_transform"], workers=2, tokenizer_dir=folder,
+                       allow_unsandboxed_exec=True)
     assert manifest["validated_with_posttrain_code"] and manifest["encoded_with_tokenizer"]
     assert manifest["rows"]["train"] > 20 and manifest["rows"]["validation"] > 0
     assert manifest["distinct_prompts"]["train"] <= manifest["trajectories"]["train"]
@@ -598,7 +600,8 @@ def test_written_files_carry_no_account_name_home_path_or_hostname(tmp_path):
     shells = ["bash"] + (["pwsh"] if HAS_PWSH else [])
     out = tmp_path / "sft"
     manifest = B.build(out, train_seeds=2, val_seeds=1, heldout_seeds=1, shells=shells, recovery_rate=0.5,
-                       families=["csv_sum", "missing_tool", "text_transform"], workers=2, validate=False)
+                       families=["csv_sum", "missing_tool", "text_transform"], workers=2, validate=False,
+                       allow_unsandboxed_exec=True)
     report = tmp_path / "eval.json"
     assert E.main(["--policy", "noop", "--per-family", "1", "--out", str(report)]) == 0
     files = sorted(out.iterdir()) + [report]
@@ -872,3 +875,48 @@ def test_setup_commands_run_only_for_generated_fixture_tasks():
     files_only = dataclasses.replace(task, setup=[{"write": {"path": "x.txt", "content": "x"}}])
     with files_only.sandbox() as box:                   # write steps run no command and stay allowed
         assert box.exists("x.txt")
+
+
+# --------------------------------------------------------------------------------------------------------------
+# execution permission: build_sft (s1 PATH-05; explicit backend at every execute_call site, PATH-01/02)
+# --------------------------------------------------------------------------------------------------------------
+
+_SMALL_BUILD = dict(train_seeds=1, val_seeds=0, heldout_seeds=0, shells=["bash"], families=["csv_sum"], workers=1,
+                    validate=False)
+
+
+@needs_bash
+def test_build_refuses_native_execution_without_the_flag(monkeypatch, tmp_path):
+    from orrery.execution_guard import ExecutionRefused
+    monkeypatch.delenv("ORRERY_EXEC_ISOLATION", raising=False)
+    monkeypatch.setattr(T, "generate", lambda *a: pytest.fail("a task was generated before the permission check"))
+    with pytest.raises(ExecutionRefused, match="allow-unsandboxed-exec"):
+        B.build(tmp_path / "sft", recovery_rate=0.0, **_SMALL_BUILD)
+    with pytest.raises(ExecutionRefused, match="allow-unsandboxed-exec"):
+        B.main(["--out", str(tmp_path / "cli"), "--train-seeds", "1", "--val-seeds", "0", "--heldout-seeds", "0",
+                "--shells", "bash", "--families", "csv_sum", "--workers", "1", "--no-validate"])
+    assert not (tmp_path / "sft").exists() and not (tmp_path / "cli").exists()
+
+
+@needs_bash
+def test_build_hands_the_selected_backend_to_every_execute_call(monkeypatch, tmp_path):
+    from orrery import execution_guard as guard
+    sentinel_calls = []
+
+    def backend(**request):                              # never reached: the spy below runs the fixture natively
+        pytest.fail("the spy should have intercepted this call")
+
+    monkeypatch.setenv("ORRERY_EXEC_ISOLATION", "fixture")
+    monkeypatch.setitem(guard.ISOLATION_BACKENDS, "fixture", backend)
+    real_execute_call = protocol.execute_call
+
+    def spy(box, name, arguments, **kwargs):
+        sentinel_calls.append((name, arguments.get("script"), kwargs.get("execution_backend", "MISSING")))
+        return real_execute_call(box, name, arguments, execution_backend=None)
+
+    monkeypatch.setattr(protocol, "execute_call", spy)
+    manifest = B.build(tmp_path / "sft", recovery_rate=1.0, **_SMALL_BUILD)   # no flag: the backend is the permission
+    assert sum(manifest["trajectories"].values()) == 1, manifest["dropped"]
+    runs = [call for call in sentinel_calls if call[0] == "run"]
+    assert len({script for _, script, _ in runs}) >= 2            # the injected failure and the canonical step
+    assert all(passed is backend for _, _, passed in sentinel_calls), sentinel_calls
