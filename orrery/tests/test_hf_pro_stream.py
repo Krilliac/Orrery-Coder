@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import struct
+import sys
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -643,6 +644,20 @@ def _isolated_hf_state(tmp_path_factory, monkeypatch):
     (base / "work").mkdir()
     monkeypatch.setenv("ORRERY_HF_SPEND_LEDGER", str(base / "spend-ledger.json"))
     monkeypatch.setenv("ORRERY_WORK_ROOT", str(base / "work"))
+    # The launcher resolves the job's dependencies for Linux with uv (network). Tests never do that implicitly: the
+    # controller's resolver is replaced here; the real one is exercised only by the opt-in ORRERY_NET_TESTS test.
+    for p_str in (str(_HF_CLOUD_DIR), str(REPO_ROOT)):
+        if p_str not in sys.path:
+            sys.path.insert(0, p_str)
+    import hf_jobs_burst as _controller_burst  # type: ignore[import-not-found]
+
+    monkeypatch.setattr(
+        _controller_burst,
+        "resolve_linux_dependencies",
+        lambda deps, python_version="3.12", **kw: {
+            "platform": "x86_64-manylinux_2_28", "python": str(python_version), "packages": len(list(deps)), "versions": {}
+        },
+    )
 
 
 def _bound_proof_json(data_dir) -> str:
