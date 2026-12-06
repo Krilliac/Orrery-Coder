@@ -25,6 +25,7 @@ MAX_SOURCE = 32_768
 MAX_ITEMS = 4096
 MAX_STRING = 8192
 MAX_BITS = 4096
+WALL_SAFETY_SECONDS = 30.0
 
 
 class UnsupportedCode(ValueError):
@@ -33,6 +34,11 @@ class UnsupportedCode(ValueError):
 
 class ResourceLimit(RuntimeError):
     pass
+
+
+class WallTimeLimit(ResourceLimit):
+    """The wall-clock safety net fired; depends on host load, so it is reported
+    separately from the deterministic operation budget (audit #116)."""
 
 
 class _Return(Exception):
@@ -88,7 +94,9 @@ METHODS = {
 
 
 class Interpreter:
-    def __init__(self, source: str, max_ops: int = 200_000, seconds: float = 2.0):
+    # The operation budget is the deterministic limit. The wall clock is only a
+    # generous safety net so a loaded host does not change which answers pass.
+    def __init__(self, source: str, max_ops: int = 200_000, seconds: float = WALL_SAFETY_SECONDS):
         if len(source) > MAX_SOURCE:
             raise ResourceLimit("source_length")
         tree = ast.parse(source)
@@ -113,8 +121,10 @@ class Interpreter:
 
     def tick(self):
         self.remaining -= 1
-        if self.remaining < 0 or time.monotonic() > self.deadline:
+        if self.remaining < 0:
             raise ResourceLimit("operation_or_time_budget")
+        if time.monotonic() > self.deadline:
+            raise WallTimeLimit("wall_time")
 
     def check(self, value, depth=0):
         self.tick()
@@ -124,7 +134,9 @@ class Interpreter:
             if value.bit_length() > MAX_BITS:
                 raise ResourceLimit("integer_bits")
         elif type(value) is float:
-            if not math.isfinite(value):
+            # +/-inf is a bounded value (the common min/max sentinel
+            # float('inf')); only NaN, which poisons every comparison, is rejected.
+            if math.isnan(value):
                 raise ResourceLimit("nonfinite_number")
         elif type(value) is str:
             if len(value) > MAX_STRING:
@@ -508,9 +520,13 @@ def score_one(task, completion):
         status = "passed" if passed == len(task["tests"]) else "failed"
     except UnsupportedCode as exc:
         status, detail = "unsupported", str(exc)
+    except WallTimeLimit as exc:
+        status, detail = "timeout", str(exc)
     except ResourceLimit as exc:
         status, detail = "resource_limit", str(exc)
-    except (SyntaxError, RecursionError, ValueError, TypeError, KeyError, IndexError, NameError, ZeroDivisionError, OverflowError) as exc:
+    # Plain RuntimeError is what CPython raises for "dictionary/set changed size
+    # during iteration" in candidate code; it is a failed answer, not an abort.
+    except (RuntimeError, SyntaxError, RecursionError, ValueError, TypeError, KeyError, IndexError, NameError, ZeroDivisionError, OverflowError) as exc:
         status, detail = "failed", type(exc).__name__
     return {"id": task["id"], "status": status, "passed_tests": passed,
             "total_tests": len(task["tests"]), "detail": detail,
@@ -524,6 +540,8 @@ def main(argv=None):
     parser.add_argument("--out", type=Path)
     parser.add_argument("--references", action="store_true", help="Self-check held-out reference solutions")
     parser.add_argument("--split", choices=("dev", "final", "all"), default="final")
+    parser.add_argument("--allow-missing", action="store_true",
+                        help="Score task IDs absent from --completions as 'missing' instead of refusing")
     args = parser.parse_args(argv)
     tasks = load_tasks()
     if args.split != "all":
@@ -552,15 +570,25 @@ def main(argv=None):
         unknown = completions.keys() - {t["id"] for t in tasks}
         if unknown:
             raise ValueError(f"Unknown task IDs: {sorted(unknown)}")
+        missing_ids = sorted({t["id"] for t in tasks} - completions.keys())
+        if missing_ids and not args.allow_missing:
+            raise ValueError(
+                f"{len(missing_ids)} of {len(tasks)} task IDs have no completion "
+                f"(pass --allow-missing to score them as 'missing'): {missing_ids[:10]}")
     else:
         parser.error("Choose --export-prompts, --completions, or --references")
-    results = [score_one(t, completions.get(t["id"], "")) for t in tasks]
+    results = [score_one(t, completions[t["id"]]) if t["id"] in completions else
+               {"id": t["id"], "status": "missing", "passed_tests": 0,
+                "total_tests": len(t["tests"]), "detail": "missing_completion", "seconds": 0.0}
+               for t in tasks]
     summary = {"suite": "orrery-python-holdout-v1", "tasks": len(tasks),
                "split": args.split,
                "passed": sum(r["status"] == "passed" for r in results),
                "pass_at_1": sum(r["status"] == "passed" for r in results) / len(tasks),
                "unsupported": sum(r["status"] == "unsupported" for r in results),
                "resource_limits": sum(r["status"] == "resource_limit" for r in results),
+               "timeouts": sum(r["status"] == "timeout" for r in results),
+               "missing": sum(r["status"] == "missing" for r in results),
                "reference_self_check": args.references,
                "task_sha256": hashlib.sha256(FIXTURES.read_bytes()).hexdigest(),
                "interpreter_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
