@@ -111,7 +111,9 @@ from orrery.data_pipeline import (  # noqa: E402
 from orrery.modeling_orrery import (  # noqa: E402
     ATTENTION_BACKENDS,
     DELTANET_BACKENDS,
+    INTRA_DOC_BACKENDS,
     OrreryForCausalLM,
+    configure_intra_doc_backend,
     reset_resolved_deltanet_backends,
     resolved_deltanet_backends,
     set_attention_backend,
@@ -2278,6 +2280,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "cudnn = cuDNN attention, falling back to mem-efficient then math; efficient; math.",
     )
     parser.add_argument(
+        "--intra-doc-backend",
+        choices=INTRA_DOC_BACKENDS,
+        default="auto",
+        help="Intra-document attention path (runtime only; only with an intra_doc_mask model): auto = flex on NVIDIA "
+        "CUDA, boolean-mask SDPA on ROCm/CPU; sdpa; flex (on ROCm it needs triton and passes a startup flex-vs-SDPA "
+        "self-check, else falls back to sdpa with a warning). The resolved path is recorded in the run receipt.",
+    )
+    parser.add_argument(
         "--deltanet-backend",
         choices=DELTANET_BACKENDS,
         default="auto",
@@ -3141,6 +3151,12 @@ def _main_body(
 
     n_attn = set_attention_backend(model, args.attn_backend)
     n_dn = set_deltanet_backend(model, args.deltanet_backend)
+    intra_doc_info = configure_intra_doc_backend(model, getattr(args, "intra_doc_backend", "auto"), device)
+    print(
+        f"Intra-doc attention backend: requested {intra_doc_info['requested']} -> {intra_doc_info['resolved']}"
+        + (f" (fallback: {intra_doc_info['fallback_reason']})" if intra_doc_info["fallback_reason"] else ""),
+        flush=True,
+    )
     print(f"SDPA backend: {args.attn_backend} ({n_attn} attention modules) | DeltaNet backend: {args.deltanet_backend} ({n_dn} modules)", flush=True)
 
     if ddp_active and device.type == "cuda":
@@ -4479,6 +4495,10 @@ def _main_body(
             "compiled": args.compile,
             "compile_mode": args.compile_mode if args.compile else None,
             "attn_backend": args.attn_backend,
+            "intra_doc_backend": getattr(args, "intra_doc_backend", "auto"),
+            "intra_doc_backend_resolved": intra_doc_info["resolved"],
+            "intra_doc_selfcheck": intra_doc_info["selfcheck"],
+            "intra_doc_fallback_reason": intra_doc_info["fallback_reason"],
             "resolved_deltanet_backends": resolved_backends,
             "profile": {"steps": profile_state["steps"], "files": profile_state["files"]} if profile_n > 0 else None,
             "data_order": _data_order_config(args),
@@ -4572,6 +4592,8 @@ def _main_body(
                 release_skipped=skip_post_loop_work,
                 resolved_deltanet_backends=resolved_backends,
                 attn_backend=args.attn_backend,
+                intra_doc_backend=getattr(args, "intra_doc_backend", "auto"),
+                intra_doc_backend_resolved=intra_doc_info["resolved"],
                 final_val_linear=final_val_linear,
                 **{k: v for k, v in final_record.items() if k.startswith("val_")},
             )

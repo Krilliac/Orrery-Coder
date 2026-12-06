@@ -141,6 +141,9 @@ except Exception as _fla_exc:  # pragma: no cover
     _FLA_IMPORT_ERRORS["FusedLinearCrossEntropyLoss"] = f"{type(_fla_exc).__name__}: {_fla_exc}"
 
 
+_HAS_F_RMS_NORM = hasattr(F, "rms_norm")
+
+
 class RMSNorm(nn.Module):
     def __init__(self, dim: int, eps: float = 1e-6):
         super().__init__()
@@ -150,6 +153,10 @@ class RMSNorm(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_dtype = x.dtype
         xf = x.float()
+        if _HAS_F_RMS_NORM:
+            # Fused fp32 kernel with the same rounding points as the eager fallback below (fp32 normalise -> cast back
+            # to the input dtype -> multiply the weight). Measured 2-2.5x faster on gfx1200, within 1 bf16 ulp.
+            return F.rms_norm(xf, (xf.shape[-1],), None, self.eps).to(orig_dtype) * self.weight
         inv_rms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         return (xf * inv_rms).to(orig_dtype) * self.weight
 
@@ -1257,6 +1264,140 @@ def set_intra_doc_backend(model: nn.Module, name: str) -> int:
     return count
 
 
+def _is_hip() -> bool:
+    return getattr(torch.version, "hip", None) is not None
+
+
+def _triton_importable() -> bool:
+    try:
+        import triton  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
+def intra_doc_selfcheck(
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    device: torch.device | str,
+    *,
+    dtype: torch.dtype = torch.bfloat16,
+    batch: int = 2,
+    seq_len: int = 256,
+    rel_tol: float = 2e-2,
+    backward: bool = True,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Run flex_attention against the dense boolean-mask SDPA on a small doc-masked batch (fwd, and bwd by default).
+
+    The reference is the dense SDPA evaluated in float32 on the same inputs. Returns ``{"ok", "reason", "max_rel_err",
+    "rel_tol", ...}``; never raises (an exception inside flex is reported as ``ok=False`` with the error text).
+    ``rel_tol`` bounds ``max|a-b| / max|b|`` for the output and for each of dq/dk/dv. Runs on the caller's thread, with
+    no model weights; uses a private CPU/GPU generator seed so the training RNG stream is untouched.
+    """
+    device = torch.device(device)
+    info: dict[str, Any] = {"ok": False, "reason": None, "max_rel_err": None, "rel_tol": rel_tol, "backward": backward}
+    try:
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        group = max(1, num_heads // max(1, num_kv_heads))
+
+        def rnd(h: int) -> torch.Tensor:
+            return torch.randn(batch, h, seq_len, head_dim, generator=gen).to(device=device, dtype=dtype)
+
+        q0, k0, v0 = rnd(num_heads), rnd(num_kv_heads), rnd(num_kv_heads)
+        # Four documents of unequal length per row, boundaries shifted per row.
+        doc_ids = torch.zeros(batch, seq_len, dtype=torch.long)
+        for b in range(batch):
+            cuts = [seq_len // 8 + 7 * b, seq_len // 2 + 3 * b, (3 * seq_len) // 4 + 11 * b]
+            for c in cuts:
+                doc_ids[b, c:] += 1
+        ctx = _AttnForwardCtx(doc_ids=doc_ids.to(device))
+
+        def leaf(t: torch.Tensor) -> torch.Tensor:
+            return t.detach().clone().requires_grad_(backward)
+
+        grad_out = torch.randn(batch, num_heads, seq_len, head_dim, generator=gen).to(device=device, dtype=torch.float32)
+
+        def run(flex_path: bool):
+            q, k, v = leaf(q0), leaf(k0), leaf(v0)
+            if flex_path:
+                # Same cast as the training path on HIP: q/k follow v's dtype.
+                out = _get_flex_attention(device.type)(
+                    q.to(v.dtype), k.to(v.dtype), v, block_mask=ctx.block_mask(), enable_gqa=group > 1
+                )
+            else:
+                qf, kf, vf = q.float(), k.float(), v.float()
+                out = F.scaled_dot_product_attention(
+                    qf, kf, vf, attn_mask=ctx.dense_mask(), is_causal=False, enable_gqa=group > 1
+                )
+            grads: list[torch.Tensor] = []
+            if backward:
+                out.float().backward(grad_out)
+                grads = [q.grad, k.grad, v.grad]
+            return out.detach().float(), [g.detach().float() for g in grads]
+
+        def rel(a: torch.Tensor, b: torch.Tensor) -> float:
+            if not (torch.isfinite(a).all() and torch.isfinite(b).all()):
+                return float("inf")
+            return float((a - b).abs().max() / b.abs().max().clamp_min(1e-12))
+
+        ctx_mgr = torch.enable_grad() if backward else torch.no_grad()
+        with ctx_mgr:
+            out_f, grads_f = run(True)
+            out_r, grads_r = run(False)
+        errs = [rel(out_f, out_r)] + [rel(a, b) for a, b in zip(grads_f, grads_r)]
+        info["max_rel_err"] = max(errs)
+        info["ok"] = bool(info["max_rel_err"] <= rel_tol)
+        info["reason"] = None if info["ok"] else f"max relative error {info['max_rel_err']:.4g} > {rel_tol:g}"
+    except Exception as exc:  # flex compile/launch failures surface as many exception types
+        info["ok"] = False
+        info["reason"] = f"{type(exc).__name__}: {exc}"[:500]
+    return info
+
+
+def configure_intra_doc_backend(
+    model: nn.Module,
+    requested: str,
+    device: torch.device | str,
+    *,
+    selfcheck=None,
+) -> dict[str, Any]:
+    """Apply ``requested`` to every attention module and report what will actually run.
+
+    Returns ``{"requested", "resolved" ("flex" | "sdpa" | "n/a"), "selfcheck", "fallback_reason"}``. ``auto`` is
+    resolved exactly as ``_doc_attention`` does today (no self-check). ``flex`` on HIP needs an importable triton and a
+    passing self-check, else the model is switched to ``sdpa`` with a logged warning. ``selfcheck`` overrides
+    ``intra_doc_selfcheck`` (tests).
+    """
+    device = torch.device(device)
+    gqa = [m for m in model.modules() if isinstance(m, GroupedQueryAttention)]
+    result: dict[str, Any] = {"requested": requested, "resolved": "n/a", "selfcheck": None, "fallback_reason": None}
+    if not gqa:
+        set_intra_doc_backend(model, requested)
+        return result
+    set_intra_doc_backend(model, requested)
+    resolved = "flex" if _intra_doc_uses_flex(requested, device.type) else "sdpa"
+    if requested == "flex" and device.type == "cuda" and _is_hip():
+        reason = None
+        if not _triton_importable():
+            reason = "triton is not importable"
+        else:
+            run = selfcheck or intra_doc_selfcheck
+            first = gqa[0]
+            check = run(first.num_heads, first.num_kv_heads, first.head_dim, device)
+            result["selfcheck"] = check
+            if not check.get("ok"):
+                reason = f"flex self-check failed: {check.get('reason')}"
+        if reason is not None:
+            _LOGGER.warning("intra-doc flex on ROCm unavailable (%s); falling back to boolean-mask SDPA", reason)
+            set_intra_doc_backend(model, "sdpa")
+            resolved = "sdpa"
+            result["fallback_reason"] = reason
+    result["resolved"] = resolved
+    return result
+
+
 # Above this sequence length the dense SDPA fallback mask ([B, 1, T, T] bool) is a real memory cost.
 _DENSE_DOC_MASK_WARN_T = 8192
 _WARNED_DENSE_DOC_MASK: set[int] = set()
@@ -1435,6 +1576,11 @@ class GroupedQueryAttention(nn.Module):
             raise ValueError(f"Unknown intra-doc backend {backend!r}; expected one of {INTRA_DOC_BACKENDS}")
         if _intra_doc_uses_flex(backend, q.device.type):
             flex = _get_flex_attention(q.device.type)
+            if _is_hip():
+                # Eager flex on ROCm rejects fp32 q/k with bf16 v (autocast after the norms/RoPE); follow v's dtype.
+                # NVIDIA keeps the uncast path bit-identical.
+                q = q.to(v.dtype)
+                k = k.to(v.dtype)
             return flex(q, k, v, block_mask=ctx.block_mask(), enable_gqa=self.num_kv_groups > 1)
         return self._sdpa(q, k, v, attn_mask=ctx.dense_mask(), is_causal=False)
 
