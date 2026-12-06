@@ -149,3 +149,38 @@ def test_mutation_dropping_the_closing_tag_branch_fails_the_property(fixture_tok
     monkeypatch.setattr(formats, "_MARKER_START_RE", re.compile(source.replace("/?", "", 1)))
     with pytest.raises((AssertionError, ValueError)):
         assert_tool_output_ids_ordinary(fixture_tokenizer_dir, observations)
+
+
+@pytest.mark.skipif(sb.find_shell("bash") is None, reason="no bash")
+def test_injected_sft_rows_encode_with_ordinary_ids_in_the_tool_span(fixture_tokenizer_dir):
+    """C4-3: rows built from planted-marker files (real read_file + run observations) keep ids >= 40 in every span."""
+    from tooluse import build_sft as B
+    from tooluse import tasks as T
+
+    tok = _tool_tokenizer(fixture_tokenizer_dir)
+    spans = 0
+    with protocol.posttrain_shim():
+        for seed in range(4):  # one per planted-text kind
+            trajectory = B.build_trajectory(T.generate("notes_lookup", seed, injected=True), "bash", execution_backend=None)
+            for row in trajectory["rows"]:
+                encoded = posttrain_code.encode_conversation(tok, row["messages"], row["response"], 16384, tool_mode=True)
+                assert encoded is not None
+                response_ids = _response_spans(encoded["input_ids"])
+                spans += len(response_ids)
+                assert all(t >= FIRST_ORDINARY_ID for span in response_ids for t in span)
+    assert spans >= 4
+
+
+def test_p4_runtime_template_inserts_tool_content_raw():
+    """C5-P4 contract pin: the Ollama chat template writes ``.Content`` of a tool message between the markers with no
+    escaping function, so a runtime that tokenizes the rendered text with ``parse_special`` on would turn marker text in
+    tool output into control ids. Orrery's own data path is safe because ``observation_json`` escapes ``<`` first; the
+    runtime must escape (or tokenize that span without special parsing). If this test starts failing, the template
+    changed: re-read the runtime contract in README.md.
+    """
+    template = formats.OLLAMA_CHAT_TEMPLATE
+    match = re.search(r'<tool_response>\{\{ "\\n" \}\}\{\{ ([^}]*) \}\}\{\{ "\\n" \}\}</tool_response>', template)
+    assert match is not None, "tool_response block not found in the template"
+    assert match.group(1) == "$m.Content"          # a bare field: no printf / js / html / escape call
+    escaped = protocol.observation_json("run", {"stdout": formats.IM_END + formats.TOOL_RESPONSE_CLOSE})
+    assert "<" not in escaped                      # what makes the raw insertion safe for data built by this lane

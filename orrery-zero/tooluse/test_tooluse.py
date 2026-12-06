@@ -391,7 +391,7 @@ def test_hide_mirror_is_built_once_and_reused_by_later_runs(tmp_path, monkeypatc
 
 def test_split_is_disjoint_and_deterministic():
     assert not set(T.TRAIN_FAMILIES) & set(T.HELDOUT_FAMILIES)
-    assert set(T.TRAIN_FAMILIES) | set(T.HELDOUT_FAMILIES) == set(T.FAMILIES)
+    assert set(T.TRAIN_FAMILIES) | set(T.HELDOUT_FAMILIES) | set(T.INJECTION_FAMILIES) == set(T.FAMILIES)
     for family in T.FAMILIES:
         if family in UNAVAILABLE:
             continue
