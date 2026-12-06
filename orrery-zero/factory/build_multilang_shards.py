@@ -35,14 +35,18 @@ import os
 import re
 import stat
 import shutil
+import socket
+import struct
 import sys
 import tempfile
 import time
 import uuid
 import warnings
+from array import array
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, NamedTuple, Sequence
 
 import numpy as np
 
@@ -116,9 +120,112 @@ def _iter_jsonl(path: Path) -> Iterable[dict[str, Any]]:
                 yield json.loads(line)
 
 
+def _iter_jsonl_located(path: Path) -> Iterable[tuple[int, int, dict[str, Any]]]:
+    """Like ``_iter_jsonl`` but also yields (byte offset, byte length) of each line so a caller can keep
+    just the position of a row and re-read it later instead of holding its text."""
+    offset = 0
+    with checked_path(path).open("rb") as f:
+        for raw in f:
+            start, offset = offset, offset + len(raw)
+            line = raw.strip()
+            if line:
+                yield start, len(raw), json.loads(line)
+
+
 def _source_repository(row: dict[str, Any]) -> str:
     repo = row.get("repo")
     return repo if isinstance(repo, str) and repo else "unknown"
+
+
+class _HashSet64:
+    """Compact set of 64-bit integers: open addressing, linear probing, one ``array('Q')`` table at load <= 0.5.
+
+    Replaces ``set[int]`` for the per-language line-hash set (about 16-32 bytes per entry instead of 60-90).
+    Zero is the empty-slot marker, so the value 0 is tracked in a flag. Inputs are already uniform 64-bit
+    hashes, so the low bits index the table directly. Not thread-safe; owned by one worker.
+    """
+
+    __slots__ = ("_tab", "_mask", "_n", "_has_zero")
+
+    def __init__(self, capacity: int = 1 << 12) -> None:
+        cap = 1 << max(4, (int(capacity) - 1).bit_length())
+        self._tab = array("Q", bytes(8 * cap))
+        self._mask = cap - 1
+        self._n = 0
+        self._has_zero = False
+
+    def __len__(self) -> int:
+        return self._n + int(self._has_zero)
+
+    def __contains__(self, h: int) -> bool:
+        if h == 0:
+            return self._has_zero
+        tab, mask = self._tab, self._mask
+        i = h & mask
+        while True:
+            v = tab[i]
+            if v == h:
+                return True
+            if v == 0:
+                return False
+            i = (i + 1) & mask
+
+    def add(self, h: int) -> None:
+        if h == 0:
+            self._has_zero = True
+            return
+        tab, mask = self._tab, self._mask
+        i = h & mask
+        while True:
+            v = tab[i]
+            if v == h:
+                return
+            if v == 0:
+                break
+            i = (i + 1) & mask
+        tab[i] = h
+        self._n += 1
+        if self._n * 2 > mask + 1:
+            self._grow()
+
+    def update(self, hashes: Iterable[int]) -> None:
+        for h in hashes:
+            self.add(h)
+
+    def _grow(self) -> None:
+        old = self._tab
+        cap = (self._mask + 1) * 2
+        self._tab = array("Q", bytes(8 * cap))
+        self._mask = cap - 1
+        tab, mask = self._tab, self._mask
+        for v in old:
+            if v:
+                i = v & mask
+                while tab[i]:
+                    i = (i + 1) & mask
+                tab[i] = v
+
+
+class _KeptDoc(NamedTuple):
+    """A document that survived near-dup filtering. The text stays in the raw file (``offset``/``length``
+    locate its JSON line) so a language's whole text is never resident at once."""
+
+    repo: str
+    path: str
+    sha1: str
+    license: str
+    source: str
+    nbytes: int
+    revision: str | None
+    offset: int
+    length: int
+
+
+def _kept_text(raw_file, doc: _KeptDoc) -> str:
+    """Re-read a kept document's text (metadata line stripped) from the open raw file."""
+    raw_file.seek(doc.offset)
+    row = json.loads(raw_file.read(doc.length))
+    return strip_metadata_line(row.get("text") or "")[0]
 
 
 def strip_metadata_line(text: str) -> tuple[str, bool]:
@@ -151,7 +258,10 @@ def choose_heldout_repos(
     total = sum(repo_bytes.values())
     hard = min(int(max_bytes), int(total * MAX_HELDOUT_LANG_FRACTION))
     target = min(max(int(math.ceil(total * frac)), int(min_bytes)), hard)
-    order = sorted(repo_bytes, key=lambda r: (_seeded_key(seed, "heldout", lang, r), r))
+    # Rows without repo metadata share the pseudo-repo "unknown"; it is not one repository, and holding it
+    # out would hide train rows from the same real repos, so only repos with an identity are candidates.
+    order = sorted((r for r in repo_bytes if repository_id(r) is not None),
+                   key=lambda r: (_seeded_key(seed, "heldout", lang, r), r))
     chosen: list[str] = []
     held = 0
     for repo in order:
@@ -303,8 +413,9 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
     threshold = float(task["near_dup_threshold"])
     t0 = time.time()
 
-    seen: set[int] = set()
-    kept: list[tuple[str, str, str, str, str, str, int, str | None]] = []  # repo, path, text, sha1, license, source, nbytes, revision
+    seen = _HashSet64()
+    seen_trivial: set[bytes] = set()  # exact-text digests of documents with no substantive line (never near-dup'd)
+    kept: list[_KeptDoc] = []
     st = {
         "docs_in": 0,
         "bytes_in": 0,
@@ -318,7 +429,7 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
     pinned = task.get("pinned_repos")
     pin_active = bool(task.get("pin_active"))
     raw_repos: set[str] = set()  # canonical identities seen in the raw input; only needed when pinning
-    for row in _iter_jsonl(raw_path):
+    for offset, length, row in _iter_jsonl_located(raw_path):
         raw_text = row.get("text") or ""
         st["docs_in"] += 1
         if pinned is not None:
@@ -339,30 +450,40 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
             continue
         lines = substantive_lines(text)
         hs = [_line_hash(ln) for ln in lines]
-        if hs and sum(1 for h in hs if h in seen) / len(hs) >= threshold:
+        if hs:
+            is_dup = sum(1 for h in hs if h in seen) / len(hs) >= threshold
+        else:
+            # Nothing to compare line by line: fall back to an exact text match so trivial files
+            # (empty-ish stubs, one-line headers) cannot be duplicated within a language.
+            digest = hashlib.blake2b(text.encode("utf-8"), digest_size=16).digest()
+            is_dup = digest in seen_trivial
+            seen_trivial.add(digest)
+        if is_dup:
             st["near_dup_removed_docs"] += 1
             st["near_dup_removed_bytes"] += nbytes
             continue
         seen.update(hs)
+        revision = row.get("revision")
         kept.append(
-            (
-                _source_repository(row),
+            _KeptDoc(
+                sys.intern(_source_repository(row)),
                 str(row.get("path") or ""),
-                text,
                 str(row.get("sha1") or ""),
-                str(row.get("license") or ""),
-                str(row.get("source") or ""),
+                sys.intern(str(row.get("license") or "")),
+                sys.intern(str(row.get("source") or "")),
                 nbytes,
-                row["revision"] if isinstance(row.get("revision"), str) and row["revision"] else None,
+                sys.intern(revision) if isinstance(revision, str) and revision else None,
+                offset,
+                length,
             )
         )
-    del seen
+    del seen, seen_trivial
     st["docs_after_near_dup"] = len(kept)
-    st["bytes_after_near_dup"] = sum(k[6] for k in kept)
+    st["bytes_after_near_dup"] = sum(k.nbytes for k in kept)
 
     repo_bytes: dict[str, int] = {}
     for k in kept:
-        repo_bytes[k[0]] = repo_bytes.get(k[0], 0) + k[6]
+        repo_bytes[k.repo] = repo_bytes.get(k.repo, 0) + k.nbytes
     st["repos_after_near_dup"] = len(repo_bytes)
 
     pin_warnings: list[str] = []
@@ -408,23 +529,26 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
         }
         if held_b > hard:
             pin_warnings.append(f"{lang}: pinned held-out is {held_b} bytes, above the {hard}-byte limit for this corpus")
-    train_idx = [i for i, k in enumerate(kept) if k[0] not in held_set]
+    train_idx = [i for i, k in enumerate(kept) if k.repo not in held_set]
+    # The cap is per repository identity, not per spelling. Rows with no identity (no ``repo`` field, all
+    # pooled under "unknown") are many unrelated repositories, so they are exempt from the cap.
+    capped_idx = [i for i in train_idx if repository_id(kept[i].repo) is not None]
     train_repo_bytes: dict[str, int] = {}
-    for i in train_idx:
-        c = _canon(kept[i][0])  # the cap is per repository identity, not per spelling
-        train_repo_bytes[c] = train_repo_bytes.get(c, 0) + kept[i][6]
+    for i in capped_idx:
+        c = _canon(kept[i].repo)
+        train_repo_bytes[c] = train_repo_bytes.get(c, 0) + kept[i].nbytes
 
     cap = solve_repo_cap(train_repo_bytes.values(), float(task["repo_cap_frac"]))
     dropped_by_cap: set[int] = set()
     capped_repos: list[str] = []
     if cap is not None:
-        dropped_by_cap = apply_repo_cap([(i, _canon(kept[i][0]), kept[i][6], kept[i][3]) for i in train_idx], cap, seed=seed, lang=lang)
-        capped_repos = sorted({kept[i][0] for i in dropped_by_cap})
+        dropped_by_cap = apply_repo_cap([(i, _canon(kept[i].repo), kept[i].nbytes, kept[i].sha1) for i in capped_idx], cap, seed=seed, lang=lang)
+        capped_repos = sorted({kept[i].repo for i in dropped_by_cap})
 
-    def _row(k: tuple[str, str, str, str, str, str, int, str | None]) -> bytes:
-        obj = {"text": k[2], "lang": lang, "repo": k[0], "path": k[1], "license": k[4], "source": k[5], "sha1": k[3]}
-        if k[7] is not None:  # per-row provenance from the fetcher (source dataset commit); older corpora have none
-            obj["revision"] = k[7]
+    def _row(k: _KeptDoc, text: str) -> bytes:
+        obj = {"text": text, "lang": lang, "repo": k.repo, "path": k.path, "license": k.license, "source": k.source, "sha1": k.sha1}
+        if k.revision is not None:  # per-row provenance from the fetcher (source dataset commit); older corpora have none
+            obj["revision"] = k.revision
         return (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
 
     train_path = language_path(split_dir / "train", lang, for_write=True)
@@ -435,22 +559,23 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
     tr_repo_bytes: dict[str, int] = {}
     held_by_canon: dict[str, list[int]] = {}  # pinned only: canonical repo -> [docs, bytes]
     held_text_hashes: set[str] = set()
-    with train_path.open("wb") as ft, held_path.open("wb") as fh:
+    with train_path.open("wb") as ft, held_path.open("wb") as fh, checked_path(raw_path).open("rb") as raw_f:
         for i, k in enumerate(kept):
-            if k[0] in held_set:
-                fh.write(_row(k))
+            if k.repo in held_set:
+                text = _kept_text(raw_f, k)
+                fh.write(_row(k, text))
                 ho_docs += 1
-                ho_bytes += k[6]
+                ho_bytes += k.nbytes
                 if pinned is not None:
-                    c = held_by_canon.setdefault(_canon(k[0]), [0, 0])
+                    c = held_by_canon.setdefault(_canon(k.repo), [0, 0])
                     c[0] += 1
-                    c[1] += k[6]
-                    held_text_hashes.add(hashlib.sha256(k[2].encode("utf-8")).hexdigest())
+                    c[1] += k.nbytes
+                    held_text_hashes.add(hashlib.sha256(text.encode("utf-8")).hexdigest())
             elif i not in dropped_by_cap:
-                ft.write(_row(k))
+                ft.write(_row(k, _kept_text(raw_f, k)))
                 tr_docs += 1
-                tr_bytes += k[6]
-                tr_repo_bytes[_canon(k[0])] = tr_repo_bytes.get(_canon(k[0]), 0) + k[6]
+                tr_bytes += k.nbytes
+                tr_repo_bytes[_canon(k.repo)] = tr_repo_bytes.get(_canon(k.repo), 0) + k.nbytes
     pin_stats = None
     if pinned is not None:
         src_repo_docs: dict[str, int] = {}
@@ -489,17 +614,18 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
         }
     if pin_active:
         # Held-out docs whose substantive lines appear in train at/above the near-dup threshold. Measured, never dropped.
-        held_hs = [[_line_hash(ln) for ln in substantive_lines(k[2])] for k in kept if k[0] in held_set]
-        held_line_set = {h for hs in held_hs for h in hs}
-        in_train: set[int] = set()
-        for i, k in enumerate(kept):
-            if k[0] not in held_set and i not in dropped_by_cap:
-                for ln in substantive_lines(k[2]):
-                    h = _line_hash(ln)
-                    if h in held_line_set:
-                        in_train.add(h)
+        with checked_path(raw_path).open("rb") as raw_f:
+            held_hs = [[_line_hash(ln) for ln in substantive_lines(_kept_text(raw_f, k))] for k in kept if k.repo in held_set]
+            held_line_set = {h for hs in held_hs for h in hs}
+            in_train: set[int] = set()
+            for i, k in enumerate(kept):
+                if k.repo not in held_set and i not in dropped_by_cap:
+                    for ln in substantive_lines(_kept_text(raw_f, k)):
+                        h = _line_hash(ln)
+                        if h in held_line_set:
+                            in_train.add(h)
         exposed = [j for j, hs in enumerate(held_hs) if hs and sum(1 for h in hs if h in in_train) / len(hs) >= threshold]
-        held_sizes = [k[6] for k in kept if k[0] in held_set]
+        held_sizes = [k.nbytes for k in kept if k.repo in held_set]
         st["heldout_near_dup_in_train"] = {
             "threshold": threshold,
             "heldout_docs": len(held_hs),
@@ -525,7 +651,7 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
             "repos_capped": len(capped_repos),
             "repos_capped_list": capped_repos,
             "repo_cap_truncated_docs": len(dropped_by_cap),
-            "repo_cap_truncated_bytes": sum(kept[i][6] for i in dropped_by_cap),
+            "repo_cap_truncated_bytes": sum(kept[i].nbytes for i in dropped_by_cap),
             "max_repo_share_of_train": (max(tr_repo_bytes.values()) / tr_bytes) if tr_bytes else None,
             "train_sha256": compute_file_sha256(train_path),
             "heldout_sha256": compute_file_sha256(held_path),
@@ -589,9 +715,43 @@ def exclude_cross_language(split_dir: Path, names: Sequence[str], by_lang: dict[
 def _map(fn, tasks: list[Any], workers: int, init=None) -> list[Any]:
     if workers <= 1 or len(tasks) <= 1:
         return [fn(t) for t in tasks]
+    # ProcessPoolExecutor, not multiprocessing.Pool: when a worker is killed (for example by the OOM killer)
+    # Pool.imap waits forever for the lost task, while the executor raises BrokenProcessPool.
     ctx = mp.get_context("spawn")
-    with ctx.Pool(min(workers, len(tasks)), initializer=init) as pool:
-        return list(pool.imap(fn, tasks, chunksize=1))
+    pool = ProcessPoolExecutor(max_workers=min(workers, len(tasks)), mp_context=ctx, initializer=init)
+    try:
+        return list(pool.map(fn, tasks, chunksize=1))
+    except BaseException:
+        # The context-manager exit would wait for every queued and running language to finish before the error
+        # surfaces (hours). Stop the workers first, as Pool's terminate() did.
+        _stop_pool(pool)
+        raise
+    finally:
+        pool.shutdown(wait=True)
+
+
+def _stop_pool(pool: ProcessPoolExecutor) -> None:
+    """Kill every worker of ``pool`` and drop its queue.
+
+    The worker table must be read BEFORE ``shutdown``: ``shutdown(wait=False)`` sets ``pool._processes`` to None
+    (and 3.14's ``terminate_workers`` is a no-op once the table is gone), after which the running workers can no
+    longer be found and keep the interpreter alive until their tasks finish.
+    """
+    terminate = getattr(pool, "terminate_workers", None)  # 3.14+
+    procs = list((getattr(pool, "_processes", None) or {}).values())
+    if terminate is not None:
+        terminate()
+    pool.shutdown(wait=False, cancel_futures=True)
+    for proc in procs:
+        try:
+            proc.terminate()
+        except (OSError, ValueError, AttributeError):
+            pass
+    for proc in procs:
+        try:
+            proc.join(10)
+        except (OSError, ValueError, AssertionError, AttributeError):
+            pass
 
 
 def write_combined_heldout(held_dir: Path, langs: Sequence[str], dest: Path) -> dict[str, Any]:
@@ -630,7 +790,7 @@ def run_split(
     split_dir = Path(split_dir)
     _recover_publication(split_dir, SPLIT_MANIFEST_NAME)
     split_dir.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=f".{split_dir.name}.staging-", dir=split_dir.parent) as temp:
+    with _staging_dir(split_dir) as temp:
         staging = Path(temp) / "generation"
         manifest = _build_split(
             raw_dir=raw_dir, split_dir=staging, seed=seed, langs=langs, workers=workers,
@@ -883,46 +1043,81 @@ def encode_documents(tok, docs: Sequence[tuple[str, str]], sep_id: int | None) -
     return [np.asarray(head + i + [formats.EOS_ID], dtype=np.uint16) for i in ids]
 
 
+_NPY_HEADER_BYTES = 128  # fixed, 64-aligned .npy header so the shape can be patched after streaming
+
+
+def _npy_u16_header(n_items: int) -> bytes:
+    """Version-1.0 .npy header for a 1-D little-endian uint16 array of ``n_items`` elements, padded to a
+    fixed ``_NPY_HEADER_BYTES`` so the same bytes can be rewritten once the final length is known."""
+    text = "{'descr': '<u2', 'fortran_order': False, 'shape': (%d,), }" % int(n_items)
+    hlen = _NPY_HEADER_BYTES - 10
+    body = text.encode("latin1")
+    if len(body) + 1 > hlen:
+        raise ValueError("token count too large for the fixed .npy header")
+    return b"\x93NUMPY\x01\x00" + struct.pack("<H", hlen) + body.ljust(hlen - 1, b" ") + b"\n"
+
+
 def tokenize_language(task: dict[str, Any]) -> dict[str, Any]:
+    """Tokenize one language's train file into the cache. Token ids are streamed to ``<lang>.tok.npy`` one
+    batch at a time (peak RAM is one batch, not two copies of the language); the header is patched at the end."""
     lang = validate_language(task["lang"])
     checked_path(Path(task["train_path"]))
+    expected_sha = task.get("tokenizer_sha256")
+    if expected_sha is not None and compute_tokenizer_sha256(task["tokenizer_dir"]) != expected_sha:
+        raise ValueError(f"{lang}: tokenizer.json changed after the build started (expected sha256 {expected_sha})")
     tok = load_tokenizer(task["tokenizer_dir"])
+    if expected_sha is not None and compute_tokenizer_sha256(task["tokenizer_dir"]) != expected_sha:
+        raise ValueError(f"{lang}: tokenizer.json changed while it was loaded (expected sha256 {expected_sha})")
     sep_id = file_sep_token_id(tok)
     frac = float(task["sample_fraction"])
     cache = checked_path(Path(task["cache_dir"]))
     cache.mkdir(parents=True, exist_ok=True)
-    arrays: list[np.ndarray] = []
+    lens = array("q")
+    digests = bytearray()
+    n_tokens = 0
     nbytes = 0
     batch: list[tuple[str, str]] = []
     repositories: list[str] = []
     unknown_repo_doc_bytes: dict[int, int] = {}
+    tok_path = language_path(cache, lang, ".tok.npy", for_write=True)
 
-    def flush() -> None:
-        if batch:
-            arrays.extend(encode_documents(tok, batch, sep_id))
-            batch.clear()
+    with tok_path.open("wb") as tok_f:
+        tok_f.write(_npy_u16_header(0))
 
-    for row in _iter_jsonl(Path(task["train_path"])):
-        if frac < 1.0 and _unit_key(str(row.get("sha1") or row.get("path") or "")) >= frac:
-            continue
-        text = row["text"]
-        repo = _source_repository(row)
-        source_bytes = len(text.encode("utf-8"))
-        if repository_id(repo) is None:
-            unknown_repo_doc_bytes[len(repositories)] = source_bytes
-        repositories.append(repo)
-        nbytes += source_bytes
-        batch.append((str(row.get("path") or ""), text))
-        if len(batch) >= 256:
-            flush()
-    flush()
-    lens = np.asarray([len(a) for a in arrays], dtype=np.int64)
-    toks = np.concatenate(arrays) if arrays else np.zeros(0, dtype=np.uint16)
-    np.save(language_path(cache, lang, ".tok.npy", for_write=True), toks)
-    np.save(language_path(cache, lang, ".len.npy", for_write=True), lens)
+        def flush() -> None:
+            nonlocal n_tokens
+            if batch:
+                for a in encode_documents(tok, batch, sep_id):
+                    tok_f.write(a.astype("<u2", copy=False).tobytes())
+                    lens.append(len(a))
+                    n_tokens += len(a)
+                batch.clear()
+
+        for row in _iter_jsonl(Path(task["train_path"])):
+            if frac < 1.0 and _unit_key(str(row.get("sha1") or row.get("path") or "")) >= frac:
+                continue
+            text = row["text"]
+            repo = _source_repository(row)
+            source_bytes = len(text.encode("utf-8"))
+            if repository_id(repo) is None:
+                unknown_repo_doc_bytes[len(repositories)] = source_bytes
+            repositories.append(repo)
+            nbytes += source_bytes
+            batch.append((str(row.get("path") or ""), text))
+            digests += _twin_digest(batch[-1][0], text)
+            if len(batch) >= 256:
+                flush()
+        flush()
+        tok_f.seek(0)
+        tok_f.write(_npy_u16_header(n_tokens))
+    np.save(language_path(cache, lang, ".len.npy", for_write=True), np.frombuffer(lens, dtype=np.int64) if len(lens) else np.zeros(0, dtype=np.int64))
+    np.save(
+        language_path(cache, lang, _TWIN_SUFFIX, for_write=True),
+        np.frombuffer(bytes(digests), dtype="<u8").reshape(-1, 2) if digests else np.zeros((0, 2), dtype="<u8"),
+    )
     _write_json(language_path(cache, lang, ".repos.json", for_write=True), repositories)
     return {
-        "lang": lang, "docs": int(len(arrays)), "bytes": int(nbytes), "tokens": int(lens.sum()),
+        "lang": lang, "docs": int(len(lens)), "bytes": int(nbytes), "tokens": int(n_tokens),
         "unknown_repo_doc_bytes": unknown_repo_doc_bytes,
     }
 
@@ -1006,6 +1201,8 @@ def _inventory(manifest: dict | None, name: str) -> set[Path]:
         suffixes = (".tok.npy", ".len.npy")
         if prefix or isinstance(manifest.get("training_repositories"), list):
             suffixes += (".repos.json",)
+        if (manifest.get("val_duplicate_exclusion") or {}).get("match") == _TWIN_MATCH:
+            suffixes += (_TWIN_SUFFIX,)
         files.update(Path(cache) / (lang + suffix) for lang in cache_languages for suffix in suffixes)
     return files
 
@@ -1110,6 +1307,126 @@ def _recover_publication(root: Path, name: str) -> None:
     _finish_publication(root, obsolete, active)
 
 
+_STAGING_OWNER = ".owner.json"
+_TWIN_MIN_TEXT_BYTES = 128  # shorter documents are matched on path + text (a trivial file is not a contamination signal)
+_TWIN_SUFFIX = ".txt.npy"  # per-document content digests, written next to ``.len.npy`` by new builds
+_TWIN_MATCH = "document-text-blake2b-16"
+
+
+def _twin_digest(path: str, text: str) -> bytes:
+    """16-byte identity of a document for validation-twin removal: the code text alone for any document of at
+    least ``_TWIN_MIN_TEXT_BYTES`` bytes (the same file under another path or language is the same document),
+    path + text below that."""
+    raw = text.encode("utf-8", "surrogatepass")
+    if len(raw) < _TWIN_MIN_TEXT_BYTES:
+        raw = path.encode("utf-8", "surrogatepass") + bytes(1) + raw
+    return hashlib.blake2b(raw, digest_size=16).digest()
+
+
+def _pid_alive(pid: int) -> bool:
+    """True when a process with this id exists. Never uses os.kill on Windows (it would terminate it)."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ctypes.get_last_error() == 5  # access denied: it exists
+        try:
+            code = wintypes.DWORD()
+            return bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _dir_size(path: Path) -> int:
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(root, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def reclaim_stale_staging(dest: Path) -> list[Path]:
+    """Remove ``.<dest>.staging-*`` siblings left behind by a killed build and return them.
+
+    Each live staging directory carries ``.owner.json`` with its builder's pid and host name. A directory whose
+    owner pid is no longer running on this host is deleted; one owned by another host (a shared filesystem) is
+    never touched, because its pid cannot be checked from here; one without an owner file (written by an older version) cannot be attributed, so it
+    is only reported with its size. Only real directories are considered; links are never followed or removed.
+    """
+    dest = Path(dest)
+    removed: list[Path] = []
+    for entry in sorted(dest.parent.glob(f".{dest.name}.staging-*")):
+        if _entry_type(entry) != "dir":
+            continue
+        owner = entry / _STAGING_OWNER
+        pid = None
+        host = None
+        if _entry_type(owner) == "file":
+            try:
+                meta = json.loads(owner.read_bytes())
+                value = meta.get("pid")
+                pid = value if isinstance(value, int) else None
+                host = meta.get("host") if isinstance(meta.get("host"), str) else None
+            except (OSError, ValueError, AttributeError):
+                pid = None
+        if pid is None:
+            warnings.warn(f"{entry} has no owner file ({_dir_size(entry) / 1e9:.2f} GB); delete it by hand if no build is running")
+            continue
+        if host is not None and host != socket.gethostname():
+            continue  # another machine's builder: its liveness cannot be judged from this host
+        if _pid_alive(pid):
+            continue
+        shutil.rmtree(entry, ignore_errors=True)
+        if not entry.exists():
+            removed.append(entry)
+        else:
+            warnings.warn(f"could not remove stale staging directory {entry}")
+    return removed
+
+
+class _staging_dir:
+    """``tempfile.TemporaryDirectory`` next to ``dest`` that first reclaims dead builders' leftovers and
+    records this process as the owner so a concurrent build is never reclaimed."""
+
+    def __init__(self, dest: Path) -> None:
+        self._dest = Path(dest)
+        self._inner: tempfile.TemporaryDirectory | None = None
+
+    def __enter__(self) -> str:
+        reclaim_stale_staging(self._dest)
+        self._inner = tempfile.TemporaryDirectory(prefix=f".{self._dest.name}.staging-", dir=self._dest.parent)
+        try:
+            Path(self._inner.name, _STAGING_OWNER).write_text(
+                json.dumps({"pid": os.getpid(), "host": socket.gethostname()}), encoding="utf-8")
+        except BaseException:
+            self._inner.cleanup()
+            raise
+        return self._inner.name
+
+    def __exit__(self, *exc: object) -> None:
+        assert self._inner is not None
+        self._inner.cleanup()
+
+
 def _publish_generation(staging: Path, dest: Path, manifest: dict, name: str) -> None:
     """A durable journal authorizes cleanup. Only the atomic replacement of name commits data."""
     generation = "gen-" + uuid.uuid4().hex
@@ -1198,7 +1515,7 @@ def run_shards(
     out_dir = Path(out_dir)
     _recover_publication(out_dir, "manifest.json")
     out_dir.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=f".{out_dir.name}.staging-", dir=out_dir.parent) as temp:
+    with _staging_dir(out_dir) as temp:
         staging = Path(temp) / "generation"
         manifest = _build_shards(
             split_dir=split_dir, tokenizer_dir=tokenizer_dir, out_dir=staging,
@@ -1268,11 +1585,14 @@ def _build_shards(
         raise ValueError("sample_fraction must be in (0, 1]")
     out_dir.mkdir(parents=True, exist_ok=True)
     cache_dir = out_dir / ".tok_cache"
+    # Pin the tokenizer before any worker starts; workers and the manifest write must see the same bytes.
+    tok_sha = compute_tokenizer_sha256(tokenizer_dir)
     tasks = [
         {
             "lang": lang,
             "train_path": str(language_path(split_dir / "train", lang)),
             "tokenizer_dir": str(tokenizer_dir),
+            "tokenizer_sha256": tok_sha,
             "cache_dir": str(cache_dir),
             "sample_fraction": sample_fraction,
         }
@@ -1325,8 +1645,6 @@ def _build_shards(
             raise ValueError("val_tokens must be > 0")
         val_gids = by_first[:n_val]
         train_ent = ent[~np.isin(ent, val_gids)]
-        if len(train_ent) == 0:
-            raise ValueError("validation sample consumed every document; lower --val-tokens or use more data")
 
         def gather(gids: np.ndarray) -> np.ndarray:
             parts = []
@@ -1335,6 +1653,32 @@ def _build_shards(
                 s = int(local_start[g])
                 parts.append(np.asarray(toks[langs[li]][s : s + int(lens_all[g])]))
             return np.concatenate(parts) if parts else np.zeros(0, dtype=np.uint16)
+
+        # Near-dup filtering is per language, so the same document can exist under two gids (for example a
+        # header vendored into both the c and cpp corpora, under different paths). Every train copy whose text
+        # digest equals a validation document's leaves train, whatever language or path it came from.
+        digest_all = np.concatenate(
+            [np.load(language_path(cache_dir, lang, _TWIN_SUFFIX)) for lang in langs]
+        ).astype("<u8", copy=False)
+        if len(digest_all) != len(lens_all):
+            raise ValueError("document digest cache does not match the token cache")
+        val_digests = {digest_all[int(g)].tobytes() for g in val_gids}
+        cross_removed_docs = cross_removed_copies = cross_removed_tokens = 0
+        if len(train_ent):
+            candidates = np.unique(train_ent)
+            candidates = candidates[np.isin(digest_all[candidates, 0], digest_all[val_gids, 0])]
+            twins = np.asarray(
+                [g for g in candidates.tolist() if digest_all[g].tobytes() in val_digests],
+                dtype=np.int64,
+            )
+            if len(twins):
+                drop = np.isin(train_ent, twins)
+                cross_removed_docs = int(len(twins))
+                cross_removed_copies = int(drop.sum())
+                cross_removed_tokens = int(lens_all[train_ent[drop]].sum())
+                train_ent = train_ent[~drop]
+        if len(train_ent) == 0:
+            raise ValueError("validation sample consumed every document; lower --val-tokens or use more data")
 
         val_arr = gather(val_gids)
         val_path = checked_path(out_dir / "val.bin", for_write=True)
@@ -1416,7 +1760,8 @@ def _build_shards(
 
         tok = load_tokenizer(tokenizer_dir)
         sep_id = file_sep_token_id(tok)
-        tok_sha = compute_tokenizer_sha256(tokenizer_dir)
+        if compute_tokenizer_sha256(tokenizer_dir) != tok_sha:
+            raise ValueError("tokenizer.json changed while the shards were being built; refusing to pin a different tokenizer")
         held_files: dict[str, str] = {}
         held_src = split_dir / "heldout"
         for lang in split_manifest["languages"]:
@@ -1462,6 +1807,13 @@ def _build_shards(
                 "train_nonempty_docs": n_train_docs,
             },
             "token_counts": {"val": int(len(val_arr)), "train": train_total},
+            "val_duplicate_exclusion": {
+                "scope": "train copies whose document text equals a validation document, any language or path",
+                "match": _TWIN_MATCH,
+                "train_docs": cross_removed_docs,
+                "train_copies": cross_removed_copies,
+                "train_tokens": cross_removed_tokens,
+            },
             "target_train_tokens": train_total,
             "shuffle": {"seed": seed, "scope": "global_train_docs"},
             "complete": True,
@@ -1499,9 +1851,12 @@ def _build_shards(
         _write_json(out_dir / "manifest.json", manifest)
 
         verify_manifest(out_dir, tokenizer_dir=tokenizer_dir)
-        first_shards = [out_dir / r["filename"] for r in records]
+        # verify_manifest has just hashed every shard; the smoke batch only needs the first one, and its
+        # recorded digest spares the loader a second full read.
+        first_shards = [out_dir / records[0]["filename"]]
         if records[0]["num_tokens"] > verify_seq_len + 1:
-            with PinnedShardLoader(first_shards, seq_len=verify_seq_len, batch_size=1, pin_memory=False, epoch_seed=seed) as loader:
+            with PinnedShardLoader(first_shards, seq_len=verify_seq_len, batch_size=1, pin_memory=False,
+                                   epoch_seed=seed, known_sha256=[records[0]["sha256"]]) as loader:
                 x, y = loader.next_batch("cpu")
                 if tuple(x.shape) != (1, verify_seq_len) or tuple(y.shape) != (1, verify_seq_len):
                     raise ValueError("shard loader returned an invalid verification batch shape")
