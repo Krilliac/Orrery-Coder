@@ -79,6 +79,13 @@ def validate_core_v2_config(config: Any) -> None:
             raise ValueError(
                 "intra_doc_mask=True is not supported together with the adaptive / boundary-deliberation middle loop."
             )
+        if getattr(config, "use_delta_head", False) or getattr(config, "use_span_delta", False):
+            # The copy pointer attends over every earlier position of the packed row and is not given document ids
+            # (modeling prepare_copy_context), and the copy / span auxiliary losses match targets across the whole row.
+            raise ValueError(
+                "intra_doc_mask=True is incompatible with use_delta_head / use_span_delta: the copy pointer reads "
+                "tokens of earlier documents in the packed row, so documents would leak into each other."
+            )
     if getattr(config, "attn_value_residual", False):
         if "gqa" not in layer_types:
             raise ValueError("attn_value_residual=True acts on 'gqa' layers only, but this model has no gqa layer.")

@@ -453,8 +453,14 @@ def load_training_state(
     map_location: Any = "cpu",
     validate_extra: Callable[[dict[str, Any]], None] | None = None,
     trust_legacy_pickle: bool = False,
+    mmap: bool | None = None,
 ) -> dict[str, Any]:
     """Validate tokenizer & manifest SHA-256 hashes and restore exact training state.
+
+    ``mmap`` maps the state file instead of reading it into host RAM first (weights and optimizer moments of a
+    large model otherwise sit in RAM twice while ``load_state_dict`` copies them). ``None`` (default) maps it
+    except on Windows, where an open mapping blocks the next save from replacing the pointer file; a file that
+    cannot be mapped (not the zip format) is read normally.
 
     ``validate_extra`` (optional) is called with the saved ``extra`` dict after the hash checks and
     before the model, optimizer, loader or RNG are touched; raise from it to refuse the resume.
@@ -474,7 +480,17 @@ def load_training_state(
     actual_tokenizer_sha256 = compute_tokenizer_sha256(tokenizer_dir)
     actual_manifest_sha256 = compute_file_sha256(m_path)
 
-    ckpt = load_state_file(ckpt_path, map_location=map_location, trust_legacy_pickle=trust_legacy_pickle)
+    use_mmap = (os.name != "nt") if mmap is None else bool(mmap)
+    try:
+        ckpt = load_state_file(
+            ckpt_path, map_location=map_location, mmap=use_mmap, trust_legacy_pickle=trust_legacy_pickle
+        )
+    except RuntimeError as exc:
+        if not (use_mmap and "mmap" in str(exc).lower()):
+            raise
+        ckpt = load_state_file(  # torch refuses to map a file that is not in the zip format
+            ckpt_path, map_location=map_location, mmap=False, trust_legacy_pickle=trust_legacy_pickle
+        )
     if not isinstance(ckpt, dict):
         raise ValueError(f"Invalid checkpoint object in {ckpt_path}: expected dict")
 
@@ -503,6 +519,10 @@ def load_training_state(
         opt_sd = ckpt.get("optimizer_state_dict")
         if opt_sd is None:
             raise ValueError(f"Checkpoint {ckpt_path} has no optimizer_state_dict to restore.")
+        # With mmap on (the Linux default) Optimizer.load_state_dict keeps the mmap-backed tensors (MAP_PRIVATE) as the
+        # state of CPU-resident parameters (the Engram table), because .to() is a no-op for them. That is safe only
+        # because no state file is ever rewritten in place (_link_or_copy writes a temp file and os.replace()s it);
+        # truncating or overwriting a state file that a live run loaded would SIGBUS the process on its next page-in.
         optimizer.load_state_dict(opt_sd)
 
     if loader is not None:
@@ -935,6 +955,8 @@ class CheckpointRotator:
         # (size, mtime_ns) of the plain ``state_path`` right after this object wrote it: a pointer that still
         # has that stamp is a copy of a state this object saved, whatever latest.json says.
         self._pointer_stamp: tuple[int, int] | None = None
+        # The state file that copy was made from (resolved path); see ``point_latest_at``.
+        self._pointer_src: Path | None = None
         # Rotated-out rolling files that could not be deleted yet; retried on every later save.
         self._undeleted: list[Path] = []
 
@@ -1070,6 +1092,16 @@ class CheckpointRotator:
                 continue
         return False
 
+    def _pointer_is_untouched_copy_of_other_state(self, src_path: Path) -> bool:
+        """True when the plain pointer is exactly the copy this object last made and ``src_path`` is another file."""
+        if self._pointer_stamp is None or self._pointer_src is None:
+            return False
+        try:
+            st = os.stat(self.state_path)
+            return self._pointer_stamp == (st.st_size, st.st_mtime_ns) and src_path.resolve() != self._pointer_src
+        except OSError:
+            return False
+
     def _pointer_is_copy_of_branch_parent(self) -> bool:
         """True when latest.json records a branch from a file outside the root and the pointer is a copy of it."""
         try:
@@ -1157,7 +1189,13 @@ class CheckpointRotator:
                 # copy (copy mode, a legacy file, a resume). A hard-linked pointer is a link to some other
                 # state file; relinking it to ``src`` is cheap, so the normal save path never hashes.
                 if pointer_nlink == 1:
-                    already = _same_content(src_path, self.state_path)
+                    if self._pointer_is_untouched_copy_of_other_state(src_path):
+                        # Copy mode (no hard links): the pointer still carries the stamp of the copy this object
+                        # made of an EARLIER save, and ``src`` is a different, newer state file, so they differ.
+                        # Hashing two multi-GB files to learn that would repeat on every save.
+                        already = False
+                    else:
+                        already = _same_content(src_path, self.state_path)
             # If latest.json could not be written the pointer stays where it is, so both name the same
             # (older) state; moving only the pointer would make `latest` ambiguous.
             if not already and not any(e.startswith(LATEST_JSON_NAME) for e in errors):
@@ -1175,14 +1213,18 @@ class CheckpointRotator:
                 try:
                     st = os.stat(self.state_path)
                     self._pointer_stamp = (st.st_size, st.st_mtime_ns)
+                    self._pointer_src = src_path.resolve()
                 except OSError:
                     self._pointer_stamp = None
+                    self._pointer_src = None
             elif already and not same_file and not any(e.startswith(LATEST_JSON_NAME) for e in errors):
                 try:
                     st = os.stat(self.state_path)
                     self._pointer_stamp = (st.st_size, st.st_mtime_ns)
+                    self._pointer_src = src_path.resolve()
                 except OSError:
                     self._pointer_stamp = None
+                    self._pointer_src = None
         except OSError as exc:
             errors.append(f"{self.state_path.name}: {type(exc).__name__}: {exc}")
         if not errors and recorded is None:
