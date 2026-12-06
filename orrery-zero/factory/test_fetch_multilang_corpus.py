@@ -561,6 +561,7 @@ def test_all_oversized_shard_does_not_raise(tmp_path, monkeypatch):
     env = Env(tmp_path, {"a.parquet": gh_table([(good(1), "Python", "mit")])})
     state, done = env.run()
     assert done == 1
+    assert state.data["stats"]["langs"]["python"]["dropped"]["too_large"] == 1  # the oversize path really ran
 
 
 def test_schema_error_sums_counters_across_languages(tmp_path):

@@ -499,7 +499,7 @@ def test_github_lang_from_path_matches_upstream_suffix_rule():
     assert f("a/prod.Dockerfile") == "Dockerfile"
     assert f("a/prod.dockerfile") == "Dockerfile"
     assert f("Makefile") == "Makefile"
-    assert f("a\Makefile") == "Makefile"
+    assert f(r"a\Makefile") == "Makefile"
     assert f("a/GNUmakefile") is None
     assert f("a/x.py") == "Python" and f("a/x.C") == "C++" and f("a/x.c") == "C" and f("a/x.txt") is None
     assert "c48d40f9e70f0196f8236901ee35807f7d6c44c0" in (f.__doc__ or "")
