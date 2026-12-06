@@ -28,8 +28,8 @@ from collections.abc import Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from decimal import ROUND_CEILING, Decimal
-import functools
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -2380,8 +2380,19 @@ _UPLOAD_RETRY_BASE_S = 2.0
 _UPLOAD_RETRY_MAX_S = 30.0
 
 
-# Set by the post-training SIGTERM handler: every later retry gives up at once and any backoff in progress wakes.
-_WORKER_STOP_EVT = threading.Event()
+# Worker SIGTERM state. The handler only assigns these plain module-level values: no lock, no Event, no I/O (a
+# signal handler runs between bytecodes on the main thread, possibly inside Event.wait's locked section or a
+# print). Retries and backoffs poll _WORKER_STOP in short time.sleep slices; the message is logged later from
+# normal code by _note_sigterm().
+_WORKER_STOP = False
+_SIGTERM_COUNT = 0
+_SIGTERM_LOGGED = False
+_IN_CRITICAL_WRITE = False
+_PENDING_EXIT_CODE = 0
+# True from handler installation until train_lm.main returns: train_lm's setup (and its post-restore packaging) has
+# no code that reads _WORKER_STOP, so a SIGTERM there must unwind with SystemExit instead of being recorded.
+_PHASE_PRE = False
+_RETRY_SLICE_S = 0.05
 _RETRY_TLS = threading.local()
 _TAIL_SIGTERM_RESTORE: list[Any] = [None]
 _PERMANENT_HTTP_STATUSES = frozenset({400, 401, 403, 404, 409, 422})
@@ -2391,15 +2402,56 @@ def _retry_sleep(seconds: float) -> None:
     """Backoff sleep. Wakes early when the worker stop event or this thread's stop event (set by
     ``_with_upload_retry(stop_event=...)``) is set; the caller then notices the event and gives up."""
     own = getattr(_RETRY_TLS, "stop_event", None)
-    if own is None:
-        _WORKER_STOP_EVT.wait(seconds)
-        return
     end = time.monotonic() + max(0.0, float(seconds))
-    while not own.is_set() and not _WORKER_STOP_EVT.is_set():
+    while not _WORKER_STOP and (own is None or not own.is_set()):
         remaining = end - time.monotonic()
         if remaining <= 0.0:
             return
-        own.wait(min(0.05, remaining))
+        time.sleep(min(_RETRY_SLICE_S, remaining))
+
+
+def _note_sigterm() -> None:
+    """Log (once) that a SIGTERM was received. Called from normal code, never from the signal handler."""
+    global _SIGTERM_LOGGED
+    if _SIGTERM_COUNT > 0 and not _SIGTERM_LOGGED:
+        _SIGTERM_LOGGED = True
+        print("WARNING: SIGTERM received during the post-training tail; no further retries", file=sys.stderr, flush=True)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` through a unique temp file in the same directory (flush + fsync + ``os.replace``),
+    so an interruption leaves either the old file or the new one, never a truncated file."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        with open(tmp, "xb") as fh:
+            fh.write(text.encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _enter_critical() -> None:
+    """Start a critical section: a second SIGTERM is recorded and raised by ``_leave_critical`` instead. Must be
+    the first statement of the section, before any serialisation or path work it protects."""
+    global _IN_CRITICAL_WRITE
+    _IN_CRITICAL_WRITE = True
+
+
+def _leave_critical() -> None:
+    """End the critical section; raise the deferred ``SystemExit`` if a second SIGTERM arrived meanwhile. Call it
+    from a ``finally`` so the deferred exit wins even when the protected write raised (that error stays as the
+    exception context)."""
+    global _IN_CRITICAL_WRITE, _PENDING_EXIT_CODE
+    _IN_CRITICAL_WRITE = False
+    if _PENDING_EXIT_CODE:
+        code, _PENDING_EXIT_CODE = _PENDING_EXIT_CODE, 0
+        raise SystemExit(code)
 
 
 def _is_permanent_hub_error(exc: BaseException) -> bool:
@@ -2448,9 +2500,10 @@ def _with_upload_retry(
             if (
                 attempt >= _UPLOAD_RETRY_ATTEMPTS
                 or time.time() + delay + est_attempt >= float(deadline_epoch)
-                or _WORKER_STOP_EVT.is_set()
+                or _WORKER_STOP
                 or (stop_event is not None and stop_event.is_set())
             ):
+                _note_sigterm()
                 raise
             print(
                 f"WARNING: {what} failed ({type(exc).__name__}: {_redact(str(exc))}); "
@@ -2463,28 +2516,67 @@ def _with_upload_retry(
                 _retry_sleep(delay)
             finally:
                 _RETRY_TLS.stop_event = None
-            if _WORKER_STOP_EVT.is_set() or (stop_event is not None and stop_event.is_set()):
+            if _WORKER_STOP or (stop_event is not None and stop_event.is_set()):
+                _note_sigterm()
                 raise
 
 
-def _install_tail_sigterm_handler() -> Any:
-    """Worker-level SIGTERM handler for the post-training tail (final flush, release commit, receipt).
+def _reset_sigterm_state() -> None:
+    global _WORKER_STOP, _SIGTERM_COUNT, _SIGTERM_LOGGED, _IN_CRITICAL_WRITE, _PENDING_EXIT_CODE, _PHASE_PRE
+    _WORKER_STOP = False
+    _SIGTERM_COUNT = 0
+    _SIGTERM_LOGGED = False
+    _IN_CRITICAL_WRITE = False
+    _PENDING_EXIT_CODE = 0
+    _PHASE_PRE = False
 
-    ``train_lm`` restores the previous handlers when training ends, so without this a SIGTERM in the tail kills
-    the process before the receipt-restore logic runs. First SIGTERM: set ``_WORKER_STOP_EVT`` (retries stop at
-    once; the in-flight commit finishes or fails through the normal path). Second SIGTERM: SystemExit, which the
-    receipt-restore ``except BaseException`` still sees. Returns a callable restoring the previous handler. A
-    no-op where SIGTERM is unavailable or this is not the main thread."""
-    _WORKER_STOP_EVT.clear()
+
+def _end_pre_phase() -> None:
+    """train_lm.main has returned or raised: the tail behaviour (flag only) applies from here on."""
+    global _PHASE_PRE, _WORKER_STOP
+    _PHASE_PRE = False
+    if _SIGTERM_COUNT > 0:
+        _WORKER_STOP = True
+
+
+def _mark_stopped_by_signal() -> None:
+    """Record a SIGTERM that ``train_lm`` already handled, so the tail skips backoffs (and a further SIGTERM is
+    a second one)."""
+    global _WORKER_STOP, _SIGTERM_COUNT
+    _WORKER_STOP = True
+    _SIGTERM_COUNT = max(_SIGTERM_COUNT, 1)
+
+
+def _install_tail_sigterm_handler() -> Any:
+    """Worker-level SIGTERM handler, installed BEFORE ``train_lm.main``.
+
+    ``train_lm`` saves it as the previous handler, replaces it while training and restores it before its final
+    eval, sampling and packaging, so a SIGTERM there (and in the tail: final flush, release commit, receipt) still
+    reaches us. First SIGTERM: set ``_WORKER_STOP`` (retries stop at once; the in-flight commit finishes or fails
+    through the normal path). Before ``train_lm.main`` returns the first SIGTERM raises ``SystemExit(143)``. Second SIGTERM in the tail:
+    ``SystemExit(143)``, deferred until a critical receipt write ends.
+    The handler is async-signal-safe: plain assignments only. Returns a callable restoring the previous handler.
+    A no-op where SIGTERM is unavailable or this is not the main thread."""
+    global _PHASE_PRE
+    _reset_sigterm_state()
     sigterm = getattr(signal, "SIGTERM", None)
     if sigterm is None:
         return lambda: None
+    _PHASE_PRE = True
 
     def _handler(signum: int, frame: Any) -> None:  # noqa: ARG001
-        if _WORKER_STOP_EVT.is_set():
+        global _WORKER_STOP, _SIGTERM_COUNT, _PENDING_EXIT_CODE
+        _SIGTERM_COUNT += 1
+        if _PHASE_PRE:
+            # Before train_lm.main returns nothing reads the stop flag: unwind through train_lm into the
+            # worker's normal error path instead of letting training run on.
             raise SystemExit(128 + int(signum))
-        _WORKER_STOP_EVT.set()
-        print("WARNING: SIGTERM received during the post-training tail; no further retries", file=sys.stderr, flush=True)
+        _WORKER_STOP = True
+        if _SIGTERM_COUNT >= 2:
+            if _IN_CRITICAL_WRITE:
+                _PENDING_EXIT_CODE = 128 + int(signum)
+                return
+            raise SystemExit(128 + int(signum))
 
     try:
         previous = signal.signal(sigterm, _handler)
@@ -2830,7 +2922,7 @@ class _BackgroundCheckpointUploader:
 
     def _run(self) -> None:
         next_due = time.monotonic()
-        while not self._stop_evt.is_set():
+        while not self._stop_evt.is_set() and not (_WORKER_STOP and not _PHASE_PRE):
             now = time.monotonic()
             if now >= next_due:
                 try:
@@ -3317,10 +3409,13 @@ def _run_remote_worker_impl(
     metrics: dict[str, Any] | None = None
     final_upload_info: dict[str, Any] | None = None
     final_flush_error: str | None = None
+    # Installed before train_lm.main: train_lm saves it as "previous" and restores it before its final eval,
+    # sampling and packaging, which would otherwise leave that window with no handler at all.
+    _TAIL_SIGTERM_RESTORE[0] = _install_tail_sigterm_handler()
     try:
         metrics = train_lm.main(train_argv)
     except BaseException:
-        _TAIL_SIGTERM_RESTORE[0] = _install_tail_sigterm_handler()
+        _end_pre_phase()
         # Training failed: still try to flush the last state, but never let a flush failure mask the original error.
         if uploader is not None:
             try:
@@ -3334,7 +3429,9 @@ def _run_remote_worker_impl(
                 )
         raise
     else:
-        _TAIL_SIGTERM_RESTORE[0] = _install_tail_sigterm_handler()
+        _end_pre_phase()
+        if isinstance(metrics, dict) and metrics.get("stopped_by_signal"):
+            _mark_stopped_by_signal()
         if uploader is not None:
             try:
                 final_upload_info = uploader.stop_and_flush(final_metrics=metrics)
@@ -3344,6 +3441,7 @@ def _run_remote_worker_impl(
                 final_flush_error = f"{type(flush_exc).__name__}: {_redact(str(flush_exc))}"
                 print(f"WARNING: final checkpoint flush failed: {final_flush_error}", file=sys.stderr, flush=True)
 
+    _note_sigterm()
     finish_epoch = time.time()
     release_dir = Path(metrics["release_dir"]) if is_main_rank else None
     steps_done = int(metrics.get("steps_completed", 0))
@@ -3476,10 +3574,10 @@ def _run_remote_worker_impl(
         upload_dir = release_dir if (release_dir is not None and release_dir.is_dir()) else (eff_work / "release_out")
         upload_dir.mkdir(parents=True, exist_ok=True)
         receipt_path = upload_dir / "CLOUD-TRAIN-RECEIPT.json"
-        receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(receipt_path, json.dumps(receipt, indent=2) + "\n")
         if calibration_receipt is not None:
-            (upload_dir / "CLOUD-CALIBRATION-RECEIPT.json").write_text(
-                json.dumps(calibration_receipt, indent=2) + "\n", encoding="utf-8"
+            _atomic_write_text(
+                upload_dir / "CLOUD-CALIBRATION-RECEIPT.json", json.dumps(calibration_receipt, indent=2) + "\n"
             )
 
         from huggingface_hub import CommitOperationAdd
@@ -3519,7 +3617,7 @@ def _run_remote_worker_impl(
                 # From the first rewrite on, any failure (including KeyboardInterrupt) restores the local receipt
                 # without the release claim: only a successful commit may leave it claiming the upload.
                 committed_receipt = portable_value(committed_receipt, eff_work)
-                receipt_path.write_text(json.dumps(committed_receipt, indent=2) + "\n", encoding="utf-8")
+                _atomic_write_text(receipt_path, json.dumps(committed_receipt, indent=2) + "\n")
                 receipt_files = _checked_files({receipt_name: receipt_path}, Path(snapshot) / "receipt", root=upload_dir)
                 ops = [
                     CommitOperationAdd(path_in_repo=name, path_or_fileobj=str(path))
@@ -3539,7 +3637,11 @@ def _run_remote_worker_impl(
                     deadline_epoch=eff_launch_epoch + total_budget_s,
                 )
             except BaseException:
-                receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+                _enter_critical()
+                try:
+                    _atomic_write_text(receipt_path, json.dumps(receipt, indent=2) + "\n")
+                finally:
+                    _leave_critical()
                 raise
         receipt["release_uploaded"] = True
         receipt["uploaded"] = True
@@ -3548,7 +3650,7 @@ def _run_remote_worker_impl(
         receipt["elapsed_from_launch_seconds"] = round(time.time() - eff_launch_epoch, 4)
         receipt["finished_before_deadline"] = time.time() <= (eff_launch_epoch + total_budget_s)
         receipt = portable_value(receipt, eff_work)
-        receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(receipt_path, json.dumps(receipt, indent=2) + "\n")
 
     if final_flush_error:
         raise RuntimeError(
@@ -3564,7 +3666,7 @@ def _run_remote_worker_impl(
 
 
 def run_remote_worker(**kwargs: Any) -> dict[str, Any]:
-    """Run the worker; always restore the SIGTERM handler the post-training tail installed."""
+    """Run the worker; always restore the SIGTERM handler installed before training and reset the stop state."""
     try:
         return _run_remote_worker_impl(**kwargs)
     finally:
@@ -3572,9 +3674,11 @@ def run_remote_worker(**kwargs: Any) -> dict[str, Any]:
         _TAIL_SIGTERM_RESTORE[0] = None
         if restore is not None:
             restore()
+        _reset_sigterm_state()
 
 
-run_remote_worker = functools.wraps(_run_remote_worker_impl)(run_remote_worker)
+run_remote_worker.__wrapped__ = _run_remote_worker_impl  # type: ignore[attr-defined]
+run_remote_worker.__signature__ = inspect.signature(_run_remote_worker_impl)  # type: ignore[attr-defined]
 
 
 def _build_remote_worker_parser() -> argparse.ArgumentParser:
