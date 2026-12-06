@@ -8,6 +8,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import textwrap
 import warnings
 from pathlib import Path
 
@@ -219,6 +220,55 @@ def test_map_failure_does_not_wait_for_the_remaining_languages():
     assert time.perf_counter() - t0 < 30
 
 
+def test_map_failure_kills_the_running_workers(tmp_path, monkeypatch):
+    import time
+
+    # Returning quickly is not enough: a failed split must not keep running languages alive (a CLI run would
+    # block at interpreter exit until they finish). Every worker pid is recorded and must be gone afterwards.
+    (tmp_path / "pids").mkdir()
+    (tmp_path / "pid_task_helper.py").write_text(
+        textwrap.dedent(
+            """            import os, time
+            from pathlib import Path
+
+            def task(arg):
+                root, kind = arg
+                pids = Path(root)
+                (pids / str(os.getpid())).write_text("x")
+                if kind == "fail":
+                    deadline = time.time() + 60
+                    while len(list(pids.iterdir())) < 2 and time.time() < deadline:
+                        time.sleep(0.05)
+                    raise ValueError("boom")
+                time.sleep(300)
+            """
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    import pid_task_helper
+
+    root = str(tmp_path / "pids")
+    tasks = [(root, "fail"), (root, "sleep"), (root, "sleep"), (root, "sleep")]
+    pids: list[int] = []
+    try:
+        box = _run_with_deadline(lambda: M._map(pid_task_helper.task, tasks, workers=2), 120)
+        assert isinstance(box.get("error"), ValueError)
+        pids = [int(p.name) for p in (tmp_path / "pids").iterdir()]
+        assert len(pids) >= 2
+        deadline = time.time() + 20
+        while any(M._pid_alive(p) for p in pids) and time.time() < deadline:
+            time.sleep(0.1)
+        assert not [p for p in pids if M._pid_alive(p)], "worker processes survived a failed _map"
+    finally:
+        for p in pids:
+            if M._pid_alive(p):
+                if os.name == "nt":
+                    subprocess.run(["taskkill", "/F", "/PID", str(p)], capture_output=True)
+                else:
+                    os.kill(p, 9)
+
+
 def test_map_returns_results_in_task_order():
     assert M._map(abs, [-3, 1, -2, 5], workers=2) == [3, 1, 2, 5]
     assert M._map(abs, [-3], workers=2) == [3]
@@ -355,10 +405,41 @@ def test_validation_documents_leave_train_in_every_language(tmp_path):
     assert man["languages"]["python"]["near_dup_removed_docs"] == 0  # per-language dedup alone cannot see the twins
 
 
+def test_validation_text_twins_under_another_path_and_language_leave_train(tmp_path):
+    raw = tmp_path / "raw"
+    texts = [T._doc_text("shared", "x", i) for i in range(40)]
+    assert all(len(t.encode("utf-8")) >= M._TWIN_MIN_TEXT_BYTES for t in texts)
+    for lang, folder in (("python", "a"), ("lua", "b")):
+        _write_rows(raw / f"{lang}.jsonl", [
+            _row(lang, f"{lang}/r{i % 8}", i, text=text, path=f"{folder}/dir_{i}/{folder}_{i}.txt")
+            for i, text in enumerate(texts)
+        ])
+    M.run_split(raw_dir=raw, split_dir=tmp_path / "split", workers=1, heldout_min_bytes=1000, heldout_max_bytes=20000)
+    out = tmp_path / "out"
+    man = T._shards(tmp_path / "split", tiny_tokenizer_dir(), out, val_tokens=400, keep_cache=True)
+    # The two copies of a document differ in their path header, so a token-sequence comparison cannot match them.
+    excl = man["val_duplicate_exclusion"]
+    assert excl["match"] == "document-text-blake2b-16"
+    assert excl["train_docs"] >= 1 and excl["train_tokens"] > 0
+    # the per-document digest cache is a published, verified part of the cache
+    assert (out / man["token_cache_dir"] / "python.txt.npy").is_file()
+    T.verify_manifest(out, tokenizer_dir=tiny_tokenizer_dir())
+
+
+def test_short_documents_are_matched_on_path_and_text():
+    short = "x = 1" + chr(10)
+    assert M._twin_digest("a.py", short) != M._twin_digest("b.py", short)
+    assert M._twin_digest("a.py", short) == M._twin_digest("a.py", short)
+    long = ("x = 1" + chr(10)) * 40
+    assert M._twin_digest("a.py", long) == M._twin_digest("b/c.lua", long)
+    assert len(M._twin_digest("a.py", long)) == 16
+
+
 def test_val_exclusion_is_zero_when_nothing_is_duplicated(split_dir_small, tmp_path):
     man = T._shards(split_dir_small, tiny_tokenizer_dir(), tmp_path / "out")
     assert man["val_duplicate_exclusion"] == {
-        "scope": "train copies whose token sequence equals a validation document, any language",
+        "scope": "train copies whose document text equals a validation document, any language or path",
+        "match": "document-text-blake2b-16",
         "train_docs": 0, "train_copies": 0, "train_tokens": 0,
     }
 

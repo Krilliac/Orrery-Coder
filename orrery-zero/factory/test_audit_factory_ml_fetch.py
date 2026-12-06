@@ -320,3 +320,49 @@ def test_scan_secrets_reports_ids_not_text(tmp_path, capsys):
     assert rc == 6 and "hunter2secret" not in out and "PGP" not in out and "2 document(s)" in out
     (tmp_path / "python.jsonl").write_bytes(json.dumps(rows[0]).encode() + b"\n")
     assert fm.main(["--scan-secrets", str(tmp_path)]) == 0
+
+
+# ----------------------------------------------------------------------------- review round 3 refinements
+@pytest.mark.parametrize("snippet", [
+    "y = h@layer.weight.T",
+    "z = q@self_attn.k_proj.weight.T",
+])
+def test_matmul_with_an_attribute_chain_is_not_an_address(snippet):
+    text = BODY + snippet + "\n"
+    out, n_email, _ = fm.redact_pii(text)
+    assert out == text and n_email == 0
+
+
+def test_address_before_a_sentence_end_is_still_redacted():
+    out, n_email, _ = fm.redact_pii("write to bob@example.com.\nor ann@mail.co.uk\n")
+    assert out == "write to <EMAIL>.\nor <EMAIL>\n" and n_email == 2
+
+
+@pytest.mark.parametrize("snippet", [
+    'show_password: "true"',
+    '"hide_password": "false",',
+    'secret = "none"',
+    'api_key: "null"',
+])
+def test_boolean_and_null_flag_values_are_not_secrets(snippet):
+    assert _reason(snippet) is None
+
+
+@pytest.mark.parametrize("snippet", [
+    "PASSWORD=hunter2 # dev only",
+    "password: s3cr3t!   # local",
+])
+def test_unquoted_value_with_a_trailing_comment_is_a_secret(snippet):
+    assert _reason(snippet) == "secret"
+
+
+def test_scan_secrets_survives_unparsable_rows(tmp_path, capsys):
+    good = {"text": BODY + "DB_PASSWORD=hunter2secret\n", "repo": "o/env", "path": "c.py", "sha1": "s3"}
+    (tmp_path / "python.jsonl").write_bytes(
+        b"{not json\n[1, 2]\n" + json.dumps(good).encode() + b"\n"
+    )
+    report = fm.scan_secrets(tmp_path)
+    assert report["python"]["docs"] == 3 and report["python"]["secret_hits"] == 1
+    assert report["python"]["unparsable_rows"] == 2
+    assert fm.main(["--scan-secrets", str(tmp_path)]) == 6
+    assert "2 unparsable row(s)" in capsys.readouterr().out

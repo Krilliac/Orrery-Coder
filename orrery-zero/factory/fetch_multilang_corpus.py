@@ -395,13 +395,13 @@ _SECRET_RE = re.compile(
     r"|\bBearer[ \t]{1,16}[A-Za-z0-9._~+/-]{16,4096}"
     r"|\b(?:sk-ant-|sk-|hf_|sk_live_|sk_test_|rk_live_|rk_test_)[A-Za-z0-9_-]{16,512}"
     # quoted literal: password = "x", "password": "x", password: 'x'
-    r"|(?<![A-Za-z0-9])(?:" + _SECRET_KEY + r"|Pwd)[\"']?[ \t]{0,8}[:=][ \t]{0,8}[\"'](?![${<%*])[^\"'\s]{4,512}[\"']"
+    r"|(?<![A-Za-z0-9])(?:" + _SECRET_KEY + r"|Pwd)[\"']?[ \t]{0,8}[:=][ \t]{0,8}[\"'](?![${<%*])(?!(?:true|false|null|none)[\"'])[^\"'\s]{4,512}[\"']"
     # command-line flag anywhere on a line: mysql -u root --password=hunter2secret
     r"|(?<![A-Za-z0-9])--(?:password|passwd|pwd)=(?![${<%*\"'])[^\s\"'()\[\]{}<>;|&]{4,512}"
     # unquoted value on a config / env / YAML line: DB_PASSWORD=hunter2, password: s3cr3t!
     r"|(?m:^[ \t]{0,16}(?:-[ \t]+)?(?:export[ \t]+)?(?:[A-Za-z0-9_.-]{0,64}[_.-])?" + _SECRET_KEY
     + r"[ \t]{0,8}[:=][ \t]{0,8}"
-    r"(?=[A-Za-z0-9_!@%^&*+/=~:-]*[0-9!@%^&*+/=~])[A-Za-z0-9_!@%^&*+/=~:-]{4,512}[ \t\r]*$)"
+    r"(?=[A-Za-z0-9_!@%^&*+/=~:-]*[0-9!@%^&*+/=~])[A-Za-z0-9_!@%^&*+/=~:-]{4,512}[ \t\r]*(?:#[^\n]{0,256})?$)"
     # Azure storage keys: base64-looking value of 16+ characters (so accountKey = account.key() is code)
     r"|(?<![A-Za-z0-9])(?:AccountKey|SharedAccessKey)[ \t]{0,8}=[ \t]{0,8}[\"']?[A-Za-z0-9+/_-]{16,512}={0,2}"
     # connection strings: ;Password=abc  /  "Password=abc"  /  Password=abc;Server=x
@@ -443,7 +443,7 @@ _NON_ALNUM_RE = re.compile(r"[^0-9A-Za-z]+")
 # Digit-first mail hosts (``163.com``, ``126.com``, ``1und1.de``) are real and stay redacted.
 _EMAIL_RE = re.compile(
     r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]{1,64}@(?!self\.|cls\.)"
-    r"[A-Za-z0-9\-]{1,63}(?:\.[A-Za-z0-9\-]{1,63}){0,15}\.[A-Za-z]{2,24}(?![\w(])"
+    r"[A-Za-z0-9\-]{1,63}(?:\.[A-Za-z0-9\-]{1,63}){0,15}\.[A-Za-z]{2,24}(?![\w(]|\.[A-Za-z_])"
 )
 _IPV4_RE = re.compile(r"(?<![\w.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?!\w|\.\d)")
 _IPV6_RE = re.compile(
@@ -1205,20 +1205,27 @@ def scan_secrets(directory: Path, max_examples: int = 5) -> dict[str, dict[str, 
             lang = validate_language(path.stem)
         except ValueError:
             continue
-        docs = hits = 0
+        docs = hits = unparsable = 0
         examples: list[list[str]] = []
         with open(checked_path(path), "rb") as fh:
             for line in fh:
                 if not line.strip():
                     continue
-                row = json.loads(line)
-                text = row.get("text")
                 docs += 1
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    unparsable += 1
+                    continue
+                if not isinstance(row, dict):
+                    unparsable += 1
+                    continue
+                text = row.get("text")
                 if isinstance(text, str) and _SECRET_RE.search(text):
                     hits += 1
                     if len(examples) < max_examples:
                         examples.append([str(row.get("repo")), str(row.get("path")), str(row.get("sha1"))])
-        report[lang] = {"docs": docs, "secret_hits": hits, "examples": examples}
+        report[lang] = {"docs": docs, "secret_hits": hits, "unparsable_rows": unparsable, "examples": examples}
     return report
 
 
@@ -1298,7 +1305,8 @@ def main(argv: Optional[list[str]] = None,
     if args.scan_secrets is not None:
         report = scan_secrets(args.scan_secrets)
         for lang, r in report.items():
-            print(f"{lang:<11}{r['docs']:>10} docs {r['secret_hits']:>8} secret hits")
+            skipped = f", {r['unparsable_rows']} unparsable row(s)" if r["unparsable_rows"] else ""
+            print(f"{lang:<11}{r['docs']:>10} docs {r['secret_hits']:>8} secret hits{skipped}")
             for repo, path, sha1 in r["examples"]:
                 print(f"    {repo} {path} {sha1}")
         total = sum(r["secret_hits"] for r in report.values())

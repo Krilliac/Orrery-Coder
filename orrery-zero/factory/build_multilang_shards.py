@@ -723,24 +723,34 @@ def _map(fn, tasks: list[Any], workers: int, init=None) -> list[Any]:
         return list(pool.map(fn, tasks, chunksize=1))
     except BaseException:
         # The context-manager exit would wait for every queued and running language to finish before the error
-        # surfaces (hours). Drop the queue and stop the workers first, as Pool's terminate() did.
-        pool.shutdown(wait=False, cancel_futures=True)
-        _terminate_workers(pool)
+        # surfaces (hours). Stop the workers first, as Pool's terminate() did.
+        _stop_pool(pool)
         raise
     finally:
         pool.shutdown(wait=True)
 
 
-def _terminate_workers(pool: ProcessPoolExecutor) -> None:
-    """Kill the pool's worker processes (``terminate_workers`` on 3.14+, the worker table before that)."""
-    terminate = getattr(pool, "terminate_workers", None)
+def _stop_pool(pool: ProcessPoolExecutor) -> None:
+    """Kill every worker of ``pool`` and drop its queue.
+
+    The worker table must be read BEFORE ``shutdown``: ``shutdown(wait=False)`` sets ``pool._processes`` to None
+    (and 3.14's ``terminate_workers`` is a no-op once the table is gone), after which the running workers can no
+    longer be found and keep the interpreter alive until their tasks finish.
+    """
+    terminate = getattr(pool, "terminate_workers", None)  # 3.14+
+    procs = list((getattr(pool, "_processes", None) or {}).values())
     if terminate is not None:
         terminate()
-        return
-    for proc in list((getattr(pool, "_processes", None) or {}).values()):
+    pool.shutdown(wait=False, cancel_futures=True)
+    for proc in procs:
         try:
             proc.terminate()
-        except (OSError, ValueError):
+        except (OSError, ValueError, AttributeError):
+            pass
+    for proc in procs:
+        try:
+            proc.join(10)
+        except (OSError, ValueError, AssertionError, AttributeError):
             pass
 
 
@@ -1063,6 +1073,7 @@ def tokenize_language(task: dict[str, Any]) -> dict[str, Any]:
     cache = checked_path(Path(task["cache_dir"]))
     cache.mkdir(parents=True, exist_ok=True)
     lens = array("q")
+    digests = bytearray()
     n_tokens = 0
     nbytes = 0
     batch: list[tuple[str, str]] = []
@@ -1093,12 +1104,17 @@ def tokenize_language(task: dict[str, Any]) -> dict[str, Any]:
             repositories.append(repo)
             nbytes += source_bytes
             batch.append((str(row.get("path") or ""), text))
+            digests += _twin_digest(batch[-1][0], text)
             if len(batch) >= 256:
                 flush()
         flush()
         tok_f.seek(0)
         tok_f.write(_npy_u16_header(n_tokens))
     np.save(language_path(cache, lang, ".len.npy", for_write=True), np.frombuffer(lens, dtype=np.int64) if len(lens) else np.zeros(0, dtype=np.int64))
+    np.save(
+        language_path(cache, lang, _TWIN_SUFFIX, for_write=True),
+        np.frombuffer(bytes(digests), dtype="<u8").reshape(-1, 2) if digests else np.zeros((0, 2), dtype="<u8"),
+    )
     _write_json(language_path(cache, lang, ".repos.json", for_write=True), repositories)
     return {
         "lang": lang, "docs": int(len(lens)), "bytes": int(nbytes), "tokens": int(n_tokens),
@@ -1185,6 +1201,8 @@ def _inventory(manifest: dict | None, name: str) -> set[Path]:
         suffixes = (".tok.npy", ".len.npy")
         if prefix or isinstance(manifest.get("training_repositories"), list):
             suffixes += (".repos.json",)
+        if (manifest.get("val_duplicate_exclusion") or {}).get("match") == _TWIN_MATCH:
+            suffixes += (_TWIN_SUFFIX,)
         files.update(Path(cache) / (lang + suffix) for lang in cache_languages for suffix in suffixes)
     return files
 
@@ -1290,7 +1308,19 @@ def _recover_publication(root: Path, name: str) -> None:
 
 
 _STAGING_OWNER = ".owner.json"
-_TWIN_TAIL = 8  # trailing tokens compared before a train document is hashed against the validation set
+_TWIN_MIN_TEXT_BYTES = 128  # shorter documents are matched on path + text (a trivial file is not a contamination signal)
+_TWIN_SUFFIX = ".txt.npy"  # per-document content digests, written next to ``.len.npy`` by new builds
+_TWIN_MATCH = "document-text-blake2b-16"
+
+
+def _twin_digest(path: str, text: str) -> bytes:
+    """16-byte identity of a document for validation-twin removal: the code text alone for any document of at
+    least ``_TWIN_MIN_TEXT_BYTES`` bytes (the same file under another path or language is the same document),
+    path + text below that."""
+    raw = text.encode("utf-8", "surrogatepass")
+    if len(raw) < _TWIN_MIN_TEXT_BYTES:
+        raw = path.encode("utf-8", "surrogatepass") + bytes(1) + raw
+    return hashlib.blake2b(raw, digest_size=16).digest()
 
 
 def _pid_alive(pid: int) -> bool:
@@ -1625,29 +1655,20 @@ def _build_shards(
             return np.concatenate(parts) if parts else np.zeros(0, dtype=np.uint16)
 
         # Near-dup filtering is per language, so the same document can exist under two gids (for example a
-        # header vendored into both the c and cpp corpora). Every train copy whose token sequence equals a
-        # validation document leaves train, whatever language it came from.
-        def doc_digest(g: int) -> bytes:
-            s = int(local_start[g])
-            return hashlib.blake2b(
-                np.asarray(toks[langs[int(lang_of_gid[g])]][s : s + int(lens_all[g])]).tobytes(), digest_size=16
-            ).digest()
-
-        val_digests = {doc_digest(int(g)) for g in val_gids}
+        # header vendored into both the c and cpp corpora, under different paths). Every train copy whose text
+        # digest equals a validation document's leaves train, whatever language or path it came from.
+        digest_all = np.concatenate(
+            [np.load(language_path(cache_dir, lang, _TWIN_SUFFIX)) for lang in langs]
+        ).astype("<u8", copy=False)
+        if len(digest_all) != len(lens_all):
+            raise ValueError("document digest cache does not match the token cache")
+        val_digests = {digest_all[int(g)].tobytes() for g in val_gids}
         cross_removed_docs = cross_removed_copies = cross_removed_tokens = 0
-        if val_digests and len(train_ent):
+        if len(train_ent):
             candidates = np.unique(train_ent)
-            candidates = candidates[np.isin(lens_all[candidates], np.unique(lens_all[val_gids]))]
-            # Cheap prefilter before hashing whole documents: a twin has the same length and the same last
-            # ``_TWIN_TAIL`` tokens, so only train docs sharing (length, tail) with some validation doc are hashed.
-            def tail_key(g: int) -> tuple[int, bytes]:
-                end = int(local_start[g]) + int(lens_all[g])
-                tail = np.asarray(toks[langs[int(lang_of_gid[g])]][max(end - _TWIN_TAIL, int(local_start[g])) : end])
-                return int(lens_all[g]), tail.tobytes()
-
-            val_tails = {tail_key(int(g)) for g in val_gids}
+            candidates = candidates[np.isin(digest_all[candidates, 0], digest_all[val_gids, 0])]
             twins = np.asarray(
-                [g for g in candidates.tolist() if tail_key(g) in val_tails and doc_digest(g) in val_digests],
+                [g for g in candidates.tolist() if digest_all[g].tobytes() in val_digests],
                 dtype=np.int64,
             )
             if len(twins):
@@ -1787,7 +1808,8 @@ def _build_shards(
             },
             "token_counts": {"val": int(len(val_arr)), "train": train_total},
             "val_duplicate_exclusion": {
-                "scope": "train copies whose token sequence equals a validation document, any language",
+                "scope": "train copies whose document text equals a validation document, any language or path",
+                "match": _TWIN_MATCH,
                 "train_docs": cross_removed_docs,
                 "train_copies": cross_removed_copies,
                 "train_tokens": cross_removed_tokens,
