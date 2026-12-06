@@ -171,3 +171,19 @@ def test_subset_per_cell_keeps_every_cell_and_order(items):
         RP.subset_per_cell(items, 0)
     with pytest.raises(ValueError):
         RP.score_recall_probes(Uniform(8), [], device="cpu")
+
+
+@pytest.mark.parametrize("name", ["tok32k_ml_v2", "tok32k_code_v2"])
+def test_default_grid_fits_the_2048_window_with_the_real_tokenizers(name):
+    from orrery.artifact_paths import resolve_work_root
+
+    path = resolve_work_root(REPO_ROOT) / "orrery-zero" / "tokenizer" / name
+    if not (path / "tokenizer.json").is_file():
+        pytest.skip(f"{name} not available")
+    from transformers import PreTrainedTokenizerFast
+
+    real = PreTrainedTokenizerFast.from_pretrained(str(path), local_files_only=True)
+    sep = real.get_vocab().get("<|file_sep|>")
+    items = RP.generate_probe_set(real, items_per_cell=2, window=2048, doc_start_id=sep)
+    assert len(items) == 54 and max(len(it.ids) for it in items) == 2048 - RP.DEFAULT_MARGIN
+    assert all(real.decode(list(it.ids[it.value_start: it.value_end])) == it.value for it in items)
