@@ -121,7 +121,13 @@ _GITHUB_EXTS_BY_LEN = tuple(sorted(GITHUB_EXT_TO_LANG.items(), key=lambda kv: -l
 
 
 def github_lang_from_path(path: Any) -> Optional[str]:
-    """Derive a GitHub language label from ``path`` per codeparrot/github-code-clean."""
+    """Derive a GitHub language label from ``path`` per codeparrot/github-code-clean.
+
+    ``Dockerfile`` and ``Makefile`` match only as the exact file name. The upstream
+    ``lang_from_name`` rule is not quoted in this module, so it is not reproduced here: upstream
+    may also map suffix forms such as ``prod.Dockerfile`` or ``GNUmakefile``; those are unmapped
+    here (counted as ``language_unmapped``) until the rule is verified against the pinned script.
+    """
     if not isinstance(path, str) or not path:
         return None
     base = path.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
@@ -307,8 +313,8 @@ class GithubCodeCleanAdapter(Adapter):
 
     Assumed schema (read from the public dataset card, loading script, and Hub metadata;
     no data files were downloaded):
-      - Dataset card: https://huggingface.co/datasets/codeparrot/github-code-clean/raw/main/README.md
-      - Loading script: https://huggingface.co/datasets/codeparrot/github-code-clean/raw/main/github-code-clean.py
+      - Dataset card: https://huggingface.co/datasets/codeparrot/github-code-clean/raw/c48d40f9e70f0196f8236901ee35807f7d6c44c0/README.md
+      - Loading script: https://huggingface.co/datasets/codeparrot/github-code-clean/raw/c48d40f9e70f0196f8236901ee35807f7d6c44c0/github-code-clean.py
       - Hub metadata (commit ``c48d40f9e70f0196f8236901ee35807f7d6c44c0``):
         https://huggingface.co/api/datasets/codeparrot/github-code-clean
 
@@ -926,6 +932,7 @@ def process_shard(adapter: Adapter, parquet_path: Path, unit_lang: Optional[str]
     """
     import pyarrow.parquet as pq
 
+    revision = _revision(adapter)  # fail before touching the staging dir
     checked_path(pending_dir)
     shutil.rmtree(pending_dir, ignore_errors=True)
     pending_dir.mkdir(parents=True, exist_ok=True)
@@ -938,6 +945,8 @@ def process_shard(adapter: Adapter, parquet_path: Path, unit_lang: Optional[str]
     handles: dict[str, Any] = {}
     chunks: dict[str, list[dict[str, Any]]] = {}
     cap = caps.get(adapter.name)
+    rows_in = 0
+    rows_usable = 0
 
     def drop(lang: str, reason: str) -> None:
         d = stats.setdefault(lang, _empty_lang_stats())["dropped"]
@@ -950,6 +959,9 @@ def process_shard(adapter: Adapter, parquet_path: Path, unit_lang: Optional[str]
             for rg in range(pf.num_row_groups):
                 for table in pf.iter_batches(batch_size=256, row_groups=[rg], columns=wanted):
                     for lang, text, repo, path, lic in adapter.iter_rows(table, cols, unit_lang):
+                        rows_in += 1
+                        if lang is not None and (not adapter.license_filter or lic in ALLOWED_LICENSES):
+                            rows_usable += 1
                         if lang is None:
                             s = stats.setdefault("_unmapped", _empty_lang_stats())
                             s["dropped"]["language_unmapped"] = s["dropped"].get("language_unmapped", 0) + 1
@@ -982,7 +994,7 @@ def process_shard(adapter: Adapter, parquet_path: Path, unit_lang: Optional[str]
                             continue
                         text, n_email, n_ip = redact_pii(text)
                         row = {"text": text, "lang": lang, "repo": repo, "path": path, "license": lic or "permissive",
-                               "source": adapter.name, "revision": adapter.revision or "", "sha1": digest.hex()}
+                               "source": adapter.name, "revision": revision, "sha1": digest.hex()}
                         try:
                             line = json.dumps(row, ensure_ascii=False).encode("utf-8") + b"\n"
                         except UnicodeEncodeError:
@@ -1017,6 +1029,12 @@ def process_shard(adapter: Adapter, parquet_path: Path, unit_lang: Optional[str]
                         s["redactions"]["ip"] += n_ip
                 if on_row_group is not None:
                     on_row_group(rg)
+            if rows_in > 0 and rows_usable == 0:
+                counters = {k: v for k, st in stats.items() for k, v in st["dropped"].items()}
+                raise SchemaError(
+                    f"shard {parquet_path.name}: {rows_in} input row(s) but none passed both language "
+                    f"mapping and the license filter (drop counters: {counters}); "
+                    "the source schema or value formats are probably not what this adapter assumes")
     finally:
         for fh in handles.values():
             fh.flush()

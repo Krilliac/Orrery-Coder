@@ -489,3 +489,19 @@ def test_source2_path_fallback_bounds_oversized_path_before_python(monkeypatch):
     assert len(rows) == 1
     assert rows[0][0] is None
     assert fm.drop_reason(rows[0][1], "python") == "too_large"
+
+
+def test_github_lang_from_path_dockerfile_makefile_exact_names_only():
+    # The upstream lang_from_name rule is not quoted in the module, so only exact names map
+    # (documented in the function docstring); suffix forms stay unmapped.
+    assert fm.github_lang_from_path("a/b/Dockerfile") == "Dockerfile"
+    assert fm.github_lang_from_path("a\\Makefile") == "Makefile"
+    assert fm.github_lang_from_path("a/prod.Dockerfile") is None
+    assert fm.github_lang_from_path("a/GNUmakefile") is None
+    assert "lang_from_name" in (fm.github_lang_from_path.__doc__ or "")
+
+
+def test_docstring_source_links_are_pinned():
+    doc = fm.GITHUB.__doc__ or ""
+    assert "/raw/main/" not in doc
+    assert doc.count("/raw/c48d40f9e70f0196f8236901ee35807f7d6c44c0/") == 2
