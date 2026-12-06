@@ -39,6 +39,7 @@ import sys
 import tempfile
 import time
 import uuid
+import warnings
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -213,8 +214,8 @@ def load_heldout_pin(path: Path, langs: Sequence[str], label_root: Path, *, allo
         bad = [r for r in lst if not isinstance(r, str) or repository_id(r) is None]
         if bad:
             raise ValueError(f"{where}: {lang}: non-string, blank or 'unknown' entries in heldout_repos_list: {bad[:5]!r}")
-        if len(set(lst)) != len(lst):
-            raise ValueError(f"{where}: {lang}: duplicate repos in heldout_repos_list")
+        if len({repository_id(r) for r in lst}) != len(lst):
+            raise ValueError(f"{where}: {lang}: duplicate repos (after case/whitespace normalization) in heldout_repos_list")
         if entry.get("heldout_repo_list_sha256") != _sha256_text("\n".join(lst)):
             raise ValueError(f"{where}: {lang}: heldout_repos_list does not match its recorded heldout_repo_list_sha256")
         lists[lang] = list(lst)
@@ -389,6 +390,10 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
     variant_repos = sorted(held_set - set(held_repos))
     if variant_repos and pinned is None:
         held_info["heldout_bytes"] = sum(repo_bytes[r] for r in held_set)  # include the added spellings
+        if held_info["heldout_bytes"] > held_info["hard_limit_bytes"]:
+            held_info["over_hard_limit"] = True
+            warnings.warn(f"{lang}: held-out is {held_info['heldout_bytes']} bytes after adding repo spelling variants, "
+                          f"above the {held_info['hard_limit_bytes']}-byte limit")
     if pinned is not None:
         total_b = sum(repo_bytes.values())
         hard = min(int(task["heldout_max_bytes"]), int(total_b * MAX_HELDOUT_LANG_FRACTION))
@@ -514,6 +519,7 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
             "heldout_repo_list": held_repos,
             "heldout_selection": held_info,
             "pin_warnings": pin_warnings,
+            "train_canon_repos": sorted(tr_repo_bytes),
             "repo_cap_bytes": cap,
             "repo_cap_applied": cap is not None,
             "repos_capped": len(capped_repos),
@@ -531,6 +537,53 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
     if pin_stats is not None:
         st["heldout_pin"] = pin_stats
     return st
+
+
+def exclude_cross_language(split_dir: Path, names: Sequence[str], by_lang: dict[str, dict[str, Any]], *, record_zero: bool) -> None:
+    """Drop every held-out repository (by canonical identity, all languages' held-out sets) from EVERY language's train.
+
+    ``split_language`` already keeps a language's own held-out repos out of its train; a repo held out in one
+    language can still have files in another language's train. Held-out files are not touched. Train files that
+    contain such rows are rewritten, and that language's train stats and sha256 are recomputed. The repo cap was
+    solved before this exclusion and is not re-solved. Repos without an identity (``unknown``) are never excluded.
+    """
+    union = {c for lang in names for r in by_lang[lang]["heldout_repo_list"] if (c := repository_id(r)) is not None}
+    for lang in names:
+        r = by_lang[lang]
+        hit = set(r["train_canon_repos"]) & union
+        if not hit:
+            if record_zero:
+                r["cross_language_excluded"] = {"docs": 0, "bytes": 0, "repos": 0}
+            continue
+        path = language_path(Path(split_dir) / "train", lang, for_write=True)
+        tmp = path.with_name(path.name + ".xlang-tmp")
+        docs = nbytes = dropped_docs = dropped_bytes = 0
+        kept_repo_bytes: dict[str, int] = {}
+        with path.open("rb") as src, tmp.open("wb") as dst:
+            for line in src:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                b = len(str(row.get("text") or "").encode("utf-8"))
+                c = _canon(_source_repository(row))
+                if c in hit:
+                    dropped_docs += 1
+                    dropped_bytes += b
+                    continue
+                dst.write(line)
+                docs += 1
+                nbytes += b
+                kept_repo_bytes[c] = kept_repo_bytes.get(c, 0) + b
+        os.replace(tmp, path)
+        r.update(
+            train_docs=docs,
+            train_bytes=nbytes,
+            train_repos=len(kept_repo_bytes),
+            max_repo_share_of_train=(max(kept_repo_bytes.values()) / nbytes) if nbytes else None,
+            train_sha256=compute_file_sha256(path),
+            train_canon_repos=sorted(kept_repo_bytes),
+            cross_language_excluded={"docs": dropped_docs, "bytes": dropped_bytes, "repos": len(hit)},
+        )
 
 
 def _map(fn, tasks: list[Any], workers: int, init=None) -> list[Any]:
@@ -651,6 +704,7 @@ def _build_split(
     ]
     results = _map(split_language, tasks, workers)
     by_lang = {r["lang"]: r for r in results}
+    exclude_cross_language(split_dir, names, by_lang, record_zero=pin is not None)
     combined = write_combined_heldout(split_dir / "heldout", names, combined_path)
     all_held_repos = sorted(f"{lang}:{repo}" for lang in names for repo in by_lang[lang]["heldout_repo_list"])
     manifest = {
@@ -672,7 +726,7 @@ def _build_split(
         "heldout_repo_list_sha256": _sha256_text("\n".join(all_held_repos)),
         "heldout_clean": {"file": "heldout/heldout_clean.jsonl", **combined},
         "languages": {
-            lang: {k: v for k, v in by_lang[lang].items() if k not in ("heldout_repo_list", "repos_capped_list", "pin_warnings")}
+            lang: {k: v for k, v in by_lang[lang].items() if k not in ("heldout_repo_list", "repos_capped_list", "pin_warnings", "train_canon_repos")}
             | {"heldout_repos_list": by_lang[lang]["heldout_repo_list"], "repos_capped_list": by_lang[lang]["repos_capped_list"]}
             for lang in names
         },
@@ -687,6 +741,10 @@ def _build_split(
         },
         "wall_seconds": round(time.time() - t0, 1),
     }
+    cross = [by_lang[n]["cross_language_excluded"] for n in names if "cross_language_excluded" in by_lang[n]]
+    if cross and (pin is not None or any(c["docs"] for c in cross)):
+        manifest["totals"]["cross_language_excluded_docs"] = sum(c["docs"] for c in cross)
+        manifest["totals"]["cross_language_excluded_bytes"] = sum(c["bytes"] for c in cross)
     if pin is not None:
         warnings_all = [w for lang in names for w in by_lang[lang]["pin_warnings"]]
         manifest["heldout_pin"] = {
