@@ -108,22 +108,80 @@ def test_audit_11_successful_rebuild_swaps_and_keeps_unrelated_files(tmp_path, t
     assert not B._staging_dir(out).exists() and not B._backup_dir(out).exists()
 
 
+def _marked(path: Path) -> Path:
+    path.mkdir()
+    (path / B._SWAP_MARKER).write_text("x", encoding="utf-8")
+    return path
+
+
 def test_audit_11_interrupted_swap_is_recovered(tmp_path):
     out = tmp_path / "shards"
-    backup, stage = B._backup_dir(out), B._staging_dir(out)
-    backup.mkdir()
+    backup, stage = _marked(B._backup_dir(out)), _marked(B._staging_dir(out))
     (backup / "manifest.json").write_text("old", encoding="utf-8")
-    stage.mkdir()
     (stage / "half.bin").write_bytes(b"x")
     # killed between the two renames: out_dir is gone, the old generation sits in the backup
     B._recover_interrupted_swap(out)
     assert (out / "manifest.json").read_text(encoding="utf-8") == "old"
-    assert not backup.exists() and not stage.exists()
+    assert not backup.exists() and not stage.exists() and not (out / B._SWAP_MARKER).exists()
     # killed after the swap but before the backup was deleted: the new generation stays, the backup goes
-    backup.mkdir()
+    _marked(backup)
     (backup / "manifest.json").write_text("older", encoding="utf-8")
     B._recover_interrupted_swap(out)
     assert (out / "manifest.json").read_text(encoding="utf-8") == "old" and not backup.exists()
+
+
+def test_audit_11_recovery_carries_unrelated_files_before_deleting_the_backup(tmp_path):
+    out = tmp_path / "shards"
+    out.mkdir()
+    (out / "manifest.json").write_text("new", encoding="utf-8")
+    backup = _marked(B._backup_dir(out))
+    (backup / "manifest.json").write_text("old", encoding="utf-8")
+    (backup / "NOTES.txt").write_text("keep me", encoding="utf-8")  # run was killed before this was moved
+    (backup / "train_000.bin").write_bytes(b"old shard")
+    B._recover_interrupted_swap(out)
+    assert (out / "NOTES.txt").read_text(encoding="utf-8") == "keep me"
+    assert (out / "manifest.json").read_text(encoding="utf-8") == "new"
+    assert not (out / "train_000.bin").exists() and not backup.exists()
+
+
+def test_audit_11_foreign_staging_or_backup_dirs_are_never_deleted(tmp_path):
+    out = tmp_path / "shards"
+    for foreign in (B._backup_dir(out), B._staging_dir(out)):
+        foreign.mkdir()
+        (foreign / "precious.txt").write_text("manual backup", encoding="utf-8")
+        with pytest.raises(RuntimeError, match="not created by build_pretrain_corpus"):
+            B._recover_interrupted_swap(out)
+        assert (foreign / "precious.txt").read_text(encoding="utf-8") == "manual backup"
+        (foreign / "precious.txt").unlink()
+        foreign.rmdir()
+
+
+def test_audit_11_out_dir_without_a_name_is_refused(tmp_path, tiny_tokenizer):
+    found, _ = _inputs(tmp_path)
+    with pytest.raises(ValueError, match="no directory name"):
+        _build(found, Path(Path.cwd().anchor), tiny_tokenizer)
+
+
+def test_audit_11_cleanup_failure_after_the_swap_still_publishes(tmp_path, tiny_tokenizer, monkeypatch):
+    found, out = _inputs(tmp_path)
+    _build(found, out, tiny_tokenizer)
+    real_rmtree = B.shutil.rmtree
+
+    def flaky(path, *a, **k):
+        if Path(path) == B._backup_dir(out):
+            raise PermissionError("held by an indexer")
+        return real_rmtree(path, *a, **k)
+
+    monkeypatch.setattr(B.shutil, "rmtree", flaky)
+    manifest_out = tmp_path / "pretrain-manifest.json"
+    manifest_out.write_text("old", encoding="utf-8")
+    with pytest.warns(RuntimeWarning, match="previous generation left"):
+        m = _build(found, out, tiny_tokenizer, seed=7)
+    assert json.loads(manifest_out.read_text(encoding="utf-8"))["num_train_shards"] == m["num_train_shards"]
+    assert B._backup_dir(out).exists() and (out / "manifest.json").is_file()
+    monkeypatch.setattr(B.shutil, "rmtree", real_rmtree)
+    B._recover_interrupted_swap(out)  # the next build finishes the cleanup
+    assert not B._backup_dir(out).exists() and not (out / B._SWAP_MARKER).exists()
 
 
 def test_audit_11_tokenizer_inside_out_dir_is_refused(tmp_path, tiny_tokenizer):
@@ -193,6 +251,18 @@ def test_audit_66_68_budget_fit_is_only_recorded_against_a_planned_budget(tmp_pa
         _build(found, tmp_path / "out_bad", tiny_tokenizer, near_dup=True, planned_train_tokens=0)
 
 
+def test_audit_66_68_budget_fit_is_recorded_in_default_split_mode_too(tmp_path, tiny_tokenizer):
+    found, out = _inputs(tmp_path)
+    m = _build(found, out, tiny_tokenizer)
+    assert "planned_train_tokens" not in m and "budget_ok_for_planned_tokens" not in m
+    unique = m["unique_train_tokens"]
+    over = _build(found, tmp_path / "out_over", tiny_tokenizer, planned_train_tokens=4 * unique + 1)
+    assert over["planned_train_tokens"] == 4 * unique + 1 and over["budget_ok_for_planned_tokens"] is False
+    within = _build(found, tmp_path / "out_in", tiny_tokenizer, planned_train_tokens=4 * unique)
+    assert within["budget_ok_for_planned_tokens"] is True
+    assert "true_unique_train_tokens" not in within, "default mode must stay free of v2 keys"
+
+
 def test_audit_66_cli_flag_and_default():
     args = B._parse_args(["--no-cpt", "--planned-train-tokens", "123", "--tokenizer-dir", "t", "--out-dir", "o"])
     assert args.planned_train_tokens == 123
@@ -255,8 +325,15 @@ def test_audit_28_doctest_streams_keep_builtin_calls_when_imported(Z):
     assert [c[0] for c in closures] == ["total_len"]
 
 
-def test_audit_62_every_domain_seed_reference_passes_its_own_tests(Z):
+def test_audit_23_domain_packs_are_train_only_by_default(Z):
     seeds = Z._generate_domain_package_seeds(_FakeDecon())
+    assert {s["fixed_split"] for s in seeds} == {"train"}
+    both = Z._generate_domain_package_seeds(_FakeDecon(), variants_per_dev_domain=2, variants_per_rl_domain=3)
+    assert Counter(s["fixed_split"] for s in both)["dev"] == 2 * 4 and Counter(s["fixed_split"] for s in both)["rl_pool"] == 3 * 4
+
+
+def test_audit_62_every_domain_seed_reference_passes_its_own_tests(Z):
+    seeds = Z._generate_domain_package_seeds(_FakeDecon(), variants_per_dev_domain=12, variants_per_rl_domain=12)
     window = [s for s in seeds if "_window_summary_" in s["fn_name"]]
     assert {s["fn_name"].rsplit("_", 1)[1] for s in window if s["fixed_split"] == "train"} >= {"0", "1", "2", "3"}
     failed = []
@@ -272,7 +349,7 @@ def test_audit_62_every_domain_seed_reference_passes_its_own_tests(Z):
 
 
 def test_audit_23_dev_and_rl_near_copies_of_train_seeds_are_dropped(Z):
-    seeds = Z._generate_domain_package_seeds(_FakeDecon())
+    seeds = Z._generate_domain_package_seeds(_FakeDecon(), variants_per_dev_domain=12, variants_per_rl_domain=12)
     by_split = {"train": [], "dev": [], "rl_pool": []}
     for s in seeds:
         by_split[s["fixed_split"]].append(s)
@@ -458,9 +535,19 @@ def test_audit_2_gate_still_raises_on_real_overlap(Z):
 
 @pytest.mark.parametrize("train,dev", [(_rows(_LONG_A), _rows("Fixed.")), (_rows("Done"), _rows(_LONG_B)), (_rows(_LONG_A), [{"messages": []}])])
 def test_audit_2_gate_refuses_to_pass_without_measuring(Z, train, dev):
-    with pytest.raises(ValueError, match="measured nothing"):
+    with pytest.raises(ValueError, match="too few rows"):
         Z._assert_zero_ngram_overlap(train, dev, n=8)
 
 
 def test_audit_2_empty_dev_is_not_an_error(Z):
     assert Z._assert_zero_ngram_overlap(_rows(_LONG_A), [], n=8) == 0.0
+
+
+def test_audit_2_gate_fails_when_too_few_rows_were_measured(Z):
+    train = _rows(_LONG_A, "Done.", "Fixed.", "ok")  # 1 of 4 rows has a gram-able response
+    with pytest.raises(ValueError, match="too few rows"):
+        Z._assert_zero_ngram_overlap(train, _rows(_LONG_B), n=8)
+    stats: dict = {}
+    mostly = _rows(_LONG_A, _LONG_A + " extra words here", "Done.")  # 2 of 3 measured, above the 50% floor
+    assert Z._assert_zero_ngram_overlap(mostly, _rows(_LONG_B), n=8, stats=stats) == 0.0
+    assert stats["train_rows_measured"] == 2 and stats["train_rows"] == 3

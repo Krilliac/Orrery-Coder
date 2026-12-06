@@ -319,52 +319,112 @@ def _write_train_shards(
 
 
 _SWAP_OWNED_NAMES = ("manifest.json", "heldout_repo_split.jsonl")
+# Written into every staging dir and into the old generation just before it becomes the backup. A sibling
+# "<out_dir>.staging" / "<out_dir>.prev" without it was not made by this builder and is never deleted or moved.
+_SWAP_MARKER = ".orrery-swap-owned"
+
+
+def _swap_sibling(out_dir: Path, suffix: str) -> Path:
+    base = Path(os.path.abspath(out_dir))
+    if not base.name:
+        raise ValueError(f"out_dir {out_dir!r} has no directory name; the staged swap needs a named directory")
+    return base.with_name(base.name + suffix)
 
 
 def _staging_dir(out_dir: Path) -> Path:
-    return out_dir.with_name(out_dir.name + ".staging")
+    return _swap_sibling(out_dir, ".staging")
 
 
 def _backup_dir(out_dir: Path) -> Path:
-    return out_dir.with_name(out_dir.name + ".prev")
+    return _swap_sibling(out_dir, ".prev")
 
 
 def _is_swap_owned(name: str) -> bool:
     """Entries that belong to a shard generation and are replaced (not carried over) by the swap."""
-    return name.endswith(".bin") or name in _SWAP_OWNED_NAMES or name.startswith("subset_")
+    return name.endswith(".bin") or name in _SWAP_OWNED_NAMES or name.startswith("subset_") or name == _SWAP_MARKER
+
+
+def _mark_swap_owned(directory: Path) -> None:
+    (directory / _SWAP_MARKER).write_text("created by build_pretrain_corpus.py; safe to delete", encoding="utf-8")
+
+
+def _require_swap_marker(directory: Path) -> None:
+    if not (directory / _SWAP_MARKER).is_file():
+        raise RuntimeError(
+            f"{directory} already exists but was not created by build_pretrain_corpus.py (no {_SWAP_MARKER}); "
+            "refusing to delete or move it. Rename or remove it, then rerun."
+        )
+
+
+def _carry_over_unrelated(backup: Path, out_dir: Path) -> None:
+    """Move entries that are not part of a shard generation from the old generation into ``out_dir``."""
+    for entry in list(backup.iterdir()):
+        if not _is_swap_owned(entry.name) and not (out_dir / entry.name).exists():
+            os.replace(entry, out_dir / entry.name)
+
+
+def _drop_marker(directory: Path) -> None:
+    (directory / _SWAP_MARKER).unlink(missing_ok=True)
 
 
 def _recover_interrupted_swap(out_dir: Path) -> None:
-    """Undo what a killed earlier run left behind: a half-built staging dir, or a swap that stopped midway."""
+    """Undo what a killed earlier run left behind: a half-built staging dir, or a swap that stopped midway.
+
+    Only directories carrying ``_SWAP_MARKER`` are touched. Unrelated files still sitting in the backup are carried
+    over into ``out_dir`` before the backup is deleted, so a run killed during the carry-over loses nothing.
+    """
     stage_dir = _staging_dir(out_dir)
     backup = _backup_dir(out_dir)
     if backup.exists():
+        _require_swap_marker(backup)
         if out_dir.exists():
-            shutil.rmtree(backup)  # swap finished; only the cleanup of the old generation was cut short
+            _carry_over_unrelated(backup, out_dir)  # swap finished; only the cleanup of the old generation was cut short
+            shutil.rmtree(backup)
+            _drop_marker(out_dir)
         else:
             os.replace(backup, out_dir)  # swap stopped between the two renames: put the old generation back
+            _drop_marker(out_dir)
     if stage_dir.exists():
+        _require_swap_marker(stage_dir)
         shutil.rmtree(stage_dir)
 
 
-def _swap_in_staged(stage_dir: Path, out_dir: Path) -> None:
-    """Replace ``out_dir`` with the verified ``stage_dir``; the old generation survives any failure before the end."""
+def _swap_in_staged(stage_dir: Path, out_dir: Path) -> list[str]:
+    """Replace ``out_dir`` with the verified ``stage_dir``; the old generation survives any failure before the end.
+
+    Once ``stage_dir`` is in place the new generation is complete, so cleanup of the old one is best effort: a
+    failure there (an indexer or antivirus holding a handle on Windows) is returned as warnings and the next
+    run's ``_recover_interrupted_swap`` finishes it. Returns the cleanup warnings (empty on a clean swap).
+    """
     backup = _backup_dir(out_dir)
     out_dir.parent.mkdir(parents=True, exist_ok=True)
     had_old = out_dir.exists()
     if had_old:
-        os.replace(out_dir, backup)
+        _mark_swap_owned(out_dir)
+        try:
+            os.replace(out_dir, backup)
+        except BaseException:
+            _drop_marker(out_dir)
+            raise
     try:
         os.replace(stage_dir, out_dir)
     except BaseException:
         if had_old:
             os.replace(backup, out_dir)
+            _drop_marker(out_dir)
         raise
+    warnings_out: list[str] = []
     if had_old:
-        for entry in backup.iterdir():
-            if not _is_swap_owned(entry.name) and not (out_dir / entry.name).exists():
-                os.replace(entry, out_dir / entry.name)
-        shutil.rmtree(backup)
+        try:
+            _carry_over_unrelated(backup, out_dir)
+            shutil.rmtree(backup)
+        except OSError as exc:
+            warnings_out.append(f"previous generation left in {backup} ({exc}); the next build finishes the cleanup")
+    try:
+        _drop_marker(out_dir)
+    except OSError as exc:
+        warnings_out.append(f"could not remove {_SWAP_MARKER} from {out_dir} ({exc})")
+    return warnings_out
 
 
 def build_pretrain_corpus(
@@ -410,6 +470,7 @@ def build_pretrain_corpus(
             raise ValueError(f"subset fraction must be in (0, 1), got {f}")
     if planned_train_tokens is not None and int(planned_train_tokens) <= 0:
         raise ValueError(f"planned_train_tokens must be positive, got {planned_train_tokens}")
+    _staging_dir(out_dir)  # refuses an out_dir with no directory name before anything is touched
     out_resolved = Path(os.path.abspath(out_dir))
     tok_resolved = Path(os.path.abspath(tokenizer_dir))
     if tok_resolved == out_resolved or out_resolved in tok_resolved.parents:
@@ -439,10 +500,12 @@ def build_pretrain_corpus(
             subset_fractions=subset_fractions,
             planned_train_tokens=planned_train_tokens,
         )
-        _swap_in_staged(stage_dir, out_dir)
+        swap_warnings = _swap_in_staged(stage_dir, out_dir)
     except BaseException:
         shutil.rmtree(stage_dir, ignore_errors=True)
         raise
+    for message in swap_warnings:
+        warnings.warn(message, RuntimeWarning, stacklevel=2)
     manifest_out.parent.mkdir(parents=True, exist_ok=True)
     manifest_out.write_text(json.dumps(pretrain_manifest, indent=2) + "\n", encoding="utf-8")
     return pretrain_manifest
@@ -474,6 +537,7 @@ def _build_into_stage(
     written into the manifests (``stage_dir`` is its sibling, so they resolve identically after the swap).
     """
     stage_dir.mkdir(parents=True)
+    _mark_swap_owned(stage_dir)
     manifest_tok_dir = relative_tokenizer_dir(tokenizer_dir, out_dir)
     v2_mode = split_by != "module_family" or near_dup or bool(subset_fractions)
     _validate_source_dir_safe(foundation_dir)
@@ -731,7 +795,6 @@ def _build_into_stage(
     # Write contiguous train_000.bin, train_001.bin, ... shards.
     n_val = len(val_docs)
     n_train = len(train_docs)
-    doc_cursor = n_val
     train_records, train_tokens_total = _write_train_shards(stage_dir, train_pairs, shard_tokens, n_val)
 
     tok_sha = compute_tokenizer_sha256(tokenizer_dir)
@@ -876,12 +939,6 @@ def _build_into_stage(
             ["near_dup_substantive_lines"] if near_dup else []
         )
         pretrain_manifest["budget_epoch_factor"] = BUDGET_EPOCH_FACTOR
-        # Budget fit is only meaningful against a real planned budget: against the corpus's own 4x ceiling it
-        # would be a tautology, so it is recorded only when the owner supplies planned_train_tokens.
-        if planned_train_tokens is not None:
-            pretrain_manifest["planned_train_tokens"] = int(planned_train_tokens)
-            pretrain_manifest["budget_ok_for_planned_tokens"] = budget_ok(int(planned_train_tokens), pretrain_manifest)
-
         subsets_report: dict[str, Any] = {}
         for frac in sorted(float(f) for f in subset_fractions):
             sub_dir = stage_dir / f"subset_{_format_fraction(frac)}"
@@ -914,6 +971,13 @@ def _build_into_stage(
                 "key": "sha256(doc_id)[:8]/2^64 < fraction (nested)",
             }
         pretrain_manifest["subsets"] = subsets_report
+
+    # Budget fit is only meaningful against a real planned budget: against the corpus's own 4x ceiling it would
+    # be a tautology, so it is recorded (in every split mode) only when the owner supplies planned_train_tokens.
+    # budget_ok reads true_unique_train_tokens in v2 mode and falls back to unique_train_tokens otherwise.
+    if planned_train_tokens is not None:
+        pretrain_manifest["planned_train_tokens"] = int(planned_train_tokens)
+        pretrain_manifest["budget_ok_for_planned_tokens"] = budget_ok(int(planned_train_tokens), pretrain_manifest)
 
     return pretrain_manifest
 

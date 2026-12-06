@@ -69,6 +69,10 @@ from orrery.wasi_factory import (  # noqa: E402
 WORK = resolve_work_root(REPO, outside=REPO.parent.parent)
 DEFAULT_OUT_DIR = WORK / "orrery-zero" / "data"
 
+# Smallest share of rows per side whose final response must be long enough to form an n-gram for the
+# train/dev response-overlap gate to count as having measured anything (the gate never passes at zero).
+MIN_GRAM_MEASURED_FRACTION = 0.5
+
 SAFE_CLOSURE_MODULES = frozenset({
     "math", "itertools", "functools", "collections", "re", "json",
     "heapq", "bisect", "string", "operator", "copy", "typing",
@@ -587,10 +591,16 @@ def _generate_domain_package_seeds(
     decon: OrreryZeroDecontaminator,
     *,
     variants_per_train_domain: int = 22,
-    variants_per_dev_domain: int = 12,
-    variants_per_rl_domain: int = 12,
+    variants_per_dev_domain: int = 0,
+    variants_per_rl_domain: int = 0,
 ) -> list[dict[str, Any]]:
-    """Generate genuine caller+callee Python domain packages partitioned disjointly by split."""
+    """Generate genuine caller+callee Python domain packages (train only by default).
+
+    All three splits are built from the same four code templates, so a dev or rl_pool pack is a near-copy of
+    the train pack and `_drop_cross_split_ast_overlap` always discards it. They are therefore not emitted
+    (default 0), which spares the WASI reference verification of seeds that would be thrown away. Give dev and
+    rl_pool structurally distinct templates before raising those counts.
+    """
     specs_out: list[dict[str, Any]] = []
 
     def _register(
@@ -801,8 +811,10 @@ def _generate_domain_package_seeds(
             )
 
     _emit_family_pack("train", "trn", variants_per_train_domain, salt=1)
-    _emit_family_pack("dev", "dev", variants_per_dev_domain, salt=7)
-    _emit_family_pack("rl_pool", "rlx", variants_per_rl_domain, salt=13)
+    if variants_per_dev_domain > 0:
+        _emit_family_pack("dev", "dev", variants_per_dev_domain, salt=7)
+    if variants_per_rl_domain > 0:
+        _emit_family_pack("rl_pool", "rlx", variants_per_rl_domain, salt=13)
     return specs_out
 
 
@@ -1191,12 +1203,14 @@ def _assert_zero_ngram_overlap(
     *,
     n: int = 8,
     stats: dict[str, int] | None = None,
+    min_measured_fraction: float = MIN_GRAM_MEASURED_FRACTION,
 ) -> float:
     """Raise if any dev row shares an `n`-gram of its `response` with a train row; return the overlap rate.
 
     `response` is the trajectory's final assistant turn (set by `execute_workspace_episode`). A row whose response
-    has fewer than `n` words has no grams and cannot overlap, so the gate also refuses to pass when a non-empty
-    side measured no grams at all: that would be a gate that looks clean without having checked anything.
+    has fewer than `n` words has no grams and cannot overlap, so the gate also refuses to pass when fewer than
+    `min_measured_fraction` of the rows on a non-empty side have grams (in particular none at all): that would be
+    a gate that looks clean without having checked most of the rows.
     `stats` (if given) receives how many rows were actually measured.
     """
     def _grams(s: str) -> set[tuple[str, ...]]:
@@ -1226,10 +1240,14 @@ def _assert_zero_ngram_overlap(
             train_rows=len(train_rows), train_rows_measured=train_measured,
             dev_rows=total, dev_rows_measured=dev_measured,
         )
-    if (train_rows and train_measured == 0) or (total and dev_measured == 0):
+    if (
+        (train_rows and (train_measured == 0 or train_measured < min_measured_fraction * len(train_rows)))
+        or (total and (dev_measured == 0 or dev_measured < min_measured_fraction * total))
+    ):
         raise ValueError(
-            f"{n}-gram response gate measured nothing (train {train_measured}/{len(train_rows)}, "
-            f"dev {dev_measured}/{total} rows had a response of >= {n} words); refusing to report it clean"
+            f"{n}-gram response gate measured too few rows (train {train_measured}/{len(train_rows)}, "
+            f"dev {dev_measured}/{total} rows had a response of >= {n} words; need at least "
+            f"{min_measured_fraction:.0%}, and never zero); refusing to report it clean"
         )
     rate = (hits / total) if total else 0.0
     if hits != 0:
