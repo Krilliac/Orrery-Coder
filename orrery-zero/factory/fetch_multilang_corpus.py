@@ -77,6 +77,61 @@ GITHUB_LANG_MAP: dict[str, str] = {
     "Ruby": "ruby", "Lua": "lua", "YAML": "yaml", "JSON": "json", "Kotlin": "kotlin",
 }
 
+# Extension/filename -> GitHub language name from codeparrot/github-code-clean's
+# github-code-clean.py (_LANG_TO_EXTENSION), used when raw Parquet shards omit a
+# materialized ``language`` column.
+GITHUB_EXT_TO_LANG: dict[str, str] = {
+    ".asm": "Assembly",
+    ".bat": "Batchfile", ".cmd": "Batchfile",
+    ".c": "C", ".h": "C",
+    ".cs": "C#",
+    ".cpp": "C++", ".hpp": "C++", ".c++": "C++", ".h++": "C++",
+    ".cc": "C++", ".hh": "C++", ".C": "C++", ".H": "C++",
+    ".cmake": "CMake",
+    ".css": "CSS",
+    ".dockerfile": "Dockerfile",
+    ".f90": "FORTRAN", ".f": "FORTRAN", ".f03": "FORTRAN", ".f08": "FORTRAN",
+    ".f77": "FORTRAN", ".f95": "FORTRAN", ".for": "FORTRAN", ".fpp": "FORTRAN",
+    ".go": "GO",
+    ".hs": "Haskell",
+    ".html": "HTML",
+    ".java": "Java",
+    ".js": "JavaScript",
+    ".jl": "Julia",
+    ".lua": "Lua",
+    ".md": "Markdown", ".markdown": "Markdown",
+    ".php": "PHP", ".php3": "PHP", ".php4": "PHP", ".php5": "PHP", ".phps": "PHP", ".phpt": "PHP",
+    ".pl": "Perl", ".pm": "Perl", ".pod": "Perl", ".perl": "Perl",
+    ".ps1": "PowerShell", ".psd1": "PowerShell", ".psm1": "PowerShell",
+    ".py": "Python",
+    ".rb": "Ruby",
+    ".rs": "Rust",
+    ".sql": "SQL",
+    ".scala": "Scala",
+    ".sh": "Shell", ".bash": "Shell", ".command": "Shell", ".zsh": "Shell",
+    ".ts": "TypeScript", ".tsx": "TypeScript",
+    ".tex": "TeX",
+    ".vb": "Visual Basic",
+}
+_GITHUB_BASENAME_TO_LANG: dict[str, str] = {
+    "Dockerfile": "Dockerfile",
+    "Makefile": "Makefile",
+}
+_GITHUB_EXTS_BY_LEN = tuple(sorted(GITHUB_EXT_TO_LANG.items(), key=lambda kv: -len(kv[0])))
+
+
+def github_lang_from_path(path: Any) -> Optional[str]:
+    """Derive a GitHub language label from ``path`` per codeparrot/github-code-clean."""
+    if not isinstance(path, str) or not path:
+        return None
+    base = path.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    if base in _GITHUB_BASENAME_TO_LANG:
+        return _GITHUB_BASENAME_TO_LANG[base]
+    for ext, lang in _GITHUB_EXTS_BY_LEN:
+        if base.endswith(ext):
+            return lang
+    return None
+
 # starcoderdata folder -> canonical key.
 STARCODER_FOLDER_MAP: dict[str, str] = {
     "python": "python", "c": "c", "cpp": "cpp", "c-sharp": "csharp", "java": "java",
@@ -162,7 +217,8 @@ class OutDirLock:
 class Adapter:
     def __init__(self, name: str, repo_id: str, lang_map: Optional[dict[str, str]],
                  license_filter: bool, text_cols: tuple[str, ...], repo_cols: tuple[str, ...],
-                 path_cols: tuple[str, ...], lang_col: Optional[str], license_col: Optional[str]):
+                 path_cols: tuple[str, ...], lang_col: Optional[str], license_col: Optional[str],
+                 infer_lang_from_path: bool = False):
         self.name = name
         self.revision: Optional[str] = None
         self.repo_id = repo_id
@@ -174,6 +230,7 @@ class Adapter:
         self.path_cols = path_cols
         self.lang_col = lang_col
         self.license_col = license_col
+        self.infer_lang_from_path = infer_lang_from_path
 
     def resolve_columns(self, names: list[str]) -> dict[str, Optional[str]]:
         """Pick actual column names; raise SchemaError listing the real columns."""
@@ -191,7 +248,8 @@ class Adapter:
         }
         missing = [r for r in ("text", "repo") if cols[r] is None]
         if self.lang_col is not None and cols["language"] is None:
-            missing.append("language")
+            if not (self.infer_lang_from_path and cols["path"] is not None):
+                missing.append("language")
         if self.license_col is not None and cols["license"] is None:
             missing.append("license")
         if missing:
@@ -221,22 +279,75 @@ class Adapter:
             return table.column(name)[index].as_py() if name else None
 
         for i in range(table.num_rows):
-            language_size = lengths["language"][i].as_py() if "language" in lengths else 0
-            raw = value("language", i) if (language_size or 0) <= MAX_FILE_BYTES else None
-            lang = unit_lang if unit_lang is not None else self.lower_map.get(str(raw).lower())
+            if unit_lang is not None:
+                lang: Optional[str] = unit_lang
+            elif cols.get("language") is not None:
+                language_size = lengths["language"][i].as_py() if "language" in lengths else 0
+                raw = value("language", i) if (language_size or 0) <= MAX_FILE_BYTES else None
+                lang = self.lower_map.get(raw.strip().lower()) if isinstance(raw, str) else None
+            elif self.infer_lang_from_path and cols.get("path") is not None:
+                path_size = lengths["path"][i].as_py() if "path" in lengths else 0
+                raw_path = value("path", i) if (path_size or 0) <= MAX_FILE_BYTES else None
+                inferred = github_lang_from_path(raw_path)
+                lang = self.lower_map.get(inferred.lower()) if inferred else None
+            else:
+                lang = None
             # Arrow measures UTF-8 bytes before any Python string/list allocation.
             if any((sizes[i].as_py() or 0) > MAX_FILE_BYTES for sizes in lengths.values()):
                 yield lang, _OVERSIZE_DOCUMENT, "", "", ""
                 continue
-            lic = str(value("license", i) or "").lower()
+            raw_lic = value("license", i)
+            lic = raw_lic.strip().lower() if isinstance(raw_lic, str) else ""
             repo = value("repo", i)
             yield lang, value("text", i), repo if isinstance(repo, str) else "", str(value("path", i) or ""), lic
 
 
+class GithubCodeCleanAdapter(Adapter):
+    """Adapter for the public ``codeparrot/github-code-clean`` dataset on Hugging Face.
 
-GITHUB = Adapter(
+    Assumed schema (read from the public dataset card, loading script, and Hub metadata;
+    no data files were downloaded):
+      - Dataset card: https://huggingface.co/datasets/codeparrot/github-code-clean/raw/main/README.md
+      - Loading script: https://huggingface.co/datasets/codeparrot/github-code-clean/raw/main/github-code-clean.py
+      - Hub metadata (commit ``c48d40f9e70f0196f8236901ee35807f7d6c44c0``):
+        https://huggingface.co/api/datasets/codeparrot/github-code-clean
+
+    Shards and columns:
+      - 880 Parquet shards: ``data/train-00000-of-00880.parquet`` .. ``data/train-00879-of-00880.parquet``.
+      - ``_info()`` features declared in ``github-code-clean.py``:
+        ``code`` (string), ``repo_name`` (string), ``path`` (string),
+        ``language`` (string), ``license`` (string), ``size`` (int32).
+      - ``_generate_examples()`` in ``github-code-clean.py`` reads ``code``, ``repo_name``,
+        ``path``, ``license``, ``size`` directly from each Parquet shard and derives
+        ``language`` from ``path`` via ``_LANG_TO_EXTENSION``. This adapter therefore uses
+        the ``language`` column when present in the Parquet schema and falls back to
+        ``github_lang_from_path(path)`` when ``language`` is absent (raising ``SchemaError``
+        if both ``language`` and ``path``, or any of ``code`` / ``repo_name`` / ``license``,
+        are missing).
+
+    License filtering (``license_filter=True``):
+      - Upstream ``_LICENSES`` contains 15 SPDX-style lowercase strings including copyleft
+        licenses (``gpl-3.0``, ``gpl-2.0``, ``lgpl-2.1``, ``lgpl-3.0``, ``agpl-3.0``,
+        ``mpl-2.0``, ``epl-1.0``, ``artistic-2.0``).
+      - Only rows whose normalized ``license`` is in ``ALLOWED_LICENSES`` (``mit``,
+        ``apache-2.0``, ``bsd-2-clause``, ``bsd-3-clause``, ``isc``, ``unlicense``,
+        ``cc0-1.0``) are kept; disallowed, unknown, or missing values are dropped and counted
+        under ``dropped["license"]``.
+
+    Language mapping:
+      - Maps GitHub language labels case-insensitively via ``GITHUB_LANG_MAP`` onto Orrery's
+        25 canonical language keys (``CANONICAL_LANGS`` / ``multilang_quotas.json``).
+      - Upstream ``_LANG_TO_EXTENSION`` covers 22 of the 25 keys (``yaml``, ``json``,
+        ``kotlin`` are also mapped if a shard provides a ``language`` column) plus 8 extra
+        languages (Assembly, FORTRAN, Haskell, Julia, Perl, Scala, TeX, Visual Basic) that
+        are intentionally unmapped and counted under ``_unmapped.dropped["language_unmapped"]``.
+    """
+
+
+GITHUB = GithubCodeCleanAdapter(
     "github-code-clean", "codeparrot/github-code-clean", GITHUB_LANG_MAP, True,
     ("code",), ("repo_name",), ("path",), "language", "license",
+    infer_lang_from_path=True,
 )
 STARCODER = Adapter(
     "starcoderdata", "bigcode/starcoderdata", None, False,
@@ -575,12 +686,13 @@ class Planner:
             self.queues[key] = deque(lst)
 
     @classmethod
-    def for_github(cls, seed: int) -> "Planner":
+    def for_github(cls, seed: int, adapter: Adapter = GITHUB) -> "Planner":
         files = [f"data/train-{i:05d}-of-{GITHUB_NUM_SHARDS:05d}.parquet" for i in range(GITHUB_NUM_SHARDS)]
-        return cls(GITHUB, {None: files}, seed)
+        return cls(adapter, {None: files}, seed)
 
     @classmethod
-    def for_starcoder(cls, repo_files: list[str], selected: set[str], seed: int) -> "Planner":
+    def for_starcoder(cls, repo_files: list[str], selected: set[str], seed: int,
+                      adapter: Adapter = STARCODER) -> "Planner":
         by_lang: dict[Optional[str], list[str]] = {}
         for f in repo_files:
             parts = f.split("/")
@@ -588,7 +700,7 @@ class Planner:
                 lang = STARCODER_FOLDER_MAP[parts[0]]
                 if lang in selected:
                     by_lang.setdefault(lang, []).append(f)
-        return cls(STARCODER, by_lang, seed)
+        return cls(adapter, by_lang, seed)
 
     def next_unit(self, state: State, quotas: dict[str, int], caps: dict[str, int]
                   ) -> Optional[tuple[str, str, Optional[str]]]:
@@ -870,7 +982,7 @@ def process_shard(adapter: Adapter, parquet_path: Path, unit_lang: Optional[str]
                             continue
                         text, n_email, n_ip = redact_pii(text)
                         row = {"text": text, "lang": lang, "repo": repo, "path": path, "license": lic or "permissive",
-                               "source": adapter.name, "sha1": digest.hex()}
+                               "source": adapter.name, "revision": adapter.revision or "", "sha1": digest.hex()}
                         try:
                             line = json.dumps(row, ensure_ascii=False).encode("utf-8") + b"\n"
                         except UnicodeEncodeError:
@@ -1069,9 +1181,9 @@ def _run_locked(args: argparse.Namespace, adapter: Adapter, quotas: dict[str, in
     try:
         state = State(args.out_dir, source_identity={"repo_id": adapter.repo_id, "revision": _revision(adapter)})
         if adapter.lang_map is not None:
-            planner = Planner.for_github(args.seed)
+            planner = Planner.for_github(args.seed, adapter=adapter)
         else:
-            planner = Planner.for_starcoder(_list_files(adapter), set(quotas), args.seed)
+            planner = Planner.for_starcoder(_list_files(adapter), set(quotas), args.seed, adapter=adapter)
         if args.dry_run:
             limit = args.max_shards or 5
             units = planner.preview(state, quotas, limit)
