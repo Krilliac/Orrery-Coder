@@ -192,11 +192,38 @@ def _resolve_spend_ledger(path: Path | None = None) -> Path | None:
     return p
 
 
+EVIDENCE_FINALIZED_STATUS = "finalized_from_evidence"
+EVIDENCE_TERMINAL_STATUSES = frozenset({"ERROR", "COMPLETED", "CANCELED"})
+# A launch is matched to a job created from this long before its ledger timestamp to this long after it.
+EVIDENCE_MATCH_BEFORE_S = 120.0
+EVIDENCE_MATCH_AFTER_S = 900.0
+
+
 def _entry_usd(entry: Any, where: Path) -> float:
-    """Return the validated estimate of one ledger entry; anything malformed fails closed."""
+    """Return the validated cost one ledger entry counts for; anything malformed fails closed.
+
+    That is the estimate, except for an entry finalized from HF job evidence (``status`` ==
+    ``EVIDENCE_FINALIZED_STATUS``), which counts its ``actual_usd`` and must carry the evidence SHA-256 and
+    satisfy ``actual_usd <= estimated_usd``. A hand-edited entry cannot lower spend without that shape.
+    """
+
+    def _valid(raw: Any) -> bool:
+        return not isinstance(raw, bool) and isinstance(raw, (int, float)) and math.isfinite(raw) and raw >= 0
+
     raw = entry.get("estimated_usd") if isinstance(entry, dict) else None
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or raw < 0:
+    if not _valid(raw):
         raise ValueError(f"Corrupt HF Jobs spend ledger {where}: entry has invalid estimated_usd {raw!r}")
+    if entry.get("status") == EVIDENCE_FINALIZED_STATUS:
+        actual = entry.get("actual_usd")
+        sha = entry.get("evidence_sha256")
+        if (
+            not _valid(actual)
+            or float(actual) > float(raw)
+            or not isinstance(sha, str)
+            or re.fullmatch(r"[0-9a-f]{64}", sha) is None
+        ):
+            raise ValueError(f"Corrupt HF Jobs spend ledger {where}: evidence-finalized entry is not valid")
+        return float(actual)
     return float(raw)
 
 
@@ -373,6 +400,126 @@ def reconcile_spend_ledger(
     return {"spend_ledger_path": str(p), "recorded_spend_usd": after, "matched": matched, "still_pending": unmatched}
 
 
+def _evidence_time(record: Mapping[str, Any], key: str, *, required: bool) -> datetime | None:
+    raw = record.get(key)
+    if raw is None or raw == "":
+        if required:
+            raise ValueError(f"Evidence refused: {key} is missing")
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(raw).strip().replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"Evidence refused: {key} is not an ISO timestamp ({raw!r})") from exc
+    if parsed.tzinfo is None:
+        raise ValueError(f"Evidence refused: {key} has no timezone ({raw!r})")
+    return parsed.astimezone(timezone.utc)
+
+
+def finalize_spend_from_evidence(
+    *,
+    ledger_path: Path | None,
+    evidence_path: Path,
+    entry_id: str | None = None,
+) -> dict[str, Any]:
+    """Finalize one ``submitted`` ledger entry from a saved HF job record (never fetched here).
+
+    The evidence is a JSON file with ``job_id``, ``flavor``, ``created_at``, ``finished_at`` (optional
+    ``started_at``) and a terminal ``final_stage`` (or ``status``/``stage``): ERROR, COMPLETED or CANCELED. The entry
+    then counts ``actual_usd`` = whole minutes from created to finished, rounded UP, times the flavor's hourly rate.
+    Refused (nothing written) unless the job id, flavor and creation time match the entry, the entry is still
+    ``submitted``, and ``actual_usd <= estimated_usd``. The evidence file's SHA-256 and timestamps are recorded.
+    """
+    p = _resolve_spend_ledger(ledger_path)
+    if p is None:
+        raise RuntimeError("No spend ledger location: WORK root not found; pass --spend-ledger")
+    evidence_bytes = Path(evidence_path).read_bytes()
+    try:
+        record = json.loads(evidence_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"Evidence refused: not valid JSON ({exc})") from exc
+    if not isinstance(record, dict):
+        raise ValueError("Evidence refused: the job record must be a JSON object")
+    job_id = record.get("job_id")
+    if not isinstance(job_id, str) or not job_id.strip():
+        raise ValueError("Evidence refused: job_id is missing")
+    stage_raw = next((record[k] for k in ("final_stage", "status", "stage") if record.get(k) is not None), None)
+    if isinstance(stage_raw, dict):
+        stage_raw = stage_raw.get("stage")
+    stage = str(stage_raw).strip().upper() if stage_raw is not None else ""
+    if stage not in EVIDENCE_TERMINAL_STATUSES:
+        raise ValueError(f"Evidence refused: status {stage or None!r} is not terminal (need one of {sorted(EVIDENCE_TERMINAL_STATUSES)})")
+    created = _evidence_time(record, "created_at", required=True)
+    finished = _evidence_time(record, "finished_at", required=True)
+    started = _evidence_time(record, "started_at", required=False)
+    assert created is not None and finished is not None
+    if finished < created or (started is not None and not created <= started <= finished):
+        raise ValueError("Evidence refused: timestamps are not ordered created <= started <= finished")
+    hf_jobs_burst, _ = _import_controller_deps()
+    try:
+        ev_flavor, flavor_info = hf_jobs_burst.resolve_flavor(str(getattr(record.get("flavor"), "value", record.get("flavor"))))
+    except ValueError as exc:
+        raise ValueError(f"Evidence refused: unknown flavor ({exc})") from exc
+    rate = float(flavor_info["hourly_usd_est"])
+    billed_minutes = max(1, math.ceil((finished - created).total_seconds() / 60.0))
+    actual = round(billed_minutes * rate / 60.0, 4)
+    sha = hashlib.sha256(evidence_bytes).hexdigest()
+
+    with _ledger_lock(p):
+        data = load_spend_ledger(p)
+        before = recorded_spend_usd(p)
+        matches = [e for e in data["entries"] if isinstance(e, dict) and e.get("job_id") == job_id]
+        if len(matches) != 1:
+            raise ValueError(f"Evidence refused: {len(matches)} ledger entries carry job id {job_id} (need exactly 1)")
+        entry = matches[0]
+        if entry_id is not None and entry.get("entry_id") != entry_id:
+            raise ValueError(f"Evidence refused: job {job_id} belongs to entry {entry.get('entry_id')}, not {entry_id}")
+        if entry.get("status") != "submitted":
+            raise ValueError(f"Evidence refused: entry status is {entry.get('status')!r}, only 'submitted' can be finalized")
+        try:
+            entry_flavor = hf_jobs_burst.resolve_flavor(str(entry.get("flavor")))[0]
+        except ValueError as exc:
+            raise ValueError(f"Evidence refused: ledger entry flavor is unknown ({exc})") from exc
+        if entry_flavor != ev_flavor:
+            raise ValueError(f"Evidence refused: flavor {ev_flavor} does not match the entry's {entry_flavor}")
+        try:
+            entry_ts = datetime.fromisoformat(str(entry["timestamp_utc"]))
+        except (KeyError, ValueError) as exc:
+            raise ValueError(f"Evidence refused: ledger entry has no valid timestamp_utc ({exc})") from exc
+        if entry_ts.tzinfo is None:
+            entry_ts = entry_ts.replace(tzinfo=timezone.utc)
+        delta = (created - entry_ts).total_seconds()
+        if not -EVIDENCE_MATCH_BEFORE_S <= delta <= EVIDENCE_MATCH_AFTER_S:
+            raise ValueError(f"Evidence refused: job created {delta:.0f}s from the ledger entry, outside the match window")
+        estimate = _entry_usd(entry, p)
+        if actual > estimate:
+            raise ValueError(f"Evidence refused: actual ${actual:.4f} exceeds the entry's estimate ${estimate:.4f}")
+        entry["status"] = EVIDENCE_FINALIZED_STATUS
+        entry["actual_usd"] = actual
+        entry["billed_minutes"] = billed_minutes
+        entry["hourly_usd"] = rate
+        entry["evidence_sha256"] = sha
+        entry["evidence_created_at"] = created.isoformat()
+        entry["evidence_started_at"] = started.isoformat() if started is not None else None
+        entry["evidence_finished_at"] = finished.isoformat()
+        entry["evidence_final_stage"] = stage
+        entry["finalized_utc"] = datetime.now(timezone.utc).isoformat()
+        after = round(sum(_entry_usd(e, p) for e in data["entries"]), 4)
+        if after > before:
+            raise RuntimeError(f"evidence finalize would raise recorded spend ({before} -> {after}); refusing to write")
+        _write_ledger(p, data)
+    return {
+        "spend_ledger_path": str(p),
+        "entry_id": entry.get("entry_id"),
+        "job_id": job_id,
+        "billed_minutes": billed_minutes,
+        "actual_usd": actual,
+        "estimated_usd": estimate,
+        "evidence_sha256": sha,
+        "recorded_spend_usd_before": before,
+        "recorded_spend_usd": after,
+    }
+
+
 def assert_calibration_repo_empty(api_obj: Any, repo_id: str, token: str | None = None) -> None:
     """Read-only check that a calibration checkpoint repo holds no files (a missing repo counts as empty)."""
     kw: dict[str, Any] = {"repo_id": repo_id, "repo_type": "model"}
@@ -448,7 +595,7 @@ def _derive_subset_manifest(manifest: dict[str, Any], max_train_shards: int, sou
 WORKER_DEPENDENCIES: tuple[str, ...] = (
     "torch==2.14.1",
     'triton-windows==3.9.0.post30; sys_platform == "win32"',
-    'triton==3.9.0; sys_platform == "linux"',
+    'triton==3.8.0; sys_platform == "linux"',
     "torchao==0.18.0",
     "flash-linear-attention==0.6.0",
     "transformers==5.24.1",
@@ -464,6 +611,24 @@ WORKER_DEPENDENCIES: tuple[str, ...] = (
 DEFAULT_MIN_TOKENS_PER_USD: float = 5_000_000.0
 # Preflight throughput floor (tokens/s). Pass --min-throughput-tok-s 0 to make the check informational only.
 DEFAULT_MIN_PREFLIGHT_TOK_S: float = 1000.0
+
+# Calibration step cap. A calibration must be ended by its wall-clock window, never by a step or token budget, so the
+# launcher derives the budgets from the window and this generous throughput ceiling (an H200 on a ~1B model runs
+# well under 200k tok/s; 500k leaves wide margin).
+CALIBRATION_MAX_TOK_S: float = 500_000.0
+
+
+def calibration_token_cap(window_minutes: float, max_tok_s: float = CALIBRATION_MAX_TOK_S) -> int:
+    """Tokens that cannot be consumed within the calibration window at the throughput ceiling (rounded up)."""
+    return int(math.ceil(max(0.5, float(window_minutes) * 60.0) * float(max_tok_s)))
+
+
+def calibration_step_cap(window_minutes: float, tokens_per_step: int, max_tok_s: float = CALIBRATION_MAX_TOK_S) -> int:
+    """Optimizer steps that cannot complete within the calibration window at the throughput ceiling."""
+    if int(tokens_per_step) <= 0:
+        raise ValueError("tokens_per_step must be positive")
+    return int(math.ceil(calibration_token_cap(window_minutes, max_tok_s) / int(tokens_per_step)))
+
 
 _TOKEN_REDACT_RE = re.compile(r"hf_[A-Za-z0-9]{6,}")
 _CONFINED_REL_RE = re.compile(r"^(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+$")
@@ -1641,7 +1806,7 @@ def launch_cloud_training(
     flavor: str | None = None,
     max_minutes: int | None = None,
     max_params: int | None = None,
-    steps: int = 200,
+    steps: int | None = None,
     total_tokens: int | None = None,
     seq_len: int | None = None,
     batch_size: int | None = None,
@@ -1675,13 +1840,18 @@ def launch_cloud_training(
     spend_ledger_path: Path | None = None,
     override_cumulative_cap: bool = False,
     spend_ledger_override: bool = False,
+    linux_resolver: Any | None = None,
 ) -> dict[str, Any]:
     """Single launch path via hf_jobs_burst enforcing credit cap, single-GPU & max_params.
 
     ``force_high_cost`` bypasses only the per-job wall-time and cost checks. The cumulative cap (recorded spend
     plus this launch) is bypassed only by ``override_cumulative_cap``.
     A calibration (``calibrate_minutes`` set) never resumes, never saves or uploads weights or training state and
-    defaults to fresh per-run staging and checkpoint repos.
+    defaults to fresh per-run staging and checkpoint repos, and its step and token budgets are derived from the window
+    (``steps``/``total_tokens`` below the derived cap are refused) so the window, not a budget, ends the run.
+    Before any launch (dry-run included) the exact ``--with`` list is resolved for Linux with ``uv pip compile``
+    (``linux_resolver`` overrides the resolver, for tests); a failure refuses the launch. A missing uv refuses
+    ``execute`` and only warns in a dry-run.
     """
     hf_jobs_burst, _ = _import_controller_deps()
     calibrate = calibrate_minutes is not None
@@ -1700,7 +1870,7 @@ def launch_cloud_training(
             "--staging-repo and --checkpoint-repo are required when execute=True / --execute "
             "(a calibration may pass --namespace instead to use the per-run calibration repo names)"
         )
-    if execute and total_tokens is None:
+    if execute and total_tokens is None and not calibrate:
         raise ValueError(
             "--total-tokens is required for a real burst (--execute): the step horizon must come from it and stay "
             "identical across bursts, otherwise a later burst resumes into an already-finished run."
@@ -1756,6 +1926,30 @@ def launch_cloud_training(
     grad_accum = int(grad_accum) if grad_accum is not None else int(prof.get("grad_accum", 4))
     # A calibration saves nothing (no training state, no weights), so the save cadence is pinned to zero.
     eff_save_every = 0.0 if calibrate else float(save_every_minutes)
+
+    cal_token_cap = 0
+    if calibrate:
+        # The worker trains on whichever of steps / total_tokens ends first; neither may end before the window does.
+        tokens_per_step = int(batch_size) * int(grad_accum) * int(seq_len)
+        cal_token_cap = calibration_token_cap(float(calibrate_minutes))
+        cal_step_cap = calibration_step_cap(float(calibrate_minutes), tokens_per_step)
+        if steps is None:
+            steps = cal_step_cap
+        elif int(steps) < cal_step_cap:
+            raise ValueError(
+                f"--steps {int(steps)} could end the {float(calibrate_minutes):g}-minute calibration before its window "
+                f"(needs >= {cal_step_cap} at {tokens_per_step} tokens/step and {CALIBRATION_MAX_TOK_S:,.0f} tok/s); "
+                "omit --steps to derive it"
+            )
+        if total_tokens is None:
+            total_tokens = cal_token_cap
+        elif int(total_tokens) < cal_token_cap:
+            raise ValueError(
+                f"--total-tokens {int(total_tokens):,} could end the {float(calibrate_minutes):g}-minute calibration "
+                f"before its window (needs >= {cal_token_cap:,}); omit --total-tokens to derive it"
+            )
+    elif steps is None:
+        steps = 200
 
     worker_args = [
         "--remote-worker",
@@ -1846,6 +2040,22 @@ def launch_cloud_training(
         allow_multi_gpu=allow_multi_gpu,
     )
 
+    # The job runs on Linux: its exact --with list must resolve there before anything is recorded or submitted.
+    resolver = linux_resolver if linux_resolver is not None else hf_jobs_burst.resolve_linux_dependencies
+    linux_resolution: dict[str, Any] | None = None
+    resolution_warnings: list[str] = []
+    try:
+        linux_resolution = resolver(spec["run_uv_job_kwargs"]["dependencies"], str(spec["run_uv_job_kwargs"]["python"]))
+    except hf_jobs_burst.UvNotFoundError as exc:
+        if execute:
+            raise RuntimeError(f"Refusing --execute: {exc}. Install uv (https://docs.astral.sh/uv/) and retry.") from exc
+        resolution_warnings.append(f"Linux dependency resolution was NOT checked: {exc}")
+    except hf_jobs_burst.LinuxResolutionError as exc:
+        raise RuntimeError(f"Refusing launch: {exc}") from exc
+    spec["linux_resolution"] = linux_resolution
+    if resolution_warnings:
+        spec["warnings"] = [*list(spec.get("warnings") or ()), *resolution_warnings]
+
     # Cumulative check: this launch's estimate plus everything already recorded must fit the credit cap.
     if execute and spend_ledger_path is None and os.environ.get("ORRERY_HF_SPEND_LEDGER") and not spend_ledger_override:
         raise ValueError(
@@ -1884,6 +2094,7 @@ def launch_cloud_training(
         dry["recipe"] = recipe
         dry["train_flags"] = eff_train_flags
         dry["calibration"] = calibrate
+        dry["linux_resolution"] = linux_resolution
         dry["run_uv_job_kwargs"] = spec["run_uv_job_kwargs"]
         return dry
 
@@ -1925,6 +2136,7 @@ def launch_cloud_training(
         "cumulative_spend_usd": cumulative,
         "spend_ledger_path": ledger_str,
         "calibration": calibrate,
+        "linux_resolution": linux_resolution,
         "profile": profile,
         "preset": chosen_preset,
         "max_params": chosen_max_params,
@@ -3180,7 +3392,9 @@ def main(argv: list[str] | None = None) -> Any:
     sp_launch.add_argument("--flavor", type=str, default=None)
     sp_launch.add_argument("--max-minutes", type=int, default=None)
     sp_launch.add_argument("--max-params", type=int, default=None)
-    sp_launch.add_argument("--steps", type=int, default=200)
+    sp_launch.add_argument(
+        "--steps", type=int, default=None, help="Optimizer steps (default 200; a calibration derives it from its window)"
+    )
     sp_launch.add_argument("--total-tokens", type=int, default=None)
     sp_launch.add_argument("--seq-len", type=int, default=None, help="Default: profile value or 2048")
     sp_launch.add_argument("--batch-size", type=int, default=None, help="Default: profile value or 1")
@@ -3263,6 +3477,14 @@ def main(argv: list[str] | None = None) -> Any:
     )
     sp_rec.add_argument("--spend-ledger", type=Path, default=None)
     sp_rec.add_argument("--namespace", type=str, default=None)
+    sp_rec.add_argument(
+        "--evidence",
+        type=Path,
+        default=None,
+        help="JSON job record (job_id, flavor, created_at, finished_at, terminal final_stage): finalize that entry to its "
+        "billed minutes instead of matching via the API. Fails closed on any mismatch.",
+    )
+    sp_rec.add_argument("--entry-id", type=str, default=None, help="With --evidence: require this ledger entry id")
 
     sp_status = sub.add_parser("status", help="Inspect job or list orrery-zero jobs")
     sp_status.add_argument("--job-id", type=str, default=None)
@@ -3366,6 +3588,12 @@ def main(argv: list[str] | None = None) -> Any:
         return res
 
     if args.command == "reconcile":
+        if args.evidence is not None:
+            res = finalize_spend_from_evidence(
+                ledger_path=args.spend_ledger, evidence_path=args.evidence, entry_id=args.entry_id
+            )
+            print(json.dumps(res, indent=2))
+            return res
         res = reconcile_spend_ledger(ledger_path=args.spend_ledger, namespace=args.namespace)
         print(json.dumps(res, indent=2))
         return res

@@ -24,6 +24,8 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 from typing import Any
 
@@ -43,7 +45,7 @@ DEFAULT_SMOKE_MAX_PARAMS = 150_000_000
 WORKER_DEPENDENCIES: tuple[str, ...] = (
     "torch==2.14.1",
     'triton-windows==3.9.0.post30; sys_platform == "win32"',
-    'triton==3.9.0; sys_platform == "linux"',
+    'triton==3.8.0; sys_platform == "linux"',
     "torchao==0.18.0",
     "flash-linear-attention==0.6.0",
     "transformers==5.24.1",
@@ -53,6 +55,88 @@ WORKER_DEPENDENCIES: tuple[str, ...] = (
     "pyarrow==26.0.1",
     "datasets==5.2.0",
 )
+
+# The job runs on Linux, so its `--with` list must resolve there. Locally (Windows) torch uses triton-windows, which
+# hid a Linux-only conflict (torch 2.14.1 requires triton>=3.8.0,<3.9 on Linux) until a paid job failed.
+LINUX_RESOLVE_PLATFORM = "x86_64-manylinux_2_28"
+LINUX_RESOLVE_TIMEOUT_S = 180.0
+_RESOLVE_ERROR_MAX_CHARS = 2000
+_RESOLVE_KEEP = ("torch", "triton", "flash-linear-attention", "fla-core")
+
+
+class LinuxResolutionError(RuntimeError):
+    """The job's dependency list does not resolve for the job's Linux platform."""
+
+
+class UvNotFoundError(LinuxResolutionError):
+    """uv is not installed, so the Linux resolution could not be checked."""
+
+
+def _resolver_env() -> dict[str, str]:
+    """Environment for the resolver: the caller's, minus anything secret-named (no token reaches uv)."""
+    return {k: v for k, v in os.environ.items() if not _SECRET_KEY_RE.search(k)}
+
+
+def _compact_resolver_error(text: str) -> str:
+    cleaned = _SECRET_VAL_RE.sub("[REDACTED]", text.strip())
+    if len(cleaned) > _RESOLVE_ERROR_MAX_CHARS:
+        cleaned = cleaned[:_RESOLVE_ERROR_MAX_CHARS] + " ...[truncated]"
+    return cleaned
+
+
+def resolve_linux_dependencies(
+    dependencies: Sequence[str],
+    python_version: str = "3.12",
+    *,
+    uv_binary: str | None = None,
+    timeout_s: float = LINUX_RESOLVE_TIMEOUT_S,
+    runner: Any | None = None,
+) -> dict[str, Any]:
+    """Resolve the exact ``--with`` list for the job's Linux platform with ``uv pip compile`` (no install).
+
+    The requirement list goes to uv on stdin (never the command line) and the child environment drops secret-named
+    variables. Raises :class:`UvNotFoundError` if uv is missing and :class:`LinuxResolutionError` (compact,
+    secret-redacted resolver output) if the set does not resolve. Returns the resolved package count and the
+    versions of the packages that matter. Needs network access to the package index.
+    """
+    reqs = _assert_secret_free_args([str(d) for d in dependencies], "worker dependencies")
+    uv = uv_binary or shutil.which("uv")
+    if not uv:
+        raise UvNotFoundError("uv was not found on PATH; cannot check that the job's dependencies resolve on Linux")
+    cmd = [
+        uv, "pip", "compile", "-", "--python-platform", LINUX_RESOLVE_PLATFORM,
+        "--python-version", str(python_version), "--no-header", "--no-annotate", "--color", "never",
+    ]
+    run = runner if runner is not None else subprocess.run
+    try:
+        proc = run(
+            cmd,
+            input=chr(10).join(reqs) + chr(10),
+            capture_output=True,
+            text=True,
+            timeout=float(timeout_s),
+            env=_resolver_env(),
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise LinuxResolutionError(f"uv pip compile timed out after {timeout_s:.0f}s") from exc
+    except FileNotFoundError as exc:
+        raise UvNotFoundError(f"uv could not be started: {exc}") from exc
+    if proc.returncode != 0:
+        detail = _compact_resolver_error(str(proc.stderr or proc.stdout or ""))
+        raise LinuxResolutionError(
+            f"Linux dependency resolution failed ({LINUX_RESOLVE_PLATFORM}, python {python_version}): {detail}"
+        )
+    versions: dict[str, str] = {}
+    count = 0
+    for line in str(proc.stdout or "").splitlines():
+        m = re.match(r"^([A-Za-z0-9_.-]+)==([^\s;]+)", line.strip())
+        if m:
+            count += 1
+            name = m.group(1).lower().replace("_", "-")
+            if name in _RESOLVE_KEEP:
+                versions[name] = m.group(2)
+    return {"platform": LINUX_RESOLVE_PLATFORM, "python": str(python_version), "packages": count, "versions": versions}
 
 _SECRET_KEY_RE = re.compile(
     r"(?:TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_KEY|PRIVATE_KEY|ACCESS_KEY|AUTH)",

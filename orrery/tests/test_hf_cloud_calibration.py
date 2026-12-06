@@ -46,8 +46,7 @@ def _launch(ct, ledger: Path, **kw):
         recipe="d1",
         calibrate_minutes=5,
         compile=False,
-        total_tokens=100_000_000,
-        spend_ledger_path=ledger,
+        spend_ledger_path=ledger,  # step/token budgets are derived from the calibration window
     )
     base.update(kw)
     return ct.launch_cloud_training(**base)
@@ -304,14 +303,14 @@ def test_force_high_cost_does_not_bypass_cumulative_cap(ct, tmp_path):
 def test_ledger_path_env_var_warns_and_is_reported(ct, tmp_path, monkeypatch, capsys):
     target = tmp_path / "from-env.json"
     monkeypatch.setenv("ORRERY_HF_SPEND_LEDGER", str(target))
-    res = ct.launch_cloud_training(profile="free-credit-smoke")
+    res = ct.launch_cloud_training(profile="free-credit-smoke", credit_cap_usd=1000.0)
     assert res["spend_ledger_path"] == str(target)
     assert "ORRERY_HF_SPEND_LEDGER is set" in capsys.readouterr().err
     monkeypatch.delenv("ORRERY_HF_SPEND_LEDGER")
     monkeypatch.delenv("ORRERY_WORK_ROOT", raising=False)
-    default = ct.launch_cloud_training(profile="free-credit-smoke")["spend_ledger_path"]
+    default = ct.launch_cloud_training(profile="free-credit-smoke", credit_cap_usd=1000.0)["spend_ledger_path"]
     monkeypatch.setenv("ORRERY_WORK_ROOT", str(tmp_path / "wr"))
-    assert ct.launch_cloud_training(profile="free-credit-smoke")["spend_ledger_path"] == default  # not work-root derived
+    assert ct.launch_cloud_training(profile="free-credit-smoke", credit_cap_usd=1000.0)["spend_ledger_path"] == default  # not work-root derived
     assert Path(default).name == "hf_jobs_spend_ledger.json" and "hf_cloud_state" in default
     assert str(tmp_path / "wr") not in default
     with pytest.raises(ValueError, match="outside the repository"):
@@ -824,3 +823,247 @@ def test_pull_latest_remote_state_requires_sha256(ct, tmp_path):
     dl, good = _remote_state(tmp_path, {"step": 1, "sha256": hashlib.sha256(b"state-bytes").hexdigest()})
     got = ct._pull_latest_remote_state(checkpoint_repo="u/c", dest_dir=tmp_path / "d", token=None, file_downloader=dl)
     assert got["step"] == 1
+
+
+# ---------------------------------------------------------------- Linux dependency pins and resolution preflight
+
+def test_linux_triton_pin_is_torchs_and_all_three_places_agree(ct, burst):
+    pin = 'triton==3.8.0; sys_platform == "linux"'
+    assert pin in ct.WORKER_DEPENDENCIES and pin in burst.WORKER_DEPENDENCIES
+    assert tuple(ct.WORKER_DEPENDENCIES) == tuple(burst.WORKER_DEPENDENCIES)
+    req = [ln.strip() for ln in (REPO / "requirements.txt").read_text(encoding="utf-8").splitlines()]
+    assert pin in req
+    assert not any("triton==3.9" in d for d in ct.WORKER_DEPENDENCIES)
+
+
+class _Proc:
+    def __init__(self, returncode=0, stdout="", stderr=""):
+        self.returncode, self.stdout, self.stderr = returncode, stdout, stderr
+
+
+def test_resolve_linux_dependencies_builds_compact_command_and_parses_versions(burst, monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "hf_SECRETSECRET123")
+    seen = {}
+
+    def runner(cmd, **kw):
+        seen["cmd"], seen["kw"] = cmd, kw
+        return _Proc(0, "torch==2.14.1\ntriton==3.8.0\nfla-core==0.6.0\nflash-linear-attention==0.6.0\nnumpy==2.0.0\n")
+
+    out = burst.resolve_linux_dependencies(burst.WORKER_DEPENDENCIES, "3.12", uv_binary="uv-test", runner=runner)
+    assert out["versions"] == {"torch": "2.14.1", "triton": "3.8.0", "fla-core": "0.6.0", "flash-linear-attention": "0.6.0"}
+    assert out["packages"] == 5 and out["python"] == "3.12"
+    cmd = seen["cmd"]
+    assert cmd[:4] == ["uv-test", "pip", "compile", "-"] and "x86_64-manylinux_2_28" in cmd
+    assert not any("hf_" in c for c in cmd)  # nothing secret on the command line
+    assert "HF_TOKEN" not in seen["kw"]["env"]  # nor in the child environment
+    assert seen["kw"]["input"].splitlines() == list(burst.WORKER_DEPENDENCIES)
+
+
+def test_resolve_linux_dependencies_failure_is_compact_and_redacted(burst):
+    noisy = "x" * 5000 + " hf_ABCDEFGHIJKL"
+
+    def runner(cmd, **kw):
+        return _Proc(1, "", noisy)
+
+    with pytest.raises(burst.LinuxResolutionError) as ei:
+        burst.resolve_linux_dependencies(["torch==2.14.1"], uv_binary="uv-test", runner=runner)
+    assert len(str(ei.value)) < 2600 and "hf_ABCDEFGHIJKL" not in str(ei.value)
+
+
+def test_resolve_linux_dependencies_missing_uv(burst, monkeypatch):
+    monkeypatch.setattr(burst.shutil, "which", lambda name: None)
+    with pytest.raises(burst.UvNotFoundError):
+        burst.resolve_linux_dependencies(["torch==2.14.1"])
+
+
+def test_launch_refuses_on_linux_resolution_failure_in_dry_run_and_execute(ct, burst, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    calls = []
+
+    def failing(deps, python_version="3.12"):
+        calls.append((tuple(deps), python_version))
+        raise burst.LinuxResolutionError("No solution found: torch needs triton<3.9")
+
+    import hf_jobs_burst as live  # the module the launcher itself imported
+
+    def failing_live(deps, python_version="3.12"):
+        calls.append((tuple(deps), python_version))
+        raise live.LinuxResolutionError("No solution found: torch needs triton<3.9")
+
+    with pytest.raises(RuntimeError, match="No solution found"):
+        _launch(ct, ledger, linux_resolver=failing_live)
+    api = _OkApi()
+    with pytest.raises(RuntimeError, match="No solution found"):
+        _execute(ct, ledger, api, linux_resolver=failing_live)
+    assert api.submitted == [] and not ledger.exists()  # nothing recorded, nothing submitted
+    assert calls and calls[0][0] == tuple(ct.WORKER_DEPENDENCIES) and calls[0][1] == "3.12"
+
+
+def test_missing_uv_refuses_execute_and_only_warns_in_dry_run(ct, tmp_path):
+    import hf_jobs_burst as live
+
+    def no_uv(deps, python_version="3.12"):
+        raise live.UvNotFoundError("uv was not found on PATH")
+
+    dry = _launch(ct, tmp_path / "l.json", linux_resolver=no_uv)
+    assert dry["linux_resolution"] is None and any("NOT checked" in w for w in dry["warnings"])
+    api = _OkApi()
+    with pytest.raises(RuntimeError, match="Refusing --execute"):
+        _execute(ct, tmp_path / "l.json", api, linux_resolver=no_uv)
+    assert api.submitted == []
+
+
+def test_launch_default_resolver_is_the_controllers_and_runs_for_dry_run(ct, tmp_path):
+    res = _launch(ct, tmp_path / "l.json")  # the autouse fixture's fake stands in for uv
+    assert res["linux_resolution"]["platform"] == "x86_64-manylinux_2_28"
+
+
+@pytest.mark.skipif(__import__("os").environ.get("ORRERY_NET_TESTS") != "1", reason="set ORRERY_NET_TESTS=1 (needs PyPI)")
+def test_real_linux_resolution_of_the_workers_dependency_set(burst):
+    out = burst.resolve_linux_dependencies(burst.WORKER_DEPENDENCIES, "3.12")
+    v = out["versions"]
+    assert v["torch"] == "2.14.1" and v["triton"] == "3.8.0" and v["flash-linear-attention"] == "0.6.0"
+    print("RESOLVED", v)
+
+
+# ---------------------------------------------------------------- calibration step cap
+
+def test_calibration_budgets_cannot_end_before_the_window(ct, tmp_path):
+    args = _launch(ct, tmp_path / "l.json")["run_uv_job_kwargs"]["script_args"]
+    val = lambda flag: args[args.index(flag) + 1]  # noqa: E731
+    tokens_per_step = int(val("--batch-size")) * int(val("--grad-accum")) * int(val("--seq-len"))
+    window_s = 5 * 60
+    steps, total = int(val("--steps")), int(val("--total-tokens"))
+    assert steps != 200
+    assert steps * tokens_per_step >= window_s * ct.CALIBRATION_MAX_TOK_S  # needs > 500k tok/s to finish early
+    assert total >= window_s * ct.CALIBRATION_MAX_TOK_S
+    assert ct.calibration_step_cap(5, 32768) == -(-int(300 * ct.CALIBRATION_MAX_TOK_S) // 32768)
+    assert val("--calibrate-minutes") == "5.0"
+
+
+def test_calibration_refuses_budgets_that_could_end_early(ct, tmp_path):
+    with pytest.raises(ValueError, match="--steps 200 could end"):
+        _launch(ct, tmp_path / "l.json", steps=200)
+    with pytest.raises(ValueError, match="--total-tokens"):
+        _launch(ct, tmp_path / "l.json", total_tokens=6_500_000)
+    ok = _launch(ct, tmp_path / "l.json", steps=10**6, total_tokens=10**10)
+    assert "--steps" in ok["run_uv_job_kwargs"]["script_args"]
+
+
+# ---------------------------------------------------------------- evidence-based reconcile
+
+_EVIDENCE = {
+    "job_id": "job-ev-1",
+    "created_at": "2026-12-06 01:15:25.919000+00:00",
+    "started_at": "2026-12-06 01:15:31.580000+00:00",
+    "finished_at": "2026-12-06 01:15:36.289000+00:00",
+    "flavor": "h200",
+    "final_stage": "ERROR",
+}
+
+
+def _evidence_ledger(tmp_path, *, status="submitted", job_id="job-ev-1", flavor="h200", est=1.0, entry_ts="2026-12-06T01:15:20+00:00"):
+    ledger = tmp_path / "ledger.json"
+    ledger.write_text(
+        json.dumps(
+            {
+                "schema": "orrery-zero-hf-jobs-spend-ledger-v1",
+                "entries": [
+                    {
+                        "entry_id": "e1", "status": status, "timestamp_utc": entry_ts, "job_id": job_id,
+                        "flavor": flavor, "max_minutes": 12, "estimated_usd": est,
+                    },
+                    {
+                        "entry_id": "e2", "status": "submitted", "timestamp_utc": entry_ts, "job_id": "other",
+                        "flavor": "h200", "max_minutes": 12, "estimated_usd": 1.0,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return ledger
+
+
+def _evidence_file(tmp_path, **over):
+    rec = {**_EVIDENCE, **over}
+    rec = {k: v for k, v in rec.items() if v is not None}
+    f = tmp_path / "evidence.json"
+    f.write_text(json.dumps(rec), encoding="utf-8")
+    return f
+
+
+def test_evidence_finalize_happy_path_bills_whole_minutes_rounded_up(ct, tmp_path):
+    ledger = _evidence_ledger(tmp_path)
+    ev = _evidence_file(tmp_path)
+    res = ct.finalize_spend_from_evidence(ledger_path=ledger, evidence_path=ev, entry_id="e1")
+    rate = ct.hf_jobs_burst_rate("h200") if hasattr(ct, "hf_jobs_burst_rate") else 5.0
+    assert res["billed_minutes"] == 1 and res["actual_usd"] == pytest.approx(rate / 60.0, abs=1e-4)
+    entry = json.loads(ledger.read_text(encoding="utf-8"))["entries"][0]
+    assert entry["status"] == "finalized_from_evidence" and entry["estimated_usd"] == 1.0
+    assert entry["evidence_sha256"] == hashlib.sha256(ev.read_bytes()).hexdigest()
+    assert entry["evidence_created_at"].startswith("2026-12-06T01:15:25") and entry["evidence_finished_at"].startswith("2026-12-06T01:15:36")
+    assert entry["evidence_final_stage"] == "ERROR"
+    assert ct.recorded_spend_usd(ledger) == pytest.approx(res["actual_usd"] + 1.0, abs=1e-4)  # only e1 dropped to actual
+    assert res["recorded_spend_usd_before"] - res["recorded_spend_usd"] == pytest.approx(1.0 - res["actual_usd"], abs=1e-4)
+    # not finalizable twice
+    with pytest.raises(ValueError, match="only 'submitted'"):
+        ct.finalize_spend_from_evidence(ledger_path=ledger, evidence_path=ev)
+    assert not (tmp_path / "ledger.json.lock").exists()
+
+
+def test_evidence_billing_rounds_up_each_started_minute(ct, tmp_path):
+    ledger = _evidence_ledger(tmp_path)
+    ev = _evidence_file(tmp_path, finished_at="2026-12-06 01:17:26.000000+00:00")  # 120.08 s -> 3 minutes
+    assert ct.finalize_spend_from_evidence(ledger_path=ledger, evidence_path=ev)["billed_minutes"] == 3
+
+
+@pytest.mark.parametrize(
+    "over, ledger_kw, match",
+    [
+        ({"final_stage": "RUNNING"}, {}, "not terminal"),
+        ({"final_stage": None}, {}, "not terminal"),
+        ({"job_id": "someone-else"}, {}, "ledger entries carry job id"),
+        ({"flavor": "a100-large"}, {}, "does not match the entry"),
+        ({"created_at": "2026-12-06 03:00:00+00:00", "started_at": None, "finished_at": "2026-12-06 03:01:00+00:00"}, {}, "outside the match window"),
+        ({"created_at": "2026-12-06 01:15:25"}, {}, "no timezone"),
+        ({"finished_at": None}, {}, "finished_at is missing"),
+        ({"finished_at": "2026-12-06 01:15:00+00:00"}, {}, "not ordered"),
+        ({"finished_at": "2026-12-06 01:40:00+00:00"}, {}, "exceeds the entry's estimate"),
+        ({}, {"status": "pending"}, "only 'submitted'"),
+        ({}, {"est": 0.05}, "exceeds the entry's estimate"),
+    ],
+)
+def test_evidence_finalize_refusals_leave_the_ledger_untouched(ct, tmp_path, over, ledger_kw, match):
+    ledger = _evidence_ledger(tmp_path, **ledger_kw)
+    before = ledger.read_bytes()
+    ev = _evidence_file(tmp_path, **over)
+    with pytest.raises(ValueError, match=match):
+        ct.finalize_spend_from_evidence(ledger_path=ledger, evidence_path=ev)
+    assert ledger.read_bytes() == before
+
+
+def test_evidence_finalize_refuses_wrong_entry_id_bad_json_and_forged_ledger_entry(ct, tmp_path):
+    ledger = _evidence_ledger(tmp_path)
+    ev = _evidence_file(tmp_path)
+    with pytest.raises(ValueError, match="not e2"):
+        ct.finalize_spend_from_evidence(ledger_path=ledger, evidence_path=ev, entry_id="e2")
+    bad = tmp_path / "bad.json"
+    bad.write_text("{not json", encoding="utf-8")
+    with pytest.raises(ValueError, match="not valid JSON"):
+        ct.finalize_spend_from_evidence(ledger_path=ledger, evidence_path=bad)
+    # a hand-edited 'finalized' entry without the evidence hash cannot lower spend: the ledger fails closed
+    data = json.loads(ledger.read_text(encoding="utf-8"))
+    data["entries"][0].update(status="finalized_from_evidence", actual_usd=0.01)
+    ledger.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="evidence-finalized entry is not valid"):
+        ct.recorded_spend_usd(ledger)
+
+
+def test_evidence_cli_finalizes_and_default_ledger_is_untouched(ct, tmp_path, capsys, monkeypatch):
+    ledger = _evidence_ledger(tmp_path)
+    ev = _evidence_file(tmp_path)
+    default = Path(ct._resolve_spend_ledger(None))
+    assert default.parent != tmp_path and str(default) == __import__("os").environ["ORRERY_HF_SPEND_LEDGER"]
+    res = ct.main(["reconcile", "--spend-ledger", str(ledger), "--evidence", str(ev), "--entry-id", "e1"])
+    assert res["job_id"] == "job-ev-1" and not default.exists()
