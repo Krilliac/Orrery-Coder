@@ -537,3 +537,141 @@ def test_loss_mask_refusals(shards):
     with pytest.raises(ValueError, match="fill_inserted=1"):
         PinnedShardLoader(shards, seq_len=SSEQ, batch_size=SBATCH, pin_memory=False, sidecars=masks,
                           loss_mask_sidecar="mask", fim_rate=0.5)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# C5-PK: best-fit packing
+# ---------------------------------------------------------------------------------------------------------------
+PSEQ = 32  # shorter than the longest fixture documents (up to 59 tokens), so chunking is exercised
+PAD = 3
+FILL_PAD = 0x55
+
+
+def _pk_loader(paths, seed=0, *, batch=2, allow_epochs=True, rank=0, world=1, mask=False, **kw) -> PinnedShardLoader:
+    specs = {"echo": SidecarSpec(write_echo_sidecars(paths), fill_inserted=FILL_INS, fill_pad=FILL_PAD)}
+    if mask:
+        specs["mask"] = SidecarSpec(write_mask_sidecars(paths), fill_inserted=1, fill_pad=0)
+        kw["loss_mask_sidecar"] = "mask"
+    kw.setdefault("pack_buffer_docs", 7)
+    return PinnedShardLoader(
+        paths, seq_len=PSEQ, batch_size=batch, pin_memory=False, allow_epochs=allow_epochs, epoch_seed=seed,
+        worker_rank=rank, world_size=world, sidecars=specs, pack_mode="best_fit", pad_id=PAD, bos_id=BOS,
+        eos_id=EOS, fim_ids=FIM_IDS, **kw,
+    )
+
+
+def _drain_epoch(ld: PinnedShardLoader):
+    xs, ys, es = [], [], []
+    while True:
+        try:
+            x, y, side = ld.next_batch("cpu")
+        except EpochWrapError:
+            return xs, ys, es
+        xs.append(x.numpy().copy()); ys.append(y.numpy().copy()); es.append(side["echo"].numpy().copy())
+
+
+from orrery.data_pipeline import EpochWrapError  # noqa: E402
+
+
+@pytest.mark.parametrize("rank,world", [(0, 1), (1, 2)])
+def test_pack_serves_every_document_token_exactly_once_per_epoch(shards, rank, world):
+    with _pk_loader(shards, 3, batch=1, allow_epochs=False, rank=rank, world=world) as ld:
+        xs, ys, es = _drain_epoch(ld)
+        want = np.concatenate([np.fromfile(p, dtype="<u2") for p in shards])[ld.shard_start : ld.shard_end]
+        assert ld.tokens_yielded == want.shape[0]
+        state_after = ld.state_dict()
+    x = np.concatenate(xs)  # (rows, PSEQ)
+    y = np.concatenate(ys)
+    e = np.concatenate(es)
+    real = x != PAD
+    assert x.shape[1] == PSEQ and (~real).any(), "rows are padded to seq_len and the fixture leaves some pad"
+    assert np.array_equal(np.sort(x[real]), np.sort(want.astype(np.int64))), "each token exactly once"
+    assert (y[~real] == -100).all() and (y[real] == x[real]).all()
+    assert (e[~real] == FILL_PAD).all() and np.array_equal(e[real], echo_of(x[real]))
+    # pads only at the tail of a row
+    for row in real:
+        assert not (row[1:] & ~row[:-1]).any()
+    assert state_after["pack_buffer"] >= 1 and state_after["cursor"] == want.shape[0]
+
+
+def test_pack_pad_share_is_small_and_better_than_tiny_buffers(shards):
+    def share(buffer_docs: int) -> float:
+        with _pk_loader(shards, 1, batch=1, allow_epochs=False, pack_buffer_docs=buffer_docs) as ld:
+            xs, _, _ = _drain_epoch(ld)
+        x = np.concatenate(xs)
+        return float((x == PAD).mean())
+
+    big, tiny = share(10_000), share(1)
+    assert big < tiny and big <= 0.05, (big, tiny)  # fixture only: the v4-at-2048 bar (<= 2%) is a data-lane check
+
+
+@pytest.mark.parametrize("fim_rate", [0.0, 0.5])
+@pytest.mark.parametrize("mask", [False, True])
+def test_pack_resume_is_identical_across_epochs_with_fim_and_mask(shards, fim_rate, mask):
+    kw = dict(fim_rate=fim_rate, mask=mask)
+
+    def grab(ld, n):
+        out = []
+        for _ in range(n):
+            b = ld.next_batch("cpu")
+            out.append(tuple(t.numpy().copy() for t in (b[0], b[1], b[2]["echo"])))
+        return out
+
+    with _pk_loader(shards, 8, **kw) as full:
+        want = grab(full, 100)  # ~3 epochs of the tiny fixture
+        assert full.epoch >= 2
+    with _pk_loader(shards, 8, **kw) as a:
+        got = grab(a, 40)
+        state = a.state_dict()
+    assert state["pack_mode"] == "best_fit" and "pack_row" in state
+    with _pk_loader(shards, 8, **kw) as b:
+        b.load_state_dict(state)
+        got += grab(b, 60)
+    for g, w in zip(got, want):
+        for gi, wi in zip(g, w):
+            assert np.array_equal(gi, wi)
+    with _pk_loader(shards, 8, pack_buffer_docs=5, **kw) as c:
+        with pytest.raises(ValueError, match="pack_buffer_docs mismatch"):
+            c.load_state_dict(state)
+    with PinnedShardLoader(shards, seq_len=PSEQ, batch_size=2, pin_memory=False, allow_epochs=True, epoch_seed=8,
+                           fim_rate=fim_rate, fim_ids=FIM_IDS, eos_id=EOS,
+                           sidecars={"echo": SidecarSpec(write_echo_sidecars(shards), fill_inserted=FILL_INS, fill_pad=FILL_PAD),
+                                     **({"mask": SidecarSpec(write_mask_sidecars(shards), fill_inserted=1)} if mask else {})},
+                           loss_mask_sidecar="mask" if mask else None) as plain:
+        with pytest.raises(ValueError, match="pack_mode mismatch"):
+            plain.load_state_dict(state)
+
+
+def test_pack_fim_leaves_pads_and_row_length_alone(shards):
+    n_fim = 0
+    with _pk_loader(shards, 4, fim_rate=1.0) as ld:
+        for _ in range(40):
+            x, y, side = ld.next_batch("cpu")
+            xs, es = x.numpy(), side["echo"].numpy()
+            pad = (xs == PAD)
+            assert (es[pad] == FILL_PAD).all() and (y.numpy()[pad] == -100).all()
+            inserted = np.isin(xs, FIM_IDS)
+            n_fim += int(inserted.any())
+            assert (es[inserted] == FILL_INS).all()
+            ok = ~pad & ~inserted
+            assert np.array_equal(es[ok], echo_of(xs[ok]))
+    assert n_fim > 0
+
+
+def test_pack_wrap_error_leaves_state_unchanged_and_set_shape_guard(shards):
+    with _pk_loader(shards, 2, batch=1, allow_epochs=False) as ld:
+        _drain_epoch(ld)
+        before = ld.state_dict()
+        with pytest.raises(EpochWrapError):
+            ld.next_batch("cpu")
+        assert ld.state_dict() == before
+        ld.set_shape(1, PSEQ)
+        with pytest.raises(ValueError, match="set_shape may only change batch_size"):
+            ld.set_shape(1, PSEQ // 2)
+    with pytest.raises(ValueError, match="pack_mode"):
+        PinnedShardLoader(shards, seq_len=PSEQ, batch_size=1, pin_memory=False, pack_mode="nope")
+
+
+def test_concat_default_still_matches_baseline_after_pack(shards):
+    assert batch_hash(plain_batches(shards, 2, **GOLDEN_CONFIGS["plain"])) == GOLDEN["plain/2"]
+    assert batch_hash(plain_batches(shards, 0, **GOLDEN_CONFIGS["doc_shuffle"])) == GOLDEN["doc_shuffle/0"]

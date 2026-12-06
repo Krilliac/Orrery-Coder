@@ -1919,6 +1919,7 @@ class EpochWrapError(RuntimeError):
 
 FIM_MODES = ("random", "ast")
 MIDTRAIN_STRUCTURED_KIND = "midtrain-structured"
+PACK_MODES = ("concat", "best_fit")
 AST_START_MASK = 0x07  # bits 0-2 of an AST-span sidecar byte: kind (1..7) of the span that STARTS at this token
 AST_END_SHIFT = 3  # bits 3-5: kind (1..7) of the span that ENDS at this token (inclusive)
 # bit 6 marks the first code token of a document and bit 7 a token of a parsed document (builder bookkeeping).
@@ -2174,6 +2175,19 @@ class PinnedShardLoader:
     ``uint8`` tensor shaped like ``x`` on the target device (allocated per call); without them the 2-tuple
     ``(x, y)`` API and every produced batch are unchanged. Each sidecar file must hold exactly one byte per token
     of its shard; its SHA-256 goes into ``state_dict`` and a mismatch on restore refuses.
+
+    ``pack_mode="best_fit"`` (C5-PK) packs whole documents instead of cutting the stream at ``seq_len``: each epoch
+    permutes the worker slice's BOS-delimited documents, groups ``pack_buffer_docs`` of them into a buffer, splits any
+    document longer than ``seq_len`` into ``seq_len`` chunks, and places the chunks best-fit-decreasing into rows (a
+    chunk goes to the row with the least free space that still fits it). Row order inside a buffer is a seeded
+    permutation, so the layout is a pure function of ``(epoch_seed, worker_rank, epoch, buffer, seq_len)`` and the
+    resume position is ``(epoch, buffer, row)``. The tail of a row is ``pad_id`` with label ``-100`` and the sidecars'
+    ``fill_pad``; ``tokens_yielded`` and ``cursor`` count real (non-pad) tokens. Each document token is served exactly
+    once per epoch; an epoch ends after its last row (``EpochWrapError`` unless ``allow_epochs``, a partial final batch
+    continues into the next epoch). Pack mode needs the document index (built like ``doc_shuffle``), ignores
+    ``randomize_first_epoch`` and, because the layout depends on ``seq_len``, rejects ``set_shape`` with another
+    ``seq_len``. ``next_batch`` then returns ``y`` distinct from ``x`` (labels with pads set to ``-100``).
+    Hot path: laying out one buffer is ``O(chunks log chunks)`` Python (once per ``pack_buffer_docs`` documents).
     """
 
     def __init__(
@@ -2202,6 +2216,9 @@ class PinnedShardLoader:
         fim_ast_sidecar: str = "ast",
         loss_mask_sidecar: str | None = None,
         manifest_kind: str | None = None,
+        pack_mode: str = "concat",
+        pack_buffer_docs: int = 8192,
+        pad_id: int = 0,
     ) -> None:
         if seq_len < 1:
             raise ValueError(f"seq_len must be >= 1, got {seq_len}")
@@ -2229,6 +2246,12 @@ class PinnedShardLoader:
                 f"fim_mode='ast' needs the AST-span sidecar {fim_ast_sidecar!r} in sidecars= "
                 f"(got {sorted(sidecars) if sidecars else 'no sidecars'}); build it with build_ast_spans.py"
             )
+        if pack_mode not in PACK_MODES:
+            raise ValueError(f"pack_mode must be one of {PACK_MODES}, got {pack_mode!r}")
+        if int(pack_buffer_docs) < 1:
+            raise ValueError(f"pack_buffer_docs must be >= 1, got {pack_buffer_docs}")
+        if not (0 <= int(pad_id) <= 0xFFFF):
+            raise ValueError(f"pad_id must fit uint16, got {pad_id}")
         if manifest_kind == MIDTRAIN_STRUCTURED_KIND and loss_mask_sidecar is None:
             raise ValueError(
                 f"a {MIDTRAIN_STRUCTURED_KIND!r} shard set must be loaded with its loss-mask sidecar "
@@ -2357,6 +2380,13 @@ class PinnedShardLoader:
         self.fim_ast_fraction = float(fim_ast_fraction)
         self.fim_ast_sidecar = str(fim_ast_sidecar)
         self.loss_mask_sidecar = None if loss_mask_sidecar is None else str(loss_mask_sidecar)
+        self.pack_mode = str(pack_mode)
+        self.pack_buffer_docs = int(pack_buffer_docs)
+        self.pad_id = int(pad_id)
+        self._pack_buffer: int = 0
+        self._pack_row: int = 0
+        self._pack_key: tuple[int, int, int, int] | None = None
+        self._pack_rows: list[list[tuple[int, int]]] = []
         self.fim_ast_stats: dict[str, int] = {"ast_attempts": 0, "ast_fallbacks": 0}
         self._ast_warned = False
         self._cursor: int = 0
@@ -2372,7 +2402,7 @@ class PinnedShardLoader:
         self._perm_src: np.ndarray | None = None
         self._perm_len: np.ndarray | None = None
         self._perm_end: np.ndarray | None = None
-        if self.doc_shuffle:
+        if self.doc_shuffle or self.pack_mode == "best_fit":
             try:
                 self._build_doc_index()
             except BaseException:
@@ -2435,7 +2465,7 @@ class PinnedShardLoader:
         """
         if self.loss_mask_sidecar is None:
             return None
-        flags = self._side_bufs[self.loss_mask_sidecar].reshape(self.batch_size, self.seq_len)[r] == 0
+        flags = self._side_bufs[self.loss_mask_sidecar].reshape(self.batch_size, self.seq_len)[r, : row.shape[0]] == 0
         if int(row[0]) != self.bos_id:
             flags[0] = True
         if self.eos_id is not None and int(row[-1]) != self.eos_id:
@@ -2515,6 +2545,8 @@ class PinnedShardLoader:
                 f"Requested batch ({batch_size} * {seq_len} = {batch_size * seq_len}) exceeds "
                 f"worker shard length ({self.shard_len})."
             )
+        if self.pack_mode == "best_fit" and int(seq_len) != self.seq_len:
+            raise ValueError("pack_mode='best_fit' lays rows out for one seq_len; set_shape may only change batch_size")
         if int(batch_size) != self.batch_size or int(seq_len) != self.seq_len:
             self._wait_ring_events()
             self.batch_size = int(batch_size)
@@ -2572,7 +2604,7 @@ class PinnedShardLoader:
             pos += take
 
     def _offset_for_epoch(self, epoch: int) -> int:
-        if self.doc_shuffle:
+        if self.doc_shuffle or self.pack_mode == "best_fit":
             return 0  # the document permutation already randomises every epoch, including epoch 0
         if epoch == 0 and not self.randomize_first_epoch:
             return 0
@@ -2593,6 +2625,8 @@ class PinnedShardLoader:
         self._epoch += 1
         self._epoch_offset = self._offset_for_epoch(self._epoch)
         self._cursor = 0
+        self._pack_buffer = 0
+        self._pack_row = 0
         try:
             print(
                 f"[data] rank {self.worker_rank}/{self.world_size}: epoch {self._epoch} starts at token offset "
@@ -2643,6 +2677,97 @@ class PinnedShardLoader:
         for name, maps in self._sidecar_mmaps.items():
             self._read_ring(consumed, n, self._side_bufs[name][lo : lo + n], maps)
 
+    def _pack_layout(self, buffer: int) -> list[list[tuple[int, int]]]:
+        """Rows (lists of ``(slice_start, length)`` chunks) of one buffer of the current epoch, best-fit-decreasing."""
+        key = (self._epoch, self.epoch_seed, buffer, self.seq_len)
+        if self._pack_key == key:
+            return self._pack_rows
+        self._ensure_perm()
+        assert self._perm_src is not None and self._perm_len is not None
+        k = self.pack_buffer_docs
+        lo, hi = buffer * k, min((buffer + 1) * k, int(self._perm_src.shape[0]))
+        starts: list[int] = []
+        lens: list[int] = []
+        for src, ln in zip(self._perm_src[lo:hi].tolist(), self._perm_len[lo:hi].tolist()):
+            for off in range(0, ln, self.seq_len):
+                starts.append(src + off)
+                lens.append(min(self.seq_len, ln - off))
+        order = np.argsort(-np.asarray(lens, dtype=np.int64), kind="stable").tolist()
+        rows: list[list[tuple[int, int]]] = []
+        free_rows: dict[int, list[int]] = {}  # free space -> rows with exactly that much space left
+        spaces: list[int] = []  # sorted distinct free spaces that have a row
+        for i in order:
+            ln = lens[i]
+            at = bisect.bisect_left(spaces, ln)
+            if at == len(spaces):
+                rows.append([(starts[i], ln)])
+                left = self.seq_len - ln
+                row_id = len(rows) - 1
+            else:
+                space = spaces[at]
+                bucket = free_rows[space]
+                row_id = bucket.pop()
+                if not bucket:
+                    del free_rows[space]
+                    spaces.pop(at)
+                rows[row_id].append((starts[i], ln))
+                left = space - ln
+            if left > 0:
+                if left not in free_rows:
+                    free_rows[left] = []
+                    bisect.insort(spaces, left)
+                free_rows[left].append(row_id)
+        rng = np.random.default_rng([self.epoch_seed, self.worker_rank, 2, self._epoch, buffer])
+        self._pack_rows = [rows[j] for j in rng.permutation(len(rows)).tolist()]
+        self._pack_key = key
+        return self._pack_rows
+
+    def _pack_next_row(self) -> list[tuple[int, int]] | None:
+        """The next row of the current epoch (advancing ``(buffer, row)``), or ``None`` after the epoch's last row."""
+        assert self._doc_starts is not None, "pack mode builds the document index"
+        n_buffers = -(-int(self._doc_starts.shape[0]) // self.pack_buffer_docs)
+        while self._pack_buffer < n_buffers:
+            rows = self._pack_layout(self._pack_buffer)
+            if self._pack_row < len(rows):
+                row = rows[self._pack_row]
+                self._pack_row += 1
+                return row
+            self._pack_buffer += 1
+            self._pack_row = 0
+        return None
+
+    def _fill_packed(self, host_np: np.ndarray) -> np.ndarray:
+        """Fill ``host_np`` (and the sidecar buffers) with packed rows; return the real-token count of each row."""
+        rows_t = host_np.reshape(self.batch_size, self.seq_len)
+        real = np.zeros(self.batch_size, dtype=np.int64)
+        saved = (self._epoch, self._epoch_offset, self._cursor, self._pack_buffer, self._pack_row)
+        for r in range(self.batch_size):
+            spec = self._pack_next_row()
+            if spec is None:
+                if not self.allow_epochs:
+                    self._epoch, self._epoch_offset, self._cursor, self._pack_buffer, self._pack_row = saved
+                    raise self._wrap_error()
+                self._begin_next_epoch()
+                spec = self._pack_next_row()
+                if spec is None:
+                    raise RuntimeError("the worker slice holds no documents")
+            row = rows_t[r]
+            row[:] = self.pad_id
+            side_rows = {
+                name: self._side_bufs[name].reshape(self.batch_size, self.seq_len)[r] for name in self._sidecar_mmaps
+            }
+            for name, srow in side_rows.items():
+                srow[:] = self._sidecar_specs[name].fill_pad
+            pos = 0
+            for start, ln in spec:
+                self._read_linear(start, ln, row[pos : pos + ln])
+                for name, maps in self._sidecar_mmaps.items():
+                    self._read_linear(start, ln, side_rows[name][pos : pos + ln], maps)
+                pos += ln
+            real[r] = pos
+            self._cursor += pos
+        return real
+
     def next_batch(
         self, device: torch.device | str
     ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
@@ -2662,8 +2787,9 @@ class PinnedShardLoader:
             raise RuntimeError("PinnedShardLoader has been closed.")
 
         need = self.batch_size * self.seq_len
+        packed = self.pack_mode == "best_fit"
         remaining = self.shard_len - self._cursor
-        if need > remaining and not self.allow_epochs:
+        if not packed and need > remaining and not self.allow_epochs:
             raise self._wrap_error()
 
         dev = torch.device(device)
@@ -2690,7 +2816,14 @@ class PinnedShardLoader:
             if buf is None or buf.shape[0] != need:
                 self._side_bufs[name] = np.empty(need, dtype=np.uint8)
 
-        if need <= remaining:
+        real: np.ndarray | None = None
+        if packed:
+            try:
+                real = self._fill_packed(host_np)
+            except EpochWrapError:
+                self._ring_idx = slot  # nothing was served: give the slot back
+                raise
+        elif need <= remaining:
             self._read_ring_all(self._cursor, need, 0, host_np)
             self._cursor += need
         else:
@@ -2702,13 +2835,14 @@ class PinnedShardLoader:
             self._read_ring_all(0, rest, remaining, host_np)
             self._cursor = rest
 
-        self._tokens_yielded += need
+        self._tokens_yielded += need if real is None else int(real.sum())
 
         if self.fim_rate > 0.0:
             rows = host_np.reshape(self.batch_size, self.seq_len)
             for r in range(self.batch_size):
                 row_rng = np.random.default_rng([self.epoch_seed, self.worker_rank, 1, self._rows_yielded + r])
-                row = rows[r]
+                n_real = self.seq_len if real is None else int(real[r])
+                row = rows[r, :n_real]
                 new = apply_fim_row(
                     row,
                     row_rng,
@@ -2721,7 +2855,7 @@ class PinnedShardLoader:
                     fim_mode=self.fim_mode,
                     ast_fraction=self.fim_ast_fraction,
                     ast_marks=(
-                        self._side_bufs[self.fim_ast_sidecar].reshape(self.batch_size, self.seq_len)[r]
+                        self._side_bufs[self.fim_ast_sidecar].reshape(self.batch_size, self.seq_len)[r, :n_real]
                         if self.fim_mode == "ast"
                         else None
                     ),
@@ -2734,7 +2868,7 @@ class PinnedShardLoader:
                         inserted = src < 0
                         gather = np.where(inserted, 0, src)
                         for name, buf in self._side_bufs.items():
-                            srow = buf.reshape(self.batch_size, self.seq_len)[r]
+                            srow = buf.reshape(self.batch_size, self.seq_len)[r, :n_real]
                             moved = srow[gather]
                             moved[inserted] = self._sidecar_specs[name].fill_inserted
                             srow[:] = moved
@@ -2753,16 +2887,21 @@ class PinnedShardLoader:
                     slot_event = torch.cuda.Event()
                     self._ring_events[slot] = slot_event
                 slot_event.record(torch.cuda.current_stream(dev))
-        if not self._sidecar_mmaps:
-            return x, x
         side: dict[str, torch.Tensor] = {}
         for name, buf in self._side_bufs.items():
             t = torch.from_numpy(buf.reshape(self.batch_size, self.seq_len).copy())
             side[name] = t if dev.type == "cpu" else t.to(dev)
-        if self.loss_mask_sidecar is None:
-            return x, x, side
-        # Labels: -100 (ignored by the loss) wherever the mask is 0; y no longer aliases x.
-        return x, x.masked_fill(side[self.loss_mask_sidecar] == 0, -100), side
+        # Labels: -100 (ignored by the loss) at padding and wherever the loss mask is 0; then y no longer aliases x.
+        ignore: torch.Tensor | None = None
+        if real is not None:
+            pad_np = np.arange(self.seq_len, dtype=np.int64)[None, :] >= real[:, None]
+            ignore = torch.from_numpy(pad_np)
+            ignore = ignore if dev.type == "cpu" else ignore.to(dev)
+        if self.loss_mask_sidecar is not None:
+            zero = side[self.loss_mask_sidecar] == 0
+            ignore = zero if ignore is None else (ignore | zero)
+        y = x if ignore is None else x.masked_fill(ignore, -100)
+        return (x, y, side) if side else (x, y)
 
     def state_dict(self) -> dict[str, Any]:
         """Return exact serializable cursor/epoch/worker/shard-integrity state."""
@@ -2796,6 +2935,11 @@ class PinnedShardLoader:
             state["sidecars"] = dict(self.sidecar_sha256)
         if self.loss_mask_sidecar is not None:
             state["loss_mask_sidecar"] = self.loss_mask_sidecar
+        if self.pack_mode == "best_fit":
+            state.update(
+                pack_mode="best_fit", pack_buffer_docs=self.pack_buffer_docs, pad_id=self.pad_id,
+                pack_buffer=self._pack_buffer, pack_row=self._pack_row, bos_id=self.bos_id,
+            )
         if self.fim_mode == "ast":
             state["fim_mode"] = "ast"
             state["fim_ast_fraction"] = self.fim_ast_fraction
@@ -2869,6 +3013,19 @@ class PinnedShardLoader:
             raise ValueError(
                 f"Sidecar mismatch on loader restore: checkpoint={dict(saved_side)}, current={self.sidecar_sha256}"
             )
+        if str(state.get("pack_mode", "concat")) != self.pack_mode:
+            raise ValueError(
+                f"pack_mode mismatch on loader restore: checkpoint={state.get('pack_mode', 'concat')}, "
+                f"current={self.pack_mode}"
+            )
+        pack_buffer = pack_row = 0
+        if self.pack_mode == "best_fit":
+            for key, have in (("pack_buffer_docs", self.pack_buffer_docs), ("pad_id", self.pad_id), ("bos_id", self.bos_id)):
+                if int(state.get(key, -1)) != have:
+                    raise ValueError(f"{key} mismatch on loader restore: checkpoint={state.get(key)}, current={have}")
+            pack_buffer, pack_row = int(state.get("pack_buffer", 0)), int(state.get("pack_row", 0))
+            if pack_buffer < 0 or pack_row < 0:
+                raise ValueError("Saved pack_buffer / pack_row must be >= 0")
         if state.get("loss_mask_sidecar") != self.loss_mask_sidecar:
             raise ValueError(
                 f"loss_mask_sidecar mismatch on loader restore: checkpoint={state.get('loss_mask_sidecar')}, "
@@ -2904,6 +3061,9 @@ class PinnedShardLoader:
         self.epoch_seed = epoch_seed
         self._tokens_yielded = tokens_yielded
         self._rows_yielded = rows_yielded
+        self._pack_buffer = pack_buffer
+        self._pack_row = pack_row
+        self._pack_key = None
         self._perm_key = None
 
     def close(self) -> None:
