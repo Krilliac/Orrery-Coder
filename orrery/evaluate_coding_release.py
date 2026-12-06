@@ -2,8 +2,11 @@
 
 Trust boundary: model completions are judged inside the capability-limited WASI guest (or by the
 non-executing C++/C# subset interpreter), never natively. The host does run the assets bundle's own
-Python interpreter to drive that guest, so each interpreter must resolve inside ``--assets`` (no
-symlink or junction escape). The bundle itself is operator-owned and is not checksum-verified here.
+Python interpreter to drive that guest. ``suites()`` only checks, at argument-building time, that each
+interpreter path resolves inside ``--assets``; that is a path sanity check, not a security boundary:
+the check runs well before the process is spawned (a swap in between is not detected), and a Windows
+venv ``python.exe`` is a launcher that redirects to the interpreter named in ``pyvenv.cfg``, which this
+does not inspect. The bundle is operator-owned and is not checksum-verified here.
 """
 import argparse
 import hashlib

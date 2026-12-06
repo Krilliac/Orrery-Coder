@@ -135,7 +135,8 @@ The two direct runtime probes used these benign inputs under the same CPU enviro
 import json
 from orrery.cpp_mutator import verify_cpp_pair_with_msvc
 r = verify_cpp_pair_with_msvc("int value(){return 0;}", "int value(){return 1;}",
-                              "return 0", "return 1", "int main(){return value()==1 ? 0 : 2;}")
+                              "return 0", "return 1", "int main(){return value()==1 ? 0 : 2;}",
+                              allow_unsandboxed_exec=True)
 print(json.dumps(r))
 '@ | & $py -
 

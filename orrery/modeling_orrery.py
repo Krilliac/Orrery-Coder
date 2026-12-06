@@ -1,6 +1,6 @@
 """Orrery Hugging Face PreTrainedModel implementation.
 
-Self-contained for `AutoModelForCausalLM.from_pretrained(..., trust_remote_code=True)`:
+Normally loaded through the in-package classes; a checkpoint may also opt in to remote code explicitly:
   - Chunkwise parallel WY Gated DeltaNet (exact parity with O(1) step recurrence)
   - Full RoPE Grouped-Query Attention with QK-RMSNorm
   - Weight-tied Recursive Hybrid Trunk with Huginn-style prelude injection,
@@ -41,160 +41,59 @@ from .configuration_orrery import (
     validate_kv_short_conv,
 )
 
+if False:  # pragma: no cover - never executed
+    # These statically visible relative imports are what make transformers copy the sibling files next to
+    # this module when a checkpoint is *explicitly* loaded with trust_remote_code=True. The loaders below
+    # then import them as in-package siblings; they never read or fetch files themselves.
+    from .delta_core import *  # noqa: F401,F403
+    from .fused_deltanet import *  # noqa: F401,F403
+    from .v3_core import *  # noqa: F401,F403
 
-def _load_v3_core(config: Any = None):
-    """Load `v3_core` lazily without breaking non-v3 remote-code bundles."""
+
+def _load_sibling(name: str, purpose: str, *, optional: bool = False):
+    """Import an Orrery helper module that ships inside the installed package, failing closed.
+
+    Nothing is fetched from the Hub, read from ``config._name_or_path``, or taken from ``sys.path``:
+    the only file ever executed is ``<name>.py`` next to this module, i.e. inside the installed
+    package directory. A missing module raises ImportError naming it (or returns None if optional).
+    """
     if __package__:
         try:
-            return importlib.import_module(".v3_core", __package__)
+            return importlib.import_module("." + name, __package__)
         except ImportError:
             pass
+    else:
+        path = Path(__file__).resolve().with_name(name + ".py")
+        if path.is_file():
+            mod_name = "_orrery_" + name
+            cached_mod = sys.modules.get(mod_name)
+            if cached_mod is not None and getattr(cached_mod, "__file__", None) == str(path):
+                return cached_mod
+            spec = importlib.util.spec_from_file_location(mod_name, path)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[mod_name] = mod
+                spec.loader.exec_module(mod)
+                return mod
+    if optional:
+        return None
+    raise ImportError(f"{purpose} requires the in-package module {name!r}, which could not be imported; "
+                      "remote or checkpoint-supplied copies are never loaded.")
 
-    local_file = Path(__file__).with_name("v3_core.py")
-    candidates: list[Path] = []
-    if local_file.is_file():
-        candidates.append(local_file)
 
-    model_path = getattr(config, "_name_or_path", None) if config is not None else None
-    if isinstance(model_path, str) and model_path:
-        cfg_file = Path(model_path) / "v3_core.py"
-        if cfg_file.is_file():
-            candidates.append(cfg_file)
-        else:
-            try:
-                from transformers.utils import cached_file
-
-                hub_file = cached_file(model_path, "v3_core.py", _raise_exceptions_for_missing_entries=False)
-                if hub_file is not None and Path(hub_file).is_file():
-                    candidates.append(Path(hub_file))
-            except Exception:
-                pass
-
-    for path in candidates:
-        mod_name = f"{__package__}.v3_core" if __package__ else "_orrery_v3_core"
-        cached_mod = sys.modules.get(mod_name)
-        if cached_mod is not None and getattr(cached_mod, "__file__", None) == str(path):
-            return cached_mod
-        spec = importlib.util.spec_from_file_location(mod_name, path)
-        if spec is not None and spec.loader is not None:
-            mod = importlib.util.module_from_spec(spec)
-            sys.modules[mod_name] = mod
-            spec.loader.exec_module(mod)
-            return mod
-
-    for name in ("orrery.v3_core", "v3_core"):
-        try:
-            return importlib.import_module(name)
-        except ImportError:
-            pass
-
-    raise ImportError(
-        "Orrery-v3 features require v3_core.py alongside modeling_orrery.py or on sys.path."
-    )
+def _load_v3_core(config: Any = None):
+    """Load the in-package `v3_core` lazily (``config`` is accepted for compatibility and ignored)."""
+    return _load_sibling("v3_core", "Orrery-v3 features")
 
 
 def _load_delta_core(config: Any = None):
-    """Load `delta_core` lazily without breaking non-delta remote-code bundles."""
-    if __package__:
-        try:
-            return importlib.import_module(".delta_core", __package__)
-        except ImportError:
-            pass
-
-    local_file = Path(__file__).with_name("delta_core.py")
-    candidates: list[Path] = []
-    if local_file.is_file():
-        candidates.append(local_file)
-
-    model_path = getattr(config, "_name_or_path", None) if config is not None else None
-    if isinstance(model_path, str) and model_path:
-        cfg_file = Path(model_path) / "delta_core.py"
-        if cfg_file.is_file():
-            candidates.append(cfg_file)
-        else:
-            try:
-                from transformers.utils import cached_file
-
-                hub_file = cached_file(model_path, "delta_core.py", _raise_exceptions_for_missing_entries=False)
-                if hub_file is not None and Path(hub_file).is_file():
-                    candidates.append(Path(hub_file))
-            except Exception:
-                pass
-
-    for path in candidates:
-        mod_name = (f"{__package__}.delta_core" if __package__ else "_orrery_delta_core")
-        cached_mod = sys.modules.get(mod_name)
-        if cached_mod is not None and getattr(cached_mod, "__file__", None) == str(path):
-            return cached_mod
-        spec = importlib.util.spec_from_file_location(mod_name, path)
-        if spec is not None and spec.loader is not None:
-            mod = importlib.util.module_from_spec(spec)
-            sys.modules[mod_name] = mod
-            spec.loader.exec_module(mod)
-            return mod
-
-    for name in ("orrery.delta_core", "delta_core"):
-        try:
-            return importlib.import_module(name)
-        except ImportError:
-            pass
-
-    raise ImportError(
-        "Orrery-Delta features require delta_core.py alongside modeling_orrery.py or on sys.path."
-    )
+    """Load the in-package `delta_core` lazily (``config`` is accepted for compatibility and ignored)."""
+    return _load_sibling("delta_core", "Orrery-Delta features")
 
 
 def _load_fused_deltanet(config: Any = None, *, optional: bool = False):
-    """Load `fused_deltanet` lazily without breaking non-deltanet remote-code bundles."""
-    if __package__:
-        try:
-            return importlib.import_module(".fused_deltanet", __package__)
-        except ImportError:
-            pass
-
-    local_file = Path(__file__).with_name("fused_deltanet.py")
-    candidates: list[Path] = []
-    if local_file.is_file():
-        candidates.append(local_file)
-
-    model_path = config if isinstance(config, str) else (getattr(config, "_name_or_path", None) if config is not None else None)
-    if isinstance(model_path, str) and model_path:
-        cfg_file = Path(model_path) / "fused_deltanet.py"
-        if cfg_file.is_file():
-            candidates.append(cfg_file)
-        else:
-            try:
-                from transformers.utils import cached_file
-
-                hub_file = cached_file(model_path, "fused_deltanet.py", _raise_exceptions_for_missing_entries=False)
-                if hub_file is not None and Path(hub_file).is_file():
-                    candidates.append(Path(hub_file))
-            except Exception:
-                pass
-
-    for path in candidates:
-        mod_name = f"{__package__}.fused_deltanet" if __package__ else "_orrery_fused_deltanet"
-        cached_mod = sys.modules.get(mod_name)
-        if cached_mod is not None and getattr(cached_mod, "__file__", None) == str(path):
-            return cached_mod
-        spec = importlib.util.spec_from_file_location(mod_name, path)
-        if spec is not None and spec.loader is not None:
-            mod = importlib.util.module_from_spec(spec)
-            sys.modules[mod_name] = mod
-            spec.loader.exec_module(mod)
-            return mod
-
-    for name in ("orrery.fused_deltanet", "fused_deltanet"):
-        try:
-            return importlib.import_module(name)
-        except ImportError:
-            pass
-
-    if optional:
-        return None
-    raise ImportError(
-        "Orrery fused DeltaNet requires fused_deltanet.py alongside modeling_orrery.py or on sys.path."
-    )
+    """Load the in-package `fused_deltanet` lazily (``config`` is accepted for compatibility and ignored)."""
+    return _load_sibling("fused_deltanet", "Orrery fused DeltaNet", optional=optional)
 
 # The loaded ``fused_deltanet`` module is cached here, keyed by the config's ``_name_or_path`` (None = default
 # lookup), and never stored on a layer: a module object in instance state makes ``copy.deepcopy(model)`` and

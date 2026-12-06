@@ -687,6 +687,7 @@ def test_space_zerogpu_app_imports_and_inference_mocked(tmp_path, monkeypatch):
     # Local source resolution & validation
     local_ckpt = tmp_path / "local_v3"
     local_ckpt.mkdir()
+    monkeypatch.setenv("ORRERY_ALLOWED_LOCAL_PATHS", str(tmp_path))
     resolved_local, is_local = app.resolve_model_source(str(local_ckpt))
     assert is_local is True and resolved_local == str(local_ckpt.resolve())
 
@@ -2179,6 +2180,7 @@ def test_space_zerogpu_run_v3_batch_and_score_v3_batch_mocked(tmp_path, monkeypa
 
     local_ckpt = tmp_path / "batch_ckpt"
     local_ckpt.mkdir()
+    monkeypatch.setenv("ORRERY_ALLOWED_LOCAL_PATHS", str(tmp_path))
 
     class FakeTok:
         def __call__(self, text, return_tensors="pt"):
@@ -2292,6 +2294,91 @@ def test_space_zerogpu_refuses_unlisted_repo_and_never_trusts_remote_code(monkey
     assert calls[0][0] == "tok" and calls[0][1]["trust_remote_code"] is False
     assert calls[1][1]["trust_remote_code"] is False
     assert app.allowed_repo_ids() == frozenset({"owner/ours", "owner/other", "owner/third"})
+
+
+def test_space_zerogpu_fails_closed_when_package_module_missing(monkeypatch):
+    import transformers
+    from orrery.modeling_orrery import OrreryForCausalLM
+
+    app = _load_module_from_path("_test_zerogpu_app_missing", _HF_CLOUD_DIR / "space_zerogpu" / "app.py")
+    monkeypatch.setenv("ORRERY_MODEL_ID", "owner/ours")
+    app.check_package_modules()  # the repo's own package has every required module
+    real = app._package_module_present
+    monkeypatch.setattr(app, "_package_module_present", lambda name: False if name == "v3_core" else real(name))
+    monkeypatch.setattr(transformers.PreTrainedTokenizerFast, "from_pretrained",
+                        staticmethod(lambda *a, **k: pytest.fail("download attempted")))
+    monkeypatch.setattr(OrreryForCausalLM, "from_pretrained",
+                        staticmethod(lambda *a, **k: pytest.fail("download attempted")))
+    app.clear_model_cache()
+    with pytest.raises(RuntimeError, match=r"orrery/v3_core\.py"):
+        app.load_model_and_tokenizer("owner/ours", use_cache=False)
+
+
+def test_space_zerogpu_local_paths_need_operator_allowlist(tmp_path, monkeypatch):
+    app = _load_module_from_path("_test_zerogpu_app_local", _HF_CLOUD_DIR / "space_zerogpu" / "app.py")
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    monkeypatch.delenv("ORRERY_ALLOWED_LOCAL_PATHS", raising=False)
+    monkeypatch.delenv("ORRERY_MODEL_ID", raising=False)
+    with pytest.raises(PermissionError):
+        app.resolve_model_source(str(ckpt))
+    monkeypatch.setenv("ORRERY_ALLOWED_LOCAL_PATHS", str(tmp_path / "other"))
+    with pytest.raises(PermissionError):
+        app.resolve_model_source(str(ckpt))
+    monkeypatch.setenv("ORRERY_ALLOWED_LOCAL_PATHS", str(tmp_path))
+    assert app.resolve_model_source(str(ckpt)) == (str(ckpt.resolve()), True)
+
+
+def test_space_zerogpu_model_cache_is_bounded(tmp_path, monkeypatch):
+    import transformers
+    from orrery.modeling_orrery import OrreryForCausalLM
+
+    app = _load_module_from_path("_test_zerogpu_app_lru", _HF_CLOUD_DIR / "space_zerogpu" / "app.py")
+    names = ("a", "b", "c")
+    for n in names:
+        (tmp_path / n).mkdir()
+    monkeypatch.setenv("ORRERY_ALLOWED_LOCAL_PATHS", str(tmp_path))
+    monkeypatch.setattr(app, "check_package_modules", lambda: None)
+    monkeypatch.setattr(app, "restore_release_document_start", lambda *a, **k: None)
+    monkeypatch.setattr(transformers.PreTrainedTokenizerFast, "from_pretrained", staticmethod(lambda *a, **k: object()))
+
+    class _M:
+        def to(self, d): return self
+        def eval(self): return self
+
+    monkeypatch.setattr(OrreryForCausalLM, "from_pretrained", staticmethod(lambda *a, **k: _M()))
+    app.clear_model_cache()
+    for n in names:
+        app.load_model_and_tokenizer(str(tmp_path / n))
+    assert len(app._MODEL_CACHE) == app.MODEL_CACHE_SIZE == 2
+    assert (str((tmp_path / "a").resolve()), True) not in app._MODEL_CACHE
+    app.clear_model_cache()
+
+
+def test_space_zerogpu_revision_is_pinned_per_repo(monkeypatch):
+    import transformers
+    from orrery.modeling_orrery import OrreryForCausalLM
+
+    app = _load_module_from_path("_test_zerogpu_app_rev", _HF_CLOUD_DIR / "space_zerogpu" / "app.py")
+    monkeypatch.setenv("ORRERY_MODEL_ID", "owner/one@rev-one")
+    monkeypatch.setenv("ORRERY_ALLOWED_REPO_IDS", "owner/two@rev-two, owner/three")
+    monkeypatch.setattr(app, "check_package_modules", lambda: None)
+    assert app.allowed_repo_revisions() == {"owner/one": "rev-one", "owner/two": "rev-two", "owner/three": None}
+    with pytest.raises(PermissionError):  # a request cannot smuggle its own revision
+        app.resolve_model_source("owner/one@evil")
+    seen: dict[str, object] = {}
+
+    def _tok(path, **kw):
+        seen[path] = kw.get("revision", "absent")
+        return object()
+
+    monkeypatch.setattr(transformers.PreTrainedTokenizerFast, "from_pretrained", staticmethod(_tok))
+    monkeypatch.setattr(OrreryForCausalLM, "from_pretrained",
+                        staticmethod(lambda *a, **k: (_ for _ in ()).throw(RuntimeError("stop"))))
+    for repo in ("owner/one", "owner/two", "owner/three"):
+        with pytest.raises(RuntimeError, match="stop"):
+            app.load_model_and_tokenizer(repo, use_cache=False)
+    assert seen == {"owner/one": "rev-one", "owner/two": "rev-two", "owner/three": "absent"}
 
 
 def test_space_zerogpu_uses_checkpoint_document_format(tmp_path, monkeypatch):
