@@ -21,3 +21,5 @@ python orrery-zero/tooluse/eval_tooluse.py --policy module:callable --per-family
 
 Tests: `PYTHONPATH=. python -m pytest orrery-zero/tooluse/test_tooluse.py -q` (about a minute; needs bash, uses pwsh, git,
 g++ and csc when present, and skips what is missing).
+
+Isolated execution (Windows Sandbox / WSL) of model code: see `orrery-zero/exec_isolation/README.md`.

@@ -1,6 +1,7 @@
 """Executed multi-language code eval (MultiPL-E HumanEval translations + hand-written PowerShell/Bash suites).
 
-Native execution in all modes requires explicit --allow-unsandboxed-exec.
+Native execution in all modes requires explicit --allow-unsandboxed-exec; the isolated alternative is
+--isolation windows-sandbox|wsl|auto (or ORRERY_EXEC_ISOLATION), documented in orrery-zero/exec_isolation/README.md.
 
 Modes
   * model eval:   --checkpoint CKPT --langs cpp js ...        (generates with per-problem stop tokens, executes)
@@ -22,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -206,7 +208,7 @@ def evaluate_language(target: str, *, data_dir: Path, limit: Optional[int], n: i
                       only_names: Optional[set], ks: Sequence[int], dump: Optional[list],
                       allow_unsandboxed_exec: bool = False) -> dict:
     report_key, exec_lang, path, note = resolve_target(target)
-    tool = ex.execution_toolchains()[exec_lang]
+    tool = ex.execution_toolchains(allow_unsandboxed_exec=allow_unsandboxed_exec)[exec_lang]
     if path is None:
         path = data_dir / f"{exec_lang}.jsonl"
     if not path.is_file():
@@ -252,7 +254,7 @@ def run_self_check(workers: int, run_timeout: float, compile_timeout: float, *, 
     out: dict = {"suites": {}, "ok": True}
     for key, (lang, path) in SUITES.items():
         problems = load_problems(path)
-        tool = ex.execution_toolchains()[lang]
+        tool = ex.execution_toolchains(allow_unsandboxed_exec=allow_unsandboxed_exec)[lang]
         if not tool.available:
             out["suites"][key] = {"status": "SKIPPED", "reason": tool.version}
             out["ok"] = False
@@ -304,6 +306,8 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
     ap.add_argument("--compile-timeout", type=float, default=ex.DEFAULT_COMPILE_TIMEOUT)
     ap.add_argument("--oracle-file", type=Path, default=None, help="jsonl {name, completion}; skips the model")
     ap.add_argument("--allow-unsandboxed-exec", action="store_true")
+    ap.add_argument("--isolation", choices=("windows-sandbox", "wsl", "auto"), default=None,
+                    help="run samples in an isolation backend (sets ORRERY_EXEC_ISOLATION); see exec_isolation/README.md")
     ap.add_argument("--self-check", action="store_true", help="run canonical solutions of the hand suites (needs 200/200)")
     ap.add_argument("--dump-samples", type=Path, default=None)
     ap.add_argument("--out", type=Path, default=Path("multilang_report.json"))
@@ -312,9 +316,15 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
 
 def main(argv: Optional[list] = None) -> dict:
     args = parse_args(argv)
+    if args.isolation:
+        os.environ["ORRERY_EXEC_ISOLATION"] = args.isolation
+    if os.environ.get("ORRERY_EXEC_ISOLATION") and args.workers != 1:
+        print("note: an isolation backend serves one job at a time; using --workers 1")
+        args.workers = 1
     if args.allow_unsandboxed_exec:
         require_execution_permission(True)
-    toolchains = {k: {"available": t.available, "version": t.version} for k, t in ex.execution_toolchains().items()}
+    toolchains = {k: {"available": t.available, "version": t.version}
+                  for k, t in ex.execution_toolchains(allow_unsandboxed_exec=bool(args.allow_unsandboxed_exec)).items()}
     report: dict = {"schema": "orrery-multilang-eval-v1", "toolchains": toolchains, "created_unix": int(time.time())}
 
     if args.self_check:

@@ -5,3 +5,6 @@ __pycache__/
 .pytest_cache/
 .venv/
 local-runs/
+
+# machine-specific isolation backend configuration (host toolchain paths)
+orrery-zero/exec_isolation/exec_isolation.json

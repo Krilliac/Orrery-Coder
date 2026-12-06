@@ -5,6 +5,7 @@ isolation backend must implement execution itself before it can be registered.
 """
 from __future__ import annotations
 
+import logging
 import os
 import sys
 from collections.abc import Mapping
@@ -15,8 +16,33 @@ class ExecutionRefused(RuntimeError):
     pass
 
 
-# Intentionally empty until the owner selects and implements an isolation backend.
 ISOLATION_BACKENDS: dict[str, Callable] = {}
+
+
+def _lazy_backend(name: str) -> Callable:
+    """Adapter that imports ``orrery.exec_isolation`` on first use, so merely importing this guard stays cheap and
+    a missing or misconfigured backend refuses at call time (never falls back to native execution)."""
+    def adapter(**request):
+        from orrery.exec_isolation import backend_for
+        try:
+            return backend_for(name)(**request)
+        except ExecutionRefused as exc:
+            # Callers may replace the message with a generic one; keep the reason (no job content) in the log.
+            logging.getLogger("orrery.exec_isolation").error("%s refused: %s", name, exc)
+            raise
+
+    def warm_up() -> None:
+        from orrery.exec_isolation import backend_for
+        getattr(backend_for(name), "warm_up", lambda: None)()
+
+    adapter.warm_up = warm_up  # type: ignore[attr-defined]
+    adapter.__name__ = "isolation_" + name.replace("-", "_")
+    return adapter
+
+
+# Registered isolation backends (disposable Windows Sandbox VM, dedicated WSL distro, per-job choice between them).
+for _name in ("windows-sandbox", "wsl", "auto"):
+    ISOLATION_BACKENDS[_name] = _lazy_backend(_name)
 
 
 def selected_execution_backend() -> Callable | None:
@@ -97,11 +123,11 @@ def require_execution_permission(allow_unsandboxed_exec: bool = False) -> Callab
     Adapters receive a ``kind`` keyword (tooluse or multilang) and execution
     parameters. Each caller validates adapter output before using it.
     """
+    adapter = selected_execution_backend()
+    if adapter is not None:
+        return adapter  # an isolation backend is selected: nothing runs natively, so no "native privileges" warning
     if allow_unsandboxed_exec:
         print("WARNING: --allow-unsandboxed-exec permits generated code to run with the owner's native privileges.",
               file=sys.stderr)
-    adapter = selected_execution_backend()
-    if adapter is not None:
-        return adapter
     if not allow_unsandboxed_exec:
         raise ExecutionRefused("generated code execution requires --allow-unsandboxed-exec")

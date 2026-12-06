@@ -21,6 +21,16 @@ does and does not do:
   not jailed either (an absolute path or ``..`` escapes ``work/``). ``write_file`` / ``read_file`` helpers refuse such
   paths, shell scripts are not stopped from using them. Run it only on generated tasks, never on untrusted input.
 
+ISOLATED EXECUTION (the real boundary): with ``ORRERY_EXEC_ISOLATION=windows-sandbox`` the scripts of a model under
+evaluation run in a disposable Windows Sandbox VM (no network, toolchains mapped read-only, one read-write exchange
+folder), with ``wsl`` in a dedicated locked-down WSL2 distro (bubblewrap, no network, no Windows interop), or with ``auto``
+per job (tool use always goes to windows-sandbox: its ground truth is Windows shell behaviour). The guest sees the sandbox
+as ``C:\\sandbox`` (``/sandbox`` under wsl). ``work/``, ``home/`` and ``tmp/`` are sent in before each call and the
+changed trees are stored back afterwards, so multi-call tasks behave as they do natively.
+Differences from native runs (script path scrubbing, timeouts that include transfer time, no msys ``/tmp`` mapping, GPU,
+registry and per-user state) are listed in orrery-zero/exec_isolation/README.md. Enable the optional Windows feature
+``Containers-DisposableClientVM`` and fill in the toolchain mapping file described there.
+
 Shells: ``bash`` (Git Bash ``usr/bin/bash.exe`` on Windows, never the WSL launcher; ``bash`` elsewhere), ``pwsh``
 (PowerShell 7) and ``cmd`` (Windows only). Stdout/stderr are decoded as UTF-8 and ``\\r\\n`` is normalised to ``\\n``
 so ground truth does not depend on the shell. Error messages that would name the temporary script file show the shell
@@ -56,6 +66,17 @@ _WINDOWS_PASSTHROUGH = (
     "SystemRoot", "windir", "SystemDrive", "COMSPEC", "PATHEXT", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",
     "OS", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "CommonProgramFiles", "ProgramData", "ALLUSERSPROFILE",
 )
+
+
+def _refuse_unportable_names(relative_to_work: str) -> None:
+    """The isolation backends move this tree to a Windows or Linux guest and back, and the transfer format refuses some names (an NTFS 8.3
+    ``~1`` alias, device names such as ``con`` or ``com1`` (also the superscript digits), a trailing dot or space, characters Windows does not
+    allow, names over 200 UTF-8 bytes, depth over 16, names that do not encode). Such a name must be a tool error here, not make every
+    later ``run`` of the sample fail to pack. The check IS the transfer format's own (``bundle.valid_relpath``), applied to the
+    resolved path as it will appear in the bundle (under ``work/``), so ``./x`` and ``a/../x`` are judged as ``x``."""
+    from orrery.exec_isolation.guest import bundle
+    if not bundle.valid_relpath("work/" + relative_to_work):
+        raise SandboxError("this file name is not allowed in the sandbox (no ~<digit>, device names, trailing dot or space, <>\"|?*:, over 200 bytes or 16 levels)")
 
 
 class SandboxError(RuntimeError):
@@ -560,6 +581,7 @@ class Sandbox:
         target = self.resolve(relative)
         if target == self.workdir:
             raise SandboxError("cannot write the working directory itself")
+        _refuse_unportable_names(target.relative_to(self.workdir).as_posix())
         data = content if isinstance(content, bytes) else content.encode("utf-8")
         if len(data) > MAX_WRITE_FILE_BYTES or self._bytes_written + len(data) > MAX_WORK_WRITE_BYTES:
             raise SandboxError("work file write limit exceeded")

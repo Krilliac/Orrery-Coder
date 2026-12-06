@@ -33,6 +33,7 @@ from tooluse import sandbox as sb  # noqa: E402
 TOOL_NAMES = ("run", "read_file", "write_file", "final")
 RUN_TOOLS = ("run", "read_file", "write_file")
 OBSERVATION_CHARS = 1500
+BACKEND_MIN_WALL_S = 5.0  # a backend needs a floor of its own (wsb waits at least 0.5 s, then stops and packs): below it, overrun is not a hang
 
 SYSTEM_PROMPT = (
     "You are Orrery, a careful command-line assistant working in a sandboxed working directory. "
@@ -117,7 +118,7 @@ def execute_call(box: "sb.Sandbox", name: str, arguments: Mapping[str, Any], *,
                                                needs=box.needs, hide=tuple(sorted(box.hide)), limits=limits)
                 except Exception:
                     raise ExecutionRefused("isolation backend execution failed") from None
-                if time.monotonic() - started > timeout:
+                if time.monotonic() - started > max(timeout, BACKEND_MIN_WALL_S):  # the backend's own floor is 0.5 s: a tiny timeout_s is a timeout, not an abort
                     raise ExecutionRefused("isolation backend exceeded the wall time limit")
                 if (not isinstance(result, Mapping)
                         or type(result.get("exit")) is not int

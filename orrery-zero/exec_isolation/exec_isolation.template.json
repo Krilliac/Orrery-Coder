@@ -1,0 +1,90 @@
+{
+  "version": 1,
+  "_notes": [
+    "Fill host_path with the directory that is the root of each installed toolchain (the folder that contains the paths listed in orrery/exec_isolation/config.py TOOLCHAIN_EXES). Leave blank to leave a toolchain unmapped: the languages that need it are then unavailable.",
+    "Paths are mapped READ-ONLY at C:\\toolchains\\<name> in the VM. env values may use {root} for the toolchain's guest root, e.g. RUSTUP_HOME or LIB/INCLUDE for MSVC.",
+    "The file is machine specific and must not be committed."
+  ],
+  "windows_sandbox": {
+    "memory_mb": 4096,
+    "boot_timeout_s": 180,
+    "lock_timeout_s": 600,
+    "max_batch_jobs": 25,
+    "trusted_input_batching": false,
+    "cli_networking_value": "Disabled",
+    "cli_disable_value": "Disabled",
+    "cli_element_values": {},
+    "job_user": true,
+    "min_free_mb": 2048,
+    "exchange_root": "",
+    "cli_config_mode": "xml",
+    "job_memory_mb": 2048,
+    "max_processes": 256,
+    "toolchains": {
+      "python": {
+        "host_path": "",
+        "env": {}
+      },
+      "git": {
+        "host_path": "",
+        "env": {}
+      },
+      "node": {
+        "host_path": "",
+        "env": {}
+      },
+      "pwsh": {
+        "host_path": "",
+        "env": {}
+      },
+      "go": {
+        "host_path": "",
+        "env": {}
+      },
+      "rust": {
+        "host_path": "",
+        "env": {}
+      },
+      "java": {
+        "host_path": "",
+        "env": {}
+      },
+      "dotnet": {
+        "host_path": "",
+        "tfm": "net8.0",
+        "env": {}
+      },
+      "mingw": {
+        "host_path": "",
+        "env": {}
+      },
+      "lua": {
+        "host_path": "",
+        "env": {}
+      },
+      "php": {
+        "host_path": "",
+        "env": {}
+      },
+      "ruby": {
+        "host_path": "",
+        "env": {}
+      },
+      "msvc": {
+        "host_path": "",
+        "env": {}
+      },
+      "winsdk": {
+        "host_path": "",
+        "env": {}
+      }
+    }
+  },
+  "wsl": {
+    "distro": "orrery-exec",
+    "max_batch_jobs": 50,
+    "wsl_exe": "wsl.exe",
+    "runner_sha256": "",
+    "rlimits": {}
+  }
+}
