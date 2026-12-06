@@ -47,6 +47,16 @@ def test_model_without_doc_attention_reports_not_applicable():
     assert configure_intra_doc_backend(torch.nn.Linear(2, 2), "auto", "cpu")["resolved"] == "n/a"
 
 
+def test_gqa_model_without_intra_doc_mask_reports_not_applicable(monkeypatch):
+    monkeypatch.setattr(torch.version, "hip", "7.0", raising=False)
+    model = _doc_model()
+    model.config.intra_doc_mask = False
+    called = []
+    info = configure_intra_doc_backend(model, "flex", "cuda", selfcheck=lambda *a, **k: called.append(1))
+    assert info["resolved"] == "n/a" and not called and info["fallback_reason"] is None
+    assert configure_intra_doc_backend(model, "auto", "cpu")["resolved"] == "n/a"
+
+
 def test_flex_off_rocm_needs_no_selfcheck(monkeypatch):
     monkeypatch.setattr(torch.version, "hip", None, raising=False)
     called = []

@@ -1373,7 +1373,8 @@ def configure_intra_doc_backend(
     device = torch.device(device)
     gqa = [m for m in model.modules() if isinstance(m, GroupedQueryAttention)]
     result: dict[str, Any] = {"requested": requested, "resolved": "n/a", "selfcheck": None, "fallback_reason": None}
-    if not gqa:
+    if not gqa or not bool(getattr(getattr(model, "config", None), "intra_doc_mask", False)):
+        # No attention layers, or intra_doc_mask is off: no intra-document path runs, so nothing to resolve or check.
         set_intra_doc_backend(model, requested)
         return result
     set_intra_doc_backend(model, requested)
