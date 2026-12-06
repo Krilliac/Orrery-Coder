@@ -328,6 +328,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--llama-server", type=Path, required=True, help="the ONE llama-server binary used for every arm")
     ap.add_argument("--tokenizer-dir", type=Path, required=True)
     ap.add_argument("--data-manifest", type=Path, default=None)
+    ap.add_argument("--checkpoint-config", type=Path, default=None,
+                    help="config.json (or directory) of the checkpoint the GGUFs were exported from; its document_start "
+                         "record frames GGUF prompts exactly as on the HF path. Defaults to --hf-checkpoint when that is a directory")
     ap.add_argument("--hf-checkpoint", default=None, help="optional: HF bf16 checkpoint for the export-vs-quant sanity pass")
     ap.add_argument("--hf-device", default="auto")
     ap.add_argument("--hf-dtype", default="bfloat16")
@@ -386,6 +389,15 @@ def main(argv: Optional[Sequence[str]] = None, *, serve: Callable[..., Any] = se
         if not verify_gguf_artifact(path)["quantized"]:
             raise SystemExit(f"--quant {name}={path.name} is not quantized; judging an unquantized file proves nothing")
 
+    if args.checkpoint_config is None and args.hf_checkpoint and Path(args.hf_checkpoint).is_dir():
+        args.checkpoint_config = Path(args.hf_checkpoint)
+    from transformers import PreTrainedTokenizerFast
+    doc_start = rme.resolve_server_doc_start(
+        PreTrainedTokenizerFast.from_pretrained(str(args.tokenizer_dir), local_files_only=True), args)
+    if doc_start is None and args.data_manifest is None and args.checkpoint_config is None:
+        raise SystemExit("cannot determine the prompt document format: pass --data-manifest or --checkpoint-config "
+                         "(or --hf-checkpoint as a directory) so GGUF prompts match the HF path")
+
     items = arith.build_items(args.arith_seed, args.arith_items if args.limit is None else min(args.limit, args.arith_items))
     suites: dict[str, Callable[[Generate], dict[str, bool]]] = {}
     common = dict(limit=args.limit, tool_timeout=args.timeout, compile_timeout=args.compile_timeout, workers=args.workers,
@@ -405,8 +417,8 @@ def main(argv: Optional[Sequence[str]] = None, *, serve: Callable[..., Any] = se
 
     def server_args() -> SimpleNamespace:
         return SimpleNamespace(backend="llamacpp-server", server_url=None, tokenizer_dir=args.tokenizer_dir,
-                               data_manifest=args.data_manifest, temperature=0.0, top_p=1.0, n_samples=1, seed=args.seed,
-                               max_new_tokens=args.max_new_tokens, server_timeout=args.server_timeout)
+                               data_manifest=args.data_manifest, checkpoint_config=args.checkpoint_config,
+                               temperature=0.0, top_p=1.0, n_samples=1, seed=args.seed, max_new_tokens=args.max_new_tokens, server_timeout=args.server_timeout)
 
     def evaluate(arm: dict[str, Any]) -> Results:
         with serve(args.llama_server, arm["path"], ctx_size=args.ctx_size, n_gpu_layers=args.n_gpu_layers,
@@ -432,6 +444,7 @@ def main(argv: Optional[Sequence[str]] = None, *, serve: Callable[..., Any] = se
 
     protocol = {
         "temperature": 0.0, "cache_prompt": False, "prompt_transport": "token ids (client-side tokenization)",
+        "doc_start": {"id": doc_start[0], "kind": doc_start[1]} if doc_start is not None else {"id": None, "kind": "plain"},
         "arith_items": len(items), "arith_seed": args.arith_seed, "suites": list(args.suites), "limit": args.limit,
         "arith_max_drop_points": ARITH_MAX_DROP_POINTS, "alpha": ALPHA, "max_new_tokens": args.max_new_tokens,
         "seed": args.seed, "isolation": os.environ.get("ORRERY_EXEC_ISOLATION") or ("unsandboxed" if args.allow_unsandboxed_exec else None),

@@ -271,23 +271,30 @@ class AntiCacheViolation(RuntimeError):
 
 
 def reported_prompt_tokens(response: dict) -> int:
-    """Prompt tokens a llama-server ``/completion`` response says it evaluated.
+    """Prompt tokens a llama-server ``/completion`` response says it actually PROCESSED: ``timings.prompt_n``.
 
-    ``timings.prompt_n`` is the field the plan names; ``tokens_evaluated`` is the older top-level field. When both are
-    present they must agree. UNVERIFIED against the pinned runtime build (see the C13 plan); a response with neither
-    field raises, so an unknown runtime fails closed.
+    Per the llama.cpp server README ``timings.prompt_n`` is the number of prompt tokens processed, while the top-level
+    ``tokens_evaluated`` is the TOTAL prompt length even when a cached prefix was reused (total context =
+    prompt_n + cache_n + predicted_n). So ``tokens_evaluated`` alone cannot detect caching and is never accepted as the
+    count: ``timings.prompt_n`` is required (a response without it raises, so an unknown runtime fails closed).
+    ``tokens_evaluated`` is only a cross-check (it must equal ``prompt_n + cache_n``), and a non-zero
+    ``tokens_cached`` / ``timings.cache_n`` voids the run because cache_prompt=false must reuse nothing.
     """
     timings = response.get("timings")
-    values = []
-    if isinstance(timings, dict) and isinstance(timings.get("prompt_n"), int):
-        values.append(int(timings["prompt_n"]))
-    if isinstance(response.get("tokens_evaluated"), int):
-        values.append(int(response["tokens_evaluated"]))
-    if not values:
-        raise AntiCacheViolation("server response reports no prompt-token count (timings.prompt_n / tokens_evaluated)")
-    if len(set(values)) != 1:
-        raise AntiCacheViolation(f"server response reports conflicting prompt-token counts {values}")
-    return values[0]
+    if not isinstance(timings, dict) or isinstance(timings.get("prompt_n"), bool) or not isinstance(timings.get("prompt_n"), int):
+        raise AntiCacheViolation("server response reports no timings.prompt_n (tokens_evaluated alone cannot detect prompt caching)")
+    prompt_n = int(timings["prompt_n"])
+    cache_n = timings.get("cache_n", 0)
+    cached = response.get("tokens_cached", 0)
+    for name, val in (("timings.cache_n", cache_n), ("tokens_cached", cached)):
+        if not isinstance(val, int) or isinstance(val, bool):
+            raise AntiCacheViolation(f"server response has a non-integer {name}")
+    if cache_n != 0:
+        raise AntiCacheViolation(f"server reused {cache_n} cached prompt tokens (timings.cache_n) with cache_prompt=false")
+    evaluated = response.get("tokens_evaluated")
+    if isinstance(evaluated, int) and not isinstance(evaluated, bool) and evaluated != prompt_n:
+        raise AntiCacheViolation(f"server reports conflicting prompt-token counts: timings.prompt_n={prompt_n}, tokens_evaluated={evaluated}")
+    return prompt_n
 
 
 class LlamaServerClient:
@@ -322,9 +329,35 @@ class LlamaServerClient:
         return response
 
 
+def load_recorded_document_start(path: Optional[Path]) -> Optional[dict]:
+    """The ``document_start`` record (``{"id", "kind"}``) from a checkpoint ``config.json`` (file, or a directory holding one)."""
+    if path is None:
+        return None
+    p = Path(path)
+    if p.is_dir():
+        p = p / "config.json"
+    if not p.is_file():
+        raise SystemExit(f"--checkpoint-config {p} does not exist")
+    record = json.loads(p.read_text(encoding="utf-8")).get("document_start")
+    if record is None:
+        return None
+    if not isinstance(record, dict) or "id" not in record or "kind" not in record:
+        raise SystemExit(f"{p}: document_start must be an object with 'id' and 'kind'")
+    return record
+
+
+def resolve_server_doc_start(tok: Any, args: argparse.Namespace) -> Optional[tuple]:
+    """Document opener for the server backend, resolved like the HF path: manifest, else the checkpoint config record,
+    else the tokenizer mark. ``None`` means plain ``tok(prompt)`` prompts."""
+    manifest = json.loads(args.data_manifest.read_text(encoding="utf-8")) if args.data_manifest is not None else None
+    recorded = load_recorded_document_start(getattr(args, "checkpoint_config", None))
+    from orrery.document_prompts import resolve_checkpoint_doc_start
+    return resolve_checkpoint_doc_start(tok, None, manifest=manifest, recorded=recorded)
+
+
 def build_server_generator(args: argparse.Namespace) -> tuple:
     """Generator with the same ``generate(prompt, stops, index, *, path)`` shape as the HF path, backed by llama-server."""
-    from orrery.document_prompts import encode_document_prompt, resolve_checkpoint_doc_start
+    from orrery.document_prompts import encode_document_prompt
     from transformers import PreTrainedTokenizerFast
 
     if not args.server_url:
@@ -332,16 +365,15 @@ def build_server_generator(args: argparse.Namespace) -> tuple:
     if not args.tokenizer_dir:
         raise SystemExit("--backend llamacpp-server requires --tokenizer-dir (prompts are tokenized here, as on the HF path)")
     tok = PreTrainedTokenizerFast.from_pretrained(str(args.tokenizer_dir), local_files_only=True)
-    manifest = json.loads(args.data_manifest.read_text(encoding="utf-8")) if args.data_manifest is not None else None
-    doc_start = resolve_checkpoint_doc_start(tok, None, manifest=manifest)
+    doc_start = resolve_server_doc_start(tok, args)
     sampling = args.temperature > 0
     n = args.n_samples
     if n > 1 and not sampling:
         raise SystemExit("--n-samples > 1 requires --temperature > 0")
     client = LlamaServerClient(args.server_url, timeout=float(getattr(args, "server_timeout", 600.0)))
     meta: dict = {"backend": "llamacpp-server", "server_url": args.server_url, "cache_prompt": False}
-    if doc_start is not None:
-        meta.update(doc_start_id=doc_start[0], doc_start_kind=doc_start[1])
+    meta.update(doc_start_id=doc_start[0] if doc_start is not None else None,
+                doc_start_kind=doc_start[1] if doc_start is not None else "plain")
 
     def generate(prompt: str, stops: Sequence[str], index: int, *, path: str = "") -> list:
         if doc_start is not None:
@@ -643,6 +675,9 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
     ap.add_argument("--server-timeout", type=float, default=600.0, help="seconds per /completion request")
     ap.add_argument("--tokenizer-dir", type=Path, default=None)
     ap.add_argument("--data-manifest", type=Path, default=None, help="Training document format for model prompts")
+    ap.add_argument("--checkpoint-config", type=Path, default=None,
+                    help="llamacpp-server backend: the checkpoint's config.json (or its directory) whose document_start record "
+                         "frames prompts exactly as on the HF path")
     ap.add_argument("--langs", nargs="+", default=["cpp", "cs", "js", "ts", "rs", "sh", "powershell_suite", "bash_suite"])
     ap.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
     ap.add_argument("--n-samples", type=int, default=1, help="1 with temperature 0 = greedy pass@1")

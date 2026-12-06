@@ -230,6 +230,41 @@ def _suite_keys():
     return out
 
 
+def _cfg(tmp_path, tok_dir):
+    from transformers import PreTrainedTokenizerFast
+
+    sep = PreTrainedTokenizerFast.from_pretrained(str(tok_dir), local_files_only=True).get_vocab()["<|file_sep|>"]
+    path = tmp_path / "ckpt_config.json"
+    path.write_text(json.dumps({"document_start": {"id": sep, "kind": "file_sep"}}), encoding="utf-8")
+    return path
+
+
+def test_cli_refuses_to_run_without_a_document_format_source(tmp_path, tok_dir):
+    ref = _gguf(tmp_path / "bf16.gguf", weight_type=BF16)
+    q8 = _gguf(tmp_path / "q8.gguf", weight_type=Q8_0, salt=b"8")
+    binary = tmp_path / "llama-server"
+    binary.write_bytes(b"x")
+    with pytest.raises(SystemExit, match="document format"):
+        G.main(["--reference-gguf", str(ref), "--quant", f"Q8_0={q8}", "--llama-server", str(binary),
+                "--tokenizer-dir", str(tok_dir), "--out", str(tmp_path / "g.json")])
+
+
+def test_cli_receipt_records_the_resolved_doc_start(tmp_path, tok_dir):
+    @contextlib.contextmanager
+    def fake_serve(binary, gguf, *, ctx_size, n_gpu_layers, startup_timeout):
+        with FakeLlamaServer("0\n") as srv:
+            yield srv.url
+
+    ref = _gguf(tmp_path / "bf16.gguf", weight_type=BF16)
+    q8 = _gguf(tmp_path / "q8.gguf", weight_type=Q8_0, salt=b"8")
+    binary = tmp_path / "llama-server"
+    binary.write_bytes(b"x")
+    receipt = G.main(["--reference-gguf", str(ref), "--quant", f"Q8_0={q8}", "--llama-server", str(binary),
+                      "--tokenizer-dir", str(tok_dir), "--checkpoint-config", str(_cfg(tmp_path, tok_dir)),
+                      "--suites", "bash_suite", "--limit", "2", "--out", str(tmp_path / "g.json")], serve=fake_serve)
+    assert receipt["protocol"]["doc_start"]["kind"] == "file_sep" and isinstance(receipt["protocol"]["doc_start"]["id"], int)
+
+
 def test_cli_dry_run_end_to_end_pass_and_refuse_with_a_fake_server(tmp_path, tok_dir):
     suites = _suite_keys()
     if not suites:
@@ -272,7 +307,7 @@ def test_cli_dry_run_end_to_end_pass_and_refuse_with_a_fake_server(tmp_path, tok
     binary.write_bytes(b"fake runtime")
     out = tmp_path / "gate" / "quant_gate.json"
     argv = ["--reference-gguf", str(ref), "--quant", f"Q8_0={q8}", "--quant", f"Q4_K_M={q4}", "--llama-server", str(binary),
-            "--tokenizer-dir", str(tok_dir), "--suites", *suites, "--limit", "5", "--workers", "2", "--timeout", "60",
+            "--tokenizer-dir", str(tok_dir), "--checkpoint-config", str(_cfg(tmp_path, tok_dir)), "--suites", *suites, "--limit", "5", "--workers", "2", "--timeout", "60",
             "--allow-unsandboxed-exec", "--out", str(out), "--items-out", str(tmp_path / "items.json")]
     receipt = G.main(argv, serve=fake_serve)
 
@@ -304,7 +339,7 @@ def test_cli_anti_cache_violation_makes_the_run_void_with_exit_code_2(tmp_path, 
     binary = tmp_path / "llama-server"
     binary.write_bytes(b"x")
     receipt = G.main(["--reference-gguf", str(ref), "--quant", f"Q8_0={q8}", "--llama-server", str(binary), "--tokenizer-dir", str(tok_dir),
-                      "--suites", "bash_suite", "--limit", "3", "--out", str(tmp_path / "g.json")], serve=fake_serve)
+                      "--checkpoint-config", str(_cfg(tmp_path, tok_dir)), "--suites", "bash_suite", "--limit", "3", "--out", str(tmp_path / "g.json")], serve=fake_serve)
     assert receipt["status"] == "void" and any("AntiCacheViolation" in r for r in receipt["void_reasons"])
     assert receipt["quants"]["Q8_0"]["verdict"] == "VOID" and G.exit_code(receipt) == 2
 

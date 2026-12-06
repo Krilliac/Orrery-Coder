@@ -42,11 +42,20 @@ def test_anti_cache_fires_when_server_reports_extra_tokens_or_no_count_or_confli
         with pytest.raises(rme.AntiCacheViolation):
             rme.LlamaServerClient(srv.url).complete([1, 2], n_predict=4, stops=[], seed=0, temperature=0.0, top_p=1.0)
     with FakeLlamaServer("x", fields=()) as srv:
-        with pytest.raises(rme.AntiCacheViolation, match="no prompt-token count"):
+        with pytest.raises(rme.AntiCacheViolation, match="no timings.prompt_n"):
             rme.LlamaServerClient(srv.url).complete([1, 2], n_predict=4, stops=[], seed=0, temperature=0.0, top_p=1.0)
     with pytest.raises(rme.AntiCacheViolation, match="conflicting"):
         rme.reported_prompt_tokens({"timings": {"prompt_n": 5}, "tokens_evaluated": 4})
-    assert rme.reported_prompt_tokens({"tokens_evaluated": 4}) == 4  # the older top-level field alone is accepted
+    # tokens_evaluated is the TOTAL prompt length even on a cache hit, so on its own it must void the run
+    with pytest.raises(rme.AntiCacheViolation, match="no timings.prompt_n"):
+        rme.reported_prompt_tokens({"tokens_evaluated": 4})
+    with FakeLlamaServer("x", fields=("tokens_evaluated",)) as srv:
+        with pytest.raises(rme.AntiCacheViolation, match="no timings.prompt_n"):
+            rme.LlamaServerClient(srv.url).complete([1, 2], n_predict=4, stops=[], seed=0, temperature=0.0, top_p=1.0)
+    assert rme.reported_prompt_tokens({"timings": {"prompt_n": 4}, "tokens_evaluated": 4}) == 4
+    # a cache hit: prompt_n shrinks, cache_n/tokens_cached report the reused prefix, tokens_evaluated stays the total
+    with pytest.raises(rme.AntiCacheViolation, match="cached"):
+        rme.reported_prompt_tokens({"timings": {"prompt_n": 1, "cache_n": 3}, "tokens_evaluated": 4})
 
 
 def test_client_refuses_non_http_urls():
@@ -104,3 +113,35 @@ def test_main_refuses_a_completions_cache_with_the_server_backend(tmp_path, tok_
     with pytest.raises(SystemExit, match="completions-cache"):
         rme.main(["--backend", "llamacpp-server", "--server-url", "http://127.0.0.1:1", "--tokenizer-dir", str(tok_dir),
                   "--langs", "py", "--completions-cache", str(tmp_path / "c.jsonl"), "--out", str(tmp_path / "r.json")])
+
+
+def test_server_prompts_match_hf_prompts_when_the_checkpoint_config_records_document_start(tmp_path, tok_dir):
+    from orrery.document_prompts import encode_document_prompt, resolve_checkpoint_doc_start
+    from transformers import PreTrainedTokenizerFast
+
+    tok = PreTrainedTokenizerFast.from_pretrained(str(tok_dir), local_files_only=True)
+    sep = tok.get_vocab()["<|file_sep|>"]
+    assert resolve_checkpoint_doc_start(tok, None) is None  # unmarked tokenizer: nothing but the config can say
+    cfg = tmp_path / "ckpt"
+    cfg.mkdir()
+    (cfg / "config.json").write_text(json.dumps({"document_start": {"id": sep, "kind": "file_sep"}}), encoding="utf-8")
+    # what the HF path computes: recorded=meta["document_start"] taken from the same config
+    hf_start = resolve_checkpoint_doc_start(tok, None, recorded={"id": sep, "kind": "file_sep"})
+    expect = encode_document_prompt(tok, "def add(a, b):\n", hf_start, path="")
+    plain = tok("def add(a, b):\n", add_special_tokens=True)["input_ids"]
+    assert expect != plain and expect[0] == sep
+    with FakeLlamaServer("x") as srv:
+        for cc in (cfg, cfg / "config.json"):
+            generate, meta = rme.build_server_generator(_args(srv.url, tok_dir, checkpoint_config=cc))
+            generate("def add(a, b):\n", [], 0)
+            assert srv.requests[-1]["prompt"] == expect
+            assert meta["doc_start_id"] == sep and meta["doc_start_kind"] == "file_sep"
+        generate, meta = rme.build_server_generator(_args(srv.url, tok_dir))  # no record: plain, and the receipt says so
+        assert meta["doc_start_kind"] == "plain" and meta["doc_start_id"] is None
+
+
+def test_checkpoint_config_without_document_start_or_missing_file(tmp_path, tok_dir):
+    (tmp_path / "config.json").write_text("{}", encoding="utf-8")
+    assert rme.load_recorded_document_start(tmp_path) is None
+    with pytest.raises(SystemExit, match="does not exist"):
+        rme.load_recorded_document_start(tmp_path / "nope")
