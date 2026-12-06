@@ -2416,6 +2416,8 @@ def _upload_training_state_snapshot(
         "size_bytes": size_bytes,
         "upload_seconds": round(elapsed_s, 4),
         "upload_bps": upload_bps,
+        "sha256": pointer_payload["sha256"],
+        "pointer_sha256": _sha256_file(pointer_file),
     }
 
 
@@ -2524,6 +2526,8 @@ class _BackgroundCheckpointUploader:
         self.last_upload_info: dict[str, Any] | None = None
         self.errors: list[str] = []
         self.upload_count: int = 0
+        # One entry per state upload that actually completed (both commits): what the receipt reports as uploaded.
+        self.upload_records: list[dict[str, Any]] = []
 
     _STEP_STATE_RE = re.compile(r"^state\.step(\d+)\.pt$")
 
@@ -2657,6 +2661,16 @@ class _BackgroundCheckpointUploader:
             self.last_uploaded_step = step
             self.last_upload_info = info
             self.upload_count += 1
+            self.upload_records.append(
+                {
+                    "step": int(step),
+                    "path": info["remote_state_path"],
+                    "sha256": info["sha256"],
+                    "size_bytes": info["size_bytes"],
+                    "pointer_path": "latest.json",
+                    "pointer_sha256": info["pointer_sha256"],
+                }
+            )
             self._update_deadline_from_upload(info)
             return info
 
@@ -3277,7 +3291,15 @@ def run_remote_worker(
         "upload_errors": list(uploader.errors) if uploader is not None else [],
         "finished_before_deadline": finish_epoch <= (eff_launch_epoch + total_budget_s),
         "elapsed_from_launch_seconds": round(finish_epoch - eff_launch_epoch, 4),
-        "uploaded": False,
+        # Upload status is derived from what happened, never from the plan. ``state_uploaded`` is true once a
+        # training-state upload (state/step_*/training_state.pt + latest.json) completed in the background or final
+        # flush; ``release_uploaded`` is set by the release commit below, only after it succeeds; ``uploaded`` is
+        # their union (any byte of this run reached the checkpoint repo).
+        "state_uploaded": bool(uploader is not None and uploader.upload_records),
+        "state_uploads": list(uploader.upload_records) if uploader is not None else [],
+        "release_uploaded": False,
+        "uploaded": bool(uploader is not None and uploader.upload_records),
+        "uploaded_files": [],
         "commit_url": None,
     }
 
@@ -3311,9 +3333,29 @@ def run_remote_worker(
                 for p in sorted(upload_dir.iterdir())
                 if p.is_file() and (p.suffix in (".safetensors", ".json", ".py", ".pt", ".md") or p.name == "LICENSE")
             ]
+        receipt_name = receipt_path.name
         with tempfile.TemporaryDirectory(prefix="orrery-release-", dir=eff_work) as snapshot:
-            files = _checked_files({p.name: p for p in upload_candidates}, Path(snapshot), root=upload_dir)
-            ops = [CommitOperationAdd(path_in_repo=name, path_or_fileobj=str(path)) for name, path in files.items()]
+            # Snapshot (and hash) the exact bytes that get uploaded. The receipt is snapshotted last: it must list
+            # the other files with their hashes and say uploaded=true BEFORE it is committed, since the committed
+            # copy is the one that gets read. It cannot hash itself (its own entry has sha256 null).
+            others = {p.name: p for p in upload_candidates if p.name != receipt_name}
+            (Path(snapshot) / "files").mkdir()
+            (Path(snapshot) / "receipt").mkdir()
+            files = _checked_files(others, Path(snapshot) / "files", root=upload_dir)
+            listing = [
+                {"path": name, "sha256": _sha256_file(path), "size_bytes": int(path.stat().st_size)}
+                for name, path in files.items()
+            ]
+            listing.append({"path": receipt_name, "sha256": None, "size_bytes": None})
+            committed_receipt = dict(receipt)
+            committed_receipt.update(release_uploaded=True, uploaded=True, uploaded_files=listing)
+            committed_receipt = portable_value(committed_receipt, eff_work)
+            receipt_path.write_text(json.dumps(committed_receipt, indent=2) + "\n", encoding="utf-8")
+            receipt_files = _checked_files({receipt_name: receipt_path}, Path(snapshot) / "receipt", root=upload_dir)
+            ops = [
+                CommitOperationAdd(path_in_repo=name, path_or_fileobj=str(path))
+                for name, path in {**files, **receipt_files}.items()
+            ]
             commit_kw: dict[str, Any] = {
                 "repo_id": checkpoint_repo,
                 "repo_type": "model",
@@ -3322,9 +3364,15 @@ def run_remote_worker(
             }
             if eff_token is not None:
                 commit_kw["token"] = eff_token
-            info = api_obj.create_commit(**commit_kw)
+            try:
+                info = api_obj.create_commit(**commit_kw)
+            except BaseException:
+                # The commit did not land: the local receipt must not keep claiming it did.
+                receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+                raise
+        receipt["release_uploaded"] = True
         receipt["uploaded"] = True
-        receipt["uploaded_files"] = [p.name for p in upload_candidates]
+        receipt["uploaded_files"] = listing
         receipt["commit_url"] = getattr(info, "commit_url", info)
         receipt["elapsed_from_launch_seconds"] = round(time.time() - eff_launch_epoch, 4)
         receipt["finished_before_deadline"] = time.time() <= (eff_launch_epoch + total_budget_s)
