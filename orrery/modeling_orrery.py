@@ -1232,7 +1232,11 @@ def _get_flex_attention(device_type: str):
     if device_type != "cuda" or (hasattr(torch, "compiler") and torch.compiler.is_compiling()):
         return flex_attention
     if _COMPILED_FLEX_ATTENTION is None:
-        _COMPILED_FLEX_ATTENTION = torch.compile(flex_attention)
+        # dynamic=False: every distinct (B, H, T, D) gets its own specialised kernel and nothing is generalised after
+        # the fact. Without it, the second distinct shape (e.g. the training shape after a small self-check shape)
+        # triggers a Dynamo "automatic dynamic" recompile, so the kernel the self-check validated would not be the one
+        # training runs. configure_intra_doc_backend therefore runs the self-check at the training (B, T).
+        _COMPILED_FLEX_ATTENTION = torch.compile(flex_attention, dynamic=False)
     return _COMPILED_FLEX_ATTENTION
 
 
@@ -1369,13 +1373,15 @@ def configure_intra_doc_backend(
     device: torch.device | str,
     *,
     selfcheck=None,
+    check_shape: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
     """Apply ``requested`` to every attention module and report what will actually run.
 
     Returns ``{"requested", "resolved" ("flex" | "sdpa" | "n/a"), "selfcheck", "fallback_reason"}``. ``auto`` is
     resolved exactly as ``_doc_attention`` does today (no self-check). ``flex`` on HIP needs an importable triton and a
     passing self-check, else the model is switched to ``sdpa`` with a logged warning. ``selfcheck`` overrides
-    ``intra_doc_selfcheck`` (tests).
+    ``intra_doc_selfcheck`` (tests). ``check_shape`` = (batch, seq_len) of the training micro-batch: the self-check then
+    runs at that shape so the compiled flex kernel it validates is the one training uses (see ``_get_flex_attention``).
     """
     device = torch.device(device)
     gqa = [m for m in model.modules() if isinstance(m, GroupedQueryAttention)]
@@ -1393,7 +1399,8 @@ def configure_intra_doc_backend(
         else:
             run = selfcheck or intra_doc_selfcheck
             first = gqa[0]
-            check = run(first.num_heads, first.num_kv_heads, first.head_dim, device)
+            shape_kw = {"batch": check_shape[0], "seq_len": check_shape[1]} if check_shape else {}
+            check = run(first.num_heads, first.num_kv_heads, first.head_dim, device, **shape_kw)
             result["selfcheck"] = check
             if not check.get("ok"):
                 reason = f"flex self-check failed: {check.get('reason')}"

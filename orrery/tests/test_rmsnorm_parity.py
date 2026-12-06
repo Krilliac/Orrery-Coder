@@ -21,11 +21,12 @@ def _old(x, weight, eps):
 
 
 def _ulp_diff(a, b, dtype):
-    """Max difference in units of the spacing of the larger magnitude, for the given dtype."""
+    """Max difference in units of the dtype's spacing at the value's magnitude (2**floor(log2|x|) * eps)."""
     eps = torch.finfo(dtype).eps
     a, b = a.detach().float(), b.detach().float()
-    scale = torch.maximum(a.abs(), b.abs()).clamp_min(1e-30)
-    return float(((a - b).abs() / (scale * eps)).max())
+    mag = torch.maximum(a.abs(), b.abs()).clamp_min(1e-30)
+    spacing = torch.exp2(torch.floor(torch.log2(mag))) * eps
+    return float(((a - b).abs() / spacing).max())
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -49,6 +50,19 @@ def test_forward_and_grads_match_old_formula(dtype):
     assert _ulp_diff(y_new, y_old, dtype) <= ulp
     assert torch.allclose(x1.grad.float(), x2.grad.float(), rtol=2e-2 if dtype == torch.bfloat16 else 1e-4, atol=1e-5)
     assert torch.allclose(norm.weight.grad, w2.grad, rtol=2e-2 if dtype == torch.bfloat16 else 1e-4, atol=1e-5)
+
+
+def test_fused_rms_norm_is_called(monkeypatch):
+    calls = []
+    real = torch.nn.functional.rms_norm
+
+    def spy(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(modeling.F, "rms_norm", spy)
+    RMSNorm(32)(torch.randn(2, 32))
+    assert calls, "RMSNorm did not take the fused F.rms_norm path"
 
 
 def test_fallback_when_rms_norm_unavailable(monkeypatch):

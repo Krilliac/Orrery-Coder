@@ -3155,7 +3155,14 @@ def _main_body(
     if _intra_req == "flex" and device.type == "cpu" and getattr(model.config, "intra_doc_mask", False):
         print("WARNING: --intra-doc-backend flex has no CPU backward; using sdpa on CPU.", flush=True)
         _intra_req = "sdpa"
-    intra_doc_info = configure_intra_doc_backend(model, _intra_req, device)
+        _cpu_downgrade = "cpu: flex requested, sdpa used"
+    else:
+        _cpu_downgrade = None
+    intra_doc_info = configure_intra_doc_backend(
+        model, _intra_req, device, check_shape=(int(args.batch_size), int(args.seq_len))
+    )
+    if _cpu_downgrade and not intra_doc_info["fallback_reason"]:
+        intra_doc_info["fallback_reason"] = _cpu_downgrade
     _sc = intra_doc_info.get("selfcheck")
     print(
         f"Intra-doc attention backend: requested {intra_doc_info['requested']} -> {intra_doc_info['resolved']}"

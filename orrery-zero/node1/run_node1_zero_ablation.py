@@ -18,6 +18,7 @@ import base64
 from datetime import datetime, timezone
 import inspect
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -124,7 +125,7 @@ def sdpa_known_answer_selfcheck(device="cuda", *, dtype=None, rel_tol: float = 2
             q.to(device=device, dtype=dtype), k.to(device=device, dtype=dtype), v.to(device=device, dtype=dtype), is_causal=True
         )
         rel = float((got.float().cpu() - ref).abs().max() / ref.abs().max().clamp_min(1e-12))
-        info["rel_err"] = rel
+        info["rel_err"] = rel if math.isfinite(rel) else None  # keep the JSON strict (no NaN/Infinity tokens)
         info["ok"] = bool(torch.isfinite(got).all()) and rel <= rel_tol
         if not info["ok"]:
             info["reason"] = f"relative error {rel:.4g} > {rel_tol:g}"
@@ -198,6 +199,7 @@ import gc
 import hashlib
 import importlib.util
 import json
+import math
 import math
 import os
 from pathlib import Path

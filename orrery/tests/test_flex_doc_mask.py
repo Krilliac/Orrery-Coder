@@ -170,7 +170,7 @@ def test_hip_cast_path_fp32_qk_bf16_v_matches_sdpa(monkeypatch):
             q.to(v.dtype), k.to(v.dtype), v, attn_mask=ctx.dense_mask(), is_causal=False, enable_gqa=True
         )
     assert got.dtype == torch.bfloat16
-    assert float((got.float() - ref.float()).abs().max()) < 2e-2 * float(ref.float().abs().max())  # bf16 rounding
+    assert float((got.float() - ref.float()).abs().max()) < 1e-2 * float(ref.float().abs().max())  # bf16 rounding
 
 
 def test_non_hip_path_does_not_cast(monkeypatch):
@@ -215,7 +215,8 @@ def test_train_lm_cpu_run_records_backend_in_run_end(file_sep_env, backend, requ
     assert end["intra_doc_backend"] == requested
     assert end["intra_doc_backend_resolved"] == "sdpa"
     assert end["intra_doc_selfcheck"] is None
-    assert end["intra_doc_fallback_reason"] is None
+    expected_reason = "cpu: flex requested, sdpa used" if backend == "flex" else None
+    assert end["intra_doc_fallback_reason"] == expected_reason
 
 
 def test_selfcheck_nonfinite_reports_none_not_infinity(monkeypatch):
