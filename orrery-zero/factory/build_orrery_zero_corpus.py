@@ -218,8 +218,20 @@ def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> str:
     return sha256_file(path)
 
 
+def _canon_repo(source: str) -> str:
+    """Same normalization as build_pretrain_corpus.canon_repo_name (not importable here: heavy imports)."""
+    low = str(source or "unknown").strip().lower()
+    if low == "bigcode-code-blocks":
+        return low
+    return re.sub(r"-(?:boost-)?v?\d+\.\d+.*$", "", low) or low
+
+
+def _is_bigcode_source(source: Any) -> bool:
+    return str(source or "").strip().lower() == "bigcode-code-blocks"
+
+
 def _canon_module_family(source: str, doc_id: str, group: str) -> str:
-    base_src = re.sub(r"-\d+(?:\.\d+)*$", "", (source or "unknown").lower())
+    base_src = _canon_repo(source)
     raw = str(group or doc_id or "unknown").lower().replace("\\", "/")
     parts = [p for p in raw.split("/") if p]
     if parts and base_src and parts[0].startswith(base_src.split("-")[0]):
@@ -273,7 +285,7 @@ def _make_test_file_content(entry_import: str, fn_names: list[str], tests: list[
 
 def _is_clean_identifier(name: str, decon: OrreryZeroDecontaminator) -> bool:
     low = name.lower()
-    if low in decon.blocked_entry_points:
+    if low in decon.blocked_entry_points or decon.is_blocked_entry_point(name):
         return False
     return not any(tok in low for tok in RESERVED_FN_NAME_TOKENS)
 
@@ -437,13 +449,13 @@ def _load_release_doctest_closures(
     ]
     for origin_label, jp in sources:
         if not jp.is_file():
-            continue
+            raise FileNotFoundError(f"Configured release input {origin_label} is missing: {jp}")
         with jp.open("r", encoding="utf-8") as f:
             for doc_idx, ln in enumerate(f):
                 if not ln.strip():
                     continue
                 d = json.loads(ln)
-                if d.get("source") == "bigcode-code-blocks":
+                if _is_bigcode_source(d.get("source")):
                     continue
                 grp = str(d.get("group") or "")
                 if grp.endswith((".h", ".hpp", ".c", ".cpp", ".cc", ".md", ".rst", ".txt")):
@@ -497,7 +509,7 @@ def _load_curriculum_seeds(
     for split_file, fixed_split in (("train.jsonl", "train"), ("development.jsonl", "dev")):
         jp = curriculum_dir / split_file
         if not jp.is_file():
-            continue
+            raise FileNotFoundError(f"Configured curriculum input {split_file} is missing: {jp}")
         with jp.open("r", encoding="utf-8") as f:
             for idx, ln in enumerate(f):
                 if not ln.strip():
@@ -1195,9 +1207,10 @@ def build_corpus(
     rng = random.Random(seed)
 
     # Hard rejection of older broken foundation releases (B8 / D6)
-    f_norm = str(foundation_dir).lower()
-    if any(bad in f_norm for bad in ("release-001", "release-002", "release-003")):
-        raise ValueError(f"Refusing banned legacy release directory: {foundation_dir}")
+    for release_dir in (foundation_dir, cpt_dir):
+        f_norm = str(Path(release_dir).resolve()).replace("\\", "/").lower()
+        if any(bad in f_norm for bad in ("release-001", "release-002", "release-003")):
+            raise ValueError(f"Refusing banned legacy release directory: {release_dir}")
 
     decon = OrreryZeroDecontaminator()
     print(

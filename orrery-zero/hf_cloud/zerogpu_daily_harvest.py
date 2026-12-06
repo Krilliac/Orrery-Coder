@@ -27,10 +27,12 @@ import argparse
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 import sys
 from typing import Any
+import uuid
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
@@ -45,6 +47,9 @@ PRO_DAILY_ZEROGPU_MINUTES = 40.0
 DEFAULT_MAX_DAILY_MINUTES = 36.0
 DEFAULT_BURST_SECONDS = 60.0
 MAX_BURST_SECONDS = 75.0
+# ``@spaces.GPU(duration=...)`` of each Space endpoint (space_zerogpu/app.py). A burst may hold the GPU for
+# that long, so the ledger records at least this much per call: it can only over-count, never under-count.
+ENDPOINT_DURATION_SECONDS = {"/run_v3_batch": 75.0, "/score_v3_batch": 75.0}
 
 DEFAULT_LEDGER_PATH = WORK_ROOT / "orrery-zero" / "hf_cloud_state" / "zerogpu_ledger.json"
 DEFAULT_HARVEST_DIR = WORK_ROOT / "orrery-zero" / "harvest"
@@ -100,7 +105,16 @@ def save_ledger(data: Mapping[str, Any], ledger_path: Path | None = None) -> Pat
     """Persist the daily UTC ZeroGPU quota ledger JSON outside REPO."""
     p = _assert_outside_repo(ledger_path or DEFAULT_LEDGER_PATH, "ledger_path")
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(dict(data), indent=2) + "\n", encoding="utf-8", newline="\n")
+    tmp = p.with_name(p.name + f".{os.getpid()}.tmp")
+    try:
+        with tmp.open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(dict(data), indent=2) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, p)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
     return p
 
 
@@ -218,6 +232,20 @@ def _write_jsonl(path: Path, rows: Iterable[Mapping[str, Any]]) -> int:
     return count
 
 
+def _open_run_file(path: Path):
+    """Create a new JSONL file for this run. Never opens an existing file (a same-day run is not overwritten)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path.open("x", encoding="utf-8", newline="\n")
+
+
+def _append_rows_durably(handle: Any, rows: Sequence[Mapping[str, Any]]) -> None:
+    """Append rows and force them to disk, so a later failure keeps every completed burst."""
+    for row in rows:
+        handle.write(json.dumps(dict(row), ensure_ascii=False) + "\n")
+    handle.flush()
+    os.fsync(handle.fileno())
+
+
 def harvest_zerogpu_daily(
     *,
     space_id: str,
@@ -266,6 +294,8 @@ def harvest_zerogpu_daily(
         raise ValueError("Input items list is empty")
 
     batches = [loaded_items[i : i + batch_size] for i in range(0, len(loaded_items), batch_size)]
+    endpoint = "/run_v3_batch" if mode == "rollouts" else "/score_v3_batch"
+    burst_seconds = max(float(burst_seconds), DEFAULT_BURST_SECONDS, ENDPOINT_DURATION_SECONDS[endpoint])
     used_before = get_daily_usage_seconds(eff_ledger, utc_date=day)
     cap_seconds = effective_daily_cap_seconds(
         max_daily_minutes=max_daily_minutes,
@@ -318,8 +348,22 @@ def harvest_zerogpu_daily(
     scored_rows: list[dict[str, Any]] = []
     warnings: list[str] = []
 
+    # One new file set per run (never an overwrite of an earlier same-day run); rows are appended and
+    # fsynced after every burst so a failure at burst N keeps bursts 1..N-1.
+    run_id = f"{datetime.now(timezone.utc).strftime('%H%M%S')}-{uuid.uuid4().hex[:8]}"
+    if mode == "rollouts":
+        run_paths = [eff_out / f"dpo_pairs_{day}_{run_id}.jsonl", eff_out / f"critic_rows_{day}_{run_id}.jsonl"]
+        row_lists = [dpo_rows, critic_rows]
+    else:
+        run_paths = [eff_out / f"scored_docs_{day}_{run_id}.jsonl"]
+        row_lists = [scored_rows]
+    run_handles: list[Any] = []
+
     try:
+        for path in run_paths:
+            run_handles.append(_open_run_file(path))
         for batch in batches:
+            starts = [len(rows) for rows in row_lists]
             cur_used = get_daily_usage_seconds(eff_ledger, utc_date=day)
             projected = cur_used + float(burst_seconds)
             over_free_cap = projected > (PRO_DAILY_ZEROGPU_MINUTES * 60.0)
@@ -349,17 +393,19 @@ def harvest_zerogpu_daily(
                         {"id": str(it.get("id") or f"task-{idx}"), "prompt": str(it["prompt"])}
                         for idx, it in enumerate(batch)
                     ]
-                    raw_resp = caller(
-                        "/run_v3_batch",
-                        [json.dumps(payload), model_repo_id, int(k), int(max_new_tokens)],
-                    )
-                    parsed = _decode_json_response(raw_resp)
+                    # Record the estimated burst BEFORE the call: a timeout, a 5xx or an unparsable reply
+                    # after the GPU ran still spends quota, so it must count against the daily cap.
                     record_burst_usage(
                         float(burst_seconds),
                         ledger_path=eff_ledger,
                         utc_date=day,
                         overage=over_free_cap,
                     )
+                    raw_resp = caller(
+                        "/run_v3_batch",
+                        [json.dumps(payload), model_repo_id, int(k), int(max_new_tokens)],
+                    )
+                    parsed = _decode_json_response(raw_resp)
                     bursts_completed += 1
 
                     task_by_id = {str(it.get("id") or f"task-{idx}"): it for idx, it in enumerate(batch)}
@@ -417,17 +463,19 @@ def harvest_zerogpu_daily(
                         }
                         for idx, it in enumerate(batch)
                     ]
-                    raw_resp = caller(
-                        "/score_v3_batch",
-                        [json.dumps(payload), model_repo_id, int(max_length)],
-                    )
-                    parsed = _decode_json_response(raw_resp)
+                    # Record the estimated burst BEFORE the call: a timeout, a 5xx or an unparsable reply
+                    # after the GPU ran still spends quota, so it must count against the daily cap.
                     record_burst_usage(
                         float(burst_seconds),
                         ledger_path=eff_ledger,
                         utc_date=day,
                         overage=over_free_cap,
                     )
+                    raw_resp = caller(
+                        "/score_v3_batch",
+                        [json.dumps(payload), model_repo_id, int(max_length)],
+                    )
+                    parsed = _decode_json_response(raw_resp)
                     bursts_completed += 1
 
                     doc_by_id = {str(it.get("id") or f"doc-{idx}"): it for idx, it in enumerate(batch)}
@@ -448,25 +496,19 @@ def harvest_zerogpu_daily(
                                 "utc_date": day,
                             }
                         )
+                for handle, rows, start in zip(run_handles, row_lists, starts):
+                    _append_rows_durably(handle, rows[start:])
             except ZeroGPUQuotaExceeded:
                 raise
             except Exception as exc:
                 raise RuntimeError(_redact(f"ZeroGPU harvest burst failed: {type(exc).__name__}: {exc}")) from exc
     finally:
+        for handle in run_handles:
+            handle.close()
         if owns_pool and pool is not None:
             pool.close()
 
-    output_files: list[str] = []
-    if mode == "rollouts":
-        dpo_file = eff_out / f"dpo_pairs_{day}.jsonl"
-        critic_file = eff_out / f"critic_rows_{day}.jsonl"
-        _write_jsonl(dpo_file, dpo_rows)
-        _write_jsonl(critic_file, critic_rows)
-        output_files = [str(dpo_file), str(critic_file)]
-    else:
-        score_file = eff_out / f"scored_docs_{day}.jsonl"
-        _write_jsonl(score_file, scored_rows)
-        output_files = [str(score_file)]
+    output_files = [str(path) for path in run_paths]
 
     used_after = get_daily_usage_seconds(eff_ledger, utc_date=day)
     return {

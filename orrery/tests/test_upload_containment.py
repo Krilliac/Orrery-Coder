@@ -1,6 +1,8 @@
 """Linked, hardlinked, reparse-point, outside-root and swapped files must refuse an upload before any network call."""
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 from pathlib import Path
 import stat
@@ -507,24 +509,29 @@ def test_model_audit_runs_on_the_snapshot_not_only_the_original(tmp_path, hub, m
 
 
 def test_dataset_audit_runs_on_the_snapshot_not_only_the_original(tmp_path, hub, monkeypatch):
-    import orrery.release_hygiene as hygiene
+    """Swap a JSON file for remote-code pointers AFTER the source audit and the proof binding have passed.
 
+    Only the audit of the snapshot copies (the bytes about to be uploaded) can still see it.
+    """
     data_dir, proof, manifest = _make_factory_fixture(tmp_path, separate_factory_dir=True)
     meta = data_dir / "meta.json"
     meta.write_text('{"ok": true}', encoding="utf-8")
-    real = hygiene.audit_release_json
-    state = {"calls": 0}
+    proof_obj = json.loads(proof.read_text(encoding="utf-8"))
+    proof_obj["files"]["meta.json"] = {"rows": 1, "sha256": hashlib.sha256(meta.read_bytes()).hexdigest(), "blocked_hits": 0}
+    proof.write_text(json.dumps(proof_obj), encoding="utf-8")
+    real_bind = hf_pro_stream._verify_payload_bound_to_proof
+    state = {"bound": 0}
 
-    def audit_then_swap(directory):
-        result = real(directory)
-        state["calls"] += 1
-        if state["calls"] == 1:
-            meta.write_text(_EVIL_CONFIG, encoding="utf-8")
+    def bind_then_swap(*args, **kwargs):
+        result = real_bind(*args, **kwargs)
+        state["bound"] += 1
+        meta.write_text(_EVIL_CONFIG, encoding="utf-8")
         return result
 
-    monkeypatch.setattr(hygiene, "audit_release_json", audit_then_swap)
+    monkeypatch.setattr(hf_pro_stream, "_verify_payload_bound_to_proof", bind_then_swap)
     with pytest.raises(ValueError, match="remote-code pointers"):
         _publish(data_dir, proof, manifest)
+    assert state["bound"] == 1
     assert hub.calls == []
 
 

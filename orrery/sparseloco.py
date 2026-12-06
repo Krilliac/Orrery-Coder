@@ -119,19 +119,46 @@ def pack_sparse_delta(
 
 
 def unpack_sparse_delta(blob: bytes, template: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    """Reconstruct dense FP32 pseudo-gradients from a SparseLoCo compressed blob."""
+    """Reconstruct dense FP32 pseudo-gradients from a SparseLoCo compressed blob.
+
+    Strict: every floating-point template tensor must be present, no blob key may fall outside the
+    template, and sparse indexes must lie in ``[0, numel)``. An empty or partial delta is an error, never
+    a silent no-op.
+    """
     out: dict[str, torch.Tensor] = {}
     with np.load(io.BytesIO(blob)) as z:
+        known = {
+            f"{name}__{suffix}"
+            for name, ref in template.items()
+            if ref.is_floating_point()
+            for suffix in ("dense", "idx", "q", "scale")
+        }
+        unknown = sorted(set(z.files) - known)
+        if unknown:
+            raise ValueError(f"Delta blob has keys outside the template: {unknown[:5]}")
+        missing: list[str] = []
         for name, ref in template.items():
+            if not ref.is_floating_point():
+                continue
             if f"{name}__dense" in z:
                 out[name] = torch.from_numpy(z[f"{name}__dense"]).float().view_as(ref)
             elif f"{name}__idx" in z:
                 idx = torch.from_numpy(z[f"{name}__idx"]).long()
                 q = torch.from_numpy(z[f"{name}__q"]).float()
                 scale = float(z[f"{name}__scale"][0])
+                if idx.numel() != q.numel():
+                    raise ValueError(f"Delta tensor {name!r} has {idx.numel()} indexes for {q.numel()} values")
+                if idx.numel() and (int(idx.min()) < 0 or int(idx.max()) >= ref.numel()):
+                    raise ValueError(f"Delta tensor {name!r} has an index outside [0, {ref.numel()})")
                 flat = torch.zeros(ref.numel(), dtype=torch.float32)
                 flat[idx] = q * scale
                 out[name] = flat.view_as(ref)
+            else:
+                missing.append(name)
+        if missing:
+            raise ValueError(f"Delta blob is missing {len(missing)} template tensors: {missing[:5]}")
+    if not out:
+        raise ValueError("Delta blob holds no tensors")
     return out
 
 
@@ -154,7 +181,9 @@ class SparseLoCoCoordinator:
         # Canonical keys (no ``_orig_mod``); tied tensors are held once under their first key.
         self.aliases: dict[str, str] = tied_state_aliases(model)
         self.weights: dict[str, torch.Tensor] = {
-            k: v.detach().float().cpu().clone()
+            # Floating tensors are held in FP32; integer/bool buffers keep their ORIGINAL dtype so the
+            # strict delta check can tell which keys a worker is required to send.
+            k: (v.detach().float() if v.is_floating_point() else v.detach()).cpu().clone()
             for k, v in canonical_state_dict(model).items()
             if k not in self.aliases
         }

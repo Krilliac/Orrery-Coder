@@ -42,7 +42,8 @@ from orrery.data_pipeline import (
 from orrery.train_lm import legacy_tokenizer_problems
 
 DEFAULT_FOUNDATION_R004 = Path(r"D:\CodexScratch\orrery-coder-20261201\data\foundation-03\release-004")
-DEFAULT_CPT_V2_DIR = Path(r"D:\CodexScratch\orrery-coder-20261201\data\cpt-v2")
+# The CPT corpus has no built-in location: pass --cpt-dir (or ORRERY_CPT_V2_DIR), or opt out with --no-cpt.
+CPT_V2_DIR_ENV = "ORRERY_CPT_V2_DIR"
 
 _FORBIDDEN_RELEASES = ("release-001", "release-002", "release-003")
 
@@ -87,9 +88,9 @@ def canon_repo_name(source: str) -> str:
 def canon_module_family(source: str, group: str, doc_id: str) -> str:
     """Normalize (repo, module/group family) so split boundaries hold across corpora."""
     repo = canon_repo_name(source)
-    g = str(group or "").replace("\\", "/").strip("/")
+    g = str(group or "").replace("\\", "/").strip("/").lower()
     if not g and ":" in str(doc_id or ""):
-        g = str(doc_id).split(":", 1)[1].replace("\\", "/").strip("/")
+        g = str(doc_id).split(":", 1)[1].replace("\\", "/").strip("/").lower()
     return f"{repo}::{g or repo}"
 
 
@@ -246,9 +247,10 @@ def _pack_u16(ids: list[int]) -> bytes:
 
 
 def _validate_source_dir_safe(path: Path) -> None:
-    norm = str(path).replace("\\", "/").lower()
+    resolved = Path(path).resolve()  # resolves symlinks and relative spellings
+    norm = str(resolved).replace("\\", "/").lower()
     for bad in _FORBIDDEN_RELEASES:
-        if f"/{bad}" in norm or norm.endswith(bad):
+        if any(part.lower().startswith(bad) for part in (*resolved.parts, *Path(path).parts)):
             raise ValueError(f"Refusing superseded foundation release path: {path}")
     if "opencodeinstruct" in norm or "program-foundation-03" in norm or "instruct-03" in norm:
         raise ValueError(f"Refusing LLM-generated OpenCodeInstruct source: {path}")
@@ -295,7 +297,7 @@ def _write_train_shards(
 def build_pretrain_corpus(
     *,
     foundation_dir: Path = DEFAULT_FOUNDATION_R004,
-    cpt_dir: Path = DEFAULT_CPT_V2_DIR,
+    cpt_dir: Path | None = None,
     tokenizer_dir: Path,
     out_dir: Path,
     manifest_out: Path,
@@ -329,6 +331,8 @@ def build_pretrain_corpus(
     if v2_mode and (out_dir / "manifest.json").exists():
         raise FileExistsError(f"v2 options require a new shard set; {out_dir} already holds a manifest.json")
     _validate_source_dir_safe(foundation_dir)
+    if cpt_dir is not None:
+        _validate_source_dir_safe(cpt_dir)
     if not foundation_dir.is_dir():
         raise FileNotFoundError(f"Missing foundation release directory: {foundation_dir}")
 
@@ -337,6 +341,10 @@ def build_pretrain_corpus(
     if not r4_train.is_file() or not r4_dev.is_file():
         raise FileNotFoundError(f"Expected train_documents.jsonl and dev_documents.jsonl in {foundation_dir}")
 
+    # cpt_dir=None is the only opt-out. A configured directory must exist and hold both files, so a
+    # mistyped path can never silently produce a corpus without the CPT documents.
+    if cpt_dir is not None and not cpt_dir.is_dir():
+        raise FileNotFoundError(f"Configured cpt_dir is missing: {cpt_dir} (pass cpt_dir=None / --no-cpt to build without CPT)")
     cpt_train = cpt_dir / "train_documents.jsonl" if cpt_dir is not None else None
     cpt_dev = cpt_dir / "dev_documents.jsonl" if cpt_dir is not None else None
 
@@ -360,8 +368,10 @@ def build_pretrain_corpus(
     input_jsonl_sha256: dict[str, str] = {}
 
     def _iter_jsonl_rows(path: Path | None, origin_label: str) -> list[dict[str, Any]]:
-        if path is None or not path.is_file():
+        if path is None:
             return []
+        if not path.is_file():
+            raise FileNotFoundError(f"Configured input {origin_label} is missing: {path}")
         rows: list[dict[str, Any]] = []
         digest = hashlib.sha256()
         with path.open("rb") as fh:
@@ -614,7 +624,7 @@ def build_pretrain_corpus(
         "format_version": MANIFEST_FORMAT_VERSION_SHARDED,
         "dtype": "uint16",
         "dataset": "orrery-zero-permissive-code-v1",
-        "config": "release-004+cpt-v2-permissive",
+        "config": "release-004+cpt-v2-permissive" if cpt_dir is not None else "release-004",
         "split": "train",
         "text_field": "text",
         "tokenizer_dir": manifest_tok_dir,
@@ -793,7 +803,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Build Orrery-Zero permissive pretraining shards (B8).")
     p.add_argument("--work-root", type=Path, default=None, help="external work root for default tokenizer/out dirs")
     p.add_argument("--foundation-dir", type=Path, default=DEFAULT_FOUNDATION_R004)
-    p.add_argument("--cpt-dir", type=Path, default=DEFAULT_CPT_V2_DIR)
+    p.add_argument("--cpt-dir", type=Path, default=None, help=f"CPT corpus directory (or set {CPT_V2_DIR_ENV})")
+    p.add_argument("--no-cpt", action="store_true", default=False, help="build without the CPT corpus (explicit opt-out)")
     p.add_argument("--tokenizer-dir", type=Path, default=None)
     p.add_argument("--out-dir", type=Path, default=None)
     p.add_argument(
@@ -823,6 +834,14 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Comma-separated fractions in (0,1), e.g. 0.25,0.5; writes nested subset shard sets under out-dir",
     )
     args = p.parse_args(argv)
+    if args.no_cpt:
+        if args.cpt_dir is not None:
+            p.error("--no-cpt and --cpt-dir are mutually exclusive")
+    elif args.cpt_dir is None:
+        env_cpt = os.environ.get(CPT_V2_DIR_ENV)
+        if not env_cpt:
+            p.error(f"specify --cpt-dir (or set {CPT_V2_DIR_ENV}), or pass --no-cpt to build without CPT")
+        args.cpt_dir = Path(env_cpt)
     if args.tokenizer_dir is None or args.out_dir is None:
         work_default = default_work_root(args.work_root)
         if args.tokenizer_dir is None:

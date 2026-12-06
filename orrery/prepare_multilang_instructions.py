@@ -115,6 +115,10 @@ def screen_row(row: dict, blocked: set[tuple[str, ...]]) -> tuple[dict | None, s
     if any(gram in blocked for gram in ngrams(words(text))):
         return None, "benchmark_or_existing_dev_overlap"
     fenced = [(language.lower(), code.strip()) for language, code in FENCES.findall(response)]
+    if "```" in FENCES.sub("", response):
+        return None, "unclosed_fence"
+    if any(not lang for lang, _ in fenced):
+        return None, "unlabeled_block"
     accepted = [(LANGUAGES[lang], code) for lang, code in fenced if lang in LANGUAGES]
     if not accepted:
         return None, "unsupported_or_unlabeled_language"

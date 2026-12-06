@@ -26,6 +26,9 @@ def _write_minimal_model_release(
     cfg = config if config is not None else {
         "num_experts": 1,
         "trunk_layer_types": ["gqa"],
+        "hidden_size": 8,
+        "num_hidden_layers": 1,
+        "vocab_size": 16,
         "auto_map": dict(CANONICAL_AUTO_MAP),
     }
     if "auto_map" not in cfg:
@@ -41,18 +44,31 @@ def _write_minimal_model_release(
     return rel_dir
 
 
-def _write_valid_gguf(path: Path, *, tensor_name: str = "blk.0.attn_q.weight") -> Path:
+def _write_valid_gguf(
+    path: Path,
+    *,
+    tensor_name: str = "blk.0.attn_q.weight",
+    embedding_length: int = 8,
+    block_count: int = 1,
+    vocab_size: int = 16,
+) -> Path:
     def pack_str(s: str) -> bytes:
         b = s.encode("utf-8")
         return struct.pack("<Q", len(b)) + b
 
     buf = bytearray()
     buf += b"GGUF"
-    buf += struct.pack("<IQQ", 3, 1, 1)  # version=3, n_tensors=1, n_kv=1
-    # 1 string KV: general.architecture = "qwen3"
+    buf += struct.pack("<IQQ", 3, 1, 4)  # version=3, n_tensors=1, n_kv=4
+    # general.architecture = "qwen3", then the dimensions that tie it to a release config
     buf += pack_str("general.architecture")
     buf += struct.pack("<I", 8)  # string type
     buf += pack_str("qwen3")
+    for key, value in (
+        ("qwen3.embedding_length", embedding_length),
+        ("qwen3.block_count", block_count),
+        ("qwen3.vocab_size", vocab_size),
+    ):
+        buf += pack_str(key) + struct.pack("<II", 4, value)  # uint32
     # 1 tensor header: 1D F32 len 4 at offset 0
     buf += pack_str(tensor_name)
     buf += struct.pack("<I", 1)
@@ -102,7 +118,13 @@ def _make_factory_fixture(
                 "blocked_ast_hashes_count": 6900,
                 "blocked_15grams_count": 33000,
                 "blocked_hits": blocked_hits,
-                "files": {"train.jsonl": {"rows": 1, "blocked_hits": blocked_hits}},
+                "files": {
+                    "train.jsonl": {
+                        "rows": 1,
+                        "sha256": hashlib.sha256(train_jsonl.read_bytes()).hexdigest(),
+                        "blocked_hits": blocked_hits,
+                    }
+                },
             },
             indent=2,
         ),
@@ -2577,12 +2599,12 @@ def test_zerogpu_daily_harvest_quota_ledger_and_workflows(tmp_path):
     )
     assert roll_res["executed"] is True
     assert roll_res["bursts_completed"] == 2
-    assert roll_res["used_seconds_today"] == pytest.approx(120.0)
+    assert roll_res["used_seconds_today"] == pytest.approx(150.0)  # 2 bursts, each at the 75s endpoint duration
     assert roll_res["dpo_pairs_count"] == 2
     assert roll_res["critic_rows_count"] == 4
     dpo_lines = [
         json.loads(ln)
-        for ln in (out_dir / f"dpo_pairs_{day}.jsonl").read_text(encoding="utf-8").splitlines()
+        for ln in Path(roll_res["output_files"][0]).read_text(encoding="utf-8").splitlines()
         if ln.strip()
     ]
     assert dpo_lines[0]["chosen"] == "def add1(x): return x + 1"
@@ -2631,11 +2653,11 @@ def test_zerogpu_daily_harvest_quota_ledger_and_workflows(tmp_path):
     )
     assert score_res["scored_docs_count"] == 2
     assert score_res["accepted_docs_count"] == 1
-    assert score_res["used_seconds_today"] == pytest.approx(180.0)
+    assert score_res["used_seconds_today"] == pytest.approx(225.0)
 
     # Hard-stop before 36m/40m cap, plus graceful mid-loop stop & --allow-paid-overage override
-    hv.record_burst_usage(1950.0, ledger_path=ledger, utc_date=day)  # total now 2130s = 35.5m
-    # With 30s remaining (< 60s burst), 0 bursts fit -> ZeroGPUQuotaExceeded
+    hv.record_burst_usage(1905.0, ledger_path=ledger, utc_date=day)  # total now 2130s = 35.5m
+    # With 30s remaining (< 75s burst), 0 bursts fit -> ZeroGPUQuotaExceeded
     with pytest.raises(hv.ZeroGPUQuotaExceeded, match="allow-paid-overage"):
         hv.harvest_zerogpu_daily(
             space_id="u/orrery-zero-studio",

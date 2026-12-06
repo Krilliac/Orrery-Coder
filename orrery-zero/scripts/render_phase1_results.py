@@ -212,6 +212,9 @@ def _render_kernels_section(bench: dict[str, Any] | None, ablation: dict[str, An
 
     if ablation is not None:
         arms = ablation.get("arms") or {}
+        # An interrupted or incomplete run must not read as a finished measurement.
+        incomplete = bool(ablation.get("partial")) or ablation.get("completed", True) is False
+        tag = "[PARTIAL - run did not complete]" if incomplete else "[MEASURED]"
         gqa = arms.get("arm5_v3_gqa") or {}
         hyb = arms.get("arm6_v3_hybrid") or {}
         vs_r13 = ablation.get("vs_round13") or {}
@@ -223,10 +226,10 @@ def _render_kernels_section(bench: dict[str, Any] | None, ablation: dict[str, An
         lines.append(
             f"- **Node1 RX 9060 XT Legacy 50-Step v3 Ablation (`{ablation.get('device')}`, seed `{ablation.get('seed')}` — 1 seed, 50 steps, un-matched params + all pillars on):** "
             f"`arm6_v3_hybrid` (`{_fmt_num((hyb.get('param_summary') or {}).get('total_params'))}` params) ran at `{hyb.get('steady_state_tokens_per_second')}` tok/s vs "
-            f"`arm5_v3_gqa` (`{_fmt_num((gqa.get('param_summary') or {}).get('total_params'))}` params) at `{gqa.get('steady_state_tokens_per_second')}` tok/s [MEASURED] "
+            f"`arm5_v3_gqa` (`{_fmt_num((gqa.get('param_summary') or {}).get('total_params'))}` params) at `{gqa.get('steady_state_tokens_per_second')}` tok/s {tag} "
             f"(vs Round 13 eager baseline `{vs_r13.get('r13_hybrid_tok_per_sec')}` tok/s -> `{vs_r13.get('hybrid_tok_per_sec_speedup')}x` vs eager). "
             f"Held-out supervised CE (`{hyb.get('heldout_total_tokens')}` tokens): `{hyb.get('heldout_overall_ce')}` vs `{gqa.get('heldout_overall_ce')}` (not adopted as trunk evidence pending A1). "
-            f"At `16k` context on Node1, hybrid prefill measured `{h16.get('prefill_ms')}` ms{h16_iters} (`{h16.get('total_cache_mb')}` MB cache) vs dense `arm1_dense_16k` `{d16.get('prefill_ms')}` ms{d16_iters} (`{d16.get('total_cache_mb')}` MB cache) [MEASURED]."
+            f"At `16k` context on Node1, hybrid prefill measured `{h16.get('prefill_ms')}` ms{h16_iters} (`{h16.get('total_cache_mb')}` MB cache) vs dense `arm1_dense_16k` `{d16.get('prefill_ms')}` ms{d16_iters} (`{d16.get('total_cache_mb')}` MB cache) {tag}."
         )
         lines.append("")
     return lines

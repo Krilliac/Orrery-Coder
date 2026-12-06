@@ -185,7 +185,7 @@ def test_v2_flags_default_off_signature(tmp_path, monkeypatch):
     assert sig["split_by"].default == "module_family"
     assert sig["near_dup"].default is False
     assert tuple(sig["subset_fractions"].default) == ()
-    args = B._parse_args([])
+    args = B._parse_args(["--no-cpt"])
     assert args.split_by == "module_family" and not args.near_dup_filter and args.subset_fractions == ""
     assert args.manifest_out is None
 
@@ -201,7 +201,7 @@ def test_default_path_has_no_v2_keys_and_is_deterministic(tmp_path):
     for name in ("o1", "o2"):
         out = tmp_path / name
         m = B.build_pretrain_corpus(
-            foundation_dir=found, cpt_dir=tmp_path / "nocpt", tokenizer_dir=TOKENIZER_DIR, out_dir=out,
+            foundation_dir=found, cpt_dir=None, tokenizer_dir=TOKENIZER_DIR, out_dir=out,
             manifest_out=out / "m.json", min_val_tokens=1, decontaminate=False, shard_tokens=500,
         )
         assert not ({"split_by", "near_dup", "subsets", "true_unique_train_tokens", "repos_by_split"} & set(m))
@@ -234,7 +234,7 @@ def test_default_args_match_base_commit_golden(tmp_path):
     _write_jsonl(found / "dev_documents.jsonl", [{"id": "q/z.py", "source": "q-1.0.0", "group": "q/z", "text": _body("z", 15)}])
     out = tmp_path / "out"
     B.build_pretrain_corpus(
-        foundation_dir=found, cpt_dir=tmp_path / "nocpt", tokenizer_dir=TOKENIZER_DIR, out_dir=out,
+        foundation_dir=found, cpt_dir=None, tokenizer_dir=TOKENIZER_DIR, out_dir=out,
         manifest_out=out / "m.json", min_val_tokens=1, decontaminate=False, shard_tokens=500,
     )
     got = {

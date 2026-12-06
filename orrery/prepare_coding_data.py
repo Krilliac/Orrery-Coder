@@ -64,13 +64,31 @@ def prompt_key(text: str) -> str:
     return digest(" ".join(re.sub(r"\b\d+(?:\.\d+)?\b", "<number>", text.lower()).split()))
 
 
+PYTHON_FENCE_TAGS = frozenset({"", "py", "python", "python3", "py3"})
+# Fences that hold plain data, never code that could run: allowed to sit beside the screened python.
+INERT_FENCE_TAGS = frozenset({"text", "txt", "output", "plaintext", "json"})
+
+
 def python_blocks(response: str) -> list[str]:
     blocks = []
     for match in FENCES.finditer(response):
-        if match.group(1).lower() not in ("", "py", "python"):
+        if match.group(1).lower() not in PYTHON_FENCE_TAGS:
             continue
         blocks.append(match.group(2).strip())
     return blocks
+
+
+def unscreened_fence(response: str) -> bool:
+    """True when the response has a code fence that python_blocks would not screen.
+
+    The whole raw response is written out, so every fence must be either screened python or an inert
+    data fence; a bash/sh/other-language fence, or an unclosed fence, rejects the response.
+    """
+    for match in FENCES.finditer(response):
+        tag = match.group(1).lower()
+        if tag not in PYTHON_FENCE_TAGS and tag not in INERT_FENCE_TAGS:
+            return True
+    return "```" in FENCES.sub("", response)
 
 
 def inspect_example(row: dict[str, Any], blocked: set[tuple[str, ...]]) -> tuple[dict[str, Any] | None, str]:
@@ -89,6 +107,8 @@ def inspect_example(row: dict[str, Any], blocked: set[tuple[str, ...]]) -> tuple
         return None, "chat_control_token"
     if any(gram in blocked for gram in ngrams(words(full))):
         return None, "benchmark_15_word_overlap"
+    if unscreened_fence(response):
+        return None, "unscreened_fence"
     blocks = python_blocks(response)
     if not blocks:
         return None, "no_python_block"
@@ -143,6 +163,7 @@ def benchmark_ngrams(paths: list[Path]) -> set[tuple[str, ...]]:
                 # These files are used only as exclusion material.
                 text = "\n".join(str(row.get(key, "")) for key in (
                     "prompt", "text", "code", "canonical_solution", "test", "test_list",
+                    "reference", "tests", "solution", "entry_point",
                 ))
                 result.update(ngrams(words(text)))
     return result
