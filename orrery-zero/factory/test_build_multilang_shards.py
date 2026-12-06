@@ -544,9 +544,14 @@ def test_manifest_counts_unknown_provenance_for_each_emitted_training_copy(speci
         train.write_text(
             "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8",
         )
+        held = split / "heldout" / f"{lang}.jsonl"
+        held.write_bytes(b"")
         split_languages[lang] = {"train_bytes": sum(len(row["text"].encode("utf-8")) for row in rows),
-                                 "train_sha256": M.compute_file_sha256(train)}
-    M._write_json(split / M.SPLIT_MANIFEST_NAME, {"languages": split_languages})
+                                 "train_sha256": M.compute_file_sha256(train),
+                                 "heldout_sha256": M.compute_file_sha256(held)}
+    M._write_json(split / M.SPLIT_MANIFEST_NAME, {
+        "languages": split_languages,
+        "heldout_clean": {"sha256": M.compute_file_sha256(split / "heldout" / "heldout_clean.jsonl")}})
 
     # Seed 1 puts Python row 6 in validation. It has two copies, while row 7 is unselected.
     copies = {1: [1], len(python_rows): [2, 2, 2, 2, 2, 1, 2, 0]}
@@ -1044,3 +1049,31 @@ def test_heldout_near_dup_exposure_to_train_is_measured_not_dropped(tmp_path):
     # measured only: the held-out set and its docs are exactly the unexposed run's
     assert man2["languages"]["python"]["heldout_docs"] == base["languages"]["python"]["heldout_docs"]
     assert man2["languages"]["python"]["heldout_repos_list"] == man1["languages"]["python"]["heldout_repos_list"]
+
+
+def _tamper_and_build(split_dir, tmp_path, tok, relpath, new_bytes=None, drop_key=None):
+    split_dir = Path(shutil.copytree(split_dir, tmp_path / "splitcopy"))  # the fixture is shared; never edit it
+    man = json.loads((split_dir / M.SPLIT_MANIFEST_NAME).read_bytes())
+    gen = M.split_generation_dir(split_dir, man)
+    if new_bytes is not None:
+        (gen / relpath).write_bytes(new_bytes)
+    if drop_key is not None:
+        # the manifest is read as-is by the builder, so edit it in place
+        lang, key = drop_key
+        man["languages"][lang].pop(key)
+        (split_dir / M.SPLIT_MANIFEST_NAME).write_text(json.dumps(man), encoding="utf-8")
+    return _shards(split_dir, tok, tmp_path / "out")
+
+
+@pytest.mark.parametrize("relpath", ["train/python.jsonl", "heldout/go.jsonl", "heldout/heldout_clean.jsonl"])
+def test_shards_refuse_split_files_that_differ_from_the_manifest(split_dir, tmp_path, relpath):
+    tok = tiny_tokenizer_dir()
+    with pytest.raises(ValueError, match="does not match the sha256"):
+        _tamper_and_build(split_dir, tmp_path, tok, relpath, new_bytes=b'{"text": "tampered", "repo": "x/y"}\n')
+    assert not (tmp_path / "out" / "manifest.json").exists()
+
+
+def test_shards_refuse_split_manifest_without_recorded_sha(split_dir, tmp_path):
+    tok = tiny_tokenizer_dir()
+    with pytest.raises(ValueError, match="records no sha256"):
+        _tamper_and_build(split_dir, tmp_path, tok, "", drop_key=("python", "train_sha256"))

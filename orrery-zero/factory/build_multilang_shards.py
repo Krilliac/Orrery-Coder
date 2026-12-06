@@ -1147,6 +1147,22 @@ def run_shards(
     return manifest
 
 
+def _verify_split_files(split_dir: Path, split_manifest: dict[str, Any], languages: Sequence[str]) -> None:
+    """Refuse to build shards from split files that differ from what the split manifest recorded."""
+    expected = [
+        (split_dir / side / f"{lang}.jsonl", split_manifest["languages"][lang].get(key), f"{lang} {side}")
+        for lang in languages for side, key in (("train", "train_sha256"), ("heldout", "heldout_sha256"))
+    ]
+    clean = split_manifest.get("heldout_clean")
+    if isinstance(clean, dict):
+        expected.append((split_dir / "heldout" / "heldout_clean.jsonl", clean.get("sha256"), "heldout_clean"))
+    for path, digest, label in expected:
+        if not isinstance(digest, str) or not digest:
+            raise ValueError(f"split manifest records no sha256 for {label}; refusing to read unverified files")
+        if compute_file_sha256(path) != digest:
+            raise ValueError(f"{label}: {path} does not match the sha256 in the split manifest")
+
+
 def _build_shards(
     *,
     split_dir: Path,
@@ -1183,6 +1199,7 @@ def _build_shards(
         checked_path(out_dir / f"heldout_{lang}.jsonl", for_write=True)
     checked_path(out_dir / "heldout_clean.jsonl", for_write=True)
     checked_path(split_dir / "heldout" / "heldout_clean.jsonl")
+    _verify_split_files(split_dir, split_manifest, split_languages)
     if not (0.0 < sample_fraction <= 1.0):
         raise ValueError("sample_fraction must be in (0, 1]")
     out_dir.mkdir(parents=True, exist_ok=True)
