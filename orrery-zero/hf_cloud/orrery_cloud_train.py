@@ -2387,6 +2387,9 @@ _SIGTERM_COUNT = 0
 _SIGTERM_LOGGED = False
 _IN_CRITICAL_WRITE = False
 _PENDING_EXIT_CODE = 0
+# True from handler installation until train_lm.main returns: train_lm's setup (and its post-restore packaging) has
+# no code that reads _WORKER_STOP, so a SIGTERM there must unwind with SystemExit instead of being recorded.
+_PHASE_PRE = False
 _RETRY_SLICE_S = 0.05
 _RETRY_TLS = threading.local()
 _TAIL_SIGTERM_RESTORE: list[Any] = [None]
@@ -2413,31 +2416,38 @@ def _note_sigterm() -> None:
         print("WARNING: SIGTERM received during the post-training tail; no further retries", file=sys.stderr, flush=True)
 
 
-def _atomic_write_text(path: Path, text: str, *, critical: bool = False) -> None:
+def _atomic_write_text(path: Path, text: str) -> None:
     """Write ``text`` to ``path`` through a unique temp file in the same directory (flush + fsync + ``os.replace``),
-    so an interruption leaves either the old file or the new one, never a truncated file. With ``critical`` a
-    second SIGTERM that arrives meanwhile is deferred and turned into ``SystemExit`` right after the write."""
-    global _IN_CRITICAL_WRITE, _PENDING_EXIT_CODE
+    so an interruption leaves either the old file or the new one, never a truncated file."""
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
-    if critical:
-        _IN_CRITICAL_WRITE = True
     try:
+        with open(tmp, "xb") as fh:
+            fh.write(text.encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
         try:
-            with open(tmp, "xb") as fh:
-                fh.write(text.encode("utf-8"))
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, path)
-        except BaseException:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-            raise
-    finally:
-        if critical:
-            _IN_CRITICAL_WRITE = False
-    if critical and _PENDING_EXIT_CODE:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _enter_critical() -> None:
+    """Start a critical section: a second SIGTERM is recorded and raised by ``_leave_critical`` instead. Must be
+    the first statement of the section, before any serialisation or path work it protects."""
+    global _IN_CRITICAL_WRITE
+    _IN_CRITICAL_WRITE = True
+
+
+def _leave_critical() -> None:
+    """End the critical section; raise the deferred ``SystemExit`` if a second SIGTERM arrived meanwhile. Call it
+    from a ``finally`` so the deferred exit wins even when the protected write raised (that error stays as the
+    exception context)."""
+    global _IN_CRITICAL_WRITE, _PENDING_EXIT_CODE
+    _IN_CRITICAL_WRITE = False
+    if _PENDING_EXIT_CODE:
         code, _PENDING_EXIT_CODE = _PENDING_EXIT_CODE, 0
         raise SystemExit(code)
 
@@ -2510,12 +2520,21 @@ def _with_upload_retry(
 
 
 def _reset_sigterm_state() -> None:
-    global _WORKER_STOP, _SIGTERM_COUNT, _SIGTERM_LOGGED, _IN_CRITICAL_WRITE, _PENDING_EXIT_CODE
+    global _WORKER_STOP, _SIGTERM_COUNT, _SIGTERM_LOGGED, _IN_CRITICAL_WRITE, _PENDING_EXIT_CODE, _PHASE_PRE
     _WORKER_STOP = False
     _SIGTERM_COUNT = 0
     _SIGTERM_LOGGED = False
     _IN_CRITICAL_WRITE = False
     _PENDING_EXIT_CODE = 0
+    _PHASE_PRE = False
+
+
+def _end_pre_phase() -> None:
+    """train_lm.main has returned or raised: the tail behaviour (flag only) applies from here on."""
+    global _PHASE_PRE, _WORKER_STOP
+    _PHASE_PRE = False
+    if _SIGTERM_COUNT > 0:
+        _WORKER_STOP = True
 
 
 def _mark_stopped_by_signal() -> None:
@@ -2532,17 +2551,24 @@ def _install_tail_sigterm_handler() -> Any:
     ``train_lm`` saves it as the previous handler, replaces it while training and restores it before its final
     eval, sampling and packaging, so a SIGTERM there (and in the tail: final flush, release commit, receipt) still
     reaches us. First SIGTERM: set ``_WORKER_STOP`` (retries stop at once; the in-flight commit finishes or fails
-    through the normal path). Second SIGTERM: ``SystemExit(143)``, deferred until a critical receipt write ends.
+    through the normal path). Before ``train_lm.main`` returns the first SIGTERM raises ``SystemExit(143)``. Second SIGTERM in the tail:
+    ``SystemExit(143)``, deferred until a critical receipt write ends.
     The handler is async-signal-safe: plain assignments only. Returns a callable restoring the previous handler.
     A no-op where SIGTERM is unavailable or this is not the main thread."""
+    global _PHASE_PRE
     _reset_sigterm_state()
     sigterm = getattr(signal, "SIGTERM", None)
     if sigterm is None:
         return lambda: None
+    _PHASE_PRE = True
 
     def _handler(signum: int, frame: Any) -> None:  # noqa: ARG001
         global _WORKER_STOP, _SIGTERM_COUNT, _PENDING_EXIT_CODE
         _SIGTERM_COUNT += 1
+        if _PHASE_PRE:
+            # Before train_lm.main returns nothing reads the stop flag: unwind through train_lm into the
+            # worker's normal error path instead of letting training run on.
+            raise SystemExit(128 + int(signum))
         _WORKER_STOP = True
         if _SIGTERM_COUNT >= 2:
             if _IN_CRITICAL_WRITE:
@@ -2894,7 +2920,7 @@ class _BackgroundCheckpointUploader:
 
     def _run(self) -> None:
         next_due = time.monotonic()
-        while not self._stop_evt.is_set() and not _WORKER_STOP:
+        while not self._stop_evt.is_set() and not (_WORKER_STOP and not _PHASE_PRE):
             now = time.monotonic()
             if now >= next_due:
                 try:
@@ -3387,6 +3413,7 @@ def _run_remote_worker_impl(
     try:
         metrics = train_lm.main(train_argv)
     except BaseException:
+        _end_pre_phase()
         # Training failed: still try to flush the last state, but never let a flush failure mask the original error.
         if uploader is not None:
             try:
@@ -3400,6 +3427,7 @@ def _run_remote_worker_impl(
                 )
         raise
     else:
+        _end_pre_phase()
         if isinstance(metrics, dict) and metrics.get("stopped_by_signal"):
             _mark_stopped_by_signal()
         if uploader is not None:
@@ -3607,7 +3635,11 @@ def _run_remote_worker_impl(
                     deadline_epoch=eff_launch_epoch + total_budget_s,
                 )
             except BaseException:
-                _atomic_write_text(receipt_path, json.dumps(receipt, indent=2) + "\n", critical=True)
+                _enter_critical()
+                try:
+                    _atomic_write_text(receipt_path, json.dumps(receipt, indent=2) + "\n")
+                finally:
+                    _leave_critical()
                 raise
         receipt["release_uploaded"] = True
         receipt["uploaded"] = True
