@@ -77,6 +77,11 @@ ENDPOINT_DURATION_SECONDS = {"/run_v3_batch": 75.0, "/score_v3_batch": 75.0}
 # so queueing and cold start, however long, cannot let it leave the window early. The margin only covers clock
 # skew between us and HF.
 ROLLING_WINDOW = timedelta(hours=24)
+# Upper bound we assume for queueing + cold start before a burst's GPU lease begins (no client timeout exists for
+# ``gradio_client`` predict, so this is a conservative constant). A burst always carries a provisional end of
+# start + its charge + this bound, and a burst with no end stamp at all counts for this much longer, so a missing
+# or failed end stamp can only over-count.
+MAX_QUEUE_WAIT_S = 30 * 60.0
 WINDOW_SAFETY_MARGIN = timedelta(minutes=5)
 
 DEFAULT_LEDGER_PATH = WORK_ROOT / "orrery-zero" / "hf_cloud_state" / "zerogpu_ledger.json"
@@ -192,6 +197,11 @@ def ledger_lock(ledger_path: Path | None = None, *, timeout: float = LOCK_TIMEOU
     the lock when the holder's handle closes or the process dies, so there is no stale-lock case. Every acquisition
     opens its own handle, so two threads of one process exclude each other too. Raises ``TimeoutError`` (fail
     closed: the caller must not spend quota) if the lock cannot be taken within ``timeout`` seconds.
+
+    NOT re-entrant: taking it again while this thread or process already holds it (same ledger) blocks until the
+    timeout and raises. Code inside the ``with`` must use the unlocked helpers (``load_ledger``, ``save_ledger``,
+    ``rolling_usage_seconds``, ``_append_burst``), never ``get_daily_usage_seconds``, ``record_burst_usage``,
+    ``charge_if_under_cap`` or ``finish_burst``.
     """
     p = _assert_outside_repo(ledger_path or DEFAULT_LEDGER_PATH, "ledger_path")
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -254,8 +264,9 @@ def rolling_usage_seconds(data: Mapping[str, Any], clock: datetime) -> float:
     """Sum of recorded ZeroGPU seconds inside the 24 h window ending at ``clock`` (plus safety margin).
 
     Timestamped bursts count when their time is after ``clock - 24h - margin`` (no upper bound: a burst stamped
-    after ``clock`` still counts, and one stamped more than a minute after it is logged as future-dated). A burst
-    with a ``time_utc_end`` counts until 24 h after the later of its start and its end. A legacy per-date entry (seconds in ``dates`` not covered by timestamped bursts of
+    after ``clock`` still counts; one stamped more than a minute after the REAL clock is logged as future-dated). A
+    burst with a ``time_utc_end`` counts until 24 h after the later of its start and its end; one with none
+    (a legacy or hand-written entry) counts as if it ended ``MAX_QUEUE_WAIT_S`` after its start. A legacy per-date entry (seconds in ``dates`` not covered by timestamped bursts of
     that date) counts as if it happened at the end of its date, so it is included whenever its date is the clock's
     date, the day before, or later. An unparsable timestamp or date is counted, never skipped.
     """
@@ -267,10 +278,13 @@ def rolling_usage_seconds(data: Mapping[str, Any], clock: datetime) -> float:
         stamped_by_date[str(b.get("utc_date"))] = stamped_by_date.get(str(b.get("utc_date")), 0.0) + secs
         t = _parse_utc(b.get("time_utc"))
         t_end = _parse_utc(b.get("time_utc_end")) if b.get("time_utc_end") else None
-        if t is not None and t_end is not None and t_end > t:
-            t = t_end
-        if t is not None and t > clock + timedelta(minutes=1):
-            _LOG.warning("ZeroGPU ledger burst is future-dated (%s > clock %s); counting it", t.isoformat(), clock.isoformat())
+        if t is not None and t > datetime.now(timezone.utc) + timedelta(minutes=1):
+            _LOG.warning("ZeroGPU ledger burst is future-dated (%s > real clock); counting it", t.isoformat())
+        if t is not None:
+            if t_end is None:
+                t_end = t + timedelta(seconds=MAX_QUEUE_WAIT_S)
+            if t_end > t:
+                t = t_end
         if t is None or t > lower:
             total += secs
     earliest_date = (clock - timedelta(days=1)).strftime("%Y-%m-%d")
@@ -293,7 +307,8 @@ def get_daily_usage_seconds(
 
 
 def _append_burst(
-    data: dict[str, Any], seconds: float, *, utc_date: str | None, overage: bool, now: datetime | None
+    data: dict[str, Any], seconds: float, *, utc_date: str | None, overage: bool, now: datetime | None,
+    provisional_end: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Add one stamped burst to the loaded ledger ``data`` (caller holds the lock and saves). Returns (entry, burst)."""
     if not math.isfinite(seconds) or seconds < 0:
@@ -310,6 +325,7 @@ def _append_burst(
     burst = {
         "id": uuid.uuid4().hex,
         "time_utc": stamp.isoformat(),
+        "time_utc_end": (stamp + timedelta(seconds=float(seconds) + MAX_QUEUE_WAIT_S)).isoformat() if provisional_end else None,
         "seconds": round(float(seconds), 3),
         "utc_date": day,
         "overage": bool(overage),
@@ -375,7 +391,8 @@ def charge_if_under_cap(
                 f"{(cap_s if allow_paid_overage else min(cap_s, pro_cap_s)):.0f}s. "
                 "Wait until the oldest burst leaves the window."
             )
-        _entry, burst = _append_burst(data, charge, utc_date=utc_date, overage=over_free, now=now)
+        _entry, burst = _append_burst(data, charge, utc_date=utc_date, overage=over_free, now=now,
+                                      provisional_end=True)
         save_ledger(data, ledger_path)
     return {"burst_id": burst["id"], "time_utc": burst["time_utc"], "charge_s": charge, "used_before_s": used,
             "cap_s": cap_s, "overage": over_free}
@@ -385,7 +402,10 @@ def finish_burst(burst_id: str, *, ledger_path: Path | None = None, now: datetim
     """Stamp a burst's ``time_utc_end`` (real time, or ``now``) once its call has ended, under the ledger lock.
 
     Queueing and cold start can make the GPU lease begin well after the pre-call stamp; the rolling window counts a
-    burst until 24 h after the later of its start and end. Returns False if the burst id is not in the ledger.
+    burst until 24 h after the later of its start and end. ``charge_if_under_cap`` already wrote a provisional end
+    (start + charge + ``MAX_QUEUE_WAIT_S``) as a floor: the stored end is the LATER of that and the real end, so
+    this never shortens the window. Returns False if the burst id is not in the ledger. May raise (lock timeout,
+    ``PermissionError``): call sites use ``safe_finish_burst``.
     """
     end = _stamp(now)
     with ledger_lock(ledger_path):
@@ -397,6 +417,18 @@ def finish_burst(burst_id: str, *, ledger_path: Path | None = None, now: datetim
                 save_ledger(data, ledger_path)
                 return True
     return False
+
+
+def safe_finish_burst(burst_id: str, *, ledger_path: Path | None = None, now: datetime | None = None) -> bool:
+    """``finish_burst`` that never raises: a failure is logged (redacted) and False is returned.
+
+    Meant for ``finally`` blocks, where raising would replace the call's real error or lose its result. The burst
+    keeps its provisional end stamp, so a failed finish only over-counts."""
+    try:
+        return finish_burst(burst_id, ledger_path=ledger_path, now=now)
+    except Exception as exc:  # noqa: BLE001 - must not mask the caller's own exception or result
+        _LOG.error("%s", _redact(f"ZeroGPU ledger end stamp failed for burst {burst_id}: {type(exc).__name__}: {exc}"))
+        return False
 
 
 def effective_daily_cap_seconds(
@@ -651,7 +683,7 @@ def harvest_zerogpu_daily(
                             [json.dumps(payload), model_repo_id, int(k), int(max_new_tokens)],
                         )
                     finally:
-                        finish_burst(charge["burst_id"], ledger_path=eff_ledger)
+                        safe_finish_burst(charge["burst_id"], ledger_path=eff_ledger)
                     parsed = _decode_json_response(raw_resp)
                     bursts_completed += 1
 
@@ -716,7 +748,7 @@ def harvest_zerogpu_daily(
                             [json.dumps(payload), model_repo_id, int(max_length)],
                         )
                     finally:
-                        finish_burst(charge["burst_id"], ledger_path=eff_ledger)
+                        safe_finish_burst(charge["burst_id"], ledger_path=eff_ledger)
                     parsed = _decode_json_response(raw_resp)
                     bursts_completed += 1
 
@@ -789,7 +821,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     parser.add_argument("--max-new-tokens", type=int, default=256)
     parser.add_argument("--max-length", type=int, default=2048)
     parser.add_argument("--max-ppl", type=float, default=50.0)
-    parser.add_argument("--burst-seconds", type=float, default=DEFAULT_BURST_SECONDS)
+    parser.add_argument("--burst-seconds", type=positive_finite_float, default=DEFAULT_BURST_SECONDS)
     parser.add_argument("--max-daily-minutes", type=positive_finite_float, default=DEFAULT_MAX_DAILY_MINUTES)
     parser.add_argument("--allow-paid-overage", action="store_true")
     parser.add_argument("--execute", action="store_true", help="Run live Space bursts (dry-run is default)")

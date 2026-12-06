@@ -425,12 +425,29 @@ def test_burst_end_time_extends_its_window(zb, tmp_path):
     ledger = tmp_path / "ledger.json"
     t0 = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
     rec = zh.charge_if_under_cap(600.0, 1.0, 2160.0, now=t0, ledger_path=ledger)
-    at = t0 + timedelta(hours=24, minutes=10)
-    assert zh.get_daily_usage_seconds(ledger, now=at) == 0.0  # no end stamp yet: it left the window
+    # a burst whose real end is 30 minutes after its start is still counted at start + 24 h 10 m
     assert zh.finish_burst(rec["burst_id"], ledger_path=ledger, now=t0 + timedelta(minutes=30)) is True
-    assert zh.get_daily_usage_seconds(ledger, now=at) == pytest.approx(600.0)
-    assert zh.get_daily_usage_seconds(ledger, now=t0 + timedelta(hours=24, minutes=40)) == 0.0
+    assert zh.get_daily_usage_seconds(ledger, now=t0 + timedelta(hours=24, minutes=10)) == pytest.approx(600.0)
+    # a late real end (queue + cold start) extends it; an early finish never shortens the provisional floor
+    zh.finish_burst(rec["burst_id"], ledger_path=ledger, now=t0 + timedelta(hours=3))
+    assert zh.get_daily_usage_seconds(ledger, now=t0 + timedelta(hours=27)) == pytest.approx(600.0)
+    assert zh.get_daily_usage_seconds(ledger, now=t0 + timedelta(hours=27, minutes=10)) == 0.0
     assert zh.finish_burst("no-such-burst", ledger_path=ledger) is False
+
+
+def test_burst_with_no_end_stamp_still_counts_at_start_plus_24h20m(zb, tmp_path):
+    """Provisional end on every charge, and a legacy burst with no end counts MAX_QUEUE_WAIT_S longer."""
+    zh = zb.zh
+    t0 = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
+    at = t0 + timedelta(hours=24, minutes=20)
+    legacy = tmp_path / "legacy.json"
+    zh.record_burst_usage(600.0, ledger_path=legacy, now=t0)  # no end stamp of any kind
+    assert zh.get_daily_usage_seconds(legacy, now=at) == pytest.approx(600.0)
+    assert zh.get_daily_usage_seconds(legacy, now=t0 + timedelta(hours=25)) == 0.0
+    charged = tmp_path / "charged.json"
+    zh.charge_if_under_cap(600.0, 1.0, 2160.0, now=t0, ledger_path=charged)  # finish_burst never ran
+    assert zh.get_daily_usage_seconds(charged, now=at) == pytest.approx(600.0)
+    assert zh.get_daily_usage_seconds(charged, now=t0 + timedelta(hours=25)) == 0.0
 
 
 class _FakeClient:
@@ -474,11 +491,70 @@ def test_bench_run_stamps_the_burst_end_when_the_client_cannot_be_built(zb, tmp_
 def test_future_dated_bursts_are_logged_and_still_counted(zb, tmp_path, caplog):
     zh = zb.zh
     ledger = tmp_path / "ledger.json"
-    now = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc)
     zh.record_burst_usage(100.0, ledger_path=ledger, now=now + timedelta(hours=2))
     with caplog.at_level("WARNING"):
         assert zh.get_daily_usage_seconds(ledger, now=now) == pytest.approx(100.0)
     assert any("future-dated" in r.getMessage() for r in caplog.records)
+
+
+def test_a_past_date_read_does_not_warn_about_current_bursts(zb, tmp_path, caplog):
+    zh = zb.zh
+    ledger = tmp_path / "ledger.json"
+    zh.record_burst_usage(100.0, ledger_path=ledger)
+    with caplog.at_level("WARNING"):
+        assert zh.get_daily_usage_seconds(ledger, utc_date="2026-12-01") == pytest.approx(100.0)
+    assert not any("future-dated" in r.getMessage() for r in caplog.records)
+
+
+def test_a_failing_end_stamp_never_masks_the_result_or_the_error(zb, tmp_path, monkeypatch):
+    zh = zb.zh
+
+    def boom(*a, **k):
+        raise PermissionError("antivirus has the ledger open")
+
+    monkeypatch.setattr(zh, "finish_burst", boom)
+    ok_ledger = tmp_path / "ok.json"
+    monkeypatch.setattr(zb, "_client", lambda space_id: _FakeClient(json.dumps({"metrics": {}, "config": {}})))
+    out = zb.run("ns/space", "large", {"label": "t"}, 60, execute=True, ledger_path=ok_ledger,
+                 call_log=tmp_path / "calls_ok.jsonl", results_dir=tmp_path / "res")
+    assert Path(out["result_file"]).is_file()  # the result is returned and written
+    (burst,) = zh.load_ledger(ok_ledger)["burst_log"]
+    start = datetime.fromisoformat(burst["time_utc"])
+    assert zh.get_daily_usage_seconds(ok_ledger, now=start + timedelta(hours=24, minutes=20)) == pytest.approx(60.0)
+
+    bad_ledger = tmp_path / "bad.json"
+    bad_log = tmp_path / "calls_bad.jsonl"
+    monkeypatch.setattr(zb, "_client", lambda space_id: _FakeClient(TimeoutError("queue timeout")))
+    with pytest.raises(RuntimeError, match="TimeoutError") as err:
+        zb.run("ns/space", "large", {"label": "t"}, 60, execute=True, ledger_path=bad_ledger, call_log=bad_log,
+               results_dir=tmp_path / "res")
+    assert isinstance(err.value.__cause__, TimeoutError)  # the real error stays primary, not the PermissionError
+    events = [json.loads(ln) for ln in bad_log.read_text(encoding="utf-8").splitlines()]
+    assert "TimeoutError" in events[-1]["error"] and events[-1]["end_stamped"] is False
+    (burst,) = zh.load_ledger(bad_ledger)["burst_log"]
+    start = datetime.fromisoformat(burst["time_utc"])
+    assert zh.get_daily_usage_seconds(bad_ledger, now=start + timedelta(hours=24, minutes=20)) == pytest.approx(60.0)
+
+
+def test_harvest_survives_a_failing_end_stamp(zb, tmp_path, monkeypatch):
+    zh = zb.zh
+
+    def boom(*a, **k):
+        raise TimeoutError("ledger lock held")
+
+    monkeypatch.setattr(zh, "finish_burst", boom)
+    res = _harvest_once(zh, tmp_path, tmp_path / "ledger.json", None)
+    assert res["bursts_completed"] == 1 and res["scored_docs_count"] == 1
+
+
+def test_burst_seconds_cli_refuses_non_finite():
+    import importlib
+
+    zh = _load_module_from_path("_test_zgb_zh_cli", _HF_CLOUD_DIR / "zerogpu_daily_harvest.py")
+    for bad in ("nan", "inf", "0", "-3"):
+        with pytest.raises(SystemExit):
+            zh.main(["--space-id", "u/s", "--model-repo-id", "u/m", "--input-jsonl", "x.jsonl", f"--burst-seconds={bad}"])
 
 
 # ------------------------------------------------------------------------------------------------------- deploy
@@ -568,3 +644,22 @@ def test_deploy_refuses_the_user_name_and_host_name(zb, tmp_path, fake_hub):
         (stage / "bench_core.py").write_bytes(b"x = 1  # " + needle.upper().encode("utf-8") + b"\n")
         with pytest.raises(RuntimeError, match="refusing to deploy"):
             zb.deploy("ns/space", stage)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"hf_" + b"A1b2" * 10,
+        "hf_".encode("utf-16-le") + ("A1b2" * 10).encode("utf-16-le"),
+        ("c:" + chr(92) + "users" + chr(92) + "someone").encode(),
+        ("D:" + chr(92) + "Users" + chr(92) + "someone").encode("utf-16-le"),
+        "d:/USERS/someone".encode("utf-16-le"),
+    ],
+)
+def test_leak_scan_catches_tokens_and_user_paths_in_any_case_and_utf16(zb, tmp_path, payload):
+    f = tmp_path / "blob.bin"
+    f.write_bytes(b"\x00\x07" * 100 + payload + b"\x01")
+    assert zb.scan_for_leaks([f], tmp_path) == ["blob.bin"]
+    clean = tmp_path / "clean.bin"
+    clean.write_bytes(bytes(range(256)) * 32)
+    assert zb.scan_for_leaks([clean], tmp_path) == []

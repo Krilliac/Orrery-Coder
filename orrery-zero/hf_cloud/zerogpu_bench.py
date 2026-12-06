@@ -143,8 +143,12 @@ DEPLOY_ALLOW_PATTERNS = (
     "data/tokenizer/*.json",
 )
 DEPLOY_IGNORE_PATTERNS = ("__pycache__/*", "*/__pycache__/*", "*.pyc", "*.pyo")
-_USER_PATH_BYTES_RE = re.compile(rb"[A-Za-z]:[\\/]+Users[\\/]")
-_TOKEN_BYTES_RE = re.compile(rb"hf_[A-Za-z0-9]{30,}")
+_LEAK_BYTES_RES = (
+    re.compile(rb"[A-Za-z]:[\\/]+Users[\\/]", re.IGNORECASE),
+    re.compile(rb"[A-Za-z]\x00:\x00(?:[\\/]\x00)+u\x00s\x00e\x00r\x00s\x00[\\/]\x00", re.IGNORECASE),
+    re.compile(rb"hf_[A-Za-z0-9]{30,}", re.IGNORECASE),
+    re.compile(rb"h\x00f\x00_\x00(?:[A-Za-z0-9]\x00){30,}", re.IGNORECASE),
+)
 _SCAN_CHUNK = 8 * 1024 * 1024
 
 
@@ -183,7 +187,7 @@ def scan_for_leaks(files: list[Path], root: Path) -> list[str]:
     """Relative names of ``files`` (any type, binary included) that contain the home dir, user name or host name of
     this machine, an absolute ``X:\\Users\\`` path, or an HF token. Chunked, so large shards do not load whole."""
     needles = _identity_needles()
-    overlap = max([len(n) for n in needles] + [64]) - 1
+    overlap = max([len(n) for n in needles] + [256]) - 1
     leaks: list[str] = []
     for path in files:
         hit = False
@@ -195,8 +199,7 @@ def scan_for_leaks(files: list[Path], root: Path) -> list[str]:
                     break
                 window = tail + block
                 low = window.lower()
-                hit = (any(n in low for n in needles) or _USER_PATH_BYTES_RE.search(window) is not None
-                       or _TOKEN_BYTES_RE.search(window) is not None)
+                hit = any(n in low for n in needles) or any(r.search(window) is not None for r in _LEAK_BYTES_RES)
                 tail = window[-overlap:]
         if hit:
             leaks.append(str(Path(path).relative_to(root)).replace(os.sep, "/"))
@@ -332,8 +335,8 @@ def run(space_id: str, size: str, config: dict[str, Any], duration_s: int, *, ex
         try:
             client = _client(space_id)
             raw = client.predict(json.dumps(cfg), float(duration_s), api_name=SIZE_ENDPOINT[size])
-        finally:  # success, error or timeout: the burst's end time, so queue and cold start cannot shorten it
-            zh.finish_burst(charge["burst_id"], ledger_path=ledger_path)
+        finally:  # success, error or timeout: the burst's end time; a failure here must not mask the call's outcome
+            outcome["end_stamped"] = zh.safe_finish_burst(charge["burst_id"], ledger_path=ledger_path)
         result = json.loads(raw)
         outcome["ok"] = "error" not in result
         outcome["error"] = result.get("error")
@@ -342,7 +345,7 @@ def run(space_id: str, size: str, config: dict[str, Any], duration_s: int, *, ex
                         "client_seconds": round(time.time() - t0, 1),
                         "time_utc": datetime.now(timezone.utc).isoformat()})
         _append_call(call_log, outcome)
-        raise RuntimeError(outcome["error"]) from None
+        raise RuntimeError(outcome["error"]) from exc
     result["client_seconds"] = round(time.time() - t0, 1)
     result["charge"] = charge
     results_dir.mkdir(parents=True, exist_ok=True)
