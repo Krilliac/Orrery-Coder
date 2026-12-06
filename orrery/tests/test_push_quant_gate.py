@@ -130,3 +130,34 @@ def test_main_dry_run_refuses_then_accepts_a_quantized_gguf(tmp_path, monkeypatc
     (tmp_path / "quant_gate.json").unlink()
     receipt = _receipt(tmp_path / "elsewhere.json", g)
     push_to_hf.main(argv + ["--quant-gate", str(receipt), "--dry-run"])
+
+
+def test_sibling_pass_entry_does_not_cover_a_refused_file(tmp_path):
+    """A receipt whose Q8_0 PASSes but whose entry for THIS file's hash REFUSEs must refuse this file."""
+    g = _gguf(tmp_path / "q4.gguf", weight_type=Q8_0, salt=b"q4")
+    r = tmp_path / "r.json"
+    r.write_text(json.dumps({
+        "schema": push_to_hf.QUANT_GATE_SCHEMA, "status": "complete", "dry_run": False, "void_reasons": [],
+        "quants": {
+            "Q8_0": {"gguf_sha256": "a" * 64, "verdict": "PASS", "reasons": []},
+            "Q4_K_M": {"gguf_sha256": push_to_hf.sha256_file(g), "verdict": "REFUSE", "reasons": ["arith"]},
+        },
+    }), encoding="utf-8")
+    with pytest.raises(ValueError, match="verdict 'REFUSE'"):
+        push_to_hf.check_quant_gate(g, push_to_hf.verify_gguf_artifact(g), r)
+
+
+@pytest.mark.parametrize("quants", [None, [], "x", {"Q8_0": "PASS"}, {}])
+def test_malformed_quants_section_is_refused_not_crashed(tmp_path, quants):
+    g = _gguf(tmp_path / "q.gguf", weight_type=Q8_0)
+    r = tmp_path / "r.json"
+    r.write_text(json.dumps({"schema": push_to_hf.QUANT_GATE_SCHEMA, "status": "complete", "dry_run": False,
+                             "quants": quants}), encoding="utf-8")
+    with pytest.raises(ValueError, match="does not cover"):
+        push_to_hf.check_quant_gate(g, push_to_hf.verify_gguf_artifact(g), r)
+
+
+@pytest.mark.parametrize("ggml_type,expected", [(1, False), (24, False), (12, True), (2, True), (16, True)])
+def test_ggml_type_classification(tmp_path, ggml_type, expected):
+    g = _gguf(tmp_path / f"t{ggml_type}.gguf", weight_type=ggml_type)
+    assert push_to_hf.verify_gguf_artifact(g)["quantized"] is expected
