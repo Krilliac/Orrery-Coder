@@ -111,3 +111,16 @@ def test_cli_report_includes_english_and_refuses_overwrite(tmp_path, capsys):
     assert "| english |" in capsys.readouterr().out
     with pytest.raises(SystemExit, match="exists"):
         F.main(["--tokenizer", str(tok), "--split-dir", str(split), "--english-jsonl", str(english), "--out", str(out)])
+
+
+def test_missing_english_and_reference_are_never_reported_as_clean(tmp_path):
+    tok = _byte_bpe(tmp_path / "t" / "tokenizer.json", [("a", "a"), ("aa", "aa")])
+    rows = {"powershell": ["aaaaaaaa"], "markdown": ["aaaaaaaa"]}
+    report = F.build_report(tok, rows, None)
+    assert report["missing_rows"] == ["english"] and report["reference"] == "absent"
+    assert not report["alarms"]
+    assert "NOT run" in report["decision"] and "english" in report["decision"] and "reference" in report["decision"]
+    assert not report["decision"].startswith("no alarm: record")
+    full = F.build_report(tok, {**rows, "english": ["aaaa"]}, tok)
+    assert full["missing_rows"] == [] and full["reference"] == "present"
+    assert full["decision"] == "no alarm: record 'no retrain' in E2"

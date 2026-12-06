@@ -41,6 +41,7 @@ Thread affinity: single threaded; no shared state.
 from __future__ import annotations
 
 import argparse
+import glob
 import hashlib
 import json
 import os
@@ -62,6 +63,7 @@ from orrery import formats  # noqa: E402
 from orrery.data_pipeline import (  # noqa: E402
     compute_tokenizer_sidecars_sha256,
     manifest_train_shards,
+    relative_tokenizer_dir,
     verify_manifest,
 )
 
@@ -163,6 +165,28 @@ def jsonl_sample_docs(paths: Sequence[Path], count: int) -> list[tuple[str, str]
     return docs
 
 
+def expand_docs_jsonl(patterns: Sequence[Path | str]) -> list[Path]:
+    """Expand each ``--docs-jsonl`` value (a file or a glob such as ``<split>/gen-<id>/heldout/*.jsonl``), sorted per pattern."""
+    files: list[Path] = []
+    for pattern in patterns:
+        text = str(pattern)
+        hits = sorted(glob.glob(text)) if glob.has_magic(text) else [text]
+        if not hits:
+            raise RestampError(f"--docs-jsonl {text!r} matched no files")
+        for hit in hits:
+            if Path(hit) not in files:
+                files.append(Path(hit))
+    return files
+
+
+def describe_sample_source(files: Sequence[Path], jsonl_docs: int, synthetic_docs: int) -> dict[str, Any]:
+    """What the equivalence sample was: ``split`` (held-out JSONL rows, with the file list) or ``synthetic`` (seeded)."""
+    return {"kind": "split" if jsonl_docs > 0 else "synthetic",
+            "files": [Path(f).name for f in files] if jsonl_docs > 0 else [],
+            "file_count": len(files) if jsonl_docs > 0 else 0,
+            "jsonl_docs": jsonl_docs, "synthetic_docs": synthetic_docs}
+
+
 def verify_tokenizer_equivalent(old_dir: Path, new_dir: Path, docs: Sequence[tuple[str, str]]) -> dict[str, Any]:
     """Prove ``new_dir`` is ``old_dir`` minus the BOS post-processor. Raises :class:`RestampError` otherwise."""
     from transformers import PreTrainedTokenizerFast
@@ -200,8 +224,12 @@ def verify_tokenizer_equivalent(old_dir: Path, new_dir: Path, docs: Sequence[tup
             "encodings_checked": sorted(checks)}
 
 
-def restamp_tokenizer(old_dir: str | Path, new_dir: str | Path, docs: Sequence[tuple[str, str]]) -> dict[str, Any]:
-    """Write ``new_dir`` (must not exist) from ``old_dir`` and verify it. ``old_dir`` is only read."""
+def restamp_tokenizer(old_dir: str | Path, new_dir: str | Path, docs: Sequence[tuple[str, str]],
+                      sample_source: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Write ``new_dir`` (must not exist) from ``old_dir`` and verify it. ``old_dir`` is only read.
+
+    ``sample_source`` (see :func:`describe_sample_source`) is carried into the returned info and every restamp.json.
+    """
     from tokenizers import Tokenizer
 
     old_dir, new_dir = Path(old_dir), Path(new_dir)
@@ -247,6 +275,7 @@ def restamp_tokenizer(old_dir: str | Path, new_dir: str | Path, docs: Sequence[t
         "old_tokenizer_sidecars_sha256": compute_tokenizer_sidecars_sha256(old_dir),
         "new_tokenizer_sidecars_sha256": compute_tokenizer_sidecars_sha256(new_dir),
         **evidence,
+        "sample_source": sample_source,
     }
 
 
@@ -365,7 +394,7 @@ def restamp_shard_dir(
         if missing:
             raise RestampError(f"shards not carried over: {sorted(missing)[:3]}")
         new_manifest = dict(manifest)
-        new_manifest["tokenizer_dir"] = Path(os.path.relpath(new_tokenizer_dir, dst_dir)).as_posix()
+        new_manifest["tokenizer_dir"] = relative_tokenizer_dir(new_tokenizer_dir, dst_dir)
         new_manifest["tokenizer_json_sha256"] = tokenizer_info["new_tokenizer_json_sha256"]
         _write_json(dst_dir / "manifest.json", new_manifest)
         np.save(dst_dir / HISTOGRAM_FILE, scan["histogram"])
@@ -383,6 +412,7 @@ def restamp_shard_dir(
             "new_manifest_sha256": sha256_file(dst_dir / "manifest.json"),
             "vocab_merges_equal": tokenizer_info["vocab_merges_equal"],
             "sample_docs": tokenizer_info["sample_docs"],
+            "sample_source": tokenizer_info.get("sample_source"),
             "ids_identical": tokenizer_info["ids_identical"],
             "train_sha256": [str(i["sha256"]) for i in manifest_train_shards(manifest)],
             "val_sha256": str(manifest["shards"]["val"]["sha256"]),
@@ -458,7 +488,8 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                         help="source shard dir and the NEW dir to create (repeatable)")
     parser.add_argument("--sample-docs", type=int, default=DEFAULT_SAMPLE_DOCS)
     parser.add_argument("--docs-jsonl", type=Path, action="append", default=[],
-                        help="JSONL held-out files (text field) to compare encodings on; synthetic seeded docs fill the rest")
+                        help="JSONL held-out file or glob (text field) to compare encodings on, e.g. <split_ml_v4>/gen-<id>/heldout/*.jsonl; "
+                             "repeatable; synthetic seeded docs fill the rest. restamp.json records split vs synthetic")
     parser.add_argument("--no-verify", action="store_true", help="skip the final verify_manifest re-hash of each new shard dir")
     return parser.parse_args(argv)
 
@@ -474,9 +505,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     for _src, dst in pairs:
         if dst.exists():
             raise SystemExit(f"{dst} exists; a restamp only writes new directories")
-    docs = jsonl_sample_docs(args.docs_jsonl, args.sample_docs)
+    files = expand_docs_jsonl(args.docs_jsonl)
+    docs = jsonl_sample_docs(files, args.sample_docs)
+    jsonl_docs = len(docs)
     docs += synthetic_sample_docs(max(0, args.sample_docs - len(docs)))
-    info = restamp_tokenizer(args.old_tokenizer_dir, args.new_tokenizer_dir, docs)
+    source = describe_sample_source(files, jsonl_docs, len(docs) - jsonl_docs)
+    info = restamp_tokenizer(args.old_tokenizer_dir, args.new_tokenizer_dir, docs, sample_source=source)
     print(f"[restamp] tokenizer {args.new_tokenizer_dir} sha256 {info['new_tokenizer_json_sha256']}", file=sys.stderr)
     written: list[Path] = []
     try:

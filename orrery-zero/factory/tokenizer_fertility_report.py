@@ -6,9 +6,9 @@ tokens, no BOS), optionally next to a reference tokenizer on the same bytes, and
 * its bytes/token is below ``min_pooled_ratio`` (0.80, proposed) x the pooled bytes/token, or
 * it is more than ``max_below_reference`` (10%, proposed) below the reference tokenizer on the same bytes.
 
-Rows: the named code languages (default PowerShell, batch, SQL, CSS, read from ``<split-dir>/heldout/<lang>.jsonl``),
+Rows: the named code languages (default PowerShell, batch, SQL, CSS, read from ``<split-dir>/heldout/<lang>.jsonl``, where ``--split-dir`` is the ``gen-<id>`` subdirectory, not its parent),
 markdown as a second English-ish row, English (``--english-jsonl``: tldr / man / ``--help`` text, rows with ``text``),
-and ``pooled`` over every row measured. Indentation-run token counts (leading whitespace runs of >= 4 characters, encoded
+and ``pooled`` over the rows measured only (a missing English row or reference is not in it; see ``missing_rows``). Indentation-run token counts (leading whitespace runs of >= 4 characters, encoded
 alone) are reported per row. A requested row with no text is an error, never a pass. The report only reports: an alarm
 is a decision item (a rebalanced tokenizer sample and a retrain), it does not fail the process unless ``--fail-on-alarm``.
 
@@ -141,13 +141,24 @@ def build_report(tokenizer_json: Path, rows: dict[str, list[str]], reference_jso
     measured = measure_rows(tokenizer_json, rows)
     reference = measure_rows(reference_json, rows) if reference_json is not None else None
     alarms = evaluate_alarms(measured, reference)
+    missing_rows = [] if ENGLISH_ROW in rows else [ENGLISH_ROW]
+    reference_state = "present" if reference_json is not None else "absent"
+    not_run = [f"{name} row" for name in missing_rows] + ([] if reference_json is not None else ["reference comparison"])
+    if alarms:
+        decision = "ALARM: rebalanced tokenizer sample and retrain is a decision item"
+        if not_run:
+            decision += f" (check not run for: {', '.join(not_run)})"
+    elif not_run:
+        decision = f"no alarm on the rows measured; check NOT run for: {', '.join(not_run)}; do not record 'no retrain' in E2 yet"
+    else:
+        decision = "no alarm: record 'no retrain' in E2"
     return {
         "tokenizer_json": str(tokenizer_json), "reference_json": str(reference_json) if reference_json else None,
+        "reference": reference_state, "missing_rows": missing_rows,
         "rule": {"min_pooled_ratio": MIN_POOLED_RATIO, "max_below_reference": MAX_BELOW_REFERENCE,
                  "status": "proposed (plan C5-T3+); report-only"},
         "rows": measured, "reference_rows": reference, "alarms": alarms,
-        "decision": ("ALARM: rebalanced tokenizer sample and retrain is a decision item" if alarms
-                     else "no alarm: record 'no retrain' in E2"),
+        "decision": decision,
     }
 
 
@@ -169,7 +180,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--tokenizer", type=Path, required=True, help="tokenizer directory or tokenizer.json")
     parser.add_argument("--reference-tokenizer", type=Path, default=None, help="reference tokenizer.json (e.g. the Qwen one)")
-    parser.add_argument("--split-dir", type=Path, required=True, help="split dir with heldout/<lang>.jsonl")
+    parser.add_argument("--split-dir", type=Path, required=True, help="the gen-<id> subdirectory of the split (must contain heldout/<lang>.jsonl)")
     parser.add_argument("--langs", default=",".join(DEFAULT_LANGS))
     parser.add_argument("--english-jsonl", type=Path, action="append", default=[])
     parser.add_argument("--max-bytes-per-row", type=int, default=8_000_000)

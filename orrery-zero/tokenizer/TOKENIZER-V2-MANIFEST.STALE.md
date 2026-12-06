@@ -34,7 +34,12 @@ restamped into NEW directories (`pretrain_shards_ml_v4r1`, `pretrain_shards_ml_v
 modified. Run:
 
     python orrery-zero/factory/restamp_tokenizer.py --old-tokenizer-dir <tok32k_ml_v2> --new-tokenizer-dir <tok32k_ml_v2r1> \
-        --shard-dir <pretrain_shards_ml_v4>=<pretrain_shards_ml_v4r1>
+        --shard-dir <pretrain_shards_ml_v4>=<pretrain_shards_ml_v4r1> \
+        --docs-jsonl "<split_ml_v4>/gen-<id>/heldout/*.jsonl"
+
+`--docs-jsonl` takes a file or a glob and may repeat; quote the glob so the script expands it. `restamp.json` records
+`sample_source` (`kind` `split` or `synthetic`, the file names and count, and the JSONL/synthetic doc counts), so a run
+without `--docs-jsonl` is visible as `synthetic`.
 
 Resume note: `tokenizer_config.json` changes, so `tokenizer_sidecars_sha256` (`train_lm`) changes and checkpoints made on
 `tok32k_ml_v2` refuse to resume on v2r1. Runs on v2r1 start fresh; existing v2 checkpoints stay on v2. Cloud staging

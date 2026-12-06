@@ -374,3 +374,34 @@ def test_cli_failure_leaves_no_new_directories(old_tok, tmp_path):
                 "--shard-dir", f"{good}={tmp_path / 'good_r1'}", "--shard-dir", f"{bad}={tmp_path / 'bad_r1'}"])
     assert not new.exists() and not (tmp_path / "good_r1").exists() and not (tmp_path / "bad_r1").exists()
     assert (good / "manifest.json").is_file()
+
+
+def test_cli_records_synthetic_sample_source_by_default(old_tok, tmp_path):
+    a = _write_shards(tmp_path / "a", old_tok)
+    rc = R.main(["--old-tokenizer-dir", str(old_tok), "--new-tokenizer-dir", str(tmp_path / "tok_new"),
+                 "--sample-docs", "20", "--shard-dir", f"{a}={tmp_path / 'a_r1'}"])
+    assert rc == 0
+    source = R.load_restamp(tmp_path / "a_r1")["sample_source"]
+    assert source["kind"] == "synthetic" and source["files"] == [] and source["file_count"] == 0
+    assert source["synthetic_docs"] == 20 and source["jsonl_docs"] == 0
+
+
+def test_cli_docs_jsonl_glob_records_split_sample_source(old_tok, tmp_path):
+    held = tmp_path / "split" / "gen-1" / "heldout"
+    held.mkdir(parents=True)
+    for name in ("batch", "sql"):
+        rows = [json.dumps({"text": f"echo {name} {i}\n"}) for i in range(5)]
+        (held / f"{name}.jsonl").write_text("\n".join(rows) + "\n", encoding="utf-8")
+    a = _write_shards(tmp_path / "a", old_tok)
+    rc = R.main(["--old-tokenizer-dir", str(old_tok), "--new-tokenizer-dir", str(tmp_path / "tok_new"),
+                 "--sample-docs", "12", "--docs-jsonl", str(held / "*.jsonl"),
+                 "--shard-dir", f"{a}={tmp_path / 'a_r1'}"])
+    assert rc == 0
+    source = R.load_restamp(tmp_path / "a_r1")["sample_source"]
+    assert source["kind"] == "split" and source["files"] == ["batch.jsonl", "sql.jsonl"] and source["file_count"] == 2
+    assert source["jsonl_docs"] == 10 and source["synthetic_docs"] == 2
+
+
+def test_docs_jsonl_glob_matching_nothing_is_an_error(tmp_path):
+    with pytest.raises(R.RestampError, match="matched no files"):
+        R.expand_docs_jsonl([tmp_path / "none" / "*.jsonl"])
