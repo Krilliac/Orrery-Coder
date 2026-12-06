@@ -120,6 +120,7 @@ def check_and_snapshot(
     *,
     root: Path | None = None,
     scan: Callable[[bytes], None] | None = None,
+    digest: Any = None,
 ) -> None:
     """Validate `path` under `root` and, when `destination` is given, copy the verified bytes there.
 
@@ -131,10 +132,11 @@ def check_and_snapshot(
     `scan`, when given, is called with each chunk preceded by the last bytes of the previous
     chunk and may raise ValueError to refuse the file. With neither `destination` nor `scan`
     no bytes are read. `destination` is created exclusively (an existing file raises
-    FileExistsError).
+    FileExistsError). `digest`, when given (a hashlib object), is updated with every chunk read from the verified
+    descriptor, so the hash covers exactly the bytes that were scanned and copied, with no second read.
     """
     with _verified_open(path, root) as source:
-        if destination is None and scan is None:
+        if destination is None and scan is None and digest is None:
             return
         tail = b""
         with (_create_private(Path(destination)) if destination is not None else nullcontext()) as output:
@@ -143,6 +145,8 @@ def check_and_snapshot(
                     scan(tail + chunk)
                 if output is not None:
                     output.write(chunk)
+                if digest is not None:
+                    digest.update(chunk)
                 tail = (tail + chunk)[-_SCAN_TAIL:]
 
 
