@@ -70,6 +70,24 @@ def respond(model, tokenizer, messages, device, max_new_tokens):
     return tokenizer.decode(output[0, width:], skip_special_tokens=True).strip()
 
 
+def load_checkpoint(local, *, trust_remote_code=False, **model_kwargs):
+    """Load a local checkpoint. Remote code (config auto_map .py) runs only on explicit opt-in.
+
+    The default uses the in-package tokenizer/model classes, so no checkpoint-supplied Python executes.
+    """
+    if trust_remote_code:
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+        tokenizer = AutoTokenizer.from_pretrained(local, local_files_only=True, trust_remote_code=True)
+        model = AutoModelForCausalLM.from_pretrained(local, local_files_only=True,
+                                                     trust_remote_code=True, **model_kwargs)
+        return tokenizer, model
+    from transformers import PreTrainedTokenizerFast
+    from orrery.modeling_orrery import OrreryForCausalLM
+    tokenizer = PreTrainedTokenizerFast.from_pretrained(local, local_files_only=True)
+    model = OrreryForCausalLM.from_pretrained(local, local_files_only=True, **model_kwargs)
+    return tokenizer, model
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('checkpoint', help='Packaged checkpoint name, e.g. dense-214m or moe-1b')
@@ -78,6 +96,9 @@ def main(argv=None):
     parser.add_argument('--dtype', choices=('native', 'bf16', 'int4'), default='native',
                         help='Inference weight format. int4 requires CUDA and TorchAO.')
     parser.add_argument('--max-new-tokens', type=int, default=192)
+    parser.add_argument('--trust-remote-code', action='store_true',
+                        help='Run Python files bundled in the checkpoint (auto_map). Off by default; '
+                             'only use for a checkpoint you trust.')
     parser.add_argument('--threads', type=int, default=1, help='CPU Torch threads (default: 1)')
     args = parser.parse_args(argv)
     if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,63}', args.checkpoint):
@@ -93,14 +114,11 @@ def main(argv=None):
         parser.error('unknown checkpoint: local checkpoint directory is missing')
     try:
         import torch
-        from transformers import AutoModelForCausalLM, AutoTokenizer
         torch.set_num_threads(args.threads)
         device = torch.device(args.device)
         if device.type == 'cuda' and not torch.cuda.is_available():
             raise ValueError('CUDA is unavailable; use the default --device cpu.')
-        # Custom model definitions are bundled in this local checkout. These
-        # calls never resolve a Hub identifier or fetch remote model/code files.
-        tokenizer = AutoTokenizer.from_pretrained(local, local_files_only=True, trust_remote_code=True)
+        # These calls never resolve a Hub identifier or fetch remote model/code files.
         if args.dtype == 'int4':
             from low_precision import pack_large_linears
             try:
@@ -108,8 +126,7 @@ def main(argv=None):
             except ImportError as exc:
                 raise ValueError('For INT4, install torchao==0.18.0 in the Torch environment.') from exc
         precision = {'dtype': torch.bfloat16} if args.dtype in ('bf16', 'int4') else {}
-        model = AutoModelForCausalLM.from_pretrained(local, local_files_only=True,
-                                                    trust_remote_code=True, **precision)
+        tokenizer, model = load_checkpoint(local, trust_remote_code=args.trust_remote_code, **precision)
         place_model(model, device)
         model.tie_weights()
         if args.dtype == 'int4':

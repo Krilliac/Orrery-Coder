@@ -37,6 +37,16 @@ except ImportError:
 ZEROGPU_DURATION_SECONDS = 90
 DEFAULT_MODEL_ID = os.environ.get("ORRERY_MODEL_ID", "")
 
+
+def allowed_repo_ids() -> frozenset[str]:
+    """Hub repo ids this Space may load: ORRERY_MODEL_ID plus ORRERY_ALLOWED_REPO_IDS (comma separated).
+
+    Read on every call so the operator's environment, never a request, decides the set.
+    """
+    ids = {os.environ.get("ORRERY_MODEL_ID", "").strip()}
+    ids.update(part.strip() for part in os.environ.get("ORRERY_ALLOWED_REPO_IDS", "").split(","))
+    return frozenset(i for i in ids if i)
+
 _MODEL_CACHE: dict[tuple[str, bool], tuple[Any, Any]] = {}
 _CACHE_LOCK = Lock()
 _TOKENIZER_LOCK = Lock()
@@ -85,6 +95,10 @@ def resolve_model_source(model_source: str | Path | None) -> tuple[str, bool]:
 
     if "/" not in raw or any(ch.isspace() for ch in raw):
         raise ValueError(f"Invalid Hugging Face repo_id {raw!r}; expected 'owner/model-name' or local path.")
+    if raw not in allowed_repo_ids():
+        raise PermissionError(
+            f"Hub repo {raw!r} is not allowlisted; set ORRERY_MODEL_ID or ORRERY_ALLOWED_REPO_IDS on the Space."
+        )
     return raw, False
 
 
@@ -94,7 +108,12 @@ def load_model_and_tokenizer(
     local_files_only: bool | None = None,
     use_cache: bool = True,
 ) -> tuple[Any, Any]:
-    """Lazily load an Orrery-v3/Zero model + tokenizer with ``trust_remote_code=True``."""
+    """Lazily load an Orrery-v3/Zero model + tokenizer with the in-package classes.
+
+    Remote code is never executed (``trust_remote_code=False``), and Hub ids must be allowlisted by
+    the operator, so ``HF_TOKEN`` is only ever sent for repos the owner configured. An optional
+    ``ORRERY_MODEL_REVISION`` pins the Hub revision.
+    """
     resolved, is_local = resolve_model_source(model_source)
     eff_local_only = is_local if local_files_only is None else bool(local_files_only)
     cache_key = (resolved, eff_local_only)
@@ -106,22 +125,28 @@ def load_model_and_tokenizer(
                 return cached
 
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import PreTrainedTokenizerFast
+
+    from orrery.modeling_orrery import OrreryForCausalLM
 
     token = None if eff_local_only else (os.environ.get("HF_TOKEN") or None)
-    tok = AutoTokenizer.from_pretrained(
+    revision = None if is_local else (os.environ.get("ORRERY_MODEL_REVISION") or None)
+    hub_kw: dict[str, Any] = {"revision": revision} if revision else {}
+    tok = PreTrainedTokenizerFast.from_pretrained(
         resolved,
-        trust_remote_code=True,
+        trust_remote_code=False,
         local_files_only=eff_local_only,
         token=token,
+        **hub_kw,
     )
     dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
-    model = AutoModelForCausalLM.from_pretrained(
+    model = OrreryForCausalLM.from_pretrained(
         resolved,
-        trust_remote_code=True,
+        trust_remote_code=False,
         local_files_only=eff_local_only,
         dtype=dtype,
         token=token,
+        **hub_kw,
     )
     restore_release_document_start(getattr(model, "config", None), resolved, local_files_only=eff_local_only, token=token)
     device = "cuda" if torch.cuda.is_available() else "cpu"

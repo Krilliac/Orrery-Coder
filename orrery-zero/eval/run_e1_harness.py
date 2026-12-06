@@ -426,11 +426,15 @@ def load_eval_model_and_tokenizer(
                 is_orrery_dir = False
 
     tok_src = str(tokenizer_dir) if tokenizer_dir is not None else model_spec
-    tok = AutoTokenizer.from_pretrained(
-        tok_src,
-        trust_remote_code=trust_remote_code or is_orrery_dir,
-        local_files_only=local_files_only,
-    )
+    if is_orrery_dir and not trust_remote_code:
+        # In-package tokenizer class: a checkpoint's config.json must never opt itself into remote code.
+        tok = PreTrainedTokenizerFast.from_pretrained(tok_src, local_files_only=local_files_only)
+    else:
+        tok = AutoTokenizer.from_pretrained(
+            tok_src,
+            trust_remote_code=trust_remote_code,
+            local_files_only=local_files_only,
+        )
     if is_orrery_dir:
         from orrery.modeling_orrery import OrreryForCausalLM
 

@@ -690,6 +690,7 @@ def test_space_zerogpu_app_imports_and_inference_mocked(tmp_path, monkeypatch):
     resolved_local, is_local = app.resolve_model_source(str(local_ckpt))
     assert is_local is True and resolved_local == str(local_ckpt.resolve())
 
+    monkeypatch.setenv("ORRERY_MODEL_ID", "natew/orrery-zero-1b")
     resolved_hub, is_hub_local = app.resolve_model_source("natew/orrery-zero-1b")
     assert is_hub_local is False and resolved_hub == "natew/orrery-zero-1b"
 
@@ -741,13 +742,15 @@ def test_space_zerogpu_app_imports_and_inference_mocked(tmp_path, monkeypatch):
             seq = torch.cat([input_ids, torch.tensor([[20, 21]], dtype=torch.long)], dim=1)
             return seq, {"branches": 1, "early_exits": 0, "generated": 2}
 
+    from orrery.modeling_orrery import OrreryForCausalLM
+
     monkeypatch.setattr(
-        transformers.AutoTokenizer,
+        transformers.PreTrainedTokenizerFast,
         "from_pretrained",
         staticmethod(lambda path, **kw: seen_calls.append({"tok": kw}) or FakeTokenizer()),
     )
     monkeypatch.setattr(
-        transformers.AutoModelForCausalLM,
+        OrreryForCausalLM,
         "from_pretrained",
         staticmethod(lambda path, **kw: seen_calls.append({"model": kw}) or FakeV3Model()),
     )
@@ -764,9 +767,9 @@ def test_space_zerogpu_app_imports_and_inference_mocked(tmp_path, monkeypatch):
     assert telemetry["use_boundary_deliberation"] is True
     assert telemetry["use_line_critic"] is True
     assert telemetry["tree_search"]["branches"] == 1
-    assert seen_calls[0]["tok"]["trust_remote_code"] is True
+    assert seen_calls[0]["tok"]["trust_remote_code"] is False
     assert seen_calls[0]["tok"]["local_files_only"] is True
-    assert seen_calls[1]["model"]["trust_remote_code"] is True
+    assert seen_calls[1]["model"]["trust_remote_code"] is False
     assert seen_calls[2]["generate_v3_kwargs"]["k"] == 3
     assert seen_calls[2]["generate_v3_kwargs"]["newline_token_ids"] == [99]
 
@@ -2214,13 +2217,15 @@ def test_space_zerogpu_run_v3_batch_and_score_v3_batch_mocked(tmp_path, monkeypa
         def __call__(self, input_ids, labels=None, use_cache=False):
             return type("Out", (), {"loss": torch.tensor(0.5)})()
 
+    from orrery.modeling_orrery import OrreryForCausalLM
+
     monkeypatch.setattr(
-        transformers.AutoTokenizer,
+        transformers.PreTrainedTokenizerFast,
         "from_pretrained",
         staticmethod(lambda *a, **kw: FakeTok()),
     )
     monkeypatch.setattr(
-        transformers.AutoModelForCausalLM,
+        OrreryForCausalLM,
         "from_pretrained",
         staticmethod(lambda *a, **kw: FakeModel()),
     )
@@ -2247,6 +2252,46 @@ def test_space_zerogpu_run_v3_batch_and_score_v3_batch_mocked(tmp_path, monkeypa
     assert score_parsed["results"][0]["tokens"] == 4
     assert score_parsed["results"][0]["loss"] == pytest.approx(0.5, abs=1e-4)
     assert score_parsed["results"][0]["quality_score"] == pytest.approx(1.0 / 1.5, abs=1e-4)
+
+
+def test_space_zerogpu_refuses_unlisted_repo_and_never_trusts_remote_code(monkeypatch):
+    import transformers
+    from orrery.modeling_orrery import OrreryForCausalLM
+
+    app = _load_module_from_path("_test_zerogpu_app_allowlist", _HF_CLOUD_DIR / "space_zerogpu" / "app.py")
+    monkeypatch.delenv("ORRERY_ALLOWED_REPO_IDS", raising=False)
+    monkeypatch.setenv("ORRERY_MODEL_ID", "owner/ours")
+    monkeypatch.setenv("HF_TOKEN", "hf_secret")
+    calls: list[tuple[str, dict]] = []
+
+    def _tok(path, **kw):
+        calls.append(("tok", kw))
+        return object()
+
+    def _model(path, **kw):
+        calls.append(("model", kw))
+        raise RuntimeError("stop after loader call")
+
+    monkeypatch.setattr(transformers.PreTrainedTokenizerFast, "from_pretrained", staticmethod(_tok))
+    monkeypatch.setattr(OrreryForCausalLM, "from_pretrained", staticmethod(_model))
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained",
+                        staticmethod(lambda *a, **k: pytest.fail("Auto loader must not be used")))
+    app.clear_model_cache()
+
+    with pytest.raises(PermissionError):
+        app.load_model_and_tokenizer("attacker/evil", use_cache=False)
+    assert calls == []  # nothing fetched, token never sent
+
+    monkeypatch.setenv("ORRERY_ALLOWED_REPO_IDS", "owner/other, owner/third")
+    with pytest.raises(PermissionError):
+        app.load_model_and_tokenizer("attacker/evil", use_cache=False)
+    assert calls == []
+
+    with pytest.raises(RuntimeError, match="stop after loader call"):
+        app.load_model_and_tokenizer("owner/ours", use_cache=False)
+    assert calls[0][0] == "tok" and calls[0][1]["trust_remote_code"] is False
+    assert calls[1][1]["trust_remote_code"] is False
+    assert app.allowed_repo_ids() == frozenset({"owner/ours", "owner/other", "owner/third"})
 
 
 def test_space_zerogpu_uses_checkpoint_document_format(tmp_path, monkeypatch):
