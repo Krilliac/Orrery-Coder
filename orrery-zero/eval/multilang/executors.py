@@ -73,6 +73,22 @@ STATUS_INFRA_ERROR = "infra_error"
 
 # Allowance for VM start/exchange/parse overhead around an isolation-backend call, on top of timeout + compile_timeout.
 _BACKEND_OVERHEAD_S = 5.0
+
+
+class ConfigurationRefused(ExecutionRefused):
+    """A refusal that no retry can change: execution not permitted, or untrusted input with VM reuse enabled."""
+
+
+class BackendWallExceeded(ExecutionRefused):
+    """The backend returned after the wall limit plus its overhead allowance.
+
+    The sample used its whole budget, so callers that score samples (``run_multilang_eval.run_sample``) grade it as a
+    timeout, a model failure.  It is never a pass: ``run_program`` raises before judging any output.
+    """
+
+    def __init__(self, message: str, seconds: float = 0.0) -> None:
+        super().__init__(message)
+        self.seconds = seconds
 # A fresh GOCACHE rebuilds the standard library inside the compile phase, so Go never gets less than this.
 _GO_MIN_COMPILE_TIMEOUT = 180.0
 
@@ -512,6 +528,10 @@ _CS_ERR_RETRY_AT: Optional[float] = None  # monotonic time after which a transie
 def ensure_cs_template() -> tuple:
     """Restore the C# template once; returns (path or None, error or None).
 
+    The module-wide ``_CS_LOCK`` is held for the whole restore (up to ``_CS_RESTORE_ATTEMPTS`` x 300 s plus backoff), and
+    again after every cooldown, so every C# worker waits behind it; that is accepted because a concurrent restore of the
+    same template directory would corrupt it.
+
     A missing toolchain is cached for the life of the process.  A failed restore is retried (``_CS_RESTORE_ATTEMPTS``
     tries with backoff) and, if it still fails, re-attempted by a later call once ``_CS_ERROR_COOLDOWN_S`` has passed,
     so one transient failure cannot skip every C# sample of a long eval.
@@ -737,8 +757,13 @@ def execution_toolchains(*, allow_unsandboxed_exec: bool = False) -> dict[str, T
                     for lang in LANGS}
         return detect_toolchains()
     languages = backend_capabilities(adapter)["languages"]
-    return {lang: Toolchain(lang in languages, languages.get(lang, "backend toolchain unavailable"), None, {})
-            for lang in LANGS}
+    out = {lang: Toolchain(lang in languages, languages.get(lang, "backend toolchain unavailable"), None, {})
+           for lang in LANGS}
+    # The backend guest harness runs Java as class Main with no classpath, which cannot host MultiPL-E rows (class Problem,
+    # org.javatuples).  Scoring them would report a silent ~0% model result, so Java is unavailable until the backend
+    # (orrery/exec_isolation/langspec.py) carries the class detection and the pinned javatuples jar.
+    out["java"] = Toolchain(False, "isolation backend Java harness lacks Problem class/javatuples support", None, {})
+    return out
 
 
 _LUA_UNIT_EXIT_RE = re.compile(r"os\.exit\(\s*(?P<run>lu\.LuaUnit\.run\(\s*\))\s*\)\s*;?\s*$")
@@ -822,13 +847,18 @@ def run_program(lang: str, source: str, *, timeout: float = DEFAULT_RUN_TIMEOUT,
                 allow_unsandboxed_exec: bool = False, trusted_input: bool = False) -> ExecResult:
     """Compile (if needed) and run ``source``; returns ``ExecResult(passed, status, stdout_tail, stderr_tail, seconds)``.
 
-    ``trusted_input`` declares that ``source`` is oracle / canonical / negative-control text, never model output.  With an
-    isolation backend whose config enables VM reuse (``trusted_input_batching``), untrusted input is refused: a job in a
-    reused VM can tamper with later jobs.
+    ``trusted_input`` declares that ``source`` is canonical / negative-control text written by the repo, never model
+    output and never an external completions file (those are model input too).  With an isolation backend whose config
+    enables VM reuse (``trusted_input_batching``), untrusted input is refused: a job in a reused VM can tamper with later
+    jobs.  Refusals that no retry can change raise ``ConfigurationRefused``; a backend that overruns the wall limit
+    raises ``BackendWallExceeded``.
     """
-    execution_backend = require_execution_permission(allow_unsandboxed_exec)
+    try:
+        execution_backend = require_execution_permission(allow_unsandboxed_exec)
+    except ExecutionRefused as exc:
+        raise ConfigurationRefused(str(exc)) from None
     if execution_backend is not None and not trusted_input and _backend_reuses_vm():
-        raise ExecutionRefused("exec isolation: trusted_input_batching is enabled, so only trusted input may run; "
+        raise ConfigurationRefused("exec isolation: trusted_input_batching is enabled, so only trusted input may run; "
                                "model-generated samples need a fresh VM per job")
     if timeout <= 0 or compile_timeout <= 0 or not math.isfinite(timeout + compile_timeout):
         raise ValueError("run and compile timeouts must have a finite, positive wall budget")
@@ -868,8 +898,9 @@ def run_program(lang: str, source: str, *, timeout: float = DEFAULT_RUN_TIMEOUT,
                 raise  # carries the backend's own reason, e.g. "language 'ps1' needs windows-sandbox"
             except Exception:
                 raise ExecutionRefused("isolation backend execution failed") from None
-            if time.monotonic() - started > wall_limit + _BACKEND_OVERHEAD_S:
-                raise ExecutionRefused("isolation backend exceeded the wall time limit")
+            elapsed = time.monotonic() - started
+            if elapsed > wall_limit + _BACKEND_OVERHEAD_S:
+                raise BackendWallExceeded("isolation backend exceeded the wall time limit", elapsed)
             if not isinstance(outcomes, tuple) or len(outcomes) != 2:
                 raise ExecutionRefused("isolation backend returned invalid process outcomes")
             normalized_outcomes = []

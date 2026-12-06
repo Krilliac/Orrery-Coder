@@ -126,12 +126,14 @@ def test_probe_reports_nonzero_exit_as_failure(monkeypatch):
     assert ex._probe(["x"]) == "tool 1.0"
 
 
-def test_summary_excludes_infra_samples_from_rates():
+def test_summary_counts_infra_problems_as_failures_in_the_rate():
     tool = ex.Toolchain(True, "stub", None, {})
     per = [{"name": "a", "statuses": ["pass"]}, {"name": "b", "statuses": ["infra_error"]},
            {"name": "c", "statuses": ["fail"]}]
     entry = rme.summarize_language("py", "py", per, per, 1, None, tool, (1,), infra_reasons=["backend died"])
-    assert entry["status"] == "ok" and entry["pass_at_1"] == 0.5 and entry["problems_executed"] == 2
+    assert entry["status"] == "ok" and entry["problems_executed"] == 2
+    assert entry["pass_at_1"] == round(1 / 3, 6)  # conservative: the infra problem stays in the denominator
+    assert entry["pass_at_k_executed_only"]["pass@1"] == 0.5 and entry["infra_incomplete"] is True
     assert entry["problems_infra_error"] == 1 and entry["infra_error_reason"] == "backend died"
     assert entry["counts"]["infra_error"] == 1
     only_infra = rme.summarize_language("py", "py", per[1:2], per[1:2], 1, None, tool, (1,), infra_reasons=["boom"])
@@ -153,7 +155,8 @@ def test_backend_refusal_is_contained_per_sample(monkeypatch, tmp_path):
     monkeypatch.setattr(ex, "run_program", flaky)
     write_rows(tmp_path / "py.jsonl", [problem("good"), problem("bad", prompt="# BAD\n"), problem("good2")])
     entry = evaluate(tmp_path)
-    assert entry["status"] == "ok" and entry["problems_executed"] == 2 and entry["pass_at_1"] == 1.0
+    assert entry["status"] == "ok" and entry["problems_executed"] == 2 and entry["pass_at_1"] == round(2 / 3, 6)
+    assert entry["pass_at_k_executed_only"]["pass@1"] == 1.0
     assert entry["problems_infra_error"] == 1 and "ExecutionRefused" in entry["infra_error_reason"]
     assert sum("BAD" in c for c in calls) == rme.INFRA_RETRIES + 1  # retried, then contained
 
@@ -693,3 +696,190 @@ def test_lua_without_luaunit_is_unavailable_and_lua_path_is_forwarded(monkeypatc
     monkeypatch.setattr(ex, "_run_only", lambda argv, work, env, rt, tail: seen.update(env=env))
     ex._exec_lua("print(1)", str(tmp_path), {"lua": ex.Toolchain(True, "v", "lua", {})}, 5, 5, 100)
     assert seen["env"]["LUA_PATH"] == "/opt/lua/?.lua;;"
+
+
+# ---------------------------------------------------------------------------------------------- review round 1
+def test_wall_limit_overrun_is_a_timeout_that_stays_in_the_denominator(monkeypatch, tmp_path):
+    """A backend that returns after the wall limit means the sample used its whole budget: a model failure, not infra."""
+    monkeypatch.setattr(rme, "INFRA_RETRY_DELAY_S", 0.0)
+    monkeypatch.setattr(ex, "execution_toolchains", all_langs_available)
+    calls = []
+
+    def overrun(lang, program, **kw):
+        calls.append(program)
+        if "SLOW" in program:
+            raise ex.BackendWallExceeded("isolation backend exceeded the wall time limit", 123.0)
+        return ex.ExecResult(True, "pass", "", "", 0.0)
+
+    monkeypatch.setattr(ex, "run_program", overrun)
+    write_rows(tmp_path / "py.jsonl", [problem("fast"), problem("slow", prompt="# SLOW\n")])
+    entry = evaluate(tmp_path)
+    assert sum("SLOW" in c for c in calls) == 1  # never retried
+    assert entry["counts"]["timeout"] == 1 and entry["counts"]["infra_error"] == 0
+    assert entry["problems_executed"] == 2 and "problems_infra_error" not in entry
+    assert entry["pass_at_1"] == 0.5  # the overrun is a failure in the denominator, not an excluded problem
+
+
+def test_real_wall_overrun_through_run_program_is_graded_timeout(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(ex.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(ex, "_backend_reuses_vm", lambda: False)
+
+    def slow_adapter(**request):
+        clock[0] += 500.0
+        token = ex.re.search(r"ORRERY_COMPLETE_[0-9a-f]+", request["source"])[0]
+        return None, ex.ProcOutcome(0, token + "\n", "", False, 0, None)  # even a forged pass is not believed
+
+    monkeypatch.setenv("ORRERY_EXEC_ISOLATION", "fixture")
+    monkeypatch.setitem(guard.ISOLATION_BACKENDS, "fixture", slow_adapter)
+    result = rme.run_sample("py", "assert True", tool_timeout=1, compile_timeout=2, allow_unsandboxed_exec=False,
+                            trusted_input=True)
+    assert result.status == ex.STATUS_TIMEOUT and not result.passed and "wall limit" in result.stderr_tail
+    assert result.seconds == 500.0
+
+
+def test_deterministic_refusals_are_not_retried(monkeypatch):
+    monkeypatch.setattr(rme, "INFRA_RETRY_DELAY_S", 0.0)
+    for exc in (ex.ConfigurationRefused("trusted_input_batching"), ValueError("bad timeout")):
+        calls = []
+
+        def refuse(*a, _exc=exc, **kw):
+            calls.append(1)
+            raise _exc
+
+        monkeypatch.setattr(ex, "run_program", refuse)
+        with pytest.raises(type(exc)):
+            rme.run_sample("py", "x", tool_timeout=1, compile_timeout=1, allow_unsandboxed_exec=False, trusted_input=False)
+        assert calls == [1]
+
+
+def test_missing_execution_permission_is_a_configuration_refusal(monkeypatch):
+    monkeypatch.delenv("ORRERY_EXEC_ISOLATION", raising=False)
+    with pytest.raises(ex.ConfigurationRefused, match="allow-unsandboxed-exec"):
+        ex.run_program("py", "assert True")
+
+
+def test_main_exits_nonzero_when_the_backend_is_dead(monkeypatch, tmp_path):
+    monkeypatch.setattr(rme, "INFRA_RETRY_DELAY_S", 0.0)
+    monkeypatch.setattr(ex, "execution_toolchains", all_langs_available)
+
+    def dead(*a, **kw):
+        raise ex.ExecutionRefused("backend dead")
+
+    monkeypatch.setattr(ex, "run_program", dead)
+    write_rows(tmp_path / "py.jsonl", [problem(f"p{i}") for i in range(3)])
+    write_rows(tmp_path / "oracle.jsonl", [{"name": f"p{i}", "completion": "x"} for i in range(3)])
+    argv = ["--oracle-file", str(tmp_path / "oracle.jsonl"), "--data-dir", str(tmp_path), "--langs", "py",
+            "--out", str(tmp_path / "out.json"), "--trusted-oracle"]
+    with pytest.raises(SystemExit) as raised:
+        rme.main(argv)
+    assert raised.value.code == 2
+    report = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))
+    assert report["results"]["py"]["status"] == "INFRA_ERROR" and report["infra_error_languages"] == ["py"]
+    assert report["complete"] is True  # the report is written before the non-zero exit
+    assert rme.main(argv + ["--allow-infra-errors"])["infra_error_languages"] == ["py"]
+
+
+def test_main_exits_nonzero_when_some_problems_lost_to_infra(monkeypatch, tmp_path):
+    monkeypatch.setattr(rme, "INFRA_RETRY_DELAY_S", 0.0)
+    monkeypatch.setattr(ex, "execution_toolchains", all_langs_available)
+
+    def half_dead(lang, program, **kw):
+        if "BAD" in program:
+            raise ex.ExecutionRefused("backend blip")
+        return ex.ExecResult(True, "pass", "", "", 0.0)
+
+    monkeypatch.setattr(ex, "run_program", half_dead)
+    write_rows(tmp_path / "py.jsonl", [problem("a"), problem("b", prompt="# BAD\n")])
+    write_rows(tmp_path / "oracle.jsonl", [{"name": "a", "completion": "x"}, {"name": "b", "completion": "x"}])
+    with pytest.raises(SystemExit) as raised:
+        rme.main(["--oracle-file", str(tmp_path / "oracle.jsonl"), "--data-dir", str(tmp_path), "--langs", "py",
+                  "--out", str(tmp_path / "out.json")])
+    assert raised.value.code == 2
+    assert json.loads((tmp_path / "out.json").read_text())["results"]["py"]["pass_at_1"] == 0.5
+
+
+def test_main_trusts_oracle_files_only_with_the_explicit_flag(monkeypatch, tmp_path):
+    """External completions are model input: only --trusted-oracle (and the self-check) may mark them trusted."""
+    seen = []
+    monkeypatch.setattr(ex, "execution_toolchains", all_langs_available)
+    monkeypatch.setattr(ex, "run_program", lambda *a, **kw: seen.append(kw["trusted_input"]) or ex.ExecResult(True, "pass", "", "", 0.0))
+    write_rows(tmp_path / "py.jsonl", [problem("n")])
+    write_rows(tmp_path / "oracle.jsonl", [{"name": "n", "completion": "x"}])
+    base = ["--oracle-file", str(tmp_path / "oracle.jsonl"), "--data-dir", str(tmp_path), "--langs", "py",
+            "--out", str(tmp_path / "out.json")]
+    rme.main(base)
+    rme.main(base + ["--trusted-oracle"])
+    assert seen == [False, True]
+
+    seen.clear()
+    monkeypatch.setattr(rme, "build_generator", lambda args: (lambda prompt, stops, index, *, path="": ["x"], {}))
+    rme.main(["--checkpoint", "stub", "--data-dir", str(tmp_path), "--langs", "py", "--out", str(tmp_path / "m.json"),
+              "--trusted-oracle"])  # the flag means nothing without an oracle file
+    assert seen == [False]
+
+    seen.clear()
+    rme.run_self_check(1, 1, 1, allow_unsandboxed_exec=True)
+    assert seen and all(seen)  # canonical and negative-control runs stay trusted
+
+
+def test_dumped_model_samples_load_as_untrusted_oracle_rows(tmp_path):
+    """The n=1 --dump-samples file loads as an oracle file, which is why oracle rows are not trusted by default."""
+    write_rows(tmp_path / "dump.jsonl", [{"language": "py", "name": "n", "sample": 0, "status": "pass", "completion": "c"}])
+    assert rme.load_oracle(tmp_path / "dump.jsonl", ["py"]) == {("py", "n"): "c"}
+
+
+def test_backend_never_reports_java_available_until_the_harness_supports_it(monkeypatch):
+    monkeypatch.setenv("ORRERY_EXEC_ISOLATION", "fixture")
+    monkeypatch.setitem(guard.ISOLATION_BACKENDS, "fixture",
+                        lambda **r: {"languages": {"java": "javac 21", "py": "3.12"}, "shells": {}})
+    tc = ex.execution_toolchains()
+    assert tc["py"].available is True
+    assert tc["java"].available is False and "Problem class/javatuples" in tc["java"].version
+
+
+def test_fetch_reconcile_leaves_unrelated_jsonl_files_alone(monkeypatch, tmp_path):
+    for name in ("cache.jsonl", "powershell_suite.jsonl", "dump.jsonl"):
+        (tmp_path / name).write_text("keep\n")
+    (tmp_path / "cpp.jsonl").write_text("stale\n")  # a language file of this tool
+    install_fake_hub(monkeypatch, "rev1", {"humaneval-js": rows_for("js")})
+    fetch.fetch(["js"], tmp_path)
+    assert not (tmp_path / "cpp.jsonl").exists()
+    assert all((tmp_path / n).read_text() == "keep\n" for n in ("cache.jsonl", "powershell_suite.jsonl", "dump.jsonl"))
+
+
+def test_path_fingerprint_changes_when_a_checkpoint_is_overwritten(tmp_path):
+    ckpt = tmp_path / "latest.pt"
+    ckpt.write_bytes(b"old weights")
+    first = rme.path_fingerprint(ckpt)
+    ckpt.write_bytes(b"new weights, longer")
+    assert rme.path_fingerprint(ckpt) != first
+    assert rme.path_fingerprint("hub/model-id") is None and rme.path_fingerprint(None) is None
+    release = tmp_path / "release"
+    release.mkdir()
+    (release / "model.bin").write_bytes(b"a")
+    d1 = rme.path_fingerprint(release)
+    (release / "model.bin").write_bytes(b"ab")
+    assert rme.path_fingerprint(release) != d1 and d1.startswith("dir:")
+
+
+def test_resumed_run_does_not_reuse_completions_of_an_overwritten_checkpoint(monkeypatch, tmp_path):
+    monkeypatch.setattr(ex, "execution_toolchains", all_langs_available)
+    monkeypatch.setattr(ex, "run_program", lambda *a, **kw: ex.ExecResult(True, "pass", "", "", 0.0))
+    generated = []
+
+    def build(args):
+        return (lambda prompt, stops, index, *, path="": generated.append(path) or ["x"]), {}
+
+    monkeypatch.setattr(rme, "build_generator", build)
+    write_rows(tmp_path / "py.jsonl", [problem("a")])
+    ckpt = tmp_path / "latest.pt"
+    ckpt.write_bytes(b"v1")
+    argv = ["--checkpoint", str(ckpt), "--data-dir", str(tmp_path), "--langs", "py", "--out", str(tmp_path / "o.json"),
+            "--completions-cache", str(tmp_path / "cache.jsonl")]
+    rme.main(argv)
+    rme.main(argv)
+    assert generated == ["a.py"]  # same file: reused
+    ckpt.write_bytes(b"version two")
+    rme.main(argv)
+    assert generated == ["a.py", "a.py"]  # overwritten in place: regenerated

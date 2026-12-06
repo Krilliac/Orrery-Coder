@@ -50,7 +50,7 @@ def _write_atomic(path: Path, text: str) -> None:
 
 
 def _reconcile(out_dir: Path, revision: str, langs: list[str]) -> dict:
-    """Keep manifest entries that still describe their file at this revision; delete every other stale ``*.jsonl``.
+    """Keep manifest entries that still describe their file at this revision; delete every other stale language ``*.jsonl``.
 
     A language that is not being fetched now is retained only when the existing manifest has the same dataset and
     revision and the file's sha256 still matches its entry.  Anything else cannot be traced to a revision and is removed.
@@ -69,8 +69,14 @@ def _reconcile(out_dir: Path, revision: str, langs: list[str]) -> dict:
             if (lang not in langs and isinstance(info, dict) and info.get("sha256") and path.is_file()
                     and sha256_file(path) == info["sha256"]):
                 kept[lang] = info
+    # Only files this tool can have written are candidates: the default languages, the requested ones and every language
+    # in the old manifest.  Anything else in a shared --out-dir (a completions cache, dumps, the hand suites) is left alone.
+    owned = set(DEFAULT_LANGS) | set(langs)
+    old_files = old.get("files") if isinstance(old, dict) else None
+    if isinstance(old_files, dict):
+        owned |= {str(k) for k in old_files}
     for path in out_dir.glob("*.jsonl"):
-        if path.stem not in kept:
+        if path.stem in owned and path.stem not in kept:
             _unlink(path)
     return kept
 
