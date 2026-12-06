@@ -1644,6 +1644,9 @@ def test_b2_b3_real_trainer_resume_and_ignore_minus100(tmp_path, monkeypatch):
         assert got == pytest.approx(ref, abs=1e-5), f"step {s_idx}: got={got}, ref={ref}"
 
 
+_B4_RANK_DEADLINE_S = 600
+
+
 def _b4_cleanup_ranks(processes):
     errors = []
 
@@ -1700,7 +1703,8 @@ def test_b4_two_rank_gloo_cpu_ddp_matches_parameters(tmp_path, monkeypatch):
             )
             for rank in range(2)
         ]
-        deadline = time.monotonic() + 120
+        # Hang guard only: each spawned rank imports torch+transformers+fla (30-150 s on a loaded Windows box).
+        deadline = time.monotonic() + _B4_RANK_DEADLINE_S
         failures = []
         interrupted = False
 
@@ -1722,7 +1726,7 @@ def test_b4_two_rank_gloo_cpu_ddp_matches_parameters(tmp_path, monkeypatch):
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    failures.append("DDP ranks exceeded the shared 120 second deadline")
+                    failures.append(f"DDP ranks exceeded the shared {_B4_RANK_DEADLINE_S} second deadline")
                     break
                 for sentinel in wait(list(pending), timeout=min(0.1, remaining)):
                     if pending[sentinel].exitcode is not None:
