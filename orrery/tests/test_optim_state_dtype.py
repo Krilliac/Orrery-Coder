@@ -65,6 +65,9 @@ def test_fp32_default_is_bit_identical_to_the_frozen_baseline(batched_ns, extra)
     m_old, o_old, l_old = _train(baseline.HybridMuonAdamW, 5, batched_ns=batched_ns, **extra)
     m_new, o_new, l_new = _train(HybridMuonAdamW, 5, batched_ns=batched_ns, **extra)
     assert l_old == l_new
+    # an fp32 state_dict round trip must also be exact (load converts to fp32, a no-op for fp32 state)
+    o_old.load_state_dict(copy.deepcopy(o_old.state_dict()))
+    o_new.load_state_dict(copy.deepcopy(o_new.state_dict()))
     for (name, p_old), (_, p_new) in zip(m_old.named_parameters(), m_new.named_parameters()):
         assert torch.equal(p_old, p_new), f"{name} differs from the baseline"
     s_old, s_new = _state_tensors(o_old), _state_tensors(o_new)
@@ -108,10 +111,6 @@ def test_stochastic_rounding_is_unbiased_and_lands_on_neighbours():
     out = torch.empty(6, dtype=torch.bfloat16)
     store_state_(out, exact, gen)
     assert torch.equal(out.float(), exact)  # bf16-representable values and infinities are never perturbed
-    nan = torch.full((4,), float("nan"))
-    out_nan = torch.empty(4, dtype=torch.bfloat16)
-    store_state_(out_nan, nan, gen)
-    assert torch.isnan(out_nan).all()
     assert torch.equal(x, torch.full_like(x, 1.0 + 2.0 ** -9))  # the source is not modified
 
 
@@ -228,3 +227,75 @@ def test_cli_flag_default_refusal_and_resume_dtype_mismatch_by_name(run_env):
     final = _load_state(state)
     assert {v.dtype for st in final["optimizer_state_dict"]["state"].values()
             for k, v in st.items() if k == "momentum_buffer"} == {torch.float32}
+
+
+_NONFINITE_BITS = [0x7FC00000, 0x7FFFFFFF, 0xFFFFFFFF, 0x7F800001, 0xFF800001, 0x7F800000, 0xFF800000]
+
+
+def _bits_to_f32(patterns):
+    signed = [p - (1 << 32) if p >= (1 << 31) else p for p in patterns]
+    return torch.tensor(signed, dtype=torch.int32).view(torch.float32)
+
+
+def _devices():
+    return ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_store_state_keeps_nan_and_inf_for_every_bit_pattern(device):
+    """Noise added to NaN 0x7FFFFFFF overflowed int32 and masked to -0.0; 0x7F800001 truncated to +inf."""
+    src = _bits_to_f32(_NONFINITE_BITS).to(device)
+    gen = torch.Generator(device=device).manual_seed(3)
+    for _ in range(50):  # many noise draws: the failures were noise-dependent
+        dst = torch.zeros(len(_NONFINITE_BITS), dtype=torch.bfloat16, device=device)
+        store_state_(dst, src, gen)
+        out = dst.float().cpu()
+        assert torch.isnan(out[:5]).all(), out
+        assert out[5].item() == float("inf") and out[6].item() == -float("inf"), out
+    # finite values next to the largest finite number still round to +/-inf and never carry into the sign bit
+    big = _bits_to_f32([0x7F7FFFFF, 0xFF7FFFFF]).to(device)
+    dst = torch.zeros(2, dtype=torch.bfloat16, device=device)
+    for _ in range(20):
+        store_state_(dst, big, gen)
+        out = dst.float().cpu()
+        assert out[0].item() > 0 and out[1].item() < 0
+
+
+def test_sr_generator_state_is_keyed_by_device_type_not_absolute_index():
+    model, opt, _ = _train(HybridMuonAdamW, 2, engram=False, optim_state_dtype="bf16")
+    sd = opt.state_dict()
+    assert list(sd["sr_generator_states"]) == ["cpu:0"]
+    # a state written on a GPU loads on a CPU-only host: skipped, no error, nothing created for cuda
+    foreign = copy.deepcopy(sd)
+    foreign["sr_generator_states"] = {"cuda:0": torch.zeros(16, dtype=torch.uint8), **foreign["sr_generator_states"]}
+    model2 = OrreryForCausalLM(_tiny_cfg(use_engram=False))
+    opt2 = HybridMuonAdamW.from_model(model2, optim_state_dtype="bf16")
+    opt2.load_state_dict(foreign)
+    assert set(opt2._sr_generators) == {torch.device("cpu")}
+    assert torch.equal(opt2._sr_generators[torch.device("cpu")].get_state(), sd["sr_generator_states"]["cpu:0"])
+    only_cuda = copy.deepcopy(sd)
+    only_cuda["sr_generator_states"] = {"cuda:0": torch.zeros(16, dtype=torch.uint8)}
+    opt3 = HybridMuonAdamW.from_model(OrreryForCausalLM(_tiny_cfg(use_engram=False)), optim_state_dtype="bf16")
+    opt3.load_state_dict(only_cuda)
+    assert not opt3._sr_generators
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_sr_generator_state_saved_on_one_device_restores_onto_another_index():
+    """Rank r on cuda:r restores the stream rank 0 saved as cuda:0, onto its own device and nothing else."""
+    model = OrreryForCausalLM(_tiny_cfg(use_engram=False)).cuda()
+    opt = HybridMuonAdamW.from_model(model, optim_state_dtype="bf16")
+    x = torch.randint(3, 120, (2, 16), device="cuda")
+    model(input_ids=x, labels=x).loss.backward()
+    opt.step()
+    sd = opt.state_dict()
+    assert list(sd["sr_generator_states"]) == ["cuda:0"]
+    legacy = copy.deepcopy(sd)
+    legacy["sr_generator_states"] = {"cuda:1": sd["sr_generator_states"]["cuda:0"]}  # as if saved by another index
+    model2 = OrreryForCausalLM(_tiny_cfg(use_engram=False)).cuda()
+    opt2 = HybridMuonAdamW.from_model(model2, optim_state_dtype="bf16")
+    model2(input_ids=x, labels=x).loss.backward()
+    opt2.load_state_dict(legacy)
+    assert list(opt2._sr_generators) == [torch.device("cuda:0")]
+    assert torch.equal(opt2._sr_generators[torch.device("cuda:0")].get_state().cpu(),
+                       sd["sr_generator_states"]["cuda:0"].cpu())

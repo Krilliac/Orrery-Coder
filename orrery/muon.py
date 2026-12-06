@@ -197,6 +197,11 @@ def store_state_(dst: torch.Tensor, src: torch.Tensor, generator: torch.Generato
     far less than half an ulp once ``x`` is close to ``v``, so it sticks, and a slowly decaying buffer rounds back
     up. Stochastic rounding adds a uniform 16-bit integer below the bf16 mantissa to the fp32 bit pattern and
     truncates, so the stored value is correct in expectation. ``src`` is not modified; ``dst`` must be contiguous.
+
+    Non-finite elements (inf, NaN of any payload) are copied through unperturbed: the noise is zeroed there so the
+    integer add can never carry into the sign bit (or overflow int32), and the rounded result is discarded for them
+    (a payload held only in the low 16 bits would otherwise be truncated to inf). A finite value within one bf16 ulp
+    of the largest finite number rounds to +/-inf, as round-to-nearest would.
     """
     if dst.dtype == src.dtype or dst.dtype != torch.bfloat16 or src.dtype != torch.float32:
         dst.copy_(src)
@@ -204,11 +209,15 @@ def store_state_(dst: torch.Tensor, src: torch.Tensor, generator: torch.Generato
     flat_dst = dst.view(-1)
     flat_src = src.reshape(-1)
     for i in range(0, flat_src.numel(), _SR_CHUNK_ELEMS):
-        chunk = flat_src[i : i + _SR_CHUNK_ELEMS].clone()
+        original = flat_src[i : i + _SR_CHUNK_ELEMS]
+        chunk = original.clone()
+        nonfinite = ~torch.isfinite(original)
         bits = chunk.view(torch.int32)
         noise = torch.randint(0, 1 << 16, bits.shape, dtype=torch.int32, device=chunk.device, generator=generator)
+        noise.masked_fill_(nonfinite, 0)
         bits.add_(noise).bitwise_and_(-(1 << 16))  # keep the sign, exponent and top 7 mantissa bits
-        flat_dst[i : i + _SR_CHUNK_ELEMS].copy_(chunk)  # exact: the low 16 bits are already zero
+        # exact for finite values: the low 16 bits are already zero; non-finite ones keep their own bits (NaN stays NaN)
+        flat_dst[i : i + _SR_CHUNK_ELEMS].copy_(torch.where(nonfinite, original, chunk))
 
 
 @torch.no_grad()
@@ -647,7 +656,10 @@ class HybridMuonAdamW(Optimizer):
         self.sync_timing: bool = False  # see _timing_sync
         # Storage dtype of the Muon momentum, the NorMuon second moment and the dense AdamW moments.
         self.state_dtype: torch.dtype = resolve_state_dtype(state_dtype)
-        self._sr_generators: dict[torch.device, torch.Generator] = {}  # private streams: the global RNG is untouched
+        # Private rounding streams (the global RNG is untouched), one per device, all seeded identically. Under DDP
+        # every rank sees the same all-reduced gradients and draws the same amounts, so ranks stay in lockstep and
+        # round identically; this relies on identical gradients on every rank.
+        self._sr_generators: dict[torch.device, torch.Generator] = {}
 
         # Live telemetry
         self._occupied_buckets: int = 0
@@ -818,7 +830,16 @@ class HybridMuonAdamW(Optimizer):
     def state_dict(self) -> dict[str, Any]:
         sd = super().state_dict()
         if self._sr_generators:  # bf16 state: the rounding streams, so a resumed run continues them bit for bit
-            sd["sr_generator_states"] = {str(dev): gen.get_state() for dev, gen in self._sr_generators.items()}
+            # Keyed "<type>:<ordinal among this process's devices of that type>", never by absolute device index:
+            # under DDP rank r runs on cuda:r but only rank 0 saves, and every rank must restore the same stream.
+            by_type: dict[str, list[torch.device]] = defaultdict(list)
+            for dev in sorted(self._sr_generators, key=lambda d: (d.type, d.index or 0)):
+                by_type[dev.type].append(dev)
+            sd["sr_generator_states"] = {
+                f"{dev_type}:{n}": self._sr_generators[dev].get_state()
+                for dev_type, devs in by_type.items()
+                for n, dev in enumerate(devs)
+            }
         return sd
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
@@ -829,10 +850,24 @@ class HybridMuonAdamW(Optimizer):
         )
         super().load_state_dict(state_dict)
         if self.state_dtype != torch.float32:
-            for dev_name, gen_state in (state_dict.get("sr_generator_states") or {}).items():
-                gen = self._sr_generator(torch.device(dev_name))
-                if gen is not None:
-                    gen.set_state(gen_state.cpu())
+            # Map each saved stream onto this process's own devices of the same type (in index order); streams of
+            # a type with no local device (a GPU checkpoint on a CPU-only host) are skipped, and no generator or
+            # CUDA context is created for a device this optimizer does not use.
+            saved: dict[str, list[tuple[int, torch.Tensor]]] = defaultdict(list)
+            for key, gen_state in (state_dict.get("sr_generator_states") or {}).items():
+                dev = torch.device(key)
+                saved[dev.type].append((dev.index or 0, gen_state))
+            local: dict[str, set[torch.device]] = defaultdict(set)
+            for group in self.param_groups:
+                if not group.get("sparse_engram", False):
+                    for p in group["params"]:
+                        local[p.device.type].add(p.device)
+            for dev_type, entries in saved.items():
+                devices = sorted(local.get(dev_type, ()), key=lambda d: d.index or 0)
+                for (_, gen_state), dev in zip(sorted(entries, key=lambda e: e[0]), devices):
+                    gen = self._sr_generator(dev)
+                    if gen is not None:
+                        gen.set_state(gen_state.cpu())
         occupied = 0
         has_sparse = False
         for g_idx, group in enumerate(self.param_groups):
@@ -926,6 +961,9 @@ class HybridMuonAdamW(Optimizer):
         g32 = g.float()
         b32 = buf.float()
         b32.mul_(mom).add_(g32)
+        # With nesterov=False the returned update IS b32: in the batched path it stays alive until the end of the step
+        # (one fp32 copy per Muon parameter), unlike the nesterov path where b32 dies here. Use nesterov (the
+        # default and the recipe) when memory is tight.
         update = g32.add(b32, alpha=mom) if nesterov else b32
         store_state_(buf, b32, self._sr_generator(p.device))
         return update
