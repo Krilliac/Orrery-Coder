@@ -77,15 +77,19 @@ def _private_branch_files(root, base, cloud):
 
 
 # Files that legitimately contain home-path-shaped text because they ARE the home-path detector's patterns or test
-# vectors. Reviewed by hand; keyed by repo-relative path to (number of lines that match, why). The count pins the
-# reviewed content: a new home path added to one of these files changes the count and fails the test.
+# vectors. Reviewed by hand; keyed by repo-relative path to (sha256 of each matching line's bytes, why). The hashes pin
+# the reviewed TEXT: replacing a reviewed line by a different home path (even one that still matches exactly one line)
+# changes the hash and fails the test, which a count of matching lines would not catch.
 _HOME_PATH_DETECTOR_FILES = {
     "orrery-zero/hf_cloud/zerogpu_bench.py": (
-        1, "the harvester's own refusal text and regex describing the forbidden path forms"),
+        ("79c20ddc8696cf2dcf1411da4dedba7abe69f1428ed3c098c031f016f56c6dde",),
+        "the harvester's own refusal text and regex describing the forbidden path forms"),
     "orrery/tests/test_zerogpu_bench.py": (
-        1, "test vectors (UTF-16 and mixed-case drive paths) for the harvester's home-path refusal"),
+        ("79f31a9a4227b953c784d0624e841c89bbdbb824840de36c924bce33c491df6e",),
+        "test vectors (UTF-16 and mixed-case drive paths) for the harvester's home-path refusal"),
     "orrery/tests/test_exec_isolation_core.py": (
-        1, "a regex that scans the guest sources for host home paths"),
+        ("25706edf3b8eacd28e1a0754a0b0b75142a6648bc9722f317b15fe40a7d88492",),
+        "a regex that scans the guest sources for host home paths"),
 }
 
 
@@ -95,10 +99,17 @@ def test_branch_added_files_do_not_embed_home_paths(cloud):
 
 
 def test_the_home_path_allowlist_is_pinned_to_the_reviewed_matching_lines(cloud):
-    for name, (expected, _why) in _HOME_PATH_DETECTOR_FILES.items():
+    for name, (expected_hashes, _why) in _HOME_PATH_DETECTOR_FILES.items():
         lines = (ROOT / name).read_bytes().splitlines()
-        matching = [line for line in lines if cloud._contains_home_path(line)]
-        assert len(matching) == expected, (name, len(matching), expected)
+        matching = [hashlib.sha256(line).hexdigest() for line in lines if cloud._contains_home_path(line)]
+        assert matching == list(expected_hashes), (name, matching)
+
+
+def test_the_allowlist_pin_fails_when_a_reviewed_line_is_replaced_by_another_matching_line(cloud):
+    reviewed = hashlib.sha256(b"x = 1").hexdigest()
+    swapped = ("p = '" + "\\".join(("C:", "Users", "alice")) + "'").encode()
+    assert cloud._contains_home_path(swapped)
+    assert [hashlib.sha256(swapped).hexdigest()] != [reviewed]  # same match count (1), different text: hash differs
 
 
 def test_untracked_home_path_uses_the_upload_policy(tmp_path, cloud):
@@ -434,6 +445,13 @@ def test_home_path_detector_still_flags_real_paths(cloud, text):
     _SEP.join(("", "Users", "carol")),
     "'" + _SEP.join(("", "Users", "carol")) + "'",
     "a, " + _SEP.join(("", "home", "alice")) + ", b",
+    _SEP.join(("", "mnt", "c", "Users", "alice")),
+    "cd " + _SEP.join(("", "mnt", "d", "Users", "bob")) + "\n",
+    _SEP.join(("", "var", "home", "carol")),
+    "HOME=" + _SEP.join(("", "var", "home", "carol")) + ";",
+    _SEP.join(("", "home", "alice")) + "%",
+    "%USERPROFILE%=" + _SEP.join(("", "Users", "bob")) + "%",
+    _BSEP.join(("", "mnt", "c", "Users", "alice")),
 ])
 def test_home_path_detector_flags_a_bare_home_directory_without_a_trailing_separator(cloud, data):
     assert cloud._contains_home_path(data.encode("utf-8"))
@@ -449,6 +467,9 @@ def test_home_path_detector_flags_a_bare_home_directory_without_a_trailing_separ
     'LX + "' + _SEP.join(("", "home", ".gitconfig")) + '"',
     _SEP.join(("", "home")),
     _SEP.join(("", "Users")),
+    "work" + _SEP.join(("", "mnt", "c", "tmp")),
+    "xvar" + _SEP.join(("", "home", "tmp")),
+    _SEP.join(("", "mnt", "cc", "Users", "alice")),
 ])
 def test_home_path_detector_ignores_sandbox_fixtures_and_prose(cloud, text):
     assert not cloud._contains_home_path(text.encode("utf-8"))

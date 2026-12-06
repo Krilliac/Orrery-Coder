@@ -2142,3 +2142,111 @@ def test_real_sigterm_during_the_final_flush_still_restores_the_receipt(ct, tmp_
     local = json.loads((kw["work_dir"] / "train_out" / "release" / "CLOUD-TRAIN-RECEIPT.json").read_text())
     assert local["release_uploaded"] is False and local["uploaded_files"] == []
     assert signal.getsignal(signal.SIGTERM) == prev
+
+
+def _hub_http_error_at(status: int, url: str):
+    import httpx2
+    from huggingface_hub import errors as hub_errors
+
+    resp = httpx2.Response(status, request=httpx2.Request("PUT", url))
+    return hub_errors.HfHubHTTPError(f"HTTP {status}", response=resp)
+
+
+def test_object_store_403_is_retried_but_a_hub_403_is_not(ct, monkeypatch):
+    # An expired presigned URL is rejected by S3/R2 with 403. create_commit asks the Hub for fresh upload URLs on
+    # each call, so a retry can succeed; a 403 from the Hub itself is an auth problem and stays permanent.
+    s3 = _hub_http_error_at(403, "https://bucket.s3.us-east-1.amazonaws.com/lfs/x?X-Amz-Signature=abc")
+    assert ct._is_permanent_hub_error(s3) is False
+    out, n, sleeps = _retry_probe(ct, monkeypatch, s3, succeed_after=1)
+    assert out == "ok" and n == 2 and len(sleeps) == 1
+    hub = _hub_http_error_at(403, "https://huggingface.co/api/models/u/r/commit/main")
+    assert ct._is_permanent_hub_error(hub) is True
+    lookalike = _hub_http_error_at(403, "https://amazonaws.com.evil.example/x")
+    assert ct._is_permanent_hub_error(lookalike) is True
+    # a 404 from the object store is still permanent
+    assert ct._is_permanent_hub_error(_hub_http_error_at(404, "https://x.s3.amazonaws.com/y")) is True
+
+
+def test_note_sigterm_wording_follows_the_phase_of_the_first_signal(ct, capsys):
+    import signal
+
+    if not hasattr(signal, "SIGTERM"):
+        pytest.skip("no SIGTERM")
+    prev = signal.getsignal(signal.SIGTERM)
+    restore = ct._install_tail_sigterm_handler()
+    try:
+        handler = signal.getsignal(signal.SIGTERM)
+        with pytest.raises(SystemExit):
+            handler(signal.SIGTERM, None)  # pre phase: unwinds
+        ct._end_pre_phase()
+        ct._note_sigterm()
+        err = capsys.readouterr().err
+        assert "before train_lm.main returned" in err and "post-training tail" not in err
+        ct._reset_sigterm_state()
+        ct._SIGTERM_COUNT = 1
+        ct._note_sigterm()
+        assert "during the post-training tail" in capsys.readouterr().err
+    finally:
+        restore()
+        ct._reset_sigterm_state()
+    assert signal.getsignal(signal.SIGTERM) == prev
+
+
+def test_note_sigterm_wording_for_a_signal_handled_by_train_lm(ct, capsys):
+    import signal
+
+    if not hasattr(signal, "SIGTERM"):
+        pytest.skip("no SIGTERM")
+    prev = signal.getsignal(signal.SIGTERM)
+    restore = ct._install_tail_sigterm_handler()
+    try:
+        ct._end_pre_phase()
+        ct._mark_stopped_by_signal()
+        ct._note_sigterm()
+        err = capsys.readouterr().err
+        assert "during training (handled by train_lm)" in err and "post-training tail" not in err
+    finally:
+        restore()
+        ct._reset_sigterm_state()
+    assert signal.getsignal(signal.SIGTERM) == prev
+
+
+def test_sigterm_between_handler_install_and_the_try_body_still_writes_the_failure_receipt(ct, tmp_path, monkeypatch):
+    repos, calls, delays, kw = _flaky_worker(ct, tmp_path, monkeypatch, kind="release", fail_times=None)
+    from orrery import train_lm
+
+    real_install = ct._install_tail_sigterm_handler
+
+    def install_then_sigterm():
+        restore = real_install()
+        raise SystemExit(143)  # what the pre-phase handler raises when the signal lands right after install
+
+    monkeypatch.setattr(ct, "_install_tail_sigterm_handler", install_then_sigterm)
+    monkeypatch.setattr(train_lm, "main", lambda argv: pytest.fail("train_lm.main must not run"))
+    with pytest.raises(SystemExit) as ei:
+        ct.run_remote_worker(**kw)
+    assert ei.value.code == 143
+    assert "CLOUD-TRAIN-FAILURE-RECEIPT.json" in repos["u/cal"]
+    assert ct._TAIL_SIGTERM_RESTORE[0] is None and not ct._PHASE_PRE
+
+
+def test_release_receipt_restore_sets_the_critical_flag_inline_not_through_a_call(ct):
+    import ast
+    import inspect
+
+    tree = ast.parse(inspect.getsource(ct._run_remote_worker_impl).replace("\n    ", "\n", 0).lstrip())
+    called = {n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+    assigned = {t.id for n in ast.walk(tree) if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)}
+    assert "_enter_critical" not in called and "_IN_CRITICAL_WRITE" in assigned and "_leave_critical" in called
+
+
+def test_the_upload_stop_margin_adds_the_eval_and_packaging_allowance_to_the_upload_term(ct, tmp_path):
+    up = ct._BackgroundCheckpointUploader(
+        train_out_dir=tmp_path, work_dir=tmp_path, deadline_file=tmp_path / "d.json", api_obj=None,
+        checkpoint_repo="u/r", token=None, launch_epoch=1000.0, total_budget_s=10_000.0, base_margin_s=180.0,
+        upload_interval_s=1.0,
+    )
+    up._update_deadline_from_upload({"size_bytes": 1000.0, "upload_bps": 10.0})  # 3 x 100 s upload cycle
+    written = json.loads((tmp_path / "d.json").read_text())
+    assert written["needed_margin_s"] == pytest.approx(180.0 + 300.0)
+    assert written["stop_before_epoch"] == pytest.approx(1000.0 + 10_000.0 - 480.0)
