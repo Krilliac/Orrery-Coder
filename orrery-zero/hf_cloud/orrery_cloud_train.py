@@ -116,7 +116,10 @@ TRAIN_FLAG_ALLOWLIST: dict[str, str | None] = {
 }
 
 # Parameters of these modules are fed only by auxiliary losses that ``return_pure_ce=True`` (the preflight's
-# forward) switches off, so they legitimately get no gradient in the preflight's gradient audit.
+# forward) switches off, so they legitimately get no gradient in the preflight's gradient audit. The exemption covers
+# a whole head, so a disconnected parameter inside one of them is not caught. None of these modules exist in the
+# zero-core presets (audit #82: a 20-layer zero-core-1b-gqa model, width reduced, with and without the d1 recipe flags,
+# had no parameter with grad None after one pure-CE backward), so the stricter rule is not expected to trip on them.
 PURE_CE_NO_GRAD_PREFIXES: tuple[str, ...] = ("mtp_heads.", "delta_head.", "mental_compiler_head.")
 
 # Half-open [low, high) range for numeric allowlisted flags.
@@ -1827,6 +1830,13 @@ def stage_training_bundle(
         include_names: frozenset[str] | None = None
         if data_dir is not None and (Path(data_dir) / "manifest.json").is_file():
             source_manifest_sha = _sha256_file(Path(data_dir) / "manifest.json")
+        elif data_dir is not None and not private:
+            # Without a manifest nothing says which files the worker reads, so every .jsonl in the directory (held-out
+            # evaluation files included) would be staged, and a --public staging dataset would publish them.
+            raise ValueError(
+                f"Refusing to stage {data_dir} into a public dataset: it has no manifest.json, so held-out files in it "
+                f"cannot be told apart from training data. Add the manifest, or stage with the default private repo."
+            )
         if max_train_shards is not None:
             src_manifest = Path(data_dir) / "manifest.json"
             if not src_manifest.is_file():
@@ -1841,6 +1851,7 @@ def stage_training_bundle(
             include_names = frozenset(
                 [str(info["filename"]) for info in derived["shards"]["train_shards"]]
                 + [str(derived["shards"]["val"]["filename"])]
+                + sorted(hf_pro_stream.DATASET_UPLOAD_EXACT_NAMES)  # LICENSE / NOTICE / ATTRIBUTION.md travel with the data
             )
             subset_info = dict(derived["subset"])
             subset_info["staged_manifest_sha256"] = _sha256_file(manifest_override)
@@ -1851,7 +1862,10 @@ def stage_training_bundle(
             derived_full = _derive_full_manifest(full_source, source_manifest_sha)
             manifest_override = Path(derived_dir) / "manifest.json"
             manifest_override.write_text(json.dumps(derived_full, separators=(",", ":")), encoding="utf-8")
-            include_names = frozenset(str(rec["filename"]) for rec in _manifest_shard_records(derived_full))
+            include_names = frozenset(
+                [str(rec["filename"]) for rec in _manifest_shard_records(derived_full)]
+                + sorted(hf_pro_stream.DATASET_UPLOAD_EXACT_NAMES)  # LICENSE / NOTICE / ATTRIBUTION.md travel with the data
+            )
         file_map = _collect_staging_files(
             repo_root=root,
             proof_path=eff_proof,
@@ -2864,6 +2878,9 @@ def _prune_old_remote_states(
 
 _IDENTITY_FILES = (STAGING_MANIFEST_NAME, "DECONTAMINATION-PROOF-ZERO.json", "data/manifest.json")
 _STAGED_CODE_DIRS = ("orrery", "tokenizer", "orrery-zero")
+# Root-level files the worker downloads by name (``base_patterns``): one left over from an earlier stage must not be
+# read when the current stage did not write it.
+_STAGED_ROOT_FILES = ("DECONTAMINATION-PROOF-ZERO.json", "FACTORY-MANIFEST.json", "data/manifest.json")
 
 
 def _verify_staged_files(staged_dir: Path, staging_info: Mapping[str, Any] | None) -> bool:
@@ -2871,7 +2888,7 @@ def _verify_staged_files(staged_dir: Path, staging_info: Mapping[str, Any] | Non
 
     Every listed file must exist with the listed hash, and no file may sit under ``orrery/``, ``tokenizer/`` or
     ``orrery-zero/`` that the list does not name (a reused staging repo keeps files that were removed or renamed, and
-    the worker downloads by wildcard). Returns False when there is no list (older staging manifest); raises on any
+    the worker downloads by wildcard); the same goes for the root-level proof and manifests. Returns False when there is no list (older staging manifest); raises on any
     mismatch."""
     files = staging_info.get("files") if isinstance(staging_info, Mapping) else None
     if not isinstance(files, Mapping) or not files:
@@ -2884,6 +2901,12 @@ def _verify_staged_files(staged_dir: Path, staging_info: Mapping[str, Any] | Non
             raise FileNotFoundError(f"Staged file {name} is listed in {STAGING_MANIFEST_NAME} but was not downloaded")
         if _sha256_file(path) != expected:
             raise ValueError(f"Staged file {name} does not match the SHA-256 recorded in {STAGING_MANIFEST_NAME}")
+    for rel in _STAGED_ROOT_FILES:
+        if (staged_dir / rel).is_file() and rel not in files:
+            raise ValueError(
+                f"Staged file {rel} is not listed in {STAGING_MANIFEST_NAME}: a stale file from an earlier stage. "
+                f"Delete it from the staging repo or re-stage into a fresh one."
+            )
     for top in _STAGED_CODE_DIRS:
         root = staged_dir / top
         if not root.is_dir():
@@ -4724,16 +4747,16 @@ def main(argv: list[str] | None = None) -> Any:
         return res
 
     if args.command == "logs":
-        lines = []
+        # Print each line as it arrives (flushed) so `--follow` shows a live run instead of staying silent until the
+        # job ends. Nothing is retained: memory stays flat however long the run, and the return value is the count.
+        printed = 0
         for line in iter_job_logs(job_id=args.job_id, tail=args.tail, follow=args.follow, namespace=args.namespace):
-            # Print each line as it arrives (flushed) so `--follow` shows a live run instead of staying silent
-            # until the job ends; keep the list only for the return value.
             print_console_safe(line)
             flush = getattr(sys.stdout, "flush", None)
             if callable(flush):
                 flush()
-            lines.append(line)
-        return lines
+            printed += 1
+        return printed
 
     if args.command == "cancel":
         res = cancel_cloud_job(job_id=args.job_id, namespace=args.namespace)

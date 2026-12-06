@@ -87,10 +87,13 @@ ROLLING_WINDOW = timedelta(hours=24)
 # ``xlarge`` at 2x quota, and the lease is billed with a small overhead on top of the declared duration.
 ZEROGPU_MAX_SIZE_FACTOR = 2.0
 # A community report says quota is charged while a call waits for a GPU (about 60 s), so the overhead covers that.
-# ASSUMPTION (audit F91b): this is a fixed allowance. If a call waits for a GPU longer than 60 s the recorded charge
-# under-counts what HF bills; the rolling-window bound used for pacing already allows ACQUIRE_BOUND_S (300 s) of wait,
-# so the hard daily cap is not at risk, only the ledger's estimate of the used quota. Raising the allowance is a
-# policy decision (it shrinks the number of bursts per day), so it is left to the owner.
+# ASSUMPTION (audit F91b): this is a fixed allowance, and it is the daily cap's money risk. The charge written to the
+# ledger is (burst_seconds + LEASE_OVERHEAD_S) * size_factor and the cap check is used + charge > cap_s; ACQUIRE_BOUND_S
+# (300 s) only moves the stored END time of a charge, i.e. when it leaves the 24 h window, and never its amount. If a
+# call waits for a GPU longer than 60 s, 'used' under-counts what HF bills by about (wait - 60 s) * size_factor per
+# burst, so with --allow-paid-overage the real paid minutes can exceed --max-daily-minutes by that much per burst.
+# Free quota is not exposed: HF refuses on its side once it is spent. Raising the allowance (or measuring the wait) is
+# a policy decision, because it shrinks the number of bursts per day, so it is left to the owner.
 LEASE_OVERHEAD_S = 60.0
 KNOWN_SIZES = frozenset({"large", "xlarge"})
 # Judge verdicts that say the candidate itself is wrong. This is the vocabulary orrery.wasm_python_eval emits

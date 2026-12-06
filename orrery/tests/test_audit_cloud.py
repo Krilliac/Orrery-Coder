@@ -131,6 +131,17 @@ def test_46_47_untested_unmatched_and_non_definitive_candidates_are_not_labelled
     assert "untested" in joined and "ghost" in joined and "sandbox_error" in joined
 
 
+def test_f91b_the_gpu_wait_bound_moves_the_charge_end_but_never_its_amount(zh, tmp_path, monkeypatch):
+    """The comment on LEASE_OVERHEAD_S says a GPU wait longer than the overhead is NOT covered by ACQUIRE_BOUND_S for
+    the cap: that bound only decides when a charge leaves the 24 h window. Pin both halves of that statement."""
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    first = zh.charge_if_under_cap(135.0, 2.0, 3600.0, now=now, ledger_path=tmp_path / "a.json")
+    monkeypatch.setattr(zh, "ACQUIRE_BOUND_S", zh.ACQUIRE_BOUND_S + 1000.0)
+    second = zh.charge_if_under_cap(135.0, 2.0, 3600.0, now=now, ledger_path=tmp_path / "b.json")
+    assert first["charge_s"] == second["charge_s"] == 270.0
+    assert second["bound_end_utc"] > first["bound_end_utc"]
+
+
 def test_f91c_a_second_caller_waits_for_the_creator_to_write_the_ledger(zh, tmp_path):
     ledger = tmp_path / "state" / "ledger.json"
     ledger.parent.mkdir()
@@ -322,7 +333,7 @@ def test_4_logs_stream_lazily_and_the_cli_prints_each_line_as_it_arrives(ct, mon
     produced.clear()
     printed_when_second_was_requested.clear()
     monkeypatch.setattr(ct.sys, "stdout", out)
-    ct.main(["logs", "--job-id", "j", "--follow"])
+    assert ct.main(["logs", "--job-id", "j", "--follow"]) == 3  # a count, so no list of lines grows with the run
     assert printed_when_second_was_requested == [1]  # line 0 was already printed when line 1 was asked for
     assert "".join(out.chunks).count("\n") == 3
 
@@ -761,6 +772,45 @@ def test_81_the_staging_manifest_lists_every_non_data_file_with_its_hash(ct, tmp
     assert not any(name.startswith("data/") and name != "data/manifest.json" for name in listed)
     repo_root = AUDIT_DIR.parents[1]
     assert listed["orrery/train_lm.py"] == ct._sha256_file(repo_root / "orrery" / "train_lm.py")
+
+
+def test_81_a_stale_root_level_identity_file_is_refused(ct, tmp_path):
+    root = tmp_path / "staged"
+    (root / "data").mkdir(parents=True)
+    (root / "orrery").mkdir()
+    (root / "orrery" / "a.py").write_text("print(1)\n", encoding="utf-8")
+    (root / "data" / "manifest.json").write_text("{}", encoding="utf-8")
+    info = {"files": {"orrery/a.py": ct._sha256_file(root / "orrery" / "a.py"),
+                      "data/manifest.json": ct._sha256_file(root / "data" / "manifest.json")}}
+    assert ct._verify_staged_files(root, info) is True
+    # A reused staging repo still holds these from an earlier stage that wrote them; the new stage did not.
+    for stale in ("FACTORY-MANIFEST.json", "DECONTAMINATION-PROOF-ZERO.json"):
+        (root / stale).write_text("{}", encoding="utf-8")
+        with pytest.raises(ValueError, match=f"{stale} is not listed.*stale file"):
+            ct._verify_staged_files(root, info)
+        (root / stale).unlink()
+    assert ct._verify_staged_files(root, info) is True
+
+
+def test_59_a_full_stage_still_carries_the_licence_and_attribution_files(ct, tmp_path, shard_bundle):
+    fx = _full_stage_fixture(tmp_path, shard_bundle)
+    for name in ("LICENSE", "NOTICE", "ATTRIBUTION.md"):
+        (fx[1] / name).write_text("terms\n", encoding="utf-8")
+    plan = _stage(ct, fx)
+    for name in ("LICENSE", "NOTICE", "ATTRIBUTION.md"):
+        assert f"data/{name}" in plan["files"]
+    assert "heldout_eval.jsonl" not in " ".join(plan["files"])
+    subset = _stage(ct, fx, max_train_shards=1)
+    for name in ("LICENSE", "NOTICE", "ATTRIBUTION.md"):
+        assert f"data/{name}" in subset["files"]
+    assert "heldout_eval.jsonl" not in " ".join(subset["files"])
+
+
+def test_31_a_public_stage_refuses_a_data_dir_without_a_manifest(ct, tmp_path, shard_bundle):
+    fx = _full_stage_fixture(tmp_path, shard_bundle)
+    (fx[1] / "manifest.json").unlink()
+    with pytest.raises(ValueError, match="public dataset.*no manifest.json"):
+        _stage(ct, fx, private=False)
 
 
 def test_98_the_upload_goes_in_bounded_commits_with_the_manifests_last(ct, tmp_path, shard_bundle, monkeypatch):
