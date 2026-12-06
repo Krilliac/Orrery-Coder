@@ -921,11 +921,13 @@ def _verify_proof_or_report(proof_path: Path) -> tuple[bool, dict[str, Any]]:
 # Users form and /root keep their one-character rule. A bare home directory (no trailing separator: end of data,
 # whitespace, quote, comma, semicolon, bracket or NUL) is flagged too, but only when not preceded by a word character,
 # so a word glued to a home-like prefix stays quiet while a mount-prefixed path with a trailing separator is still
-# caught by the separator branch. A bare segment that starts with a dot is a dotfile under a sandbox home, not a user.
+# caught by the separator branch. The WSL drive mount (mnt/<letter>) and the /var/home form (ostree systems) count as
+# path prefixes rather than glued words, and a trailing percent sign ends the segment. A bare segment that starts with a dot is a dotfile under a sandbox home, not a user.
 _HOME_PATH = re.compile(
     rb"(?i)(?:[a-z]:[\\/]{1,4}users[/\\]{1,4}[^\\/<>%$\x00\s\"']"
     rb"|[/\\](?:home|users)[/\\]{1,4}[^\\/<>%$\x00\s\"']{2,}[/\\]"
-    rb"|(?<!\w)[/\\](?:home|users)[/\\]{1,4}(?!\.)[^\\/<>%$\x00\s\"']{2,}(?=[\s\"',;)<>\x00]|\Z)"
+    rb"|(?:(?<!\w)|(?<=[/\\]mnt[/\\][a-z])|(?<=[/\\]var))[/\\](?:home|users)[/\\]{1,4}(?!\.)[^\\/<>%$\x00\s\"']{2,}"
+    rb"(?=[\s\"',;)<>%\x00]|\Z)"
     rb"|/root[/\\]{1,4}[^\\/<>%$\x00\s\"'])"
 )
 
@@ -2748,6 +2750,8 @@ _PENDING_EXIT_CODE = 0
 # True from handler installation until train_lm.main returns: train_lm's setup (and its post-restore packaging) has
 # no code that reads _WORKER_STOP, so a SIGTERM there must unwind with SystemExit instead of being recorded.
 _PHASE_PRE = False
+# True when the first SIGTERM arrived while _PHASE_PRE was set (only used to word the log line accurately).
+_SIGTERM_WAS_PRE = False
 _RETRY_SLICE_S = 0.05
 _RETRY_TLS = threading.local()
 _TAIL_SIGTERM_RESTORE: list[Any] = [None]
@@ -2773,7 +2777,12 @@ def _note_sigterm() -> None:
     global _SIGTERM_LOGGED
     if _SIGTERM_COUNT > 0 and not _SIGTERM_LOGGED:
         _SIGTERM_LOGGED = True
-        print("WARNING: SIGTERM received during the post-training tail; no further retries", file=sys.stderr, flush=True)
+        where = (
+            "before train_lm.main returned (training was unwound; the state flush and failure receipt follow)"
+            if _SIGTERM_WAS_PRE
+            else "during the post-training tail"
+        )
+        print(f"WARNING: SIGTERM received {where}; no further retries", file=sys.stderr, flush=True)
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -2796,7 +2805,10 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 def _enter_critical() -> None:
     """Start a critical section: a second SIGTERM is recorded and raised by ``_leave_critical`` instead. Must be
-    the first statement of the section, before any serialisation or path work it protects."""
+    the first statement of the section, before any serialisation or path work it protects. Production call sites
+    that cannot afford even the call-entry window set ``_IN_CRITICAL_WRITE = True`` inline instead (one store, no
+    function call). Whether CPython 3.12 checks for pending signals at function entry (RESUME) or only at
+    backward jumps and calls is UNVERIFIED here; the inline form does not depend on the answer."""
     global _IN_CRITICAL_WRITE
     _IN_CRITICAL_WRITE = True
 
@@ -2827,9 +2839,26 @@ def _is_permanent_hub_error(exc: BaseException) -> bool:
     if isinstance(exc, (RepositoryNotFoundError, GatedRepoError, RevisionNotFoundError, DisabledRepoError)):
         return True
     if isinstance(exc, HfHubHTTPError):
-        status = getattr(getattr(exc, "response", None), "status_code", None)
+        response = getattr(exc, "response", None)
+        status = getattr(response, "status_code", None)
+        if status == 403 and _is_object_store_url(getattr(response, "url", None)):
+            # A 403 from the object store (not the Hub) is an expired or rejected presigned URL: permanent for that
+            # URL, but create_commit asks the Hub for fresh upload URLs on every call, so a retry can succeed.
+            return False
         return isinstance(status, int) and status in _PERMANENT_HTTP_STATUSES
     return False
+
+
+_OBJECT_STORE_HOST_MARKERS = ("amazonaws.com", "cloudflarestorage.com", "cloudfront.net")
+
+
+def _is_object_store_url(url: Any) -> bool:
+    """True when ``url`` points at the S3/R2/CloudFront object store behind the Hub's LFS presigned URLs."""
+    if url is None:
+        return False
+    url = str(url)  # requests gives a str, httpx a URL object
+    host = url.split("://", 1)[-1].split("/", 1)[0].split("@")[-1].split(":", 1)[0].lower()
+    return any(host == m or host.endswith("." + m) for m in _OBJECT_STORE_HOST_MARKERS)
 
 
 def _with_upload_retry(
@@ -2881,6 +2910,8 @@ def _with_upload_retry(
 
 def _reset_sigterm_state() -> None:
     global _WORKER_STOP, _SIGTERM_COUNT, _SIGTERM_LOGGED, _IN_CRITICAL_WRITE, _PENDING_EXIT_CODE, _PHASE_PRE
+    global _SIGTERM_WAS_PRE
+    _SIGTERM_WAS_PRE = False
     _WORKER_STOP = False
     _SIGTERM_COUNT = 0
     _SIGTERM_LOGGED = False
@@ -2923,9 +2954,10 @@ def _install_tail_sigterm_handler() -> Any:
     _PHASE_PRE = True
 
     def _handler(signum: int, frame: Any) -> None:  # noqa: ARG001
-        global _WORKER_STOP, _SIGTERM_COUNT, _PENDING_EXIT_CODE
+        global _WORKER_STOP, _SIGTERM_COUNT, _PENDING_EXIT_CODE, _SIGTERM_WAS_PRE
         _SIGTERM_COUNT += 1
         if _PHASE_PRE:
+            _SIGTERM_WAS_PRE = True
             # Before train_lm.main returns nothing reads the stop flag: unwind through train_lm into the
             # worker's normal error path instead of letting training run on.
             raise SystemExit(128 + int(signum))
@@ -2947,6 +2979,9 @@ def _install_tail_sigterm_handler() -> Any:
         except (ValueError, OSError):
             pass
 
+    # Registered here, not by the caller, so a SIGTERM raised right after signal.signal returns still leaves
+    # run_remote_worker's finally able to put the previous handler back.
+    _TAIL_SIGTERM_RESTORE[0] = _restore
     return _restore
 
 
@@ -3273,16 +3308,19 @@ SEEDED_MARGIN_MAX_FRACTION = 0.45
 def seeded_stop_margin_s(
     *, base_margin_s: float, total_budget_s: float, max_params: int | None, resume_state_bytes: int | None
 ) -> float:
-    """Stop margin to use before any upload has been measured: ``max(base, 3 x size / ASSUMED_UPLOAD_BPS)`` where size
+    """Stop margin to use before any upload has been measured: ``base + 3 x size / ASSUMED_UPLOAD_BPS`` where size
     is the resumed state's file size, else ``max_params * STATE_BYTES_PER_PARAM``; capped at
-    ``SEEDED_MARGIN_MAX_FRACTION`` of the budget (never below ``base_margin_s``)."""
+    ``SEEDED_MARGIN_MAX_FRACTION`` of the budget (never below ``base_margin_s``). ``base_margin_s`` is the allowance
+    for the work after the stop that is not an upload (final eval, sampling, packaging, receipt), so it is added to
+    the upload term instead of competing with it; its size is the operator's ``--safety-margin-minutes``, not a
+    measured figure."""
     if resume_state_bytes:
         size = float(resume_state_bytes)
     elif max_params:
         size = float(max_params) * STATE_BYTES_PER_PARAM
     else:
         return float(base_margin_s)
-    estimate = 3.0 * size / ASSUMED_UPLOAD_BPS
+    estimate = float(base_margin_s) + 3.0 * size / ASSUMED_UPLOAD_BPS
     ceiling = max(float(base_margin_s), float(total_budget_s) * SEEDED_MARGIN_MAX_FRACTION)
     return min(max(float(base_margin_s), estimate), ceiling)
 
@@ -3408,9 +3446,10 @@ class _BackgroundCheckpointUploader:
         return None
 
     def _update_deadline_from_upload(self, info: dict[str, Any]) -> None:
-        # Reserve 3.0x measured upload cycle time (1 in-flight + 1 final flush + eval/release headroom).
+        # Reserve 3.0x the measured upload cycle time (1 in-flight + 1 final flush + the release commit) PLUS the base
+        # margin, which is the allowance for the final eval, sampling and packaging that run after the stop.
         est_margin = 3.0 * float(info["size_bytes"]) / max(float(info["upload_bps"]), 1.0)
-        needed_margin = max(self.base_margin_s, est_margin)
+        needed_margin = self.base_margin_s + est_margin
         stop_epoch = self.launch_epoch + self.total_budget_s - needed_margin
         tmp = self.deadline_file.with_suffix(".tmp")
         tmp.write_text(json.dumps({"stop_before_epoch": stop_epoch, "needed_margin_s": needed_margin}), encoding="utf-8")
@@ -4141,8 +4180,10 @@ def _run_remote_worker_impl(
     final_flush_error: str | None = None
     # Installed before train_lm.main: train_lm saves it as "previous" and restores it before its final eval,
     # sampling and packaging, which would otherwise leave that window with no handler at all.
-    _TAIL_SIGTERM_RESTORE[0] = _install_tail_sigterm_handler()
+    # The install is inside the try: a SIGTERM between the handler going live and the first statement of the body
+    # raises SystemExit from the handler, and the except branch below must still flush and write the receipt.
     try:
+        _install_tail_sigterm_handler()
         metrics = train_lm.main(train_argv)
     except BaseException as train_exc:
         _end_pre_phase()
@@ -4381,7 +4422,8 @@ def _run_remote_worker_impl(
                     deadline_epoch=eff_launch_epoch + total_budget_s,
                 )
             except BaseException:
-                _enter_critical()
+                global _IN_CRITICAL_WRITE
+                _IN_CRITICAL_WRITE = True  # inline, not _enter_critical(): no call-entry window before the flag is set
                 try:
                     _atomic_write_text(receipt_path, json.dumps(receipt, indent=2) + "\n")
                 finally:

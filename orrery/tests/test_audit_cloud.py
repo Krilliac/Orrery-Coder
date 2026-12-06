@@ -737,14 +737,19 @@ def test_21_the_stop_deadline_reserves_a_size_based_margin_before_any_upload_is_
                            min_tokens_per_usd=None, max_minutes=600.0, max_params=1_100_000_000, launch_epoch=launch)
     ct.run_remote_worker(**kw)
     margin = launch + 600.0 * 60.0 - seen[0]
-    assert margin == pytest.approx(3.0 * 1_100_000_000 * ct.STATE_BYTES_PER_PARAM / ct.ASSUMED_UPLOAD_BPS, abs=2.0)
+    assert margin == pytest.approx(
+        3.0 * 60.0 + 3.0 * 1_100_000_000 * ct.STATE_BYTES_PER_PARAM / ct.ASSUMED_UPLOAD_BPS, abs=2.0
+    )
     assert margin > 15 * 60
 
 
 def test_21_seeded_margin_rules(ct):
     f = ct.seeded_stop_margin_s
     assert f(base_margin_s=180.0, total_budget_s=3600.0, max_params=None, resume_state_bytes=None) == 180.0
-    assert f(base_margin_s=180.0, total_budget_s=3600.0, max_params=60_000_000, resume_state_bytes=None) == 180.0
+    # the base (eval + packaging allowance) is added to the upload term, not maxed against it
+    assert f(base_margin_s=180.0, total_budget_s=3600.0, max_params=60_000_000, resume_state_bytes=None) == pytest.approx(
+        180.0 + 3.0 * 60_000_000 * ct.STATE_BYTES_PER_PARAM / ct.ASSUMED_UPLOAD_BPS
+    )
     assert f(base_margin_s=180.0, total_budget_s=10**6, max_params=None, resume_state_bytes=20 * 1024**3) > 1000.0
     assert f(base_margin_s=180.0, total_budget_s=600.0, max_params=7_000_000_000, resume_state_bytes=None) == 270.0
     assert f(base_margin_s=500.0, total_budget_s=600.0, max_params=7_000_000_000, resume_state_bytes=None) == 500.0
