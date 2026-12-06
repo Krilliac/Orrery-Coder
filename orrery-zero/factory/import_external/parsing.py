@@ -8,8 +8,15 @@ from __future__ import annotations
 import ast
 import hashlib
 import importlib
+import atexit
+import base64
 import json
+import queue
+import re
+import shutil
+import subprocess
 import sys
+import threading
 import time
 import warnings
 from typing import Any, Callable, Iterable, Optional, Protocol
@@ -185,6 +192,180 @@ class TreeSitterParser:
         return out
 
 
+# ``using module`` / ``using assembly`` ask the parser to resolve (load) what they name; they are commented out before
+# the text reaches pwsh so nothing named by the checked code is ever loaded.
+_PS_LOADING_USING = re.compile(r"(?i)\busing(\s+)(module|assembly)\b")
+
+
+class PowerShellUnavailable(RuntimeError):
+    """No usable ``pwsh`` (PowerShell 7+). Callers must refuse (``require``) or tag, never treat it as "parses"."""
+
+
+# One request per line on stdin: "<id> <base64(utf-8 text)>". One JSON line back per request. The text is only handed
+# to Parser.ParseInput (builds the AST and the error list); nothing is invoked, dot-sourced or imported.
+_PWSH_WORKER = r"""
+$ErrorActionPreference = 'Stop'
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+[Console]::InputEncoding = $utf8
+[Console]::OutputEncoding = $utf8
+$in = [Console]::In
+$out = [Console]::Out
+# Parse results that depend on what this host has installed (modules, types, DSC resources), not on the script text.
+$ignored = @('ModuleNotFoundDuringParse', 'TypeNotFound', 'ResourceNotDefined')
+$probe = $null; $perr = $null
+$null = [System.Management.Automation.Language.Parser]::ParseInput('1', [ref]$probe, [ref]$perr)
+$out.WriteLine('{"ready":true}'); $out.Flush()
+while ($true) {
+    $line = $in.ReadLine()
+    if ($null -eq $line) { break }
+    $sp = $line.IndexOf(' ')
+    $id = $line.Substring(0, $sp)
+    try {
+        $text = $utf8.GetString([Convert]::FromBase64String($line.Substring($sp + 1)))
+        $tokens = $null; $errs = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$errs)
+        $n = 0
+        foreach ($e in $errs) { if ($ignored -notcontains $e.ErrorId) { $n++ } }
+        $res = '{"id":' + $id + ',"errors":' + $n + '}'
+    } catch {
+        $res = '{"id":' + $id + ',"fault":true}'
+    }
+    $out.WriteLine($res); $out.Flush()
+}
+"""
+
+
+class PowerShellParser:
+    """PowerShell syntax check through one long-lived ``pwsh`` worker (``Parser.ParseInput``; parse only, never run).
+
+    Ownership: owns the child process and a reader thread; ``close()`` (also ``atexit``) kills the child. A call to
+    ``check`` is serialised by a lock. A timed-out or dead worker is killed and restarted for the next document.
+    Constructor raises :class:`PowerShellUnavailable` when ``pwsh`` is absent or fails its start-up handshake.
+    """
+
+    def __init__(self, timeout_s: float = 10.0, pwsh: Optional[str] = None, startup_timeout_s: float = 60.0):
+        exe = pwsh if pwsh is not None else shutil.which("pwsh")
+        if not exe:
+            raise PowerShellUnavailable("pwsh (PowerShell 7+) not found on PATH")
+        self._exe = exe
+        self._timeout = timeout_s
+        self._startup_timeout = startup_timeout_s
+        self.name = "powershell-parser"
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen] = None
+        self._q: "queue.Queue[Optional[bytes]]" = queue.Queue()
+        self._next_id = 0
+        self.restarts = 0
+        self._start()
+        atexit.register(self.close)
+
+    def _start(self) -> None:
+        encoded = base64.b64encode(_PWSH_WORKER.encode("utf-16-le")).decode("ascii")
+        try:
+            proc = subprocess.Popen(
+                [self._exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+        except OSError as exc:
+            raise PowerShellUnavailable(f"cannot start {self._exe}: {exc}") from exc
+        q: "queue.Queue[Optional[bytes]]" = queue.Queue()
+
+        def pump() -> None:
+            assert proc.stdout is not None
+            for raw in iter(proc.stdout.readline, b""):
+                q.put(raw)
+            q.put(None)
+
+        threading.Thread(target=pump, daemon=True).start()
+        self._proc, self._q = proc, q
+        try:
+            line = q.get(timeout=self._startup_timeout)
+            ok = line is not None and json.loads(line).get("ready") is True
+        except (queue.Empty, ValueError):
+            ok = False
+        if not ok:
+            self._kill()
+            raise PowerShellUnavailable(f"{self._exe} did not complete the parser handshake")
+
+    def _kill(self) -> None:
+        proc, self._proc = self._proc, None
+        if proc is None:
+            return
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        # Only after the child is dead: closing stdout while the reader thread is blocked in readline can hang on Windows.
+        for stream in (proc.stdin, proc.stdout):
+            try:
+                if stream is not None:
+                    stream.close()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._kill()
+
+    def __enter__(self) -> "PowerShellParser":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+    def _ask(self, text: str) -> tuple[Optional[dict], bool]:
+        """One round trip -> (reply, timed_out). reply is None when the worker died, stalled or answered garbage; the
+        worker is then killed and the next call starts a fresh one."""
+        if self._proc is None:
+            self._start()
+            self.restarts += 1
+        self._next_id += 1
+        rid = self._next_id
+        if text.startswith("\ufeff"):
+            text = text[1:]
+        text = _PS_LOADING_USING.sub(r"#using\1\2", text)
+        payload = base64.b64encode(text.encode("utf-8", "surrogatepass")).decode("ascii")
+        try:
+            assert self._proc is not None and self._proc.stdin is not None
+            self._proc.stdin.write(f"{rid} {payload}\n".encode("ascii"))
+            self._proc.stdin.flush()
+            line = self._q.get(timeout=self._timeout)
+        except queue.Empty:
+            self._kill()
+            return None, True
+        except (OSError, ValueError):
+            self._kill()
+            return None, False
+        if line is None:
+            self._kill()
+            return None, False
+        try:
+            reply = json.loads(line)
+        except ValueError:
+            self._kill()
+            return None, False
+        if not isinstance(reply, dict) or reply.get("id") != rid:
+            self._kill()
+            return None, False
+        return reply, False
+
+    def check(self, text: str) -> Optional[str]:
+        """None = parses with zero errors. A timeout is final; a dead worker is restarted once and the document retried."""
+        with self._lock:
+            for _attempt in (0, 1):
+                reply, timed_out = self._ask(text)
+                if timed_out:
+                    return "parse_timeout"
+                if reply is not None:
+                    if reply.get("fault"):
+                        return "parser_crash"
+                    return None if reply.get("errors") == 0 else "syntax_error"
+            return "parser_crash"
+
+
 class ParserRegistry:
     """Language -> parser. ``with_tree_sitter`` adds a grammar per language whose wheel is installed."""
 
@@ -216,6 +397,16 @@ class ParserRegistry:
                 self._parsers[lang] = TreeSitterParser(lang, tree_sitter.Language(getattr(mod, attr)()))
             except (ImportError, AttributeError, TypeError, ValueError):
                 continue
+        return self
+
+    def with_powershell(self, *, required: bool = False, timeout_s: float = 10.0) -> "ParserRegistry":
+        """Registers the pwsh-backed ``powershell`` parser. Without pwsh nothing is registered (so ``require`` drops
+        with ``parser_unavailable`` and ``calibrate`` says ``tag_only``); ``required=True`` raises instead."""
+        try:
+            self._parsers["powershell"] = PowerShellParser(timeout_s=timeout_s)
+        except PowerShellUnavailable:
+            if required:
+                raise
         return self
 
     def comment_spans(self, lang: str, text: str) -> Optional[list[tuple[int, int]]]:

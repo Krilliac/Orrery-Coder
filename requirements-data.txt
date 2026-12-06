@@ -1,0 +1,25 @@
+# Data-import / corpus-gate dependencies (tree-sitter parse gate, orrery-zero/factory/import_external/parsing.py).
+# Every pin below was confirmed with `pip download --no-deps --only-binary :all:` on CPython 3.12 win_amd64
+# (2026-12-06) and imports through ParserRegistry.with_tree_sitter() against tree-sitter 0.27.0 (all 18 _TREE_SITTER_MODULES
+# languages load). Every language in _TREE_SITTER_MODULES has a wheel, so none is tag-only for lack of a grammar.
+# PowerShell is not a tree-sitter grammar: it needs `pwsh` (PowerShell 7+) on PATH (PowerShellParser); without it the
+# language is tag-only / refused under `require`.
+tree-sitter==0.27.0
+tree-sitter-python==0.25.0
+tree-sitter-c==0.24.2
+tree-sitter-cpp==0.23.4
+tree-sitter-c-sharp==0.24.0
+tree-sitter-java==0.23.5
+tree-sitter-javascript==0.25.0
+tree-sitter-typescript==0.23.2
+tree-sitter-go==0.25.0
+tree-sitter-rust==0.24.2
+tree-sitter-bash==0.25.1
+tree-sitter-php==0.25.2
+tree-sitter-ruby==0.23.1
+tree-sitter-lua==0.5.0
+tree-sitter-css==0.25.0
+tree-sitter-html==0.23.2
+tree-sitter-yaml==0.7.2
+tree-sitter-kotlin==1.1.0
+tree-sitter-sql==0.3.13
