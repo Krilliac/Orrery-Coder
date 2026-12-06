@@ -371,9 +371,12 @@ def test_optimized_builder_rejects_a_contaminated_split(build_fixture, monkeypat
     # Force one known family into both splits, as if the upstream splitter regressed.
     monkeypatch.setattr(corpus, "split_rows_by_repo", lambda rows, held:
                         ([r for r in rows if r["id"] == "extra"], [r for r in rows if r["id"] != "extra"]))
-    source = inspect.getsource(corpus.build_pretrain_corpus)
     scope = vars(corpus).copy()
-    exec(compile(source, corpus.__file__, "exec", optimize=2), scope)
+    # The disjointness guard lives in _build_into_stage; recompile both it and the staging wrapper under -O
+    # so a regression to `assert` is caught.
+    for fn in (corpus._build_into_stage, corpus.build_pretrain_corpus):
+        exec(compile(inspect.getsource(fn), corpus.__file__, "exec", optimize=2), scope)
+    monkeypatch.setattr(corpus, "_build_into_stage", scope["_build_into_stage"])
     monkeypatch.setattr(corpus, "build_pretrain_corpus", scope["build_pretrain_corpus"])
     with pytest.raises(ValueError, match="Held-out family"):
         build_fixture("numpy", split_by="repo", heldout_repos=["numpy"])

@@ -13,9 +13,12 @@
 """
 from __future__ import annotations
 
+import argparse
 import base64
 from datetime import datetime, timezone
+import inspect
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -97,8 +100,98 @@ $vramJson = & '{REMOTE_PY}' -c "import torch,json; free,total=torch.cuda.mem_get
     return info
 
 
+def sdpa_known_answer_selfcheck(device="cuda", *, dtype=None, rel_tol: float = 2e-2, seed: int = 0) -> dict:
+    """Plain causal attention on a fixed small batch: default SDPA dispatch vs a float32 CPU reference.
+
+    The reference is computed by hand (softmax(QK^T/sqrt(d) + causal mask) V on the CPU in float32), so it does not
+    depend on any SDPA kernel. If the default dispatch (flash / mem-efficient / cuDNN, whichever PyTorch picks) errors
+    or differs by more than ``rel_tol`` (max |a-b| / max |ref|), SDPA is forced to the math kernel for the rest of the
+    process. Returns ``{"ok", "forced_math", "rel_err", "reason", "device", "dtype"}``. Needs no Node1 specifics; the
+    worker runs the same source on the GPU.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    dtype = dtype if dtype is not None else torch.bfloat16
+    info: dict = {"ok": False, "forced_math": False, "rel_err": None, "reason": None, "device": str(device), "dtype": str(dtype)}
+    try:
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        b, h, t, d = 2, 4, 128, 64
+        q, k, v = (torch.randn(b, h, t, d, generator=gen) for _ in range(3))
+        scores = (q @ k.transpose(-1, -2)) / (d**0.5)
+        causal = torch.ones(t, t, dtype=torch.bool).tril()
+        ref = torch.softmax(scores.masked_fill(~causal, float("-inf")), dim=-1) @ v
+        got = F.scaled_dot_product_attention(
+            q.to(device=device, dtype=dtype), k.to(device=device, dtype=dtype), v.to(device=device, dtype=dtype), is_causal=True
+        )
+        rel = float((got.float().cpu() - ref).abs().max() / ref.abs().max().clamp_min(1e-12))
+        info["rel_err"] = rel if math.isfinite(rel) else None  # keep the JSON strict (no NaN/Infinity tokens)
+        info["ok"] = bool(torch.isfinite(got).all()) and rel <= rel_tol
+        if not info["ok"]:
+            info["reason"] = f"relative error {rel:.4g} > {rel_tol:g}"
+    except Exception as exc:
+        info["reason"] = f"{type(exc).__name__}: {exc}"[:500]
+    if not info["ok"]:
+        import torch.backends.cuda as bcuda
+
+        bcuda.enable_flash_sdp(False)
+        bcuda.enable_mem_efficient_sdp(False)
+        bcuda.enable_math_sdp(True)
+        if hasattr(bcuda, "enable_cudnn_sdp"):
+            bcuda.enable_cudnn_sdp(False)
+        info["forced_math"] = True
+    return info
+
+
+def remote_env_lines(args: argparse.Namespace) -> list[str]:
+    """PowerShell ``$env:`` assignments for the opt-in ROCm/SDPA settings, built only from ``args``."""
+
+    def ps(name: str, value: str) -> str:
+        return "$env:" + name + " = '" + str(value).replace("'", "''") + "'"
+
+    lines: list[str] = []
+    if args.aotriton_experimental:
+        lines.append(ps("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "1"))
+    if args.tunableop_file:
+        lines.append(ps("PYTORCH_TUNABLEOP_ENABLED", "1"))
+        lines.append(ps("PYTORCH_TUNABLEOP_TUNING", "0"))
+        lines.append(ps("PYTORCH_TUNABLEOP_FILENAME", args.tunableop_file))
+    if args.sdpa_selfcheck:
+        lines.append(ps("ORRERY_SDPA_SELFCHECK", "1"))
+    return lines
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument(
+        "--aotriton-experimental",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="set TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 for the remote run (default: on; required for flash/"
+        "efficient SDPA on gfx1200, and the R13 numbers were measured with it). --no-aotriton-experimental "
+        "leaves it unset: SDPA then falls back to the math kernel and the R13 comparison is not like-for-like",
+    )
+    ap.add_argument(
+        "--tunableop-file",
+        default=None,
+        help="remote path of a TunableOp results file (PyTorch may insert the device ordinal into the name actually "
+        "read, e.g. tune.csv -> tune0.csv): sets PYTORCH_TUNABLEOP_ENABLED=1, PYTORCH_TUNABLEOP_TUNING=0 "
+        "(replay only, no tuning) and PYTORCH_TUNABLEOP_FILENAME to this path",
+    )
+    ap.add_argument(
+        "--sdpa-selfcheck",
+        action="store_true",
+        help="before the arms, check default SDPA against a known-answer plain-causal reference and force the math "
+        "kernel if it fails; the result is recorded in the result JSON",
+    )
+    return ap.parse_args(argv)
+
+
 def build_remote_worker_source() -> str:
-    return r'''"""Matched-scale s135m Orrery-Zero fused-HIP ablation + 16k scaling benchmark on RX 9060 XT."""
+    return _WORKER_SOURCE.replace("__SDPA_SELFCHECK_SOURCE__", inspect.getsource(sdpa_known_answer_selfcheck))
+
+
+_WORKER_SOURCE = r'''"""Matched-scale s135m Orrery-Zero fused-HIP ablation + 16k scaling benchmark on RX 9060 XT."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -106,6 +199,7 @@ import gc
 import hashlib
 import importlib.util
 import json
+import math
 import math
 import os
 from pathlib import Path
@@ -116,7 +210,6 @@ import traceback
 
 os.environ.update(
     HIP_VISIBLE_DEVICES="1",
-    TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL="1",
     OMP_NUM_THREADS="2",
     MKL_NUM_THREADS="2",
     OPENBLAS_NUM_THREADS="2",
@@ -137,6 +230,8 @@ from orrery import fused_deltanet_hip
 from orrery.configuration_orrery import OrreryConfig
 from orrery.modeling_orrery import OrreryForCausalLM, set_attention_backend
 from orrery.v3_core import build_v3_hybrid_layer_types, compute_line_critic_loss
+
+__SDPA_SELFCHECK_SOURCE__
 
 spec_r12 = importlib.util.spec_from_file_location("r12_run_ablation", R12_ABL_DIR / "run_ablation.py")
 r12_mod = importlib.util.module_from_spec(spec_r12)
@@ -653,6 +748,10 @@ def main() -> int:
     arms = {}
     err = None
     scaling = []
+    sdpa_selfcheck = None
+    if os.environ.get("ORRERY_SDPA_SELFCHECK") == "1":
+        sdpa_selfcheck = sdpa_known_answer_selfcheck(device)
+        print("[Node1-Zero] SDPA self-check:", json.dumps(sdpa_selfcheck), flush=True)
     try:
         scaling = benchmark_16k_scaling(data, nl_ids, device)
         save_json(HERE / "ABLATION-ZERO-HYBRID-RESULT.json", {"partial": True, "context_16k_scaling": scaling, "arms": arms})
@@ -708,6 +807,10 @@ def main() -> int:
         "steps_by_arm": {"arm5_v3_gqa": 50, "arm6_v3_hybrid": 50},
         "data_sha256": data_sha,
         "hip_cache_dir": str(fused_deltanet_hip.get_hip_cache_dir()),
+        "sdpa_selfcheck": sdpa_selfcheck,
+        "rocm_env": {k: os.environ.get(k) for k in (
+            "TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "PYTORCH_TUNABLEOP_ENABLED",
+            "PYTORCH_TUNABLEOP_TUNING", "PYTORCH_TUNABLEOP_FILENAME")},
         "comparison": comp,
         "context_16k_scaling": scaling,
         "arms": arms,
@@ -789,7 +892,8 @@ def compute_r13_comparison(zero_payload: dict, r13_path: Path) -> dict:
     return out
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
     t0 = time.monotonic()
     print("[Node1-Zero] Checking RX 9060 XT health...", flush=True)
     pre = check_node1_health()
@@ -868,10 +972,11 @@ if ($ec -ne 0) {{ throw "test_fused_deltanet.py exited with $ec" }}
             pytest_summary = s
             break
 
+    remote_env = "\n".join(remote_env_lines(args))
     print("[Node1-Zero] Running matched 50-step arm5_v3_gqa + arm6_v3_hybrid + 16k scaling benchmark...", flush=True)
     run_out = run_remote_ps(rf"""
 $env:HIP_VISIBLE_DEVICES = '1'
-$env:TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL = '1'
+{remote_env}
 Set-Location '{REMOTE_ROOT}'
 $ErrorActionPreference = 'Continue'
 cmd.exe /c "`"{REMOTE_PY}`" -u `"{REMOTE_ROOT}\run_ablation_zero.py`" > `"{REMOTE_ROOT}\run_ablation_zero.log`" 2>&1"

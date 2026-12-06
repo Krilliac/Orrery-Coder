@@ -18,7 +18,8 @@ import json
 import os
 import random
 import re
-from dataclasses import asdict, dataclass
+import warnings
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -68,6 +69,8 @@ class TokenizerSampleReport:
     per_source_bytes: dict[str, int]
     allow_llm_generated: bool
     excluded_eval_blocks: int | None  # None: no decontaminator was given, so nothing was checked
+    # Optional corpus files that were absent, so the sample was built without them (never silently).
+    missing_sources: list[str] = field(default_factory=list)
 
 
 def _split_at_specials(text: str) -> str:
@@ -220,10 +223,16 @@ def collect_balanced_code_sample(
     cpp_pool: list[tuple[str, str]] = []
     py_pool: list[tuple[str, str]] = []
     excluded_eval = 0
+    missing_sources: list[str] = []
 
     def _ingest(path: Path, *, exclude_bigcode: bool, default_python: bool = False) -> None:
         nonlocal excluded_eval
         if not path.is_file():
+            missing_sources.append(str(path))
+            warnings.warn(
+                f"tokenizer sample source is missing and was skipped: {path}; the sample differs from the intended mix",
+                stacklevel=2,
+            )
             return
         with path.open("r", encoding="utf-8") as fh:
             for line in fh:
@@ -315,6 +324,7 @@ def collect_balanced_code_sample(
         per_source_bytes=dict(sorted(per_source_bytes.items())),
         allow_llm_generated=allow_llm_generated,
         excluded_eval_blocks=excluded_eval if decontaminator is not None else None,
+        missing_sources=missing_sources,
     )
     return chosen_texts, report
 
@@ -389,21 +399,29 @@ def train_code_tokenizer(
         unk_token="<unk>",
         clean_up_tokenization_spaces=False,
     )
+    _verify_tokenizer_compat(fast, specials)
+
+    fast.save_pretrained(out_path)
+    return fast
+
+
+def _verify_tokenizer_compat(fast: PreTrainedTokenizerFast, specials: list[str]) -> None:
+    """Raise ``RuntimeError`` unless ``fast`` is Orrery-compatible: no legacy problems, all 256 byte symbols, and
+    every special token at id == its index in ``specials``.
+
+    Shared by training and by the ``--reuse-existing`` path so a reused tokenizer passes the same gates.
+    """
     problems = legacy_tokenizer_problems(fast)
     if problems:
-        raise RuntimeError(f"Trained tokenizer failed legacy_tokenizer_problems check: {problems}")
+        raise RuntimeError(f"Tokenizer failed legacy_tokenizer_problems check: {problems}")
     missing = tokenizer_missing_byte_symbols(fast)
     if missing:
-        raise RuntimeError(f"Trained tokenizer lacks {len(missing)} byte symbols")
-
+        raise RuntimeError(f"Tokenizer lacks {len(missing)} byte symbols")
     vocab = fast.get_vocab()
     for expected_id, spec in enumerate(specials):
         actual_id = vocab.get(spec)
         if actual_id != expected_id:
             raise RuntimeError(f"Special token {spec!r} at ID {actual_id}, expected {expected_id}")
-
-    fast.save_pretrained(out_path)
-    return fast
 
 
 def measure_whitespace_and_density(tok: Tokenizer, texts: list[str]) -> dict[str, Any]:
@@ -497,6 +515,7 @@ def build_and_verify_tokenizer(
     tok_json = out_dir / "tokenizer.json"
     if reuse_existing and tok_json.is_file():
         fast = PreTrainedTokenizerFast.from_pretrained(out_dir)
+        _verify_tokenizer_compat(fast, build_special_tokens(CODE_NUM_SPECIAL_TOKENS))
         sample_report: TokenizerSampleReport | None = None
     else:
         texts, sample_report = collect_balanced_code_sample(

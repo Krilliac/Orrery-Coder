@@ -10,6 +10,7 @@ import json
 import math
 import os
 import sys
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -416,11 +417,19 @@ def test_state_loader_prefers_complete_current_model_config(tmp_path, monkeypatc
         def __init__(self, config): captured["config"] = config
         def eval(self): return self
 
-    monkeypatch.setattr(checkpointing, "load_state_file", lambda *args: payload)
+    monkeypatch.setattr(checkpointing, "load_state_file", lambda *args, **kwargs: payload)
     monkeypatch.setattr(checkpointing, "load_clean_model_state_dict", lambda *args, **kwargs: None)
     monkeypatch.setattr(configuration_orrery, "OrreryConfig", lambda **kwargs: kwargs)
     monkeypatch.setattr(modeling_orrery, "OrreryForCausalLM", FakeModel)
-    _, identity = ed.load_model(None, tmp_path / "synthetic_state.pt", None)
+    if "__recorded__" in record:
+        with pytest.warns(UserWarning, match="not the state's full recorded model_config"):
+            _, identity = ed.load_model(None, tmp_path / "synthetic_state.pt", None)
+        assert identity["config_complete"] is False
+    else:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            _, identity = ed.load_model(None, tmp_path / "synthetic_state.pt", None)
+        assert identity["config_complete"] is True
     assert captured["config"] == expected
     assert identity["config_source"] == ("state extra.run_config.model_config" if "__recorded__" not in record
                                          else "state extra.run_config.architecture")
@@ -491,3 +500,133 @@ def test_smoke_state_matches_release_loader_shape(tmp_path):
     result = json.loads(out.read_text(encoding="utf-8"))
     assert result["model"]["kind"] == "state" and isinstance(result["model"]["step"], int)
     assert result["model"]["tokens"] > 0
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# API-audit regressions (evalpy lane)
+# ---------------------------------------------------------------------------------------------------------------
+class NanModel(BigramModel):
+    def forward(self, input_ids: torch.Tensor) -> SimpleNamespace:
+        out = super().forward(input_ids)
+        return SimpleNamespace(logits=torch.full_like(out.logits, float("nan")))
+
+
+def test_nan_logliks_raise_instead_of_scoring_choice_zero():
+    sc = scorer(NanModel())
+    with pytest.raises(ed.NonFiniteScoreError, match="non-finite"):
+        mc("piqa", ed.MCDoc("a", ("b", "cc"), 0), sc)
+    with pytest.raises(ed.NonFiniteScoreError):
+        ed.run_lambada("lambada_openai", [ed.LambadaDoc("a", "b")], fake_encode, sc)
+
+
+def _state_payload(**extra):
+    payload = {"model_state_dict": {}, "step": 1, "tokens_seen": 7,
+               "extra": {"run_config": {"model_config": {"hidden_size": 64, "rope_theta": 10.0},
+                                        "architecture": {"hidden_size": 64}}}}
+    payload.update(extra)
+    return payload
+
+
+def _patch_state_loader(monkeypatch, payload, seen, config_from_pretrained=None):
+    from orrery import checkpointing, configuration_orrery, modeling_orrery
+
+    class FakeModel:
+        def __init__(self, config): pass
+        def eval(self): return self
+
+    class FakeConfig(SimpleNamespace):
+        @staticmethod
+        def from_pretrained(path, **kwargs):
+            return config_from_pretrained
+
+    def fake_load(path, **kwargs):
+        seen.append(kwargs)
+        return payload
+
+    monkeypatch.setattr(checkpointing, "load_state_file", fake_load)
+    monkeypatch.setattr(checkpointing, "load_clean_model_state_dict", lambda *a, **k: None)
+    monkeypatch.setattr(configuration_orrery, "OrreryConfig", FakeConfig)
+    monkeypatch.setattr(modeling_orrery, "OrreryForCausalLM", FakeModel)
+
+
+def test_state_load_is_memory_mapped_and_complete_config_is_flagged_complete(tmp_path, monkeypatch, recwarn):
+    seen: list = []
+    _patch_state_loader(monkeypatch, _state_payload(), seen)
+    _, identity = ed.load_model(None, tmp_path / "s.pt", None)
+    assert seen == [{"mmap": True}]
+    assert identity["config_complete"] is True
+    assert not [w for w in recwarn if "full recorded model_config" in str(w.message)]
+
+
+def test_legacy_architecture_fallback_is_flagged_incomplete_with_a_warning(tmp_path, monkeypatch):
+    payload = _state_payload()
+    payload["extra"]["run_config"]["model_config"] = {"__recorded__": False}
+    _patch_state_loader(monkeypatch, payload, [])
+    with pytest.warns(UserWarning, match="full recorded model_config"):
+        _, identity = ed.load_model(None, tmp_path / "s.pt", None)
+    assert identity["config_complete"] is False
+
+
+def test_config_dir_override_that_differs_from_the_recorded_config_is_reported(tmp_path, monkeypatch):
+    other = SimpleNamespace(hidden_size=64, rope_theta=500000.0)
+    _patch_state_loader(monkeypatch, _state_payload(), [], config_from_pretrained=other)
+    with pytest.warns(UserWarning, match="rope_theta"):
+        _, identity = ed.load_model(None, tmp_path / "s.pt", tmp_path)
+    assert identity["config_complete"] is False
+    assert identity["config_dir_differs_from_recorded"] == ["rope_theta"]
+
+
+def _write_tokenizer(directory: Path, vocab: dict[str, int]) -> Path:
+    from tokenizers import Tokenizer, models
+
+    directory.mkdir(parents=True, exist_ok=True)
+    Tokenizer(models.WordLevel(vocab, unk_token="<unk>")).save(str(directory / "tokenizer.json"))
+    return directory
+
+
+def test_bind_tokenizer_accepts_the_recorded_hash_and_refuses_a_different_tokenizer(tmp_path):
+    good = _write_tokenizer(tmp_path / "good", {"<unk>": 0, "a": 1})
+    bad = _write_tokenizer(tmp_path / "bad", {"<unk>": 0, "b": 1})
+    recorded = hashlib.sha256((good / "tokenizer.json").read_bytes()).hexdigest()
+    identity = {"kind": "state", "tokenizer_sha256": recorded}
+    ed.bind_tokenizer(identity, SimpleNamespace(), good)
+    assert identity["tokenizer_match"] is True and identity["tokenizer_json_sha256"] == recorded
+    identity = {"kind": "state", "tokenizer_sha256": recorded}
+    with pytest.raises(ed.TokenizerMismatchError, match="tokenizer mismatch"):
+        ed.bind_tokenizer(identity, SimpleNamespace(), bad)
+    ed.bind_tokenizer(identity, SimpleNamespace(), bad, allow_mismatch=True)
+    assert identity["tokenizer_match"] is False
+
+
+def test_bind_tokenizer_checks_a_release_against_its_own_tokenizer_json(tmp_path):
+    release = _write_tokenizer(tmp_path / "release", {"<unk>": 0, "a": 1})
+    other = _write_tokenizer(tmp_path / "other", {"<unk>": 0, "z": 1})
+    identity = {"kind": "release", "path": str(release)}
+    ed.bind_tokenizer(identity, SimpleNamespace(), release)
+    assert identity["tokenizer_match"] is True
+    with pytest.raises(ed.TokenizerMismatchError):
+        ed.bind_tokenizer({"kind": "release", "path": str(release)}, SimpleNamespace(), other)
+    unknown = {"kind": "state", "tokenizer_sha256": None}
+    ed.bind_tokenizer(unknown, SimpleNamespace(), other)
+    assert unknown["tokenizer_match"] is None
+
+
+def test_main_refuses_a_mismatched_tokenizer_before_evaluating(tmp_path, monkeypatch):
+    data = make_data_dir(tmp_path / "evals")
+    bad = _write_tokenizer(tmp_path / "bad", {"<unk>": 0, "b": 1})
+    identity = {"kind": "state", "path": "s.pt", "tokenizer_sha256": "0" * 64}
+    monkeypatch.setattr(ed, "load_model", lambda *a: (BigramModel(), dict(identity)))
+    monkeypatch.setattr(ed, "load_tokenizer", lambda d: SimpleNamespace())
+
+    def _no_eval(*a, **k):
+        raise AssertionError("evaluated with the wrong tokenizer")
+
+    monkeypatch.setattr(ed, "evaluate", _no_eval)
+    argv = ["--state", str(tmp_path / "s.pt"), "--tokenizer-dir", str(bad), "--data-dir", str(data), "--device", "cpu"]
+    with pytest.raises(SystemExit):
+        ed.main(argv)
+    captured = {}
+    monkeypatch.setattr(ed, "evaluate", lambda model, ident, *a, **k: captured.setdefault("identity", ident) and {"tasks": {}})
+    monkeypatch.setattr(ed, "format_table", lambda result: "")
+    assert ed.main(argv + ["--allow-tokenizer-mismatch"]) == 0
+    assert captured["identity"]["tokenizer_match"] is False

@@ -48,13 +48,14 @@ import os
 import platform
 import re
 import random
+import secrets
 import shutil
 import signal
 import sys
 import threading
 import time
 import types
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
@@ -68,6 +69,7 @@ sys.path.insert(0, str(ROOT))
 
 from orrery import formats  # noqa: E402
 from orrery.checkpointing import (  # noqa: E402
+    RUN_JSON_NAME,
     RUNS_DIRNAME,
     CheckpointRotator,
     NonFiniteStateError,
@@ -109,7 +111,9 @@ from orrery.data_pipeline import (  # noqa: E402
 from orrery.modeling_orrery import (  # noqa: E402
     ATTENTION_BACKENDS,
     DELTANET_BACKENDS,
+    INTRA_DOC_BACKENDS,
     OrreryForCausalLM,
+    configure_intra_doc_backend,
     reset_resolved_deltanet_backends,
     resolved_deltanet_backends,
     set_attention_backend,
@@ -750,6 +754,20 @@ def collect_source_hashes(pkg_dir: Path | None = None) -> dict[str, str]:
         if fpath.is_file():
             out[fname] = compute_file_sha256(fpath)
     return out
+
+
+RELEASE_SOURCE_FILES = ("configuration_orrery.py", "modeling_orrery.py")
+
+
+def snapshot_release_sources(pkg_dir: Path | None = None) -> dict[str, bytes]:
+    """The bytes of the remote-code files a release ships, read now (see ``package_hf_release``)."""
+    base = pkg_dir if pkg_dir is not None else Path(__file__).resolve().parent
+    return {name: (base / name).read_bytes() for name in RELEASE_SOURCE_FILES}
+
+
+def changed_source_files(before: dict[str, str], after: dict[str, str]) -> list[str]:
+    """Names of tracked source files whose digest differs (or that appeared/vanished) between two collections."""
+    return sorted(name for name in set(before) | set(after) if before.get(name) != after.get(name))
 
 
 def collect_backend_versions() -> dict[str, str | None]:
@@ -1472,7 +1490,13 @@ def evaluate_val(model: OrreryForCausalLM, val_batches: list[torch.Tensor], devi
         if was_training:
             model.train()
 
-    mean_loss = float((loss_sum_t / max(1, val_tokens)).item())
+    if val_tokens == 0:
+        # Zero scored tokens would otherwise report a "perfect" val_loss 0.0 / ppl 1.0 in every eval and the receipt.
+        raise ValueError(
+            f"the validation set is empty: {len(val_batches)} batch(es) hold no next-token target (each row needs "
+            f"at least 2 tokens). Check val.bin and --val-tokens / --val-batches against --seq-len."
+        )
+    mean_loss = float((loss_sum_t / val_tokens).item())
     return {
         "val_loss": round(mean_loss, 4),
         "val_ppl": round(math.exp(min(20.0, mean_loss)), 2),
@@ -1482,6 +1506,7 @@ def evaluate_val(model: OrreryForCausalLM, val_batches: list[torch.Tensor], devi
 
 
 FINEWEB_EDU_DATASET = "HuggingFaceFW/fineweb-edu"
+UNRECORDED_DATASET = "unrecorded"  # the shard manifest named no dataset: never replaced by a command-line default
 
 
 def _ablation_markdown(pkg_dir: Path) -> str:
@@ -1515,6 +1540,15 @@ Not measured on this checkpoint. Measured on `{ab['device']}` (`{ab['steps']}` s
 """
 
 
+def _sample_markdown(sample: dict[str, Any]) -> str:
+    """One prompt/generation pair, fenced so that sampled text cannot close the fence: the fence is longer than any
+    backtick run inside the generation (CommonMark closes a fence only on a run at least as long as the opener)."""
+    generation = str(sample["generation"])
+    longest = max((len(run) for run in re.findall(r"`+", generation)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return f"**Prompt:** `{sample['prompt']}`\n{fence}text\n{generation}\n{fence}"
+
+
 def build_model_card(
     metrics: dict[str, Any],
     config: dict[str, Any],
@@ -1543,7 +1577,11 @@ def build_model_card(
     reserved = metrics["peak_vram_reserved_mb"]
     peak_vram = f"{allocated} MB / {reserved} MB" if allocated is not None else "Unavailable"
 
-    dataset = str(metrics.get("dataset") or "unknown")
+    dataset = str(metrics.get("dataset") or UNRECORDED_DATASET)
+    dataset_recorded = dataset not in (UNRECORDED_DATASET, "unknown")
+    # ``language: en`` describes FineWeb-Edu only; a corpus whose name is not recorded gets neither a dataset nor a language.
+    language_yaml = "language:\n- en\n" if dataset == FINEWEB_EDU_DATASET else ""
+    datasets_yaml = f"datasets:\n- {dataset}\n" if dataset_recorded else ""
     dataset_config = metrics.get("dataset_config")
     dataset_revision = metrics.get("dataset_revision")
     revision_txt = f"revision `{dataset_revision}`" if dataset_revision else "revision not recorded"
@@ -1631,28 +1669,32 @@ def build_model_card(
             f'inputs = {{"input_ids": torch.tensor([[{prefix}*tokens]], device=model.device)}}'
         )
 
-    sample_md = "\n".join(
-        f"**Prompt:** `{s['prompt']}`\n```text\n{s['generation']}\n```"
-        for s in samples
-    ) if samples else "_Sample generation skipped for this run._"
+    sample_md = "\n".join(_sample_markdown(s) for s in samples) if samples else "_Sample generation skipped for this run._"
+
+    # Tokens and steps are cumulative over every run this checkpoint was resumed through; the wall time and
+    # ``session_tokens`` cover this session only, so the card says which is which.
+    session_tokens = int(metrics.get("session_tokens", metrics["tokens_seen"]) or 0)
+    resumed_from_step = int(metrics.get("resumed_from_step", 0) or 0)
+    resume_note = (
+        f" The run was resumed from step `{resumed_from_step:,}`; tokens and steps count every session, "
+        f"wall time this one only."
+        if metrics.get("run_parent") is not None or resumed_from_step > 0
+        else ""
+    )
 
     return f"""---
 license: mit
-language:
-- en
-library_name: transformers
+{language_yaml}library_name: transformers
 pipeline_tag: text-generation
 tags:
 {tags_yaml}
-datasets:
-- {dataset}
----
+{datasets_yaml}---
 
 # Orrery (`{metrics['preset']}`)
 
 **Orrery** is an experimental, from-scratch causal language model family built to train on a single consumer 16 GB GPU.
 
-> **Scope note:** This checkpoint was trained from scratch on one consumer GPU for `{metrics['tokens_seen']:,}` tokens (`{metrics['steps_completed']:,}` steps, `{metrics['wall_seconds']:.1f}s`). It is a research checkpoint, not a production model. Only the features listed below are present in it.
+> **Scope note:** This checkpoint was trained from scratch on `{metrics['device']}` for `{metrics['tokens_seen']:,}` tokens (`{metrics['steps_completed']:,}` steps in total; this session: `{session_tokens:,}` tokens, `{metrics['wall_seconds']:.1f}s` wall).{resume_note} It is a research checkpoint, not a production model. Only the features listed below are present in it.
 
 ## What This Checkpoint Contains
 
@@ -1717,7 +1759,11 @@ def package_hf_release(
     out_dir: Path,
     metrics: dict,
     samples: list[dict],
+    source_snapshot: dict[str, bytes] | None = None,
 ):
+    """Write the release directory. ``source_snapshot`` (``snapshot_release_sources``, taken when the run
+    started) is what ``configuration_orrery.py`` / ``modeling_orrery.py`` are written from, so the shipped remote
+    code is the code that trained even if the working tree was edited since; without it they are copied from disk."""
     out_dir.mkdir(parents=True, exist_ok=True)
     metrics = publishable_metrics(metrics)  # the published copy carries no local absolute paths
     # Unwrap both top-level and per-block torch.compile wrappers so safetensors keys are 100% clean
@@ -1741,7 +1787,12 @@ def package_hf_release(
     scrub_release_files(out_dir)  # config.json: canonical local auto_map; tokenizer_config.json: no auto_map
 
     pkg_dir = Path(__file__).resolve().parent
-    copy_remote_code(out_dir)
+    copy_remote_code(out_dir)  # every in-package module trust_remote_code loading needs (decc5bf)
+    if source_snapshot is not None:
+        # Overwrite with the bytes snapshotted at run start, so a mid-run source edit cannot leak in (audit-train).
+        for source_name in RELEASE_SOURCE_FILES:
+            if source_name in source_snapshot:
+                (out_dir / source_name).write_bytes(source_snapshot[source_name])
     (out_dir / "training_metrics.json").write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
 
     config = raw_model.config.to_dict()
@@ -1751,6 +1802,56 @@ def package_hf_release(
     readme = build_model_card(metrics, config, samples, ablation_md=ablation_md)
     (out_dir / "README.md").write_text(readme, encoding="utf-8")
     print(f"\nPackaged Hugging Face release directory at: {out_dir}", flush=True)
+
+
+def package_hf_release_atomically(
+    model: OrreryForCausalLM,
+    tokenizer: PreTrainedTokenizerFast,
+    release_dir: Path,
+    metrics: dict,
+    samples: list[dict],
+    source_snapshot: dict[str, bytes] | None = None,
+    parent_run_id: str | Iterable[str] | None = None,
+) -> None:
+    """``package_hf_release`` into a sibling staging directory, moved to ``release_dir`` only when complete.
+
+    A kill or error while the multi-GB ``model.safetensors`` is being written leaves ``release_dir`` as it was (absent,
+    or the previous release) and no half-written weights under the final name; the staging directory is removed on
+    failure. An existing ``release_dir`` is replaced only when it is empty or holds a release of this lineage
+    (``metrics["run_id"]`` or ``parent_run_id``, see ``_check_release_dir_free``); anything else is refused before
+    and again after the write, and is never moved or deleted. The replaced release is moved aside, then deleted after
+    the swap. If the swap itself fails (a file of the old release open elsewhere), the previous release is put back
+    and the complete new release stays in its staging directory, whose path is printed.
+    """
+    release_dir = Path(release_dir)
+    token = f"{os.getpid()}-{secrets.token_hex(3)}"
+    staging = release_dir.with_name(f"{release_dir.name}.partial-{token}")
+    aside = release_dir.with_name(f"{release_dir.name}.replaced-{token}")
+    _check_release_dir_free(release_dir, metrics.get("run_id"), parent_run_id)
+    try:
+        package_hf_release(model, tokenizer, staging, metrics, samples, source_snapshot=source_snapshot)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    try:
+        _check_release_dir_free(release_dir, metrics.get("run_id"), parent_run_id)
+        if release_dir.exists():
+            os.replace(release_dir, aside)
+        os.replace(staging, release_dir)
+    except BaseException:
+        if aside.exists() and not release_dir.exists():
+            try:
+                os.replace(aside, release_dir)  # put the previous release back
+            except OSError as restore_error:
+                print(f"WARNING: could not restore the previous release from {aside}: {restore_error}", flush=True)
+        print(
+            f"WARNING: the release could not be moved into place at {release_dir}; the complete new release is kept "
+            f"at {staging}",
+            flush=True,
+        )
+        raise
+    shutil.rmtree(aside, ignore_errors=True)
+    print(f"Release directory complete: {release_dir}", flush=True)
 
 
 def _resolve_tokenizer_dir(args: argparse.Namespace) -> Path:
@@ -1837,14 +1938,22 @@ def _apply_shape_overrides(preset_cfg: dict[str, Any], args: argparse.Namespace)
 RESUME_IGNORED_ARGS = (
     "prelude_layers", "coda_layers", "trunk_layers", "trunk_types", "num_recursions", "logit_softcap",
     "hidden_size", "intermediate_size", "num_attention_heads", "num_key_value_heads", "residual_init",
-    "attn_output_gate", "kv_short_conv", "embed_norm",
+    "attn_output_gate", "kv_short_conv", "embed_norm", "mtp_loss_weight",
 )
+# Flags with a non-None default: ``--resume`` refuses them only when written on the command line (see _RecordGiven).
+# ``preset`` and ``mtp_steps`` are ignored with --resume whether or not --resume-state is given: the model config
+# (including mtp_steps) always comes from the HF checkpoint, _build_config_from_args is never called, and the run is
+# labelled RESUME_PRESET_LABEL. Nothing compares the CLI value with the checkpoint's, so an explicit one is refused.
+RESUME_IGNORED_ALWAYS_IF_GIVEN = ("preset", "mtp_steps")
+RESUME_PRESET_LABEL = "from-checkpoint"
 
 
 def _refuse_overrides_with_resume(args: argparse.Namespace) -> None:
     if args.resume is None:
         return
     given = ["--" + name.replace("_", "-") for name in RESUME_IGNORED_ARGS if getattr(args, name, None) is not None]
+    explicit = set(getattr(args, "explicit_args", ()) or ())
+    given += ["--" + name.replace("_", "-") for name in RESUME_IGNORED_ALWAYS_IF_GIVEN if name in explicit]
     if given:
         raise ValueError(
             f"{', '.join(given)} cannot be combined with --resume: the model config comes from the checkpoint "
@@ -1955,9 +2064,24 @@ def _build_config_from_args(
     return OrreryConfig(**preset_cfg)
 
 
+class _RecordGiven(argparse.Action):
+    """Store the value like ``store`` and remember that the flag was written on the command line.
+
+    ``--preset`` and ``--mtp-steps`` keep their defaults (``tiny`` / 0), but a ``--resume`` checkpoint brings its
+    own config, so an explicit value of either must be refused rather than silently ignored. The destination
+    names are kept in ``namespace.explicit_args``.
+    """
+
+    def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace, values: Any, option_string: Any = None) -> None:
+        setattr(namespace, self.dest, values)
+        given = set(getattr(namespace, "explicit_args", ()) or ())
+        given.add(self.dest)
+        namespace.explicit_args = given
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--preset", choices=list(PRESETS.keys()), default="tiny")
+    parser.add_argument("--preset", choices=list(PRESETS.keys()), default="tiny", action=_RecordGiven)
     parser.add_argument(
         "--device", default="auto", metavar="BACKEND",
         help="Training device: auto (CUDA/ROCm if available, otherwise CPU), cpu, cuda, or directml:<adapter index>",
@@ -2018,7 +2142,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Train for this many tokens and key the LR schedule on tokens seen instead of steps",
     )
-    parser.add_argument("--max-seconds", type=float, default=None, help="Optional total wall-clock cap (including startup, model build, eval)")
+    parser.add_argument("--max-seconds", type=float, default=None, help="Optional total wall-clock cap (including startup, model build and in-loop evaluation). The cap stops the training loop and saves a state first; the final evaluation, samples, release and GGUF export then still run after the cap and are not counted in it")
     parser.add_argument(
         "--no-final-save",
         action="store_true",
@@ -2086,7 +2210,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
 
     # Architecture & speedup options
-    parser.add_argument("--mtp-steps", type=int, default=0, help="Multi-Token Prediction auxiliary heads (0 disables)")
+    parser.add_argument(
+        "--mtp-steps", type=int, default=0, action=_RecordGiven, help="Multi-Token Prediction auxiliary heads (0 disables)"
+    )
     parser.add_argument(
         "--mtp-loss-weight",
         type=float,
@@ -2154,6 +2280,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "cudnn = cuDNN attention, falling back to mem-efficient then math; efficient; math.",
     )
     parser.add_argument(
+        "--intra-doc-backend",
+        choices=INTRA_DOC_BACKENDS,
+        default="auto",
+        help="Intra-document attention path (runtime only; only with an intra_doc_mask model): auto = flex on NVIDIA "
+        "CUDA, boolean-mask SDPA on ROCm/CPU; sdpa; flex (on ROCm it needs triton and passes a startup flex-vs-SDPA "
+        "self-check, else falls back to sdpa with a warning). The resolved path is recorded in the run receipt.",
+    )
+    parser.add_argument(
         "--deltanet-backend",
         choices=DELTANET_BACKENDS,
         default="auto",
@@ -2163,6 +2297,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fp8", action="store_true", help="Enable TorchAO FP8 training for Blackwell/RDNA4")
     parser.add_argument("--allow-fp8-fallback", action="store_true", help="Allow BF16 fallback if TorchAO FP8 fails before swapping")
     parser.add_argument("--ddp", action="store_true", help="Enable PyTorch DistributedDataParallel (also auto-enabled when WORLD_SIZE > 1)")
+    parser.add_argument(
+        "--ddp-timeout-minutes",
+        type=float,
+        default=60.0,
+        help="Process-group timeout under DDP. Only rank 0 writes training states, so the other ranks wait in the next "
+        "gradient all-reduce for the whole save; the library default (10 minutes for NCCL) can be shorter than a "
+        "multi-GB save.",
+    )
     parser.add_argument("--train-expert", type=int, default=None, help="FlexOlmo mode: freeze all except expert IDX")
 
     # Eval, sharding, logging & resume options
@@ -2220,7 +2362,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--save-every-minutes",
         type=float,
         default=30.0,
-        help="Save training state every N minutes of wall time (needs --data-dir; 0 disables)",
+        help="Save training state every N minutes of wall time (needs --data-dir; 0 disables). With 0 and no "
+        "--save-state-every / --milestone-every, no state is written on any stop path (end, clock cap, signal, error).",
     )
     parser.add_argument("--keep-last", type=_keep_last_arg, default=2, help="Rotating training states to keep (milestones are kept as well)")
     parser.add_argument("--milestone-every", type=int, default=0, help="Keep a permanent milestone state every N steps (0 disables)")
@@ -2342,6 +2485,13 @@ def _validate_run_args(args: argparse.Namespace) -> None:
     at_least("--coda-layers", args.coda_layers, 0)
     at_least("--max-params", args.max_params, 1)
     at_least("--wall-margin-seconds", args.wall_margin_seconds, 0)
+    if not (getattr(args, "ddp_timeout_minutes", 60.0) > 0 and math.isfinite(getattr(args, "ddp_timeout_minutes", 60.0))):
+        problems.append(f"--ddp-timeout-minutes must be > 0 and finite, got {args.ddp_timeout_minutes}")
+    if getattr(args, "coordinator", None) and getattr(args, "data_dir", None) is None:
+        problems.append(
+            "--coordinator needs --data-dir: the streaming fallback cannot partition data between workers, so every "
+            "SparseLoCo worker would read the same stream"
+        )
     at_least("--profile-steps", getattr(args, "profile_steps", 0), 0)
     for flag, value in (("--fim-rate", getattr(args, "fim_rate", 0.0)), ("--fim-spm-rate", getattr(args, "fim_spm_rate", 0.5))):
         if not 0.0 <= value <= 1.0:
@@ -2452,20 +2602,57 @@ def _timed_eval(model: OrreryForCausalLM, val_batches: list[torch.Tensor], devic
     return result, time.perf_counter() - t_start
 
 
-def _check_release_dir_free(release_dir: Path, run_id: str | None, parent_run_id: str | None = None) -> None:
+def _lineage_run_ids(run_parent: dict[str, Any] | None) -> tuple[str, ...]:
+    """Run ids of the runs this one descends from: its parent, then the parent's parent, and so on (nearest first).
+
+    Read-only. Each ancestor is found through the ``run.json`` next to the state file recorded as its child's parent
+    (``runs/<run_id>/run.json``, which names its own ``parent``). The walk stops quietly at the first link that is
+    missing, unreadable or of the older flat layout, and never revisits an id (a corrupt cycle cannot loop).
+    """
+    ids: list[str] = []
+    link = run_parent
+    while isinstance(link, dict) and isinstance(link.get("run_id"), str) and link["run_id"] not in ids:
+        ids.append(link["run_id"])
+        state_file = link.get("file")
+        if not isinstance(state_file, str):
+            break
+        run_json = Path(state_file).parent / RUN_JSON_NAME
+        try:
+            link = json.loads(run_json.read_text(encoding="utf-8")).get("parent")
+        except (OSError, ValueError, AttributeError):
+            break
+    return tuple(ids)
+
+
+def _check_release_dir_free(
+    release_dir: Path, run_id: str | None, parent_run_id: str | Iterable[str] | None = None
+) -> None:
     """Refuse to write a release over one that another run produced (only reachable with an explicit --release-name).
 
-    A release written by this run's direct parent (the run this one resumes) is the same lineage and may be replaced.
+    A release written by this run or by any run it descends from (``parent_run_id`` is one id or all the ancestors'
+    ids, see ``_lineage_run_ids``) is the same lineage and may be replaced: a chain A -> B -> C where B was stopped
+    before it wrote a release must still let C replace A's.
+    A directory that is not a release at all (no ``training_metrics.json``) is refused unless it is empty: the release
+    swap moves the old directory aside and deletes it, which must never reach a user's data or tokenizer folder.
     """
+    if release_dir.exists() and not release_dir.is_dir():
+        raise ValueError(f"Release path {release_dir} exists and is not a directory. Choose a different --release-name.")
     metrics_file = release_dir / "training_metrics.json"
     if not metrics_file.is_file():
+        if release_dir.is_dir() and any(release_dir.iterdir()):
+            raise ValueError(
+                f"Release directory {release_dir} already exists and is not a release (it has no "
+                f"training_metrics.json); it would be replaced and deleted. Choose a different --release-name, "
+                f"or omit it for a per-run directory."
+            )
         return
     try:
         existing = json.loads(metrics_file.read_text(encoding="utf-8")).get("run_id")
     except (OSError, ValueError):
         existing = "unreadable"
     # A release with no run_id (written before run ids existed) is never this run's own: it is a clash.
-    if existing is None or (existing != run_id and not (parent_run_id is not None and existing == parent_run_id)):
+    lineage = {parent_run_id} if isinstance(parent_run_id, str) else set(parent_run_id or ())
+    if existing is None or (existing != run_id and existing not in lineage):
         raise ValueError(
             f"Release directory {release_dir} already holds the release of another run"
             f"{' (an older release that records no run_id)' if existing is None else ''} (run_id {existing!r}); "
@@ -2502,27 +2689,112 @@ class _GracefulTermSignal(BaseException):
         super().__init__(f"Received termination signal {signum}")
 
 
+MAX_TOLERATED_SAVE_FAILURES = 3  # consecutive periodic/milestone save OSErrors before the run is ended
+_DEADLINE_WARN_INTERVAL_S = 60.0
+_deadline_warn_state: dict[str, float] = {"last": float("-inf")}
+
+
+def _warn_deadline_file(path: Any, problem: str) -> None:
+    """Rate-limited warning that ``--wall-deadline-file`` gave no usable deadline (it is re-read every step)."""
+    now = time.monotonic()
+    if now - _deadline_warn_state["last"] < _DEADLINE_WARN_INTERVAL_S:
+        return
+    _deadline_warn_state["last"] = now
+    safe_print(
+        f"WARNING: --wall-deadline-file {path} gives no usable stop time ({problem}); without "
+        f"--wall-deadline-epoch or --max-seconds this run has no deadline until the file is fixed."
+    )
+
+
+def _as_epoch(val: Any) -> float | None:
+    """A finite epoch from a JSON number or a numeric string; None for anything else (a bool is not an epoch)."""
+    if isinstance(val, bool) or not isinstance(val, (int, float, str)):
+        return None
+    try:
+        out = float(val)
+    except ValueError:
+        return None
+    return out if math.isfinite(out) else None
+
+
 def _read_wall_deadline_epoch(args: argparse.Namespace) -> float | None:
-    """Return earliest active stop epoch from ``--wall-deadline-epoch`` and ``--wall-deadline-file``."""
+    """Return earliest active stop epoch from ``--wall-deadline-epoch`` and ``--wall-deadline-file``.
+
+    A missing deadline file is normal (the controller has not written it yet) and stays silent. A file that
+    exists but cannot be read, parsed or does not hold a finite ``stop_before_epoch`` is reported (rate-limited
+    to one line per minute, since the file is re-read every step) and contributes no deadline.
+    """
     candidates: list[float] = []
     if args.wall_deadline_epoch is not None:
         candidates.append(float(args.wall_deadline_epoch) - float(args.wall_margin_seconds))
     dl_file = getattr(args, "wall_deadline_file", None)
     if dl_file is not None:
+        raw: str | None = None
         try:
             raw = Path(dl_file).read_text(encoding="utf-8").strip()
-            if raw.startswith("{"):
-                obj = json.loads(raw)
-                val = obj.get("stop_before_epoch")
-                if isinstance(val, (int, float)) and math.isfinite(float(val)):
-                    candidates.append(float(val))
-            elif raw:
-                val_f = float(raw)
-                if math.isfinite(val_f):
-                    candidates.append(val_f)
-        except (OSError, ValueError, TypeError):
+        except FileNotFoundError:
             pass
+        except (OSError, ValueError) as exc:  # ValueError covers UnicodeDecodeError
+            _warn_deadline_file(dl_file, f"cannot be read: {type(exc).__name__}: {exc}")
+        if raw is not None:
+            epoch: float | None = None
+            problem: str | None = None
+            if raw.startswith("{"):
+                try:
+                    obj = json.loads(raw)
+                except ValueError as exc:
+                    problem = f"not valid JSON: {exc}"
+                else:
+                    val = obj.get("stop_before_epoch") if isinstance(obj, dict) else None
+                    epoch = _as_epoch(val)
+                    if epoch is None:
+                        problem = f"'stop_before_epoch' is missing or not a finite number (got {val!r})"
+            elif raw:
+                epoch = _as_epoch(raw)
+                if epoch is None:
+                    problem = f"not a finite epoch number (got {raw[:60]!r})"
+            else:
+                problem = "the file is empty"
+            if epoch is not None:
+                candidates.append(epoch)
+            elif problem is not None:
+                _warn_deadline_file(dl_file, problem)
     return min(candidates) if candidates else None
+
+
+def _sync_stop_flag(flag: bool, *, ddp_active: bool, device: torch.device) -> bool:
+    """Make a stop decision identical on every DDP rank (any rank wants to stop -> all stop at this step).
+
+    Each rank reads its own clock and deadline file, so a cap boundary can fall between ranks; a rank that
+    stops alone leaves its peers blocked in the next gradient all-reduce. One scalar MAX all-reduce per call.
+    Every rank must call this the same number of times. A no-op without an initialised process group.
+
+    Covers the clock-cap and deadline-file paths only. The SIGTERM handler still raises on each rank on its own
+    outside the critical sections, so a signal that reaches one rank first is not rank-agreed; the cloud launcher
+    refuses DDP (orrery_cloud_train.py), so the paid run does not depend on it. Each call costs one blocking
+    all-reduce and one host sync per step (two calls per step: pre-step and post-step).
+    """
+    if not ddp_active or not dist.is_available() or not dist.is_initialized():
+        return bool(flag)
+    t = torch.tensor([1.0 if flag else 0.0], device=device, dtype=torch.float32)
+    dist.all_reduce(t, op=dist.ReduceOp.MAX)
+    return bool(t.item() > 0.5)
+
+
+def _ddp_state_warning(ddp_active: bool, saving_enabled: bool) -> str | None:
+    """Text of the warning for a DDP run that writes training states (None when there is nothing to warn about).
+
+    Rank 0 saves only its own loader cursor and RNG, and ``--resume-state`` refuses WORLD_SIZE > 1, so these
+    states cannot continue a multi-rank run; the model weights in them are still usable by a single-rank run.
+    """
+    if not (ddp_active and saving_enabled):
+        return None
+    return (
+        "WARNING: this is a multi-rank (DDP) run with training-state saving on. The saved states hold rank 0's "
+        "data position and RNG only, and --resume-state refuses WORLD_SIZE > 1, so they CANNOT resume this run "
+        "(a preempted or deadline-stopped multi-rank run restarts from its last HF release, weights only). "
+        "Pass --save-state-every 0 --save-every-minutes 0 to skip the periodic writes."
+    )
 
 
 def _compile_blocks(model: OrreryForCausalLM) -> int:
@@ -2632,7 +2904,9 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             raise RuntimeError("DDP requested (--ddp / WORLD_SIZE>1) but torch.distributed is unavailable.")
         if not dist.is_initialized():
             pg_backend = "nccl" if device.type == "cuda" else "gloo"
-            dist.init_process_group(backend=pg_backend)
+            dist.init_process_group(
+                backend=pg_backend, timeout=timedelta(minutes=float(args.ddp_timeout_minutes))
+            )
             ddp_initialized_here = True
         else:
             ddp_initialized_here = False
@@ -2665,6 +2939,11 @@ def _main_body(
     worker_rank = int(args.worker_rank)
     is_main_process = (not ddp_active) or (worker_rank == 0)
     reset_resolved_deltanet_backends()  # the receipt counts this run only, not earlier main() calls in the process
+    # What this run is built from, taken now: a long run's working tree can be edited while it trains, and the
+    # receipt and the shipped modeling code must describe the code that actually ran.
+    pkg_dir = Path(__file__).resolve().parent
+    startup_source_hashes = collect_source_hashes(pkg_dir)
+    source_snapshot = snapshot_release_sources(pkg_dir)
 
     if (args.resume_state is not None or args.save_state_every > 0 or args.milestone_every > 0) and args.data_dir is None:
         raise ValueError(
@@ -2692,12 +2971,26 @@ def _main_body(
     # Training-state saves need the shard manifest; the streaming fallback cannot be resumed exactly.
     can_save_state = (args.data_dir is not None) and is_main_process and not args.no_final_save
     save_every_s = max(0.0, float(args.save_every_minutes) * 60.0)
+    # One policy for every stop path (end of run, clock cap, deadline, SIGTERM, error): states are written exactly
+    # when a save cadence is on. --save-every-minutes 0 with no --save-state-every / --milestone-every means no
+    # training state is ever written, including at a deadline or on a signal.
     saving_enabled = can_save_state and (args.save_state_every > 0 or save_every_s > 0 or args.milestone_every > 0)
     if is_main_process and args.data_dir is None and save_every_s > 0:
         print(
             "NOTE: no --data-dir, so no training state is saved (--save-every-minutes needs pretokenized shards).",
             flush=True,
         )
+    if is_main_process:
+        ddp_warning = _ddp_state_warning(ddp_active, saving_enabled)
+        if ddp_warning is not None:
+            print(ddp_warning, flush=True)
+        if args.wall_deadline_epoch is not None and float(args.wall_margin_seconds) <= 0.0 and saving_enabled:
+            print(
+                "WARNING: --wall-deadline-epoch with --wall-margin-seconds 0: the run stops AT the deadline, so the "
+                "final state save (multi-GB) runs after the deadline and is lost if the job is killed there. "
+                "Pass --wall-margin-seconds sized to the save time.",
+                flush=True,
+            )
 
     # Which trajectory this is, decided before anything is built or written.
     state_path = args.state_path if args.state_path is not None else (args.out / "training_state.pt")
@@ -2781,6 +3074,10 @@ def _main_body(
     if args.resume is not None:
         model = OrreryForCausalLM.from_pretrained(args.resume)
         cfg = model.config
+        # The architecture comes from the checkpoint, not from --preset (default 'tiny', refused when given): label the
+        # run so the release name, receipt and card do not claim a preset that was not used. The label is the same with
+        # and without --resume-state, so a state written by this run resumes under either command (_check_resume).
+        args.preset = RESUME_PRESET_LABEL
         _refuse_z_loss_with_delta_head(cfg, optim_opts_from_args(args)["z_loss_coef"])
         _refuse_intra_doc_start_mismatch(cfg, doc_start)
         if getattr(cfg, "intra_doc_mask", False) and manifest_info is not None and doc_start is not None:
@@ -2854,6 +3151,25 @@ def _main_body(
 
     n_attn = set_attention_backend(model, args.attn_backend)
     n_dn = set_deltanet_backend(model, args.deltanet_backend)
+    _intra_req = getattr(args, "intra_doc_backend", "auto")
+    if _intra_req == "flex" and device.type == "cpu" and getattr(model.config, "intra_doc_mask", False):
+        print("WARNING: --intra-doc-backend flex has no CPU backward; using sdpa on CPU.", flush=True)
+        _intra_req = "sdpa"
+        _cpu_downgrade = "cpu: flex requested, sdpa used"
+    else:
+        _cpu_downgrade = None
+    intra_doc_info = configure_intra_doc_backend(
+        model, _intra_req, device, check_shape=(int(args.batch_size), int(args.seq_len))
+    )
+    if _cpu_downgrade and not intra_doc_info["fallback_reason"]:
+        intra_doc_info["fallback_reason"] = _cpu_downgrade
+    _sc = intra_doc_info.get("selfcheck")
+    print(
+        f"Intra-doc attention backend: requested {intra_doc_info['requested']} -> {intra_doc_info['resolved']}"
+        + (f" (self-check ok={_sc.get('ok')}, max_rel_err={_sc.get('max_rel_err')})" if _sc else "")
+        + (f" (fallback: {intra_doc_info['fallback_reason']})" if intra_doc_info["fallback_reason"] else ""),
+        flush=True,
+    )
     print(f"SDPA backend: {args.attn_backend} ({n_attn} attention modules) | DeltaNet backend: {args.deltanet_backend} ({n_dn} modules)", flush=True)
 
     if ddp_active and device.type == "cuda":
@@ -2920,13 +3236,9 @@ def _main_body(
         train_model = torch.compile(train_model, dynamic=False)
         print("torch.compile enabled on the whole model (dynamic=False)", flush=True)
 
-    worker = None
-    if args.coordinator:
-        worker = SparseLoCoWorker(args.coordinator, args.worker_id, density=args.sparse_density)
-        v = worker.pull(model)
-        if engram_mode == "cpu" and unwrap_model(model).model.engram is not None:
-            unwrap_model(model).model.engram.place_table_on_cpu()
-        print(f"Connected to SparseLoCo coordinator at {args.coordinator} (version {v})", flush=True)
+    # SparseLoCo: the worker is created and first pulls AFTER a --resume-state has restored the weights (below), so
+    # its anchor describes the weights it will actually train from.
+    worker: SparseLoCoWorker | None = None
 
     shard_loader: PinnedShardLoader | None = None
     packer: PackedTokenStream | None = None
@@ -2968,6 +3280,12 @@ def _main_body(
                 val_tokens=args.val_tokens,
             )
         val_slice_tokens = sum(int(b.numel()) for b in val_batches)
+        if not any(int(b.shape[0]) * max(0, int(b.shape[-1]) - 1) > 0 for b in val_batches):
+            raise ValueError(
+                f"The validation slice of {val_bin} is empty ({len(val_batches)} batch(es), {val_slice_tokens:,} tokens): "
+                f"val.bin holds fewer than one row of --seq-len={args.seq_len}, or --val-tokens={args.val_tokens:,} is "
+                f"below --seq-len. A run with no held-out loss would report a perfect val_loss 0.0."
+            )
         if args.val_batches is None and val_slice_tokens < (args.val_tokens // args.seq_len) * args.seq_len:
             print(
                 f"NOTE: val.bin holds fewer than --val-tokens={args.val_tokens:,}; validating on {val_slice_tokens:,} tokens.",
@@ -3076,7 +3394,7 @@ def _main_body(
         "warmup_tokens": args.warmup * tokens_per_step if token_keyed else None,
         # SHA-256 over the tokenizer sidecars (special tokens, build record, tokenizer config).
         "tokenizer_sidecars_sha256": compute_tokenizer_sidecars_sha256(tok_dir),
-        "mtp_steps": args.mtp_steps,
+        "mtp_steps": int(getattr(cfg, "mtp_steps", args.mtp_steps) or 0),  # the model's, not the CLI default, under --resume
         "worker_rank": args.worker_rank,
         "world_size": args.world_size,
         "data_order": _data_order_config(args),
@@ -3173,6 +3491,12 @@ def _main_body(
                         resume_lr_changes.append(f"{lr_key}: saved={saved_cfg[lr_key]!r}, now={run_config[lr_key]!r}")
                     saved_cfg.pop(lr_key, None)
                 current_cfg = {k: v for k, v in run_config.items() if k not in ("end_step", "warmup_tokens")}
+                if RESUME_PRESET_LABEL in (saved_cfg.get("preset"), current_cfg.get("preset")):
+                    # A run started with --resume <HF dir> has no preset (its shape came from the checkpoint), so
+                    # there is nothing to compare; the architecture record below still must match. States written
+                    # before the label existed recorded 'tiny' or the --preset given, and resume the same way.
+                    saved_cfg.pop("preset", None)
+                    current_cfg.pop("preset", None)
                 if legacy_steps:
                     # States written before ``end_step`` existed recorded the run length their arguments
                     # derived (min(--steps, tokens-derived)) as ``steps``: compare like with like.
@@ -3273,17 +3597,55 @@ def _main_body(
                 flush=True,
             )
 
-        # Fail before training, not hours in: a fixed-length run must fit in the unread data.
-        if shard_loader is not None and not args.allow_epochs and args.max_seconds is None and args.wall_deadline_epoch is None and args.wall_deadline_file is None:
+        if args.coordinator:
+            # After the resume above: ``pull`` loads the coordinator's current global weights into ``model`` and
+            # anchors on them. Pulling before ``load_training_state`` made the anchor the global weights while the
+            # model held the checkpoint's local weights, so the first push sent a delta that partly reversed other
+            # workers' progress. A resumed worker therefore continues from the current global weights (its own
+            # optimizer state, data position and RNG are restored); error feedback of the earlier session is not kept.
+            if args.world_size == 1 and args.worker_rank == 0:
+                print(
+                    "WARNING: SparseLoCo worker with --world-size 1 --worker-rank 0 (the defaults): every worker "
+                    "launched this way reads the same data slice in the same order. Give each worker its own "
+                    "--worker-rank (and the shared --world-size) so their shard slices are disjoint.",
+                    flush=True,
+                )
+            worker = SparseLoCoWorker(args.coordinator, args.worker_id, density=args.sparse_density)
+            v = worker.pull(model)
+            if engram_mode == "cpu" and unwrap_model(model).model.engram is not None:
+                unwrap_model(model).model.engram.place_table_on_cpu()
+            print(
+                f"Connected to SparseLoCo coordinator at {args.coordinator} (version {v})"
+                + (" after restoring the training state: weights now follow the global model" if resume_file is not None else ""),
+                flush=True,
+            )
+
+        # Fail before training, not hours in: a fixed-length run must fit in the unread data. A time-capped run
+        # (--max-seconds / a wall deadline) may set an overlong --steps on purpose and stop on the clock, so it only
+        # gets a warning here: running out of data mid-run surfaces as EpochWrapError, not silently.
+        if shard_loader is not None and not args.allow_epochs:
+            time_capped = (
+                args.max_seconds is not None or args.wall_deadline_epoch is not None or args.wall_deadline_file is not None
+            )
             per_worker_tokens = args.batch_size * args.seq_len * args.grad_accum
             planned_tokens = max(0, args.steps - start_step) * per_worker_tokens
             unread_tokens = shard_loader.shard_len - shard_loader.cursor
             if planned_tokens > unread_tokens:
-                raise ValueError(
+                shortfall = (
                     f"This run needs {planned_tokens:,} more training tokens on worker {args.worker_rank}/{args.world_size} "
                     f"but only {unread_tokens:,} are unread (worker slice of {shard_loader.shard_len:,} tokens, epoch {shard_loader.epoch}). "
-                    f"Prepare more shards, shorten the run, or pass --allow-epochs to train over the data again."
                 )
+                if time_capped:
+                    print(
+                        "WARNING: " + shortfall + "The clock cap may end the run first; otherwise it stops with an "
+                        "EpochWrapError when the data runs out. Prepare more shards, shorten the run, or pass "
+                        "--allow-epochs to train over the data again.",
+                        flush=True,
+                    )
+                else:
+                    raise ValueError(
+                        shortfall + "Prepare more shards, shorten the run, or pass --allow-epochs to train over the data again."
+                    )
 
         # Every start-up check has passed (tokenizer, manifest, resume settings, token budget): only now
         # does this trajectory get its identity and write anything next to the states.
@@ -3291,9 +3653,7 @@ def _main_body(
         planned_run_id = new_run_id()
         if is_main_process and args.release_name:
             # Before begin_run(): a refused launch must not leave an orphan runs/<run_id>/run.json behind.
-            _check_release_dir_free(
-                args.out / args.release_name, planned_run_id, run_parent.get("run_id") if run_parent is not None else None
-            )
+            _check_release_dir_free(args.out / args.release_name, planned_run_id, _lineage_run_ids(run_parent))
         if can_save_state:
             rotator = CheckpointRotator(
                 state_path,
@@ -3427,6 +3787,11 @@ def _main_body(
         last_save_wall = time.perf_counter()
         in_optimizer_step = False
         in_save_critical = False
+        # True while a SparseLoCo push/pull may be rewriting the model in place: a signal is deferred, and an error
+        # inside it saves nothing (the weights may be partly the global model's). Cleared only on success.
+        in_sync_critical = False
+        save_failures = {"consecutive": 0}
+        final_state_save_error: str | None = None
         # Last completed step boundary, for a consistent save if a step is cut short.
         boundary_tokens = tokens_seen
         boundary_non_pad = non_pad_tokens
@@ -3434,8 +3799,19 @@ def _main_body(
         boundary_rng_state = capture_rng_state() if can_save_state else None
         signal_state: dict[str, Any] = {"received": None, "deferred": None}
 
-        def _save_state(reason: str, milestone: str | None = None, *, rng_state: dict[str, Any] | None = None) -> None:
-            """Save the state of the last completed step through the rotator (no-op without --data-dir)."""
+        def _save_state(
+            reason: str,
+            milestone: str | None = None,
+            *,
+            rng_state: dict[str, Any] | None = None,
+            tolerate_errors: bool = False,
+        ) -> None:
+            """Save the state of the last completed step through the rotator (no-op without --data-dir).
+
+            ``tolerate_errors`` is for the periodic and milestone saves only: an ``OSError`` (disk full, a flaky
+            volume) is then reported and logged, the next interval retries, and more than
+            ``MAX_TOLERATED_SAVE_FAILURES`` failures in a row end the run. Every stop path (final, clock cap,
+            signal, error) keeps raising, so a lost last state is never silent."""
             nonlocal last_saved_step, last_save_wall, in_save_critical
             if rotator is None or not is_main_process:
                 return
@@ -3453,28 +3829,49 @@ def _main_body(
                             f"WARNING: could not mark the saved state of step {steps_completed} as milestone "
                             f"{milestone!r} ({type(ms_exc).__name__}: {ms_exc}); saving the state again."
                         )
-                info = rotator.save(
-                    step=steps_completed,
-                    milestone=milestone,
-                    model=model,
-                    optimizer=optimizer,
-                    tokens_seen=tokens_seen,
-                    loader=shard_loader,
-                    tokenizer_dir=tok_dir,
-                    manifest_path=manifest_path,
-                    rng_state=rng_state,
-                    extra={
-                        "non_pad_tokens": non_pad_tokens,
-                        "base_lrs": base_lrs,
-                        "history": history,
-                        "preset": args.preset,
-                        "optimizer": args.optimizer,
-                        "engram_mode": engram_mode,
-                        "run_config": run_config,
-                        "document_start": cfg.document_start,
-                        "save_reason": reason,
-                    },
-                )
+                try:
+                    info = rotator.save(
+                        step=steps_completed,
+                        milestone=milestone,
+                        model=model,
+                        optimizer=optimizer,
+                        tokens_seen=tokens_seen,
+                        loader=shard_loader,
+                        tokenizer_dir=tok_dir,
+                        manifest_path=manifest_path,
+                        rng_state=rng_state,
+                        extra={
+                            "non_pad_tokens": non_pad_tokens,
+                            "base_lrs": base_lrs,
+                            "history": history,
+                            "preset": args.preset,
+                            "optimizer": args.optimizer,
+                            "engram_mode": engram_mode,
+                            "run_config": run_config,
+                            "document_start": cfg.document_start,
+                            "save_reason": reason,
+                        },
+                    )
+                except OSError as save_exc:
+                    save_failures["consecutive"] += 1
+                    if not tolerate_errors or save_failures["consecutive"] > MAX_TOLERATED_SAVE_FAILURES:
+                        raise
+                    last_save_wall = time.perf_counter()  # the next interval retries
+                    safe_print(
+                        f"WARNING: could not save the training state at step {steps_completed} ({reason}): "
+                        f"{type(save_exc).__name__}: {save_exc}. Training continues; failure "
+                        f"{save_failures['consecutive']} of {MAX_TOLERATED_SAVE_FAILURES} tolerated in a row."
+                    )
+                    _log_event(
+                        "save_error",
+                        step=steps_completed,
+                        reason=reason,
+                        milestone=milestone,
+                        consecutive=save_failures["consecutive"],
+                        error=f"{type(save_exc).__name__}: {save_exc}",
+                    )
+                    return
+                save_failures["consecutive"] = 0
                 last_saved_step = steps_completed
                 last_save_wall = time.perf_counter()
                 tag = f" [milestone {milestone}]" if milestone is not None else ""
@@ -3497,12 +3894,33 @@ def _main_body(
             finally:
                 in_save_critical = False
 
+        def _step_boundary_save(is_last_step: bool) -> None:
+            """The state save due at the end of the step just completed (final, milestone, steps, time or clock-cap).
+
+            The final and clock-cap saves always raise on failure; the periodic and milestone saves tolerate a few
+            consecutive OSErrors (see ``_save_state``)."""
+            if not saving_enabled:
+                return
+            finished_all_steps = steps_completed == args.steps
+            due_by_steps = args.save_state_every > 0 and steps_completed % args.save_state_every == 0
+            due_by_time = save_every_s > 0 and (time.perf_counter() - last_save_wall) >= save_every_s
+            due_milestone = args.milestone_every > 0 and steps_completed % args.milestone_every == 0
+            if finished_all_steps:
+                _save_state("final", milestone="final")
+            elif due_milestone:
+                _save_state("milestone", milestone=f"step{steps_completed:09d}", tolerate_errors=not is_last_step)
+            elif due_by_steps or due_by_time or is_last_step:
+                _save_state(
+                    "steps" if due_by_steps else ("time" if due_by_time else "clock-cap"),
+                    tolerate_errors=not is_last_step,
+                )
+
         installed_signals: list[tuple[int, Any]] = []
         if threading.current_thread() is threading.main_thread():
             def _handle_proc_signal(signum: int, _frame: Any) -> None:
                 sig_name = signal.Signals(signum).name if hasattr(signal, "Signals") else str(signum)
                 signal_state["received"] = sig_name
-                if in_optimizer_step or in_save_critical:
+                if in_optimizer_step or in_save_critical or in_sync_critical:
                     signal_state["deferred"] = signum
                     return
                 if signum == getattr(signal, "SIGINT", 2):
@@ -3520,7 +3938,12 @@ def _main_body(
                         pass
 
         def _flush_deferred_signal() -> None:
-            if signal_state["deferred"] is not None and not in_optimizer_step and not in_save_critical:
+            if (
+                signal_state["deferred"] is not None
+                and not in_optimizer_step
+                and not in_save_critical
+                and not in_sync_critical
+            ):
                 def_sig = int(signal_state["deferred"])
                 signal_state["deferred"] = None
                 if def_sig == getattr(signal, "SIGINT", 2):
@@ -3531,9 +3954,15 @@ def _main_body(
             for step in range(start_step, args.steps):
                 _flush_deferred_signal()
                 dl_epoch_pre = _read_wall_deadline_epoch(args)
-                if signal_state["received"] == "SIGTERM" or (dl_epoch_pre is not None and time.time() >= dl_epoch_pre):
+                # Under DDP every rank takes this decision from the same MAX, so none enters a collective alone.
+                pre_step_stop = _sync_stop_flag(
+                    signal_state["received"] == "SIGTERM" or (dl_epoch_pre is not None and time.time() >= dl_epoch_pre),
+                    ddp_active=ddp_active,
+                    device=device,
+                )
+                if pre_step_stop:
                     stopped_by_clock = True
-                    if can_save_state and steps_completed > last_saved_step:
+                    if saving_enabled and steps_completed > last_saved_step:
                         _save_state("clock-cap")
                     print(
                         f"Reached wall deadline before step {step + 1} (completed step={steps_completed}, tok={tokens_seen:,}).",
@@ -3713,18 +4142,25 @@ def _main_body(
                         safe_print(f"WARNING: could not write the torch.profiler output: {type(prof_exc).__name__}: {prof_exc}")
 
                 if worker is not None and steps_completed % args.sync_every == 0:
+                    # A critical section like the optimizer step: push_and_pull rewrites the model in place, so a
+                    # signal waits for it, and an error inside it leaves the flag set (no state of a mixed model).
+                    in_sync_critical = True
                     sync_rec = worker.push_and_pull(model, local_steps=args.sync_every)
                     if engram_mode == "cpu" and unwrap_model(model).model.engram is not None:
                         unwrap_model(model).model.engram.place_table_on_cpu()
+                    in_sync_critical = False
                     print(f"  [SparseLoCo] {sync_rec}", flush=True)
+                    _flush_deferred_signal()
 
                 total_wall_now = time.perf_counter() - run_t0
                 loop_wall_now = time.perf_counter() - t0
                 train_now = max(0.0, loop_wall_now - eval_seconds_total)
                 dl_epoch_post = _read_wall_deadline_epoch(args)
-                hit_clock_cap = (
+                hit_clock_cap = _sync_stop_flag(
                     (args.max_seconds is not None and total_wall_now >= args.max_seconds)
-                    or (dl_epoch_post is not None and time.time() >= dl_epoch_post)
+                    or (dl_epoch_post is not None and time.time() >= dl_epoch_post),
+                    ddp_active=ddp_active,
+                    device=device,
                 )
                 is_last = (steps_completed == args.steps) or hit_clock_cap
 
@@ -3735,7 +4171,9 @@ def _main_body(
                     and args.eval_every_seconds > 0
                     and (train_now - last_eval_train_s) >= args.eval_every_seconds
                 )
-                need_eval = need_step_eval or need_time_eval or is_last
+                # At a clock cap the state is saved BEFORE any evaluation (the deadline is already behind us and
+                # the job may be killed during the eval); the final evaluation then runs after the loop.
+                need_eval = need_step_eval or need_time_eval or (is_last and not hit_clock_cap)
 
                 if need_log or need_eval:
                     last_train_ce = step_ce_value if step_ce_value is not None else float(step_ce_t.item())
@@ -3769,6 +4207,9 @@ def _main_body(
                         seq_len=cur_seq,
                     )
 
+                if hit_clock_cap:
+                    _step_boundary_save(is_last)
+
                 if need_eval:
                     val_res, ev_seconds = _timed_eval(model, val_batches, device)
                     eval_seconds_total += ev_seconds
@@ -3792,17 +4233,8 @@ def _main_body(
                         print(f"  EVAL step {steps_completed} (wall={total_wall_after_ev:.1f}s): {val_res}", flush=True)
                         _log_event("eval", step=steps_completed, tokens=tokens_seen, train_seconds=round(train_now, 2), **val_res)
 
-                if saving_enabled:
-                    finished_all_steps = steps_completed == args.steps
-                    due_by_steps = args.save_state_every > 0 and steps_completed % args.save_state_every == 0
-                    due_by_time = save_every_s > 0 and (time.perf_counter() - last_save_wall) >= save_every_s
-                    due_milestone = args.milestone_every > 0 and steps_completed % args.milestone_every == 0
-                    if finished_all_steps:
-                        _save_state("final", milestone="final")
-                    elif due_milestone:
-                        _save_state("milestone", milestone=f"step{steps_completed:09d}")
-                    elif due_by_steps or due_by_time or is_last:
-                        _save_state("steps" if due_by_steps else ("time" if due_by_time else "clock-cap"))
+                if not hit_clock_cap:
+                    _step_boundary_save(is_last)
 
                 _flush_deferred_signal()
 
@@ -3823,7 +4255,7 @@ def _main_body(
         except _GracefulTermSignal as sig_exc:
             stopped_by_clock = True
             stopped_by_signal = signal.Signals(sig_exc.signum).name if hasattr(signal, "Signals") else str(sig_exc.signum)
-            if can_save_state and is_main_process and not in_optimizer_step:
+            if saving_enabled and is_main_process and not in_optimizer_step:
                 try:
                     tokens_seen = boundary_tokens
                     non_pad_tokens = boundary_non_pad
@@ -3832,8 +4264,17 @@ def _main_body(
                     if steps_completed > last_saved_step:
                         _save_state(f"signal-{stopped_by_signal}", rng_state=boundary_rng_state)
                 except BaseException as save_exc:  # noqa: BLE001
-                    safe_print(f"WARNING: could not save state after {stopped_by_signal}: {type(save_exc).__name__}: {save_exc}")
-            _log_event("signal_stop", step=steps_completed, tokens=boundary_tokens, signal=stopped_by_signal)
+                    # Kept for the receipt: a clean-looking exit must still say that the last state was not saved.
+                    final_state_save_error = f"{type(save_exc).__name__}: {save_exc}"
+                    safe_print(f"WARNING: could not save state after {stopped_by_signal}: {final_state_save_error}")
+            _log_event(
+                "signal_stop",
+                step=steps_completed,
+                tokens=boundary_tokens,
+                signal=stopped_by_signal,
+                final_state_saved=bool(saving_enabled and last_saved_step == steps_completed),
+                final_state_save_error=final_state_save_error,
+            )
         except BaseException as exc:
             # Ctrl-C or any error: keep the work done so far, unless the state itself is the problem.
             reason = "interrupt" if isinstance(exc, KeyboardInterrupt) else "exception"
@@ -3844,6 +4285,11 @@ def _main_body(
                     "ABORT inside the optimizer step or while publishing its step boundary: weights may be partly "
                     "or newly updated without a matching step label, so no state was saved."
                 )
+            elif in_sync_critical:
+                safe_print(
+                    "ABORT inside the SparseLoCo push/pull: the weights may be partly the global model's, so no "
+                    "state was saved (the last periodic state is the one to resume from)."
+                )
             elif saving_enabled and is_main_process and steps_completed > start_step and steps_completed != last_saved_step:
                 try:
                     tokens_seen = boundary_tokens
@@ -3852,9 +4298,15 @@ def _main_body(
                         shard_loader.load_state_dict(boundary_loader_state)
                     _save_state(reason, rng_state=boundary_rng_state)
                 except BaseException as save_exc:  # noqa: BLE001
-                    safe_print(f"WARNING: could not save state after {reason}: {type(save_exc).__name__}: {save_exc}")
+                    final_state_save_error = f"{type(save_exc).__name__}: {save_exc}"
+                    safe_print(f"WARNING: could not save state after {reason}: {final_state_save_error}")
             _log_event(
-                "abort", step=steps_completed, tokens=boundary_tokens, reason=reason, error=f"{type(exc).__name__}: {exc}"
+                "abort",
+                step=steps_completed,
+                tokens=boundary_tokens,
+                reason=reason,
+                error=f"{type(exc).__name__}: {exc}",
+                state_save_error=final_state_save_error,
             )
             raise
         finally:
@@ -3867,6 +4319,11 @@ def _main_body(
                     signal.signal(sig_num, prev_h)
                 except (ValueError, OSError):
                     pass
+
+        # After a SIGTERM the grace period is short and the state is already saved: skip the evaluation, the sample
+        # generation, the release and the GGUF export (all optional, minutes of work) so nothing half-written is
+        # left for the follow-up SIGKILL, and report the exit promptly.
+        skip_post_loop_work = stopped_by_signal is not None
 
         # Snapshot before the final eval and the sample generation: decode steps (seq_len 1) resolve differently.
         resolved_backends = dict(resolved_deltanet_backends())
@@ -3899,7 +4356,7 @@ def _main_body(
         cold_compile_s = max(0.0, first_step_s - mean_warm_step_s) if (args.compile and steps_completed > start_step) else 0.0
 
         # Ensure final eval exists if loop did 0 new steps or missed final step
-        if last_eval_step != steps_completed and steps_completed > start_step:
+        if last_eval_step != steps_completed and steps_completed > start_step and not skip_post_loop_work:
             val_res = evaluate_val(model, val_batches, device)
             history.append(
                 {
@@ -3919,7 +4376,12 @@ def _main_body(
         # history entry belongs to an older step (or to the parent run, measured with its own val settings), so the
         # final validation is measured here, or reused from this run's initial validation when nothing changed since.
         final_val_linear = "fp8_live" if fp8_active else "plain"
-        if fp8_active or steps_completed == start_step or history[-1].get("step") != steps_completed:
+        # After a stop signal no evaluation runs. With FP8 even a zero-step stop would need a plain-linear pass (the
+        # initial validation ran on live FP8 matmuls), so that case also reports the last recorded evaluation.
+        if skip_post_loop_work and (steps_completed > start_step or fp8_active):
+            final_val_linear = "not_measured_after_signal"
+            final_record = history[-1]  # the last evaluation of the run: its own "step" says which step it describes
+        elif fp8_active or steps_completed == start_step or history[-1].get("step") != steps_completed:
             if not fp8_active and steps_completed == start_step:
                 final_res = {k: v for k, v in init_val.items()}  # measured at this step, in the same (plain) mode
             else:
@@ -3948,7 +4410,7 @@ def _main_body(
 
         # Generate live qualitative samples from the trained model (optional)
         samples: list[dict[str, str]] = []
-        if is_main_process and not args.skip_samples:
+        if is_main_process and not args.skip_samples and not skip_post_loop_work:
             model.eval()
             prompts = [
                 "The solar system consists of",
@@ -3994,6 +4456,15 @@ def _main_body(
             f"(requested {args.deltanet_backend}) | attention backend setting: {args.attn_backend}",
             flush=True,
         )
+        end_source_hashes = collect_source_hashes(pkg_dir)
+        source_changed = changed_source_files(startup_source_hashes, end_source_hashes)
+        if source_changed:
+            print(
+                f"WARNING: source files changed on disk while this run was training: {source_changed}. The receipt "
+                f"records the hashes taken at startup and the release ships the code snapshot taken then (the code "
+                f"that actually ran).",
+                flush=True,
+            )
         metrics: dict[str, Any] = {
             "preset": args.preset,
             "device": training_device_name(device),
@@ -4004,16 +4475,22 @@ def _main_body(
             "combined_step_stats": bool(args.combine_step_stats),
             "torch": torch.__version__,
             "backend_versions": collect_backend_versions(),
-            "source_sha256": collect_source_hashes(),
+            "source_sha256": startup_source_hashes,
+            "source_changed_during_run": source_changed,
             "data_manifest": data_telemetry,
             "optimizer": args.optimizer,
             "batched_ns": (not args.no_batched_ns) if args.optimizer == "muon" else False,
             "compile_ns": bool(args.compile_ns) if args.optimizer == "muon" else False,
             "engram_mode": engram_mode,
             "engram_device": str(model.model.engram.table.weight.device) if model.model.engram is not None else "off",
-            "dataset": (manifest_info or {}).get("dataset") or args.dataset,
-            "dataset_config": (manifest_info or {}).get("config") or args.dataset_config,
-            "dataset_revision": (manifest_info or {}).get("dataset_revision") or args.dataset_revision,
+            # Shards describe their own corpus: a manifest that omits a field is "unrecorded", never the command-line
+            # default (which would put the wrong dataset and licence on the card). Only the streaming path, which
+            # really reads --dataset, takes the command line.
+            "dataset": (manifest_info.get("dataset") or UNRECORDED_DATASET) if manifest_info is not None else args.dataset,
+            "dataset_config": manifest_info.get("config") if manifest_info is not None else args.dataset_config,
+            "dataset_revision": (
+                manifest_info.get("dataset_revision") if manifest_info is not None else args.dataset_revision
+            ),
             "sparseloco": worker is not None,
             "schedule": args.schedule,
             "schedule_keyed_on": "tokens" if token_keyed else "steps",
@@ -4031,6 +4508,10 @@ def _main_body(
             "compiled": args.compile,
             "compile_mode": args.compile_mode if args.compile else None,
             "attn_backend": args.attn_backend,
+            "intra_doc_backend": getattr(args, "intra_doc_backend", "auto"),
+            "intra_doc_backend_resolved": intra_doc_info["resolved"],
+            "intra_doc_selfcheck": intra_doc_info["selfcheck"],
+            "intra_doc_fallback_reason": intra_doc_info["fallback_reason"],
             "resolved_deltanet_backends": resolved_backends,
             "profile": {"steps": profile_state["steps"], "files": profile_state["files"]} if profile_n > 0 else None,
             "data_order": _data_order_config(args),
@@ -4060,6 +4541,11 @@ def _main_body(
             "steps_completed": steps_completed,
             "stopped_by_clock": stopped_by_clock,
             "stopped_by_signal": stopped_by_signal,
+            # None: this run writes no training state (no --data-dir, --no-final-save, a non-main rank, or no save
+            # cadence); True/False: whether a state of the final step is on disk.
+            "final_state_saved": (last_saved_step == steps_completed) if saving_enabled else None,
+            "final_state_save_error": final_state_save_error,
+            "post_loop_work_skipped": "signal" if skip_post_loop_work else None,
             "max_seconds": args.max_seconds,
             "wall_deadline_epoch": args.wall_deadline_epoch,
             "ddp": ddp_active,
@@ -4094,13 +4580,17 @@ def _main_body(
             "engram_stats": engram_telemetry,
             "initial_val": init_val,
             "final_val": final_record,
+            "final_val_step": final_record.get("step"),
             "final_val_linear": final_val_linear,
             "history": history,
         }
 
         if is_main_process:
-            if not args.no_final_save:
-                package_hf_release(model, tokenizer, release_dir, metrics, samples)
+            if not args.no_final_save and not skip_post_loop_work:
+                package_hf_release_atomically(
+                    model, tokenizer, release_dir, metrics, samples, source_snapshot=source_snapshot,
+                    parent_run_id=_lineage_run_ids(run_parent),
+                )
             _log_event(
                 "run_end",
                 step=steps_completed,
@@ -4109,13 +4599,20 @@ def _main_body(
                 tokens_per_sec=metrics["tokens_per_sec"],
                 stopped_by_clock=stopped_by_clock,
                 stopped_by_signal=stopped_by_signal,
+                final_state_saved=metrics["final_state_saved"],
+                final_state_save_error=final_state_save_error,
                 release_dir=str(release_dir),
+                release_skipped=skip_post_loop_work,
                 resolved_deltanet_backends=resolved_backends,
                 attn_backend=args.attn_backend,
+                intra_doc_backend=getattr(args, "intra_doc_backend", "auto"),
+                intra_doc_backend_resolved=intra_doc_info["resolved"],
+                intra_doc_selfcheck=intra_doc_info["selfcheck"],
+                intra_doc_fallback_reason=intra_doc_info["fallback_reason"],
                 final_val_linear=final_val_linear,
                 **{k: v for k, v in final_record.items() if k.startswith("val_")},
             )
-            if args.export_gguf is not None and not args.no_final_save:
+            if args.export_gguf is not None and not args.no_final_save and not skip_post_loop_work:
                 from orrery.export_gguf import export_orrery_to_gguf
 
                 gguf_path = release_dir / f"{release_dir.name}-{args.export_gguf}.gguf"

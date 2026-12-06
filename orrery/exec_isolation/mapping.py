@@ -60,6 +60,12 @@ _NPM_TOKEN = re.compile(rb"(_authToken|_auth\b|_password|npmAuth\w*|\bpassword\b
 # as the user name (https://ghp_x@host) (pip.ini, pip.conf, .npmrc, .pypirc, .yarnrc.yml).
 _URL_CREDENTIALS = re.compile(rb"://[^/\s@]+@")
 CREDENTIAL_CONFIG_NAMES = frozenset({".npmrc", "npmrc", "pip.ini", "pip.conf", ".netrc", "_netrc", ".pypirc", ".yarnrc", ".yarnrc.yml"})
+# Git configuration (a global gitconfig, a repository's ``.git/config``, ``.gitmodules``): a remote cloned as ``https://TOKEN@host/...`` keeps
+# the token in plain text. Only http(s)/ftp userinfo counts: ``ssh://git@host`` names the account, not a secret, and stock toolchains ship it.
+GIT_CONFIG_NAMES = frozenset({".gitconfig", "gitconfig", ".gitmodules"})
+_GIT_URL_CREDENTIALS = re.compile(rb"(?:https?|ftps?)://[^/\s@]+@", re.I)
+# ``http.<url>.extraheader = AUTHORIZATION: basic ...``: what ``actions/checkout`` writes into ``.git/config`` by default.
+_GIT_AUTH_HEADER = re.compile(rb"extraheader\s*=[^\r\n]*authorization\s*:", re.I)
 _NETWORK_PREFIXES = ("\\\\", "//")
 
 
@@ -211,6 +217,10 @@ def _scan(root: Path) -> None:
         grand = directory.parent.name.lower()
         relative = tuple(part.lower() for part in directory.relative_to(root).parts)
         test_data = cpython and any(relative[:len(tree)] == tree for tree in TEST_DATA_TREES)
+        # A repository's own config: ``.git/config``, a submodule's or worktree's under ``.git``, and a BARE repository (``foo.git/config``,
+        # Go's ``pkg/mod/cache/vcs/<hash>/config``), which has no ``.git`` path part but does have ``HEAD`` and ``objects`` beside the config.
+        entry_names = {entry.name.lower() for entry in entries}
+        in_repository = ".git" in relative or any(part.endswith(".git") for part in relative) or {"head", "objects", "config"} <= entry_names
         if (parent == "roaming" and grand == "appdata") or (parent == "gh" and grand == ".config") \
                 or (parent == "huggingface" and grand == ".cache"):
             raise ExecutionRefused("a mapped toolchain tree contains a credentials or profile directory")
@@ -244,7 +254,8 @@ def _scan(root: Path) -> None:
                     raise ExecutionRefused("a mapped toolchain tree contains a file with a private key")
             if getattr(info, "st_nlink", 1) > 1 and _hard_link_escapes(entry.path, root_rel):
                 raise ExecutionRefused("a mapped toolchain tree contains a hard-linked file with another name outside it")
-            if name in CREDENTIAL_CONFIG_NAMES:
+            is_git_config = name in GIT_CONFIG_NAMES or (name == "config" and in_repository)
+            if name in CREDENTIAL_CONFIG_NAMES or is_git_config:
                 if info.st_size > MAX_CONTENT_SCAN_BYTES:
                     raise ExecutionRefused("a mapped package-manager config is too large to scan for credentials; refusing")
                 try:
@@ -252,6 +263,10 @@ def _scan(root: Path) -> None:
                         text = handle.read(MAX_CONTENT_SCAN_BYTES + 1)  # the WHOLE file: a token far into a long config is still a token
                 except OSError:
                     raise ExecutionRefused("a mapped package-manager config could not be read; refusing") from None
+                if is_git_config and name not in CREDENTIAL_CONFIG_NAMES:
+                    if _GIT_URL_CREDENTIALS.search(text) or _GIT_AUTH_HEADER.search(text):
+                        raise ExecutionRefused("a mapped toolchain tree contains a git config with a credentialed remote URL or authorization header")
+                    continue
                 if _NPM_TOKEN.search(text) or _URL_CREDENTIALS.search(text):
                     raise ExecutionRefused("a mapped toolchain tree contains an npmrc / pip.ini style config with credentials")
 

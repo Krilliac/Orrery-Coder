@@ -42,6 +42,7 @@ import os
 import re
 import subprocess
 import sys
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -80,6 +81,10 @@ class Scored:
     greedy: bool  # every continuation token was the argmax at its position
     ctx_truncated: bool  # context tokens were dropped from the front to fit the window
     cont_clipped: bool  # the continuation alone exceeded the window and was clipped
+
+
+class NonFiniteScoreError(RuntimeError):
+    """A request's log-likelihood was NaN or infinite; every score derived from it would be meaningless."""
 
 
 @dataclass(frozen=True)
@@ -178,6 +183,12 @@ class Scorer:
                 logp = F.log_softmax(logits[row, start : len(ids)].float(), dim=-1)
                 tgt = torch.tensor(cont, dtype=torch.long, device=logp.device)
                 ll = logp.gather(-1, tgt.unsqueeze(-1)).sum().item()
+                if not math.isfinite(ll):
+                    # NaN would otherwise tie every comparison and silently pick choice 0 (chance-level acc).
+                    raise NonFiniteScoreError(
+                        f"non-finite log-likelihood ({ll}) for request {i}: the checkpoint diverged or "
+                        f"--dtype {logits.dtype} overflowed; refusing to report scores"
+                    )
                 greedy = bool((logp.argmax(-1) == tgt).all().item())
                 results[i] = Scored(float(ll), greedy, trunc, clip)
         if any(r is None for r in results):
@@ -411,6 +422,52 @@ def load_tokenizer(tokenizer_dir: Path) -> Any:
     return PreTrainedTokenizerFast.from_pretrained(str(tokenizer_dir), local_files_only=True)
 
 
+class TokenizerMismatchError(ValueError):
+    """The tokenizer supplied for scoring is not the one the checkpoint was trained with."""
+
+
+def bind_tokenizer(identity: dict[str, Any], tokenizer: Any, tokenizer_dir: Path, *, allow_mismatch: bool = False) -> None:
+    """Compare the checkpoint's recorded tokenizer hash with the tokenizer that will encode the requests.
+
+    A training state records ``tokenizer_sha256`` (SHA-256 of ``tokenizer.json``, ``compute_tokenizer_sha256``; the
+    post-training scripts hash the backend's JSON string instead, so either digest is accepted). A release records
+    none, so the ``tokenizer.json`` saved beside its weights is the reference. Writes ``tokenizer_json_sha256``,
+    ``tokenizer_expected_sha256``, ``tokenizer_expected_source`` and ``tokenizer_match`` (None when the checkpoint
+    offers nothing to compare) into ``identity``; a mismatch raises unless ``allow_mismatch``.
+    """
+    tok_json = tokenizer_dir / "tokenizer.json"
+    file_sha = sha256_file(tok_json) if tok_json.is_file() else None
+    candidates = {file_sha} if file_sha is not None else set()
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is not None:
+        candidates.add(hashlib.sha256(backend.to_str().encode("utf8")).hexdigest())
+    identity["tokenizer_json_sha256"] = file_sha
+    expected, source = identity.get("tokenizer_sha256"), "checkpoint tokenizer_sha256"
+    accepted = {expected} if expected else set()
+    if not expected and identity.get("kind") == "release":
+        release_tok = Path(str(identity.get("path"))) / "tokenizer.json"
+        if release_tok.is_file():
+            from tokenizers import Tokenizer
+
+            expected, source = sha256_file(release_tok), "release tokenizer.json"
+            # save_pretrained may re-serialise the file, so also accept the same tokenizer by its canonical JSON.
+            accepted = {expected, hashlib.sha256(Tokenizer.from_file(str(release_tok)).to_str().encode("utf8")).hexdigest()}
+    if not expected:
+        identity.update(tokenizer_expected_sha256=None, tokenizer_expected_source=None, tokenizer_match=None)
+        return
+    if backend is None and tok_json.is_file():
+        from tokenizers import Tokenizer
+
+        candidates.add(hashlib.sha256(Tokenizer.from_file(str(tok_json)).to_str().encode("utf8")).hexdigest())
+    match = bool(accepted & candidates)
+    identity.update(tokenizer_expected_sha256=expected, tokenizer_expected_source=source, tokenizer_match=match)
+    if not match and not allow_mismatch:
+        raise TokenizerMismatchError(
+            f"tokenizer mismatch: {source} is {expected} but {tokenizer_dir} hashes to "
+            f"{file_sha or sorted(candidates)}; pass --allow-tokenizer-mismatch to score anyway"
+        )
+
+
 def make_encoder(tokenizer: Any, doc_start: tuple[int | None, str], path: str) -> EncodeFn | FilePairEncoder:
     """Encode text as data: no special tokens added and none recognised in the text (as in training)."""
     from orrery.document_prompts import encode_literal_batch
@@ -443,14 +500,29 @@ def load_model(release: Path | None, state: Path | None, config_dir: Path | None
             identity["tokens"] = m.get("tokens_seen")
     else:
         assert state is not None
-        payload = load_state_file(state)
+        # Memory-map the state so the optimizer-bearing payload is paged in only where read (the
+        # weights), not copied into host RAM next to the freshly built model.
+        try:
+            payload = load_state_file(state, mmap=True)
+        except RuntimeError:  # legacy (non-zipfile) state files cannot be memory-mapped
+            payload = load_state_file(state)
+        run_config = (payload.get("extra") or {}).get("run_config") or {}
+        current = run_config.get("model_config")
+        recorded_complete = isinstance(current, dict) and bool(current) and current.get("__recorded__") is not False
+        config_differs: list[str] = []
         if config_dir is not None:
             config = OrreryConfig.from_pretrained(str(config_dir), local_files_only=True)
             config_source = str(config_dir)
+            if recorded_complete:
+                # The explicit override stays allowed, but fields that do not change parameter shapes (rope,
+                # recursion count, ...) must not differ from training unnoticed.
+                missing = object()
+                config_differs = sorted(
+                    k for k, v in current.items()
+                    if k != "__recorded__" and getattr(config, k, missing) != v
+                )
         else:
-            run_config = (payload.get("extra") or {}).get("run_config") or {}
-            current = run_config.get("model_config")
-            if isinstance(current, dict) and current and current.get("__recorded__") is not False:
+            if recorded_complete:
                 arch = current
                 config_source = "state extra.run_config.model_config"
             else:
@@ -467,14 +539,26 @@ def load_model(release: Path | None, state: Path | None, config_dir: Path | None
             "step": int(payload["step"]),
             "tokens": int(payload["tokens_seen"]),
             "config_source": config_source,
+            # False: the legacy architecture dict (or a different release) supplied the config, so
+            # non-shape fields may have taken defaults instead of the trained values.
+            "config_complete": bool(recorded_complete and config_dir is None),
             "tokenizer_sha256": payload.get("tokenizer_sha256"),
         }
+        if config_differs:
+            identity["config_dir_differs_from_recorded"] = config_differs
+        if not identity["config_complete"]:
+            warnings.warn(
+                f"{state}: config from {config_source} is not the state's full recorded model_config"
+                + (f"; fields differing from the recorded config: {config_differs}" if config_differs else ""),
+                stacklevel=2,
+            )
         if (doc_start := (payload.get("extra") or {}).get("document_start")) is not None:
             identity["document_start"] = doc_start
         else:
             from orrery.document_prompts import shuffled_document_id
             if (start_id := shuffled_document_id(payload)) is not None:
                 identity["shuffled_start_id"] = start_id
+        del payload  # drop the (mapped) training state before the model is cast and moved
     model.eval()
     return model, identity
 
@@ -599,6 +683,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     src.add_argument("--state", type=Path, help="training state .pt (restricted loader)")
     p.add_argument("--config-dir", type=Path, help="release directory whose config.json to use with --state")
     p.add_argument("--tokenizer-dir", type=Path, required=True)
+    p.add_argument("--allow-tokenizer-mismatch", action="store_true",
+                   help="score even when --tokenizer-dir differs from the checkpoint's recorded tokenizer (recorded in the result)")
     p.add_argument("--data-manifest", type=Path, help="Training document format for downstream prompts")
     p.add_argument("--tasks", default=",".join(ALL_TASKS), help=f"comma list of {', '.join(ALL_TASKS)}")
     p.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR,
@@ -626,8 +712,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     model, identity = load_model(args.release, args.state, args.config_dir)
     tokenizer = load_tokenizer(args.tokenizer_dir)
     identity["tokenizer_dir"] = str(args.tokenizer_dir)
-    tok_json = args.tokenizer_dir / "tokenizer.json"
-    identity["tokenizer_json_sha256"] = sha256_file(tok_json) if tok_json.is_file() else None
+    try:
+        bind_tokenizer(identity, tokenizer, args.tokenizer_dir, allow_mismatch=args.allow_tokenizer_mismatch)
+    except TokenizerMismatchError as exc:
+        p.error(str(exc))
     manifest = json.loads(args.data_manifest.read_text(encoding="utf-8")) if args.data_manifest is not None else None
     result = evaluate(
         model, identity, tokenizer, tasks, args.data_dir,

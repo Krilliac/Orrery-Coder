@@ -26,6 +26,12 @@ pytestmark = pytest.mark.usefixtures("fake_home")
 
 
 @pytest.fixture(autouse=True)
+def pinned_exec_config(monkeypatch, tmp_path_factory):
+    """``ex.run_program`` reads ``trusted_input_batching`` from the exec config when no VM session is live: never the machine's."""
+    monkeypatch.setenv("ORRERY_EXEC_CONFIG", str(tmp_path_factory.getbasetemp() / "no-such-exec-isolation.json"))
+
+
+@pytest.fixture(autouse=True)
 def private_wsl_lock(tmp_path, monkeypatch):
     monkeypatch.setattr(wsl, "_lock_dir", lambda: tmp_path)  # one lock file per test: sessions here are not closed in order
 

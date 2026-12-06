@@ -137,8 +137,8 @@ def sample_language(
     docs: list[str] = []
     seen_rows: set[int] = set()
     nbytes = 0
-    counts = {"rows_visited": 0, "rejected_empty": 0, "rejected_oversized": 0, "oversized_bytes": 0,
-              "metadata_prefixed_rows": 0}
+    counts = {"rows_visited": 0, "rejected_empty": 0, "rejected_unencodable": 0, "rejected_oversized": 0,
+              "oversized_bytes": 0, "metadata_prefixed_rows": 0}
     not_covered = 1.0  # probability a given row has not yet been drawn in any pass
     passes = 0
     while True:
@@ -168,6 +168,8 @@ def sample_language(
                     if reason == "oversized":
                         counts["rejected_oversized"] += 1
                         counts["oversized_bytes"] += nb
+                    elif reason == "unencodable":
+                        counts["rejected_unencodable"] += 1
                     else:
                         counts["rejected_empty"] += 1
                     continue
@@ -233,7 +235,8 @@ def build_training_sample(
         docs.extend(got)
         per_lang[lang] = {"train_bytes": train_bytes[lang], "budget_bytes": budgets[lang],
                           "sampled_bytes": st["bytes"], "sampled_docs": st["docs"],
-                          **{k: st[k] for k in ("passes", "rows_visited", "rejected_empty", "rejected_oversized",
+                          **{k: st[k] for k in ("passes", "rows_visited", "rejected_empty", "rejected_unencodable",
+                                                "rejected_oversized",
                                                 "oversized_bytes", "oversized_byte_share", "metadata_prefixed_rows",
                                                 "underfilled")}}
         log(f"[sample] {lang}: {st['bytes']:,}/{budgets[lang]:,} B in {st['docs']:,} docs, {st['passes']} pass(es) "
@@ -354,8 +357,11 @@ def check_tokenizer(out_dir: Path, fast: Any, eval_texts: dict[str, dict[str, An
     for d in eval_texts.values():
         pool.extend(d["texts"][:ROUND_TRIP_DOCS_PER_LANG])
     crlf = sum(1 for t in pool if "\r\n" in t)
-    checks["round_trip"] = {**_ct.verify_round_trip(fast, pool, num_cases=round_trip_cases, seed=seed),
-                            "pool_docs": len(pool), "pool_crlf_docs": crlf,
+    round_trip = _ct.verify_round_trip(fast, pool, num_cases=round_trip_cases, seed=seed)
+    # verify_round_trip raises on any mismatch; this guards against a result that reports failures instead.
+    if round_trip.get("failed", 0) > 0 or round_trip.get("passed", 0) != round_trip.get("checked", -1):
+        raise RuntimeError(f"round-trip failed: {round_trip}")
+    checks["round_trip"] = {**round_trip, "pool_docs": len(pool), "pool_crlf_docs": crlf,
                             "pool_non_ascii_docs": sum(1 for t in pool if not t.isascii())}
 
     shard_tok = _bms.load_tokenizer(out_dir)
@@ -417,6 +423,38 @@ def render_markdown(report: dict[str, Any]) -> str:
 # ---------------------------------------------------------------------------------------------------------------
 # driver
 # ---------------------------------------------------------------------------------------------------------------
+def _sibling(path: Path, suffix: str) -> Path:
+    return path.with_name(path.name + suffix)
+
+
+def _recover_replace(out_dir: Path) -> None:
+    """Undo a ``_replace_dir`` interrupted between moving the old tokenizer aside and installing the new one."""
+    backup = _sibling(out_dir, ".bak")
+    if backup.exists():
+        if out_dir.exists():
+            shutil.rmtree(backup)
+        else:
+            backup.rename(out_dir)
+
+
+def _replace_dir(work_dir: Path, out_dir: Path) -> None:
+    """Install ``work_dir`` as ``out_dir``; the previous ``out_dir`` is kept as ``.bak`` until the swap succeeded."""
+    backup = _sibling(out_dir, ".bak")
+    if backup.exists():
+        shutil.rmtree(backup)
+    had_old = out_dir.exists()
+    if had_old:
+        out_dir.rename(backup)
+    try:
+        work_dir.rename(out_dir)
+    except BaseException:
+        if had_old and not out_dir.exists():
+            backup.rename(out_dir)
+        raise
+    if had_old:
+        shutil.rmtree(backup, ignore_errors=True)
+
+
 def run(args: argparse.Namespace) -> dict[str, Any]:
     split_dir, _ = _split_snapshot(Path(args.split_dir))
     out_root = Path(args.out_root)
@@ -450,29 +488,32 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     tokenizers: dict[str, Any] = {}
     for v in vocab_sizes:
         out_dir = out_dirs[v]
-        if out_dir.exists():
-            shutil.rmtree(out_dir)
+        # Train, check and write the manifest into a sibling directory; an existing (possibly SHA-pinned) tokenizer
+        # is only replaced after every check passed, and a failure or Ctrl-C removes only the sibling.
+        work_dir = _sibling(out_dir, ".tmp")
+        _recover_replace(out_dir)
+        shutil.rmtree(work_dir, ignore_errors=True)
         log(f"[train] {out_dir.name} vocab={v} pretokenizer={pretok} on {len(docs):,} docs")
         t1 = time.time()
         try:
-            fast = _ct.train_code_tokenizer(out_dir, docs, vocab_size=v, pretokenizer=pretok)
+            fast = _ct.train_code_tokenizer(work_dir, docs, vocab_size=v, pretokenizer=pretok)
             # These newly built tokenizers serve file_sep-opened shards. Persist the format
             # so train_lm can distinguish them from old tokenizers missing their BOS processor.
             fast.backend_tokenizer.post_processor = None
             fast.init_kwargs["document_format"] = "<|file_sep|>{path}\n{code}<eos>"
-            fast.save_pretrained(out_dir)
+            fast.save_pretrained(work_dir)
             log(f"[train] {out_dir.name} done in {time.time() - t1:.0f}s; running checks")
-            per_lang = measure_tokenizer(out_dir / "tokenizer.json", eval_texts)
-            checks = check_tokenizer(out_dir, fast, eval_texts, args.seed, args.round_trip_cases, pretok)
+            per_lang = measure_tokenizer(work_dir / "tokenizer.json", eval_texts)
+            checks = check_tokenizer(work_dir, fast, eval_texts, args.seed, args.round_trip_cases, pretok)
         except BaseException:
-            shutil.rmtree(out_dir, ignore_errors=True)  # no partial dir: a rerun does not need --force
+            shutil.rmtree(work_dir, ignore_errors=True)  # no partial dir: a rerun does not need --force
             raise
         bpts = [m["bytes_per_token"] for m in per_lang.values()]
         tot_b = sum(m["bytes"] for m in per_lang.values())
         tot_t = sum(m["tokens"] for m in per_lang.values())
         entry = {
             "name": out_dir.name, "dir": portable_path(out_dir, out_root), "pretokenizer": pretok, "vocab_size": len(fast),
-            "tokenizer_json_sha256": compute_file_sha256(out_dir / "tokenizer.json"),
+            "tokenizer_json_sha256": compute_file_sha256(work_dir / "tokenizer.json"),
             "mean_bytes_per_token": statistics.fmean(bpts) if bpts else 0.0,
             "pooled_bytes_per_token": (tot_b / tot_t) if tot_t else 0.0,
             "per_language": per_lang, "checks": checks,
@@ -483,7 +524,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                     "special_tokens": _ct.build_special_tokens(_ct.CODE_NUM_SPECIAL_TOKENS),
                     "sample_report": sample_report, "checks": checks,
                     "mean_bytes_per_token": entry["mean_bytes_per_token"]}
-        (out_dir / TOKENIZER_MANIFEST_NAME).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        try:
+            (work_dir / TOKENIZER_MANIFEST_NAME).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            _replace_dir(work_dir, out_dir)
+        except BaseException:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            raise
 
     names = [tokenizer_name(v, pretok) for v in vocab_sizes]
     decision: dict[str, Any] | None = None
