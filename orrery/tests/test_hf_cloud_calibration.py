@@ -516,7 +516,7 @@ def _worker_kw(tmp_path, FakeHubApi, file_dl, dl, **extra):
     base = dict(
         staging_repo="u/s", checkpoint_repo="u/cal", preset="tiny", max_minutes=12.0, steps=6, seq_len=16,
         batch_size=2, grad_accum=1, warmup=1, eval_every=50, save_state_every=3, save_every_minutes=5.0,
-        calibrate_minutes=0.05, min_tokens_per_usd=1.0, hourly_usd_est=2.75, device_spec="cpu",
+        calibrate_minutes=0.5, min_tokens_per_usd=1.0, hourly_usd_est=2.75, device_spec="cpu",
         allow_projected_calibration=True, work_dir=tmp_path / "w", api=FakeHubApi(), downloader=dl,
         file_downloader=file_dl, force_single_process=True, recipe="d1", train_flags=["--no-batched-ns"],
     )
@@ -1313,3 +1313,173 @@ def test_logs_command_prints_via_safe_helper(ct, monkeypatch):
     monkeypatch.setattr(ct, "job_logs", lambda **kw: ["\u2588 step 1 \u258f"])
     ct.main(["logs", "--job-id", "job123"])
     assert "".join(fake.chunks) == "? step 1 ?\n"
+
+
+# ---------------------------------------------------------------- F54: every receipt upload flag is derived from what happened
+
+_SMALL_CAL_FILES = {"CLOUD-TRAIN-RECEIPT.json", "CLOUD-CALIBRATION-RECEIPT.json", "training_metrics.json"}
+
+
+def _fake_train_main(*, state: bool, calibration: bool, steps: int = 3, **extra_metrics):
+    """A train_lm.main stand-in (no timing, no real training) that leaves the files a real run leaves."""
+
+    def _main(argv):
+        out = Path(argv[argv.index("--out") + 1])
+        rel = out / "release"
+        rel.mkdir(parents=True, exist_ok=True)
+        (rel / "training_metrics.json").write_text(json.dumps({"steps": steps}), encoding="utf-8")
+        if not calibration:
+            (rel / "model.safetensors").write_bytes(b"weights" * 8)
+            (rel / "config.json").write_text("{}", encoding="utf-8")
+        state_path = None
+        if state:
+            state_path = out / "final_state.pt"
+            state_path.write_bytes(b"state-bytes" * 8)
+        metrics = {
+            "release_dir": str(rel), "steps_completed": steps, "steps": steps, "tokens_per_sec": 1000.0,
+            "tokens_seen": 1000, "device": "cpu", "world_size": 1, "run_id": "run-f54",
+            "state_path": str(state_path) if state_path is not None else None,
+        }
+        metrics.update(extra_metrics)
+        return metrics
+
+    return _main
+
+
+def _f54_worker(ct, tmp_path, monkeypatch, *, main, **kw):
+    from orrery import train_lm
+
+    monkeypatch.setitem(train_lm.PRESETS, "tiny", dict(_MICRO_PRESET_TEST))
+    monkeypatch.setattr(train_lm, "main", main)
+    tok_dir, data_dir = _make_cloud_shard_bundle(tmp_path / "shards")
+    repos, commit_log, FakeHubApi, file_dl = _build_fake_hub_state()
+    api_cls = kw.pop("api_cls", FakeHubApi)
+    worker_kw = _worker_kw(tmp_path, api_cls, file_dl, _make_downloader(tok_dir, data_dir), **kw)
+    return repos, commit_log, worker_kw
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _assert_listing_matches_repo(receipt: dict, repo: dict[str, bytes]) -> None:
+    listed = {e["path"]: e for e in receipt["uploaded_files"]}
+    assert len(listed) == len(receipt["uploaded_files"])
+    for path, entry in listed.items():
+        assert path in repo, path
+        if path == "CLOUD-TRAIN-RECEIPT.json":
+            assert entry["sha256"] is None  # a file cannot contain its own hash
+        else:
+            assert entry["sha256"] == _sha(repo[path]) and entry["size_bytes"] == len(repo[path])
+    state_files = {p for p in repo if p.startswith("state/") or p == "latest.json"}
+    assert set(listed) | state_files == set(repo)  # nothing reached the repo that the receipt does not account for
+
+
+@pytest.mark.parametrize(
+    "label,extra,state",
+    [
+        ("normal_finish", {}, True),
+        ("wall_deadline", {"stopped_by_clock": True}, True),
+        ("sigterm_flush", {"stopped_by_signal": "SIGTERM"}, True),
+        ("no_state_file", {}, False),
+    ],
+)
+def test_f54_normal_run_receipt_upload_flags_match_what_reached_the_repo(ct, tmp_path, monkeypatch, label, extra, state):
+    repos, _, kw = _f54_worker(
+        ct, tmp_path, monkeypatch, main=_fake_train_main(state=state, calibration=False, **extra),
+        calibrate_minutes=None, total_tokens=None, min_tokens_per_usd=None,
+    )
+    res = ct.run_remote_worker(**kw)
+    repo = repos["u/cal"]
+    committed = json.loads(repo["CLOUD-TRAIN-RECEIPT.json"].decode("utf-8"))  # the copy people read from the Hub
+    for receipt in (committed, res):
+        assert receipt["uploaded"] is True and receipt["release_uploaded"] is True
+        assert receipt["state_uploaded"] is state
+        _assert_listing_matches_repo(receipt, repo)
+        assert "model.safetensors" in {e["path"] for e in receipt["uploaded_files"]}
+    assert committed["stopped_by_clock"] is bool(extra.get("stopped_by_clock"))
+    assert committed["stopped_by_signal"] == extra.get("stopped_by_signal")
+    if state:
+        rec = committed["state_uploads"][0]
+        assert rec["path"] == "state/step_000003/training_state.pt" and rec["sha256"] == _sha(repo[rec["path"]])
+        assert rec["pointer_sha256"] == _sha(repo["latest.json"])
+    else:
+        assert committed["state_uploads"] == [] and "latest.json" not in repo
+    assert json.loads((kw["work_dir"] / "train_out" / "release" / "CLOUD-TRAIN-RECEIPT.json").read_text())["uploaded"] is True
+
+
+def test_f54_calibration_receipt_in_repo_says_uploaded_and_lists_the_small_files(ct, tmp_path, monkeypatch):
+    repos, _, kw = _f54_worker(ct, tmp_path, monkeypatch, main=_fake_train_main(state=True, calibration=True))
+    res = ct.run_remote_worker(**kw)
+    repo = repos["u/cal"]
+    committed = json.loads(repo["CLOUD-TRAIN-RECEIPT.json"].decode("utf-8"))
+    for receipt in (committed, res):
+        assert receipt["uploaded"] is True and receipt["release_uploaded"] is True
+        assert receipt["state_uploaded"] is False and receipt["state_uploads"] == []  # no uploader in a calibration
+        assert {e["path"] for e in receipt["uploaded_files"]} == set(repo) == _SMALL_CAL_FILES
+        _assert_listing_matches_repo(receipt, repo)
+
+
+def test_f54_aborted_below_plan_uploads_only_receipts_and_the_receipt_says_so(ct, tmp_path, monkeypatch):
+    repos, commit_log, kw = _f54_worker(
+        ct, tmp_path, monkeypatch, main=_fake_train_main(state=True, calibration=True), min_tokens_per_usd=1e15
+    )
+    with pytest.raises(RuntimeError, match="budget gate"):
+        ct.run_remote_worker(**kw)
+    repo = repos["u/cal"]
+    committed = json.loads(repo["CLOUD-TRAIN-RECEIPT.json"].decode("utf-8"))
+    cal = json.loads(repo["CLOUD-CALIBRATION-RECEIPT.json"].decode("utf-8"))
+    assert cal["aborted_below_plan"] is True and cal["weights_uploaded"] is False
+    assert committed["uploaded"] is True and committed["release_uploaded"] is True and committed["state_uploaded"] is False
+    assert set(repo) == _SMALL_CAL_FILES == {e["path"] for e in committed["uploaded_files"]}
+    _assert_listing_matches_repo(committed, repo)
+    assert not [p for c in commit_log if c["op"] == "create_commit" for p in c["paths"] if p.endswith((".safetensors", ".pt"))]
+
+
+def test_f54_training_error_writes_no_receipt_and_flush_state_is_not_misreported(ct, tmp_path, monkeypatch):
+    def boom(argv):
+        raise RuntimeError("training exploded")
+
+    repos, _, kw = _f54_worker(ct, tmp_path, monkeypatch, main=boom, calibrate_minutes=None, total_tokens=None, min_tokens_per_usd=None)
+    with pytest.raises(RuntimeError, match="training exploded"):
+        ct.run_remote_worker(**kw)
+    assert "CLOUD-TRAIN-RECEIPT.json" not in repos.get("u/cal", {})  # no receipt means no upload claim at all
+    assert not (kw["work_dir"] / "train_out" / "release" / "CLOUD-TRAIN-RECEIPT.json").exists()
+
+
+def test_f54_failed_release_commit_does_not_leave_a_receipt_claiming_it_landed(ct, tmp_path, monkeypatch):
+    def make_api_cls(base):
+        class Api(base):
+            def create_commit(self, **kw):
+                if any(op.path_in_repo == "CLOUD-TRAIN-RECEIPT.json" for op in kw["operations"]):
+                    raise OSError("release commit refused")
+                return super().create_commit(**kw)
+
+        return Api
+
+    from orrery import train_lm
+
+    monkeypatch.setitem(train_lm.PRESETS, "tiny", dict(_MICRO_PRESET_TEST))
+    monkeypatch.setattr(train_lm, "main", _fake_train_main(state=True, calibration=False))
+    tok_dir, data_dir = _make_cloud_shard_bundle(tmp_path / "shards")
+    repos, _, FakeHubApi, file_dl = _build_fake_hub_state()
+    kw = _worker_kw(
+        tmp_path, make_api_cls(FakeHubApi), file_dl, _make_downloader(tok_dir, data_dir),
+        calibrate_minutes=None, total_tokens=None, min_tokens_per_usd=None,
+    )
+    with pytest.raises(OSError, match="release commit refused"):
+        ct.run_remote_worker(**kw)
+    local = json.loads((kw["work_dir"] / "train_out" / "release" / "CLOUD-TRAIN-RECEIPT.json").read_text())
+    assert local["release_uploaded"] is False and local["uploaded_files"] == []
+    assert local["state_uploaded"] is True and local["uploaded"] is True  # the state commits did land
+    assert "CLOUD-TRAIN-RECEIPT.json" not in repos["u/cal"] and "model.safetensors" not in repos["u/cal"]
+    assert any(p.startswith("state/") for p in repos["u/cal"])
+
+
+def test_f54_insufficient_window_reports_uploaded_false(ct, tmp_path, monkeypatch):
+    repos, _, kw = _f54_worker(
+        ct, tmp_path, monkeypatch, main=_fake_train_main(state=False, calibration=True),
+        calibrate_minutes=4.0, launch_epoch=time.time() - 640.0,
+    )
+    res = ct.run_remote_worker(**kw)
+    assert res["uploaded"] is False and res["calibration"]["weights_uploaded"] is False and not repos.get("u/cal")
