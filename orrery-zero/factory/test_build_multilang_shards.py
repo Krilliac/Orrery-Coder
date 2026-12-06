@@ -933,10 +933,15 @@ def test_default_split_output_matches_pre_change_golden_on_fixture(tmp_path):
                       heldout_min_bytes=1000, heldout_max_bytes=20000)
     gen = M.split_generation_dir(tmp_path / "split", man)
     assert "heldout_pin" not in man and all("heldout_pin" not in v and "heldout_near_dup_in_train" not in v
-                                            and "heldout_variant_repos_list" not in v and "cross_language_excluded" not in v
+                                            and "heldout_variant_repos_list" not in v
                                             for v in man["languages"].values())
-    assert "cross_language_excluded_docs" not in man["totals"]
+    # an unpinned build with nothing to exclude still records the (zero) exclusion marker; the golden predates it
+    assert all(v["cross_language_excluded"] == {"docs": 0, "bytes": 0, "repos": 0} for v in man["languages"].values())
+    assert man["totals"]["cross_language_excluded_docs"] == 0 and man["totals"]["cross_language_excluded_bytes"] == 0
     doc = json.loads(json.dumps(man))
+    for v in doc["languages"].values():
+        del v["cross_language_excluded"]
+    del doc["totals"]["cross_language_excluded_docs"], doc["totals"]["cross_language_excluded_bytes"]
     for k in ("wall_seconds", "raw_dir", "generation_dir"):
         doc.pop(k, None)
     for v in doc["languages"].values():
@@ -1180,3 +1185,115 @@ def test_unpinned_variants_over_hard_limit_are_flagged(tmp_path):
         man, _ = _split(tmp_path, {"python": spec}, heldout_frac=0.4, heldout_min_bytes=100)
     sel = man["languages"]["python"]["heldout_selection"]
     assert man["languages"]["python"].get("heldout_variant_repos_list") and sel.get("over_hard_limit") is True
+
+
+def _shared_repo_spec():
+    shared = {f"Shared{k}/Repo{k}": 3 for k in range(30)}
+    return {"python": _many_repos("p", 20, 3) | shared,
+            "go": _many_repos("g", 20, 3) | {k.lower() + " ": v for k, v in shared.items()}}
+
+
+def test_manifest_stats_reconcile_after_cross_language_exclusion(tmp_path):
+    man, split = _split(tmp_path, _shared_repo_spec(), heldout_frac=0.5, heldout_min_bytes=100, heldout_max_bytes=100000)
+    assert man["totals"]["cross_language_excluded_docs"] > 0
+    for lang, r in man["languages"].items():
+        x = r["cross_language_excluded"]
+        assert r["docs_after_near_dup"] == r["train_docs"] + r["heldout_docs"] + r["repo_cap_truncated_docs"] + x["docs"]
+        assert r["bytes_after_near_dup"] == r["train_bytes"] + r["heldout_bytes"] + r["repo_cap_truncated_bytes"] + x["bytes"]
+    t = man["totals"]
+    assert t["cross_language_excluded_docs"] == sum(r["cross_language_excluded"]["docs"] for r in man["languages"].values())
+    assert t["cross_language_excluded_bytes"] == sum(r["cross_language_excluded"]["bytes"] for r in man["languages"].values())
+    assert t["train_docs"] == sum(r["train_docs"] for r in man["languages"].values())
+
+
+def test_unpinned_build_with_nothing_to_exclude_records_zero_marker(tmp_path):
+    man, _ = _split(tmp_path, {"python": _many_repos("p", 20, 3), "go": _many_repos("g", 20, 3)})
+    for r in man["languages"].values():
+        assert r["cross_language_excluded"] == {"docs": 0, "bytes": 0, "repos": 0}
+        assert r["docs_after_near_dup"] == r["train_docs"] + r["heldout_docs"] + r["repo_cap_truncated_docs"]
+    assert man["totals"]["cross_language_excluded_docs"] == 0 and man["totals"]["cross_language_excluded_bytes"] == 0
+
+
+def test_cross_language_exclusion_reuses_the_write_time_hash(tmp_path, monkeypatch):
+    raw = tmp_path / "raw"
+    _write_raw(raw, _shared_repo_spec())
+    hashed: list[str] = []
+    real = M.compute_file_sha256
+    monkeypatch.setattr(M, "compute_file_sha256", lambda p: hashed.append(Path(p).as_posix()) or real(p))
+    split = tmp_path / "split"
+    man = M._build_split(raw_dir=raw, split_dir=split, workers=1, heldout_frac=0.5,
+                         heldout_min_bytes=100, heldout_max_bytes=100000)
+    assert man["totals"]["cross_language_excluded_docs"] > 0
+    for lang, r in man["languages"].items():
+        train = split / "train" / f"{lang}.jsonl"
+        assert hashed.count(train.as_posix()) == 1  # hashed once (after the initial write), never again after the rewrite
+        assert r["train_sha256"] == hashlib.sha256(train.read_bytes()).hexdigest()
+
+
+def test_cross_language_exclusion_failure_removes_temp_and_keeps_train_file(tmp_path, monkeypatch):
+    raw = tmp_path / "raw"
+    _write_raw(raw, _shared_repo_spec())
+    real_replace = M.os.replace
+
+    def boom(src, dst):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(M.os, "replace", boom)
+    split = tmp_path / "split"
+    with pytest.raises(OSError, match="replace failed"):
+        M._build_split(raw_dir=raw, split_dir=split, workers=1, heldout_frac=0.5,
+                       heldout_min_bytes=100, heldout_max_bytes=100000)
+    monkeypatch.setattr(M.os, "replace", real_replace)
+    assert not list((split / "train").glob("*.xlang-tmp"))
+
+
+def test_cross_language_exclusion_temp_goes_through_checked_path(tmp_path, monkeypatch):
+    raw = tmp_path / "raw"
+    _write_raw(raw, _shared_repo_spec())
+    seen: list[tuple[str, bool]] = []
+    real = M.checked_path
+    monkeypatch.setattr(M, "checked_path", lambda p, for_write=False: seen.append((Path(p).name, for_write)) or real(p, for_write=for_write))
+    M._build_split(raw_dir=raw, split_dir=tmp_path / "split", workers=1, heldout_frac=0.5,
+                   heldout_min_bytes=100, heldout_max_bytes=100000)
+    assert any(name.endswith(".xlang-tmp") and w for name, w in seen)
+
+
+def test_heldout_limit_warnings_reach_the_cli_summary(tmp_path, capsys):
+    raw = tmp_path / "raw"
+    _write_raw(raw, {"python": {f"Owner{k}/Repo{k}": 3 for k in range(25)} | {f"owner{k}/repo{k} ": 3 for k in range(25)}})
+    args = ["--stage", "split", "--raw-dir", str(raw), "--split-dir", str(tmp_path / "split"), "--workers", "1",
+            "--heldout-frac", "0.4", "--heldout-min-bytes", "100"]
+    with pytest.warns(UserWarning, match="above the"):
+        assert M.main(args) == 0
+    out = capsys.readouterr().out
+    assert "HELDOUT WARNING: python: held-out is" in out and "spelling variants" in out
+    assert M.heldout_limit_warnings({"languages": {"go": {"heldout_selection": {"heldout_bytes": 1, "hard_limit_bytes": 2}}}}) == []
+
+
+def _stable_split_manifest(man: dict) -> dict:
+    doc = json.loads(json.dumps(man))
+    for k in ("wall_seconds", "raw_dir", "generation_dir"):
+        doc.pop(k, None)
+    for v in doc["languages"].values():
+        v.pop("seconds", None)
+    return doc
+
+
+def test_workers_two_split_and_shards_equal_workers_one(tmp_path):
+    raw = tmp_path / "raw"
+    _write_raw(raw, {"python": _many_repos("py", 20, 4), "go": _many_repos("go", 18, 3), "lua": _many_repos("lua", 16, 2)})
+    kw = dict(heldout_min_bytes=1000, heldout_max_bytes=20000)
+    m1 = M.run_split(raw_dir=raw, split_dir=tmp_path / "s1", workers=1, **kw)
+    m2 = M.run_split(raw_dir=raw, split_dir=tmp_path / "s2", workers=2, **kw)
+    assert _stable_split_manifest(m1) == _stable_split_manifest(m2)
+    g1, g2 = M.split_generation_dir(tmp_path / "s1", m1), M.split_generation_dir(tmp_path / "s2", m2)
+    files1 = {p.relative_to(g1).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(g1.rglob("*.jsonl"))}
+    files2 = {p.relative_to(g2).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(g2.rglob("*.jsonl"))}
+    assert files1 == files2 and files1
+    tok_dir = tiny_tokenizer_dir()
+    o1, o2 = tmp_path / "o1", tmp_path / "o2"
+    t1 = _shards(g1, tok_dir, o1, workers=1)
+    t2 = _shards(g2, tok_dir, o2, workers=2)
+    assert t1["token_counts"] == t2["token_counts"] and t1["doc_counts"] == t2["doc_counts"]
+    assert [r["sha256"] for r in t1["shards"]["train_shards"]] == [r["sha256"] for r in t2["shards"]["train_shards"]]
+    assert t1["shards"]["val"]["sha256"] == t2["shards"]["val"]["sha256"]

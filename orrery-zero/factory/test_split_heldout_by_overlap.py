@@ -146,7 +146,29 @@ def test_main_verifies_manifest_and_keeps_only_heldout_lines(tmp_path, monkeypat
                  "--out-dir", str(tmp_path / "out")])
     assert rc == 0 and len(calls) == 1  # verify_manifest was called
     summary = json.loads((tmp_path / "out" / "heldout_overlap_summary.json").read_text(encoding="utf-8"))
-    # only train lines that also occur in held-out docs are kept (2), not all train lines (4)
-    assert summary["train_unique_substantive_lines"] == 2
+    # only train lines that also occur in held-out docs are kept (2), not all train lines (4); the real scan totals are reported
+    assert summary["train_line_set_size"] == 2 and summary["train_line_set_scope"] == "heldout-matching-lines-only"
+    assert summary["train_scan"] == {"docs": 2, "substantive_line_occurrences": 4, "scoped_to_heldout_lines": True}
+    assert "train_unique_substantive_lines" not in summary
     assert summary["overlap"]["docs"] == 1
 
+
+
+def test_eval_subset_filename_follows_the_strict_threshold(tmp_path):
+    shared = "shared_function_body = compute(alpha, beta)\nsecond_shared_line = other(gamma)\n"
+    part = "shared_function_body = compute(alpha, beta)\nbrand_new_unique_line = 5\nanother_new_unique_line = 6\n"
+    lines = {"shared_function_body = compute(alpha, beta)", "second_shared_line = other(gamma)"}
+    held = tmp_path / "held.jsonl"
+    held.write_text("".join(json.dumps({"text": t, "repo": r}) + "\n" for t, r in ((shared, "r/full"), (part, "r/part"))),
+                    encoding="utf-8")
+    assert H.eval_subset_name(0.8) == H.EVAL_SUBSET_NAME == "heldout_eval_excl_ge0.8.jsonl"
+    assert H.eval_subset_name(0.3) == "heldout_eval_excl_ge0.3.jsonl"
+    s_default = H.split_heldout(held, lines, tmp_path / "d")
+    s_low = H.split_heldout(held, lines, tmp_path / "l", strict_threshold=0.3)
+    assert (tmp_path / "d" / "heldout_eval_excl_ge0.8.jsonl").is_file()
+    assert (tmp_path / "l" / "heldout_eval_excl_ge0.3.jsonl").is_file() and not (tmp_path / "l" / H.EVAL_SUBSET_NAME).exists()
+    assert s_low["outputs"]["eval_subset_excluding_strict_overlap"] == "heldout_eval_excl_ge0.3.jsonl"
+    assert "heldout_eval_excl_ge0.3.jsonl" in s_low["note"] and "30%" in s_low["note"]
+    assert s_default["outputs"]["eval_subset_excluding_strict_overlap"] == H.EVAL_SUBSET_NAME
+    kept = [json.loads(x)["repo"] for x in (tmp_path / "l" / "heldout_eval_excl_ge0.3.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert kept == []  # at 0.3 both docs (100% and 33% of lines) cross the strict threshold

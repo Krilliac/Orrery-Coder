@@ -31,7 +31,14 @@ from build_pretrain_corpus import line_overlap_fraction, substantive_lines  # no
 
 DEFAULT_THRESHOLD = 0.20
 STRICT_THRESHOLD = 0.80
-EVAL_SUBSET_NAME = "heldout_eval_excl_ge0.8.jsonl"
+
+
+def eval_subset_name(strict_threshold: float) -> str:
+    """Filename of the strict-overlap-excluded subset; it names the threshold actually used (``0.8`` -> ``..._ge0.8``)."""
+    return f"heldout_eval_excl_ge{float(strict_threshold):g}.jsonl"
+
+
+EVAL_SUBSET_NAME = eval_subset_name(STRICT_THRESHOLD)  # name for the default threshold
 
 
 def iter_shard_docs(shards_dir: Path, tokenizer: Any, *, decode_batch: int = 256, unique: bool = False) -> Iterator[str]:
@@ -101,11 +108,21 @@ def iter_shard_docs(shards_dir: Path, tokenizer: Any, *, decode_batch: int = 256
         raise ValueError(f"no train documents found in {shards_dir}: refusing to treat every held-out doc as clean")
 
 
-def build_train_line_set(texts: Iterable[str], only: set[str] | None = None) -> set[str]:
-    """Substantive lines of ``texts``; with ``only``, just those that also occur in ``only`` (bounded memory)."""
+def build_train_line_set(texts: Iterable[str], only: set[str] | None = None, stats: dict[str, Any] | None = None) -> set[str]:
+    """Substantive lines of ``texts``; with ``only``, just those that also occur in ``only`` (bounded memory).
+
+    ``stats``, when given, is filled with the real scan totals (the returned set is only the held-out-matching
+    subset when ``only`` is used): ``docs`` scanned, ``substantive_line_occurrences`` (non-distinct count over all
+    scanned docs) and ``scoped_to_heldout_lines``.
+    """
     lines: set[str] = set()
+    if stats is not None:
+        stats.update(docs=0, substantive_line_occurrences=0, scoped_to_heldout_lines=only is not None)
     for t in texts:
         found = substantive_lines(t)
+        if stats is not None:
+            stats["docs"] += 1
+            stats["substantive_line_occurrences"] += len(found)
         lines.update(found if only is None else (ln for ln in found if ln in only))
     return lines
 
@@ -126,8 +143,16 @@ def split_heldout(
     *,
     threshold: float = DEFAULT_THRESHOLD,
     strict_threshold: float = STRICT_THRESHOLD,
+    train_scan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Write heldout_clean.jsonl / heldout_overlap.jsonl / heldout_overlap_summary.json; returns the summary."""
+    """Write heldout_clean.jsonl / heldout_overlap.jsonl / the strict eval subset / heldout_overlap_summary.json.
+
+    ``train_lines`` may be only the train lines that also occur in the held-out set (see ``build_train_line_set``);
+    the summary reports its size as ``train_line_set_size`` (not a corpus total) and, when ``train_scan`` (the
+    ``stats`` filled by ``build_train_line_set``) is given, the real scan totals under ``train_scan``.
+    The strict subset file is named after ``strict_threshold`` (``eval_subset_name``). Returns the summary.
+    """
+    eval_name = eval_subset_name(strict_threshold)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     counts = {"clean": {"docs": 0, "tokens": 0, "chars": 0}, "overlap": {"docs": 0, "tokens": 0, "chars": 0}}
@@ -139,7 +164,7 @@ def split_heldout(
     with Path(heldout_jsonl).open("rb") as src, (out_dir / "heldout_clean.jsonl").open(
         "w", encoding="utf-8", newline="\n"
     ) as clean_fh, (out_dir / "heldout_overlap.jsonl").open("w", encoding="utf-8", newline="\n") as overlap_fh, (
-        out_dir / EVAL_SUBSET_NAME
+        out_dir / eval_name
     ).open("w", encoding="utf-8", newline="\n") as eval_fh:
         for line in src:
             digest.update(line)
@@ -177,7 +202,12 @@ def split_heldout(
         "heldout_sha256": digest.hexdigest(),
         "threshold": threshold,
         "min_line_chars": 8,
-        "train_unique_substantive_lines": len(train_lines),  # when built with ``only``: matching held-out lines only
+        "train_line_set_size": len(train_lines),  # distinct lines in the set used; with ``only`` just held-out-matching ones
+        "train_line_set_scope": (
+            "unspecified" if train_scan is None
+            else "heldout-matching-lines-only" if train_scan.get("scoped_to_heldout_lines") else "all-train-lines"
+        ),
+        "train_scan": train_scan,
         "docs_total": len(fractions),
         "clean": counts["clean"],
         "overlap": counts["overlap"],
@@ -189,7 +219,7 @@ def split_heldout(
         "strict": strict,
         "note": (
             f"heldout_clean.jsonl / heldout_overlap.jsonl use a {threshold:.0%} verbatim-line threshold that boilerplate "
-            f"(imports, licences, config lines) easily crosses: it is NOT a contamination signal. {EVAL_SUBSET_NAME} drops "
+            f"(imports, licences, config lines) easily crosses: it is NOT a contamination signal. {eval_name} drops "
             f"only docs with >= {strict_threshold:.0%} of their lines in train."
         ),
         "mean_overlap_fraction": round(sum(fractions) / max(1, len(fractions)), 6),
@@ -197,7 +227,7 @@ def split_heldout(
         "outputs": {
             "clean": "heldout_clean.jsonl",
             "overlap": "heldout_overlap.jsonl",
-            "eval_subset_excluding_strict_overlap": EVAL_SUBSET_NAME,
+            "eval_subset_excluding_strict_overlap": eval_name,
         },
     }
     (out_dir / "heldout_overlap_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -226,8 +256,10 @@ def main(argv: list[str] | None = None) -> int:
     verify_manifest(args.shards_dir / "manifest.json", args.tokenizer_dir)
     tok = PreTrainedTokenizerFast.from_pretrained(str(args.tokenizer_dir))
     # Only held-out lines can ever match, so keep just those train lines (full-corpus line sets do not fit in memory).
-    lines = build_train_line_set(iter_shard_docs(args.shards_dir, tok, unique=True), only=heldout_line_set(held))
-    summary = split_heldout(held, lines, out_dir, threshold=args.threshold, strict_threshold=args.strict_threshold)
+    scan: dict[str, Any] = {}
+    lines = build_train_line_set(iter_shard_docs(args.shards_dir, tok, unique=True), only=heldout_line_set(held), stats=scan)
+    summary = split_heldout(held, lines, out_dir, threshold=args.threshold, strict_threshold=args.strict_threshold,
+                            train_scan=scan)
     print(json.dumps({k: v for k, v in summary.items() if k != "by_repo"}, indent=2))
     return 0
 
