@@ -15,7 +15,7 @@ import torch
 from safetensors.torch import save_file
 
 from orrery.configuration_orrery import OrreryConfig
-from orrery.release_hygiene import audit_release_json, sanitize_config_dict, write_derived_card
+from orrery.release_hygiene import audit_release_json, copy_remote_code, sanitize_config_dict, write_derived_card
 from orrery.stream_grow_coder import _schema, _source_tensors, _source_identity
 
 
@@ -209,8 +209,7 @@ def expand(src: Path, dst: Path, *, width, intermediate, layers, seed=91, shard_
         cfg = sanitize_config_dict(new.to_dict())
         cfg["dtype"] = "float32"
         (pending / "config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf8")
-        for file in ("configuration_orrery.py", "modeling_orrery.py"):
-            shutil.copy2(Path(__file__).with_name(file), pending / file)
+        copy_remote_code(pending)
         for file in (
             "tokenizer.json",
             "tokenizer_config.json",

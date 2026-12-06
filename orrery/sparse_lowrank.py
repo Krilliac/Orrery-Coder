@@ -25,7 +25,7 @@ from safetensors import safe_open
 
 from orrery.checkpointing import clean_state_dict, load_state_file
 from orrery.modeling_orrery import FlexOlmoMoEFFN, unwrap_compiled_model
-from orrery.release_hygiene import audit_release_json, scrub_release_files
+from orrery.release_hygiene import audit_release_json, copy_remote_code, scrub_release_files
 from orrery.sparse_adapters import base_model_identity
 from orrery.stream_grow_coder import _slabs
 
@@ -392,8 +392,7 @@ def export_sparse_lowrank(
         if getattr(raw, "generation_config", None) is not None:
             raw.generation_config.save_pretrained(pending)
         tokenizer.save_pretrained(pending)
-        for name in ("configuration_orrery.py", "modeling_orrery.py"):
-            shutil.copy2(Path(__file__).with_name(name), pending / name)
+        copy_remote_code(pending)
         scrub_release_files(pending)
         problems = audit_release_json(pending)
         if problems:

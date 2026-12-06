@@ -35,7 +35,7 @@ if __package__ in (None, ""):
 
 from orrery.configuration_orrery import OrreryConfig
 from orrery.modeling_orrery import OrreryForCausalLM
-from orrery.release_hygiene import scrub_release_files, write_clean_json, write_derived_card
+from orrery.release_hygiene import copy_remote_code, scrub_release_files, write_clean_json, write_derived_card
 
 
 def grow_orrery(
@@ -252,9 +252,7 @@ def grow_orrery(
     dst.save_pretrained(dst_dir, safe_serialization=True)
 
     # Copy tokenizer & trust_remote_code modules if present in source
-    pkg = Path(__file__).resolve().parent
-    shutil.copy2(pkg / "configuration_orrery.py", dst_dir / "configuration_orrery.py")
-    shutil.copy2(pkg / "modeling_orrery.py", dst_dir / "modeling_orrery.py")
+    copy_remote_code(dst_dir)
     scrub_release_files(dst_dir)  # config.json: canonical local auto_map only
     for fname in (
         "generation_config.json",
