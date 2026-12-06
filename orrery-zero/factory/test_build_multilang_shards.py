@@ -1077,3 +1077,15 @@ def test_shards_refuse_split_manifest_without_recorded_sha(split_dir, tmp_path):
     tok = tiny_tokenizer_dir()
     with pytest.raises(ValueError, match="records no sha256"):
         _tamper_and_build(split_dir, tmp_path, tok, "", drop_key=("python", "train_sha256"))
+
+
+def test_repo_cap_applies_per_repository_identity_not_per_spelling(tmp_path):
+    spec = _many_repos("p", 40, 3) | {"Org/Big": 5, "org/big ": 5}
+    man, split = _split(tmp_path, {"python": spec}, heldout_frac=0.0, heldout_min_bytes=0, heldout_max_bytes=0)
+    lang = man["languages"]["python"]
+    assert lang["repo_cap_applied"] and lang["repo_cap_bytes"]
+    split = M.split_generation_dir(split, man)
+    big = [r for r in _read(split / "train" / "python.jsonl") if r["repo"].strip().casefold() == "org/big"]
+    assert 0 < len(big) < 10  # each spelling alone (5 docs) is under the cap; together they are over it
+    assert sum(len(r["text"].encode()) for r in big) <= lang["repo_cap_bytes"]
+

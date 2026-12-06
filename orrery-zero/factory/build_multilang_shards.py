@@ -386,6 +386,8 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
     # Every spelling of a held-out repo (case/whitespace variants) is held out; none may reach train.
     held_set = {r for r in repo_bytes if _canon(r) in held_canon}
     variant_repos = sorted(held_set - set(held_repos))
+    if variant_repos and pinned is None:
+        held_info["heldout_bytes"] = sum(repo_bytes[r] for r in held_set)  # include the added spellings
     if pinned is not None:
         total_b = sum(repo_bytes.values())
         hard = min(int(task["heldout_max_bytes"]), int(total_b * MAX_HELDOUT_LANG_FRACTION))
@@ -403,13 +405,14 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
     train_idx = [i for i, k in enumerate(kept) if k[0] not in held_set]
     train_repo_bytes: dict[str, int] = {}
     for i in train_idx:
-        train_repo_bytes[kept[i][0]] = train_repo_bytes.get(kept[i][0], 0) + kept[i][6]
+        c = _canon(kept[i][0])  # the cap is per repository identity, not per spelling
+        train_repo_bytes[c] = train_repo_bytes.get(c, 0) + kept[i][6]
 
     cap = solve_repo_cap(train_repo_bytes.values(), float(task["repo_cap_frac"]))
     dropped_by_cap: set[int] = set()
     capped_repos: list[str] = []
     if cap is not None:
-        dropped_by_cap = apply_repo_cap([(i, kept[i][0], kept[i][6], kept[i][3]) for i in train_idx], cap, seed=seed, lang=lang)
+        dropped_by_cap = apply_repo_cap([(i, _canon(kept[i][0]), kept[i][6], kept[i][3]) for i in train_idx], cap, seed=seed, lang=lang)
         capped_repos = sorted({kept[i][0] for i in dropped_by_cap})
 
     def _row(k: tuple[str, str, str, str, str, str, int]) -> bytes:
@@ -439,7 +442,7 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
                 ft.write(_row(k))
                 tr_docs += 1
                 tr_bytes += k[6]
-                tr_repo_bytes[k[0]] = tr_repo_bytes.get(k[0], 0) + k[6]
+                tr_repo_bytes[_canon(k[0])] = tr_repo_bytes.get(_canon(k[0]), 0) + k[6]
     pin_stats = None
     if pinned is not None:
         src_repo_docs: dict[str, int] = {}
