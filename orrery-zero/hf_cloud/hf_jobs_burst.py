@@ -60,6 +60,7 @@ WORKER_DEPENDENCIES: tuple[str, ...] = (
 # hid a Linux-only conflict (torch 2.14.1 requires triton>=3.8.0,<3.9 on Linux) until a paid job failed.
 LINUX_RESOLVE_PLATFORM = "x86_64-manylinux_2_28"
 LINUX_RESOLVE_TIMEOUT_S = 180.0
+LINUX_RESOLVE_INDEX_URL = "https://pypi.org/simple"
 _RESOLVE_ERROR_MAX_CHARS = 2000
 _RESOLVE_KEEP = ("torch", "triton", "flash-linear-attention", "fla-core")
 
@@ -73,8 +74,13 @@ class UvNotFoundError(LinuxResolutionError):
 
 
 def _resolver_env() -> dict[str, str]:
-    """Environment for the resolver: the caller's, minus anything secret-named (no token reaches uv)."""
-    return {k: v for k, v in os.environ.items() if not _SECRET_KEY_RE.search(k)}
+    """Environment for the resolver: the caller's, minus secret-named and ``UV_*`` variables (no token reaches uv, and
+    local uv settings cannot make the preflight differ from the job, which runs with a clean uv)."""
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if not _SECRET_KEY_RE.search(k) and not k.upper().startswith("UV_")
+    }
 
 
 def _compact_resolver_error(text: str) -> str:
@@ -104,7 +110,8 @@ def resolve_linux_dependencies(
     if not uv:
         raise UvNotFoundError("uv was not found on PATH; cannot check that the job's dependencies resolve on Linux")
     cmd = [
-        uv, "pip", "compile", "-", "--python-platform", LINUX_RESOLVE_PLATFORM,
+        uv, "pip", "compile", "-", "--no-config", "--index-url", LINUX_RESOLVE_INDEX_URL,
+        "--python-platform", LINUX_RESOLVE_PLATFORM,
         "--python-version", str(python_version), "--no-header", "--no-annotate", "--color", "never",
     ]
     run = runner if runner is not None else subprocess.run
@@ -113,7 +120,8 @@ def resolve_linux_dependencies(
             cmd,
             input=chr(10).join(reqs) + chr(10),
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=float(timeout_s),
             env=_resolver_env(),
             check=False,

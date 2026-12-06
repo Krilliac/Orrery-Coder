@@ -37,6 +37,17 @@ def ct():
     return _load_module_from_path("_test_cal_ct", _HF_CLOUD_DIR / "orrery_cloud_train.py")
 
 
+def _cal_data_dir(root: Path, shards: int = 20, tokens_per_shard: int = 8_000_000) -> Path:
+    """A manifest-only shard dir: the launcher's data check reads nothing else."""
+    d = root / "calib-data"
+    d.mkdir(parents=True, exist_ok=True)
+    listed = [{"filename": f"train_{i:03d}.bin", "num_tokens": tokens_per_shard} for i in range(shards)]
+    (d / "manifest.json").write_text(
+        json.dumps({"shards": {"train_shards": listed, "val": {"filename": "val.bin", "num_tokens": 1000}}}), encoding="utf-8"
+    )
+    return d
+
+
 def _launch(ct, ledger: Path, **kw):
     base = dict(
         profile="core-1b-gqa",
@@ -49,6 +60,8 @@ def _launch(ct, ledger: Path, **kw):
         spend_ledger_path=ledger,  # step/token budgets are derived from the calibration window
     )
     base.update(kw)
+    if base.get("calibrate_minutes") is not None and "calibration_data_dir" not in base and not base.get("allow_epochs"):
+        base["calibration_data_dir"] = _cal_data_dir(ledger.parent if ledger is not None else Path(__import__("tempfile").mkdtemp()))  # 160M tokens, above the 5-minute floor of 90M
     return ct.launch_cloud_training(**base)
 
 
@@ -301,6 +314,9 @@ def test_force_high_cost_does_not_bypass_cumulative_cap(ct, tmp_path):
 
 
 def test_ledger_path_env_var_warns_and_is_reported(ct, tmp_path, monkeypatch, capsys):
+    # Anchor the walk-up at a temp tree so the test never depends on (or touches) the real default ledger.
+    fake_repo = tmp_path / "work" / "publish-orrery" / "lane"
+    monkeypatch.setattr(ct, "REPO_ROOT", fake_repo)
     target = tmp_path / "from-env.json"
     monkeypatch.setenv("ORRERY_HF_SPEND_LEDGER", str(target))
     res = ct.launch_cloud_training(profile="free-credit-smoke", credit_cap_usd=1000.0)
@@ -309,10 +325,13 @@ def test_ledger_path_env_var_warns_and_is_reported(ct, tmp_path, monkeypatch, ca
     monkeypatch.delenv("ORRERY_HF_SPEND_LEDGER")
     monkeypatch.delenv("ORRERY_WORK_ROOT", raising=False)
     default = ct.launch_cloud_training(profile="free-credit-smoke", credit_cap_usd=1000.0)["spend_ledger_path"]
+    expected = tmp_path / "work" / "orrery-zero" / "hf_cloud_state" / "hf_jobs_spend_ledger.json"
+    assert Path(default) == expected
     monkeypatch.setenv("ORRERY_WORK_ROOT", str(tmp_path / "wr"))
     assert ct.launch_cloud_training(profile="free-credit-smoke", credit_cap_usd=1000.0)["spend_ledger_path"] == default  # not work-root derived
-    assert Path(default).name == "hf_jobs_spend_ledger.json" and "hf_cloud_state" in default
     assert str(tmp_path / "wr") not in default
+    assert not expected.exists()
+    monkeypatch.setattr(ct, "REPO_ROOT", _HF_CLOUD_DIR.parents[1])
     with pytest.raises(ValueError, match="outside the repository"):
         ct.load_spend_ledger(_HF_CLOUD_DIR / "ledger.json")
 
@@ -854,9 +873,27 @@ def test_resolve_linux_dependencies_builds_compact_command_and_parses_versions(b
     assert out["packages"] == 5 and out["python"] == "3.12"
     cmd = seen["cmd"]
     assert cmd[:4] == ["uv-test", "pip", "compile", "-"] and "x86_64-manylinux_2_28" in cmd
+    assert "--no-config" in cmd and cmd[cmd.index("--index-url") + 1] == "https://pypi.org/simple"
+    assert seen["kw"]["encoding"] == "utf-8" and seen["kw"]["errors"] == "replace" and "text" not in seen["kw"]
     assert not any("hf_" in c for c in cmd)  # nothing secret on the command line
     assert "HF_TOKEN" not in seen["kw"]["env"]  # nor in the child environment
     assert seen["kw"]["input"].splitlines() == list(burst.WORKER_DEPENDENCIES)
+
+
+def test_resolver_child_env_drops_all_uv_variables(burst, monkeypatch):
+    monkeypatch.setenv("UV_INDEX_URL", "https://evil.example/simple")
+    monkeypatch.setenv("UV_EXTRA_INDEX_URL", "https://evil.example/extra")
+    monkeypatch.setenv("uv_cache_dir", "x")
+    monkeypatch.setenv("PATH_KEEP_ME", "1")
+    seen = {}
+
+    def runner(cmd, **kw):
+        seen["env"] = kw["env"]
+        return _Proc(0, "torch==2.14.1\n")
+
+    burst.resolve_linux_dependencies(["torch==2.14.1"], "3.12", uv_binary="uv-test", runner=runner)
+    assert not [k for k in seen["env"] if k.upper().startswith("UV_")]
+    assert seen["env"]["PATH_KEEP_ME"] == "1"
 
 
 def test_resolve_linux_dependencies_failure_is_compact_and_redacted(burst):
@@ -879,10 +916,6 @@ def test_resolve_linux_dependencies_missing_uv(burst, monkeypatch):
 def test_launch_refuses_on_linux_resolution_failure_in_dry_run_and_execute(ct, burst, tmp_path):
     ledger = tmp_path / "ledger.json"
     calls = []
-
-    def failing(deps, python_version="3.12"):
-        calls.append((tuple(deps), python_version))
-        raise burst.LinuxResolutionError("No solution found: torch needs triton<3.9")
 
     import hf_jobs_burst as live  # the module the launcher itself imported
 
@@ -950,6 +983,91 @@ def test_calibration_refuses_budgets_that_could_end_early(ct, tmp_path):
     assert "--steps" in ok["run_uv_job_kwargs"]["script_args"]
 
 
+# ---------------------------------------------------------------- calibration data floor / validation
+
+
+def test_calibration_data_floor_refuses_small_shard_sets_unless_wrap_accepted(ct, tmp_path):
+    floor = int(5 * 60 * ct.CALIBRATION_MIN_DATA_TOK_S)
+    assert floor == 90_000_000
+    small = _cal_data_dir(tmp_path, shards=8)  # 64M tokens
+    with pytest.raises(ValueError, match="below the floor of 90,000,000"):
+        _launch(ct, tmp_path / "l.json", calibration_data_dir=small)
+    api = _OkApi()
+    with pytest.raises(ValueError, match="below the floor"):
+        _execute(ct, tmp_path / "l.json", api, calibration_data_dir=small)
+    assert api.submitted == [] and not (tmp_path / "l.json").exists()
+    ok = _launch(ct, tmp_path / "l.json", calibration_data_dir=small, allow_epochs=True)
+    assert ok["calibration_data"] == {"staged_train_tokens": 64_000_000, "floor_tokens": floor, "wraps": True}
+    assert "--allow-epochs" in ok["run_uv_job_kwargs"]["script_args"]
+    big = _launch(ct, tmp_path / "l.json", calibration_data_dir=_cal_data_dir(tmp_path, shards=20))
+    assert big["calibration_data"]["staged_train_tokens"] == 160_000_000 and big["calibration_data"]["wraps"] is False
+    # the same data counts fewer tokens when only the first N shards are staged
+    with pytest.raises(ValueError, match="below the floor"):
+        _launch(ct, tmp_path / "l.json", calibration_data_dir=_cal_data_dir(tmp_path, shards=20), max_train_shards=10)
+    assert ct.calibration_staged_train_tokens(_cal_data_dir(tmp_path, shards=20), 12) == 96_000_000
+
+
+def test_calibration_execute_without_data_dir_is_refused_and_dry_run_warns(ct, tmp_path):
+    api = _OkApi()
+    with pytest.raises(ValueError, match="staged calibration data size is unknown"):
+        ct.launch_cloud_training(
+            profile="core-1b-gqa", preset="zero-core-1b-gqa", flavor="h200", max_minutes=12, recipe="d1",
+            calibrate_minutes=5, compile=False, spend_ledger_path=tmp_path / "l.json", execute=True, token="t", api=api,
+            staging_repo="u/s", checkpoint_repo="u/c",
+        )
+    assert api.submitted == []
+    dry = ct.launch_cloud_training(
+        profile="core-1b-gqa", preset="zero-core-1b-gqa", flavor="h200", max_minutes=12, recipe="d1",
+        calibrate_minutes=5, compile=False, spend_ledger_path=tmp_path / "l.json",
+    )
+    assert any("NOT checked" in w and "calibration" in w.lower() for w in dry["warnings"]) and dry["calibration_data"] is None
+
+
+def test_calibration_data_args_refused_outside_calibration(ct, tmp_path):
+    with pytest.raises(ValueError, match="only apply to a calibration"):
+        ct.launch_cloud_training(profile="free-credit-smoke", spend_ledger_path=tmp_path / "l.json", max_train_shards=4)
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("-inf"), float("nan"), 0, 0.0, -1, -0.5, True, "5"])
+def test_calibrate_minutes_must_be_positive_and_finite(ct, tmp_path, bad):
+    with pytest.raises(ValueError, match="calibrate_minutes must be a positive finite number"):
+        _launch(ct, tmp_path / "l.json", calibrate_minutes=bad)
+    with pytest.raises(ValueError, match="calibrate_minutes must be a positive finite number"):
+        ct.run_remote_worker(staging_repo="u/s", checkpoint_repo="u/c", calibrate_minutes=bad, work_dir=tmp_path / "w")
+    assert ct.validate_calibrate_minutes(0.05) == 0.05 and ct.validate_calibrate_minutes(5) == 5.0
+
+
+def test_calibration_worker_lets_the_data_wrap_while_normal_workers_do_not(ct, tmp_path, monkeypatch):
+    from orrery import train_lm
+
+    monkeypatch.setitem(train_lm.PRESETS, "tiny", dict(_MICRO_PRESET_TEST))
+    tok_dir, data_dir = _make_cloud_shard_bundle(tmp_path / "shards")
+    repos, commit_log, FakeHubApi, file_dl = _build_fake_hub_state()
+    seen: list[list[str]] = []
+    real_main = train_lm.main
+
+    def spy(argv):
+        seen.append(list(argv))
+        return real_main(argv)
+
+    monkeypatch.setattr(train_lm, "main", spy)
+    ct.run_remote_worker(**_worker_kw(tmp_path, FakeHubApi, file_dl, _make_downloader(tok_dir, data_dir)))
+    assert "--allow-epochs" in seen[-1] and "--max-seconds" in seen[-1]
+
+
+def test_cli_launch_wires_calibration_data_dir(ct, tmp_path, capsys):
+    data = _cal_data_dir(tmp_path, shards=8)
+    argv = ["launch", "--profile", "core-1b-gqa", "--preset", "zero-core-1b-gqa", "--flavor", "h200", "--max-minutes", "12",
+            "--calibrate-minutes", "5", "--no-compile", "--recipe", "d1", "--spend-ledger", str(tmp_path / "l.json"),
+            "--calibration-data-dir", str(data)]
+    with pytest.raises(ValueError, match="below the floor"):
+        ct.main(argv)
+    res = ct.main([*argv, "--max-train-shards", "4", "--allow-epochs"])
+    assert res["calibration_data"]["staged_train_tokens"] == 32_000_000
+    with pytest.raises(ValueError, match="positive finite"):
+        ct.main([*argv[:argv.index("--calibrate-minutes")], "--calibrate-minutes", "nan", *argv[argv.index("--calibrate-minutes") + 2:]])
+
+
 # ---------------------------------------------------------------- evidence-based reconcile
 
 _EVIDENCE = {
@@ -997,7 +1115,9 @@ def test_evidence_finalize_happy_path_bills_whole_minutes_rounded_up(ct, tmp_pat
     ledger = _evidence_ledger(tmp_path)
     ev = _evidence_file(tmp_path)
     res = ct.finalize_spend_from_evidence(ledger_path=ledger, evidence_path=ev, entry_id="e1")
-    rate = ct.hf_jobs_burst_rate("h200") if hasattr(ct, "hf_jobs_burst_rate") else 5.0
+    import hf_jobs_burst as live
+
+    rate = float(live.resolve_flavor("h200")[1]["hourly_usd_est"])
     assert res["billed_minutes"] == 1 and res["actual_usd"] == pytest.approx(rate / 60.0, abs=1e-4)
     entry = json.loads(ledger.read_text(encoding="utf-8"))["entries"][0]
     assert entry["status"] == "finalized_from_evidence" and entry["estimated_usd"] == 1.0
@@ -1067,3 +1187,33 @@ def test_evidence_cli_finalizes_and_default_ledger_is_untouched(ct, tmp_path, ca
     assert default.parent != tmp_path and str(default) == __import__("os").environ["ORRERY_HF_SPEND_LEDGER"]
     res = ct.main(["reconcile", "--spend-ledger", str(ledger), "--evidence", str(ev), "--entry-id", "e1"])
     assert res["job_id"] == "job-ev-1" and not default.exists()
+
+
+
+def test_evidence_actual_usd_rounds_up_never_down(ct, tmp_path, monkeypatch):
+    import hf_jobs_burst as live
+
+    # 1.01 USD/hour for one billed minute is 0.016833...: round-to-nearest gives 0.0168, the required ceiling 0.0169.
+    real = live.resolve_flavor
+
+    def fake(name):
+        flavor, info = real(name)
+        return flavor, {**info, "hourly_usd_est": 1.01}
+
+    monkeypatch.setattr(live, "resolve_flavor", fake)
+    ledger = _evidence_ledger(tmp_path)
+    res = ct.finalize_spend_from_evidence(ledger_path=ledger, evidence_path=_evidence_file(tmp_path), entry_id="e1")
+    assert res["billed_minutes"] == 1 and res["actual_usd"] == pytest.approx(0.0169, abs=1e-9)
+
+
+def test_reconcile_cli_refuses_ignored_option_combinations(ct, tmp_path, capsys):
+    ledger = _evidence_ledger(tmp_path)
+    ev = _evidence_file(tmp_path)
+    before = ledger.read_bytes()
+    with pytest.raises(SystemExit) as e1:
+        ct.main(["reconcile", "--spend-ledger", str(ledger), "--entry-id", "e1"])
+    assert e1.value.code == 2 and "--entry-id only applies together with --evidence" in capsys.readouterr().err
+    with pytest.raises(SystemExit) as e2:
+        ct.main(["reconcile", "--spend-ledger", str(ledger), "--evidence", str(ev), "--namespace", "someone"])
+    assert e2.value.code == 2 and "--namespace is not used with --evidence" in capsys.readouterr().err
+    assert ledger.read_bytes() == before
