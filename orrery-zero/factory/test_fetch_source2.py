@@ -489,3 +489,23 @@ def test_source2_path_fallback_bounds_oversized_path_before_python(monkeypatch):
     assert len(rows) == 1
     assert rows[0][0] is None
     assert fm.drop_reason(rows[0][1], "python") == "too_large"
+
+
+def test_github_lang_from_path_matches_upstream_suffix_rule():
+    # Upstream lang_from_name: case-sensitive name.endswith(ext) on the full path.
+    f = fm.github_lang_from_path
+    assert f("Dockerfile") == "Dockerfile"
+    assert f("a/b/Dockerfile") == "Dockerfile"
+    assert f("a/prod.Dockerfile") == "Dockerfile"
+    assert f("a/prod.dockerfile") == "Dockerfile"
+    assert f("Makefile") == "Makefile"
+    assert f(r"a\Makefile") == "Makefile"
+    assert f("a/GNUmakefile") is None
+    assert f("a/x.py") == "Python" and f("a/x.C") == "C++" and f("a/x.c") == "C" and f("a/x.txt") is None
+    assert "c48d40f9e70f0196f8236901ee35807f7d6c44c0" in (f.__doc__ or "")
+
+
+def test_docstring_source_links_are_pinned():
+    doc = fm.GITHUB.__doc__ or ""
+    assert "/raw/main/" not in doc
+    assert doc.count("/raw/c48d40f9e70f0196f8236901ee35807f7d6c44c0/") == 2

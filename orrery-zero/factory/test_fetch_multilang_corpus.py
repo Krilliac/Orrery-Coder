@@ -1,6 +1,7 @@
 """Offline tests for fetch_multilang_corpus (no network)."""
 from __future__ import annotations
 
+import copy
 import json
 import shutil
 import sys
@@ -18,6 +19,9 @@ GOOD = "def add(a, b):\n    return a + b\n\n\ndef sub(a, b):\n    return a - b\n
 
 def good(n: int) -> str:
     return f"def f{n}(x):\n    value = x + {n}\n    return value * {n + 1}\n"
+
+
+PINNED = "c" * 40
 
 
 def gh_table(rows):
@@ -41,7 +45,10 @@ def write_parquet(path: Path, table, row_group_size=None):
 class Env:
     """Pipeline harness: fetch copies local parquet files into the scratch dir."""
 
-    def __init__(self, tmp_path: Path, files: dict, quotas=None, caps=None, adapter=fm.GITHUB):
+    def __init__(self, tmp_path: Path, files: dict, quotas=None, caps=None, adapter=None):
+        if adapter is None:
+            adapter = copy.copy(fm.GITHUB)
+            adapter.revision = PINNED
         self.root = tmp_path
         self.src = tmp_path / "src"
         self.tmp = tmp_path / "dl"
@@ -315,10 +322,12 @@ def sc_table(rows, extra=None, drop=()):
 
 def test_starcoder_adapter_uses_folder_language(tmp_path):
     files = {"python/a.parquet": sc_table([(good(1), 0), (good(2), 0)])}
-    env = Env(tmp_path, files, quotas={"python": fm.MB}, adapter=fm.STARCODER)
+    star = copy.copy(fm.STARCODER)
+    star.revision = PINNED
+    env = Env(tmp_path, files, quotas={"python": fm.MB}, adapter=star)
     state = fm.State(env.out)
     planner = fm.Planner.for_starcoder(["python/a.parquet", "rust/b.parquet", "README.md"], {"python"}, 0)
-    done = fm.run_pipeline(fm.STARCODER, planner, env.fetch, state, env.quotas, {}, env.tmp, None,
+    done = fm.run_pipeline(star, planner, env.fetch, state, env.quotas, {}, env.tmp, None,
                            log=lambda s: None)
     assert done == 1
     rows = env.rows()
@@ -486,7 +495,98 @@ def test_process_shard_refuses_leftover_files(tmp_path, monkeypatch):
     (pending / "python.jsonl").write_text("x\n", encoding="utf-8")
     monkeypatch.setattr(fm.shutil, "rmtree", lambda *a, **k: None)
     with pytest.raises(RuntimeError, match="still holds files"):
-        fm.process_shard(fm.GITHUB, env.src / "a.parquet", None, fm.State(env.out), env.quotas, {}, pending)
+        fm.process_shard(env.adapter, env.src / "a.parquet", None, fm.State(env.out), env.quotas, {}, pending)
+
+
+def test_process_shard_refuses_unpinned_adapter(tmp_path):
+    env = Env(tmp_path, {"a.parquet": gh_table([(good(1), "Python", "mit")])})
+    unpinned = copy.copy(fm.GITHUB)
+    unpinned.revision = None
+    with pytest.raises(ValueError, match="40-character"):
+        fm.process_shard(unpinned, env.src / "a.parquet", None, fm.State(env.out), env.quotas, {}, tmp_path / "pend")
+    assert not (tmp_path / "pend").exists()  # refused before the staging dir was touched
+
+
+def test_process_shard_records_pinned_revision(tmp_path):
+    env = Env(tmp_path, {"a.parquet": gh_table([(good(1), "Python", "mit")])})
+    env.run()
+    assert [r["revision"] for r in env.rows()] == [PINNED]
+
+
+def test_shard_with_rows_but_none_usable_fails_closed(tmp_path):
+    # Every row has an unmapped language: a mis-assumed schema must not exit 0 with counters only.
+    env = Env(tmp_path, {"a.parquet": gh_table([(good(1), "Klingon", "mit"), (good(2), "Klingon", "mit")])})
+    with pytest.raises(fm.SchemaError, match=r"a\.parquet.*language_unmapped") as ei:
+        env.run()
+    assert "2 input row" in str(ei.value)
+    # same for rows that all fail the license filter
+    env2 = Env(tmp_path / "lic", {"b.parquet": gh_table([(good(1), "Python", "gpl-3.0")])})
+    with pytest.raises(fm.SchemaError, match=r"b\.parquet.*license"):
+        env2.run()
+
+
+def _second_shard_run(tmp_path, first, second, quotas=None, caps=None):
+    env = Env(tmp_path, {"a.parquet": gh_table(first), "b.parquet": gh_table(second)}, quotas=quotas, caps=caps)
+    state, done = env.run()
+    return env, state, done
+
+
+def test_second_shard_all_duplicates_does_not_raise(tmp_path):
+    rows = [(good(1), "Python", "mit"), (good(2), "Python", "mit")]
+    _, state, done = _second_shard_run(tmp_path, rows, rows)
+    assert done == 2
+
+
+def test_second_shard_all_quota_full_does_not_raise(tmp_path):
+    _, state, done = _second_shard_run(tmp_path, [(good(1), "Python", "mit")], [(good(2), "Python", "mit")],
+                                       quotas={"python": 1, "c": 10 * fm.MB})
+    assert done == 2 and state.data["stats"]["langs"]["python"]["dropped"]["quota_full"] == 1
+
+
+def test_second_shard_all_source_cap_does_not_raise(tmp_path):
+    _, state, done = _second_shard_run(tmp_path, [(good(1), "Python", "mit")], [(good(2), "Python", "mit")],
+                                       caps={fm.GITHUB.name: 1}, quotas={"python": 10 * fm.MB, "c": 10 * fm.MB})
+    assert done == 2 and state.data["stats"]["langs"]["python"]["dropped"]["source_cap"] == 1
+
+
+def test_shard_all_unselected_language_does_not_raise(tmp_path):
+    env = Env(tmp_path, {"a.parquet": gh_table([(good(1), "Ruby", "mit")])})
+    state, done = env.run()
+    assert done == 1
+    assert state.data["stats"]["langs"]["_unselected"]["dropped"]["language_not_selected"] == 1
+
+
+def test_all_oversized_shard_does_not_raise(tmp_path, monkeypatch):
+    monkeypatch.setattr(fm, "MAX_FILE_BYTES", 10)
+    env = Env(tmp_path, {"a.parquet": gh_table([(good(1), "Python", "mit")])})
+    state, done = env.run()
+    assert done == 1
+    assert state.data["stats"]["langs"]["python"]["dropped"]["too_large"] == 1  # the oversize path really ran
+
+
+def test_schema_error_sums_counters_across_languages(tmp_path):
+    env = Env(tmp_path, {"a.parquet": gh_table([(good(1), "Python", "gpl-3.0"), (good(2), "C", "gpl-3.0"),
+                                                (good(3), "C", "gpl-3.0")])})
+    with pytest.raises(fm.SchemaError, match=r"'license': 3"):
+        env.run()
+
+
+def test_empty_shard_is_not_a_schema_error(tmp_path):
+    env = Env(tmp_path, {"a.parquet": gh_table([])})
+    state, done = env.run()
+    assert done == 1
+
+
+def test_fail_closed_shard_exits_2_from_cli(tmp_path, monkeypatch, capsys):
+    env = Env(tmp_path, {"python/a.parquet": gh_table([(good(1), "Klingon", "mit")])})
+    qf = tmp_path / "q.json"
+    qf.write_text(json.dumps({"quotas_mb": {"python": 1}}))
+    monkeypatch.setattr(fm, "_list_files", lambda a: ["python/a.parquet"])
+    rc = fm.main(["--revision", "a" * 40, "--source", "github-code-clean", "--out-dir", str(env.out),
+                  "--tmp-dir", str(env.tmp), "--quotas", str(qf)],
+                 fetch_factory=lambda *a: (lambda unit: env.fetch(("", "python/a.parquet", None))))
+    assert rc == 2
+    assert "schema error" in capsys.readouterr().err
 
 
 def test_commit_retries_transient_open_failure(tmp_path, monkeypatch):
@@ -578,20 +678,57 @@ def test_malware_signature_drop(text, lang, reason):
     assert fm.drop_reason(text, lang) == reason
 
 
-def test_malware_regex_is_fast_on_adversarial_input():
+def _adversarial_inputs(scale: int):
+    return (_j("ev", "al") + " " * (1_000_000 * scale),
+            _j("ev", "al(") + " " * (1_000_000 * scale),
+            _j("ev", "al( ") * (250_000 * scale),
+            _j("preg_", "replace('") * (100_000 * scale),
+            _j("preg_", "replace(\"") + "a" * (1_000_000 * scale),
+            _j("WS", "O") + "." * (1_000_000 * scale),
+            _j("ass", "ert(") * (250_000 * scale),
+            _j("preg_", "replace('/") * (100_000 * scale),
+            _j("preg_", "replace('/") + "/" * (1_000_000 * scale))
+
+
+def _cpu_time_of(regex, inputs, min_cpu=0.25):
+    """CPU seconds per pass over ``inputs``.
+
+    process_time() ticks in ~15.6 ms steps on Windows, so the pass is repeated until at least
+    ``min_cpu`` seconds of CPU have elapsed (hundreds of ticks) and the total divided by the pass count.
+    """
     import time
-    t = time.time()
-    for s in (_j("ev", "al") + " " * 1_000_000,
-              _j("ev", "al(") + " " * 1_000_000,
-              _j("ev", "al( ") * 250_000,
-              _j("preg_", "replace('") * 100_000,
-              _j("preg_", "replace(\"") + "a" * 1_000_000,
-              _j("WS", "O") + "." * 1_000_000,
-              _j("ass", "ert(") * 250_000,
-              _j("preg_", "replace('/") * 100_000,
-              _j("preg_", "replace('/") + "/" * 1_000_000):
-        fm._MALWARE_RE.search(s)
-    assert time.time() - t < 2
+    passes = 0
+    start = time.process_time()
+    while True:
+        for s in inputs:
+            regex.search(s)
+        passes += 1
+        elapsed = time.process_time() - start
+        if elapsed >= min_cpu:
+            return elapsed / passes
+
+
+# Linear scan: 4x the input costs about 4x the CPU time. Quadratic or exponential backtracking
+# costs 16x or far more. The bound is loose (8x) so noise cannot trip it.
+_SCALING_LIMIT = 8.0
+
+
+def test_malware_regex_is_fast_on_adversarial_input():
+    t_small = _cpu_time_of(fm._MALWARE_RE, _adversarial_inputs(1))
+    t_large = _cpu_time_of(fm._MALWARE_RE, _adversarial_inputs(4))
+    assert t_small < 10, f"adversarial inputs took {t_small:.2f}s CPU per pass"
+    assert t_large / t_small < _SCALING_LIMIT, (t_small, t_large)
+
+
+def _backtracking_ratio(n_small=14, n_large=20):
+    import re
+    bad = re.compile(r"(?:a+)+$")
+    return _cpu_time_of(bad, ["a" * n_large + "!"]) / _cpu_time_of(bad, ["a" * n_small + "!"])
+
+
+def test_scaling_check_detects_catastrophic_backtracking():
+    # An exponential-backtracking pattern must be flagged by the same helper and limit (about 64x).
+    assert _backtracking_ratio() > _SCALING_LIMIT
 
 
 def test_malware_signature_counted_in_pipeline(tmp_path):
