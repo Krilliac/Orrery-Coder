@@ -1415,6 +1415,7 @@ def test_f54_training_error_writes_no_receipt_and_flush_state_is_not_misreported
 
 
 def test_f54_failed_release_commit_does_not_leave_a_receipt_claiming_it_landed(ct, tmp_path, monkeypatch):
+    monkeypatch.setattr(ct, "_retry_sleep", lambda seconds: None, raising=False)
     def make_api_cls(base):
         class Api(base):
             def create_commit(self, **kw):
@@ -1450,3 +1451,123 @@ def test_f54_insufficient_window_reports_uploaded_false(ct, tmp_path, monkeypatc
     )
     res = ct.run_remote_worker(**kw)
     assert res["uploaded"] is False and res["calibration"]["weights_uploaded"] is False and not repos.get("u/cal")
+
+
+# ---------------------------------------------------------------- retries, final-flush failure, receipt restore
+
+
+def _flaky_api_cls(base, *, kind: str, fail_times: int | None):
+    """Hub fake whose state ('state') or release ('release') commits fail ``fail_times`` times (None = always)."""
+    calls = {"n": 0, "failed": 0}
+
+    class Api(base):
+        def create_commit(self, **kw):
+            paths = [op.path_in_repo for op in kw["operations"]]
+            is_state = any(p.startswith("state/") or p == "latest.json" for p in paths)
+            is_release = "CLOUD-TRAIN-RECEIPT.json" in paths
+            if (kind == "state" and is_state) or (kind == "release" and is_release):
+                calls["n"] += 1
+                if fail_times is None or calls["failed"] < fail_times:
+                    calls["failed"] += 1
+                    raise ConnectionError("503 Service Unavailable")
+            return super().create_commit(**kw)
+
+    return Api, calls
+
+
+def _flaky_worker(ct, tmp_path, monkeypatch, *, kind, fail_times, **kw):
+    from orrery import train_lm
+
+    delays: list[float] = []
+    monkeypatch.setattr(ct, "_retry_sleep", delays.append, raising=False)
+    monkeypatch.setitem(train_lm.PRESETS, "tiny", dict(_MICRO_PRESET_TEST))
+    monkeypatch.setattr(train_lm, "main", _fake_train_main(state=True, calibration=False))
+    tok_dir, data_dir = _make_cloud_shard_bundle(tmp_path / "shards")
+    repos, _, FakeHubApi, file_dl = _build_fake_hub_state()
+    api_cls, calls = _flaky_api_cls(FakeHubApi, kind=kind, fail_times=fail_times)
+    worker_kw = _worker_kw(
+        tmp_path, api_cls, file_dl, _make_downloader(tok_dir, data_dir),
+        calibrate_minutes=None, total_tokens=None, min_tokens_per_usd=None, **kw,
+    )
+    return repos, calls, delays, worker_kw
+
+
+@pytest.mark.parametrize("kind", ["state", "release"])
+def test_transient_hub_errors_are_retried_with_backoff_and_everything_lands(ct, tmp_path, monkeypatch, kind):
+    repos, calls, delays, kw = _flaky_worker(ct, tmp_path, monkeypatch, kind=kind, fail_times=2)
+    res = ct.run_remote_worker(**kw)
+    assert calls["failed"] == 2 and delays == [2.0, 4.0]
+    repo = repos["u/cal"]
+    assert res["state_uploaded"] is True and res["release_uploaded"] is True and res["final_state_flush_error"] is None
+    assert {"model.safetensors", "CLOUD-TRAIN-RECEIPT.json", "latest.json", "state/step_000003/training_state.pt"} <= set(repo)
+    committed = json.loads(repo["CLOUD-TRAIN-RECEIPT.json"].decode("utf-8"))
+    assert committed["state_uploaded"] is True and len(committed["state_uploads"]) == 1
+
+
+def test_always_failing_state_upload_still_commits_release_and_receipt_then_fails_the_run(ct, tmp_path, monkeypatch):
+    repos, calls, delays, kw = _flaky_worker(ct, tmp_path, monkeypatch, kind="state", fail_times=None)
+    with pytest.raises(RuntimeError, match="Final training-state upload failed"):
+        ct.run_remote_worker(**kw)
+    assert calls["failed"] == 4 and delays == [2.0, 4.0, 8.0]  # bounded: 4 attempts, no more
+    repo = repos["u/cal"]
+    assert "model.safetensors" in repo and not any(p.startswith("state/") or p == "latest.json" for p in repo)
+    committed = json.loads(repo["CLOUD-TRAIN-RECEIPT.json"].decode("utf-8"))
+    assert committed["state_uploaded"] is False and committed["state_uploads"] == []
+    assert committed["release_uploaded"] is True and committed["uploaded"] is True
+    assert "ConnectionError" in committed["final_state_flush_error"] and committed["final_state_flush_error"] in committed["upload_errors"]
+
+
+def test_always_failing_release_commit_is_bounded_restores_receipt_and_raises(ct, tmp_path, monkeypatch):
+    repos, calls, delays, kw = _flaky_worker(ct, tmp_path, monkeypatch, kind="release", fail_times=None)
+    with pytest.raises(ConnectionError):
+        ct.run_remote_worker(**kw)
+    assert calls["failed"] == 4 and delays == [2.0, 4.0, 8.0]
+    local = json.loads((kw["work_dir"] / "train_out" / "release" / "CLOUD-TRAIN-RECEIPT.json").read_text())
+    assert local["release_uploaded"] is False and local["uploaded_files"] == [] and local["state_uploaded"] is True
+    assert "model.safetensors" not in repos["u/cal"]
+
+
+def test_retries_never_wait_past_the_hard_deadline(ct, tmp_path, monkeypatch):
+    # 12 min budget, launched 719 s ago: ~1 s left, so the 2 s backoff would end past the deadline -> no retry at all.
+    repos, calls, delays, kw = _flaky_worker(
+        ct, tmp_path, monkeypatch, kind="release", fail_times=None, launch_epoch=time.time() - 719.0
+    )
+    with pytest.raises(ConnectionError):
+        ct.run_remote_worker(**kw)
+    assert calls["n"] == 1 and delays == []
+
+
+def test_exception_between_receipt_rewrite_and_commit_restores_the_unclaimed_receipt(ct, tmp_path, monkeypatch):
+    repos, _, kw = _f54_worker(
+        ct, tmp_path, monkeypatch, main=_fake_train_main(state=False, calibration=False),
+        calibrate_minutes=None, total_tokens=None, min_tokens_per_usd=None,
+    )
+    real = ct._checked_files
+    seen = {"n": 0}
+
+    def flaky_checked(files, snapshot_dir, **k):
+        seen["n"] += 1
+        if "CLOUD-TRAIN-RECEIPT.json" in files:  # the receipt snapshot, after the claiming rewrite
+            raise OSError("snapshot of the receipt failed")
+        return real(files, snapshot_dir, **k)
+
+    monkeypatch.setattr(ct, "_checked_files", flaky_checked)
+    with pytest.raises(OSError, match="snapshot of the receipt failed"):
+        ct.run_remote_worker(**kw)
+    local = json.loads((kw["work_dir"] / "train_out" / "release" / "CLOUD-TRAIN-RECEIPT.json").read_text())
+    assert local["release_uploaded"] is False and local["uploaded"] is False and local["uploaded_files"] == []
+    assert "CLOUD-TRAIN-RECEIPT.json" not in repos.get("u/cal", {})
+
+
+def test_release_file_hashes_come_from_the_snapshot_copy_not_a_second_read(ct, tmp_path, monkeypatch):
+    repos, _, kw = _f54_worker(
+        ct, tmp_path, monkeypatch, main=_fake_train_main(state=False, calibration=False),
+        calibrate_minutes=None, total_tokens=None, min_tokens_per_usd=None,
+    )
+    reread: list[str] = []
+    real_sha = ct._sha256_file
+    monkeypatch.setattr(ct, "_sha256_file", lambda path: (reread.append(Path(path).name), real_sha(path))[1])
+    res = ct.run_remote_worker(**kw)
+    assert "model.safetensors" not in reread and reread == []  # no state upload here, so nothing else hashes either
+    entry = next(e for e in res["uploaded_files"] if e["path"] == "model.safetensors")
+    assert entry["sha256"] == _sha(repos["u/cal"]["model.safetensors"])

@@ -1748,7 +1748,7 @@ def test_b5_wall_deadline_with_slow_upload_and_sigterm_flush(tmp_path, monkeypat
     tok_dir, data_dir = _make_cloud_shard_bundle(tmp_path / "shards")
     monkeypatch.setitem(train_lm.PRESETS, "tiny", dict(_MICRO_PRESET_TEST))
 
-    _, _, FakeHubApi, file_dl = _build_fake_hub_state()
+    repos, _, FakeHubApi, file_dl = _build_fake_hub_state()
 
     def _dl_staged(*, repo_id, repo_type, local_dir, token=None, allow_patterns=None):
         dst = Path(local_dir)
@@ -1793,6 +1793,14 @@ def test_b5_wall_deadline_with_slow_upload_and_sigterm_flush(tmp_path, monkeypat
     assert res["background_upload_count"] >= 1
     assert res["upload_errors"] == []
     assert res["finished_before_deadline"] is True
+    # The receipt's state upload records are exactly what the background thread (plus final flush) completed.
+    assert len(res["state_uploads"]) == res["background_upload_count"] >= 1
+    assert res["state_uploaded"] is True and res["uploaded"] is True
+    last = res["state_uploads"][-1]
+    hub = repos["u/ckpt"]
+    assert last["pointer_sha256"] == hashlib.sha256(hub["latest.json"]).hexdigest()
+    assert last["sha256"] == hashlib.sha256(hub[last["path"]]).hexdigest()
+    assert json.loads(hub["latest.json"].decode("utf-8"))["path"] == last["path"]
 
     # (b) SIGTERM mid-training cleanly flushes loadable training_state.pt
     sig_out = tmp_path / "sigterm_out"
@@ -2209,14 +2217,23 @@ def test_new7_flush_failure_does_not_mask_training_exception(tmp_path, monkeypat
     assert "hub unreachable" not in str(ei.value)
     assert "hub unreachable during flush" in capsys.readouterr().err
 
-    # A flush failure after a SUCCESSFUL training run still surfaces (it must not be swallowed)
-    monkeypatch.setattr(train_lm, "main", lambda argv: {"steps_completed": 0})
-    with pytest.raises(OSError, match="hub unreachable"):
+    # A flush failure after a SUCCESSFUL training run still surfaces (it must not be swallowed), but only after the
+    # release commit and the receipt (which records the failure) have been written.
+    rel = tmp_path / "rel"
+    rel.mkdir()
+    (rel / "model.safetensors").write_bytes(b"w")
+    monkeypatch.setattr(train_lm, "main", lambda argv: {"steps_completed": 0, "release_dir": str(rel)})
+    monkeypatch.setattr(ct, "_retry_sleep", lambda seconds: None)
+    repos, _, FakeHubApi2, _ = _build_fake_hub_state()
+    with pytest.raises(RuntimeError, match="Final training-state upload failed.*hub unreachable"):
         ct.run_remote_worker(
             staging_repo="u/s", checkpoint_repo="u/n7b", preset="tiny", max_minutes=5, steps=2, seq_len=16,
-            batch_size=2, grad_accum=1, device_spec="cpu", work_dir=tmp_path / "w2", api=FakeHubApi(),
+            batch_size=2, grad_accum=1, device_spec="cpu", work_dir=tmp_path / "w2", api=FakeHubApi2(),
             downloader=dl, file_downloader=file_dl, force_single_process=True,
         )
+    receipt = json.loads(repos["u/n7b"]["CLOUD-TRAIN-RECEIPT.json"].decode("utf-8"))
+    assert "model.safetensors" in repos["u/n7b"] and receipt["state_uploaded"] is False
+    assert "hub unreachable" in receipt["final_state_flush_error"]
 
 
 # --------------------------------------------------------------------------------------

@@ -836,7 +836,9 @@ def _local_assert_not_link_or_reparse(path: Path) -> Any:
     return info
 
 
-def _local_check_and_snapshot(path: Path, destination: Path | None = None, *, root: Path | None = None, scan: Any = None) -> None:
+def _local_check_and_snapshot(
+    path: Path, destination: Path | None = None, *, root: Path | None = None, scan: Any = None, digest: Any = None
+) -> None:
     """Standalone copy of orrery.safe_upload.check_and_snapshot (the remote worker ships this one file alone)."""
     selected_root = Path(root) if root is not None else Path(path).parent
     abs_root = Path(os.path.abspath(selected_root))
@@ -897,6 +899,8 @@ def _local_check_and_snapshot(path: Path, destination: Path | None = None, *, ro
                     scan(data)
                 if output is not None:
                     output.write(chunk)
+                if digest is not None:
+                    digest.update(chunk)
                 tail = data[-128:]
 
 
@@ -977,14 +981,17 @@ def _refuse_home_path(data: bytes) -> None:
         raise ValueError("Refusing to stage a file containing an absolute home path")
 
 
-def _check_staging_file(path: Path, destination: Path | None = None, *, root: Path | None = None) -> None:
+def _check_staging_file(
+    path: Path, destination: Path | None = None, *, root: Path | None = None, digest: Any = None
+) -> None:
     """Validate the same bytes that go to the private upload snapshot.
 
     Refuses symlinks, junctions/reparse points, hardlinks (st_nlink > 1), paths
     resolving outside their selected root, and opened-handle identity mismatches
     (orrery.safe_upload), then refuses file content containing an absolute home path.
     """
-    _safe_upload().check_and_snapshot(path, destination, root=root, scan=_refuse_home_path)
+    extra = {} if digest is None else {"digest": digest}
+    _safe_upload().check_and_snapshot(path, destination, root=root, scan=_refuse_home_path, **extra)
 
 
 def _collect_staging_files(
@@ -1089,7 +1096,9 @@ def _checked_files(
     snapshot_dir: Path | None,
     *,
     root: Path | None = None,
+    digests: dict[str, str] | None = None,
 ) -> dict[str, Path]:
+    """Check and snapshot ``files``; ``digests`` (optional) receives each name's sha256 of the bytes snapshotted."""
     checked = {}
     for index, (name, item) in enumerate(files.items()):
         _safe_upload().validate_upload_name(name)
@@ -1098,7 +1107,10 @@ def _checked_files(
         else:
             path, item_root = item, root
         snapshot = snapshot_dir / str(index) if snapshot_dir is not None else None
-        _check_staging_file(path, snapshot, root=item_root)
+        digest = hashlib.sha256() if digests is not None else None
+        _check_staging_file(path, snapshot, root=item_root, digest=digest)
+        if digests is not None:
+            digests[name] = digest.hexdigest()
         checked[name] = snapshot or path
     return checked
 
@@ -2355,6 +2367,41 @@ def pull_cloud_checkpoint(
     }
 
 
+# Transient Hub errors (5xx, connection resets) must not cost a multi-hour run its weights. Bounded exponential
+# backoff: at most _UPLOAD_RETRY_ATTEMPTS tries (2 s + 4 s + 8 s of waiting), and never a wait that would end
+# past the hard job deadline (the money cap). Programming/containment errors (ValueError, TypeError, KeyError)
+# are not retried. The HF Jobs SIGTERM->SIGKILL grace period could not be verified (no documentation reachable
+# from this tree), so the worst-case extra wait of a flush is kept to those 14 s plus the commits themselves.
+_UPLOAD_RETRY_ATTEMPTS = 4
+_UPLOAD_RETRY_BASE_S = 2.0
+_UPLOAD_RETRY_MAX_S = 30.0
+
+
+def _retry_sleep(seconds: float) -> None:
+    time.sleep(seconds)
+
+
+def _with_upload_retry(fn: Any, *, what: str, deadline_epoch: float) -> Any:
+    attempt = 0
+    while True:
+        try:
+            return fn()
+        except (ValueError, TypeError, KeyError):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            attempt += 1
+            delay = min(_UPLOAD_RETRY_MAX_S, _UPLOAD_RETRY_BASE_S * (2 ** (attempt - 1)))
+            if attempt >= _UPLOAD_RETRY_ATTEMPTS or time.time() + delay >= float(deadline_epoch):
+                raise
+            print(
+                f"WARNING: {what} failed ({type(exc).__name__}: {_redact(str(exc))}); "
+                f"retry {attempt}/{_UPLOAD_RETRY_ATTEMPTS - 1} in {delay:.0f}s",
+                file=sys.stderr,
+                flush=True,
+            )
+            _retry_sleep(delay)
+
+
 def _upload_training_state_snapshot(
     *,
     api_obj: Any,
@@ -2643,15 +2690,19 @@ class _BackgroundCheckpointUploader:
             except (FileNotFoundError, PermissionError):
                 return None
             try:
-                info = _upload_training_state_snapshot(
-                    api_obj=self.api_obj,
-                    checkpoint_repo=self.checkpoint_repo,
-                    local_state_file=staged_copy,
-                    step=step,
-                    run_id=run_id,
-                    work_dir=self.work_dir,
-                    token=self.token,
-                    pointer_extra=self.pointer_extra,
+                info = _with_upload_retry(
+                    lambda: _upload_training_state_snapshot(
+                        api_obj=self.api_obj,
+                        checkpoint_repo=self.checkpoint_repo,
+                        local_state_file=staged_copy,
+                        step=step,
+                        run_id=run_id,
+                        work_dir=self.work_dir,
+                        token=self.token,
+                        pointer_extra=self.pointer_extra,
+                    ),
+                    what=f"state upload step={int(step)}",
+                    deadline_epoch=self.launch_epoch + self.total_budget_s,
                 )
             finally:
                 try:
@@ -3162,6 +3213,7 @@ def run_remote_worker(
     train_start_epoch = time.time()
     metrics: dict[str, Any] | None = None
     final_upload_info: dict[str, Any] | None = None
+    final_flush_error: str | None = None
     try:
         metrics = train_lm.main(train_argv)
     except BaseException:
@@ -3178,7 +3230,14 @@ def run_remote_worker(
                 )
         raise
     else:
-        final_upload_info = uploader.stop_and_flush(final_metrics=metrics) if uploader is not None else None
+        if uploader is not None:
+            try:
+                final_upload_info = uploader.stop_and_flush(final_metrics=metrics)
+            except Exception as flush_exc:  # noqa: BLE001
+                # Keep going: the release commit and the receipt matter more than the last state upload. The failure
+                # is recorded in the receipt and re-raised (non-zero exit) once those are written.
+                final_flush_error = f"{type(flush_exc).__name__}: {_redact(str(flush_exc))}"
+                print(f"WARNING: final checkpoint flush failed: {final_flush_error}", file=sys.stderr, flush=True)
 
     finish_epoch = time.time()
     release_dir = Path(metrics["release_dir"]) if is_main_rank else None
@@ -3288,7 +3347,8 @@ def run_remote_worker(
         "calibration": calibration_receipt,
         "background_upload_count": uploader.upload_count if uploader is not None else 0,
         "last_state_upload": final_upload_info or (uploader.last_upload_info if uploader is not None else None),
-        "upload_errors": list(uploader.errors) if uploader is not None else [],
+        "upload_errors": (list(uploader.errors) if uploader is not None else []) + ([final_flush_error] if final_flush_error else []),
+        "final_state_flush_error": final_flush_error,
         "finished_before_deadline": finish_epoch <= (eff_launch_epoch + total_budget_s),
         "elapsed_from_launch_seconds": round(finish_epoch - eff_launch_epoch, 4),
         # Upload status is derived from what happened, never from the plan. ``state_uploaded`` is true once a
@@ -3341,33 +3401,39 @@ def run_remote_worker(
             others = {p.name: p for p in upload_candidates if p.name != receipt_name}
             (Path(snapshot) / "files").mkdir()
             (Path(snapshot) / "receipt").mkdir()
-            files = _checked_files(others, Path(snapshot) / "files", root=upload_dir)
+            digests: dict[str, str] = {}
+            files = _checked_files(others, Path(snapshot) / "files", root=upload_dir, digests=digests)
             listing = [
-                {"path": name, "sha256": _sha256_file(path), "size_bytes": int(path.stat().st_size)}
+                {"path": name, "sha256": digests[name], "size_bytes": int(path.stat().st_size)}
                 for name, path in files.items()
             ]
             listing.append({"path": receipt_name, "sha256": None, "size_bytes": None})
             committed_receipt = dict(receipt)
             committed_receipt.update(release_uploaded=True, uploaded=True, uploaded_files=listing)
-            committed_receipt = portable_value(committed_receipt, eff_work)
-            receipt_path.write_text(json.dumps(committed_receipt, indent=2) + "\n", encoding="utf-8")
-            receipt_files = _checked_files({receipt_name: receipt_path}, Path(snapshot) / "receipt", root=upload_dir)
-            ops = [
-                CommitOperationAdd(path_in_repo=name, path_or_fileobj=str(path))
-                for name, path in {**files, **receipt_files}.items()
-            ]
-            commit_kw: dict[str, Any] = {
-                "repo_id": checkpoint_repo,
-                "repo_type": "model",
-                "operations": ops,
-                "commit_message": f"Upload Orrery-Zero cloud release (step={steps_done})",
-            }
-            if eff_token is not None:
-                commit_kw["token"] = eff_token
             try:
-                info = api_obj.create_commit(**commit_kw)
+                # From the first rewrite on, any failure (including KeyboardInterrupt) restores the local receipt
+                # without the release claim: only a successful commit may leave it claiming the upload.
+                committed_receipt = portable_value(committed_receipt, eff_work)
+                receipt_path.write_text(json.dumps(committed_receipt, indent=2) + "\n", encoding="utf-8")
+                receipt_files = _checked_files({receipt_name: receipt_path}, Path(snapshot) / "receipt", root=upload_dir)
+                ops = [
+                    CommitOperationAdd(path_in_repo=name, path_or_fileobj=str(path))
+                    for name, path in {**files, **receipt_files}.items()
+                ]
+                commit_kw: dict[str, Any] = {
+                    "repo_id": checkpoint_repo,
+                    "repo_type": "model",
+                    "operations": ops,
+                    "commit_message": f"Upload Orrery-Zero cloud release (step={steps_done})",
+                }
+                if eff_token is not None:
+                    commit_kw["token"] = eff_token
+                info = _with_upload_retry(
+                    lambda: api_obj.create_commit(**commit_kw),
+                    what="release commit",
+                    deadline_epoch=eff_launch_epoch + total_budget_s,
+                )
             except BaseException:
-                # The commit did not land: the local receipt must not keep claiming it did.
                 receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
                 raise
         receipt["release_uploaded"] = True
@@ -3379,6 +3445,11 @@ def run_remote_worker(
         receipt = portable_value(receipt, eff_work)
         receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
+    if final_flush_error:
+        raise RuntimeError(
+            f"Final training-state upload failed after retries ({final_flush_error}); the release and receipt "
+            f"were still written (state_uploaded={receipt['state_uploaded']})."
+        )
     if calibration_receipt is not None and calibration_receipt["aborted_below_plan"]:
         raise RuntimeError(
             f"Calibration failed budget gate: measured {tok_per_usd:.0f} tokens/$ "
