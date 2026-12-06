@@ -28,6 +28,9 @@ GUEST_SYSTEMROOT = "C:\\Windows"
 VM_ID = "00000000-0000-0000-0000-000000000001"
 
 
+GUEST_ERRORS: list[str] = []  # tracebacks of exceptions a FakeGuest hit while handling a job (checked when the fake_home fixture ends)
+
+
 @pytest.fixture
 def fake_home(tmp_path, monkeypatch):
     """The profile the mapping allowlist sees: a scratch directory, so fixtures under the real temp dir (which lives in
@@ -37,7 +40,12 @@ def fake_home(tmp_path, monkeypatch):
     monkeypatch.setattr(mapping, "_home", lambda: home)
     from orrery.exec_isolation import wsb  # fixtures live under the real temp dir, which toolchains may not be inside in real use
     monkeypatch.setattr(wsb.WsbSession, "_forbidden_inside", lambda self: [])
-    return home
+    GUEST_ERRORS.clear()
+    yield home
+    if GUEST_ERRORS:  # a fake guest thread died inside a job (e.g. a copytree sharing violation): without this the host only sees a timeout
+        errors = list(GUEST_ERRORS)
+        GUEST_ERRORS.clear()
+        pytest.fail("the fake guest raised while handling a job:\n" + "\n".join(errors))
 
 
 class ScriptedExecutor:
@@ -202,6 +210,9 @@ class FakeGuest(threading.Thread):
         result becomes visible to the host only at the very end, exactly like the real runner's atomic rename."""
         try:
             self._handle(host)
+        except Exception:  # never let the thread die silently: the host would only see GuestUnresponsive
+            import traceback
+            GUEST_ERRORS.append(host.name + ": " + traceback.format_exc())
         finally:
             self.finished.add(host.name)
 

@@ -322,7 +322,7 @@ def apply_tree(root: Path, entries: list[Entry]) -> None:
         except bundle.BundleError:
             raise UntrustedData("the guest's work tree cannot be stored on this host") from None
         except OSError as exc:
-            if _is_name_error(exc):  # a path too long for this host, a short-name collision, ...: the GUEST's data is the cause
+            if _is_name_error(exc, staging):  # a path too long for this host, a short-name collision, ...: the GUEST's data is the cause
                 raise UntrustedData("the guest's work tree cannot be stored on this host") from None
             raise  # a full disk, a permission or a sharing violation is the HOST's problem: a refusal, not a verdict on the sample
         for name in TREE_DIRS:
@@ -354,14 +354,28 @@ def apply_tree(root: Path, entries: list[Entry]) -> None:
             safe_rmtree(leftover)
 
 
-_NAME_ERRNOS = frozenset({errno.ENAMETOOLONG, errno.EEXIST, errno.EINVAL, errno.ENOENT, errno.ENOTDIR})
-_NAME_WINERRORS = frozenset({3, 123, 161, 183, 206, 267})  # path not found, invalid name, bad path, already exists, name too long, directory name invalid
+_NAME_ERRNOS = frozenset({errno.ENAMETOOLONG, errno.EEXIST, errno.EINVAL})  # only a name can cause these
+_NAME_WINERRORS = frozenset({123, 183, 206})  # invalid name, already exists, name too long
+_MISSING_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR})  # a component is missing or not a directory: the guest's path, or the host's folder
+_MISSING_WINERRORS = frozenset({3, 161, 267})  # path not found (what an over-long path looks like), bad path, directory name invalid
 
 
-def _is_name_error(exc: OSError) -> bool:
+def _is_name_error(exc: OSError, staging: str | os.PathLike | None = None) -> bool:
     """True only for errors a hostile or odd NAME can cause (too long, invalid, colliding). ENOSPC, EACCES, sharing violations and the like
-    are host conditions and stay refusals."""
-    return exc.errno in _NAME_ERRNOS or getattr(exc, "winerror", None) in _NAME_WINERRORS
+    are host conditions and stay refusals. A MISSING component (ENOENT, ENOTDIR, winerror 3/161/267) is the guest's only when the host side is
+    intact: the staging folder still exists and the error names a path under it (or none)."""
+    winerror = getattr(exc, "winerror", None)
+    if exc.errno in _NAME_ERRNOS or winerror in _NAME_WINERRORS:
+        return True
+    if exc.errno in _MISSING_ERRNOS or winerror in _MISSING_WINERRORS:
+        if staging is None or not os.path.isdir(staging):
+            return False  # the host's own folder is gone: that is a host error
+        if exc.filename is None:
+            return True
+        base = os.path.normcase(os.path.abspath(os.fspath(staging)))
+        target = os.path.normcase(os.path.abspath(os.fsdecode(exc.filename)))
+        return target == base or target.startswith(base + os.sep)
+    return False
 
 
 def safe_rmtree(path: str | os.PathLike, *, on_visit: Callable[[str], None] | None = None) -> bool:

@@ -109,25 +109,46 @@ def seccomp_pipe() -> int:
 UNREADABLE_TREE = 1 << 60  # what _tree_bytes reports when it cannot look into the tree: over any quota
 
 
-def _tree_bytes(path: str) -> int:
+MAX_CONSECUTIVE_MISSES = 3  # polls in a row in which the same top-level entry vanished mid-walk: a temp file is gone once, a hiding job keeps doing it
+
+
+def _top_entry(root: str, path: str) -> str:
+    rel = os.path.relpath(path, root)
+    return rel.split(os.sep)[0] if rel not in (".", "") else "."
+
+
+def _tree_bytes(path: str, misses: dict[str, int] | None = None) -> int:
     """Bytes under ``path``. A directory (or file) that cannot be read counts as over quota: a job that makes a directory it cannot
     list (mode 0300) must not hide what is in it from the watcher. One that VANISHED between the listing and the look (ENOENT: a
-    compiler's or the interpreter's temp file) is simply gone and counts for nothing."""
+    compiler's or the interpreter's temp file) is simply gone and counts for nothing, unless the same top-level entry keeps vanishing poll
+    after poll (``misses`` carries the count between the watcher's polls: renaming a tree back and forth to dodge the walk)."""
     total = 0
     unreadable = []
+    missed: set[str] = set()
 
     def walk_error(error: OSError) -> None:
         if error.errno != errno.ENOENT:
             unreadable.append(error)
+        else:
+            missed.add(_top_entry(path, error.filename) if error.filename else ".")
 
     for base, _dirs, files in os.walk(path, onerror=walk_error):
         for name in files:
+            full = os.path.join(base, name)
             try:
-                total += os.lstat(os.path.join(base, name)).st_size
+                total += os.lstat(full).st_size
             except FileNotFoundError:
-                continue
+                missed.add(_top_entry(path, full))
             except OSError:
                 unreadable.append(name)
+    if misses is not None:
+        for key in list(misses):
+            if key not in missed:
+                del misses[key]  # it did not vanish this time: the run of misses is over
+        for key in missed:
+            misses[key] = misses.get(key, 0) + 1
+            if misses[key] >= MAX_CONSECUTIVE_MISSES:
+                unreadable.append(key)
     return UNREADABLE_TREE if unreadable else total
 
 
@@ -136,10 +157,11 @@ def _space_drained(free_at_start: int | None, free_now: int | None, limit: int) 
     return free_at_start is not None and free_now is not None and free_at_start - free_now > 2 * limit
 
 
-def _quota_exceeded(job_root: str, limit: int, free_at_start: int | None, free_now: int | None) -> bool:
+def _quota_exceeded(job_root: str, limit: int, free_at_start: int | None, free_now: int | None,
+                    misses: dict[str, int] | None = None) -> bool:
     """The watcher's verdict: the tree walk is over ``limit`` (or cannot be read), or the disk lost more than twice the limit."""
     # space held by files a job unlinked while keeping them open is not in the walk, but it is gone from the disk
-    return _space_drained(free_at_start, free_now, limit) or _tree_bytes(job_root) > limit
+    return _space_drained(free_at_start, free_now, limit) or _tree_bytes(job_root, misses) > limit
 
 
 def _free_bytes(path: str) -> int | None:
@@ -236,8 +258,9 @@ class BwrapExecutor:
         def watch() -> None:
             limit = self.rlimits["max_tree_mb"] << 20
             free_at_start = _free_bytes(self.job_root)
+            misses: dict[str, int] = {}
             while not stop.wait(0.2):
-                if _quota_exceeded(self.job_root, limit, free_at_start, _free_bytes(self.job_root)):
+                if _quota_exceeded(self.job_root, limit, free_at_start, _free_bytes(self.job_root), misses):
                     over_quota.set()
                     _kill_session(proc.pid)
                     return

@@ -407,6 +407,7 @@ class WsbSession:
         self._stuck = False
         self.boots: list[float] = []
         self.restarts = 0
+        self.untrusted_tooluse_samples = 0  # tool-use calls that failed as untrusted (unpackable tree, hostile result): counted, never an abort
         self.not_quiet_samples = 0  # jobs that could not be stopped: failed as untrusted, VM replaced (counted, never an abort)
         self._warned_disk = False
         self._closed = False
@@ -531,7 +532,8 @@ class WsbSession:
 
     def summary(self) -> dict:
         """Counters for the run report."""
-        return {"boots": len(self.boots), "restarts": self.restarts, "not_quiet_samples": self.not_quiet_samples}
+        return {"boots": len(self.boots), "restarts": self.restarts, "not_quiet_samples": self.not_quiet_samples,
+                "untrusted_tooluse_samples": self.untrusted_tooluse_samples}
 
     def close(self) -> None:
         with self._state:
@@ -542,6 +544,10 @@ class WsbSession:
                 logging.getLogger("orrery.exec_isolation").warning(
                     "windows-sandbox: %d sample(s) could not be stopped inside the guest and failed as untrusted_result (the VM was "
                     "replaced each time)", self.not_quiet_samples)
+            if self.untrusted_tooluse_samples:
+                logging.getLogger("orrery.exec_isolation").warning(
+                    "windows-sandbox: %d tool-use call(s) failed as untrusted (the tree could not be sent, or the guest's result was refused)",
+                    self.untrusted_tooluse_samples)
             thread = self._restart_thread
         if thread is not None:
             thread.join(timeout=120)  # outside the state lock: the thread needs it to notice that we are closed
@@ -761,22 +767,25 @@ def run_tooluse(session: WsbSession, request: dict) -> dict:
     try:
         payload = wire.pack_sandbox_tree(root)
     except wire.UntrustedData:  # the model's own files cannot be sent: that sample fails as untrusted, the run goes on
-        return untrusted_tooluse()
+        return untrusted_tooluse(session)
     result, out, _plan = session.execute(lambda job: langspec.win_tooluse(session.cfg, request, job), lambda plan: payload,
                                          request["limits"].get("wall_time_s"))
     if result is None:
         return {"exit": -1, "stdout": b"", "stderr": b"", "truncated": False, "timed_out": True}
     if result is wire.UNTRUSTED:
-        return untrusted_tooluse()
-    return finish_tooluse(root, result, out, request["limits"]["max_stderr_bytes"])
+        return untrusted_tooluse(session)
+    return finish_tooluse(root, result, out, request["limits"]["max_stderr_bytes"], session)
 
 
-def untrusted_tooluse() -> dict:
+def untrusted_tooluse(session=None) -> dict:
+    """The outcome of a tool-use call that failed as untrusted; counted on ``session`` (wsb and wsl sessions both keep the counter)."""
+    if session is not None and hasattr(session, "untrusted_tooluse_samples"):
+        session.untrusted_tooluse_samples += 1
     return {"exit": -1, "stdout": b"", "stderr": b"[sandbox: " + wire.UNTRUSTED_FLAG.encode() + b"]", "truncated": False,
             "timed_out": False}
 
 
-def finish_tooluse(root: Path, result: wire.JobResult, out: bytes | None, max_stderr: int) -> dict:
+def finish_tooluse(root: Path, result: wire.JobResult, out: bytes | None, max_stderr: int, session=None) -> dict:
     """Store the returned tree on the host and build the tool outcome. Shared with the wsl backend."""
     if result.status != "ok" or len(result.steps) != 1:
         raise ExecutionRefused("the guest could not run the job")
@@ -787,7 +796,7 @@ def finish_tooluse(root: Path, result: wire.JobResult, out: bytes | None, max_st
         try:
             wire.apply_tree(root, wire.verify_bundle_bytes(out, result))
         except wire.UntrustedData:
-            return untrusted_tooluse()
+            return untrusted_tooluse(session)
     if result.bundle_overflow or result.bundle_dropped:
         note = (b"\n[sandbox: some files could not be returned and were dropped]" if result.bundle_dropped else
                 b"\n[sandbox: the work directory exceeded the transfer limit; its changes were discarded]")

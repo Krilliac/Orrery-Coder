@@ -15,6 +15,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import string
 import subprocess
 import sys
@@ -572,12 +573,17 @@ class Win32UserApi:
         def refuse(error: OSError) -> None:
             raise JobUserError("cannot list a work path to verify its owner")
 
-        if self.owner_sid(path) != sid:
-            raise JobUserError("a work path is not owned by the job user")
+        def check(entry: str) -> None:
+            info = os.lstat(entry)  # never through a link: a junction or symlink would show (and walk into) some other tree's owner
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                raise JobUserError("a work path contains a link")
+            if self.owner_sid(entry) != sid:
+                raise JobUserError("a work path is not owned by the job user")
+
+        check(path)
         for base, dirs, files in os.walk(path, onerror=refuse):
             for name in dirs + files:
-                if self.owner_sid(os.path.join(base, name)) != sid:
-                    raise JobUserError("a work path is not owned by the job user")
+                check(os.path.join(base, name))
 
     def deny(self, path: str, sid: str) -> None:
         self._icacls(path, "/deny", f"*{sid}:(OI)(CI)F")

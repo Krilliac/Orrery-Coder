@@ -202,6 +202,7 @@ class WslSession:
         self._verified_jobs: int | None = None  # None = verification required
         self._terminate_first = False  # a suspicious job ran: restart the distro before verifying it again
         self._never_started = True  # a new session restarts the distro before its first verification (a previous process may have died mid-job)
+        self.untrusted_tooluse_samples = 0  # tool-use calls that failed as untrusted: counted, logged at close, never an abort
         self.close_errors: list[str] = []  # a terminate that failed at close: recorded, the next session restarts the distro anyway
         self._capabilities: dict = {"languages": {}, "shells": {}}
         self.verifications = 0
@@ -215,9 +216,16 @@ class WslSession:
             self._host_lock = HostLock(_lock_dir() / f"orrery_wsl_{self.cfg.distro}.lock")
         self._host_lock.acquire(self.cfg.lock_timeout_s)
 
+    def summary(self) -> dict:
+        return {"verifications": self.verifications, "untrusted_tooluse_samples": self.untrusted_tooluse_samples}
+
     def close(self) -> None:
         with self._state:
             self._closed = True
+            if self.untrusted_tooluse_samples:
+                logging.getLogger("orrery.exec_isolation").warning(
+                    "wsl: %d tool-use call(s) failed as untrusted (the tree could not be sent, or the guest's result was refused)",
+                    self.untrusted_tooluse_samples)
             if self._terminate_first:  # a suspicious job ran and the distro was never restarted: do it now, a new process starts clean
                 self._terminate_first = False
                 try:
@@ -244,6 +252,13 @@ class WslSession:
         default, version = listing[cfg.distro]
         if default or version != 2:
             raise ExecutionRefused("the dedicated wsl distro must be WSL2 and must not be the default distro")
+        if self._verified_jobs is not None or self._terminate_first or self._never_started:
+            # Restart the (now known to be dedicated, non-default WSL2) distro so a new verification starts from a clean namespace. Only here:
+            # after the host lock is ours (no other process's job is killed) and after the identity checks (a general-purpose distro is
+            # never terminated).
+            self.transport.terminate()
+            self._terminate_first = False
+            self._never_started = False
         flags = self.transport.lxss_flags()
         if flags is None:
             raise ExecutionRefused("the registry flags of the wsl distro could not be read; refusing")
@@ -280,10 +295,6 @@ class WslSession:
     def ensure_ready(self) -> None:
         with self._state:
             if self._verified_jobs is None or self._verified_jobs >= self.cfg.max_batch_jobs:
-                if self._verified_jobs is not None or self._terminate_first or self._never_started:
-                    self.transport.terminate()
-                self._terminate_first = False
-                self._never_started = False
                 self.verify()
 
     def capabilities(self) -> dict:
@@ -382,14 +393,14 @@ def wsl_backend(**request):
         try:
             payload = wire.pack_sandbox_tree(root)
         except wire.UntrustedData:  # the model's own files cannot be sent: that sample fails as untrusted, the run goes on
-            return untrusted_tooluse()
+            return untrusted_tooluse(session)
         result, out = session.execute(lambda job, caps: langspec.linux_tooluse(request, job, caps, rlimits), lambda: payload,
                                       request["limits"].get("wall_time_s"))
         if result is None:
             return {"exit": -1, "stdout": b"", "stderr": b"", "truncated": False, "timed_out": True}
         if result is wire.UNTRUSTED:
-            return untrusted_tooluse()
-        return finish_tooluse(root, result, out, request["limits"]["max_stderr_bytes"])
+            return untrusted_tooluse(session)
+        return finish_tooluse(root, result, out, request["limits"]["max_stderr_bytes"], session)
     if kind == "multilang":
         outcome_type = request.get("outcome_type")
         if outcome_type is None:

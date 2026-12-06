@@ -66,16 +66,15 @@ _WINDOWS_PASSTHROUGH = (
 )
 
 
-_UNPORTABLE_PART = re.compile(r"~[0-9]|[<>\"|?*:\x00-\x1f]|[. ]$|^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9]|lpt[0-9])(?:\..*)?[ .]*$", re.IGNORECASE)
-
-
-def _refuse_unportable_names(relative: str) -> None:
-    """The isolation backends move this tree to a Windows or Linux guest and back: a file name they refuse (an NTFS 8.3 ``~1`` alias,
-    a reserved device name, a trailing dot or space, characters Windows does not allow) must be a tool error here, not make every later
-    ``run`` of the sample fail to pack. Mirrors ``orrery.exec_isolation.guest.bundle.valid_relpath``."""
-    for part in re.split(r"[\\/]", relative):
-        if part and _UNPORTABLE_PART.search(part):
-            raise SandboxError("this file name is not allowed in the sandbox (no ~<digit>, device names, trailing dot or space, or <>\"|?*:)")
+def _refuse_unportable_names(relative_to_work: str) -> None:
+    """The isolation backends move this tree to a Windows or Linux guest and back, and the transfer format refuses some names (an NTFS 8.3
+    ``~1`` alias, device names such as ``con`` or ``com1`` (also the superscript digits), a trailing dot or space, characters Windows does not
+    allow, names over 200 UTF-8 bytes, depth over 16, names that do not encode). Such a name must be a tool error here, not make every
+    later ``run`` of the sample fail to pack. The check IS the transfer format's own (``bundle.valid_relpath``), applied to the
+    resolved path as it will appear in the bundle (under ``work/``), so ``./x`` and ``a/../x`` are judged as ``x``."""
+    from orrery.exec_isolation.guest import bundle
+    if not bundle.valid_relpath("work/" + relative_to_work):
+        raise SandboxError("this file name is not allowed in the sandbox (no ~<digit>, device names, trailing dot or space, <>\"|?*:, over 200 bytes or 16 levels)")
 
 
 class SandboxError(RuntimeError):
@@ -565,10 +564,10 @@ class Sandbox:
         return target
 
     def write_file(self, relative: str, content: str | bytes) -> int:
-        _refuse_unportable_names(relative)
         target = self.resolve(relative)
         if target == self.workdir:
             raise SandboxError("cannot write the working directory itself")
+        _refuse_unportable_names(target.relative_to(self.workdir).as_posix())
         data = content if isinstance(content, bytes) else content.encode("utf-8")
         if len(data) > MAX_WRITE_FILE_BYTES or self._bytes_written + len(data) > MAX_WORK_WRITE_BYTES:
             raise SandboxError("work file write limit exceeded")
