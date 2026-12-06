@@ -42,3 +42,11 @@ Tests: `PYTHONPATH=. python -m pytest orrery-zero/tooluse/test_tooluse.py -q` (a
 g++ and csc when present, and skips what is missing).
 
 Isolated execution (Windows Sandbox / WSL) of model code: see `orrery-zero/exec_isolation/README.md`.
+
+## Under-trained-token check (C5-U1)
+
+`orrery-zero/eval/undertrained_tokens.py --checkpoint <release dir|.safetensors|.pt> --histogram <token_histogram.npy>`
+reports the cosine of every embedding row to the mean of the never-trained rows (zero count in the histogram; the path is
+always an argument) and the ordinary tokens nearest to rows 4, 5 and 16-21. Code and CPU fixture test
+(`eval/test_undertrained_tokens.py`) are done. **Deferred:** running it on a real trained checkpoint (none exists yet for
+v2r1/v4r1; needs a GPU-trained model). The v4r1 histogram has 65 zero-count ids out of 32,768.
