@@ -578,6 +578,9 @@ def build_parser():
     p.add_argument("--truncate-response", action="store_true")
     p.add_argument("--tool-dialogues", action="store_true",
                    help="Train assistant JSON actions with native tool observation roles")
+    p.add_argument("--tool-schema", choices=tool_protocol.schema_names(), default=tool_protocol.BUILTIN_SCHEMA,
+                   help="Declared tool set for --tool-dialogues (orrery.tool_protocol registry); the default is the built-in "
+                        "six-tool set, so existing runs are unchanged")
     p.add_argument("--legacy-chat-format", action=argparse.BooleanOptionalAction, default=None,
                    help="Train with the pre-v1 chat template (<|im_start|><|user|> role tokens, BOS/EOS in the template) "
                         "so older checkpoints keep their format; the default detects the format from the saved tokenizer "
@@ -609,6 +612,7 @@ def main(argv=None):
         raise ValueError("--max-length must be a multiple of eight")
     if args.tool_dialogues and args.truncate_response:
         raise ValueError("--tool-dialogues requires complete assistant JSON actions")
+    tool_protocol.set_schema(args.tool_schema)
     if args.padding_multiple < 8 or args.padding_multiple % 8 or args.max_length % args.padding_multiple:
         raise ValueError("--padding-multiple must be divisible by eight and divide --max-length")
     if args.compute_microbatch is not None and not 1 <= args.compute_microbatch <= args.batch_size * args.grad_accum:

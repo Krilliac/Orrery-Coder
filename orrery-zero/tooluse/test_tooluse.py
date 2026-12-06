@@ -1,6 +1,7 @@
 """CPU tests for the tool-use package: real shells, real sandboxes, real posttrain_code loader. No GPU, no network."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -626,18 +627,88 @@ def test_written_files_carry_no_account_name_home_path_or_hostname(tmp_path):
     assert isinstance(manifest["validation_candidate_trajectories"], int)
 
 
-def test_posttrain_tooluse_installs_the_shim_and_forwards_arguments(monkeypatch):
+def test_posttrain_tooluse_selects_the_registry_schema_and_forwards_arguments(monkeypatch):
     from orrery import posttrain_code as pc, tool_protocol as tp
     from tooluse import posttrain_tooluse as P
 
     seen = []
     monkeypatch.setattr(pc, "main", lambda argv: seen.append(list(argv)))
-    monkeypatch.setattr(tp, "ACTIONS", tp.ACTIONS)
-    monkeypatch.setattr(tp, "hermes_tools", tp.hermes_tools)
     assert P.main(["--steps", "3"]) == 0
-    assert seen == [["--steps", "3", "--tool-dialogues"]]
-    assert {"run", "read_file", "write_file"} <= set(tp.ACTIONS)
-    assert [t["function"]["name"] for t in tp.hermes_tools()] == ["run", "read_file", "write_file", "final"]
+    assert seen == [["--steps", "3", "--tool-dialogues", "--tool-schema", "tooluse"]]
+    assert tp.active_schema() == "builtin" and "run" not in tp.ACTIONS  # nothing was patched in this process
+    assert [t["function"]["name"] for t in tp.hermes_tools("tooluse")] == ["run", "read_file", "write_file", "final"]
+
+
+def test_posttrain_code_has_a_tool_schema_flag_defaulting_to_the_builtin_set():
+    from orrery import posttrain_code as pc
+
+    parser = pc.build_parser()
+    action = next(a for a in parser._actions if "--tool-schema" in a.option_strings)
+    assert action.default == "builtin" and set(action.choices) >= {"builtin", "tooluse"}
+
+
+def test_tool_schema_registry_scopes_actions_and_rejects_undeclared_names():
+    from orrery import tool_protocol as tp
+
+    call = protocol.render_call("run", {"shell": "bash", "script": "ls"})
+    with pytest.raises(ValueError):
+        tp.parse_action(call)                                    # builtin schema: run is not declared
+    with protocol.posttrain_shim():
+        assert tp.active_schema() == "tooluse" and tp.parse_action(call)["tool"] == "run"
+        with pytest.raises(ValueError):
+            tp.parse_action(protocol.render_call("browse", {"url": "x"}))   # undeclared in tooluse too
+    assert tp.active_schema() == "builtin"
+    with pytest.raises(ValueError):
+        tp.set_schema("nope")
+
+
+def test_validate_messages_rejects_an_undeclared_tool_name(tmp_path):
+    from orrery import posttrain_code as pc
+
+    folder, tok = _tool_tokenizer(tmp_path)
+    messages = [{"role": "user", "content": "go"},
+                {"role": "assistant", "content": protocol.render_call("browse", {"url": "x"})},
+                {"role": "tool", "content": protocol.observation_json("browse", {"ok": True})}]
+    with protocol.posttrain_shim(), pytest.raises(ValueError):
+        pc.validate_messages(messages, True, tok)
+
+
+PINNED_SCHEMA_DIGESTS = ("d7a3ee0fce494d23747bf3c747a6bed129b00ce46f636fcd3f3236d31b6dcdde",
+                         "ea18823c344c5dd1f9fff3d57bd57eb96812bb26cf23eac9707bb0f42f823af6")  # sha256 of the pre-C4-5 declarations
+
+
+def test_schema_convention_is_enforced_at_registration_and_default_declarations_are_unchanged():
+    from orrery import tool_protocol as tp
+
+    def named(name, shell_enum=None):
+        props = {"shell": {"type": "string", "enum": shell_enum}} if shell_enum else {}
+        return tp._tool(name, "d", props, [])
+
+    final = named("final")
+    assert tp.schema_problems([named("run_it"), final]) == []
+    assert any("snake_case" in p for p in tp.schema_problems([named("RunIt"), final]))
+    assert any("snake_case" in p for p in tp.schema_problems([named("run-it"), final]))
+    assert any("shell enum" in p for p in tp.schema_problems([named("run", ["bash", "powershell"]), final]))
+    assert any("final" in p for p in tp.schema_problems([named("run")]))
+    with pytest.raises(ValueError):
+        tp.register_schema("bad", lambda: [named("Bad")])
+    assert "bad" not in tp.schema_names()
+    assert [t["function"]["name"] for t in tp.hermes_tools()] == ["shell", "read", "edit", "tests", "docs", "final"]
+    assert protocol.tool_schemas() == tp.hermes_tools("tooluse")
+    builtin_digest = hashlib.sha256(json.dumps(tp.hermes_tools("builtin"), sort_keys=True).encode()).hexdigest()
+    tooluse_digest = hashlib.sha256(json.dumps(tp.hermes_tools("tooluse"), sort_keys=True).encode()).hexdigest()
+    assert (builtin_digest, tooluse_digest) == PINNED_SCHEMA_DIGESTS   # the declarations the chat template renders
+
+
+def test_the_eval_splits_parse_errors_from_unknown_tool_calls():
+    task = T.generate("csv_sum", 20_001)
+    replies = iter(["<tool_call>\n{not json}\n</tool_call>", protocol.render_call("browse", {"url": "x"}),
+                    protocol.render_call("fetch_page", {"url": "y"}), protocol.final_call("done")])
+    episode = E.run_episode(lambda messages: next(replies), task, max_calls=3, allow_unsandboxed_exec=True)
+    assert (episode.parse_errors, episode.unknown_tool_calls, episode.invalid_replies) == (1, 2, 3)
+    summary = E.summarize([episode])
+    assert (summary["parse_errors"], summary["unknown_tool_calls"], summary["invalid_replies"]) == (1, 2, 3)
+    assert summary["by_family"]["csv_sum"]["unknown_tool_calls"] == 2
 
 
 def test_tool_dialogues_are_export_free():
@@ -747,7 +818,7 @@ def test_eval_loop_handles_garbage_unknown_tools_and_budget():
                     protocol.render_call("browse", {"url": "x"}),
                     *[protocol.render_call("run", {"shell": "bash", "script": "echo hi"})] * 5])
     episode = E.run_episode(lambda messages: next(replies), task, max_calls=3, allow_unsandboxed_exec=True)
-    assert episode.invalid_replies == 2 and episode.tool_calls == 3 and not episode.finished and not episode.success
+    assert (episode.parse_errors, episode.unknown_tool_calls) == (1, 1) and episode.tool_calls == 3 and not episode.finished and not episode.success
     assert episode.reason == "tool-call budget exhausted"
 
 

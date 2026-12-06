@@ -1,4 +1,5 @@
 """Role and action contract for bounded, evidence-driven Orrery coding sessions."""
+import contextlib
 import json
 import re
 
@@ -34,8 +35,7 @@ def _tool(name,description,properties,required):
             "parameters":{"type":"object","properties":properties,"required":required}}}
 
 
-def hermes_tools():
-    """The declared tool schemas (OpenAI function format) rendered into the system turn by the v1 chat template."""
+def _builtin_tools():
     string={"type":"string"}
     return [
         _tool("shell","Run a restricted read-only shell command (bash/sh: pwd, ls, cat, grep -F; powershell: Get-Location, "
@@ -51,6 +51,111 @@ def hermes_tools():
                "status":{"type":"string","enum":["complete","needs_clarification","blocked"]},"result":{"type":"object"}},
               ["answer","confidence"]),
     ]
+
+
+def _tooluse_tools():
+    string={"type":"string"}
+    return [
+        _tool("run","Run a script in a fresh shell inside the working directory; returns exit code, stdout and stderr.",
+              {"shell":{"type":"string","enum":["bash","pwsh","cmd"]},"script":string,"timeout_s":{"type":"number"}},
+              ["shell","script"]),
+        _tool("read_file","Read a text file relative to the working directory.",{"path":string},["path"]),
+        _tool("write_file","Write a text file relative to the working directory (replaces an existing file).",
+              {"path":string,"content":string},["path","content"]),
+        _tool("final","Finish with an answer, or ask the user before a destructive step.",
+              {"answer":string,"confidence":{"type":"string","enum":["low","medium","high"]},
+               "status":{"type":"string","enum":["complete","needs_clarification","blocked"]}},
+              ["answer","confidence"]),
+    ]
+
+
+# One registry of declared tool sets. Naming convention (checked by schema_problems): snake_case ``verb`` or
+# ``verb_object`` names; a ``shell`` argument enumerates only bash, pwsh and cmd; ``final`` is the only terminal tool
+# and is always declared; every name an assistant calls must be declared in the active schema (parse_action).
+BUILTIN_SCHEMA="builtin"
+TOOLUSE_SCHEMA="tooluse"
+SHELL_NAMES=("bash","pwsh","cmd")
+_NAME_RE=re.compile(r"[a-z][a-z0-9]*(_[a-z0-9]+)*")
+_SCHEMAS={}
+_active=BUILTIN_SCHEMA  # process-global (set once at start-up by posttrain_code, or scoped by use_schema); not thread-safe
+
+
+def schema_problems(tools):
+    """Every way ``tools`` breaks the naming convention (empty list: it conforms)."""
+    problems=[]
+    names=[]
+    for tool in tools:
+        function=tool.get("function",{}) if isinstance(tool,dict) else {}
+        name=function.get("name")
+        if not isinstance(name,str) or not _NAME_RE.fullmatch(name):
+            problems.append(f"tool name {name!r} is not snake_case")
+            continue
+        names.append(name)
+        properties=function.get("parameters",{}).get("properties",{})
+        shell=properties.get("shell")
+        if isinstance(shell,dict) and "enum" in shell and not set(shell["enum"])<=set(SHELL_NAMES):
+            problems.append(f"{name}: shell enum {shell['enum']!r} is not a subset of {list(SHELL_NAMES)}")
+    if len(set(names))!=len(names):
+        problems.append("duplicate tool names")
+    if "final" not in names:
+        problems.append("final is not declared")
+    return problems
+
+
+def register_schema(name,tools_fn):
+    """Register a named tool set; raises ValueError when it breaks the convention or the name is taken."""
+    if name in _SCHEMAS:
+        raise ValueError(f"tool schema {name!r} is already registered")
+    tools=tools_fn()
+    problems=schema_problems(tools)
+    if problems:
+        raise ValueError(f"tool schema {name!r}: "+"; ".join(problems))
+    _SCHEMAS[name]={"tools":tools_fn,"actions":frozenset(t["function"]["name"] for t in tools)}
+
+
+register_schema(BUILTIN_SCHEMA,_builtin_tools)
+register_schema(TOOLUSE_SCHEMA,_tooluse_tools)
+if _SCHEMAS[BUILTIN_SCHEMA]["actions"]!=ACTIONS:
+    raise RuntimeError("builtin tool schema and ACTIONS disagree")
+
+
+def schema_names():
+    return sorted(_SCHEMAS)
+
+
+def schema_actions(name):
+    if name not in _SCHEMAS:
+        raise ValueError(f"unknown tool schema {name!r}; known: {schema_names()}")
+    return _SCHEMAS[name]["actions"]
+
+
+def active_schema():
+    return _active
+
+
+def set_schema(name):
+    """Select the schema ``hermes_tools`` declares and ``parse_action`` accepts (default: ``builtin``)."""
+    global _active
+    schema_actions(name)
+    _active=name
+
+
+@contextlib.contextmanager
+def use_schema(name):
+    """Select ``name`` for the ``with`` block and restore the previous schema on exit."""
+    previous=_active
+    set_schema(name)
+    try:
+        yield
+    finally:
+        set_schema(previous)
+
+
+def hermes_tools(name=None):
+    """The declared tool schemas (OpenAI function format) rendered into the system turn by the v1 chat template."""
+    name=name or _active
+    schema_actions(name)
+    return _SCHEMAS[name]["tools"]()
 
 
 def to_hermes(text):
@@ -119,7 +224,7 @@ def parse_action(text):
             if not match:raise ValueError("Expected one JSON action")
             text=match.group(1)
         value=_strict_loads(text)
-    if not isinstance(value,dict) or set(value)!={"tool","args"} or not isinstance(value["tool"],str) or value["tool"] not in ACTIONS or not isinstance(value["args"],dict):
+    if not isinstance(value,dict) or set(value)!={"tool","args"} or not isinstance(value["tool"],str) or value["tool"] not in _SCHEMAS[_active]["actions"] or not isinstance(value["args"],dict):
         raise ValueError("Expected a supported tool and an args object")
     if value["tool"]=="final":
         args=value["args"]
