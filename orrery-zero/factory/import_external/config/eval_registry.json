@@ -1,0 +1,397 @@
+{
+  "entries": [
+    {
+      "id": "evalsets:apps/problems.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "apps/problems.jsonl",
+      "root": "evalsets"
+    },
+    {
+      "id": "evalsets:bfcl/problems.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "bfcl/problems.jsonl",
+      "root": "evalsets"
+    },
+    {
+      "id": "evalsets:codecontests/problems.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "codecontests/problems.jsonl",
+      "root": "evalsets"
+    },
+    {
+      "id": "evalsets:cruxeval/problems.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "cruxeval/problems.jsonl",
+      "root": "evalsets"
+    },
+    {
+      "id": "evalsets:ds1000/problems.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "ds1000/problems.jsonl",
+      "root": "evalsets"
+    },
+    {
+      "id": "evalsets:humaneval/problems.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "humaneval/problems.jsonl",
+      "root": "evalsets"
+    },
+    {
+      "id": "evalsets:humaneval_plus/problems.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "humaneval_plus/problems.jsonl",
+      "root": "evalsets"
+    },
+    {
+      "id": "evalsets:intercode/problems.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "intercode/problems.jsonl",
+      "root": "evalsets"
+    },
+    {
+      "id": "evalsets:livecodebench/problems.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "livecodebench/problems.jsonl",
+      "root": "evalsets"
+    },
+    {
+      "id": "evalsets:mbpp/problems.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "mbpp/problems.jsonl",
+      "root": "evalsets"
+    },
+    {
+      "id": "evalsets:mbpp_plus/problems.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "mbpp_plus/problems.jsonl",
+      "root": "evalsets"
+    },
+    {
+      "id": "evalsets:mcp_universe/problems.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "mcp_universe/problems.jsonl",
+      "root": "evalsets"
+    },
+    {
+      "id": "evalsets:multipl_e/problems.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "multipl_e/problems.jsonl",
+      "root": "evalsets"
+    },
+    {
+      "id": "evalsets:nl2bash/problems.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "nl2bash/problems.jsonl",
+      "root": "evalsets"
+    },
+    {
+      "id": "evalsets:nl2sh_alfa/problems.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "nl2sh_alfa/problems.jsonl",
+      "root": "evalsets"
+    },
+    {
+      "id": "evalsets:shio/problems.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "shio/problems.jsonl",
+      "root": "evalsets"
+    },
+    {
+      "id": "evalsets:tau2/problems.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "tau2/problems.jsonl",
+      "root": "evalsets"
+    },
+    {
+      "id": "repo:orrery-round11/evaluation/confirmation/final/coding.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "orrery-round11/evaluation/confirmation/final/coding.jsonl",
+      "root": "repo"
+    },
+    {
+      "id": "repo:orrery-round11/evaluation/confirmation/final/questions.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "orrery-round11/evaluation/confirmation/final/questions.jsonl",
+      "root": "repo"
+    },
+    {
+      "id": "repo:orrery-round11/evaluation/final/coding.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "orrery-round11/evaluation/final/coding.jsonl",
+      "root": "repo"
+    },
+    {
+      "id": "repo:orrery-round11/evaluation/final/questions.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "orrery-round11/evaluation/final/questions.jsonl",
+      "root": "repo"
+    },
+    {
+      "id": "repo:orrery-round11/evaluation/r08-cpu-baseline/coding.json",
+      "kind": "json",
+      "lang": null,
+      "path": "orrery-round11/evaluation/r08-cpu-baseline/coding.json",
+      "root": "repo"
+    },
+    {
+      "id": "repo:orrery-round11/evaluation/r08-cpu-baseline/questions.json",
+      "kind": "json",
+      "lang": null,
+      "path": "orrery-round11/evaluation/r08-cpu-baseline/questions.json",
+      "root": "repo"
+    },
+    {
+      "id": "repo:orrery-round12/evaluation/r12-fresh/final/coding.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "orrery-round12/evaluation/r12-fresh/final/coding.jsonl",
+      "root": "repo"
+    },
+    {
+      "id": "repo:orrery-round12/evaluation/r12-fresh/final/multiturn.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "orrery-round12/evaluation/r12-fresh/final/multiturn.jsonl",
+      "root": "repo"
+    },
+    {
+      "id": "repo:orrery-round12/evaluation/r12-fresh/final/questions.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "orrery-round12/evaluation/r12-fresh/final/questions.jsonl",
+      "root": "repo"
+    },
+    {
+      "id": "repo:orrery-round12/evaluation/r12-fresh/final/synthesis.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "orrery-round12/evaluation/r12-fresh/final/synthesis.jsonl",
+      "root": "repo"
+    },
+    {
+      "id": "repo:orrery/coding_holdout.json",
+      "kind": "json",
+      "lang": null,
+      "path": "orrery/coding_holdout.json",
+      "root": "repo"
+    },
+    {
+      "id": "scratch:data/raw/humaneval.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "data/raw/humaneval.jsonl",
+      "root": "scratch"
+    },
+    {
+      "id": "scratch:data/raw/mbpp.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "data/raw/mbpp.jsonl",
+      "root": "scratch"
+    },
+    {
+      "id": "scratch:eval/base-dev.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "eval/base-dev.jsonl",
+      "root": "scratch"
+    },
+    {
+      "id": "scratch:eval/code-dev-experience/dev.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "eval/code-dev-experience/dev.jsonl",
+      "root": "scratch"
+    },
+    {
+      "id": "scratch:eval/code-dev-incumbent/dev.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "eval/code-dev-incumbent/dev.jsonl",
+      "root": "scratch"
+    },
+    {
+      "id": "scratch:eval/code-dev-repair-best/dev.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "eval/code-dev-repair-best/dev.jsonl",
+      "root": "scratch"
+    },
+    {
+      "id": "scratch:eval/code-dev-repair-last/dev.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "eval/code-dev-repair-last/dev.jsonl",
+      "root": "scratch"
+    },
+    {
+      "id": "scratch:eval/code-dev-sparse/dev.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "eval/code-dev-sparse/dev.jsonl",
+      "root": "scratch"
+    },
+    {
+      "id": "scratch:eval/continuation-02/development/prompts.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "eval/continuation-02/development/prompts.jsonl",
+      "root": "scratch"
+    },
+    {
+      "id": "scratch:eval/continuation-02/exclusion-audit.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "eval/continuation-02/exclusion-audit.jsonl",
+      "root": "scratch"
+    },
+    {
+      "id": "scratch:eval/continuation-02/final/prompts.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "eval/continuation-02/final/prompts.jsonl",
+      "root": "scratch"
+    },
+    {
+      "id": "scratch:eval/dev-prompts.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "eval/dev-prompts.jsonl",
+      "root": "scratch"
+    },
+    {
+      "id": "scratch:eval/development-dpo/dev.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "eval/development-dpo/dev.jsonl",
+      "root": "scratch"
+    },
+    {
+      "id": "scratch:eval/development-sft/dev.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "eval/development-sft/dev.jsonl",
+      "root": "scratch"
+    },
+    {
+      "id": "scratch:eval/final-prompts.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "eval/final-prompts.jsonl",
+      "root": "scratch"
+    },
+    {
+      "id": "scratch:eval/foundation-03/humaneval/final/suite.json",
+      "kind": "json",
+      "lang": null,
+      "path": "eval/foundation-03/humaneval/final/suite.json",
+      "root": "scratch"
+    },
+    {
+      "id": "scratch:eval/foundation-03/mbpp/development/suite.json",
+      "kind": "json",
+      "lang": null,
+      "path": "eval/foundation-03/mbpp/development/suite.json",
+      "root": "scratch"
+    },
+    {
+      "id": "scratch:eval/foundation-03/mbpp/final/suite.json",
+      "kind": "json",
+      "lang": null,
+      "path": "eval/foundation-03/mbpp/final/suite.json",
+      "root": "scratch"
+    },
+    {
+      "id": "scratch:eval/foundation-03/prior-id-audit.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "eval/foundation-03/prior-id-audit.jsonl",
+      "root": "scratch"
+    },
+    {
+      "id": "scratch:eval/foundation-03/provider-unseen/suite.json",
+      "kind": "json",
+      "lang": null,
+      "path": "eval/foundation-03/provider-unseen/suite.json",
+      "root": "scratch"
+    },
+    {
+      "id": "scratch:eval/foundation-03/reference-exclusion-audit.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "eval/foundation-03/reference-exclusion-audit.jsonl",
+      "root": "scratch"
+    },
+    {
+      "id": "scratch:eval/foundation-03/visible-debug-03/protocol.json",
+      "kind": "json",
+      "lang": null,
+      "path": "eval/foundation-03/visible-debug-03/protocol.json",
+      "root": "scratch"
+    },
+    {
+      "id": "scratch:eval/foundation-03/workspace/suite.json",
+      "kind": "json",
+      "lang": null,
+      "path": "eval/foundation-03/workspace/suite.json",
+      "root": "scratch"
+    },
+    {
+      "id": "scratch:eval/mbpp/official-test.json",
+      "kind": "json",
+      "lang": null,
+      "path": "eval/mbpp/official-test.json",
+      "root": "scratch"
+    },
+    {
+      "id": "scratch:eval/mbpp/prompts50.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "eval/mbpp/prompts50.jsonl",
+      "root": "scratch"
+    },
+    {
+      "id": "scratch:eval/sft-control-dev.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "eval/sft-control-dev.jsonl",
+      "root": "scratch"
+    }
+  ],
+  "env_root": "ORRERY_EVAL_ROOT",
+  "note": "Every id is root:relative-path. Roots: repo (this repository, or ORRERY_REPO_ROOT), scratch (ORRERY_EVAL_SCRATCH_ROOT = the directory that holds eval/ and data/ of the coder scratch tree), evalsets (ORRERY_PUBLIC_EVAL_ROOT = normalised exports of the public benchmarks, one problems.jsonl per set, written by a separate preparation step from the official sources). freeze-evals fails (exit 8) when a file is missing or when an id required by decon.required_eval_keys() (the 37 files of orrery.wasi_factory.default_required_eval_files() plus the public sets) is absent from this list.",
+  "roots": {
+    "evalsets": {
+      "env": "ORRERY_PUBLIC_EVAL_ROOT"
+    },
+    "repo": {
+      "env": "ORRERY_REPO_ROOT",
+      "fallback": "repo"
+    },
+    "scratch": {
+      "env": "ORRERY_EVAL_SCRATCH_ROOT"
+    }
+  },
+  "schema": "orrery-eval-registry-v1"
+}

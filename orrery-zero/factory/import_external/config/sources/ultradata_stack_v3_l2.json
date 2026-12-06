@@ -1,0 +1,33 @@
+{
+  "attribution_text": "UltraData-Stack-v3-L2, derived from The Stack v3 sources; ODC-By 1.0 with per-file licences.",
+  "author": "unverified",
+  "dataset_id": "UltraData-Stack-v3-L2",
+  "dataset_licence": "odc-by-1.0",
+  "date_policy": {
+    "cutoff": "2022-06-01",
+    "mode": "require_provable"
+  },
+  "excluded_configs": [],
+  "exercise_profile": "drop",
+  "expected_zero_gates": [
+    "oracle",
+    "intake_schema"
+  ],
+  "family": "human_model_selected",
+  "generator": "none",
+  "languages": "canonical_minus_markdown",
+  "licence_url": "https://opendatacommons.org/licenses/by/1-0/",
+  "name": "ultradata_stack_v3_l2",
+  "parse_overrides": {},
+  "pointer_source": false,
+  "priority": 30,
+  "provenance": "human_model_selected",
+  "revision": null,
+  "selector": "quality_score / algo_rel_score (provenance only)",
+  "title": "UltraData-Stack-v3-L2",
+  "unverified_fields": [
+    "dataset_id: organisation prefix not verified",
+    "author: not verified",
+    "licence_url: dataset licence not read from the card"
+  ]
+}

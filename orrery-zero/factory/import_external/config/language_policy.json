@@ -1,0 +1,22 @@
+{
+  "calibrated_from": null,
+  "english": {
+    "max_non_english_share": 0.5,
+    "max_non_latin_frac": 0.3,
+    "min_comment_letters": 200,
+    "min_stopword_hits": 10
+  },
+  "parse": {
+    "json": "require",
+    "markdown": "not_applicable",
+    "python": "require"
+  },
+  "parse_default": "tag_only",
+  "schema": "orrery-language-policy-v1",
+  "starpii_comment_map": {
+    "<EMAIL>": "<EMAIL>",
+    "<KEY>": "<EMAIL>",
+    "<NAME>": "<EMAIL>",
+    "<PASSWORD>": "<EMAIL>"
+  }
+}

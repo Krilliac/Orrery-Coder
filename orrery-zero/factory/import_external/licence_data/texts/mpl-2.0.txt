@@ -1,0 +1,5 @@
+This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at http://mozilla.org/MPL/2.0/.
+Contributor means each individual or legal entity that creates, contributes to the creation of, or owns Covered Software.
+Covered Software means Source Code Form to which the initial Contributor has attached the notice in Exhibit A, the Executable Form of such Source Code Form, and Modifications of such Source Code Form, in each case including portions thereof.
+Larger Work means a work that combines Covered Software with other material, in a separate file or files, that is not Covered Software.
+Source Code Form means the form of the work preferred for making modifications.

@@ -1,0 +1,33 @@
+{
+  "attribution_text": "MidTool-Mix manifest; file contents fetched from the pinned upstream commits under their own licences.",
+  "author": "unverified",
+  "dataset_id": "MidTool-Mix",
+  "dataset_licence": "refinecode-per-file",
+  "date_policy": {
+    "cutoff": "2022-06-01",
+    "mode": "require_provable"
+  },
+  "excluded_configs": [],
+  "exercise_profile": "drop",
+  "expected_zero_gates": [
+    "oracle",
+    "intake_schema"
+  ],
+  "family": "human_model_selected",
+  "generator": "none",
+  "languages": "canonical_minus_markdown",
+  "licence_url": "https://huggingface.co/datasets",
+  "name": "midtool_code",
+  "parse_overrides": {},
+  "pointer_source": true,
+  "priority": 50,
+  "provenance": "human_model_selected",
+  "revision": null,
+  "selector": "repo manifest (owner, repo, path, commit_sha, sha256)",
+  "title": "MidTool-Mix",
+  "unverified_fields": [
+    "dataset_id: gated, schema and organisation never seen",
+    "licence_url: placeholder, gated dataset",
+    "author"
+  ]
+}

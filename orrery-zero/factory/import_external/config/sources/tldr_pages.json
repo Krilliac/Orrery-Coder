@@ -1,0 +1,33 @@
+{
+  "attribution_text": "tldr pages contributors, tldr-pages/tldr (https://github.com/tldr-pages/tldr), CC BY 4.0.",
+  "author": "tldr-pages contributors",
+  "dataset_id": "tldr-pages/tldr",
+  "dataset_licence": "CC-BY-4.0",
+  "date_policy": {
+    "cutoff": "2023-01-01",
+    "mode": "require_provable"
+  },
+  "excluded_configs": [],
+  "exercise_profile": "drop",
+  "expected_zero_gates": [
+    "oracle",
+    "intake_schema",
+    "meta_size",
+    "row_licence",
+    "prefetch_dedup"
+  ],
+  "family": "human_curated",
+  "generator": "none",
+  "languages": [
+    "markdown"
+  ],
+  "licence_url": "https://creativecommons.org/licenses/by/4.0/",
+  "name": "tldr_pages",
+  "parse_overrides": {},
+  "pointer_source": false,
+  "priority": 10,
+  "provenance": "human",
+  "revision": null,
+  "selector": null,
+  "title": "tldr pages"
+}

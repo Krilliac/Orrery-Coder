@@ -1,0 +1,30 @@
+{
+  "schema": "orrery-spdx-classes-v1",
+  "note": "Lower-case SPDX ids. Unknown ids classify as 'unknown' (quarantine). Hand-maintained; not generated from license-list-data. Non-canonical spellings (GPL, GPLv2, AGPLv3, LGPL, MPL, CC BY-SA ...) are caught by LicencePolicy.classify_loose, not listed here.",
+  "exact": {
+    "mit": "permissive", "mit-0": "permissive", "apache-2.0": "permissive", "apache-1.1": "permissive",
+    "isc": "permissive", "zlib": "permissive", "bsl-1.0": "permissive", "psf-2.0": "permissive",
+    "python-2.0": "permissive", "0bsd": "permissive", "unlicense": "permissive", "cc0-1.0": "permissive",
+    "wtfpl": "permissive", "x11": "permissive", "ncsa": "permissive", "curl": "permissive",
+    "libpng-2.0": "permissive", "upl-1.0": "permissive", "blueoak-1.0": "permissive", "hpnd": "permissive",
+    "postgresql": "permissive", "bzip2-1.0.6": "permissive", "ftl": "permissive",
+    "odc-by-1.0": "attribution", "cdla-permissive-2.0": "attribution", "cdla-permissive-1.0": "attribution",
+    "no_license": "no_license", "none": "no_license",
+    "sleepycat": "copyleft", "ms-rl": "copyleft", "cecill-2.0": "copyleft", "cecill-2.1": "copyleft",
+    "cecill-c": "copyleft", "odbl-1.0": "copyleft", "sspl-1.0": "copyleft",
+    "busl-1.1": "restricted_other", "elastic-2.0": "restricted_other", "commons-clause": "restricted_other",
+    "json": "restricted_other", "artistic-1.0": "restricted_other", "artistic-2.0": "restricted_other",
+    "noai-1.0": "restricted_no_training", "no-ai-training": "restricted_no_training"
+  },
+  "prefix": [
+    ["bsd-", "permissive"],
+    ["cc-by-nc", "restricted_other"],
+    ["cc-by-nd", "restricted_other"],
+    ["cc-by-sa", "copyleft"],
+    ["cc-by-", "attribution"],
+    ["gpl-", "copyleft"], ["agpl-", "copyleft"], ["lgpl-", "copyleft"], ["gfdl-", "copyleft"],
+    ["eupl-", "copyleft"], ["mpl-", "copyleft"], ["osl-", "copyleft"], ["epl-", "copyleft"],
+    ["cddl-", "copyleft"], ["cpl-", "copyleft"], ["rpl-", "copyleft"],
+    ["lppl-", "restricted_other"], ["ofl-", "restricted_other"], ["artistic-", "restricted_other"]
+  ]
+}

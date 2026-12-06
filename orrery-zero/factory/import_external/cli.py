@@ -1,0 +1,243 @@
+"""Command line: ``python -I orrery-zero/factory/import_external/run_import_gate.py <cmd>``.
+
+Exit codes: 0 ok, 2 usage/schema/config, 3 source blocked or gated, 4 low disk, 5 lock held, 6 canary survived,
+7 gate anomaly not acknowledged, 8 eval freeze missing or mismatched.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any, Optional, Sequence
+
+from . import (EXIT_ANOMALY, EXIT_BLOCKED, EXIT_CANARY_SURVIVED, EXIT_EVAL_FREEZE, EXIT_OK, EXIT_USAGE, GATE_VERSION, reuse)
+from .adapters.base import SchemaError
+from .canary import CanarySurvived
+from .decon import DeconSuite, EvalFreezeError, freeze_evals, verify_freeze
+from .dedup import V4Index, V4IndexError, build_v4_index
+from .intake import SchemaError as _SchemaError  # noqa: F401
+from .licence import LicencePolicy, SourceBlocked
+from .mixcap import MixCapError, check_plan, plan_budgets
+from .notices import NoticeError, write_notices
+from .parsing import ParserRegistry, calibrate
+from .pipeline import CONFIG_DIR, GateConfig
+from .runner import Job, RunOptions, run_import
+from .spec import CONFIG_DIR as _SPEC_CFG, SpecError, load_source
+from .state import StateError
+from .tokens import TokenError, build_shards, token_report
+
+REPO_ROOT = reuse.REPO_ROOT
+SOURCES_DIR = CONFIG_DIR / "sources"
+
+
+def default_imports_root() -> Path:
+    from orrery.artifact_paths import resolve_work_root
+    return resolve_work_root(REPO_ROOT) / "corpus_imports"
+
+
+def make_adapter(spec: Any, input_path: Path):
+    n = spec.name
+    if n == "opc_annealing_human":
+        from .adapters.opc_annealing_human import OpcAnnealingHumanAdapter
+        return OpcAnnealingHumanAdapter(input_path)
+    if n == "stack_edu":
+        from .adapters.stack_edu import StackEduAdapter
+        return StackEduAdapter(input_path)
+    if n == "ultradata_stack_v3_l2":
+        from .adapters.ultradata_stack_v3_l2 import UltraDataStackV3L2Adapter
+        return UltraDataStackV3L2Adapter(input_path)
+    if n == "midtool_code":
+        from .adapters.midtool_code import MidtoolCodeAdapter
+        return MidtoolCodeAdapter(input_path)
+    if n == "tldr_pages":
+        from .adapters.tldr_pages import TldrPagesAdapter
+        return TldrPagesAdapter(input_path, spec.revision, spec.date_policy.cutoff)
+    raise SpecError(f"no adapter for source {n!r}")
+
+
+def _parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="run_import_gate", description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("build-v4-index")
+    p.add_argument("--v4-raw", type=Path, required=True)
+    p.add_argument("--v4-heldout", type=Path, nargs="*", default=[], help="held-out jsonl files")
+    p.add_argument("--out", type=Path, required=True)
+    p = sub.add_parser("freeze-evals")
+    p.add_argument("--registry", type=Path, default=CONFIG_DIR / "eval_registry.json")
+    p.add_argument("--out", type=Path, required=True)
+    p = sub.add_parser("calibrate")
+    p.add_argument("--v4-raw", type=Path, required=True)
+    p.add_argument("--sample-per-lang", type=int, default=2000)
+    p.add_argument("--out", type=Path, default=CONFIG_DIR / "language_policy.json")
+    for name in ("run", "canary"):
+        p = sub.add_parser(name)
+        p.add_argument("--source", required=True)
+        p.add_argument("--input", type=Path, required=True)
+        p.add_argument("--revision", required=True)
+        p.add_argument("--v4-index", type=Path, required=True,
+                       help="v4 index built by build-v4-index (exact dedup, held-out and near-duplicate protection need it)")
+        p.add_argument("--eval-freeze", type=Path, required=True)
+        p.add_argument("--eval-registry", type=Path, default=CONFIG_DIR / "eval_registry.json")
+        p.add_argument("--out", type=Path)
+        p.add_argument("--against-family", type=Path, action="append", default=[])
+        p.add_argument("--sample-rows", type=int)
+        p.add_argument("--sample-rate", type=float, default=None,
+                       help="seeded row thinning rate of the sample; default: derived from the input size so the sample spans the input")
+        p.add_argument("--audit-all-gates", action="store_true")
+        p.add_argument("--seed", type=int, default=1337)
+        p.add_argument("--max-rows", type=int)
+        p.add_argument("--ack-anomaly", action="append", default=[], metavar="GATE=REASON")
+    for name in ("tokens", "shards"):
+        p = sub.add_parser(name)
+        p.add_argument("--family", type=Path, required=True)
+        p.add_argument("--tokenizer-dir", type=Path, required=True)
+        if name == "tokens":
+            p.add_argument("--v4-manifest", type=Path)
+            p.add_argument("--mix-caps", type=Path, default=CONFIG_DIR / "mix_caps.json")
+        else:
+            p.add_argument("--val-frac", type=float, default=0.01)
+            p.add_argument("--shard-tokens", type=int, default=4_000_000)
+    p = sub.add_parser("notices")
+    p.add_argument("--imports", type=Path)
+    p.add_argument("--out", type=Path, default=REPO_ROOT / "notices" / "imports")
+    p.add_argument("--allow-unverified", action="store_true")
+    p = sub.add_parser("mixcap")
+    p.add_argument("action", choices=("check", "plan"))
+    p.add_argument("--caps", type=Path, default=CONFIG_DIR / "mix_caps.json")
+    p.add_argument("--imports", type=Path)
+    p.add_argument("--plan", type=Path)
+    p.add_argument("--v4-manifest", type=Path)
+    p = sub.add_parser("report")
+    p.add_argument("--imports", type=Path)
+    return ap
+
+
+def _sample_v4(raw: Path, per_lang: int) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for p in sorted(raw.glob("*.jsonl")):
+        texts: list[str] = []
+        with open(p, "rb") as fh:
+            for line in fh:
+                if line.strip():
+                    texts.append(json.loads(line)["text"])
+                    if len(texts) >= per_lang:
+                        break
+        out[p.stem] = texts
+    return out
+
+
+def _cmd_run(a: argparse.Namespace) -> int:
+    spec = load_source(SOURCES_DIR / f"{a.source}.json", revision=a.revision)
+    try:
+        freeze = json.loads(a.eval_freeze.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise EvalFreezeError(f"eval freeze file unreadable: {a.eval_freeze}: {exc}") from exc
+    parsers = ParserRegistry().with_tree_sitter()
+    suite = DeconSuite.from_freeze(freeze, a.eval_registry, parsers=parsers)  # verifies the freeze, fails closed
+    v4 = V4Index(a.v4_index)
+    acks = {}
+    for item in a.ack_anomaly:
+        g, _, why = item.partition("=")
+        if not g or not why:
+            raise SpecError(f"--ack-anomaly needs GATE=REASON, got {item!r}")
+        acks[g] = why
+    out_root = a.out or default_imports_root()
+    cfg = GateConfig.load(CONFIG_DIR, audit_all=a.audit_all_gates)
+    opts = RunOptions(seed=a.seed, sample_rows=a.sample_rows, sample_rate=a.sample_rate, max_rows=a.max_rows, ack=acks,
+                      against_family=list(a.against_family), v4_index=v4, decon=suite, parsers=parsers,
+                      eval_freeze_sha256=freeze["eval_freeze_sha256"])
+    job = Job(spec, make_adapter(spec, a.input), out_root)
+    if a.cmd == "canary":
+        from .canary import CanaryUnavailable, run_canaries
+        from .pipeline import build_chain
+        from .runner import build_canaries, make_context
+        chain = build_chain(cfg, path_blocklist=getattr(job.adapter, "path_blocklist", ()))
+        try:
+            rep = run_canaries(chain, make_context(job, cfg, opts), build_canaries(spec, opts))
+        except CanaryUnavailable as exc:
+            print(f"error: protections cannot be proven: {exc}", file=sys.stderr)
+            return EXIT_USAGE
+        print(json.dumps(rep, indent=2, sort_keys=True))
+        return EXIT_OK
+    res = run_import([job], cfg, opts)
+    print(res.message or f"published {[str(p) for p in res.published]}")
+    return res.exit_code
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    a = _parser().parse_args(argv)
+    try:
+        if a.cmd == "build-v4-index":
+            if not a.v4_heldout:
+                print("warning: no --v4-heldout files: the index will have no held-out protection and `run` will refuse it",
+                      file=sys.stderr)
+            m = build_v4_index(a.v4_raw, a.out, a.v4_heldout, log=print)
+            print(f"v4 index: {m['rows']} rows, sha256 {m['v4_index_sha256']}")
+        elif a.cmd == "freeze-evals":
+            fr = freeze_evals(a.registry, a.out)
+            print(f"eval freeze {fr['eval_freeze_sha256']} ({len(fr['entries'])} files)")
+        elif a.cmd == "calibrate":
+            samples = _sample_v4(a.v4_raw, a.sample_per_lang)
+            cal = calibrate(samples, ParserRegistry().with_tree_sitter())
+            cur = json.loads(a.out.read_text(encoding="utf-8")) if a.out.exists() else {}
+            cur["parse"] = {**cur.get("parse", {}), **cal["parse"], "markdown": "not_applicable"}
+            cur["calibrated_from"] = {"v4_raw": a.v4_raw.name, "sample_per_lang": a.sample_per_lang, "rates": cal["rates"]}
+            reuse.atomic_write_json(a.out, cur)
+            print(json.dumps(cal["parse"], sort_keys=True))
+        elif a.cmd in ("run", "canary"):
+            return _cmd_run(a)
+        elif a.cmd == "tokens":
+            caps = json.loads(a.mix_caps.read_text(encoding="utf-8")) if a.mix_caps and a.mix_caps.exists() else None
+            rep = token_report(a.family, a.tokenizer_dir, v4_manifest=a.v4_manifest, mix_caps=caps)
+            print(f"{rep['kept_tokens_total']} kept tokens, {rep['quarantine_tokens_total']} quarantine tokens")
+        elif a.cmd == "shards":
+            m = build_shards(a.family, a.tokenizer_dir, val_frac=a.val_frac, shard_tokens=a.shard_tokens)
+            print(f"{m['token_counts']['train']} train tokens in {len(m['shards']['train_shards'])} shards")
+        elif a.cmd == "notices":
+            r = write_notices(a.imports or default_imports_root(), a.out, allow_unverified=a.allow_unverified)
+            print(f"notices for {r['sources']}")
+        elif a.cmd == "mixcap":
+            caps = json.loads(a.caps.read_text(encoding="utf-8"))
+            if a.action == "check":
+                plan = json.loads(a.plan.read_text(encoding="utf-8"))
+                errs = check_plan(plan, caps)
+                for e in errs:
+                    print("VIOLATION", e)
+                return EXIT_USAGE if errs else EXIT_OK
+            root = a.imports or default_imports_root()
+            reports = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(Path(root).glob(f"*/*/{GATE_VERSION}/TOKEN-REPORT.json"))]
+            base = a.v4_manifest or (Path(caps["base_v4_manifest"]) if caps.get("base_v4_manifest") else None)
+            if base is None:
+                raise MixCapError("no base v4 manifest: pass --v4-manifest or set base_v4_manifest in mix_caps.json")
+            v4m = json.loads(Path(base).read_text(encoding="utf-8"))
+            v4 = {l: int(d["actual_train_tokens"]) for l, d in v4m["mix"]["per_language"].items()}
+            pri = {p.parent.parent.name: json.loads((SOURCES_DIR / f"{p.parent.parent.name}.json").read_text())["priority"]
+                   for p in Path(root).glob(f"*/*/{GATE_VERSION}/TOKEN-REPORT.json")}
+            plan = plan_budgets(reports, caps, v4, pri)
+            (a.plan or Path("plan.json")).write_text(json.dumps(plan, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+            print(f"planned human_model_selected {plan['hms_planned_total']} of requested {plan['hms_requested_total']} "
+                  f"(ceiling {plan['hms_ceiling_total']})")
+            return EXIT_USAGE if plan["violations"] else EXIT_OK
+        elif a.cmd == "report":
+            root = a.imports or default_imports_root()
+            agg = {p.parent.parent.name: json.loads(p.read_text(encoding="utf-8"))["per_gate"]
+                   for p in sorted(Path(root).glob(f"*/*/{GATE_VERSION}/*/GATE-REPORT.json"))}
+            print(json.dumps(agg, indent=2, sort_keys=True))
+        return EXIT_OK
+    except CanarySurvived as exc:
+        print(f"canary: {exc}", file=sys.stderr)
+        return EXIT_CANARY_SURVIVED
+    except SourceBlocked as exc:
+        print(f"blocked: {exc}", file=sys.stderr)
+        return EXIT_BLOCKED
+    except EvalFreezeError as exc:
+        print(f"eval freeze: {exc}", file=sys.stderr)
+        return EXIT_EVAL_FREEZE
+    except (SpecError, SchemaError, V4IndexError, NoticeError, MixCapError, TokenError, StateError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

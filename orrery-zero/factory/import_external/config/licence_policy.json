@@ -1,0 +1,19 @@
+{
+  "classes": {
+    "attribution": "allow_notice",
+    "copyleft": "drop",
+    "no_license": "allow",
+    "per_file": "allow_per_file",
+    "permissive": "allow",
+    "restricted_no_training": "drop",
+    "restricted_other": "drop",
+    "unknown": "quarantine"
+  },
+  "copyleft_disjunction": "drop",
+  "file_scan": {
+    "leading_comment_max_lines": 60,
+    "shingle_containment": 0.5,
+    "shingle_words": 8
+  },
+  "schema": "orrery-licence-policy-v1"
+}
