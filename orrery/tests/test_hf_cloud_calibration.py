@@ -5,7 +5,10 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
 import shutil
+import sys
+import threading
 import time
 from pathlib import Path
 
@@ -1759,9 +1762,9 @@ def test_tail_sigterm_handler_stops_retries_and_second_signal_exits(ct):
     restore = ct._install_tail_sigterm_handler()
     try:
         handler = signal.getsignal(signal.SIGTERM)
-        assert handler is not prev and not ct._WORKER_STOP_EVT.is_set()
+        assert handler is not prev and not ct._WORKER_STOP
         handler(signal.SIGTERM, None)  # first: recorded, no exit
-        assert ct._WORKER_STOP_EVT.is_set()
+        assert ct._WORKER_STOP and ct._SIGTERM_COUNT == 1
         calls = {"n": 0}
 
         def fn():
@@ -1771,12 +1774,193 @@ def test_tail_sigterm_handler_stops_retries_and_second_signal_exits(ct):
         with pytest.raises(ConnectionError):  # retries stop at once
             ct._with_upload_retry(fn, what="tail", deadline_epoch=time.time() + 10_000)
         assert calls["n"] == 1
-        with pytest.raises(SystemExit):  # second: must exit
+        with pytest.raises(SystemExit) as ei:  # second: must exit
             handler(signal.SIGTERM, None)
+        assert ei.value.code == 143
     finally:
         restore()
-        ct._WORKER_STOP_EVT.clear()
+        ct._reset_sigterm_state()
     assert signal.getsignal(signal.SIGTERM) == prev
+
+
+def test_sigterm_handler_takes_no_lock_and_does_no_io(ct, monkeypatch):
+    import signal
+    import threading
+
+    if not hasattr(signal, "SIGTERM"):
+        pytest.skip("no SIGTERM")
+
+    class _Boom:
+        def write(self, *_a, **_k):
+            raise AssertionError("the signal handler wrote to stderr")
+
+        def flush(self):
+            raise AssertionError("the signal handler flushed stderr")
+
+    prev = signal.getsignal(signal.SIGTERM)
+    restore = ct._install_tail_sigterm_handler()
+    try:
+        handler = signal.getsignal(signal.SIGTERM)
+
+        def _no_set(self):
+            raise AssertionError("the signal handler touched a threading.Event")
+
+        with monkeypatch.context() as m:
+            m.setattr(threading.Event, "set", _no_set)
+            m.setattr(sys, "stderr", _Boom())
+            handler(signal.SIGTERM, None)
+        assert ct._WORKER_STOP
+        # the message comes later, from normal code
+        ct._note_sigterm()
+    finally:
+        restore()
+        ct._reset_sigterm_state()
+    assert signal.getsignal(signal.SIGTERM) == prev
+
+
+def test_second_sigterm_is_deferred_during_a_critical_receipt_write(ct, tmp_path, monkeypatch):
+    import signal
+
+    if not hasattr(signal, "SIGTERM"):
+        pytest.skip("no SIGTERM")
+    target = tmp_path / "r.json"
+    target.write_text("old", encoding="utf-8")
+    prev = signal.getsignal(signal.SIGTERM)
+    restore = ct._install_tail_sigterm_handler()
+    real_fsync = os.fsync
+    try:
+        handler = signal.getsignal(signal.SIGTERM)
+        handler(signal.SIGTERM, None)
+
+        def fsync(fd):
+            handler(signal.SIGTERM, None)  # second SIGTERM mid-write: recorded, not raised
+            return real_fsync(fd)
+
+        monkeypatch.setattr(os, "fsync", fsync)
+        with pytest.raises(SystemExit) as ei:
+            ct._atomic_write_text(target, "new", critical=True)
+        assert ei.value.code == 143
+        assert target.read_text(encoding="utf-8") == "new"  # the write completed first
+        assert [p.name for p in tmp_path.iterdir()] == ["r.json"]
+    finally:
+        monkeypatch.undo()
+        restore()
+        ct._reset_sigterm_state()
+
+
+def test_atomic_receipt_write_leaves_no_truncated_file_when_interrupted(ct, tmp_path, monkeypatch):
+    target = tmp_path / "r.json"
+    target.write_text('{"ok": true}', encoding="utf-8")
+
+    def boom(fd):
+        raise OSError("disk went away mid-write")
+
+    monkeypatch.setattr(os, "fsync", boom)
+    with pytest.raises(OSError, match="disk went away"):
+        ct._atomic_write_text(target, "x" * 100_000)
+    monkeypatch.undo()
+    assert target.read_text(encoding="utf-8") == '{"ok": true}'
+    assert [p.name for p in tmp_path.iterdir()] == ["r.json"]  # temp file removed
+    ct._atomic_write_text(target, "fresh")
+    assert target.read_text(encoding="utf-8") == "fresh"
+
+
+def test_handler_installed_before_train_main_covers_the_packaging_window(ct, tmp_path, monkeypatch):
+    import signal
+
+    if not hasattr(signal, "raise_signal") or not hasattr(signal, "SIGTERM"):
+        pytest.skip("no raise_signal")
+    repos, calls, delays, kw = _flaky_worker(ct, tmp_path, monkeypatch, kind="release", fail_times=None)
+    from orrery import train_lm
+
+    inner = train_lm.main
+    seen: dict = {}
+    prev = signal.getsignal(signal.SIGTERM)
+
+    def main(argv):
+        ours = signal.getsignal(signal.SIGTERM)
+        seen["installed_before_main"] = ours is not prev
+        mine = lambda *_a: None  # noqa: E731  (train_lm's own handler during training)
+        signal.signal(signal.SIGTERM, mine)
+        signal.signal(signal.SIGTERM, ours)  # train_lm restores the saved "previous" before packaging
+        metrics = inner(argv)
+        signal.raise_signal(signal.SIGTERM)  # SIGTERM in the post-training window
+        seen["stop_after_signal"] = ct._WORKER_STOP
+        return metrics
+
+    monkeypatch.setattr(train_lm, "main", main)
+    # a real (not stubbed) sleep so the stop flag is what ends the backoff
+    monkeypatch.setattr(ct, "_retry_sleep", lambda s: delays.append(s))
+    with pytest.raises(ConnectionError):
+        ct.run_remote_worker(**kw)
+    assert seen["installed_before_main"] and seen["stop_after_signal"]
+    assert calls["failed"] == 1 and delays == []  # stop flag: no retry at all
+    local = json.loads((kw["work_dir"] / "train_out" / "release" / "CLOUD-TRAIN-RECEIPT.json").read_text())
+    assert local["release_uploaded"] is False and local["uploaded_files"] == []
+    assert signal.getsignal(signal.SIGTERM) == prev
+    assert not ct._WORKER_STOP and ct._SIGTERM_COUNT == 0  # reset for in-process reuse
+
+
+def test_train_lm_signal_stop_in_metrics_sets_the_stop_flag(ct, tmp_path, monkeypatch):
+    from orrery import train_lm
+
+    repos, calls, delays, kw = _flaky_worker(ct, tmp_path, monkeypatch, kind="release", fail_times=None)
+    inner = train_lm.main
+
+    def main(argv):
+        m = inner(argv)
+        m["stopped_by_signal"] = "SIGTERM"
+        return m
+
+    monkeypatch.setattr(train_lm, "main", main)
+    with pytest.raises(ConnectionError):
+        ct.run_remote_worker(**kw)
+    assert calls["failed"] == 1 and delays == []
+
+
+def test_run_remote_worker_keeps_its_public_name_and_signature(ct):
+    import inspect
+
+    assert ct.run_remote_worker.__name__ == "run_remote_worker"
+    assert ct.run_remote_worker.__qualname__ == "run_remote_worker"
+    assert ct.run_remote_worker.__wrapped__ is ct._run_remote_worker_impl
+    assert inspect.signature(ct.run_remote_worker) == inspect.signature(ct._run_remote_worker_impl)
+    assert "staging_repo" in inspect.signature(ct.run_remote_worker).parameters
+
+
+def test_background_backoff_does_not_block_stop_and_flush_lock(ct, tmp_path, monkeypatch):
+    up = ct._BackgroundCheckpointUploader(
+        train_out_dir=tmp_path / "o", work_dir=tmp_path / "w", deadline_file=tmp_path / "d.json",
+        api_obj=object(), checkpoint_repo="u/c", token=None, launch_epoch=time.time(),
+        total_budget_s=10_000.0, base_margin_s=0.0, upload_interval_s=60.0,
+    )
+    state = tmp_path / "state.pt"
+    state.write_bytes(b"x")
+    monkeypatch.setattr(up, "_read_local_latest", lambda **k: (1, "run", state))
+
+    def fail(**k):
+        raise ConnectionError("503")
+
+    monkeypatch.setattr(ct, "_upload_training_state_snapshot", fail)
+    th = threading.Thread(target=lambda: _swallow(lambda: up.sync_once(check_latest_json=False, background=True)))
+    th.start()
+    time.sleep(0.4)  # inside the 2 s backoff, lock held
+    assert th.is_alive() and not up._lock.acquire(blocking=False)
+    t0 = time.monotonic()
+    up._stop_evt.set()  # what stop_and_flush does first
+    got = up._lock.acquire(timeout=1.0)
+    waited = time.monotonic() - t0
+    if got:
+        up._lock.release()
+    th.join(timeout=2.0)
+    assert got and waited < 1.0 and not th.is_alive()
+
+
+def _swallow(fn):
+    try:
+        fn()
+    except ConnectionError:
+        pass
 
 
 def test_real_sigterm_during_the_final_flush_still_restores_the_receipt(ct, tmp_path, monkeypatch):
