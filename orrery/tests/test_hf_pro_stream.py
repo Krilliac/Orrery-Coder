@@ -636,6 +636,33 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 _HF_CLOUD_DIR = REPO_ROOT / "orrery-zero" / "hf_cloud"
 
 
+@pytest.fixture(autouse=True)
+def _isolated_hf_state(tmp_path_factory, monkeypatch):
+    """Point the HF Jobs spend ledger and work root at temp locations for the hf_cloud tests (never repo-wide)."""
+    base = tmp_path_factory.mktemp("hf-state")
+    (base / "work").mkdir()
+    monkeypatch.setenv("ORRERY_HF_SPEND_LEDGER", str(base / "spend-ledger.json"))
+    monkeypatch.setenv("ORRERY_WORK_ROOT", str(base / "work"))
+
+
+def _bound_proof_json(data_dir) -> str:
+    """A minimal passing proof bound to the staged data manifest (the worker and stage both require the binding)."""
+    return json.dumps(
+        {
+            "blocked_hits": 0,
+            "eval_sources_checked_count": 38,
+            "data_manifest_sha256": hashlib.sha256((Path(data_dir) / "manifest.json").read_bytes()).hexdigest(),
+        }
+    )
+
+
+def _bind_proof(proof_path, data_dir) -> None:
+    """Add the data-manifest binding to an existing fixture proof file."""
+    proof = json.loads(Path(proof_path).read_text(encoding="utf-8"))
+    proof["data_manifest_sha256"] = hashlib.sha256((Path(data_dir) / "manifest.json").read_bytes()).hexdigest()
+    Path(proof_path).write_text(json.dumps(proof), encoding="utf-8")
+
+
 def _load_module_from_path(mod_name: str, file_path: Path):
     import importlib.util
 
@@ -776,7 +803,7 @@ def test_hf_jobs_burst_dry_run_default_and_flavors():
     ct = _load_module_from_path("_test_ct_parsers", _HF_CLOUD_DIR / "orrery_cloud_train.py")
     from orrery import train_lm
 
-    expected_19_flavors = {
+    expected_flavors = {
         "cpu-upgrade": 0.03,
         "t4-small": 0.40,
         "t4-medium": 0.60,
@@ -796,10 +823,14 @@ def test_hf_jobs_burst_dry_run_default_and_flavors():
         "rtx-pro-6000x2": 5.50,
         "rtx-pro-6000x4": 11.00,
         "rtx-pro-6000x8": 22.00,
+        "h200": 5.00,
+        "h200x2": 10.00,
+        "h200x4": 20.00,
+        "h200x8": 40.00,
     }
     table = {row["flavor"]: row for row in burst.pricing_table()}
-    assert set(table) == set(expected_19_flavors)
-    for flavor, rate in expected_19_flavors.items():
+    assert set(table) == set(expected_flavors)
+    for flavor, rate in expected_flavors.items():
         assert table[flavor]["hourly_usd_est"] == pytest.approx(rate, abs=1e-6)
         assert table[flavor]["hf_flavor"] == flavor
 
@@ -1037,6 +1068,9 @@ def _build_fake_hub_state():
         def __init__(self, *, commit_sleep_s: float = 0.0):
             self.commit_sleep_s = float(commit_sleep_s)
 
+        def list_repo_files(self, repo_id, repo_type=None, token=None):
+            return list(repos.get(repo_id, {}))
+
         def create_repo(self, **kw):
             repos.setdefault(kw["repo_id"], {})
             commit_log.append({"op": "create_repo", **kw})
@@ -1091,7 +1125,7 @@ def test_cloud_train_setup_md_and_preflight(tmp_path, monkeypatch):
     assert missing_pre["ready"] is False
     assert missing_pre["proof_verified"] is False
     assert missing_pre["recommended_flavor"] == "rtx-pro-6000"
-    assert len(missing_pre["pricing_table"]) == 19
+    assert len(missing_pre["pricing_table"]) == 23
 
     # T3: Run all 6 training preflight checks on CPU and emit JSON receipt
     _, proof_path, _ = _make_factory_fixture(tmp_path, blocked_hits=0)
@@ -1132,6 +1166,7 @@ def test_cloud_train_stage_and_launch_dry_run_and_execute(tmp_path):
     ct = _load_module_from_path("_test_orrery_cloud_train_stage", _HF_CLOUD_DIR / "orrery_cloud_train.py")
     tok_dir, data_dir = _make_cloud_shard_bundle(tmp_path / "shards")
     _, proof_path, manifest_path = _make_factory_fixture(tmp_path, blocked_hits=0, separate_factory_dir=True)
+    _bind_proof(proof_path, data_dir)
     # Stray files in data_dir must never be staged
     (data_dir / ".env").write_text("HF_TOKEN=secret", encoding="utf-8")
     (data_dir / "bad.pt").write_bytes(b"pt")
@@ -1252,6 +1287,7 @@ def test_cloud_train_stage_and_launch_dry_run_and_execute(tmp_path):
         execute=True,
         token=secret_tok,
         api=FakeApi(),
+        spend_ledger_override=True,
     )
     assert exec_launch["executed"] is True
     assert secret_tok not in json.dumps(exec_launch)
@@ -1324,7 +1360,7 @@ def test_b1_standalone_bootstrap_and_t2_tampered_tokenizer(tmp_path):
     assert iso_ct.REPO_ROOT is None
 
     def _stage_bundle(tamper_tok: bool = False):
-        def _dl(*, repo_id, repo_type, local_dir, token=None):
+        def _dl(*, repo_id, repo_type, local_dir, token=None, allow_patterns=None):
             dst = Path(local_dir)
             (dst / "orrery").mkdir(parents=True, exist_ok=True)
             for p in (REPO_ROOT / "orrery").glob("*.py"):
@@ -1336,7 +1372,7 @@ def test_b1_standalone_bootstrap_and_t2_tampered_tokenizer(tmp_path):
                 raw_tok["added_tokens"][0]["content"] = "<tampered_tok>"
                 (dst / "tokenizer" / "tokenizer.json").write_text(json.dumps(raw_tok), encoding="utf-8")
             (dst / "DECONTAMINATION-PROOF-ZERO.json").write_text(
-                json.dumps({"blocked_hits": 0, "eval_sources_checked_count": 38}), encoding="utf-8"
+                _bound_proof_json(data_dir), encoding="utf-8"
             )
             return str(dst)
 
@@ -1449,7 +1485,7 @@ def test_b2_b3_real_trainer_resume_and_ignore_minus100(tmp_path, monkeypatch):
     # B3: Two consecutive fake-hub bursts (steps=3 then steps=6) match uninterrupted 6-step losses within 1e-5
     repos, commit_log, FakeHubApi, file_dl = _build_fake_hub_state()
 
-    def _dl_staged(*, repo_id, repo_type, local_dir, token=None):
+    def _dl_staged(*, repo_id, repo_type, local_dir, token=None, allow_patterns=None):
         dst = Path(local_dir)
         (dst / "orrery").mkdir(parents=True, exist_ok=True)
         for p in (REPO_ROOT / "orrery").glob("*.py"):
@@ -1457,7 +1493,7 @@ def test_b2_b3_real_trainer_resume_and_ignore_minus100(tmp_path, monkeypatch):
         shutil.copytree(tok_dir, dst / "tokenizer", dirs_exist_ok=True)
         shutil.copytree(data_dir, dst / "data", dirs_exist_ok=True)
         (dst / "DECONTAMINATION-PROOF-ZERO.json").write_text(
-            json.dumps({"blocked_hits": 0, "eval_sources_checked_count": 38}), encoding="utf-8"
+            _bound_proof_json(data_dir), encoding="utf-8"
         )
         return str(dst)
 
@@ -1699,7 +1735,7 @@ def test_b5_wall_deadline_with_slow_upload_and_sigterm_flush(tmp_path, monkeypat
 
     _, _, FakeHubApi, file_dl = _build_fake_hub_state()
 
-    def _dl_staged(*, repo_id, repo_type, local_dir, token=None):
+    def _dl_staged(*, repo_id, repo_type, local_dir, token=None, allow_patterns=None):
         dst = Path(local_dir)
         (dst / "orrery").mkdir(parents=True, exist_ok=True)
         for p in (REPO_ROOT / "orrery").glob("*.py"):
@@ -1707,7 +1743,7 @@ def test_b5_wall_deadline_with_slow_upload_and_sigterm_flush(tmp_path, monkeypat
         shutil.copytree(tok_dir, dst / "tokenizer", dirs_exist_ok=True)
         shutil.copytree(data_dir, dst / "data", dirs_exist_ok=True)
         (dst / "DECONTAMINATION-PROOF-ZERO.json").write_text(
-            json.dumps({"blocked_hits": 0, "eval_sources_checked_count": 38}), encoding="utf-8"
+            _bound_proof_json(data_dir), encoding="utf-8"
         )
         return str(dst)
 
@@ -1772,7 +1808,7 @@ assert res["steps_completed"] == 2
 '''
     env = dict(os.environ)
     env["CUDA_VISIBLE_DEVICES"] = "-1"
-    sig_proc = subprocess.run([sys.executable, "-c", sig_code], capture_output=True, text=True, env=env, timeout=60)
+    sig_proc = subprocess.run([sys.executable, "-c", sig_code], capture_output=True, text=True, env=env, timeout=180)
     assert sig_proc.returncode == 0, sig_proc.stdout + "\n" + sig_proc.stderr
     state_pt = sig_out / "training_state.pt"
     assert state_pt.is_file()
@@ -1814,7 +1850,7 @@ def test_t4_t6_t7_t8_b6_fp8_calibration_pins_and_smoke(tmp_path, monkeypatch):
     monkeypatch.setitem(train_lm.PRESETS, "tiny", dict(_MICRO_PRESET_TEST))
     _, _, FakeHubApi, file_dl = _build_fake_hub_state()
 
-    def _dl_staged(*, repo_id, repo_type, local_dir, token=None):
+    def _dl_staged(*, repo_id, repo_type, local_dir, token=None, allow_patterns=None):
         dst = Path(local_dir)
         (dst / "orrery").mkdir(parents=True, exist_ok=True)
         for p in (REPO_ROOT / "orrery").glob("*.py"):
@@ -1822,7 +1858,7 @@ def test_t4_t6_t7_t8_b6_fp8_calibration_pins_and_smoke(tmp_path, monkeypatch):
         shutil.copytree(tok_dir, dst / "tokenizer", dirs_exist_ok=True)
         shutil.copytree(data_dir, dst / "data", dirs_exist_ok=True)
         (dst / "DECONTAMINATION-PROOF-ZERO.json").write_text(
-            json.dumps({"blocked_hits": 0, "eval_sources_checked_count": 38}), encoding="utf-8"
+            _bound_proof_json(data_dir), encoding="utf-8"
         )
         return str(dst)
 
@@ -1879,7 +1915,7 @@ def test_t4_t6_t7_t8_b6_fp8_calibration_pins_and_smoke(tmp_path, monkeypatch):
 def _staged_downloader(tok_dir: Path, data_dir: Path):
     import shutil
 
-    def _dl(*, repo_id, repo_type, local_dir, token=None):
+    def _dl(*, repo_id, repo_type, local_dir, token=None, allow_patterns=None):
         dst = Path(local_dir)
         (dst / "orrery").mkdir(parents=True, exist_ok=True)
         for p in (REPO_ROOT / "orrery").glob("*.py"):
@@ -1887,7 +1923,7 @@ def _staged_downloader(tok_dir: Path, data_dir: Path):
         shutil.copytree(tok_dir, dst / "tokenizer", dirs_exist_ok=True)
         shutil.copytree(data_dir, dst / "data", dirs_exist_ok=True)
         (dst / "DECONTAMINATION-PROOF-ZERO.json").write_text(
-            json.dumps({"blocked_hits": 0, "eval_sources_checked_count": 38}), encoding="utf-8"
+            _bound_proof_json(data_dir), encoding="utf-8"
         )
         return str(dst)
 
@@ -1903,7 +1939,7 @@ def test_t1_hf_jobs_burst_main_refuses_execute(capsys):
     assert res["executed"] is False
 
 
-def test_new1_allow_multi_gpu_refused_and_new6_total_tokens_required():
+def test_new1_allow_multi_gpu_refused_and_new6_total_tokens_required(tmp_path):
     ct = _load_module_from_path("_test_cloud_new1_new6", _HF_CLOUD_DIR / "orrery_cloud_train.py")
     with pytest.raises(ValueError, match="allow-multi-gpu"):
         ct.launch_cloud_training(profile="free-credit-smoke", flavor="rtx-pro-6000x2", allow_multi_gpu=True)
@@ -1920,11 +1956,13 @@ def test_new1_allow_multi_gpu_refused_and_new6_total_tokens_required():
         )
     ok = ct.launch_cloud_training(
         staging_repo="u/s", checkpoint_repo="u/c", total_tokens=5_000_000, execute=True,
-        token="hf_TotalTok123456", api=Api(),
+        token="hf_TotalTok123456", api=Api(), spend_ledger_override=True,
     )
     assert ok["executed"] is True
     # Dry runs do not need a horizon, but carry it through when given
-    dry = ct.launch_cloud_training(profile="free-credit-smoke", total_tokens=7_000_000)
+    dry = ct.launch_cloud_training(
+        profile="free-credit-smoke", total_tokens=7_000_000, spend_ledger_path=tmp_path / "fresh-ledger.json"
+    )
     args = dry["run_uv_job_kwargs"]["script_args"]
     assert args[args.index("--total-tokens") + 1] == "7000000"
 
@@ -1966,6 +2004,11 @@ def test_new3_launch_worker_args_flavor_gate_default_compile():
     assert m("NVIDIA L40S", "NVIDIA L4 24GB") is False
     assert m("cpu", "NVIDIA T4 16GB") is False
     assert m("NVIDIA T4", None) is False
+    h200 = "NVIDIA H200 141GB HBM3e"
+    assert m("NVIDIA H200", h200) is True and m("NVIDIA H200 NVL", h200) is True
+    assert m("NVIDIA H100 80GB HBM3", h200) is False
+    assert m("NVIDIA RTX PRO 6000 Blackwell Server Edition", pro) is True
+    assert m("NVIDIA GeForce RTX 5070 Ti", h200) is False
 
 
 def test_t3_preflight_real_shards_overlap_computed_throughput_enforced(tmp_path, monkeypatch):

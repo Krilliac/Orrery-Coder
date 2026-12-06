@@ -70,6 +70,16 @@ def test_62m_presets_match_parameter_counts_on_the_meta_device():
     assert 60e6 < gqa < 64e6
 
 
+def test_1b_gqa_preset_is_about_a_billion_parameters():
+    preset = train_lm.PRESETS["zero-core-1b-gqa"]
+    assert (preset["num_trunk_layers"], preset["hidden_size"], preset["intermediate_size"]) == (20, 2048, 5632)
+    assert (preset["num_attention_heads"], preset["num_key_value_heads"]) == (16, 4)
+    assert preset["trunk_layer_types"] == ["gqa"] * 20 and preset["max_position_embeddings"] == 32768
+    assert abs(_meta_params("zero-core-1b-gqa") - 968_973_312) / 968_973_312 <= 0.01
+    for key, value in train_lm._ZERO_CORE_COMMON.items():
+        assert preset[key] == value, key
+
+
 def test_new_preset_shapes_and_sizes():
     gqa = train_lm.PRESETS["zero-core-62m-gqa"]
     assert (gqa["num_trunk_layers"], gqa["hidden_size"], gqa["intermediate_size"]) == (16, 512, 1408)

@@ -79,6 +79,29 @@ Set-Location $REPO
   --execute
 ```
 
+### Step C2 - 1B calibration on `h200` / `rtx-pro-6000` (D1 recipe, shard subset, spend ledger)
+
+```powershell
+# Stage the first 20 train shards (+ val, tokenizer, derived manifest). The proof must be bound to the data
+# (data_manifest_sha256 equal to the source manifest SHA-256, or per-file SHA-256 entries covering every shard).
+# With no bound proof, a throughput-only calibration may use --calibration-no-proof (bundle marked not-attested).
+& $PY orrery-zero/hf_cloud/orrery_cloud_train.py stage `
+  --staging-repo "$USER/orrery-zero-calib-staging" --data-dir $DATA --tokenizer $TOK `
+  --max-train-shards 20 --calibration-no-proof
+
+# 12 minute job, 5 minute measured window, microbatch 4 x accum 4 (32k tokens/step), no --compile, fresh repos.
+& $PY orrery-zero/hf_cloud/orrery_cloud_train.py launch --profile core-1b-gqa --preset zero-core-1b-gqa `
+  --flavor h200 --max-minutes 12 --calibrate-minutes 5 --no-compile --recipe d1 --total-tokens 100000000 `
+  --staging-repo "$USER/orrery-zero-calib-staging" --checkpoint-repo "$USER/orrery-zero-calib-ckpt-h200-<run id>"
+```
+
+- A calibration (`--calibrate-minutes`) never resumes, saves no training state, uploads no weights and no `latest.json`. It runs `train_lm` with `--no-final-save` (allowed only with `--max-seconds`), so no release weights and no deadline/signal state are written locally either, prints one `ORRERY_CALIBRATION_RECEIPT {...}` line when training stops, then uploads only the small receipts. If less than min(120 s, the requested window) of clock is left when the worker is ready, it prints a receipt with `"insufficient_window": true` and exits at once. Without `--staging-repo`/`--checkpoint-repo` it uses `<ns>/orrery-zero-calib-staging` and `<ns>/orrery-zero-calib-ckpt-<flavor>-<UTC run id>`, and refuses a checkpoint repo that already holds files (a read-only list call).
+- The measured window starts when the worker starts. The job timeout stays the money cap; the training clock stops 90 s before it.
+- `--max-train-shards N` writes a derived `data/manifest.json` (kept shards, recomputed train token count and doc range, a `subset` record with the source manifest SHA-256; the 2M-entry `training_repositories` list is replaced by a digest and count). Held-out `*.jsonl` files are not staged in subset mode. The worker downloads only the files the manifest lists, plus code, tokenizer and proof. For a subset, the worker trusts the derived manifest's own `subset.source_manifest_sha256` (it cannot see the source manifest) and still hashes every staged shard.
+- `--recipe d1` pins `--normuon --normuon-beta2=0.95 --attn-value-residual --intra-doc-mask --doc-shuffle`, `--muon-lr 0.001 --lr 6e-4 --seq-len 2048 --warmup 20`, and refuses a different explicit value for any of those four. `--train-flag=--grad-checkpoint` / `--train-flag=--no-batched-ns` add allowlisted flags (see `TRAIN_FLAG_ALLOWLIST`); anything else is refused by the controller and again by the worker.
+- The calibration receipt records tokens/s, warm tokens/s, peak VRAM (allocated/reserved), the recipe, the train flags and the decontamination status.
+- `launch` keeps a local spend ledger outside the repo (default `<work root>/orrery-zero/hf_cloud_state/hf_jobs_spend_ledger.json`, or `--spend-ledger`, or `ORRERY_HF_SPEND_LEDGER`, which prints a warning). The work root is `ORRERY_WORK_ROOT` or the folder that contains `publish-orrery`. A pending entry is written before the job is submitted and counts even if the submit raises; a lock file guards check, write and submit, and a malformed ledger or a held lock refuses the launch (remove a stale `.lock` by hand). A launch whose estimate plus recorded spend exceeds `--credit-cap-usd` is refused. `--force-high-cost` bypasses only the per-job checks; the cumulative cap needs `--override-cumulative-cap`. Every launch result prints the ledger path. `--execute` is refused while `ORRERY_HF_SPEND_LEDGER` is set unless `--spend-ledger-override` is passed. `reconcile [--spend-ledger P]` lists jobs (read-only), marks pending entries with their job id and stage, and never deletes an entry or lowers recorded spend.
+
 ### Step D — `status`, `logs`, `cancel`, `pull`
 
 ```powershell

@@ -63,7 +63,7 @@ _SECRET_VAL_RE = re.compile(
 )
 _VALID_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
-# All 19 live HF Jobs hardware flavors & hourly USD rates (huggingface_hub._jobs_api.JobHardware).
+# All 23 live HF Jobs hardware flavors & hourly USD rates (huggingface_hub._jobs_api.JobHardware).
 # Verify live rates with `hf jobs hardware` before executing paid bursts.
 GPU_BURST_CATALOG: dict[str, dict[str, Any]] = {
     "cpu-upgrade": {
@@ -216,6 +216,46 @@ GPU_BURST_CATALOG: dict[str, dict[str, Any]] = {
         "safe_max_minutes": 6,
         "recommended_for": "8-GPU A100 full-scale pretraining",
     },
+    "h200": {
+        "hf_flavor": "h200",
+        "gpu": "NVIDIA H200 141GB HBM3e",
+        "vcpu": None,  # host vCPU/RAM not confirmed from the installed huggingface_hub; display-only
+        "ram_gb": None,
+        "vram_gb": 141,
+        "hourly_usd_est": 5.00,
+        "safe_max_minutes": 24,  # floor(2.00 Pro credit / rate * 60), as for rtx-pro-6000
+        "recommended_for": "1B calibration and single-GPU Hopper pretraining bursts",
+    },
+    "h200x2": {
+        "hf_flavor": "h200x2",
+        "gpu": "2x NVIDIA H200 282GB HBM3e",
+        "vcpu": None,  # host vCPU/RAM not confirmed from the installed huggingface_hub; display-only
+        "ram_gb": None,
+        "vram_gb": 282,
+        "hourly_usd_est": 10.00,
+        "safe_max_minutes": 12,  # floor(2.00 Pro credit / rate * 60), as for rtx-pro-6000
+        "recommended_for": "2-GPU Hopper DDP bursts (disabled until multi-GPU verified)",
+    },
+    "h200x4": {
+        "hf_flavor": "h200x4",
+        "gpu": "4x NVIDIA H200 564GB HBM3e",
+        "vcpu": None,  # host vCPU/RAM not confirmed from the installed huggingface_hub; display-only
+        "ram_gb": None,
+        "vram_gb": 564,
+        "hourly_usd_est": 20.00,
+        "safe_max_minutes": 6,  # floor(2.00 Pro credit / rate * 60), as for rtx-pro-6000
+        "recommended_for": "4-GPU Hopper bursts (disabled until multi-GPU verified)",
+    },
+    "h200x8": {
+        "hf_flavor": "h200x8",
+        "gpu": "8x NVIDIA H200 1128GB HBM3e",
+        "vcpu": None,  # host vCPU/RAM not confirmed from the installed huggingface_hub; display-only
+        "ram_gb": None,
+        "vram_gb": 1128,
+        "hourly_usd_est": 40.00,
+        "safe_max_minutes": 3,  # floor(2.00 Pro credit / rate * 60), as for rtx-pro-6000
+        "recommended_for": "8-GPU Hopper bursts (disabled until multi-GPU verified)",
+    },
     "rtx-pro-6000": {
         "hf_flavor": "rtx-pro-6000",
         "gpu": "NVIDIA RTX PRO 6000 Blackwell 96GB GDDR7",
@@ -334,6 +374,28 @@ BURST_PROFILES: dict[str, dict[str, Any]] = {
             "auto",
             "--max-params",
             "450000000",
+        ],
+    },
+    "core-1b-gqa": {
+        "description": "968.97M dense-GQA core: short throughput/VRAM calibration on a 96GB+ GPU",
+        "recommended_flavor": "rtx-pro-6000",
+        "default_max_minutes": 12,
+        "preset": "zero-core-1b-gqa",
+        "sizing_preset": "zero-core-1b-gqa",
+        "default_max_params": 1_100_000_000,
+        # Calibration microbatch: bs1 under-fills a 96-141 GB card. bs4 x ga4 x 2048 = 32,768 tokens/step, the same
+        # effective batch as the local D1 1B config (bs1 x ga16 x 2048). The controller reads these keys.
+        "batch_size": 4,
+        "grad_accum": 4,
+        "default_args": [
+            "--preset",
+            "zero-core-1b-gqa",
+            "--seq-len",
+            "2048",
+            "--deltanet-backend",
+            "auto",
+            "--max-params",
+            "1100000000",
         ],
     },
     "context-32k": {
@@ -666,6 +728,7 @@ def build_burst_job_spec(
         "env": clean_env,
         "flavor": hf_flavor,
         "timeout": timeout_str,
+        "attempts": 1,  # never let HF Jobs re-run a billed job on its own
         "name": job_name,
         "labels": clean_labels,
     }
