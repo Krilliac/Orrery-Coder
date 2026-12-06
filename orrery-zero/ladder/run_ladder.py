@@ -1852,8 +1852,33 @@ def stale_reasons(rungs_doc: dict[str, Any], rec: dict[str, Any]) -> list[str]:
     return [f"{rid} s{seed}: spec_hash differs from the current rungs.json ({why})"]
 
 
+def load_restamp_records(paths: Sequence[Path]) -> list[dict[str, Any]]:
+    """Read ``restamp.json`` records (C5-T0 schema ``orrery-tokenizer-restamp-v1``) for ``--restamp-json``."""
+    factory = REPO_ROOT / "orrery-zero" / "factory"
+    if str(factory) not in sys.path:
+        sys.path.insert(0, str(factory))
+    import restamp_tokenizer
+
+    return [restamp_tokenizer.load_restamp(p) for p in paths]
+
+
+def restamp_aliased(a: dict[str, Any], b: dict[str, Any], restamps: Sequence[dict[str, Any]]) -> bool:
+    """True iff receipts ``a`` and ``b`` differ in ``data.manifest_sha256`` / ``data.tokenizer_json_sha256`` exactly as a
+    recorded restamp says (equal train/val sha256 included). Unrecorded or partial differences return False."""
+    if not restamps:
+        return False
+    factory = REPO_ROOT / "orrery-zero" / "factory"
+    if str(factory) not in sys.path:
+        sys.path.insert(0, str(factory))
+    import restamp_tokenizer
+
+    da, db = a.get("data") or {}, b.get("data") or {}
+    return any(restamp_tokenizer.restamp_alias(r, da, db) for r in restamps)
+
+
 def _incomparable(
-    a: dict[str, Any], b: dict[str, Any], kind: str, use: str | None, check_code: bool, window_ok: bool = False
+    a: dict[str, Any], b: dict[str, Any], kind: str, use: str | None, check_code: bool, window_ok: bool = False,
+    restamps: Sequence[dict[str, Any]] = (),
 ) -> list[str]:
     """Fields on which receipts ``a`` and ``b`` differ although a bpb / tok/s comparison needs them equal.
 
@@ -1870,7 +1895,10 @@ def _incomparable(
         elif va != vb:
             out.append(f"{label}: {va!r} vs {vb!r}")
 
+    aliased = restamp_aliased(a, b, restamps)  # C5-RA: only the two restamped shas may differ, as recorded
     for key in ("data.manifest_sha256", "data.tokenizer_json_sha256", "data.val_sha256", "data.val_shard", "data.train_sha256"):
+        if aliased and key in ("data.manifest_sha256", "data.tokenizer_json_sha256"):
+            continue
         need(key, _dig(a, key), _dig(b, key))
     need("device type", _device_type(a), _device_type(b))
     need("train.precision", _dig(a, "train.precision"), _dig(b, "train.precision"))
@@ -1964,6 +1992,7 @@ def _format_incomplete_receipts(receipts: Sequence[dict[str, Any]]) -> str:
 def summarize(
     rungs_doc: dict[str, Any], out_dir: Path, metric: str = "auto", ignore_code_drift: bool = False,
     *, only: Sequence[str] | None = None, allow_incomplete_provenance: bool = False,
+    restamps: Sequence[dict[str, Any]] = (),
 ) -> list[dict[str, Any]]:
     """One row per rung with measured receipts: per-seed metrics, delta vs ``compare_to`` and a decision.
 
@@ -1972,6 +2001,8 @@ def summarize(
     same held-out file (sha256, not just name), same device type / precision / library versions, same code files and
     the same comparison-invariant spec fields (else decision INCOMPARABLE). Never KEEP/DROP/TIE across a mismatch.
     Disjoint scores and comparisons require complete training provenance unless explicitly enabled as provisional.
+    ``restamps`` (``--restamp-json``): a pair whose manifest / tokenizer sha differ only as a restamp.json records (equal
+    train / val sha256) is comparable and the decision is flagged ``restamp_alias``; any unrecorded change still refuses.
     """
     receipts = load_receipts(out_dir)
     selected = set(only or ())
@@ -2038,7 +2069,7 @@ def summarize(
                         for c, group in ((rid, recs), (cmp_to, base_recs))
                         for s, rec in sorted(group.items())
                         if rec is not base_ref
-                        for m in _incomparable(base_ref, rec, kind, None, not ignore_code_drift)
+                        for m in _incomparable(base_ref, rec, kind, None, not ignore_code_drift, restamps=restamps)
                     ]
                     row["decision"] = (
                         _blocked("INCOMPARABLE", bad)
@@ -2052,6 +2083,11 @@ def summarize(
                             float(rung.get("loss_tol", 0.02)),
                         )
                     )
+                    if row["decision"]["decision"] not in ("STALE", "INCOMPARABLE") and any(
+                        restamp_aliased(base_ref, rec, restamps) for group in (recs, base_recs) for rec in group.values()
+                        if rec is not base_ref
+                    ):
+                        row["decision"]["restamp_alias"] = True
             else:
                 names = {str((base_recs[s].get("final") or {}).get("heldout_primary_name")) for s in base_recs} | set(
                     row["heldout_name"]
@@ -2067,7 +2103,7 @@ def summarize(
                         for c, group in ((rid, recs), (cmp_to, base_recs))
                         for s, rec in sorted(group.items())
                         if rec is not base_ref
-                        for m in _incomparable(base_ref, rec, kind, which, not ignore_code_drift, window_ok)
+                        for m in _incomparable(base_ref, rec, kind, which, not ignore_code_drift, window_ok, restamps)
                     ]
 
                 if stale:
@@ -2101,6 +2137,11 @@ def summarize(
                     lang_metric = "lang_macro_disjoint" if use == "lang_macro_disjoint" else "lang_macro"
                     if has_lang and not mismatches(lang_metric):
                         dec["lang_deltas"] = lang_paired_gains(base_recs, recs, lang_metric)
+                if dec["decision"] not in ("STALE", "INCOMPARABLE") and any(
+                    restamp_aliased(base_ref, rec, restamps) for group in (recs, base_recs) for rec in group.values()
+                    if rec is not base_ref
+                ):
+                    dec["restamp_alias"] = True
                 if comparison_incomplete and label_disjoint_comparison:
                     dec["lang_macro_disjoint_provenance"] = {
                         "status": "incomplete", "overridden": allow_incomplete_provenance,
@@ -2159,7 +2200,8 @@ def format_summary(rows: Sequence[dict[str, Any]]) -> str:
             lines.append("   decision: (baseline / no comparison receipts)")
         elif row["kind"] == "throughput":
             gain = f"{dec['tps_gain']:+.1%}" if dec["tps_gain"] is not None else "-"
-            lines.append(f"   decision: {dec['decision']}  tok/s {gain} vs {row['compare_to']}  ({dec['reason']})")
+            lines.append(f"   decision: {dec['decision']}  tok/s {gain} vs {row['compare_to']}  ({dec['reason']})"
+                         + ("  (restamp alias)" if dec.get("restamp_alias") else ""))
         elif dec["decision"] in ("STALE", "INCOMPARABLE"):
             lines.append(f"   decision: {dec['decision']} vs {row['compare_to']}  (no KEEP/DROP/TIE: {dec['reason']})")
         else:
@@ -2169,7 +2211,8 @@ def format_summary(rows: Sequence[dict[str, Any]]) -> str:
                 f"   delta vs {row['compare_to']} [{dec.get('metric', '?')}]: mean gain {gm} (positive = better)  "
                 f"spread={dec['spread']:.5f}  bar={dec['bar']:.5f}{' (2x)' if dec['costly'] else ''}  tok/s cost={tcst}"
             )
-            lines.append(f"   decision: {dec['decision']}  ({dec['reason']})  paired seeds={dec['seeds_paired']}")
+            lines.append(f"   decision: {dec['decision']}  ({dec['reason']})  paired seeds={dec['seeds_paired']}"
+                         + ("  (restamp alias)" if dec.get("restamp_alias") else ""))
             mg = dec.get("metric_gain") or {}
             lines.append(
                 "   mean gain vs baseline (positive = better): "
@@ -2221,6 +2264,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--ignore-code-drift", action="store_true",
         help="with --summarize: do not require identical runner / model / data / optimizer source hashes between arms",
+    )
+    ap.add_argument(
+        "--restamp-json", type=Path, action="append", default=[], metavar="PATH",
+        help="with --summarize (repeatable): a restamp.json (or the dir holding it, orrery-tokenizer-restamp-v1). Receipts whose "
+        "manifest / tokenizer sha differ only as recorded there (equal train / val sha256) pair up; the summary prints (restamp alias)",
     )
     ap.add_argument("--json", action="store_true", help="with --summarize: print machine-readable rows")
     return ap.parse_args(argv)
@@ -2275,7 +2323,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.summarize:
         try:
             rows = summarize(doc, args.out_dir, args.metric, ignore_code_drift=args.ignore_code_drift, only=args.only,
-                             allow_incomplete_provenance=args.allow_incomplete_provenance)
+                             allow_incomplete_provenance=args.allow_incomplete_provenance,
+                             restamps=load_restamp_records(args.restamp_json))
         except IncompleteTrainingProvenance as exc:
             print(exc, file=sys.stderr)
             return 2

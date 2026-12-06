@@ -644,10 +644,10 @@ def _doc(overrides: dict | None = None) -> dict:
 def _write_receipt(out: Path, rung: str, seed: int, val: float, held: float, tps: float, *, name: str = "clean",
                    kind: str = "quality", ce: float = 3.0, doc: dict | None = None, manifest: str = "m-v1",
                    device: str = "cuda:0", held_sha: str = "held-A", code: str = "code-1", val_sha: str = "val-1",
-                   precision: str | None = None) -> None:
+                   precision: str | None = None, tok: str = "tok-1") -> None:
     """A complete synthetic receipt: its spec/spec_hash are those of ``doc`` (so it is current unless ``doc`` changes)."""
     spec = next(sp for sp, _m in L.expand_runs(doc or _doc(), [rung], [seed]) if sp["rung"] == rung)
-    fp = {"manifest_sha256": manifest, "tokenizer_json_sha256": "tok-1"}
+    fp = {"manifest_sha256": manifest, "tokenizer_json_sha256": tok}
     dev_type = device.split(":")[0]
     identity = L.evaluation_identity(spec)
     rec = {
