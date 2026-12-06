@@ -258,6 +258,47 @@ UPLOAD_ALLOWLIST = (
 _GGUF_INT_FORMATS = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 10: "<Q", 11: "<q"}
 
 
+# GGUF ``general.architecture`` values a release config.json may legitimately be converted to.
+# ``orrery`` releases are exported by export_gguf.py: num_experts == 1 -> qwen3, num_experts > 1 -> glm4moe.
+_CONFIG_MODEL_TYPE_TO_GGUF_ARCH = {
+    "qwen3": frozenset({"qwen3"}),
+    "qwen3_moe": frozenset({"qwen3moe"}),
+    "glm4_moe": frozenset({"glm4moe"}),
+}
+_CONFIG_ARCHITECTURE_TO_GGUF_ARCH = {
+    "Qwen3ForCausalLM": frozenset({"qwen3"}),
+    "Qwen3MoeForCausalLM": frozenset({"qwen3moe"}),
+    "Glm4MoeForCausalLM": frozenset({"glm4moe"}),
+}
+_GGUF_MAX_KEY_BYTES = 64 * 1024
+
+
+def _allowed_gguf_architectures(config: dict[str, Any], config_path: Path) -> list[frozenset[str]]:
+    """Architecture sets (all must contain the GGUF's) implied by model_type / architectures / num_experts."""
+    allowed: list[frozenset[str]] = []
+    model_type = config.get("model_type")
+    if model_type == "orrery" or (model_type is None and "num_experts" in config):
+        experts = config.get("num_experts")
+        if isinstance(experts, bool) or not isinstance(experts, int) or experts < 1:
+            allowed.append(frozenset({"qwen3", "glm4moe"}))
+        else:
+            allowed.append(frozenset({"qwen3"}) if experts == 1 else frozenset({"glm4moe"}))
+    elif model_type is not None:
+        mapped = _CONFIG_MODEL_TYPE_TO_GGUF_ARCH.get(model_type) if isinstance(model_type, str) else None
+        if mapped is None:
+            raise ValueError(f"{config_path} model_type {model_type!r} has no known GGUF architecture mapping")
+        allowed.append(mapped)
+    architectures = config.get("architectures")
+    if isinstance(architectures, list):
+        for name in architectures:
+            mapped = _CONFIG_ARCHITECTURE_TO_GGUF_ARCH.get(name) if isinstance(name, str) else None
+            if mapped is not None:
+                allowed.append(mapped)
+    if not allowed:
+        raise ValueError(f"{config_path} has no model_type or architectures to check the GGUF architecture against")
+    return allowed
+
+
 def _bind_gguf_to_config(path: Path, config_path: Path, arch: Any, dims: dict[str, int]) -> None:
     """Refuse a GGUF whose architecture, width, depth or vocabulary differ from the release's config.json."""
     try:
@@ -268,6 +309,12 @@ def _bind_gguf_to_config(path: Path, config_path: Path, arch: Any, dims: dict[st
         raise ValueError(f"{config_path} must be a JSON object to check the GGUF against it")
     if not isinstance(arch, str) or not arch:
         raise ValueError(f"GGUF {path.name} records no general.architecture, so it cannot be tied to {config_path}")
+    for allowed in _allowed_gguf_architectures(config, config_path):
+        if arch not in allowed:
+            raise ValueError(
+                f"GGUF {path.name} general.architecture={arch!r} does not match {config_path} "
+                f"(expected one of {sorted(allowed)}): it belongs to a different model"
+            )
     expected = {"hidden_size": "embedding_length", "num_hidden_layers": "block_count", "vocab_size": "vocab_size"}
     for cfg_key, gguf_key in expected.items():
         want = config.get(cfg_key)
@@ -325,6 +372,8 @@ def verify_gguf_artifact(gguf_path: Path, config_path: Path | None = None) -> di
 
         def _read_str() -> bytes:
             (slen,) = struct.unpack("<Q", _read_exact(8))
+            if slen > _GGUF_MAX_KEY_BYTES:
+                raise ValueError(f"GGUF key or name of {slen} bytes exceeds {_GGUF_MAX_KEY_BYTES} in {path}")
             if slen > size or f.tell() + slen > size:
                 raise ValueError(f"Corrupt GGUF string length ({slen}) in {path}")
             return _read_exact(slen)

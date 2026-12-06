@@ -2409,12 +2409,12 @@ def test_zerogpu_daily_harvest_quota_ledger_and_workflows(tmp_path):
     )
     assert roll_res["executed"] is True
     assert roll_res["bursts_completed"] == 2
-    assert roll_res["used_seconds_today"] == pytest.approx(120.0)
+    assert roll_res["used_seconds_today"] == pytest.approx(150.0)  # 2 bursts, each at the 75s endpoint duration
     assert roll_res["dpo_pairs_count"] == 2
     assert roll_res["critic_rows_count"] == 4
     dpo_lines = [
         json.loads(ln)
-        for ln in (out_dir / f"dpo_pairs_{day}.jsonl").read_text(encoding="utf-8").splitlines()
+        for ln in Path(roll_res["output_files"][0]).read_text(encoding="utf-8").splitlines()
         if ln.strip()
     ]
     assert dpo_lines[0]["chosen"] == "def add1(x): return x + 1"
@@ -2463,11 +2463,11 @@ def test_zerogpu_daily_harvest_quota_ledger_and_workflows(tmp_path):
     )
     assert score_res["scored_docs_count"] == 2
     assert score_res["accepted_docs_count"] == 1
-    assert score_res["used_seconds_today"] == pytest.approx(180.0)
+    assert score_res["used_seconds_today"] == pytest.approx(225.0)
 
     # Hard-stop before 36m/40m cap, plus graceful mid-loop stop & --allow-paid-overage override
-    hv.record_burst_usage(1950.0, ledger_path=ledger, utc_date=day)  # total now 2130s = 35.5m
-    # With 30s remaining (< 60s burst), 0 bursts fit -> ZeroGPUQuotaExceeded
+    hv.record_burst_usage(1905.0, ledger_path=ledger, utc_date=day)  # total now 2130s = 35.5m
+    # With 30s remaining (< 75s burst), 0 bursts fit -> ZeroGPUQuotaExceeded
     with pytest.raises(hv.ZeroGPUQuotaExceeded, match="allow-paid-overage"):
         hv.harvest_zerogpu_daily(
             space_id="u/orrery-zero-studio",

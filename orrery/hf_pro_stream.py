@@ -36,9 +36,10 @@ OPENCODEINSTRUCT_LICENSE = "CC-BY-4.0"
 
 _SHARD_FILE_RE = re.compile(r"^train-(\d{5})-of-(\d{5})\.parquet$")
 
-DATASET_UPLOAD_EXTENSIONS = frozenset(
-    {".jsonl", ".parquet", ".json", ".arrow", ".bin", ".txt", ".md", ".csv", ".tsv"}
-)
+# Every extension here is bound to the decontamination proof (payload extensions and ``.json``). Free
+# text (``.txt``/``.md``) is deliberately absent: the factory never emits it and nothing audits it, so
+# it could carry benchmark text past the proof. LICENSE/NOTICE/ATTRIBUTION.md are the only exact names.
+DATASET_UPLOAD_EXTENSIONS = frozenset({".jsonl", ".parquet", ".json", ".arrow", ".bin", ".csv", ".tsv"})
 DATASET_UPLOAD_EXACT_NAMES = frozenset({"LICENSE", "NOTICE", "ATTRIBUTION.md"})
 DATASET_PAYLOAD_EXTENSIONS = frozenset({".jsonl", ".parquet", ".arrow", ".bin", ".csv", ".tsv"})
 
@@ -481,11 +482,23 @@ def _file_sha256_and_rows(path: Path) -> tuple[str, int]:
     """sha256 of the file bytes and its count of non-blank lines, read in one pass."""
     digest = hashlib.sha256()
     rows = 0
+    count_rows = path.suffix.lower() == ".jsonl"
+    pending = False
     with path.open("rb") as handle:
-        for line in handle:
-            digest.update(line)
-            if line.strip():
-                rows += 1
+        while True:
+            chunk = handle.read(1 << 20)
+            if not chunk:
+                break
+            digest.update(chunk)
+            if count_rows:
+                # Newline-delimited, exactly like iterating the file; a line may span chunks.
+                parts = chunk.split(b"\n")
+                pending = pending or bool(parts[0].strip())
+                for part in parts[1:]:
+                    rows += pending
+                    pending = bool(part.strip())
+    if pending:
+        rows += 1
     return digest.hexdigest(), rows
 
 
@@ -526,7 +539,7 @@ def _verify_payload_bound_to_proof(
         if not keys:
             meta = manifest_files.get(rel)
             if (
-                Path(rel).name in MANIFEST_BOUND_PAYLOAD_NAMES
+                rel in MANIFEST_BOUND_PAYLOAD_NAMES
                 and isinstance(meta, dict)
                 and isinstance(meta.get("sha256"), str)
                 and meta["sha256"].lower() == sha

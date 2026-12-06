@@ -149,7 +149,7 @@ def test_h6_failed_burst_still_counts_against_the_daily_ledger(harvest, tmp_path
 
     with pytest.raises(RuntimeError, match="burst failed"):
         harvest.harvest_zerogpu_daily(**_score_args(tmp_path, ledger, day), space_client=caller)
-    assert harvest.get_daily_usage_seconds(ledger, utc_date=day) == pytest.approx(60.0)
+    assert harvest.get_daily_usage_seconds(ledger, utc_date=day) == pytest.approx(75.0)
 
 
 def test_h6_ledger_save_is_atomic(harvest, tmp_path, monkeypatch):
@@ -482,3 +482,244 @@ def test_l3_partial_ablation_is_labelled_partial():
     for flags in ({"partial": True}, {"completed": False}):
         text = _render_ablation({"arms": {}, "device": "d", "seed": 1, **flags})
         assert "[MEASURED]" not in text and "PARTIAL" in text
+
+
+# ------------------------------------------------------------------ review round 2 (bad283c) fixes
+
+
+def test_l1_round_trip_on_a_model_with_a_persistent_int_buffer():
+    import torch
+
+    from orrery.sparseloco import SparseLoCoCoordinator, SparseLoCoWorker
+
+    class M(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lin = torch.nn.Linear(4, 4)
+            self.register_buffer("boundary_token_ids", torch.tensor([1, 2], dtype=torch.long), persistent=True)
+
+    coord = SparseLoCoCoordinator(M())
+    assert coord.weights["boundary_token_ids"].dtype == torch.int64
+    host, port = coord.start_http(port=0)
+    try:
+        model = M()
+        worker = SparseLoCoWorker(f"http://{host}:{port}", "w0", density=0.5)
+        worker.pull(model)
+        before = coord.weights["lin.weight"].clone()
+        with torch.no_grad():
+            model.lin.weight.add_(0.1)
+        rec = worker.push_and_pull(model, local_steps=1)
+    finally:
+        coord.stop_http()
+    assert rec["version"] == 1 and coord.version == 1
+    assert not torch.equal(coord.weights["lin.weight"], before)
+    assert coord.weights["boundary_token_ids"].tolist() == [1, 2]
+    assert model.boundary_token_ids.dtype == torch.int64
+
+
+def test_l1_partial_delta_on_a_model_with_an_int_buffer_is_still_refused():
+    import torch
+
+    from orrery.sparseloco import SparseLoCoCoordinator
+
+    class M(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lin = torch.nn.Linear(4, 4)
+            self.register_buffer("ids", torch.tensor([1, 2], dtype=torch.long))
+
+    coord = SparseLoCoCoordinator(M())
+    blob = _blob(**{"lin.weight__dense": np.ones((4, 4), dtype=np.float16)})  # lin.bias is missing
+    with pytest.raises(ValueError, match="missing"):
+        coord.apply_worker_delta("w", 0, 1, blob)
+    with pytest.raises(ValueError, match="outside the template"):
+        coord.apply_worker_delta("w", 0, 1, _blob(ids__dense=np.ones(2, dtype=np.float16)))
+
+
+def test_h3_txt_and_md_files_are_never_uploaded(tmp_path):
+    data_dir, proof, manifest = _make_factory_fixture(tmp_path)
+    (data_dir / "benchmark_leak.txt").write_text("def has_close_elements(numbers, threshold):\n", encoding="utf-8")
+    (data_dir / "notes.md").write_text("def has_close_elements(numbers, threshold):\n", encoding="utf-8")
+    (data_dir / "LICENSE").write_text("license text\n", encoding="utf-8")
+    plan = _publish(data_dir, proof, manifest)
+    assert "benchmark_leak.txt" not in plan["files"] and "notes.md" not in plan["files"]
+    assert {"benchmark_leak.txt", "notes.md"} <= set(plan["skipped_files"])
+    assert "LICENSE" in plan["files"]
+
+
+def test_h3_every_upload_extension_is_bound_to_the_proof():
+    for ext in hf_pro_stream.DATASET_UPLOAD_EXTENSIONS:
+        assert hf_pro_stream._is_payload_rel(f"x{ext}"), ext
+
+
+def test_h3_nested_receipts_file_cannot_ride_the_manifest_exemption(tmp_path):
+    data_dir, proof, manifest = _make_factory_fixture(tmp_path)
+    (data_dir / "sub").mkdir()
+    nested = data_dir / "sub" / "workspace_summary_receipts.jsonl"
+    nested.write_text('{"prompt": "leak"}\n', encoding="utf-8")
+    obj = json.loads(manifest.read_text(encoding="utf-8"))
+    obj["files"] = {"sub/workspace_summary_receipts.jsonl": {"sha256": _sha(nested)}}
+    manifest.write_text(json.dumps(obj), encoding="utf-8")
+    with pytest.raises(ValueError, match="not listed in the decontamination proof"):
+        _publish(data_dir, proof, manifest)
+
+
+def test_h3_hash_and_row_count_are_chunk_boundary_safe(tmp_path):
+    path = tmp_path / "rows.jsonl"
+    lines = []
+    for i in range(120_000):
+        lines.append('{"i": %d}' % i if i % 7 else "   ")
+    path.write_bytes(("\n".join(lines) + "\n\n").encode("utf-8"))
+    assert path.stat().st_size > (1 << 20)
+    sha, rows = hf_pro_stream._file_sha256_and_rows(path)
+    assert sha == _sha(path)
+    assert rows == sum(1 for ln in path.read_bytes().split(b"\n") if ln.strip())
+    other = tmp_path / "x.parquet"
+    other.write_bytes(b"a\nb\nc\n")
+    assert hf_pro_stream._file_sha256_and_rows(other) == (_sha(other), 0)
+
+
+def _retag_gguf(src: Path, dst: Path, old: bytes, new: bytes) -> Path:
+    assert len(old) == len(new)
+    dst.write_bytes(src.read_bytes().replace(old, new))
+    return dst
+
+
+def test_m4_gguf_architecture_must_match_the_config(tmp_path):
+    rel = _write_minimal_model_release(tmp_path / "rel")  # num_experts == 1 -> qwen3
+    good = _write_valid_gguf(tmp_path / "good.gguf")
+    foreign = _retag_gguf(good, tmp_path / "llama.gguf", b"qwen3", b"llama")
+    with pytest.raises(ValueError, match="general.architecture"):
+        push_to_hf.verify_gguf_artifact(foreign, rel / "config.json")
+    moe = _retag_gguf(good, tmp_path / "moe.gguf", b"qwen3", b"glm4moe"[:5])  # still not a glm4moe tag
+    with pytest.raises(ValueError, match="general.architecture"):
+        push_to_hf.verify_gguf_artifact(moe, rel / "config.json")
+    cfg = json.loads((rel / "config.json").read_text(encoding="utf-8"))
+    for patch, ok in (
+        ({"model_type": "qwen3"}, True),
+        ({"model_type": "qwen3_moe"}, False),
+        ({"model_type": "orrery", "num_experts": 4}, False),
+        ({"model_type": "orrery", "num_experts": 1}, True),
+        ({"model_type": "mystery"}, False),
+        ({"architectures": ["Qwen3MoeForCausalLM"]}, False),
+        ({"architectures": ["Qwen3ForCausalLM"]}, True),
+    ):
+        (rel / "config.json").write_text(json.dumps({**cfg, **patch}), encoding="utf-8")
+        if ok:
+            push_to_hf.verify_gguf_artifact(good, rel / "config.json")
+        else:
+            with pytest.raises(ValueError):
+                push_to_hf.verify_gguf_artifact(good, rel / "config.json")
+
+
+def test_m4_config_with_no_model_type_or_architectures_cannot_be_tied(tmp_path):
+    rel = _write_minimal_model_release(tmp_path / "rel", config={"hidden_size": 8, "num_hidden_layers": 1, "vocab_size": 16})
+    good = _write_valid_gguf(tmp_path / "good.gguf")
+    with pytest.raises(ValueError, match="model_type or architectures"):
+        push_to_hf.verify_gguf_artifact(good, rel / "config.json")
+
+
+def test_m4_oversized_gguf_key_is_refused(tmp_path):
+    rel = _write_minimal_model_release(tmp_path / "rel")
+    big = 70_000
+    buf = bytearray(b"GGUF" + struct.pack("<IQQ", 3, 0, 1))
+    buf += struct.pack("<Q", big) + b"k" * big + struct.pack("<I", 4) + struct.pack("<I", 1)
+    path = tmp_path / "bigkey.gguf"
+    path.write_bytes(bytes(buf) + b"\x00" * 64)
+    with pytest.raises(ValueError, match="exceeds"):
+        push_to_hf.verify_gguf_artifact(path, rel / "config.json")
+
+
+def _burst_files(out_dir: Path, prefix: str):
+    return sorted(out_dir.glob(f"{prefix}_*.jsonl"))
+
+
+def test_h6_failure_at_burst_n_keeps_the_earlier_bursts(harvest, tmp_path):
+    ledger = tmp_path / "state" / "ledger.json"
+    day = "2026-12-03"
+    calls = {"n": 0}
+
+    def caller(endpoint, args):
+        calls["n"] += 1
+        docs = json.loads(args[0])
+        if calls["n"] == 2:
+            raise TimeoutError("gateway timeout")
+        return json.dumps({"results": [{"id": docs[0]["id"], "tokens": 3, "loss": 1.0, "perplexity": 2.0, "quality_score": 0.5}]})
+
+    kwargs = _score_args(tmp_path, ledger, day)
+    kwargs["items"] = [{"id": f"d{i}", "text": f"x = {i}"} for i in range(3)]
+    with pytest.raises(RuntimeError, match="burst failed"):
+        harvest.harvest_zerogpu_daily(**kwargs, space_client=caller)
+    files = _burst_files(tmp_path / "out", "scored_docs")
+    assert len(files) == 1
+    rows = [json.loads(ln) for ln in files[0].read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert [r["id"] for r in rows] == ["d0"]
+    # Both bursts (the finished one and the one that failed after the GPU ran) are on the ledger.
+    assert harvest.get_daily_usage_seconds(ledger, utc_date=day) == pytest.approx(2 * 75.0)
+
+
+def test_h6_a_second_same_day_run_does_not_overwrite_the_first(harvest, tmp_path):
+    ledger = tmp_path / "state" / "ledger.json"
+    day = "2026-12-03"
+
+    def caller(endpoint, args):
+        docs = json.loads(args[0])
+        return json.dumps({"results": [{"id": docs[0]["id"], "tokens": 3, "loss": 1.0, "perplexity": 2.0, "quality_score": 0.5}]})
+
+    first = harvest.harvest_zerogpu_daily(**_score_args(tmp_path, ledger, day), space_client=caller)
+    second = harvest.harvest_zerogpu_daily(**_score_args(tmp_path, ledger, day), space_client=caller)
+    assert first["output_files"] != second["output_files"]
+    assert len(_burst_files(tmp_path / "out", "scored_docs")) == 2
+    for res in (first, second):
+        assert len(Path(res["output_files"][0]).read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_h6_ledger_burst_is_at_least_the_endpoint_gpu_duration(harvest, tmp_path):
+    import re
+
+    app = (ROOT / "orrery-zero" / "hf_cloud" / "space_zerogpu" / "app.py").read_text(encoding="utf-8")
+    durations = {int(d) for d in re.findall(r"@gpu_decorator\(duration=(\d+)\)", app)}
+    assert durations and max(durations) <= max(harvest.ENDPOINT_DURATION_SECONDS.values())
+    assert all(v >= max(durations) for v in harvest.ENDPOINT_DURATION_SECONDS.values())
+    ledger = tmp_path / "state" / "ledger.json"
+    args = _score_args(tmp_path, ledger, "2026-12-03")
+    args["burst_seconds"] = 30.0
+
+    def caller(endpoint, a):
+        return json.dumps({"results": []})
+
+    harvest.harvest_zerogpu_daily(**args, space_client=caller)
+    assert harvest.get_daily_usage_seconds(ledger, utc_date="2026-12-03") == pytest.approx(max(durations))
+
+
+def test_l3b_unparseable_code_still_hits_the_function_name_block(decon):
+    name = "zzqBlockedBrokenName"
+    broken = f"def {name}(n:\n    return n +\n"
+    deep = f"def {name}(n):\n    return " + "(" * 5000 + "n" + ")" * 5000 + "\n"
+    with _Blocked(decon, "_fn_set", name), _Blocked(decon, "_fn_fold", name.casefold()):
+        assert decon.check_coding_item(code=broken) == f"blocked_fn:{name}"
+        assert decon.check_coding_item(code=deep) == f"blocked_fn:{name}"
+
+
+def test_l2b_agent_mix_history_key_handles_non_string_content_and_tool_calls():
+    from orrery.prepare_agent_mix import history_key
+
+    parts = {"messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}]}
+    assert isinstance(history_key(parts), str)
+    plain = {"messages": [{"role": "user", "content": "go"}, {"role": "assistant", "content": ""}]}
+    with_call = {
+        "messages": [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "", "tool_calls": [{"name": "run", "arguments": {"cmd": "ls"}}]},
+        ]
+    }
+    other_call = {
+        "messages": [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "", "tool_calls": [{"name": "run", "arguments": {"cmd": "rm"}}]},
+        ]
+    }
+    assert len({history_key(plain), history_key(with_call), history_key(other_call)}) == 3
+    named = {"messages": [{"role": "tool", "content": "ok", "name": "a"}]}
+    renamed = {"messages": [{"role": "tool", "content": "ok", "name": "b"}]}
+    assert history_key(named) != history_key(renamed)

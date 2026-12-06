@@ -1131,6 +1131,12 @@ class OrreryZeroDecontaminator(_R13Decontaminator):
                 return io_hit
 
         if code.strip():
+            # Regex name check first: it still applies when the code does not parse (SyntaxError) or is too
+            # deeply nested for ast.parse (RecursionError), where the AST walk below cannot run.
+            if "def " in code:
+                for fn in re.findall(r"(?m)^[ \t]*(?:async[ \t]+)?def[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*\(", code):
+                    if self._is_blocked_fn_name(fn):
+                        return f"blocked_fn:{fn}"
             try:
                 import warnings as _warnings
                 with _warnings.catch_warnings():
@@ -1144,7 +1150,7 @@ class OrreryZeroDecontaminator(_R13Decontaminator):
                     all_h, _ = strict_ast_family_hashes(code)
                     if all_h & self.blocked_strict_ast_all:
                         return "blocked_strict_ast_family"
-            except (SyntaxError, ValueError, TypeError):
+            except (SyntaxError, ValueError, TypeError, RecursionError):
                 pass
         return None
 

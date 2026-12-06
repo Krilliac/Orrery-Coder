@@ -127,12 +127,19 @@ def unpack_sparse_delta(blob: bytes, template: dict[str, torch.Tensor]) -> dict[
     """
     out: dict[str, torch.Tensor] = {}
     with np.load(io.BytesIO(blob)) as z:
-        known = {f"{name}__{suffix}" for name in template for suffix in ("dense", "idx", "q", "scale")}
+        known = {
+            f"{name}__{suffix}"
+            for name, ref in template.items()
+            if ref.is_floating_point()
+            for suffix in ("dense", "idx", "q", "scale")
+        }
         unknown = sorted(set(z.files) - known)
         if unknown:
             raise ValueError(f"Delta blob has keys outside the template: {unknown[:5]}")
         missing: list[str] = []
         for name, ref in template.items():
+            if not ref.is_floating_point():
+                continue
             if f"{name}__dense" in z:
                 out[name] = torch.from_numpy(z[f"{name}__dense"]).float().view_as(ref)
             elif f"{name}__idx" in z:
@@ -146,7 +153,7 @@ def unpack_sparse_delta(blob: bytes, template: dict[str, torch.Tensor]) -> dict[
                 flat = torch.zeros(ref.numel(), dtype=torch.float32)
                 flat[idx] = q * scale
                 out[name] = flat.view_as(ref)
-            elif ref.is_floating_point():
+            else:
                 missing.append(name)
         if missing:
             raise ValueError(f"Delta blob is missing {len(missing)} template tensors: {missing[:5]}")
@@ -174,7 +181,9 @@ class SparseLoCoCoordinator:
         # Canonical keys (no ``_orig_mod``); tied tensors are held once under their first key.
         self.aliases: dict[str, str] = tied_state_aliases(model)
         self.weights: dict[str, torch.Tensor] = {
-            k: v.detach().float().cpu().clone()
+            # Floating tensors are held in FP32; integer/bool buffers keep their ORIGINAL dtype so the
+            # strict delta check can tell which keys a worker is required to send.
+            k: (v.detach().float() if v.is_floating_point() else v.detach()).cpu().clone()
             for k, v in canonical_state_dict(model).items()
             if k not in self.aliases
         }

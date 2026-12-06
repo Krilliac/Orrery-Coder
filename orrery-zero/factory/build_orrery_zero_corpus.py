@@ -449,7 +449,7 @@ def _load_release_doctest_closures(
     ]
     for origin_label, jp in sources:
         if not jp.is_file():
-            continue
+            raise FileNotFoundError(f"Configured release input {origin_label} is missing: {jp}")
         with jp.open("r", encoding="utf-8") as f:
             for doc_idx, ln in enumerate(f):
                 if not ln.strip():
@@ -509,7 +509,7 @@ def _load_curriculum_seeds(
     for split_file, fixed_split in (("train.jsonl", "train"), ("development.jsonl", "dev")):
         jp = curriculum_dir / split_file
         if not jp.is_file():
-            continue
+            raise FileNotFoundError(f"Configured curriculum input {split_file} is missing: {jp}")
         with jp.open("r", encoding="utf-8") as f:
             for idx, ln in enumerate(f):
                 if not ln.strip():
@@ -1207,9 +1207,10 @@ def build_corpus(
     rng = random.Random(seed)
 
     # Hard rejection of older broken foundation releases (B8 / D6)
-    f_norm = str(Path(foundation_dir).resolve()).replace("\\", "/").lower()
-    if any(bad in f_norm for bad in ("release-001", "release-002", "release-003")):
-        raise ValueError(f"Refusing banned legacy release directory: {foundation_dir}")
+    for release_dir in (foundation_dir, cpt_dir):
+        f_norm = str(Path(release_dir).resolve()).replace("\\", "/").lower()
+        if any(bad in f_norm for bad in ("release-001", "release-002", "release-003")):
+            raise ValueError(f"Refusing banned legacy release directory: {release_dir}")
 
     decon = OrreryZeroDecontaminator()
     print(

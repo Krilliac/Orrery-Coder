@@ -35,14 +35,27 @@ def first(row):
     return " ".join((row["prompt"] if "prompt" in row else next(m["content"] for m in row["messages"] if m["role"]=="user")).lower().split())
 
 
+def _canon_content(content):
+    """Whitespace/case-folded text; non-string content (lists of parts, objects) is serialised canonically."""
+    if not isinstance(content,str):
+        content=json.dumps(content,sort_keys=True,ensure_ascii=False)
+    return " ".join(content.lower().split())
+
+
 def history_key(row):
     """Same canonical form for the prompt and messages schemas: a lone user turn equals its prompt."""
     if "messages" in row:
         messages=row["messages"]
-        if len(messages)==1 and messages[0]["role"]=="user":
-            return json.dumps(" ".join(messages[0]["content"].lower().split()),ensure_ascii=False)
-        return json.dumps([{"role":m["role"],"content":" ".join(m["content"].lower().split())} for m in messages],sort_keys=True,ensure_ascii=False)
-    return json.dumps(" ".join(row["prompt"].lower().split()),ensure_ascii=False)
+        if len(messages)==1 and messages[0]["role"]=="user" and not messages[0].get("tool_calls") and not messages[0].get("name"):
+            return json.dumps(_canon_content(messages[0]["content"]),ensure_ascii=False)
+        keyed=[]
+        for m in messages:
+            entry={"role":m["role"],"content":_canon_content(m.get("content"))}
+            if m.get("tool_calls"):entry["tool_calls"]=m["tool_calls"]
+            if m.get("name"):entry["name"]=m["name"]
+            keyed.append(entry)
+        return json.dumps(keyed,sort_keys=True,ensure_ascii=False)
+    return json.dumps(_canon_content(row["prompt"]),ensure_ascii=False)
 
 
 def verified_practice(path):
