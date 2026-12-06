@@ -148,7 +148,8 @@ def test_a_task_file_the_scheduler_does_not_list_is_found_deleted_and_counted():
     mgr = _mgr(api)
     user = mgr.create()
     api.task_file_names = {"\\hidden"}  # appeared during the job: on disk, absent from the scheduler's list
-    assert mgr.quiesce(user, sleep=lambda s: None) == []
+    problems = mgr.quiesce(user, sleep=lambda s: None)
+    assert problems == ["new-task", "not-quiet"]  # deleted, and counted: a task nobody lists is the very thing a job should not make
     assert ("delete_task", "\\hidden") in api.calls
 
 
@@ -186,7 +187,7 @@ def test_the_real_task_file_listing_returns_scheduler_names_or_refuses():
     try:
         names = api.task_files()
     except winuser.JobUserError:  # a non-administrator cannot list it: the runner (System) can; refusing is the safe answer
-        return
+        pytest.skip("System32/Tasks cannot be listed by this (non-elevated) token: the real listing is only exercised by the e2e run")
     assert all(name.startswith("\\") for name in names)
 
 
@@ -379,4 +380,6 @@ def test_the_real_api_leaves_debug_privilege_off_after_a_listing():
     api = winuser.Win32UserApi()
     api.list_processes()
     flags = api._debug_privilege_attributes()
-    assert flags is None or not flags & 0x2  # not enabled (or not even held)
+    if flags is None:
+        pytest.skip("this token does not hold SeDebugPrivilege (not elevated): nothing to switch off, so nothing is checked")
+    assert not flags & 0x2

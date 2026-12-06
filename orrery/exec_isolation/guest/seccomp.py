@@ -8,7 +8,7 @@ The filter denies, for the job and everything it spawns:
     passes the socket() rule), setns, bpf, perf_event_open, userfaultfd, keyrings, kexec, kernel modules, handle syscalls, the
     mount family (mount, umount2, pivot_root, fsopen/fsconfig/fsmount/fspick, open_tree, move_mount, mount_setattr), ptrace,
     process_vm_*, pidfd_getfd, process_madvise, kcmp, fanotify_init, syslog, iopl/ioperm/modify_ldt/uselib (x86_64),
-    quotactl and quotactl_fd, swap, reboot and acct;
+    quotactl and quotactl_fd, swap, reboot, acct and memfd_create (anonymous RAM that no tree walk counts);
   * every syscall of a foreign ABI (32-bit compat, x32).
 Everything else is allowed (deliberately: see the comment above ARCHES).
 Delivered to bwrap with ``--seccomp <fd>``; bwrap sets no_new_privs before loading it.
@@ -46,13 +46,13 @@ _X86 = {"setns": 308, "bpf": 321, "perf_event_open": 298, "userfaultfd": 323, "k
         "delete_module": 176, "open_by_handle_at": 304, "name_to_handle_at": 303, "mount": 165, "umount2": 166,
         "pivot_root": 155, "ptrace": 101, "process_vm_readv": 310, "process_vm_writev": 311, "iopl": 172, "ioperm": 173,
         "quotactl": 179, "swapon": 167, "swapoff": 168, "reboot": 169, "acct": 163, "lookup_dcookie": 212,
-        "modify_ldt": 154, "syslog": 103, "uselib": 134, "fanotify_init": 300, "kcmp": 312}
+        "modify_ldt": 154, "syslog": 103, "uselib": 134, "fanotify_init": 300, "kcmp": 312, "memfd_create": 319}
 _ARM = {"setns": 268, "bpf": 280, "perf_event_open": 241, "userfaultfd": 282, "keyctl": 219, "add_key": 217,
         "request_key": 218, "kexec_load": 104, "kexec_file_load": 294, "init_module": 105, "finit_module": 273,
         "delete_module": 106, "open_by_handle_at": 265, "name_to_handle_at": 264, "mount": 40, "umount2": 39,
         "pivot_root": 41, "ptrace": 117, "process_vm_readv": 270, "process_vm_writev": 271,  # no iopl/ioperm on aarch64
         "quotactl": 60, "swapon": 224, "swapoff": 225, "reboot": 142, "acct": 89, "lookup_dcookie": 18,
-        "syslog": 116, "fanotify_init": 262, "kcmp": 272}  # no modify_ldt / uselib on aarch64
+        "syslog": 116, "fanotify_init": 262, "kcmp": 272, "memfd_create": 279}  # no modify_ldt / uselib on aarch64
 ENOSYS_NAMES = frozenset({"io_uring_setup", "io_uring_enter", "io_uring_register"})
 
 ARCHES = {

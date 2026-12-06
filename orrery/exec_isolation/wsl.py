@@ -215,6 +215,12 @@ class WslSession:
     def close(self) -> None:
         with self._state:
             self._closed = True
+            if self._terminate_first:  # a suspicious job ran and the distro was never restarted: do it now, a new process starts clean
+                self._terminate_first = False
+                try:
+                    self.transport.terminate()
+                except Exception:
+                    pass
             if self._host_lock is not None:
                 self._host_lock.release()
 

@@ -318,10 +318,10 @@ def _user(mgr):
 
 
 ALL_DENIED = {"exchange": "denied", "jobs": "denied", "nonce-read": "denied", "nonce-write": "denied", "nonce-rename": "denied",
-              "nonce-delete": "denied"}
+              "nonce-delete": "denied", "exchange-list": "denied", "jobs-list": "denied"}
 PROBES = [("exchange", "create", "EXCHANGE"), ("jobs", "create", "EXCHANGE/jobs"), ("nonce-read", "read", "EXCHANGE/boot.nonce"),
           ("nonce-write", "write", "EXCHANGE/boot.nonce"), ("nonce-rename", "rename", "EXCHANGE/boot.nonce"),
-          ("nonce-delete", "delete", "EXCHANGE/boot.nonce")]
+          ("nonce-delete", "delete", "EXCHANGE/boot.nonce"), ("exchange-list", "list", "EXCHANGE"), ("jobs-list", "list", "EXCHANGE/jobs")]
 
 
 def _probe_run(verdicts, *, exit_code=0, **kwargs):
@@ -481,7 +481,8 @@ def test_the_runner_preflight_probes_the_exchange_jobs_and_a_host_created_file_a
     jobs, nonce = os.path.join("X:/exchange", "jobs"), os.path.join("X:/exchange", "boot.nonce")
     assert json.loads(probe_argv[6]) == [["exchange", "create", "X:/exchange"], ["jobs", "create", jobs], ["nonce-read", "read", nonce],
                                          ["nonce-write", "write", nonce], ["nonce-rename", "rename", nonce],
-                                         ["nonce-delete", "delete", nonce]]  # create / read / open-for-write / rename / delete
+                                         ["nonce-delete", "delete", nonce], ["exchange-list", "list", "X:/exchange"],
+                                         ["jobs-list", "list", jobs]]  # create / read / open-for-write / rename / delete / list
     assert probe_argv[:5] == [probe_argv[0], "-I", "-B", "-S", "-c"] and probe_argv[5] == runner["module"].winuser.ACCESS_PROBE_CODE and runner["runs"][2][2]  # under the job user's token
     assert any(c[0] == "set_quota" and c[2] == runner["module"].JOB_QUOTA_BYTES for c in calls)
     assert any(c[0] == "delete_user" for c in calls) and not runner["api"].users
@@ -607,7 +608,8 @@ def test_the_job_user_gets_modify_not_full_control_on_its_work_folder():
     api.grant("C:\\sandbox", "S-1-5-21-1-2-3-1001")
     api.deny("C:\\exchange", "S-1-5-21-1-2-3-1001")
     assert captured[0][1] == ("/grant", "*S-1-5-21-1-2-3-1001:(OI)(CI)M")
-    assert captured[1][1] == ("/deny", "*S-1-5-21-1-2-3-1001:(OI)(CI)F")
+    assert captured[1][1] == ("/grant", "*S-1-3-4:(OI)(CI)M")  # OWNER RIGHTS: the owner no longer holds an implicit WRITE_DAC
+    assert captured[2][1] == ("/deny", "*S-1-5-21-1-2-3-1001:(OI)(CI)F")
 
 
 # ====================================================================================================== SHOULD 5: quota

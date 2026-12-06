@@ -205,7 +205,7 @@ def evaluate_language(target: str, *, data_dir: Path, limit: Optional[int], n: i
                       only_names: Optional[set], ks: Sequence[int], dump: Optional[list],
                       allow_unsandboxed_exec: bool = False) -> dict:
     report_key, exec_lang, path, note = resolve_target(target)
-    tool = ex.execution_toolchains()[exec_lang]
+    tool = ex.execution_toolchains(allow_unsandboxed_exec=allow_unsandboxed_exec)[exec_lang]
     if path is None:
         path = data_dir / f"{exec_lang}.jsonl"
     if not path.is_file():
@@ -251,7 +251,7 @@ def run_self_check(workers: int, run_timeout: float, compile_timeout: float, *, 
     out: dict = {"suites": {}, "ok": True}
     for key, (lang, path) in SUITES.items():
         problems = load_problems(path)
-        tool = ex.execution_toolchains()[lang]
+        tool = ex.execution_toolchains(allow_unsandboxed_exec=allow_unsandboxed_exec)[lang]
         if not tool.available:
             out["suites"][key] = {"status": "SKIPPED", "reason": tool.version}
             out["ok"] = False
@@ -319,7 +319,8 @@ def main(argv: Optional[list] = None) -> dict:
         args.workers = 1
     if args.allow_unsandboxed_exec:
         require_execution_permission(True)
-    toolchains = {k: {"available": t.available, "version": t.version} for k, t in ex.execution_toolchains().items()}
+    toolchains = {k: {"available": t.available, "version": t.version}
+                  for k, t in ex.execution_toolchains(allow_unsandboxed_exec=bool(args.allow_unsandboxed_exec)).items()}
     report: dict = {"schema": "orrery-multilang-eval-v1", "toolchains": toolchains, "created_unix": int(time.time())}
 
     if args.self_check:

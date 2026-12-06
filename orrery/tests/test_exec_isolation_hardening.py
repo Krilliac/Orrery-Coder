@@ -377,7 +377,7 @@ REQUIRED_DENIED = {"io_uring_setup", "io_uring_enter", "io_uring_register", "set
                    "delete_module", "open_by_handle_at", "name_to_handle_at", "mount", "umount2", "pivot_root", "fsopen",
                    "fsmount", "move_mount", "open_tree", "fsconfig", "fspick", "ptrace", "process_vm_readv",
                    "process_vm_writev", "mount_setattr", "quotactl", "swapon", "swapoff", "reboot", "acct", "lookup_dcookie", "clone3",
-                   "pidfd_getfd", "process_madvise", "quotactl_fd", "fanotify_init", "kcmp", "syslog"}
+                   "pidfd_getfd", "process_madvise", "quotactl_fd", "fanotify_init", "kcmp", "syslog", "memfd_create"}
 
 
 @pytest.mark.parametrize("arch", ARCHS)
@@ -673,7 +673,7 @@ from orrery.exec_isolation.guest import winuser  # noqa: E402
 
 
 class FakeUserApi:
-    def __init__(self, fail_on=None, tasks_before=("\\Microsoft\\Windows\\Defrag",), tasks_after=("\\Microsoft\\Windows\\Defrag", "\\evil")):
+    def __init__(self, fail_on=None, tasks_before=("\\Microsoft\\Windows\\Defrag",), tasks_after=("\\Microsoft\\Windows\\Defrag",)):  # the job registers no task by default; a test that wants one passes tasks_after=(..., "\\evil")
         self.calls, self.fail_on = [], fail_on
         self.process_script = []  # per list_processes() call after create(): a list of the user's pids or {pid: owner sid or None}
         self.baseline_processes = {1: "S-1-5-18", 4: None}  # what runs before the job (a system process whose owner is unreadable too)
@@ -765,6 +765,9 @@ class FakeUserApi:
         self._do("task_files")
         return set(self.task_file_names)
 
+    def set_owner(self, path, sid):
+        self._do("set_owner", path, sid)
+
     def disable_user(self, name):
         self._do("disable_user", name)
 
@@ -799,7 +802,7 @@ def test_a_failed_step_removes_the_half_built_user_and_refuses_the_job(step):
 
 
 def test_destroy_kills_removes_tasks_acls_account_and_reports_leftovers():
-    api = FakeUserApi()
+    api = FakeUserApi(tasks_after=("\\Microsoft\\Windows\\Defrag", "\\evil"))
     mgr = manager(api)
     user = mgr.create()
     assert mgr.destroy(user) == []

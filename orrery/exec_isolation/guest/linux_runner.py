@@ -33,7 +33,8 @@ except ImportError:  # run as a script inside the distro
 REQUEST_MAGIC = b"ORRIN001"
 MAX_JSON = 1 << 20
 MAX_BUNDLE = 48 << 20
-JOB_PARENT = "/dev/shm"
+# On the distro's disk, not /dev/shm: /dev/shm is RAM of the shared WSL2 VM and has no size cap of its own. The per-job tree quota below still applies.
+JOB_PARENT = "/var/tmp/orrery-jobs"
 BWRAP = "/usr/bin/bwrap"
 SANDBOX = "/sandbox"
 RO_BINDS = ("/usr", "/etc/alternatives", "/etc/ld.so.cache", "/etc/passwd", "/etc/group", "/etc/nsswitch.conf",
@@ -103,15 +104,34 @@ def seccomp_pipe() -> int:
     return read_fd
 
 
+UNREADABLE_TREE = 1 << 60  # what _tree_bytes reports when it cannot look into the tree: over any quota
+
+
 def _tree_bytes(path: str) -> int:
+    """Bytes under ``path``. A directory (or file) that cannot be read counts as over quota: a job that makes a directory it cannot
+    list (mode 0300) must not hide what is in it from the watcher."""
     total = 0
-    for base, _dirs, files in os.walk(path):
+    unreadable = []
+    for base, _dirs, files in os.walk(path, onerror=unreadable.append):
         for name in files:
             try:
                 total += os.lstat(os.path.join(base, name)).st_size
             except OSError:
-                pass
-    return total
+                unreadable.append(name)
+    return UNREADABLE_TREE if unreadable else total
+
+
+def _space_drained(free_at_start: int | None, free_now: int | None, limit: int) -> bool:
+    """More than twice the tree quota gone from the disk: space held by files unlinked while still open (the walk cannot see them)."""
+    return free_at_start is not None and free_now is not None and free_at_start - free_now > 2 * limit
+
+
+def _free_bytes(path: str) -> int | None:
+    try:
+        stat = os.statvfs(path)
+    except (OSError, AttributeError):
+        return None
+    return stat.f_bavail * stat.f_frsize
 
 
 def _kill_session(sid: int) -> None:
@@ -199,8 +219,12 @@ class BwrapExecutor:
 
         def watch() -> None:
             limit = self.rlimits["max_tree_mb"] << 20
+            free_at_start = _free_bytes(self.job_root)
             while not stop.wait(0.2):
-                if _tree_bytes(self.job_root) > limit:
+                free_now = _free_bytes(self.job_root)
+                # space held by files a job unlinked while keeping them open is not in the walk, but it is gone from the disk
+                drained = _space_drained(free_at_start, free_now, limit)
+                if drained or _tree_bytes(self.job_root) > limit:
                     over_quota.set()
                     _kill_session(proc.pid)
                     return
@@ -223,11 +247,9 @@ class BwrapExecutor:
             self.dirty.append("process-survived-kill")
         for reader in readers:
             reader.join(timeout=5)
-        for stream in (proc.stdout, proc.stderr):
-            try:
-                stream.close()
-            except OSError:
-                pass
+            if reader.is_alive():
+                self.dirty.append("output-pipe-held-open")
+        jobcore.close_idle_streams((proc.stdout, proc.stderr), readers)
         code = None if timed_out else proc.returncode
         return jobcore.StepOutcome(code, timed_out,
                                    sinks[0].get("total", 0) > max_out or sinks[1].get("total", 0) > max_err or over_quota.is_set(),
@@ -280,6 +302,7 @@ def handle(spec: dict, in_bundle: bytes, stdout, *, executor_factory=None, job_p
     job = str(spec.get("job", ""))
     if len(nonce) != 32:
         return
+    os.makedirs(job_parent, mode=0o700, exist_ok=True)
     job_root = os.path.join(job_parent, "orrery-" + os.urandom(8).hex())
     os.mkdir(job_root, 0o700)
     try:
@@ -303,6 +326,10 @@ def handle(spec: dict, in_bundle: bytes, stdout, *, executor_factory=None, job_p
 def _remove_job_root(job_root: str) -> bool:
     """Delete the job directory, first restoring owner permissions on everything a job made unreadable. True = something
     is still there afterwards (the caller marks the result dirty)."""
+    try:
+        os.chmod(job_root, 0o700)  # BEFORE the walk: a 0000 job root cannot even be listed
+    except OSError:
+        pass
     for base, dirs, files in os.walk(job_root):
         for name in dirs + files:
             try:
@@ -419,6 +446,7 @@ def _hardened_probe(code: str) -> bool:
     the batch refuse to start."""
     job_root = os.path.join(JOB_PARENT, "orrery-probe-" + os.urandom(6).hex())
     try:
+        os.makedirs(JOB_PARENT, mode=0o700, exist_ok=True)
         os.mkdir(job_root, 0o700)
         executor = BwrapExecutor(job_root, {})
         try:

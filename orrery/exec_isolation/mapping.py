@@ -56,6 +56,8 @@ _DER_PRIVATE_KEY = re.compile(
 # skipped there only when the mapped root IS a CPython install (python.exe and Lib/os.py), and only at exactly these places.
 TEST_DATA_TREES = (("lib", "test"), ("lib", "idlelib", "idle_test"))
 _NPM_TOKEN = re.compile(rb"(_authToken|_auth\b|_password)", re.I)
+_URL_CREDENTIALS = re.compile(rb"://[^/\s:@]+:[^/\s@]+@")  # an index or registry URL with user:password@host (pip.ini, pip.conf, .npmrc)
+CREDENTIAL_CONFIG_NAMES = frozenset({".npmrc", "npmrc", "pip.ini", "pip.conf"})
 _NETWORK_PREFIXES = ("\\\\", "//")
 
 
@@ -240,17 +242,20 @@ def _scan(root: Path) -> None:
                     raise ExecutionRefused("a mapped toolchain tree contains a file with a private key")
             if getattr(info, "st_nlink", 1) > 1 and _hard_link_escapes(entry.path, root_rel):
                 raise ExecutionRefused("a mapped toolchain tree contains a hard-linked file with another name outside it")
-            if name == ".npmrc":
+            if name in CREDENTIAL_CONFIG_NAMES:
+                if info.st_size > MAX_CONTENT_SCAN_BYTES:
+                    raise ExecutionRefused("a mapped package-manager config is too large to scan for credentials; refusing")
                 try:
                     with open(entry.path, "rb") as handle:
-                        found = _NPM_TOKEN.search(handle.read(1 << 16))
+                        text = handle.read(MAX_CONTENT_SCAN_BYTES + 1)  # the WHOLE file: a token far into a long config is still a token
                 except OSError:
-                    raise ExecutionRefused("a mapped .npmrc could not be read; refusing") from None
-                if found:
-                    raise ExecutionRefused("a mapped toolchain tree contains an .npmrc with a token")
+                    raise ExecutionRefused("a mapped package-manager config could not be read; refusing") from None
+                if _NPM_TOKEN.search(text) or _URL_CREDENTIALS.search(text):
+                    raise ExecutionRefused("a mapped toolchain tree contains an npmrc / pip.ini style config with credentials")
 
 
-def check_mapping_path(path: Path, forbidden_roots: list[Path], *, home: Path | None = None, scan: bool = True) -> Path:
+def check_mapping_path(path: Path, forbidden_roots: list[Path], *, home: Path | None = None, scan: bool = True,
+                       forbidden_inside: list[Path] | tuple[Path, ...] = ()) -> Path:
     """A host folder that may be mapped into the VM; see the module docstring. Returns the resolved path."""
     text = str(path)
     if text.startswith(_NETWORK_PREFIXES) or _BAD_XML_CHARS.search(text) or not path.is_absolute():
@@ -264,12 +269,13 @@ def check_mapping_path(path: Path, forbidden_roots: list[Path], *, home: Path | 
         raise ExecutionRefused("a mapped host path resolves to a network path")
     if resolved == Path(resolved.anchor):
         raise ExecutionRefused("a drive root must not be mapped into the sandbox")
-    for root in forbidden_roots:
+    for root, inside in [(r, False) for r in forbidden_roots] + [(r, True) for r in forbidden_inside]:
         try:
-            if resolved == root or resolved in root.resolve().parents:
-                raise ExecutionRefused("a mapped host path contains the user profile, temp or repository directory")
+            real_root = root.resolve()  # compare resolved forms: an 8.3 short or differently cased spelling of the same folder still matches
         except OSError:
             continue
+        if resolved == real_root or resolved in real_root.parents or (inside and real_root in resolved.parents):
+            raise ExecutionRefused("a mapped host path is, contains or lies inside the user profile, temp, exchange or repository directory")
     if not profile_allowed(resolved, (home or _home()).resolve()):
         raise ExecutionRefused("inside the user profile only AppData/Local/Programs/* and .rustup/toolchains/* may be mapped")
     if scan:

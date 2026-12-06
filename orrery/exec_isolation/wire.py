@@ -91,6 +91,41 @@ def _real_regular_stat(path: str) -> os.stat_result:
     return info
 
 
+OPEN_TRIES = 5  # a just-published file can be briefly locked by the writer (sharing violation); a few short tries, not a second
+
+
+def _open_regular_no_reparse(path: str) -> int:
+    """Windows: open ``path`` for reading WITHOUT following a reparse point (FILE_FLAG_OPEN_REPARSE_POINT), then look at the HANDLE:
+    a reparse point, a directory or anything that is not a disk file is refused. Python has no O_NOFOLLOW here, so an lstat followed
+    by a plain open could be raced by swapping in a link between the two calls. Returns a C runtime fd that owns the handle."""
+    import ctypes
+    import msvcrt
+    import _winapi
+    from ctypes import wintypes
+
+    class FileInfo(ctypes.Structure):
+        _fields_ = [("attributes", wintypes.DWORD), ("created", wintypes.DWORD * 2), ("accessed", wintypes.DWORD * 2),
+                    ("written", wintypes.DWORD * 2), ("volume", wintypes.DWORD), ("size_high", wintypes.DWORD),
+                    ("size_low", wintypes.DWORD), ("links", wintypes.DWORD), ("index_high", wintypes.DWORD),
+                    ("index_low", wintypes.DWORD)]
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.POINTER(FileInfo)]
+    k32.GetFileInformationByHandle.restype = wintypes.BOOL
+    k32.GetFileType.argtypes = [wintypes.HANDLE]
+    k32.GetFileType.restype = wintypes.DWORD
+    handle = _winapi.CreateFile(path, 0x80000000, 7, 0, 3, 0x00200000, 0)  # GENERIC_READ, share all, OPEN_EXISTING, OPEN_REPARSE_POINT
+    try:
+        info = FileInfo()
+        if not k32.GetFileInformationByHandle(handle, ctypes.byref(info)) or k32.GetFileType(handle) != 1:  # FILE_TYPE_DISK
+            raise UntrustedData("guest file is not a plain disk file")
+        if info.attributes & (0x400 | 0x10):  # REPARSE_POINT | DIRECTORY
+            raise UntrustedData("guest file is a link or a directory")
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        _winapi.CloseHandle(handle)
+        raise
+
+
 def read_untrusted_file(path: str, max_bytes: int) -> bytes:
     """Read at most ``max_bytes`` of a regular file; refuse links, specials and anything that changes identity."""
     before = _real_regular_stat(path)
@@ -98,10 +133,12 @@ def read_untrusted_file(path: str, max_bytes: int) -> bytes:
         raise UntrustedData("guest file exceeds its size limit")
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     fd = None
-    for attempt in range(20):  # a just-published file can be briefly locked by the writer (sharing violation)
+    for attempt in range(OPEN_TRIES):
         try:
-            fd = os.open(path, flags)
+            fd = _open_regular_no_reparse(path) if os.name == "nt" else os.open(path, flags)
             break
+        except UntrustedData:
+            raise
         except PermissionError:
             time.sleep(0.05)
         except OSError:
@@ -277,7 +314,10 @@ def apply_tree(root: Path, entries: list[Entry]) -> None:
     os.mkdir(trash)
     moved: list[str] = []
     try:
-        bundle.write_entries(entries, staging)
+        try:
+            bundle.write_entries(entries, staging)
+        except (OSError, bundle.BundleError):  # a path too long for this host, a short-name collision, ...: the GUEST's data is the cause
+            raise UntrustedData("the guest's work tree cannot be stored on this host") from None
         for name in TREE_DIRS:
             os.makedirs(staging / name, exist_ok=True)
         for name in TREE_DIRS:
@@ -292,13 +332,15 @@ def apply_tree(root: Path, entries: list[Entry]) -> None:
                     if attempt == 4:
                         raise
                     time.sleep(0.1)
-    except BaseException:
+    except BaseException as failure:
         for name in moved:  # roll back what was swapped so a failure leaves the previous state
             try:
                 os.rename(root / name, staging / name)
                 os.rename(trash / name, root / name)
             except OSError:
                 pass
+        if isinstance(failure, UntrustedData):
+            raise
         raise ExecutionRefused("could not store the guest's work tree on the host") from None
     finally:
         for leftover in (staging, trash):

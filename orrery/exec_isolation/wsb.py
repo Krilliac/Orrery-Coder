@@ -417,6 +417,12 @@ class WsbSession:
         roots = [Path.home(), self.cfg.exchange_root, Path(tempfile.gettempdir()), Path(__file__).resolve().parents[2]]
         return [r for r in roots if r.exists()]
 
+    def _forbidden_inside(self) -> list[Path]:
+        """Folders that no mapped toolchain may lie INSIDE (the profile has its own allowlist, which lets AppData/Local/Programs/<tool>
+        through): the exchange folder, the temp folder and this repository."""
+        roots = [self.cfg.exchange_root, Path(tempfile.gettempdir()), Path(__file__).resolve().parents[2]]
+        return [r for r in roots if r.exists()]
+
     def _start(self) -> None:
         cfg = self.cfg
         if self._stuck:
@@ -428,7 +434,8 @@ class WsbSession:
                                    "processes as another user, so jobs would run as that administrator; install wsb.exe "
                                    "(Windows 11 24H2 or later) or set windows_sandbox.job_user to false explicitly")
         forbidden = self._forbidden_roots()
-        tools = {name: check_mapping_path(tc.host_path, forbidden) for name, tc in cfg.toolchains.items()}
+        inside = self._forbidden_inside()
+        tools = {name: check_mapping_path(tc.host_path, forbidden, forbidden_inside=inside) for name, tc in cfg.toolchains.items()}
         if not (RUNNER_SOURCE_DIR / "win_runner.py").is_file():
             raise ExecutionRefused("the in-VM runner is missing")
         root = cfg.exchange_root

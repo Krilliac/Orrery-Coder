@@ -144,11 +144,11 @@ def test_quiesce_loops_until_no_process_runs_under_the_users_sid():
 def test_quiesce_enumerates_the_processes_after_the_last_task_deletion():
     """B2: the final task deletion used to run after quiet was declared. A pass is quiet only when it found no new task, so the pass
     that deleted a task is never the last one, and an enumeration follows every deletion."""
-    api = FakeUserApi()
+    api = FakeUserApi(tasks_after=("\\Microsoft\\Windows\\Defrag", "\\evil"))
     api.process_script = [[5], []]
     mgr = _mgr(api)
     user = mgr.create()
-    assert mgr.quiesce(user, sleep=lambda s: None) == []
+    assert mgr.quiesce(user, sleep=lambda s: None) == ["new-task", "not-quiet"]  # deleted, but a task appearing during the job is never quiet
     names = _calls(api)
     last_delete = len(names) - 1 - names[::-1].index("delete_task")
     last_enumeration = len(names) - 1 - names[::-1].index("list_processes")
@@ -169,8 +169,8 @@ def test_a_task_registered_between_the_listing_and_the_enumeration_makes_that_pa
             api._current_tasks.add("\\late")
         return original()
     api.list_processes = sneaky  # type: ignore[method-assign]
-    assert mgr.quiesce(user, sleep=lambda s: None) == []
-    assert ("delete_task", "\\late") in api.calls  # the closing listing saw it, the next pass deleted it and ran clean
+    assert mgr.quiesce(user, sleep=lambda s: None) == ["new-task", "not-quiet"]  # recorded although the next pass ran clean
+    assert ("delete_task", "\\late") in api.calls  # the closing listing saw it, the next pass deleted it
 
 
 def test_quiesce_gives_up_after_bounded_attempts_and_reports_not_quiet():
@@ -196,7 +196,7 @@ def test_quiesce_that_cannot_enumerate_or_kill_is_not_quiet(fail):
 
 @pytest.mark.parametrize("fail,label", [("task_names", "list-tasks"), ("delete_task", "delete-task")])
 def test_a_task_listing_or_deletion_failure_is_never_quiet(fail, label):
-    api = FakeUserApi()
+    api = FakeUserApi(tasks_after=("\\Microsoft\\Windows\\Defrag", "\\evil"))  # something to delete, or the deletion never fails
     mgr = _mgr(api)
     user = mgr.create()
     api.fail_on = fail

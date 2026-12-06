@@ -154,6 +154,12 @@ class WindowsExecutor:
             os.makedirs(SANDBOX_ROOT, exist_ok=True)
             self._user = self.manager.create()
 
+    def adopt_inputs(self) -> None:
+        """After the input files are written and before the first step: make the job user the owner of everything under its work
+        paths, so the per-job disk quota (charged to the owner) covers files the job appends to. Raises (the job is refused)."""
+        if self._user is not None:
+            self.manager.adopt(self._user)
+
     def quiesce(self) -> None:
         """After the last step and before the work tree is read back: delete the job user's tasks and kill its processes until none
         are left. Raises NotQuiet when they cannot be stopped (the tree is then not returned)."""
@@ -242,11 +248,7 @@ class WindowsExecutor:
             reader.join(timeout=5)
             if reader.is_alive():
                 self.dirty.append("output-pipe-held-open")
-        for stream in (proc.stdout, proc.stderr):
-            try:
-                stream.close()
-            except OSError:
-                pass
+        jobcore.close_idle_streams((proc.stdout, proc.stderr), readers)
         if timed_out:
             self.dirty.append("timeout")
         if hasattr(proc, "close"):
@@ -341,7 +343,8 @@ def build_manager(exchange_dir: str):
             problems += manager.access_problems(user, run, python=sys.executable, probes=[
                 ("exchange", "create", exchange_dir), ("jobs", "create", os.path.join(exchange_dir, "jobs")),
                 ("nonce-read", "read", nonce), ("nonce-write", "write", nonce), ("nonce-rename", "rename", nonce),
-                ("nonce-delete", "delete", nonce)])
+                ("nonce-delete", "delete", nonce), ("exchange-list", "list", exchange_dir),
+                ("jobs-list", "list", os.path.join(exchange_dir, "jobs"))])
             problems += executor.dirty
         except Exception:
             problems.append("preflight")

@@ -22,6 +22,7 @@ _ENTRY = struct.Struct("<BBHQ")
 KIND_FILE, KIND_DIR = 1, 2
 _WIN_RESERVED = re.compile(r"(?i)^(con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])(\..*)?[ .]*$")
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+_SHORT_ALIAS = re.compile(r"~[0-9]")  # an NTFS 8.3 alias (``LONGFI~1.TXT``) can collide with a real name on the host
 
 
 class BundleError(ValueError):
@@ -59,7 +60,7 @@ def valid_relpath(name: object, limits: Limits = Limits()) -> bool:
         return False
     for part in parts:
         if (not part or part in (".", "..") or part[-1] in ". " or any(ord(c) < 32 for c in part)
-                or any(c in '<>"|?*' for c in part) or _WIN_RESERVED.match(part)):
+                or any(c in '<>"|?*' for c in part) or _WIN_RESERVED.match(part) or _SHORT_ALIAS.search(part)):
             return False
     return True
 
@@ -96,6 +97,8 @@ def _collect(top: str, prefix: str, limits: Limits, on_link: str, state: dict) -
                     stat.S_ISREG(st.st_mode) and st.st_nlink > 1) or not valid_relpath(rel, limits):
                 if on_link == "skip":
                     state["dropped"] += 1
+                    if state["dropped"] > limits.max_entries:  # skipped names count toward the entry cap too: no unbounded walk
+                        raise BundleError("tree has too many skipped entries")
                     continue
                 raise BundleError("tree contains a link, special file or non-portable name")
             state["entries"] += 1
@@ -234,21 +237,30 @@ def _require_real_dirs(top: str, path: str) -> None:
 
 
 def clear_dir(path: str | os.PathLike) -> None:
-    """Delete every child of ``path`` without following links (junctions and symlinks are unlinked)."""
-    for child in os.scandir(path):
-        info = child.stat(follow_symlinks=False)
-        if is_link_like(info):
-            try:
-                os.unlink(child.path)
-            except (IsADirectoryError, PermissionError, OSError):
-                os.rmdir(child.path)
-        elif stat.S_ISDIR(info.st_mode):
-            clear_dir(child.path)
-            os.chmod(child.path, 0o700)
-            os.rmdir(child.path)
-        else:
-            try:
-                os.unlink(child.path)
-            except PermissionError:
-                os.chmod(child.path, 0o700)
-                os.unlink(child.path)
+    """Delete every child of ``path`` without following links (junctions and symlinks are unlinked). Iterative, so a tree nested
+    deeper than the recursion limit cannot make it fail; raises OSError when something cannot be removed."""
+    directories: list[str] = []
+    pending = [os.fspath(path)]
+    while pending:
+        current = pending.pop()
+        with os.scandir(current) as it:
+            children = list(it)
+        for child in children:
+            info = child.stat(follow_symlinks=False)
+            if is_link_like(info):
+                try:
+                    os.unlink(child.path)
+                except (IsADirectoryError, PermissionError, OSError):
+                    os.rmdir(child.path)
+            elif stat.S_ISDIR(info.st_mode):
+                directories.append(child.path)
+                pending.append(child.path)
+            else:
+                try:
+                    os.unlink(child.path)
+                except PermissionError:
+                    os.chmod(child.path, 0o700)
+                    os.unlink(child.path)
+    for directory in reversed(directories):  # discovery order puts parents first, so the reverse removes children first
+        os.chmod(directory, 0o700)
+        os.rmdir(directory)

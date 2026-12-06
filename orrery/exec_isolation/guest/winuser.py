@@ -102,14 +102,14 @@ def random_credentials(rand=secrets.token_bytes) -> tuple[str, str]:
     return name, body + "aZ9!"
 
 
-_FATAL_QUIESCE_PROBLEMS = frozenset({"list-tasks", "delete-task", "kill-user-processes", "disable-user"})
+_FATAL_QUIESCE_PROBLEMS = frozenset({"list-tasks", "delete-task", "new-task", "kill-user-processes", "disable-user"})
 
 
 class JobUserManager:
     """``api`` interface (all methods raise JobUserError on failure):
     create_user(name, password), delete_user(name), add_to_users_group(name), sid_of(name) -> str, logon(name, password) -> token,
     close_token(token), grant(path, sid), deny(path, sid), revoke(path, sid), kill_user_processes(name), task_names() -> set[str],
-    delete_task(task), delete_profile(sid), set_quota(name, limit_bytes), list_processes() -> dict[pid, owner SID or None],
+    delete_task(task), delete_profile(sid), set_quota(name, limit_bytes), set_owner(path, sid), list_processes() -> dict[pid, owner SID or None],
     process_start_times() -> dict[pid, creation time], task_files() -> set[str] (the task definition files, which exist even for a task
     the scheduler does not list), disable_user(name), debug_privilege (bool: could the owner of every process be read).
 
@@ -154,6 +154,12 @@ class JobUserManager:
         except Exception as exc:  # never leak a half-built user, never let the job run
             self._cleanup(user, name, created, applied)
             raise JobUserError(type(exc).__name__ + " while creating the job user") from None
+
+    def adopt(self, user: JobUser) -> None:
+        """Give the job user ownership of every file under the work paths (the runner wrote the inputs as System, and NTFS charges quota
+        to the owner). A failure raises JobUserError: the job must not run with files it could grow past its quota."""
+        for path in self.work_paths:
+            self.api.set_owner(path, user.sid)
 
     def destroy(self, user: JobUser) -> list[str]:
         """Kill everything the user owns, remove its tasks, ACL entries, account and profile. Returns reasons the VM is not
@@ -208,13 +214,14 @@ class JobUserManager:
         return sorted(found)
 
     def quiesce(self, user: JobUser, sleep=time.sleep, attempts: int = 10) -> list[str]:
-        """After the job's last step and BEFORE its files are read back. First the account is disabled and the runner's copy of its token
-        is closed (nothing can be started as the user from now on). Then, repeated and bounded: list the tasks (scheduler AND task
+        """After the job's last step and BEFORE its files are read back. First the account is disabled (UF_ACCOUNTDISABLE refuses NEW
+        logons only: a process that already runs can still start children with the token it has, which is what the passes below are for)
+        and the runner's copy of its token is closed (the runner starts nothing more as the user). Then, repeated and bounded: list the tasks (scheduler AND task
         files), delete the new ones, enumerate the processes, kill the user's processes (on every pass), list the tasks again and
         enumerate the processes once more. A pass is quiet only when it found no new task, had no task error, no process and no kill
-        failure; the enumerations always come AFTER the task deletion of the same pass. A failure to list tasks, delete one, kill, or
-        disable the account, and any pass limit reached without a quiet pass, yields ``"not-quiet"``: the caller must not read the
-        work tree back."""
+        failure; the enumerations always come AFTER the task deletion of the same pass. A task that appeared during the job is deleted
+        but recorded (``new-task``), and a failure to list tasks, delete one, kill, or disable the account, and any pass limit reached
+        without a quiet pass, yields ``"not-quiet"``: the caller must not read the work tree back."""
         api = self.api
         problems: set[str] = set()
         try:
@@ -237,6 +244,7 @@ class JobUserManager:
                 new_tasks, clean = [], False
             for task in new_tasks:
                 clean = False
+                problems.add("new-task")  # a task appeared during the job: it is deleted below, but the sample is never trusted
                 try:
                     api.delete_task(task)
                 except Exception:
@@ -256,6 +264,7 @@ class JobUserManager:
             try:  # a process killed just now may have registered a task after this pass's listing: that is a not-quiet pass too
                 if self._task_set() - self._baseline_tasks:
                     clean = False
+                    problems.add("new-task")  # (the next pass deletes it)
             except Exception:
                 problems.add("list-tasks")
                 clean = False
@@ -364,6 +373,7 @@ class Win32UserApi:
                    self.advapi.LookupAccountNameW, self.advapi.LogonUserW):
             fn.restype = wintypes.BOOL
         self.k32.CloseHandle.restype = wintypes.BOOL
+        self.k32.GetOEMCP.restype = wintypes.UINT
         for fn in (self.netapi.NetUserAdd, self.netapi.NetUserDel, self.netapi.NetLocalGroupAddMembers):
             fn.restype = wintypes.DWORD
         self.netapi.NetUserAdd.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
@@ -387,11 +397,12 @@ class Win32UserApi:
                                                       ctypes.c_void_p]
         self.advapi.AdjustTokenPrivileges.restype = wintypes.BOOL
         self.debug_privilege = False  # whether the LAST list_processes() could read every owner; the runner logs it
-        try:  # probe once whether the token holds SeDebugPrivilege, then switch it off again (it is on only inside list_processes)
+        try:  # probe once whether this process's token holds SeDebugPrivilege; it is switched off again here and enabled only inside list_processes
             self.debug_privilege = self._enable_debug_privilege(True)
-            self._enable_debug_privilege(False)
         except Exception:
             self.debug_privilege = False
+        if self.debug_privilege and not self._enable_debug_privilege(False):
+            raise JobUserError("could not switch SeDebugPrivilege off again")
         self.advapi.CreateProcessAsUserW.argtypes = [wintypes.HANDLE, wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p,
                                                      ctypes.c_void_p, wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p,
                                                      wintypes.LPCWSTR, ctypes.c_void_p, ctypes.c_void_p]
@@ -419,14 +430,14 @@ class Win32UserApi:
         k32.DeleteProcThreadAttributeList.restype = None
 
     # -- helpers
-    def _run(self, argv: list[str], timeout: float = 60) -> str:
+    def _run(self, argv: list[str], timeout: float = 60, encoding: str = "utf-8") -> str:
         try:
             done = subprocess.run(argv, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
         except (OSError, subprocess.SubprocessError):
             raise JobUserError(os.path.basename(argv[0]) + " failed to run") from None
         if done.returncode != 0:
             raise JobUserError(f"{os.path.basename(argv[0])} failed ({done.returncode})")
-        return done.stdout.decode("utf-8", "replace")
+        return done.stdout.decode(encoding, "replace")
 
     def _system32(self, name: str) -> str:
         return os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", name)
@@ -507,7 +518,8 @@ class Win32UserApi:
         return int(token.value)
 
     def close_token(self, token: int) -> None:
-        self.k32.CloseHandle(self.wt.HANDLE(token))
+        if not self.k32.CloseHandle(self.wt.HANDLE(token)):
+            raise JobUserError("CloseHandle failed")
 
     # -- ACLs
     def _icacls(self, path: str, *args: str) -> None:
@@ -515,6 +527,13 @@ class Win32UserApi:
 
     def grant(self, path: str, sid: str) -> None:
         self._icacls(path, "/grant", f"*{sid}:(OI)(CI)M")  # modify, not full control: no WRITE_DAC / take-ownership
+        # The OWNER of an object implicitly holds READ_CONTROL and WRITE_DAC, and the job owns what it creates (and, since it is made the
+        # owner of the inputs, those too). An OWNER RIGHTS entry replaces that implicit grant with modify only: the job cannot rewrite
+        # the DACL of its own files to lock the runner out. UNVERIFIED until the e2e run.
+        self._icacls(path, "/grant", "*S-1-3-4:(OI)(CI)M")
+
+    def set_owner(self, path: str, sid: str) -> None:
+        self._icacls(path, "/setowner", f"*{sid}", "/T", "/C")  # the runner (System) may; /C continues, a non-zero exit still raises
 
     def deny(self, path: str, sid: str) -> None:
         self._icacls(path, "/deny", f"*{sid}:(OI)(CI)F")
@@ -575,9 +594,9 @@ class Win32UserApi:
             buf = ct.create_string_buffer(max(size.value, 16))
             if not self.advapi.GetTokenInformation(token, 3, buf, len(buf), ct.byref(size)):
                 return None
-            count = struct.unpack_from("<I", buf.raw, 0)[0]
+            count = struct.unpack_from("<I", buf, 0)[0]
             for index in range(count):
-                low, high, attributes = struct.unpack_from("<IiI", buf.raw, 4 + index * 12)
+                low, high, attributes = struct.unpack_from("<IiI", buf, 4 + index * 12)
                 if low == luid.low and high == luid.high:
                     return attributes
             return None
@@ -628,12 +647,17 @@ class Win32UserApi:
         except Exception:
             self.debug_privilege = False
         try:
-            return self._list_processes()
+            found = self._list_processes()
         finally:
-            try:
-                self._enable_debug_privilege(False)
-            except Exception:
-                pass
+            dropped = True
+            if self.debug_privilege:  # only what was switched on has to be switched off
+                try:
+                    dropped = bool(self._enable_debug_privilege(False))
+                except Exception:
+                    dropped = False
+        if not dropped:
+            raise JobUserError("could not switch SeDebugPrivilege off again")
+        return found
 
     def _list_processes(self) -> dict[int, str | None]:
         ct, wt = self.ct, self.wt
@@ -679,15 +703,15 @@ class Win32UserApi:
             size = max(size * 2, int(needed.value) + (1 << 16))
         else:
             raise JobUserError("the process table keeps growing")
-        data = buf.raw
+        limit = min(int(needed.value), size)  # only the bytes the call filled, read in place (no copy of the whole buffer)
         found: dict[int, int] = {}
         offset = 0
         while True:
-            if offset + 88 > len(data):
+            if offset + 88 > limit:
                 raise JobUserError("malformed process table")
-            next_offset = struct.unpack_from("<I", data, offset)[0]
-            created = struct.unpack_from("<q", data, offset + 32)[0]  # SYSTEM_PROCESS_INFORMATION.CreateTime
-            pid = struct.unpack_from("<Q", data, offset + 80)[0]  # UniqueProcessId
+            next_offset = struct.unpack_from("<I", buf, offset)[0]
+            created = struct.unpack_from("<q", buf, offset + 32)[0]  # SYSTEM_PROCESS_INFORMATION.CreateTime
+            pid = struct.unpack_from("<Q", buf, offset + 80)[0]  # UniqueProcessId
             if pid:
                 found[int(pid)] = int(created)
             if not next_offset:
@@ -702,7 +726,7 @@ class Win32UserApi:
             raise JobUserError("taskkill failed")
 
     def task_names(self) -> set[str]:
-        out = self._run([self._system32("schtasks.exe"), "/Query", "/FO", "CSV", "/NH"])
+        out = self._run([self._system32("schtasks.exe"), "/Query", "/FO", "CSV", "/NH"], encoding=self._oem_encoding())
         names = set()
         for line in out.splitlines():
             if line.startswith('"') and '","' in line:
@@ -727,8 +751,18 @@ class Win32UserApi:
     def delete_task(self, task: str) -> None:
         self._run([self._system32("schtasks.exe"), "/Delete", "/TN", task, "/F"])
 
+    def _oem_encoding(self) -> str:
+        """schtasks writes the console's OEM code page when its output is redirected, not UTF-8."""
+        try:
+            return "cp%d" % self.k32.GetOEMCP()
+        except Exception:
+            return "utf-8"
+
     def delete_profile(self, sid: str) -> None:
-        self.userenv.DeleteProfileW(sid, None, None)  # best effort: no profile exists unless the user loaded one
+        self.userenv.DeleteProfileW.restype = self.wt.BOOL
+        self.ct.set_last_error(0)
+        if not self.userenv.DeleteProfileW(sid, None, None) and self.ct.get_last_error() not in (2, 3):  # 2/3: no profile was ever created
+            raise JobUserError("DeleteProfileW failed")
 
     # -- processes
     def spawn(self, token: int, argv: list[str], cwd: str, env: dict[str, str]) -> "UserProcess":

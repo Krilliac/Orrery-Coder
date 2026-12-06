@@ -35,6 +35,8 @@ def fake_home(tmp_path, monkeypatch):
     home = tmp_path / "homes" / "fake_profile"
     home.mkdir(parents=True)
     monkeypatch.setattr(mapping, "_home", lambda: home)
+    from orrery.exec_isolation import wsb  # fixtures live under the real temp dir, which toolchains may not be inside in real use
+    monkeypatch.setattr(wsb.WsbSession, "_forbidden_inside", lambda self: [])
     return home
 
 

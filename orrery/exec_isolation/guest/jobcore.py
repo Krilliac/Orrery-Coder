@@ -42,6 +42,23 @@ class NotQuiet(Exception):
     """The job's user still has running processes after the bounded kill loop, so its work tree must not be read back."""
 
 
+def close_idle_streams(streams, readers) -> list[bool]:
+    """Close each stream whose drain thread has finished; return which ones were left open. ``BufferedReader.close()`` takes the lock that
+    a blocked ``read1()`` holds, so closing a stream a live reader is still waiting on would hang the runner until the pipe's other end
+    closes (a process outside the job object can hold it)."""
+    left_open = []
+    for stream, reader in zip(streams, readers):
+        if reader.is_alive():
+            left_open.append(True)
+            continue
+        left_open.append(False)
+        try:
+            stream.close()
+        except OSError:
+            pass
+    return left_open
+
+
 NOT_QUIET = "job-not-quiet"  # the error text of the result the runner then returns; the host fails that sample as untrusted
 
 
@@ -88,7 +105,10 @@ def run_job(spec: dict, in_bundle: bytes | None, sandbox_root: str, executor, *,
     root = sandbox_root
     work, home, tmp, scripts = (os.path.join(root, d) for d in ("work", "home", "tmp", "scripts"))
     if os.path.isdir(root):
-        bundle.clear_dir(root)
+        try:
+            bundle.clear_dir(root)
+        except (OSError, RecursionError):  # a previous job left something the runner cannot remove: this VM is not clean, the sample is not trusted
+            raise NotQuiet("the previous job's files could not be removed") from None
     os.makedirs(root, exist_ok=True)
     if in_bundle is not None:
         bundle.write_entries(bundle.parse_bundle(in_bundle, bundle_limits), root)
@@ -102,6 +122,9 @@ def run_job(spec: dict, in_bundle: bytes | None, sandbox_root: str, executor, *,
         os.makedirs(os.path.dirname(target), exist_ok=True)
         with open(target, "wb") as handle:
             handle.write(base64.b64decode(extra["b64"], validate=True))
+    adopt = getattr(executor, "adopt_inputs", None)
+    if adopt is not None:  # NTFS charges quota to the file OWNER: what the job may write must be owned by the job's user
+        adopt()
 
     path_dirs = [_expand(p, tokens) for p in spec.get("path", [])]
     hide = {h.lower() for h in spec.get("hide", [])}

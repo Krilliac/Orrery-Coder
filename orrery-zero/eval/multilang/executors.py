@@ -301,7 +301,7 @@ def detect_toolchains(refresh: bool = False) -> dict:
         if rustup and tc["rs"].available:
             try:
                 resolved = subprocess.run([rustup, "which", "rustc"], capture_output=True, text=True,
-                                          timeout=15, stdin=subprocess.DEVNULL, check=False)
+                                          timeout=15, stdin=subprocess.DEVNULL, check=False, env=scrub_env())
                 compiler = resolved.stdout.strip()
                 if resolved.returncode == 0 and Path(compiler).is_file():
                     tc["rs"] = Toolchain(True, tc["rs"].version, compiler, {})
@@ -610,14 +610,18 @@ _EXECUTORS: dict = {
 }
 
 
-def toolchain_status(lang: str) -> Toolchain:
-    return execution_toolchains()[normalize_lang(lang)]
+def toolchain_status(lang: str, *, allow_unsandboxed_exec: bool = False) -> Toolchain:
+    return execution_toolchains(allow_unsandboxed_exec=allow_unsandboxed_exec)[normalize_lang(lang)]
 
 
-def execution_toolchains() -> dict[str, Toolchain]:
-    """Discover toolchains in the selected execution environment."""
+def execution_toolchains(*, allow_unsandboxed_exec: bool = False) -> dict[str, Toolchain]:
+    """Discover toolchains in the selected execution environment. With no isolation backend, the host's compilers are probed (they are
+    SPAWNED) only when the caller has the explicit unsandboxed permission; otherwise every language is reported as not probed."""
     adapter = selected_execution_backend()
     if adapter is None:
+        if not allow_unsandboxed_exec:
+            return {lang: Toolchain(False, "not probed: no isolation backend is selected and unsandboxed execution is not allowed", None, {})
+                    for lang in LANGS}
         return detect_toolchains()
     languages = backend_capabilities(adapter)["languages"]
     return {lang: Toolchain(lang in languages, languages.get(lang, "backend toolchain unavailable"), None, {})
