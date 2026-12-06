@@ -11,10 +11,11 @@ Subcommands:
 Quota guard (free quota only, never paid overage). HF bills ZeroGPU use past the included daily quota against
 pre-paid credits automatically, so this client is the only brake:
   - Each call is charged at its DECLARED lease times the size factor (large 1x, xlarge 2x) and recorded BEFORE the
-    call, in the shared ``zerogpu_daily_harvest`` ledger (UTC day) and in this bench's own call log.
-  - A call is refused if the charge would take either the UTC-day ledger total or the rolling-24-hour bench total
-    past ``--max-daily-minutes`` (default 36, never above the 40-minute PRO quota). HF resets the quota 24 h after
-    the first use, not at UTC midnight, hence the rolling window.
+    call, with a timestamp, in the shared ``zerogpu_daily_harvest`` ledger, and in this bench's own call log.
+  - A call is refused if the charge would take the shared ledger's rolling-24-hour total (the same window the
+    daily harvester checks, bench and harvest bursts together) past ``--max-daily-minutes`` (default 36, never above
+    the 40-minute PRO quota). HF resets the quota 24 h after the first use, not at UTC midnight, hence the rolling
+    window. The call log is an audit trail only; it is not a second accounting.
   - There is no paid-overage switch here.
 
 The HF token is read with ``huggingface_hub.get_token()`` and only passed to the client; it is never printed or
@@ -23,7 +24,7 @@ written. Needs ``gradio_client`` (use a separate venv; see the ZeroGPU throughpu
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -57,7 +58,6 @@ SIZE_FACTOR = {"large": 1.0, "xlarge": 2.0}
 SIZE_ENDPOINT = {"large": "/bench_large", "xlarge": "/bench_xlarge"}
 MIN_DURATION_S, MAX_DURATION_S = 30, 300
 DEFAULT_MAX_DAILY_MINUTES = 36.0
-ROLLING_WINDOW = timedelta(hours=24)
 ZEROGPU_HARDWARE = "zero-a10g"  # HF's hardware flavor name for ZeroGPU (free on PRO; the backing GPU is HF's choice)
 
 # orrery/ modules train_lm imports (directly or lazily on the bench path), plus the siblings modeling_orrery loads.
@@ -175,15 +175,18 @@ def _append_call(call_log: Path, rec: dict[str, Any]) -> None:
 
 def quota_status(*, ledger_path: Path | None = None, call_log: Path = DEFAULT_CALL_LOG,
                  now: datetime | None = None) -> dict[str, Any]:
+    """Quota use. ``ledger_used_s`` is the shared rolling-24h sum and is the only figure the guard acts on;
+    ``bench_rolling24h_s`` (this bench's own charges in the same window) is informational."""
     now = now or datetime.now(timezone.utc)
-    day = now.strftime("%Y-%m-%d")
-    used_day = zh.get_daily_usage_seconds(ledger_path, utc_date=day)
-    rolling = sum(
+    window_start = now - zh.ROLLING_WINDOW
+    bench = sum(
         float(c.get("charge_s", 0.0))
         for c in _read_calls(call_log)
-        if c.get("event") == "charge" and now - datetime.fromisoformat(c["time_utc"]) < ROLLING_WINDOW
+        if c.get("event") == "charge" and datetime.fromisoformat(c["time_utc"]) > window_start
     )
-    return {"utc_date": day, "ledger_used_s": round(used_day, 1), "bench_rolling24h_s": round(rolling, 1)}
+    return {"utc_date": now.strftime("%Y-%m-%d"),
+            "ledger_used_s": round(zh.get_daily_usage_seconds(ledger_path, now=now), 1),
+            "bench_rolling24h_s": round(bench, 1)}
 
 
 def guard_and_charge(size: str, duration_s: int, *, label: str, max_daily_minutes: float = DEFAULT_MAX_DAILY_MINUTES,
@@ -195,15 +198,16 @@ def guard_and_charge(size: str, duration_s: int, *, label: str, max_daily_minute
         raise ValueError(f"duration must be in [{MIN_DURATION_S}, {MAX_DURATION_S}] s")
     cap_s = min(float(max_daily_minutes), zh.PRO_DAILY_ZEROGPU_MINUTES) * 60.0
     charge = float(duration_s) * SIZE_FACTOR[size]
-    st = quota_status(ledger_path=ledger_path, call_log=call_log)
-    worst = max(st["ledger_used_s"], st["bench_rolling24h_s"])
-    if worst + charge > cap_s:
+    now = datetime.now(timezone.utc)
+    used = zh.get_daily_usage_seconds(ledger_path, now=now)  # shared rolling 24h sum (bench + harvest bursts)
+    worst = used
+    if used + charge > cap_s:
         raise zh.ZeroGPUQuotaExceeded(
-            f"ZeroGPU bench guard: used {worst:.0f}s + charge {charge:.0f}s > cap {cap_s:.0f}s "
-            f"(UTC-day ledger {st['ledger_used_s']}s, rolling 24h {st['bench_rolling24h_s']}s). Stop for today."
+            f"ZeroGPU bench guard: rolling-24h used {used:.0f}s + charge {charge:.0f}s > cap {cap_s:.0f}s. "
+            "Wait until the oldest burst leaves the window."
         )
-    zh.record_burst_usage(charge, ledger_path=ledger_path, utc_date=st["utc_date"], overage=False)
-    rec = {"event": "charge", "time_utc": datetime.now(timezone.utc).isoformat(), "size": size,
+    zh.record_burst_usage(charge, ledger_path=ledger_path, overage=False, now=now)
+    rec = {"event": "charge", "time_utc": now.isoformat(), "size": size,
            "declared_duration_s": duration_s, "charge_s": charge, "label": label,
            "used_before_s": worst, "cap_s": cap_s}
     _append_call(call_log, rec)

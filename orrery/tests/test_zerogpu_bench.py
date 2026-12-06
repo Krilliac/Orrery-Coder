@@ -121,15 +121,106 @@ def test_quota_guard_rolling_window_spans_utc_midnight(zb, tmp_path):
     """Charges made late yesterday (UTC) still count: HF resets the quota 24 h after first use, not at midnight."""
     ledger = tmp_path / "ledger.json"
     log = tmp_path / "calls.jsonl"
-    earlier = datetime.now(timezone.utc) - timedelta(hours=3)
-    log.write_text(json.dumps({"event": "charge", "time_utc": earlier.isoformat(), "charge_s": 550.0}) + "\n",
-                   encoding="utf-8")
+    zb.zh.record_burst_usage(550.0, ledger_path=ledger, now=datetime.now(timezone.utc) - timedelta(hours=3))
     with pytest.raises(zb.zh.ZeroGPUQuotaExceeded):
         zb.guard_and_charge("large", 60, label="x", max_daily_minutes=10, ledger_path=ledger, call_log=log)
-    old = datetime.now(timezone.utc) - timedelta(hours=25)
-    log.write_text(json.dumps({"event": "charge", "time_utc": old.isoformat(), "charge_s": 550.0}) + "\n",
-                   encoding="utf-8")
+    ledger.unlink()
+    zb.zh.record_burst_usage(550.0, ledger_path=ledger, now=datetime.now(timezone.utc) - timedelta(hours=25))
     zb.guard_and_charge("large", 60, label="y", max_daily_minutes=10, ledger_path=ledger, call_log=log)
+
+
+def test_bench_guard_reads_the_shared_ledger_not_its_own_log(zb, tmp_path):
+    """One accounting: harvester bursts block the bench, and a bench-only call log entry does not."""
+    ledger = tmp_path / "ledger.json"
+    log = tmp_path / "calls.jsonl"
+    zb.zh.record_burst_usage(550.0, ledger_path=ledger)  # as the daily harvester would
+    with pytest.raises(zb.zh.ZeroGPUQuotaExceeded):
+        zb.guard_and_charge("large", 60, label="x", max_daily_minutes=10, ledger_path=ledger, call_log=log)
+    assert zb.quota_status(ledger_path=ledger, call_log=log)["ledger_used_s"] == 550.0
+    ledger.unlink()
+    log.write_text(json.dumps({"event": "charge", "time_utc": datetime.now(timezone.utc).isoformat(),
+                               "charge_s": 550.0}) + "\n", encoding="utf-8")
+    zb.guard_and_charge("large", 60, label="y", max_daily_minutes=10, ledger_path=ledger, call_log=log)
+
+
+# ------------------------------------------------------------ shared rolling-24h ledger (zerogpu_daily_harvest)
+
+
+def _score_caller(endpoint, args):
+    docs = json.loads(args[0])
+    return json.dumps({"results": [{"id": d["id"], "tokens": 3, "loss": 1.0, "perplexity": 2.0,
+                                    "quality_score": 0.5} for d in docs]})
+
+
+def _harvest_once(zh, tmp_path, ledger, day):
+    return zh.harvest_zerogpu_daily(
+        space_id="u/s", model_repo_id="u/m", mode="score", items=[{"id": "d0", "text": "x = 1"}],
+        out_dir=tmp_path / "out", ledger_path=ledger, burst_seconds=75.0, utc_date=day,
+        space_client=_score_caller,
+    )
+
+
+def test_pre_and_post_midnight_bursts_are_refused_inside_one_rolling_window(zb, tmp_path):
+    """RED on the per-UTC-date ledger: 1500 s on 12-03 plus 1500 s on 12-04 is 3000 s inside one 24 h window,
+    over the 2160 s (36 min) cap, but each date alone is under it."""
+    zh = zb.zh
+    ledger = tmp_path / "state" / "ledger.json"
+    zh.record_burst_usage(1500.0, ledger_path=ledger, utc_date="2026-12-03")
+    zh.record_burst_usage(1500.0, ledger_path=ledger, utc_date="2026-12-04")
+    with pytest.raises(zh.ZeroGPUQuotaExceeded):
+        _harvest_once(zh, tmp_path, ledger, "2026-12-04")
+    assert zh.load_ledger(ledger)["dates"]["2026-12-04"]["used_seconds"] == 1500.0  # nothing was spent
+
+
+def test_rolling_window_with_explicit_times_around_midnight(zb, tmp_path):
+    zh = zb.zh
+    ledger = tmp_path / "ledger.json"
+    zh.record_burst_usage(1200.0, ledger_path=ledger, now=datetime(2026, 12, 3, 23, 50, tzinfo=timezone.utc))
+    zh.record_burst_usage(1200.0, ledger_path=ledger, now=datetime(2026, 12, 4, 0, 10, tzinfo=timezone.utc))
+    at = datetime(2026, 12, 4, 0, 11, tzinfo=timezone.utc)
+    assert zh.get_daily_usage_seconds(ledger, now=at) == pytest.approx(2400.0)
+    assert zh.get_daily_usage_seconds(ledger, now=at) > zh.effective_daily_cap_seconds()
+
+
+def test_burst_older_than_24h_drops_out_of_the_window(zb, tmp_path):
+    zh = zb.zh
+    ledger = tmp_path / "ledger.json"
+    t0 = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
+    zh.record_burst_usage(900.0, ledger_path=ledger, now=t0)
+    zh.record_burst_usage(100.0, ledger_path=ledger, now=t0 + timedelta(hours=20))
+    assert zh.get_daily_usage_seconds(ledger, now=t0 + timedelta(hours=23)) == pytest.approx(1000.0)
+    # 25 h after the first burst: it is out (24 h plus the 5 min safety margin has passed), the second remains
+    assert zh.get_daily_usage_seconds(ledger, now=t0 + timedelta(hours=25)) == pytest.approx(100.0)
+    assert zh.get_daily_usage_seconds(ledger, now=t0 + timedelta(hours=49)) == 0.0
+
+
+def test_legacy_per_date_ledger_loads_and_counts_conservatively(zb, tmp_path):
+    zh = zb.zh
+    ledger = tmp_path / "ledger.json"
+    ledger.write_text(json.dumps({
+        "schema": "orrery-zero-zerogpu-ledger-v1", "daily_free_cap_minutes": 40.0,
+        "dates": {"2026-12-02": {"used_seconds": 700.0, "bursts": 9, "overage_seconds": 0.0},
+                  "2026-12-04": {"used_seconds": 300.0, "bursts": 4, "overage_seconds": 0.0}},
+    }), encoding="utf-8")
+    assert zh.load_ledger(ledger)["burst_log"] == []
+    # clock 12-05 03:00: yesterday (12-04) counts as if at 23:59:59 (inside the window), 12-02 is too old
+    at = datetime(2026, 12, 5, 3, 0, tzinfo=timezone.utc)
+    assert zh.get_daily_usage_seconds(ledger, now=at) == pytest.approx(300.0)
+    # a legacy entry for today counts in full, and a new timestamped burst on the same date is not double counted
+    assert zh.get_daily_usage_seconds(ledger, now=datetime(2026, 12, 4, 1, 0, tzinfo=timezone.utc)) == pytest.approx(300.0)
+    zh.record_burst_usage(75.0, ledger_path=ledger, now=datetime(2026, 12, 4, 4, 0, tzinfo=timezone.utc))
+    assert zh.load_ledger(ledger)["dates"]["2026-12-04"]["used_seconds"] == 375.0
+    assert zh.get_daily_usage_seconds(ledger, now=at) == pytest.approx(375.0)
+    # and the legacy-only date no longer counts once it is neither today nor yesterday
+    assert zh.get_daily_usage_seconds(ledger, now=datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)) == 0.0
+
+
+def test_paid_overage_stays_off_by_default(zb):
+    import inspect
+
+    sig = inspect.signature(zb.zh.harvest_zerogpu_daily)
+    assert sig.parameters["allow_paid_overage"].default is False
+    assert zb.zh.effective_daily_cap_seconds() == 36.0 * 60.0
 
 
 def test_run_dry_run_charges_nothing(zb, tmp_path):

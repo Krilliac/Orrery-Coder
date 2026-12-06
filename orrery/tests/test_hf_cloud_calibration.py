@@ -119,6 +119,24 @@ def test_train_flag_allowlist_refuses_unlisted_and_out_of_range(ct):
     assert ct.train_flag_argv(["--normuon-beta2=0.9", "--no-batched-ns"]) == ["--normuon-beta2=0.9", "--no-batched-ns"]
 
 
+def test_train_flag_allowlist_accepts_compile_flags_with_exact_choices(ct):
+    assert ct.normalize_train_flags(["--compile-ns", "--compile-mode=model"]) == ["--compile-ns", "--compile-mode=model"]
+    assert ct.train_flag_argv(["--compile-mode=blocks"]) == ["--compile-mode=blocks"]
+    assert ct.normalize_train_flags(["--compile-mode=model", "--compile-mode=model"]) == ["--compile-mode=model"]
+    for bad in ("--compile-mode=whole", "--compile-mode=", "--compile-mode", "--compile-mode=MODEL", "--compile-ns=1"):
+        with pytest.raises(ValueError):
+            ct.normalize_train_flags([bad])
+    with pytest.raises(ValueError, match="Conflicting"):
+        ct.normalize_train_flags(["--compile-mode=model", "--compile-mode=blocks"])
+    with pytest.raises(ValueError):  # an unrelated, still-unlisted flag stays refused
+        ct.normalize_train_flags(["--compile", "--compile-ns"])
+    # the accepted values are exactly train_lm's argparse choices
+    from orrery import train_lm
+
+    action = next(a for a in train_lm.build_arg_parser()._actions if "--compile-mode" in a.option_strings)
+    assert tuple(action.choices) == ct.TRAIN_FLAG_CHOICES["--compile-mode"]
+
+
 def _train_lm_options() -> set[str]:
     tree = ast.parse((REPO / "orrery" / "train_lm.py").read_text(encoding="utf-8"))
     opts: set[str] = set()

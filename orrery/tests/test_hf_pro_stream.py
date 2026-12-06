@@ -2704,7 +2704,9 @@ def test_zerogpu_daily_harvest_quota_ledger_and_workflows(tmp_path):
             mode="score",
             items=[{"id": "good", "text": "x = 1"}],
             out_dir=out_dir,
-            ledger_path=ledger,
+            # a fresh ledger: 2026-12-03's usage now counts against 2026-12-04 (rolling 24 h window), which is
+            # the point of the guard, and this case is about redaction of a Space failure
+            ledger_path=tmp_path / "state" / "redaction_ledger.json",
             burst_seconds=30.0,
             utc_date="2026-12-04",
             space_client=broken_client,

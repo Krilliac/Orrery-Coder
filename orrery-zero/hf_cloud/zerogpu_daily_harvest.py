@@ -14,8 +14,13 @@ Automates two daily workflows against a deployed ``Orrery-Zero`` ZeroGPU Space
 Strict 40-min/day Pro free-quota guardrail:
   - ``PRO_DAILY_ZEROGPU_MINUTES = 40.0``
   - Default ``max_daily_minutes = 36.0`` (leaving a 4-minute buffer)
-  - Tracks cumulative burst GPU-seconds per UTC date inside a JSON ledger outside ``REPO``
-    (default: ``WORK/orrery-zero/hf_cloud_state/zerogpu_ledger.json``)
+  - Tracks burst GPU-seconds inside a JSON ledger outside ``REPO``
+    (default: ``WORK/orrery-zero/hf_cloud_state/zerogpu_ledger.json``). Every burst is stored with its UTC
+    timestamp and its (size-weighted) seconds, and the cap is checked against the ROLLING 24-hour sum. HF resets
+    the PRO quota 24 h after first use, not at UTC midnight, and bills usage past it to pre-paid credits, so a
+    per-UTC-date count could let two bursts either side of midnight spend ~2x the quota inside one HF window.
+    Legacy per-date entries (no timestamps) count as if they happened at the end of that date, and are included
+    when that date is the clock's date or the day before (over-counting is fine, under-counting is not).
   - Stops cleanly / refuses before exceeding the daily cap unless
     ``--allow-paid-overage`` (``allow_paid_overage=True``) is explicitly passed.
   - Dry-run by default in CLI (``--execute`` required to run live bursts); strictly
@@ -25,7 +30,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -51,6 +56,11 @@ MAX_BURST_SECONDS = 75.0
 # that long, so the ledger records at least this much per call: it can only over-count, never under-count.
 ENDPOINT_DURATION_SECONDS = {"/run_v3_batch": 75.0, "/score_v3_batch": 75.0}
 
+# HF's quota window is 24 h from first use. The margin widens our window a little so a burst we stamped just
+# before its GPU lease began (queueing, clock skew between us and HF) can never fall out of the window early.
+ROLLING_WINDOW = timedelta(hours=24)
+WINDOW_SAFETY_MARGIN = timedelta(minutes=5)
+
 DEFAULT_LEDGER_PATH = WORK_ROOT / "orrery-zero" / "hf_cloud_state" / "zerogpu_ledger.json"
 DEFAULT_HARVEST_DIR = WORK_ROOT / "orrery-zero" / "harvest"
 DEFAULT_WASI_RUNTIME = Path(r"D:\CodexScratch\orrery-coder-20261201\eval\wasm\runtime")
@@ -75,6 +85,30 @@ def _utc_today_str(utc_date: str | None = None) -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
+def _clock(utc_date: str | None = None, now: datetime | None = None) -> datetime:
+    """The instant a usage check or record is made at (aware UTC).
+
+    ``now`` wins. Otherwise the real clock, except that an explicit ``utc_date`` other than today pins the clock to
+    the last instant of that date (replays and tests). The real clock is never moved earlier than reality for
+    today's date, so the window can only over-cover.
+    """
+    if now is not None:
+        return now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+    real = datetime.now(timezone.utc)
+    if utc_date is None or _utc_today_str(utc_date) == real.strftime("%Y-%m-%d"):
+        return real
+    d = datetime.strptime(_utc_today_str(utc_date), "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    return d + timedelta(days=1) - timedelta(microseconds=1)
+
+
+def _parse_utc(text: Any) -> datetime | None:
+    try:
+        t = datetime.fromisoformat(str(text))
+    except ValueError:
+        return None
+    return t if t.tzinfo is not None else t.replace(tzinfo=timezone.utc)
+
+
 def _assert_outside_repo(path: Path, label: str) -> Path:
     resolved = Path(path).resolve()
     try:
@@ -94,10 +128,14 @@ def load_ledger(ledger_path: Path | None = None) -> dict[str, Any]:
             "schema": "orrery-zero-zerogpu-ledger-v1",
             "daily_free_cap_minutes": PRO_DAILY_ZEROGPU_MINUTES,
             "dates": {},
+            "burst_log": [],
         }
     data = json.loads(p.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("dates"), dict):
         raise ValueError(f"Corrupt ZeroGPU ledger format in {p}")
+    if not isinstance(data.get("burst_log", []), list):
+        raise ValueError(f"Corrupt ZeroGPU ledger burst_log in {p}")
+    data.setdefault("burst_log", [])  # ledgers written before the rolling window have per-date entries only
     return data
 
 
@@ -118,16 +156,39 @@ def save_ledger(data: Mapping[str, Any], ledger_path: Path | None = None) -> Pat
     return p
 
 
+def rolling_usage_seconds(data: Mapping[str, Any], clock: datetime) -> float:
+    """Sum of recorded ZeroGPU seconds inside the 24 h window ending at ``clock`` (plus safety margin).
+
+    Timestamped bursts count when their time is after ``clock - 24h - margin`` (no upper bound: a burst stamped
+    after ``clock`` still counts). A legacy per-date entry (seconds in ``dates`` not covered by timestamped bursts of
+    that date) counts as if it happened at the end of its date, so it is included whenever its date is the clock's
+    date, the day before, or later. An unparsable timestamp or date is counted, never skipped.
+    """
+    lower = clock - ROLLING_WINDOW - WINDOW_SAFETY_MARGIN
+    total = 0.0
+    stamped_by_date: dict[str, float] = {}
+    for b in data.get("burst_log") or []:
+        secs = float(b.get("seconds", 0.0))
+        stamped_by_date[str(b.get("utc_date"))] = stamped_by_date.get(str(b.get("utc_date")), 0.0) + secs
+        t = _parse_utc(b.get("time_utc"))
+        if t is None or t > lower:
+            total += secs
+    earliest_date = (clock - timedelta(days=1)).strftime("%Y-%m-%d")
+    for day, entry in (data.get("dates") or {}).items():
+        legacy = max(0.0, float((entry or {}).get("used_seconds", 0.0)) - stamped_by_date.get(str(day), 0.0))
+        if legacy and (not re.match(r"^\d{4}-\d{2}-\d{2}$", str(day)) or str(day) >= earliest_date):
+            total += legacy
+    return total
+
+
 def get_daily_usage_seconds(
     ledger_path: Path | None = None,
     *,
     utc_date: str | None = None,
+    now: datetime | None = None,
 ) -> float:
-    """Return cumulative recorded ZeroGPU seconds for ``utc_date`` (today UTC by default)."""
-    day = _utc_today_str(utc_date)
-    data = load_ledger(ledger_path)
-    entry = data["dates"].get(day) or {}
-    return float(entry.get("used_seconds", 0.0))
+    """Return recorded ZeroGPU seconds in the rolling 24 h window ending now (see ``_clock`` for ``utc_date``)."""
+    return rolling_usage_seconds(load_ledger(ledger_path), _clock(utc_date, now))
 
 
 def record_burst_usage(
@@ -136,11 +197,16 @@ def record_burst_usage(
     ledger_path: Path | None = None,
     utc_date: str | None = None,
     overage: bool = False,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Append ``seconds`` of ZeroGPU burst usage to the daily UTC ledger."""
+    """Record ``seconds`` of ZeroGPU burst usage with its timestamp (and in the per-date summary entry).
+
+    ``seconds`` must already be weighted by any size factor. Returns the per-date summary entry.
+    """
     if seconds < 0:
         raise ValueError(f"seconds must be >= 0, got {seconds}")
-    day = _utc_today_str(utc_date)
+    clock = _clock(utc_date, now)
+    day = _utc_today_str(utc_date) if utc_date is not None else clock.strftime("%Y-%m-%d")
     data = load_ledger(ledger_path)
     entry = dict(data["dates"].get(day) or {"used_seconds": 0.0, "bursts": 0, "overage_seconds": 0.0})
     entry["used_seconds"] = round(float(entry.get("used_seconds", 0.0)) + float(seconds), 3)
@@ -149,6 +215,9 @@ def record_burst_usage(
         entry["overage_seconds"] = round(float(entry.get("overage_seconds", 0.0)) + float(seconds), 3)
     entry["last_updated_utc"] = datetime.now(timezone.utc).isoformat()
     data["dates"][day] = entry
+    data["burst_log"].append(
+        {"time_utc": clock.isoformat(), "seconds": round(float(seconds), 3), "utc_date": day, "overage": bool(overage)}
+    )
     save_ledger(data, ledger_path)
     return entry
 
