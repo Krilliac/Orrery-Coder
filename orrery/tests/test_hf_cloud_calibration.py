@@ -1331,7 +1331,7 @@ def test_print_console_safe_replaces_unencodable_progress_glyphs(ct):
 def test_logs_command_prints_via_safe_helper(ct, monkeypatch):
     fake = _FakeCp1252Stdout()
     monkeypatch.setattr(ct.sys, "stdout", fake)
-    monkeypatch.setattr(ct, "job_logs", lambda **kw: ["\u2588 step 1 \u258f"])
+    monkeypatch.setattr(ct, "iter_job_logs", lambda **kw: iter(["\u2588 step 1 \u258f"]))
     ct.main(["logs", "--job-id", "job123"])
     assert "".join(fake.chunks) == "? step 1 ?\n"
 

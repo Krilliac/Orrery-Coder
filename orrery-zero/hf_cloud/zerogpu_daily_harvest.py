@@ -87,8 +87,16 @@ ROLLING_WINDOW = timedelta(hours=24)
 # ``xlarge`` at 2x quota, and the lease is billed with a small overhead on top of the declared duration.
 ZEROGPU_MAX_SIZE_FACTOR = 2.0
 # A community report says quota is charged while a call waits for a GPU (about 60 s), so the overhead covers that.
+# ASSUMPTION (audit F91b): this is a fixed allowance. If a call waits for a GPU longer than 60 s the recorded charge
+# under-counts what HF bills; the rolling-window bound used for pacing already allows ACQUIRE_BOUND_S (300 s) of wait,
+# so the hard daily cap is not at risk, only the ledger's estimate of the used quota. Raising the allowance is a
+# policy decision (it shrinks the number of bursts per day), so it is left to the owner.
 LEASE_OVERHEAD_S = 60.0
 KNOWN_SIZES = frozenset({"large", "xlarge"})
+# Judge verdicts that say the candidate itself is wrong. This is the vocabulary orrery.wasm_python_eval emits
+# (passed / failed / resource_limit / output_limit / source_limit); anything else (no status, an unknown one) is not a
+# verdict on the code and is never written as a negative label.
+DEFINITIVE_FAIL_STATUSES = frozenset({"failed", "resource_limit", "output_limit", "source_limit"})
 # Server-side deadline gate. The client sends ``not_after = charge_time + GATE_WINDOW_S``; the Space refuses a call
 # whose deadline has passed or is too far ahead, so billing ends at most ``not_after + MAX_CLOCK_SKEW_S +
 # ACQUIRE_BOUND_S + lease`` (the Space may think the deadline is up to a clock skew later than we do)
@@ -213,6 +221,9 @@ def load_ledger(ledger_path: Path | None = None) -> dict[str, Any]:
 
 
 LOCK_TIMEOUT_SECONDS = 120.0
+# How long a caller that finds the lock file but no ledger waits for the creating call to write it before it refuses
+# (a deleted ledger). The creator's critical section is a load-check-save, so this is generous.
+LEDGER_MISSING_GRACE_S = 1.0
 
 
 def _lock_path(ledger_path: Path) -> Path:
@@ -243,23 +254,47 @@ def ledger_lock(ledger_path: Path | None = None, *, timeout: float = LOCK_TIMEOU
     lock_existed = _lock_path(p).exists()
     fd = os.open(str(_lock_path(p)), os.O_RDWR | os.O_CREAT, 0o600)
     locked = False
+
+    def _unlock() -> None:
+        try:
+            if os.name == "nt":
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+
     try:
         deadline = time.monotonic() + timeout
+        missing_deadline = time.monotonic() + LEDGER_MISSING_GRACE_S
         while True:
-            try:
-                if os.name == "nt":
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                else:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                locked = True
+            while True:
+                try:
+                    if os.name == "nt":
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    else:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"could not lock the ZeroGPU ledger {p} within {timeout:.0f}s") from None
+                    time.sleep(0.02)
+            if not (lock_existed and not p.is_file()):
                 break
-            except OSError:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"could not lock the ZeroGPU ledger {p} within {timeout:.0f}s") from None
-                time.sleep(0.02)
-        if lock_existed and not p.is_file():
-            raise ZeroGPULedgerMissing(f"ZeroGPU ledger {p} is missing but its lock file exists; refusing to treat it as empty")
+            # The lock file exists but the ledger does not. Either the ledger was deleted (fail closed) or the call
+            # that CREATED the lock file has not written the ledger yet: it opens the lock file before taking the
+            # lock, so a second caller can win the lock first. Give that creator a short, bounded grace to finish
+            # (it writes the ledger before releasing the lock), then refuse.
+            _unlock()
+            locked = False
+            if time.monotonic() >= missing_deadline:
+                raise ZeroGPULedgerMissing(
+                    f"ZeroGPU ledger {p} is missing but its lock file exists; refusing to treat it as empty"
+                )
+            time.sleep(0.02)
         yield
     finally:
         if locked:
@@ -268,14 +303,7 @@ def ledger_lock(ledger_path: Path | None = None, *, timeout: float = LOCK_TIMEOU
                     save_ledger(load_ledger(p), p)
                 except Exception:  # noqa: BLE001 - best effort; a missing ledger then refuses the next call (fail closed)
                     pass
-            try:
-                if os.name == "nt":
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                else:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
+            _unlock()
         os.close(fd)
 
 
@@ -757,7 +785,10 @@ def harvest_zerogpu_daily(
             "daily_cap_seconds": cap_seconds,
             "remaining_seconds_today": remaining_seconds,
             "projected_seconds_total": projected,
-            "would_exceed_quota": (projected > cap_seconds) and not allow_paid_overage,
+            # --max-daily-minutes bounds the plan even with --allow-paid-overage (charge_if_under_cap enforces it
+            # per burst); only the 40-minute free quota is waived by the overage flag.
+            "would_exceed_quota": projected > cap_seconds
+            or (projected > PRO_DAILY_ZEROGPU_MINUTES * 60.0 and not allow_paid_overage),
             "allow_paid_overage": bool(allow_paid_overage),
             "ledger_path": str(eff_ledger),
             "out_dir": str(eff_out),
@@ -850,19 +881,36 @@ def harvest_zerogpu_daily(
                     task_by_id = {str(it.get("id") or f"task-{idx}"): it for idx, it in enumerate(batch)}
                     for item_res in parsed.get("results") or []:
                         tid = str(item_res.get("id"))
-                        src_task = task_by_id.get(tid, {})
+                        if tid not in task_by_id:
+                            # A reply id that matches no task has no tests: grading it would label every candidate a
+                            # failure. Skip it loudly instead.
+                            warnings.append(f"result id {tid!r} matches no task in this batch; its candidates were skipped")
+                            continue
+                        src_task = task_by_id[tid]
                         tests = [str(t) for t in (src_task.get("tests") or [])]
                         imports = tuple(str(x) for x in (src_task.get("imports") or ()))
                         cands = item_res.get("candidates") or []
+                        if not tests:
+                            # Untested code is neither right nor wrong: no critic row, no DPO candidate.
+                            warnings.append(f"no tests for task {tid!r}; its candidates were not graded or recorded")
+                            continue
 
                         passing: list[tuple[str, dict[str, Any]]] = []
                         failing: list[tuple[str, dict[str, Any]]] = []
                         for cand in cands:
                             raw_code = str(cand.get("text") or "")
                             code = _strip_code_fences(raw_code)
-                            verdict = pool.check(code, tests, imports) if tests else {"status": "no_tests"}
+                            verdict = pool.check(code, tests, imports)
                             status = str(verdict.get("status", "unknown"))
                             is_pass = status == "passed"
+                            if not is_pass and status not in DEFINITIVE_FAIL_STATUSES:
+                                # A verdict that does not say the code is wrong (no status, an unknown one) must not
+                                # become a negative critic label or the rejected side of a DPO pair.
+                                warnings.append(
+                                    f"task {tid!r} candidate {cand.get('candidate_index')!r}: non-definitive judge "
+                                    f"status {status!r}; skipped"
+                                )
+                                continue
                             critic_rows.append(
                                 {
                                     "task_id": tid,

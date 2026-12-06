@@ -352,15 +352,19 @@ def test_charge_if_under_cap_is_atomic_across_threads(zb, tmp_path):
     zh = zb.zh
     ledger = tmp_path / "ledger.json"
     accepted: list[int] = []
+    errors: list[BaseException] = []
 
     def work():
         n = 0
-        for _ in range(10):
-            try:
-                zh.charge_if_under_cap(50.0, 1.0, 2160.0, ledger_path=ledger)
-                n += 1
-            except zh.ZeroGPUQuotaExceeded:
-                pass
+        try:
+            for _ in range(10):
+                try:
+                    zh.charge_if_under_cap(50.0, 1.0, 2160.0, ledger_path=ledger)
+                    n += 1
+                except zh.ZeroGPUQuotaExceeded:
+                    pass
+        except BaseException as exc:  # noqa: BLE001 - a thread that died must fail the test, not shrink the count
+            errors.append(exc)
         accepted.append(n)
 
     threads = [threading.Thread(target=work) for _ in range(8)]
@@ -368,6 +372,7 @@ def test_charge_if_under_cap_is_atomic_across_threads(zb, tmp_path):
         t.start()
     for t in threads:
         t.join(timeout=300)
+    assert errors == [] and len(accepted) == 8
     assert sum(accepted) == 43  # 80 attempts of 50 s against 2160 s: exactly 43 fit
     assert zh.get_daily_usage_seconds(ledger) == pytest.approx(43 * 50.0)
     assert len(zh.load_ledger(ledger)["burst_log"]) == 43

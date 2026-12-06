@@ -1116,6 +1116,9 @@ def _build_fake_hub_state():
             repos.setdefault(kw["repo_id"], {})
             commit_log.append({"op": "create_repo", **kw})
 
+        def repo_info(self, repo_id, repo_type=None, token=None):
+            return type("RepoInfo", (), {"private": True})()
+
         def create_commit(self, **kw):
             if self.commit_sleep_s > 0:
                 import time
@@ -1124,6 +1127,10 @@ def _build_fake_hub_state():
             repo = repos.setdefault(kw["repo_id"], {})
             op_paths: list[str] = []
             for op in kw["operations"]:
+                if type(op).__name__ == "CommitOperationDelete":
+                    repo.pop(op.path_in_repo, None)
+                    op_paths.append(f"-{op.path_in_repo}")
+                    continue
                 src = op.path_or_fileobj
                 if isinstance(src, (str, Path)):
                     data = Path(src).read_bytes()
@@ -2143,13 +2150,13 @@ def test_new2_lr_sweep_choice_persisted_in_latest_json_and_reused_on_resume(tmp_
     ptr2 = json.loads(repos["u/lr"]["latest.json"].decode("utf-8"))
     assert ptr2["lr_choice"]["source"] == "resumed_lr_sweep"
 
-    # Flag off (real worker path, lr_sweep=False) => pointer has exactly the previous schema
+    # Flag off (real worker path, lr_sweep=False) => pointer has the previous schema plus the run fingerprint
     off_common = {k: v for k, v in common.items() if k not in ("lr_sweep", "muon_lr_grid", "adam_lr_grid")}
     off_common["checkpoint_repo"] = "u/off"
     off = ct.run_remote_worker(steps=2, work_dir=tmp_path / "burst_off", lr_sweep=False, **off_common)
     assert off["lr_choice"]["source"] == "cli"
     assert set(json.loads(repos["u/off"]["latest.json"].decode("utf-8"))) == {
-        "step", "run_id", "path", "sha256", "size_bytes", "updated_utc",
+        "step", "run_id", "path", "sha256", "size_bytes", "updated_utc", "run_fingerprint",
     }
 
 
