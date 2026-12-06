@@ -2520,7 +2520,7 @@ def test_space_zerogpu_uses_checkpoint_document_format(tmp_path, monkeypatch):
 def test_zerogpu_daily_harvest_quota_ledger_and_workflows(tmp_path):
     hv = _load_module_from_path("_test_zerogpu_harvest", _HF_CLOUD_DIR / "zerogpu_daily_harvest.py")
     assert hv.PRO_DAILY_ZEROGPU_MINUTES == 40.0
-    assert hv.DEFAULT_MAX_DAILY_MINUTES == 36.0
+    assert hv.DEFAULT_MAX_DAILY_MINUTES == 30.0
 
     ledger = tmp_path / "state" / "zerogpu_ledger.json"
     out_dir = tmp_path / "harvest"
@@ -2571,7 +2571,7 @@ def test_zerogpu_daily_harvest_quota_ledger_and_workflows(tmp_path):
     assert dry["dry_run"] is True
     assert dry["executed"] is False
     assert dry["planned_batches"] == 1
-    assert dry["daily_cap_seconds"] == pytest.approx(36.0 * 60.0)
+    assert dry["daily_cap_seconds"] == pytest.approx(30.0 * 60.0)
     assert not ledger.exists()
 
     # Rollouts mode -> mocked Space /run_v3_batch + local WasiJudgePool stub
@@ -2616,7 +2616,8 @@ def test_zerogpu_daily_harvest_quota_ledger_and_workflows(tmp_path):
     )
     assert roll_res["executed"] is True
     assert roll_res["bursts_completed"] == 2
-    assert roll_res["used_seconds_today"] == pytest.approx(150.0)  # 2 bursts, each at the 75s endpoint duration
+    # 2 bursts, each charged 2 x (75 s endpoint duration + 60 s lease overhead)
+    assert roll_res["used_seconds_today"] == pytest.approx(540.0)
     assert roll_res["dpo_pairs_count"] == 2
     assert roll_res["critic_rows_count"] == 4
     dpo_lines = [
@@ -2670,11 +2671,11 @@ def test_zerogpu_daily_harvest_quota_ledger_and_workflows(tmp_path):
     )
     assert score_res["scored_docs_count"] == 2
     assert score_res["accepted_docs_count"] == 1
-    assert score_res["used_seconds_today"] == pytest.approx(225.0)
+    assert score_res["used_seconds_today"] == pytest.approx(810.0)  # a third burst of 270 s
 
-    # Hard-stop before 36m/40m cap, plus graceful mid-loop stop & --allow-paid-overage override
-    hv.record_burst_usage(1905.0, ledger_path=ledger, utc_date=day)  # total now 2130s = 35.5m
-    # With 30s remaining (< 75s burst), 0 bursts fit -> ZeroGPUQuotaExceeded
+    # Hard-stop before the 30m/40m cap, plus graceful mid-loop stop & --allow-paid-overage override
+    hv.record_burst_usage(800.0, ledger_path=ledger, utc_date=day)  # total now 1610s = 26.8m
+    # With 190s remaining (< a 270s burst), 0 bursts fit -> ZeroGPUQuotaExceeded
     with pytest.raises(hv.ZeroGPUQuotaExceeded, match="allow-paid-overage"):
         hv.harvest_zerogpu_daily(
             space_id="u/orrery-zero-studio",
@@ -2697,7 +2698,7 @@ def test_zerogpu_daily_harvest_quota_ledger_and_workflows(tmp_path):
         out_dir=out_dir,
         ledger_path=ledger,
         batch_size=2,
-        burst_seconds=300.0,  # 2130 + 300 = 2430s = 40.5m > 40m
+        burst_seconds=400.0,  # 1610 + 2 x (400 + 60) = 2530s = 42m > 40m
         max_daily_minutes=60.0,
         allow_paid_overage=True,
         utc_date=day,
@@ -2706,7 +2707,7 @@ def test_zerogpu_daily_harvest_quota_ledger_and_workflows(tmp_path):
     assert overage_res["bursts_completed"] == 1
     assert any("PAID OVERAGE WARNING" in w for w in overage_res["warnings"])
     ledger_data = hv.load_ledger(ledger)
-    assert ledger_data["dates"][day]["overage_seconds"] == pytest.approx(300.0)
+    assert ledger_data["dates"][day]["overage_seconds"] == pytest.approx(920.0)
 
     # Secret redaction on Space failure
     secret = "hf_HarvestSecretLeak999"
@@ -2721,7 +2722,9 @@ def test_zerogpu_daily_harvest_quota_ledger_and_workflows(tmp_path):
             mode="score",
             items=[{"id": "good", "text": "x = 1"}],
             out_dir=out_dir,
-            ledger_path=ledger,
+            # a fresh ledger: 2026-12-03's usage now counts against 2026-12-04 (rolling 24 h window), which is
+            # the point of the guard, and this case is about redaction of a Space failure
+            ledger_path=tmp_path / "state" / "redaction_ledger.json",
             burst_seconds=30.0,
             utc_date="2026-12-04",
             space_client=broken_client,
@@ -2729,6 +2732,7 @@ def test_zerogpu_daily_harvest_quota_ledger_and_workflows(tmp_path):
         )
     assert secret not in str(exc_info.value)
     assert "[REDACTED]" in str(exc_info.value)
+    assert exc_info.value.__cause__ is None  # raised from None: the original may carry the token
 
 
 

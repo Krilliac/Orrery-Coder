@@ -149,7 +149,7 @@ def test_h6_failed_burst_still_counts_against_the_daily_ledger(harvest, tmp_path
 
     with pytest.raises(RuntimeError, match="burst failed"):
         harvest.harvest_zerogpu_daily(**_score_args(tmp_path, ledger, day), space_client=caller)
-    assert harvest.get_daily_usage_seconds(ledger, utc_date=day) == pytest.approx(75.0)
+    assert harvest.get_daily_usage_seconds(ledger, utc_date=day) == pytest.approx(270.0)  # 2 x (75 + 60)
 
 
 def test_h6_ledger_save_is_atomic(harvest, tmp_path, monkeypatch):
@@ -164,7 +164,7 @@ def test_h6_ledger_save_is_atomic(harvest, tmp_path, monkeypatch):
     with pytest.raises(OSError):
         harvest.record_burst_usage(20.0, ledger_path=ledger, utc_date="2026-12-03")
     assert ledger.read_text(encoding="utf-8") == before
-    assert [p.name for p in ledger.parent.iterdir()] == ["ledger.json"]
+    assert sorted(p.name for p in ledger.parent.iterdir()) == ["ledger.json", "ledger.json.lock"]  # no stray .tmp
 
 
 # ------------------------------------------------------------------ H8: benchmark filter gaps
@@ -655,7 +655,7 @@ def test_h6_failure_at_burst_n_keeps_the_earlier_bursts(harvest, tmp_path):
     rows = [json.loads(ln) for ln in files[0].read_text(encoding="utf-8").splitlines() if ln.strip()]
     assert [r["id"] for r in rows] == ["d0"]
     # Both bursts (the finished one and the one that failed after the GPU ran) are on the ledger.
-    assert harvest.get_daily_usage_seconds(ledger, utc_date=day) == pytest.approx(2 * 75.0)
+    assert harvest.get_daily_usage_seconds(ledger, utc_date=day) == pytest.approx(2 * 270.0)
 
 
 def test_h6_a_second_same_day_run_does_not_overwrite_the_first(harvest, tmp_path):
@@ -678,7 +678,9 @@ def test_h6_ledger_burst_is_at_least_the_endpoint_gpu_duration(harvest, tmp_path
     import re
 
     app = (ROOT / "orrery-zero" / "hf_cloud" / "space_zerogpu" / "app.py").read_text(encoding="utf-8")
-    durations = {int(d) for d in re.findall(r"@gpu_decorator\(duration=(\d+)\)", app)}
+    # both batch decorators take the one constant the meta endpoint reports (no literal that could drift)
+    assert len(re.findall(r"@gpu_decorator\(duration=BATCH_GPU_DURATION_S\)", app)) == 2
+    durations = {int(re.search(r"^BATCH_GPU_DURATION_S = (\d+)$", app, re.M).group(1))}
     assert durations and max(durations) <= max(harvest.ENDPOINT_DURATION_SECONDS.values())
     assert all(v >= max(durations) for v in harvest.ENDPOINT_DURATION_SECONDS.values())
     ledger = tmp_path / "state" / "ledger.json"
@@ -689,7 +691,8 @@ def test_h6_ledger_burst_is_at_least_the_endpoint_gpu_duration(harvest, tmp_path
         return json.dumps({"results": []})
 
     harvest.harvest_zerogpu_daily(**args, space_client=caller)
-    assert harvest.get_daily_usage_seconds(ledger, utc_date="2026-12-03") == pytest.approx(max(durations))
+    assert harvest.get_daily_usage_seconds(ledger, utc_date="2026-12-03") == pytest.approx(
+        (max(durations) + harvest.LEASE_OVERHEAD_S) * harvest.ZEROGPU_MAX_SIZE_FACTOR)
 
 
 def test_l3b_unparseable_code_still_hits_the_function_name_block(decon):

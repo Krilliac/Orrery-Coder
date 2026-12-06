@@ -100,7 +100,8 @@ DEFAULT_MANIFEST_REL = Path("orrery-zero/factory/FACTORY-MANIFEST.json")
 DEFAULT_SIZING_PLAN_REL = Path("orrery-zero/sizing/DUAL-NODE-SIZING-PLAN.json")
 
 # train_lm flags the controller may forward to the worker. Allowlist only: a name that is not listed here is
-# refused, in the controller and again in the worker. Value is None for a boolean flag, "float" for a numeric one.
+# refused, in the controller and again in the worker. Value is None for a boolean flag, "float" for a numeric one,
+# "choice" for one of the fixed strings in TRAIN_FLAG_CHOICES.
 TRAIN_FLAG_ALLOWLIST: dict[str, str | None] = {
     "--normuon": None,
     "--normuon-beta2": "float",
@@ -110,10 +111,15 @@ TRAIN_FLAG_ALLOWLIST: dict[str, str | None] = {
     "--grad-checkpoint": None,
     "--no-batched-ns": None,
     "--no-final-save": None,
+    "--compile-ns": None,
+    "--compile-mode": "choice",
 }
 
 # Half-open [low, high) range for numeric allowlisted flags.
 TRAIN_FLAG_RANGES: dict[str, tuple[float, float]] = {"--normuon-beta2": (0.0, 1.0)}
+
+# Exact accepted values for "choice" flags; these mirror the argparse ``choices`` in orrery/train_lm.py.
+TRAIN_FLAG_CHOICES: dict[str, tuple[str, ...]] = {"--compile-mode": ("blocks", "model")}
 
 # Named recipes: the flags plus the scalar settings that go with them. ``d1`` is the local D1 recipe.
 TRAIN_RECIPES: dict[str, dict[str, Any]] = {
@@ -152,6 +158,11 @@ def normalize_train_flags(items: Sequence[str] | None) -> list[str]:
             if eq:
                 raise ValueError(f"Train flag {name} takes no value, got {item!r}")
             canonical = name
+        elif kind == "choice":
+            choices = TRAIN_FLAG_CHOICES[name]
+            if not eq or value not in choices:
+                raise ValueError(f"Train flag {name} needs {name}=VALUE with VALUE one of {list(choices)}, got {item!r}")
+            canonical = f"{name}={value}"
         else:
             if not eq or not value:
                 raise ValueError(f"Train flag {name} needs a value as {name}=VALUE, got {item!r}")
