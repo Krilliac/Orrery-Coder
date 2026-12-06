@@ -237,13 +237,23 @@ def _python_ast_hash(text: str) -> str | None:
         return None
 
 
-def _pack_u16(ids: list[int]) -> bytes:
+_U16_LE = np.dtype("<u2")
+
+
+def _to_u16_array(ids: "Sequence[int] | np.ndarray") -> np.ndarray:
+    """Range-checked little-endian uint16 array (2 bytes per token instead of ~36 for a Python int list)."""
+    if isinstance(ids, np.ndarray) and ids.dtype == _U16_LE:
+        return ids
     arr = np.asarray(ids, dtype=np.int64)
     if arr.size == 0:
-        return b""
+        return np.zeros(0, dtype=_U16_LE)
     if int(arr.min()) < 0 or int(arr.max()) > 65535:
         raise ValueError(f"Token ID out of uint16 range: min={arr.min()}, max={arr.max()}")
-    return arr.astype(np.dtype("<u2"), copy=False).tobytes()
+    return arr.astype(_U16_LE)
+
+
+def _pack_u16(ids: "Sequence[int] | np.ndarray") -> bytes:
+    return _to_u16_array(ids).tobytes()
 
 
 def _validate_source_dir_safe(path: Path) -> None:
@@ -256,14 +266,27 @@ def _validate_source_dir_safe(path: Path) -> None:
         raise ValueError(f"Refusing LLM-generated OpenCodeInstruct source: {path}")
 
 
+TAIL_ABSORB_FRACTION = 0.10
+
+
 def _write_train_shards(
-    out_dir: Path, pairs: Sequence[tuple[dict[str, Any], list[int]]], shard_tokens: int, doc_start: int
+    out_dir: Path, pairs: Sequence[tuple[dict[str, Any], "Sequence[int] | np.ndarray"]], shard_tokens: int, doc_start: int
 ) -> tuple[list[dict[str, Any]], int]:
-    """Write contiguous ``train_NNN.bin`` shards for ``pairs``; returns (shard records, total tokens)."""
+    """Write contiguous ``train_NNN.bin`` shards for ``pairs``; returns (shard records, total tokens).
+
+    A shard that has reached ``shard_tokens`` keeps taking documents while the tokens still left are under
+    ``TAIL_ABSORB_FRACTION`` of ``shard_tokens``, so the corpus never ends in a tiny stub shard.
+    This applies to every mode: when the final shard would hold under that fraction, shard boundaries differ from a
+    plain split at ``shard_tokens``, so a rebuild does not reproduce an older shard layout byte for byte.
+    """
     records: list[dict[str, Any]] = []
     total = 0
     cursor = doc_start
     idx = 0
+    # Tokens still unwritten (documents idx..end), kept as a running difference so the tail test is O(1) per
+    # document without a per-document list.
+    tokens_left = sum(len(ids) for _, ids in pairs)
+    tail_limit = shard_tokens * TAIL_ABSORB_FRACTION
     while idx < len(pairs):
         fname = f"train_{len(records):03d}.bin"
         hasher = hashlib.sha256()
@@ -271,11 +294,14 @@ def _write_train_shards(
         shard_docs = 0
         start_doc = cursor
         with (out_dir / fname).open("wb") as sf:
-            while idx < len(pairs) and (shard_toks < shard_tokens or shard_docs == 0):
+            while idx < len(pairs) and (
+                shard_toks < shard_tokens or shard_docs == 0 or tokens_left < tail_limit
+            ):
                 raw = _pack_u16(pairs[idx][1])
                 sf.write(raw)
                 hasher.update(raw)
                 shard_toks += len(pairs[idx][1])
+                tokens_left -= len(pairs[idx][1])
                 shard_docs += 1
                 cursor += 1
                 idx += 1
@@ -292,6 +318,115 @@ def _write_train_shards(
             }
         )
     return records, total
+
+
+_SWAP_OWNED_NAMES = ("manifest.json", "heldout_repo_split.jsonl")
+# Written into every staging dir and into the old generation just before it becomes the backup. A sibling
+# "<out_dir>.staging" / "<out_dir>.prev" without it was not made by this builder and is never deleted or moved.
+_SWAP_MARKER = ".orrery-swap-owned"
+
+
+def _swap_sibling(out_dir: Path, suffix: str) -> Path:
+    base = Path(os.path.abspath(out_dir))
+    if not base.name:
+        raise ValueError(f"out_dir {out_dir!r} has no directory name; the staged swap needs a named directory")
+    return base.with_name(base.name + suffix)
+
+
+def _staging_dir(out_dir: Path) -> Path:
+    return _swap_sibling(out_dir, ".staging")
+
+
+def _backup_dir(out_dir: Path) -> Path:
+    return _swap_sibling(out_dir, ".prev")
+
+
+def _is_swap_owned(name: str) -> bool:
+    """Entries that belong to a shard generation and are replaced (not carried over) by the swap."""
+    return name.endswith(".bin") or name in _SWAP_OWNED_NAMES or name.startswith("subset_") or name == _SWAP_MARKER
+
+
+def _mark_swap_owned(directory: Path) -> None:
+    (directory / _SWAP_MARKER).write_text("created by build_pretrain_corpus.py; safe to delete", encoding="utf-8")
+
+
+def _require_swap_marker(directory: Path) -> None:
+    if not (directory / _SWAP_MARKER).is_file():
+        raise RuntimeError(
+            f"{directory} already exists but was not created by build_pretrain_corpus.py (no {_SWAP_MARKER}); "
+            "refusing to delete or move it. Rename or remove it, then rerun."
+        )
+
+
+def _carry_over_unrelated(backup: Path, out_dir: Path) -> None:
+    """Move entries that are not part of a shard generation from the old generation into ``out_dir``."""
+    for entry in list(backup.iterdir()):
+        if not _is_swap_owned(entry.name) and not (out_dir / entry.name).exists():
+            os.replace(entry, out_dir / entry.name)
+
+
+def _drop_marker(directory: Path) -> None:
+    (directory / _SWAP_MARKER).unlink(missing_ok=True)
+
+
+def _recover_interrupted_swap(out_dir: Path) -> None:
+    """Undo what a killed earlier run left behind: a half-built staging dir, or a swap that stopped midway.
+
+    Only directories carrying ``_SWAP_MARKER`` are touched. Unrelated files still sitting in the backup are carried
+    over into ``out_dir`` before the backup is deleted, so a run killed during the carry-over loses nothing.
+    """
+    stage_dir = _staging_dir(out_dir)
+    backup = _backup_dir(out_dir)
+    if backup.exists():
+        _require_swap_marker(backup)
+        if out_dir.exists():
+            _carry_over_unrelated(backup, out_dir)  # swap finished; only the cleanup of the old generation was cut short
+            shutil.rmtree(backup)
+            _drop_marker(out_dir)
+        else:
+            os.replace(backup, out_dir)  # swap stopped between the two renames: put the old generation back
+            _drop_marker(out_dir)
+    if stage_dir.exists():
+        _require_swap_marker(stage_dir)
+        shutil.rmtree(stage_dir)
+
+
+def _swap_in_staged(stage_dir: Path, out_dir: Path) -> list[str]:
+    """Replace ``out_dir`` with the verified ``stage_dir``; the old generation survives any failure before the end.
+
+    Once ``stage_dir`` is in place the new generation is complete, so cleanup of the old one is best effort: a
+    failure there (an indexer or antivirus holding a handle on Windows) is returned as warnings and the next
+    run's ``_recover_interrupted_swap`` finishes it. Returns the cleanup warnings (empty on a clean swap).
+    """
+    backup = _backup_dir(out_dir)
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    had_old = out_dir.exists()
+    if had_old:
+        _mark_swap_owned(out_dir)
+        try:
+            os.replace(out_dir, backup)
+        except BaseException:
+            _drop_marker(out_dir)
+            raise
+    try:
+        os.replace(stage_dir, out_dir)
+    except BaseException:
+        if had_old:
+            os.replace(backup, out_dir)
+            _drop_marker(out_dir)
+        raise
+    warnings_out: list[str] = []
+    if had_old:
+        try:
+            _carry_over_unrelated(backup, out_dir)
+            shutil.rmtree(backup)
+        except OSError as exc:
+            warnings_out.append(f"previous generation left in {backup} ({exc}); the next build finishes the cleanup")
+    try:
+        _drop_marker(out_dir)
+    except OSError as exc:
+        warnings_out.append(f"could not remove {_SWAP_MARKER} from {out_dir} ({exc})")
+    return warnings_out
 
 
 def build_pretrain_corpus(
@@ -312,12 +447,24 @@ def build_pretrain_corpus(
     near_dup: bool = False,
     near_dup_threshold: float = NEAR_DUP_LINE_FRACTION,
     subset_fractions: Sequence[float] = (),
+    planned_train_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Deduplicate, split (module family by default, or whole repo), tokenize, shard, and verify pretrain corpus.
 
     The v2 options (``split_by="repo"``, ``near_dup``, ``subset_fractions``) are off by default and
     leave the original behaviour unchanged. With any of them on, ``out_dir`` must not already hold
     shards (a new shard set is required; existing sets are never overwritten).
+
+    Everything is written to a sibling staging directory (``<out_dir>.staging``), verified there with
+    ``verify_manifest`` and ``PinnedShardLoader``, and only then swapped into ``out_dir``. A failure at any
+    point before the swap leaves a previous shard set in ``out_dir`` untouched. ``out_dir`` is therefore the
+    shard set's own directory: unrelated files in it are carried over, but the tokenizer must not live inside it.
+    The old and new shard sets coexist on disk during the swap (``out_dir`` plus its ``.prev`` backup), so peak disk
+    need is about double the shard set. On Windows an open handle inside ``out_dir`` (a tee'd log, a running trainer)
+    makes the swap fail only after the whole build has run; close such handles first.
+
+    ``planned_train_tokens`` (optional) is the training budget the owner intends to spend; when given, the
+    manifest records whether it fits within ``BUDGET_EPOCH_FACTOR`` epochs of the unique train tokens.
     """
     if split_by not in SPLIT_BY_CHOICES:
         raise ValueError(f"split_by must be one of {SPLIT_BY_CHOICES}, got {split_by!r}")
@@ -326,10 +473,78 @@ def build_pretrain_corpus(
     for f in subset_fractions:
         if not 0.0 < float(f) < 1.0:
             raise ValueError(f"subset fraction must be in (0, 1), got {f}")
-    manifest_tok_dir = relative_tokenizer_dir(tokenizer_dir, out_dir)
+    if planned_train_tokens is not None and int(planned_train_tokens) <= 0:
+        raise ValueError(f"planned_train_tokens must be positive, got {planned_train_tokens}")
+    _staging_dir(out_dir)  # refuses an out_dir with no directory name before anything is touched
+    out_resolved = Path(os.path.abspath(out_dir))
+    tok_resolved = Path(os.path.abspath(tokenizer_dir))
+    if tok_resolved == out_resolved or out_resolved in tok_resolved.parents:
+        raise ValueError(f"tokenizer_dir {tokenizer_dir} must not live inside out_dir {out_dir}: out_dir is rebuilt by swap")
     v2_mode = split_by != "module_family" or near_dup or bool(subset_fractions)
+    _recover_interrupted_swap(out_dir)
     if v2_mode and (out_dir / "manifest.json").exists():
         raise FileExistsError(f"v2 options require a new shard set; {out_dir} already holds a manifest.json")
+    stage_dir = _staging_dir(out_dir)
+    try:
+        pretrain_manifest = _build_into_stage(
+            stage_dir=stage_dir,
+            foundation_dir=foundation_dir,
+            cpt_dir=cpt_dir,
+            tokenizer_dir=tokenizer_dir,
+            out_dir=out_dir,
+            allow_llm_generated_seeds=allow_llm_generated_seeds,
+            shard_tokens=shard_tokens,
+            min_val_tokens=min_val_tokens,
+            seed=seed,
+            decontaminate=decontaminate,
+            batch_size=batch_size,
+            split_by=split_by,
+            heldout_repos=heldout_repos,
+            near_dup=near_dup,
+            near_dup_threshold=near_dup_threshold,
+            subset_fractions=subset_fractions,
+            planned_train_tokens=planned_train_tokens,
+        )
+        swap_warnings = _swap_in_staged(stage_dir, out_dir)
+    except BaseException:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
+    for message in swap_warnings:
+        warnings.warn(message, RuntimeWarning, stacklevel=2)
+    manifest_out.parent.mkdir(parents=True, exist_ok=True)
+    manifest_out.write_text(json.dumps(pretrain_manifest, indent=2) + "\n", encoding="utf-8")
+    return pretrain_manifest
+
+
+def _build_into_stage(
+    *,
+    stage_dir: Path,
+    foundation_dir: Path,
+    cpt_dir: Path | None,
+    tokenizer_dir: Path,
+    out_dir: Path,
+    allow_llm_generated_seeds: bool,
+    shard_tokens: int,
+    min_val_tokens: int,
+    seed: int,
+    decontaminate: bool,
+    batch_size: int,
+    split_by: str,
+    heldout_repos: Sequence[str] | None,
+    near_dup: bool,
+    near_dup_threshold: float,
+    subset_fractions: Sequence[float],
+    planned_train_tokens: int | None,
+) -> dict[str, Any]:
+    """Build one complete shard generation under ``stage_dir`` and return the pretrain manifest.
+
+    ``out_dir`` is the directory the generation will be swapped into: it is only used for the relative paths
+    written into the manifests (``stage_dir`` is its sibling, so they resolve identically after the swap).
+    """
+    stage_dir.mkdir(parents=True)
+    _mark_swap_owned(stage_dir)
+    manifest_tok_dir = relative_tokenizer_dir(tokenizer_dir, out_dir)
+    v2_mode = split_by != "module_family" or near_dup or bool(subset_fractions)
     _validate_source_dir_safe(foundation_dir)
     if cpt_dir is not None:
         _validate_source_dir_safe(cpt_dir)
@@ -472,6 +687,8 @@ def build_pretrain_corpus(
     # Admit val first so any duplicate/AST match across splits stays strictly out of train.
     _accept_docs(raw_val, val_docs, is_val=True)
     _accept_docs(filtered_raw_train, train_docs, is_val=False)
+    # The accepted docs are the only rows still needed; release the raw candidate lists (and their duplicates).
+    del raw_val, raw_train, filtered_raw_train
 
     # Hard disjointness assertions across final train and val splits.
     train_families = {d["canon_family"] for d in train_docs}
@@ -503,13 +720,11 @@ def build_pretrain_corpus(
     rng = random.Random(seed)
     rng.shuffle(train_docs)
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    # Remove stale shard binaries before writing fresh format-2 layout.
-    for old_bin in out_dir.glob("*.bin"):
-        old_bin.unlink()
-
-    def _encode_docs(docs: list[dict[str, Any]]) -> tuple[list[list[int]], dict[str, dict[str, Any]]]:
-        all_ids: list[list[int]] = []
+    def _encode_docs(
+        docs: list[dict[str, Any]], *, keep_text: bool
+    ) -> tuple[list[np.ndarray], dict[str, dict[str, Any]]]:
+        """Encode ``docs`` into compact uint16 arrays. ``keep_text=False`` drops each doc's text once encoded."""
+        all_ids: list[np.ndarray] = []
         per_source: dict[str, dict[str, Any]] = {}
         for i in range(0, len(docs), batch_size):
             batch = docs[i : i + batch_size]
@@ -517,7 +732,8 @@ def build_pretrain_corpus(
             for doc, ids in zip(batch, encoded):
                 full_ids = [bos_id, *ids, eos_id] if ids else []
                 doc["num_tokens"] = len(full_ids)
-                all_ids.append(full_ids)
+                doc["num_chars"] = len(doc["text"])
+                all_ids.append(_to_u16_array(full_ids))
                 src = doc["source"]
                 entry = per_source.setdefault(
                     src,
@@ -530,21 +746,25 @@ def build_pretrain_corpus(
                     },
                 )
                 entry["docs"] += 1
-                entry["chars"] += len(doc["text"])
+                entry["chars"] += doc["num_chars"]
                 entry["tokens"] += len(full_ids)
+                if not keep_text:
+                    doc["text"] = ""
         return all_ids, per_source
 
-    val_encoded, val_per_source = _encode_docs(val_docs)
-    train_encoded, train_per_source = _encode_docs(train_docs)
+    # Val text is written to heldout_repo_split.jsonl later; train text is never needed again after encoding.
+    val_encoded, val_per_source = _encode_docs(val_docs, keep_text=True)
+    train_encoded, train_per_source = _encode_docs(train_docs, keep_text=False)
 
     # Filter out any rare empty encodings if any occurred.
-    val_pairs = [(d, ids) for d, ids in zip(val_docs, val_encoded) if ids]
-    train_pairs = [(d, ids) for d, ids in zip(train_docs, train_encoded) if ids]
+    val_pairs = [(d, ids) for d, ids in zip(val_docs, val_encoded) if ids.size]
+    train_pairs = [(d, ids) for d, ids in zip(train_docs, train_encoded) if ids.size]
+    del val_encoded, train_encoded
     val_docs = [d for d, _ in val_pairs]
     train_docs = [d for d, _ in train_pairs]
 
     # Write val.bin + heldout_repo_split.jsonl
-    val_bin = out_dir / "val.bin"
+    val_bin = stage_dir / "val.bin"
     val_hasher = hashlib.sha256()
     val_tokens = 0
     with val_bin.open("wb") as vf:
@@ -556,7 +776,7 @@ def build_pretrain_corpus(
     if val_tokens < min_val_tokens:
         raise RuntimeError(f"Validation token count {val_tokens} < min_val_tokens={min_val_tokens}")
 
-    heldout_jsonl = out_dir / "heldout_repo_split.jsonl"
+    heldout_jsonl = stage_dir / "heldout_repo_split.jsonl"
     with heldout_jsonl.open("w", encoding="utf-8") as hf:
         for d in val_docs:
             hf.write(
@@ -580,44 +800,7 @@ def build_pretrain_corpus(
     # Write contiguous train_000.bin, train_001.bin, ... shards.
     n_val = len(val_docs)
     n_train = len(train_docs)
-    doc_cursor = n_val
-    train_records: list[dict[str, Any]] = []
-    train_tokens_total = 0
-
-    idx = 0
-    while idx < len(train_pairs):
-        shard_idx = len(train_records)
-        fname = f"train_{shard_idx:03d}.bin"
-        shard_path = out_dir / fname
-        hasher = hashlib.sha256()
-        shard_toks = 0
-        shard_docs = 0
-        start_doc = doc_cursor
-        with shard_path.open("wb") as sf:
-            while idx < len(train_pairs) and (shard_toks < shard_tokens or shard_docs == 0):
-                _, ids = train_pairs[idx]
-                raw = _pack_u16(ids)
-                sf.write(raw)
-                hasher.update(raw)
-                shard_toks += len(ids)
-                shard_docs += 1
-                doc_cursor += 1
-                idx += 1
-                # Avoid a tiny trailing stub shard (<10% of shard_tokens) if remaining docs fit neatly.
-                if shard_toks >= shard_tokens and (len(train_pairs) - idx) < 64:
-                    continue
-        train_tokens_total += shard_toks
-        train_records.append(
-            {
-                "filename": fname,
-                "num_tokens": shard_toks,
-                "num_bytes": shard_toks * 2,
-                "sha256": hasher.hexdigest(),
-                "doc_range": [start_doc, doc_cursor],
-                "raw_docs": shard_docs,
-                "nonempty_docs": shard_docs,
-            }
-        )
+    train_records, train_tokens_total = _write_train_shards(stage_dir, train_pairs, shard_tokens, n_val)
 
     tok_sha = compute_tokenizer_sha256(tokenizer_dir)
     shard_manifest = {
@@ -669,12 +852,12 @@ def build_pretrain_corpus(
             "train_shards": train_records,
         },
     }
-    shard_manifest_path = out_dir / "manifest.json"
+    shard_manifest_path = stage_dir / "manifest.json"
     shard_manifest_path.write_text(json.dumps(shard_manifest, indent=2) + "\n", encoding="utf-8")
 
     # Verify via official orrery.data_pipeline verifier and test reading via PinnedShardLoader!
-    verified = verify_manifest(out_dir, tokenizer_dir=tokenizer_dir)
-    train_paths = [out_dir / r["filename"] for r in train_records]
+    verified = verify_manifest(stage_dir, tokenizer_dir=tokenizer_dir)
+    train_paths = [stage_dir / r["filename"] for r in train_records]
     with PinnedShardLoader(train_paths, seq_len=1024, batch_size=2, pin_memory=False, epoch_seed=seed) as loader:
         x, y = loader.next_batch("cpu")
         if x.shape != (2, 1024) or y.shape != (2, 1024):
@@ -699,7 +882,7 @@ def build_pretrain_corpus(
             "val_unique_tokens": va_e.get("tokens", 0),
         }
 
-    total_train_chars = sum(len(d["text"]) for d in train_docs)
+    total_train_chars = sum(d["num_chars"] for d in train_docs)
     total_val_chars = sum(len(d["text"]) for d in val_docs)
     pretrain_manifest = {
         "schema_version": 1,
@@ -718,7 +901,7 @@ def build_pretrain_corpus(
         "tokenizer_json_sha256": tok_sha,
         "shards_dir": portable_path(out_dir, out_dir),
         "shard_manifest_sha256": compute_file_sha256(shard_manifest_path),
-        "heldout_repo_split_jsonl": portable_path(heldout_jsonl, out_dir),
+        "heldout_repo_split_jsonl": portable_path(out_dir / heldout_jsonl.name, out_dir),
         "heldout_repo_split_sha256": compute_file_sha256(heldout_jsonl),
         "format_version": int(verified["format_version"]),
         "num_train_shards": len(train_records),
@@ -729,7 +912,8 @@ def build_pretrain_corpus(
         "unique_val_chars": total_val_chars,
         "unique_val_tokens": val_tokens,
         "max_recommended_budget_tokens": BUDGET_EPOCH_FACTOR * train_tokens_total,
-        "dedup_method": ["exact_sha256", "python_docstring_stripped_ast_sha256"],
+        "dedup_method": ["exact_sha256", "python_docstring_stripped_ast_sha256"]
+        + (["near_dup_substantive_lines"] if near_dup else []),
         "dedup_stats": dedup_stats,
         "split_policy": (
             "disjoint_normalized_repo_module_family" if split_by == "module_family" else "disjoint_whole_repo"
@@ -753,17 +937,16 @@ def build_pretrain_corpus(
             "train_docs_before": train_docs_pre_near_dup,
             "train_docs_after": n_train,
         }
-        # Docs are unique by SHA-256, AST hash and (if enabled) near-dup line overlap, so the written
-        # train token count is the true unique token count; 4x of it is the epoch budget ceiling.
+        # Docs are unique by exact SHA-256 and AST hash, plus near-dup line overlap only when it was enabled
+        # (see "unique_by"); the written train token count is the unique count under exactly those methods.
         pretrain_manifest["true_unique_train_tokens"] = train_tokens_total
-        pretrain_manifest["budget_epoch_factor"] = BUDGET_EPOCH_FACTOR
-        pretrain_manifest["budget_ok_at_max_recommended"] = budget_ok(
-            pretrain_manifest["max_recommended_budget_tokens"], pretrain_manifest
+        pretrain_manifest["unique_by"] = ["exact_sha256", "python_docstring_stripped_ast_sha256"] + (
+            ["near_dup_substantive_lines"] if near_dup else []
         )
-
+        pretrain_manifest["budget_epoch_factor"] = BUDGET_EPOCH_FACTOR
         subsets_report: dict[str, Any] = {}
         for frac in sorted(float(f) for f in subset_fractions):
-            sub_dir = out_dir / f"subset_{_format_fraction(frac)}"
+            sub_dir = stage_dir / f"subset_{_format_fraction(frac)}"
             sub_dir.mkdir(parents=True, exist_ok=True)
             sub_pairs = [(d, ids) for d, ids in train_pairs if doc_subset_key(d["id"]) < frac]
             shutil.copyfile(val_bin, sub_dir / "val.bin")
@@ -786,7 +969,7 @@ def build_pretrain_corpus(
             (sub_dir / "manifest.json").write_text(json.dumps(sub_manifest, indent=2) + "\n", encoding="utf-8")
             verify_manifest(sub_dir, tokenizer_dir=tokenizer_dir)
             subsets_report[f"{frac:g}"] = {
-                "dir": portable_path(sub_dir, out_dir),
+                "dir": portable_path(out_dir / sub_dir.name, out_dir),
                 "docs": len(sub_pairs),
                 "train_tokens": sub_tokens,
                 "num_train_shards": len(sub_records),
@@ -794,8 +977,13 @@ def build_pretrain_corpus(
             }
         pretrain_manifest["subsets"] = subsets_report
 
-    manifest_out.parent.mkdir(parents=True, exist_ok=True)
-    manifest_out.write_text(json.dumps(pretrain_manifest, indent=2) + "\n", encoding="utf-8")
+    # Budget fit is only meaningful against a real planned budget: against the corpus's own 4x ceiling it would
+    # be a tautology, so it is recorded (in every split mode) only when the owner supplies planned_train_tokens.
+    # budget_ok reads true_unique_train_tokens in v2 mode and falls back to unique_train_tokens otherwise.
+    if planned_train_tokens is not None:
+        pretrain_manifest["planned_train_tokens"] = int(planned_train_tokens)
+        pretrain_manifest["budget_ok_for_planned_tokens"] = budget_ok(int(planned_train_tokens), pretrain_manifest)
+
     return pretrain_manifest
 
 
@@ -832,6 +1020,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=str,
         default="",
         help="Comma-separated fractions in (0,1), e.g. 0.25,0.5; writes nested subset shard sets under out-dir",
+    )
+    p.add_argument(
+        "--planned-train-tokens",
+        type=int,
+        default=None,
+        help="Training tokens you intend to spend; the manifest then records whether that fits within 4 epochs of the unique tokens",
     )
     args = p.parse_args(argv)
     if args.no_cpt:
@@ -878,6 +1072,7 @@ def main(argv: list[str] | None = None) -> int:
         near_dup=args.near_dup_filter,
         near_dup_threshold=args.near_dup_threshold,
         subset_fractions=fractions,
+        planned_train_tokens=args.planned_train_tokens,
     )
     print(json.dumps({
         "allow_llm_generated_seeds": m["allow_llm_generated_seeds"],
@@ -890,7 +1085,7 @@ def main(argv: list[str] | None = None) -> int:
         "max_recommended_budget_tokens": m["max_recommended_budget_tokens"],
         "dedup_stats": m["dedup_stats"],
         "split_disjointness": m["split_disjointness"],
-        **({k: m[k] for k in ("split_by", "repos_by_split", "near_dup", "true_unique_train_tokens", "subsets") if k in m}),
+        **({k: m[k] for k in ("split_by", "repos_by_split", "near_dup", "true_unique_train_tokens", "unique_by", "planned_train_tokens", "budget_ok_for_planned_tokens", "subsets") if k in m}),
     }, indent=2))
     return 0
 

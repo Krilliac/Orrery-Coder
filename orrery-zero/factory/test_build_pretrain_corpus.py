@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -15,8 +16,16 @@ for p in (str(REPO_ROOT), str(HERE)):
 
 import build_pretrain_corpus as B  # noqa: E402
 
+# ORRERY_TOK32K_DIR lets a lane worktree (which has no sibling tokenizer checkout) run the tok32k tests.
 TOKENIZER_DIR = next(
-    (c for c in (REPO_ROOT.parent.parent / "orrery-zero" / "tokenizer" / "tok32k_code_v2",) if (c / "tokenizer.json").is_file()),
+    (
+        c
+        for c in (
+            Path(os.environ["ORRERY_TOK32K_DIR"]) if os.environ.get("ORRERY_TOK32K_DIR") else None,
+            REPO_ROOT.parent.parent / "orrery-zero" / "tokenizer" / "tok32k_code_v2",
+        )
+        if c is not None and (c / "tokenizer.json").is_file()
+    ),
     None,
 )
 
