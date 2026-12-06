@@ -29,6 +29,12 @@ from orrery.tests.test_exec_isolation_core import _try_link, raw_entry  # noqa: 
 pytestmark = pytest.mark.usefixtures("fake_home")
 
 
+# A request that is EXPECTED to succeed gets a generous real-time budget: under heavy disk load (copying a large tree in the background) the fake
+# guest needs seconds, and a 5 s budget turned the success path into a timeout (a flaky test_tooluse_round_trip_stores_the_returned_tree).
+# Tests that expect the host to give up pass small explicit budgets (or use patient()/virtual_clock()).
+SUCCESS_BUDGET_S = 120.0
+
+
 @pytest.fixture
 def make_session(tmp_path):
     sessions = []
@@ -95,7 +101,7 @@ def test_tooluse_round_trip_stores_the_returned_tree(make_session, tmp_path):
         return jobcore.StepOutcome(0, stdout=b"hi\r\n", stderr=b"")
     session, _ = make_session(executor=ScriptedExecutor(script))
     root = make_sandbox_root(tmp_path, {"input.txt": "from the host"})
-    outcome = wsb.run_tooluse(session, tooluse_request(root))
+    outcome = wsb.run_tooluse(session, tooluse_request(root, timeout_s=SUCCESS_BUDGET_S))
     assert outcome == {"exit": 0, "stdout": b"hi\n", "stderr": b"", "truncated": False, "timed_out": False}
     assert (root / "work" / "made.txt").read_text() == "from the host".replace("from the host", "made in the guest")
     assert (root / "work" / "input.txt").read_text() == "from the host" and (root / "home" / "dot").read_text() == "home state"
@@ -106,7 +112,7 @@ def test_tooluse_sees_the_documented_guest_layout(make_session, tmp_path):
     executor = ScriptedExecutor()
     session, _ = make_session(executor=executor)
     root = make_sandbox_root(tmp_path)
-    wsb.run_tooluse(session, tooluse_request(root, "bash", "pwd", hide=("jq",)))
+    wsb.run_tooluse(session, tooluse_request(root, "bash", "pwd", hide=("jq",), timeout_s=SUCCESS_BUDGET_S))
     call = executor.calls[0]
     assert call["cwd"].replace("\\", "/").endswith("/work") and call["env"]["HOME"].endswith("home")
     assert call["env"]["PATH"].startswith("C:\\toolchains\\git\\usr\\bin") and call["argv"][0].endswith("bash.exe")
@@ -208,7 +214,8 @@ def rewrite_result(mutator):
 ])
 def test_malicious_result_json_is_refused_and_the_vm_replaced(make_session, mutator):
     session, driver = make_session(tamper=rewrite_result(mutator))
-    assert is_untrusted(run_py(session))  # the sample fails, flagged; nothing is raised and nothing is passed
+    patient(session)  # the host gives up only after the guest has published: a loaded machine cannot turn "untrusted" into "timed out"
+    assert is_untrusted(run_py(session, timeout=0.2, compile_timeout=0.2))  # the sample fails, flagged; nothing is raised and nothing is passed
     driver.tamper = None
     run_py(session)
     assert len(driver.configs) == 2
@@ -217,7 +224,8 @@ def test_malicious_result_json_is_refused_and_the_vm_replaced(make_session, muta
 def test_raw_garbage_and_duplicate_keys_are_refused(make_session):
     for payload in (b"\xff\xfe\x00", b'{"proto": 1, "proto": 1}', b"x" * (2 << 20)):
         session, driver = make_session(tamper=lambda host, clone, payload=payload: (clone / "result.json").write_bytes(payload))
-        assert is_untrusted(run_py(session))
+        patient(session)  # see test_malicious_result_json_is_refused_and_the_vm_replaced
+        assert is_untrusted(run_py(session, timeout=0.2, compile_timeout=0.2))
         session.close()
 
 

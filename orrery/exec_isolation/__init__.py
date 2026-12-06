@@ -21,3 +21,16 @@ def backend_for(name: str):
         from . import auto
         return auto.auto_backend
     raise ExecutionRefused("unknown isolation backend")
+
+
+def isolation_counters() -> dict:
+    """Run counters of the isolation sessions that exist in this process (never creates one, never imports a backend that was not used):
+    ``{"windows-sandbox": {...}, "wsl": {...}}`` from each session's ``summary()``; empty when no backend was used. For run reports."""
+    import sys
+    out: dict = {}
+    for key, module_name in (("windows-sandbox", "orrery.exec_isolation.wsb"), ("wsl", "orrery.exec_isolation.wsl")):
+        module = sys.modules.get(module_name)
+        session = getattr(module, "_SESSION", None) if module is not None else None
+        if session is not None:
+            out[key] = session.summary()
+    return out

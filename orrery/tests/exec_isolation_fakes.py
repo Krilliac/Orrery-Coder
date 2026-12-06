@@ -91,7 +91,7 @@ def make_toolchains(base: Path, names=None) -> dict[str, Toolchain]:
 def wsb_config(base: Path, **overrides) -> WsbConfig:
     xroot = base / "xroot"
     xroot.mkdir(exist_ok=True)
-    values = dict(exchange_root=xroot, toolchains=make_toolchains(base), boot_timeout_s=10.0, lock_timeout_s=0.3,
+    values = dict(exchange_root=xroot, toolchains=make_toolchains(base), boot_timeout_s=120.0, lock_timeout_s=0.3,  # generous: the fake guest thread can be slow to start on a loaded disk; tests that expect "never ready" pass a small one
                   max_batch_jobs=25)
     values.update(overrides)
     return WsbConfig(**values)
@@ -279,6 +279,30 @@ class FakeVmDriver:
 
 
 # ------------------------------------------------------------------------------------------------ WSL
+class FakeJobQuota:
+    """Stands in for ``linux_runner.PrivateTmpfs`` on a test host (no namespace, no mount). Records what ``handle`` asked for; the real
+    class is only ever used inside the guest. ``fail_mount`` / ``stay_mounted`` drive the refusal and cleanup paths."""
+    made: list["FakeJobQuota"] = []
+
+    def __init__(self, path: str, size_bytes: int, inodes: int = 65536, *, fail_mount: bool = False,
+                 stay_mounted: bool = False) -> None:
+        self.path, self.size_bytes, self.inodes = path, size_bytes, inodes
+        self.fail_mount, self.stay_mounted = fail_mount, stay_mounted
+        self.mounted = self.cleaned = False
+        FakeJobQuota.made.append(self)
+
+    def mount(self) -> None:
+        if self.fail_mount:
+            raise linux_runner.QuotaUnavailable("cannot mount the job filesystem: Operation not permitted")
+        self.mounted = True
+
+    def cleanup(self) -> bool:
+        self.cleaned = True
+        if not self.stay_mounted:
+            self.mounted = False
+        return self.mounted
+
+
 class FakeWslTransport:
     """Implements ``WslTransport``: runs ``linux_runner.handle`` in process with a scripted executor."""
 
@@ -325,7 +349,7 @@ class FakeWslTransport:
         spec, data = linux_runner.read_request(stream)
         out = io.BytesIO()
         linux_runner.handle(spec, data, out, executor_factory=lambda root, limits: self.executor,
-                            job_parent=str(self.tmp))
+                            job_parent=str(self.tmp), quota_factory=FakeJobQuota)
         reply = b"banner from wsl.exe\n" + out.getvalue()
         if self.reply_mutator:
             reply = self.reply_mutator(reply, spec)

@@ -386,6 +386,10 @@ def main(argv: Optional[list] = None) -> dict:
                 else f"{entry['language']}: pass@1={entry['pass_at_1']:.4f} over {entry['problems_executed']} problems")
         print(f"{head}  counts={json.dumps(c)}")
     report["results"] = results
+    from orrery.exec_isolation import isolation_counters
+    counters = isolation_counters()  # not_quiet_samples / untrusted_tooluse_samples etc. of the isolation sessions that ran this eval
+    if counters:
+        report["isolation"] = counters
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(portable_value(report, REPO_ROOT), indent=2) + "\n", encoding="utf-8")
     if dump is not None:

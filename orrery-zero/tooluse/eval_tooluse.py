@@ -325,6 +325,10 @@ def main(argv=None) -> int:
     if reference:
         report["in_distribution"] = evaluate(policy, reference, max_calls=args.max_calls,
                                               allow_unsandboxed_exec=args.allow_unsandboxed_exec)[0]
+    from orrery.exec_isolation import isolation_counters
+    counters = isolation_counters()  # untrusted_tooluse_samples etc. of the isolation sessions that ran this eval
+    if counters:
+        report["isolation"] = counters
     text = json.dumps(report, indent=2)
     if args.out:
         args.out.write_text(text + "\n", encoding="utf-8")

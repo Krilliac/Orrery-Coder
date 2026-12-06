@@ -35,7 +35,7 @@ PYTHON = "/usr/bin/python3"
 EXPECTED_CHECKS = frozenset({"no_wsl_interop_binfmt", "no_mnt_c", "no_windows_drive_mounts", "cmd_exe_not_runnable",
                              "cmd_exe_not_on_path", "wsl_conf_locked_down", "not_root", "no_sudo_group", "bwrap_works",
                              "bwrap_hardening_flags", "seccomp_blocks_vsock", "no_nested_userns", "io_uring_denied",
-                             "io_uring_sysctl"})
+                             "io_uring_sysctl", "job_quota", "read_only_root"})
 # WSL_DISTRIBUTION_FLAGS: ENABLE_INTEROP | APPEND_NT_PATH | ENABLE_DRIVE_MOUNTING
 LXSS_UNSAFE_FLAGS = 0x1 | 0x2 | 0x4
 LXSS_KEY = r"Software\Microsoft\Windows\CurrentVersion\Lxss"
@@ -201,6 +201,7 @@ class WslSession:
         self._state = threading.RLock()
         self._verified_jobs: int | None = None  # None = verification required
         self._terminate_first = False  # a suspicious job ran: restart the distro before verifying it again
+        self._identity_ok = False  # whether the LAST verify() got past every identity check: close() terminates only a distro known to be ours
         self._never_started = True  # a new session restarts the distro before its first verification (a previous process may have died mid-job)
         self.untrusted_tooluse_samples = 0  # tool-use calls that failed as untrusted: counted, logged at close, never an abort
         self.close_errors: list[str] = []  # a terminate that failed at close: recorded, the next session restarts the distro anyway
@@ -221,12 +222,21 @@ class WslSession:
 
     def close(self) -> None:
         with self._state:
+            if self._closed:  # idempotent: the atexit hook runs it again for every session a test or caller already closed
+                return
             self._closed = True
+            atexit.unregister(self.close)  # closed explicitly: the exit hook has nothing left to do
             if self.untrusted_tooluse_samples:
                 logging.getLogger("orrery.exec_isolation").warning(
                     "wsl: %d tool-use call(s) failed as untrusted (the tree could not be sent, or the guest's result was refused)",
                     self.untrusted_tooluse_samples)
-            if self._terminate_first:  # a suspicious job ran and the distro was never restarted: do it now, a new process starts clean
+            if self._terminate_first and not self._identity_ok:
+                # A restart is owed, but the last verification did not get past the identity checks, so this may not be the dedicated
+                # distro: it is not terminated. Said out loud; the next session restarts the distro before its first verification anyway.
+                logging.getLogger(__name__).warning(
+                    "wsl: a distro restart was owed at close but skipped (the last verification did not pass the identity checks); "
+                    "the next session restarts it first")
+            if self._terminate_first and self._identity_ok:  # a suspicious job ran and the distro was never restarted: do it now
                 self._terminate_first = False
                 try:
                     self.transport.terminate()
@@ -243,6 +253,7 @@ class WslSession:
         cfg = self.cfg
         if self._closed:
             raise ExecutionRefused("the wsl session is closed")
+        self._identity_ok = False  # set again only when every identity check below has passed
         self._take_host_lock()
         if _OWNER_DISTRO.match(cfg.distro) or cfg.distro.lower().startswith("docker"):
             raise ExecutionRefused("the wsl backend must use a dedicated distro, not a general-purpose one")
@@ -252,13 +263,6 @@ class WslSession:
         default, version = listing[cfg.distro]
         if default or version != 2:
             raise ExecutionRefused("the dedicated wsl distro must be WSL2 and must not be the default distro")
-        if self._verified_jobs is not None or self._terminate_first or self._never_started:
-            # Restart the (now known to be dedicated, non-default WSL2) distro so a new verification starts from a clean namespace. Only here:
-            # after the host lock is ours (no other process's job is killed) and after the identity checks (a general-purpose distro is
-            # never terminated).
-            self.transport.terminate()
-            self._terminate_first = False
-            self._never_started = False
         flags = self.transport.lxss_flags()
         if flags is None:
             raise ExecutionRefused("the registry flags of the wsl distro could not be read; refusing")
@@ -268,6 +272,13 @@ class WslSession:
         local = runner_sha256()
         if cfg.runner_sha256 and cfg.runner_sha256 != local:
             raise ExecutionRefused("the runner sources on this host are not the pinned version (runner_sha256)")
+        self._identity_ok = True  # the name, default flag, WSL2, registry flags and runner hash all passed: this IS the dedicated distro
+        if self._verified_jobs is not None or self._terminate_first or self._never_started:
+            # Restart the distro so the new verification starts from a clean namespace. Only here: after the host lock is ours (no other
+            # process's job is killed) and after EVERY identity check (a general-purpose or misconfigured distro is never terminated).
+            self.transport.terminate()
+            self._terminate_first = False
+            self._never_started = False
         check = _last_json_line(self._plain("--selfcheck"))
         if (not isinstance(check, dict) or check.get("ok") is not True or not isinstance(check.get("checks"), dict)
                 or set(check["checks"]) != EXPECTED_CHECKS or not all(v is True for v in check["checks"].values())):

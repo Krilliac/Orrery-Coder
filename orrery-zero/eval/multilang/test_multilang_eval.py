@@ -34,6 +34,7 @@ def test_model_eval_uses_task_and_language_file_header(tmp_path, monkeypatch):
     from orrery import code_tokenizer, formats
     from orrery.tests.tokenizer_fixture import shard_prompt_tokens
 
+    monkeypatch.delenv("ORRERY_EXEC_ISOLATION", raising=False)  # an isolation backend set in the caller's shell must not reroute the stubs
     tok = code_tokenizer.train_code_tokenizer(tmp_path / "tok", ["def f():\n    pass\n"], vocab_size=400)
     sep = tok.get_vocab()[formats.FILE_SEP]
     model = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=128))
@@ -58,7 +59,8 @@ def test_model_eval_uses_task_and_language_file_header(tmp_path, monkeypatch):
         expected.append(shard_prompt_tokens(tok, f"task_7.{lang}", prompt, sep))
 
     result = rme.main(["--checkpoint", "stub", "--device", "cpu", "--data-manifest", str(manifest),
-                       "--data-dir", str(tmp_path), "--langs", "py", "js", "--out", str(tmp_path / "out.json")])
+                       "--data-dir", str(tmp_path), "--langs", "py", "js", "--out", str(tmp_path / "out.json"),
+                       "--allow-unsandboxed-exec"])  # discovery and execution are stubbed; without the flag the host is not probed (PATH-07)
     assert seen == expected
     assert result["model_meta"]["doc_start_kind"] == "file_sep"
 
@@ -69,6 +71,7 @@ def test_model_eval_refuses_a_problem_without_a_trusted_harness(tmp_path, monkey
     import run_e1_harness as harness
     from orrery import code_tokenizer, formats
 
+    monkeypatch.delenv("ORRERY_EXEC_ISOLATION", raising=False)  # an isolation backend set in the caller's shell must not reroute the stubs
     tok = code_tokenizer.train_code_tokenizer(tmp_path / "tok", ["def f():\n    pass\n"], vocab_size=400)
     sep = tok.get_vocab()[formats.FILE_SEP]
     model = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=128), generate=lambda input_ids, **kw: input_ids)
@@ -84,7 +87,8 @@ def test_model_eval_refuses_a_problem_without_a_trusted_harness(tmp_path, monkey
     (tmp_path / "py.jsonl").write_text(json.dumps(problem), encoding="utf-8")
     with pytest.raises(ValueError, match="trusted test harness"):
         rme.main(["--checkpoint", "stub", "--device", "cpu", "--data-manifest", str(manifest),
-                  "--data-dir", str(tmp_path), "--langs", "py", "--out", str(tmp_path / "out.json")])
+                  "--data-dir", str(tmp_path), "--langs", "py", "--out", str(tmp_path / "out.json"),
+                  "--allow-unsandboxed-exec"])  # toolchain discovery is stubbed and nothing runs; without the flag the host is not probed at all (PATH-07)
     assert ran == []
 
 

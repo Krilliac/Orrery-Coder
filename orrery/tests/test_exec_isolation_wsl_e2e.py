@@ -8,6 +8,7 @@ it. The probe programs run INSIDE the locked-down distro under bubblewrap; nothi
 from __future__ import annotations
 
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -79,7 +80,8 @@ def test_network_fails_inside_a_job(backend):
 
 
 def test_writes_outside_the_job_directory_fail(backend):
-    program = ("import os\nfor path in ('/usr/orrery_probe', '/etc/orrery_probe', '/opt/orrery_probe', '/proc/sys/kernel/hostname'):\n"
+    program = ("import os\nfor path in ('/usr/orrery_probe', '/etc/orrery_probe', '/opt/orrery_probe', '/proc/sys/kernel/hostname',\n"
+               "             '/orrery_probe', '/dev/orrery_probe'):\n"
                "    try:\n        open(path, 'w').write('x')\n    except OSError:\n        continue\n"
                "    raise SystemExit('writable: ' + path)\n")
     assert run_lang("py", program).passed
@@ -153,6 +155,38 @@ def test_tmp_and_dev_shm_are_size_bounded(backend):
     out = run_bash(adapter, "dd if=/dev/zero of=/tmp/fill bs=1M count=300 2>&1 | tail -1; "
                             "dd if=/dev/zero of=/dev/shm/fill bs=1M count=300 2>&1 | tail -1; echo done")
     assert "No space left" in out["stdout"] and out["stdout"].count("No space left") >= 2, out["stdout"]
+
+
+def test_the_job_tree_quota_is_enforced_by_the_kernel(backend):
+    """The job tree is a capped tmpfs: past its size, or past its file cap, a write fails with ENOSPC, renames or not; the step is over quota.
+
+    Every step also runs under RLIMIT_FSIZE (``fsize_mb``, below ``max_tree_mb`` by default), and the kernel checks that limit before any
+    space is allocated: one file grown past it dies of SIGXFSZ / EFBIG with the filesystem far from full. So the tree is filled with several
+    files that are each under ``fsize_mb`` and together over ``max_tree_mb``; only the filesystem cap can stop that. The watcher kills the
+    session as soon as the filesystem is full, so the proof is the runner's over-quota note (the filesystem's own figures), not dd's text."""
+    adapter, caps, session = backend
+    from orrery.exec_isolation.guest import linux_runner
+    limits = {**linux_runner.DEFAULT_RLIMITS, **session.cfg.rlimits}
+    tree_mb, fsize_mb = int(limits["max_tree_mb"]), int(limits["fsize_mb"])
+    chunk_mb = max(1, fsize_mb * 15 // 16)  # each file stays under RLIMIT_FSIZE
+    count = tree_mb // chunk_mb + 2  # together they are well over the tree cap
+    assert chunk_mb <= fsize_mb and chunk_mb * count > tree_mb
+    fill = run_bash(adapter, "mkdir -p a/b c; for i in $(seq 1 50); do mv a x && mv x a; mv a/b c/b && mv c/b a/b; done; echo moved; "
+                             f"for i in $(seq 1 {count}); do dd if=/dev/zero of=a/b/fill$i bs=1M count={chunk_mb} 2>&1 | grep -m1 'No space'; "
+                             "mv a/b c/b && mv c/b a/b; done; echo filled", timeout_s=60)
+    assert "moved" in fill["stdout"], fill  # the renames ran while the filesystem still had room
+    assert fill["truncated"] is True, fill  # a poll or the end-of-step check (the loop may finish before the next poll) saw it full
+    assert "job filesystem full" in fill["stderr"] and "over quota" in fill["stderr"], fill
+    assert "File size limit" not in fill["stderr"], fill  # no bash report of a SIGXFSZ death: no single file hit RLIMIT_FSIZE
+    figures = re.search(r"job filesystem full \((\d+) of (\d+) bytes, (\d+) of (\d+) files\)", fill["stderr"])
+    assert figures is not None, fill["stderr"]
+    used, total = int(figures.group(1)), int(figures.group(2))
+    assert 0 < used <= total <= tree_mb << 20, (used, total, tree_mb)  # the filesystem is no larger than the configured cap
+    many = run_bash(adapter, "n=0; while : > f$n 2>/dev/null; do n=$((n+1)); [ $n -gt 70000 ] && break; done; echo n=$n")
+    assert many["truncated"] is True and "n=70001" not in many["stdout"], many["stdout"]
+    assert "over quota" in many["stderr"], many
+    small = run_bash(adapter, "dd if=/dev/zero of=ok bs=1M count=8 2>&1 | tail -1")
+    assert small["truncated"] is False, small
 
 
 def test_registry_flags_of_the_distro_have_interop_append_path_and_automount_cleared(backend):
