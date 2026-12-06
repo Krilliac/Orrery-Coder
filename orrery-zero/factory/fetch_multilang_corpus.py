@@ -34,7 +34,7 @@ import shutil
 import sys
 import time
 import uuid
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Iterator, Optional
@@ -113,28 +113,24 @@ GITHUB_EXT_TO_LANG: dict[str, str] = {
     ".tex": "TeX",
     ".vb": "Visual Basic",
 }
-_GITHUB_BASENAME_TO_LANG: dict[str, str] = {
-    "Dockerfile": "Dockerfile",
-    "Makefile": "Makefile",
-}
-_GITHUB_EXTS_BY_LEN = tuple(sorted(GITHUB_EXT_TO_LANG.items(), key=lambda kv: -len(kv[0])))
+# Upstream also lists "Dockerfile" and "Makefile" as (non-dotted) extensions; they match as suffixes.
+_GITHUB_SUFFIX_RULES = tuple(GITHUB_EXT_TO_LANG.items()) + (("Dockerfile", "Dockerfile"), ("Makefile", "Makefile"))
 
 
 def github_lang_from_path(path: Any) -> Optional[str]:
     """Derive a GitHub language label from ``path`` per codeparrot/github-code-clean.
 
-    ``Dockerfile`` and ``Makefile`` match only as the exact file name. The upstream
-    ``lang_from_name`` rule is not quoted in this module, so it is not reproduced here: upstream
-    may also map suffix forms such as ``prod.Dockerfile`` or ``GNUmakefile``; those are unmapped
-    here (counted as ``language_unmapped``) until the rule is verified against the pinned script.
+    Mirrors upstream ``lang_from_name`` in github-code-clean.py at revision
+    c48d40f9e70f0196f8236901ee35807f7d6c44c0: ``for extension in _EXTENSION_TO_LANG:
+    if name.endswith(extension): return ...``, called on the full path, case-sensitive, with
+    ``"Dockerfile": [".dockerfile", "Dockerfile"]`` and ``"Makefile": ["Makefile"]``. So
+    ``prod.Dockerfile`` maps to Dockerfile while ``GNUmakefile`` (lowercase m) does not. No key is
+    a suffix of another, so iteration order cannot change an answer.
     """
     if not isinstance(path, str) or not path:
         return None
-    base = path.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
-    if base in _GITHUB_BASENAME_TO_LANG:
-        return _GITHUB_BASENAME_TO_LANG[base]
-    for ext, lang in _GITHUB_EXTS_BY_LEN:
-        if base.endswith(ext):
+    for ext, lang in _GITHUB_SUFFIX_RULES:
+        if path.endswith(ext):
             return lang
     return None
 
@@ -330,6 +326,10 @@ class GithubCodeCleanAdapter(Adapter):
         ``github_lang_from_path(path)`` when ``language`` is absent (raising ``SchemaError``
         if both ``language`` and ``path``, or any of ``code`` / ``repo_name`` / ``license``,
         are missing).
+
+    Fail-closed trade-off: a non-empty shard in which no row passes both language mapping and the
+    license filter raises ``SchemaError`` (exit 2). If a real shard were entirely copyleft, the
+    run would stop there and resume would select the same shard, so it needs operator action.
 
     License filtering (``license_filter=True``):
       - Upstream ``_LICENSES`` contains 15 SPDX-style lowercase strings including copyleft
@@ -946,6 +946,7 @@ def process_shard(adapter: Adapter, parquet_path: Path, unit_lang: Optional[str]
     chunks: dict[str, list[dict[str, Any]]] = {}
     cap = caps.get(adapter.name)
     rows_in = 0
+    rows_oversize = 0
     rows_usable = 0
 
     def drop(lang: str, reason: str) -> None:
@@ -960,7 +961,9 @@ def process_shard(adapter: Adapter, parquet_path: Path, unit_lang: Optional[str]
                 for table in pf.iter_batches(batch_size=256, row_groups=[rg], columns=wanted):
                     for lang, text, repo, path, lic in adapter.iter_rows(table, cols, unit_lang):
                         rows_in += 1
-                        if lang is not None and (not adapter.license_filter or lic in ALLOWED_LICENSES):
+                        if text is _OVERSIZE_DOCUMENT:
+                            rows_oversize += 1  # license is unknown for these; they say nothing about the schema
+                        elif lang is not None and (not adapter.license_filter or lic in ALLOWED_LICENSES):
                             rows_usable += 1
                         if lang is None:
                             s = stats.setdefault("_unmapped", _empty_lang_stats())
@@ -1029,12 +1032,15 @@ def process_shard(adapter: Adapter, parquet_path: Path, unit_lang: Optional[str]
                         s["redactions"]["ip"] += n_ip
                 if on_row_group is not None:
                     on_row_group(rg)
-            if rows_in > 0 and rows_usable == 0:
-                counters = {k: v for k, st in stats.items() for k, v in st["dropped"].items()}
+            if rows_in > rows_oversize and rows_usable == 0:
+                counters: Counter[str] = Counter()
+                for st in stats.values():
+                    counters.update(st["dropped"])
                 raise SchemaError(
-                    f"shard {parquet_path.name}: {rows_in} input row(s) but none passed both language "
-                    f"mapping and the license filter (drop counters: {counters}); "
-                    "the source schema or value formats are probably not what this adapter assumes")
+                    f"shard {parquet_path.name}: {rows_in} input row(s) ({rows_oversize} oversized) but none "
+                    f"passed both language mapping and the license filter (drop counters: {dict(counters)}); "
+                    "the source schema or value formats are probably not what this adapter assumes, or the "
+                    "whole shard is outside the allowed licenses (resume would pick the same shard again)")
     finally:
         for fh in handles.values():
             fh.flush()

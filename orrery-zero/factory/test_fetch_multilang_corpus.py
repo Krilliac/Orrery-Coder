@@ -525,6 +525,51 @@ def test_shard_with_rows_but_none_usable_fails_closed(tmp_path):
         env2.run()
 
 
+def _second_shard_run(tmp_path, first, second, quotas=None, caps=None):
+    env = Env(tmp_path, {"a.parquet": gh_table(first), "b.parquet": gh_table(second)}, quotas=quotas, caps=caps)
+    state, done = env.run()
+    return env, state, done
+
+
+def test_second_shard_all_duplicates_does_not_raise(tmp_path):
+    rows = [(good(1), "Python", "mit"), (good(2), "Python", "mit")]
+    _, state, done = _second_shard_run(tmp_path, rows, rows)
+    assert done == 2
+
+
+def test_second_shard_all_quota_full_does_not_raise(tmp_path):
+    _, state, done = _second_shard_run(tmp_path, [(good(1), "Python", "mit")], [(good(2), "Python", "mit")],
+                                       quotas={"python": 1, "c": 10 * fm.MB})
+    assert done == 2 and state.data["stats"]["langs"]["python"]["dropped"]["quota_full"] == 1
+
+
+def test_second_shard_all_source_cap_does_not_raise(tmp_path):
+    _, state, done = _second_shard_run(tmp_path, [(good(1), "Python", "mit")], [(good(2), "Python", "mit")],
+                                       caps={fm.GITHUB.name: 1}, quotas={"python": 10 * fm.MB, "c": 10 * fm.MB})
+    assert done == 2 and state.data["stats"]["langs"]["python"]["dropped"]["source_cap"] == 1
+
+
+def test_shard_all_unselected_language_does_not_raise(tmp_path):
+    env = Env(tmp_path, {"a.parquet": gh_table([(good(1), "Ruby", "mit")])})
+    state, done = env.run()
+    assert done == 1
+    assert state.data["stats"]["langs"]["_unselected"]["dropped"]["language_not_selected"] == 1
+
+
+def test_all_oversized_shard_does_not_raise(tmp_path, monkeypatch):
+    monkeypatch.setattr(fm, "MAX_FILE_BYTES", 10)
+    env = Env(tmp_path, {"a.parquet": gh_table([(good(1), "Python", "mit")])})
+    state, done = env.run()
+    assert done == 1
+
+
+def test_schema_error_sums_counters_across_languages(tmp_path):
+    env = Env(tmp_path, {"a.parquet": gh_table([(good(1), "Python", "gpl-3.0"), (good(2), "C", "gpl-3.0"),
+                                                (good(3), "C", "gpl-3.0")])})
+    with pytest.raises(fm.SchemaError, match=r"'license': 3"):
+        env.run()
+
+
 def test_empty_shard_is_not_a_schema_error(tmp_path):
     env = Env(tmp_path, {"a.parquet": gh_table([])})
     state, done = env.run()
@@ -644,39 +689,45 @@ def _adversarial_inputs(scale: int):
             _j("preg_", "replace('/") + "/" * (1_000_000 * scale))
 
 
-def _cpu_time_of(regex, inputs, repeats=2):
-    """Best-of-N process CPU time: ignores wall-clock stalls from machine load and scheduling."""
+def _cpu_time_of(regex, inputs, min_cpu=0.25):
+    """CPU seconds per pass over ``inputs``.
+
+    process_time() ticks in ~15.6 ms steps on Windows, so the pass is repeated until at least
+    ``min_cpu`` seconds of CPU have elapsed (hundreds of ticks) and the total divided by the pass count.
+    """
     import time
-    best = float("inf")
-    for _ in range(repeats):
-        t = time.process_time()
+    passes = 0
+    start = time.process_time()
+    while True:
         for s in inputs:
             regex.search(s)
-        best = min(best, time.process_time() - t)
-    return best
+        passes += 1
+        elapsed = time.process_time() - start
+        if elapsed >= min_cpu:
+            return elapsed / passes
 
 
 # Linear scan: 4x the input costs about 4x the CPU time. Quadratic or exponential backtracking
 # costs 16x or far more. The bound is loose (8x) so noise cannot trip it.
 _SCALING_LIMIT = 8.0
-_TIME_FLOOR = 0.05  # below this, timer resolution dominates the ratio
 
 
 def test_malware_regex_is_fast_on_adversarial_input():
-    small_in, large_in = _adversarial_inputs(1), _adversarial_inputs(4)
-    t_small = _cpu_time_of(fm._MALWARE_RE, small_in)
-    t_large = _cpu_time_of(fm._MALWARE_RE, large_in, repeats=1)
-    assert t_small < 10, f"adversarial inputs took {t_small:.2f}s CPU"
-    assert t_large / max(t_small, _TIME_FLOOR) < _SCALING_LIMIT, (t_small, t_large)
+    t_small = _cpu_time_of(fm._MALWARE_RE, _adversarial_inputs(1))
+    t_large = _cpu_time_of(fm._MALWARE_RE, _adversarial_inputs(4))
+    assert t_small < 10, f"adversarial inputs took {t_small:.2f}s CPU per pass"
+    assert t_large / t_small < _SCALING_LIMIT, (t_small, t_large)
+
+
+def _backtracking_ratio(n_small=14, n_large=20):
+    import re
+    bad = re.compile(r"(?:a+)+$")
+    return _cpu_time_of(bad, ["a" * n_large + "!"]) / _cpu_time_of(bad, ["a" * n_small + "!"])
 
 
 def test_scaling_check_detects_catastrophic_backtracking():
-    import re
-    # An exponential-backtracking pattern must be flagged by the same ratio test (4 more characters).
-    bad = re.compile(r"(?:a+)+$")
-    t_small = _cpu_time_of(bad, ["a" * 16 + "!"], repeats=1)
-    t_large = _cpu_time_of(bad, ["a" * 20 + "!"], repeats=1)
-    assert t_large / max(t_small, 0.001) > _SCALING_LIMIT
+    # An exponential-backtracking pattern must be flagged by the same helper and limit (about 64x).
+    assert _backtracking_ratio() > _SCALING_LIMIT
 
 
 def test_malware_signature_counted_in_pipeline(tmp_path):
