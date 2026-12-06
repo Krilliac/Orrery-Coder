@@ -182,6 +182,7 @@ def test_closing_a_session_terminates_a_distro_that_was_flagged_suspicious(tmp_p
     transport = FakeWslTransport(tmp_path, ScriptedExecutor(echo_token_script))
     session = wsl.WslSession(wsl_config(), transport)
     session._terminate_first = True
+    session._identity_ok = True  # the last verify() got past every identity check
     session.close()
     assert transport.terminations == 1 and session._terminate_first is False
     clean = wsl.WslSession(wsl_config(), FakeWslTransport(tmp_path, ScriptedExecutor(echo_token_script)))

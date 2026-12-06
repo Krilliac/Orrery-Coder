@@ -74,8 +74,9 @@ def _refuse_unportable_names(relative_to_work: str) -> None:
     allow, names over 200 UTF-8 bytes, depth over 16, names that do not encode). Such a name must be a tool error here, not make every
     later ``run`` of the sample fail to pack. The check IS the transfer format's own (``bundle.valid_relpath``), applied to the
     resolved path as it will appear in the bundle (under ``work/``), so ``./x`` and ``a/../x`` are judged as ``x``."""
+    from orrery.exec_isolation import wire
     from orrery.exec_isolation.guest import bundle
-    if not bundle.valid_relpath("work/" + relative_to_work):
+    if not bundle.valid_relpath("work/" + relative_to_work, wire.BUNDLE_LIMITS):  # the very limits pack_sandbox_tree packs with
         raise SandboxError("this file name is not allowed in the sandbox (no ~<digit>, device names, trailing dot or space, <>\"|?*:, over 200 bytes or 16 levels)")
 
 

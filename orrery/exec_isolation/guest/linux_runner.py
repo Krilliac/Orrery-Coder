@@ -109,43 +109,51 @@ def seccomp_pipe() -> int:
 UNREADABLE_TREE = 1 << 60  # what _tree_bytes reports when it cannot look into the tree: over any quota
 
 
-MAX_CONSECUTIVE_MISSES = 3  # polls in a row in which the same top-level entry vanished mid-walk: a temp file is gone once, a hiding job keeps doing it
+MAX_CONSECUTIVE_MISSES = 3  # polls in a row in which a DIRECTORY vanished under the same parent even after a re-walk
 
 
-def _top_entry(root: str, path: str) -> str:
-    rel = os.path.relpath(path, root)
-    return rel.split(os.sep)[0] if rel not in (".", "") else "."
+def _scan(path: str) -> tuple[int, list[str], list[str]]:
+    """One walk: (bytes, parents of directories that vanished mid-walk, other problems). A FILE that vanished between the listing and the
+    look (a compiler's or the interpreter's temp file, which TMPDIR makes common) counts for nothing and is not a miss: the files a
+    job could hide that way are caught by the disk-free backstop (``_space_drained``). A directory that cannot be listed (ENOENT) is a
+    miss, recorded by its parent."""
+    total = 0
+    vanished: list[str] = []
+    unreadable: list[str] = []
+
+    def walk_error(error: OSError) -> None:
+        if error.errno == errno.ENOENT:
+            vanished.append(os.path.dirname(error.filename) if error.filename else path)
+        else:
+            unreadable.append(str(error))
+
+    for base, _dirs, files in os.walk(path, onerror=walk_error):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(base, name)).st_size
+            except FileNotFoundError:
+                continue
+            except OSError:
+                unreadable.append(name)
+    return total, vanished, unreadable
 
 
 def _tree_bytes(path: str, misses: dict[str, int] | None = None) -> int:
     """Bytes under ``path``. A directory (or file) that cannot be read counts as over quota: a job that makes a directory it cannot
-    list (mode 0300) must not hide what is in it from the watcher. One that VANISHED between the listing and the look (ENOENT: a
-    compiler's or the interpreter's temp file) is simply gone and counts for nothing, unless the same top-level entry keeps vanishing poll
-    after poll (``misses`` carries the count between the watcher's polls: renaming a tree back and forth to dodge the walk)."""
-    total = 0
-    unreadable = []
-    missed: set[str] = set()
-
-    def walk_error(error: OSError) -> None:
-        if error.errno != errno.ENOENT:
-            unreadable.append(error)
-        else:
-            missed.add(_top_entry(path, error.filename) if error.filename else ".")
-
-    for base, _dirs, files in os.walk(path, onerror=walk_error):
-        for name in files:
-            full = os.path.join(base, name)
-            try:
-                total += os.lstat(full).st_size
-            except FileNotFoundError:
-                missed.add(_top_entry(path, full))
-            except OSError:
-                unreadable.append(name)
+    list (mode 0300) must not hide what is in it from the watcher. A file that vanished mid-walk counts for nothing. A DIRECTORY that
+    vanished mid-walk (renamed away by a job, or removed) is walked for again once, at once: a rename within the tree is then counted
+    under its new name. If the second walk loses a directory again, that is a miss, keyed by the parent directory (the stable part;
+    a job rotating the names cannot dodge it), and ``misses`` carries the count between the watcher's polls: the same parent losing a
+    directory in ``MAX_CONSECUTIVE_MISSES`` polls in a row is over quota."""
+    total, vanished, unreadable = _scan(path)
+    if vanished:
+        total, vanished, unreadable = _scan(path)  # the re-walk: a directory renamed within the tree shows up under its new name now
     if misses is not None:
+        keys = {os.path.relpath(parent, path) for parent in vanished}
         for key in list(misses):
-            if key not in missed:
+            if key not in keys:
                 del misses[key]  # it did not vanish this time: the run of misses is over
-        for key in missed:
+        for key in keys:
             misses[key] = misses.get(key, 0) + 1
             if misses[key] >= MAX_CONSECUTIVE_MISSES:
                 unreadable.append(key)

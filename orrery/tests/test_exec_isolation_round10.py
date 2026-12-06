@@ -314,62 +314,6 @@ def test_a_job_parent_that_is_a_link_is_refused_by_the_directory_check_alone(tmp
         linux_runner.ensure_job_parent(str(parent))
 
 
-# ====================================================================================================== SHOULD 6: repeated misses of one entry
-def test_the_same_entry_vanishing_poll_after_poll_is_treated_as_hiding(tmp_path, monkeypatch):
-    (tmp_path / "keep").write_bytes(b"x" * 5)
-    (tmp_path / "hide").write_bytes(b"y")
-    real = os.lstat
-
-    def lstat(path, *a, **k):
-        if os.path.basename(str(path)) == "hide":
-            raise FileNotFoundError(errno.ENOENT, "gone")
-        return real(path, *a, **k)
-    monkeypatch.setattr(linux_runner.os, "lstat", lstat)
-    misses: dict[str, int] = {}
-    assert linux_runner._tree_bytes(str(tmp_path), misses) == 5
-    assert linux_runner._tree_bytes(str(tmp_path), misses) == 5
-    assert linux_runner._tree_bytes(str(tmp_path), misses) == linux_runner.UNREADABLE_TREE  # the third poll in a row
-
-
-def test_a_miss_that_does_not_repeat_is_forgotten(tmp_path, monkeypatch):
-    (tmp_path / "a").write_bytes(b"x")
-    (tmp_path / "b").write_bytes(b"x")
-    real = os.lstat
-    gone = {"name": "a"}
-
-    def lstat(path, *a, **k):
-        if os.path.basename(str(path)) == gone["name"]:
-            raise FileNotFoundError(errno.ENOENT, "gone")
-        return real(path, *a, **k)
-    monkeypatch.setattr(linux_runner.os, "lstat", lstat)
-    misses: dict[str, int] = {}
-    for name in ("a", "b", "a", "b", "a", "b"):  # alternating entries: never three in a row for one of them
-        gone["name"] = name
-        assert linux_runner._tree_bytes(str(tmp_path), misses) == 1
-    gone["name"] = "none"
-    assert linux_runner._tree_bytes(str(tmp_path), misses) == 2 and misses == {}
-
-
-def test_a_directory_that_vanishes_repeatedly_is_counted_by_its_top_level_entry(tmp_path, monkeypatch):
-    (tmp_path / "d").mkdir()
-    (tmp_path / "d" / "f").write_bytes(b"x")
-    real_walk = os.walk
-
-    def walk(path, onerror=None, **kw):
-        yield from real_walk(path, onerror=onerror, **kw)
-        onerror(FileNotFoundError(errno.ENOENT, "gone", os.path.join(path, "d", "sub")))
-    monkeypatch.setattr(linux_runner.os, "walk", walk)
-    misses: dict[str, int] = {}
-    results = [linux_runner._tree_bytes(str(tmp_path), misses) for _ in range(3)]
-    assert results[:2] == [1, 1] and results[2] == linux_runner.UNREADABLE_TREE and misses == {"d": 3}
-
-
-def test_the_watcher_keeps_the_miss_counts_between_polls():
-    source = (ROOT / "orrery" / "exec_isolation" / "guest" / "linux_runner.py").read_text(encoding="utf-8")
-    assert "misses: dict[str, int] = {}" in source
-    assert "_quota_exceeded(self.job_root, limit, free_at_start, _free_bytes(self.job_root), misses)" in source
-
-
 # ====================================================================================================== SHOULD 8: icacls output decoding
 def test_icacls_output_is_decoded_with_the_oem_code_page(monkeypatch):
     api = winuser.Win32UserApi.__new__(winuser.Win32UserApi)
@@ -404,6 +348,7 @@ def test_run_really_decodes_the_bytes_it_is_given_with_the_encoding_argument(mon
 def test_a_session_whose_close_fails_is_not_left_registered_for_exit(tmp_path, monkeypatch):
     session, transport = _wsl(tmp_path, monkeypatch)
     session._terminate_first = True
+    session._identity_ok = True
     transport.terminate = lambda: (_ for _ in ()).throw(OSError("wsl.exe did not answer"))  # type: ignore[method-assign]
     session.close()
     atexit.unregister(session.close)

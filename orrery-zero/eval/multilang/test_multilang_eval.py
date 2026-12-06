@@ -58,7 +58,8 @@ def test_model_eval_uses_task_and_language_file_header(tmp_path, monkeypatch):
         expected.append(shard_prompt_tokens(tok, f"task_7.{lang}", prompt, sep))
 
     result = rme.main(["--checkpoint", "stub", "--device", "cpu", "--data-manifest", str(manifest),
-                       "--data-dir", str(tmp_path), "--langs", "py", "js", "--out", str(tmp_path / "out.json")])
+                       "--data-dir", str(tmp_path), "--langs", "py", "js", "--out", str(tmp_path / "out.json"),
+                       "--allow-unsandboxed-exec"])  # discovery and execution are stubbed; without the flag the host is not probed (PATH-07)
     assert seen == expected
     assert result["model_meta"]["doc_start_kind"] == "file_sep"
 
@@ -84,7 +85,8 @@ def test_model_eval_refuses_a_problem_without_a_trusted_harness(tmp_path, monkey
     (tmp_path / "py.jsonl").write_text(json.dumps(problem), encoding="utf-8")
     with pytest.raises(ValueError, match="trusted test harness"):
         rme.main(["--checkpoint", "stub", "--device", "cpu", "--data-manifest", str(manifest),
-                  "--data-dir", str(tmp_path), "--langs", "py", "--out", str(tmp_path / "out.json")])
+                  "--data-dir", str(tmp_path), "--langs", "py", "--out", str(tmp_path / "out.json"),
+                  "--allow-unsandboxed-exec"])  # toolchain discovery is stubbed and nothing runs; without the flag the host is not probed at all (PATH-07)
     assert ran == []
 
 

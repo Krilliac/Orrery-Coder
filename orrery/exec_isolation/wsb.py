@@ -780,7 +780,12 @@ def run_tooluse(session: WsbSession, request: dict) -> dict:
 def untrusted_tooluse(session=None) -> dict:
     """The outcome of a tool-use call that failed as untrusted; counted on ``session`` (wsb and wsl sessions both keep the counter)."""
     if session is not None and hasattr(session, "untrusted_tooluse_samples"):
-        session.untrusted_tooluse_samples += 1
+        lock = getattr(session, "_state", None)  # the session's own lock: concurrent callers must not lose a count
+        if lock is not None:
+            with lock:
+                session.untrusted_tooluse_samples += 1
+        else:
+            session.untrusted_tooluse_samples += 1
     return {"exit": -1, "stdout": b"", "stderr": b"[sandbox: " + wire.UNTRUSTED_FLAG.encode() + b"]", "truncated": False,
             "timed_out": False}
 

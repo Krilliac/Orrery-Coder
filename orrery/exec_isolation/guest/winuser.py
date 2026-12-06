@@ -574,7 +574,11 @@ class Win32UserApi:
             raise JobUserError("cannot list a work path to verify its owner")
 
         def check(entry: str) -> None:
-            info = os.lstat(entry)  # never through a link: a junction or symlink would show (and walk into) some other tree's owner
+            try:
+                info = os.lstat(entry)
+            except OSError:
+                raise JobUserError("cannot examine a work path to verify its owner") from None
+            # never through a link: a junction or symlink would show (and walk into) some other tree's owner
             if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
                 raise JobUserError("a work path contains a link")
             if self.owner_sid(entry) != sid:

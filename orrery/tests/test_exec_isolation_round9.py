@@ -104,7 +104,9 @@ def test_write_file_refuses_names_the_bundle_refuses(tmp_path, path):
         pytest.skip("Windows itself drops a trailing dot: the file that is written is called 'trailing'")
     with _box(tmp_path) as box:
         out = protocol.execute_call(box, "write_file", {"path": path, "content": "x"})
-        assert out["ok"] is False  # by the name rule, or (a name Windows itself rejects such as q?) by the OS: never written
+        assert out["ok"] is False
+        if not (os.name == "nt" and path in ("a:b.txt", "q?.txt")):  # only these two are rejected by Windows itself, before the name rule
+            assert "not allowed" in out["error"], out
         assert not any(p.name == Path(path).name for p in box.workdir.rglob("*"))
 
 
@@ -303,6 +305,7 @@ def _wsl_pair(tmp_path, monkeypatch):
 def test_close_records_a_terminate_that_failed(tmp_path, monkeypatch, caplog):
     session, transport = _wsl_pair(tmp_path, monkeypatch)
     session._terminate_first = True
+    session._identity_ok = True
     transport.terminate = lambda: (_ for _ in ()).throw(OSError("wsl.exe did not answer"))  # type: ignore[method-assign]
     with caplog.at_level(logging.WARNING):
         session.close()

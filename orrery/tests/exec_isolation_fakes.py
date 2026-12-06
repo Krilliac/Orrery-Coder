@@ -91,7 +91,7 @@ def make_toolchains(base: Path, names=None) -> dict[str, Toolchain]:
 def wsb_config(base: Path, **overrides) -> WsbConfig:
     xroot = base / "xroot"
     xroot.mkdir(exist_ok=True)
-    values = dict(exchange_root=xroot, toolchains=make_toolchains(base), boot_timeout_s=10.0, lock_timeout_s=0.3,
+    values = dict(exchange_root=xroot, toolchains=make_toolchains(base), boot_timeout_s=120.0, lock_timeout_s=0.3,  # generous: the fake guest thread can be slow to start on a loaded disk; tests that expect "never ready" pass a small one
                   max_batch_jobs=25)
     values.update(overrides)
     return WsbConfig(**values)
