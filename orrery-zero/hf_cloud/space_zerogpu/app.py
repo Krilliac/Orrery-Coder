@@ -9,7 +9,9 @@ explicit UI invocation or explicit ``run_v3_inference`` / ``load_model_and_token
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from functools import wraps
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -35,9 +37,71 @@ except ImportError:
     HAS_GRADIO = False
 
 ZEROGPU_DURATION_SECONDS = 90
-DEFAULT_MODEL_ID = os.environ.get("ORRERY_MODEL_ID", "")
 
-_MODEL_CACHE: dict[tuple[str, bool], tuple[Any, Any]] = {}
+def _split_entry(entry: str) -> tuple[str, str | None]:
+    """Split an operator allowlist entry ``owner/name`` or ``owner/name@revision``."""
+    repo, sep, rev = entry.strip().partition("@")
+    return repo.strip(), (rev.strip() or None) if sep else None
+
+
+DEFAULT_MODEL_ID = _split_entry(os.environ.get("ORRERY_MODEL_ID", ""))[0]
+MODEL_CACHE_SIZE = 2
+# Orrery modules the in-package loader needs. They must resolve from this Space's own ``orrery/`` directory.
+REQUIRED_PACKAGE_MODULES = ("configuration_orrery", "modeling_orrery", "delta_core", "v3_core")
+
+
+def allowed_repo_revisions() -> dict[str, str | None]:
+    """Hub repos this Space may load, mapped to their pinned revision (or None).
+
+    Sources: ORRERY_MODEL_ID plus ORRERY_ALLOWED_REPO_IDS (comma separated); each entry is ``owner/name``
+    or ``owner/name@revision``. Read on every call so the operator's environment, never a request,
+    decides the set.
+    """
+    entries = [os.environ.get("ORRERY_MODEL_ID", "")]
+    entries += os.environ.get("ORRERY_ALLOWED_REPO_IDS", "").split(",")
+    parsed = (_split_entry(e) for e in entries if e.strip())
+    return {repo: rev for repo, rev in parsed if repo}
+
+
+def allowed_repo_ids() -> frozenset[str]:
+    return frozenset(allowed_repo_revisions())
+
+
+def allowed_local_roots() -> list[Path]:
+    """Local directories requests may load from: ORRERY_ALLOWED_LOCAL_PATHS (os.pathsep separated)
+    plus an ORRERY_MODEL_ID that names an existing directory. Requests cannot add to this list."""
+    raw = [p for p in os.environ.get("ORRERY_ALLOWED_LOCAL_PATHS", "").split(os.pathsep) if p.strip()]
+    default = os.environ.get("ORRERY_MODEL_ID", "").strip()
+    if default and Path(default).is_dir():
+        raw.append(default)
+    return [Path(p).resolve() for p in raw]
+
+
+def _package_module_present(name: str) -> bool:
+    """True when ``orrery.<name>`` resolves from the same directory as the package's own modules."""
+    try:
+        spec = importlib.util.find_spec("orrery." + name)
+        package = importlib.util.find_spec("orrery")
+    except (ImportError, ValueError):
+        return False
+    if spec is None or package is None or not spec.origin or not package.submodule_search_locations:
+        return False
+    origin = Path(spec.origin).resolve()
+    return any(origin.parent == Path(loc).resolve() for loc in package.submodule_search_locations)
+
+
+def check_package_modules() -> None:
+    """Fail closed, before any download, if the Space lacks an in-package module the loader needs."""
+    missing = [name for name in REQUIRED_PACKAGE_MODULES if not _package_module_present(name)]
+    if missing:
+        raise RuntimeError(
+            "Space is missing in-package modules needed to load the model: "
+            + ", ".join(f"orrery/{name}.py" for name in missing)
+            + ". Copy them from the repository's orrery/ directory (see README step 2); "
+              "remote or checkpoint-supplied code is never loaded."
+        )
+
+_MODEL_CACHE: "OrderedDict[tuple[str, bool], tuple[Any, Any]]" = OrderedDict()
 _CACHE_LOCK = Lock()
 _TOKENIZER_LOCK = Lock()
 
@@ -72,7 +136,12 @@ def resolve_model_source(model_source: str | Path | None) -> tuple[str, bool]:
     if candidate.exists():
         if not candidate.is_dir():
             raise ValueError(f"Local model path must be a directory: {candidate}")
-        return str(candidate.resolve()), True
+        resolved_local = candidate.resolve()
+        if not any(resolved_local == root or root in resolved_local.parents for root in allowed_local_roots()):
+            raise PermissionError(
+                "Local model paths are not allowlisted; set ORRERY_ALLOWED_LOCAL_PATHS on the Space."
+            )
+        return str(resolved_local), True
 
     looks_local = (
         candidate.is_absolute()
@@ -85,6 +154,10 @@ def resolve_model_source(model_source: str | Path | None) -> tuple[str, bool]:
 
     if "/" not in raw or any(ch.isspace() for ch in raw):
         raise ValueError(f"Invalid Hugging Face repo_id {raw!r}; expected 'owner/model-name' or local path.")
+    if raw not in allowed_repo_ids():
+        raise PermissionError(
+            f"Hub repo {raw!r} is not allowlisted; set ORRERY_MODEL_ID or ORRERY_ALLOWED_REPO_IDS on the Space."
+        )
     return raw, False
 
 
@@ -94,7 +167,12 @@ def load_model_and_tokenizer(
     local_files_only: bool | None = None,
     use_cache: bool = True,
 ) -> tuple[Any, Any]:
-    """Lazily load an Orrery-v3/Zero model + tokenizer with ``trust_remote_code=True``."""
+    """Lazily load an Orrery-v3/Zero model + tokenizer with the in-package classes.
+
+    Remote code is never executed (``trust_remote_code=False``), and Hub ids must be allowlisted by
+    the operator, so ``HF_TOKEN`` is only ever sent for repos the owner configured. Optional
+    ``owner/name@revision`` allowlist entries pin the Hub revision per repo.
+    """
     resolved, is_local = resolve_model_source(model_source)
     eff_local_only = is_local if local_files_only is None else bool(local_files_only)
     cache_key = (resolved, eff_local_only)
@@ -103,25 +181,34 @@ def load_model_and_tokenizer(
         with _CACHE_LOCK:
             cached = _MODEL_CACHE.get(cache_key)
             if cached is not None:
+                _MODEL_CACHE.move_to_end(cache_key)
                 return cached
 
+    check_package_modules()
+
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import PreTrainedTokenizerFast
+
+    from orrery.modeling_orrery import OrreryForCausalLM
 
     token = None if eff_local_only else (os.environ.get("HF_TOKEN") or None)
-    tok = AutoTokenizer.from_pretrained(
+    revision = None if is_local else allowed_repo_revisions().get(resolved)
+    hub_kw: dict[str, Any] = {"revision": revision} if revision else {}
+    tok = PreTrainedTokenizerFast.from_pretrained(
         resolved,
-        trust_remote_code=True,
+        trust_remote_code=False,
         local_files_only=eff_local_only,
         token=token,
+        **hub_kw,
     )
     dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
-    model = AutoModelForCausalLM.from_pretrained(
+    model = OrreryForCausalLM.from_pretrained(
         resolved,
-        trust_remote_code=True,
+        trust_remote_code=False,
         local_files_only=eff_local_only,
         dtype=dtype,
         token=token,
+        **hub_kw,
     )
     restore_release_document_start(getattr(model, "config", None), resolved, local_files_only=eff_local_only, token=token)
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -136,6 +223,9 @@ def load_model_and_tokenizer(
     if use_cache:
         with _CACHE_LOCK:
             _MODEL_CACHE[cache_key] = (model, tok)
+            _MODEL_CACHE.move_to_end(cache_key)
+            while len(_MODEL_CACHE) > MODEL_CACHE_SIZE:
+                _MODEL_CACHE.popitem(last=False)
     return model, tok
 
 

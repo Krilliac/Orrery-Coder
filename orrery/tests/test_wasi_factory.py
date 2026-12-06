@@ -245,7 +245,8 @@ double weighted_scan(const std::vector<int>& xs, int scale) {
             "}\n"
         )
         pick = next(c for c in cands if c["category"] == "cpp_early_break_vs_continue")
-        res = cm.verify_cpp_pair_with_msvc(pick["broken"], cpp_ref, pick["old"], pick["new"], harness)
+        res = cm.verify_cpp_pair_with_msvc(pick["broken"], cpp_ref, pick["old"], pick["new"], harness,
+                                      allow_unsandboxed_exec=True)
         assert res["verified"] is True
         assert res["broken_returncode"] != 0 and res["fixed_returncode"] == 0
 

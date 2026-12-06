@@ -17,6 +17,7 @@ from typing import Any
 import tree_sitter
 import tree_sitter_cpp
 
+from orrery.execution_guard import ExecutionRefused, require_execution_permission
 from orrery.ast_mutator_v2 import diverging_substring, line_patch
 from orrery.process_containment import capture_bounded, spawn_contained
 
@@ -335,8 +336,16 @@ def verify_cpp_pair_with_msvc(
     test_main_code: str,
     *,
     vcvars64: Path = DEFAULT_VCVARS64,
+    allow_unsandboxed_exec: bool = False,
 ) -> dict[str, Any]:
-    """Compile and execute both broken (must fail) and patched->fixed (must pass) via MSVC cl.exe."""
+    """Compile and execute both broken (must fail) and patched->fixed (must pass) via MSVC cl.exe.
+
+    This compiles and natively runs the supplied C++ (a Job Object is containment, not isolation), so it
+    needs the explicit ``allow_unsandboxed_exec`` opt-in. A selected isolation backend is refused because
+    no adapter kind exists for native MSVC verification.
+    """
+    if require_execution_permission(allow_unsandboxed_exec) is not None:
+        raise ExecutionRefused("MSVC verification runs natively; no isolation backend supports it")
     if not vcvars64.is_file():
         raise FileNotFoundError(f"vcvars64.bat not found: {vcvars64}")
     if broken_code.count(old) != 1 or broken_code.replace(old, new, 1) != reference_code:
@@ -411,7 +420,7 @@ def verify_cpp_pair_with_msvc(
     }
 
 
-def run_msvc_smoke_suite() -> dict[str, Any]:
+def run_msvc_smoke_suite(*, allow_unsandboxed_exec: bool = False) -> dict[str, Any]:
     """Run MSVC compile/run smoke verification across generated tree-sitter-cpp mutations."""
     ref = """// Exact C++ formatting and comments preserved
 #include <iostream>
@@ -457,7 +466,8 @@ int main() {
     for c in picked:
         assert "// Exact C++ formatting and comments preserved" in c["broken"]
         assert "// Handle empty guard cleanly" in c["broken"]
-        res = verify_cpp_pair_with_msvc(c["broken"], c["reference"], c["old"], c["new"], harness)
+        res = verify_cpp_pair_with_msvc(c["broken"], c["reference"], c["old"], c["new"], harness,
+                                       allow_unsandboxed_exec=allow_unsandboxed_exec)
         results.append({
             "category": c["category"],
             "verified": res["verified"],
@@ -484,5 +494,5 @@ if __name__ == "__main__":
     import sys
 
     if "--msvc-smoke" in sys.argv:
-        print(json.dumps(run_msvc_smoke_suite(), indent=2))
+        print(json.dumps(run_msvc_smoke_suite(allow_unsandboxed_exec="--allow-unsandboxed-exec" in sys.argv), indent=2))
 

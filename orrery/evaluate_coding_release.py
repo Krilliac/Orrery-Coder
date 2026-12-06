@@ -1,4 +1,13 @@
-"""Generate and verify candidate answers against the local independent coding suites."""
+"""Generate and verify candidate answers against the local independent coding suites.
+
+Trust boundary: model completions are judged inside the capability-limited WASI guest (or by the
+non-executing C++/C# subset interpreter), never natively. The host does run the assets bundle's own
+Python interpreter to drive that guest. ``suites()`` only checks, at argument-building time, that each
+interpreter path resolves inside ``--assets``; that is a path sanity check, not a security boundary:
+the check runs well before the process is spawned (a swap in between is not detected), and a Windows
+venv ``python.exe`` is a launcher that redirects to the interpreter named in ``pyvenv.cfg``, which this
+does not inspect. The bundle is operator-owned and is not checksum-verified here.
+"""
 import argparse
 import hashlib
 import json
@@ -22,6 +31,14 @@ def digest(path):
         return hashlib.file_digest(f,"sha256").hexdigest()
 
 
+def require_inside(path, root):
+    """Return ``path`` resolved, refusing anything that resolves outside ``root`` (symlink/junction escape)."""
+    resolved, base = Path(path).resolve(), Path(root).resolve()
+    if resolved != base and base not in resolved.parents:
+        raise ValueError(f"{path} resolves outside the assets directory {root}")
+    return resolved
+
+
 def suites(assets):
     wasm = assets/"wasm"
     guest_py = wasm/"runtime-env"/"Scripts"/"python.exe"
@@ -30,6 +47,8 @@ def suites(assets):
     dotnet_py = assets/"multilang-checks"/"venv"/"Scripts"/"python.exe"
     if not dotnet_py.exists():
         dotnet_py=assets/"multilang-checks"/"venv"/"bin"/"python"
+    require_inside(guest_py, assets)
+    require_inside(dotnet_py, assets)
     wasi = [str(guest_py),"-m","orrery.wasm_python_eval","--runtime",str(wasm/"runtime")]
     return {
         "dev":(assets/"dev-prompts.jsonl",[sys.executable,"-m","orrery.eval_coder","--split","dev"]),

@@ -82,6 +82,15 @@ def _build_synthetic_shards(work: Path, *, vocab_size: int = 512, seq_len: int =
     return tok_dir, data_dir
 
 
+def load_release_model(release_dir: Path | str, *, trust_remote_code: bool = False) -> Any:
+    """Reload a release for the parity check; checkpoint-bundled remote code runs only on explicit opt-in."""
+    if trust_remote_code:
+        return AutoModelForCausalLM.from_pretrained(str(release_dir), trust_remote_code=True)
+    from orrery.modeling_orrery import OrreryForCausalLM
+
+    return OrreryForCausalLM.from_pretrained(str(release_dir), trust_remote_code=False)
+
+
 def run_smoke(
     *,
     device_spec: str = "auto",
@@ -97,6 +106,7 @@ def run_smoke(
     receipt_out: Path | None = None,
     tiny_smoke: bool = False,
     seed: int = 1337,
+    trust_remote_code: bool = False,
 ) -> dict[str, Any]:
     """Run smoke training strictly through ``orrery.train_lm.main`` (HybridMuonAdamW)."""
     device = train_lm.resolve_training_device(device_spec)
@@ -189,8 +199,8 @@ def run_smoke(
             raise RuntimeError("Release is missing config.json")
 
         # Verify CPU reload parity
-        orig_model = AutoModelForCausalLM.from_pretrained(str(release_dir), trust_remote_code=True).float().eval()
-        reloaded = AutoModelForCausalLM.from_pretrained(str(release_dir), trust_remote_code=True).float().eval()
+        orig_model = load_release_model(release_dir, trust_remote_code=trust_remote_code).float().eval()
+        reloaded = load_release_model(release_dir, trust_remote_code=trust_remote_code).float().eval()
         probe_ids = torch.tensor([[1, 5, 9, 13, 17, 2]], dtype=torch.long)
         with torch.no_grad():
             l1 = orig_model(input_ids=probe_ids, use_cache=False).logits
@@ -289,6 +299,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     parser.add_argument("--receipt-out", type=Path, default=None)
     parser.add_argument("--tiny-smoke", action="store_true")
     parser.add_argument("--seed", type=int, default=1337)
+    parser.add_argument("--trust-remote-code", action="store_true",
+                        help="Reload the release through Auto classes with remote code (release-parity check only).")
     args = parser.parse_args(argv)
     res = run_smoke(
         device_spec=args.device,
@@ -304,6 +316,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         receipt_out=args.receipt_out,
         tiny_smoke=args.tiny_smoke,
         seed=args.seed,
+        trust_remote_code=args.trust_remote_code,
     )
     print(json.dumps(res, indent=2))
     return res

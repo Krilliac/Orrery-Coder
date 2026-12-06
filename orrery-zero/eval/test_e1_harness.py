@@ -330,3 +330,43 @@ def test_score_bpb_legacy_bos_tokenizer_still_opens_with_bos(tmp_path):
     assert seen == [expected[:-1]]
     assert result["bos_prepended"] is True
     assert result["total_utf8_bytes"] == len(text.encode("utf-8"))
+
+
+def test_orrery_dir_tokenizer_never_enables_remote_code(tmp_path, monkeypatch):
+    """A checkpoint config.json with model_type=orrery must not switch trust_remote_code on."""
+    import transformers
+    from orrery.modeling_orrery import OrreryForCausalLM
+
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    (ckpt / "config.json").write_text(json.dumps({"model_type": "orrery"}), encoding="utf-8")
+
+    class _Tok:
+        pad_token_id = 0
+
+        def __len__(self):
+            return 3
+
+    class _Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros(1))
+            self.config = SimpleNamespace()
+
+    auto_calls, fast_calls = [], []
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained",
+                        staticmethod(lambda *a, **kw: auto_calls.append(kw) or _Tok()))
+    monkeypatch.setattr(transformers.PreTrainedTokenizerFast, "from_pretrained",
+                        staticmethod(lambda *a, **kw: fast_calls.append(kw) or _Tok()))
+    monkeypatch.setattr(OrreryForCausalLM, "from_pretrained", staticmethod(lambda *a, **kw: _Model()))
+    monkeypatch.setattr(H, "restore_release_document_start", lambda *a, **kw: None)
+
+    H.load_eval_model_and_tokenizer(str(ckpt), device=torch.device("cpu"), dtype=torch.float32,
+                                    local_files_only=True)
+    assert len(fast_calls) == 1 and auto_calls == []
+    assert "trust_remote_code" not in fast_calls[0] or fast_calls[0]["trust_remote_code"] is False
+
+    # The explicit flag remains a legitimate opt-in.
+    H.load_eval_model_and_tokenizer(str(ckpt), device=torch.device("cpu"), dtype=torch.float32,
+                                    local_files_only=True, trust_remote_code=True)
+    assert auto_calls[0]["trust_remote_code"] is True

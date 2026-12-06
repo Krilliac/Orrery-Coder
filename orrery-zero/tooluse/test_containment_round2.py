@@ -229,7 +229,7 @@ def test_cpp_verification_bounds_captured_output(monkeypatch, tmp_path):
     group = SimpleNamespace(contained=True, close=lambda: events.append("close"))
     monkeypatch.setattr(cpp_mutator, "spawn_contained", lambda *args, **kwargs: (proc, group))
     with pytest.raises(RuntimeError, match="MSVC compile failed") as error:
-        cpp_mutator.verify_cpp_pair_with_msvc("broken", "fixed", "broken", "fixed", "", vcvars64=vcvars)
+        cpp_mutator.verify_cpp_pair_with_msvc("broken", "fixed", "broken", "fixed", "", vcvars64=vcvars, allow_unsandboxed_exec=True)
     assert len(str(error.value).encode("utf-8")) < 100_000
     assert events == ["close"]
 

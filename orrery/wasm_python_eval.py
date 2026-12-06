@@ -3,6 +3,10 @@
 The host passes candidate source as data to a verified CPython WebAssembly module.
 Only its verified read-only standard library is mounted. No environment, stdin,
 network socket, process or user-directory capability is inherited.
+
+Integrity limit (not a host-execution path): candidate code shares the guest CPython process with the
+judging loop, so it can read the per-run completion marker and forge a pass. Pass counts are valid for
+non-adversarial evaluation only; adversarial use needs a separate trusted judging interpreter.
 """
 from __future__ import annotations
 

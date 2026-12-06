@@ -14,7 +14,7 @@ short_description: Orrery-v3 / Orrery-Zero Studio with Boundary Deliberation and
 
 # Orrery-Zero Studio (ZeroGPU Space)
 
-Interactive Hugging Face Space template showcasing **Orrery-v3 / Orrery-Zero** inference via `OrreryForCausalLM.generate_v3(...)` with **BoundaryDeliberationLoop** and **LineExecutionCritic** statement-level tree search (`trust_remote_code=True`).
+Interactive Hugging Face Space template showcasing **Orrery-v3 / Orrery-Zero** inference via `OrreryForCausalLM.generate_v3(...)` with **BoundaryDeliberationLoop** and **LineExecutionCritic** statement-level tree search (loaded with the in-package classes; `trust_remote_code` is never enabled).
 
 ## Hugging Face Pro 8x ZeroGPU Quota
 
@@ -25,8 +25,8 @@ Interactive Hugging Face Space template showcasing **Orrery-v3 / Orrery-Zero** i
 ## Deploying to Hugging Face Spaces
 
 1. Create a Gradio Space on Hugging Face targeting `zero-a10g` hardware (available with HF Pro).
-2. Upload `README.md`, `requirements.txt`, and `app.py` from `orrery-zero/hf_cloud/space_zerogpu/` to the root of your Space repository. Copy `orrery/document_prompts.py` and `orrery/formats.py` into an `orrery/` subdirectory of the Space so checkpoint prompts use the training document format.
+2. Upload `README.md`, `requirements.txt`, and `app.py` from `orrery-zero/hf_cloud/space_zerogpu/` to the root of your Space repository. Copy these files from the repository's `orrery/` directory into an `orrery/` subdirectory of the Space: `__init__.py`, `configuration_orrery.py`, `modeling_orrery.py`, `delta_core.py`, `v3_core.py`, `fused_deltanet.py`, `document_prompts.py` and `formats.py`. The model loads with these in-package classes; `app.py` refuses to load a model (before any download) if one of the required modules is missing. Optional: `fused_deltanet_hip.py` for AMD.
 3. Optional Space configuration:
-   - Set **Variable** `ORRERY_MODEL_ID` to your packaged Hub repo (e.g., `your-user/orrery-zero-1b-v3`), or paste any repo ID / local path directly into the Studio UI.
+   - Set **Variable** `ORRERY_MODEL_ID` to your packaged Hub repo (e.g., `your-user/orrery-zero-1b-v3`), and optionally `ORRERY_ALLOWED_REPO_IDS` (comma separated) for further repos. Only allowlisted Hub repo IDs load; others are refused. Pin a revision per repo with `owner/name@revision` entries. Request-supplied local paths are refused unless they are under `ORRERY_ALLOWED_LOCAL_PATHS` (path-separator separated) or equal a local `ORRERY_MODEL_ID` directory.
    - If your checkpoint repo is private, add `HF_TOKEN` as a **Space Secret** (never commit tokens into files).
-4. Ensure your uploaded model repo includes self-contained `configuration_orrery.py`, `modeling_orrery.py`, `delta_core.py`, `v3_core.py`, and optional `fused_deltanet.py` (enforced by `orrery/push_to_hf.py`).
+4. Your model repo needs only the weights, `config.json` and tokenizer files. The Space never runs Python files from a model repo (`trust_remote_code` is always off); any `modeling_*.py`, `delta_core.py` and similar files in it are ignored.
