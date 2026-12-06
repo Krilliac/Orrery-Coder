@@ -2069,7 +2069,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=["fp32", "bf16"],
         default="fp32",
         help="Storage dtype of the Muon momentum, the NorMuon second moment and the AdamW moments of the dense "
-        "non-Muon parameters (--optimizer muon). bf16 halves that state (zero-core-1b-gqa: 3.95 GB -> 1.98 GB, i.e. "
+        "non-Muon parameters (--optimizer muon). bf16 halves that state (zero-core-1b-gqa: 4.14 GB -> 2.07 GB, i.e. "
         "Muon momentum 3.6 -> 1.8 GB plus embedding/norm Adam 0.54 -> 0.27 GB) and is "
         "written back by stochastic rounding; the update math stays fp32. Sparse Engram tables stay fp32",
     )
