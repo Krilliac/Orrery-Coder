@@ -449,3 +449,48 @@ def test_evaluate_model_records_tokenizer_provenance(tmp_path, monkeypatch):
                              device_spec="cpu", skip_bpb=True)
     assert entry["tokenizer"]["tag"] == "no-auto-bos"
     assert len(entry["tokenizer"]["tokenizer_json_sha256"]) == 64
+
+
+# --- E1 --recall-probes (plan C3-1) ---
+
+def test_recall_probes_cli_flags_parse():
+    args = H.parse_args(["--recall-probes", "--recall-window", "1024", "--recall-seed", "5"])
+    assert args.recall_probes and args.recall_window == 1024 and args.recall_seed == 5
+    assert H.parse_args([]).recall_probes is False
+
+
+def test_evaluate_model_scores_recall_probes_only_when_asked(tmp_path, monkeypatch):
+    from orrery import code_tokenizer, formats, wasi_factory
+    from test_recall_probes import Uniform
+
+    corpus = [f'T["k{i}"] = "{1000 + i}"\nThe code for k{i} is "amber basalt".\n' for i in range(100)]
+    tok = code_tokenizer.train_code_tokenizer(tmp_path / "tok", corpus, vocab_size=512)
+    sep = tok.get_vocab()[formats.FILE_SEP]
+
+    class Pool:
+        def __init__(self, *a, **k):
+            pass
+
+        def provenance(self):
+            return {}
+
+        def close(self):
+            pass
+
+    model = Uniform(len(tok))
+    model.config = SimpleNamespace(max_position_embeddings=2048)
+    meta = {"source_kind": "orrery_state_pt", "document_start": {"id": sep, "kind": "file_sep"}}
+    monkeypatch.setattr(wasi_factory, "WasiJudgePool", Pool)
+    monkeypatch.setattr(H, "load_eval_model_and_tokenizer", lambda *a, **kw: (model, tok, meta))
+    monkeypatch.setattr(H, "load_humaneval_tasks", lambda *a: [])
+    monkeypatch.setattr(H, "load_mbpp_sanitized_tasks", lambda *a, **kw: [])
+    monkeypatch.setattr(H, "evaluate_code_benchmark", lambda *a, **kw: {})
+    off = H.evaluate_model("stub", heldout_bpb_path=None, device_spec="cpu", skip_bpb=True)
+    assert "recall" not in off
+    on = H.evaluate_model("stub", heldout_bpb_path=None, device_spec="cpu", skip_bpb=True, recall_probes=True)
+    rec = on["recall"]
+    assert rec["window"] == 2048 and rec["n_items"] == 108 and rec["macro"]["acc"] == 0.0
+    assert rec["macro"]["value_nll"] == pytest.approx(math.log(len(tok)), abs=1e-4)
+    with pytest.raises(ValueError, match="exceeds the model context"):
+        H.evaluate_model("stub", heldout_bpb_path=None, device_spec="cpu", skip_bpb=True, recall_probes=True,
+                         recall_window=4096)

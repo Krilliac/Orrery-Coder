@@ -118,11 +118,25 @@ RUN_DEFAULTS: dict[str, Any] = {
     "heldout_docs_mid": 64,  # intermediate evals score only the primary held-out set, this many docs
     "heldout_lang_dir": None,  # dir of <lang>.jsonl held-out files: per-language bpb in the final eval (None = off)
     "heldout_lang_tokens": 200_000,  # scored tokens per language (only used when heldout_lang_dir is set)
+    "recall_probes": None,  # synthetic recall probes (eval/recall_probes.py): None = off, else a config dict, see RECALL_PROBE_KEYS
     "seed": 1337,
     "rung": "adhoc",
 }
 RUN_KEYS = tuple(RUN_DEFAULTS)
 LANG_EVAL_KEYS = ("heldout_lang_dir", "heldout_lang_tokens")
+RECALL_EVAL_KEYS = ("recall_probes",)
+# ``recall_probes`` config keys with their defaults (the resolved config, not the sparse spec value, is what a run uses).
+RECALL_PROBE_DEFAULTS: dict[str, Any] = {
+    "seed": 1337,
+    "kinds": ["mqar_py", "kv_json", "kv_en"],
+    "n_values": [4, 16, 64],
+    "fills": [0, 512, "fill"],
+    "items_per_cell": 4,
+    "mid_per_cell": 1,  # the cheap subset scored at intermediate eval points: first k items of every cell
+    "margin": 16,
+    "batch_size": 4,
+}
+RECALL_PROBE_KEYS = tuple(RECALL_PROBE_DEFAULTS)
 # Known ``optim_opts`` keys with their off/baseline values. ``normuon`` .. ``lm_head_lr_mult`` are keyword arguments of
 # ``HybridMuonAdamW.from_model``; ``z_loss_coef`` is applied to the model (OrreryForCausalLM.z_loss_coef). All are
 # export-free: they only change how weights are trained, never the exported Qwen3 inference graph.
@@ -221,7 +235,58 @@ def validate_spec(spec: dict[str, Any]) -> None:
             raise ValueError(f"{spec['rung']}: heldout_lang_dir needs eval='full' (throughput rungs run no evaluation)")
         if int(spec.get("heldout_lang_tokens", 0)) < 2:
             raise ValueError(f"{spec['rung']}: heldout_lang_tokens must be >= 2, got {spec.get('heldout_lang_tokens')!r}")
+    validate_recall_probes(spec)
     validate_optim_opts(spec["rung"], spec["optim_opts"])
+
+
+def _recall_probes_module():
+    """``orrery-zero/eval/recall_probes.py`` (a bare-name module, like run_e1_harness)."""
+    eval_dir = REPO_ROOT / "orrery-zero" / "eval"
+    if str(eval_dir) not in sys.path:
+        sys.path.insert(0, str(eval_dir))
+    import recall_probes
+
+    return recall_probes
+
+
+def recall_probe_config(spec: dict[str, Any]) -> dict[str, Any] | None:
+    """The resolved ``recall_probes`` config of a spec (defaults filled in), or None when the probes are off."""
+    cfg = spec.get("recall_probes")
+    return None if cfg is None else {**copy.deepcopy(RECALL_PROBE_DEFAULTS), **cfg}
+
+
+def validate_recall_probes(spec: dict[str, Any]) -> None:
+    cfg = spec.get("recall_probes")
+    if cfg is None:
+        return
+    rung = spec["rung"]
+    if not isinstance(cfg, dict):
+        raise ValueError(f"{rung}: recall_probes must be an object or null, got {type(cfg).__name__}")
+    bad = set(cfg) - set(RECALL_PROBE_KEYS)
+    if bad:
+        raise ValueError(f"{rung}: unknown recall_probes keys {sorted(bad)}; known: {list(RECALL_PROBE_KEYS)}")
+    if spec["eval"] != "full":
+        raise ValueError(f"{rung}: recall_probes needs eval='full' (throughput rungs run no evaluation)")
+    full = recall_probe_config(spec)
+    for key in ("items_per_cell", "mid_per_cell", "batch_size", "seed", "margin"):
+        if isinstance(full[key], bool) or not isinstance(full[key], int):
+            raise ValueError(f"{rung}: recall_probes.{key} must be an integer, got {full[key]!r}")
+    for key in ("items_per_cell", "mid_per_cell", "batch_size"):
+        if full[key] < 1:
+            raise ValueError(f"{rung}: recall_probes.{key} must be >= 1, got {full[key]!r}")
+    if full["margin"] < 0:
+        raise ValueError(f"{rung}: recall_probes.margin must be >= 0")
+    for key in ("kinds", "n_values", "fills"):
+        if not isinstance(full[key], list) or not full[key]:
+            raise ValueError(f"{rung}: recall_probes.{key} must be a non-empty list, got {full[key]!r}")
+    _rp = _recall_probes_module()
+    unknown = [k for k in full["kinds"] if k not in _rp.KINDS]
+    if unknown:
+        raise ValueError(f"{rung}: unknown recall_probes.kinds {unknown}; known: {list(_rp.KINDS)}")
+    if any(isinstance(n, bool) or not isinstance(n, int) or n < 2 for n in full["n_values"]):
+        raise ValueError(f"{rung}: recall_probes.n_values must be integers >= 2, got {full['n_values']!r}")
+    if any(f != "fill" and (isinstance(f, bool) or not isinstance(f, int) or f < 0) for f in full["fills"]):
+        raise ValueError(f"{rung}: recall_probes.fills must be non-negative integers or 'fill', got {full['fills']!r}")
 
 
 def validate_optim_opts(rung: str, opts: Any) -> None:
@@ -359,9 +424,12 @@ def data_fingerprint(data_dir: Path, tokenizer_dir: Path, heldout_dir: Path | No
 
 def _hash_view(spec: dict[str, Any]) -> dict[str, Any]:
     """``spec`` without the per-language held-out keys when that evaluation is off (hash / diff identity)."""
+    out = dict(spec)
     if spec.get("heldout_lang_dir") is None:
-        return {k: v for k, v in spec.items() if k not in LANG_EVAL_KEYS}
-    return dict(spec)
+        out = {k: v for k, v in out.items() if k not in LANG_EVAL_KEYS}
+    if spec.get("recall_probes") is None:
+        out = {k: v for k, v in out.items() if k not in RECALL_EVAL_KEYS}
+    return out
 
 
 def spec_hash(spec: dict[str, Any], fingerprint: dict[str, Any], device_type: str | None = None,
@@ -395,7 +463,12 @@ def evaluation_identity(spec: dict[str, Any]) -> dict[str, Any]:
         except (FileNotFoundError, ValueError) as exc:
             # Listing and the ordinary preflight must still explain a missing input before training.
             heldout_lang = {"unavailable": str(exc)}
-    return {"code_sha256": code_hashes(), "runner_sha256": RUNNER_SHA256, "heldout_lang_sha256": heldout_lang}
+    identity = {"code_sha256": code_hashes(), "runner_sha256": RUNNER_SHA256, "heldout_lang_sha256": heldout_lang}
+    cfg = recall_probe_config(spec)
+    if cfg is not None:  # only when set: a run without probes keeps its historical identity
+        gen = REPO_ROOT / "orrery-zero" / "eval" / "recall_probes.py"
+        identity["recall_probes"] = {"config": cfg, "seq_len": int(spec["seq_len"]), "generator_sha256": _sha256_file(gen)}
+    return identity
 
 
 def receipt_state(path: Path, expected_hash: str) -> str:
@@ -860,6 +933,31 @@ def eval_val_shard(
         out["unigram_ce_nats"] = h
         out["unigram_bpb"] = h * n_tok / (max(1, bytes_i) * math.log(2.0))
     return out
+
+
+def build_recall_items(ctx: DataContext, spec: dict[str, Any]) -> list[Any]:
+    """The probe set of a spec (empty list is never returned: an over-window grid raises before training starts)."""
+    cfg = recall_probe_config(spec)
+    assert cfg is not None
+    return _recall_probes_module().generate_probe_set(
+        ctx.tok, seed=cfg["seed"], kinds=cfg["kinds"], n_values=cfg["n_values"], fills=cfg["fills"],
+        items_per_cell=cfg["items_per_cell"], window=int(spec["seq_len"]), margin=cfg["margin"],
+        doc_start_id=ctx.doc_start_id,
+    )
+
+
+def eval_recall(model: Any, items: Sequence[Any], spec: dict[str, Any], device: Any, *, full: bool) -> dict[str, Any]:
+    """Score the probe set (``full``) or its cheap per-cell subset at the trained window; main-head logits only."""
+    rp = _recall_probes_module()
+    cfg = recall_probe_config(spec)
+    assert cfg is not None
+    chosen = list(items) if full else rp.subset_per_cell(items, cfg["mid_per_cell"])
+    res = rp.score_recall_probes(
+        model, chosen, device=device, window=int(spec["seq_len"]), batch_size=cfg["batch_size"],
+        amp=lambda: _amp(device), bootstrap=1000 if full else 0, ci_seed=int(spec["seed"]),
+    )
+    res["subset"] = not full
+    return res
 
 
 def eval_heldout(
@@ -1356,6 +1454,7 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
             **loader_kw,
         )
 
+        recall_items = build_recall_items(ctx, spec) if (do_eval and recall_probe_config(spec) is not None) else None
         reset_resolved_deltanet_backends()
         mids = intermediate_eval_steps(total_steps, int(spec["eval_points"])) if do_eval else []
         loss_buf = torch.zeros(total_steps, dtype=torch.float32, device=device)  # main-head CE only, MTP excluded
@@ -1412,6 +1511,8 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
                         names=names,
                         max_docs=None if full else int(spec["heldout_docs_mid"]),
                     )
+                    if recall_items is not None:
+                        point["recall"] = eval_recall(model, recall_items, spec, device, full=full)
                     if full and spec.get("heldout_lang_dir") is not None:
                         point["heldout_lang"] = eval_lang_heldout(
                             model,
@@ -1511,6 +1612,9 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
                 final["heldout_lang"] = fin["heldout_lang"]
                 final["heldout_lang_macro_bpb"] = fin["heldout_lang"]["macro_bpb"]
                 final["heldout_lang_macro_disjoint_bpb"] = fin["heldout_lang"]["macro_disjoint_bpb"]
+            if "recall" in fin:
+                final["recall"] = fin["recall"]
+                final["recall_gain_macro"] = fin["recall"]["macro"]["recall_gain"]
             final["heldout_primary_name"] = ctx.heldout_primary
             final["heldout_primary_bpb"] = ho[ctx.heldout_primary]["bpb"] if ctx.heldout_primary else None
             final["gap_val_minus_train_ce"] = fin["val_ce_nats"] - train_ce_last
@@ -1676,8 +1780,12 @@ def receipt_metric(rec: dict[str, Any], metric: str) -> float | None:
         v = final.get("heldout_lang_macro_bpb")
     elif metric == "lang_macro_disjoint":
         v = final.get("heldout_lang_macro_disjoint_bpb")
+    elif metric == "recall":
+        # lower-is-better like every other metric: the NEGATED macro recall gain, so ``decide`` gain = cand - base recall_gain
+        g = final.get("recall_gain_macro")
+        v = None if g is None else -float(g)
     else:
-        raise ValueError(f"metric must be val, heldout, lang_macro or lang_macro_disjoint, got {metric!r}")
+        raise ValueError(f"metric must be val, heldout, lang_macro, lang_macro_disjoint or recall, got {metric!r}")
     return None if v is None else float(v)
 
 
@@ -1937,6 +2045,10 @@ def _incomparable(
                     for key in (("sha256", "disjoint_tokens_scored", "disjoint_docs_scored", "disjoint_utf8_bytes")
                                 if use == "lang_macro_disjoint" else ("sha256", "tokens_scored", "docs_scored", "utf8_bytes")):
                         need(f"heldout_lang[{lang}].{key}", la["langs"][lang].get(key), lb["langs"][lang].get(key))
+        elif use == "recall":
+            for key in ("probe_set_hash", "window"):
+                need(f"final.recall.{key}", _dig(a, f"final.recall.{key}"), _dig(b, f"final.recall.{key}"))
+            need("final.recall.n_items", _dig(a, "final.recall.n_items"), _dig(b, "final.recall.n_items"))
         else:
             na, nb = _dig(a, "final.heldout_primary_name"), _dig(b, "final.heldout_primary_name")
             need("final.heldout_primary_name", na, nb)
@@ -2039,6 +2151,8 @@ def summarize(
             "heldout_bpb": {s: receipt_metric(recs[s], "heldout") for s in seeds},
             "lang_macro_bpb": {s: receipt_metric(recs[s], "lang_macro") for s in seeds},
             "lang_macro_disjoint_bpb": {s: receipt_metric(recs[s], "lang_macro_disjoint") for s in seeds},
+            "recall_neg_gain": {s: receipt_metric(recs[s], "recall") for s in seeds},
+            "recall_gain_macro": {s: (recs[s].get("final") or {}).get("recall_gain_macro") for s in seeds},
             "heldout_name": sorted({str((recs[s].get("final") or {}).get("heldout_primary_name")) for s in seeds}),
             "train_ce_last50": {s: (recs[s].get("final") or {}).get("train_ce_last50") for s in seeds},
             "warm_tok_s": _mean([(recs[s].get("train") or {}).get("warm_tok_s") for s in seeds]),
@@ -2113,7 +2227,8 @@ def summarize(
                     dec = _blocked("INCOMPARABLE", bad) if bad else None
                 label_disjoint_comparison = use_disjoint or (dec is None and has_disjoint)
                 if dec is None:
-                    key = {"heldout": "heldout_bpb", "lang_macro": "lang_macro_bpb", "lang_macro_disjoint": "lang_macro_disjoint_bpb"}.get(use, "val_bpb")
+                    key = {"heldout": "heldout_bpb", "lang_macro": "lang_macro_bpb", "lang_macro_disjoint": "lang_macro_disjoint_bpb",
+                           "recall": "recall_neg_gain"}.get(use, "val_bpb")
                     base_vals = {s: v for s, v in ((s, receipt_metric(base_recs[s], use)) for s in base_recs) if v is not None}
                     cand_vals = {s: v for s, v in row[key].items() if v is not None}
                     toks_cost = None
@@ -2124,8 +2239,9 @@ def summarize(
                     dec["metric_gain"] = {}
                     has_lang = any(v is not None for v in row["lang_macro_bpb"].values())
                     show_disjoint = has_disjoint and (allow_incomplete_provenance or not comparison_incomplete)
+                    has_recall = any(v is not None for v in row["recall_neg_gain"].values())
                     for m in ("val", "heldout", *(("lang_macro",) if has_lang else ()),
-                              *(("lang_macro_disjoint",) if show_disjoint else ())):
+                              *(("lang_macro_disjoint",) if show_disjoint else ()), *(("recall",) if has_recall else ())):
                         if m != use and mismatches(m):
                             dec["metric_gain"][m] = None  # the other metric is not comparable: show nothing, not a wrong delta
                             continue
@@ -2175,6 +2291,10 @@ def format_summary(rows: Sequence[dict[str, Any]]) -> str:
                 status = "scores provisional" if dm else "provenance override active"
             lines.append(f"   lang_macro_disjoint {status} (incomplete training provenance for "
                          f"{_format_incomplete_receipts(provenance['receipts'])})")
+        rg = [x for x in (row.get("recall_gain_macro") or {}).values() if x is not None]
+        if rg:
+            lines.append(f"   recall_gain macro mean={statistics.fmean(rg):+.4f} nats (higher = better)  "
+                         f"{_fmt_seeds(row['recall_gain_macro'])}")
         lm = [x for x in (row.get("lang_macro_bpb") or {}).values() if x is not None]
         if lm:
             lines.append(f"   lang_macro bpb mean={statistics.fmean(lm):.4f}  {_fmt_seeds(row['lang_macro_bpb'])}")
@@ -2216,7 +2336,8 @@ def format_summary(rows: Sequence[dict[str, Any]]) -> str:
             mg = dec.get("metric_gain") or {}
             lines.append(
                 "   mean gain vs baseline (positive = better): "
-                + "  ".join(f"{k} bpb {v:+.5f}" if v is not None else f"{k} bpb n/a" for k, v in mg.items())
+                + "  ".join(f"{k} {'nats' if k == 'recall' else 'bpb'} {v:+.5f}" if v is not None
+                            else f"{k} {'nats' if k == 'recall' else 'bpb'} n/a" for k, v in mg.items())
             )
             ld = dec.get("lang_deltas")
             if ld:
@@ -2256,7 +2377,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--force", action="store_true", help="re-run runs whose MEASURED receipt exists (also STALE ones)")
     ap.add_argument("--list", action="store_true", help="print the selected runs and their receipt state, then exit")
     ap.add_argument("--summarize", action="store_true", help="print the per-rung table and KEEP/DROP/TIE decisions")
-    ap.add_argument("--metric", choices=("auto", "val", "heldout", "lang_macro", "lang_macro_disjoint"), default="auto")
+    ap.add_argument("--metric", choices=("auto", "val", "heldout", "lang_macro", "lang_macro_disjoint", "recall"), default="auto")
     ap.add_argument(
         "--allow-incomplete-provenance", action="store_true",
         help="with --summarize: display provisional repository-disjoint results from incomplete or legacy provenance",

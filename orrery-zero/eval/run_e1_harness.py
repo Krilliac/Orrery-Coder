@@ -987,6 +987,33 @@ def e1_entries_comparable(a: dict[str, Any], b: dict[str, Any]) -> tuple[bool, s
     return True, "ok"
 
 
+def score_recall(
+    model: Any, tokenizer: Any, *, device: torch.device, doc_start: tuple[int | None, str] | None, window: int, seed: int,
+    items_per_cell: int = 4,
+) -> dict[str, Any]:
+    """Synthetic recall probes (``recall_probes.py``) at ``window`` tokens; fails closed over the model's context."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import recall_probes
+
+    ctx = getattr(getattr(model, "config", None), "max_position_embeddings", None)
+    if ctx is not None and int(window) > int(ctx):
+        raise ValueError(f"--recall-window {window} exceeds the model context {ctx}")
+    items = recall_probes.generate_probe_set(
+        tokenizer, seed=seed, items_per_cell=items_per_cell, window=int(window),
+        doc_start_id=None if doc_start is None else doc_start[0],
+    )
+    was_training = bool(getattr(model, "training", False))
+    if hasattr(model, "eval"):
+        model.eval()
+    try:
+        return recall_probes.score_recall_probes(model, items, device=device, window=int(window), ci_seed=seed)
+    finally:
+        if was_training and hasattr(model, "train"):
+            model.train()
+
+
 def evaluate_model(
     model_spec: str,
     *,
@@ -1014,6 +1041,9 @@ def evaluate_model(
     bpb_exact_window: bool = False,
     bpb_subsets: dict[str, Path] | None = None,
     data_manifest: Path | None = None,
+    recall_probes: bool = False,
+    recall_window: int = 2048,
+    recall_seed: int = 1337,
 ) -> dict[str, Any]:
     from orrery.wasi_factory import WasiJudgePool
 
@@ -1081,6 +1111,8 @@ def evaluate_model(
             manifest=scoring_manifest,
             doc_start=doc_start,
         )
+    if recall_probes:
+        entry["recall"] = score_recall(model, tok, device=device, doc_start=doc_start, window=recall_window, seed=recall_seed)
     sink: list[dict[str, Any]] | None = [] if dump_samples_path is not None else None
 
     # WASI bounds host access. Completion integrity retains a shared-interpreter
@@ -1154,6 +1186,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--limit-problems", type=int, default=None, help="Smoke-only cap per benchmark (full runs omit this)")
     parser.add_argument("--max-bpb-docs", type=int, default=None)
     parser.add_argument("--skip-bpb", action="store_true")
+    parser.add_argument(
+        "--recall-probes", action="store_true",
+        help="Also score the synthetic recall probes (eval/recall_probes.py): acc, value NLL, no-context NLL, recall gain",
+    )
+    parser.add_argument("--recall-window", type=int, default=2048, help="Probe window in tokens (the trained window)")
+    parser.add_argument("--recall-seed", type=int, default=1337)
     parser.add_argument("--skip-sampling", action="store_true")
     parser.add_argument(
         "--strip-prompt-tail",
@@ -1226,6 +1264,9 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             bpb_exact_window=args.bpb_exact_window,
             bpb_subsets=bpb_subsets or None,
             data_manifest=args.data_manifest,
+            recall_probes=args.recall_probes,
+            recall_window=args.recall_window,
+            recall_seed=args.recall_seed,
         )
         results.append(entry)
 
