@@ -1089,3 +1089,26 @@ def test_repo_cap_applies_per_repository_identity_not_per_spelling(tmp_path):
     assert 0 < len(big) < 10  # each spelling alone (5 docs) is under the cap; together they are over it
     assert sum(len(r["text"].encode()) for r in big) <= lang["repo_cap_bytes"]
 
+
+def test_revision_is_carried_to_train_and_heldout_rows_when_present(tmp_path):
+    spec = {"python": _many_repos("p", 30, 3)}
+    raw = tmp_path / "raw"
+    _write_raw(raw, spec)
+    rows = _read(raw / "python.jsonl")
+    for i, r in enumerate(rows):
+        if i % 3 == 0:
+            continue  # leave some rows without a revision (older corpora) -> field omitted, build still works
+        r["revision"] = "a" * 39 + str(i % 10) if i % 7 else ""  # empty string counts as absent
+    (raw / "python.jsonl").write_bytes(b"".join((json.dumps(r) + "\n").encode() for r in rows))
+    man = M.run_split(raw_dir=raw, split_dir=tmp_path / "split", workers=1, heldout_min_bytes=1000, heldout_max_bytes=20000)
+    gen = M.split_generation_dir(tmp_path / "split", man)
+    by_sha = {r["sha1"]: r.get("revision") for r in rows}
+    out = _read(gen / "train" / "python.jsonl") + _read(gen / "heldout" / "python.jsonl")
+    assert len(out) == len(rows)
+    for r in out:
+        want = by_sha[r["sha1"]] or None
+        assert r.get("revision") == want
+        assert ("revision" in r) == (want is not None)
+    assert any("revision" in r for r in _read(gen / "train" / "python.jsonl"))
+    assert any("revision" in r for r in _read(gen / "heldout" / "python.jsonl"))
+

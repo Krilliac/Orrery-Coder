@@ -303,7 +303,7 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
     t0 = time.time()
 
     seen: set[int] = set()
-    kept: list[tuple[str, str, str, str, str, str, int]] = []  # repo, path, text, sha1, license, source, nbytes
+    kept: list[tuple[str, str, str, str, str, str, int, str | None]] = []  # repo, path, text, sha1, license, source, nbytes, revision
     st = {
         "docs_in": 0,
         "bytes_in": 0,
@@ -352,6 +352,7 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
                 str(row.get("license") or ""),
                 str(row.get("source") or ""),
                 nbytes,
+                row["revision"] if isinstance(row.get("revision"), str) and row["revision"] else None,
             )
         )
     del seen
@@ -415,8 +416,10 @@ def split_language(task: dict[str, Any]) -> dict[str, Any]:
         dropped_by_cap = apply_repo_cap([(i, _canon(kept[i][0]), kept[i][6], kept[i][3]) for i in train_idx], cap, seed=seed, lang=lang)
         capped_repos = sorted({kept[i][0] for i in dropped_by_cap})
 
-    def _row(k: tuple[str, str, str, str, str, str, int]) -> bytes:
+    def _row(k: tuple[str, str, str, str, str, str, int, str | None]) -> bytes:
         obj = {"text": k[2], "lang": lang, "repo": k[0], "path": k[1], "license": k[4], "source": k[5], "sha1": k[3]}
+        if k[7] is not None:  # per-row provenance from the fetcher (source dataset commit); older corpora have none
+            obj["revision"] = k[7]
         return (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
 
     train_path = language_path(split_dir / "train", lang, for_write=True)
