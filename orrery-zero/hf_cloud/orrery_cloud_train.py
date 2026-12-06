@@ -38,7 +38,6 @@ import re
 import shutil
 import signal
 import stat
-import subprocess
 import sys
 import tempfile
 import threading
@@ -567,6 +566,33 @@ def assert_calibration_repo_empty(api_obj: Any, repo_id: str, token: str | None 
         )
 
 
+def preflight_checkpoint_repo(
+    api_obj: Any, checkpoint_repo: str, token: str | None, *, fresh_run: bool, calibrate: bool
+) -> None:
+    """Controller-side refusals that would otherwise fire inside the paid job: a checkpoint repo that does not exist
+    (a typo; only a first burst, ``fresh_run``, or a calibration may create it) and one that is not private. Read-only."""
+    kw: dict[str, Any] = {"repo_id": checkpoint_repo, "repo_type": "model"}
+    if token is not None:
+        kw["token"] = token
+    try:
+        info = api_obj.repo_info(**kw)
+    except Exception as exc:  # noqa: BLE001
+        if type(exc).__name__ not in ("RepositoryNotFoundError", "RevisionNotFoundError"):
+            raise
+        if fresh_run or calibrate:
+            return
+        raise RuntimeError(
+            f"Refusing --execute: checkpoint repo {checkpoint_repo!r} does not exist or this token cannot read it, so the "
+            f"job would train from step 0. Check --checkpoint-repo for a typo, or pass --fresh-run on the first burst of "
+            f"a run."
+        ) from exc
+    if getattr(info, "private", None) is not True:
+        raise RuntimeError(
+            f"Refusing --execute: checkpoint repo {checkpoint_repo!r} is not private, and the job would upload training "
+            f"state and weights to it. Make it private on the Hub (or use another repo)."
+        )
+
+
 def _derive_subset_manifest(manifest: dict[str, Any], max_train_shards: int, source_sha256: str) -> tuple[dict[str, Any], list[str]]:
     """Return (derived manifest, dropped train shard filenames) for the first ``max_train_shards`` shards.
 
@@ -736,6 +762,10 @@ def _check_proof_binding(proof: Mapping[str, Any], manifest: Mapping[str, Any], 
     Bound means either ``data_manifest_sha256`` equals the SOURCE manifest SHA-256 (for a shard subset, the
     ``subset.source_manifest_sha256`` recorded in the derived manifest), or the proof's per-file SHA-256 set
     covers every staged shard listed in the manifest.
+
+    For a derived manifest (shard subset or full stage) the source SHA-256 is the one the derived manifest declares
+    about itself, written by ``stage``: the worker cannot see the source manifest, so this binding trusts the stage-written
+    field; ``verify_manifest`` still hashes every staged shard against the derived manifest.
     """
     subset = manifest.get("subset")
     if not isinstance(subset, dict):
@@ -1731,6 +1761,37 @@ STAGE_COMMIT_MAX_BYTES = 4 * 1024 ** 3
 _STAGE_LAST_COMMIT_NAMES = ("data/manifest.json", STAGING_MANIFEST_NAME)
 
 
+_STALE_SCOPE_DIRS = ("orrery/", "tokenizer/", "orrery-zero/")
+_STALE_SCOPE_FILES = ("DECONTAMINATION-PROOF-ZERO.json", "FACTORY-MANIFEST.json", "data/manifest.json", STAGING_MANIFEST_NAME)
+
+
+def _delete_stale_staged_files(api_obj: Any, staging_repo: str, *, keep: set[str], token: str | None) -> list[str]:
+    """Delete, in one commit, the files the worker would download by wildcard (code, tokenizer, proof, manifests) that
+    the current stage does not write. Data shards and files outside that scope (README, .gitattributes) are left alone.
+    Returns the deleted paths; a listing or commit error raises (the worker would refuse the stale files later)."""
+    from huggingface_hub import CommitOperationDelete
+
+    list_kw: dict[str, Any] = {"repo_id": staging_repo, "repo_type": "dataset"}
+    if token is not None:
+        list_kw["token"] = token
+    existing = [str(n) for n in api_obj.list_repo_files(**list_kw)]
+    stale = sorted(
+        n for n in existing if n not in keep and (n in _STALE_SCOPE_FILES or n.startswith(_STALE_SCOPE_DIRS))
+    )
+    if not stale:
+        return []
+    commit_kw: dict[str, Any] = {
+        "repo_id": staging_repo,
+        "repo_type": "dataset",
+        "operations": [CommitOperationDelete(path_in_repo=n) for n in stale],
+        "commit_message": f"Remove {len(stale)} file(s) the current stage no longer contains",
+    }
+    if token is not None:
+        commit_kw["token"] = token
+    api_obj.create_commit(**commit_kw)
+    return stale
+
+
 def _stage_commit_batches(file_map: Mapping[str, Path]) -> list[list[str]]:
     """Split the staged names into commits of bounded file count and bytes (a thousand-shard bundle in one commit
     restarts from zero on any failure). The two manifests that make the bundle readable go in the LAST commit, so a
@@ -1999,6 +2060,12 @@ def stage_training_bundle(
             if token is not None:
                 commit_kw["token"] = token
             info = api_obj.create_commit(**commit_kw)
+        # The worker downloads code, tokenizer and proof by wildcard and refuses files its STAGING-MANIFEST does not
+        # list, so a reused staging repo must not keep files an earlier stage wrote (a removed or renamed module).
+        # Done after the adds, so a failed upload leaves the earlier complete bundle readable.
+        result["deleted_stale_files"] = _delete_stale_staged_files(
+            api_obj, staging_repo, keep=set(ordered_names), token=token
+        )
         result["executed"] = True
         result["commit_count"] = len(batches)
         result["commit_url"] = getattr(info, "commit_url", info)
@@ -2061,6 +2128,7 @@ def launch_cloud_training(
     calibration_data_dir: Path | None = None,
     max_train_shards: int | None = None,
     job_token_env: str | None = None,
+    allow_owner_token_in_job: bool = False,
     fresh_run: bool = False,
     allow_resume_mismatch: bool = False,
 ) -> dict[str, Any]:
@@ -2070,6 +2138,8 @@ def launch_cloud_training(
     plus this launch) is bypassed only by ``override_cumulative_cap``.
     ``job_token_env`` names an environment variable holding a fine-grained token (read access to the staging repo,
     write access to the checkpoint repo) that becomes the job's ``HF_TOKEN`` instead of the owner's login token.
+    Without it ``execute`` refuses unless ``allow_owner_token_in_job`` explicitly accepts handing the container the
+    owner's login token (write access to every repo the owner can write to).
     ``fresh_run`` tells the worker this is the first burst of a run, so a checkpoint repo that does not exist yet is
     created; without it a missing/unreadable repo refuses instead of silently training from step 0.
     ``allow_resume_mismatch`` lets a resumed burst run with settings that differ from the burst that wrote the state.
@@ -2341,8 +2411,9 @@ def launch_cloud_training(
         )
     if not job_token_env:
         resolution_warnings.append(
-            "The job receives your login token as HF_TOKEN (every repo you can write to). Pass --job-token-env NAME "
-            "with a fine-grained token limited to the staging repo (read) and the checkpoint repo (write)."
+            "--execute will REFUSE to hand the job your login token (every repo you can write to) as HF_TOKEN. Pass "
+            "--job-token-env NAME with a fine-grained token limited to the staging repo (read) and the checkpoint repo "
+            "(write), or --allow-owner-token-in-job to accept the owner token explicitly."
         )
     if resolution_warnings:
         spec["warnings"] = [*list(spec.get("warnings") or ()), *resolution_warnings]
@@ -2392,6 +2463,14 @@ def launch_cloud_training(
         dry["run_uv_job_kwargs"] = spec["run_uv_job_kwargs"]
         return dry
 
+    if not job_token_env and not allow_owner_token_in_job:
+        raise RuntimeError(
+            "Refusing --execute: the job would receive your login token as HF_TOKEN, a credential that can write to every "
+            "repo you own and start paid jobs, inside a container that installs PyPI packages. Pass --job-token-env NAME "
+            "(a fine-grained token: read on the staging repo, write on the checkpoint repo), or "
+            "--allow-owner-token-in-job to accept the risk explicitly."
+        )
+
     from huggingface_hub import get_token
 
     eff_token = token if token is not None else get_token()
@@ -2404,6 +2483,7 @@ def launch_cloud_training(
     if calibrate:
         # Read-only: a calibration must start from an empty checkpoint repo (it never resumes or overwrites).
         assert_calibration_repo_empty(api_obj, eff_checkpoint, eff_token)
+    preflight_checkpoint_repo(api_obj, eff_checkpoint, eff_token, fresh_run=fresh_run, calibrate=calibrate)
     kw = dict(spec["run_uv_job_kwargs"])
     job_token = eff_token
     if job_token_env:
@@ -4572,6 +4652,12 @@ def main(argv: list[str] | None = None) -> Any:
         "to hand the job instead of your login token",
     )
     sp_launch.add_argument(
+        "--allow-owner-token-in-job",
+        action="store_true",
+        help="Let --execute hand the job your login token as HF_TOKEN when no --job-token-env is given "
+        "(it can write to every repo you own; prefer a fine-grained token)",
+    )
+    sp_launch.add_argument(
         "--fresh-run",
         action="store_true",
         help="First burst of a run: create the checkpoint repo if it does not exist (otherwise a missing repo refuses)",
@@ -4720,6 +4806,7 @@ def main(argv: list[str] | None = None) -> Any:
             calibration_data_dir=args.calibration_data_dir,
             max_train_shards=args.max_train_shards,
             job_token_env=args.job_token_env,
+            allow_owner_token_in_job=args.allow_owner_token_in_job,
             fresh_run=args.fresh_run,
             allow_resume_mismatch=args.allow_resume_mismatch,
         )

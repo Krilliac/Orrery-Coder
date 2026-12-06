@@ -29,6 +29,9 @@ class _RecordingHub:
     def create_repo(self, **kw):
         type(self).calls.append(("create_repo", kw))
 
+    def list_repo_files(self, **kw):
+        return []
+
     def create_commit(self, **kw):
         type(self).calls.append(("create_commit", kw))
         for op in kw["operations"]:

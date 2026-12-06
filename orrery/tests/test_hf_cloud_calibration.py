@@ -69,7 +69,8 @@ def _launch(ct, ledger: Path, **kw):
 
 
 def _execute(ct, ledger, api, **kw):
-    return _launch(ct, ledger, execute=True, token="tok", api=api, staging_repo="u/s", checkpoint_repo="u/c", **kw)
+    return _launch(ct, ledger, execute=True, token="tok", api=api, staging_repo="u/s", checkpoint_repo="u/c",
+                   allow_owner_token_in_job=True, **kw)
 
 
 class _Job:
@@ -78,11 +79,23 @@ class _Job:
 
 
 class _OkApi:
+    repo_exists = True  # a test sets False / repo_private = False to exercise the controller-side repo preflight
+    repo_private = True
+
     def __init__(self):
         self.submitted: list[dict] = []
 
     def list_repo_files(self, repo_id, repo_type=None, token=None):
         return []
+
+    def repo_info(self, repo_id, repo_type=None, token=None):
+        if not self.repo_exists:
+            from huggingface_hub.errors import RepositoryNotFoundError
+
+            exc = RepositoryNotFoundError.__new__(RepositoryNotFoundError)  # its __init__ needs an HTTP response
+            Exception.__init__(exc, f"404 Repository Not Found for url: {repo_id}")
+            raise exc
+        return type("Info", (), {"private": self.repo_private})()
 
     def run_uv_job(self, **kw):
         self.submitted.append(kw)
@@ -754,7 +767,7 @@ def test_execute_refuses_stray_ledger_env_var(ct, tmp_path, monkeypatch):
     monkeypatch.setenv("ORRERY_HF_SPEND_LEDGER", str(tmp_path / "stray.json"))
     api = _OkApi()
     data = _cal_data_dir(tmp_path)
-    kw = dict(execute=True, token="tok", api=api, staging_repo="u/s", checkpoint_repo="u/c")
+    kw = dict(execute=True, token="tok", api=api, staging_repo="u/s", checkpoint_repo="u/c", allow_owner_token_in_job=True)
     with pytest.raises(ValueError, match="ORRERY_HF_SPEND_LEDGER is set"):
         _launch(ct, None, calibration_data_dir=data, **kw)
     assert api.submitted == []
@@ -1039,7 +1052,7 @@ def test_calibration_execute_without_data_dir_is_refused_and_dry_run_warns(ct, t
         ct.launch_cloud_training(
             profile="core-1b-gqa", preset="zero-core-1b-gqa", flavor="h200", max_minutes=12, recipe="d1",
             calibrate_minutes=5, compile=False, spend_ledger_path=tmp_path / "l.json", execute=True, token="t", api=api,
-            staging_repo="u/s", checkpoint_repo="u/c",
+            staging_repo="u/s", checkpoint_repo="u/c", allow_owner_token_in_job=True,
         )
     assert api.submitted == []
     dry = ct.launch_cloud_training(

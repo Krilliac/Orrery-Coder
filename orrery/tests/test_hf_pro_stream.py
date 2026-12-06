@@ -193,6 +193,9 @@ def test_push_to_hf_retains_delta_v3_zero_allowlisted_files(tmp_path, monkeypatc
         def create_repo(self, **kw):
             captured["create_repo"] = kw
 
+        def list_repo_files(self, **kw):
+            return []
+
         def create_commit(self, repo_id, operations, **kw):
             captured["repo_id"] = repo_id
             captured["repo_type"] = kw.get("repo_type")
@@ -1279,6 +1282,12 @@ def test_cloud_train_stage_and_launch_dry_run_and_execute(tmp_path):
         def create_repo(self, **kw):
             stage_calls.append({"create_repo": kw})
 
+        def list_repo_files(self, **kw):
+            return []
+
+        def repo_info(self, **kw):
+            return type("Info", (), {"private": True})()
+
         def create_commit(self, **kw):
             stage_calls.append({"create_commit": kw})
             return type("Commit", (), {"commit_url": "https://huggingface.co/datasets/u/orrery-zero-staging/commit/1"})()
@@ -1336,6 +1345,7 @@ def test_cloud_train_stage_and_launch_dry_run_and_execute(tmp_path):
         token=secret_tok,
         api=FakeApi(),
         spend_ledger_override=True,
+        allow_owner_token_in_job=True,
     )
     assert exec_launch["executed"] is True
     assert secret_tok not in json.dumps(exec_launch)
@@ -2003,16 +2013,20 @@ def test_new1_allow_multi_gpu_refused_and_new6_total_tokens_required(tmp_path):
         ct.main(["launch", "--profile", "free-credit-smoke", "--allow-multi-gpu"])
 
     class Api:
+        def repo_info(self, **kw):
+            return type("Info", (), {"private": True})()
+
         def run_uv_job(self, **kw):
             return type("Job", (), {"id": "j", "url": "u"})()
 
     with pytest.raises(ValueError, match="--total-tokens"):
         ct.launch_cloud_training(
-            staging_repo="u/s", checkpoint_repo="u/c", execute=True, token="hf_TotalTok123456", api=Api()
+            staging_repo="u/s", checkpoint_repo="u/c", execute=True, token="hf_TotalTok123456", api=Api(),
+            allow_owner_token_in_job=True,
         )
     ok = ct.launch_cloud_training(
         staging_repo="u/s", checkpoint_repo="u/c", total_tokens=5_000_000, execute=True,
-        token="hf_TotalTok123456", api=Api(), spend_ledger_override=True,
+        token="hf_TotalTok123456", api=Api(), spend_ledger_override=True, allow_owner_token_in_job=True,
     )
     assert ok["executed"] is True
     # Dry runs do not need a horizon, but carry it through when given

@@ -269,13 +269,14 @@ def test_114_the_worker_deadline_epoch_is_taken_right_before_the_submit(ct, tmp_
 
     t0 = time.time()
     _plain_launch(ct, tmp_path, execute=True, token="tok", api=api, staging_repo="u/s", checkpoint_repo="u/c",
-                  total_tokens=10**9, linux_resolver=slow_resolver)
+                  total_tokens=10**9, linux_resolver=slow_resolver, allow_owner_token_in_job=True)
     args = api.submitted[0]["script_args"]
     epoch = float(args[args.index("--launch-epoch") + 1])
     assert epoch >= t0 + 0.35 and epoch <= time.time() + 1
     api2 = _OkApi()
     _plain_launch(ct, tmp_path, execute=True, token="tok", api=api2, staging_repo="u/s", checkpoint_repo="u/c",
-                  total_tokens=10**9, launch_epoch=1234.5, override_cumulative_cap=True)
+                  total_tokens=10**9, launch_epoch=1234.5, override_cumulative_cap=True,
+                  allow_owner_token_in_job=True)
     args2 = api2.submitted[0]["script_args"]
     assert args2[args2.index("--launch-epoch") + 1] == "1234.500"  # an explicit epoch is honoured
 
@@ -294,6 +295,52 @@ def test_80_the_job_can_get_a_scoped_token_and_the_default_warns(ct, tmp_path, m
     plain = _plain_launch(ct, tmp_path, spend_ledger_path=tmp_path / "spend-dry.json")
     assert plain["job_token_scoped"] is False
     assert any("--job-token-env" in w for w in plain["warnings"])
+
+
+def test_80_execute_refuses_to_hand_the_job_the_owner_token_unless_explicitly_allowed(ct, tmp_path):
+    api = _OkApi()
+    with pytest.raises(RuntimeError, match="--allow-owner-token-in-job"):
+        _plain_launch(ct, tmp_path, execute=True, token="hf_OwnerLoginToken1", api=api, staging_repo="u/s",
+                      checkpoint_repo="u/c", total_tokens=10**9)
+    assert api.submitted == []  # refused before the ledger entry and the submit
+    assert not (tmp_path / "spend.json").exists() or "pending" not in (tmp_path / "spend.json").read_text(encoding="utf-8")
+    res = _plain_launch(ct, tmp_path, execute=True, token="hf_OwnerLoginToken1", api=api, staging_repo="u/s",
+                        checkpoint_repo="u/c", total_tokens=10**9, allow_owner_token_in_job=True)
+    assert api.submitted[0]["secrets"] == {"HF_TOKEN": "hf_OwnerLoginToken1"} and res["job_token_scoped"] is False
+    parser_src = (AUDIT_DIR / "orrery_cloud_train.py").read_text(encoding="utf-8")
+    assert '"--allow-owner-token-in-job"' in parser_src and "allow_owner_token_in_job=args.allow_owner_token_in_job" in parser_src
+
+
+def test_31_40_56_the_launcher_refuses_a_missing_or_public_checkpoint_repo_before_any_spend(ct, tmp_path):
+    kw = dict(execute=True, token="tok", staging_repo="u/s", checkpoint_repo="u/c", total_tokens=10**9,
+              allow_owner_token_in_job=True)
+    missing = _OkApi()
+    missing.repo_exists = False
+    with pytest.raises(RuntimeError, match="does not exist.*--fresh-run"):
+        _plain_launch(ct, tmp_path, api=missing, **kw)
+    assert missing.submitted == []
+    public = _OkApi()
+    public.repo_private = False
+    with pytest.raises(RuntimeError, match="is not private"):
+        _plain_launch(ct, tmp_path, api=public, **kw)
+    assert public.submitted == []
+    first_burst = _OkApi()
+    first_burst.repo_exists = False
+    _plain_launch(ct, tmp_path, api=first_burst, fresh_run=True, override_cumulative_cap=True, **kw)
+    assert len(first_burst.submitted) == 1  # --fresh-run: the worker creates the repo (private)
+
+
+def test_the_cloud_tests_do_not_depend_on_how_full_the_temp_volume_is(tmp_path):
+    assert shutil.disk_usage(tmp_path).free >= 8 * 1024**3  # conftest.py: the 256 MB snapshot margin never trips by accident
+
+
+def test_8_the_harvest_judge_sandbox_has_a_single_read_only_preopen_and_no_inherited_environment():
+    src = (_HF_CLOUD_DIR.parents[1] / "orrery" / "wasm_python_eval.py").read_text(encoding="utf-8")
+    assert src.count("preopen_dir(") == 1
+    assert "fs_mutable=False" in src.split("preopen_dir(")[1].splitlines()[0]
+    assert "inherit_env" not in src and "inherit_stdin" not in src and "inherit_argv" not in src
+    harvest = (AUDIT_DIR / "zerogpu_daily_harvest.py").read_text(encoding="utf-8")
+    assert "WasiJudgePool(rt, workers=4)" in harvest and "never as a native process" in harvest
 
 
 # --------------------------------------------------------------------------------------------------- logs (#4)
@@ -612,10 +659,12 @@ def test_91_a_failed_training_run_leaves_a_failure_receipt(ct, tmp_path, monkeyp
 
 
 def test_83_a_multi_gpu_node_is_refused_instead_of_spawning_a_broken_torchrun(ct, tmp_path, monkeypatch):
+    import subprocess
+
     import torch
 
     spawned: list[object] = []
-    monkeypatch.setattr(ct.subprocess, "run", lambda *a, **k: spawned.append(a) or types.SimpleNamespace(returncode=0))
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: spawned.append(a) or types.SimpleNamespace(returncode=0))
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
     monkeypatch.delenv("LOCAL_RANK", raising=False)
@@ -719,10 +768,19 @@ class _StageApi:
         self.repos: list[dict] = []
         self.commits: list[dict] = []
 
+    existing: list[str] = []  # files already in the staging repo (a reused repo)
+
     def create_repo(self, **kw):
         self.repos.append(kw)
 
+    def list_repo_files(self, **kw):
+        return list(self.existing)
+
     def create_commit(self, **kw):
+        deletes = [op.path_in_repo for op in kw["operations"] if type(op).__name__ == "CommitOperationDelete"]
+        if deletes:
+            self.commits.append({"repo_id": kw["repo_id"], "paths": [], "deleted": deletes, "sources": {}})
+            return types.SimpleNamespace(commit_url="https://example.invalid/commit/delete")
         self.commits.append({"repo_id": kw["repo_id"], "paths": [op.path_in_repo for op in kw["operations"]],
                              "sources": {op.path_in_repo: Path(op.path_or_fileobj).read_bytes() for op in kw["operations"]
                                          if op.path_in_repo.endswith(".json")}})
@@ -772,6 +830,33 @@ def test_81_the_staging_manifest_lists_every_non_data_file_with_its_hash(ct, tmp
     assert not any(name.startswith("data/") and name != "data/manifest.json" for name in listed)
     repo_root = AUDIT_DIR.parents[1]
     assert listed["orrery/train_lm.py"] == ct._sha256_file(repo_root / "orrery" / "train_lm.py")
+
+
+def test_81_stage_deletes_stale_code_and_tokenizer_files_from_a_reused_staging_repo(ct, tmp_path, shard_bundle):
+    fx = _full_stage_fixture(tmp_path, shard_bundle)
+    api = _StageApi()
+    api.existing = [
+        "orrery/removed_module.py", "orrery/train_lm.py", "tokenizer/special_tokens_map.json", "FACTORY-MANIFEST.json",
+        "orrery-zero/old_helper.py", "README.md", ".gitattributes", "data/shard_old.bin",
+    ]
+    res = _stage(ct, fx, dry_run=False, api=api, token="hf_StageSecret111")
+    deletes = [c for c in api.commits if c.get("deleted")]
+    assert len(deletes) == 1
+    staged = set(res["files"])
+    expected = sorted(n for n in api.existing if n not in staged and n.startswith(("orrery/", "tokenizer/", "orrery-zero/"))
+                      or n == "FACTORY-MANIFEST.json" and n not in staged)
+    assert deletes[0]["deleted"] == sorted(res["deleted_stale_files"]) == expected
+    assert "orrery/removed_module.py" in expected and "tokenizer/special_tokens_map.json" in expected
+    assert "README.md" not in expected and "data/shard_old.bin" not in expected  # outside the worker's wildcards
+    assert "orrery/train_lm.py" not in expected  # still staged: never deleted
+    assert api.commits[-1] is deletes[0]  # the deletion comes after every add, so a failed upload leaves the old bundle
+
+
+def test_81_a_clean_staging_repo_gets_no_deletion_commit(ct, tmp_path, shard_bundle):
+    fx = _full_stage_fixture(tmp_path, shard_bundle)
+    api = _StageApi()
+    res = _stage(ct, fx, dry_run=False, api=api, token="hf_StageSecret111")
+    assert res["deleted_stale_files"] == [] and not [c for c in api.commits if c.get("deleted")]
 
 
 def test_81_a_stale_root_level_identity_file_is_refused(ct, tmp_path):
@@ -919,3 +1004,25 @@ def test_82_a_parameter_disconnected_from_the_loss_fails_the_gradient_audit(ct, 
     assert [g["params_without_grad"] for g in audit["groups"] if g["params_without_grad"]] == [["dead_scalar"]]
     allowed = ct.run_training_preflight_checks(allowed_no_grad=["dead_scalar"], **common)
     assert allowed["checks"]["optimizer_group_grads"]["ok"] is True
+
+
+@pytest.mark.skipif(
+    os.environ.get("ORRERY_RUN_SLOW_PREFLIGHT") != "1",
+    reason="opt-in (ORRERY_RUN_SLOW_PREFLIGHT=1): builds the 20-layer zero-core-1b-gqa architecture at reduced width on CPU",
+)
+def test_82_the_strict_gradient_rule_holds_on_the_real_1b_architecture_at_reduced_width(ct, monkeypatch):
+    """The brief's worry: the strict every-parameter-gets-a-gradient rule could fail closed on the main preflight because
+    some auxiliary parameter of the real preset legitimately gets none. Same 20 GQA layers, head layout and flags as
+    ``zero-core-1b-gqa``, with the width cut so a CPU run takes about a minute."""
+    from orrery import train_lm
+
+    reduced = dict(train_lm.PRESETS["zero-core-1b-gqa"])
+    reduced.update(hidden_size=128, intermediate_size=352, num_attention_heads=4, num_key_value_heads=1,
+                   deltanet_heads=4, deltanet_head_dim=32)
+    assert reduced["num_trunk_layers"] == 20 and reduced["trunk_layer_types"] == ["gqa"] * 20
+    monkeypatch.setitem(train_lm.PRESETS, "reduced-1b-gqa", reduced)
+    receipt = ct.run_training_preflight_checks(preset="reduced-1b-gqa", device_spec="cpu", seq_len=32, batch_size=2,
+                                               overfit_max_steps=2, min_throughput_tok_s=None)
+    audit = receipt["checks"]["optimizer_group_grads"]
+    assert audit["ok"] is True, [g for g in audit["groups"] if g["params_without_grad"]]
+    assert all(not g["params_without_grad"] for g in audit["groups"])

@@ -600,7 +600,9 @@ def build_demo() -> Any:
                     seed_num,
                 ],
                 outputs=[out_code, out_telemetry],
-                api_name=False,  # a GPU endpoint with no deadline gate: UI only, never the API
+                # A GPU endpoint with no deadline gate. api_name=False only hides it from the generated API docs and
+                # gradio_client; it is NOT access control (the UI's own HTTP route still reaches the function).
+                api_name=False,
             )
         with gr.Tab("Batch Harvest API"):
             batch_prompts = gr.Code(label="Prompts JSON", language="json")

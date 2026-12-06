@@ -1155,6 +1155,50 @@ def test_a_missing_ledger_whose_lock_file_exists_is_refused(zb, tmp_path):
     assert not ledger.exists()
 
 
+def test_the_missing_ledger_grace_starts_when_the_ledger_is_first_seen_missing_not_when_the_lock_wait_began(
+    zb, tmp_path, monkeypatch
+):
+    import os
+    import threading
+
+    zh = zb.zh
+    ledger = tmp_path / "state" / "ledger.json"
+    ledger.parent.mkdir(parents=True)
+    lock_file = zh._lock_path(ledger)
+    lock_file.write_bytes(b"\x00")  # the creator opened the lock file; its ledger does not exist yet
+    monkeypatch.setattr(zh, "LEDGER_MISSING_GRACE_S", 0.5)
+
+    fd = os.open(str(lock_file), os.O_RDWR)
+    if os.name == "nt":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def release_then_create():
+        time.sleep(0.9)  # longer than the grace: the waiter spends it all waiting for the lock
+        if os.name == "nt":
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+        time.sleep(0.15)  # the creator finishes shortly after the waiter first sees the ledger missing
+        zh.save_ledger({"burst_log": []}, ledger)
+
+    thread = threading.Thread(target=release_then_create)
+    thread.start()
+    try:
+        with zh.ledger_lock(ledger, timeout=10.0):  # used to raise ZeroGPULedgerMissing straight after the lock wait
+            assert ledger.is_file()
+    finally:
+        thread.join()
+
+
 def test_a_first_use_ledger_is_fine_and_reads_leave_no_files(zb, tmp_path):
     zh = zb.zh
     ledger = tmp_path / "state" / "ledger.json"
@@ -1236,6 +1280,8 @@ def test_the_studio_event_is_not_exposed_through_the_api():
     src = (_HF_CLOUD_DIR / "space_zerogpu" / "app.py").read_text(encoding="utf-8")
     block = re.search(r"\.click\(\s*fn=studio_generate,.*?\n            \)", src, re.S)
     assert block and "api_name=False" in block.group(0)
+    # api_name=False hides the endpoint from the generated API; it is not access control, and the comment must not claim so.
+    assert "never the API" not in block.group(0) and "NOT access control" in block.group(0)
 
 
 @pytest.mark.parametrize("gate", [True, 1.0, "1", 2])

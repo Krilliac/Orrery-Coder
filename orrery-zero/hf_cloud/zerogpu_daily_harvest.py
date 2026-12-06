@@ -270,7 +270,7 @@ def ledger_lock(ledger_path: Path | None = None, *, timeout: float = LOCK_TIMEOU
 
     try:
         deadline = time.monotonic() + timeout
-        missing_deadline = time.monotonic() + LEDGER_MISSING_GRACE_S
+        missing_deadline: float | None = None  # starts at the FIRST missing observation, not at entry (lock waits)
         while True:
             while True:
                 try:
@@ -293,6 +293,8 @@ def ledger_lock(ledger_path: Path | None = None, *, timeout: float = LOCK_TIMEOU
             # (it writes the ledger before releasing the lock), then refuse.
             _unlock()
             locked = False
+            if missing_deadline is None:
+                missing_deadline = time.monotonic() + LEDGER_MISSING_GRACE_S
             if time.monotonic() >= missing_deadline:
                 raise ZeroGPULedgerMissing(
                     f"ZeroGPU ledger {p} is missing but its lock file exists; refusing to treat it as empty"
@@ -810,6 +812,8 @@ def harvest_zerogpu_daily(
         from orrery.wasi_factory import WasiJudgePool
 
         rt = Path(wasi_runtime_path) if wasi_runtime_path is not None else DEFAULT_WASI_RUNTIME
+        # Model-generated code runs inside the wasmtime/CPython-WASI guest (fuel, memory and output caps, one read-only
+        # preopen, no inherited environment: orrery/wasm_python_eval.py), never as a native process on this host.
         pool = WasiJudgePool(rt, workers=4)
         owns_pool = True
 
