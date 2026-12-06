@@ -214,6 +214,16 @@ def test_untrusted_multilang_results_are_counted(make_session, monkeypatch):  # 
     assert session.summary()["untrusted_multilang_samples"] == 2
 
 
+def test_close_logs_the_untrusted_multilang_count(make_session, monkeypatch, caplog):  # audit #117
+    import logging
+    session, _driver = make_session()
+    monkeypatch.setattr(session, "execute", lambda build, in_bundle_for, wall_s=None: (wire.UNTRUSTED, None, None))
+    wsb.run_multilang(session, multilang_request("py"))
+    with caplog.at_level(logging.WARNING, logger="orrery.exec_isolation"):
+        session.close()
+    assert any("1 multilang sample(s) failed as untrusted" in r.getMessage() for r in caplog.records)
+
+
 # ------------------------------------------------------------------------------------------------ #58 run timeout
 @pytest.mark.parametrize("lang", ["py", "cpp"])
 def test_run_step_keeps_its_requested_timeout_when_the_wall_budget_has_room(tmp_path, lang):  # audit #58
@@ -224,15 +234,24 @@ def test_run_step_keeps_its_requested_timeout_when_the_wall_budget_has_room(tmp_
         assert plan.steps[-1]["label"] == "run" and plan.steps[-1]["timeout_s"] == 2.0  # was 0.1 s
 
 
-def test_run_step_is_still_cut_to_fit_the_wall_budget(tmp_path):  # audit #58
+def test_a_short_run_after_a_compile_step_keeps_most_of_its_timeout(tmp_path):  # audit #58 (the shape the real caller builds)
+    request = multilang_request("cpp", source="x", timeout=2.0, compile_timeout=10.0)
+    assert request["limits"]["wall_time_s"] == 12.0  # executors.py sends wall = timeout + compile_timeout
+    caps = {"languages": {"cpp": "x"}}
+    for plan in (langspec.linux_multilang(request, JOB, caps, {}), langspec.win_multilang(wsb_config(tmp_path), request, JOB)):
+        run_t = plan.steps[-1]["timeout_s"]
+        assert 1.5 <= run_t < 2.0  # was 0.1 s: wall - margin - compile limit = 0
+
+
+def test_run_step_is_shortened_in_proportion_when_the_wall_budget_is_short(tmp_path):  # audit #58
     request = multilang_request("cpp", source="x", timeout=30.0, compile_timeout=10.0)
     request["limits"]["wall_time_s"] = 20.0
     plan = langspec.linux_multilang(request, JOB, {"languages": {"cpp": "x"}}, {})
-    compile_t, run_t = plan.steps[0]["timeout_s"], plan.steps[1]["timeout_s"]
-    assert compile_t + run_t + langspec.margin(20.0) <= 20.0 + 1e-9 and run_t == 20.0 - 2.0 - 10.0
-    request["limits"]["wall_time_s"] = 5.0  # nothing left after the compile step: the floor, as before
+    assert plan.steps[1]["timeout_s"] == pytest.approx(30.0 * (20.0 - langspec.margin(20.0)) / 40.0)  # 13.5 s of the requested 30 s
+    request["limits"]["wall_time_s"] = 0.1  # a hopeless budget still floors at 0.1 s
     plan = langspec.linux_multilang(request, JOB, {"languages": {"cpp": "x"}}, {})
     assert plan.steps[1]["timeout_s"] == 0.1
+    assert langspec.run_timeout(5.0, 100.0, 0.0) == 5.0  # nothing to compile: the full timeout when it fits
 
 
 # ------------------------------------------------------------------------------------------------ #1 result JSON cap
@@ -277,6 +296,26 @@ def test_a_credentialed_remote_url_in_a_git_config_is_refused(tmp_path, rel):  #
         mapping._scan(root)
 
 
+@pytest.mark.parametrize("rel", ["foo.git/config", "pkg/mod/cache/vcs/0123abcd/config"])
+def test_a_bare_repository_config_is_scanned_too(tmp_path, rel):  # audit #60
+    root = _tree(tmp_path, rel, '[remote "origin"]\n\turl = https://ghp_abc123@github.com/o/r.git\n')
+    (root / rel).parent.joinpath("objects").mkdir()
+    (root / rel).parent.joinpath("HEAD").write_text("ref: refs/heads/main\n")
+    with pytest.raises(ExecutionRefused, match="git config"):
+        mapping._scan(root)
+
+
+@pytest.mark.parametrize("header", ["AUTHORIZATION: basic eC1hY2Nlc3MtdG9rZW46Z2hzX2FiYw==", "Authorization: bearer ghs_abc"])
+def test_an_authorization_extraheader_in_a_git_config_is_refused(tmp_path, header):  # audit #60 (what actions/checkout writes)
+    root = _tree(tmp_path, ".git/config", '[http "https://github.com/"]\n\textraheader = %s\n' % header)
+    with pytest.raises(ExecutionRefused, match="git config"):
+        mapping._scan(root)
+
+
+def test_a_non_credential_extraheader_passes(tmp_path):  # audit #60
+    mapping._scan(_tree(tmp_path, ".git/config", '[http]\n\textraheader = X-Trace: 1\n'))
+
+
 def test_git_configs_without_credentials_pass(tmp_path):  # audit #60
     root = _tree(tmp_path, ".git/config", '[remote "origin"]\n\turl = https://github.com/o/r.git\n[remote "ssh"]\n\turl = ssh://git@github.com/o/r.git\n')
     mapping._scan(root)
@@ -294,6 +333,30 @@ def test_a_surprise_error_in_one_probe_does_not_hide_the_other_backend(monkeypat
     monkeypatch.setattr(wsb, "get_session", boom)
     monkeypatch.setattr(wsl, "get_session", lambda: linux)
     assert auto.auto_backend(kind="capabilities")["languages"] == {"py": "3"}
+
+
+def test_an_unexpected_probe_failure_is_logged(monkeypatch, caplog):  # audit #5 (a broken backend must be diagnosable)
+    import logging
+
+    def boom():
+        raise RuntimeError("driver exploded")
+    monkeypatch.setattr(wsb, "get_session", boom)
+    with caplog.at_level(logging.WARNING, logger="orrery.exec_isolation"):
+        assert auto._safe(lambda: wsb.get_session().capabilities())[0] is None
+    assert any("driver exploded" in (r.exc_text or "") or r.exc_info for r in caplog.records)
+
+
+def test_execution_guard_calls_warm_up_without_a_job_so_both_backends_are_probed(monkeypatch):  # audit #5 (pins the DEFERRED half)
+    """The only production caller (``execution_guard``'s adapter) passes no kind/lang, so ``warm_up()`` still probes both backends. Per-job routing
+    in ``auto._warm(kind, lang)`` is dormant until that adapter forwards the request; this test fails when it does, to be replaced."""
+    from orrery.exec_isolation import wsl
+    from orrery.execution_guard import ISOLATION_BACKENDS
+    calls = []
+    caps = lambda name: (lambda: calls.append(name) or {"languages": {"py": "3"}, "shells": {}})  # noqa: E731
+    monkeypatch.setattr(wsb, "get_session", lambda: types.SimpleNamespace(capabilities=caps("wsb"), ensure_ready=lambda: calls.append("wsb-ready")))
+    monkeypatch.setattr(wsl, "get_session", lambda: types.SimpleNamespace(capabilities=caps("wsl"), ensure_ready=lambda: calls.append("wsl-ready")))
+    ISOLATION_BACKENDS["auto"].warm_up()
+    assert sorted(calls) == ["wsb", "wsl"]
 
 
 def test_warm_up_prepares_only_the_backend_the_job_uses(monkeypatch):  # audit #5

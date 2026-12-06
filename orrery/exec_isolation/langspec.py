@@ -43,7 +43,9 @@ _EMPTY_PROJECT = "<Project />\n"
 MAX_TIMEOUT = 3600.0
 # A guest's result.json carries every step's stdout and stderr as base64 (4/3 of the bytes), and the host refuses a result larger than
 # ``MAX_RESULT_JSON``. The most steps a job has is 3 (dotnet restore, build, run); 4 leaves room. The output limits are therefore bounded so that
-# the worst case still fits, instead of letting a large limit turn into a refused (untrusted) result of an honest program.
+# the worst case still fits, instead of letting a large limit turn into a refused (untrusted) result of an honest program. Ceiling: an equal
+# stdout and stderr limit above 91962 bytes (about 92 KB) is refused for the whole eval (``_limits`` raises), it does not fail one sample.
+# The defaults (4000 / 1500 bytes in the executors and the protocol) are far below it.
 MAX_JOB_STEPS = 4
 RESULT_JSON_OVERHEAD = 64 << 10  # keys, labels, exit codes, error text
 
@@ -91,9 +93,18 @@ def margin(total_s: float) -> float:
 
 def run_timeout(run_t: float, wall: float, compile_total: float) -> float:
     """The run step's guest deadline: the requested ``run_t``, shortened only as far as the host's wall budget needs. The wall budget has
-    to cover the compile steps, the run step and ``margin(wall)``; whatever is left over caps the run step. (Subtracting the margin from
-    ``run_t`` itself turned a 2 s run in a 40 s budget into 0.1 s.)"""
-    return max(0.1, min(run_t, wall - margin(wall) - compile_total))
+    to cover the compile steps, the run step and ``margin(wall)``. When it has room the run keeps ``run_t``. When it does not, the shortfall
+    is shared in proportion: the run gets ``run_t * (wall - margin) / (compile_total + run_t)``. (Subtracting the margin from ``run_t``
+    itself turned a 2 s run in a 40 s budget into 0.1 s, and subtracting the compile steps' full LIMITS from the budget gave a compiled
+    job whose caller sets ``wall = timeout + compile_timeout`` exactly 0.1 s however long ``timeout`` was.)
+
+    Known limit: a compile that really uses its whole timeout, followed by a run that uses its whole (shortened) timeout, can still
+    overrun ``wall - margin``; the adapter's own wall deadline then fails that sample as a timeout. A compile normally ends far below
+    its limit, which is why the limit is not reserved in full."""
+    available = wall - margin(wall)
+    if compile_total + run_t <= available:
+        return run_t
+    return max(0.1, run_t * available / (compile_total + run_t))
 
 
 def _b64(data: bytes) -> str:

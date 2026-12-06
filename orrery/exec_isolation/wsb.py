@@ -556,11 +556,12 @@ class WsbSession:
             wire.safe_rmtree(base)  # only here: the VM is confirmed stopped, so the guest cannot race the deletion
 
     def summary(self) -> dict:
-        """Counters for the run report."""
-        return {"boots": len(self.boots), "restarts": self.restarts, "not_quiet_samples": self.not_quiet_samples,
-                "untrusted_tooluse_samples": self.untrusted_tooluse_samples,
-                "untrusted_multilang_samples": self.untrusted_multilang_samples,
-                "unresponsive_samples": self.unresponsive_samples, "vm_lost_samples": self.vm_lost_samples}
+        """Counters for the run report. Read under the counter lock, so the snapshot never straddles ``count_untrusted_multilang``."""
+        with self._counter_lock:
+            return {"boots": len(self.boots), "restarts": self.restarts, "not_quiet_samples": self.not_quiet_samples,
+                    "untrusted_tooluse_samples": self.untrusted_tooluse_samples,
+                    "untrusted_multilang_samples": self.untrusted_multilang_samples,
+                    "unresponsive_samples": self.unresponsive_samples, "vm_lost_samples": self.vm_lost_samples}
 
     def close(self) -> None:
         with self._state:
@@ -575,6 +576,11 @@ class WsbSession:
                 logging.getLogger("orrery.exec_isolation").warning(
                     "windows-sandbox: %d tool-use call(s) failed as untrusted (the tree could not be sent, or the guest's result was refused)",
                     self.untrusted_tooluse_samples)
+            with self._counter_lock:
+                untrusted_multilang = self.untrusted_multilang_samples
+            if untrusted_multilang:
+                logging.getLogger("orrery.exec_isolation").warning(
+                    "windows-sandbox: %d multilang sample(s) failed as untrusted (the guest's result was refused)", untrusted_multilang)
             if self.unresponsive_samples:
                 logging.getLogger("orrery.exec_isolation").warning(
                     "windows-sandbox: %d sample(s) got no answer from the guest (%d of them because the VM was gone); they are host trouble, "

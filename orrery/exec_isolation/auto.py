@@ -8,6 +8,8 @@
 """
 from __future__ import annotations
 
+import logging
+
 from orrery.execution_guard import ExecutionRefused
 from . import langspec, wsb, wsl
 
@@ -20,6 +22,7 @@ def _safe(call):
     except ExecutionRefused as exc:
         return None, str(exc)
     except Exception as exc:
+        logging.getLogger("orrery.exec_isolation").warning("auto isolation: a backend capability probe failed unexpectedly", exc_info=True)
         return None, "unexpected %s while probing" % type(exc).__name__
 
 
