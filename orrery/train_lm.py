@@ -69,6 +69,7 @@ sys.path.insert(0, str(ROOT))
 
 from orrery import formats  # noqa: E402
 from orrery.checkpointing import (  # noqa: E402
+    RUN_JSON_NAME,
     RUNS_DIRNAME,
     CheckpointRotator,
     NonFiniteStateError,
@@ -1807,7 +1808,7 @@ def package_hf_release_atomically(
     metrics: dict,
     samples: list[dict],
     source_snapshot: dict[str, bytes] | None = None,
-    parent_run_id: str | None = None,
+    parent_run_id: str | Iterable[str] | None = None,
 ) -> None:
     """``package_hf_release`` into a sibling staging directory, moved to ``release_dir`` only when complete.
 
@@ -1937,10 +1938,10 @@ RESUME_IGNORED_ARGS = (
     "attn_output_gate", "kv_short_conv", "embed_norm", "mtp_loss_weight",
 )
 # Flags with a non-None default: ``--resume`` refuses them only when written on the command line (see _RecordGiven).
-# ``preset`` is always ignored with --resume (the run is labelled RESUME_PRESET_LABEL, with or without --resume-state);
-# ``mtp_steps`` stays meaningful with --resume-state, where the state's saved value must match.
-RESUME_IGNORED_ALWAYS_IF_GIVEN = ("preset",)
-RESUME_IGNORED_IF_GIVEN = ("mtp_steps",)
+# ``preset`` and ``mtp_steps`` are ignored with --resume whether or not --resume-state is given: the model config
+# (including mtp_steps) always comes from the HF checkpoint, _build_config_from_args is never called, and the run is
+# labelled RESUME_PRESET_LABEL. Nothing compares the CLI value with the checkpoint's, so an explicit one is refused.
+RESUME_IGNORED_ALWAYS_IF_GIVEN = ("preset", "mtp_steps")
 RESUME_PRESET_LABEL = "from-checkpoint"
 
 
@@ -1950,8 +1951,6 @@ def _refuse_overrides_with_resume(args: argparse.Namespace) -> None:
     given = ["--" + name.replace("_", "-") for name in RESUME_IGNORED_ARGS if getattr(args, name, None) is not None]
     explicit = set(getattr(args, "explicit_args", ()) or ())
     given += ["--" + name.replace("_", "-") for name in RESUME_IGNORED_ALWAYS_IF_GIVEN if name in explicit]
-    if getattr(args, "resume_state", None) is None:
-        given += ["--" + name.replace("_", "-") for name in RESUME_IGNORED_IF_GIVEN if name in explicit]
     if given:
         raise ValueError(
             f"{', '.join(given)} cannot be combined with --resume: the model config comes from the checkpoint "
@@ -2592,10 +2591,36 @@ def _timed_eval(model: OrreryForCausalLM, val_batches: list[torch.Tensor], devic
     return result, time.perf_counter() - t_start
 
 
-def _check_release_dir_free(release_dir: Path, run_id: str | None, parent_run_id: str | None = None) -> None:
+def _lineage_run_ids(run_parent: dict[str, Any] | None) -> tuple[str, ...]:
+    """Run ids of the runs this one descends from: its parent, then the parent's parent, and so on (nearest first).
+
+    Read-only. Each ancestor is found through the ``run.json`` next to the state file recorded as its child's parent
+    (``runs/<run_id>/run.json``, which names its own ``parent``). The walk stops quietly at the first link that is
+    missing, unreadable or of the older flat layout, and never revisits an id (a corrupt cycle cannot loop).
+    """
+    ids: list[str] = []
+    link = run_parent
+    while isinstance(link, dict) and isinstance(link.get("run_id"), str) and link["run_id"] not in ids:
+        ids.append(link["run_id"])
+        state_file = link.get("file")
+        if not isinstance(state_file, str):
+            break
+        run_json = Path(state_file).parent / RUN_JSON_NAME
+        try:
+            link = json.loads(run_json.read_text(encoding="utf-8")).get("parent")
+        except (OSError, ValueError, AttributeError):
+            break
+    return tuple(ids)
+
+
+def _check_release_dir_free(
+    release_dir: Path, run_id: str | None, parent_run_id: str | Iterable[str] | None = None
+) -> None:
     """Refuse to write a release over one that another run produced (only reachable with an explicit --release-name).
 
-    A release written by this run's direct parent (the run this one resumes) is the same lineage and may be replaced.
+    A release written by this run or by any run it descends from (``parent_run_id`` is one id or all the ancestors'
+    ids, see ``_lineage_run_ids``) is the same lineage and may be replaced: a chain A -> B -> C where B was stopped
+    before it wrote a release must still let C replace A's.
     A directory that is not a release at all (no ``training_metrics.json``) is refused unless it is empty: the release
     swap moves the old directory aside and deletes it, which must never reach a user's data or tokenizer folder.
     """
@@ -2615,7 +2640,8 @@ def _check_release_dir_free(release_dir: Path, run_id: str | None, parent_run_id
     except (OSError, ValueError):
         existing = "unreadable"
     # A release with no run_id (written before run ids existed) is never this run's own: it is a clash.
-    if existing is None or (existing != run_id and not (parent_run_id is not None and existing == parent_run_id)):
+    lineage = {parent_run_id} if isinstance(parent_run_id, str) else set(parent_run_id or ())
+    if existing is None or (existing != run_id and existing not in lineage):
         raise ValueError(
             f"Release directory {release_dir} already holds the release of another run"
             f"{' (an older release that records no run_id)' if existing is None else ''} (run_id {existing!r}); "
@@ -3597,9 +3623,7 @@ def _main_body(
         planned_run_id = new_run_id()
         if is_main_process and args.release_name:
             # Before begin_run(): a refused launch must not leave an orphan runs/<run_id>/run.json behind.
-            _check_release_dir_free(
-                args.out / args.release_name, planned_run_id, run_parent.get("run_id") if run_parent is not None else None
-            )
+            _check_release_dir_free(args.out / args.release_name, planned_run_id, _lineage_run_ids(run_parent))
         if can_save_state:
             rotator = CheckpointRotator(
                 state_path,
@@ -4322,7 +4346,9 @@ def _main_body(
         # history entry belongs to an older step (or to the parent run, measured with its own val settings), so the
         # final validation is measured here, or reused from this run's initial validation when nothing changed since.
         final_val_linear = "fp8_live" if fp8_active else "plain"
-        if skip_post_loop_work and steps_completed > start_step:
+        # After a stop signal no evaluation runs. With FP8 even a zero-step stop would need a plain-linear pass (the
+        # initial validation ran on live FP8 matmuls), so that case also reports the last recorded evaluation.
+        if skip_post_loop_work and (steps_completed > start_step or fp8_active):
             final_val_linear = "not_measured_after_signal"
             final_record = history[-1]  # the last evaluation of the run: its own "step" says which step it describes
         elif fp8_active or steps_completed == start_step or history[-1].get("step") != steps_completed:
@@ -4529,7 +4555,7 @@ def _main_body(
             if not args.no_final_save and not skip_post_loop_work:
                 package_hf_release_atomically(
                     model, tokenizer, release_dir, metrics, samples, source_snapshot=source_snapshot,
-                    parent_run_id=run_parent.get("run_id") if run_parent is not None else None,
+                    parent_run_id=_lineage_run_ids(run_parent),
                 )
             _log_event(
                 "run_end",

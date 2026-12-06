@@ -364,6 +364,14 @@ def test_resume_with_state_still_refuses_an_explicit_preset():
         train_lm.main(["--resume", "some_checkpoint_dir", "--resume-state", "latest", "--preset", "tiny"])
 
 
+def test_resume_refuses_an_explicit_mtp_steps_with_or_without_state():
+    """#87: under --resume the model config (mtp_steps included) comes from the HF checkpoint and nothing compares the
+    CLI value with it, so --mtp-steps would be silently ignored; it is refused with and without --resume-state."""
+    for extra in ([], ["--resume-state", "latest"]):
+        with pytest.raises(ValueError, match=r"--mtp-steps cannot be combined with --resume"):
+            train_lm.main(["--resume", "some_checkpoint_dir", *extra, "--mtp-steps", "2"])
+
+
 def test_a_real_mismatch_is_still_refused_next_to_the_label():
     saved = {"preset": train_lm.RESUME_PRESET_LABEL, "seed": 1}
     with pytest.raises(checkpointing.ResumeMismatchError, match="seed"):
@@ -640,6 +648,45 @@ def test_atomic_release_never_deletes_a_directory_that_is_not_a_release(tmp_path
     with pytest.raises(ValueError, match="another run"):
         train_lm.package_hf_release_atomically(None, None, other, {"run_id": "R"}, [], parent_run_id="P")
     assert (other / "old.txt").is_file() and not calls
+
+
+def _run_dir(root: Path, run_id: str, parent: dict | None) -> Path:
+    run = root / "runs" / run_id
+    run.mkdir(parents=True)
+    (run / "run.json").write_text(json.dumps({"run_id": run_id, "parent": parent}), encoding="utf-8")
+    return run / "state.step00000002.pt"
+
+
+def test_release_lineage_reaches_back_through_a_run_that_wrote_no_release(tmp_path, monkeypatch):
+    """A -> B -> C where B was stopped by SIGTERM (state saved, no release): C may replace A's release (#110)."""
+    state_a = _run_dir(tmp_path, "A", None)
+    state_b = _run_dir(tmp_path, "B", {"run_id": "A", "step": 2, "file": str(state_a)})
+    parent_of_c = {"run_id": "B", "step": 4, "file": str(state_b)}
+    assert train_lm._lineage_run_ids(parent_of_c) == ("B", "A")
+    rel = _old_release(tmp_path / "rel", "A")
+    train_lm._check_release_dir_free(rel, "C", train_lm._lineage_run_ids(parent_of_c))
+    _fake_package(monkeypatch, {"new.txt": "new", "training_metrics.json": "{}"})
+    train_lm.package_hf_release_atomically(
+        None, None, rel, {"run_id": "C"}, [], parent_run_id=train_lm._lineage_run_ids(parent_of_c)
+    )
+    assert (rel / "new.txt").is_file() and not (rel / "old.txt").exists()
+    # a release of a run outside the chain is still a clash, and so is A's release without the chain
+    with pytest.raises(ValueError, match="another run"):
+        train_lm._check_release_dir_free(_old_release(tmp_path / "rel2", "STRANGER"), "C", ("B", "A"))
+    with pytest.raises(ValueError, match="another run"):
+        train_lm._check_release_dir_free(_old_release(tmp_path / "rel3", "A"), "C", ("B",))
+
+
+def test_lineage_walk_stops_at_missing_unreadable_or_cyclic_links(tmp_path):
+    state_a = _run_dir(tmp_path, "A", None)
+    assert train_lm._lineage_run_ids({"run_id": "A", "file": str(state_a)}) == ("A",)
+    assert train_lm._lineage_run_ids({"run_id": "X", "file": str(tmp_path / "nowhere" / "state.pt")}) == ("X",)
+    assert train_lm._lineage_run_ids(None) == () and train_lm._lineage_run_ids({"run_id": None}) == ()
+    (tmp_path / "runs" / "A" / "run.json").write_text("{ not json", encoding="utf-8")
+    assert train_lm._lineage_run_ids({"run_id": "A", "file": str(state_a)}) == ("A",)
+    cyc = _run_dir(tmp_path, "P", {"run_id": "Q", "file": str(tmp_path / "runs" / "Q" / "s.pt")})
+    _run_dir(tmp_path, "Q", {"run_id": "P", "file": str(cyc)})
+    assert train_lm._lineage_run_ids({"run_id": "P", "file": str(cyc)}) == ("P", "Q")
 
 
 def test_main_refuses_an_explicit_release_name_that_is_a_non_release_directory(run_env):
