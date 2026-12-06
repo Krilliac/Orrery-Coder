@@ -244,3 +244,184 @@ def test_apply_fim_row_src_index_is_a_faithful_permutation():
     row = np.arange(100, 108, dtype=np.uint16)
     out, src = apply_fim_row(row, np.random.default_rng(0), fim_rate=1.0, return_src_index=True)
     assert out is row and np.array_equal(src, np.arange(8))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# C2-5: AST FIM mode
+# ---------------------------------------------------------------------------------------------------------------
+from orrery.data_pipeline import ast_spans_in_marks  # noqa: E402
+
+# (start, end_inclusive, kind) in doc-relative positions (0 = BOS); outer span with two nested children.
+AST_SPANS = ((3, 12, 1), (5, 8, 2), (9, 11, 3))
+
+
+def ast_marks_for(tokens: np.ndarray) -> np.ndarray:
+    marks = np.zeros(tokens.shape[0], dtype=np.uint8)
+    starts = np.flatnonzero(tokens == BOS)
+    ends = np.append(starts[1:], tokens.shape[0])
+    for s0, e0 in zip(starts.tolist(), ends.tolist()):
+        if e0 - s0 < 16:
+            continue
+        for a, b, kind in AST_SPANS:
+            marks[s0 + a] |= kind
+            marks[s0 + b] |= kind << 3
+    return marks
+
+
+def write_ast_sidecars(paths: list[Path]) -> list[Path]:
+    out = []
+    for p in paths:
+        q = p.with_suffix(".astb")
+        ast_marks_for(np.fromfile(p, dtype="<u2")).tofile(q)
+        out.append(q)
+    return out
+
+
+def _ast_specs(paths: list[Path]) -> dict[str, SidecarSpec]:
+    return {
+        "echo": SidecarSpec(write_echo_sidecars(paths), fill_inserted=FILL_INS),
+        "ast": SidecarSpec(write_ast_sidecars(paths), fill_inserted=0),
+    }
+
+
+def _ast_loader(paths, seed=0, **kw) -> PinnedShardLoader:
+    kw.setdefault("fim_mode", "ast")
+    kw.setdefault("fim_rate", 1.0)
+    kw.setdefault("fim_ast_fraction", 1.0)
+    return PinnedShardLoader(
+        paths, seq_len=SSEQ, batch_size=SBATCH, pin_memory=False, allow_epochs=True, epoch_seed=seed,
+        sidecars=_ast_specs(paths), fim_ids=FIM_IDS, eos_id=EOS, **kw,
+    )
+
+
+def _doc_row(n: int = 40, seed: int = 0) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    return np.concatenate([[BOS, 1000], rng.integers(100, 900, size=n - 3), [EOS]]).astype(np.uint16)
+
+
+def test_ast_spans_in_marks_stack_matches_and_ignores_unmatched():
+    m = np.zeros(20, dtype=np.uint8)
+    m[2] |= 1; m[9] |= 1 << 3        # span 2..9 kind 1
+    m[4] |= 2; m[6] |= 2 << 3        # nested kind 2
+    m[11] |= 3 << 3                  # end with an empty stack: ignored
+    m[13] |= 1                       # start that never closes: ignored
+    m[15] |= 5; m[15] |= 5 << 3      # one-token span
+    assert ast_spans_in_marks(m) == [(4, 7), (2, 10), (15, 16)]
+    m2 = np.zeros(4, dtype=np.uint8)
+    m2[0] |= 1; m2[3] |= 1 << 3      # covers everything: dropped
+    assert ast_spans_in_marks(m2) == []
+    m3 = np.zeros(10, dtype=np.uint8)
+    m3[1] |= 1; m3[5] |= 2 << 3      # end kind differs from the stack top: ignored
+    assert ast_spans_in_marks(m3) == []
+
+
+def test_random_mode_is_bit_identical_with_and_without_the_new_arguments():
+    for trial in range(100):
+        row = _doc_row(48, trial)
+        base = apply_fim_row(row, np.random.default_rng(trial), fim_rate=1.0, fim_ids=FIM_IDS, eos_id=EOS)
+        same = apply_fim_row(row, np.random.default_rng(trial), fim_rate=1.0, fim_ids=FIM_IDS, eos_id=EOS,
+                             fim_mode="random", ast_marks=ast_marks_for(row), ast_fraction=1.0)
+        assert np.array_equal(base, same)
+
+
+def test_ast_middle_is_exactly_one_marked_span_and_eos_invariant_holds():
+    stats: dict[str, int] = {}
+    seen = set()
+    # document A (37 tokens, ends with <eos>) + a 3-token fragment: the +3 tokens of the rewrite push out only the fragment
+    row = np.concatenate([_doc_row(37, 1), np.array([BOS, 2000, 300], dtype=np.uint16)])
+    marks = ast_marks_for(row)
+    for trial in range(300):
+        out = apply_fim_row(row, np.random.default_rng(trial), fim_rate=1.0, fim_spm_rate=0.0, fim_ids=FIM_IDS,
+                            eos_id=EOS, fim_mode="ast", ast_fraction=1.0, ast_marks=marks, stats=stats)  # PSM layout
+        pre, suf, mid = FIM_IDS
+        o = out.tolist()
+        imid = o.index(mid)
+        assert EOS not in o[:imid], "<eos> must never precede <mid>"
+        tail = o[imid + 1:]
+        middle = tail[: tail.index(EOS)]
+        starts_at = next(i for i in range(len(row)) if row[i:i + len(middle)].tolist() == middle)
+        assert any(starts_at == a and starts_at + len(middle) - 1 == b for a, b, _ in AST_SPANS), (starts_at, len(middle))
+        seen.add((starts_at, len(middle)))
+    assert stats["ast_attempts"] == 300 and stats.get("ast_fallbacks", 0) == 0
+    assert len(seen) == 3, "all three marked spans must be chosen at some point"
+
+
+def test_ast_fallback_when_no_marks_is_counted_and_still_valid():
+    stats: dict[str, int] = {}
+    row = _doc_row(40, 2)
+    zero = np.zeros(row.shape[0], dtype=np.uint8)
+    out = apply_fim_row(row, np.random.default_rng(1), fim_rate=1.0, fim_ids=FIM_IDS, eos_id=EOS,
+                        fim_mode="ast", ast_fraction=1.0, ast_marks=zero, stats=stats)
+    assert stats == {"ast_attempts": 1, "ast_fallbacks": 1}
+    assert out.shape == row.shape and set(FIM_IDS) <= set(out.tolist())
+
+
+def test_ast_mode_without_marks_or_sidecar_is_a_hard_error(shards):
+    with pytest.raises(ValueError, match="needs ast_marks"):
+        apply_fim_row(_doc_row(), np.random.default_rng(0), fim_rate=1.0, fim_mode="ast")
+    with pytest.raises(ValueError, match="AST-span sidecar"):
+        PinnedShardLoader(shards, seq_len=SSEQ, batch_size=SBATCH, pin_memory=False, fim_mode="ast", fim_rate=0.5)
+    with pytest.raises(ValueError, match="AST-span sidecar"):
+        PinnedShardLoader(shards, seq_len=SSEQ, batch_size=SBATCH, pin_memory=False, fim_mode="ast",
+                          sidecars={"echo": SidecarSpec(write_echo_sidecars(shards))})
+    with pytest.raises(ValueError, match="fim_mode"):
+        PinnedShardLoader(shards, seq_len=SSEQ, batch_size=SBATCH, pin_memory=False, fim_mode="nope")
+
+
+def _segments(row: list[int]) -> list[list[int]]:
+    cuts = [i for i, t in enumerate(row) if t == BOS]
+    if not cuts or cuts[0] != 0:
+        cuts.insert(0, 0)
+    return [row[a:b] for a, b in zip(cuts, cuts[1:] + [len(row)])]
+
+
+@pytest.mark.parametrize("doc_shuffle", [False, True])
+def test_ast_loader_sidecars_follow_tokens_eos_invariant_and_resume(shards, doc_shuffle):
+    kw = dict(doc_shuffle=doc_shuffle, fim_ast_fraction=0.9)
+    with _ast_loader(shards, 4, **kw) as full:
+        want = []
+        for _ in range(50):
+            x, _, side = full.next_batch("cpu")
+            want.append((x.numpy().copy(), side["echo"].numpy().copy(), side["ast"].numpy().copy()))
+            inserted = np.isin(x.numpy(), FIM_IDS)
+            assert np.array_equal(side["echo"].numpy()[~inserted], echo_of(x.numpy()[~inserted]))
+            assert (side["ast"].numpy()[inserted] == 0).all()
+            for row in x.tolist():
+                for seg in _segments(row):
+                    if FIM_IDS[2] in seg and EOS in seg:
+                        assert seg.index(EOS) > seg.index(FIM_IDS[2]), "<eos> must follow <mid>"
+        assert full.fim_ast_stats["ast_attempts"] > 0
+        share = full.fim_ast_fallback_share
+    assert 0.0 <= share < 1.0
+    with _ast_loader(shards, 4, **kw) as a:
+        for _ in range(17):
+            a.next_batch("cpu")
+        state = a.state_dict()
+    assert state["fim_mode"] == "ast" and state["fim_ast_sha256"] == a.sidecar_sha256["ast"]
+    with _ast_loader(shards, 4, **kw) as b:
+        b.load_state_dict(state)
+        for k in range(17, 50):
+            x, _, side = b.next_batch("cpu")
+            assert np.array_equal(x.numpy(), want[k][0]) and np.array_equal(side["ast"].numpy(), want[k][2])
+    with _ast_loader(shards, 4, **kw) as c:
+        with pytest.raises(ValueError, match="AST FIM setting mismatch"):
+            c.load_state_dict({**state, "fim_ast_fraction": 0.5})
+    with _ast_loader(shards, 4, fim_mode="random", **{k: v for k, v in kw.items()}) as d:
+        with pytest.raises(ValueError, match="fim_mode mismatch"):
+            d.load_state_dict(state)
+
+
+def test_ast_fallback_share_warns_once_above_half(shards):
+    zero = []
+    for q in write_ast_sidecars(shards):
+        np.zeros(q.stat().st_size, dtype=np.uint8).tofile(q)
+        zero.append(q)
+    specs = {"ast": SidecarSpec(zero)}
+    with PinnedShardLoader(shards, seq_len=SSEQ, batch_size=SBATCH, pin_memory=False, allow_epochs=True,
+                           fim_rate=1.0, fim_mode="ast", fim_ast_fraction=1.0, fim_ids=FIM_IDS, eos_id=EOS,
+                           sidecars=specs) as ld:
+        with pytest.warns(RuntimeWarning, match="fell back to random cuts") as rec:
+            for _ in range(200):
+                ld.next_batch("cpu")
+        assert len([w for w in rec if "fell back" in str(w.message)]) == 1
+        assert ld.fim_ast_fallback_share == 1.0

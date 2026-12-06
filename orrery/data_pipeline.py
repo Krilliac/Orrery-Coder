@@ -1917,6 +1917,38 @@ class EpochWrapError(RuntimeError):
     """Raised when a loader reaches the end of its data and ``allow_epochs`` is False."""
 
 
+FIM_MODES = ("random", "ast")
+AST_START_MASK = 0x07  # bits 0-2 of an AST-span sidecar byte: kind (1..7) of the span that STARTS at this token
+AST_END_SHIFT = 3  # bits 3-5: kind (1..7) of the span that ENDS at this token (inclusive)
+# bit 6 marks the first code token of a document and bit 7 a token of a parsed document (builder bookkeeping).
+
+
+def ast_spans_in_marks(marks: np.ndarray) -> list[tuple[int, int]]:
+    """Matched ``(start, end_exclusive)`` spans (relative to ``marks``) of an AST-span sidecar byte row.
+
+    A start mark pushes ``(kind, position)``; an end mark of the same kind as the stack top pops it and yields the
+    span ``[start, end + 1)``. An end mark that does not match the stack top (its start lies outside the row or the
+    marks were cut by a chunk boundary) and a start that never closes are ignored. A token that carries both a
+    start and an end of one kind is a one-token span. Spans covering the whole of ``marks`` are dropped (nothing
+    would remain for prefix and suffix). Returned in closing order, so it is deterministic.
+    """
+    n = int(marks.shape[0])
+    hit = np.flatnonzero((marks & 0x3F) != 0)
+    stack: list[tuple[int, int]] = []
+    spans: list[tuple[int, int]] = []
+    for pos in hit.tolist():
+        m = int(marks[pos])
+        start_kind = m & AST_START_MASK
+        end_kind = (m >> AST_END_SHIFT) & AST_START_MASK
+        if start_kind:
+            stack.append((start_kind, pos))
+        if end_kind and stack and stack[-1][0] == end_kind:
+            _, st = stack.pop()
+            if not (st == 0 and pos + 1 == n):
+                spans.append((st, pos + 1))
+    return spans
+
+
 @dataclass(frozen=True)
 class SidecarSpec:
     """One per-token sidecar of a shard set: a ``uint8`` array with one byte per token of the matching shard.
@@ -1962,6 +1994,10 @@ def apply_fim_row(
     eos_id: int | None = 2,
     min_segment: int = 16,
     return_src_index: bool = False,
+    fim_mode: str = "random",
+    ast_fraction: float = 0.9,
+    ast_marks: np.ndarray | None = None,
+    stats: dict[str, int] | None = None,
 ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     """Fill-in-the-middle rewrite of one token row; the result has the same length and dtype as ``row``.
 
@@ -1988,7 +2024,24 @@ def apply_fim_row(
     ``<pre>``/``<suf>``/``<mid>`` sentinels the rewrite inserted). Any per-token sidecar row is gathered with the
     same permutation: ``side_out = where(src >= 0, side[src], fill)``. The random stream and the returned tokens
     are identical with and without the flag.
+
+    ``fim_mode="ast"`` (C2-5) needs ``ast_marks``, the row's AST-span sidecar bytes (a hard error when absent). For
+    each rewritten segment one extra draw decides, with probability ``ast_fraction``, to cut at one uniformly chosen
+    matched AST span of the segment body (see ``ast_spans_in_marks``) instead of two random cut points; a segment
+    with no usable span falls back to random cuts. ``stats`` (if given) accumulates ``ast_attempts`` (segments that
+    chose AST) and ``ast_fallbacks`` (of those, the ones without a span). ``fim_mode="random"`` consumes ``rng``
+    exactly as before and is bit-identical.
     """
+    if fim_mode not in FIM_MODES:
+        raise ValueError(f"fim_mode must be one of {FIM_MODES}, got {fim_mode!r}")
+    use_ast_mode = fim_mode == "ast"
+    if use_ast_mode:
+        if ast_marks is None:
+            raise ValueError("fim_mode='ast' needs ast_marks (the AST-span sidecar row); none was given")
+        if not (0.0 <= float(ast_fraction) <= 1.0):
+            raise ValueError(f"ast_fraction must be in [0, 1], got {ast_fraction}")
+        if int(ast_marks.shape[0]) != int(row.shape[0]):
+            raise ValueError("ast_marks must have the same length as row")
     n = int(row.shape[0])
     track = bool(return_src_index)
     if fim_rate <= 0.0 or n < min_segment:
@@ -2015,9 +2068,22 @@ def apply_fim_row(
             if track:
                 src_pieces.append(src_all[s:e])
             continue
-        cuts = np.sort(rng.integers(0, length + 1, size=2))
-        a = body_start + int(cuts[0])
-        b = body_start + int(cuts[1])
+        span: tuple[int, int] | None = None
+        if use_ast_mode and rng.random() < ast_fraction:
+            spans = ast_spans_in_marks(ast_marks[body_start:body_end])
+            if stats is not None:
+                stats["ast_attempts"] = stats.get("ast_attempts", 0) + 1
+            if spans:
+                span = spans[int(rng.integers(0, len(spans)))]
+            elif stats is not None:
+                stats["ast_fallbacks"] = stats.get("ast_fallbacks", 0) + 1
+        if span is not None:
+            a = body_start + span[0]
+            b = body_start + span[1]
+        else:
+            cuts = np.sort(rng.integers(0, length + 1, size=2))
+            a = body_start + int(cuts[0])
+            b = body_start + int(cuts[1])
         spm = bool(rng.random() < fim_spm_rate)
         prefix, middle, suffix = row[body_start:a], row[a:b], row[b:body_end]
         tail = row[body_end:e]
@@ -2101,6 +2167,9 @@ class PinnedShardLoader:
         fim_ids: Sequence[int] = (10, 11, 12),
         eos_id: int | None = 2,
         sidecars: Mapping[str, SidecarSpec] | None = None,
+        fim_mode: str = "random",
+        fim_ast_fraction: float = 0.9,
+        fim_ast_sidecar: str = "ast",
     ) -> None:
         if seq_len < 1:
             raise ValueError(f"seq_len must be >= 1, got {seq_len}")
@@ -2119,6 +2188,15 @@ class PinnedShardLoader:
             raise ValueError(f"fim_ids must be 3 distinct non-negative ids (prefix, suffix, middle), got {fim_ids}")
         if max(fim_ids_t) > 0xFFFF or int(bos_id) in fim_ids_t:
             raise ValueError(f"fim_ids must fit uint16 and differ from bos_id={bos_id}, got {fim_ids}")
+        if fim_mode not in FIM_MODES:
+            raise ValueError(f"fim_mode must be one of {FIM_MODES}, got {fim_mode!r}")
+        if not (0.0 <= float(fim_ast_fraction) <= 1.0):
+            raise ValueError(f"fim_ast_fraction must be in [0, 1], got {fim_ast_fraction}")
+        if fim_mode == "ast" and (not sidecars or fim_ast_sidecar not in sidecars):
+            raise ValueError(
+                f"fim_mode='ast' needs the AST-span sidecar {fim_ast_sidecar!r} in sidecars= "
+                f"(got {sorted(sidecars) if sidecars else 'no sidecars'}); build it with build_ast_spans.py"
+            )
         if world_size < 1:
             raise ValueError(f"world_size must be >= 1, got {world_size}")
         if not (0 <= worker_rank < world_size):
@@ -2227,6 +2305,11 @@ class PinnedShardLoader:
         self.fim_rate = float(fim_rate)
         self.fim_spm_rate = float(fim_spm_rate)
         self.fim_ids = fim_ids_t
+        self.fim_mode = str(fim_mode)
+        self.fim_ast_fraction = float(fim_ast_fraction)
+        self.fim_ast_sidecar = str(fim_ast_sidecar)
+        self.fim_ast_stats: dict[str, int] = {"ast_attempts": 0, "ast_fallbacks": 0}
+        self._ast_warned = False
         self._cursor: int = 0
         self._epoch: int = 0
         self._epoch_offset: int = self._offset_for_epoch(0)
@@ -2293,6 +2376,22 @@ class PinnedShardLoader:
             self._sidecar_mmaps[name] = maps
             self.sidecar_sha256[name] = (
                 digests[0] if len(digests) == 1 else hashlib.sha256("\n".join(digests).encode("ascii")).hexdigest()
+            )
+
+    @property
+    def fim_ast_fallback_share(self) -> float:
+        """Share of AST-FIM segments so far that had no matched span and fell back to random cuts."""
+        attempts = self.fim_ast_stats["ast_attempts"]
+        return self.fim_ast_stats["ast_fallbacks"] / attempts if attempts else 0.0
+
+    def _warn_ast_fallbacks(self) -> None:
+        if not self._ast_warned and self.fim_ast_stats["ast_attempts"] >= 100 and self.fim_ast_fallback_share > 0.5:
+            self._ast_warned = True
+            warnings.warn(
+                f"AST FIM: {self.fim_ast_fallback_share:.0%} of {self.fim_ast_stats['ast_attempts']} AST segments "
+                f"fell back to random cuts (sidecar {self.fim_ast_sidecar!r} has too few matched spans for this data)",
+                RuntimeWarning,
+                stacklevel=3,
             )
 
     @property
@@ -2555,6 +2654,14 @@ class PinnedShardLoader:
                     bos_id=self.bos_id,
                     eos_id=self.eos_id,
                     return_src_index=bool(self._side_bufs),
+                    fim_mode=self.fim_mode,
+                    ast_fraction=self.fim_ast_fraction,
+                    ast_marks=(
+                        self._side_bufs[self.fim_ast_sidecar].reshape(self.batch_size, self.seq_len)[r]
+                        if self.fim_mode == "ast"
+                        else None
+                    ),
+                    stats=self.fim_ast_stats if self.fim_mode == "ast" else None,
                 )
                 if self._side_bufs:
                     new, src = new
@@ -2569,6 +2676,8 @@ class PinnedShardLoader:
                 if new is not row:
                     row[:] = new
         self._rows_yielded += self.batch_size
+        if self.fim_mode == "ast":
+            self._warn_ast_fallbacks()
 
         if dev.type == "cpu":
             x = host_buf.clone()
@@ -2617,6 +2726,11 @@ class PinnedShardLoader:
             state["rows_yielded"] = self._rows_yielded
         if self.sidecar_sha256:
             state["sidecars"] = dict(self.sidecar_sha256)
+        if self.fim_mode == "ast":
+            state["fim_mode"] = "ast"
+            state["fim_ast_fraction"] = self.fim_ast_fraction
+            state["fim_ast_sidecar"] = self.fim_ast_sidecar
+            state["fim_ast_sha256"] = self.sidecar_sha256[self.fim_ast_sidecar]
         return state
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
@@ -2685,6 +2799,24 @@ class PinnedShardLoader:
             raise ValueError(
                 f"Sidecar mismatch on loader restore: checkpoint={dict(saved_side)}, current={self.sidecar_sha256}"
             )
+        if str(state.get("fim_mode", "random")) != self.fim_mode:
+            raise ValueError(
+                f"fim_mode mismatch on loader restore: checkpoint={state.get('fim_mode', 'random')}, "
+                f"current={self.fim_mode}"
+            )
+        if self.fim_mode == "ast":
+            want = (
+                float(state.get("fim_ast_fraction", -1.0)),
+                state.get("fim_ast_sidecar"),
+                state.get("fim_ast_sha256"),
+            )
+            have = (
+                self.fim_ast_fraction,
+                self.fim_ast_sidecar,
+                self.sidecar_sha256[self.fim_ast_sidecar],
+            )
+            if want != have:
+                raise ValueError(f"AST FIM setting mismatch on loader restore: checkpoint={want}, current={have}")
         # "randomize_first_epoch" in the state is informational: the epoch-0 offset it produced is
         # restored through epoch_offset, and later epochs do not depend on the flag.
         rows_yielded = int(state["rows_yielded"]) if "rows_yielded" in state else tokens_yielded // self.seq_len
