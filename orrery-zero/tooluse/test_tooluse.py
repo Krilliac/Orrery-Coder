@@ -25,6 +25,7 @@ HAS_BASH = sb.find_shell("bash") is not None
 HAS_PWSH = sb.find_shell("pwsh") is not None
 needs_bash = pytest.mark.skipif(not HAS_BASH, reason="no bash")
 needs_pwsh = pytest.mark.skipif(not HAS_PWSH, reason="no pwsh")
+commit_heavy = pytest.mark.commit_heavy  # skipped on low host commit headroom: tooluse/conftest.py (F17)
 UNAVAILABLE = {f for f in T.FAMILIES if not T.family_available(f)}
 
 
@@ -253,6 +254,7 @@ def test_sandbox_output_never_names_the_root_or_the_account():
 
 
 @needs_pwsh
+@commit_heavy
 def test_pwsh_recovery_trajectories_carry_no_account_name_and_are_deterministic():
     account = sb._host_user().lower()
     seen_placeholder = False
@@ -397,6 +399,7 @@ def test_split_is_disjoint_and_deterministic():
 
 @needs_bash
 @pytest.mark.parametrize("family", sorted(T.FAMILIES))
+@commit_heavy
 def test_family_canonical_bash_solution_passes_its_checker(family):
     for seed in ((0,) if family in ("git_query", "build_run") else (0, 1)):
         task = _task(family, seed)
@@ -433,6 +436,7 @@ def test_canonical_steps_execute_under_the_hang_guard_but_teach_the_policy_call(
 
 @needs_bash
 @pytest.mark.parametrize("family", sorted(T.FAMILIES))
+@commit_heavy
 def test_checker_rejects_a_wrong_answer_and_a_no_op(family):
     task = _task(family, 3)
     with task.sandbox() as box:
@@ -445,6 +449,7 @@ def test_checker_rejects_a_wrong_answer_and_a_no_op(family):
 
 @needs_pwsh
 @pytest.mark.parametrize("family", sorted(T.FAMILIES))
+@commit_heavy
 def test_family_canonical_pwsh_solution_passes_its_checker(family):
     task = _task(family, 2)
     trajectory = B.build_trajectory(task, "pwsh")
@@ -473,6 +478,7 @@ def test_missing_tool_family_really_hides_the_tool_and_falls_back():
 
 @needs_bash
 @pytest.mark.parametrize("kind,needle", [("wrong_path", "No such file or directory"), ("wrong_flag", "option"), ("quoting", "")])
+@commit_heavy
 def test_failure_recovery_trajectory_has_real_stderr_and_a_corrected_call(kind, needle):
     last_reason = ""
     for seed in range(40):
@@ -539,6 +545,7 @@ def test_render_call_is_a_single_parseable_v1_block_and_escapes_only_when_needed
 
 
 @needs_bash
+@commit_heavy
 def test_build_writes_posttrain_schema_and_the_loader_accepts_it(tmp_path):
     torch = pytest.importorskip("torch")
     from orrery import posttrain_code as pc, tool_protocol as tp
@@ -583,6 +590,7 @@ def test_build_writes_posttrain_schema_and_the_loader_accepts_it(tmp_path):
 
 
 @needs_bash
+@commit_heavy
 def test_written_files_carry_no_account_name_home_path_or_hostname(tmp_path):
     import getpass
     import socket
@@ -648,6 +656,7 @@ def _eval_tasks() -> list[T.Task]:
 
 
 @needs_bash
+@commit_heavy
 def test_oracle_policy_scores_100_percent_and_noop_scores_0():
     tasks = _eval_tasks()
     assert {t.family for t in tasks} >= {"dup_cleanup", "config_edit", "delete_tmp"}
@@ -688,6 +697,7 @@ def test_oracle_tells_apart_tasks_that_share_a_prompt():
 
 
 @needs_bash
+@commit_heavy
 def test_oracle_stays_at_100_percent_with_many_in_distribution_seeds():
     tasks = E.heldout_tasks(12, families=("env_query",))
     summary, episodes = E.evaluate(E.oracle_policy(tasks, "bash"), tasks)
@@ -739,6 +749,7 @@ def test_eval_loop_handles_garbage_unknown_tools_and_budget():
 
 
 @needs_bash
+@commit_heavy
 def test_heldout_and_train_families_never_overlap_in_evaluate_heldout():
     report = E.evaluate_heldout(E.noop_policy, per_family=1, in_distribution=1)
     assert set(report["heldout"]["by_family"]) <= set(T.HELDOUT_FAMILIES)
@@ -757,3 +768,54 @@ def test_tool_call_and_observation_json_match_the_serving_serialiser():
     legacy = formats.dumps_json({"tool": "final", "args": args})  # the pre-v1 action text to_hermes converts
     assert call == tp.to_hermes(legacy) == formats.render_tool_call("final", args)
     assert formats.parse_tool_calls(call)[0]["arguments"] == args
+
+
+# --------------------------------------------------------------------------------------------------------------
+# F17: fewer process starts, and a commit-headroom guard for the heavy tests
+# --------------------------------------------------------------------------------------------------------------
+
+def test_tool_version_probes_each_interpreter_once_with_one_pipe(monkeypatch):
+    import subprocess
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 0, stdout="GNU bash, version 5.2.37(1)-release\n", stderr=None)
+
+    B._tool_version.cache_clear()
+    monkeypatch.setattr(B.subprocess, "run", fake_run)
+    try:
+        exe = str(Path("C:/fake-tools/bash.exe"))
+        assert B._tool_version(exe) == "bash 5.2.37"
+        assert B._tool_version(exe) == "bash 5.2.37"
+        assert len(calls) == 1
+        kwargs = calls[0][1]
+        assert kwargs["stdout"] is subprocess.PIPE and kwargs["stderr"] is subprocess.STDOUT
+        assert "capture_output" not in kwargs and kwargs["stdin"] is subprocess.DEVNULL
+        assert B._tool_version(None) is None and len(calls) == 1
+    finally:
+        B._tool_version.cache_clear()   # never leave the fake result cached for later tests
+
+
+def test_commit_guard_skips_below_the_threshold_and_fails_open():
+    from tooluse import conftest as guard
+    gb = guard.GB
+
+    reason, warning = guard.commit_skip_reason({}, reader=lambda: 5 * gb)
+    assert reason and "5.0 GB" in reason and "6 GB" in reason and guard.MIN_COMMIT_ENV in reason and warning is None
+    assert guard.commit_skip_reason({}, reader=lambda: 6 * gb) == (None, None)
+    assert guard.commit_skip_reason({guard.MIN_COMMIT_ENV: "8"}, reader=lambda: 7 * gb)[0]
+    assert guard.commit_skip_reason({guard.MIN_COMMIT_ENV: "0"}, reader=lambda: 0) == (None, None)
+
+    def broken():
+        raise OSError(5, "denied")
+
+    for reader in (lambda: None, broken):          # unknown headroom: run the tests, say the guard is off
+        reason, warning = guard.commit_skip_reason({}, reader=reader)
+        assert reason is None and warning and "inactive" in warning
+    for bad in ("lots", "-1", "nan", "inf"):
+        with pytest.raises(ValueError):
+            guard.min_commit_gb({guard.MIN_COMMIT_ENV: bad})
+
+    measured = guard.available_commit_bytes()
+    assert (measured is None) if os.name != "nt" else (isinstance(measured, int) and measured > 0)

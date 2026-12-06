@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures as futures
+import functools
 import hashlib
 import json
 import platform
@@ -213,15 +214,20 @@ def validate_rows(rows: list[dict], tokenizer=None) -> list[str]:
     return problems
 
 
+@functools.lru_cache(maxsize=None)
 def _tool_version(exe: str | None) -> str | None:
-    """``"<basename> <version>"`` for an interpreter, never its path (the path can hold the account name)."""
+    """``"<basename> <version>"`` for an interpreter, never its path (the path can hold the account name).
+
+    Probed once per interpreter per process, with stderr folded into stdout (one pipe, so ``communicate`` starts one
+    reader thread, not two): each process start under host commit exhaustion risks the F17 access violation.
+    """
     if not exe:
         return None
     name = Path(exe).stem.lower()
     try:
-        done = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL,
-                              encoding="utf-8", errors="replace")
-        match = re.search(r"\d+(?:\.\d+)+", (done.stdout or "") + " " + (done.stderr or ""))
+        done = subprocess.run([exe, "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=20,
+                              stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace")
+        match = re.search(r"\d+(?:\.\d+)+", done.stdout or "")
     except (OSError, subprocess.SubprocessError):
         match = None
     return f"{name} {match.group(0)}" if match else name
