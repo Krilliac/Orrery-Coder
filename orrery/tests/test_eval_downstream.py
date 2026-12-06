@@ -10,6 +10,7 @@ import json
 import math
 import os
 import sys
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -420,7 +421,15 @@ def test_state_loader_prefers_complete_current_model_config(tmp_path, monkeypatc
     monkeypatch.setattr(checkpointing, "load_clean_model_state_dict", lambda *args, **kwargs: None)
     monkeypatch.setattr(configuration_orrery, "OrreryConfig", lambda **kwargs: kwargs)
     monkeypatch.setattr(modeling_orrery, "OrreryForCausalLM", FakeModel)
-    _, identity = ed.load_model(None, tmp_path / "synthetic_state.pt", None)
+    if "__recorded__" in record:
+        with pytest.warns(UserWarning, match="not the state's full recorded model_config"):
+            _, identity = ed.load_model(None, tmp_path / "synthetic_state.pt", None)
+        assert identity["config_complete"] is False
+    else:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            _, identity = ed.load_model(None, tmp_path / "synthetic_state.pt", None)
+        assert identity["config_complete"] is True
     assert captured["config"] == expected
     assert identity["config_source"] == ("state extra.run_config.model_config" if "__recorded__" not in record
                                          else "state extra.run_config.architecture")
