@@ -85,3 +85,89 @@ def test_train_lm_mu_loss_runs_and_is_recorded(run_env):
     cfg, emb = _load(run_env["out"])
     assert cfg["mu_opts"] == {"mu_centering": False, "mu_loss_coef": 1e-2}
     assert torch.isfinite(emb).all()
+
+
+# ---- extra coverage: dtype, idempotence, tied storage, failure paths, cross-lane contract ----
+
+
+def test_centering_is_idempotent_and_handles_bf16():
+    torch.manual_seed(2)
+    w = (torch.randn(40, 8) + 2.0).to(torch.bfloat16)
+    apply_mu_centering(w)
+    once = w.clone()
+    assert w.dtype == torch.bfloat16
+    assert w.float().mean(0).abs().max().item() < 5e-2  # bf16 rounding bound
+    apply_mu_centering(w)
+    assert torch.allclose(w.float(), once.float(), atol=5e-2)
+
+
+def test_centering_on_tied_weight_is_visible_through_the_head():
+    emb = torch.nn.Embedding(30, 6)
+    head = torch.nn.Linear(6, 30, bias=False)
+    head.weight = emb.weight  # tied
+    with torch.no_grad():
+        emb.weight.add_(5.0)
+    apply_mu_centering(emb.weight)
+    assert head.weight.data_ptr() == emb.weight.data_ptr()
+    assert head.weight.mean(0).abs().max().item() < 1e-5
+    assert emb.weight.requires_grad
+
+
+def test_mu_loss_is_fp32_for_low_precision_input_and_differentiable():
+    w = torch.randn(16, 4).to(torch.bfloat16).requires_grad_(True)
+    loss = mu_loss(w, 0.5)
+    assert loss.dtype == torch.float32 and loss.ndim == 0
+    loss.backward()
+    assert w.grad is not None and w.grad.dtype == torch.bfloat16
+    assert torch.isfinite(w.grad.float()).all()
+    assert mu_loss(w.detach(), 0.0).dtype == torch.float32
+
+
+def test_mu_loss_zero_after_centering_and_scales_linearly_with_coef():
+    torch.manual_seed(3)
+    w = torch.randn(20, 5) + 1.0
+    base = mu_loss(w, 1.0).item()
+    assert mu_loss(w, 3.0).item() == pytest.approx(3.0 * base, rel=1e-6)
+    apply_mu_centering(w)
+    assert mu_loss(w, 1.0).item() < 1e-10
+
+
+def test_validate_rejects_nan_and_negative_mu_loss_coef_but_accepts_zero():
+    parser = train_lm.build_arg_parser()
+    train_lm._validate_run_args(parser.parse_args(["--mu-loss-coef", "0"]))
+    for bad in ("nan", "-1e-9"):
+        with pytest.raises(Exception, match="--mu-loss-coef"):
+            train_lm._validate_run_args(parser.parse_args([f"--mu-loss-coef={bad}"]))
+
+
+def test_mu_opts_from_args_tolerates_missing_attributes():
+    import argparse
+
+    assert train_lm.mu_opts_from_args(argparse.Namespace()) == {"mu_centering": False, "mu_loss_coef": 0.0}
+
+
+@pytest.mark.parametrize("flag", [("--mu-centering",), ("--mu-loss-coef", "1e-3")])
+def test_train_lm_refuses_mu_options_on_untied_embeddings(run_env, monkeypatch, flag):
+    preset = dict(train_lm.PRESETS["tiny"])
+    preset["tie_word_embeddings"] = False
+    monkeypatch.setitem(train_lm.PRESETS, "tiny", preset)
+    with pytest.raises(ValueError, match="untied"):
+        train_lm.main(run_env["argv"](*BASE, *flag))
+
+
+def test_train_lm_untied_without_mu_options_still_trains(run_env, monkeypatch):
+    preset = dict(train_lm.PRESETS["tiny"])
+    preset["tie_word_embeddings"] = False
+    monkeypatch.setitem(train_lm.PRESETS, "tiny", preset)
+    train_lm.main(run_env["argv"](*BASE))
+    cfg, _ = _load(run_env["out"])
+    assert cfg["mu_opts"] == {"mu_centering": False, "mu_loss_coef": 0.0}
+
+
+def test_train_lm_both_options_together_and_grad_accum(run_env):
+    train_lm.main(run_env["argv"]("--total-tokens", "640", "--steps", "2", "--save-state-every", "0",
+                                  "--grad-accum", "2", "--mu-centering", "--mu-loss-coef", "1e-2"))
+    cfg, emb = _load(run_env["out"])
+    assert cfg["mu_opts"] == {"mu_centering": True, "mu_loss_coef": 1e-2}
+    assert torch.isfinite(emb).all()
+    assert emb.mean(0).abs().max().item() < 1e-5
