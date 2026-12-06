@@ -112,9 +112,18 @@ def audit_release_json(release_dir: Path) -> list[str]:
     problems: list[str] = []
     for path in sorted(Path(release_dir).glob("*.json")):
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue  # not parseable JSON: transformers cannot read a pointer from it either
+            raw = path.read_bytes()
+        except OSError as exc:
+            # An unreadable file was not audited, so it cannot be called clean.
+            problems.append(f"{path.name}: unreadable, so not audited ({type(exc).__name__}: {exc})")
+            continue
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except ValueError:  # UnicodeDecodeError is a ValueError
+            # Not parseable JSON: transformers cannot read a pointer from it either, unless it carries one.
+            if b"auto_map" in raw or b"custom_pipelines" in raw:
+                problems.append(f"{path.name}: unparseable but mentions auto_map/custom_pipelines, so not audited")
+            continue
         if not isinstance(data, dict):
             continue
         if path.name == "tokenizer_config.json" and data.get("auto_map"):

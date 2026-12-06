@@ -255,8 +255,41 @@ UPLOAD_ALLOWLIST = (
 )
 
 
-def verify_gguf_artifact(gguf_path: Path) -> dict[str, Any]:
-    """Validate that `gguf_path` is an existing, non-truncated GGUF v2/v3 file."""
+_GGUF_INT_FORMATS = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 10: "<Q", 11: "<q"}
+
+
+def _bind_gguf_to_config(path: Path, config_path: Path, arch: Any, dims: dict[str, int]) -> None:
+    """Refuse a GGUF whose architecture, width, depth or vocabulary differ from the release's config.json."""
+    try:
+        config = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Cannot read {config_path} to check the GGUF {path.name} against it: {exc}") from exc
+    if not isinstance(config, dict):
+        raise ValueError(f"{config_path} must be a JSON object to check the GGUF against it")
+    if not isinstance(arch, str) or not arch:
+        raise ValueError(f"GGUF {path.name} records no general.architecture, so it cannot be tied to {config_path}")
+    expected = {"hidden_size": "embedding_length", "num_hidden_layers": "block_count", "vocab_size": "vocab_size"}
+    for cfg_key, gguf_key in expected.items():
+        want = config.get(cfg_key)
+        if isinstance(want, bool) or not isinstance(want, int):
+            raise ValueError(f"{config_path} has no integer {cfg_key}, so GGUF {path.name} cannot be checked against it")
+        have = dims.get(gguf_key)
+        if have is None:
+            raise ValueError(f"GGUF {path.name} records no {gguf_key}, so it cannot be tied to {config_path}")
+        if have != want:
+            raise ValueError(
+                f"GGUF {path.name} {gguf_key}={have} does not match {config_path} {cfg_key}={want}: "
+                "it belongs to a different model"
+            )
+
+
+def verify_gguf_artifact(gguf_path: Path, config_path: Path | None = None) -> dict[str, Any]:
+    """Validate that `gguf_path` is an existing, non-truncated GGUF v2/v3 file.
+
+    With `config_path` (the release's config.json) the GGUF's architecture, embedding length, block count
+    and vocabulary size must also match that config's hidden_size, num_hidden_layers and vocab_size; a
+    GGUF that records none of them cannot be tied to the release and is refused.
+    """
     path = Path(gguf_path)
     if not path.is_file():
         raise FileNotFoundError(f"GGUF artifact does not exist: {path}")
@@ -290,7 +323,14 @@ def verify_gguf_artifact(gguf_path: Path) -> dict[str, Any]:
                 raise ValueError(f"Corrupt GGUF string length ({slen}) in {path}")
             f.seek(slen, 1)
 
-        def _skip_value(vt: int) -> None:
+        def _read_str() -> bytes:
+            (slen,) = struct.unpack("<Q", _read_exact(8))
+            if slen > size or f.tell() + slen > size:
+                raise ValueError(f"Corrupt GGUF string length ({slen}) in {path}")
+            return _read_exact(slen)
+
+        def _skip_value(vt: int) -> int | None:
+            """Skip one value; return an array's item count so the caller can use it."""
             if vt == 8:
                 _skip_str()
             elif vt == 9:
@@ -305,6 +345,7 @@ def verify_gguf_artifact(gguf_path: Path) -> dict[str, Any]:
                     f.seek(step, 1)
                 else:
                     raise ValueError(f"Unsupported GGUF array item type {item_vt} in {path}")
+                return count
             elif vt in scalar_sizes:
                 step = scalar_sizes[vt]
                 if f.tell() + step > size:
@@ -313,10 +354,23 @@ def verify_gguf_artifact(gguf_path: Path) -> dict[str, Any]:
             else:
                 raise ValueError(f"Unsupported GGUF value type {vt} in {path}")
 
+        arch: Any = None
+        dims: dict[str, int] = {}
+        tokens_count: int | None = None
         for _ in range(n_kv):
-            _skip_str()
+            key = _read_str().decode("utf-8", "replace")
             (vt,) = struct.unpack("<I", _read_exact(4))
-            _skip_value(vt)
+            if key == "general.architecture" and vt == 8:
+                arch = _read_str().decode("utf-8", "replace")
+            elif vt in _GGUF_INT_FORMATS and key.rsplit(".", 1)[-1] in {"embedding_length", "block_count", "vocab_size"}:
+                fmt = _GGUF_INT_FORMATS[vt]
+                (value,) = struct.unpack(fmt, _read_exact(struct.calcsize(fmt)))
+                if arch and key.startswith(f"{arch}."):
+                    dims.setdefault(key.rsplit(".", 1)[-1], int(value))
+            else:
+                count = _skip_value(vt)
+                if key == "tokenizer.ggml.tokens" and vt == 9:
+                    tokens_count = count
 
         for _ in range(n_tensors):
             _skip_str()
@@ -325,6 +379,11 @@ def verify_gguf_artifact(gguf_path: Path) -> dict[str, Any]:
                 raise ValueError(f"Suspicious GGUF tensor rank {n_dims} in {path}")
             _read_exact(8 * n_dims)
             _read_exact(12)  # ggml_type + offset
+
+    if config_path is not None:
+        if "vocab_size" not in dims and tokens_count is not None:
+            dims["vocab_size"] = tokens_count
+        _bind_gguf_to_config(path, config_path, arch, dims)
 
     return {
         "path": str(path),
@@ -474,7 +533,7 @@ def main(argv: list[str] | None = None):
     safe_upload.snapshot_files(release_items, None)
     gguf_item = None
     if args.include_gguf is not None:
-        gguf_info = verify_gguf_artifact(args.include_gguf)
+        gguf_info = verify_gguf_artifact(args.include_gguf, args.dir / "config.json")
         gguf_name = gguf_info["name"]
         # Same containment as the release files; the root is the artifact's own directory.
         gguf_item = {gguf_name: (args.include_gguf, Path(args.include_gguf).parent)}
@@ -507,7 +566,7 @@ def main(argv: list[str] | None = None):
                 safe_upload.snapshot_directory(args.include_gguf)
             )
             snapshots.update(safe_upload.snapshot_files(gguf_item, gguf_snap, by_name=True))
-            copied = verify_gguf_artifact(snapshots[gguf_name])
+            copied = verify_gguf_artifact(snapshots[gguf_name], snapshots["config.json"] if "config.json" in snapshots else args.dir / "config.json")
             if (copied["bytes"], copied["version"], copied["tensor_count"], copied["kv_count"]) != (
                 gguf_info["bytes"], gguf_info["version"], gguf_info["tensor_count"], gguf_info["kv_count"],
             ):

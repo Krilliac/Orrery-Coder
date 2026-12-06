@@ -27,6 +27,7 @@ import argparse
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -100,7 +101,16 @@ def save_ledger(data: Mapping[str, Any], ledger_path: Path | None = None) -> Pat
     """Persist the daily UTC ZeroGPU quota ledger JSON outside REPO."""
     p = _assert_outside_repo(ledger_path or DEFAULT_LEDGER_PATH, "ledger_path")
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(dict(data), indent=2) + "\n", encoding="utf-8", newline="\n")
+    tmp = p.with_name(p.name + f".{os.getpid()}.tmp")
+    try:
+        with tmp.open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(dict(data), indent=2) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, p)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
     return p
 
 
@@ -349,17 +359,19 @@ def harvest_zerogpu_daily(
                         {"id": str(it.get("id") or f"task-{idx}"), "prompt": str(it["prompt"])}
                         for idx, it in enumerate(batch)
                     ]
-                    raw_resp = caller(
-                        "/run_v3_batch",
-                        [json.dumps(payload), model_repo_id, int(k), int(max_new_tokens)],
-                    )
-                    parsed = _decode_json_response(raw_resp)
+                    # Record the estimated burst BEFORE the call: a timeout, a 5xx or an unparsable reply
+                    # after the GPU ran still spends quota, so it must count against the daily cap.
                     record_burst_usage(
                         float(burst_seconds),
                         ledger_path=eff_ledger,
                         utc_date=day,
                         overage=over_free_cap,
                     )
+                    raw_resp = caller(
+                        "/run_v3_batch",
+                        [json.dumps(payload), model_repo_id, int(k), int(max_new_tokens)],
+                    )
+                    parsed = _decode_json_response(raw_resp)
                     bursts_completed += 1
 
                     task_by_id = {str(it.get("id") or f"task-{idx}"): it for idx, it in enumerate(batch)}
@@ -417,17 +429,19 @@ def harvest_zerogpu_daily(
                         }
                         for idx, it in enumerate(batch)
                     ]
-                    raw_resp = caller(
-                        "/score_v3_batch",
-                        [json.dumps(payload), model_repo_id, int(max_length)],
-                    )
-                    parsed = _decode_json_response(raw_resp)
+                    # Record the estimated burst BEFORE the call: a timeout, a 5xx or an unparsable reply
+                    # after the GPU ran still spends quota, so it must count against the daily cap.
                     record_burst_usage(
                         float(burst_seconds),
                         ledger_path=eff_ledger,
                         utc_date=day,
                         overage=over_free_cap,
                     )
+                    raw_resp = caller(
+                        "/score_v3_batch",
+                        [json.dumps(payload), model_repo_id, int(max_length)],
+                    )
+                    parsed = _decode_json_response(raw_resp)
                     bursts_completed += 1
 
                     doc_by_id = {str(it.get("id") or f"doc-{idx}"): it for idx, it in enumerate(batch)}

@@ -25,6 +25,9 @@ def _write_minimal_model_release(
     cfg = config if config is not None else {
         "num_experts": 1,
         "trunk_layer_types": ["gqa"],
+        "hidden_size": 8,
+        "num_hidden_layers": 1,
+        "vocab_size": 16,
         "auto_map": dict(CANONICAL_AUTO_MAP),
     }
     if "auto_map" not in cfg:
@@ -40,18 +43,31 @@ def _write_minimal_model_release(
     return rel_dir
 
 
-def _write_valid_gguf(path: Path, *, tensor_name: str = "blk.0.attn_q.weight") -> Path:
+def _write_valid_gguf(
+    path: Path,
+    *,
+    tensor_name: str = "blk.0.attn_q.weight",
+    embedding_length: int = 8,
+    block_count: int = 1,
+    vocab_size: int = 16,
+) -> Path:
     def pack_str(s: str) -> bytes:
         b = s.encode("utf-8")
         return struct.pack("<Q", len(b)) + b
 
     buf = bytearray()
     buf += b"GGUF"
-    buf += struct.pack("<IQQ", 3, 1, 1)  # version=3, n_tensors=1, n_kv=1
-    # 1 string KV: general.architecture = "qwen3"
+    buf += struct.pack("<IQQ", 3, 1, 4)  # version=3, n_tensors=1, n_kv=4
+    # general.architecture = "qwen3", then the dimensions that tie it to a release config
     buf += pack_str("general.architecture")
     buf += struct.pack("<I", 8)  # string type
     buf += pack_str("qwen3")
+    for key, value in (
+        ("qwen3.embedding_length", embedding_length),
+        ("qwen3.block_count", block_count),
+        ("qwen3.vocab_size", vocab_size),
+    ):
+        buf += pack_str(key) + struct.pack("<II", 4, value)  # uint32
     # 1 tensor header: 1D F32 len 4 at offset 0
     buf += pack_str(tensor_name)
     buf += struct.pack("<I", 1)
@@ -101,7 +117,13 @@ def _make_factory_fixture(
                 "blocked_ast_hashes_count": 6900,
                 "blocked_15grams_count": 33000,
                 "blocked_hits": blocked_hits,
-                "files": {"train.jsonl": {"rows": 1, "blocked_hits": blocked_hits}},
+                "files": {
+                    "train.jsonl": {
+                        "rows": 1,
+                        "sha256": hashlib.sha256(train_jsonl.read_bytes()).hexdigest(),
+                        "blocked_hits": blocked_hits,
+                    }
+                },
             },
             indent=2,
         ),

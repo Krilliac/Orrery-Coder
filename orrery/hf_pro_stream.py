@@ -466,6 +466,96 @@ def _verify_decontamination_proof(proof_file: Path, data: bytes | None = None) -
     return proof
 
 
+# Payload files that the factory manifest (not the decontamination proof) records, because the
+# decontamination audit does not cover them. They still need a matching manifest sha256.
+MANIFEST_BOUND_PAYLOAD_NAMES = frozenset({"workspace_summary_receipts.jsonl"})
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _is_payload_rel(rel: str) -> bool:
+    suffix = Path(rel).suffix.lower()
+    return suffix in DATASET_PAYLOAD_EXTENSIONS or suffix == ".json"
+
+
+def _file_sha256_and_rows(path: Path) -> tuple[str, int]:
+    """sha256 of the file bytes and its count of non-blank lines, read in one pass."""
+    digest = hashlib.sha256()
+    rows = 0
+    with path.open("rb") as handle:
+        for line in handle:
+            digest.update(line)
+            if line.strip():
+                rows += 1
+    return digest.hexdigest(), rows
+
+
+def _proof_key_matches(key: str, rel: str) -> bool:
+    norm = str(key).replace("\\", "/")
+    if norm.startswith("./"):
+        norm = norm[2:]
+    return norm == rel or norm.endswith("/" + rel)
+
+
+def _verify_payload_bound_to_proof(
+    payload: Mapping[str, Path],
+    proof: Mapping[str, Any],
+    manifest: Mapping[str, Any],
+) -> None:
+    """Refuse unless every payload file is the exact file the proof audited.
+
+    Each payload file must appear in ``proof['files']`` (by relative path or path suffix) with a
+    64-hex ``sha256`` equal to the file's bytes and, for JSONL, a ``rows`` count equal to its
+    non-blank lines. Every proof entry must match exactly one payload file, so a stale, partial or
+    foreign proof is refused. Only ``MANIFEST_BOUND_PAYLOAD_NAMES`` may instead be bound through
+    ``manifest['files']`` by sha256.
+    """
+    proof_files = proof.get("files")
+    if not isinstance(proof_files, dict) or not proof_files:
+        raise ValueError("Refusing dataset upload: the decontamination proof has no per-file `files` section to bind to")
+    manifest_files = manifest.get("files")
+    manifest_files = manifest_files if isinstance(manifest_files, dict) else {}
+
+    matched_keys: set[str] = set()
+    problems: list[str] = []
+    for rel, path in sorted(payload.items()):
+        sha, rows = _file_sha256_and_rows(path)
+        keys = [k for k in proof_files if _proof_key_matches(k, rel)]
+        if len(keys) > 1:
+            problems.append(f"{rel}: matches several proof entries {sorted(map(str, keys))}")
+            continue
+        if not keys:
+            meta = manifest_files.get(rel)
+            if (
+                Path(rel).name in MANIFEST_BOUND_PAYLOAD_NAMES
+                and isinstance(meta, dict)
+                and isinstance(meta.get("sha256"), str)
+                and meta["sha256"].lower() == sha
+            ):
+                continue
+            problems.append(f"{rel}: not listed in the decontamination proof")
+            continue
+        key = keys[0]
+        if key in matched_keys:
+            problems.append(f"{rel}: proof entry {key!r} already binds another file")
+            continue
+        matched_keys.add(key)
+        meta = proof_files[key]
+        recorded = meta.get("sha256") if isinstance(meta, dict) else None
+        if not isinstance(recorded, str) or not _SHA256_RE.match(recorded.lower()):
+            problems.append(f"{rel}: proof entry {key!r} has no valid sha256")
+        elif recorded.lower() != sha:
+            problems.append(f"{rel}: sha256 {sha[:12]} differs from the proof's {recorded[:12]}")
+        elif Path(rel).suffix.lower() == ".jsonl":
+            recorded_rows = meta.get("rows")
+            if isinstance(recorded_rows, bool) or not isinstance(recorded_rows, int) or recorded_rows != rows:
+                problems.append(f"{rel}: {rows} rows differ from the proof's {recorded_rows!r}")
+    for key in proof_files:
+        if key not in matched_keys:
+            problems.append(f"proof lists {str(key)!r} but no such file is being published")
+    if problems:
+        raise ValueError("Refusing dataset upload: files are not bound to the decontamination proof: " + "; ".join(problems))
+
+
 def _load_factory_manifest(manifest_file: Path, data: bytes | None = None) -> dict[str, Any]:
     """Load the manifest. With `data`, those bytes are parsed instead of re-reading `manifest_file`."""
     try:
@@ -685,6 +775,10 @@ def publish_factory_dataset_to_hf(
     verify_items = {rel: (p, _root_for(p)) for rel, p in upload_map.items()}
     safe_upload.snapshot_files(verify_items, None)
 
+    # Bind the proof to what is actually published: every payload file must be one the proof audited.
+    payload_files = {rel: p for rel, p in upload_map.items() if _is_payload_rel(rel)}
+    _verify_payload_bound_to_proof(payload_files, proof, manifest)
+
     ordered_entries = sorted(
         [(rel, p.stat().st_size) for rel, p in upload_map.items()] + [(rel, len(b)) for rel, b in blobs.items()]
     )
@@ -757,6 +851,8 @@ def publish_factory_dataset_to_hf(
         changed = sorted(rel for rel, size in ordered_entries if rel in snapshots and snapshots[rel].stat().st_size != size)
         if changed:
             raise ValueError(f"Refusing dataset upload {data_root}: files changed size during the publish: {changed}")
+        # The proof binding is re-checked on the verified snapshot copies, which are what gets uploaded.
+        _verify_payload_bound_to_proof({rel: snapshots[rel] for rel in payload_files if rel in snapshots}, proof, manifest)
         api.create_repo(**create_kw)
         operations = [
             CommitOperationAdd(path_in_repo=rel, path_or_fileobj=blobs[rel] if rel in blobs else str(snapshots[rel]))

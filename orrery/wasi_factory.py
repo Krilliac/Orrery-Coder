@@ -975,9 +975,28 @@ class OrreryZeroDecontaminator(_R13Decontaminator):
                 )
             )
         }
+        self._fn_fold = {f.casefold() for f in self._fn_set}
+        self._entry_fold: set[str] = set()
+        self._entry_fold_size = -1
         self._slices_72 = {s for s in self.blocked_slices if len(s) == 72}
         self._slices_other = [s for s in self.blocked_slices if len(s) != 72]
         self._slices_by_len = list(self.blocked_slices)
+
+    def is_blocked_entry_point(self, name: str) -> bool:
+        """True when ``name`` is a benchmark entry point, compared exactly and case-folded.
+
+        Folding closes the camelCase gap: a name such as ``twoSum`` must hit a blocked ``twosum``
+        or ``TwoSum`` alike.
+        """
+        if name in self.blocked_entry_points:
+            return True
+        if self._entry_fold_size != len(self.blocked_entry_points):
+            self._entry_fold = {str(e).casefold() for e in self.blocked_entry_points}
+            self._entry_fold_size = len(self.blocked_entry_points)
+        return name.casefold() in self._entry_fold
+
+    def _is_blocked_fn_name(self, name: str) -> bool:
+        return name in self._fn_set or name.casefold() in self._fn_fold
 
     def _has_blocked_slice(self, np_text: str) -> bool:
         if len(np_text) < 72:
@@ -1014,9 +1033,10 @@ class OrreryZeroDecontaminator(_R13Decontaminator):
         psha = doc_dict.get("problem_sha256")
         if isinstance(psha, str) and psha in self.blocked_problem_hashes:
             return "blocked_problem_sha"
-        tsha = doc_dict.get("text_sha256") or sha256_text(text.strip())
-        if tsha in self.blocked_code_hashes:
-            return "blocked_code_sha"
+        # Hash the text itself; a caller-supplied hash is checked in addition, never instead.
+        for tsha in (sha256_text(text.strip()), doc_dict.get("text_sha256")):
+            if isinstance(tsha, str) and tsha in self.blocked_code_hashes:
+                return "blocked_code_sha"
 
         low = text.casefold()
         if any(stem in low for stem in (*_R12_RESERVED_FAMILIES, *_R11_RESERVED_FAMILIES)):
@@ -1025,13 +1045,16 @@ class OrreryZeroDecontaminator(_R13Decontaminator):
             if ng in self.blocked_15grams:
                 return "blocked_15gram_overlap"
         if "def " in text:
-            for fn in re.findall(r"(?m)^def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", text):
-                if fn in self._fn_set:
+            for fn in re.findall(r"(?m)^[ \t]*(?:async[ \t]+)?def[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*\(", text):
+                if self._is_blocked_fn_name(fn):
                     return f"blocked_fn:{fn}"
             try:
                 import warnings as _w
                 with _w.catch_warnings():
                     _w.simplefilter("ignore", SyntaxWarning)
+                    for node in ast.walk(ast.parse(text)):
+                        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and self._is_blocked_fn_name(node.name):
+                            return f"blocked_fn:{node.name}"
                     if _ast_family_hash(text) in self.blocked_ast_hashes:
                         return "blocked_ast_family"
                     _, large_h = strict_ast_family_hashes(text, large_only=True)
@@ -1055,7 +1078,7 @@ class OrreryZeroDecontaminator(_R13Decontaminator):
         strict_stems: bool = False,
         tests: list[str] | str | None = None,
     ) -> str | None:
-        if entry_point and (entry_point in self.blocked_entry_points or entry_point in self._fn_set):
+        if entry_point and (self.is_blocked_entry_point(entry_point) or self._is_blocked_fn_name(entry_point)):
             return f"blocked_entry_point:{entry_point}"
         if isinstance(source_meta, dict):
             for k in ("row_id", "source_row_sha256"):
@@ -1114,7 +1137,7 @@ class OrreryZeroDecontaminator(_R13Decontaminator):
                     _warnings.simplefilter("ignore", SyntaxWarning)
                     tree = ast.parse(code)
                     for node in ast.walk(tree):
-                        if isinstance(node, ast.FunctionDef) and node.name in self._fn_set:
+                        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and self._is_blocked_fn_name(node.name):
                             return f"blocked_fn:{node.name}"
                     if _ast_family_hash(code) in self.blocked_ast_hashes:
                         return "blocked_ast_family"
@@ -1266,13 +1289,29 @@ class OrreryZeroDecontaminator(_R13Decontaminator):
                                 hits.append({"id": row.get("id"), "reason": reason})
                 else:
                     obj = json.loads(fp.read_text(encoding="utf-8"))
-                    items = obj if isinstance(obj, list) else (obj.get("rows") or obj.get("tasks") or [obj])
+                    if isinstance(obj, list):
+                        items = obj
+                    else:
+                        items = (
+                            obj.get("rows") or obj.get("tasks") or obj.get("results") or obj.get("items")
+                            if isinstance(obj, dict)
+                            else None
+                        )
+                    if not isinstance(items, list):
+                        raise ValueError(
+                            f"Decontamination audit target {fp} holds no row list (rows/tasks/results/items); "
+                            "refusing to report it clean"
+                        )
                     for row in items:
                         if isinstance(row, dict):
                             rows_count += 1
                             reason = self.check_workspace_item(row, strict_stems=strict_stems)
                             if reason:
                                 hits.append({"id": row.get("id"), "reason": reason})
+                    if rows_count == 0:
+                        raise ValueError(
+                            f"Decontamination audit target {fp} yielded no row dicts; refusing to report it clean"
+                        )
                 total_hits += len(hits)
                 per_target[label] = {
                     "rows": rows_count,

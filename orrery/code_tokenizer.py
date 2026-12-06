@@ -67,7 +67,7 @@ class TokenizerSampleReport:
     per_source_docs: dict[str, int]
     per_source_bytes: dict[str, int]
     allow_llm_generated: bool
-    excluded_eval_blocks: int
+    excluded_eval_blocks: int | None  # None: no decontaminator was given, so nothing was checked
 
 
 def _split_at_specials(text: str) -> str:
@@ -232,7 +232,7 @@ def collect_balanced_code_sample(
                     continue
                 row = json.loads(line)
                 src = str(row.get("source") or "unknown")
-                if exclude_bigcode and src == "bigcode-code-blocks":
+                if exclude_bigcode and src.strip().lower() == "bigcode-code-blocks":
                     continue
                 if str(row.get("split") or "train") != "train":
                     continue
@@ -314,7 +314,7 @@ def collect_balanced_code_sample(
         per_source_docs=dict(sorted(per_source_docs.items())),
         per_source_bytes=dict(sorted(per_source_bytes.items())),
         allow_llm_generated=allow_llm_generated,
-        excluded_eval_blocks=excluded_eval,
+        excluded_eval_blocks=excluded_eval if decontaminator is not None else None,
     )
     return chosen_texts, report
 
@@ -491,6 +491,7 @@ def build_and_verify_tokenizer(
     allow_llm_generated: bool = False,
     reference_model: str = "Qwen/Qwen2.5-Coder-0.5B",
     reuse_existing: bool = False,
+    decontaminator: Any | None = None,
 ) -> dict[str, Any]:
     """Train or load tok32k_code_v2, run all B7 acceptance checks, and write manifest JSON."""
     tok_json = out_dir / "tokenizer.json"
@@ -504,6 +505,7 @@ def build_and_verify_tokenizer(
             target_bytes=target_bytes,
             seed=seed,
             allow_llm_generated=allow_llm_generated,
+            decontaminator=decontaminator,
         )
         fast = train_code_tokenizer(out_dir, texts)
 

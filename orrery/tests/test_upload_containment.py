@@ -1,6 +1,8 @@
 """Linked, hardlinked, reparse-point, outside-root and swapped files must refuse an upload before any network call."""
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 from pathlib import Path
 import stat
@@ -512,6 +514,9 @@ def test_dataset_audit_runs_on_the_snapshot_not_only_the_original(tmp_path, hub,
     data_dir, proof, manifest = _make_factory_fixture(tmp_path, separate_factory_dir=True)
     meta = data_dir / "meta.json"
     meta.write_text('{"ok": true}', encoding="utf-8")
+    proof_obj = json.loads(proof.read_text(encoding="utf-8"))
+    proof_obj["files"]["meta.json"] = {"rows": 1, "sha256": hashlib.sha256(meta.read_bytes()).hexdigest(), "blocked_hits": 0}
+    proof.write_text(json.dumps(proof_obj), encoding="utf-8")
     real = hygiene.audit_release_json
     state = {"calls": 0}
 
@@ -523,7 +528,8 @@ def test_dataset_audit_runs_on_the_snapshot_not_only_the_original(tmp_path, hub,
         return result
 
     monkeypatch.setattr(hygiene, "audit_release_json", audit_then_swap)
-    with pytest.raises(ValueError, match="remote-code pointers"):
+    # Either the proof binding (sha mismatch) or the snapshot audit catches the swap; both refuse.
+    with pytest.raises(ValueError, match="remote-code pointers|not bound to the decontamination proof"):
         _publish(data_dir, proof, manifest)
     assert hub.calls == []
 

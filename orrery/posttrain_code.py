@@ -254,7 +254,7 @@ def encode_conversation(tokenizer, messages, response: str, max_length: int, tru
 
 
 def _prompt_key(prompt: str) -> str:
-    return hashlib.sha256(" ".join(prompt.split()).encode("utf-8")).hexdigest()
+    return hashlib.sha256(" ".join(prompt.lower().split()).encode("utf-8")).hexdigest()
 
 
 def _conversation_key(messages) -> str:

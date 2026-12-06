@@ -32,7 +32,17 @@ def item(row,kind):
 
 
 def first(row):
-    return " ".join((row["prompt"] if "prompt" in row else next(m["content"] for m in row["messages"] if m["role"]=="user")).split())
+    return " ".join((row["prompt"] if "prompt" in row else next(m["content"] for m in row["messages"] if m["role"]=="user")).lower().split())
+
+
+def history_key(row):
+    """Same canonical form for the prompt and messages schemas: a lone user turn equals its prompt."""
+    if "messages" in row:
+        messages=row["messages"]
+        if len(messages)==1 and messages[0]["role"]=="user":
+            return json.dumps(" ".join(messages[0]["content"].lower().split()),ensure_ascii=False)
+        return json.dumps([{"role":m["role"],"content":" ".join(m["content"].lower().split())} for m in messages],sort_keys=True,ensure_ascii=False)
+    return json.dumps(" ".join(row["prompt"].lower().split()),ensure_ascii=False)
 
 
 def verified_practice(path):
@@ -129,7 +139,7 @@ def main():
                 k=first(row)
                 if split=="train" and k in banned:
                     counts["cross_split_first_user_removed"]+=1;continue
-                h=json.dumps(row.get("messages",row.get("prompt")),sort_keys=True,ensure_ascii=False)
+                h=history_key(row)
                 if h in seen:counts["same_history_removed"]+=1;continue
                 seen.add(h)
                 if split=="dev":banned.add(k)

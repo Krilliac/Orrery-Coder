@@ -87,9 +87,9 @@ def canon_repo_name(source: str) -> str:
 def canon_module_family(source: str, group: str, doc_id: str) -> str:
     """Normalize (repo, module/group family) so split boundaries hold across corpora."""
     repo = canon_repo_name(source)
-    g = str(group or "").replace("\\", "/").strip("/")
+    g = str(group or "").replace("\\", "/").strip("/").lower()
     if not g and ":" in str(doc_id or ""):
-        g = str(doc_id).split(":", 1)[1].replace("\\", "/").strip("/")
+        g = str(doc_id).split(":", 1)[1].replace("\\", "/").strip("/").lower()
     return f"{repo}::{g or repo}"
 
 
@@ -246,9 +246,10 @@ def _pack_u16(ids: list[int]) -> bytes:
 
 
 def _validate_source_dir_safe(path: Path) -> None:
-    norm = str(path).replace("\\", "/").lower()
+    resolved = Path(path).resolve()  # resolves symlinks and relative spellings
+    norm = str(resolved).replace("\\", "/").lower()
     for bad in _FORBIDDEN_RELEASES:
-        if f"/{bad}" in norm or norm.endswith(bad):
+        if any(part.lower().startswith(bad) for part in (*resolved.parts, *Path(path).parts)):
             raise ValueError(f"Refusing superseded foundation release path: {path}")
     if "opencodeinstruct" in norm or "program-foundation-03" in norm or "instruct-03" in norm:
         raise ValueError(f"Refusing LLM-generated OpenCodeInstruct source: {path}")
@@ -329,6 +330,8 @@ def build_pretrain_corpus(
     if v2_mode and (out_dir / "manifest.json").exists():
         raise FileExistsError(f"v2 options require a new shard set; {out_dir} already holds a manifest.json")
     _validate_source_dir_safe(foundation_dir)
+    if cpt_dir is not None:
+        _validate_source_dir_safe(cpt_dir)
     if not foundation_dir.is_dir():
         raise FileNotFoundError(f"Missing foundation release directory: {foundation_dir}")
 
@@ -337,8 +340,10 @@ def build_pretrain_corpus(
     if not r4_train.is_file() or not r4_dev.is_file():
         raise FileNotFoundError(f"Expected train_documents.jsonl and dev_documents.jsonl in {foundation_dir}")
 
-    cpt_train = cpt_dir / "train_documents.jsonl" if cpt_dir is not None else None
-    cpt_dev = cpt_dir / "dev_documents.jsonl" if cpt_dir is not None else None
+    # A cpt_dir that does not exist is "no CPT corpus" (an explicit opt-out); one that exists must hold both files.
+    cpt_present = cpt_dir is not None and cpt_dir.is_dir()
+    cpt_train = cpt_dir / "train_documents.jsonl" if cpt_present else None
+    cpt_dev = cpt_dir / "dev_documents.jsonl" if cpt_present else None
 
     tok_json = tokenizer_dir / "tokenizer.json"
     if not tok_json.is_file():
@@ -360,8 +365,10 @@ def build_pretrain_corpus(
     input_jsonl_sha256: dict[str, str] = {}
 
     def _iter_jsonl_rows(path: Path | None, origin_label: str) -> list[dict[str, Any]]:
-        if path is None or not path.is_file():
+        if path is None:
             return []
+        if not path.is_file():
+            raise FileNotFoundError(f"Configured input {origin_label} is missing: {path}")
         rows: list[dict[str, Any]] = []
         digest = hashlib.sha256()
         with path.open("rb") as fh:
