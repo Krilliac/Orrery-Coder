@@ -61,7 +61,7 @@ def _launch(ct, ledger: Path, **kw):
     )
     base.update(kw)
     if base.get("calibrate_minutes") is not None and "calibration_data_dir" not in base and not base.get("allow_epochs"):
-        base["calibration_data_dir"] = _cal_data_dir(ledger.parent if ledger is not None else Path(__import__("tempfile").mkdtemp()))  # 160M tokens, above the 5-minute floor of 90M
+        base["calibration_data_dir"] = _cal_data_dir(ledger.parent)  # 160M tokens, above the 5-minute floor of 90M
     return ct.launch_cloud_training(**base)
 
 
@@ -728,14 +728,15 @@ def test_insufficient_window_reports_and_exits_without_training(ct, tmp_path, mo
 def test_execute_refuses_stray_ledger_env_var(ct, tmp_path, monkeypatch):
     monkeypatch.setenv("ORRERY_HF_SPEND_LEDGER", str(tmp_path / "stray.json"))
     api = _OkApi()
+    data = _cal_data_dir(tmp_path)
     kw = dict(execute=True, token="tok", api=api, staging_repo="u/s", checkpoint_repo="u/c")
     with pytest.raises(ValueError, match="ORRERY_HF_SPEND_LEDGER is set"):
-        _launch(ct, None, **kw)
+        _launch(ct, None, calibration_data_dir=data, **kw)
     assert api.submitted == []
     # dry-run is unaffected; an explicit ledger or the override flag allows --execute
-    assert _launch(ct, None)["spend_ledger_path"] == str(tmp_path / "stray.json")
+    assert _launch(ct, None, calibration_data_dir=data)["spend_ledger_path"] == str(tmp_path / "stray.json")
     _launch(ct, tmp_path / "explicit.json", **kw)
-    _launch(ct, None, spend_ledger_override=True, flavor="rtx-pro-6000", **kw)
+    _launch(ct, None, calibration_data_dir=data, spend_ledger_override=True, flavor="rtx-pro-6000", **kw)
     assert len(api.submitted) == 2
 
 
@@ -1023,6 +1024,11 @@ def test_calibration_execute_without_data_dir_is_refused_and_dry_run_warns(ct, t
     assert any("NOT checked" in w and "calibration" in w.lower() for w in dry["warnings"]) and dry["calibration_data"] is None
 
 
+def test_lr_sweep_is_refused_with_a_calibration(ct, tmp_path):
+    with pytest.raises(ValueError, match="--lr-sweep cannot be combined with --calibrate-minutes"):
+        _launch(ct, tmp_path / "l.json", lr_sweep=True)
+
+
 def test_calibration_data_args_refused_outside_calibration(ct, tmp_path):
     with pytest.raises(ValueError, match="only apply to a calibration"):
         ct.launch_cloud_training(profile="free-credit-smoke", spend_ledger_path=tmp_path / "l.json", max_train_shards=4)
@@ -1037,7 +1043,7 @@ def test_calibrate_minutes_must_be_positive_and_finite(ct, tmp_path, bad):
     assert ct.validate_calibrate_minutes(0.05) == 0.05 and ct.validate_calibrate_minutes(5) == 5.0
 
 
-def test_calibration_worker_lets_the_data_wrap_while_normal_workers_do_not(ct, tmp_path, monkeypatch):
+def test_calibration_worker_passes_allow_epochs_and_reports_staged_tokens_and_wrap(ct, tmp_path, monkeypatch, capsys):
     from orrery import train_lm
 
     monkeypatch.setitem(train_lm.PRESETS, "tiny", dict(_MICRO_PRESET_TEST))
@@ -1053,6 +1059,30 @@ def test_calibration_worker_lets_the_data_wrap_while_normal_workers_do_not(ct, t
     monkeypatch.setattr(train_lm, "main", spy)
     ct.run_remote_worker(**_worker_kw(tmp_path, FakeHubApi, file_dl, _make_downloader(tok_dir, data_dir)))
     assert "--allow-epochs" in seen[-1] and "--max-seconds" in seen[-1]
+    out = capsys.readouterr().out
+    receipt = json.loads([ln for ln in out.splitlines() if ln.startswith(ct.CALIBRATION_RECEIPT_MARKER + " ")][0].split(" ", 1)[1])
+    staged = json.loads((data_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert receipt["staged_train_tokens"] == sum(i["num_tokens"] for i in staged["shards"]["train_shards"]) > 0
+    assert isinstance(receipt["data_wrapped"], bool) and "epochs_completed" in receipt and receipt["tokens_seen"] > 0
+    assert receipt["data_wrapped"] == (receipt["tokens_seen"] > receipt["staged_train_tokens"] or (receipt["epochs_completed"] or 0) > 0)
+
+
+def test_non_calibration_worker_does_not_pass_allow_epochs(ct, tmp_path, monkeypatch):
+    from orrery import train_lm
+
+    monkeypatch.setitem(train_lm.PRESETS, "tiny", dict(_MICRO_PRESET_TEST))
+    tok_dir, data_dir = _make_cloud_shard_bundle(tmp_path / "shards")
+    repos, commit_log, FakeHubApi, file_dl = _build_fake_hub_state()
+    seen: list[list[str]] = []
+    real_main = train_lm.main
+
+    def spy(argv):
+        seen.append(list(argv))
+        return real_main(argv)
+
+    monkeypatch.setattr(train_lm, "main", spy)
+    ct.run_remote_worker(**_worker_kw(tmp_path, FakeHubApi, file_dl, _make_downloader(tok_dir, data_dir), calibrate_minutes=None, total_tokens=None))
+    assert seen and "--allow-epochs" not in seen[-1] and "--max-seconds" not in seen[-1]
 
 
 def test_cli_launch_wires_calibration_data_dir(ct, tmp_path, capsys):
@@ -1217,3 +1247,36 @@ def test_reconcile_cli_refuses_ignored_option_combinations(ct, tmp_path, capsys)
         ct.main(["reconcile", "--spend-ledger", str(ledger), "--evidence", str(ev), "--namespace", "someone"])
     assert e2.value.code == 2 and "--namespace is not used with --evidence" in capsys.readouterr().err
     assert ledger.read_bytes() == before
+
+
+def test_evidence_job_that_ran_its_full_timeout_finalizes_h200_10_minutes(ct, tmp_path):
+    import hf_jobs_burst as live
+
+    est = live.estimate_cost_usd(10, live.resolve_flavor("h200")[1]["hourly_usd_est"])
+    ledger = _evidence_ledger(tmp_path, est=est)
+    ev = _evidence_file(tmp_path, created_at="2026-12-06 01:15:25+00:00", started_at=None, finished_at="2026-12-06 01:25:25+00:00")
+    res = ct.finalize_spend_from_evidence(ledger_path=ledger, evidence_path=ev, entry_id="e1")
+    assert res["billed_minutes"] == 10 and res["actual_usd"] <= res["estimated_usd"]
+
+
+def test_estimate_never_below_billed_actual_for_every_flavor_and_minute(ct, tmp_path):
+    import hf_jobs_burst as live
+
+    flavors = sorted(live.GPU_BURST_CATALOG)
+    assert len(flavors) >= 3
+    for fl in flavors:
+        rate = live.resolve_flavor(fl)[1]["hourly_usd_est"]
+        for m in range(1, 31):
+            est = live.estimate_cost_usd(m, rate)
+            ledger = _evidence_ledger(tmp_path, flavor=fl, est=est, entry_ts="2026-12-06T01:00:00+00:00")
+            created = "2026-12-06 01:00:00+00:00"
+            finished = f"2026-12-06 01:{m:02d}:00+00:00"
+            ev = _evidence_file(tmp_path, flavor=fl, created_at=created, started_at=None, finished_at=finished)
+            ok = ct.finalize_spend_from_evidence(ledger_path=ledger, evidence_path=ev, entry_id="e1")
+            assert ok["billed_minutes"] == m and ok["actual_usd"] <= est, (fl, m)
+            over = _evidence_file(tmp_path, flavor=fl, created_at=created, started_at=None, finished_at=f"2026-12-06 01:{m:02d}:01+00:00")
+            ledger2 = _evidence_ledger(tmp_path, flavor=fl, est=est, entry_ts="2026-12-06T01:00:00+00:00")
+            before = ledger2.read_bytes()
+            with pytest.raises(ValueError, match="exceeds the entry's estimate"):
+                ct.finalize_spend_from_evidence(ledger_path=ledger2, evidence_path=over, entry_id="e1")
+            assert ledger2.read_bytes() == before

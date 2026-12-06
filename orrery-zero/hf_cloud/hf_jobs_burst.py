@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, Sequence
+from decimal import ROUND_CEILING, Decimal
 import json
 import math
 import os
@@ -63,6 +64,21 @@ LINUX_RESOLVE_TIMEOUT_S = 180.0
 LINUX_RESOLVE_INDEX_URL = "https://pypi.org/simple"
 _RESOLVE_ERROR_MAX_CHARS = 2000
 _RESOLVE_KEEP = ("torch", "triton", "flash-linear-attention", "fla-core")
+
+
+def ceil_usd(value: Any) -> float:
+    """Round a USD amount UP to 4 decimals (via Decimal of its shortest repr, so a value already at 4 decimals is
+    unchanged). Estimates use this and billed actuals use it too, so estimate >= true cost always holds."""
+    return float(Decimal(str(value)).quantize(Decimal("0.0001"), rounding=ROUND_CEILING))
+
+
+def estimate_cost_usd(max_minutes: Any, hourly_usd: Any) -> float:
+    """Worst-case cost of ``max_minutes`` at ``hourly_usd`` per hour, rounded up to 4 decimals."""
+    return float(
+        (Decimal(str(hourly_usd)) * Decimal(str(max_minutes)) / Decimal(60)).quantize(
+            Decimal("0.0001"), rounding=ROUND_CEILING
+        )
+    )
 
 
 class LinuxResolutionError(RuntimeError):
@@ -734,7 +750,7 @@ def build_burst_job_spec(
     clean_secrets = _validate_secret_names(secret_names)
 
     hourly = float(info["hourly_usd_est"])
-    estimated_cost = round((max_minutes / 60.0) * hourly, 4)
+    estimated_cost = estimate_cost_usd(max_minutes, hourly)
     safe_cap = int(info["safe_max_minutes"])
     cost_exceeded = estimated_cost > cap
     wall_exceeded = max_minutes > safe_cap

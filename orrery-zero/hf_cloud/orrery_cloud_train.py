@@ -302,6 +302,11 @@ def _ledger_lock(p: Path, timeout_s: float | None = None) -> Any:
             pass
 
 
+def _ceil_usd(value: Any) -> float:
+    """Round a USD amount UP to 4 decimals (a value already at 4 decimals is unchanged)."""
+    return float(Decimal(str(value)).quantize(Decimal("0.0001"), rounding=ROUND_CEILING))
+
+
 def add_pending_spend(*, estimated_usd: float, flavor: str, max_minutes: int, path: Path | None = None) -> str:
     """Record a launch BEFORE it is submitted. Returns the entry id; the entry counts from this moment on."""
     p = _resolve_spend_ledger(path)
@@ -320,7 +325,7 @@ def add_pending_spend(*, estimated_usd: float, flavor: str, max_minutes: int, pa
             "job_id": None,
             "flavor": flavor,
             "max_minutes": int(max_minutes),
-            "estimated_usd": round(est, 4),
+            "estimated_usd": _ceil_usd(est),
         }
     )
     _write_ledger(p, data)
@@ -463,7 +468,7 @@ def finalize_spend_from_evidence(
     rate = float(flavor_info["hourly_usd_est"])
     billed_minutes = max(1, math.ceil((finished - created).total_seconds() / 60.0))
     # Round UP to 4 decimals: recorded spend must never be understated.
-    actual = float((Decimal(str(rate)) * billed_minutes / Decimal(60)).quantize(Decimal("0.0001"), rounding=ROUND_CEILING))
+    actual = _ceil_usd(Decimal(str(rate)) * billed_minutes / Decimal(60))
     sha = hashlib.sha256(evidence_bytes).hexdigest()
 
     with _ledger_lock(p):
@@ -493,7 +498,7 @@ def finalize_spend_from_evidence(
         if not -EVIDENCE_MATCH_BEFORE_S <= delta <= EVIDENCE_MATCH_AFTER_S:
             raise ValueError(f"Evidence refused: job created {delta:.0f}s from the ledger entry, outside the match window")
         estimate = _entry_usd(entry, p)
-        if actual > estimate:
+        if Decimal(str(actual)) > Decimal(str(estimate)):
             raise ValueError(f"Evidence refused: actual ${actual:.4f} exceeds the entry's estimate ${estimate:.4f}")
         entry["status"] = EVIDENCE_FINALIZED_STATUS
         entry["actual_usd"] = actual
@@ -1904,6 +1909,11 @@ def launch_cloud_training(
     calibrate = calibrate_minutes is not None
     if calibrate:
         calibrate_minutes = validate_calibrate_minutes(calibrate_minutes)
+        if lr_sweep:
+            raise ValueError(
+                "--lr-sweep cannot be combined with --calibrate-minutes: the sweep trains extra runs inside the window and "
+                "would corrupt the throughput measurement"
+            )
     elif calibration_data_dir is not None or max_train_shards is not None:
         raise ValueError("--calibration-data-dir / --max-train-shards only apply to a calibration (--calibrate-minutes)")
     if staging_repo is not None and (not isinstance(staging_repo, str) or not staging_repo.strip()):
@@ -2860,6 +2870,14 @@ def run_remote_worker(
             f"Staged bundle missing pretokenized shard manifest at {data_dir / 'manifest.json'} (B2/T2)."
         )
     verify_manifest(data_dir, tokenizer_dir=tok_dir)
+    staged_train_tokens: int | None = None
+    try:
+        _staged_manifest = json.loads((data_dir / "manifest.json").read_text(encoding="utf-8"))
+        staged_train_tokens = int(
+            sum(int(i["num_tokens"]) for i in _staged_manifest["shards"]["train_shards"])
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        staged_train_tokens = None
 
     # 4. Multi-GPU DDP spawn on CUDA when requested / multi-GPU node (B4).
     import torch
@@ -3178,6 +3196,13 @@ def run_remote_worker(
             "tokens_per_usd": round(tok_per_usd, 2),
             "implied_tflops": round(implied_tflops, 4),
             "active_params_per_token": active_params,
+            "staged_train_tokens": staged_train_tokens,
+            "tokens_seen": metrics.get("tokens_seen"),
+            "epochs_completed": metrics.get("epoch"),
+            "data_wrapped": bool(
+                (metrics.get("epoch") or 0) > 0
+                or (staged_train_tokens is not None and int(metrics.get("tokens_seen") or 0) > staged_train_tokens)
+            ),
             "warm_tokens_per_sec": metrics.get("warm_tokens_per_sec"),
             "peak_vram_allocated_mb": metrics.get("peak_vram_allocated_mb"),
             "peak_vram_reserved_mb": metrics.get("peak_vram_reserved_mb"),
