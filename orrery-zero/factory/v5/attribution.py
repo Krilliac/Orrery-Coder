@@ -100,16 +100,28 @@ _URL_OK = re.compile(r"[A-Za-z0-9\-._~:/?#@!$&*+,;=%]+")
 # A dotted DNS name whose last label (the TLD) starts with a letter: no localhost, no IPv4/IPv6 literal.
 _HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]")
 _CC_TAIL = re.compile(r"/(?:legalcode\.txt|(?:legalcode|deed)(?:\.[a-z]{2}(?:[-_][a-z]{2,4})?)?)\Z")
-# Licence pages this compiler reads, per host (path only, matched case-insensitively). A curated URL on one of these
-# hosts must be one of these pages and must name the term's own licence; any other host names no licence.
-_GNU_PAGE = re.compile(r"/licenses/(?:old-licenses/)?(agpl|lgpl|gpl|fdl)-(\d\.\d)"
-                       r"(?:\.(?:[a-z]{2}(?:-[a-z]{2})?\.)?(?:html|txt|md|tex|texi|xml|dbk|rtf|odt|pdf))?/?", re.I)
+# creativecommons.org (path lower-cased): a licence or public-domain tool page, an optional jurisdiction port, an
+# optional legalcode/deed tail; no dot segment, no empty segment, nothing else after it.
+_CC_PAGE = re.compile(r"/(?:licenses/[a-z][a-z-]*/[0-9]+\.[0-9]+(?:/[a-z]{2,8})?|publicdomain/(?:zero|mark)/1\.0)"
+                      r"(?:/(?:legalcode\.txt|(?:legalcode|deed)(?:\.[a-z]{2}(?:[-_][a-z]{2,4})?)?))?/?")
+# Licence pages this compiler reads, per host (path only). A curated URL on one of these hosts must be one of these
+# pages, without a query or fragment, and must name the term's own licence; any other host names no licence itself.
+# gnu.org: the pages that exist (case-sensitive; FDL 1.3 is at the top level, old-licenses/fdl-1.3 is a 404), as
+# .html, .en.html or .txt.
+_GNU_PAGE = re.compile(r"/licenses/(fdl-1\.3|gpl-3\.0|lgpl-3\.0|agpl-3\.0"
+                       r"|old-licenses/(?:fdl-1\.[12]|gpl-[12]\.0|lgpl-2\.[01]))(?:\.html|\.en\.html|\.txt)")
 _GNU_IDS = {"agpl": "AGPL", "lgpl": "LGPL", "gpl": "GPL", "fdl": "GFDL"}
-_SPDX_PAGE = re.compile(r"/licenses/([a-z0-9][a-z0-9.+-]*?)(?:\.html|\.txt|\.json)?/?", re.I)
+# spdx.org: the HTML page of an id; the id must be in its exact (case-sensitive) SPDX spelling (checked by the caller).
+_SPDX_PAGE = re.compile(r"/licenses/([A-Za-z0-9][A-Za-z0-9.+-]*)\.html")
 _OSI_PAGE = re.compile(r"/licenses?/([a-z0-9][a-z0-9.+-]*?)(?:\.php|\.html)?/?", re.I)
 _ODC_PAGE = re.compile(r"/licenses/(by|odbl|pddl)(?:/(?:1-0|1\.0|summary))?(?:/(?:index\.html)?)?/?", re.I)
 _ODC_IDS = {"by": "ODC-By-1.0", "odbl": "ODbL-1.0", "pddl": "PDDL-1.0"}
 _LICENCE_HOSTS = frozenset({"creativecommons.org", "gnu.org", "spdx.org", "opensource.org", "opendatacommons.org"})
+# A licence host named inside another URL (web.archive.org/web/.../https://creativecommons.org/..., evil.com/
+# creativecommons.org/...): read as that host's page, which must then name the term's own licence.
+_EMBEDDED_HOST = re.compile(r"(?<![a-z0-9-])(?:www\.)?(creativecommons\.org|gnu\.org|spdx\.org|opensource\.org"
+                            r"|opendatacommons\.org)(/[^?#\s]*)")
+_URL_PIECES = re.compile(r"[/?#&=;]+")
 # Canonical licence pages of the exact ids that are neither CC licences nor GFDL nor permissive SPDX ids.
 _STATIC_URLS = {"ODC-By-1.0": "https://opendatacommons.org/licenses/by/1-0/",
                 "PDDL-1.0": "https://opendatacommons.org/licenses/pddl/1-0/",
@@ -428,19 +440,28 @@ def url_key(u: str) -> tuple[str, str, str, str]:
 
 def _page_label(u: str) -> Optional[str]:
     """The licence label a URL's page names, for a URL on a licence host (``_LICENCE_HOSTS``): the URL itself on
-    creativecommons.org (classified by the policy; a ``/legalcode.txt`` tail reads as ``/legalcode``), else the id the
+    creativecommons.org when its path is a CC page (``_CC_PAGE``; classified by the policy; a ``/legalcode.txt`` tail
+    reads as ``/legalcode``), else the id the
     page path names ("GFDL-1.3", "GPL-3.0", "MIT", "ODbL-1.0"). '' for a page on a licence host that is none of the
-    pages read here; None for any other host. Call only on a URL that passed ``url_problem``. Pure."""
+    pages read here, or that carries a query or fragment; None for any other host. Call only on a URL that passed
+    ``url_problem``. Pure."""
     p = urllib.parse.urlsplit(u)
     host = url_key(u)[0]
     if host not in _LICENCE_HOSTS:
         return None
+    if "?" in u or "#" in u:
+        return ""
     path = p.path
     if host == "creativecommons.org":
-        return u[:-len(".txt")] if p.path.lower().endswith("/legalcode.txt") and not (p.query or p.fragment) else u
+        if not _CC_PAGE.fullmatch(path.lower()):
+            return ""
+        return u[:-len(".txt")] if path.lower().endswith("/legalcode.txt") else u
     if host == "gnu.org":
         m = _GNU_PAGE.fullmatch(path)
-        return f"{_GNU_IDS[m.group(1).lower()]}-{m.group(2)}" if m else ""
+        if not m:
+            return ""
+        name, ver = m.group(1).rsplit("/", 1)[-1].rsplit("-", 1)
+        return f"{_GNU_IDS[name]}-{ver}"
     if host == "opendatacommons.org":
         m = _ODC_PAGE.fullmatch(path)
         return _ODC_IDS[m.group(1).lower()] if m else ""
@@ -448,15 +469,72 @@ def _page_label(u: str) -> Optional[str]:
     return m.group(1) if m else ""
 
 
+def _page_names_term(u: str, t: LicenceTerm, kind: str,
+                     policy: LicencePolicyV5) -> tuple[Optional[LicenceTerm], str]:
+    """For a URL on a licence host: (the licence its page names, '') when that is exactly one admitted licence with an
+    exact id, of ``t``'s family, and (when ``t`` has a canonical URL) the same licence; else (None, what it names)."""
+    label = _page_label(u) or ""
+    d = policy.decide(label, kind) if label else None
+    cand = d.terms[0] if d is not None and d.decision == "allow" and len(d.terms) == 1 else None
+    derived = canonical_url(t)
+    if (cand is not None and cand.licence_id and cand.family == t.family
+            and (not derived or url_key(canonical_url(cand)) == url_key(derived))
+            and (url_key(u)[0] != "spdx.org" or label == cand.licence_id)):  # spdx ids are case-sensitive
+        return cand, ""
+    what = (" AND ".join(f"{display_id(x)} ({x.cls})" for x in d.terms) if d is not None and d.terms
+            else "no licence this compiler reads")
+    if cand is not None and url_key(u)[0] == "spdx.org" and label != cand.licence_id:
+        what = f"{label!r}, not the exact SPDX id {cand.licence_id!r}"
+    return None, what
+
+
+def _offhost_problem(u: str, t: LicenceTerm, kind: str, policy: LicencePolicyV5) -> Optional[str]:
+    """Why a URL on a host outside ``_LICENCE_HOSTS`` cannot stand for term ``t``, or None. Refused: a host that
+    contains a licence host's name (evil.creativecommons.org, creativecommons.org.attacker.com) or a punycode label
+    (xn--..., a look-alike of a licence host); a licence-host page
+    named inside the URL (an archive or proxy path) that is not ``t``'s own licence; a URL the policy reads as naming
+    another licence (the cycle-3 absolute check); a path, query or fragment piece that names another licence family."""
+    host = url_key(u)[0]
+    if any(h in host for h in _LICENCE_HOSTS):
+        return f"imitates a licence host ({host})"
+    if any(label.startswith("xn--") for label in host.split(".")):
+        return f"uses an internationalised (punycode) host name ({host}), which can imitate a licence host"
+    text = urllib.parse.unquote(u).lower()
+    for m in _EMBEDDED_HOST.finditer(text):
+        inner = f"https://{m.group(1)}{m.group(2)}"
+        if url_problem(inner) is not None or _page_names_term(inner, t, kind, policy)[0] is None:
+            return f"names the licence page {inner!r}, which is not {display_id(t)}"
+    derived = canonical_url(t)
+
+    def same(x: LicenceTerm) -> bool:
+        return x.family == t.family and (not derived or not x.licence_id or not canonical_url(x)
+                                         or url_key(canonical_url(x)) == url_key(derived))
+
+    named = [x for x in policy.decide(u, kind).terms if x.cls != "unknown"]
+    if named and not (len(named) == 1 and same(named[0])):
+        return f"names {' AND '.join(f'{display_id(x)} ({x.cls})' for x in named)}, not {display_id(t)}"
+    for piece in _URL_PIECES.split(urllib.parse.urlsplit(u).path + " " + urllib.parse.urlsplit(u).query + " "
+                                   + urllib.parse.urlsplit(u).fragment):
+        piece = urllib.parse.unquote(piece).strip()
+        if piece:
+            other = [x for x in policy.decide(piece, kind).terms if x.cls != "unknown" and not same(x)]
+            if other:
+                return f"names {display_id(other[0])} ({other[0].cls}) in {piece!r}, not {display_id(t)}"
+    return None
+
+
 def _check_curated(curated: str, origin: str, t: LicenceTerm, kind: str,
                    policy: LicencePolicyV5) -> tuple[str, Optional[str]]:
     """(URL to print, problem) for a curated licence URL keyed to term ``t``. Fail closed:
 
     * it must pass ``url_problem``;
-    * on a licence host the page must be one this module reads and must name exactly one admitted licence with an
-      exact id, of the term's family, and (when the term has a canonical URL) the same licence: a page whose policy
-      reading is ``unknown`` (``legalcode.zz``, version 9.9, an unread path) never passes, and neither does the page of
-      another licence (an NC or share-alike CC page, a GPL or ODbL page, the spdx page of another id);
+    * on a licence host the page must be one this module reads, without a query or fragment, and must name exactly
+      one admitted licence with an exact id (an spdx id in its exact case), of the term's family, and (when the term
+      has a canonical URL) the same licence: a page whose policy reading is ``unknown`` (``legalcode.zz``, version 9.9,
+      an unread path) never passes, and neither does the page of another licence (NC or share-alike CC, GPL, ODbL, the
+      spdx page of another id);
+    * on any other host (``_offhost_problem``) the URL must not imitate a licence host, must not embed another
+      licence's page, and must not name another licence in its text;
     * a term with a canonical URL prints it; a curated URL that is not the canonical page (``url_key``) is a problem,
       unless it comes from ``licence_urls_noncanonical`` (then it is printed);
     * a term without a canonical URL (``CCBY``, the ``gfdl`` / ``odc-by`` tags) accepts only a page of its family on
@@ -466,18 +544,15 @@ def _check_curated(curated: str, origin: str, t: LicenceTerm, kind: str,
     if bad is not None:
         return "", f"{origin} URL {curated!r} for term {t.text!r} {bad}"
     derived = canonical_url(t)
-    label = _page_label(curated)
     named: Optional[LicenceTerm] = None
-    if label is not None:  # a licence host: the page must name this term's licence
-        d = policy.decide(label, kind) if label else None
-        cand = d.terms[0] if d is not None and d.decision == "allow" and len(d.terms) == 1 else None
-        same = (cand is not None and cand.licence_id and cand.family == t.family
-                and (not derived or url_key(canonical_url(cand)) == url_key(derived)))
-        if not same:
-            what = (" AND ".join(f"{display_id(x)} ({x.cls})" for x in d.terms) if d is not None and d.terms
-                    else "no licence this compiler reads")
+    if _page_label(curated) is not None:  # a licence host: the page must name this term's licence
+        named, what = _page_names_term(curated, t, kind, policy)
+        if named is None:
             return "", f"{origin} URL {curated!r} names {what}, not {display_id(t)}"
-        named = cand
+    else:
+        off = _offhost_problem(curated, t, kind, policy)
+        if off is not None:
+            return "", f"{origin} URL {curated!r} {off}"
     if derived:
         if url_key(curated) == url_key(derived):
             return derived, None

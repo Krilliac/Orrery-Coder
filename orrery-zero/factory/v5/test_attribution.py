@@ -870,3 +870,129 @@ def test_attribution_uses_the_public_class_order():
     assert not hasattr(at, "_ORDER") and at.worst_class is lv.worst_class
     assert lv.CLASS_ORDER[0] == "public_domain" and lv.CLASS_ORDER[-1] == "restricted_nc_nd"
     assert lv.worst_class(["permissive", "attribution", "share_alike_text"]) == "share_alike_text"
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# cycle 5: off-host and embedded licence pages, query/fragment, exact page spellings (review of e59f203)
+# ---------------------------------------------------------------------------------------------------------------
+_WAYBACK_NC = "https://web.archive.org/web/2020/https://creativecommons.org/licenses/by-nc/4.0/"
+_EVIL_PATH_NC = "https://evil.com/creativecommons.org/licenses/by-nc/4.0/"
+_EVIL_SUB = "https://evil.creativecommons.org/licenses/by/4.0/"
+# Every (label, url) the review's probe found refused on 6fc8311 and printed on e59f203 (besides the intended CC
+# legalcode.txt spelling): an archive or proxy path to another licence's page, or a sub-domain of a licence host.
+_C5_MATRIX = (
+    [("cc-by-4.0", _WAYBACK_NC), ("cc-by-4.0", _EVIL_PATH_NC)]
+    + [(label, url) for label in ("CC-BY-SA-4.0", "gfdl-1.3", "MIT", "Apache-2.0", "odc-by-1.0", "cc-by-3.0")
+       for url in (_EVIL_SUB, _WAYBACK_NC, _EVIL_PATH_NC)])
+
+
+def _refused(run, url):
+    with pytest.raises(at.AttributionError) as e:
+        run()
+    msg = str(e.value)
+    assert "cur_src" in msg and repr(url) in msg, msg
+    return msg
+
+
+@pytest.mark.parametrize("origin", _ORIGINS)
+@pytest.mark.parametrize("label,url", _C5_MATRIX)
+def test_offhost_url_naming_another_licence_is_refused(tmp_path, sep_tok, origin, label, url):
+    """BLOCKING (regression of e59f203): a URL on a host outside the licence hosts is refused for a term with a
+    canonical URL when it embeds another licence's page or sits on a licence host's sub-domain, from every origin
+    (licence_urls_noncanonical included); it is never printed."""
+    assert len(_C5_MATRIX) == 20
+    _refused(_curated_case(tmp_path, sep_tok, origin, label, label, url), url)
+
+
+@pytest.mark.parametrize("label,url", [
+    ("cc-by-4.0", _WAYBACK_NC), ("cc-by-4.0", _EVIL_PATH_NC), ("mit", _EVIL_SUB)])
+def test_review_repro_noncanonical_offhost_url_is_not_printed(tmp_path, sep_tok, label, url):
+    """The review's repro (test_probe_nc_regr): each compiled on e59f203 with the URL printed."""
+    root = tmp_path / "f"
+    _make(root, sep_tok, "papers", {**WIKI, "name": "p"}, label)
+    ov = tmp_path / "ov.json"
+    ov.write_text(json.dumps({"licence_urls_noncanonical": {label: url}}))
+    with pytest.raises(at.AttributionError) as e:
+        _compile([root], tmp_path, overrides=ov)
+    assert repr(url) in str(e.value)
+
+
+@pytest.mark.parametrize("origin", _ORIGINS)
+def test_cc_by_legalcode_txt_prints_the_canonical_page(tmp_path, sep_tok, origin):
+    """The three intended differences from 6fc8311: cc-by-4.0 with /legalcode.txt is its canonical page, printed
+    clean from every origin."""
+    text = _curated_case(tmp_path, sep_tok, origin, "cc-by-4.0", "cc-by-4.0", f"{CC}/by/4.0/legalcode.txt")()
+    assert f"; {CC}/by/4.0/: 40 documents" in _section(text, "cur_src")
+
+
+@pytest.mark.parametrize("origin", _ORIGINS)
+@pytest.mark.parametrize("label,url", [
+    ("cc-by-4.0", "https://evil.creativecommons.org.attacker.com/licenses/by/4.0/"),
+    ("cc-by-4.0", _EVIL_SUB),
+    ("cc-by-4.0", "https://xn--creativecommns-8jb.org/licenses/by/4.0/"),  # a punycode look-alike host
+    ("MIT", "https://xn--creativecommns-8jb.org/licenses/by/4.0/"),
+    ("MIT", "https://example.com/licences/gpl-3.0"),  # an off-host path piece naming another family
+    ("MIT", "https://example.com/l?licence=cc-by-nc-4.0"),
+])
+def test_offhost_host_imitation_or_another_family_in_the_path_is_refused(tmp_path, sep_tok, origin, label, url):
+    """A host that contains a licence host's name or a punycode label, and an off-host URL whose path or query names
+    a licence of another family, are refused from every origin."""
+    _refused(_curated_case(tmp_path, sep_tok, origin, label, label, url), url)
+
+
+@pytest.mark.parametrize("origin", _ORIGINS)
+@pytest.mark.parametrize("label,url", [
+    ("cc-by-4.0", f"{CC}/by/4.0/?x=1"), ("cc-by-4.0", f"{CC}/by/4.0/?"), ("cc-by-4.0", f"{CC}/by/4.0/#x"),
+    ("CCBY", f"{CC}/by/4.0/?ref=gpl"), ("MIT", "https://spdx.org/licenses/MIT.html?x"),
+    ("MIT", "https://spdx.org/licenses/MIT.html#text"), ("gfdl", "https://www.gnu.org/licenses/fdl-1.3.html#s1"),
+    ("odc-by", "https://opendatacommons.org/licenses/by/1-0/?lang=de"),
+])
+def test_licence_host_url_with_query_or_fragment_is_refused(tmp_path, sep_tok, origin, label, url):
+    """NB: on a licence host a query string or fragment (even an empty one) is refused, from every origin."""
+    _refused(_curated_case(tmp_path, sep_tok, origin, label, label, url), url)
+
+
+@pytest.mark.parametrize("origin", _ORIGINS)
+@pytest.mark.parametrize("label,url", [
+    ("CCBY", f"{CC}/by/4.0/../"), ("CCBY", f"{CC}/by/4.0/../../../"),
+    ("CCBY", f"{CC}/by/4.0/creativecommons.org/licenses/by/4.0/"), ("CCBY", f"{CC}//by/4.0/"),
+    ("cc-by-4.0", f"{CC}/by/4.0/../"), ("cc-by-4.0", f"{CC}/by/4.0/creativecommons.org/licenses/by/4.0/"),
+])
+def test_cc_url_that_is_not_a_cc_page_is_refused(tmp_path, sep_tok, origin, label, url):
+    """A creativecommons.org URL whose path is not a licence page (a dot segment that leaves it, an empty segment, a
+    path repeated after it) is refused, also as noncanonical, where it used to be printed as spelt."""
+    _refused(_curated_case(tmp_path, sep_tok, origin, label, label, url), url)
+
+
+@pytest.mark.parametrize("origin", _ORIGINS)
+@pytest.mark.parametrize("label,url", [
+    ("gfdl", "https://www.gnu.org/licenses/old-licenses/fdl-1.3.html"),  # a 404 (F164)
+    ("gfdl-1.3", "https://www.gnu.org/licenses/old-licenses/fdl-1.3.html"),
+    ("gfdl", "https://www.gnu.org/licenses/fdl-1.3.xx.html"), ("gfdl", "https://www.gnu.org/licenses/fdl-1.3.de.html"),
+    ("gfdl-1.3", "https://www.gnu.org/licenses/fdl-1.3.xx.html"), ("gfdl", "https://www.gnu.org/licenses/FDL-1.3.HTML"),
+    ("gfdl", "https://www.gnu.org/licenses/fdl-1.3/"),
+])
+def test_gnu_page_must_be_one_that_exists(tmp_path, sep_tok, origin, label, url):
+    """NB: gnu.org pages are read only as .html, .en.html or .txt of a licence that exists at that path; no language
+    variant other than English, no old-licenses/fdl-1.3."""
+    _refused(_curated_case(tmp_path, sep_tok, origin, label, label, url), url)
+
+
+@pytest.mark.parametrize("origin", _ORIGINS)
+def test_gnu_english_page_is_read(tmp_path, sep_tok, origin):
+    """The .en.html page of FDL 1.3 names GFDL-1.3 (the clean page is printed except under noncanonical)."""
+    url = "https://www.gnu.org/licenses/fdl-1.3.en.html"
+    text = _curated_case(tmp_path, sep_tok, origin, "gfdl", "gfdl", url)()
+    want = url if origin == "licence_urls_noncanonical" else "https://www.gnu.org/licenses/fdl-1.3.html"
+    assert f"; {want}: 40 documents" in _section(text, "cur_src")
+
+
+@pytest.mark.parametrize("url", ["https://spdx.org/licenses/MIT.json", "https://spdx.org/licenses/mit.html",
+                                 "https://spdx.org/licenses/MIT+.html", "https://spdx.org/licenses/MIT.txt"])
+def test_noncanonical_spdx_page_needs_the_exact_id_html(tmp_path, sep_tok, url):
+    """NB: under licence_urls_noncanonical an spdx.org URL must be the .html page of the exact (case-sensitive) id."""
+    _refused(_curated_case(tmp_path, sep_tok, "licence_urls_noncanonical", "MIT", "MIT", url), url)
+    (tmp_path / "ok").mkdir()
+    ok = "https://spdx.org/licenses/MIT.html"
+    text = _curated_case(tmp_path / "ok", sep_tok, "licence_urls_noncanonical", "MIT", "MIT", ok)()
+    assert f"; {ok}: 40 documents" in _section(text, "cur_src")
