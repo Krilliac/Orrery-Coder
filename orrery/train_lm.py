@@ -892,6 +892,30 @@ def parse_trunk_types(spec: str | None) -> list[str] | None:
     return parts
 
 
+def _scale_grads_by_device(
+    grads: list[torch.Tensor],
+    inv_weight_t: torch.Tensor,
+    host_inv_weight: float | None = None,
+) -> list[torch.Tensor]:
+    """Multiply ``grads`` by the step's inverse weight without ever mixing devices.
+
+    Gradients on ``inv_weight_t``'s device use one ``torch._foreach_mul_`` with that device tensor (no host sync).
+    Gradients elsewhere (the CPU-resident Engram table) cannot be multiplied by it, so they are scaled with the host
+    float ``host_inv_weight`` when it is given, and returned unscaled (still pending) when it is ``None``. A caller
+    that gets a pending list back reads the float from its single per-step host transfer and calls this again with
+    those gradients. Scaling is in place; the return value is the list of gradients still waiting for the host float.
+    """
+    on_device = [g for g in grads if g.device == inv_weight_t.device]
+    off_device = [g for g in grads if g.device != inv_weight_t.device]
+    if on_device:
+        torch._foreach_mul_(on_device, inv_weight_t)
+    if host_inv_weight is None:
+        return off_device
+    for g in off_device:
+        g.mul_(host_inv_weight)  # per tensor: also valid for a sparse gradient
+    return []
+
+
 def resolve_engram_mode(engram_mode: str | None, engram_device: str, preset_use_engram: bool = True) -> str:
     """Resolve effective engram mode in {'cpu', 'gpu', 'off'} while keeping legacy --engram-device working."""
     if engram_mode is not None:
@@ -4443,6 +4467,7 @@ def _main_body(
                 local_step_tokens = 0
                 # --data-families: each micro-batch weighs by its supervised-token count (see below); default path unchanged.
                 token_weighted = bool(family_specs)
+                pending_grads: list[torch.Tensor] = []  # gradients off the training device (CPU Engram table), scaled after the host transfer
                 step_weight_t = torch.zeros((), device=device, dtype=torch.float32)
                 for micro_idx in range(args.grad_accum):
                     if shard_loader is not None:
@@ -4469,7 +4494,7 @@ def _main_body(
                                 # Kept on the device (no host sync per micro-batch).
                                 micro_weight = (y[:, 1:] != -100).sum().to(torch.float32) / float(max(1, y.shape[0] * (y.shape[1] - 1)))
                                 step_weight_t = step_weight_t + micro_weight
-                                loss = out.loss * micro_weight.to(out.loss.dtype)
+                                loss = out.loss * micro_weight.to(torch.float32)
                             else:
                                 micro_weight = 1.0 / args.grad_accum
                                 loss = out.loss / args.grad_accum
@@ -4496,7 +4521,7 @@ def _main_body(
                     step_mtp_t = step_mtp_t * inv_weight
                     step_grads = [prm.grad for prm in model.parameters() if prm.grad is not None]
                     if step_grads:
-                        torch._foreach_mul_(step_grads, inv_weight)
+                        pending_grads = _scale_grads_by_device(step_grads, inv_weight)
 
                 if ddp_active:
                     missing_grads = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
@@ -4532,23 +4557,37 @@ def _main_body(
                 else:
                     grad_norm_t = torch.zeros((), device=step_loss_t.device, dtype=torch.float32)
                 step_ce_value: float | None = None
+                # The step's inverse weight rides along only when a gradient lives off the training device (the CPU
+                # Engram table), so the default and the all-on-device paths transfer exactly what they did before.
+                host_tail = [inv_weight.reshape(()).to(step_loss_t.device)] if pending_grads else []
                 if step_non_pad_added is None:
                     # Piggyback non_pad_tokens onto the single per-step host transfer when single-rank.
                     if args.combine_step_stats:
-                        last_train_loss, grad_norm, step_ce_value, _np_f = torch.stack([
-                            step_loss_t.reshape(()), grad_norm_t.to(step_loss_t.device), step_ce_t.reshape(()), local_step_non_pad_t.to(step_loss_t.device),
+                        _vals = torch.stack([
+                            step_loss_t.reshape(()), grad_norm_t.to(step_loss_t.device), step_ce_t.reshape(()), local_step_non_pad_t.to(step_loss_t.device), *host_tail,
                         ]).cpu().tolist()
+                        _host_inv = _vals.pop() if host_tail else None
+                        last_train_loss, grad_norm, step_ce_value, _np_f = _vals
                     else:
-                        last_train_loss, grad_norm, _np_f = torch.stack([
-                            step_loss_t.reshape(()), grad_norm_t.to(step_loss_t.device), local_step_non_pad_t.to(step_loss_t.device),
+                        _vals = torch.stack([
+                            step_loss_t.reshape(()), grad_norm_t.to(step_loss_t.device), local_step_non_pad_t.to(step_loss_t.device), *host_tail,
                         ]).cpu().tolist()
+                        _host_inv = _vals.pop() if host_tail else None
+                        last_train_loss, grad_norm, _np_f = _vals
                     step_non_pad_added = int(round(_np_f))
                 elif args.combine_step_stats:
-                    last_train_loss, grad_norm, step_ce_value = torch.stack([
-                        step_loss_t.reshape(()), grad_norm_t.to(step_loss_t.device), step_ce_t.reshape(()),
+                    _vals = torch.stack([
+                        step_loss_t.reshape(()), grad_norm_t.to(step_loss_t.device), step_ce_t.reshape(()), *host_tail,
                     ]).cpu().tolist()
+                    _host_inv = _vals.pop() if host_tail else None
+                    last_train_loss, grad_norm, step_ce_value = _vals
                 else:
-                    last_train_loss, grad_norm = torch.stack([step_loss_t.reshape(()), grad_norm_t.to(step_loss_t.device)]).cpu().tolist()
+                    _vals = torch.stack([step_loss_t.reshape(()), grad_norm_t.to(step_loss_t.device), *host_tail]).cpu().tolist()
+                    _host_inv = _vals.pop() if host_tail else None
+                    last_train_loss, grad_norm = _vals
+                if pending_grads:
+                    # After the clip (which excludes these) and before the finite check and optimizer.step().
+                    _scale_grads_by_device(pending_grads, inv_weight, _host_inv)
                 tokens_seen += step_tokens_added
                 non_pad_tokens += step_non_pad_added
                 last_saved_txt = last_saved_step if last_saved_step >= 0 else "none"

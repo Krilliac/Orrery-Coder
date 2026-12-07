@@ -1116,3 +1116,84 @@ def test_family_validation_total_uses_unrounded_losses(monkeypatch):
     res = train_lm.evaluate_val_families(None, [("a", 3.0, [torch.zeros(1, 4)]), ("b", 1.0, [torch.zeros(1, 4)])], torch.device("cpu"))
     assert res["val_loss"] == 1.0001
     assert "_raw_val_loss" not in json.dumps(res)
+
+
+# ====================================================================================== device regression (F2 round 4)
+
+
+def test_scale_grads_by_device_never_multiplies_off_device_grads_by_the_device_tensor(monkeypatch):
+    """The CPU Engram table's gradient must be scaled with a host float, never with the training device's tensor.
+
+    CUDA is not available here, so ``meta`` plays the part of the off-device (CPU table) gradient and the CPU
+    plays the training device. A cross-device multiply raises, as it does on CUDA.
+    """
+    inv_t = torch.tensor(0.25)
+    on_a, on_b = torch.full((3,), 8.0), torch.full((2, 2), 4.0)
+    off = torch.empty(5, device="meta")
+    seen: list[list[torch.device]] = []
+    orig = torch._foreach_mul_
+
+    def checked(tensors, scalar):
+        devs = [t.device for t in tensors]
+        seen.append(devs)
+        if isinstance(scalar, torch.Tensor) and any(d != scalar.device for d in devs):
+            raise RuntimeError("Expected all tensors to be on the same device")
+        return orig(tensors, scalar)
+
+    monkeypatch.setattr(torch, "_foreach_mul_", checked)
+    pending = train_lm._scale_grads_by_device([on_a, off, on_b], inv_t)
+    assert pending == [off] and pending[0] is off
+    assert torch.equal(on_a, torch.full((3,), 2.0)) and torch.equal(on_b, torch.ones(2, 2))
+    assert seen == [[torch.device("cpu"), torch.device("cpu")]]  # only on-device grads reached the foreach op
+    # With the host float the off-device gradient is scaled too, and nothing stays pending.
+    off_real = torch.ones(4)
+    off_view = off_real  # a CPU tensor standing in for the table; the "training device" is meta
+    inv_meta = torch.empty((), device="meta")
+    assert train_lm._scale_grads_by_device([off_view], inv_meta, 0.5) == []
+    assert torch.equal(off_real, torch.full((4,), 0.5))
+    assert train_lm._scale_grads_by_device([], inv_t) == []
+
+
+@pytest.mark.parametrize("force_host_path", [False, True], ids=["native", "forced_host_scale"])
+def test_family_step_engram_cpu_table_gradient_equals_one_big_batch(run_env, monkeypatch, force_host_path):
+    """Engram preset with a CPU table: its gradient is normalized like the core gradients (grad_accum 3, full /
+    half-masked / fully masked micro-batches). ``forced_host_scale`` routes the table through the host-float path
+    that a CUDA run takes, even though the test device is the CPU."""
+    from orrery.tests.test_training_fixes import MICRO_PRESET
+
+    monkeypatch.setitem(train_lm.PRESETS, "tiny", dict(MICRO_PRESET, engram_num_buckets=64, engram_dim=48, engram_num_heads=4))
+    second = _second_family(run_env)
+    rec = _capture_step(monkeypatch, [None, "half", "all"])
+    seen: dict = {}
+    orig_finite = train_lm.engram_cpu_grads_finite
+
+    def spy_finite(model):
+        if "grad" not in seen:
+            table = rec["model"].model.engram.table.weight
+            seen["grad"] = table.grad.detach().clone()
+        return orig_finite(model)
+
+    monkeypatch.setattr(train_lm, "engram_cpu_grads_finite", spy_finite)
+    if force_host_path:
+        orig_scale = train_lm._scale_grads_by_device
+        calls: list[bool] = []
+
+        def forced(grads, inv_t, host=None):
+            table_grad = rec["model"].model.engram.table.weight.grad
+            if host is None:
+                calls.append(False)
+                rest = [g for g in grads if g is not table_grad]
+                orig_scale(rest, inv_t)
+                return [table_grad]
+            calls.append(True)
+            return orig_scale(grads, inv_t, host)
+
+        monkeypatch.setattr(train_lm, "_scale_grads_by_device", forced)
+    train_lm.main(_families_arg(run_env, second) + ["--steps", "1", "--grad-accum", "3", "--save-state-every", "0", "--engram-mode", "cpu"])
+    if force_host_path:
+        assert calls == [False, True]
+    _ref_ce, _ref_mu, _ = _one_big_backward(rec, 3)
+    ref_table = rec["snap"].model.engram.table.weight.grad
+    got = seen["grad"]
+    assert float(ref_table.abs().max()) > 0.0
+    assert torch.allclose(got, ref_table, rtol=1e-5, atol=1e-5 * float(ref_table.abs().max()))
