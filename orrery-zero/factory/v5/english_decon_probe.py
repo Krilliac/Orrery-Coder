@@ -9,6 +9,7 @@ hit and example hits.  Intended for a human to look at the examples: a hit is a 
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import sys
 import tempfile
@@ -96,6 +97,7 @@ def probe(evalsets_root: Path, train_file: Path, max_docs: int, stride: int, max
         suites = build_suites(evalsets_root, Path(td))
     stats = {n: {"english_exact": 0, "english_8gram": 0, "13gram": 0, "docs_any": 0} for n in suites}
     ex: list[dict[str, Any]] = []
+    top: collections.Counter = collections.Counter()   # (tier, matched words) -> documents, to spot generic phrases
     docs = 0
     words = 0
     union = 0
@@ -117,12 +119,15 @@ def probe(evalsets_root: Path, train_file: Path, max_docs: int, stride: int, max
                 hit_any = True
                 stats[name][tier] += 1
                 stats[name]["docs_any"] += 1
+                if m:
+                    top[(name, m[0], m[1][:120])] += 1
                 if len(ex) < examples and tier != "13gram":
                     ex.append({"set": name, "tier": tier, "line": lineno, "repo": rec.get("repo"), "path": rec.get("path"),
                                "matched": m[1][:200] if m else ""})
         union += hit_any
     return {"train_file": train_file.name, "docs_sampled": docs, "words_sampled": words, "stride": stride,
             "docs_with_any_hit": union, "fp_rate_any": (union / docs) if docs else None, "per_set": stats, "examples": ex,
+            "top_matches": [{"set": k[0], "tier": k[1], "matched": k[2], "docs": n} for k, n in top.most_common(40)],
             "thresholds": {"ngram": decon.ENGLISH_NGRAM, "min_words": decon.ENGLISH_MIN_WORDS,
                            "min_content_exact": decon.ENGLISH_MIN_CONTENT_EXACT,
                            "min_content_ngram": decon.ENGLISH_MIN_CONTENT_NGRAM}}

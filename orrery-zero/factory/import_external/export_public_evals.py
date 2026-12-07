@@ -12,9 +12,15 @@ of the export).
   (``--force`` re-exports).  Exports are byte-deterministic (sorted keys, fixed separators, LF), so a clean re-export
   reproduces the manifest sha256.
 * Official non-Hub sources (a GitHub repo pinned to a commit sha, fetched as the codeload archive, or an official release
-  asset pinned by sha256) use ``"source": "archive"`` specs.  The archive is read in place: nothing is extracted to disk,
-  path-traversal entries refuse the whole archive, links are never followed, sizes are capped, only data files are read
-  and nothing from the archive is executed or imported.
+  asset pinned by sha256) use ``"source": "archive"`` specs, ``tar.gz`` only (no shipped spec needs zip, whose random-access
+  reader cannot be bounded by actual bytes).  The archive is read in place: nothing is extracted to disk, path-traversal
+  entries refuse the whole archive, links are never followed, only data files are read and nothing from the archive is
+  executed or imported.  Size limits count real bytes: the compressed download, the decompressed stream (a counting reader,
+  ``MAX_DECOMPRESSED_BYTES``), the bytes a tar header (pax / GNU long-name payload) may consume while the next member is
+  located (``MAX_HEADER_BYTES``) and every selected member's length against its declared size; the declared-size sums
+  (``MAX_UNPACKED_BYTES``, ``MAX_MEMBERS``) are an early guard only.
+* Downloads follow redirects hop by hop: every hop must be https on an allowlisted host (default port only) and, when the
+  pinned url carries a 40-hex commit sha, must contain that sha.
 * Writes only below ``--root`` (downloads are staged in ``<root>/.staging`` and removed afterwards).
 * Sets with no official Hugging Face source are listed in ``SKIPPED`` with the reason and are never replaced by an
   unofficial copy.
@@ -31,8 +37,9 @@ import io
 import re
 import shutil
 import sys
+import functools
+import gzip
 import tarfile
-import zipfile
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Optional
 
@@ -277,8 +284,10 @@ def _validate_archive_spec(name: str, spec: dict[str, Any]) -> None:
     _check_url(spec["url"])
     if spec.get("license_url"):
         _check_url(spec["license_url"])
-    if spec.get("format") not in ("tar.gz", "zip"):
-        raise ExportError(f"{name}: format must be tar.gz or zip")
+    if spec.get("format") != "tar.gz":
+        raise ExportError(f"{name}: format must be tar.gz (zip is not supported)")
+    if spec.get("license_url") and spec.get("license_format") != "tar.gz":
+        raise ExportError(f"{name}: license_format must be tar.gz (zip is not supported)")
     mode = spec.get("mode")
     if mode == "files":
         need = "member_regex"
@@ -322,6 +331,15 @@ def _line(row: dict[str, Any]) -> bytes:
     return (json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
 
 
+def _drop_staging(root: Path, name: str) -> None:
+    """Removes ``<root>/.staging/<name>`` and, when nothing else is staged, ``<root>/.staging`` itself (every exit path)."""
+    shutil.rmtree(root / STAGING / name, ignore_errors=True)
+    try:
+        (root / STAGING).rmdir()
+    except OSError:
+        pass
+
+
 def _export_one(hub: Any, fetcher: Any, name: str, spec: dict[str, Any], root: Path) -> tuple[dict[str, Any], Path]:
     """Downloads, writes ``<root>/<name>/problems.jsonl.tmp`` and returns (manifest entry, tmp path)."""
     if spec.get("source") == "archive":
@@ -334,7 +352,7 @@ def _export_one(hub: Any, fetcher: Any, name: str, spec: dict[str, Any], root: P
             tmp.unlink(missing_ok=True)
             raise
         finally:
-            shutil.rmtree(root / STAGING / name, ignore_errors=True)
+            _drop_staging(root, name)
     files = _resolve_files(hub, spec)
     stage = root / STAGING / name
     out_dir = root / name
@@ -361,7 +379,7 @@ def _export_one(hub: Any, fetcher: Any, name: str, spec: dict[str, Any], root: P
         tmp.unlink(missing_ok=True)
         raise
     finally:
-        shutil.rmtree(root / STAGING / name, ignore_errors=True)
+        _drop_staging(root, name)
     lic = hub.card_license(spec["repo"], spec.get("card_revision", spec["revision"]))
     entry = {"hf_dataset": spec["repo"], "revision": spec["revision"], "split": spec["split"], "rows": rows,
              "license": lic if lic else "not stated on the dataset card",
@@ -379,27 +397,62 @@ def _export_one(hub: Any, fetcher: Any, name: str, spec: dict[str, Any], root: P
 ALLOWED_HOSTS = ("codeload.github.com", "github.com", "people.eecs.berkeley.edu")
 MAX_ARCHIVE_BYTES = 2 << 30     # compressed download
 MAX_MEMBER_BYTES = 512 << 20    # one selected member
-MAX_UNPACKED_BYTES = 8 << 30    # sum of every member's declared size (tar-bomb guard)
+MAX_UNPACKED_BYTES = 8 << 30    # sum of every member's declared size (early tar-bomb guard)
 MAX_MEMBERS = 500_000
+MAX_DECOMPRESSED_BYTES = MAX_UNPACKED_BYTES + (256 << 20)  # real bytes out of the gzip stream (declared sizes + headers/padding)
+MAX_HEADER_BYTES = 1 << 20      # bytes consumed locating one member beyond skipping the previous one (pax / GNU long-name payloads)
+_PIN_RX = re.compile(r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])")
 
 
-def _check_url(url: str) -> None:
+def _url_pin(url: str) -> Optional[str]:
+    """The 40-hex commit sha a pinned download url carries (None for a release asset pinned by archive_sha256)."""
+    m = _PIN_RX.search(url)
+    return m.group(0) if m else None
+
+
+def _check_url(url: str, pin: Optional[str] = None) -> None:
+    """https only, default port, allowlisted host; with ``pin`` the url must contain that commit sha."""
     from urllib.parse import urlparse
     u = urlparse(url)
-    if u.scheme != "https" or (u.hostname or "") not in ALLOWED_HOSTS:
+    try:
+        port = u.port
+    except ValueError:
+        port = -1
+    if u.scheme != "https" or (u.hostname or "") not in ALLOWED_HOSTS or port not in (None, 443):
         raise ExportError(f"{url}: only https downloads from {', '.join(ALLOWED_HOSTS)} are allowed")
+    if pin is not None and pin not in url:
+        raise ExportError(f"{url}: the url does not contain the pinned commit sha {pin}")
+
+
+def _redirect_handler(pin: Optional[str]) -> Any:
+    """A redirect handler that vets every hop with ``_check_url`` before it is followed (the default handler follows
+    http, https and ftp redirects to any host)."""
+    import urllib.request
+
+    class CheckedRedirects(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+            _check_url(newurl, pin)
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    return CheckedRedirects()
 
 
 class Fetcher:
-    """HTTPS download with a host allowlist (also checked after redirects) and a size cap.  Tests substitute a fake."""
+    """HTTPS download: allowlisted host, redirects vetted hop by hop, the final url re-checked, size cap.  Tests substitute a
+    fake fetcher, or pass ``handlers`` (urllib handlers that stand in for the network) to exercise the real redirect logic."""
+
+    def __init__(self, handlers: Iterable[Any] = ()):
+        self._handlers = tuple(handlers)
 
     def fetch(self, url: str, dest: Path, max_bytes: int) -> None:
         import urllib.request
         _check_url(url)
+        pin = _url_pin(url)
+        opener = urllib.request.build_opener(_redirect_handler(pin), *self._handlers)
         req = urllib.request.Request(url, headers={"User-Agent": "orrery-export-public-evals"})
         total = 0
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            _check_url(resp.geturl())
+        with opener.open(req, timeout=120) as resp:
+            _check_url(resp.geturl(), pin)
             with open(dest, "wb") as fh:
                 while True:
                     chunk = resp.read(1 << 20)
@@ -424,44 +477,92 @@ def _safe_member_name(raw: str, strip: int) -> Optional[str]:
     return "/".join(parts) if parts else None
 
 
+class _BoundedSource:
+    """The gunzipped byte stream under ``tarfile.open(mode="r|")``, counted.  Two limits on real bytes: the total (a gzip bomb
+    or a huge pax / GNU long-name payload cannot be read past it) and, while the next member is being located (``armed``), the
+    bytes consumed beyond skipping the previous member (a header payload larger than ``MAX_HEADER_BYTES`` is refused before
+    tarfile has buffered it)."""
+
+    def __init__(self, raw: Any):
+        self._raw = raw
+        self.total = 0
+        self._start = 0
+        self._budget: Optional[int] = None
+
+    def arm(self, budget: int) -> None:
+        self._start, self._budget = self.total, budget
+
+    def disarm(self) -> None:
+        self._budget = None
+
+    def read(self, n: int = -1) -> bytes:
+        data = self._raw.read(n)
+        self.total += len(data)
+        if self.total > MAX_DECOMPRESSED_BYTES:
+            raise ExportError("archive expands past the decompressed byte cap (compression bomb): archive refused")
+        if self._budget is not None and self.total - self._start > self._budget:
+            raise ExportError("archive member header (pax / GNU long-name payload) is oversized: archive refused")
+        return data
+
+
+def _read_member(tf: "tarfile.TarFile", m: "tarfile.TarInfo") -> bytes:
+    """The bytes of one regular member; a stream that ends early is a refused (truncated) archive."""
+    fh = tf.extractfile(m)
+    if fh is None:
+        raise ExportError(f"archive member {m.name} has no data: archive refused")
+    try:
+        return fh.read(m.size)
+    except tarfile.TarError as exc:
+        raise ExportError(f"archive member {m.name} is truncated ({exc}): archive refused") from exc
+
+
 def _iter_archive(path: Path, fmt: str, strip: int) -> Iterator[tuple[str, str, int, Callable[[], bytes]]]:
     """Yields (name, kind, size, read) for every member; kind is file, link or other.  ``read`` must be called before
-    advancing.  Nothing is extracted to disk.  Totals are checked as the archive is walked."""
+    advancing.  Nothing is extracted to disk.  Declared totals are checked as the archive is walked and real decompressed
+    bytes are counted (``_BoundedSource``)."""
+    if fmt != "tar.gz":
+        raise ExportError(f"unsupported archive format {fmt!r}: tar.gz only")
     count = 0
     unpacked = 0
-
-    def tally(size: int) -> None:
-        nonlocal count, unpacked
-        count += 1
-        unpacked += size
-        if count > MAX_MEMBERS or unpacked > MAX_UNPACKED_BYTES:
-            raise ExportError("archive has too many members or declares too much data (tar bomb guard): archive refused")
-
-    if fmt == "tar.gz":
-        with tarfile.open(path, "r|gz") as tf:
-            for m in tf:
+    with gzip.GzipFile(filename=str(path), mode="rb") as gz:
+        src = _BoundedSource(gz)
+        src.arm(MAX_HEADER_BYTES)
+        try:
+            tf = tarfile.open(fileobj=src, mode="r|")  # type: ignore[call-overload]
+        except tarfile.TarError as exc:
+            raise ExportError(f"unreadable archive: {exc}") from exc
+        with tf:
+            src.disarm()
+            prev = 0
+            while True:
+                src.arm(((prev + 511) // 512) * 512 + MAX_HEADER_BYTES)
+                try:
+                    m = tf.next()
+                except tarfile.TarError as exc:
+                    raise ExportError(f"unreadable archive: {exc}") from exc
+                src.disarm()
+                if m is None:
+                    return
+                prev = max(m.size, 0)
                 name = _safe_member_name(m.name, strip)
-                tally(max(m.size, 0))
+                count += 1
+                unpacked += prev
+                if count > MAX_MEMBERS or unpacked > MAX_UNPACKED_BYTES:
+                    raise ExportError("archive has too many members or declares too much data (tar bomb guard): archive refused")
                 if name is None:
                     continue
                 kind = "link" if (m.issym() or m.islnk()) else "file" if m.isfile() else "other"
-                yield name, kind, m.size, (lambda m=m, tf=tf: tf.extractfile(m).read(m.size))
-    else:
-        with zipfile.ZipFile(path) as zf:
-            for zi in zf.infolist():
-                name = _safe_member_name(zi.filename, strip)
-                tally(zi.file_size)
-                if name is None or zi.is_dir():
-                    continue
-                mode = (zi.external_attr >> 16) & 0o170000
-                kind = "link" if mode == 0o120000 else "file"
-                yield name, kind, zi.file_size, (lambda zi=zi, zf=zf: zf.read(zi))
+                yield name, kind, m.size, functools.partial(_read_member, tf, m)
 
 
 def _select_members(path: Path, fmt: str, strip: int, rx: "re.Pattern[str]") -> Iterator[tuple[str, bytes]]:
+    seen: set[str] = set()
     for name, kind, size, read in _iter_archive(path, fmt, strip):
         if not rx.search(name):
             continue
+        if name in seen:  # a later member with the same name would silently replace the first one
+            raise ExportError(f"archive member {name} occurs twice: archive refused")
+        seen.add(name)
         if kind != "file":
             raise ExportError(f"archive member {name} is a {kind}, not a regular file: archive refused")
         if size > MAX_MEMBER_BYTES:
@@ -502,7 +603,7 @@ def _rows_from_member(name: str, data: bytes) -> Iterator[Any]:
     elif suffix in ("csv", "tsv"):
         csv.field_size_limit(1 << 26)
         yield from csv.DictReader(io.StringIO(text, newline=""), delimiter="," if suffix == "csv" else "\t")
-    elif suffix in ("txt", "yaml", "yml", "md"):
+    elif suffix in ("txt", "yaml", "yml"):
         yield {"text": text}
     else:
         raise ExportError(f"unsupported archive data file {name}")
@@ -580,6 +681,10 @@ def _archive_row_stream(path: Path, spec: dict[str, Any], digest: "hashlib._Hash
                     yield out
                 cur, rec = pid, {}
             data = read()
+            if len(data) != size:
+                raise ExportError(f"archive member {name} is truncated: archive refused")
+            if wanted[base] in rec:
+                raise ExportError(f"archive member {name} occurs twice in problem {pid}: archive refused")
             note(name, data)
             rec[wanted[base]] = json.loads(data) if base.endswith(".json") else data.decode("utf-8")
         out = flush()

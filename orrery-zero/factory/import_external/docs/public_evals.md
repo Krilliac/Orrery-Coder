@@ -4,13 +4,20 @@ Evals are only used to measure Orrery and to decontaminate against; they are nev
 `<root>/<set>/problems.jsonl` (one JSON object per line, sorted keys, UTF-8, LF) and `<root>/manifest.json` from pinned sources.
 `config/public_eval_manifest.json` is a copy of the manifest of the export that was frozen.
 
+**Freeze <-> manifest.** `freeze-evals` and `verify_freeze` check the sha256 of every `evalsets` file against
+`config/public_eval_manifest.json`, and that manifest's entry against the `manifest.json` the exporter wrote next to the files.
+A hand-edited or truncated file, a set the committed manifest does not know, or a `--force` re-export with different content
+therefore fails (exit 8) until `config/public_eval_manifest.json` is replaced by the new root `manifest.json` in the same change
+(and the table below updated; a test compares it with the manifest).
+
 ```
 python -m import_external.export_public_evals --root <dir>      # or set ORRERY_PUBLIC_EVAL_ROOT; run from orrery-zero/factory
 ```
 
 * Idempotent: an existing export is re-hashed against the manifest (no network); a changed file, an unknown file or a changed pin is an error (`--force` re-exports).
 * Two source types. `hub`: a pinned Hugging Face dataset revision (parquet/jsonl/ndjson/json/csv data files only). `archive`: an official GitHub repo pinned to a full commit sha and fetched as the codeload archive, or an official release asset pinned by `archive_sha256` (APPS).
-* Archives are read in place, never extracted: a path-traversal, absolute, drive-letter or backslash member name refuses the whole archive; selected members must be regular files (links refuse); caps on download (2 GiB), member (512 MiB), declared unpacked total (8 GiB) and member count; hosts are allowlisted (https only, also after redirects). Only json/jsonl/ndjson/csv/tsv/txt/yaml data is read; nothing from an archive is executed or imported. Licences are read from the archive's LICENSE file(s) and recorded.
+* Archives are tar.gz only (zip support was removed: no shipped spec uses it and its random-access reader cannot be bounded by real bytes). They are read in place, never extracted: a path-traversal, absolute, drive-letter or backslash member name refuses the whole archive; selected members must be regular files (symlinks and hard links refuse); a member name that occurs twice (in `files`, `pairs` and `problem_dirs` modes) or a truncated member refuses the archive. Limits count real bytes: the compressed download (2 GiB), the decompressed stream through a counting reader (declared sizes + 256 MiB), the bytes a pax / GNU long-name header may consume while the next member is located (1 MiB, so a crafted header cannot force a huge allocation), and each selected member (512 MiB); the declared-size total (8 GiB) and member count (500000) are an early guard. Only json/jsonl/ndjson/csv/tsv/txt/yaml/yml data is read (markdown is not); nothing from an archive is executed or imported. Licences are read from the archive's LICENSE file(s) and recorded.
+* Downloads follow redirects hop by hop: every hop (not only the final url) must be https on an allowlisted host (codeload.github.com, github.com, people.eecs.berkeley.edu; default port), and when the pinned url carries a 40-hex commit sha every hop must contain it. An https-to-http hop, an off-allowlist hop or a hop with another sha is refused before it is requested.
 * Downloads are staged under `<root>/.staging` and removed; nothing is written outside the root.
 * English sets are registered with `lang` `english` and are required keys. The 13-gram tier cannot see items under 13 words, so the gate has an English tier (below).
 
@@ -18,9 +25,22 @@ python -m import_external.export_public_evals --root <dir>      # or set ORRERY_
 
 Text is normalised to casefolded `\w+` words (lower case, punctuation and whitespace runs removed).
 * `english_exact`: a whole item string occurs as a contiguous word span of the document. Item strings: the question / goal / sentence / ctx / text / passage fields, plus context + gold answer for HellaSwag (ctx + gold ending), ARC (question + gold choice), PIQA (goal + gold solution) and WinoGrande (sentence with the gold option filled in). Indexed only when the string has at least 5 words of which at least 3 are not stopwords.
-* `english_8gram`: an 8-word window of a question-like field occurs in the document; indexed only when the window has at least 5 non-stopwords (no stopword-only matches).
+* `english_8gram`: an 8-word window of a question-like field occurs in the document; indexed only when the window has at least 5 non-stopwords (no stopword-only matches) and the window is not in the generic-phrase stoplist.
+* Stoplist (`decon.ENGLISH_GENERIC_PHRASES`, applied at index time to the 8-gram tier only; the exact tier is unchanged): a short curated list of phrases that web and code text repeats regardless of any eval, e.g. the pangram "the quick brown fox jumps over the lazy dog", filler text, counting sequences and stock encyclopedia openers. Every 8-word window of a listed phrase is skipped. They were found as the top hits of `v5/english_decon_probe` (its `top_matches`); extend the list only with phrases that are generic on their own, never with eval-specific text.
 * Canary seeds `english_exact` (an item under 13 words) and `english_8gram` are taken from the frozen sets and must be dropped by this tier.
-* `v5/english_decon_probe.py` measures hits on a capped, strided sample of a training shard (false-positive probe).
+* `v5/english_decon_probe.py` measures hits on a capped, strided sample of a training shard (false-positive probe) and reports the most frequent matched windows (`top_matches`).
+
+## Token-AST tier coverage
+
+The tier hashes function bodies (identifiers -> ID, comments dropped, at least 30 tokens) of every non-Python eval record whose language has a tree-sitter grammar (`parsing._TREE_SITTER_MODULES`). Grammars are PyPI wheels installed into the training venv with `uv pip install --python <venv python> --no-deps <pkg>==<version>`; pinned: tree-sitter 0.27.0 (ABI 13-15), tree-sitter-cpp 0.23.4, tree-sitter-pwsh 0.38.1 (existing) plus tree-sitter-javascript 0.25.0, tree-sitter-typescript 0.23.2, tree-sitter-c-sharp 0.24.0, tree-sitter-rust 0.24.2, tree-sitter-go 0.25.0, tree-sitter-java 0.23.5, tree-sitter-bash 0.25.1, tree-sitter-c 0.24.2, tree-sitter-php 0.25.2, tree-sitter-ruby 0.23.1, tree-sitter-lua 0.5.0.
+* A record's language is its `language` / `lang` / `programming_language` field, else the registry entry's `lang` (MultiPL-E's `go_test.go`, `cs`, `rb`, `sh`... are aliased).
+* CodeContests has no top-level language: each entry of `solutions` is typed by its own `language` code (1 Python 2, 2 C++, 3 Python 3, 4 Java; Python is covered by the base decontaminator).
+* Completion-style records (the PowerShell and bash suites) hash `prompt + canonical + stop token` (the function the two fields only form together); MultiPL-E records, which publish no body, hash the closed prompt stub followed by its `tests`.
+* Building the suite from a freeze fails (`DeconAstTierError`, exit 8) when a language that is present in the freeze and has a grammar mapping yields zero hashes (grammar missing/not loaded, or no function reaching the floor): the missing package is named. `DeconSuite.token_ast_counts` records the per-language hash counts.
+
+## Shell skeleton tier
+
+tldr pages are matched by command skeleton (`tar -xzf ARG -C ARG`) against `bash`, `command`, `cmd`, `cm`, `shell`, `ground_truth`, `gold` strings of the evals (`cm` is the nl2bash command column). Generic skeletons (`sudo ARG`, `ls ARG`, `rm -rf ARG`, `echo ARG | ARG`) would drop ordinary tldr pages, so only skeletons of at least 3 tokens with at least 2 content tokens (besides `sudo`, `ARG` and pipeline operators) and not in `decon.GENERIC_SHELL_SKELETONS` are indexed. Measured on tldr-pages main (7672 non-destructive English pages): 12.58% dropped with every skeleton indexed, 3.39% without `cm`, 0.68% with `cm` and the specificity rule.
 
 ## Exports
 
@@ -55,4 +75,4 @@ Notes: `piqa` (ybisk/piqa) only ships a loading script, so its data comes from t
 
 ## Unavailable evals
 
-A registry entry may carry `"required": false` and a non-empty `"unavailable"` reason. `freeze-evals` then records it under `unavailable` in the freeze (part of the freeze digest, cross-checked against the registry by `verify_freeze`) instead of failing when its file is missing; a file that exists is frozen normally. No set is unavailable at present.
+A registry entry may carry `"required": false` and a non-empty `"unavailable"` reason, but only for the sets the code lists in `export_public_evals.SKIPPED` (`decon.optional_eval_keys()`): a registry edit alone cannot drop a required set, in `freeze-evals` or in `verify_freeze`. `freeze-evals` then records it under `unavailable` in the freeze (part of the freeze digest, cross-checked against the registry by `verify_freeze`) instead of failing when its file is missing; a file that exists is frozen normally. `cli run` / `cli canary` print every unavailable eval and refuse to run (exit 8) unless `--ack-unavailable` is given. No set is unavailable at present.

@@ -53,12 +53,65 @@ PUBLIC_EVAL_SETS: tuple[str, ...] = (
     "cruxeval", "bfcl", "tau2", "mcp_universe", "nl2sh_alfa", "intercode", "nl2bash", "shio")
 PUBLIC_EVAL_ROOT = "evalsets"
 # English (natural-language) eval sets, registered with ``lang`` "english": no tree-sitter grammar exists for that lang, so
-# only the 13-gram tier applies (items shorter than 13 words are not indexable). Exported by export_public_evals.
+# there is no token-AST tier. Besides the 13-gram tier (which cannot see items shorter than 13 words) they get the
+# english_exact / english_8gram tiers (see "English tier" below). Exported by export_public_evals.
 ENGLISH_EVAL_SETS: tuple[str, ...] = ("hellaswag", "arc_easy", "arc_challenge", "piqa", "winogrande", "lambada", "boolq")
 
 
 def _norm_slash(p: Any) -> str:
     return str(p).replace("\\", "/")
+
+
+# The manifest of the export that was frozen (committed next to the registry). ``freeze_evals`` / ``verify_freeze`` check every
+# ``evalsets`` file against it, and it against the ``manifest.json`` the exporter wrote next to the files, so a hand-edited,
+# truncated or re-exported (``--force``) file fails unless this manifest was updated in the same change.
+PUBLIC_MANIFEST_PATH = Path(__file__).resolve().parent / "config" / "public_eval_manifest.json"
+PUBLIC_MANIFEST_SCHEMA = "orrery-public-evals-v1"
+ROOT_MANIFEST_NAME = "manifest.json"
+
+
+def optional_eval_keys() -> frozenset[str]:
+    """The only evals a registry may mark ``"required": false``: the sets the exporter lists in ``SKIPPED`` (no official
+    source). Code-side on purpose: a registry edit alone must not drop a required set from the freeze."""
+    from . import export_public_evals
+    return frozenset(f"{PUBLIC_EVAL_ROOT}:{name}/problems.jsonl" for name in export_public_evals.SKIPPED)
+
+
+def _load_manifest_file(path: Path, what: str) -> dict[str, Any]:
+    try:
+        m = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise EvalFreezeError(f"{what} {path} is unreadable: {exc}") from exc
+    if not isinstance(m, dict) or m.get("schema") != PUBLIC_MANIFEST_SCHEMA or not isinstance(m.get("sets"), dict):
+        raise EvalFreezeError(f"{what} {path} is not an {PUBLIC_MANIFEST_SCHEMA} manifest")
+    return m
+
+
+def _check_public_manifest(items: Iterable[tuple[dict[str, Any], Path]], public_manifest: Optional[Path] = None) -> None:
+    """``items``: (freeze entry with ``sha256``, resolved file) for every entry under the ``evalsets`` root. Each file's
+    sha256 must equal the committed manifest's, and the committed manifest's entry must equal the root's ``manifest.json``."""
+    items = [(e, p) for e, p in items if e.get("root") == PUBLIC_EVAL_ROOT]
+    if not items:
+        return
+    mpath = Path(public_manifest) if public_manifest is not None else PUBLIC_MANIFEST_PATH
+    committed = _load_manifest_file(mpath, "committed public eval manifest")
+    roots: dict[Path, dict[str, Any]] = {}
+    for e, p in items:
+        name = _norm_slash(e["path"]).split("/")[0]
+        ce = committed["sets"].get(name)
+        if not isinstance(ce, dict):
+            raise EvalFreezeError(f"eval {e['id']}: set {name!r} is not in the committed public manifest {mpath}")
+        if ce.get("path") != _norm_slash(e["path"]):
+            raise EvalFreezeError(f"eval {e['id']}: the committed manifest records path {ce.get('path')!r}")
+        if ce.get("sha256") != e["sha256"]:
+            raise EvalFreezeError(f"eval {e['id']}: file sha256 {e['sha256']} differs from the committed manifest's "
+                                  f"{ce.get('sha256')}: update config/{mpath.name} in the same change as a deliberate re-export")
+        root_dir = Path(p).parent.parent
+        if root_dir not in roots:
+            roots[root_dir] = _load_manifest_file(root_dir / ROOT_MANIFEST_NAME, "export root manifest")
+        if roots[root_dir]["sets"].get(name) != ce:
+            raise EvalFreezeError(f"eval {e['id']}: the export root's {ROOT_MANIFEST_NAME} entry for {name!r} differs from the "
+                                  f"committed manifest {mpath}")
 
 
 def required_eval_keys() -> frozenset[str]:
@@ -193,17 +246,20 @@ def _resolve(entry: dict[str, Any], registry_path: Path, reg: dict[str, Any]) ->
     return (Path(root) if root else registry_path.parent) / p
 
 
-def freeze_evals(registry_path: Path, out_path: Optional[Path] = None) -> dict[str, Any]:
+def freeze_evals(registry_path: Path, out_path: Optional[Path] = None, *, public_manifest: Optional[Path] = None) -> dict[str, Any]:
     """Hash every registered eval file. A missing file, an empty registry, a duplicate id, or a registry that does not
-    cover every required eval (``required_eval_keys``) fails closed."""
+    cover every required eval (``required_eval_keys``) fails closed, as does a file under the ``evalsets`` root that differs
+    from the committed public manifest (``_check_public_manifest``)."""
     registry_path = Path(registry_path)
     reg = json.loads(registry_path.read_text(encoding="utf-8"))
     entries = reg.get("entries") or []
     if not entries:
         raise EvalFreezeError("eval registry has no entries: refusing to freeze an empty eval set")
     out: list[dict[str, Any]] = []
+    out_paths: list[Path] = []
     unavailable: dict[str, str] = {}
     seen: set[str] = set()
+    optional = optional_eval_keys()
     for e in entries:
         eid = e["id"]
         if eid in seen:
@@ -212,6 +268,9 @@ def freeze_evals(registry_path: Path, out_path: Optional[Path] = None) -> dict[s
         p = _resolve(e, registry_path, reg)
         if not p.is_file():
             if e.get("required") is False:
+                if _entry_key(e) not in optional:
+                    raise EvalFreezeError(f"eval {eid} is marked required:false but {_entry_key(e)} is not an optional eval "
+                                          f"(code-side allowlist: export_public_evals.SKIPPED); a registry edit alone cannot drop it")
                 reason = e.get("unavailable")
                 if not isinstance(reason, str) or not reason.strip():
                     raise EvalFreezeError(f"eval {eid} is marked required:false but has no 'unavailable' reason")
@@ -220,6 +279,8 @@ def freeze_evals(registry_path: Path, out_path: Optional[Path] = None) -> dict[s
             raise EvalFreezeError(f"required eval file missing: {eid} -> {p}")
         out.append({"id": eid, "path": e["path"], "root": e.get("root"), "kind": e.get("kind", "jsonl"), "lang": e.get("lang"),
                     "sha256": _sha256_file(p)})
+        out_paths.append(p)
+    _check_public_manifest(zip(out, out_paths), public_manifest)
     out.sort(key=lambda x: x["id"])
     _check_coverage(out, unavailable)
     freeze = {"schema": "orrery-eval-freeze-v1", "env_root": reg.get("env_root"), "roots": _roots_table(reg), "entries": out,
@@ -251,6 +312,9 @@ def _check_registry_parity(freeze: dict[str, Any], registry_path: Path) -> None:
         r = next((x for x in by_id.values() if _entry_key(x) == key), None)
         if r is None or r.get("required") is not False or r.get("unavailable") != reason:
             raise EvalFreezeError(f"frozen unavailable eval {key} is not a required:false registry entry with the same reason")
+        if key not in optional_eval_keys():
+            raise EvalFreezeError(f"frozen unavailable eval {key} is not an optional eval (code-side allowlist: "
+                                  f"export_public_evals.SKIPPED)")
     for e in freeze["entries"]:
         r = by_id.get(e["id"])
         if r is None:
@@ -261,17 +325,21 @@ def _check_registry_parity(freeze: dict[str, Any], registry_path: Path) -> None:
                                       f"{r.get(key, default)!r} in the registry; re-run freeze-evals")
 
 
-def verify_freeze(freeze: dict[str, Any], registry_path: Path) -> None:
-    """Fail closed when any frozen file is missing or changed since the freeze, or coverage is incomplete."""
+def verify_freeze(freeze: dict[str, Any], registry_path: Path, *, public_manifest: Optional[Path] = None) -> None:
+    """Fail closed when any frozen file is missing or changed since the freeze, coverage is incomplete, or an ``evalsets``
+    file disagrees with the committed public manifest (and that with the export root's manifest)."""
     unavailable = freeze.get("unavailable") or {}
     _check_coverage(freeze["entries"], unavailable)
     _check_registry_parity(freeze, Path(registry_path))
+    resolved: list[Path] = []
     for e in freeze["entries"]:
         p = _resolve(e, Path(registry_path), freeze)
         if not p.is_file():
             raise EvalFreezeError(f"frozen eval file missing: {e['id']} -> {p}")
         if _sha256_file(p) != e["sha256"]:
             raise EvalFreezeError(f"frozen eval file changed: {e['id']}")
+        resolved.append(p)
+    _check_public_manifest(zip(freeze["entries"], resolved), public_manifest)
     if _freeze_digest(freeze["entries"], unavailable) != freeze["eval_freeze_sha256"]:
         raise EvalFreezeError("eval_freeze_sha256 does not match its entries")
 
@@ -363,6 +431,38 @@ def _english_hash(ws: Iterable[str]) -> int:
     return int.from_bytes(hashlib.blake2b(" ".join(ws).encode("utf-8", "surrogatepass"), digest_size=8).digest(), "big")
 
 
+# Stoplist of known-generic phrases for the 8-gram index (index time only: an item is still matched whole by english_exact).
+# These are strings that web and code text repeats everywhere regardless of any eval (pangrams, filler text, stock sentences,
+# counting sequences, boilerplate encyclopedia openers): an 8-word window of one of them in a training document is not
+# evidence of contamination, but it was indexed because an eval item happens to contain it.  Found with v5.english_decon_probe
+# (its ``top_matches``); extend the list only with phrases that are generic on their own, never with eval-specific text.
+ENGLISH_GENERIC_PHRASES: tuple[str, ...] = (
+    "the quick brown fox jumps over the lazy dog",
+    "pack my box with five dozen liquor jugs",
+    "lorem ipsum dolor sit amet consectetur adipiscing elit sed do",
+    "10 9 8 7 6 5 4 3 2 1",
+    "a k q j 10 9 8 7 6 5 4 3 2",
+    "alice s adventures in wonderland by lewis carroll",
+    "united kingdom of great britain and northern ireland",
+    "an independent agency of the united states government",
+    "in computer science selection sort is a sorting algorithm specifically an in place comparison sort it has o n 2 time "
+    "complexity making it inefficient on large lists",
+    "the university of north carolina at chapel hill",
+    "before you get started it s a good idea to",
+    "the sentence the quick brown fox jumps over the lazy dog",
+    "the iso 3166 1 alpha 2 country code",
+)
+
+
+def _windows8(ws: list[str]) -> Iterator[list[str]]:
+    for i in range(len(ws) - ENGLISH_NGRAM + 1):
+        yield ws[i:i + ENGLISH_NGRAM]
+
+
+ENGLISH_GENERIC_8GRAMS: frozenset[int] = frozenset(
+    _english_hash(w) for phrase in ENGLISH_GENERIC_PHRASES for w in _windows8(english_words(phrase)))
+
+
 def english_item_strings(rec: dict[str, Any]) -> tuple[list[str], list[str]]:
     """(exact strings, question-like strings) of one eval record: the question/context/sentence fields themselves, and the
     context joined with its gold answer for the HellaSwag, ARC, PIQA and WinoGrande layouts."""
@@ -387,6 +487,35 @@ def english_item_strings(rec: dict[str, Any]) -> tuple[list[str], list[str]]:
     except (ValueError, IndexError, KeyError, TypeError):
         pass  # a record in another layout still contributes its question-like fields
     return exact, quest
+
+
+# Shell skeleton tier specificity. A skeleton such as ``sudo ARG``, ``ls ARG`` or ``rm -rf ARG`` is the shape of countless
+# ordinary commands, so indexing it drops legitimate tldr pages (measured on tldr-pages main, 7672 non-destructive pages:
+# 12.58% dropped with the nl2bash ``cm`` skeletons indexed unfiltered, 3.39% without ``cm``).  Only a skeleton of at least
+# SHELL_SKELETON_MIN_TOKENS tokens with at least SHELL_SKELETON_MIN_CONTENT tokens besides ``sudo``, ``ARG`` and the pipeline
+# operators (so the command name plus an option or a second command) that is not in GENERIC_SHELL_SKELETONS is indexed.
+SHELL_SKELETON_MIN_TOKENS = 3
+SHELL_SKELETON_MIN_CONTENT = 2
+_SKELETON_NON_CONTENT = frozenset({"|", "&&", "||", ";", "ARG", "-"})
+GENERIC_SHELL_SKELETONS: frozenset[str] = frozenset((
+    "rm -rf ARG", "rm -r ARG", "rm -f ARG", "ls -l ARG", "ls -la ARG", "ls -al ARG", "ls -lh ARG", "ls -a ARG", "ls -lah ARG",
+    "cp -r ARG ARG", "mkdir -p ARG", "chmod +x ARG", "chmod -R ARG ARG", "chown -R ARG ARG", "tar -xzf ARG", "tar -xvf ARG",
+    "tar -czf ARG ARG", "tar -cvf ARG ARG", "tar -xf ARG", "sed -i ARG", "sed -n ARG", "sed -e ARG", "head -n ARG",
+    "tail -n ARG", "tail -f ARG", "echo -e ARG", "echo -n ARG", "find ARG -name ARG", "find ARG -type ARG", "grep -r ARG ARG",
+    "grep -i ARG ARG", "grep -v ARG ARG", "grep -n ARG ARG", "du -sh ARG", "du -h ARG", "ping -c ARG", "sort -n ARG",
+    "sort -r ARG", "kill -9 ARG", "ssh -p ARG", "scp -r ARG ARG", "set -o ARG", "cat -n ARG", "wc -l ARG", "df -h ARG",
+    "ps -ef | ARG", "ps aux | ARG", "ps -aux | ARG", "echo ARG | ARG", "cat ARG | ARG", "ls ARG | ARG", "ls | ARG",
+    "history | ARG", "ps ARG | ARG", "sudo ARG"))
+
+
+def skeleton_is_specific(sk: str) -> bool:
+    """True when ``sk`` is distinctive enough to be indexed for the shell skeleton tier (see the note above)."""
+    toks = sk.split()
+    if len(toks) < SHELL_SKELETON_MIN_TOKENS or sk in GENERIC_SHELL_SKELETONS:
+        return False
+    if toks[0] == "sudo":
+        toks = toks[1:]
+    return sum(1 for t in toks if t not in _SKELETON_NON_CONTENT) >= SHELL_SKELETON_MIN_CONTENT
 
 
 def shell_skeleton(cmd: str) -> str:
@@ -460,7 +589,8 @@ def token_ast_hashes(lang: str, text: str, parsers: Any, min_tokens: int = 30,
 
 _LANG_ALIASES = {"js": "javascript", "node": "javascript", "ts": "typescript", "cs": "csharp", "c#": "csharp",
                  "c++": "cpp", "rs": "rust", "rb": "ruby", "sh": "shell", "bash": "shell", "py": "python",
-                 "kt": "kotlin", "golang": "go", "ps1": "powershell", "pwsh": "powershell"}
+                 "kt": "kotlin", "golang": "go", "ps1": "powershell", "pwsh": "powershell",
+                 "go_test.go": "go"}  # MultiPL-E names its Go config go_test.go
 _REC_LANG_KEYS = ("language", "lang", "programming_language")
 
 
@@ -478,6 +608,47 @@ def _record_lang(val: Any, entry_lang: Optional[str]) -> Optional[str]:
         return _LANG_ALIASES.get(c, c)
     return None
 
+
+# CodeContests ``solutions.language`` codes (deepmind/code_contests ``Language`` enum: UNKNOWN 0, PYTHON 1 (Python 2), CPP 2,
+# PYTHON3 3, JAVA 4; checked against the export: code 2 solutions open with ``#include``, code 4 with ``import java``).
+CODECONTESTS_LANGS: dict[int, str] = {1: "python", 2: "cpp", 3: "python", 4: "java"}
+_SOLUTION_GROUP_KEYS = ("solutions", "incorrect_solutions")
+_SOLUTION_CANON_KEYS = ("canonical", "canonical_solution", "solution")
+
+
+def _extra_code_strings(val: Any, rec_lang: Optional[str]) -> Iterator[tuple[str, str]]:
+    """(lang, code) strings the per-string walk cannot hash correctly:
+
+    * CodeContests keeps every solution of a problem in parallel lists (``solutions: {language: [2, 4, ...], solution:
+      [...]}``) and has no top-level language key: each solution is typed by its own ``language`` code.
+    * Completion-style suites (the PowerShell and bash suites, MultiPL-E style) split a function across ``prompt`` (its head)
+      and ``canonical`` (its body), the closing token being the first ``stop_tokens`` entry; neither string alone is a
+      parseable function above the token floor, so the whole function is rebuilt as ``prompt + canonical + stop token``.
+    """
+    if not isinstance(val, dict):
+        return
+    for gk in _SOLUTION_GROUP_KEYS:
+        grp = val.get(gk)
+        if isinstance(grp, dict) and isinstance(grp.get("language"), list) and isinstance(grp.get("solution"), list):
+            for code, sol in zip(grp["language"], grp["solution"]):
+                lang = CODECONTESTS_LANGS.get(code) if isinstance(code, int) and not isinstance(code, bool) else None
+                if lang and isinstance(sol, str) and sol.strip():
+                    yield lang, sol
+    prompt = val.get("prompt")
+    if rec_lang and isinstance(prompt, str):
+        stops = val.get("stop_tokens")
+        stop = stops[0] if isinstance(stops, list) and stops and isinstance(stops[0], str) and stops[0].strip() else "\n}"
+        body = next((val[k] for k in _SOLUTION_CANON_KEYS if isinstance(val.get(k), str) and val[k].strip()), None)
+        tests = val.get("tests") if isinstance(val.get("tests"), str) else ""
+        if body is not None:  # a suite with a reference body: the function alone (its test harness is shared boilerplate)
+            yield rec_lang, prompt + body + stop + "\n"
+        elif tests.strip():  # MultiPL-E: no body is published, so the stub is closed and followed by its own tests
+            closing = "" if tests.lstrip().startswith(stop.strip()) else stop
+            yield rec_lang, prompt + closing + "\n" + tests
+
+
+_AST_CANDIDATE_CAP = 64   # canary-seed candidates kept (the first few per language are enough; CodeContests has ~60k solutions)
+TOKEN_AST_MIN_TOKENS = 30  # the default ``min_tokens`` of token_ast_hashes (function bodies shorter than this are not hashed)
 
 PWSH_INSTALL_HINT = "uv pip install --python <venv python> --no-deps tree-sitter-pwsh==0.38.1"
 
@@ -626,7 +797,7 @@ def _index_english_record(rec: dict[str, Any], exact: dict[tuple[str, ...], list
         ws = english_words(t)
         for i in range(len(ws) - ENGLISH_NGRAM + 1):
             win = ws[i:i + ENGLISH_NGRAM]
-            if _english_content(win) >= ENGLISH_MIN_CONTENT_NGRAM:
+            if _english_content(win) >= ENGLISH_MIN_CONTENT_NGRAM and _english_hash(win) not in ENGLISH_GENERIC_8GRAMS:
                 ngrams8.add(_english_hash(win))
                 if seeds is not None and "english_8gram" not in seeds and len(ws) >= 10:
                     seeds["english_8gram"] = {"text": " ".join(win)}
@@ -652,12 +823,13 @@ class DeconSuite:
                  skeletons: Optional[set[str]] = None, freeze_sha256: Optional[str] = None,
                  problem_id_strings: Optional[set[str]] = None, canary_seeds: Optional[dict[str, Any]] = None,
                  canary_required: bool = False, token_ast_required: bool = False,
-                 token_ast_langs: Optional[set[str]] = None,
+                 token_ast_langs: Optional[set[str]] = None, token_ast_counts: Optional[dict[str, int]] = None,
                  english_exact: Optional[dict[tuple[str, ...], list[tuple[str, ...]]]] = None,
                  english_ngrams8: Optional[set[int]] = None):
         self.base = base
         self.token_ast_required = token_ast_required
         self.token_ast_langs = frozenset(token_ast_langs or ())  # languages whose eval records yielded AST hashes
+        self.token_ast_counts = dict(token_ast_counts or {})     # language -> distinct function-body hashes it contributed
         self.ngrams13 = ngrams13 or set()
         self.token_ast = token_ast or set()
         self.titles = titles or set()
@@ -705,6 +877,8 @@ class DeconSuite:
         eng_exact: dict[tuple[str, ...], list[tuple[str, ...]]] = {}
         eng8: set[int] = set()
         ast_langs: set[str] = set()  # languages that yielded hashes: a parser for them that cannot hash must raise
+        ast_by_lang: dict[str, set[int]] = {}
+        ast_present: set[str] = set()  # token-AST languages the freeze holds records of (each must yield hashes)
         # (lang, text, hashes) of every eval string that hashed; renamed only after the loop, and only until one passes
         ast_candidates: list[tuple[str, str, set[int]]] = []
         def _sources() -> Iterator[tuple[dict[str, Any], Iterable[Any]]]:
@@ -713,12 +887,25 @@ class DeconSuite:
             for e in generated:  # covered here; the base covers tool_bench itself through _ingest_tool_bench
                 yield e, _generated_values(e["id"], gen_paths)
 
+        def _add_ast(lang: str, text: str) -> None:
+            if lang in AST_TIER_LANGS:
+                ast_present.add(lang)
+            hs = token_ast_hashes(lang, text, parsers)
+            if hs:
+                tast.update(hs)
+                ast_langs.add(lang)
+                ast_by_lang.setdefault(lang, set()).update(hs)
+                if len(ast_candidates) < _AST_CANDIDATE_CAP or lang not in {c[0] for c in ast_candidates}:
+                    ast_candidates.append((lang, text, hs))
+
         for e, vals in _sources():
             ps_entry = parsers is not None and _entry_has_powershell(e)
             if ps_entry:
                 _require_powershell_grammar(parsers)
             for val in vals:
                 rec_lang = _record_lang(val, e.get("lang"))
+                if rec_lang in AST_TIER_LANGS and parsers is not None:
+                    ast_present.add(rec_lang)
                 if rec_lang == "powershell" and parsers is not None and not ps_entry:
                     ps_entry = True
                     _require_powershell_grammar(parsers)
@@ -730,13 +917,15 @@ class DeconSuite:
                     if lk in _TITLE_KEYS and (len(s) >= 6 or len(_CJK.findall(s)) >= 3):
                         titles.add(s.casefold())
                     if lk in _SHELL_KEYS and s.strip():
-                        skel.add(shell_skeleton(s))
+                        sk = shell_skeleton(s)
+                        if skeleton_is_specific(sk):
+                            skel.add(sk)
                     if rec_lang and parsers is not None and len(s) > 80:
-                        hs = token_ast_hashes(rec_lang, s, parsers)
-                        if hs:
-                            tast |= hs
-                            ast_langs.add(rec_lang)
-                            ast_candidates.append((rec_lang, s, hs))
+                        _add_ast(rec_lang, s)
+                if parsers is not None:
+                    for x_lang, x_text in _extra_code_strings(val, rec_lang):
+                        if x_lang != "python":
+                            _add_ast(x_lang, x_text)
                 if isinstance(val, dict) and rec_lang == "english":
                     _index_english_record(val, eng_exact, eng8, seeds)
                 if isinstance(val, dict):
@@ -759,6 +948,14 @@ class DeconSuite:
             seeds["token_ast"] = ren
             break
         del ast_candidates
+        if require_token_ast:
+            silent = sorted(l for l in ast_present if not ast_by_lang.get(l))
+            if silent:  # a language with a grammar mapping and records in the freeze that yields nothing is an inert tier
+                pkgs = ", ".join(_TREE_SITTER_MODULES[l][0].replace("_", "-") for l in silent)
+                raise DeconAstTierError(
+                    f"the eval freeze holds {silent} records but the token-AST tier produced no hashes for them (grammar "
+                    f"missing or not loaded: install {pkgs}; or no function body reached the {TOKEN_AST_MIN_TOKENS}-token "
+                    f"floor). Refusing to run with a silently inert language.")
         if require_token_ast and not tast:
             raise DeconAstTierError(
                 "the token-AST decontamination tier has no hashes: no non-Python eval record yielded a function body "
@@ -768,7 +965,8 @@ class DeconSuite:
         return cls(base=base, ngrams13=ng, token_ast=tast, titles=titles, numeric_ids=nums, skeletons=skel,
                    freeze_sha256=freeze["eval_freeze_sha256"], problem_id_strings=id_strings,
                    canary_seeds=seeds, canary_required=True, token_ast_required=bool(require_token_ast),
-                   token_ast_langs=ast_langs, english_exact=eng_exact, english_ngrams8=eng8)
+                   token_ast_langs=ast_langs, token_ast_counts={l: len(h) for l, h in sorted(ast_by_lang.items())},
+                   english_exact=eng_exact, english_ngrams8=eng8)
 
     def _english_check(self, text: str) -> Optional[str]:
         ws = english_words(text)

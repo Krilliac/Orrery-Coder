@@ -2,7 +2,9 @@
 cross-check, the inert-parser case, the PUBLIC_SETS/registry subset and the PowerShell canary extension."""
 from __future__ import annotations
 
+import io
 import json
+import os
 import re
 from pathlib import Path
 from types import SimpleNamespace
@@ -356,10 +358,10 @@ def test_exported_english_set_is_frozen_and_gated(small, tmp_path, monkeypatch, 
 
 # =========================================================================== E5b-2: archive sources
 
+import gzip  # noqa: E402
 import hashlib  # noqa: E402
-import io  # noqa: E402
+import shutil  # noqa: E402
 import tarfile  # noqa: E402
-import zipfile  # noqa: E402
 
 MIT_TEXT = b"MIT License\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\n"
 SHA40 = "c" * 40
@@ -383,14 +385,6 @@ def make_tar(members, root="r-" + SHA40) -> bytes:
             else:
                 ti.size = len(data)
                 tf.addfile(ti, io.BytesIO(data))
-    return buf.getvalue()
-
-
-def make_zip(members) -> bytes:
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as zf:
-        for name, data in members:
-            zf.writestr(name, data)
     return buf.getvalue()
 
 
@@ -575,58 +569,119 @@ def test_archive_release_asset_is_pinned_by_sha256_alone(arch):
     assert json.loads((root / "manifest.json").read_text())["sets"]["tset"]["revision"] == "sha256:" + spec["archive_sha256"]
 
 
-def test_archive_zip_format_and_missing_licence(arch):
-    spec = _aspec(format="zip", url=URL.replace("tar.gz", "zip"))
-    blob = make_zip([("r/LICENSE", MIT_TEXT), ("r/data/a.json", b'[{"id":"z"}]')])
-    fetcher, root = arch(spec, blob)
-    assert X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None) == {"tset": "exported"}
-    fetcher, root = arch(spec, make_zip([("r/data/a.json", b'[{"id":"z"}]')]))
-    root = root / "fresh"
+def test_archive_missing_licence_refuses_the_export(arch):
+    fetcher, root = arch(_aspec(), make_tar([("data/a.json", b'[{"id":"z"}]')]))
     st = X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None)
     assert st["tset"].startswith("ERROR") and "licence" in st["tset"]
     assert not (root / "tset" / "problems.jsonl").exists()
 
 
-def test_archive_traversal_in_a_zip_is_refused(arch):
-    spec = _aspec(format="zip", url=URL.replace("tar.gz", "zip"))
-    fetcher, root = arch(spec, make_zip([("r/LICENSE", MIT_TEXT), ("../escape.json", b"[]"), ("r/data/a.json", b"[]")]))
-    st = X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None)
-    assert st["tset"].startswith("ERROR") and "traversal" in st["tset"]
+def test_zip_archives_are_not_supported(arch):
+    for bad in ({"format": "zip"}, {"license_url": URL, "license_format": "zip"}):
+        with pytest.raises(X.ExportError, match="tar.gz"):
+            X._validate_spec("tset", _aspec(**bad))
+    assert "zipfile" not in Path(X.__file__).read_text(encoding="utf-8")
+    assert all(spec.get("format") == "tar.gz" for spec in X.SPECS.values() if spec.get("source") == "archive")
+    with pytest.raises(X.ExportError, match="tar.gz only"):
+        next(X._iter_archive(Path("x.zip"), "zip", 1))
 
 
-def test_download_hosts_are_allowlisted_and_the_fetcher_caps_size(tmp_path, monkeypatch):
-    for bad in ("http://codeload.github.com/x", "https://evil.example.com/x", "file:///etc/passwd", "ftp://github.com/x"):
+def test_download_hosts_are_allowlisted_and_the_fetcher_caps_size(tmp_path):
+    for bad in ("http://codeload.github.com/x", "https://evil.example.com/x", "file:///etc/passwd", "ftp://github.com/x",
+                "https://codeload.github.com:8443/x", "https://codeload.github.com.evil.example/x"):
         with pytest.raises(X.ExportError):
             X._check_url(bad)
     X._check_url(URL)
-
-    class Resp:
-        def __init__(self, url, n):
-            self._url, self._left = url, n
-
-        def geturl(self):
-            return self._url
-
-        def read(self, k):
-            k = min(k, self._left)
-            self._left -= k
-            return b"x" * k
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-    import urllib.request
-    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=0: Resp(URL, 100))
-    X.Fetcher().fetch(URL, tmp_path / "ok.bin", 1000)
+    X._check_url(URL, SHA40)
+    with pytest.raises(X.ExportError, match="pinned commit"):
+        X._check_url("https://codeload.github.com/o/r/tar.gz/" + "f" * 40, SHA40)
+    fake = FakeNet({URL: (200, b"x" * 100)})
+    X.Fetcher([fake]).fetch(URL, tmp_path / "ok.bin", 1000)
     assert (tmp_path / "ok.bin").stat().st_size == 100
     with pytest.raises(X.ExportError, match="cap"):
-        X.Fetcher().fetch(URL, tmp_path / "big.bin", 50)
-    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=0: Resp("https://evil.example.com/y", 5))
-    with pytest.raises(X.ExportError, match="allowed"):
-        X.Fetcher().fetch(URL, tmp_path / "redir.bin", 50)
+        X.Fetcher([fake]).fetch(URL, tmp_path / "big.bin", 50)
+
+
+import urllib.error  # noqa: E402
+import urllib.request  # noqa: E402
+import urllib.response  # noqa: E402
+
+
+class FakeNet(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
+    """Stands in for the network: ``routes[url] = (status, body)`` or ``(302, "<Location>")``; records every url asked for."""
+
+    def __init__(self, routes):
+        urllib.request.HTTPHandler.__init__(self)
+        urllib.request.HTTPSHandler.__init__(self)
+        self.routes = routes
+        self.asked: list[str] = []
+
+    def _open(self, req):
+        import email.message
+        url = req.full_url
+        self.asked.append(url)
+        code, payload = self.routes[url]
+        headers = email.message.Message()
+        if code in (301, 302, 303, 307, 308):
+            headers["Location"] = payload
+            body = b""
+        else:
+            body = payload
+        resp = urllib.response.addinfourl(io.BytesIO(body), headers, url, code)
+        resp.msg = "redirect" if code != 200 else "OK"
+        return resp
+
+    http_open = _open
+    https_open = _open
+
+
+CL = "https://codeload.github.com/o/r/tar.gz/" + SHA40
+
+
+@pytest.mark.parametrize("hops,why", [
+    ({URL: (302, "http://codeload.github.com/o/r/tar.gz/" + SHA40)}, "https downloads"),                  # https -> http
+    ({URL: (302, "https://evil.example.com/o/r.tar.gz")}, "https downloads"),                              # off the allowlist
+    ({URL: (302, "https://github.com/o/r/archive/" + "f" * 40 + ".tar.gz")}, "pinned commit"),            # allowlisted, wrong sha
+    ({URL: (302, "https://github.com/o/r/archive/" + SHA40 + ".tar.gz"),
+      "https://github.com/o/r/archive/" + SHA40 + ".tar.gz": (302, "https://codeload.github.com/o/r/tar.gz/" + "e" * 40)},
+     "pinned commit"),                                                                                     # second hop swaps the sha
+    ({URL: (302, "https://github.com/o/r/archive/" + SHA40 + ".tar.gz"),
+      "https://github.com/o/r/archive/" + SHA40 + ".tar.gz": (302, "https://codeload.github.com/o/r/tar.gz/" + SHA40),
+      CL: (302, "http://codeload.github.com/o/r/tar.gz/" + SHA40)}, "https downloads"),                    # third hop downgrades
+    ({URL: (302, "https://github.com/o/r/archive/" + SHA40 + ".tar.gz"),
+      "https://github.com/o/r/archive/" + SHA40 + ".tar.gz": (302, "https://objects.githubusercontent.com/x/" + SHA40)},
+     "https downloads"),                                                                                   # CDN host is not allowlisted
+    ({URL: (302, "file:///etc/passwd")}, None),                                                            # scheme refused by urllib itself
+])
+def test_every_redirect_hop_is_vetted(tmp_path, hops, why):
+    net = FakeNet(hops)
+    with pytest.raises((X.ExportError, urllib.error.HTTPError)) as ei:
+        X.Fetcher([net]).fetch(URL, tmp_path / "x.bin", 1000)
+    if why:
+        assert why in str(ei.value)
+    assert not (tmp_path / "x.bin").exists()
+    # a refused hop is never requested
+    assert len(net.asked) <= len(hops)
+    assert all(u in hops for u in net.asked)
+
+
+def test_a_clean_multi_hop_redirect_is_followed_and_loops_are_bounded(tmp_path):
+    gh = "https://github.com/o/r/archive/" + SHA40 + ".tar.gz"
+    net = FakeNet({gh: (302, CL), CL: (200, b"payload")})
+    X.Fetcher([net]).fetch(gh, tmp_path / "a.bin", 1000)
+    assert (tmp_path / "a.bin").read_bytes() == b"payload" and net.asked == [gh, CL]
+    loop = FakeNet({CL: (302, CL)})
+    with pytest.raises(urllib.error.HTTPError):
+        X.Fetcher([loop]).fetch(CL, tmp_path / "loop.bin", 1000)
+
+
+def test_a_release_asset_without_a_sha_in_its_url_has_no_pin(tmp_path):
+    asset = "https://people.eecs.berkeley.edu/~x/R.tar.gz"
+    assert X._url_pin(asset) is None and X._url_pin(CL) == SHA40
+    net = FakeNet({asset: (302, "https://people.eecs.berkeley.edu/~x/R2.tar.gz"),
+                   "https://people.eecs.berkeley.edu/~x/R2.tar.gz": (200, b"ok")})
+    X.Fetcher([net]).fetch(asset, tmp_path / "r.bin", 100)
+    assert (tmp_path / "r.bin").read_bytes() == b"ok"
 
 
 def test_archive_spec_validation():
@@ -663,6 +718,15 @@ def test_shipped_archive_specs_are_official_pinned_and_registered():
     assert set(committed["sets"]) == set(X.SPECS) and not committed["skipped"]
     for n, e in committed["sets"].items():
         assert e["revision"] == X._pin_of_spec(X.SPECS[n])[1], n
+        assert re.fullmatch(r"[0-9a-f]{64}", e["sha256"]) and e["path"] == f"{n}/problems.jsonl", n
+    # the docs table lists the same sha256 per set (a second, human-readable copy that must not drift)
+    docs = (Path(decon.__file__).resolve().parent / "docs" / "public_evals.md").read_text(encoding="utf-8")
+    rows = {m.group(1): m.group(2) for m in re.finditer(r"^\| (\w+) \|(?:[^|]*\|){5} ([0-9a-f]{64}) \|", docs, re.M)}
+    assert rows == {n: e["sha256"] for n, e in committed["sets"].items()}
+    # and, when the real export is on this machine, the committed manifest is its manifest (sha256 included)
+    real = os.environ.get(X.ROOT_ENV)
+    if real and (Path(real) / "manifest.json").is_file():
+        assert json.loads((Path(real) / "manifest.json").read_text(encoding="utf-8")) == committed
 
 
 # =========================================================================== required:false (unavailable evals)
@@ -678,6 +742,7 @@ def _unavail_registry(tmp_path: Path, **extra) -> Path:
 
 def test_unavailable_eval_with_a_reason_is_recorded_not_dropped(tmp_path, monkeypatch):
     monkeypatch.setattr(decon, "required_eval_keys", lambda: frozenset({"_:e.jsonl", "_:gone.jsonl"}))
+    monkeypatch.setattr(decon, "optional_eval_keys", lambda: frozenset({"_:gone.jsonl"}))
     reg = _unavail_registry(tmp_path, required=False, unavailable="no official source")
     fr = freeze_evals(reg)
     assert [e["id"] for e in fr["entries"]] == ["e1"]
@@ -692,6 +757,7 @@ def test_unavailable_eval_with_a_reason_is_recorded_not_dropped(tmp_path, monkey
 
 def test_unavailable_needs_a_reason_and_required_true_still_fails_closed(tmp_path, monkeypatch):
     monkeypatch.setattr(decon, "required_eval_keys", lambda: frozenset({"_:e.jsonl", "_:gone.jsonl"}))
+    monkeypatch.setattr(decon, "optional_eval_keys", lambda: frozenset({"_:gone.jsonl"}))
     with pytest.raises(EvalFreezeError, match="no 'unavailable' reason"):
         freeze_evals(_unavail_registry(tmp_path, required=False))
     with pytest.raises(EvalFreezeError, match="required eval file missing"):
@@ -702,6 +768,7 @@ def test_unavailable_needs_a_reason_and_required_true_still_fails_closed(tmp_pat
 
 def test_unavailable_record_must_match_the_registry(tmp_path, monkeypatch):
     monkeypatch.setattr(decon, "required_eval_keys", lambda: frozenset({"_:e.jsonl", "_:gone.jsonl"}))
+    monkeypatch.setattr(decon, "optional_eval_keys", lambda: frozenset({"_:gone.jsonl"}))
     reg = _unavail_registry(tmp_path, required=False, unavailable="no official source")
     fr = freeze_evals(reg)
     reg2 = _unavail_registry(tmp_path)  # the registry no longer says required:false
@@ -711,6 +778,7 @@ def test_unavailable_record_must_match_the_registry(tmp_path, monkeypatch):
 
 def test_a_file_that_appears_later_is_frozen_normally(tmp_path, monkeypatch):
     monkeypatch.setattr(decon, "required_eval_keys", lambda: frozenset({"_:e.jsonl", "_:gone.jsonl"}))
+    monkeypatch.setattr(decon, "optional_eval_keys", lambda: frozenset({"_:gone.jsonl"}))
     reg = _unavail_registry(tmp_path, required=False, unavailable="no official source")
     (tmp_path / "gone.jsonl").write_text(json.dumps({"prompt": "q"}) + "\n")
     fr = freeze_evals(reg)
@@ -790,7 +858,9 @@ def test_english_tier_ignores_unrelated_and_stopword_only_text(tmp_path, partial
     assert suite.check(_R("A completely different sentence about volcanoes erupting on distant islands in spring.")) is None
     assert suite.check(_R("what is it that you are going to do with the")) is None  # stopword-only windows
     assert suite.check(_R("")) is None and suite.check(_R("which property")) is None
-    assert not any(decon._english_content(w) < decon.ENGLISH_MIN_CONTENT_NGRAM for w in [])  # thresholds are constants
+    stop_only = decon.english_words("What is it that you are going to do with the")
+    assert decon._english_content(stop_only[:decon.ENGLISH_NGRAM]) < decon.ENGLISH_MIN_CONTENT_NGRAM  # why it is not indexed
+    assert not suite.english_ngrams8
     assert decon.ENGLISH_NGRAM == 8 and decon.ENGLISH_MIN_WORDS == 5
 
 
@@ -819,3 +889,569 @@ def test_english_canary_required_when_the_tier_is_live(tmp_path, partial_eval_co
     with pytest.raises(canary.CanaryUnavailable) as ei:
         canary.decon_canaries(SimpleNamespace(name="s"), suite)
     assert "'english_exact'" in str(ei.value) and "'english_8gram'" not in str(ei.value)
+
+
+# =========================================================================== E5c: token-AST coverage
+
+_SNIPPETS = {
+    "javascript": "function total(items, rate) {\n  let sum = 0;\n  for (let i = 0; i < items.length; i++) {\n    if (items[i] > rate) { sum += items[i] * rate; } else { sum -= 1; }\n  }\n  return sum;\n}\n",
+    "typescript": "function total(items: number[], rate: number): number {\n  let sum = 0;\n  for (let i = 0; i < items.length; i++) {\n    if (items[i] > rate) { sum += items[i] * rate; } else { sum -= 1; }\n  }\n  return sum;\n}\n",
+    "csharp": "class P {\n  public static int Total(int[] items, int rate) {\n    int sum = 0;\n    for (int i = 0; i < items.Length; i++) {\n      if (items[i] > rate) { sum += items[i] * rate; } else { sum -= 1; }\n    }\n    return sum;\n  }\n}\n",
+    "rust": "fn total(items: &[i32], rate: i32) -> i32 {\n    let mut sum = 0;\n    for i in 0..items.len() {\n        if items[i] > rate { sum += items[i] * rate; } else { sum -= 1; }\n    }\n    sum\n}\n",
+    "go": "package p\nfunc total(items []int, rate int) int {\n\tsum := 0\n\tfor i := 0; i < len(items); i++ {\n\t\tif items[i] > rate { sum += items[i] * rate } else { sum -= 1 }\n\t}\n\treturn sum\n}\n",
+    "java": "class P {\n  static int total(int[] items, int rate) {\n    int sum = 0;\n    for (int i = 0; i < items.length; i++) {\n      if (items[i] > rate) { sum += items[i] * rate; } else { sum -= 1; }\n    }\n    return sum;\n  }\n}\n",
+    "shell": "total() {\n  local sum=0 i\n  for i in \"$@\"; do\n    if [ \"$i\" -gt 3 ]; then sum=$((sum + i * 3)); else sum=$((sum - 1)); fi\n  done\n  echo \"$sum\"\n}\n",
+    "php": "<?php\nfunction total($items, $rate) {\n  $sum = 0;\n  for ($i = 0; $i < count($items); $i++) {\n    if ($items[$i] > $rate) { $sum += $items[$i] * $rate; } else { $sum -= 1; }\n  }\n  return $sum;\n}\n",
+    "ruby": "def total(items, rate)\n  sum = 0\n  items.each do |x|\n    if x > rate\n      sum += x * rate\n    else\n      sum -= 1\n    end\n  end\n  sum\nend\n",
+    "lua": "local function total(items, rate)\n  local sum = 0\n  for i = 1, #items do\n    if items[i] > rate then sum = sum + items[i] * rate else sum = sum - 1 end\n  end\n  return sum\nend\n",
+    "cpp": "int total(const std::vector<int>& items, int rate) {\n  int sum = 0;\n  for (size_t i = 0; i < items.size(); i++) {\n    if (items[i] > rate) { sum += items[i] * rate; } else { sum -= 1; }\n  }\n  return sum;\n}\n",
+    "powershell": "function Get-Total {\n  param($Items, $Rate)\n  $sum = 0\n  foreach ($x in $Items) {\n    if ($x -gt $Rate) { $sum += $x * $Rate } else { $sum -= 1 }\n  }\n  return $sum\n}\n",
+}
+
+
+@pytest.mark.parametrize("lang", sorted(_SNIPPETS))
+def test_every_mapped_decon_grammar_is_installed_and_hashes_a_function(lang):
+    """The grammars the decon design maps (and the real freeze uses) must load; a missing one is a failure, not a skip."""
+    parsers = ParserRegistry().with_tree_sitter(require=(lang,))
+    hs = decon.token_ast_hashes(lang, _SNIPPETS[lang], parsers)
+    assert len(hs) == 1, lang
+
+
+def test_aliases_name_the_multipl_e_and_codecontests_languages():
+    assert decon._record_lang({"language": "go_test.go"}, None) == "go"
+    assert decon._record_lang({"language": "rb"}, None) == "ruby" and decon._record_lang({"language": "cs"}, None) == "csharp"
+    assert decon.CODECONTESTS_LANGS == {1: "python", 2: "cpp", 3: "python", 4: "java"}
+
+
+def _one_entry_suite(tmp_path, records, lang=None, parsers=None, require=None):
+    (tmp_path / "e.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+    reg = tmp_path / "registry.json"
+    reg.write_text(json.dumps({"entries": [{"id": "e1", "path": "e.jsonl", "kind": "jsonl", "lang": lang}]}))
+    return DeconSuite.from_freeze(freeze_evals(reg), reg, parsers=parsers, with_base=False, require_token_ast=require)
+
+
+class _Row:
+    path, repo, tags, upstream = "", "", (), {}
+
+    def __init__(self, text, lang):
+        self.text, self.lang = text, lang
+
+
+def test_codecontests_solutions_are_hashed_with_their_own_language_codes(tmp_path, partial_eval_coverage):
+    rec = {"name": "1_A", "description": "d", "solutions": {
+        "language": [2, 4, 3, 1, 0],
+        "solution": [_SNIPPETS["cpp"], _SNIPPETS["java"], "def f(a):\n    return a\n", "print 1\n", _SNIPPETS["rust"]]}}
+    suite = _one_entry_suite(tmp_path, [rec], parsers=ParserRegistry().with_tree_sitter(langs=["cpp", "java"]), require=True)
+    assert set(suite.token_ast_counts) == {"cpp", "java"} and suite.token_ast_counts == {"cpp": 1, "java": 1}
+    renamed = _SNIPPETS["cpp"].replace("total", "grand").replace("sum", "acc").replace("items", "xs")
+    suite.ngrams13 = set()  # isolate the token-AST tier from the 13-gram tier
+    assert suite.check(_Row(renamed, "cpp"), ParserRegistry().with_tree_sitter(langs=["cpp"])) == "token_ast"
+    assert suite.check(_Row(_SNIPPETS["java"].replace("total", "q").replace("rate", "lim"), "java"),
+                       ParserRegistry().with_tree_sitter(langs=["java"])) == "token_ast"
+
+
+def test_codecontests_incorrect_solutions_and_odd_shapes_are_tolerated(tmp_path, partial_eval_coverage):
+    recs = [{"solutions": {"language": [2], "solution": [_SNIPPETS["cpp"]]}},
+            {"solutions": {"language": "x", "solution": 5}}, {"solutions": [1, 2]}, {"incorrect_solutions": {"language": [True, 9], "solution": ["a", "b"]}}]
+    suite = _one_entry_suite(tmp_path, recs, parsers=ParserRegistry().with_tree_sitter(langs=["cpp"]), require=True)
+    assert suite.token_ast_counts == {"cpp": 1}
+
+
+POWERSHELL_REC = {"name": "ps1_suite_00_Reverse-String", "language": "ps1",
+                  "prompt": "# Return the text with its characters in reverse order.\nfunction Reverse-String {\n    param([string]$Text)\n",
+                  "tests": "}\n\nfunction Assert-Equal {\n    param($Actual, $Expected)\n    if (\"$Actual\" -cne \"$Expected\") {\n        [Console]::Error.WriteLine(\"FAIL\")\n        exit 1\n    }\n}\nAssert-Equal (Reverse-String 'abc') 'cba'\n",
+                  "stop_tokens": ["\n}"],
+                  "canonical": "    $chars = $Text.ToCharArray()\n    [array]::Reverse($chars)\n    -join $chars\n    $n = $chars.Length\n    if ($n -gt 100) { Write-Output $n }"}
+
+
+def test_powershell_suite_hashes_prompt_plus_canonical(tmp_path, partial_eval_coverage):
+    suite = _one_entry_suite(tmp_path, [POWERSHELL_REC], lang="powershell", parsers=ParserRegistry().with_tree_sitter(langs=["powershell"]))
+    assert suite.token_ast_counts.get("powershell", 0) >= 1
+    # the field strings alone yield nothing (each is a fragment under the floor): the combination is what hashes
+    p = ParserRegistry().with_tree_sitter(langs=["powershell"])
+    assert not decon.token_ast_hashes("powershell", POWERSHELL_REC["canonical"], p)
+    assert not decon.token_ast_hashes("powershell", POWERSHELL_REC["prompt"], p)
+    whole = POWERSHELL_REC["prompt"] + POWERSHELL_REC["canonical"] + "\n}\n"
+    suite.ngrams13 = set()  # isolate the token-AST tier from the 13-gram tier
+    assert suite.check(_Row(whole, "powershell"), p) == "token_ast"
+
+
+def test_completion_style_records_without_a_body_hash_prompt_plus_tests(tmp_path, partial_eval_coverage):
+    rec = {"language": "php", "prompt": "<?php\nfunction add($a, $b) {\n", "stop_tokens": ["\n}"],
+           "tests": "function test(): void {\n  if (add(1, 2) !== 3) { throw new Exception('x'); }\n  if (add(2, 2) !== 4) { throw new Exception('y'); }\n  if (add(5, 5) !== 10) { throw new Exception('z'); }\n  if (add(0, 0) !== 0) { throw new Exception('w'); }\n}\n"}
+    suite = _one_entry_suite(tmp_path, [rec], parsers=ParserRegistry().with_tree_sitter(langs=["php"]))
+    assert suite.token_ast_counts.get("php", 0) >= 1
+
+
+def test_language_with_a_grammar_but_no_hashes_refuses_the_suite(tmp_path, partial_eval_coverage):
+    short = {"language": "rust", "prompt": "// just a comment, no function body here, long enough to pass the length floor of eighty chars ......"}
+    good = {"language": "cpp", "prompt": _SNIPPETS["cpp"]}
+    parsers = ParserRegistry().with_tree_sitter(langs=["cpp", "rust"])
+    with pytest.raises(decon.DeconAstTierError, match=r"\['rust'\]"):
+        _one_entry_suite(tmp_path, [good, short], parsers=parsers)
+    # the same freeze with a rust function hashes fine
+    ok = _one_entry_suite(tmp_path, [good, {"language": "rust", "prompt": _SNIPPETS["rust"]}], parsers=parsers)
+    assert ok.token_ast_counts == {"cpp": 1, "rust": 1}
+
+
+def test_language_whose_grammar_is_not_loaded_refuses_the_suite_naming_the_package(tmp_path, partial_eval_coverage):
+    recs = [{"language": "cpp", "prompt": _SNIPPETS["cpp"]}, {"language": "rust", "prompt": _SNIPPETS["rust"]}]
+    with pytest.raises(decon.DeconAstTierError, match="tree-sitter-rust"):
+        _one_entry_suite(tmp_path, recs, parsers=ParserRegistry().with_tree_sitter(langs=["cpp"]))
+    # no parsers at all: the tier is simply not built, as before
+    assert _one_entry_suite(tmp_path, recs, parsers=None).token_ast == set()
+
+
+def test_unmapped_and_python_languages_never_trip_the_zero_hash_check(tmp_path, partial_eval_coverage):
+    recs = [{"language": "cpp", "prompt": _SNIPPETS["cpp"]}, {"language": "haskell", "prompt": "x" * 100},
+            {"language": "python", "prompt": "def f():\n    return 1  # " + "x" * 80}]
+    suite = _one_entry_suite(tmp_path, recs, parsers=ParserRegistry().with_tree_sitter(langs=["cpp"]))
+    assert suite.token_ast_counts == {"cpp": 1}
+
+
+# =========================================================================== E5c: freeze <-> export manifest
+
+def _public_root(tmp_path, monkeypatch, rows=b'{"id":1,"q":"alpha"}\n{"id":2,"q":"beta"}\n'):
+    """An export root with one set, its root manifest, and a committed manifest equal to it."""
+    root = tmp_path / "pub"
+    (root / "alpha").mkdir(parents=True)
+    (root / "alpha" / "problems.jsonl").write_bytes(rows)
+    entry = {"path": "alpha/problems.jsonl", "revision": "a" * 40, "rows": 2, "hf_dataset": "o/alpha",
+             "sha256": hashlib.sha256(rows).hexdigest()}
+    manifest = {"schema": X.MANIFEST_SCHEMA, "root_env": X.ROOT_ENV, "sets": {"alpha": entry}, "skipped": {}}
+    (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    committed = tmp_path / "public_eval_manifest.json"
+    committed.write_text(json.dumps(manifest), encoding="utf-8")
+    reg = tmp_path / "registry.json"
+    reg.write_text(json.dumps({"roots": {"evalsets": {"env": X.ROOT_ENV}}, "entries": [
+        {"id": "evalsets:alpha/problems.jsonl", "path": "alpha/problems.jsonl", "root": "evalsets", "kind": "jsonl",
+         "lang": "english"}]}))
+    monkeypatch.setenv(X.ROOT_ENV, str(root))
+    monkeypatch.setattr(decon, "PUBLIC_MANIFEST_PATH", committed)
+    return root, committed, reg
+
+
+def test_freeze_accepts_a_file_that_matches_both_manifests(tmp_path, monkeypatch, partial_eval_coverage, real_public_manifest):
+    root, committed, reg = _public_root(tmp_path, monkeypatch)
+    fr = freeze_evals(reg)
+    verify_freeze(fr, reg)
+
+
+def test_truncated_or_hand_edited_public_file_fails_the_freeze(tmp_path, monkeypatch, partial_eval_coverage, real_public_manifest):
+    root, committed, reg = _public_root(tmp_path, monkeypatch)
+    fr = freeze_evals(reg)
+    p = root / "alpha" / "problems.jsonl"
+    p.write_bytes(p.read_bytes()[:-9])  # truncated
+    with pytest.raises(EvalFreezeError, match="changed"):
+        verify_freeze(fr, reg)                    # the old freeze notices through its own hash
+    with pytest.raises(EvalFreezeError, match="committed manifest"):
+        freeze_evals(reg)                         # a new freeze notices through the manifest
+    p.write_bytes(b'{"id":1,"q":"alpha"}\n{"id":2,"q":"BETA"}\n')  # same length, edited
+    with pytest.raises(EvalFreezeError, match="committed manifest"):
+        freeze_evals(reg)
+
+
+def test_a_freeze_made_with_the_manifest_check_off_is_rejected_when_verified(tmp_path, monkeypatch, partial_eval_coverage,
+                                                                                real_public_manifest):
+    root, committed, reg = _public_root(tmp_path, monkeypatch)
+    fr = freeze_evals(reg)
+    p = root / "alpha" / "problems.jsonl"
+    p.write_bytes(p.read_bytes() + b'{"id":3}\n')
+    # a freeze re-hashed by hand to match the edited file (valid digest, valid registry parity): the manifest still rejects it
+    fr["entries"][0]["sha256"] = hashlib.sha256(p.read_bytes()).hexdigest()
+    fr["eval_freeze_sha256"] = decon._freeze_digest(fr["entries"])
+    with pytest.raises(EvalFreezeError, match="committed manifest"):
+        verify_freeze(fr, reg)
+
+
+def test_force_reexport_with_different_content_fails_until_the_committed_manifest_is_updated(tmp_path, monkeypatch, small,
+                                                                                               partial_eval_coverage,
+                                                                                               real_public_manifest):
+    hub, root = small
+    X.export_all(root, hub, only=["code_a"], log=lambda *_: None)
+    committed = tmp_path / "committed.json"
+    shutil.copyfile(root / "manifest.json", committed)
+    reg = tmp_path / "registry.json"
+    reg.write_text(json.dumps({"roots": {"evalsets": {"env": X.ROOT_ENV}}, "entries": [
+        {"id": "evalsets:code_a/problems.jsonl", "path": "code_a/problems.jsonl", "root": "evalsets", "kind": "jsonl", "lang": None}]}))
+    monkeypatch.setenv(X.ROOT_ENV, str(root))
+    monkeypatch.setattr(decon, "PUBLIC_MANIFEST_PATH", committed)
+    verify_freeze(freeze_evals(reg), reg)
+    hub.repos["o/code"]["a.jsonl"] = b'{"task_id":"9","prompt":"changed"}\n'
+    assert X.export_all(root, hub, only=["code_a"], force=True, log=lambda *_: None)["code_a"] == "exported"
+    with pytest.raises(EvalFreezeError, match="committed manifest"):
+        freeze_evals(reg)
+    shutil.copyfile(root / "manifest.json", committed)  # the deliberate, reviewed update
+    verify_freeze(freeze_evals(reg), reg)
+
+
+def test_manifest_disagreements_fail_closed(tmp_path, monkeypatch, partial_eval_coverage, real_public_manifest):
+    root, committed, reg = _public_root(tmp_path, monkeypatch)
+    # the root's manifest.json differs from the committed one (other revision), file unchanged
+    m = json.loads((root / "manifest.json").read_text())
+    m["sets"]["alpha"]["revision"] = "b" * 40
+    (root / "manifest.json").write_text(json.dumps(m))
+    with pytest.raises(EvalFreezeError, match="differs from the committed manifest"):
+        freeze_evals(reg)
+    (root / "manifest.json").unlink()   # no root manifest at all
+    with pytest.raises(EvalFreezeError, match="unreadable"):
+        freeze_evals(reg)
+    (root / "manifest.json").write_text(committed.read_text())
+    m = json.loads(committed.read_text())
+    m["sets"].pop("alpha")                # a set missing from the committed manifest
+    committed.write_text(json.dumps(m))
+    with pytest.raises(EvalFreezeError, match="not in the committed public manifest"):
+        freeze_evals(reg)
+    committed.write_text("not json")
+    with pytest.raises(EvalFreezeError, match="unreadable"):
+        freeze_evals(reg)
+    committed.write_text(json.dumps({"schema": "other", "sets": {}}))
+    with pytest.raises(EvalFreezeError, match="manifest"):
+        freeze_evals(reg)
+
+
+def test_the_shipped_registry_files_are_covered_by_the_committed_manifest():
+    """Every evalsets entry of the shipped registry names a set of the committed manifest (so the check cannot be left
+    inert by a set the manifest does not know)."""
+    committed = json.loads(decon.PUBLIC_MANIFEST_PATH.read_text(encoding="utf-8"))
+    names = {e["path"].split("/")[0] for e in _entries() if e.get("root") == "evalsets"}
+    assert names == set(committed["sets"]) == set(X.SPECS)
+
+
+# =========================================================================== E5c: redirect / archive limits
+
+def _tar_members(members, root="r-" + SHA40) -> bytes:
+    """Like make_tar, plus ("hard", target) hard links; names are verbatim below ``root``."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        d = tarfile.TarInfo(root)
+        d.type = tarfile.DIRTYPE
+        tf.addfile(d)
+        for name, data in members:
+            ti = tarfile.TarInfo(f"{root}/{name}")
+            if isinstance(data, tuple):
+                ti.type = tarfile.LNKTYPE if data[0] == "hard" else tarfile.SYMTYPE
+                ti.linkname = f"{root}/{data[1]}"
+                tf.addfile(ti)
+            else:
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def test_hardlink_member_that_would_be_read_is_refused(arch):
+    blob = _tar_members(GOOD + [("data/h.json", ("hard", "data/a.json"))])
+    fetcher, root = arch(_aspec(), blob)
+    st = X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None)
+    assert st["tset"].startswith("ERROR") and "link" in st["tset"] and "regular file" in st["tset"]
+    assert not (root / "tset" / "problems.jsonl").exists()
+
+
+def _raw_tar_gz(entries) -> bytes:
+    """entries: (TarInfo, payload bytes); the payload may be longer than ``ti.size`` is declared to be (header lies)."""
+    out = io.BytesIO()
+    with gzip.GzipFile(fileobj=out, mode="wb") as gz:
+        for ti, payload in entries:
+            gz.write(ti.tobuf(tarfile.GNU_FORMAT, "utf-8", "surrogateescape"))
+            gz.write(payload)
+            gz.write(b"\0" * (-len(payload) % 512))
+        gz.write(b"\0" * 1024)
+    return out.getvalue()
+
+
+def _walk(blob, tmp_path):
+    p = tmp_path / "a.tar.gz"
+    p.write_bytes(blob)
+    return list(X._iter_archive(p, "tar.gz", 1))
+
+
+@pytest.mark.parametrize("kind", [tarfile.XHDTYPE, tarfile.GNUTYPE_LONGNAME])
+def test_oversized_pax_or_gnu_header_payload_is_refused_without_allocating_it(tmp_path, kind):
+    import tracemalloc
+    ti = tarfile.TarInfo("PaxHeader" if kind == tarfile.XHDTYPE else "././@LongLink")
+    ti.type = kind
+    ti.size = 96 << 20   # declared payload: 96 MiB of zeros, a few hundred KiB once gzipped
+    blob = _raw_tar_gz([(ti, b"\0" * ti.size)])
+    assert len(blob) < (4 << 20)
+    tracemalloc.start()
+    try:
+        with pytest.raises(X.ExportError, match="header .* oversized"):
+            _walk(blob, tmp_path)
+        _cur, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 24 << 20, f"header payload was buffered: peak {peak} bytes"
+
+
+def test_a_long_name_in_a_pax_header_and_an_unread_big_member_are_fine(tmp_path):
+    long_name = "data/" + "d" * 300 + "/x.json"
+    big = b"\0" * (3 << 20)          # skipped member bigger than the header budget: its bytes are not header bytes
+    blob = _tar_members([("src/big.bin", big), (long_name, b'[{"id": 1}]')])
+    got = {n: size for n, _kind, size, _read in _walk(blob, tmp_path)}
+    assert got[long_name] == len(b'[{"id": 1}]') and got["src/big.bin"] == len(big)
+
+
+def test_decompressed_bytes_are_capped_whatever_the_headers_declare(arch, monkeypatch, tmp_path):
+    zeros = b"\0" * (6 << 20)
+    blob = _tar_members([("LICENSE", MIT_TEXT), ("data/a.json", b'[{"id":"a1"}]'), ("src/z.bin", zeros)])
+    assert len(blob) < (1 << 20)
+    fetcher, root = arch(_aspec(), blob)
+    monkeypatch.setattr(X, "MAX_DECOMPRESSED_BYTES", 1 << 20)
+    st = X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None)
+    assert st["tset"].startswith("ERROR") and "decompressed byte cap" in st["tset"]
+    monkeypatch.setattr(X, "MAX_DECOMPRESSED_BYTES", 16 << 20)
+    assert X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None) == {"tset": "exported"}
+
+
+def test_a_stream_that_ends_inside_a_member_is_a_refused_archive(tmp_path):
+    ti = tarfile.TarInfo("r/data/a.json")
+    ti.size = 4096                           # declares more than the stream holds
+    blob = _raw_tar_gz([(ti, b"x" * 100)])
+    p = tmp_path / "t.tar.gz"
+    p.write_bytes(blob)
+    gen = X._iter_archive(p, "tar.gz", 1)   # the generator owns the open archive: keep it alive while reading
+    first = next(gen)
+    with pytest.raises(X.ExportError, match="truncated"):
+        first[3]()
+
+
+def test_pairs_mode_refuses_a_duplicate_member_name(arch):
+    spec = _aspec(mode="pairs", pairs=[["d/all.nl", "nl"], ["d/all.cm", "cm"]])
+    del spec["member_regex"]
+    fetcher, root = arch(spec, _tar_members([("LICENSE", MIT_TEXT), ("d/all.nl", b"a\n"), ("d/all.cm", b"x\n"), ("d/all.nl", b"b\n")]))
+    st = X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None)
+    assert st["tset"].startswith("ERROR") and "occurs twice" in st["tset"]
+    assert not (root / "tset" / "problems.jsonl").exists()
+
+
+def _pd_fetcher(arch, names):
+    spec = _aspec(**PD)
+    del spec["member_regex"]
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name, data in names:
+            ti = tarfile.TarInfo(name)
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+    spec["license_url"] = "https://codeload.github.com/o/lic/tar.gz/" + SHA40
+    spec["license_format"], spec["license_strip"] = "tar.gz", 1
+    fetcher = FakeFetcher({spec["url"]: buf.getvalue(), spec["license_url"]: make_tar([("LICENSE", MIT_TEXT)])})
+    return fetcher, arch(spec, b"")[1]
+
+
+def test_problem_dirs_mode_refuses_a_duplicate_member_in_one_problem(arch):
+    fetcher, root = _pd_fetcher(arch, [("T/test/0001/question.txt", b"first"), ("T/test/0001/question.txt", b"second")])
+    st = X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None)
+    assert st["tset"].startswith("ERROR") and "occurs twice" in st["tset"]
+    assert not (root / "tset" / "problems.jsonl").exists()
+
+
+def test_problem_dirs_mode_refuses_a_truncated_member(arch, monkeypatch):
+    fetcher, root = _pd_fetcher(arch, [("T/test/0001/question.txt", b"Q one")])
+    real = X._iter_archive
+
+    def lying(path, fmt, strip):
+        for name, kind, size, read in real(path, fmt, strip):
+            yield name, kind, size, (lambda read=read: read()[:-1])
+    monkeypatch.setattr(X, "_iter_archive", lying)
+    st = X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None)
+    assert st["tset"].startswith("ERROR") and "truncated" in st["tset"]
+
+
+def test_unsupported_data_suffixes_agree_with_the_docs(arch):
+    assert X._rows_from_member("a.yaml", b"k: v").__next__() == {"text": "k: v"}
+    assert X._rows_from_member("a.yml", b"k: v").__next__() == {"text": "k: v"}
+    with pytest.raises(X.ExportError, match="unsupported"):
+        next(X._rows_from_member("README.md", b"# hi"))
+    doc = (Path(decon.__file__).resolve().parent / "docs" / "public_evals.md").read_text(encoding="utf-8")
+    assert "json/jsonl/ndjson/csv/tsv/txt/yaml/yml" in doc and "tar.gz only" in doc
+
+
+class _Boom:
+    def __init__(self, exc):
+        self.exc = exc
+
+    def fetch(self, url, dest, max_bytes):
+        Path(dest).write_bytes(b"partial")
+        raise self.exc
+
+
+@pytest.mark.parametrize("how", ["fetch_error", "fetch_interrupt", "pin_mismatch", "no_rows", "no_licence", "unsafe_name",
+                                 "member_cap", "bad_license_archive"])
+def test_staging_and_tmp_are_removed_on_every_error_path(arch, monkeypatch, how):
+    blob = make_tar(GOOD)
+    spec = _aspec()
+    fetcher, root = arch(spec, blob)
+    if how == "fetch_error":
+        fetcher = _Boom(X.ExportError("network down"))
+    elif how == "fetch_interrupt":
+        fetcher = _Boom(KeyboardInterrupt())
+    elif how == "pin_mismatch":
+        fetcher, root = arch(_aspec(archive_sha256="0" * 64), blob)
+    elif how == "no_rows":
+        fetcher, root = arch(spec, make_tar([("LICENSE", MIT_TEXT), ("data/e.json", b"[]")]))
+    elif how == "no_licence":
+        fetcher, root = arch(spec, make_tar([("data/a.json", b"[]")]))
+    elif how == "unsafe_name":
+        fetcher, root = arch(spec, make_tar(GOOD + [("!r/../x.json", b"[]")]))
+    elif how == "member_cap":
+        monkeypatch.setattr(X, "MAX_MEMBER_BYTES", 5)
+    elif how == "bad_license_archive":
+        spec = _aspec(**PD)
+        del spec["member_regex"]
+        spec["license_url"] = "https://codeload.github.com/o/lic/tar.gz/" + SHA40
+        spec["license_format"], spec["license_strip"] = "tar.gz", 1
+        fetcher, root = arch(spec, b"")
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            ti = tarfile.TarInfo("T/test/0001/question.txt")
+            ti.size = 1
+            tf.addfile(ti, io.BytesIO(b"q"))
+        fetcher = FakeFetcher({spec["url"]: buf.getvalue(), spec["license_url"]: b"not a gzip at all"})
+    if how == "fetch_interrupt":
+        with pytest.raises(KeyboardInterrupt):
+            X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None)
+    else:
+        st = X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None)
+        assert st["tset"].startswith("ERROR"), st
+    assert not (root / ".staging").exists(), how
+    assert not list(root.rglob("*.tmp")) and not (root / "tset" / "problems.jsonl").exists()
+    assert not list(root.rglob("archive.bin")) and not list(root.rglob("license.bin"))
+
+
+def test_hub_export_removes_staging_when_a_download_fails(small):
+    hub, root = small
+
+    class Failing(FakeHub):
+        def download(self, repo, filename, revision, local_dir):
+            super().download(repo, filename, revision, local_dir)
+            raise X.ExportError("disk full")
+    bad = Failing(hub.repos)
+    st = X.export_all(root, bad, only=["code_a"], log=lambda *_: None)
+    assert st["code_a"].startswith("ERROR")
+    assert not (root / ".staging").exists() and not list(root.rglob("*.tmp"))
+
+
+# =========================================================================== E5c: required:false allowlist, --ack-unavailable
+
+def test_required_false_is_limited_to_the_code_side_allowlist(tmp_path, monkeypatch):
+    monkeypatch.setattr(decon, "required_eval_keys", lambda: frozenset({"_:e.jsonl", "_:gone.jsonl"}))
+    reg = _unavail_registry(tmp_path, required=False, unavailable="no official source")   # nothing in SKIPPED
+    assert decon.optional_eval_keys() == frozenset()
+    with pytest.raises(EvalFreezeError, match="not an optional eval"):
+        freeze_evals(reg)
+    monkeypatch.setattr(X, "SKIPPED", {"gone": "no official source"})
+    assert decon.optional_eval_keys() == frozenset({"evalsets:gone/problems.jsonl"})
+    with pytest.raises(EvalFreezeError, match="not an optional eval"):   # still not this key
+        freeze_evals(reg)
+
+
+def test_a_skipped_set_may_be_unavailable_and_a_hand_edited_freeze_may_not_widen_the_list(tmp_path, monkeypatch, partial_eval_coverage):
+    monkeypatch.setattr(X, "SKIPPED", {"gone": "no official source"})
+    monkeypatch.setenv(X.ROOT_ENV, str(tmp_path / "pub"))
+    (tmp_path / "pub").mkdir()
+    reg = tmp_path / "registry.json"
+    (tmp_path / "e.jsonl").write_text(json.dumps({"prompt": "p"}) + "\n")
+    entries = [{"id": "e1", "path": "e.jsonl", "kind": "jsonl", "lang": None},
+               {"id": "evalsets:gone/problems.jsonl", "path": "gone/problems.jsonl", "root": "evalsets", "kind": "jsonl",
+                "lang": None, "required": False, "unavailable": "no official source"}]
+    reg.write_text(json.dumps({"roots": {"evalsets": {"env": X.ROOT_ENV}}, "entries": entries}))
+    fr = freeze_evals(reg)
+    assert fr["unavailable"] == {"evalsets:gone/problems.jsonl": "no official source"}
+    verify_freeze(fr, reg)
+    entries[0].update(required=False, unavailable="x")           # the registry now also excuses e1 ...
+    reg.write_text(json.dumps({"roots": {"evalsets": {"env": X.ROOT_ENV}}, "entries": entries}))
+    fr2 = dict(fr, entries=[], unavailable={**fr["unavailable"], "_:e.jsonl": "x"})
+    fr2["eval_freeze_sha256"] = decon._freeze_digest([], fr2["unavailable"])
+    with pytest.raises(EvalFreezeError, match="optional eval|optional"):
+        verify_freeze(fr2, reg)
+
+
+def _run_args(tmp_path, freeze, *extra):
+    return ["run", "--source", "stack_edu", "--input", str(tmp_path), "--revision", "r", "--v4-index", str(tmp_path),
+            "--eval-freeze", str(freeze), *extra]
+
+
+def test_cli_run_refuses_unavailable_evals_without_the_ack_flag_and_always_lists_them(tmp_path, monkeypatch, capsys):
+    from import_external import cli
+
+    def stop(*_a, **_k):
+        raise cli.EvalFreezeError("stop: reached the suite build")
+    monkeypatch.setattr(cli.DeconSuite, "from_freeze", staticmethod(stop))
+    monkeypatch.setattr(cli, "load_source", lambda *a, **k: SimpleNamespace(name="stack_edu", parse_overrides={}))
+    freeze = tmp_path / "freeze.json"
+    freeze.write_text(json.dumps({"unavailable": {"evalsets:gone/problems.jsonl": "no official source"}}), encoding="utf-8")
+    assert cli.main(_run_args(tmp_path, freeze)) == 8
+    err = capsys.readouterr().err
+    assert "evalsets:gone/problems.jsonl: no official source" in err and "--ack-unavailable" in err
+    assert "reached the suite build" not in err
+    assert cli.main(_run_args(tmp_path, freeze, "--ack-unavailable")) == 8
+    err = capsys.readouterr().err
+    assert "evalsets:gone/problems.jsonl: no official source" in err and "reached the suite build" in err
+    assert cli.main(["canary", *_run_args(tmp_path, freeze)[1:]]) == 8
+    assert "--ack-unavailable" in capsys.readouterr().err
+
+
+def test_cli_run_with_no_unavailable_evals_needs_no_flag(tmp_path, monkeypatch, capsys):
+    from import_external import cli
+
+    def stop(*_a, **_k):
+        raise cli.EvalFreezeError("stop: reached the suite build")
+    monkeypatch.setattr(cli.DeconSuite, "from_freeze", staticmethod(stop))
+    monkeypatch.setattr(cli, "load_source", lambda *a, **k: SimpleNamespace(name="stack_edu", parse_overrides={}))
+    freeze = tmp_path / "freeze.json"
+    freeze.write_text("{}", encoding="utf-8")
+    assert cli.main(_run_args(tmp_path, freeze)) == 8
+    assert "reached the suite build" in capsys.readouterr().err
+
+
+# =========================================================================== E5c: English 8-gram stoplist, shell specificity
+
+def test_known_generic_8grams_are_not_indexed_but_the_exact_tier_is_unchanged(tmp_path, partial_eval_coverage):
+    pangram = "The quick brown fox jumps over the lazy dog near the old river bank today"
+    rec = {"id": "p", "question": pangram + ". " + ARC["question"], "label": 0}
+    suite = _english_suite(tmp_path, [rec, HELLA])
+    ws = decon.english_words(pangram)
+    for i in range(len(ws) - 7):
+        win = ws[i:i + 8]
+        if i < 2:  # windows of the pangram itself
+            assert decon._english_hash(win) not in suite.english_ngrams8, win
+    assert suite.check(_R("it says: the quick brown fox jumps over the lazy dog, as they always do")) is None
+    # the same item still matches as a whole string (exact tier untouched) and its non-generic windows still index
+    suite.ngrams13 = set()  # the item is over 13 words: isolate the English tiers from the 13-gram tier
+    assert suite.check(_R(pangram + ". " + ARC["question"])) == "english_exact"
+    assert suite.check(_R("intro text here. he carefully removes the old shingles and throws them into. and more")) == "english_8gram"
+    assert decon.ENGLISH_GENERIC_8GRAMS and all(len(decon.english_words(p)) >= 8 for p in decon.ENGLISH_GENERIC_PHRASES)
+
+
+def test_the_stoplist_is_documented():
+    doc = (Path(decon.__file__).resolve().parent / "docs" / "public_evals.md").read_text(encoding="utf-8")
+    assert "stoplist" in doc.lower() and "quick brown fox" in doc
+
+
+def test_shell_skeleton_specificity_rule():
+    spec = decon.skeleton_is_specific
+    for generic in ("ls ARG", "sudo ARG", "df -h", "rm -rf ARG", "echo ARG | ARG", "docker ARG", "cat ARG | ARG", "ls -l ARG", "ARG ARG ARG"):
+        assert not spec(generic), generic
+    for distinctive in ("mount -o ARG", "tmux ARG -t ARG", "find ARG -type ARG -name ARG | ARG", "sudo ARG -e -u ARG", "comm -12 ARG"):
+        assert spec(distinctive), distinctive
+
+
+def test_generic_shell_skeletons_are_not_indexed_so_tldr_style_pages_survive(tmp_path, partial_eval_coverage):
+    recs = [{"cm": "ls /tmp"}, {"cm": "rm -rf build"}, {"cm": "sudo apt install vim"}, {"cm": "df -h"},
+            {"cm": "comm -12 a.txt b.txt"}, {"bash": "mount -o loop img.iso /mnt"}]
+    suite = _one_entry_suite(tmp_path, recs, lang="shell")
+    assert suite.skeletons == {"comm -12 ARG", "mount -o ARG"}
+
+
+def _tldr_row(cmds):
+    r = _Row("page text", "markdown")
+    r.tags = {"shell_doc"}
+    r.upstream = {"commands": cmds}
+    return r
+
+
+def test_tldr_pages_with_ordinary_commands_are_kept_and_specific_matches_still_drop(tmp_path, partial_eval_coverage):
+    suite = _one_entry_suite(tmp_path, [{"cm": "ls /tmp"}, {"cm": "sudo apt install vim"}, {"cm": "comm -12 a.txt b.txt"}], lang="shell")
+    assert suite.check(_tldr_row(["ls ~", "sudo systemctl restart nginx"])) is None
+    assert suite.check(_tldr_row(["comm -12 x y"])) == "shell_skeleton"

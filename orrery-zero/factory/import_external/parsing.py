@@ -89,7 +89,7 @@ class AstHashingParser(Protocol):
 
 _FUNC_TYPES = frozenset({"function_definition", "function_declaration", "method_declaration", "function_item",
                          "method_definition", "local_function_statement", "constructor_declaration",
-                         "function_statement"})
+                         "function_statement", "method", "singleton_method"})
 _ID_TYPES = frozenset({"identifier", "type_identifier", "field_identifier", "property_identifier",
                        "namespace_identifier", "variable_name", "name"})
 
