@@ -19,6 +19,7 @@
     "exempt": {
       "code_max_blank_gap": 1,
       "code_max_line_stopword_frac": 0.15,
+      "code_max_noncode_gap": 6,
       "code_min_run_frac": 0.5,
       "code_min_run_lines": 3,
       "code_min_symbol_frac": 0.25,
@@ -383,5 +384,5 @@
       "min_words": 30
     }
   },
-  "schema": "orrery-prose-quality-v3"
+  "schema": "orrery-prose-quality-v4"
 }

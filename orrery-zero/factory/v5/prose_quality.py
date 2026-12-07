@@ -63,8 +63,16 @@ non-prose lines (``indented_code``); own deviations, from the sampled rows, wher
 lists are indented: a block inside a list item and a block whose first line is a list marker are not code blocks;
 (2) runs of CODE and WEAK lines, with at most ``code_max_blank_gap`` blank lines in a row inside, from a CODE line to
 a CODE line, with at least ``code_min_run_lines`` CODE lines making at least ``code_min_run_frac`` of the run's
-non-blank lines (``code_runs``). Thresholds were calibrated on streamed Common Pile samples
-(``code_detect_calibration.py``). A document with removed spans then has to pass, in this order:
+non-blank lines (``code_runs``); a run that fails as a whole is cut where more than ``code_max_noncode_gap`` non-CODE
+lines (WEAK or blank) follow each other, and each part is judged on its own (lane C3). Before blocks and runs are
+built, block recognisers (lane C3) mark whole multi-line constructs as CODE that per-line scoring cannot see: SQL
+statements written one clause per line (a select/with/insert/update/delete/create head, clause-keyword continuation
+lines, keywords all lower or all upper case, no English stop word and no sentence punctuation, the companion keyword,
+SQL syntax, and an end at ";" or a blank line), balanced JSON blocks with a quoted key, nested YAML (lower-case keys,
+consistent indentation, three keys and two parent keys or three levels, no sentence punctuation), Makefile rules
+with tab-indented recipes, and minified lines (long, few spaces, dense in ";{}()="), which carry a run on their own.
+Thresholds were calibrated on streamed Common Pile samples (``code_detect_calibration.py``). A document with removed
+spans then has to pass, in this order:
   * the prose remainder (the text outside the spans) must stand on its own: at least
     ``max(min_words, exempt.min_prose_words)`` alpha words of remainder (else ``prose_too_short``, also for an
     all-code document). Words inside removed spans never count toward any word floor;
@@ -79,7 +87,7 @@ non-blank lines (``code_runs``). Thresholds were calibrated on streamed Common P
 A document without removed spans is its own remainder and gets every prose rule once (``min_words`` alpha words is
 its length floor).
 
-Config: ``ProseConfig`` is strict. The schema must be ``orrery-prose-quality-v3`` and every section (top level,
+Config: ``ProseConfig`` is strict. The schema must be ``orrery-prose-quality-v4`` and every section (top level,
 ``base``, each family, and ``english``/``exempt``/``c4``/``fineweb``/n-gram tables inside them) may hold only known
 keys; an unknown, removed or misspelt key raises ValueError naming it, and every merged profile must hold every
 required key. The code-detection values in ``exempt`` are also type- and range-checked (``_CODE_VALUE_RULES``).
@@ -100,8 +108,8 @@ from pathlib import Path
 from typing import Any, Mapping, NamedTuple, Optional
 
 CONFIG_DIR = Path(__file__).resolve().parent / "config"
-SCHEMA = "orrery-prose-quality-v3"
-RULES_VERSION = "prose-quality-7.0.0"
+SCHEMA = "orrery-prose-quality-v4"
+RULES_VERSION = "prose-quality-8.0.0"
 
 FAMILIES = ("web_rule", "wiki", "books_pd", "textbooks", "papers", "qa")
 
@@ -131,7 +139,8 @@ _PROFILE_KEYS = frozenset({
     "min_alpha_word_frac", "min_mean_word_len", "min_stopwords", "min_words", "top_ngram_char_frac"})
 _SECTION_KEYS: dict[str, frozenset[str]] = {
     "english": frozenset({"min_ascii_frac", "min_latin_frac", "min_stopword_frac"}),
-    "exempt": frozenset({"code_max_blank_gap", "code_max_line_stopword_frac", "code_min_run_frac", "code_min_run_lines",
+    "exempt": frozenset({"code_max_blank_gap", "code_max_line_stopword_frac", "code_max_noncode_gap",
+                         "code_min_run_frac", "code_min_run_lines",
                          "code_min_symbol_frac", "code_min_symbol_tokens", "code_prose_min_tokens", "code_runs",
                          "fenced_code", "indented_code", "indented_min_code_frac", "max_exempt_frac",
                          "max_removed_chars", "min_prose_words", "pre_blocks"}),
@@ -176,7 +185,8 @@ def _check_profile_keys(where: str, prof: Any) -> None:
 # (in Python a bool is an int, so an int key refuses bools explicitly).
 _CODE_VALUE_RULES: dict[str, tuple[type, float, Optional[float]]] = {
     "code_runs": (bool, 0, None), "indented_code": (bool, 0, None),
-    "code_max_blank_gap": (int, 0, 10), "code_min_run_lines": (int, 1, 1000), "code_min_symbol_tokens": (int, 1, 100),
+    "code_max_blank_gap": (int, 0, 10), "code_max_noncode_gap": (int, 0, 1000), "code_min_run_lines": (int, 1, 1000),
+    "code_min_symbol_tokens": (int, 1, 100),
     "code_prose_min_tokens": (int, 1, 100), "code_max_line_stopword_frac": (float, 0.0, 1.0),
     "code_min_run_frac": (float, 0.0, 1.0), "code_min_symbol_frac": (float, 0.0, 10.0),
     "indented_min_code_frac": (float, 0.0, 1.0)}
@@ -458,10 +468,46 @@ _CODE_OPS = re.compile(r"(?:(?<=[\w)\]'\"])|(?<=[\w)\]'\"]\s))(?:==|!=)(?!=)(?=\
                        r"|&&|[-+*/]=(?!=)|\w->\w|\w::\w|\)\s*=>|=>\s*\{|\w\s*<-\s*[\w(]|[{}]")
 # name( with a name of two or more characters holding a lower-case letter or "_" and ending in a letter or "_" (not
 # "BA(Hons)", "HD95(mm)" or the formula "Sc22.3(5)"), followed by an argument or ")" ("Sens(%)" is a table header);
-# "word(s)" and the usual mathematical function names are not calls.
-_CALL = re.compile(r"\b(?!(?:sin|cos|tan|cot|sec|csc|sinh|cosh|tanh|arcsin|arccos|arctan|log|ln|lg|exp|max|min|det"
-                   r"|arg|deg|gcd|lcm|mod|var|cov|corr|sup|inf|lim|dim|ker|tr|rank|Pr|E|P|Var|Cov)\()"
-                   r"(?=[\w.]{0,80}[a-z_])[A-Za-z_][\w.]*[A-Za-z_]\((?!s\))(?=[\w\"'\[\]()*&@:$-]|\s*\))")
+# "word(s)" and the usual mathematical function names are not calls. Counted by ``_count_calls``, a linear scanner
+# that gives exactly the matches of the C2 regular expression
+#   \b(?!(?:MATH)\()(?=[\w.]{0,80}[a-z_])[A-Za-z_][\w.]*[A-Za-z_]\((?!s\))(?=[\w"'\[\]()*&@:$-]|\s*\))
+# (which backtracked quadratically on long dotted runs such as "a.a.a.a...": every start inside the run rescanned it).
+_CALL_MATH = frozenset("sin cos tan cot sec csc sinh cosh tanh arcsin arccos arctan log ln lg exp max min det arg deg "
+                       "gcd lcm mod var cov corr sup inf lim dim ker tr rank Pr E P Var Cov".split())
+_CALL_MATH_MAX = max(len(x) for x in _CALL_MATH)  # longer names are never compared (no quadratic slicing)
+_NAME_RUN = re.compile(r"[\w.]+")  # a maximal run of name characters (each run is matched once: linear)
+_CALL_AFTER = re.compile(r"(?!s\))(?=[\w\"'\[\]()*&@:$-]|\s*\))")  # what may follow the "(" of a call
+_ASCII_ID_START = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_")
+_LOWER_OR_US = frozenset("abcdefghijklmnopqrstuvwxyz_")
+
+
+def _count_calls(s: str) -> int:
+    """Number of name calls in ``s`` (the matches of the regular expression above, counted in O(len(s)))."""
+    if "(" not in s:
+        return 0
+    count = 0
+    n = len(s)
+    for m in _NAME_RUN.finditer(s):
+        # A match is a suffix s[p:q] of a name run followed directly by "(" (the run holds no "(", so the "(" of a
+        # match is the one right after its run); the regex's leftmost valid start p gives the run's one match.
+        q = m.end()
+        if q >= n or s[q] != "(" or s[q - 1] not in _ASCII_ID_START or not _CALL_AFTER.match(s, q + 1):
+            continue
+        r = m.start()
+        # nxt: the nearest index >= p holding a lower-case letter or "_" (the look-ahead (?=[\w.]{0,80}[a-z_]) holds
+        # at p when nxt - p <= 80; every index up to q - 1 is a name character). Filled right to left.
+        nxt = q - 1 if s[q - 1] in _LOWER_OR_US else n + 81
+        for p in range(q - 2, r - 1, -1):  # p <= q - 2: the name has at least two characters
+            c = s[p]
+            if c in _LOWER_OR_US:
+                nxt = p
+            # \b before an ASCII letter: p starts the run, or the character before it is "." (any other run character
+            # is a word character)
+            if c in _ASCII_ID_START and (p == r or s[p - 1] == ".") and nxt - p <= 80 \
+                    and (q - p > _CALL_MATH_MAX or s[p:q] not in _CALL_MATH):
+                count += 1  # some valid start exists, so the regex matches once here (only the count is used)
+                break
+    return count
 # snake_case (two or more characters each side, so "x_i" is not), camelCase of six or more characters starting with
 # two lower-case letters ("getName", not "pH", "mL", "mmHg" or "iPhone") and dotted calls ("os.path.join(").
 _IDENT = re.compile(r"\b[a-z][a-z0-9]+_[a-z0-9]{2,}\w*|\b(?=\w{6})[a-z]{2,}[A-Z][a-z0-9]+\w*"
@@ -478,6 +524,7 @@ _PROSE_STOP_WORDS = frozenset(ENGLISH_STOP_WORDS - {"and", "as", "by", "for", "f
 # String literals and trailing comments, removed before the prose test of a line that has code syntax (an error
 # message or a comment does not make a code line prose). Bounded, so each match attempt is O(300).
 _STRING_OR_COMMENT = re.compile(r"\"[^\"\n]{0,300}\"|'[^'\n]{0,300}'|`[^`\n]{0,300}`|\s(?://|#)\s.*$")
+_HAS_QUOTE_OR_COMMENT = re.compile(r"[\"'`#]|//")  # no match here: _STRING_OR_COMMENT cannot match either
 
 
 def _indent_width(line: str) -> int:
@@ -491,6 +538,20 @@ def _indent_width(line: str) -> int:
         else:
             break
     return col
+
+
+def _stop_frac_over(toks: list[str], thr: float) -> bool:
+    """Whether ``_PROSE_STOP_WORDS`` hits / len(toks) > thr (``toks`` not empty). The count only grows, so the scan
+    stops at the first hit that puts the fraction over the threshold; the comparison is the same division as the
+    full test, so the verdict is identical."""
+    n = len(toks)
+    sw = 0
+    for w in toks:
+        if w.lower().strip(_STOP_EDGE) in _PROSE_STOP_WORDS:
+            sw += 1
+            if sw / n > thr:
+                return True
+    return False
 
 
 def code_line_kind(line: str, ex: Mapping[str, Any]) -> int:
@@ -519,22 +580,39 @@ def code_line_kind(line: str, ex: Mapping[str, Any]) -> int:
         s = _URL.sub(" ", s).strip()  # a URL is neither prose nor code
     if "&" in s:
         s = _ENTITY.sub("e", s)
-    if not s.split():
+    raw_toks = s.split()
+    if not raw_toks:
         return PROSE
+    comment = _COMMENT.match(s) is not None
+    min_toks = ex["code_prose_min_tokens"]
+    thr = ex["code_max_line_stopword_frac"]
+    if not comment and len(raw_toks) >= min_toks:
+        # Fast path, same verdict as the full test below: a line that is not a comment line reaches the stop-word
+        # test with the stripped tokens (string literals and trailing comments removed) when it has code syntax and
+        # with the raw tokens otherwise. When both token lists are long enough and over the threshold the line is
+        # PROSE either way, so it is decided here without running the code-syntax expressions. With no quote and no
+        # "#" or "//" the two lists are the same.
+        if not _HAS_QUOTE_OR_COMMENT.search(s):
+            if _stop_frac_over(raw_toks, thr):
+                return PROSE
+        else:
+            stripped = _STRING_OR_COMMENT.sub(" ", s).split()
+            if len(stripped) >= min_toks and _stop_frac_over(stripped, thr) and _stop_frac_over(raw_toks, thr):
+                return PROSE
     start = bool(_CODE_START.match(s) or _SQL_START.match(s) or _CSS_DECL.match(s))
     if not start:
         m = _RETURN.match(s)
         if m is not None:
             rest = m.group(1) or ""
             start = len(rest.split()) <= _RETURN_MAX_TOKENS and not _SENTENCE_BREAK.search(rest)
-    if not start and _COMMENT.match(s):
+    if not start and comment:
         return WEAK  # a comment line ("// read the file", "# step 2") may continue a run, whatever its words
     ops = _SET_LITERAL.sub(" ", s) if "{" in s else s
-    sym = (len(_CODE_OPS.findall(ops)) + len(_CALL.findall(s)) + len(_IDENT.findall(s))
+    sym = (len(_CODE_OPS.findall(ops)) + _count_calls(s) + len(_IDENT.findall(s))
            + (1 if s.endswith(_END_CODE) else 0))
     toks = (_STRING_OR_COMMENT.sub(" ", s) if start or sym else s).split()
     n = len(toks)
-    if n >= ex["code_prose_min_tokens"]:
+    if n >= min_toks:
         sw = sum(1 for w in toks if w.lower().strip(_STOP_EDGE) in _PROSE_STOP_WORDS)
         if sw / n > ex["code_max_line_stopword_frac"]:
             return PROSE
@@ -596,18 +674,324 @@ def _indented_blocks(lines: list[str], skip: list[bool]) -> list[tuple[int, int]
     return out
 
 
+# ---- block recognisers (lane C3): multi-line constructs that per-line scoring cannot see. Each marks whole blocks of
+# consecutive non-blank lines as CODE before indented blocks and runs are built; each needs syntax that ordinary prose
+# (sentences, "Note: ..." lines, bullet lists, definition lists) does not have. One pass each, O(len(lines)).
+
+# SQL statements written one clause per line. A head line starts with a statement keyword, a continuation line with a
+# clause keyword or a bracket; keywords are all lower or all upper case ("Select the ..." is a sentence).
+_SQL_HEAD = re.compile(r"(select|with|insert|update|delete|create)\b", re.I)
+_SQL_CONT_KW = re.compile(r"(from|where|join|inner|left|right|full|outer|cross|natural|on|using|group|order|having"
+                          r"|limit|offset|fetch|union|intersect|except|and|or|not|set|values|into|returning|select"
+                          r"|when|then|else|end|case|window|partition|table|view|index)\b|[()]", re.I)
+_SQL_REQUIRED = {"select": "from", "with": "select", "insert": ("values", "select"), "update": "set",
+                 "delete": ("from", "where"), "create": ("table", "view", "index")}
+# A select-list or expression line inside a statement ("  u.name,", "  count(*) as n"): only identifier, number,
+# string and operator characters, at most _SQL_EXPR_MAX_TOKENS tokens.
+_SQL_EXPR_CHARS = re.compile(r"[\w.*,()'\"`\[\]=<>!+\-/%:| \t;]{1,200}")
+_SQL_EXPR_MAX_TOKENS = 6
+# SQL structure a statement must show somewhere (keywords, commas and brackets alone are not enough: verse and
+# headings have them): an operator or "*", a ";" terminator, a call "count(", a dotted name "u.id" (two or more
+# characters after the dot, so "D.C" is not one), a snake_case name or a variable or parameter ("@t", "$1"); or, on
+# its words, a clause pair such as "group by" / "order by" / "primary key" / "not null", a join or a values list; in
+# a create statement also a column type ("id integer"). The dotted name starts only at a word start ("(?<!\w)"),
+# so a long word run without a dot is scanned once, not once per letter (linear on "values (0x<60k hex>)").
+_SQL_EVIDENCE = re.compile(r"[=*;<>]|\w\(|(?<!\w)[A-Za-z_]\w*\.[A-Za-z_]\w|[A-Za-z0-9]_[A-Za-z0-9]|@[A-Za-z_]|\$\d")
+_SQL_EVIDENCE_WORDS = re.compile(r"\b(?:(?:group|order|partition)\s+by|primary\s+key|not\s+null|join|values"
+                                 r"|references)\b")
+_SQL_CREATE_WORDS = re.compile(_SQL_EVIDENCE_WORDS.pattern + r"|\b(?:int|integer|bigint|smallint|serial|varchar|char"
+                               r"|text|numeric|decimal|real|float|double|boolean|bool|date|datetime|timestamp|blob)\b")
+_SQL_STRIP = re.compile(r"'[^'\n]{0,300}'|\"[^\"\n]{0,300}\"|--\s.*$")  # literals and "-- " comments
+_SENTENCE_PUNCT = re.compile(r"[.!?](?:\s|$)")
+
+
+def _sql_words(s: str) -> list[str]:
+    """Lower-cased word tokens of a statement line with string literals and "-- " comments removed."""
+    return [w.lower() for w in re.findall(r"[A-Za-z_]+", _SQL_STRIP.sub(" ", s))]
+
+
+def _sql_line_ok(s: str) -> bool:
+    """A line that can be part of a SQL statement: no English stop word that is not an SQL keyword
+    (``_PROSE_STOP_WORDS``, outside literals and comments) and no sentence punctuation."""
+    body = _SQL_STRIP.sub(" ", s)
+    if _SENTENCE_PUNCT.search(body):
+        return False
+    return not any(w.lower().strip(_STOP_EDGE) in _PROSE_STOP_WORDS for w in body.split())
+
+
+def _sql_keyword_case_ok(word: str) -> bool:
+    return word.islower() or word.isupper() or not any(c.isalpha() for c in word)
+
+
+def _mark_sql_statements(lines: list[str], kinds: list[int]) -> None:
+    """A head line (``_SQL_HEAD``) followed by continuation lines (``_SQL_CONT_KW`` at the start, or a short
+    expression line), all passing ``_sql_line_ok``, ending at a line that ends with ";" or before a blank line or the
+    end of the text; at least two lines, at least one continuation line starting with a clause keyword, the keyword the
+    statement needs (select ... from, update ... set, ...), and SQL structure (``_SQL_EVIDENCE`` on a line, or
+    ``_SQL_EVIDENCE_WORDS``, in a create statement ``_SQL_CREATE_WORDS``, on its words): every line becomes CODE. A
+    rejected statement is skipped as a whole (no rescans: linear)."""
+    n = len(lines)
+    i = 0
+    while i < n:
+        if kinds[i] < 0:
+            i += 1
+            continue
+        s = lines[i].strip()
+        m = _SQL_HEAD.match(s)
+        if m is None or not _sql_keyword_case_ok(m.group(1)) or not _sql_line_ok(s):
+            i += 1
+            continue
+        j = i
+        clause = False
+        while j + 1 < n and kinds[j + 1] >= 0 and not lines[j].rstrip().endswith(";"):
+            t = lines[j + 1].strip()
+            if not _sql_line_ok(t):
+                break
+            c = _SQL_CONT_KW.match(t)
+            if c is not None and _sql_keyword_case_ok(c.group(0)):
+                clause = clause or c.group(1) is not None
+            elif not (_SQL_EXPR_CHARS.fullmatch(t) and len(t.split()) <= _SQL_EXPR_MAX_TOKENS):
+                break
+            j += 1
+        ended = lines[j].rstrip().endswith(";") or j + 1 >= n or kinds[j + 1] < 0
+        head = m.group(1).lower()
+        if j > i and (clause or head == "create") and ended:  # column definitions follow "create table x ("
+            words = set()
+            for k in range(i, j + 1):
+                words.update(_sql_words(lines[k]))
+            need = _SQL_REQUIRED[head]
+            need_any = (need,) if isinstance(need, str) else need
+            words_rx = _SQL_CREATE_WORDS if head == "create" else _SQL_EVIDENCE_WORDS
+            if any(w in words for w in need_any) and (
+                    any(_SQL_EVIDENCE.search(lines[k]) for k in range(i, j + 1))
+                    or any(words_rx.search(" ".join(_sql_words(lines[k]))) for k in range(i, j + 1))):
+                for k in range(i, j + 1):
+                    kinds[k] = CODE
+        i = j + 1
+
+
+# JSON: a balanced {...} / [...] block of lines made only of JSON tokens, with a quoted key and colon. A number or
+# literal must not run into a word character, so a digit string can be read one way only (no backtracking blow-up).
+_JSON_STR = r'"(?:[^"\\\n]|\\.){0,300}"'
+_JSON_LINE = re.compile(rf"(?:(?:{_JSON_STR}|-?\d{{1,30}}(?:\.\d{{1,30}})?(?:[eE][-+]?\d{{1,5}})?(?![\w.])"
+                        r"|(?:true|false|null)(?!\w)|[{}\[\],:])\s*){1,400}")
+_JSON_KEY = re.compile(rf"{_JSON_STR}\s*:")
+_JSON_MIN_LINES = 3
+
+
+def _json_depth_delta(s: str) -> tuple[int, int]:
+    """(net bracket change, lowest running depth relative to the line start) outside string literals."""
+    depth = low = 0
+    in_str = esc = False
+    for c in s:
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+        elif c == '"':
+            in_str = True
+        elif c in "{[":
+            depth += 1
+        elif c in "}]":
+            depth -= 1
+            low = min(low, depth)
+    return depth, low
+
+
+def _mark_json_blocks(lines: list[str], kinds: list[int]) -> None:
+    """Within each stretch of consecutive lines that fit ``_JSON_LINE``, every top-level balanced block (from a line
+    that opens a bracket at depth 0 to the line that closes it) of at least ``_JSON_MIN_LINES`` lines holding a quoted
+    key becomes CODE. Linear: each line is matched once and its brackets counted once."""
+    n = len(lines)
+    start = -1
+    depth = 0
+    has_key = False
+    for i in range(n + 1):
+        s = lines[i].strip() if i < n and kinds[i] >= 0 else ""
+        if not s or len(s) > _SCAN_CHARS or not _JSON_LINE.fullmatch(s):
+            start, depth, has_key = -1, 0, False  # the stretch ends: an open block is dropped
+            continue
+        delta, low = _json_depth_delta(s)
+        if start < 0:
+            if low < 0 or delta <= 0 or not s.startswith(("{", "[")):
+                continue  # a block starts on a line that opens at depth 0
+            start, depth, has_key = i, 0, False
+        elif depth + low < 0:
+            start, depth, has_key = -1, 0, False  # closes more than it opened: not a block
+            continue
+        depth += delta
+        has_key = has_key or _JSON_KEY.search(s) is not None
+        if depth == 0:
+            if has_key and i - start + 1 >= _JSON_MIN_LINES:
+                for k in range(start, i + 1):
+                    kinds[k] = CODE
+            start, has_key = -1, False
+
+
+# YAML: lower-case keys ("image: nginx", "ports:") and "- item" lines with consistent indentation and no sentence
+# punctuation, holding at least three keys and real nesting (two parent keys, or three open indentation levels). A
+# parent key is a key without a value, followed by a deeper line. Flat "key: value" lists and bullet lists (prose
+# "Note: ..." lines are capitalised anyway) never have that structure.
+_YAML_KEY = re.compile(r"( *)(- +)?([a-z_][\w.-]{0,40}):(?:[ ]+(\S.{0,120}))?")
+_YAML_ITEM = re.compile(r"( *)(- +)(\S.{0,120})")
+_YAML_MIN_LINES = 3
+_YAML_MIN_KEYS = 3
+# Nesting alone is not enough: an outline of lower-case words ("pros:" / "  price: cheap for what you get",
+# "ingredients:" / "  flour: 2 cups") has it too. A block needs one line with configuration syntax: a key with "_",
+# "-" or "." or in camelCase ("runs-on", "max_size", "apiVersion"), or a value that is a boolean or null, a quoted
+# string, a dotted version ("1.0.0"), a flow list or map, an anchor or alias, a template ("${x}", "{{ x }}",
+# "<%= x %>"), a URL, a path or a reference ("actions/checkout", "nginx:1.19", "a=b", "x@v4"). Plain numbers, times
+# and words are not.
+_YAML_CODE_KEY = re.compile(r"[\w.-]*(?:[_.-]|[a-z][A-Z])[\w.-]*")
+_YAML_CODE_VALUE = re.compile(
+    r"(?:true|false|null|~|[\"'].*[\"']|v?\d+\.\d+\.\d+\S*|[\[{&*!|<>].*)"
+    r"|\S*(?:[A-Za-z_]/[A-Za-z_.]|[A-Za-z]:[\w/]|\$\{|\{\{|://|[\w)]=|\w@\w)\S*")
+
+
+def _mark_yaml_blocks(lines: list[str], kinds: list[int]) -> None:
+    """Consecutive non-blank YAML lines (``_YAML_KEY`` / ``_YAML_ITEM`` on the line without its line end, spaces only
+    for indentation, values without sentence punctuation). Indentation must be consistent: after a parent key the
+    next line is deeper than the key (or a "- " item at the key's column), otherwise a line returns to a column that is
+    still open; a "- key: value" item opens the column of its key. A stretch of at least ``_YAML_MIN_LINES`` lines with
+    ``_YAML_MIN_KEYS`` keys, two parent keys or three open levels, and one line with configuration syntax
+    (``_YAML_CODE_KEY`` / ``_YAML_CODE_VALUE``) becomes CODE. Linear: the scan resumes at the line that ended a
+    stretch."""
+    n = len(lines)
+    i = 0
+    while i < n:
+        j = i
+        stack: list[int] = []  # open indentation columns
+        keys = parents = depth = 0
+        evidence = False
+        parent_col = -1  # column of the previous line's key when it was a parent key, else -1
+        while j < n and kinds[j] >= 0:
+            ln = lines[j].rstrip()
+            mk = _YAML_KEY.fullmatch(ln)
+            mi = None if mk else _YAML_ITEM.fullmatch(ln)
+            if mk is not None:
+                ind, dash, value = len(mk.group(1)), mk.group(2) or "", mk.group(4) or ""
+            elif mi is not None:
+                ind, dash, value = len(mi.group(1)), mi.group(2), mi.group(3)
+            else:
+                break
+            if value and _SENTENCE_PUNCT.search(value):
+                break
+            evidence = evidence or (mk is not None and _YAML_CODE_KEY.fullmatch(mk.group(3)) is not None) \
+                or (value != "" and _YAML_CODE_VALUE.fullmatch(value) is not None)
+            col = ind + len(dash)  # where this line's key (or item value) starts
+            if not stack:
+                stack.append(ind)
+            elif parent_col >= 0:
+                if not (ind > parent_col or (ind == parent_col and dash)):
+                    break
+                parents += 1
+                if ind > stack[-1]:
+                    stack.append(ind)
+            else:
+                while stack and ind < stack[-1]:
+                    stack.pop()
+                if not stack or stack[-1] != ind:
+                    break
+            if mk is not None and dash and col > stack[-1]:
+                stack.append(col)  # the mapping inside a "- key: value" item continues at the key's column
+            depth = max(depth, len(stack))
+            parent_col = col if mk is not None and not value else -1
+            keys += mk is not None
+            j += 1
+        if j - i >= _YAML_MIN_LINES and keys >= _YAML_MIN_KEYS and (parents >= 2 or depth >= 3) and evidence:
+            for k in range(i, j):
+                kinds[k] = CODE
+        i = max(j, i + 1)
+
+
+# Makefile: a rule line ("all: main.o util.o", "clean:") followed by tab-indented recipe lines; variable lines
+# ("CC=gcc") right above the rule belong to it.
+_MAKE_RULE = re.compile(r"[\w.%$(){}/-]+(?:[ \t]+[\w.%$(){}/-]+){0,30}[ \t]*::?(?![=:])"
+                        r"(?:[ \t]+[^\s=#;][^=#;]{0,300})?")
+_MAKE_VAR = re.compile(r"[A-Za-z_][A-Za-z0-9_]*[ \t]*[:+?]?=")
+_MAKE_AUTO = re.compile(r"\$[({@<^?*]")
+
+
+def _mark_makefile_rules(lines: list[str], kinds: list[int]) -> None:
+    """A rule line (``_MAKE_RULE``, no English stop word) followed by one or more lines that start with a tab and
+    are not prose (or hold a make variable such as "$(CC)" or "$@"), at least one of them CODE or holding a make
+    variable: the rule, its recipe and the variable lines right above it become CODE. Linear."""
+    n = len(lines)
+    i = 0
+    while i < n:
+        s = lines[i].strip()
+        if kinds[i] < 0 or lines[i][:1] in " \t" or not _MAKE_RULE.fullmatch(s) \
+                or any(w.lower() in _PROSE_STOP_WORDS for w in re.findall(r"[A-Za-z]+", s)):
+            i += 1
+            continue
+        j = i
+        strong = False
+        while j + 1 < n and kinds[j + 1] >= 0 and lines[j + 1].startswith("\t"):
+            auto = _MAKE_AUTO.search(lines[j + 1]) is not None
+            if kinds[j + 1] == PROSE and not auto:
+                break
+            strong = strong or auto or kinds[j + 1] == CODE
+            j += 1
+        if j > i and strong:
+            a = i
+            while a > 0 and kinds[a - 1] >= 0 and _MAKE_VAR.match(lines[a - 1]):
+                a -= 1
+            for k in range(a, j + 1):
+                kinds[k] = CODE
+        i = j + 1
+
+
+# Minified code: one long line dense in ";{}()=" with few spaces (JavaScript or CSS bundles).
+_MINIFIED_MIN_CHARS = 200
+_MINIFIED_WINDOW = 2000
+_MINIFIED_MAX_SPACE_FRAC = 0.10
+_MINIFIED_MIN_DENSITY = 0.08
+
+
+def _is_minified(s: str) -> bool:
+    """A stripped line of at least ``_MINIFIED_MIN_CHARS`` characters whose first ``_MINIFIED_WINDOW`` characters hold
+    at most ``_MINIFIED_MAX_SPACE_FRAC`` spaces or tabs, at least ``_MINIFIED_MIN_DENSITY`` of ";{}()=", three ";",
+    two braces (bundles always have blocks; chemical notations such as SMILES and InChI, dense in "();=", have none)
+    and no TeX markup. O(min(len(s), _MINIFIED_WINDOW))."""
+    if len(s) < _MINIFIED_MIN_CHARS:
+        return False
+    w = s[:_MINIFIED_WINDOW]
+    semi, brace, paren = w.count(";"), w.count("{") + w.count("}"), w.count("(") + w.count(")")
+    if semi < 3 or brace < 2:
+        return False
+    if w.count(" ") + w.count("\t") > _MINIFIED_MAX_SPACE_FRAC * len(w):
+        return False
+    if (semi + brace + paren + w.count("=")) < _MINIFIED_MIN_DENSITY * len(w):
+        return False
+    return not (_LATEX_CMD.search(w[:_SCAN_CHARS]) or _TEX_MARKUP.search(w[:_SCAN_CHARS]))
+
+
 def _code_spans(lines: list[str], ex: Mapping[str, Any]) -> list[tuple[int, int]]:
     """Line ranges [start, end] of detected unfenced code (see the module docstring): indented blocks with at least
     one ``CODE`` line and ``CODE``+``WEAK`` lines making at least ``indented_min_code_frac`` of their non-blank
     lines (``indented_code``), and runs of ``CODE``/``WEAK`` lines (at most ``code_max_blank_gap`` blank lines in a
     row inside) that start and end on a ``CODE`` line, hold at least ``code_min_run_lines`` ``CODE`` lines and whose
-    ``CODE`` lines are at least ``code_min_run_frac`` of their non-blank lines (``code_runs``). Each line is scored
-    once; O(len(lines))."""
+    ``CODE`` lines are at least ``code_min_run_frac`` of their non-blank lines (``code_runs``). A run that fails as a
+    whole is split where more than ``code_max_noncode_gap`` non-``CODE`` lines (``WEAK`` or blank) follow each other,
+    and each part is judged on its own (``_split_run``). Before that, the block recognisers (SQL statements, JSON,
+    YAML, Makefile rules) turn whole blocks into ``CODE`` lines, and a minified line is ``CODE`` and carries its run
+    on its own (it stands for at least ``code_min_run_lines`` lines). Each line is scored once; O(len(lines))."""
     n = len(lines)
     kinds: list[int] = [-1] * n  # -1 blank
+    dense = [False] * n  # minified lines
     for i, ln in enumerate(lines):
         if ln.strip():
             kinds[i] = code_line_kind(ln, ex)
+            if len(ln) >= _MINIFIED_MIN_CHARS and _is_minified(ln.strip()):
+                kinds[i] = CODE
+                dense[i] = True
+    _mark_sql_statements(lines, kinds)
+    _mark_json_blocks(lines, kinds)
+    _mark_yaml_blocks(lines, kinds)
+    _mark_makefile_rules(lines, kinds)
     taken = [False] * n
     spans: list[tuple[int, int]] = []
     if ex.get("indented_code"):
@@ -625,7 +1009,6 @@ def _code_spans(lines: list[str], ex: Mapping[str, Any]) -> list[tuple[int, int]
                 i += 1
                 continue
             last_code = i  # i: first CODE line of the run; extend while CODE/WEAK lines (and short gaps) follow
-            code = 1
             blanks = 0
             j = i + 1
             while j < n and not taken[j]:
@@ -639,15 +1022,54 @@ def _code_spans(lines: list[str], ex: Mapping[str, Any]) -> list[tuple[int, int]
                 else:
                     blanks = 0
                     if k == CODE:
-                        code += 1
                         last_code = j
                 j += 1
-            nonblank = sum(1 for k in kinds[i:last_code + 1] if k >= 0)
-            if code >= ex["code_min_run_lines"] and code / nonblank >= ex["code_min_run_frac"]:
+            if _run_ok(kinds, dense, i, last_code, ex):
                 spans.append((i, last_code))
+            else:
+                spans.extend(_split_run(kinds, dense, i, last_code, ex))
             i = last_code + 1
     spans.sort()
     return spans
+
+
+def _run_ok(kinds: list[int], dense: list[bool], a: int, b: int, ex: Mapping[str, Any]) -> bool:
+    """Whether the run [a, b] (from a CODE line to a CODE line) is code: at least ``code_min_run_lines`` CODE lines
+    (or one minified line) making at least ``code_min_run_frac`` of its non-blank lines. O(b - a)."""
+    code = nonblank = 0
+    heavy = False
+    for k in range(a, b + 1):
+        if kinds[k] >= 0:
+            nonblank += 1
+            if kinds[k] == CODE:
+                code += 1
+                heavy = heavy or dense[k]
+    return (code >= ex["code_min_run_lines"] or heavy) and code / nonblank >= ex["code_min_run_frac"]
+
+
+def _split_run(kinds: list[int], dense: list[bool], a: int, b: int,
+               ex: Mapping[str, Any]) -> list[tuple[int, int]]:
+    """A run that fails as a whole (diluted by long stretches of WEAK lines, closers or comments) is cut where more
+    than ``code_max_noncode_gap`` non-CODE lines (WEAK or blank) follow each other; each part, from a CODE line to a
+    CODE line, is judged on its own (``_run_ok``). A run that passes as a whole is never cut, so WEAK lines inside
+    accepted code stay removed. O(b - a)."""
+    limit = int(ex["code_max_noncode_gap"])
+    out: list[tuple[int, int]] = []
+    start = last = a
+    noncode = 0
+    for k in range(a + 1, b + 1):
+        if kinds[k] == CODE:
+            if noncode > limit:  # close the part [start, last] and start a new one here
+                if _run_ok(kinds, dense, start, last, ex):
+                    out.append((start, last))
+                start = k
+            last = k
+            noncode = 0
+        else:
+            noncode += 1
+    if start != a and _run_ok(kinds, dense, start, last, ex):  # the last part (the whole run is never re-judged)
+        out.append((start, last))
+    return out
 
 
 class ExemptSplit(NamedTuple):

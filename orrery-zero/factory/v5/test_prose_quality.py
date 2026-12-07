@@ -848,9 +848,9 @@ def test_exempt_config_keys_and_versions():
             "fenced_code", "max_exempt_frac", "max_removed_chars", "min_prose_words", "pre_blocks", "indented_code",
             "code_runs", "indented_min_code_frac", "code_min_run_lines", "code_min_run_frac", "code_max_blank_gap",
             "code_max_line_stopword_frac", "code_prose_min_tokens", "code_min_symbol_tokens",
-            "code_min_symbol_frac"}, fam
+            "code_min_symbol_frac", "code_max_noncode_gap"}, fam  # lane C3: run splitting at long non-code gaps
     assert not hasattr(pq, "is_code_line") and not hasattr(pq, "is_prose_line")
-    assert pq.RULES_VERSION == "prose-quality-7.0.0" and pq.SCHEMA == "orrery-prose-quality-v3"
+    assert pq.RULES_VERSION == "prose-quality-8.0.0" and pq.SCHEMA == "orrery-prose-quality-v4"
 
 
 # ---- FineWeb on the C4-edited text (datatrove examples/fineweb.py order) -----------------------------
@@ -2572,9 +2572,9 @@ def _c2_sql(n=80, seed=5):
 
 
 def _c2_stdlib_source():
-    """A raw CPython stdlib module, read at test time (never stored in the repo)."""
-    import textwrap
-    return Path(textwrap.__file__).read_text(encoding="utf-8")
+    """A raw Python module (a committed fixture written for these tests, about 160 lines: docstring, imports,
+    dataclasses, functions and comments), so the test does not depend on the interpreter's own stdlib files."""
+    return (Path(__file__).resolve().parent / "fixture_python_module.txt").read_text(encoding="utf-8")
 
 
 def _c2_detection_off():
@@ -2876,6 +2876,7 @@ def test_c2_detector_never_raises(doc):
     ("code_min_run_frac", 1.5), ("code_min_run_frac", -0.1), ("code_min_run_frac", "0.5"),
     ("indented_min_code_frac", None), ("code_max_line_stopword_frac", float("nan")), ("code_runs", 1),
     ("indented_code", "yes"), ("code_max_blank_gap", -1), ("code_min_symbol_tokens", 0),
+    ("code_max_noncode_gap", -1), ("code_max_noncode_gap", 1.5), ("code_max_noncode_gap", False),
     ("code_prose_min_tokens", 0), ("code_min_symbol_frac", -1.0)])
 def test_c2_code_detection_values_are_validated(key, value):
     raw = copy.deepcopy(dict(CFG.raw))
@@ -2896,7 +2897,7 @@ def test_c2_code_detection_keys_are_strict_and_required():
     with pytest.raises(ValueError, match="code_min_run_frac"):
         pq.ProseConfig(raw)
     old = copy.deepcopy(dict(CFG.raw))
-    old["schema"] = "orrery-prose-quality-v2"
+    old["schema"] = "orrery-prose-quality-v3"
     with pytest.raises(ValueError, match="schema"):
         pq.ProseConfig(old)
 
@@ -2909,3 +2910,407 @@ def test_c2_shipped_detection_settings():
     for fam in ("web_rule", "books_pd"):
         ex = prof(fam)["exempt"]
         assert not ex["indented_code"] and not ex["code_runs"], fam
+
+
+# ---- lane C3: block recognisers, run splitting, linear call scanner, licence markers -----------------------------
+
+C3_FAMS = ("wiki", "textbooks", "qa", "papers")
+
+
+def _c3_sql_multiline(n=40, seed=3, upper=False):
+    """Seeded SQL queries written one clause per line (the original F135 layout), separated by blank lines."""
+    import random
+    rng = random.Random(seed)
+    tables = "users orders items invoices payments shipments carts reviews tags posts authors comments".split()
+    cols = "id name email status total created_at user_id order_id price qty title body score kind region".split()
+    out = []
+    for _ in range(n):
+        t1, t2 = rng.sample(tables, 2)
+        a, b, c, d = rng.sample(cols, 4)
+        k = rng.randint(1, 99)
+        out.append(NL.join([f"select {t1}.{a}, {t2}.{b}", f"from {t1}", f"join {t2} on {t2}.{c} = {t1}.{c}",
+                            f"where {t1}.{d} is not null", f"and {t2}.{a} > {k}", f"order by {t1}.{a}",
+                            f"limit {k};"]))
+    doc = (NL + NL).join(out)
+    return doc.upper() if upper else doc
+
+
+@pytest.mark.parametrize("upper", [False, True])
+@pytest.mark.parametrize("fam", C3_FAMS)
+def test_lane_c3_multiline_sql_document_is_code(fam, upper):
+    # per-line scoring saw C,W,W,W,W,W,W (one CODE line per statement) and found no run; a 40-query document was
+    # KEPT in qa before lane C3
+    sql = _c3_sql_multiline(upper=upper)
+    sp = pq.split_exempt(sql, prof(fam)["exempt"])
+    assert sp.code_chars == len(sql), (sp.code_chars, len(sql))
+    res = pq.evaluate_document(sql, fam, CFG)
+    assert not res.keep and res.reason == "prose_too_short", res.reason
+
+
+def test_lane_c3_sql_statement_recogniser_forms():
+    ex = prof("qa")["exempt"]
+    stmts = [
+        ["SELECT u.name, o.total", "FROM users u", "JOIN orders o ON o.user_id = u.id", "WHERE o.total > 100",
+         "ORDER BY o.total DESC", "LIMIT 10;"],
+        ["select", "    count(*)", "from orders", "where status = 'open'"],
+        ["with recent as (", "  select id, total from orders where total > 5", ")", "select id from recent;"],
+        ["insert into archive (id, total)", "select id, total", "from orders", "where status = 'closed';"],
+        ["update orders", "set status = 'closed'", "where total = 0;"],
+        ["delete from sessions", "where expired = 1;"],
+        ["create table invoice (", "  id integer primary key,", "  total numeric", ");"],
+        # no ";", no operator: column types (create) and a T-SQL variable are the SQL structure
+        ["create table invoice (", "  id integer", "  total numeric", ")"],
+        ["insert into @t", "select 168, 1, 'open' union", "select 164, 2, 'closed'"],
+    ]
+    for st in stmts:
+        kinds = [pq.code_line_kind(ln, ex) for ln in st]
+        pq._mark_sql_statements(st, kinds)
+        assert kinds == [pq.CODE] * len(st), (st, kinds)
+        if len(st) >= ex["code_min_run_lines"]:  # a statement of three or more lines is a run on its own
+            block = NL.join(st)
+            doc = prose(8, seed=2) + NL + NL + block + NL + NL + prose(8, seed=3)
+            sp = pq.split_exempt(doc, ex)
+            assert sp.code_chars == len(block) + 1 and sp.code_spans == 1, (st, sp.code_chars)
+    # a statement needs its companion keyword, SQL syntax and an end (";", a blank line or the end of the text); each
+    # of these has the other two
+    for st in (["select name", "where id = 1;"], ["select t.id, t.name", "from t", "This query returns every row."],
+               ["update t", "where a = 1;"]):
+        kinds = [pq.code_line_kind(ln, ex) for ln in st]
+        pq._mark_sql_statements(st, kinds)
+        assert kinds[0] != pq.CODE or pq.code_line_kind(st[0], ex) == pq.CODE, st
+        assert pq.CODE not in kinds[1:], (st, kinds)
+
+
+def test_lane_c3_sql_statement_recogniser_keeps_prose():
+    ex = prof("qa")["exempt"]
+    for doc in (
+            # wrapped sentences that start with SQL keywords
+            "select the cells that you want to change" + NL + "from the menu at the top of the page, and" + NL
+            + "where it says format choose the style;",
+            "Select a color" + NL + "from the list" + NL + "where it fits.",
+            # capitalised headings: no SQL syntax, no statement end
+            "SELECT BIBLIOGRAPHY" + NL + "FROM ARCHIVES" + NL + "WHERE POSSIBLE",
+            "SELECT COMMITTEE" + NL + "ON TRADE, INDUSTRY" + NL + "AND ENERGY;",
+            # a capitalised head is a heading, not a keyword ("Select", "From": neither lower nor upper case)
+            "Select Committee Reports," + NL + "From Regional Archives," + NL + "Where Available;",
+            # verse and a status note
+            "With every step" + NL + "from dawn to dusk" + NL + "where rivers run" + NL + "and grasses grow;",
+            "update:" + NL + "fixed it, thanks" + NL + "set the flag",
+            # commas, bracketed words and an initialism are not SQL structure
+            "select, gather" + NL + "from fields, rivers" + NL + "and hills, valleys" + NL + "where rain, snow" + NL
+            + "or wind, falls",
+            "delete, erase" + NL + "from memory, mind" + NL + "where grief (once) lived",
+            "SELECT COMMITTEE ON INTELLIGENCE (1976)" + NL + "FROM SENATE, HOUSE" + NL + "WHERE: WASHINGTON, D.C"):
+        lines = doc.split(NL)
+        kinds = [pq.code_line_kind(ln, ex) for ln in lines]
+        pq._mark_sql_statements(lines, kinds)
+        assert pq.CODE not in kinds[1:], doc
+        assert pq.split_exempt((doc + NL + NL) * 3, ex).code_chars == 0, doc
+
+
+def test_lane_c3_json_yaml_makefile_and_minified_blocks_are_code():
+    ex = prof("qa")["exempt"]
+    blocks = {
+        "json": NL.join(["{", '  "name": "orrery",', '  "version": "1.0.0",', '  "dependencies": {',
+                         '    "left-pad": "^1.3.0",', '    "flags": [1, 2, true, null]', "  }", "}"]),
+        "yaml": NL.join(["version: 2", "services:", "  web:", "    image: nginx", "    ports:", '      - "80:80"',
+                         "  db:", "    image: postgres"]),
+        "yaml_ci": NL.join(["name: build", "on: push", "jobs:", "  test:", "    runs-on: ubuntu-latest", "    steps:",
+                            "      - uses: actions/checkout", "        with:", "          depth: 1",
+                            "      - run: make test"]),
+        "makefile": NL.join(["CC=gcc", "CFLAGS=-O2 -Wall", "all: main.o util.o",
+                             "\t$(CC) $(CFLAGS) -o app main.o util.o", "clean:", "\trm -f *.o app"]),
+        "minified": "function a(b){var c=0;for(var d=0;d<b.length;d++){c+=b[d]}return c}var e=a([1,2,3]);"
+                    + "if(e>5){console.log('big')}else{console.log('small')}" * 6,
+    }
+    for name, block in blocks.items():
+        doc = prose(8, seed=5) + NL + NL + block + NL + NL + prose(8, seed=6)
+        sp = pq.split_exempt(doc, ex)
+        assert sp.code_chars == len(block) + 1, (name, sp.code_chars, len(block) + 1)  # the block and one newline
+        assert sp.code_spans == 1, name
+        off = pq.split_exempt(doc, prof("web_rule")["exempt"])
+        assert off.code_chars == 0, name  # web_rule and books_pd detect nothing
+
+
+def test_lane_c3_json_blocks_need_three_lines():
+    assert pq._JSON_MIN_LINES == 3
+    two = ['{"a": 1,', '"b": 2}']
+    three = ['{"a": 1,', '"b": 2,', '"c": 3}']
+    kinds = [pq.PROSE] * 2
+    pq._mark_json_blocks(two, kinds)
+    assert kinds == [pq.PROSE] * 2  # a two-line block is left to per-line scoring
+    kinds = [pq.PROSE] * 3
+    pq._mark_json_blocks(three, kinds)
+    assert kinds == [pq.CODE] * 3
+
+
+def test_lane_c3_yaml_needs_configuration_syntax():
+    # the same outline becomes YAML once one line has configuration syntax (a snake_case key, a quoted string, a
+    # boolean, a version, a path, a camelCase key, a template)
+    base = ["server:", "  host: localhost", "  port: 8080", "database:", "  user: admin"]
+    kinds = [pq.PROSE] * len(base)
+    pq._mark_yaml_blocks(base, kinds)
+    assert kinds == [pq.PROSE] * len(base)
+    for line in ("  max_conn: 10", '  name: "main"', "  debug: true", "  version: 1.2.0", "  root: srv/data",
+                 "  apiVersion: v1", "  root: <%= storage_root %>"):
+        lines = base + [line]
+        kinds = [pq.PROSE] * len(lines)
+        pq._mark_yaml_blocks(lines, kinds)
+        assert kinds == [pq.CODE] * len(lines), line
+    # configuration syntax does not replace the structural rules: flat key lists (no nesting), fewer than three keys
+    # and sentence values are still left alone
+    for lines in (["name: my_app", "version: 1.2.0", "debug: true", "port: 8080"],
+                  ["pros:", '- "cheap"', '- "fast"', "cons:", '- "slow"'],
+                  ["notes:", "  first_note: The town grew.", "  second: It burned down.", "other:", "  x: 1"]):
+        kinds = [pq.PROSE] * len(lines)
+        pq._mark_yaml_blocks(lines, kinds)
+        assert kinds == [pq.PROSE] * len(lines), lines
+
+
+def test_lane_c3_block_recognisers_keep_prose_lists_and_notes():
+    ex = prof("qa")["exempt"]
+    docs = {
+        "notes": "Note: the bridge was closed in winter." + NL + "Warning: the river floods in spring." + NL
+                 + "Tip: take the lower path." + NL + "See also: the old mill.",
+        "infobox": NL.join(["Name: John Smith", "Born: 1901", "Occupation: Farmer", "Spouse: Mary Smith"]),
+        "flat_lower": NL.join(["name: john", "born: 1901", "occupation: farmer", "children: 3"]),
+        "pros_cons": NL.join(["pros:", "- cheap", "- fast", "cons:", "- slow", "- loud"]),
+        "bullets": NL.join(["- apples", "- pears", "- bread", "- milk"]),
+        "nested_bullets": NL.join(["- fruit", "  - apples", "  - pears", "- bread", "  - rye"]),
+        "address": NL.join(["address:", "  street: 1 Main St", "  city: Springfield", "  zip: 12345"]),
+        "sentences": NL.join(["config:", "  first: The town grew around the mill.", "  second: It burned down.",
+                              "  third: It was rebuilt."]),
+        "nested_sentences": NL.join(["notes:", "  first:", "    text: The town grew.", "  second:",
+                                     "    text: It burned down."]),
+        "recipe_tabs": NL.join(["Ingredients:", "\t2 cups flour", "\t1 cup sugar", "\t3 eggs"]),
+        "steps_tabs": NL.join(["Method:", "\tMix the flour and the sugar.", "\tAdd the eggs one by one."]),
+        "chapter_tabs": NL.join(["Chapter one:", "\tThe beginning of the story.", "\tA dark night."]),
+        "tab_comments": NL.join(["Contents:", "\t# part one", "\t# part two"]),
+        "quoted_lines": NL.join(["{", '"Come here," he said.', '"No," she said.', "}"]),
+        "brackets_no_key": NL.join(["[", '"To be or not to be",', '"that is the question"', "]"]),
+        "citations": NL.join(["[1]", "[2]", "[3]", "[4]"]),
+        "long_prose_line": ("The town (founded 1820) grew; its mills (three) ran day and night; the river gave "
+                            "power; ") * 4,
+        "wiki_template": "{{Infobox settlement|name=Foo|population=1234|area=12|elevation=100|website=x}}" * 3,
+        # a long line dense in "{};" with ordinary word spacing: set notation, not a bundle
+        "set_notation": "Each set {a, b} is closed; " * 10,
+        # a long line dense in "();" but with ordinary word spacing (more than 200 characters)
+        "enumeration": "The kit holds " + " ".join(f"({r}) a {w};" for r, w in zip(
+            "i ii iii iv v vi vii viii ix x xi xii xiii xiv xv xvi".split(),
+            "hammer handsaw file drill chisel plane ruler clamp vice brace level punch mallet square gauge awl"
+            .split())),
+        # a sentence ending in a colon before tab-indented code is an introduction, not a Makefile rule
+        "intro_tab_code": NL.join(["Here is the fix:", "\tx = foo(y);", "\tz = bar(x);"]),
+        # nested lower-case outlines: YAML structure, but no configuration syntax on any line
+        "pros_outline": NL.join(["pros:", "  price: cheap for what you get", "  size: fits in a pocket", "cons:",
+                                 "  battery: dies after a day"]),
+        "terms_outline": NL.join(["terms:", "  river: a large natural stream of water", "  brook: a small stream",
+                                  "places:", "  ford: a shallow place in a river"]),
+        "recipe_outline": NL.join(["ingredients:", "  flour: 2 cups", "  sugar: 1 cup", "method:", "  bake: 30 minutes",
+                                   "  cool: overnight"]),
+        "schedule_outline": NL.join(["monday:", "  open: 9:00", "  close: 17:00", "tuesday:", "  open: 9:00"]),
+        # chemical notation: dense in "();=" with few spaces, but no braces
+        "smiles": "SMILES=CC(C)CC1=CC=C(C=C1)C(C)C(=O)O;InChI=1S/C13H18O2/c1-9(2)8-11-4-6-12(7-5-11)10(3)13(14)15"
+                  "/h4-7,9-10H,8H2,1-3H3,(H,14,15);Formula=C13H18O2;Mass=206.28;Ring=(C1=CC=CC=C1);Chain=(CC(C)C)"
+                  ";Cas=15687-27-1;Index=3672;Key=HEFNNWSXXWATRW",
+    }
+    for name, d in docs.items():
+        lines = d.split(NL)
+        kinds = [pq.code_line_kind(ln, ex) for ln in lines]
+        before = list(kinds)
+        for mark in (pq._mark_sql_statements, pq._mark_json_blocks, pq._mark_yaml_blocks, pq._mark_makefile_rules):
+            mark(lines, kinds)
+        assert kinds == before, (name, before, kinds)  # no recogniser fires
+        assert not any(pq._is_minified(ln.strip()) for ln in lines), name
+        assert pq.split_exempt(prose(6, seed=8) + NL + NL + d + NL + NL + prose(6, seed=9), ex).code_chars == 0, name
+
+
+def test_lane_c3_long_run_of_weak_lines_splits_the_run():
+    ex = prof("textbooks")["exempt"]
+    code = ["x = foo(y);", "total = compute(a, b);", "result.append(total);", "if (x == y) {", "printf(\"%d\", x);"]
+    weak = ["}", "// done here", "}", "# next", "}", "-- note", "}", "end", "}", "// more", "}", "// tail"]
+    assert [pq.code_line_kind(ln, ex) for ln in code] == [pq.CODE] * 5
+    assert {pq.code_line_kind(ln, ex) for ln in weak} == {pq.WEAK}
+    # 5 CODE, 12 WEAK, 1 CODE: the whole run is diluted (6 of 18), so it is cut at the gap and the first part stands
+    doc = NL.join(code + weak + ["z = bar(q);"])
+    sp = pq.split_exempt(doc, ex)
+    assert sp.code_chars == len(NL.join(code)) + 1 and sp.code_spans == 1, sp
+    # a run that passes as a whole is never cut: 5 CODE, 4 WEAK, 1 CODE is removed in one piece
+    doc4 = NL.join(code + weak[:4] + ["z = bar(q);"])
+    assert pq.split_exempt(doc4, ex).code_chars == len(doc4)
+    # 5 CODE, 7 WEAK, 1 CODE fails as a whole (6 of 13) and the gap of 7 is over the limit of 6
+    assert ex["code_max_noncode_gap"] == 6
+    doc7 = NL.join(code + weak[:7] + ["z = bar(q);"])
+    assert pq.split_exempt(doc7, ex).code_chars == len(NL.join(code)) + 1
+    # the limit is exact on a failing run too: 3 CODE, 6 WEAK, 1 CODE (4 of 10) is not cut at a gap of 6 (nothing is
+    # removed), while 3 CODE, 7 WEAK, 1 CODE is cut and its first part stands
+    doc3_6 = NL.join(code[:3] + weak[:6] + ["z = bar(q);"])
+    assert pq.split_exempt(doc3_6, ex).code_chars == 0
+    doc3_7 = NL.join(code[:3] + weak[:7] + ["z = bar(q);"])
+    assert pq.split_exempt(doc3_7, ex).code_chars == len(NL.join(code[:3])) + 1
+    # the limit is a setting: with 20 the diluted run is one piece again and nothing is removed
+    raw = copy.deepcopy(dict(CFG.raw))
+    raw["families"]["textbooks"]["exempt"]["code_max_noncode_gap"] = 20
+    assert pq.split_exempt(doc, pq.ProseConfig(raw).profile("textbooks")["exempt"]).code_chars == 0
+    # blank lines count toward the gap too: 3 CODE, then WEAK and blank lines alternating (5 WEAK, so 4 of 9 is
+    # CODE and the whole fails), then 1 CODE
+    alt = NL.join(code[:3] + ["}", ""] * 5 + ["z = bar(q);"])
+    assert pq.split_exempt(alt, ex).code_chars == len(NL.join(code[:3])) + 1
+
+
+def test_lane_c3_blank_gap_limit_is_exact():
+    # code_max_blank_gap 1: one blank line keeps a run together, two blank lines end it
+    ex = prof("qa")["exempt"]
+    assert ex["code_max_blank_gap"] == 1
+    part = NL.join(["x = foo(y);", "total = compute(a, b);", "result.append(total);"])
+    one = part + NL + NL + part
+    two = part + NL + NL + NL + part
+    assert pq.split_exempt(one, ex).code_spans == 1
+    sp = pq.split_exempt(two, ex)
+    assert sp.code_spans == 2 and sp.prose.strip() == "" and sp.code_chars == 2 * len(part) + 1, sp
+
+
+def test_lane_c3_run_fraction_floor_is_enforced():
+    # 3 CODE lines among 8 non-blank lines (0.375 < code_min_run_frac 0.5), no gap over the split limit: no span
+    ex = prof("qa")["exempt"]
+    lines = ["x = foo(y);", "}", "}", "total = compute(a, b);", "}", "// next", "}", "result.append(total);"]
+    kinds = [pq.code_line_kind(ln, ex) for ln in lines]
+    assert kinds.count(pq.CODE) == 3 and kinds.count(pq.WEAK) == 5, kinds
+    assert ex["code_min_run_frac"] == 0.5 and ex["code_min_run_lines"] == 3
+    assert pq.split_exempt(NL.join(lines), ex).code_chars == 0
+
+
+def test_lane_c3_string_literals_and_comments_do_not_make_code_prose():
+    ex = prof("qa")["exempt"]
+    for ln in ['x = compute("the value that we have to check at the end of it")',
+               "total = sum(values)  # add up all of the values that we have in the list",
+               "msg = format_error('it was not the one that they asked for at the time')"]:
+        assert pq.code_line_kind(ln, ex) == pq.CODE, ln
+    # without code syntax the stop-word test reads the raw tokens: the literal dilutes the stop words (2 of 14), so
+    # this SQL clause line stays WEAK although its tokens outside the literal are half stop words
+    ln = 'where "alpha beta gamma delta epsilon zeta eta theta iota kappa" at the end'
+    assert pq.code_line_kind(ln, ex) == pq.WEAK, ln
+
+
+def test_lane_c3_indented_code_without_code_runs():
+    raw = copy.deepcopy(dict(CFG.raw))
+    raw["families"]["qa"]["exempt"]["code_runs"] = False
+    ex = pq.ProseConfig(raw).profile("qa")["exempt"]
+    assert ex["indented_code"] and not ex["code_runs"]
+    body = NL.join(["x = foo(y);", "total = compute(a, b);", "result.append(total);"])
+    indented = NL.join("    " + ln for ln in body.split(NL))
+    intro = "Here is the loop that I wrote for the report, and it does not work:"
+    sp = pq.split_exempt(intro + NL + NL + indented + NL, ex)
+    assert sp.code_chars == len(indented) + 1 and sp.code_spans == 1  # the indented block is removed
+    assert pq.split_exempt(intro + NL + NL + body + NL, ex).code_chars == 0  # unindented code runs are not
+    assert pq.split_exempt(intro + NL + NL + body + NL, prof("qa")["exempt"]).code_chars > 0
+
+
+# The C2 call expression, kept here as the oracle of the linear scanner (it backtracked on long dotted runs).
+_C2_CALL = __import__("re").compile(
+    r"\b(?!(?:sin|cos|tan|cot|sec|csc|sinh|cosh|tanh|arcsin|arccos|arctan|log|ln|lg|exp|max|min|det"
+    r"|arg|deg|gcd|lcm|mod|var|cov|corr|sup|inf|lim|dim|ker|tr|rank|Pr|E|P|Var|Cov)\()"
+    r"(?=[\w.]{0,80}[a-z_])[A-Za-z_][\w.]*[A-Za-z_]\((?!s\))(?=[\w\"'\[\]()*&@:$-]|\s*\))")
+
+
+def test_lane_c3_call_scanner_matches_the_c2_expression():
+    import random
+    fixed = ["os.path.join(a, b)", "sin(x) + np.sin(x)", "word(s) and Sens(%)", "BA(Hons) HD95(mm) Sc22.3(5)",
+             "f(x) g (y) foo( ) foo()", "a.b.c.d(e) x._y(1) __init__(self)", "Var(X) var(x) cov(a,b) E(x) P(A)",
+             "A" * 90 + "a(" + "x)", "a" + "B" * 85 + "(x)", "é.foo(x) 9abc(x) ab9(x) _x(y)", "a." * 250 + "a(x)",
+             "max(a, b).min(c) log10(x) ln(y)", "x(\"s\") y('t') z([1]) w(*a) v(&p) u(@d) t(:k) s($x) r(-1)"]
+    for s in fixed:
+        assert pq._count_calls(s) == len(_C2_CALL.findall(s)), s
+    rng = random.Random(11)
+    alphabet = list("aAbZ_.(0)s9 é\"'[]*&@:$-x\t") + ["sin", "log", "Var", "E", "os.path.join", "a" * 85, "."]
+    for _ in range(4000):
+        s = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 30)))
+        assert pq._count_calls(s) == len(_C2_CALL.findall(s)), s
+    assert not hasattr(pq, "_CALL")
+
+
+def test_lane_c3_long_dotted_lines_are_scored_in_linear_time():
+    import time
+    ex = prof("textbooks")["exempt"]
+    doc = NL.join(["a." * 250] * 4000)  # the C2 expression needed about 4.5 s for these lines
+    t0 = time.perf_counter()
+    pq.split_exempt(doc, ex)
+    assert time.perf_counter() - t0 < 2.0
+
+
+def test_lane_c3_sql_evidence_is_linear_on_long_word_runs():
+    import time
+    ex = prof("qa")["exempt"]
+    hexrun = "0x" + "a1b2c3d4" * 7500  # 60k word characters with no dot: d94f67f took about 6 s here
+    doc = NL.join(["How do I store a blob in this table?", "", "insert into blobs", "values (" + hexrun + ")", ""])
+    words = NL.join(["select " + "a" * 40000, "from t", ""])  # one 40k identifier: ~3.5 s at d94f67f
+    t0 = time.perf_counter()
+    pq.split_exempt(doc, ex)
+    pq.split_exempt(words, ex)
+    assert time.perf_counter() - t0 < 1.0
+    assert pq._SQL_EVIDENCE.search("select u.id from users u") is not None  # a dotted name still counts
+    assert pq._SQL_EVIDENCE.search("count(x)") is not None
+
+
+def test_lane_c3_fixture_has_no_copied_stdlib_text():
+    src = _c2_stdlib_source()
+    assert 150 <= len(src.splitlines()) <= 220
+    assert "Python Software Foundation" not in src and "textwrap" not in src
+
+
+@pytest.mark.parametrize("name,target", [
+    ("General Public License v3", "MIT"), ("Lesser General Public License", "MIT"),
+    ("CeCILL Free Software License Agreement 2.1", "MIT"), ("Open Software License 3.0", "MIT"),
+    ("OSL 3.0 Terms", "MIT"), ("Common Development and Distribution License", "MIT"), ("CDDL Terms", "MIT"),
+    ("Reciprocal Public License 1.5", "MIT"), ("RPL Terms", "MIT"), ("Microsoft Reciprocal License", "MIT"),
+    ("MS-RL Terms", "MIT"), ("Sleepycat License", "MIT"), ("Copyleft Free Licence", "MIT"), ("GPLv3 Terms", "MIT"),
+    ("Personal Use Only Licence", "MIT"), ("Academic Research Only License", "MIT"),
+    ("Research Use Only Terms", "MIT"),
+    # "GNU" glued to an id (the classifier reads these as unknown, so only the floor refuses them)
+    ("GNUFDL", "MIT"), ("GNUFDL 1.3", "MIT"), ("XGNUGPL", "MIT"), ("TheGNUGPLv3", "MIT"), ("ProjectGNUGPL", "MIT"),
+    ("GNULGPL Terms", "MIT"), ("GNUAGPL Terms", "MIT"), ("GNUFDL", "CC-BY-4.0"),
+    ("MS_RL Terms", "MIT"), ("GPLv2orlater", "MIT"), ("GPLv2only License", "MIT"), ("LGPLv2.1plus Terms", "MIT"),
+    ("TheGNULesserGPL", "MIT"), ("ProjectGNUGeneralPublic", "MIT"), ("XLGPLv3", "MIT"), ("XAGPL", "MIT")])
+def test_lane_c3_long_names_with_new_copyleft_or_restrictive_markers_are_refused(name, target):
+    raw = _policy_raw()
+    raw["long_names"][name] = target
+    with pytest.raises(ValueError, match="long_names"):
+        LicencePolicyV5(raw)
+
+
+@pytest.mark.parametrize("name,target", [
+    ("Non-Commercial Terms", "MIT"), ("NonCommercial Terms", "MIT"), ("Non Commercial Terms", "MIT"),
+    ("Not For Commercial Use", "MIT"), ("Example Terms (ND)", "MIT"), ("Example Terms (NC)", "MIT"),
+    ("Eclipse Distribution License 1.0", "BSD-3-Clause")])
+def test_lane_c3_restrictive_and_eclipse_long_names_stay_refused(name, target):
+    # "Example Terms (ND)" classifies as unknown (trailing tokens), so only the NC/ND floor refuses it; the Eclipse
+    # Distribution License needs an explicit allow in licence_v5 ("eclipse" is a copyleft marker)
+    raw = _policy_raw()
+    raw["long_names"][name] = target
+    with pytest.raises(ValueError, match="long_names"):
+        LicencePolicyV5(raw)
+
+
+@pytest.mark.parametrize("name,target", [
+    ("Magnus Permissive License", "MIT"), ("Gnuplot Permissive Terms", "MIT"), ("Oslo Permissive License", "MIT"),
+    ("Sleepycat License", "GPL-3.0"), ("General Public License v3", "GPL-3.0"),
+    ("Personal Use Only Licence", "CC-BY-NC-4.0"),
+    # a word that ends in a marker holds no marker either ("Vosl", "Bagnu")
+    ("Vosl Permissive License", "MIT"), ("Bagnu Permissive License", "MIT"),
+    # a glued GFDL name may still map to a GFDL id
+    ("GNUFDL", "GFDL-1.3"), ("XGNUGPL", "GPL-3.0")])
+def test_lane_c3_long_names_with_words_containing_markers_or_matching_targets_are_accepted(name, target):
+    # "gnu" and the short ids are whole-word markers: "Magnus" and "Gnuplot" hold no "GNU"
+    raw = _policy_raw()
+    raw["long_names"][name] = target
+    LicencePolicyV5(raw)
+
+
+def test_lane_c3_licence_markers_change_no_classification():
+    import v5.licence_v5 as lv
+    assert lv.NORMALIZER_VERSION == "6"
+    LicencePolicyV5.load()  # the shipped policy still validates
+    for raw, cls in [("General Public License", "unknown"), ("Magnus Permissive License", "unknown"),
+                     ("Personal Use Only", "unknown"), ("Sleepycat", "unknown"), ("Copyleft", "copyleft"),
+                     ("CDDL-1.0", "copyleft"), ("OSL-3.0", "copyleft"), ("MIT", "permissive")]:
+        assert normalize_licence(raw, "text") == cls, raw
