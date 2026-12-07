@@ -114,7 +114,7 @@ def test_summarize_metric_recall_decides_on_the_gain_and_flags_other_probe_sets(
         _with_recall(out, "Qa", s_, g)
     rows = L.summarize(_doc(), out, metric="recall")
     dec = _qa(rows)
-    assert dec["metric"] == "recall" and dec["decision"] == "KEEP" and dec["mean_gain"] == pytest.approx(0.31)
+    assert dec["metric"] == "recall" and dec["decision"].startswith("KEEP") and dec["mean_gain"] == pytest.approx(0.31)
     text = L.format_summary(rows)
     assert "recall_gain macro" in text and "recall nats" in text
     # a candidate scored on another probe set (or window) is incomparable on this metric
@@ -124,7 +124,7 @@ def test_summarize_metric_recall_decides_on_the_gain_and_flags_other_probe_sets(
     # the worse-recall candidate is a DROP, not a KEEP (sign convention)
     for s_, g in ((1, 0.10), (2, 0.12)):
         _with_recall(out, "Qa", s_, g)
-    assert _qa(L.summarize(_doc(), out, metric="recall"))["decision"] == "DROP"
+    assert _qa(L.summarize(_doc(), out, metric="recall"))["decision"].startswith("DROP")
     assert L.parse_args(["--summarize", "--metric", "recall"]).metric == "recall"
 
 

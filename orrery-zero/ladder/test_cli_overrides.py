@@ -85,12 +85,12 @@ def test_pair_with_different_overrides_is_refused(tmp_path):
 def test_pair_with_the_same_overrides_is_judged(tmp_path):
     _pair(tmp_path, cand=OVERRIDE, base=OVERRIDE)
     dec = _qa(L.summarize(_current_doc(), tmp_path))
-    assert dec["decision"] == "KEEP", dec
+    assert dec["decision"].startswith("KEEP"), dec
 
 
 def test_legacy_pair_with_the_same_overrides_is_judged(tmp_path):
     _pair(tmp_path, cand=OVERRIDE, base=OVERRIDE, record=False)
-    assert _qa(L.summarize(_current_doc(), tmp_path))["decision"] == "KEEP"
+    assert _qa(L.summarize(_current_doc(), tmp_path))["decision"].startswith("KEEP")
 
 
 def test_same_overrides_but_different_data_identity_is_refused(tmp_path):
