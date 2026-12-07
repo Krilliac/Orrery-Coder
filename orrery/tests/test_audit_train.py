@@ -825,7 +825,7 @@ def test_load_training_state_maps_the_file_where_it_is_safe(tmp_path, monkeypatc
     monkeypatch.setattr(checkpointing, "load_state_file", spy)
     checkpointing.load_training_state(info["path"], model=nn.Linear(4, 4), tokenizer_dir=common["tokenizer_dir"],
                                       manifest_path=common["manifest_path"])
-    assert seen == [os.name != "nt"], "default: mapped except on Windows (an open mapping blocks the pointer replace)"
+    assert seen == [checkpointing._default_mmap()], "default: mapped (also on Windows with the scoped torch loader: a mapped file can still be replaced)"
     checkpointing.load_training_state(info["path"], model=nn.Linear(4, 4), tokenizer_dir=common["tokenizer_dir"],
                                       manifest_path=common["manifest_path"], mmap=True)
     assert seen[-1] is True
