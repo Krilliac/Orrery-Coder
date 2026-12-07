@@ -1,8 +1,9 @@
 """Per-partition (family) near-duplicate index: banded MinHash LSH stored as sorted runs on disk (an LSM design that
 reuses ``dedup_index``'s commit, lock and compaction machinery) plus a signature file.
 
-Why not SQLite: a b-tree keyed by random 64-bit band hashes becomes random-I/O bound once the partition outgrows the page
-cache (measured earlier on this lane: 2090 -> 754 docs/s while growing 10k -> 60k documents, falling). Sorted runs keep
+Why not SQLite: a b-tree keyed by random 64-bit band hashes becomes random-I/O bound once the partition outgrows the
+page cache (measured earlier on this lane: 2090 -> 754 docs/s while growing 10k -> 60k documents, falling). Sorted
+runs keep
 lookups at a handful of binary searches and make all writes sequential.
 
 Parameters are those of ``import_external.minhash`` (128 permutations, 16 bands x 8 rows, FNV-style band hash) and the
@@ -38,7 +39,9 @@ writer refuses to open):
 * Merge victims are not unlinked while ``dir_sync_pending`` is True: the last durable manifest may still list them.
   They wait in ``_sync_deferred`` until a later directory fsync succeeds (next commit or ``close``). On Linux a later
   successful fsync after an EIO does not prove the earlier metadata reached disk (fsyncgate), so this narrows the
-  window but cannot close it. The writer-open orphan sweep still removes every file no durable manifest references.
+  window but cannot close it. The writer-open orphan sweep first fsyncs the partition directory, so the manifest it
+  reads is the durable one and it deletes only files no durable manifest references; if that fsync fails the sweep is
+  skipped for this open (a warning goes to ``post_commit_warnings``) and a later open removes the orphans.
 * Free-disk floor: ``commit`` and every merge first check that ``min_free_bytes`` (default 20 GiB) stays free after
   their estimated output (new entries + signature-file growth) and raise ``DiskFloorError`` before writing otherwise.
 * Re-adding a committed id adds duplicate entries; ``query`` still reports each document once and counts it once per
@@ -191,7 +194,7 @@ class PartitionedLSH:
                 else:
                     self._m = {"version": 2, "params": f"{NUM_PERM}x{BANDS}", "next_run": 0, "runs": [],
                                "entries": 0, "meta": None}
-                self._next_run = max(int(self._m["next_run"]), self._remove_orphans())
+                self._next_run = max(int(self._m["next_run"]), self._remove_orphans(self._sync_before_sweep()))
                 if not mp.is_file():
                     self._commit_manifest(self._m)
                 sp = self.dir / "sigs.u32"
@@ -233,16 +236,31 @@ class PartitionedLSH:
         if self.read_only:
             raise DedupIndexError("partition opened read_only")
 
-    def _remove_orphans(self) -> int:
+    def _sync_before_sweep(self) -> bool:
+        """Open-time gate of the orphan sweep (see ``ExactDedupIndex._sync_before_sweep``): fsync the partition
+        directory so the manifest just read is the durable one. False, after a warning, if that failed. Never raises."""
+        if not self.fsync:
+            return True
+        try:
+            fsync_dir(self.dir)
+        except Exception as e:  # noqa: BLE001 - recorded; the sweep is skipped, the open goes on
+            warn_post_commit(self.post_commit_warnings,
+                             f"{self.dir}: directory fsync at open failed; the orphan sweep is skipped (the files "
+                             f"stay until a later open): {e!r}", stacklevel=3)
+            return False
+        return True
+
+    def _remove_orphans(self, delete: bool = True) -> int:
         """Delete run files no manifest entry refers to; a file the OS refuses to delete is retried later. Returns one
-        more than the highest run number of any run file seen (0 if none): the high-water mark starts above it."""
+        more than the highest run number of any run file seen (0 if none): the high-water mark starts above it. With
+        ``delete=False`` it only scans."""
         keep = {r["name"] + ext for r in self._m["runs"] for ext in (".k", ".d")}
         top = 0
         for f in self._runs_dir.iterdir():
             m = _RUN_RE.match(f.name)
             if m:
                 top = max(top, int(m.group(1), 16) + 1)
-            if f.name not in keep:
+            if delete and f.name not in keep:
                 unlink_or_defer(f, self._pending_delete)
         return top
 
@@ -430,13 +448,19 @@ class PartitionedLSH:
 
     def _write_all(self, data: bytes) -> None:
         """Write all of ``data`` to the unbuffered signature file (``write`` may be short); raise OSError if it
-        makes no progress. Called before the commit point, so a failure never commits a truncated signature."""
+        makes no progress. Called before the commit point, so a failure never commits a truncated signature. The loop
+        is also bounded (at most ``len(data) + 8`` calls, each of which must advance by at least one byte), so a
+        broken progress check cannot spin forever."""
         view = memoryview(data)
-        while len(view):
+        for _ in range(len(data) + 8):
+            if not len(view):
+                return
             n = self._sigs.write(view)
             if not n:
-                raise OSError(f"{self.dir / 'sigs.u32'}: write made no progress ({len(view)} of {len(data)} bytes left)")
+                raise OSError(f"{self.dir / 'sigs.u32'}: write made no progress "
+                              f"({len(view)} of {len(data)} bytes left)")
             view = view[n:]
+        raise OSError(f"{self.dir / 'sigs.u32'}: signature write did not finish within {len(data) + 8} write calls")
 
     def commit(self, meta: Optional[str] = None) -> int:
         """Commit point (see module docstring). Returns the number of documents committed. Raises only before the

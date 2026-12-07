@@ -39,7 +39,9 @@ lifetime, so a second writer process refuses to open instead of deleting the fir
   (next commit or ``close``). Caveat (fsyncgate): on Linux a later successful fsync after an EIO does not prove that
   the earlier metadata reached disk, because the kernel may have dropped the error and the dirty state. The deferral
   narrows the window but cannot close it. A victim still deferred when the process ends is removed by the next
-  writer open's orphan sweep, which deletes only files no durable manifest references.
+  writer open's orphan sweep. That sweep first fsyncs the root directory, so the manifest it reads is the durable
+  one and it deletes only files no durable manifest references; if that fsync fails the sweep is skipped for this
+  open (the orphans stay, a warning goes to ``post_commit_warnings``) and a later open removes them.
 * Free-disk floor: every flush, import chunk and merge first checks that the volume keeps ``min_free_bytes`` (default
   20 GiB) free after writing its estimated output, and raises ``DiskFloorError`` before writing anything otherwise.
 * Resume: reopen, read ``committed_meta``, re-feed documents from that position. Re-fed documents whose digests were
@@ -262,11 +264,19 @@ def read_manifest(path: Path) -> dict[str, Any]:
 class PostCommitLog(deque):
     """``post_commit_warnings``: the most recent messages, at most ``_POST_COMMIT_LOG`` entries in all. When older
     messages are evicted their number is kept in ``suppressed`` and a final entry "suppressed N further warnings"
-    is maintained as the LAST entry, so the note itself is never evicted and the loss is never silent."""
+    is maintained as the LAST entry, so the note itself is never evicted and the loss is never silent.
+
+    Deque API: ``append`` is the only way in. ``extend``, ``extendleft``, ``appendleft``, ``insert`` and ``+=`` raise
+    ``TypeError`` (they would bypass the cap and the note); ``maxlen`` reports the cap. ``copy``, ``copy.copy``,
+    ``copy.deepcopy`` and pickling keep ``suppressed`` and the entries (the note is one of them)."""
 
     def __init__(self) -> None:
         super().__init__()
         self.suppressed = 0
+
+    @property
+    def maxlen(self) -> int:  # type: ignore[override]
+        return _POST_COMMIT_LOG
 
     def append(self, message: str) -> None:
         if self.suppressed:
@@ -279,6 +289,53 @@ class PostCommitLog(deque):
                 self.suppressed += 1
         if self.suppressed:
             deque.append(self, f"(suppressed {self.suppressed} further warnings; only the most recent are kept)")
+
+    @staticmethod
+    def _refuse(name: str) -> TypeError:
+        return TypeError(f"PostCommitLog.{name} is not supported: it would bypass the cap and the 'suppressed' note; "
+                         "use append")
+
+    def extend(self, iterable: Any) -> None:
+        raise self._refuse("extend")
+
+    def extendleft(self, iterable: Any) -> None:
+        raise self._refuse("extendleft")
+
+    def appendleft(self, message: Any) -> None:
+        raise self._refuse("appendleft")
+
+    def insert(self, index: int, message: Any) -> None:
+        raise self._refuse("insert")
+
+    def __iadd__(self, other: Any) -> "PostCommitLog":
+        raise self._refuse("+=")
+
+    def _clone(self) -> "PostCommitLog":
+        c = PostCommitLog()
+        for m in deque.__iter__(self):
+            deque.append(c, m)
+        c.suppressed = self.suppressed
+        return c
+
+    def copy(self) -> "PostCommitLog":
+        return self._clone()
+
+    def __copy__(self) -> "PostCommitLog":
+        return self._clone()
+
+    def __deepcopy__(self, memo: Any) -> "PostCommitLog":
+        return self._clone()  # entries are str: immutable
+
+    def __reduce__(self) -> Any:
+        return (_rebuild_post_commit_log, (list(deque.__iter__(self)), self.suppressed))
+
+
+def _rebuild_post_commit_log(entries: list[str], suppressed: int) -> PostCommitLog:
+    log = PostCommitLog()
+    for m in entries:
+        deque.append(log, m)
+    log.suppressed = suppressed
+    return log
 
 
 def warn_post_commit(log: "deque[str]", message: str, stacklevel: int) -> None:
@@ -430,7 +487,7 @@ class ExactDedupIndex:
                 else:
                     self._m = {"version": 1, "digest_len": DIGEST_LEN, "n_shards": n_shards, "next_run": 0,
                                "runs": {}, "imports": {}, "meta": None, "count": 0}
-                self._next_run = max(int(self._m["next_run"]), self._remove_orphans())
+                self._next_run = max(int(self._m["next_run"]), self._remove_orphans(self._sync_before_sweep()))
                 if not mp.is_file():
                     self._commit(self._m)
         except BaseException:
@@ -478,12 +535,27 @@ class ExactDedupIndex:
     def _shard_of(self, digest: bytes) -> int:
         return digest[0] * self.n_shards // 256
 
-    def _remove_orphans(self) -> int:
+    def _sync_before_sweep(self) -> bool:
+        """Open-time gate of the orphan sweep: fsync the root so the manifest just read is the durable one (a failed
+        fsync in an earlier session may have left an older manifest durable, still listing files the sweep would
+        delete). Returns False, after a warning, when the fsync failed: the sweep is then skipped. Never raises."""
+        if not self.fsync:
+            return True
+        try:
+            fsync_dir(self.root)
+        except Exception as e:  # noqa: BLE001 - recorded; the sweep is skipped, the open goes on
+            warn_post_commit(self.post_commit_warnings,
+                             f"{self.root}: directory fsync at open failed; the orphan sweep is skipped (the files "
+                             f"stay until a later open): {e!r}", stacklevel=3)
+            return False
+        return True
+
+    def _remove_orphans(self, delete: bool = True) -> int:
         """Delete files no manifest entry refers to (leftovers of a crash, or superseded runs a reader still mapped
         when they were replaced). Only the lock holder may call this. A file the OS refuses to delete (Windows: a
         read_only open still maps it) is left and retried after later commits and at ``close``. Returns one more
         than the highest run number of any run file seen (kept, deleted or left), 0 if none, so the run-name
-        high-water mark starts above every file that exists or existed at open."""
+        high-water mark starts above every file that exists or existed at open. With ``delete=False`` it only scans."""
         sd = self.root / "shards"
         top = 0
         if not sd.is_dir():
@@ -496,7 +568,7 @@ class ExactDedupIndex:
                 m = _RUN_RE.match(f.name)
                 if m:
                     top = max(top, int(m.group(1), 16) + 1)
-                if f.name not in keep:
+                if delete and f.name not in keep:
                     unlink_or_defer(f, self._pending_delete)
         return top
 
