@@ -20,7 +20,8 @@ import math
 from pathlib import Path
 import shutil
 import sys
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Collection
 
 import torch
 import torch.nn as nn
@@ -1272,6 +1273,22 @@ def _is_hip() -> bool:
     return getattr(torch.version, "hip", None) is not None
 
 
+def _flex_operands(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The (q, k, v) handed to flex_attention.
+
+    Off ROCm the tensors are returned as they are (the same objects), so the NVIDIA path stays bit-identical: compiled
+    flex takes autocast's fp32 q/k (after the norms and RoPE) with bf16 v. Eager flex on ROCm/HIP rejects mixed dtypes,
+    so there all three are promoted to the widest of their dtypes: q and k keep the recipe's precision and v is up-cast
+    (bf16 -> fp32 is exact), never q/k down-cast to v's dtype. The attention output then has the promoted dtype.
+    """
+    if not _is_hip():
+        return q, k, v
+    dtype = torch.promote_types(torch.promote_types(q.dtype, k.dtype), v.dtype)
+    return q.to(dtype), k.to(dtype), v.to(dtype)
+
+
 def _triton_importable() -> bool:
     try:
         import triton  # noqa: F401
@@ -1306,10 +1323,13 @@ def intra_doc_selfcheck(
         gen = torch.Generator(device="cpu").manual_seed(seed)
         group = max(1, num_heads // max(1, num_kv_heads))
 
-        def rnd(h: int) -> torch.Tensor:
-            return torch.randn(batch, h, seq_len, head_dim, generator=gen).to(device=device, dtype=dtype)
+        def rnd(h: int, dt: torch.dtype) -> torch.Tensor:
+            return torch.randn(batch, h, seq_len, head_dim, generator=gen).to(device=device, dtype=dt)
 
-        q0, k0, v0 = rnd(num_heads), rnd(num_kv_heads), rnd(num_kv_heads)
+        # On ROCm the training path calls flex with autocast's fp32 q/k and an up-cast v (_flex_operands), so q/k are
+        # drawn in fp32 there and the kernel checked is the one training runs. Elsewhere all three use ``dtype``.
+        qk_dtype = torch.float32 if (_is_hip() and dtype in (torch.bfloat16, torch.float16)) else dtype
+        q0, k0, v0 = rnd(num_heads, qk_dtype), rnd(num_kv_heads, qk_dtype), rnd(num_kv_heads, dtype)
         # Four documents of unequal length per row, boundaries shifted per row.
         doc_ids = torch.zeros(batch, seq_len, dtype=torch.long)
         for b in range(batch):
@@ -1326,9 +1346,9 @@ def intra_doc_selfcheck(
         def run(flex_path: bool):
             q, k, v = leaf(q0), leaf(k0), leaf(v0)
             if flex_path:
-                # Same cast as the training path on HIP: q/k follow v's dtype.
+                # Same operands as the training path (_doc_attention).
                 out = _get_flex_attention(device.type)(
-                    q.to(v.dtype), k.to(v.dtype), v, block_mask=ctx.block_mask(), enable_gqa=group > 1
+                    *_flex_operands(q, k, v), block_mask=ctx.block_mask(), enable_gqa=group > 1
                 )
             else:
                 qf, kf, vf = q.float(), k.float(), v.float()
@@ -1445,8 +1465,10 @@ def _get_create_block_mask(compiled: bool):
 class _AttnForwardCtx:
     """Per-forward state shared by the GQA layers of one OrreryModel.forward call (never stored on a module).
 
-    Holds the document ids of a packed row (intra_doc_mask) with lazily built, cached attention masks, and the
-    first GQA layer's value states (attn_value_residual). Thread affinity: created and consumed by one forward call.
+    Holds the document ids of a packed row (intra_doc_mask) with cached attention masks, and the first GQA layer's
+    value states (attn_value_residual). ``OrreryModel.prepare_ctx`` builds the masks the layers will read before any
+    block runs, so no mask is first built inside a (checkpointed, compiled) block; direct callers still get them built
+    lazily on first use. Thread affinity: created and consumed by one forward call.
     """
 
     __slots__ = ("doc_ids", "kv_valid", "value_residual", "v_first", "_dense", "_block_mask")
@@ -1591,11 +1613,8 @@ class GroupedQueryAttention(nn.Module):
             raise ValueError(f"Unknown intra-doc backend {backend!r}; expected one of {INTRA_DOC_BACKENDS}")
         if _intra_doc_uses_flex(backend, q.device.type):
             flex = _get_flex_attention(q.device.type)
-            if _is_hip():
-                # Eager flex on ROCm rejects fp32 q/k with bf16 v (autocast after the norms/RoPE); follow v's dtype.
-                # NVIDIA keeps the uncast path bit-identical.
-                q = q.to(v.dtype)
-                k = k.to(v.dtype)
+            # ROCm: v is up-cast to q/k's fp32 (eager flex rejects mixed dtypes); NVIDIA passes the tensors untouched.
+            q, k, v = _flex_operands(q, k, v)
             return flex(q, k, v, block_mask=ctx.block_mask(), enable_gqa=self.num_kv_groups > 1)
         return self._sdpa(q, k, v, attn_mask=ctx.dense_mask(), is_causal=False)
 
@@ -2267,10 +2286,73 @@ def _dir_weights_sha256(ckpt_dir: Path) -> str | None:
     return h.hexdigest()
 
 
+@dataclass
+class OrreryForwardCtx:
+    """Everything one forward over one micro-batch shares besides the hidden state (``OrreryModel.prepare_ctx``).
+
+    Built from ``input_ids`` (and the optional mask / positions / cache arguments) alone, so a pipeline stage that
+    receives only the hidden state rebuilds an identical context from the same ``input_ids``: document ids and
+    per-document positions, RoPE cos/sin, the intra-document attention masks (built eagerly, outside any
+    checkpointed region) and the attention-mask views. ``attn_ctx.v_first`` is per-call state that ``run_blocks``
+    sets from its ``v_first`` argument; nothing else is mutated after construction except ``cos``/``sin``/
+    ``rope_dtype``, which ``embed`` recomputes if the embedding output dtype differs from the predicted one.
+
+    Ownership: owned by the caller of ``prepare_ctx``; holds references (no copies) to ``input_ids``, the masks and
+    ``cache``. Not thread-safe; use one context per micro-batch and thread. Move/copy: plain dataclass, never
+    serialised.
+    """
+
+    input_ids: torch.Tensor | None
+    batch_size: int
+    seq_len: int
+    past_len: int
+    device: torch.device
+    cache: OrreryCache | None
+    use_cache: bool
+    force_recurrent: bool
+    recursions: int
+    num_slots: int
+    cur_mask: torch.Tensor | None
+    kv_mask: torch.Tensor | None
+    position_ids: torch.Tensor | None
+    doc_positions: torch.Tensor | None
+    attn_ctx: _AttnForwardCtx | None
+    rope_dtype: torch.dtype
+    cos: torch.Tensor | None = None
+    sin: torch.Tensor | None = None
+
+
+@dataclass
+class OrreryStageOutput:
+    """Result of ``OrreryModel.run_blocks`` over one layer range.
+
+    ``hidden``: the residual stream after the range (pre final norm), [B, T, hidden].
+    ``v_first``: the attn_value_residual stream after the range, [B, kv_heads, T, head_dim] (a transposed view of the
+    first GQA layer's V), or None when the model has no value residual. It is the tensor that was passed in unless
+    the range contains the first GQA layer (or a checkpointed block re-emits it).
+    ``aux_sum`` / ``aux_layers``: the MoE balancing terms summed over the range and their count; the model-level aux
+    loss is ``sum(aux_sum) / sum(aux_layers)`` over all ranges (None / 0 without routed experts).
+    ``surprise_logits`` / ``surprise_scores``: adaptive-loop outputs (full-range runs only).
+    """
+
+    hidden: torch.Tensor
+    v_first: torch.Tensor | None
+    aux_sum: torch.Tensor | None
+    aux_layers: int
+    surprise_logits: torch.Tensor | None = None
+    surprise_scores: torch.Tensor | None = None
+
+
 class OrreryModel(OrreryPreTrainedModel):
     # intra_doc_mask sanity check (runtime-only, never serialised): set once a batch with a document start was seen.
     _intra_doc_bos_seen: bool = False
     _intra_doc_bos_warned: bool = False
+    # Selective activation checkpointing (runtime-only, never serialised; see set_checkpoint_layers): None = every
+    # block is checkpointed when gradient checkpointing is on, else only the blocks at these stack positions.
+    checkpoint_layers: frozenset[int] | None = None
+    # Blocks never checkpointed even when gradient checkpointing is on (set_checkpoint_skip_layers); wins over
+    # checkpoint_layers. Runtime-only. Empty = unchanged behaviour.
+    checkpoint_skip_layers: frozenset[int] = frozenset()
 
     def __init__(self, config: OrreryConfig):
         normalize_v3_config(config)
@@ -2467,6 +2549,74 @@ class OrreryModel(OrreryPreTrainedModel):
                 return True
         return False
 
+    def _stack_blocks(self) -> list[nn.Module]:
+        """Every block in execution order for one pass: prelude, trunk, coda. A block's index here is its stack
+        position (``layer_range`` / ``checkpoint_layers`` index); for a trunk-only model it is the trunk layer index."""
+        return [*self.prelude, *self.trunk, *self.coda]
+
+    def split_blockers(self, num_recursions: int | None = None) -> list[str]:
+        """Features that make the layer stack non-linear, so ``run_blocks`` refuses a partial ``layer_range``.
+
+        Each one carries state from one stack position to a later, non-adjacent one (or re-runs blocks), which a
+        range boundary would cut: recursion (trunk re-entry), the adaptive middle loop, PKM memory, the per-loop
+        conditioner, MoR gating and the prelude-anchor value residual (trunk entry -> exit), and U-Net skips
+        (first half -> second half). An empty list means a range boundary carries only the hidden state, the
+        attn_value_residual ``v_first`` stream and what ``prepare_ctx`` rebuilds from ``input_ids``.
+        """
+        recursions = self.config.num_recursions if num_recursions is None else int(num_recursions)
+        blockers: list[str] = []
+        if recursions != 1:
+            blockers.append(f"num_recursions={recursions}")
+        if self.adaptive_loop is not None:
+            blockers.append("adaptive_loop")
+        if self.pkm is not None:
+            blockers.append("use_pkm_memory")
+        if self.loop_cond is not None:
+            blockers.append("use_loop_cond")
+        if self.mor_router is not None:
+            blockers.append("use_mor_gating")
+        if self.value_res_gate is not None:
+            blockers.append("use_value_residual")
+        if self.unet_skip_gates is not None:
+            blockers.append("unet_skips")
+        return blockers
+
+    def _validated_checkpoint_layers(self, layers: Collection[int] | None) -> frozenset[int] | None:
+        if layers is None:
+            return None
+        n_stack = len(self.prelude) + len(self.trunk) + len(self.coda)
+        out = frozenset(int(i) for i in layers)
+        bad = sorted(i for i in out if not 0 <= i < n_stack)
+        if bad:
+            raise ValueError(f"checkpoint_layers {bad} out of range: stack positions are 0..{n_stack - 1}")
+        return out
+
+    def set_checkpoint_layers(self, layers: Collection[int] | None) -> None:
+        """Selective activation checkpointing: with gradient checkpointing on, checkpoint only the blocks at these
+        stack positions (``_stack_blocks`` order; trunk layer index for a trunk-only model). ``None`` restores the
+        default (every block). Runtime-only: not in the config, the state dict or an export. Exact: checkpointing
+        recomputes the same forward, so the choice changes memory and time only (dropout 0, as in the C1 recipe;
+        with dropout > 0 the recompute replays the saved RNG state, also exact)."""
+        self.checkpoint_layers = self._validated_checkpoint_layers(layers)
+
+    def set_checkpoint_skip_layers(self, indices: Collection[int]) -> None:
+        """With gradient checkpointing on, run the blocks at these flat stack positions (prelude, trunk, coda order)
+        directly, without ``checkpoint()``: the complement form of ``set_checkpoint_layers`` (train_lm
+        ``--grad-checkpoint-every``). Empty (the default) keeps every block checkpointed. Takes precedence over
+        ``checkpoint_layers``. Runtime-only; exact (memory/time trade only)."""
+        validated = self._validated_checkpoint_layers(indices)
+        self.checkpoint_skip_layers = validated if validated is not None else frozenset()
+
+    def _wants_checkpoint(self, block: nn.Module, stack_idx: int | None, layers: frozenset[int] | None) -> bool:
+        skip = self.checkpoint_skip_layers
+        if layers is None and not skip:
+            return True
+        if stack_idx is None:
+            stack_idx = next((i for i, b in enumerate(self._stack_blocks()) if b is block), -1)
+        if stack_idx in skip:
+            return False
+        return layers is None or stack_idx in layers
+
     def _run_block(
         self,
         block: OrreryBlock,
@@ -2481,11 +2631,19 @@ class OrreryModel(OrreryPreTrainedModel):
         kv_mask: torch.Tensor | None = None,
         attn_ctx: _AttnForwardCtx | None = None,
         value_embed: torch.Tensor | None = None,
+        checkpoint: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """One block. ``checkpoint``: whether this block is checkpointed when gradient checkpointing is on (None =
+        decide from ``self.checkpoint_layers`` by the block's stack position)."""
         ctx_kwargs = {} if attn_ctx is None else {"attn_ctx": attn_ctx}
         if value_embed is not None:
             ctx_kwargs["value_embed"] = value_embed
-        if self.gradient_checkpointing and self.training and not use_cache:
+        if (
+            self.gradient_checkpointing
+            and self.training
+            and not use_cache
+            and (checkpoint if checkpoint is not None else self._wants_checkpoint(block, None, self.checkpoint_layers))
+        ):
             # Checkpoint wrapper (aux_loss recomputed cleanly). v_first (attn_value_residual) goes in and out of the
             # checkpoint as an explicit tensor so the recomputed block reads and writes the same value.
             def fn(h: torch.Tensor, v_first: torch.Tensor | None = None):
@@ -2514,7 +2672,53 @@ class OrreryModel(OrreryPreTrainedModel):
             cur_mask=cur_mask, kv_mask=kv_mask, **ctx_kwargs,
         )
 
-    def forward(
+    # --- forward seams ---------------------------------------------------------------------------------------------
+    # forward == prepare_ctx -> embed -> run_blocks (whole stack) -> norm. A pipeline runs the same seams per stage:
+    # the first stage prepare_ctx + embed + run_blocks(range 0), later stages prepare_ctx (rebuilt from input_ids) +
+    # run_blocks(their range, v_first), and the stage holding the LM head OrreryForCausalLM.head_loss.
+
+    def _embed_dtype(self, inputs_embeds: torch.Tensor | None) -> torch.dtype:
+        """The dtype ``embed`` produces before Engram (the RoPE table dtype ``forward`` has always used)."""
+        dtype = inputs_embeds.dtype if inputs_embeds is not None else self.embed_tokens.weight.dtype
+        if self.embed_norm is not None:
+            # RMSNorm returns ``normed.to(input dtype) * weight``.
+            dtype = torch.promote_types(dtype, self.embed_norm.weight.dtype)
+        return dtype
+
+    def _rope_tables(self, ctx: OrreryForwardCtx, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        if ctx.position_ids is None and ctx.doc_positions is not None:
+            return self.rotary_emb(ctx.doc_positions, dtype=dtype, max_pos=ctx.seq_len - 1)
+        if ctx.position_ids is None:
+            if ctx.kv_mask is not None:
+                pos_from_mask = (ctx.kv_mask.long().cumsum(dim=-1) - 1).clamp(min=0)[:, -ctx.seq_len:]
+                return self.rotary_emb(pos_from_mask, dtype=dtype, max_pos=ctx.kv_mask.shape[1] - 1)
+            return self.rotary_emb(
+                position_ids=None,
+                dtype=dtype,
+                past_len=ctx.past_len,
+                seq_len=ctx.seq_len,
+                device=ctx.device,
+            )
+        pos = ctx.position_ids.unsqueeze(0) if ctx.position_ids.ndim == 1 else ctx.position_ids
+        return self.rotary_emb(pos, dtype=dtype)
+
+    def _prebuild_doc_masks(self, attn_ctx: _AttnForwardCtx, device: torch.device) -> None:
+        """Build the intra-document masks the GQA layers of this model will read, now, outside every block.
+
+        Built lazily inside the first GQA block instead, the mask is created inside a checkpointed (and, with
+        ``--compile-mode blocks``, compiled) region on the forward but already exists on the recompute, so the two
+        take different paths (F143: CheckpointError "recomputed values ... have different metadata").
+        """
+        backends = {
+            b.mixer.intra_doc_backend for b in self._stack_blocks() if getattr(b, "layer_type", None) == "gqa"
+        }
+        backends &= set(INTRA_DOC_BACKENDS)  # an unknown name raises in _doc_attention; build nothing for it
+        if any(_intra_doc_uses_flex(b, device.type) for b in backends):
+            attn_ctx.block_mask()
+        if any(not _intra_doc_uses_flex(b, device.type) for b in backends):
+            attn_ctx.dense_mask()
+
+    def prepare_ctx(
         self,
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
@@ -2524,13 +2728,21 @@ class OrreryModel(OrreryPreTrainedModel):
         use_cache: bool | None = None,
         num_recursions: int | None = None,
         force_recurrent: bool = False,
-        return_dict: bool | None = True,
         packed_doc_mask: bool | None = None,
-        **kwargs,
-    ) -> BaseModelOutputWithPast:
-        if "cache" in kwargs and past_key_values is None:
-            past_key_values = kwargs.pop("cache")
+        *,
+        rope_dtype: torch.dtype | None = None,
+        device: torch.device | str | None = None,
+    ) -> OrreryForwardCtx:
+        """Validate the inputs and build the per-micro-batch context (see ``OrreryForwardCtx``).
 
+        Covers the cache resolution, the attention-mask views, document ids / per-document positions and the
+        intra-document masks (``intra_doc_mask``, training mode or ``packed_doc_mask=True``), and RoPE cos/sin.
+        ``inputs_embeds`` is only read for its shape, device and dtype. ``rope_dtype`` overrides the RoPE table dtype
+        (default: the dtype ``embed`` will produce, which is what ``forward`` uses) and ``device`` the device the
+        context is built on (default: the embedding's device, or ``inputs_embeds``'s), so a pipeline stage that does
+        not hold the embedding can still build it. Raises the same errors, in the same order, as ``forward`` always
+        has. Must run outside any checkpointed region.
+        """
         had_past_key_values = past_key_values is not None
         use_cache = bool(use_cache) if use_cache is not None else False
         if past_key_values is not None and not isinstance(past_key_values, OrreryCache):
@@ -2547,13 +2759,12 @@ class OrreryModel(OrreryPreTrainedModel):
         if inputs_embeds is None:
             if input_ids is None:
                 raise ValueError("Either input_ids or inputs_embeds must be provided.")
-            x = self.embed_tokens(input_ids)
+            bsz, seq_len = input_ids.shape
+            ctx_device = self.embed_tokens.weight.device
         else:
-            x = inputs_embeds
-        if self.embed_norm is not None:
-            x = self.embed_norm(x)
-        if self.embed_dropout > 0.0:
-            x = F.dropout(x, p=self.embed_dropout, training=self.training)
+            bsz, seq_len, _ = inputs_embeds.shape
+            ctx_device = inputs_embeds.device
+        device = ctx_device if device is None else torch.device(device)
 
         if self.engram is not None and input_ids is None:
             raise ValueError(
@@ -2567,7 +2778,6 @@ class OrreryModel(OrreryPreTrainedModel):
                 "without `input_ids` cannot be used. Pass `input_ids`."
             )
 
-        bsz, seq_len, _ = x.shape
         past_len = cache.get_seq_length() if cache is not None else 0
 
         recursions = self.config.num_recursions if num_recursions is None else int(num_recursions)
@@ -2596,7 +2806,7 @@ class OrreryModel(OrreryPreTrainedModel):
                 raise ValueError(
                     f"OrreryModel expects 2D attention_mask [B, T] or [B, past_len+T], got {tuple(attention_mask.shape)}"
                 )
-            am = attention_mask.to(device=x.device)
+            am = attention_mask.to(device=device)
             if am.shape[1] == past_len + seq_len:
                 kv_mask = am
                 cur_mask = am[:, -seq_len:]
@@ -2650,7 +2860,7 @@ class OrreryModel(OrreryPreTrainedModel):
                         bos_id,
                     )
             doc_ids = is_bos.long().cumsum(dim=-1)
-            idx = torch.arange(seq_len, device=x.device).unsqueeze(0).expand_as(doc_ids)
+            idx = torch.arange(seq_len, device=device).unsqueeze(0).expand_as(doc_ids)
             doc_start = torch.cummax(torch.where(is_bos, idx, torch.zeros_like(idx)), dim=-1).values
             doc_positions = idx - doc_start
             attn_ctx = _AttnForwardCtx(
@@ -2658,46 +2868,158 @@ class OrreryModel(OrreryPreTrainedModel):
                 kv_valid=None if cur_mask is None else cur_mask.bool(),
                 value_residual=use_value_residual_mix,
             )
+            self._prebuild_doc_masks(attn_ctx, device)
         elif use_value_residual_mix:
             attn_ctx = _AttnForwardCtx(value_residual=True)
 
+        ctx = OrreryForwardCtx(
+            input_ids=input_ids,
+            batch_size=int(bsz),
+            seq_len=int(seq_len),
+            past_len=int(past_len),
+            device=device,
+            cache=cache,
+            use_cache=use_cache,
+            force_recurrent=bool(force_recurrent),
+            recursions=recursions,
+            num_slots=num_slots,
+            cur_mask=cur_mask,
+            kv_mask=kv_mask,
+            position_ids=position_ids,
+            doc_positions=doc_positions,
+            attn_ctx=attn_ctx,
+            rope_dtype=self._embed_dtype(inputs_embeds) if rope_dtype is None else rope_dtype,
+        )
+        ctx.cos, ctx.sin = self._rope_tables(ctx, ctx.rope_dtype)
+        return ctx
+
+    def embed(self, ctx: OrreryForwardCtx, inputs_embeds: torch.FloatTensor | None = None) -> torch.Tensor:
+        """Token embedding (or ``inputs_embeds``), embed norm, embed dropout, token smear and Engram: the residual
+        stream entering the first block, [B, T, hidden]. Reads ``ctx.input_ids``; updates the cache's smear / Engram
+        state when ``ctx.use_cache``."""
+        input_ids = ctx.input_ids
+        if inputs_embeds is None:
+            if input_ids is None:
+                raise ValueError("Either input_ids or inputs_embeds must be provided.")
+            x = self.embed_tokens(input_ids)
+        else:
+            x = inputs_embeds
+        if self.embed_norm is not None:
+            x = self.embed_norm(x)
+        if self.embed_dropout > 0.0:
+            x = F.dropout(x, p=self.embed_dropout, training=self.training)
+
+        cache = ctx.cache
         if self.smear is not None:
             # Token smear on the embedding output. Under the training-time packed-row mask a document's first token (BOS)
             # is not smeared from the previous document; pad rows never feed a real token.
             smear_boundary: torch.Tensor | None = None
-            if attn_ctx is not None and attn_ctx.doc_ids is not None:
+            if ctx.attn_ctx is not None and ctx.attn_ctx.doc_ids is not None:
                 smear_boundary = input_ids == self.config.bos_token_id
             x, smear_last = self.smear(
                 x,
                 prev=cache.smear_prev if cache is not None else None,
                 boundary=smear_boundary,
-                valid=cur_mask,
+                valid=ctx.cur_mask,
             )
-            if use_cache and cache is not None:
+            if ctx.use_cache and cache is not None:
                 cache.smear_prev = smear_last
 
-        if position_ids is None and doc_positions is not None:
-            cos, sin = self.rotary_emb(doc_positions, dtype=x.dtype, max_pos=seq_len - 1)
-        elif position_ids is None:
-            if kv_mask is not None:
-                pos_from_mask = (kv_mask.long().cumsum(dim=-1) - 1).clamp(min=0)[:, -seq_len:]
-                cos, sin = self.rotary_emb(
-                    pos_from_mask, dtype=x.dtype, max_pos=kv_mask.shape[1] - 1
-                )
-            else:
-                cos, sin = self.rotary_emb(
-                    position_ids=None,
-                    dtype=x.dtype,
-                    past_len=past_len,
-                    seq_len=seq_len,
-                    device=x.device,
-                )
-        else:
-            pos = position_ids.unsqueeze(0) if position_ids.ndim == 1 else position_ids
-            cos, sin = self.rotary_emb(pos, dtype=x.dtype)
+        if x.dtype != ctx.rope_dtype:
+            # The RoPE tables follow the embedding output dtype; prepare_ctx predicted it, this keeps forward exact if
+            # the prediction ever misses (e.g. an unusual embed_norm weight dtype).
+            ctx.rope_dtype = x.dtype
+            ctx.cos, ctx.sin = self._rope_tables(ctx, x.dtype)
 
         if self.engram is not None and input_ids is not None:
-            x = self.engram(input_ids, x, cache=cache, use_cache=use_cache, attention_mask=cur_mask)
+            x = self.engram(input_ids, x, cache=cache, use_cache=ctx.use_cache, attention_mask=ctx.cur_mask)
+        return x
+
+    def run_blocks(
+        self,
+        x: torch.Tensor,
+        ctx: OrreryForwardCtx,
+        layer_range: tuple[int, int] | None = None,
+        v_first: torch.Tensor | None = None,
+        *,
+        checkpoint_layers: Collection[int] | None = None,
+    ) -> OrreryStageOutput:
+        """Run the blocks at stack positions ``[start, end)`` (``_stack_blocks`` order; None = the whole stack).
+
+        ``v_first`` is the attn_value_residual stream produced by the first GQA layer: None when the range contains
+        that layer (or the model has no value residual), else the tensor an earlier range returned. A partial range
+        needs a linear stack (``split_blockers()`` empty); the whole stack runs every architecture. Blocks are
+        indexed by stack position, so a pipeline stage that drops blocks it does not own must keep the positions
+        (replace, do not delete). ``checkpoint_layers`` overrides ``self.checkpoint_layers`` for this call.
+        """
+        n_stack = len(self.prelude) + len(self.trunk) + len(self.coda)
+        start, end = (0, n_stack) if layer_range is None else (int(layer_range[0]), int(layer_range[1]))
+        if not 0 <= start <= end <= n_stack:
+            raise ValueError(f"layer_range {layer_range!r} is not within the {n_stack}-block stack")
+        attn_ctx = ctx.attn_ctx
+        if v_first is not None and (attn_ctx is None or not attn_ctx.value_residual):
+            raise ValueError("v_first was passed, but this model/context has no attn_value_residual stream.")
+        layers = (
+            self.checkpoint_layers if checkpoint_layers is None else self._validated_checkpoint_layers(checkpoint_layers)
+        )
+        blockers = self.split_blockers(ctx.recursions)
+        if blockers and (start, end) != (0, n_stack):
+            raise ValueError(
+                f"run_blocks over a partial layer range needs a linear layer stack; this model uses: {', '.join(blockers)}"
+            )
+        if attn_ctx is not None:
+            attn_ctx.v_first = v_first
+        if blockers:
+            x, total_aux, aux_layers, s_logits, s_scores = self._run_stack_full(x, ctx, layers)
+        else:
+            x, total_aux, aux_layers = self._run_stack_range(x, ctx, start, end, layers)
+            s_logits = s_scores = None
+        return OrreryStageOutput(
+            hidden=x,
+            v_first=attn_ctx.v_first if attn_ctx is not None else None,
+            aux_sum=total_aux,
+            aux_layers=aux_layers,
+            surprise_logits=s_logits,
+            surprise_scores=s_scores,
+        )
+
+    def _run_stack_range(
+        self, x: torch.Tensor, ctx: OrreryForwardCtx, start: int, end: int, layers: frozenset[int] | None
+    ) -> tuple[torch.Tensor, torch.Tensor | None, int]:
+        """Linear stack: block at stack position p runs as cache slot p (one pass, no adaptive loop)."""
+        stack = self._stack_blocks()
+        # Per-token value embeddings: one lookup per table, shared by the layers that use it within this call. Kept
+        # out of OrreryBlock.forward so a per-block torch.compile never sees state that crosses blocks.
+        ve_tables: dict[int, torch.Tensor] = {}
+        total_aux: torch.Tensor | None = None
+        aux_layers = 0
+        for pos in range(start, end):
+            block = stack[pos]
+            ve = None
+            if self.value_embeds is not None and block.layer_type == "gqa" and block.mixer.ve_table is not None:
+                table = block.mixer.ve_table
+                ve = ve_tables.get(table)
+                if ve is None:
+                    ve = ve_tables[table] = self.value_embeds[table](ctx.input_ids)
+            x, aux = self._run_block(
+                block, x, ctx.cos, ctx.sin, ctx.cache, pos, ctx.use_cache, ctx.force_recurrent,
+                cur_mask=ctx.cur_mask, kv_mask=ctx.kv_mask, attn_ctx=ctx.attn_ctx, value_embed=ve,
+                checkpoint=self._wants_checkpoint(block, pos, layers),
+            )
+            if aux is not None:
+                total_aux = aux if total_aux is None else total_aux + aux
+                aux_layers += 1
+        return x, total_aux, aux_layers
+
+    def _run_stack_full(
+        self, x: torch.Tensor, ctx: OrreryForwardCtx, layers: frozenset[int] | None
+    ) -> tuple[torch.Tensor, torch.Tensor | None, int, torch.Tensor | None, torch.Tensor | None]:
+        """The whole stack for every architecture (recursion, adaptive loop, PKM, U-Net skips, ...)."""
+        input_ids = ctx.input_ids
+        cos, sin = ctx.cos, ctx.sin
+        cache, use_cache, force_recurrent = ctx.cache, ctx.use_cache, ctx.force_recurrent
+        cur_mask, kv_mask, attn_ctx = ctx.cur_mask, ctx.kv_mask, ctx.attn_ctx
+        recursions = ctx.recursions
 
         total_aux: torch.Tensor | None = None
         aux_layers = 0
@@ -2711,6 +3033,7 @@ class OrreryModel(OrreryPreTrainedModel):
         n_skips = n_stack // 2
         skip_saved: dict[int, torch.Tensor] = {}
         stack_pos = 0
+        n_prelude = len(self.prelude)
 
         def _step(block: OrreryBlock, h: torch.Tensor, slot_idx: int) -> tuple[torch.Tensor, torch.Tensor | None]:
             nonlocal stack_pos
@@ -2725,6 +3048,7 @@ class OrreryModel(OrreryPreTrainedModel):
             h, aux_out = self._run_block(
                 block, h, cos, sin, cache, slot_idx, use_cache, force_recurrent,
                 cur_mask=cur_mask, kv_mask=kv_mask, attn_ctx=attn_ctx, value_embed=ve,
+                checkpoint=self._wants_checkpoint(block, None, layers),
             )
             if skip_gates is not None and pos < n_skips:
                 skip_saved[pos] = h
@@ -2770,6 +3094,7 @@ class OrreryModel(OrreryPreTrainedModel):
                     x, aux = self._run_block(
                         self.trunk[b_idx], x, cos, sin, cache, slot, use_cache, force_recurrent,
                         cur_mask=cur_mask, kv_mask=kv_mask, attn_ctx=attn_ctx,
+                        checkpoint=self._wants_checkpoint(self.trunk[b_idx], n_prelude + b_idx, layers),
                     )
                     if aux is not None:
                         total_aux = aux if total_aux is None else total_aux + aux
@@ -2783,6 +3108,8 @@ class OrreryModel(OrreryPreTrainedModel):
                     if getattr(self.adaptive_loop, "accepts_input_ids", False)
                     else {}
                 )
+                # The middle blocks run through self._run_block without a ``checkpoint`` argument, so they follow
+                # self.checkpoint_layers (a run_blocks ``checkpoint_layers`` override does not reach them).
                 x, mid_aux, mid_aux_cnt, s_logits, s_probs = self.adaptive_loop.forward_middle(
                     x,
                     self.trunk[start_idx:end_idx],
@@ -2813,6 +3140,7 @@ class OrreryModel(OrreryPreTrainedModel):
                     x, aux = self._run_block(
                         self.trunk[b_idx], x, cos, sin, cache, slot, use_cache, force_recurrent,
                         cur_mask=cur_mask, kv_mask=kv_mask, attn_ctx=attn_ctx,
+                        checkpoint=self._wants_checkpoint(self.trunk[b_idx], n_prelude + b_idx, layers),
                     )
                     if aux is not None:
                         total_aux = aux if total_aux is None else total_aux + aux
@@ -2837,10 +3165,45 @@ class OrreryModel(OrreryPreTrainedModel):
         if self.value_res_gate is not None:
             x = x + self.value_res_gate * prelude_anchor
 
-        x = self.norm(x)
+        return x, total_aux, aux_layers, last_surprise_logits, last_surprise_scores
+
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        past_key_values: OrreryCache | None = None,
+        inputs_embeds: torch.FloatTensor | None = None,
+        use_cache: bool | None = None,
+        num_recursions: int | None = None,
+        force_recurrent: bool = False,
+        return_dict: bool | None = True,
+        packed_doc_mask: bool | None = None,
+        **kwargs,
+    ) -> BaseModelOutputWithPast:
+        if "cache" in kwargs and past_key_values is None:
+            past_key_values = kwargs.pop("cache")
+
+        ctx = self.prepare_ctx(
+            input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            num_recursions=num_recursions,
+            force_recurrent=force_recurrent,
+            packed_doc_mask=packed_doc_mask,
+        )
+        x = self.embed(ctx, inputs_embeds=inputs_embeds)
+        stage = self.run_blocks(x, ctx)
+        x = self.norm(stage.hidden)
+
+        cache = ctx.cache
+        use_cache = ctx.use_cache
         if use_cache and cache is not None:
-            cache._seen_tokens = past_len + seq_len
-            cache._num_slots = num_slots
+            cache._seen_tokens = ctx.past_len + ctx.seq_len
+            cache._num_slots = ctx.num_slots
 
         cache_kwarg = {"cache": cache if use_cache else None} if _USE_CACHE_FIELD else {"past_key_values": cache if use_cache else None}
         out = BaseModelOutputWithPast(
@@ -2848,9 +3211,9 @@ class OrreryModel(OrreryPreTrainedModel):
             **cache_kwarg,
         )
         # Mean over the MoE layer executions, so the balancing term does not scale with depth
-        out.aux_loss = total_aux / aux_layers if total_aux is not None else None
-        out.surprise_logits = last_surprise_logits
-        out.surprise_scores = last_surprise_scores
+        out.aux_loss = stage.aux_sum / stage.aux_layers if stage.aux_sum is not None else None
+        out.surprise_logits = stage.surprise_logits
+        out.surprise_scores = stage.surprise_scores
         out.ponder_loss = getattr(self.adaptive_loop, "last_ponder_cost", None) if self.adaptive_loop is not None else None
         return out
 
@@ -3068,6 +3431,16 @@ def _refuse_deltanet_decay_mismatch(loading_info: dict[str, Any], decay_mode: st
             "field existed uses 'logsigmoid': set \"deltanet_decay_mode\": \"logsigmoid\" in its config.json, or pass "
             "allow_deltanet_decay_mismatch=True to load it knowingly with re-initialised decay parameters."
         )
+
+
+def _check_logits_to_keep(logits_to_keep: int | torch.Tensor) -> None:
+    # Keep full-sequence logits/loss when labels are present. Inference may
+    # project the last N positions, or a one-dimensional LongTensor index.
+    if isinstance(logits_to_keep, torch.Tensor):
+        if logits_to_keep.ndim != 1 or logits_to_keep.dtype != torch.long:
+            raise ValueError("logits_to_keep indices must be a one-dimensional LongTensor")
+    elif type(logits_to_keep) is not int or logits_to_keep < 0:
+        raise ValueError("logits_to_keep must be a nonnegative integer or LongTensor")
 
 
 class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
@@ -3288,6 +3661,207 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
             summary["pkm_table_params"] = pkm_table
         return summary
 
+    # --- LM-head seam ----------------------------------------------------------------------------------------------
+
+    def _lm_ce_terms(
+        self,
+        h: torch.Tensor,
+        labels: torch.LongTensor | None,
+        *,
+        use_chunked: bool,
+        use_z: bool,
+        softcap: float,
+        need_aux_signals: bool,
+        logits_to_keep: int | torch.Tensor,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        """Tied LM head + next-token CE (+ z-loss) on the normed hidden state, without a delta head.
+
+        Returns ``(ce_loss, z_loss, logits, detached per-token CE)``; logits is None on the chunked path."""
+        bsz, seq_len, _ = h.shape
+        ce_loss: torch.Tensor | None = None
+        z_loss_val: torch.Tensor | None = None
+        logits: torch.Tensor | None = None
+        per_tok_ce_detached: torch.Tensor | None = None
+        if use_chunked:
+            chunk_sz = int(getattr(self.config, "chunked_ce_size", 1024))
+            ce_res = _chunked_lm_loss(
+                h[:, :-1, :].contiguous(),
+                self.lm_head.weight,
+                labels[:, 1:].contiguous(),
+                chunk_size=chunk_sz,
+                softcap=softcap,
+                z_loss=use_z,
+            )
+            if use_z:
+                ce_loss, z_loss_val = ce_res
+            else:
+                ce_loss = ce_res
+            if need_aux_signals and seq_len > 1:
+                per_tok_ce_detached = _chunked_per_token_ce_detached(
+                    h[:, :-1, :].contiguous(),
+                    self.lm_head.weight,
+                    labels[:, 1:].contiguous(),
+                    chunk_size=chunk_sz,
+                    softcap=softcap,
+                )
+        else:
+            positions = slice(None)
+            if labels is None:
+                positions = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
+            logits = self.lm_head(h[:, positions, :])
+            if softcap > 0.0:
+                logits = softcap * torch.tanh(logits / softcap)
+            if labels is not None:
+                shift_logits = logits[:, :-1, :].contiguous()
+                shift_labels = labels[:, 1:].contiguous()
+                valid = (shift_labels != -100).sum()
+                per_tok = F.cross_entropy(
+                    shift_logits.float().view(-1, shift_logits.size(-1)),
+                    shift_labels.view(-1),
+                    ignore_index=-100,
+                    reduction="none",
+                ).reshape(bsz, max(0, seq_len - 1))
+                ce_loss = per_tok.sum() / valid.clamp(min=1)
+                if use_z:
+                    lse = torch.logsumexp(shift_logits.float(), dim=-1)
+                    z_loss_val = (lse.square() * (shift_labels != -100).to(lse.dtype)).sum() / valid.clamp(min=1)
+                if need_aux_signals and seq_len > 1:
+                    per_tok_ce_detached = per_tok.detach()
+        return ce_loss, z_loss_val, logits, per_tok_ce_detached
+
+    def _mtp_terms(
+        self,
+        h: torch.Tensor,
+        labels: torch.LongTensor | None,
+        input_ids: torch.LongTensor | None,
+        *,
+        return_pure_ce: bool,
+        softcap: float,
+    ) -> torch.Tensor | None:
+        """Multi-token-prediction loss (mean over the MTP heads) on the normed hidden state, or None."""
+        mtp_loss: torch.Tensor | None = None
+        if (
+            labels is not None
+            and not return_pure_ce
+            and self.mtp_heads is not None
+            and input_ids is not None
+            and h.size(1) > 2
+        ):
+            mtp_h = h
+            mtp_loss_sum = h.new_zeros((), dtype=torch.float32)
+            mtp_count = 0
+            for k_idx, head in enumerate(self.mtp_heads):
+                offset = k_idx + 2
+                if h.size(1) <= offset:
+                    break
+                cur_h = mtp_h[:, :-offset, :] if k_idx == 0 else mtp_h[:, :-1, :]
+                next_tok = input_ids[:, k_idx + 1 : h.size(1) - 1]
+                next_emb = self.model.embed_tokens(next_tok)
+                mtp_h = head(cur_h, next_emb)
+                tgt = labels[:, offset:].contiguous()
+                mtp_loss_sum = mtp_loss_sum + _chunked_lm_loss(
+                    mtp_h.contiguous(),
+                    self.lm_head.weight,
+                    tgt,
+                    chunk_size=int(getattr(self.config, "chunked_ce_size", 1024)),
+                    softcap=softcap,
+                )
+                mtp_count += 1
+            if mtp_count > 0:
+                mtp_loss = mtp_loss_sum / mtp_count
+        return mtp_loss
+
+    def _core_loss(
+        self,
+        ce_loss: torch.Tensor | None,
+        z_loss_val: torch.Tensor | None,
+        z_coef: float,
+        mtp_loss: torch.Tensor | None,
+        aux_loss: torch.Tensor | None,
+        *,
+        return_pure_ce: bool,
+    ) -> torch.Tensor | None:
+        """CE + z-loss + MTP + MoE aux, in forward's order (forward adds its delta / critic / ponder terms after)."""
+        if ce_loss is None:
+            return None
+        if return_pure_ce:
+            # Pure-CE mode drops every auxiliary term except the z-loss, which is part of the training objective
+            # (it only fires in train mode with a nonzero coefficient; evaluation reads ``ce_loss``).
+            return ce_loss if z_loss_val is None else ce_loss + z_coef * z_loss_val
+        loss = ce_loss
+        if z_loss_val is not None:
+            loss = loss + z_coef * z_loss_val
+        if mtp_loss is not None:
+            loss = loss + float(getattr(self.config, "mtp_loss_weight", 0.3)) * mtp_loss
+        # With every router frozen the balancing term cannot change the routing; adding it would only
+        # offset the reported loss and push gradient into upstream weights through the router input.
+        if aux_loss is not None and self.model.router_requires_grad():
+            loss = loss + aux_loss
+        return loss
+
+    def head_split_blockers(self) -> list[str]:
+        """Output heads that ``head_loss`` does not cover (they read more than the last hidden state and labels)."""
+        blockers: list[str] = []
+        if self.delta_head is not None:
+            blockers.append("delta/span output head")
+        if self.mental_compiler_head is not None:
+            blockers.append("mental compiler / line critic head")
+        if self.model.adaptive_loop is not None:
+            blockers.append("adaptive loop (surprise / ponder losses)")
+        return blockers
+
+    def head_loss(
+        self,
+        hidden_states: torch.Tensor,
+        labels: torch.LongTensor | None = None,
+        *,
+        input_ids: torch.LongTensor | None = None,
+        aux_loss: torch.Tensor | None = None,
+        return_pure_ce: bool = False,
+        return_logits: bool | None = None,
+        logits_to_keep: int | torch.Tensor = 0,
+    ) -> CausalLMOutputWithPast:
+        """Final RMSNorm, tied LM head and CE on the last block's (pre-norm) hidden state: the LM-head pipeline seam.
+
+        ``forward`` computes exactly this after ``OrreryModel.forward`` (same operations in the same order) for a
+        model without the heads in ``head_split_blockers``, which this refuses. Includes the z-loss (train mode,
+        ``z_loss_coef > 0``) and MTP (``input_ids`` needed, for the next-token embeddings). ``aux_loss`` is the MoE
+        balancing term to add (added only while a router is trainable, as in forward); a pipeline whose blocks are
+        split across devices passes None here and seeds each stage's own ``aux_sum / total aux_layers`` instead.
+        Returns a ``CausalLMOutputWithPast`` with ``loss`` / ``logits`` and the ``ce_loss`` / ``z_loss`` /
+        ``mtp_loss`` / ``aux_loss`` attributes forward sets.
+        """
+        _check_logits_to_keep(logits_to_keep)
+        blockers = self.head_split_blockers()
+        if blockers:
+            raise ValueError(f"head_loss does not cover these output heads: {', '.join(blockers)}")
+        h = self.model.norm(hidden_states)
+        softcap = float(getattr(self.config, "logit_softcap", 0.0))
+        use_chunked = (
+            labels is not None
+            and bool(getattr(self.config, "use_chunked_ce", False))
+            and return_logits is not True
+        )
+        z_coef = float(getattr(self, "z_loss_coef", 0.0))
+        use_z = labels is not None and self.training and z_coef > 0.0
+        ce_loss, z_loss_val, logits, _ = self._lm_ce_terms(
+            h,
+            labels,
+            use_chunked=use_chunked,
+            use_z=use_z,
+            softcap=softcap,
+            need_aux_signals=False,
+            logits_to_keep=logits_to_keep,
+        )
+        mtp_loss = self._mtp_terms(h, labels, input_ids, return_pure_ce=return_pure_ce, softcap=softcap)
+        loss = self._core_loss(ce_loss, z_loss_val, z_coef, mtp_loss, aux_loss, return_pure_ce=return_pure_ce)
+        out = CausalLMOutputWithPast(loss=loss, logits=logits)
+        out.ce_loss = ce_loss
+        out.z_loss = z_loss_val
+        out.aux_loss = aux_loss
+        out.mtp_loss = mtp_loss
+        return out
+
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
@@ -3309,13 +3883,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         delta_aux_weights: dict[str, float] | None = None,
         **kwargs,
     ) -> CausalLMOutputWithPast:
-        # Keep full-sequence logits/loss when labels are present. Inference may
-        # project the last N positions, or a one-dimensional LongTensor index.
-        if isinstance(logits_to_keep, torch.Tensor):
-            if logits_to_keep.ndim != 1 or logits_to_keep.dtype != torch.long:
-                raise ValueError("logits_to_keep indices must be a one-dimensional LongTensor")
-        elif type(logits_to_keep) is not int or logits_to_keep < 0:
-            raise ValueError("logits_to_keep must be a nonnegative integer or LongTensor")
+        _check_logits_to_keep(logits_to_keep)
 
         in_cache = (
             past_key_values
@@ -3368,51 +3936,15 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         )
 
         if self.delta_head is None:
-            if use_chunked:
-                chunk_sz = int(getattr(self.config, "chunked_ce_size", 1024))
-                ce_res = _chunked_lm_loss(
-                    h[:, :-1, :].contiguous(),
-                    self.lm_head.weight,
-                    labels[:, 1:].contiguous(),
-                    chunk_size=chunk_sz,
-                    softcap=softcap,
-                    z_loss=use_z,
-                )
-                if use_z:
-                    ce_loss, z_loss_val = ce_res
-                else:
-                    ce_loss = ce_res
-                if need_aux_signals and seq_len > 1:
-                    per_tok_ce_detached = _chunked_per_token_ce_detached(
-                        h[:, :-1, :].contiguous(),
-                        self.lm_head.weight,
-                        labels[:, 1:].contiguous(),
-                        chunk_size=chunk_sz,
-                        softcap=softcap,
-                    )
-            else:
-                positions = slice(None)
-                if labels is None:
-                    positions = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
-                logits = self.lm_head(h[:, positions, :])
-                if softcap > 0.0:
-                    logits = softcap * torch.tanh(logits / softcap)
-                if labels is not None:
-                    shift_logits = logits[:, :-1, :].contiguous()
-                    shift_labels = labels[:, 1:].contiguous()
-                    valid = (shift_labels != -100).sum()
-                    per_tok = F.cross_entropy(
-                        shift_logits.float().view(-1, shift_logits.size(-1)),
-                        shift_labels.view(-1),
-                        ignore_index=-100,
-                        reduction="none",
-                    ).reshape(bsz, max(0, seq_len - 1))
-                    ce_loss = per_tok.sum() / valid.clamp(min=1)
-                    if use_z:
-                        lse = torch.logsumexp(shift_logits.float(), dim=-1)
-                        z_loss_val = (lse.square() * (shift_labels != -100).to(lse.dtype)).sum() / valid.clamp(min=1)
-                    if need_aux_signals and seq_len > 1:
-                        per_tok_ce_detached = per_tok.detach()
+            ce_loss, z_loss_val, logits, per_tok_ce_detached = self._lm_ce_terms(
+                h,
+                labels,
+                use_chunked=use_chunked,
+                use_z=use_z,
+                softcap=softcap,
+                need_aux_signals=need_aux_signals,
+                logits_to_keep=logits_to_keep,
+            )
         else:
             delta_cache = (
                 in_cache
@@ -3617,36 +4149,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
             mc_logits, mc_scores = self.mental_compiler_head(h)
 
         # Optional Multi-Token Prediction (DeepSeek-V3 style) during training
-        mtp_loss: torch.Tensor | None = None
-        if (
-            labels is not None
-            and not return_pure_ce
-            and self.mtp_heads is not None
-            and input_ids is not None
-            and h.size(1) > 2
-        ):
-            mtp_h = h
-            mtp_loss_sum = h.new_zeros((), dtype=torch.float32)
-            mtp_count = 0
-            for k_idx, head in enumerate(self.mtp_heads):
-                offset = k_idx + 2
-                if h.size(1) <= offset:
-                    break
-                cur_h = mtp_h[:, :-offset, :] if k_idx == 0 else mtp_h[:, :-1, :]
-                next_tok = input_ids[:, k_idx + 1 : h.size(1) - 1]
-                next_emb = self.model.embed_tokens(next_tok)
-                mtp_h = head(cur_h, next_emb)
-                tgt = labels[:, offset:].contiguous()
-                mtp_loss_sum = mtp_loss_sum + _chunked_lm_loss(
-                    mtp_h.contiguous(),
-                    self.lm_head.weight,
-                    tgt,
-                    chunk_size=int(getattr(self.config, "chunked_ce_size", 1024)),
-                    softcap=softcap,
-                )
-                mtp_count += 1
-            if mtp_count > 0:
-                mtp_loss = mtp_loss_sum / mtp_count
+        mtp_loss = self._mtp_terms(h, labels, input_ids, return_pure_ce=return_pure_ce, softcap=softcap)
 
         aux_loss: torch.Tensor | None = getattr(outputs, "aux_loss", None)
         surprise_logits: torch.Tensor | None = getattr(outputs, "surprise_logits", None)
@@ -3692,23 +4195,9 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
 
         ponder_loss: torch.Tensor | None = getattr(outputs, "ponder_loss", None)
 
-        if ce_loss is None:
-            loss = None
-        elif return_pure_ce:
-            # Pure-CE mode drops every auxiliary term except the z-loss, which is part of the training objective
-            # (it only fires in train mode with a nonzero coefficient; evaluation reads ``ce_loss``).
-            loss = ce_loss if z_loss_val is None else ce_loss + z_coef * z_loss_val
-        else:
+        loss = self._core_loss(ce_loss, z_loss_val, z_coef, mtp_loss, aux_loss, return_pure_ce=return_pure_ce)
+        if loss is not None and not return_pure_ce:
             w_cfg = delta_aux_weights or {}
-            loss = ce_loss
-            if z_loss_val is not None:
-                loss = loss + z_coef * z_loss_val
-            if mtp_loss is not None:
-                loss = loss + float(getattr(self.config, "mtp_loss_weight", 0.3)) * mtp_loss
-            # With every router frozen the balancing term cannot change the routing; adding it would only
-            # offset the reported loss and push gradient into upstream weights through the router input.
-            if aux_loss is not None and self.model.router_requires_grad():
-                loss = loss + aux_loss
             if surprise_loss is not None:
                 loss = loss + float(w_cfg.get("surprise", 0.05)) * surprise_loss
             if delta_copy_loss is not None:

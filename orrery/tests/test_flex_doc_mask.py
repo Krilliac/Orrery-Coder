@@ -150,7 +150,8 @@ def test_selfcheck_reports_flex_exception_instead_of_raising(monkeypatch):
 
 
 def test_hip_cast_path_fp32_qk_bf16_v_matches_sdpa(monkeypatch):
-    """Under HIP, fp32 q/k with bf16 v go through flex after a cast to v's dtype (eager flex would reject them)."""
+    """Under HIP, fp32 q/k with bf16 v go through flex with v up-cast to fp32 (eager flex rejects mixed dtypes; F144:
+    q/k are no longer cast down to bf16)."""
     monkeypatch.setattr(torch.version, "hip", "7.0", raising=False)
     model = _doc_model()
     gqa = next(m for m in model.modules() if isinstance(m, GroupedQueryAttention))
@@ -167,10 +168,10 @@ def test_hip_cast_path_fp32_qk_bf16_v_matches_sdpa(monkeypatch):
     with torch.no_grad():
         got = gqa._doc_attention(q, k, v, ctx)
         ref = F.scaled_dot_product_attention(
-            q.to(v.dtype), k.to(v.dtype), v, attn_mask=ctx.dense_mask(), is_causal=False, enable_gqa=True
+            q, k, v.float(), attn_mask=ctx.dense_mask(), is_causal=False, enable_gqa=True
         )
-    assert got.dtype == torch.bfloat16
-    assert float((got.float() - ref.float()).abs().max()) < 1e-2 * float(ref.float().abs().max())  # bf16 rounding
+    assert got.dtype == torch.float32
+    assert float((got - ref).abs().max()) < 1e-5 * float(ref.abs().max())  # fp32 throughout
 
 
 def test_non_hip_path_does_not_cast(monkeypatch):
