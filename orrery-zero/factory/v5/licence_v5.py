@@ -69,10 +69,15 @@ unknown key (top level, class names, class entries), or whose values are malform
 ``with_exceptions_allowed`` must be lists of strings, ``long_names`` and ``term_aliases`` maps of strings,
 ``require_groups`` a list of non-empty lists of strings, and ``unknown`` must not be ``allow``. A ``permissive_ids``
 entry that matches the copyleft patterns is refused. Every ``term_aliases`` key must be ``unknown`` with the aliases
-off (an alias can only name a term the classifier does not know) and must be the family part of its target (the
-folded target starts with the folded key and "-"), and every target must be an allowed GFDL or ODC-By id, a CC-BY
-attribution id, or a listed permissive id. ``decide`` never raises for a licence string: any failure in parsing
-yields ``unknown`` (quarantine), so one bad string cannot abort an ingest.
+off (an alias can only name a term the classifier does not know), must be the family part of its target (the folded
+target starts with the folded key and "-") and must be on the ``_ALIAS_KEYS_ALLOWED`` list of unambiguous family keys
+(gfdl, odc-by, apache: "bsl", "cdla", "cc" or "odc" each name families of different classes), and every target must
+be an allowed GFDL or ODC-By id, a CC-BY attribution id, or a listed permissive id. Every ``long_names`` name is
+classified with all long names off and with the other long names on, and a name carrying a share-alike, NC or ND
+marker or a copyleft family name (Mozilla, Eclipse, Affero, GNU, Server Side Public, EUPL, Business Source,
+CDLA-Sharing, ODbL, ShareAlike/BY-SA) needs a target at least that restrictive (``_long_name_floor``). ``decide``
+never raises for a licence string: any failure in parsing yields ``unknown`` (quarantine), so one bad string cannot
+abort an ingest.
 
 Pure functions; the policy object and its derived rules are immutable after load and safe to share across threads.
 """
@@ -418,28 +423,19 @@ def _is_str_map(v: Any) -> bool:
     return isinstance(v, Mapping) and all(isinstance(k, str) and isinstance(x, str) for k, x in v.items())
 
 
-# Known copyleft, restricted (NC/ND) and share-alike ids and forms. An alias key that is a prefix of one of them (in the
-# folded or the compact form) is ambiguous ("cc" could be cc-by-sa, "odc" could be odc-odbl) and is refused. The GFDL
-# family is left out on purpose: its only alias key is its own family part ("gfdl" -> GFDL-1.3).
-_RESTRICTIVE_FORMS = (
-    "cc-by-sa", "cc-by-nc", "cc-by-nd", "cc-by-nc-sa", "cc-by-nc-nd", "cc-by-sa-nc", "ccbync", "ccbynd", "ccbysa",
-    "non-commercial", "noncommercial", "no-derivatives", "noderiv", "share-alike", "sharealike",
-    "gpl", "gnu-gpl", "agpl", "lgpl", "gnu-general-public-license", "gnu-lesser-general-public-license",
-    "gnu-library-general-public-license", "gnu-affero-general-public-license", "mpl", "epl", "eupl", "osl", "cddl",
-    "cpl", "rpl", "sspl", "odbl", "odc-odbl", "cecill", "copyleft", "commons-clause")
-
-
-def _ambiguous_alias_key(fk: str) -> bool:
-    ck = _NON_ALNUM.sub("", fk)
-    return any(f.startswith(fk) or _NON_ALNUM.sub("", f).startswith(ck) for f in _RESTRICTIVE_FORMS)
+# Alias keys (folded) that name exactly one licence family, every member of which has the same class: GFDL (every
+# version share-alike), ODC-By (one version) and Apache (1.0, 1.1 and 2.0, all permissive). Any other key is refused:
+# a prefix-style key is ambiguous between families of different classes ("cc": CC-BY or CC-BY-SA; "odc": ODC-By or
+# ODbL; "bsl": Boost or Business Source; "cdla": CDLA-Permissive or CDLA-Sharing). Adding a key here is a code change.
+_ALIAS_KEYS_ALLOWED = frozenset({"gfdl", "odc-by", "apache"})
 
 
 def _validate_aliases(raw: Mapping[str, Any]) -> None:
     """Every alias key must be a term the classifier does not know (unknown with the aliases off; the content kind
-    only ever turns share-alike into copyleft, so checking the text kind covers both) and the family part of its
-    target; every target must be an allowed GFDL or ODC-By id, a CC-BY attribution id or a
-    listed permissive id. So an alias can never turn a known (copyleft, restricted, ...) term into an allowed one,
-    never chain, and never map an unrelated word ("proprietary") to a licence."""
+    only ever turns share-alike into copyleft, so checking the text kind covers both), the family part of its target
+    and on the ``_ALIAS_KEYS_ALLOWED`` list; every target must be an allowed GFDL or ODC-By id, a CC-BY attribution id
+    or a listed permissive id. So an alias can never turn a known (copyleft, restricted, ...) term into an allowed one,
+    never chain, never map an unrelated word ("proprietary") to a licence and never stand for an ambiguous family."""
     no_alias = _rules_from({**raw, "term_aliases": {}})
     for k, v in raw.get("term_aliases", {}).items():
         fk, fv = _folded(k), _folded(v)
@@ -454,28 +450,60 @@ def _validate_aliases(raw: Mapping[str, Any]) -> None:
                              f"a CC-BY attribution id or a listed permissive id")
         if not fv.startswith(fk + "-"):
             raise ValueError(f"licence policy term_aliases key {k!r} is not the family part of its target {v!r}")
-        if _ambiguous_alias_key(fk):
-            raise ValueError(f"licence policy term_aliases key {k!r} is a prefix of a copyleft, restricted or "
-                             f"share-alike id and so ambiguous")
+        if fk not in _ALIAS_KEYS_ALLOWED:
+            raise ValueError(f"licence policy term_aliases key {k!r} is not on the allow list of unambiguous family "
+                             f"keys {sorted(_ALIAS_KEYS_ALLOWED)}")
+
+
+# Markers in a long name that fix the least restrictive class its target may have (checked on the compact form of the
+# phrase-rewritten name, see ``_long_name_floor``). Share-alike: the target must be share-alike or stricter (on code
+# that is copyleft or stricter, as the classifier already turns share-alike into copyleft there). NC/ND: restricted.
+# Copyleft families: copyleft or stricter; "GNU" counts as share-alike only in a GNU Free Documentation name.
+_LONG_SA_COMPACT = ("bysa", "cdlasharing", "agreementsharing", "gnufreedocumentation")
+_LONG_COPYLEFT_COMPACT = ("mozilla", "eclipse", "affero", "gnu", "serversidepublic", "eupl", "europeanunionpublic",
+                          "businesssource", "odbl", "opendatabase")
+
+
+def _long_name_floor(name: str) -> Optional[str]:
+    """The least restrictive class a long name's target may have, from the markers in the name, or None (no marker)."""
+    phrased = _phrased(" ".join(name.lower().split()))
+    tokens = {x for x in re.split(r"[^a-z0-9]+", phrased) if x}
+    compact = _NON_ALNUM.sub("", phrased)
+    if "nc" in tokens or "nd" in tokens:
+        return "restricted_nc_nd"
+    if any(m in compact for m in _LONG_COPYLEFT_COMPACT if not (m == "gnu" and "gnufreedocumentation" in compact)):
+        return "copyleft"
+    if "sa" in tokens or any(m in compact for m in _LONG_SA_COMPACT):
+        return "share_alike_text"
+    return None
 
 
 def _validate_long_names(raw: Mapping[str, Any]) -> None:
-    """Every long name must name a known id, must not turn a copyleft-pattern name into a non-copyleft id, and its
-    name must not classify (long names off, aliases off, text and code kinds) as anything but unknown or the class of
-    its target."""
+    """Every long name must name a known id and must not turn a copyleft-pattern name into a non-copyleft id. Its name
+    must not classify as anything but unknown or the class of its target, both with every long name off and with the
+    OTHER long names on (aliases off, text and code kinds), so a name that contains another long name is held to that
+    name's class. A name carrying a share-alike, NC or ND marker or a copyleft family name (``_long_name_floor``) must
+    map to a target at least that restrictive, so "Mozilla Public License 2.0" can never map to MIT."""
+    names = raw.get("long_names", {})
     bare = _rules_from({**raw, "long_names": {}, "term_aliases": {}})
-    for k, v in raw.get("long_names", {}).items():
+    for k, v in names.items():
+        others = _rules_from({**raw, "long_names": {o: t for o, t in names.items() if o != k}, "term_aliases": {}})
+        floor = _long_name_floor(k)
         for kind in KINDS:
             target = parse_licence(v, kind, rules=bare).cls
             if target == "unknown":
                 raise ValueError(f"licence policy long_names target {v!r} (for {k!r}) is not a known id")
-            name = parse_licence(k, kind, rules=bare).cls
-            if name == "copyleft" and target != "copyleft":
-                raise ValueError(f"licence policy long_names key {k!r} is a copyleft name mapped to the "
-                                 f"non-copyleft id {v!r}")
-            if name != "unknown" and name != target:
-                raise ValueError(f"licence policy long_names key {k!r} classifies as {name!r} but its target "
-                                 f"{v!r} as {target!r}")
+            for rules in (bare, others):
+                name = parse_licence(k, kind, rules=rules).cls
+                if name == "copyleft" and target != "copyleft":
+                    raise ValueError(f"licence policy long_names key {k!r} is a copyleft name mapped to the "
+                                     f"non-copyleft id {v!r}")
+                if name != "unknown" and name != target:
+                    raise ValueError(f"licence policy long_names key {k!r} classifies as {name!r} but its target "
+                                     f"{v!r} as {target!r}")
+            if floor is not None and _ORDER.index(target) < _ORDER.index(floor):
+                raise ValueError(f"licence policy long_names key {k!r} names a {floor} licence but its target {v!r} "
+                                 f"classifies as {target!r}")
 
 
 def _validate_policy(raw: Any) -> None:
