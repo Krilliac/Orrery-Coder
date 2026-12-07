@@ -41,7 +41,31 @@ _TREE_SITTER_MODULES: dict[str, tuple[str, str]] = {
     "lua": ("tree_sitter_lua", "language"), "css": ("tree_sitter_css", "language"),
     "html": ("tree_sitter_html", "language"), "yaml": ("tree_sitter_yaml", "language"),
     "kotlin": ("tree_sitter_kotlin", "language"), "sql": ("tree_sitter_sql", "language"),
+    # PowerShell (default gate, 2026-12-07): a pure parser, so unlike the pwsh worker it can never resolve or load a module
+    # or assembly named by an untrusted document. PyPI tree-sitter-pwsh 0.38.1 (MIT, upstream wharflab/tree-sitter-powershell).
+    "powershell": ("tree_sitter_pwsh", "language"),
 }
+
+
+class ParserUnavailable(RuntimeError):
+    """A parser the caller required cannot be built (missing grammar wheel / tree-sitter). Fail closed: the PowerShell
+    syntax check must never be skipped silently."""
+
+
+_PWSH_PLACEHOLDER = re.compile(r"\$<([A-Za-z_][A-Za-z0-9_]*)>")
+
+
+def normalise_powershell_placeholders(text: str) -> str:
+    """``$<PASSWORD>`` -> ``$PASSWORD``. The corpus carries redaction placeholders of that shape; they are legal pwsh variable
+    names but the tree-sitter grammar rejects the ``<``. Only the text handed to the parser is rewritten (never stored text).
+    Measured on 5000 v4 docs: false refusals vs pwsh 461 -> 433 of 4593 (10.04% -> 9.43%); false accepts 32 -> 33 of 103
+    (the one extra doc has a real pwsh error elsewhere, previously masked by its placeholder). ``<name>`` without ``$``
+    is deliberately left alone (it is pwsh's reserved ``<`` operator)."""
+    return _PWSH_PLACEHOLDER.sub(lambda m: "$" + m.group(1), text)
+
+
+# Language -> text rewrite applied to the parser input of ``check`` only (offsets of the other methods stay valid).
+_CHECK_NORMALISERS: dict[str, Callable[[str], str]] = {"powershell": normalise_powershell_placeholders}
 
 
 class Parser(Protocol):
@@ -64,7 +88,8 @@ class AstHashingParser(Protocol):
 
 
 _FUNC_TYPES = frozenset({"function_definition", "function_declaration", "method_declaration", "function_item",
-                         "method_definition", "local_function_statement", "constructor_declaration"})
+                         "method_definition", "local_function_statement", "constructor_declaration",
+                         "function_statement"})
 _ID_TYPES = frozenset({"identifier", "type_identifier", "field_identifier", "property_identifier",
                        "namespace_identifier", "variable_name", "name"})
 
@@ -109,6 +134,7 @@ class TreeSitterParser:
         self.name = f"tree-sitter-{lang}"
         self._parser = tree_sitter.Parser(language_obj)
         self._timeout = timeout_s
+        self._normalise = _CHECK_NORMALISERS.get(lang)
 
     def _tree(self, text: str):
         data = text.encode("utf-8", "surrogatepass")
@@ -124,6 +150,8 @@ class TreeSitterParser:
         return self._parser.parse(reader), state, data
 
     def check(self, text: str) -> Optional[str]:
+        if self._normalise is not None:
+            text = self._normalise(text)
         tree, state, _ = self._tree(text)
         if state["timed_out"]:
             return "parse_timeout"
@@ -201,6 +229,13 @@ class TreeSitterParser:
 
 
 # --- PowerShell load-directive pre-scan --------------------------------------------------------------------------------
+# RETIRED AS A GATE FOR UNTRUSTED INPUT (2026-12-07). The text layers below (pre-scan, type-literal scan, backstop) are a
+# best-effort filter in front of the pwsh worker, NOT a complete guard: four security reviews (F157-F162) each found
+# resolve bypasses. Open classes, all of which make Parser.ParseInput resolve an attacker-chosen assembly or module name
+# that the layers miss: a type literal after a static-member access (``$x::[a,X]``); a newline inside a nested bracket;
+# ``[a[[],X]``; a backslash in generic arguments. Do not treat a document that passes these layers as safe to hand to
+# pwsh. The default PowerShell syntax gate is tree-sitter-pwsh (loads nothing); ``PowerShellParser`` /
+# ``ParserRegistry.with_powershell`` require ``trusted_input=True`` and may only see text the operator wrote.
 # Parser.ParseInput resolves what some constructs name while it parses: ``using module X`` looks X up (PSModulePath, or
 # X as a path), ``using assembly X`` loads X, and ``Import-DscResource -ModuleName X`` inside a ``configuration`` block
 # looks X up. A UNC or relative X in crawled text would make this host open it (SMB/NTLM credential leak, code load).
@@ -213,7 +248,8 @@ class TreeSitterParser:
 # certain token start (start of text, whitespace, newline, ``;,(){}|&``, after a comment or after a continuation that
 # was itself at a token start); elsewhere they are refused unless both readings provably agree (``@'`` whose quoted-part
 # reading ends on the same quote, ``$(`` whose inside holds no quote, comment, backtick or ``${``). Unterminated
-# strings, here-strings, comments, ``${...}`` and ``$(...)`` are refused too (fail closed). Documents that contain none
+# strings, here-strings, comments, ``${...}`` and ``$(...)`` are refused too (fail closed; the nesting-depth cap and the
+# per-here-string alternative reading are bounded, the latter without a second recursion). Documents that contain none
 # of the words every directive needs (``_PS_CANDIDATES``), and no ``[`` whose type literal the scan would refuse
 # anywhere in the raw text (``_PS_TYPE_REFUSAL``), are not tokenized at all: no refusal of the scan could matter for
 # them. Constructs that switch pwsh's tokenizer into a raw mode are refused outright: ``--%``
@@ -513,17 +549,20 @@ def _ps_type_literal_end(text: str, i: int) -> int:
 
     The head may follow any whitespace, newlines included (``[<newline>a, X]`` resolves X). A comma directly inside a
     bracket that starts a type (the outer one, or a generic argument written ``[[a, X]]``) is an assembly separator;
-    inside a bracket that follows a type name (``Dictionary[string, int]``, ``int[,]``) it separates arguments. Not a
-    type literal: a head that is not a letter or ``_`` (``[1,2]``, ``[$i,$j]``, ``['a','b']``), a newline after the
-    head and a character outside type-name syntax (``[Parameter(Mandatory, Position=0)]``). Fail closed: a comment
+    inside a bracket that follows a type name (``Dictionary[string, int]``, ``int[,]``) it separates arguments. This scan
+    reads a head that is not a letter or ``_`` (``[1,2]``, ``[$i,$j]``, ``['a','b']``) and a newline or other character
+    outside type-name syntax after the head (``[Parameter(Mandatory, Position=0)]``) as "not a type literal" at every
+    bracket depth. That is NOT what pwsh does everywhere: a newline inside a NESTED bracket, a backslash in generic
+    arguments and ``[a[[],X]`` still resolve ``X`` in pwsh 7.7, and the scan misses them (open bypass classes, see the
+    note above the pre-scan). Fail closed: a comment
     opener (``#`` or ``<#``) anywhere inside, head included (pwsh skips block comments there and reads ``#`` after a
     name as part of it: ``[a <#c#>, X]``, ``[#c<newline>a, X]`` and ``[a#b, X]`` all resolve), a backtick other than a
     generic arity (``List`1``), nesting deeper than ``_PS_TYPE_MAX_DEPTH`` and a literal longer than
     ``_PS_TYPE_SCAN_LIMIT`` chars (leading whitespace included) are refused, never skipped.
-    Cost: the leading-whitespace run belongs to this ``[`` alone; past it a scan never passes ``_PS_TYPE_SCAN_LIMIT``
-    chars, and a character is reached by at most ``_PS_TYPE_MAX_DEPTH + 1`` scans (a scan that ends early returns -1
-    only at a character outside the literal, and closed inner literals are skipped by the caller), so the check is
-    linear in the document."""
+    Cost: one scan never passes ``_PS_TYPE_SCAN_LIMIT`` chars past the leading-whitespace run. The number of scans a
+    single character can take part in is NOT proven to be bounded by ``_PS_TYPE_MAX_DEPTH + 1`` (a scan that returns -1
+    early leaves the inner brackets to be rescanned by the caller), so linear cost is not guaranteed for adversarial
+    nesting."""
     k = _PS_TYPE_HEAD.match(text, i).end()                # always matches: text[i] == "["
     c = _ps_char(text, k)
     if c in ("#", "`") or (c == "<" and _ps_char(text, k + 1) == "#"):
@@ -607,9 +646,13 @@ def _ps_subexpr_close(text: str, i: int) -> int:
     raise _ps_untokenizable("unterminated $( in a string")
 
 
-def _ps_dq_end(text: str, i: int, here: bool, depth: int, out: list[str], requires: list[str]) -> int:
+def _ps_dq_end(text: str, i: int, here: bool, depth: int, out: list[str], requires: list[str],
+               scan_inner: bool = True) -> int:
     """Body of a double-quoted string (``here``: of an ``@"`` here-string, with ``i`` on the header newline). The code
-    of every ``$(...)`` is scanned recursively; everything else is data. Returns the index after the terminator."""
+    of every ``$(...)`` is scanned recursively; everything else is data. Returns the index after the terminator.
+    ``scan_inner=False`` only walks over each ``$(...)`` (found by paren counting, which fixes the end offset without
+    reading the inside) so a caller that wants the end offset alone does not recurse a second time: scanning both
+    readings of every nested ``@"`` was exponential in the nesting depth."""
     while True:
         m = _PS_DQ_SPECIAL.search(text, i)
         if m is None:
@@ -624,9 +667,10 @@ def _ps_dq_end(text: str, i: int, here: bool, depth: int, out: list[str], requir
             nxt = _ps_char(text, j + 1)
             if nxt == "(":
                 close = _ps_subexpr_close(text, j + 2)
-                out.append("$(")
-                _ps_scan_code(text[j + 2:close], depth + 1, out, requires)
-                out.append(")")
+                if scan_inner:
+                    out.append("$(")
+                    _ps_scan_code(text[j + 2:close], depth + 1, out, requires)
+                    out.append(")")
                 i = close + 1
             elif nxt == "{":
                 i = _ps_braced_var_end(text, j + 2)
@@ -730,7 +774,7 @@ def _ps_scan_code(text: str, depth: int, out: list[str], requires: list[str]) ->
                 scratch: list[str] = []
                 try:
                     alt = (_ps_sq_end(text, i + 2) if nxt in _PS_SQ
-                           else _ps_dq_end(text, i + 2, False, depth, scratch, []))
+                           else _ps_dq_end(text, i + 2, False, depth, scratch, [], scan_inner=False))
                 except _PsRefusal:
                     alt = -1
                 if alt != end - 1:
@@ -1042,8 +1086,19 @@ def _remove_worker_root(root: str, proc: Optional[subprocess.Popen]) -> None:
         _LOG.warning("could not remove pwsh worker temp directory %s: %s", root, exc)
 
 
+class PowerShellTrustError(ValueError):
+    """The pwsh worker was requested without ``trusted_input=True``."""
+
+
 class PowerShellParser:
     """PowerShell syntax check through one long-lived ``pwsh`` worker (``Parser.ParseInput``; parse only, never run).
+
+    NEVER give it crawled or third-party text. ``Parser.ParseInput`` resolves attacker-chosen assembly and module names
+    (relative paths included) while it parses, before any check of ours can stop it, and the text layers below
+    (:func:`prescan_powershell`) are a best-effort filter with known open bypasses, not a guard (four failed security
+    reviews, F157-F162). The constructor therefore refuses to build without an explicit ``trusted_input=True``, which
+    asserts that every document handed to ``check`` was written by the operator (fixtures, own scripts). The corpus gate
+    for PowerShell is the tree-sitter-pwsh parser (:class:`TreeSitterParser`), which loads nothing.
 
     Every document first goes through :func:`prescan_powershell`; one that holds a module/assembly load directive, that
     the pre-scan cannot tokenize with confidence, or whose text (strings and comments included) spells a directive for
@@ -1057,7 +1112,14 @@ class PowerShellParser:
     by detail. Constructor raises :class:`PowerShellUnavailable` when ``pwsh`` is absent or fails its start-up handshake.
     """
 
-    def __init__(self, timeout_s: float = 10.0, pwsh: Optional[str] = None, startup_timeout_s: float = 60.0):
+    def __init__(self, timeout_s: float = 10.0, pwsh: Optional[str] = None, startup_timeout_s: float = 60.0,
+                 *, trusted_input: bool = False):
+        if trusted_input is not True:
+            raise PowerShellTrustError(
+                "PowerShellParser runs real pwsh Parser.ParseInput, which resolves attacker-chosen assembly and module names "
+                "(relative paths included) before any of our checks can stop it; it must never see crawled or third-party "
+                "text. Pass trusted_input=True only for text the operator wrote. The corpus PowerShell gate is "
+                "tree-sitter-pwsh (ParserRegistry().with_tree_sitter()).")
         exe = pwsh if pwsh is not None else shutil.which("pwsh")
         if not exe:
             raise PowerShellUnavailable("pwsh (PowerShell 7+) not found on PATH")
@@ -1214,6 +1276,35 @@ class PowerShellParser:
             return "parser_crash"
 
 
+class TieredPowerShellParser:
+    """Tree-sitter first, then the pwsh worker only on documents tree-sitter accepted. A tree-sitter refusal is final, so
+    the pwsh worker never sees a document the pure parser already refused. The token-AST / comment capabilities are
+    tree-sitter's and are delegated to it."""
+
+    def __init__(self, tree_sitter_parser: "TreeSitterParser", worker: "PowerShellParser"):
+        self.tree_sitter = tree_sitter_parser
+        self.worker = worker
+        self.name = f"{tree_sitter_parser.name}+{worker.name}"
+
+    def check(self, text: str) -> Optional[str]:
+        verdict = self.tree_sitter.check(text)
+        if verdict is not None:
+            return verdict
+        return self.worker.check(text)
+
+    def function_ast_hashes(self, text: str, min_tokens: int = 30) -> set[int]:
+        return self.tree_sitter.function_ast_hashes(text, min_tokens)
+
+    def rename_identifiers(self, text: str, prefix: str = "renamed_") -> str:
+        return self.tree_sitter.rename_identifiers(text, prefix)
+
+    def comment_spans(self, text: str) -> list[tuple[int, int]]:
+        return self.tree_sitter.comment_spans(text)
+
+    def close(self) -> None:
+        self.worker.close()
+
+
 class ParserRegistry:
     """Language -> parser. ``with_tree_sitter`` adds a grammar per language whose wheel is installed."""
 
@@ -1229,32 +1320,69 @@ class ParserRegistry:
     def available(self) -> list[str]:
         return sorted(self._parsers)
 
-    def with_tree_sitter(self, langs: Iterable[str] = tuple(_TREE_SITTER_MODULES)) -> "ParserRegistry":
+    def with_tree_sitter(self, langs: Optional[Iterable[str]] = None, *, require: Iterable[str] = ()) -> "ParserRegistry":
+        """Adds a grammar per language whose wheel is installed (``langs=None``: every language in the map, including
+        ``powershell`` via tree-sitter-pwsh). A language in ``require`` that cannot be loaded raises ``ParserUnavailable``
+        naming the package (fail closed) instead of being skipped. If a pwsh worker was registered earlier, it is kept as
+        the second opinion behind the new tree-sitter PowerShell parser (see ``TieredPowerShellParser``)."""
+        required = set(require)
+        wanted = list(_TREE_SITTER_MODULES if langs is None else langs)
         try:
             import tree_sitter
         except ImportError:
+            if required:
+                pkgs = sorted({_TREE_SITTER_MODULES[l][0].replace("_", "-") for l in required if l in _TREE_SITTER_MODULES})
+                raise ParserUnavailable(f"the PyPI package tree-sitter is not importable, so the parsers required for "
+                                        f"{sorted(required)} cannot load (they also need {', '.join(pkgs) or 'a grammar package'})") from None
             return self
-        for lang in langs:
+        for lang in wanted:
             if lang in self._parsers and lang in ("python", "json"):
                 continue
             mod_name, attr = _TREE_SITTER_MODULES.get(lang, (None, None))  # type: ignore[assignment]
             if not mod_name:
+                if lang in required:
+                    raise ParserUnavailable(f"no tree-sitter grammar is mapped for required language {lang!r}")
                 continue
             try:
                 mod = importlib.import_module(mod_name)
-                self._parsers[lang] = TreeSitterParser(lang, tree_sitter.Language(getattr(mod, attr)()))
-            except (ImportError, AttributeError, TypeError, ValueError):
+                ts_parser = TreeSitterParser(lang, tree_sitter.Language(getattr(mod, attr)()))
+            except (ImportError, AttributeError, TypeError, ValueError) as exc:
+                if lang in required:
+                    pkg = mod_name.replace("_", "-")
+                    raise ParserUnavailable(
+                        f"the {lang} syntax check needs the PyPI package {pkg} (module {mod_name}), which failed to load: {exc}"
+                    ) from exc
                 continue
+            existing = self._parsers.get(lang)
+            if isinstance(existing, PowerShellParser):
+                self._parsers[lang] = TieredPowerShellParser(ts_parser, existing)
+            else:
+                self._parsers[lang] = ts_parser
+        for lang in required:
+            if lang not in self._parsers:
+                raise ParserUnavailable(f"required language {lang!r} has no parser (not requested from with_tree_sitter)")
         return self
 
-    def with_powershell(self, *, required: bool = False, timeout_s: float = 10.0) -> "ParserRegistry":
-        """Registers the pwsh-backed ``powershell`` parser. Without pwsh nothing is registered (so ``require`` drops
-        with ``parser_unavailable`` and ``calibrate`` says ``tag_only``); ``required=True`` raises instead."""
+    def with_powershell(self, *, trusted_input: bool = False, required: bool = False,
+                        timeout_s: float = 10.0) -> "ParserRegistry":
+        """Opt-in pwsh worker, only for text the operator wrote: pwsh ``Parser.ParseInput`` resolves attacker-chosen
+        assembly and module names (relative paths included) before any of our checks can stop it, so it must never see
+        crawled or third-party text. ``trusted_input=True`` is required (``PowerShellTrustError`` otherwise); no
+        production caller passes it. It is NOT part of the default registry. Order when both are registered, in either call order: the
+        tree-sitter PowerShell parser runs first and the pwsh worker only sees documents tree-sitter accepted. With no
+        tree-sitter PowerShell parser the pwsh worker stands alone. Without pwsh nothing is registered (``require`` then
+        drops with ``parser_unavailable`` and ``calibrate`` says ``tag_only``); ``required=True`` raises instead."""
         try:
-            self._parsers["powershell"] = PowerShellParser(timeout_s=timeout_s)
+            worker = PowerShellParser(timeout_s=timeout_s, trusted_input=trusted_input)
         except PowerShellUnavailable:
             if required:
                 raise
+            return self
+        existing = self._parsers.get("powershell")
+        if isinstance(existing, TreeSitterParser):
+            self._parsers["powershell"] = TieredPowerShellParser(existing, worker)
+        else:
+            self._parsers["powershell"] = worker
         return self
 
     def comment_spans(self, lang: str, text: str) -> Optional[list[tuple[int, int]]]:

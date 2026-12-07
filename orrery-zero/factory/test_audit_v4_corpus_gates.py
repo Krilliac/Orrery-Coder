@@ -227,3 +227,31 @@ def test_workers_output_matches_single_worker(tmp_path):
     assert A.main(_common(split, raw, tmp_path, o1) + ["--workers", "1"]) == 0
     assert A.main(_common(split, raw, tmp_path, o2) + ["--workers", "2"]) == 0
     assert _stable(o1) == _stable(o2)
+
+
+def test_audit_registry_defaults_to_tree_sitter_powershell_and_never_builds_the_pwsh_worker(monkeypatch):
+    from import_external import parsing
+    from import_external.parsing import ParserUnavailable
+    built = []
+
+    class Forbidden:
+        def __init__(self, *_a, **_k):
+            built.append(1)
+            raise AssertionError("pwsh started")
+
+    monkeypatch.setattr(parsing, "PowerShellParser", Forbidden)
+    monkeypatch.setattr(A, "_REGISTRIES", {})
+    reg = A._registry()
+    assert built == []
+    ps = reg.get("powershell")
+    assert ps is None or ps.name == "tree-sitter-powershell"
+    if ps is None:  # no grammar wheel: auditing PowerShell is an error naming the package, not a skipped check
+        with pytest.raises(ParserUnavailable, match="tree-sitter-pwsh"):
+            A._registry(True)
+
+
+def test_audit_has_no_pwsh_option(tmp_path):
+    with pytest.raises(SystemExit):
+        A.main(["--split-dir", str(tmp_path), "--raw-dir", str(tmp_path), "--shard-manifest", str(tmp_path / "m.json"),
+                "--out", str(tmp_path / "o"), "--pwsh-second-opinion"])
+    assert "pwsh" not in A.__dict__.get("_registry").__code__.co_names

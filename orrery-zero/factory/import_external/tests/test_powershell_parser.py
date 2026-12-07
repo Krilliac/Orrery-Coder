@@ -24,7 +24,7 @@ V4_PS = Path(os.environ.get("ORRERY_V4_SPLIT", "D:/OrreryData/split_ml_v4"))
 def ps():
     if shutil.which("pwsh") is None:
         pytest.skip("pwsh not on PATH")
-    parser = PowerShellParser(timeout_s=30.0)
+    parser = PowerShellParser(timeout_s=30.0, trusted_input=True)
     yield parser
     parser.close()
 
@@ -69,7 +69,7 @@ def test_parse_only_nothing_is_executed(ps, tmp_path):
 
 @needs_pwsh
 def test_worker_restarts_after_death():
-    with PowerShellParser(timeout_s=30.0) as p:
+    with PowerShellParser(timeout_s=30.0, trusted_input=True) as p:
         assert p.check("1 + 1") is None
         p._proc.kill()
         p._proc.wait()
@@ -85,7 +85,7 @@ def test_timeout_is_reported_and_worker_recovers():
         def flush(self): pass
         def close(self): pass
 
-    with PowerShellParser(timeout_s=30.0) as p:
+    with PowerShellParser(timeout_s=30.0, trusted_input=True) as p:
         assert p.check("1") is None
         real_stdin = p._proc.stdin
         p._proc.stdin = _Sink()
@@ -116,7 +116,7 @@ def test_using_module_and_assembly_refused_and_never_loaded(ps, tmp_path):
 
 @needs_pwsh
 def test_registry_and_gate_with_pwsh():
-    reg = ParserRegistry().with_powershell(required=True)
+    reg = ParserRegistry().with_powershell(trusted_input=True, required=True)
     try:
         ctx = ctx_for(make_spec(), parsers=reg)
         gate = ParseGate({"powershell": "require"})
@@ -132,14 +132,14 @@ def test_registry_and_gate_with_pwsh():
 def test_no_pwsh_constructor_refuses(monkeypatch):
     monkeypatch.setattr(parsing.shutil, "which", lambda *_a, **_k: None)
     with pytest.raises(PowerShellUnavailable):
-        PowerShellParser()
+        PowerShellParser(trusted_input=True)
     with pytest.raises(PowerShellUnavailable):
-        ParserRegistry().with_powershell(required=True)
+        ParserRegistry().with_powershell(trusted_input=True, required=True)
 
 
 def test_no_pwsh_enforce_refuses_instead_of_passing(monkeypatch):
     monkeypatch.setattr(parsing.shutil, "which", lambda *_a, **_k: None)
-    reg = ParserRegistry().with_powershell()           # not required: nothing registered
+    reg = ParserRegistry().with_powershell(trusted_input=True)           # not required: nothing registered
     assert reg.get("powershell") is None
     ctx = ctx_for(make_spec(), parsers=reg)
     row = mk_row("function f { \n", lang="powershell", path="a.ps1")
@@ -153,7 +153,7 @@ def test_no_pwsh_enforce_refuses_instead_of_passing(monkeypatch):
 
 def test_unrunnable_pwsh_refuses(tmp_path):
     with pytest.raises(PowerShellUnavailable):
-        PowerShellParser(pwsh=str(tmp_path / "no-such-pwsh.exe"))
+        PowerShellParser(pwsh=str(tmp_path / "no-such-pwsh.exe"), trusted_input=True)
 
 
 def _generated_good_files(n: int) -> list[str]:
@@ -744,7 +744,7 @@ def test_worker_starts_with_scrubbed_environment_and_empty_cwd(monkeypatch, tmp_
     monkeypatch.setenv("ORRERY_TEST_SECRET", "must-not-leak")
     monkeypatch.setattr(parsing.subprocess, "Popen", fake_popen)
     with pytest.raises(PowerShellUnavailable):
-        PowerShellParser(pwsh=str(tmp_path / "pwsh-stand-in"))
+        PowerShellParser(pwsh=str(tmp_path / "pwsh-stand-in"), trusted_input=True)
     args, env = seen["args"], seen["env"]
     assert args[1:4] == ["-NoLogo", "-NoProfile", "-NonInteractive"] and args[4] == "-EncodedCommand"
     assert not any(a.lower().startswith("-ex") for a in args[1:])        # never -ExecutionPolicy (or -ex Bypass)
@@ -771,7 +771,7 @@ def test_worker_temp_directory_removed_when_popen_raises_anything(monkeypatch, t
 
     monkeypatch.setattr(parsing.subprocess, "Popen", fake_popen)
     with pytest.raises(Boom):
-        PowerShellParser(pwsh=str(tmp_path / "pwsh-stand-in"))
+        PowerShellParser(pwsh=str(tmp_path / "pwsh-stand-in"), trusted_input=True)
     assert not os.path.exists(os.path.dirname(seen["cwd"]))
 
 
@@ -799,7 +799,7 @@ def test_handshake_that_is_json_but_not_an_object_is_unavailable(monkeypatch, tm
 
     monkeypatch.setattr(parsing.subprocess, "Popen", fake_popen)
     with pytest.raises(PowerShellUnavailable):
-        PowerShellParser(pwsh=str(tmp_path / "pwsh-stand-in"), startup_timeout_s=5.0)
+        PowerShellParser(pwsh=str(tmp_path / "pwsh-stand-in"), startup_timeout_s=5.0, trusted_input=True)
     assert not os.path.exists(os.path.dirname(seen["cwd"]))
 
 
@@ -850,7 +850,7 @@ def raw_ps():
     """A worker that tests drive through ``_ask`` (no pre-scan): only harmless local inputs go through it."""
     if shutil.which("pwsh") is None:
         pytest.skip("pwsh not on PATH")
-    parser = PowerShellParser(timeout_s=30.0)
+    parser = PowerShellParser(timeout_s=30.0, trusted_input=True)
     yield parser
     parser.close()
 
@@ -904,7 +904,7 @@ def test_worker_alone_passes_type_literals_without_an_assembly_part(raw_ps):
 @needs_pwsh
 def test_check_restarts_the_worker_after_a_load_report(monkeypatch):
     monkeypatch.setattr(parsing, "prescan_powershell", lambda text: None)       # both layers bypassed
-    with PowerShellParser(timeout_s=30.0) as p:
+    with PowerShellParser(timeout_s=30.0, trusted_input=True) as p:
         assert p.check("1\n") is None
         assert p.check(TYPE_ASSEMBLY_BYPASSES["plain"]) == "load_directive"
         assert p._proc is None                                                  # killed: its state may be polluted
@@ -937,7 +937,7 @@ def test_worker_module_path_is_empty(raw_ps):
 
 @needs_pwsh
 def test_worker_temp_directory_removed_on_close():
-    p = PowerShellParser(timeout_s=30.0)
+    p = PowerShellParser(timeout_s=30.0, trusted_input=True)
     root = p._root
     assert root is not None and os.path.isdir(root)
     assert p.check("Write-Output 1\n") is None
