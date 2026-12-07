@@ -495,7 +495,7 @@ _HEADER_PATTERNS: tuple[tuple[str, "re.Pattern[str]"], ...] = tuple(
         ("eupl", r"european\s{1,8}union\s{1,8}public\s{1,8}licen[cs]e"),
         ("osl", r"open\s{1,8}software\s{1,8}licen[cs]e"),
         ("cc_by_sa", r"creative\s{1,8}commons\s{1,8}attribution[\s\-]{1,4}sharealike|creativecommons\.org/licenses/by-sa"
-                     r"|\bcc[\s\-]{1,3}by[\s\-]{1,3}sa\b"),
+                     r"|\bcc[\s\-]{1,3}by[\s\-]{1,3}sa\b|creative\s{1,8}commons\s{1,8}by[\s\-]{1,3}sa\b"),
         ("epl", r"eclipse\s{1,8}public\s{1,8}licen[cs]e"),
         ("cddl", r"common\s{1,8}development\s{1,8}and\s{1,8}distribution\s{1,8}licen[cs]e"),
         ("cecill", r"\bcecill(?:-[a-z0-9.]{1,4})?\b"),
@@ -519,7 +519,8 @@ def _header_hit(text: str) -> Optional[str]:
 _RESTRICTED_PATTERNS: tuple[tuple[str, "re.Pattern[str]"], ...] = tuple(
     (name, re.compile(rx, re.IGNORECASE)) for name, rx in (
         ("cc_by_nc_nd", r"\bcc[\s\-]{1,3}by[\s\-]{1,3}n[cd]\b|creativecommons\.org/licenses/by-n[cd]"
-                        r"|creative\s{1,8}commons\s{1,8}attribution[\s\-]{1,4}(?:non[\s\-]?commercial|no[\s\-]?deriv)"),
+                        r"|creative\s{1,8}commons\s{1,8}(?:attribution[\s\-]{1,4})?(?:non[\s\-]?commercial|no[\s\-]?deriv)"
+                        r"|creative\s{1,8}commons\s{1,8}by[\s\-]{1,3}n[cd]\b"),
     ))
 # A match that is itself the object of a compatibility remark ("GPL-compatible", "compatible with the GPL", "non-GPL",
 # "not GPL") is not copyleft. The exemption looks only at the words immediately around the match, never at the whole
@@ -533,10 +534,21 @@ _COMPAT = re.compile(r"compatib|\bnon[\s\-]?gpl\b|\bgpl[\s\-]?free\b|\bnot\s{1,4
 # ``@license X`` docblock tags and ``License: X`` comment keys (PHP/WordPress/Drupal style headers). The value is read up
 # to ``_KV_VALUE_MAX`` characters; a line the cap cut is ``uncertain`` (the file quarantines, see ``_kv_collect``).
 _KV_VALUE_MAX = 100
+_EMPH = r"(?:\*{1,3}|__?)"   # markdown emphasis around a key (``**License:**``, ``__License__:``)
 _LICENSE_KV = re.compile(
-    r"^[ \t]{0,20}(?P<mark>/\*[*!]{0,2}|\*|//[/!]?|#{1,3}|--|;{1,2}|<!--|\"\"\"|''')?[ \t]{0,4}"
-    r"(?:@licen[cs]e[ \t]{0,3}:?[ \t]{1,4}|licen[cs]e(?:[-_ ]?(?:expression|identifier))?(?::(?!:)[ \t]{0,4}|[ \t]{1,3}:(?!:)[ \t]{1,4}))"
+    r"^[ \t]{0,20}(?P<mark>/\*[*!]{0,2}|\*|//[/!]?|#{1,3}|--|;{1,2}|<!--|\"\"\"|''')?[ \t]{0,4}(?:[-+][ \t]{1,3})?" + _EMPH + "?"
+    r"(?:@licen[cs]e[ \t]{0,3}:?[ \t]{1,4}|(?:package)?licen[cs]e(?:[-_ ]?(?:expression|identifier|declared|concluded|info[-_ ]?in[-_ ]?file))?"
+    + _EMPH + "?(?::(?!:)" + _EMPH + r"?[ \t]{0,4}|[ \t]{1,3}:(?!:)" + _EMPH + r"?[ \t]{1,4}))"
     rf"(?P<val>[^\r\n]{{1,{_KV_VALUE_MAX}}})", re.IGNORECASE | re.MULTILINE)
+# ``@license X`` anywhere in a line (``/*! foo v1 | @license MIT */``); the value ends at a comment closer.
+_AT_LICENSE = re.compile(rf"(?<![\w@.])@licen[cs]e(?:[ \t]{{0,3}}:)?[ \t]{{1,4}}(?P<val>[^\r\n]{{1,{_KV_VALUE_MAX}}})", re.IGNORECASE)
+_COMMENT_END = re.compile(r"\*/|-->")
+# ``License: X`` in prose (markdown, html, text): after a sentence end or a table pipe (``Some text. License: MIT``,
+# ``| License | MIT |``); the value ends at the sentence end or the next pipe.
+_LICENSE_KV_PROSE = tuple(re.compile(rx, re.IGNORECASE) for rx in (
+    r"(?:[.!?;>)]|\|)[ \t]{1,4}" + _EMPH + r"?licen[cs]e" + _EMPH + r"?:" + _EMPH + rf"?[ \t]{{1,4}}(?P<val>[^\r\n]{{1,{_KV_VALUE_MAX}}})",
+    r"\|[ \t]{0,4}" + _EMPH + r"?licen[cs]e" + _EMPH + rf"?[ \t]{{0,4}}\|[ \t]{{1,4}}(?P<val>[^|\r\n]{{1,{_KV_VALUE_MAX}}})"))
+_PROSE_CUT = re.compile(r"\.(?:[ \t]|$)|[ \t]\|")
 # A bare ``license: str`` / ``License: Optional[String]`` line in code (a field or type annotation, no comment marker)
 # declares nothing; it is read for drop evidence only.
 _KV_ANNOTATION = re.compile(
@@ -554,7 +566,7 @@ _CODE_LANGS = frozenset((
 # is found but cannot be fully read (a cut by a cap, an unclosed list, an unknown object shape, text after the value) is
 # ``uncertain`` and quarantines.
 _DECL_KEY = re.compile(
-    r"""(?<![A-Za-z0-9])(?:__)?licen[cs]e(?P<pl>s)?(?P<sfx>[-_](?:expression|identifier))?(?:__)?(?P<q>["'])?(?P<gap>[ \t\r\n]*)"""
+    r"""(?<![A-Za-z0-9])(?:__)?licen[cs]e(?P<pl>s)?(?P<sfx>[-_](?:expression|identifier|name|type|spdx|id)(?![A-Za-z0-9]))?(?P<lf>-file(?![A-Za-z0-9]))?(?P<dot>\.(?:text|expression|spdx|id|name|type)(?![A-Za-z0-9]))?(?:__)?(?P<q>["'])?(?P<gap>[ \t\r\n]*)"""
     r"""(?P<op>::=|:=|\?=|\+=|=>|=(?![=~])|:(?!:))?""", re.IGNORECASE)
 _DECL_VALUE_MAX = 1000   # characters of one quoted declaration value read
 _DECL_LIST_MAX = 64      # values (or objects) of one declaration list read
@@ -589,11 +601,18 @@ _XML_OPEN = re.compile(
     r"""<(?:[A-Za-z_][\w.\-]{0,40}:)?licen[cs]e(?P<pl>s)?(?=[\s/>])"""
     r"""(?P<attrs>(?:[ \t\r\n]+[\w:.\-]{1,40}[ \t]*=[ \t]*(?:"[^"]{0,300}"|'[^']{0,300}'))*[ \t\r\n]*/?)>""", re.IGNORECASE)
 _XML_CLOSE = re.compile(r"</(?:[A-Za-z_][\w.\-]{0,40}:)?licen[cs]e(?P<pl>s)?[ \t\r\n]*>", re.IGNORECASE)
-_XML_ATTR_ID = re.compile(r"""(?:^|\s)(?:spdx|spdx[-_]id|spdxid|id|name|value|key|expression|identifier)[ \t]*=[ \t]*(?:"([^"]*)"|'([^']*)')""",
+_XML_ATTR_ID = re.compile(r"""(?:^|\s)(?P<k>spdx|spdx[-_]id|spdxid|id|name|value|key|expression|identifier|type)[ \t]*=[ \t]*(?:"(?P<a>[^"]*)"|'(?P<b>[^']*)')""",
                           re.IGNORECASE)
+_XML_TYPE_KINDS = frozenset(("expression", "file", "text", "url", "uri", "string"))  # ``type=`` values that are no licence id
 _XML_CHILD = re.compile(r"<(?:[\w.\-]{1,40}:)?([\w.\-]{1,40})(?=[\s/>])[^>]{0,500}?(?:/>|>(.*?)</(?:[\w.\-]{1,40}:)?\1[ \t\r\n]*>)",
                         re.DOTALL)
 _XML_TAGS = re.compile(r"<[^>]{0,500}>")
+# ``<meta name="license" content="X">`` (html) and the MSBuild / nuspec properties ``<PackageLicenseExpression>X</...>``
+_META_TAG = re.compile(r"<meta\b([^<>]{1,600})>", re.IGNORECASE)
+_META_ATTR = re.compile(r"""([\w:.\-]{1,40})[ \t\r\n]*=[ \t\r\n]*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))""")
+_META_NAMES = frozenset(("license", "licence", "dc.license", "dcterms.license", "dc.licence", "dcterms.licence"))
+_MSBUILD_LIC = re.compile(r"<(PackageLicenseExpression|PackageLicenseUrl|licenseUrl)(?:[ \t][^<>]{0,200})?>([^<]{0,300})</\1[ \t]*>",
+                          re.IGNORECASE)
 _XML_ID_TAGS = frozenset(("name", "id", "spdx", "spdxid", "spdx-id", "identifier", "expression", "value", "key", "type", "text"))
 _XML_URL_TAGS = frozenset(("url", "uri", "link", "href"))
 _KV_TAIL = re.compile(r"(?:\*/|-->|\"\"\"|''')[\s\S]{0,8}$")
@@ -604,7 +623,8 @@ _INI_SECTION = re.compile(r"^\[[A-Za-z0-9_.:\- ]{1,64}\][ \t]*$", re.MULTILINE)
 # Declaration files: a bare (unquoted) ``license = X`` at the start of a line is the value; elsewhere a bare word after a
 # key is an expression (a variable, a type) and is read for drop evidence only.
 _DECLARATIVE = frozenset(("makefile", "make", "ini", "cfg", "conf", "properties", "toml", "cmake", "gradle", "spec", "env"))
-_NOOP_LANGS = frozenset(("cmake", "gradle", "groovy", "ruby", "rb"))  # ``set(LICENSE "GPL")``, ``license "MIT"``: no operator
+_GRADLE_LANGS = frozenset(("gradle", "groovy", "kotlin", "kt", "kts"))
+_NOOP_LANGS = frozenset(("cmake", "gradle", "groovy", "kotlin", "kt", "kts", "ruby", "rb"))  # ``set(LICENSE "GPL")``, ``license "MIT"``: no operator
 _BARE_LINE_PREFIX = re.compile(r"[ \t]*(?:export[ \t]+|override[ \t]+|set[ \t]*\([ \t]*)?[\w.\-$()@]*")
 _SIGNATURE = re.compile(r"\b(?:def|function|func|fn|fun|lambda|sub|proc|method)\b[^\n]*$")
 # Sites read as drop evidence only: a key inside a comment line or a string literal, an unquoted key in prose
@@ -636,7 +656,7 @@ def _ckey(key: str) -> str:
 _PAIRS = {"(": ")", "[": "]", "{": "}", "<": ">"}
 
 
-# Residual risk of the declaration scanner (import-gate-1.4.0), kept as adversarial-only: a deliberate evader can still
+# Residual risk of the declaration scanner (import-gate-1.5.0), kept as adversarial-only: a deliberate evader can still
 # KEEP a file whose licence is declared by
 #   - a key or value assembled at run time ("lic" + "ense", getattr, ``license = LICENSE_TEXT`` defined elsewhere,
 #     ``license=lookup("x")``): a bare word after a key in code is read for drop evidence only;
@@ -645,12 +665,14 @@ _PAIRS = {"(": ")", "[": "]", "{": "}", "<": ">"}
 #   - a licence kept in another file (``{file = "LICENSE"}`` quarantines, a bare ``LICENSE`` file name does not);
 #   - a def whose parameter list starts on an earlier line than the key (``def f(`` newline ``license='x')``): read as a
 #     declaration, so an unknown default quarantines (never a false KEEP);
-#   - gradle/groovy ``license { name 'X' }`` without ``=`` (quarantines, never read), keys with other suffixes
-#     (``license_name``, ``licenseType``; only ``-expression`` / ``-identifier`` are read);
+#   - keys with other suffixes (``licenseType``, ``license_key``; read: ``-expression``, ``-identifier``, ``_name``, ``_type``,
+#     ``_spdx``, ``_id``, TOML ``license.text`` and ``license-file``), a ``License:`` in the middle of a prose sentence
+#     (read after a sentence end or a table pipe only);
 #   - prose that states a licence without a key, a header phrase or an SPDX line ("this project is MIT"): the header,
 #     shingle and bare-token scans are the only cover there.
-# A bare ``BSD`` is read as ``BSD-3-Clause`` and a bare ``Apache`` as ``Apache-2.0``: every BSD and Apache variant is permissive or
-# attribution in the policy, so the choice cannot admit a restricted licence; ``SEE LICENSE IN <file>`` and ``@license React`` stay unknown.
+# A bare ``BSD`` is read as ``BSD-3-Clause`` and a bare ``Apache`` as ``Apache-2.0``: an assumption that a bare name is the
+# plain licence (the policy also lists ``BSD-3-Clause-No-Military-License`` / ``-No-Nuclear-License`` as restricted_other and
+# ``BSD-Protection`` as copyleft; those need their full id). ``SEE LICENSE IN <file>`` and ``@license React`` stay unknown.
 class _DeclReader:
     """Reads the value after a licence key (``_DECL_KEY`` ended at ``pos``) by hand. State: one reader per scan, owned by
     the calling thread; ``hard`` collects values that must classify (an unknown one quarantines), ``soft`` values that
@@ -880,6 +902,8 @@ class _DeclReader:
                 d -= 1
             elif c in ",;" and d == 0:
                 return i
+            elif c == "\n" and d == 0 and self.lang in _GRADLE_LANGS:
+                return i  # a Gradle statement ends at its line
             i += 1
         if lim < n:
             self.bad.append("object_too_long")
@@ -915,12 +939,26 @@ class _DeclReader:
                     self.bad.append("object_unreadable")
                     return n
                 key, i = km.group(0), km.end()
+                if key.endswith(".set") and self.lang in _GRADLE_LANGS:
+                    key, i = key[:-4], i - 4  # Kotlin DSL ``name.set("MIT")``: the key is ``name``
             i = self.skip_ws(i, True)
-            om = _OBJ_OP.match(s, i)
-            if om is None:
-                self.bad.append("object_unreadable")
-                return n
-            i = self.skip_ws(om.end(), True)
+            paren = False
+            if self.lang in _GRADLE_LANGS and s.startswith(".set", i):
+                # Kotlin DSL ``name.set("MIT")``
+                k = self.skip_ws(i + 4, False)
+                if k >= n or s[k] != "(":
+                    self.bad.append("object_unreadable")
+                    return n
+                i = self.skip_ws(k + 1, True)
+                paren = True
+            elif self.lang in _GRADLE_LANGS and s[i:i + 1] in ("'", '"'):
+                pass  # Groovy ``name 'MIT'``: no operator
+            else:
+                om = _OBJ_OP.match(s, i)
+                if om is None:
+                    self.bad.append("object_unreadable")
+                    return n
+                i = self.skip_ws(om.end(), True)
             kl = _ckey(key.lstrip(":"))
             if kl in _ID_KEYS or _LICENSE_JSON_KEY.match(kl):
                 j = self.value(i, depth, True, True)
@@ -938,6 +976,14 @@ class _DeclReader:
                 inherit += 1 if kl in _INHERIT_KEYS else 0
                 other += 1
                 i = self._skip_expr(i)
+            if paren:
+                k = self.skip_ws(i, True)
+                if k >= n or s[k] != ")":
+                    k = self._skip_expr(i)  # ``url.set(uri("..."))``: the rest of the call
+                if k >= n or s[k] != ")":
+                    self.bad.append("object_unreadable")
+                    return n
+                i = k + 1
         if ids:
             self.soft.extend(urls)
         elif urls:
@@ -953,7 +999,11 @@ class _DeclReader:
         if self.bare_hard and not flow:
             e = s.find("\n", i)
             e = n if e < 0 else e
-            raw = re.sub(r"[ \t]+(?:#|//).*$", "", s[i:e].rstrip("\r")).strip().rstrip(",;").strip()
+            raw = s[i:e].rstrip("\r")
+            cm = _TRAIL_COMMENT.search(raw)  # linear: one pass, no backtracking over the whitespace run
+            if cm:
+                raw = raw[:cm.start()]
+            raw = raw.strip().rstrip(",;").strip()
             if len(raw) > _DECL_VALUE_MAX:
                 self.bad.append("value_too_long")
                 return e
@@ -1061,11 +1111,11 @@ for _spdx, _names in (
     ("Apache-2.0", ("apache", "apache20", "apache 20", "apache 2.0", "apache 2", "apache2", "apache2.0", "asl 2.0", "asl2", "apache 2.0 apache 2", "alv2",
                     "apache license 2.0", "apache.org licenses license 2.0")),
     ("BSD-3-Clause", ("bsd", "bsd 3c", "bsd 3 clause", "bsd 3", "bsd3", "bsd3clause", "new bsd", "modified bsd", "revised bsd",
-                      "3 clause bsd", "bsd new", "bsd style", "bsd like")),
+                      "3 clause bsd", "bsd new")),
     ("BSD-2-Clause", ("bsd 2c", "bsd 2 clause", "bsd 2", "bsd2", "bsd2clause", "simplified bsd", "freebsd", "2 clause bsd", "bsd simplified")),
     ("BSD-4-Clause", ("bsd 4 clause", "bsd 4", "original bsd", "4 clause bsd")),
-    ("ISC", ("isc",)), ("Unlicense", ("unlicense", "the unlicense")), ("Zlib", ("zlib", "zlib libpng")),
-    ("PSF-2.0", ("psf", "python software foundation", "psf 2.0")), ("BSL-1.0", ("boost", "bsl 1.0", "boost 1.0")),
+    ("ISC", ("isc",)), ("Unlicense", ("unlicense", "the unlicense")), ("Zlib", ("zlib", "zlib libpng")), ("libpng-2.0", ("libpng",)), ("Artistic-2.0", ("artistic 2.0", "artistic2", "artistic 2")),
+    ("PSF-2.0", ("psf", "python", "python software foundation", "psf 2.0")), ("BSL-1.0", ("boost", "bsl 1.0", "boost 1.0")),
     ("CC0-1.0", ("cc0", "cc0 1.0", "cc0 1.0 universal", "cc zero")), ("WTFPL", ("wtfpl",)), ("0BSD", ("0bsd",)),
 ):
     for _nm in _names:
@@ -1074,7 +1124,16 @@ _NAME_DROP = frozenset(("the", "license", "licence", "licensed", "licenses", "so
 _OPEN_SOURCE_SLUGS = {"bsd-license": "BSD-3-Clause", "mit-license": "MIT", "apache2.0": "Apache-2.0", "apache-2.0": "Apache-2.0",
                       "bsd-3-clause": "BSD-3-Clause", "bsd-2-clause": "BSD-2-Clause", "mit": "MIT", "isc": "ISC",
                       "zlib": "Zlib", "bsl-1.0": "BSL-1.0", "unlicense": "Unlicense", "psf-2.0": "PSF-2.0"}
+_TRAIL_COMMENT = re.compile(r"[ \t](?:#|//)")
+_HASH_COMMENT = re.compile(r"[ \t]#")
 _PAREN = re.compile(r"[ \t]*\([^()]{0,200}\)")
+_PAREN_OK = frozenset(("expat", "the license", "license", "c", "tm", "r"))
+# clarifications that name the licence again and restrict nothing: a clause count (``BSD License (3-clause)``), a version
+# (``(v2)``, ``(2.0+)``, ``(or later)``), a bare pointer to the licence file (``(see the file LICENSE or <url>)``)
+_PAREN_OK_RX = re.compile(
+    r"\d[- ]?clause(?: bsd)?|v?\d{1,3}(?:\.\d{1,3}){0,2}\+?|version \d{1,3}(?:\.\d{1,3}){0,2}|or later|only"
+    r"|(?:see |in |per )?(?:the )?(?:file )?(?:licen[cs]e|copying)(?:\.(?:md|txt|rst))?(?: file)?(?: or https?://\S{1,200})?",
+    re.IGNORECASE)
 _NAME_SPLIT = re.compile(r"(\s+(?:and|or|with)\s+|\s*[/&]\s*)", re.IGNORECASE)
 
 
@@ -1119,17 +1178,34 @@ def _url_id(value: str) -> Optional[str]:
 def normalise_licence_value(value: str) -> Optional[str]:
     """A common-name or url spelling of a declared licence read as an SPDX expression, or ``None`` when ``value`` has no
     such reading. Used only after the value failed to classify (``unknown_spdx``), and its result is classified by the
-    same policy, so a copyleft name still drops. ``MIT/Apache-2.0`` is ``MIT OR Apache-2.0``; ``BSD`` alone is
-    ``BSD-3-Clause`` (every BSD variant is permissive or attribution in the policy, so the choice cannot admit a
-    restricted licence). ``SEE LICENSE IN <file>`` and ``@license React`` are not names and stay unknown."""
+    same policy, so a copyleft name still drops. ``MIT/Apache-2.0`` is ``MIT OR Apache-2.0``. The one generous mapping
+    is an explicit assumption: a bare ``BSD`` is the plain ``BSD-3-Clause`` (the policy also lists restricted or
+    copyleft BSD-family ids such as ``BSD-3-Clause-No-Military-License`` and ``BSD-Protection``, which are never
+    reached from a bare name), and a bare ``Apache`` is ``Apache-2.0``; ``BSD style`` / ``BSD-like`` stay unknown.
+    ``SEE LICENSE IN <file>``, ``@license React`` and any value with an unrecognised parenthetical remark are not
+    names and stay unknown."""
     v = value.strip().strip("<>").strip()
     u = _url_id(v)
     if u is not None:
         return u
     if len(v) > 300:
         return None
-    # a parenthetical remark (``(Expat)``, ``(the "License")``, ``(https://www.apache.org/licenses/)``) names nothing more
-    bare = _PAREN.sub("", v).strip(" \t,;.")
+    # a parenthetical is dropped only when it is a known licence url or name (``(Expat)``, ``(MIT)``,
+    # ``(https://www.apache.org/licenses/LICENSE-2.0)``) or on a small allow-list (``(the "License")``); any other remark
+    # (``(with Commons Clause)``, ``(personal use only)``, ``(modified)``) may restrict the licence: the value stays unknown
+    restricted = False
+
+    def _paren(mo: "re.Match[str]") -> str:
+        nonlocal restricted
+        inner = re.sub(r"[\"'\u201c\u201d]", "", mo.group(0).strip()[1:-1]).strip()
+        if (inner.lower() not in _PAREN_OK and _PAREN_OK_RX.fullmatch(inner.rstrip(" .")) is None
+                and _url_id(inner) is None and _name_id(inner) is None):
+            restricted = True
+        return ""
+
+    bare = _PAREN.sub(_paren, v).strip(" \t,;.")
+    if restricted or "(" in bare or ")" in bare:
+        return None
     if "://" in bare or not bare or bare.lower() in _NULLISH:
         return None  # ``none (public domain)`` is not read as the id ``NONE``
     pieces = _NAME_SPLIT.split(bare)
@@ -1308,19 +1384,44 @@ class FileLicenceScanner:
         n_lines = len(lines)
 
         def clean(v: str) -> str:
-            v = re.sub(r"[ \t]+#.*$", "", v.strip()).strip().rstrip(",").strip()
+            v = v.strip()
+            hm = _HASH_COMMENT.search(v)
+            if hm:
+                v = v[:hm.start()]
+            v = v.strip().rstrip(",").strip()
             if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
                 v = v[1:-1]
             return v.strip()
 
+        prefix_counts: dict[str, list[int]] = {}
+
+        def prefix(ch: str) -> list[int]:
+            if ch not in prefix_counts:
+                acc = [0]
+                for ln in lines:
+                    acc.append(acc[-1] + ln.count(ch))
+                prefix_counts[ch] = acc
+            return prefix_counts[ch]
+
         def gather(body: str, idx: int, opener: str, closer: str) -> Optional[str]:
-            buf = body
+            """``body`` plus the following lines (at most ``_YAML_BLOCK_LINES``) up to the line that closes the collection,
+            or ``None``. A window with no closing character at all is refused in O(1) from prefix counts, so a document of
+            unclosed ``license: [`` lines stays linear."""
+            need = 1 if opener == "[" else 0
+            closes = body.count(closer)
+            opens = body.count(opener)
+            pc = prefix(closer)
+            last = min(n_lines - 1, idx + _YAML_BLOCK_LINES)
+            if closes == 0 and pc[last + 1] - pc[idx + 1] == 0:
+                return None
+            parts = [body]
             j = idx
-            while buf.count(closer) < buf.count(opener) + (1 if opener == "[" else 0) \
-                    and j + 1 < n_lines and j - idx < _YAML_BLOCK_LINES:
+            while closes < opens + need and j + 1 < n_lines and j - idx < _YAML_BLOCK_LINES:
                 j += 1
-                buf += " " + lines[j]
-            return buf if buf.count(closer) >= buf.count(opener) + (1 if opener == "[" else 0) else None
+                parts.append(lines[j])
+                closes += lines[j].count(closer)
+                opens += lines[j].count(opener)
+            return " ".join(parts) if closes >= opens + need else None
 
         def map_values(mp: str) -> None:
             ids = [clean(x) for x in _YAML_MAP_ID.findall(mp)]
@@ -1534,7 +1635,7 @@ class FileLicenceScanner:
         return out
 
     @staticmethod
-    def _xml_values(text: str, bad: list[str], soft: list[str], blob_soft: bool = False) -> list[str]:
+    def _xml_values(text: str, bad: list[str], soft: list[str]) -> list[str]:
         """Values of XML ``<license>`` elements (any namespace prefix, comments and CDATA inside, ``<name>`` / ``<url>``
         children in any order, ``type="expression"`` text, id attributes). A ``<licenses>`` container is read through its
         ``<license>`` children. An element that does not close within ``_XML_READ_MAX`` characters, or whose children
@@ -1543,8 +1644,13 @@ class FileLicenceScanner:
         for m in _XML_OPEN.finditer(text):
             attrs = m.group("attrs") or ""
             plural = bool(m.group("pl"))
+            has_id = False  # the element names a licence in an attribute (``<license type="MIT">``)
             if not plural:
-                out.extend((a if a is not None else b).strip() for a, b in _XML_ATTR_ID.findall(attrs) if (a or b))
+                for am in _XML_ATTR_ID.finditer(attrs):
+                    val = (am.group("a") if am.group("a") is not None else am.group("b")).strip()
+                    if val and not (am.group("k").lower() == "type" and val.lower() in _XML_TYPE_KINDS):
+                        out.append(val)
+                        has_id = True
             if attrs.rstrip().endswith("/"):
                 continue
             if plural:
@@ -1578,8 +1684,10 @@ class FileLicenceScanner:
                     other += 1
             leftover = html.unescape(_XML_TAGS.sub("", _XML_CHILD.sub("", body))).strip()
             if leftover:
-                # free text of several lines inside code or prose is a licence text, not a name: drop evidence only
-                (soft if blob_soft and ("\n" in leftover or len(leftover) > 200) else out).append(leftover)
+                # an element that already names its licence in an attribute may carry the licence text as free text: that
+                # text is drop evidence only. Without an id attribute the text is the declaration: it is classified and
+                # quarantined when unknown (``<license>`` / ``See license.txt or http://.../MS-PL`` / ``</license>``)
+                (soft if has_id and ("\n" in leftover or len(leftover) > 200) else out).append(leftover)
             if ids:
                 out.extend(ids)
                 soft.extend(urls)
@@ -1588,6 +1696,23 @@ class FileLicenceScanner:
             elif other:
                 bad.append("xml_unknown_shape")
         return out
+
+    @staticmethod
+    def _markup_values(text: str, values: list[str], soft: list[str]) -> None:
+        """``<meta name="license" content="X">`` and ``<PackageLicenseExpression>X</PackageLicenseExpression>``: the
+        values are declarations; ``PackageLicenseUrl`` / ``licenseUrl`` are drop evidence only."""
+        for tm in _META_TAG.finditer(text):
+            attrs = {a.group(1).lower(): html.unescape(a.group(2) or a.group(3) or a.group(4) or "")
+                     for a in _META_ATTR.finditer(tm.group(1))}
+            names = {attrs.get(k, "").strip().lower() for k in ("name", "itemprop", "property")}
+            content = attrs.get("content", "").strip()
+            if content and names & _META_NAMES and content.lower() not in _NULLISH:
+                values.append(content)
+        for mm in _MSBUILD_LIC.finditer(text):
+            val = html.unescape(mm.group(2)).strip()
+            if not val:
+                continue
+            (values if mm.group(1).lower() == "packagelicenseexpression" else soft).append(val)
 
     def _kv_collect(self, text: str, lang: Optional[str]) -> tuple[list[str], list[str], list[str]]:
         """``(values, soft, bad)``: every licence value declared by a comment key, declaration, manifest field or XML
@@ -1618,6 +1743,22 @@ class FileLicenceScanner:
                 soft.append(val)
             else:
                 values.append(val)
+        if "@" in text:
+            for m in _AT_LICENSE.finditer(text):
+                val = _COMMENT_END.split(m.group("val"), 1)[0].strip(" \t*#/")
+                if "<" in val and ">" in val:
+                    hrefs = [h for h in _HREF.findall(val) if _url_id(h) is not None]
+                    val = hrefs[0] if hrefs else (_XML_TAGS.sub(" ", val).strip(" \t*#/") or val)
+                if len(m.group("val")) == _KV_VALUE_MAX and m.end() < len(text) and text[m.end()] not in "\r\n":
+                    bad.append("kv_value_cut")
+                if val and val.lower() not in _NULLISH:
+                    values.append(val)
+        if label in _PROSE_LANGS or not label:
+            for rx in _LICENSE_KV_PROSE:
+                for m in rx.finditer(text):
+                    val = _PROSE_CUT.split(m.group("val"), 1)[0].strip(" \t*_#/")
+                    if val and val.lower() not in _NULLISH:
+                        values.append(val)
         has_key = _LICENSE_KEY_ANY.search(dtext) is not None
         json_ok = False
         if label in ("json", "jsonc"):
@@ -1639,17 +1780,23 @@ class FileLicenceScanner:
                 # ``set(LICENSE "GPL")`` (cmake, upper-case key) and ``license { name = 'GPL' }`` (gradle): no operator
                 nxt = dtext[m.end():m.end() + 1]
                 key_text = m.group(0).strip()
-                if not (label in _NOOP_LANGS and m.group("gap") and not m.group("q") and not m.group("pl")
-                        and nxt not in ("", "\n", "\r")
+                if not (label in _NOOP_LANGS and (m.group("gap") or (label in _GRADLE_LANGS and nxt == "{"))
+                        and not m.group("q") and not m.group("pl") and not m.group("sfx") and not m.group("lf")
+                        and not m.group("dot") and nxt not in ("", "\n", "\r")
                         and (key_text.startswith("LICENSE") if label == "cmake" else
-                             key_text == "license" and (nxt == "{" if label in ("gradle", "groovy") else nxt in "\"':a"))):
+                             key_text == "license" and (nxt == "{" if label in _GRADLE_LANGS else nxt in "\"':a"))):
                     continue
+            if m.group("dot") and label != "toml":
+                continue  # ``license.text = ...`` is a TOML dotted key; elsewhere an attribute access
+            if m.group("lf") and (label != "toml" or op != "="):
+                continue  # Cargo ``license-file = "..."`` only (``license_files`` / ``license-files`` are not read)
             # a plural bare name (``LICENSES = ['MIT', 'GPL']``) is a licence picker in code, not a declaration; the
             # plural counts only as a quoted key (``"licenses": [...]``) or an attribute (``spec.licenses = [...]``)
             if m.group("pl") and not m.group("q") and (m.start() == 0 or dtext[m.start() - 1] != "."):
                 continue
-            if m.group("sfx") and m.start() > 0 and dtext[m.start() - 1] == "_":
-                continue  # ``SPDX_LICENSE_IDENTIFIER = "..."``: a constant name, not a ``license-identifier`` key
+            prefixed = m.start() > 0 and dtext[m.start() - 1] == "_"  # ``MY_LICENSE_NAME``: a constant, not a key
+            if m.group("sfx") and prefixed and m.group("sfx")[1:].lower() in ("expression", "identifier"):
+                continue  # ``SPDX_LICENSE_IDENTIFIER = "SPDX-License-Identifier"``: the name of a tag, not a declaration
             lo = max(0, m.start() - 200)  # the text before the key on its line, at most 200 characters
             nl = dtext.rfind("\n", lo, m.start())
             before = dtext[nl + 1:m.start()] if nl >= 0 else dtext[lo:m.start()]
@@ -1664,6 +1811,10 @@ class FileLicenceScanner:
                          or head.lstrip().startswith(_COMMENT_LEAD)                  # a comment line
                          or head.count('"') % 2 == 1 or head.count("'") % 2 == 1    # inside a string literal
                          or (label in _PROSE_LANGS and not quoted))                  # prose that names the key
+            if m.group("lf"):
+                if not soft_site and before.strip() == "":
+                    bad.append("license_file_pointer")  # the licence is in another file: never read here, never admitted
+                continue
             reader.site(m.end(), op, soft_site,
                         (declarative and not is_yaml and at_line_start and _BARE_LINE_PREFIX.fullmatch(before) is not None)
                         or (is_yaml and in_flow),
@@ -1677,8 +1828,9 @@ class FileLicenceScanner:
         if not json_ok:  # a parsed JSON document was read in full; YAML key lines of it carry nothing more
             values.extend(self._yaml_values(dtext, bad, is_yaml, soft))
         if "<" in dtext:
+            self._markup_values(dtext, values, soft)
             xml_bad: list[str] = []
-            values.extend(self._xml_values(dtext, xml_bad, soft, label in _CODE_LANGS or label in _PROSE_LANGS))
+            values.extend(self._xml_values(dtext, xml_bad, soft))
             if label not in _CODE_LANGS:  # XML held in a string of code is read for drop evidence only
                 bad.extend(xml_bad)
         return values, soft, bad

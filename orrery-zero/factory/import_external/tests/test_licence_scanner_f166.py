@@ -223,9 +223,9 @@ def test_spdx_line_pattern_is_built_from_the_cap_constant_f166():
     assert "{_SPDX_LINE_MAX}" in line and not re.search(r"\{1,\d+\}", line)
 
 
-def test_gate_version_is_1_4_0():
+def test_gate_version_is_1_5_0():
     import import_external
-    assert import_external.GATE_VERSION == "import-gate-1.4.0"
+    assert import_external.GATE_VERSION == "import-gate-1.5.0"
 
 
 # =====================================================================================================================
@@ -290,7 +290,7 @@ KEY_FORMS = [
     _case("set(LICENSE \"GPL-3.0\")\n", "cmake", "DROP"),
     _case("set(LICENSE \"Weird\")\n", "cmake", "QUARANTINE"),
     _case("license { name = 'GPL-3.0' }\n", "gradle", "DROP"),
-    _case("licenses {\n  license {\n    name 'GPL-3.0'\n  }\n}\n", "gradle", "QUARANTINE"),
+    _case("licenses {\n  license {\n    name 'GPL-3.0'\n  }\n}\n", "gradle", "DROP"),
     _case('license = { text = "GPL-3.0" }\n', "toml", "DROP"),
     _case('license = { file = "LICENSE" }\n', "toml", "QUARANTINE"),
     _case('license = { workspace = true }\n', "toml", "KEEP"),
