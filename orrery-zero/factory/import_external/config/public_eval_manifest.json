@@ -1,0 +1,794 @@
+{
+  "root_env": "ORRERY_PUBLIC_EVAL_ROOT",
+  "schema": "orrery-public-evals-v1",
+  "sets": {
+    "arc_challenge": {
+      "hf_dataset": "allenai/ai2_arc",
+      "license": "cc-by-sa-4.0",
+      "path": "arc_challenge/problems.jsonl",
+      "revision": "210d026faf9955653af8916fad021475a3f00453",
+      "rows": 1172,
+      "sha256": "a00c3127fa2437025957049bb97760ce0e7e974bcf5a918b7621f36ab9c3fed8",
+      "sources": [
+        {
+          "bytes": 203808,
+          "file": "ARC-Challenge/test-00000-of-00001.parquet",
+          "sha256": "62f03257e737aed263f55c6abf87c7bb0028a44a6bdd2a26eb1279eb42c1d1e9"
+        }
+      ],
+      "split": "ARC-Challenge test"
+    },
+    "arc_easy": {
+      "hf_dataset": "allenai/ai2_arc",
+      "license": "cc-by-sa-4.0",
+      "path": "arc_easy/problems.jsonl",
+      "revision": "210d026faf9955653af8916fad021475a3f00453",
+      "rows": 2376,
+      "sha256": "00feb782af96f8b74a16f63b6cb72246b3ee5c84b74342342302564afad8b846",
+      "sources": [
+        {
+          "bytes": 346257,
+          "file": "ARC-Easy/test-00000-of-00001.parquet",
+          "sha256": "4160597d618ae851c7eb04e281574f3f654776216ac6b6641588d64527b47177"
+        }
+      ],
+      "split": "ARC-Easy test"
+    },
+    "bfcl": {
+      "hf_dataset": "gorilla-llm/Berkeley-Function-Calling-Leaderboard",
+      "license": "apache-2.0",
+      "path": "bfcl/problems.jsonl",
+      "revision": "61fc0608cfd831fcfbbaa676ebdfef0ed963eeda",
+      "rows": 8852,
+      "sha256": "f68014ee85e3aba2135469ff14b7b9208b27f04c4b74ebf43caab19f12374efe",
+      "sources": [
+        {
+          "bytes": 24980,
+          "file": "BFCL_v3_chatable.json",
+          "sha256": "bb119651f897dceaba2936633a0048a2acdf040be5cf2fd26fcfea3a6d69031a"
+        },
+        {
+          "bytes": 82066,
+          "file": "BFCL_v3_exec_multiple.json",
+          "sha256": "180ccd36814856574a2a488e026ace22ef2631fe17f404a8a4168ceffaab4cb6"
+        },
+        {
+          "bytes": 56281,
+          "file": "BFCL_v3_exec_parallel.json",
+          "sha256": "67826cdd638e1416a3b9f0243872ce91b95f438b467faa3f8d9351e80d39153d"
+        },
+        {
+          "bytes": 73943,
+          "file": "BFCL_v3_exec_parallel_multiple.json",
+          "sha256": "e3134c946b215d34a79dbe3eef0fbfe78f9e3a18e67e9a9adf891f01b2e7977d"
+        },
+        {
+          "bytes": 87953,
+          "file": "BFCL_v3_exec_simple.json",
+          "sha256": "120eb383a8ec801b47e56d7337b61158944ae35b935c86e8d846948fa27215f6"
+        },
+        {
+          "bytes": 160114,
+          "file": "BFCL_v3_irrelevance.json",
+          "sha256": "975f51c51f688649fd190078efd87081241e0a326f9114a2ea3c1ca2440d8690"
+        },
+        {
+          "bytes": 85919,
+          "file": "BFCL_v3_java.json",
+          "sha256": "261d327d50c1bb505614dd5f75a29167d5bd9f938e5cefefef989c325cb67848"
+        },
+        {
+          "bytes": 46713,
+          "file": "BFCL_v3_javascript.json",
+          "sha256": "b69b6a99548f72e151be7abed4beb0ed70873d3370d5b78feed75b66f33795d3"
+        },
+        {
+          "bytes": 2202715,
+          "file": "BFCL_v3_live_irrelevance.json",
+          "sha256": "0d259e1c3ab6ba06c2a51911e2f49ecaa2eac3723a4a14f183a7687955e61338"
+        },
+        {
+          "bytes": 3891342,
+          "file": "BFCL_v3_live_multiple.json",
+          "sha256": "af2520ac5bb0b05aa9b8abe14a79b87198e5a3137a707d4f5633c792330f0cee"
+        },
+        {
+          "bytes": 15649,
+          "file": "BFCL_v3_live_parallel.json",
+          "sha256": "6c26e9fdc3350cf596e6d1ea9c179cbff834761bccf562f4141ed29a839ca421"
+        },
+        {
+          "bytes": 82332,
+          "file": "BFCL_v3_live_parallel_multiple.json",
+          "sha256": "21d4b9319c1faac431e22757b367ea28917fe467364c3a4b17f16ec06d4f6e79"
+        },
+        {
+          "bytes": 54134,
+          "file": "BFCL_v3_live_relevance.json",
+          "sha256": "294ef3f21909e6f84c735faf688f5cbd72226ad012b7ea53c1e177c40cbbf053"
+        },
+        {
+          "bytes": 260128,
+          "file": "BFCL_v3_live_simple.json",
+          "sha256": "b398743e6c0dfd2a87cee97a3bc1b9b90b81edc228c3153a820a93b51186fc00"
+        },
+        {
+          "bytes": 391058,
+          "file": "BFCL_v3_multi_turn_base.json",
+          "sha256": "edaea7666e0089062c30f3ac511914d5c27414dbe9b8214488191980d873b145"
+        },
+        {
+          "bytes": 404501,
+          "file": "BFCL_v3_multi_turn_composite.json",
+          "sha256": "1fda0310e176317af7184132ff5fb5daa8ee7984b1cfbf69ce4bfb58c3151ae1"
+        },
+        {
+          "bytes": 392651,
+          "file": "BFCL_v3_multi_turn_long_context.json",
+          "sha256": "a7c2b44cfe14e243e66acbb0737970f1085460fed5793bfa0137fb4782ff8fc4"
+        },
+        {
+          "bytes": 401840,
+          "file": "BFCL_v3_multi_turn_miss_func.json",
+          "sha256": "e6cfbd225ac1182c82bfcd0a83410babd410a8cf2050942894017829e9a57e23"
+        },
+        {
+          "bytes": 403181,
+          "file": "BFCL_v3_multi_turn_miss_param.json",
+          "sha256": "21a850b8bb0b41aba63e0bbcd9b4af6c7997144180eadd4bcdf4bdfd98077c1a"
+        },
+        {
+          "bytes": 316583,
+          "file": "BFCL_v3_multiple.json",
+          "sha256": "aef168155ebd74b7ac2401198b201343bc7d16d7a3d7e0d4e6d8ee82c6969b2a"
+        },
+        {
+          "bytes": 172094,
+          "file": "BFCL_v3_parallel.json",
+          "sha256": "fad375d68295776efb63e5aa331dd884f8635e7bb50e05908113c74f14281c3c"
+        },
+        {
+          "bytes": 347080,
+          "file": "BFCL_v3_parallel_multiple.json",
+          "sha256": "8863ea8433239f55c5f016154cf0830853c89f693c6ea270396a2fa121960579"
+        },
+        {
+          "bytes": 208186,
+          "file": "BFCL_v3_rest.json",
+          "sha256": "b064f9eefc257dba383227177f570fd9038588dd058e5a9e869007f81d5cc5f2"
+        },
+        {
+          "bytes": 280474,
+          "file": "BFCL_v3_simple.json",
+          "sha256": "fbc37b2ad252bf9af985582e0e07b456173fe627d957491472ea9cef5fb83158"
+        },
+        {
+          "bytes": 152641,
+          "file": "BFCL_v3_sql.json",
+          "sha256": "2cf021e2e4f81f1097aab31763423b785b3aaa73df8203a4f4ae3900822b0d53"
+        },
+        {
+          "bytes": 15707,
+          "file": "possible_answer/BFCL_v3_java.json",
+          "sha256": "692c16dac988f24f41e26591b7c7ad9596d0d7f05d3c94d15dbf7de3f48025e5"
+        },
+        {
+          "bytes": 7529,
+          "file": "possible_answer/BFCL_v3_javascript.json",
+          "sha256": "0f5620f298eae6173f5f94d3006d068a2cce4cd7c960c2170d21904ce7b63790"
+        },
+        {
+          "bytes": 199668,
+          "file": "possible_answer/BFCL_v3_live_multiple.json",
+          "sha256": "97e90d59c5bd76c55a2920ce93e5566e9046307d3f558578f085f9d3a56c3084"
+        },
+        {
+          "bytes": 4974,
+          "file": "possible_answer/BFCL_v3_live_parallel.json",
+          "sha256": "5e3d26c9103dd25912003d3c5f681f30efc6fd2b5f8ba474450f2df21fdf6fcb"
+        },
+        {
+          "bytes": 7420,
+          "file": "possible_answer/BFCL_v3_live_parallel_multiple.json",
+          "sha256": "f5b5f360556c5feb51db46fb9f56ee4b304f4b45b161599bbb14161c98a2873f"
+        },
+        {
+          "bytes": 46971,
+          "file": "possible_answer/BFCL_v3_live_simple.json",
+          "sha256": "4a1988780cdd8a723967587614cb84a9f53aa5d6fd37f83c78a0dd7acc2f3d15"
+        },
+        {
+          "bytes": 80428,
+          "file": "possible_answer/BFCL_v3_multi_turn_base.json",
+          "sha256": "d03b360939e3ca7fe537016349f84868971340393c3d43c1dd9527b8e43102f2"
+        },
+        {
+          "bytes": 115938,
+          "file": "possible_answer/BFCL_v3_multi_turn_composite.json",
+          "sha256": "c832f27baaa589b15e1612c7f48d6de169b9cee4cce7ec6c32e78f20c4be6f25"
+        },
+        {
+          "bytes": 116024,
+          "file": "possible_answer/BFCL_v3_multi_turn_long_context.json",
+          "sha256": "07347ad66e4b304550b5f3b34e5b07864c0f1d738f8b59560fbd3c372255c504"
+        },
+        {
+          "bytes": 82136,
+          "file": "possible_answer/BFCL_v3_multi_turn_miss_func.json",
+          "sha256": "9f5a0ebb3627062be8ecfc0ffa375b4ca3cf15d9a899f3bdedea9588aa5b80eb"
+        },
+        {
+          "bytes": 82360,
+          "file": "possible_answer/BFCL_v3_multi_turn_miss_param.json",
+          "sha256": "494068e24f5e821818040662efcbb88b15d5e34b98f5d08c62806f1463523dad"
+        },
+        {
+          "bytes": 32254,
+          "file": "possible_answer/BFCL_v3_multiple.json",
+          "sha256": "244e00ce9395df948bcafc7bee64e8f9c87ef70887587d83cae45b13699f3047"
+        },
+        {
+          "bytes": 65905,
+          "file": "possible_answer/BFCL_v3_parallel.json",
+          "sha256": "3af54bf04e5b7640b03a9b6a82440f52474feb24b398f94435fd2b155c7727de"
+        },
+        {
+          "bytes": 74601,
+          "file": "possible_answer/BFCL_v3_parallel_multiple.json",
+          "sha256": "df4d2c16238c1465dc04697c273cf3ab4a450075fcd274e3dc86ad5bf0049b75"
+        },
+        {
+          "bytes": 60809,
+          "file": "possible_answer/BFCL_v3_simple.json",
+          "sha256": "2911a2bc00df82c4f999ffa64fedb0164cb88e96212ffa5972087eb91fd496ee"
+        },
+        {
+          "bytes": 20541,
+          "file": "possible_answer/BFCL_v3_sql.json",
+          "sha256": "066ee73429e1d16e0a28ee7f9a7877f313892e94f6b68fb200b14253c8d7c154"
+        }
+      ],
+      "split": "v3 question files plus possible_answer files"
+    },
+    "boolq": {
+      "hf_dataset": "google/boolq",
+      "license": "cc-by-sa-3.0",
+      "path": "boolq/problems.jsonl",
+      "revision": "35b264d03638db9f4ce671b711558bf7ff0f80d5",
+      "rows": 3270,
+      "sha256": "c81b6520f1a51a8b96de45420b3d1f78184aee00373c77852132b297f2e567ef",
+      "sources": [
+        {
+          "bytes": 1257630,
+          "file": "data/validation-00000-of-00001.parquet",
+          "sha256": "52355d11524b4b874a9b9dcc278feb10f672d52c4f4eff9872e695ede59820f8"
+        }
+      ],
+      "split": "validation"
+    },
+    "codecontests": {
+      "columns_keep": [
+        "name",
+        "description",
+        "source",
+        "difficulty",
+        "cf_contest_id",
+        "cf_index",
+        "cf_points",
+        "cf_rating",
+        "cf_tags",
+        "public_tests",
+        "solutions"
+      ],
+      "hf_dataset": "deepmind/code_contests",
+      "license": "cc-by-4.0",
+      "path": "codecontests/problems.jsonl",
+      "revision": "802411c3010cb00d1b05bad57ca77365a3c699d6",
+      "rows": 282,
+      "sha256": "1b3c144996345efb4449776aac1a043ef6a5cf7a07ddaf202e01345e3dffca19",
+      "sources": [
+        {
+          "bytes": 63077400,
+          "file": "data/test-00000-of-00001-9c49eeff30aacaa8.parquet",
+          "sha256": "aa426cbdb202bf8703b658bcb31fd1878ca7cfd33ca07d3b703dc94ca6a2b651"
+        },
+        {
+          "bytes": 51829044,
+          "file": "data/valid-00000-of-00001-5e672c5751f060d3.parquet",
+          "sha256": "02e8c1ccedae716f1e43cc813fcb7823c3db666ea92638820aba80e8cef451ab"
+        }
+      ],
+      "split": "validation+test (generated/private tests and incorrect solutions dropped)"
+    },
+    "cruxeval": {
+      "hf_dataset": "cruxeval-org/cruxeval",
+      "license": "mit",
+      "path": "cruxeval/problems.jsonl",
+      "revision": "b96af0450242eb4da433032b90998f25588a5d0f",
+      "rows": 800,
+      "sha256": "b0b63fa36c203638e38c21f2884ffe0aba2299de93e79fa315682055f555d6a6",
+      "sources": [
+        {
+          "bytes": 186873,
+          "file": "test.jsonl",
+          "sha256": "8368b81047dc5014e4caf5a2f97604eff7644e0ecd7415e3ceeb184bbc2e0c96"
+        }
+      ],
+      "split": "test"
+    },
+    "ds1000": {
+      "hf_dataset": "xlangai/DS-1000",
+      "license": "cc-by-sa-4.0",
+      "path": "ds1000/problems.jsonl",
+      "revision": "5971d92ccc491efd513c72e5f80e1e97a07a269b",
+      "rows": 1000,
+      "sha256": "e42722201a308721913d77a33bbb18fe8a9806b7cf91a7ad73c7cd89c23ba989",
+      "sources": [
+        {
+          "bytes": 3438586,
+          "file": "test.jsonl",
+          "sha256": "57b93fbde78ba5d0cc622648b1f0770a29c8cede9ad50d6cfc2d6598f8140702"
+        }
+      ],
+      "split": "test"
+    },
+    "hellaswag": {
+      "hf_dataset": "Rowan/hellaswag",
+      "license": "not stated on the dataset card",
+      "path": "hellaswag/problems.jsonl",
+      "revision": "218ec52e09a7e7462a5400043bb9a69a41d06b76",
+      "rows": 10042,
+      "sha256": "2bc407195a57477b62ad939e34237e467aef1bd0116a5459c58900517845ebd7",
+      "sources": [
+        {
+          "bytes": 6315951,
+          "file": "data/validation-00000-of-00001.parquet",
+          "sha256": "899813071e1e95efafec90f856e1987d2150fa4d020fc005df6962c259f660cd"
+        }
+      ],
+      "split": "validation"
+    },
+    "humaneval": {
+      "hf_dataset": "openai/openai_humaneval",
+      "license": "mit",
+      "path": "humaneval/problems.jsonl",
+      "revision": "7dce6050a7d6d172f3cc5c32aa97f52fa1a2e544",
+      "rows": 164,
+      "sha256": "e5ea46f61edfa7e3cbd5a86af0fb11e4a8a1048d9b905f2436be8bcdcf66f6d6",
+      "sources": [
+        {
+          "bytes": 83920,
+          "file": "openai_humaneval/test-00000-of-00001.parquet",
+          "sha256": "2f2871a15fbc95b6c683043359f4ed8e144c5a1c4f24f25f66bc51f598dfcfb6"
+        }
+      ],
+      "split": "test"
+    },
+    "humaneval_plus": {
+      "hf_dataset": "evalplus/humanevalplus",
+      "license": "apache-2.0",
+      "path": "humaneval_plus/problems.jsonl",
+      "revision": "d32357cf319e50e9c8d8dab5ea876c72b0fd321b",
+      "rows": 164,
+      "sha256": "bf8d2340c4ab60fc0bb566fd785859f3e6d605d61c12c38a256e2314ce502cc7",
+      "sources": [
+        {
+          "bytes": 2902210,
+          "file": "data/test-00000-of-00001-5973903632b82d40.parquet",
+          "sha256": "4436f5c03d77c17e0cbc57543b90665b5c1266f55a43992a5ed7922cd34a7558"
+        }
+      ],
+      "split": "test"
+    },
+    "lambada": {
+      "hf_dataset": "EleutherAI/lambada_openai",
+      "license": "mit",
+      "path": "lambada/problems.jsonl",
+      "revision": "900124bf3b8235c6daf21033af9948b3f07346c4",
+      "rows": 5153,
+      "sha256": "05ae9755847286957976eca1a513750eeb542019e97af8837baa488483398d78",
+      "sources": [
+        {
+          "bytes": 1157764,
+          "file": "default/test/default.parquet",
+          "sha256": "99d8a9e54cda761c6340ddd4fa6feda7f846ffb0e716afa52968dea75495eea7"
+        }
+      ],
+      "split": "test (OpenAI version)"
+    },
+    "livecodebench": {
+      "columns_drop": [
+        "private_test_cases"
+      ],
+      "hf_dataset": "livecodebench/code_generation_lite",
+      "license": "cc",
+      "path": "livecodebench/problems.jsonl",
+      "revision": "0fe84c3912ea0c4d4a78037083943e8f0c4dd505",
+      "rows": 1055,
+      "sha256": "3404b525f8ce35b8f652fafc811b60295cba7c11ccac5f5db418853508d79c2c",
+      "sources": [
+        {
+          "bytes": 1252609773,
+          "file": "test.jsonl",
+          "sha256": "2bd02b38beb48e8c46b5b9987095d999ff38cd8efc255ea5d58974317c48f63f"
+        },
+        {
+          "bytes": 713377060,
+          "file": "test2.jsonl",
+          "sha256": "095df7c5daf15f882c51a9deb84085cff1e073495a5dbcf95015a564d485f3a3"
+        },
+        {
+          "bytes": 623360766,
+          "file": "test3.jsonl",
+          "sha256": "28ed26cc83363ce3f1fe2d5fad9f8393077beb1907b167a31bd3b32f80801b79"
+        },
+        {
+          "bytes": 1204644685,
+          "file": "test4.jsonl",
+          "sha256": "d711138ddaebfcf5f8ec6a4283ee677298c0f5c5d374a235af92aaf0584510da"
+        },
+        {
+          "bytes": 557699297,
+          "file": "test5.jsonl",
+          "sha256": "7f77571c2a6df0c2a72a3277650309f67e01e0008e18117e624633df53f81214"
+        },
+        {
+          "bytes": 134303240,
+          "file": "test6.jsonl",
+          "sha256": "bb4c364f71921c4495a6ad15abe1a927350b720009f4933e2e71f8af0f6fd1f5"
+        }
+      ],
+      "split": "test, releases v1-v6 (private_test_cases dropped: compressed blobs)"
+    },
+    "mbpp": {
+      "hf_dataset": "google-research-datasets/mbpp",
+      "license": "cc-by-4.0",
+      "path": "mbpp/problems.jsonl",
+      "revision": "4bb6404fdc6cacfda99d4ac4205087b89d32030c",
+      "rows": 974,
+      "sha256": "6ebd46002ff05f9416a52b4d8791ef34576f3c7ab21b978548912068dfb6b4b0",
+      "sources": [
+        {
+          "bytes": 7878,
+          "file": "full/prompt-00000-of-00001.parquet",
+          "sha256": "a053e4bb85ceb77430ae80592addb4ca4dc6ba087592f9e04537800ee88b7431"
+        },
+        {
+          "bytes": 87223,
+          "file": "full/train-00000-of-00001.parquet",
+          "sha256": "09d125ca31edacb7800be8c67c45abff618faf0214ff551291817d06bdb914ae"
+        },
+        {
+          "bytes": 25144,
+          "file": "full/validation-00000-of-00001.parquet",
+          "sha256": "3f0ec060987432d99fe8fb409d31e6c67445b208a01741c5583517c80a10fe80"
+        },
+        {
+          "bytes": 115824,
+          "file": "full/test-00000-of-00001.parquet",
+          "sha256": "566fd53060ffba5766dace1d1e2f4c38906781526de222b0dfbdbc325b696c77"
+        }
+      ],
+      "split": "full config, all splits (prompt+train+validation+test)"
+    },
+    "mbpp_plus": {
+      "hf_dataset": "evalplus/mbppplus",
+      "license": "apache-2.0",
+      "path": "mbpp_plus/problems.jsonl",
+      "revision": "b2d74c91837c3f2a20c1299ae98133cbe7cfa077",
+      "rows": 378,
+      "sha256": "638a1af25846b29d819e396844082fd1d162f37504a8203124263f0f4cf53986",
+      "sources": [
+        {
+          "bytes": 1129135,
+          "file": "data/test-00000-of-00001-d5781c9c51e02795.parquet",
+          "sha256": "dc20030b3788fccf617444edcb34138ef13d7e4fafd17bfcb8c1279dbb12399b"
+        }
+      ],
+      "split": "test"
+    },
+    "multipl_e": {
+      "hf_dataset": "nuprl/MultiPL-E",
+      "license": "mit",
+      "path": "multipl_e/problems.jsonl",
+      "revision": "28441b6024e71d4a1c1c0f6bf171c935cd5a43f2",
+      "rows": 12667,
+      "sha256": "336a29229ace8721755ef79bf23bae2bcb0105102e13178e0ddce9eec7b442e9",
+      "sources": [
+        {
+          "bytes": 76995,
+          "file": "humaneval-adb/test-00000-of-00001.parquet",
+          "sha256": "7ce1f695fae9856d235f9e09d06c38dc306d4a20b578f4a125b052ce74fcca3c"
+        },
+        {
+          "bytes": 70395,
+          "file": "humaneval-clj/test-00000-of-00001.parquet",
+          "sha256": "a9da8c597ccb4061edb9c8c3c04325ca884b893864867e58cabd7e26bc1b3918"
+        },
+        {
+          "bytes": 83221,
+          "file": "humaneval-cpp/test-00000-of-00001.parquet",
+          "sha256": "f4492dd06d3280dd32aa6245d806f00553350be3fc45454aeff3c71b29196ce6"
+        },
+        {
+          "bytes": 82080,
+          "file": "humaneval-cs/test-00000-of-00001.parquet",
+          "sha256": "cfbfb0bf7d899a3f01f7a130274abf85c46cad678305a98143310abaf2759c54"
+        },
+        {
+          "bytes": 70027,
+          "file": "humaneval-d/test-00000-of-00001.parquet",
+          "sha256": "e999c444d9c67c2b12e664aabcdfdb6f175fd5a00a2a221d1ef5b9c2e3c8b362"
+        },
+        {
+          "bytes": 75805,
+          "file": "humaneval-dart/test-00000-of-00001.parquet",
+          "sha256": "a71b4ff5f86ae5cc1b8824bfafe2ce3edc2be94a0c1811ea45457e8cb1c4efa7"
+        },
+        {
+          "bytes": 74798,
+          "file": "humaneval-elixir/test-00000-of-00001.parquet",
+          "sha256": "aa9cfa090acd4657ec782efbc15494f7644f92a7ee691a1d5692ee3bd8148fd0"
+        },
+        {
+          "bytes": 78121,
+          "file": "humaneval-go/test-00000-of-00001.parquet",
+          "sha256": "0ea500a7b7a05e80d42512d77a9a8362ba3372d1792a19cd5da79818aa0bb5a2"
+        },
+        {
+          "bytes": 69373,
+          "file": "humaneval-hs/test-00000-of-00001.parquet",
+          "sha256": "cd43a81ef3e18d5c489564379dc6fdb1df02dcb2608b94599f38e7646ca138ec"
+        },
+        {
+          "bytes": 86178,
+          "file": "humaneval-java/test-00000-of-00001.parquet",
+          "sha256": "b9cce8fdfc46963aa9c9db85eaa8411d151fb9cb82e94b57b4106884eab28b6c"
+        },
+        {
+          "bytes": 68620,
+          "file": "humaneval-jl/test-00000-of-00001.parquet",
+          "sha256": "65620849ce6af8c5115ef5172222d4eae8272fa49575da85fc496fdbfce17c54"
+        },
+        {
+          "bytes": 70034,
+          "file": "humaneval-js/test-00000-of-00001.parquet",
+          "sha256": "037debd61e3e98ee9da684054ef522d45200ce622ae36b2fab3bbb27769fa51d"
+        },
+        {
+          "bytes": 67117,
+          "file": "humaneval-lua/test-00000-of-00001.parquet",
+          "sha256": "63d86357339a12d56d83f32944443b5e890c8cc308c7318b9150480c1480436c"
+        },
+        {
+          "bytes": 68199,
+          "file": "humaneval-ml/test-00000-of-00001.parquet",
+          "sha256": "f821c250c6beedf0c9739037a84d214fe7c1dac2dea2869033b91bc377e01a24"
+        },
+        {
+          "bytes": 75195,
+          "file": "humaneval-php/test-00000-of-00001.parquet",
+          "sha256": "d3fe53578f7fbb76db944237b011f52ab61982601b6e7971de183836d97f0428"
+        },
+        {
+          "bytes": 77247,
+          "file": "humaneval-pl/test-00000-of-00001.parquet",
+          "sha256": "bdd4a07c29cc1d8d65b58bbf32e203156ed988ef24af4f2c0760dc245bf5c6ce"
+        },
+        {
+          "bytes": 71602,
+          "file": "humaneval-r/test-00000-of-00001.parquet",
+          "sha256": "91579137a533bdee64a0a7712e1714aa9397ae77b4375b493ee08d234bcfde89"
+        },
+        {
+          "bytes": 72942,
+          "file": "humaneval-rb/test-00000-of-00001.parquet",
+          "sha256": "636f909f9f6b2b6f70892035ea9c4fbe272ae43aff96ce82793167fed4ad1bea"
+        },
+        {
+          "bytes": 70785,
+          "file": "humaneval-rkt/test-00000-of-00001.parquet",
+          "sha256": "361a03e8e1f69954e3cb70adadb16721eea6e84f94f35def7ecd7cf8abf7aa27"
+        },
+        {
+          "bytes": 75300,
+          "file": "humaneval-rs/test-00000-of-00001.parquet",
+          "sha256": "92dba15e4da4deb4dbae5e15ce1712c95ec5a63c3ead69886271470309d9d314"
+        },
+        {
+          "bytes": 80950,
+          "file": "humaneval-scala/test-00000-of-00001.parquet",
+          "sha256": "24873f8f8f0afcac5bef53bbb71a892284024a87ea9abd8d6a03237a8ad76b72"
+        },
+        {
+          "bytes": 67691,
+          "file": "humaneval-sh/test-00000-of-00001.parquet",
+          "sha256": "a472100ae3a45b51ee445ab40343aa19950b58081565f3e75bbe0f0979012901"
+        },
+        {
+          "bytes": 78057,
+          "file": "humaneval-swift/test-00000-of-00001.parquet",
+          "sha256": "164396c1955127d130dae7d39d02a58f39e23590e78ad273fe1c05e4c884f7df"
+        },
+        {
+          "bytes": 70294,
+          "file": "humaneval-ts/test-00000-of-00001.parquet",
+          "sha256": "b9090cc4e5a0c06e671811f63d7c35737f8393f1b9d44685472d5a7b1877d136"
+        },
+        {
+          "bytes": 100314,
+          "file": "mbpp-adb/test-00000-of-00001.parquet",
+          "sha256": "b16ee6cb0ff81e6fb3ece2efcafb1b0761b080830d0d08fff8d95bc682dc5b81"
+        },
+        {
+          "bytes": 76741,
+          "file": "mbpp-clj/test-00000-of-00001.parquet",
+          "sha256": "ee3c64175d55bc4b455fac8c9249804fc9c4bd1a7aaa91e76eda68c6db3e0a29"
+        },
+        {
+          "bytes": 97734,
+          "file": "mbpp-cpp/test-00000-of-00001.parquet",
+          "sha256": "1f1c96f54f381b70f71ade353cb2754b1429181adb814b18f6b0a823f6ec438a"
+        },
+        {
+          "bytes": 99239,
+          "file": "mbpp-cs/test-00000-of-00001.parquet",
+          "sha256": "92de984507738af72bcfb7be97382f1f5679e6417d6b719ad0aed381b677641f"
+        },
+        {
+          "bytes": 73269,
+          "file": "mbpp-d/test-00000-of-00001.parquet",
+          "sha256": "cb2c58bff16cc3ee464273741cb2a83da223619fab3129375374684d0a6a92e7"
+        },
+        {
+          "bytes": 84803,
+          "file": "mbpp-elixir/test-00000-of-00001.parquet",
+          "sha256": "a86290c25d97644e242c5f17d4b848550cd4ae540c623053bcdc7b177e724396"
+        },
+        {
+          "bytes": 93635,
+          "file": "mbpp-go/test-00000-of-00001.parquet",
+          "sha256": "bd55cddf40ac595e8cd7b7788f6f4684c31e130c90fc451b450ac911dc5628b7"
+        },
+        {
+          "bytes": 71870,
+          "file": "mbpp-hs/test-00000-of-00001.parquet",
+          "sha256": "00823f7405add1da3108e05cba9e159eeb132e0da7185535bc13c24a6be87e71"
+        },
+        {
+          "bytes": 99991,
+          "file": "mbpp-java/test-00000-of-00001.parquet",
+          "sha256": "bdcd577b56a0a66b340c6326569e9b4234c21860a373474d7d5c1d93658e620f"
+        },
+        {
+          "bytes": 77046,
+          "file": "mbpp-jl/test-00000-of-00001.parquet",
+          "sha256": "b01dd5f590a675d10cb2f53ae970ed50f42f3bceb2890f2517e66eabe93aeb2a"
+        },
+        {
+          "bytes": 78109,
+          "file": "mbpp-js/test-00000-of-00001.parquet",
+          "sha256": "2e30c57e2e31be8b30af2b18fce6245730a3a520cd79fe16088066c55330ed1d"
+        },
+        {
+          "bytes": 78701,
+          "file": "mbpp-lua/test-00000-of-00001.parquet",
+          "sha256": "49955f8bfa1b832628005ec3426df297ed66fb195d734e6e6799bb72b364a069"
+        },
+        {
+          "bytes": 69995,
+          "file": "mbpp-ml/test-00000-of-00001.parquet",
+          "sha256": "3984536d16d51bd9185546f441cf60bde4b1c1727010c33e1871dbdb455f4c3a"
+        },
+        {
+          "bytes": 82614,
+          "file": "mbpp-php/test-00000-of-00001.parquet",
+          "sha256": "82d9fd8dfdb7bf5b484887c343a3041c0ceb16409fa743fd23dda7e305e43efb"
+        },
+        {
+          "bytes": 83295,
+          "file": "mbpp-pl/test-00000-of-00001.parquet",
+          "sha256": "59765bb6e948ecdd2323dbedbc3d9eb6542d37ceaec89a6625775538df167fce"
+        },
+        {
+          "bytes": 78685,
+          "file": "mbpp-r/test-00000-of-00001.parquet",
+          "sha256": "62bba763b0a0550abbf7790263a2faf8078e739cb314dbc2d31a1c76c7bb62ac"
+        },
+        {
+          "bytes": 82986,
+          "file": "mbpp-rb/test-00000-of-00001.parquet",
+          "sha256": "ed478a353b966763656bbf2c72c61a6690f8e77a02a8f6c513cc5eb010911ab7"
+        },
+        {
+          "bytes": 77882,
+          "file": "mbpp-rkt/test-00000-of-00001.parquet",
+          "sha256": "546e5fcd8321f18620d1e9d5bd93d49fa544596edd5bcd782cf2e84b65f4cb70"
+        },
+        {
+          "bytes": 72084,
+          "file": "mbpp-rs/test-00000-of-00001.parquet",
+          "sha256": "e1a8bad3f3dd05b465ab9545331c30a25a48779bb60a356c84a7954837ae7e4e"
+        },
+        {
+          "bytes": 92626,
+          "file": "mbpp-scala/test-00000-of-00001.parquet",
+          "sha256": "cea0a67b62cf1834ff330e00d3a198e242f8dbddbf1c5e2ae5c8a458386d6d45"
+        },
+        {
+          "bytes": 69685,
+          "file": "mbpp-sh/test-00000-of-00001.parquet",
+          "sha256": "f9eb6e1bc0a8e999cd153d44e1d635a37663f573f89198e240f08f6a8cd366b5"
+        },
+        {
+          "bytes": 89609,
+          "file": "mbpp-swift/test-00000-of-00001.parquet",
+          "sha256": "4f73ef2153d7107e8a9c1d334c94390779eed93ceca1ecd32eaf4e219f5b666d"
+        },
+        {
+          "bytes": 78505,
+          "file": "mbpp-ts/test-00000-of-00001.parquet",
+          "sha256": "5c1568f14e601ed3cf94219c9cc4f5de4cb3c46e790ded9c54ad4b11b5c8edd1"
+        }
+      ],
+      "split": "test, every humaneval-<lang> and mbpp-<lang> config"
+    },
+    "nl2sh_alfa": {
+      "hf_dataset": "westenfelder/NL2SH-ALFA",
+      "license": "mit",
+      "path": "nl2sh_alfa/problems.jsonl",
+      "revision": "a99cb5784cf5c2a42b1cc26c1903d9c3b35206ba",
+      "rows": 300,
+      "sha256": "1ad69fde0be78828b1d379eafe7c16e772b4dea46a07ac1bfb04b1944391b1e4",
+      "sources": [
+        {
+          "bytes": 49523,
+          "file": "test.csv",
+          "sha256": "65a94a14db655c4a695bde38653b7e8884b071cded604ee05e62d7a61ea44c35"
+        }
+      ],
+      "split": "test"
+    },
+    "piqa": {
+      "card_revision": "2e8ac2dffd59bac8c3c6714948f4c551a0848bb0",
+      "hf_dataset": "ybisk/piqa",
+      "license": "unknown",
+      "path": "piqa/problems.jsonl",
+      "revision": "142c51238b3ca2bc61e9a075913871b8b600e8e1",
+      "rows": 1838,
+      "sha256": "256cd78377a0090efcbc05662c15821c9b60f98a708bf48115d0d9af80c67313",
+      "sources": [
+        {
+          "bytes": 301200,
+          "file": "plain_text/validation/0000.parquet",
+          "sha256": "40e1677bba609c8801deacc171d76f3e24c083f365c95a1cbda7520c923dfea2"
+        }
+      ],
+      "split": "validation (Hub parquet conversion)"
+    },
+    "winogrande": {
+      "hf_dataset": "allenai/winogrande",
+      "license": "not stated on the dataset card",
+      "path": "winogrande/problems.jsonl",
+      "revision": "01e74176c63542e6b0bcb004dcdea22d94fb67b5",
+      "rows": 1267,
+      "sha256": "8e8671d6097f314f4ddc6c9734e382810926a1e0c3e76664715786d25b4a78d4",
+      "sources": [
+        {
+          "bytes": 85928,
+          "file": "winogrande_xl/validation-00000-of-00001.parquet",
+          "sha256": "f9d914d1818c0aba98cabdf8af2bc4bd943c462b9c5e7062647e05c2ce3315d1"
+        }
+      ],
+      "split": "winogrande_xl validation"
+    }
+  },
+  "skipped": {
+    "apps": "official release is the hendrycks/apps archive (not on the Hub); codeparrot/apps is a third-party copy (and a loading-script repo), so it is not substituted",
+    "intercode": "official source is the princeton-nlp/intercode GitHub repo; no official Hub dataset repo exists (the Hub entries found are third-party)",
+    "mcp_universe": "official source is the SalesforceAIResearch/MCP-Universe GitHub repo; no official Hub dataset repo exists (the Hub entries found are third-party)",
+    "nl2bash": "official source is the TellinaTool/nl2bash GitHub repo; jiacheng-ye/nl2bash on the Hub is a third-party loading-script copy",
+    "shio": "no official source could be identified (no Hub dataset repo of that name; unverifiable), nothing exported",
+    "tau2": "official source is the sierra-research/tau2-bench GitHub repo; no official Hub dataset repo exists (HuggingFaceH4/tau2-bench-data and similar are third-party copies)"
+  }
+}

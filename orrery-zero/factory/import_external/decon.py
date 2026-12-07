@@ -52,6 +52,9 @@ PUBLIC_EVAL_SETS: tuple[str, ...] = (
     "humaneval", "humaneval_plus", "mbpp", "mbpp_plus", "multipl_e", "apps", "codecontests", "livecodebench", "ds1000",
     "cruxeval", "bfcl", "tau2", "mcp_universe", "nl2sh_alfa", "intercode", "nl2bash", "shio")
 PUBLIC_EVAL_ROOT = "evalsets"
+# English (natural-language) eval sets, registered with ``lang`` "english": no tree-sitter grammar exists for that lang, so
+# only the 13-gram tier applies (items shorter than 13 words are not indexable). Exported by export_public_evals.
+ENGLISH_EVAL_SETS: tuple[str, ...] = ("hellaswag", "arc_easy", "arc_challenge", "piqa", "winogrande", "lambada", "boolq")
 
 
 def _norm_slash(p: Any) -> str:
@@ -219,9 +222,27 @@ def _freeze_digest(entries: list[dict[str, Any]]) -> str:
     return hashlib.sha256(json.dumps([(x["id"], x["path"], x["sha256"]) for x in entries]).encode()).hexdigest()
 
 
+def _check_registry_parity(freeze: dict[str, Any], registry_path: Path) -> None:
+    """A freeze must say the same about every eval as the registry it is verified against: ``lang`` selects the token-AST
+    parser and the PowerShell grammar requirement, ``kind`` decides whether a file is read or generated, so a registry edit
+    made after the freeze (or a freeze edited by hand) must not pass silently. Checked here, not folded into
+    ``_freeze_digest``, so freezes written before this check keep their digest."""
+    reg = json.loads(Path(registry_path).read_text(encoding="utf-8"))
+    by_id = {e["id"]: e for e in reg.get("entries") or []}
+    for e in freeze["entries"]:
+        r = by_id.get(e["id"])
+        if r is None:
+            raise EvalFreezeError(f"frozen eval {e['id']} is not in the registry {registry_path}")
+        for key, default in (("lang", None), ("kind", "jsonl")):
+            if e.get(key, default) != r.get(key, default):
+                raise EvalFreezeError(f"frozen eval {e['id']}: {key} {e.get(key, default)!r} in the freeze but "
+                                      f"{r.get(key, default)!r} in the registry; re-run freeze-evals")
+
+
 def verify_freeze(freeze: dict[str, Any], registry_path: Path) -> None:
     """Fail closed when any frozen file is missing or changed since the freeze, or coverage is incomplete."""
     _check_coverage(freeze["entries"])
+    _check_registry_parity(freeze, Path(registry_path))
     for e in freeze["entries"]:
         p = _resolve(e, Path(registry_path), freeze)
         if not p.is_file():

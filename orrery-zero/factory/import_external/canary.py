@@ -241,7 +241,8 @@ def decon_canaries(spec: Any, suite: Any) -> list[tuple[Row, str]]:
         out.append((row("decon_multipl_e_csharp_record", "csharp", "Problem.cs", cs["text"]), "drop"))
     ta = seeds.get("token_ast")
     if ta:
-        ext = {"javascript": "js", "typescript": "ts", "csharp": "cs", "cpp": "cpp", "rust": "rs", "shell": "sh"}.get(ta["lang"], ta["lang"])
+        ext = {"javascript": "js", "typescript": "ts", "csharp": "cs", "cpp": "cpp", "rust": "rs", "shell": "sh",
+                "powershell": "ps1"}.get(ta["lang"], ta["lang"])
         r = row("decon_token_ast_renamed", ta["lang"], f"pkg/ast.{ext}", ta["text"])
         r.upstream["canary_reason"] = "decon:token_ast"  # the 13-gram/base tiers must not be what stops it
         out.append((r, "drop"))
