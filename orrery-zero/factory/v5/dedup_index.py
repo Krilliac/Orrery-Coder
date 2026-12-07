@@ -10,17 +10,23 @@ Layout under ``root``::
     shards/NNN/run_XXXXXXXX.bin   sorted unique raw 20-byte digests (no header); first byte picks the shard:
                                   shard = first_byte * n_shards // 256
 
-Contract (single writer process, single thread; no cross-process lock is taken):
+Contract (single writer process, single thread; the writer holds an exclusive lock file ``root/LOCK`` for its whole
+lifetime, so a second writer process refuses to open instead of deleting the first one's in-flight files. A
+``read_only=True`` open takes no lock, does no cleanup and cannot write; it sees the manifest as of its open and may hit
+a missing run file if a writer compacts meanwhile, so use it for audits of a quiesced index):
 
 * ``check_and_add(d)`` returns True when ``d`` was seen (in a committed run or in the in-memory buffer), else records
   it in the buffer and returns False. Nothing is on disk until ``flush()``.
 * ``flush(meta=None)`` is THE commit point. It writes one sorted run per dirty shard, fsyncs them, then atomically
-  replaces the manifest (which also stores ``meta``, a JSON object the caller uses for its own resume position, so the
+  replaces the manifest (on POSIX the shard and root directories are fsynced too; which also stores ``meta``, a JSON object the caller uses for its own resume position, so the
   digests and the position commit together). A crash before the manifest replace loses exactly the unflushed buffer;
   every digest of an earlier ``flush`` survives. Orphan run files from a crash are deleted on the next open.
 * Resume: reopen, read ``committed_meta``, re-feed documents from that position. Re-fed documents whose digests were
   in the lost buffer are reported unseen (correct). Recording the position anywhere other than ``meta`` leaves a window
   in which documents committed by ``flush`` are re-fed and wrongly reported as duplicates.
+* ``flush`` and every merge build a new manifest copy and adopt it only after it was written, so an exception (for
+  example ``os.replace`` failing because another process holds the file) leaves the in-memory state consistent and the
+  buffer intact.
 * The buffer never auto-flushes (an implicit commit would desynchronise the caller's position). ``needs_flush`` turns
   True at ``max_buffer_digests``; the caller flushes at a document boundary. RAM stays bounded only if it does.
 * Compaction runs inside ``flush`` (and via ``compact``): when a shard has more than ``max_runs`` runs the smallest are
@@ -35,10 +41,12 @@ Cost, measured by ``test_ram_and_disk_cost`` (1.06 M digests: 1 M bulk-imported 
 bytes (Python ``set`` of ``bytes``), so a default 500 k buffer is about 50 MB. Run files are memory mapped: their pages
 are OS cache, not process heap. Projection: 200 M documents = about 3.8 GiB of runs. Scale caveat: the ceiling holds
 because merges stream by 16-bit prefix range; a single prefix range larger than the merge budget is processed whole.
-Throughput is dominated by file operations (fsync per run per flush); flush rarely (hundreds of thousands of digests).
+Every run stays memory-mapped (cache sized n_shards * (max_runs + 1)); a map holds no CRT file descriptor. Compaction
+is size-tiered (``pick_merge_victims``). Throughput is dominated by file operations (fsync per run per flush); flush rarely (hundreds of thousands of digests).
 """
 from __future__ import annotations
 
+import copy
 import json
 import mmap
 import os
@@ -49,12 +57,14 @@ from typing import Any, Iterator, Optional, Union
 
 import numpy as np
 
+try:  # platform-specific file locking: msvcrt on Windows, fcntl elsewhere
+    import msvcrt  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None  # type: ignore[assignment]
+    import fcntl  # type: ignore[import-not-found]
+
 DIGEST_LEN = 20
 _MANIFEST = "manifest.json"
-_RUN_RE = re.compile(r"^run_[0-9a-f]{8}\.bin$")
-_OPEN_RUN_LIMIT = 256
-
-
 _PREFIX_KEYS: Optional[np.ndarray] = None
 
 
@@ -74,15 +84,88 @@ class DedupIndexError(RuntimeError):
     pass
 
 
+class DirLock:
+    """Exclusive, non-blocking lock on ``<dir>/LOCK`` held until ``release``. Released by the OS if the process dies."""
+
+    def __init__(self, directory: Path):
+        path = directory / "LOCK"
+        path.touch()
+        self._fh = open(path, "r+b")
+        try:
+            if msvcrt is not None:
+                if os.fstat(self._fh.fileno()).st_size == 0:
+                    self._fh.write(b"\0")
+                    self._fh.flush()
+                self._fh.seek(0)
+                msvcrt.locking(self._fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            self._fh.close()
+            raise DedupIndexError(f"{directory.name}: opened by another writer (lock held)") from e
+
+    def release(self) -> None:
+        if self._fh is None:
+            return
+        try:
+            if msvcrt is not None:
+                self._fh.seek(0)
+                msvcrt.locking(self._fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            self._fh.close()
+            self._fh = None  # type: ignore[assignment]
+
+
+def fsync_dir(directory: Path) -> None:
+    """Make renames inside ``directory`` durable (POSIX; Windows has no directory fsync and NTFS journals renames)."""
+    if os.name == "nt":
+        return
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_file(path: Path, data: Union[bytes, np.ndarray], sync: bool = True) -> None:
+    with open(path, "wb") as fh:
+        if isinstance(data, np.ndarray):
+            data.tofile(fh)
+        else:
+            fh.write(data)
+        if sync:
+            fh.flush()
+            os.fsync(fh.fileno())
+
+
+def pick_merge_victims(runs: list[dict[str, Any]], max_runs: int) -> list[dict[str, Any]]:
+    """Size-tiered choice: the smallest runs, extended while the next run is at most twice the size of everything
+    chosen so far (so a big run is rewritten only when comparable-size neighbours exist: O(log N) rewrites per entry),
+    and at least enough runs to bring the count back to ``max_runs // 2``."""
+    order = sorted(runs, key=lambda r: r["count"])
+    k, acc = 2, order[0]["count"] + order[1]["count"]
+    while k < len(order) and order[k]["count"] <= 2 * acc:
+        acc += order[k]["count"]
+        k += 1
+    return order[:max(k, len(order) - max(1, max_runs // 2) + 1)]
+
+
 class _Run:
-    """Read-only memory map of one sorted run. ``close`` is explicit so Windows can delete the file."""
+    """Read-only memory map of one sorted run. The file object is closed right after mapping (the map keeps its own
+    handle), so a run costs no CRT file descriptor. ``close`` is explicit so Windows can delete the file; a close that
+    finds live array views (BufferError) lets the map die with the last view instead of raising."""
+
+    opened = 0  # number of maps created in this process (tests assert it does not grow with lookups)
 
     def __init__(self, path: Path, count: int):
         size = path.stat().st_size
         if size != count * DIGEST_LEN or count <= 0:
             raise DedupIndexError(f"{path.name}: size {size} does not match committed count {count}")
-        self._fh = open(path, "rb")
-        self._mm = mmap.mmap(self._fh.fileno(), 0, access=mmap.ACCESS_READ)
+        with open(path, "rb") as fh:
+            self._mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
+        _Run.opened += 1
         self.arr: Optional[np.ndarray] = np.frombuffer(self._mm, dtype=f"S{DIGEST_LEN}")
 
     def contains(self, key: np.ndarray) -> bool:
@@ -94,24 +177,16 @@ class _Run:
 
     def close(self) -> None:
         self.arr = None
-        self._mm.close()
-        self._fh.close()
-
-
-def _fsync_write(path: Path, data: Union[bytes, np.ndarray], sync: bool = True) -> None:
-    with open(path, "wb") as fh:
-        if isinstance(data, np.ndarray):
-            data.tofile(fh)
-        else:
-            fh.write(data)
-        if sync:
-            fh.flush()
-            os.fsync(fh.fileno())
+        try:
+            self._mm.close()
+        except BufferError:
+            pass
 
 
 class ExactDedupIndex:
     def __init__(self, root: Union[str, Path], n_shards: int = 256, *, max_buffer_digests: int = 500_000,
-                 max_runs: int = 8, merge_ram_bytes: int = 256 * 1024 * 1024, fsync: bool = True):
+                 max_runs: int = 8, merge_ram_bytes: int = 256 * 1024 * 1024, fsync: bool = True,
+                 read_only: bool = False):
         if not 1 <= n_shards <= 256:
             raise ValueError("n_shards must be in 1..256")
         if max_runs < 2 or max_buffer_digests < 1 or merge_ram_bytes < DIGEST_LEN * 1024:
@@ -121,27 +196,45 @@ class ExactDedupIndex:
         self.max_runs = max_runs
         self.fsync = fsync  # False only for tests: run files and manifest are then not durable against power loss
         self.merge_ram_bytes = merge_ram_bytes
-        self.root.mkdir(parents=True, exist_ok=True)
+        self.read_only = read_only
+        # Every run of every shard stays mapped: steady state is n_shards * max_runs, plus one transient run per shard.
+        self._open_limit = n_shards * (max_runs + 1) + 16
+        self._lock: Optional[DirLock] = None
         mp = self.root / _MANIFEST
-        if mp.is_file():
-            m = json.loads(mp.read_text(encoding="utf-8"))
-            if m.get("version") != 1 or m.get("digest_len") != DIGEST_LEN:
-                raise DedupIndexError("unsupported manifest")
-            if m["n_shards"] != n_shards:
-                raise DedupIndexError(f"index was created with n_shards={m['n_shards']}, not {n_shards}")
-            self._m: dict[str, Any] = m
+        if read_only:
+            if not mp.is_file():
+                raise DedupIndexError("read_only open of a missing index")
         else:
-            self._m = {"version": 1, "digest_len": DIGEST_LEN, "n_shards": n_shards, "next_run": 0, "runs": {},
-                       "imports": {}, "meta": None, "count": 0}
-        self.n_shards = n_shards
-        self._buf: list[set[bytes]] = [set() for _ in range(n_shards)]
-        self._buffered = 0
-        self._open: "OrderedDict[tuple[int, str], _Run]" = OrderedDict()
-        self._remove_orphans()
-        if not mp.is_file():
-            self._commit_manifest()
+            self.root.mkdir(parents=True, exist_ok=True)
+            self._lock = DirLock(self.root)
+        try:
+            if mp.is_file():
+                m = json.loads(mp.read_text(encoding="utf-8"))
+                if m.get("version") != 1 or m.get("digest_len") != DIGEST_LEN:
+                    raise DedupIndexError("unsupported manifest")
+                if m["n_shards"] != n_shards:
+                    raise DedupIndexError(f"index was created with n_shards={m['n_shards']}, not {n_shards}")
+                self._m: dict[str, Any] = m
+            else:
+                self._m = {"version": 1, "digest_len": DIGEST_LEN, "n_shards": n_shards, "next_run": 0, "runs": {},
+                           "imports": {}, "meta": None, "count": 0}
+            self.n_shards = n_shards
+            self._buf: list[set[bytes]] = [set() for _ in range(n_shards)]
+            self._buffered = 0
+            self._open: "OrderedDict[tuple[int, str], _Run]" = OrderedDict()
+            if not read_only:
+                self._remove_orphans()
+                if not mp.is_file():
+                    self._commit(self._m)
+        except BaseException:
+            self.close()
+            raise
 
     # ------------------------------------------------------------------ housekeeping
+    def _writable(self) -> None:
+        if self.read_only:
+            raise DedupIndexError("index opened read_only")
+
     def _shard_dir(self, s: int) -> Path:
         return self.root / "shards" / f"{s:03d}"
 
@@ -149,6 +242,7 @@ class ExactDedupIndex:
         return digest[0] * self.n_shards // 256
 
     def _remove_orphans(self) -> None:
+        """Delete files no manifest entry refers to (leftovers of a crash). Only the lock holder may call this."""
         sd = self.root / "shards"
         if not sd.is_dir():
             return
@@ -160,10 +254,14 @@ class ExactDedupIndex:
                 if f.name not in keep:
                     f.unlink()
 
-    def _commit_manifest(self) -> None:
+    def _commit(self, new: dict[str, Any]) -> None:
+        """Write ``new`` as the manifest, then adopt it. If writing raises, ``self._m`` is unchanged."""
         tmp = self.root / (_MANIFEST + ".tmp")
-        _fsync_write(tmp, json.dumps(self._m, sort_keys=True).encode("utf-8"), self.fsync)
+        write_file(tmp, json.dumps(new, sort_keys=True).encode("utf-8"), self.fsync)
         os.replace(tmp, self.root / _MANIFEST)
+        if self.fsync:
+            fsync_dir(self.root)
+        self._m = new
 
     def _run(self, shard: int, name: str, count: int) -> _Run:
         key = (shard, name)
@@ -173,7 +271,7 @@ class ExactDedupIndex:
             return r
         r = _Run(self._shard_dir(shard) / name, count)
         self._open[key] = r
-        while len(self._open) > _OPEN_RUN_LIMIT:
+        while len(self._open) > self._open_limit:
             self._open.popitem(last=False)[1].close()
         return r
 
@@ -183,9 +281,13 @@ class ExactDedupIndex:
             r.close()
 
     def close(self) -> None:
-        for r in self._open.values():
+        for r in getattr(self, "_open", {}).values():
             r.close()
-        self._open.clear()
+        if hasattr(self, "_open"):
+            self._open.clear()
+        if self._lock is not None:
+            self._lock.release()
+            self._lock = None
 
     def __enter__(self) -> "ExactDedupIndex":
         return self
@@ -233,11 +335,13 @@ class ExactDedupIndex:
 
     def contains(self, digest: bytes) -> bool:
         self._check_digest(digest)
+        digest = bytes(digest)
         s = self._shard_of(digest)
-        return bytes(digest) in self._buf[s] or self._in_runs(s, bytes(digest))
+        return digest in self._buf[s] or self._in_runs(s, digest)
 
     def check_and_add(self, digest: bytes) -> bool:
         """True when ``digest`` was already present (committed or buffered); otherwise buffer it and return False."""
+        self._writable()
         self._check_digest(digest)
         digest = bytes(digest)
         s = self._shard_of(digest)
@@ -248,34 +352,41 @@ class ExactDedupIndex:
         return False
 
     # ------------------------------------------------------------------ commit
-    def _new_run_name(self) -> str:
-        n = int(self._m["next_run"])
-        self._m["next_run"] = n + 1
+    @staticmethod
+    def _new_run_name(m: dict[str, Any]) -> str:
+        n = int(m["next_run"])
+        m["next_run"] = n + 1
         return f"run_{n:08x}.bin"
 
-    def _write_run(self, shard: int, arr: np.ndarray) -> dict[str, Any]:
+    def _write_run(self, m: dict[str, Any], shard: int, arr: np.ndarray) -> dict[str, Any]:
         d = self._shard_dir(shard)
         d.mkdir(parents=True, exist_ok=True)
-        name = self._new_run_name()
+        name = self._new_run_name(m)
         tmp = d / (name + ".tmp")
-        _fsync_write(tmp, np.ascontiguousarray(arr), self.fsync)
+        write_file(tmp, np.ascontiguousarray(arr), self.fsync)
         os.replace(tmp, d / name)
+        if self.fsync:
+            fsync_dir(d)
         return {"name": name, "count": int(arr.shape[0])}
 
     def flush(self, meta: Any = None) -> int:
         """Commit the buffer (and ``meta``, replacing the previous meta when not None). Returns digests committed."""
+        self._writable()
+        new = copy.deepcopy(self._m)
         n = 0
         for s in range(self.n_shards):
             b = self._buf[s]
             if not b:
                 continue
             arr = np.array(sorted(b), dtype=f"S{DIGEST_LEN}")
-            self._m["runs"].setdefault(str(s), []).append(self._write_run(s, arr))
-            self._m["count"] += int(arr.shape[0])
-            n += int(arr.shape[0])
+            arr = arr[self._new_mask(s, arr)]  # a bulk import may have added buffered digests: keep runs disjoint
+            if arr.shape[0]:
+                new["runs"].setdefault(str(s), []).append(self._write_run(new, s, arr))
+                new["count"] += int(arr.shape[0])
+                n += int(arr.shape[0])
         if meta is not None:
-            self._m["meta"] = meta
-        self._commit_manifest()
+            new["meta"] = meta
+        self._commit(new)
         self._buf = [set() for _ in range(self.n_shards)]
         self._buffered = 0
         self._compact_due()
@@ -286,70 +397,75 @@ class ExactDedupIndex:
         for s in range(self.n_shards):
             runs = self._m["runs"].get(str(s), [])
             if len(runs) > self.max_runs:
-                target = max(1, self.max_runs // 2)
-                self._merge(s, sorted(runs, key=lambda r: r["count"])[:len(runs) - target + 1])
+                self._merge(s, pick_merge_victims(runs, self.max_runs))
 
     def compact(self, shards: Optional[list[int]] = None) -> None:
         """Merge every run of the given shards (default all) into one."""
+        self._writable()
         for s in (range(self.n_shards) if shards is None else shards):
             runs = self._m["runs"].get(str(s), [])
             if len(runs) > 1:
                 self._merge(s, list(runs))
 
     def _merge(self, shard: int, victims: list[dict[str, Any]]) -> None:
-        """Streaming k-way merge of ``victims`` by 16-bit prefix ranges; bounded by ``merge_ram_bytes``."""
-        arrs = [self._run(shard, r["name"], r["count"]).arr for r in victims]
-        keyarr = _prefix_keys()
-        bounds = []
-        for a in arrs:
-            bounds.append(np.append(np.searchsorted(a, keyarr).astype(np.int64), a.shape[0]))
-        del a
-        sizes = sum(bd[1:] - bd[:-1] for bd in bounds)
-        cum = np.concatenate(([0], np.cumsum(sizes)))  # cum[j] = digests in ranges < j
-        budget = max(1, self.merge_ram_bytes // (DIGEST_LEN * 3))
-        name = self._new_run_name()
+        """Streaming k-way merge of ``victims`` by 16-bit prefix ranges; bounded by ``merge_ram_bytes``.
+        The victims are opened privately (not through the LRU), so cache eviction cannot close them mid-merge."""
         d = self._shard_dir(shard)
+        runs = [_Run(d / r["name"], r["count"]) for r in victims]
+        new = copy.deepcopy(self._m)
+        name = self._new_run_name(new)
         tmp = d / (name + ".tmp")
         total = 0
-        with open(tmp, "wb") as out:
-            lo = 0
-            while lo < 65536:
-                hi = max(lo + 1, int(np.searchsorted(cum, cum[lo] + budget, side="right")) - 1)
-                hi = min(hi, 65536)
-                if cum[hi] > cum[lo]:
-                    parts = [x[bd[lo]:bd[hi]] for x, bd in zip(arrs, bounds) if bd[hi] > bd[lo]]
-                    merged = np.unique(np.concatenate(parts))
-                    del parts
-                    merged.tofile(out)
-                    total += int(merged.shape[0])
-                lo = hi
-            if self.fsync:
-                out.flush()
-                os.fsync(out.fileno())
+        try:
+            arrs = [r.arr for r in runs]
+            keyarr = _prefix_keys()
+            bounds = [np.append(np.searchsorted(a, keyarr).astype(np.int64), a.shape[0]) for a in arrs]
+            sizes = sum(bd[1:] - bd[:-1] for bd in bounds)
+            cum = np.concatenate(([0], np.cumsum(sizes)))  # cum[j] = digests in ranges < j
+            budget = max(1, self.merge_ram_bytes // (DIGEST_LEN * 3))
+            with open(tmp, "wb") as out:
+                lo = 0
+                while lo < 65536:
+                    hi = max(lo + 1, int(np.searchsorted(cum, cum[lo] + budget, side="right")) - 1)
+                    hi = min(hi, 65536)
+                    if cum[hi] > cum[lo]:
+                        parts = [x[bd[lo]:bd[hi]] for x, bd in zip(arrs, bounds) if bd[hi] > bd[lo]]
+                        merged = np.unique(np.concatenate(parts))
+                        del parts
+                        merged.tofile(out)
+                        total += int(merged.shape[0])
+                    lo = hi
+                if self.fsync:
+                    out.flush()
+                    os.fsync(out.fileno())
+            del arrs
+        finally:
+            for r in runs:
+                r.close()
         os.replace(tmp, d / name)
+        if self.fsync:
+            fsync_dir(d)
         gone = {r["name"] for r in victims}
         before = sum(r["count"] for r in victims)
-        self._m["runs"][str(shard)] = [r for r in self._m["runs"][str(shard)] if r["name"] not in gone] + \
+        new["runs"][str(shard)] = [r for r in new["runs"][str(shard)] if r["name"] not in gone] + \
             [{"name": name, "count": total}]
-        self._m["count"] += total - before
-        self._commit_manifest()
-        del arrs
+        new["count"] += total - before
+        self._commit(new)  # a failure here leaves the old manifest and the old runs; the new file is an orphan
         for r in victims:
             self._drop_run_handle(shard, r["name"])
             (d / r["name"]).unlink()
 
     # ------------------------------------------------------------------ bulk import of a v4 flat file
     def _new_mask(self, shard: int, keys: np.ndarray) -> np.ndarray:
-        """Boolean mask of ``keys`` (sorted unique S20) that are in neither the buffer nor a committed run."""
+        """Boolean mask of ``keys`` (sorted unique S20) that are in no committed run of ``shard``. The unflushed
+        buffer is deliberately not consulted: a digest only in the buffer is lost by a crash, so a chunk must still
+        commit it (``flush`` then drops the buffered copy that became redundant)."""
         mask = np.ones(keys.shape[0], dtype=bool)
         for r in self._m["runs"].get(str(shard), []):
             a = self._run(shard, r["name"], r["count"]).arr
             idx = np.searchsorted(a, keys)
             idx[idx >= a.shape[0]] = 0
             mask &= a[idx] != keys
-        b = self._buf[shard]
-        if b and mask.any():
-            mask &= np.fromiter((bytes(k) not in b for k in keys), dtype=bool, count=keys.shape[0])
         return mask
 
     def bulk_import_flat(self, path: Union[str, Path], *, chunk_digests: Optional[int] = None,
@@ -357,16 +473,18 @@ class ExactDedupIndex:
         """Stream a flat file of concatenated 20-byte digests (v4 ``dedup_sha1.bin``) into the index.
 
         Reads ``chunk_digests`` (default ``merge_ram_bytes // 60``) at a time, never the whole file. Each chunk is
-        committed with the manifest, and progress is stored under the file name + size, so an interrupted import
-        resumes where it stopped. Does not touch the caller's buffer or ``meta``. Returns read/added/skipped counts
-        for this call.
+        committed with the manifest, and progress is stored under the resolved path + size + mtime, so an
+        interrupted import resumes where it stopped. Does not touch the caller's buffer or ``meta``. Returns
+        read/added/skipped counts for this call.
         """
+        self._writable()
         p = Path(path)
-        size = p.stat().st_size if committed_bytes is None else committed_bytes
-        if size % DIGEST_LEN or size > p.stat().st_size:
+        st = p.stat()
+        size = st.st_size if committed_bytes is None else committed_bytes
+        if size % DIGEST_LEN or size > st.st_size:
             raise DedupIndexError(f"{p.name}: committed size {size} is not a multiple of {DIGEST_LEN} within the file")
         chunk = chunk_digests or max(1, self.merge_ram_bytes // (DIGEST_LEN * 3))
-        key = f"{p.name}:{size}"
+        key = f"{p.resolve()}:{size}:{st.st_mtime_ns}"
         done = int(self._m["imports"].get(key, 0))
         read = added = 0
         with open(p, "rb") as fh:
@@ -379,25 +497,31 @@ class ExactDedupIndex:
                 first = arr.view(np.uint8).reshape(-1, DIGEST_LEN)[:, 0].astype(np.int64)
                 sid = first * self.n_shards // 256
                 edges = np.searchsorted(sid, np.arange(self.n_shards + 1))
+                new = copy.deepcopy(self._m)
+                chunk_added = 0
                 for s in range(self.n_shards):
                     part = arr[edges[s]:edges[s + 1]]
                     if part.shape[0] == 0:
                         continue
-                    new = part[self._new_mask(s, part)]
-                    if new.shape[0]:
-                        self._m["runs"].setdefault(str(s), []).append(self._write_run(s, new))
-                        self._m["count"] += int(new.shape[0])
-                        added += int(new.shape[0])
+                    fresh = part[self._new_mask(s, part)]
+                    if fresh.shape[0]:
+                        new["runs"].setdefault(str(s), []).append(self._write_run(new, s, fresh))
+                        new["count"] += int(fresh.shape[0])
+                        chunk_added += int(fresh.shape[0])
+                new["imports"][key] = done + len(raw)
+                self._commit(new)
                 done += len(raw)
                 read += len(raw) // DIGEST_LEN
-                self._m["imports"][key] = done
-                self._commit_manifest()
+                added += chunk_added
                 self._compact_due()
         return {"read": read, "added": added, "skipped": read - added}
 
-    def iter_committed(self) -> Iterator[bytes]:
-        """Every committed digest (unordered across shards); for audits."""
+    def iter_committed(self, chunk: int = 65536) -> Iterator[bytes]:
+        """Every committed digest (unordered across shards); for audits. Copies ``chunk`` digests at a time so no
+        array view into a run is held across a yield (cache eviction can close the run safely)."""
         for s in range(self.n_shards):
-            for r in self._m["runs"].get(str(s), []):
-                for x in self._run(s, r["name"], r["count"]).arr:
-                    yield bytes(x).ljust(DIGEST_LEN, b"\0")
+            for r in list(self._m["runs"].get(str(s), [])):
+                for off in range(0, r["count"], chunk):
+                    part = np.array(self._run(s, r["name"], r["count"]).arr[off:off + chunk])
+                    for x in part:
+                        yield bytes(x).ljust(DIGEST_LEN, b"\0")
