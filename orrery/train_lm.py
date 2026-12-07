@@ -1701,6 +1701,11 @@ def regroup_val_batches(batches: list[torch.Tensor], rows_per_batch: int) -> lis
         return []
     widths = {int(b.shape[-1]) for b in batches}
     if len(widths) != 1:
+        print(
+            f"NOTE: --eval-batch-size ignored: the validation batches have different widths {sorted(widths)} and "
+            "cannot be regrouped; they stay as built.",
+            flush=True,
+        )
         return list(batches)  # ragged widths cannot be concatenated; leave the grouping as built
     rows = torch.cat([b.reshape(-1, int(b.shape[-1])) for b in batches], dim=0)
     return [c.contiguous() for c in rows.split(rows_per_batch, dim=0)]

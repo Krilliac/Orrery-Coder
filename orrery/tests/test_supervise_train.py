@@ -24,12 +24,22 @@ FAKE_CHILD = textwrap.dedent(
     """
     import sys
     from pathlib import Path
+    import json
     seq_file = Path(sys.argv[1])
-    codes = [int(c) for c in seq_file.read_text().split()]
+    metrics = Path(sys.argv[2])
+    codes = seq_file.read_text().split()
     counter = Path(sys.argv[1] + ".n")
     n = int(counter.read_text()) if counter.exists() else 0
     counter.write_text(str(n + 1))
-    sys.exit(codes[min(n, len(codes) - 1)])
+    tok = codes[min(n, len(codes) - 1)]
+    code = int("".join(ch for ch in tok if ch.isdigit()))
+    if code == 1:
+        sys.stderr.write("boom line 1\\nboom line 2\\n")
+    if code == 0 and not tok.endswith("n"):
+        with metrics.open("a") as fh:
+            fh.write(json.dumps({"event": "run_end", "step": 7, "stopped_by_signal": "SIGTERM" if tok.endswith("s") else None,
+                                 "stopped_by_clock": tok.endswith("c") or tok.endswith("s"), "final_state_saved": True}) + "\\n")
+    sys.exit(code)
     """
 )
 
@@ -61,14 +71,17 @@ def harness(tmp_path, monkeypatch):
     def run(codes, *, extra_cmd=(), **kw):
         seq = tmp_path / "seq.txt"
         seq.write_text(" ".join(str(c) for c in codes))
-        for stale in (tmp_path / "seq.txt.n", tmp_path / "run_out.supervisor.jsonl"):
+        for stale in (tmp_path / "seq.txt.n", tmp_path / "run_out.supervisor.jsonl", out_dir / "metrics.jsonl"):
             if stale.exists():
                 stale.unlink()
         kw.setdefault("min_free_bytes", 0)
         kw.setdefault("max_restarts", 100)
         kw.setdefault("healthy_seconds", 1e12)
         sup = st.Supervisor(
-            [sys.executable, str(child), str(seq), *extra_cmd], out_dir, tmp_path / "run_out.supervisor.jsonl", **kw
+            [sys.executable, str(child), str(seq), str(out_dir / "metrics.jsonl"), *extra_cmd],
+            out_dir,
+            tmp_path / "run_out.supervisor.jsonl",
+            **kw
         )
         rc = sup.run()
         events = [json.loads(line) for line in (tmp_path / "run_out.supervisor.jsonl").read_text().splitlines()]
@@ -102,8 +115,8 @@ def test_restart_on_exit_1_with_resume_state_auto(harness):
     assert rc == 0
     starts = _starts(events)
     assert len(starts) == 2
-    assert starts[0]["argv"][-2:] == ["--resume-state", "old.pt"], "the first launch runs the command as given"
-    assert starts[1]["argv"][-2:] == ["--resume-state", "auto"] and "old.pt" not in starts[1]["argv"]
+    for start in starts:  # B2: every launch, the first included, resumes with auto
+        assert start["argv"][-2:] == ["--resume-state", "auto"] and "old.pt" not in start["argv"]
     assert [e["code"] for e in events if e["event"] == "child_exit"] == [1, 0]
     assert events[-1]["event"] == "done"
 
@@ -117,7 +130,7 @@ def test_no_restart_on_0_2_87(harness, code, expected_rc):
 
 
 def test_signal_death_and_other_codes_restart(harness):
-    rc, events = harness.run([137, 3, -9 & 0xFF, 0])
+    rc, events = harness.run([137, 3, 247, 0])
     assert rc == 0 and len(_starts(events)) == 4
 
 
@@ -193,6 +206,8 @@ def test_latest_state_size_picks_the_newest_state_file(tmp_path):
     new.write_bytes(b"b" * 30)
     os.utime(old, (1_000_000_000, 1_000_000_000))
     assert st.latest_state_size(tmp_path) == 30
+    (tmp_path / "my_state.pt").write_bytes(b"c" * 50)
+    assert st.latest_state_size(tmp_path, "my_state.pt") == 50
     assert st.latest_state_size(tmp_path / "missing") == 0
 
 
@@ -204,6 +219,172 @@ def test_main_requires_a_command_and_an_out_dir(capsys):
     with pytest.raises(SystemExit) as exc:
         st.main(["--", sys.executable, "-c", "pass"])
     assert exc.value.code == 2
+
+
+# ---------------------------------------------------------------- B2: first launch resumes; --new-run never survives
+def test_first_launch_resumes_an_out_dir_that_holds_states_without_burning_a_restart(harness, monkeypatch):
+    seen = {}
+
+    def fake_has_state(path):
+        seen["path"] = path
+        return True
+
+    monkeypatch.setattr(st, "has_state_artifacts", fake_has_state)
+    rc, events = harness.run([0])
+    starts = _starts(events)
+    assert rc == 0 and len(starts) == 1
+    assert starts[0]["argv"][-2:] == ["--resume-state", "auto"]
+    assert not [e for e in events if e["event"] == "restart_scheduled"]
+    assert harness.clock.delays == []
+
+
+def test_new_run_is_stripped_when_states_exist_and_kept_when_they_do_not(harness, monkeypatch):
+    monkeypatch.setattr(st, "has_state_artifacts", lambda p: True)
+    rc, events = harness.run([1, 0], extra_cmd=("--new-run",))
+    assert rc == 0
+    assert all("--new-run" not in s["argv"] for s in _starts(events))
+    assert [e["event"] for e in events].count("new_run_stripped") == 2
+    monkeypatch.setattr(st, "has_state_artifacts", lambda p: False)
+    rc, events = harness.run([0], extra_cmd=("--new-run",))
+    assert "--new-run" in _starts(events)[0]["argv"] and not [e for e in events if e["event"] == "new_run_stripped"]
+
+
+def test_has_state_artifacts_uses_trainlms_own_definition(tmp_path):
+    assert st.has_state_artifacts(tmp_path / "training_state.pt") is False
+    (tmp_path / "runs" / "r1").mkdir(parents=True)
+    (tmp_path / "runs" / "r1" / "run.json").write_text("{}")
+    assert st.has_state_artifacts(tmp_path / "training_state.pt") is True
+
+
+# ---------------------------------------------------------------- N1: exit 0 is not necessarily done
+@pytest.mark.parametrize("token,expected", [("0", 0), ("0s", st.EXIT_STOPPED_EARLY), ("0c", st.EXIT_STOPPED_EARLY), ("0n", st.EXIT_UNVERIFIED_DONE)])
+def test_exit_0_is_judged_by_the_run_end_event(harness, token, expected):
+    rc, events = harness.run([token, 0])
+    assert rc == expected
+    assert len(_starts(events)) == 1, "never restarted"
+    assert harness.clock.delays == []
+
+
+def test_a_stale_run_end_from_an_earlier_session_does_not_count(harness):
+    (harness.out / "metrics.jsonl").write_text(json.dumps({"event": "run_end", "stopped_by_signal": None}) + "\n")
+    seq = harness.tmp / "seq.txt"
+    # harness.run clears metrics.jsonl, so drive the offset logic directly
+    assert st.last_run_end(harness.out / "metrics.jsonl", 0) is not None
+    size = (harness.out / "metrics.jsonl").stat().st_size
+    assert st.last_run_end(harness.out / "metrics.jsonl", size) is None
+    (harness.out / "metrics.jsonl").write_text("not json\n", encoding="utf-8")
+    assert st.last_run_end(harness.out / "metrics.jsonl", 0) is None
+    assert st.last_run_end(harness.out / "absent.jsonl", 0) is None
+
+
+# ---------------------------------------------------------------- N3 / N4
+def test_state_path_and_metrics_path_flags_of_the_child_command_are_honoured(tmp_path):
+    out = tmp_path / "o"
+    assert st.state_path_from_command(["x", "--state-path", "S/a.pt"], out) == Path("S/a.pt")
+    assert st.state_path_from_command(["x"], out) == out / "training_state.pt"
+    assert st.metrics_path_from_command(["x", "--metrics-jsonl=M.jsonl"], out) == Path("M.jsonl")
+
+
+def test_disk_floor_uses_the_state_path_directory(harness, monkeypatch):
+    other = harness.tmp / "elsewhere"
+    other.mkdir()
+    (other / "s.pt").write_bytes(b"x" * 100)
+    (harness.out / "training_state.pt").write_bytes(b"x" * 10_000)  # must be ignored
+    seen = []
+    monkeypatch.setattr(st, "free_bytes", lambda p: seen.append(p) or 199)
+    rc, events = harness.run([1, 0], min_free_bytes=None, state_path=other / "s.pt")
+    assert rc == st.EXIT_DISK_LOW and events[-1]["needed_bytes"] == 200
+    assert seen == [other]
+
+
+def test_stderr_tail_is_logged_on_failure_and_passed_through(harness, capfd):
+    rc, events = harness.run([1, 0])
+    failed = [e for e in events if e["event"] == "child_exit"][0]
+    assert failed["stderr_tail"] == ["boom line 1", "boom line 2"]
+    assert "stderr_tail" not in [e for e in events if e["event"] == "child_exit"][1]
+    assert "boom line 2" in capfd.readouterr().err
+
+
+def test_log_write_failure_is_not_fatal(harness, monkeypatch, capsys):
+    real_open = Path.open
+
+    def failing_open(self, *a, **k):
+        if self.name.endswith(".supervisor.jsonl"):
+            raise OSError(28, "No space left on device")
+        return real_open(self, *a, **k)
+
+    monkeypatch.setattr(Path, "open", failing_open)
+    sup = st.Supervisor(
+        [sys.executable, "-c", "import sys; sys.exit(2)"], harness.out, harness.tmp / "x.supervisor.jsonl", min_free_bytes=0
+    )
+    assert sup.run() == 2
+    assert "could not write" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- N2: lock file and job object
+def test_second_supervisor_is_refused_while_the_first_lives_and_a_stale_lock_is_replaced(harness):
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        lock = harness.out / st.LOCK_NAME
+        lock.write_text(str(sleeper.pid))
+        rc, events = harness.run([0])
+        assert rc == st.EXIT_LOCKED and events[-1]["event"] == "stopped" and str(sleeper.pid) in events[-1]["reason"]
+        assert lock.read_text() == str(sleeper.pid), "the live holder's lock is left alone"
+    finally:
+        sleeper.kill()
+        sleeper.wait()
+    rc, _ = harness.run([0])  # the holder is dead now: stale lock replaced
+    assert rc == 0
+    assert not lock.exists(), "released on exit"
+
+
+def test_lock_helpers(tmp_path):
+    lock = tmp_path / "d" / "l.lock"
+    assert st.acquire_lock(lock) is None and lock.read_text() == str(os.getpid())
+    st.release_lock(lock)
+    assert not lock.exists()
+    lock.parent.mkdir(exist_ok=True)
+    lock.write_text("garbage")
+    assert st.acquire_lock(lock) is None, "an unreadable lock counts as stale"
+    st.release_lock(lock)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="job objects are Windows-only (elsewhere the child is not tied to the supervisor)")
+def test_killing_the_supervisor_kills_the_trainer_on_windows(tmp_path):
+    log = tmp_path / "sup.jsonl"
+    sup = subprocess.Popen(
+        [
+            sys.executable, "-m", "orrery.supervise_train", "--out-dir", str(tmp_path / "out"), "--log", str(log),
+            "--min-free-gb", "0", "--", sys.executable, "-c", "import time; time.sleep(120)",
+        ],
+        cwd=ROOT,
+        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+    )
+    child_pid = None
+    try:
+        end = time.time() + 30
+        while time.time() < end and child_pid is None:
+            if log.exists():
+                for line in log.read_text().splitlines():
+                    rec = json.loads(line)
+                    if rec["event"] == "child_start":
+                        child_pid = rec["pid"]
+                        assert rec["in_job_object"] is True
+            time.sleep(0.1)
+        assert child_pid is not None
+        sup.kill()  # TerminateProcess: no handler runs, only the job object can clean up
+        sup.wait(timeout=30)
+        from orrery.checkpointing import _pid_alive
+
+        end = time.time() + 20
+        while time.time() < end and _pid_alive(child_pid):
+            time.sleep(0.2)
+        assert not _pid_alive(child_pid), "the trainer outlived a killed supervisor"
+    finally:
+        if sup.poll() is None:
+            sup.kill()
+        if child_pid is not None:
+            subprocess.run(["taskkill", "/F", "/PID", str(child_pid)], capture_output=True)
 
 
 # ---------------------------------------------------------------- signal forwarding (real processes)
