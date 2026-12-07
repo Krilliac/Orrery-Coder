@@ -1069,6 +1069,111 @@ def unwrap_compiled_blocks(model: OrreryForCausalLM) -> OrreryForCausalLM:
 DEFAULT_VOCAB_SIZE = 32768
 # Settings recorded in a state's run_config that may change on resume: the new value applies and is logged.
 RESUME_LR_KEYS = ("adam_lr", "muon_lr", "engram_lr")
+# run_config keys that govern what happens on a bad step, not the training numerics: a resume may change them
+# (the new value applies and is logged), and a state written before they existed simply lacks them.
+RESUME_FREE_POLICY_KEYS = ("nonfinite_policy", "nonfinite_max_consecutive")
+# Process exit code of a run stopped by --toks-collapse-exit (distinct from 1, an error, and 0, a finished run).
+TOKS_COLLAPSE_EXIT_CODE = 87
+
+
+class NonFiniteStepAbort(NonFiniteStateError):
+    """A non-finite loss/gradient ended the run (policy 'raise', or too many consecutive skips under 'skip').
+
+    The optimizer never stepped, so the weights are still those of the last completed step and the run's own
+    handler saves that boundary before the error propagates."""
+
+
+class ToksCollapseGuard:
+    """Detects a throughput collapse from per-log-window token rates (pure: it holds no clock of its own).
+
+    ``observe(tokens, train_seconds)`` is called once per log window with the cumulative token count and the
+    cumulative training seconds (evaluation time excluded). The first window (cold start, compile) is discarded; the
+    median of the next ``baseline_windows`` windows is the post-warmup baseline and is then frozen. A window below
+    ``frac * baseline`` counts as slow; ``windows`` slow windows in a row trigger once per episode (``triggered``
+    stays True until a window recovers).
+    """
+
+    def __init__(self, frac: float, windows: int = 3, baseline_windows: int = 5) -> None:
+        self.frac = float(frac)
+        self.windows = max(1, int(windows))
+        self.baseline_windows = max(1, int(baseline_windows))
+        self._last: tuple[int, float] | None = None
+        self._first_window_seen = False
+        self._baseline_samples: list[float] = []
+        self.baseline: float | None = None
+        self.slow_streak = 0
+        self.triggered = False
+        self.last_rate: float | None = None
+
+    def observe(self, tokens: int, train_seconds: float) -> bool:
+        """Record one window; return True exactly when this window newly triggers the guard."""
+        prev, self._last = self._last, (int(tokens), float(train_seconds))
+        if prev is None:
+            return False
+        dt = train_seconds - prev[1]
+        if dt <= 0.0:
+            return False
+        rate = (tokens - prev[0]) / dt
+        self.last_rate = rate
+        if not self._first_window_seen:
+            self._first_window_seen = True
+            return False
+        if self.baseline is None:
+            self._baseline_samples.append(rate)
+            if len(self._baseline_samples) >= self.baseline_windows:
+                ordered = sorted(self._baseline_samples)
+                mid = len(ordered) // 2
+                self.baseline = ordered[mid] if len(ordered) % 2 else 0.5 * (ordered[mid - 1] + ordered[mid])
+            return False
+        if rate < self.frac * self.baseline:
+            self.slow_streak += 1
+            if self.slow_streak >= self.windows and not self.triggered:
+                self.triggered = True
+                return True
+            return False
+        self.slow_streak = 0
+        self.triggered = False
+        return False
+
+
+def cuda_memory_fields(device: torch.device) -> dict[str, float]:
+    """VRAM figures for one train log event (MiB): allocated, reserved, their peaks, and the driver's free/total.
+
+    CUDA only; any other device returns ``{}`` so the CPU log record is unchanged."""
+    if device.type != "cuda":
+        return {}
+    mib = 1024.0 ** 2
+    fields: dict[str, float] = {
+        "vram_allocated_mb": round(torch.cuda.memory_allocated(device) / mib, 1),
+        "vram_reserved_mb": round(torch.cuda.memory_reserved(device) / mib, 1),
+        "vram_peak_allocated_mb": round(torch.cuda.max_memory_allocated(device) / mib, 1),
+        "vram_peak_reserved_mb": round(torch.cuda.max_memory_reserved(device) / mib, 1),
+    }
+    try:
+        free_b, total_b = torch.cuda.mem_get_info(device)
+        fields["vram_free_mb"] = round(free_b / mib, 1)
+        fields["vram_total_mb"] = round(total_b / mib, 1)
+    except Exception:  # noqa: BLE001 - a failed driver query must not take a log record (or the run) down
+        pass
+    return fields
+
+
+def alloc_conf_warning(device: torch.device, environ: dict[str, str] | Any = None) -> str | None:
+    """A start-up warning when a CUDA run lacks ``expandable_segments`` in the allocator config (else None).
+
+    Without it the caching allocator fragments, and on Windows (WDDM) a near-full card can spill to shared memory
+    and run many times slower with no error."""
+    if device.type != "cuda":
+        return None
+    env = os.environ if environ is None else environ
+    conf = (env.get("PYTORCH_CUDA_ALLOC_CONF") or "") + "," + (env.get("PYTORCH_ALLOC_CONF") or "")
+    if "expandable_segments:true" in conf.replace(" ", "").lower():
+        return None
+    return (
+        "WARNING: PYTORCH_CUDA_ALLOC_CONF does not enable expandable_segments (set PYTORCH_CUDA_ALLOC_CONF="
+        "expandable_segments:True before launch). Without it allocator fragmentation can push a near-full GPU into "
+        "shared-memory spill, a silent multi-fold slowdown."
+    )
 DEFAULT_TOKENIZER_SAMPLE_BYTES = 1 << 30
 DEFAULT_TOKENIZER_SAMPLE_PROB = 1.0
 NUM_SPECIAL_TOKENS = 64
@@ -2663,9 +2768,51 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Resume a single-rank run exactly from a training state: a state file (.pt), a run directory "
-        "(<out>/runs/<run_id>: its newest state), or 'latest' (the state <out>/latest.json names). "
+        "(<out>/runs/<run_id>: its newest state), 'latest' (the state <out>/latest.json names), or 'auto' "
+        "(like 'latest' when the state directory holds a state, else a fresh start; the other modes stay strict). "
         "The resumed run saves into a new run directory of its own. States are read in the restricted "
         "(weights_only) format, so a state file cannot run code; still only resume from files you wrote.",
+    )
+    parser.add_argument(
+        "--nonfinite-policy",
+        choices=("raise", "skip"),
+        default="raise",
+        help="What a NaN/Inf loss or gradient does. 'raise' (default): save the last finite step boundary (when states "
+        "are saved at all), then abort with NonFiniteStateError. That abort save takes one rotation slot, so with "
+        "--keep-last 2 it can evict the oldest rolling state (milestones are kept). 'skip': drop the step (grads zeroed, no optimizer "
+        "step, the batch is consumed), log a nonfinite_skip event and continue; after --nonfinite-max-consecutive "
+        "skips in a row the last finite state is saved (one rotation slot, as above) and the run aborts.",
+    )
+    parser.add_argument(
+        "--nonfinite-max-consecutive",
+        type=int,
+        default=8,
+        help="With --nonfinite-policy skip: consecutive skipped steps that end the run (default 8)",
+    )
+    parser.add_argument(
+        "--grad-clip",
+        type=float,
+        default=1.0,
+        help="Global gradient-norm clip (default 1.0, the long-standing value); recorded in run_config",
+    )
+    parser.add_argument(
+        "--toks-collapse-frac",
+        type=float,
+        default=0.3,
+        help="Throughput collapse guard: a log window below this fraction of the post-warmup median tok/s counts as "
+        "slow (default 0.3)",
+    )
+    parser.add_argument(
+        "--toks-collapse-windows",
+        type=int,
+        default=3,
+        help="Consecutive slow log windows that trigger the collapse guard (default 3)",
+    )
+    parser.add_argument(
+        "--toks-collapse-exit",
+        action="store_true",
+        help=f"When the collapse guard triggers, save the state and exit with code {TOKS_COLLAPSE_EXIT_CODE} "
+        "(default: warn and log only)",
     )
     parser.add_argument(
         "--trust-legacy-state-pickle",
@@ -2855,6 +3002,12 @@ def _validate_run_args(args: argparse.Namespace) -> None:
     at_least("--val-tokens", args.val_tokens, 1)
     at_least("--world-size", args.world_size, 1)
     at_least("--sync-every", args.sync_every, 1)
+    at_least("--nonfinite-max-consecutive", args.nonfinite_max_consecutive, 1)
+    at_least("--toks-collapse-windows", args.toks_collapse_windows, 1)
+    if not (math.isfinite(args.grad_clip) and args.grad_clip > 0.0):
+        problems.append(f"--grad-clip must be a finite value > 0, got {args.grad_clip}")
+    if not (0.0 < args.toks_collapse_frac <= 1.0):
+        problems.append(f"--toks-collapse-frac must be in (0, 1], got {args.toks_collapse_frac}")
     at_least("--vocab-size", args.vocab_size, 1)
     at_least("--eval-every", args.eval_every, 0)
     at_least("--eval-every-seconds", args.eval_every_seconds, 0)
@@ -3392,11 +3545,36 @@ def _family_exhaustion(args: argparse.Namespace) -> str:
     return "wrap" if getattr(args, "allow_epochs", False) else "error"
 
 
+def _resolve_auto_resume(args: argparse.Namespace) -> None:
+    """``--resume-state auto``: become ``latest`` when the state directory has a resumable state, else a fresh start.
+
+    Only "nothing there" (``FileNotFoundError``) means fresh. An unusable ``latest.json`` still raises, and a
+    directory that holds states but no resolvable latest is still refused later by the new-run check, so ``auto``
+    never silently starts over a trajectory it cannot identify."""
+    if args.resume_state != "auto":
+        return
+    state_path = args.state_path if args.state_path is not None else (args.out / "training_state.pt")
+    try:
+        target = resolve_resume_target("latest", state_path)
+    except FileNotFoundError:
+        print(f"--resume-state auto: no state under {Path(state_path).parent}; starting a fresh run.", flush=True)
+        args.resume_state = None
+        return
+    print(f"--resume-state auto: resuming from {target}.", flush=True)
+    args.resume_state = "latest"
+
+
+def cli_main(argv: list[str] | None = None) -> int:
+    """Process exit code of a command-line run: 0, or ``TOKS_COLLAPSE_EXIT_CODE`` for a collapse exit."""
+    return int(main(argv).get("exit_code", 0))
+
+
 def main(argv: list[str] | None = None) -> dict[str, Any]:
     run_t0 = time.perf_counter()
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     _validate_run_args(args)
+    _resolve_auto_resume(args)
     _refuse_overrides_with_resume(args)
     env_world_size = int(os.environ.get("WORLD_SIZE", "1"))
     if getattr(args, "data_families", None) is not None and max(env_world_size, args.world_size) > 1:
@@ -3413,10 +3591,18 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     device = resolve_training_device(args.device)
     if not args.build_tokenizer_only:
         validate_device_options(args, device)
+    _alloc_warning = alloc_conf_warning(device)
+    if _alloc_warning is not None:
+        safe_print(_alloc_warning)
 
     env_rank = int(os.environ.get("RANK", "0"))
     env_local_rank = int(os.environ.get("LOCAL_RANK", str(env_rank)))
     ddp_active = bool(args.ddp or env_world_size > 1)
+    if args.toks_collapse_exit and ddp_active:
+        raise ValueError(
+            "--toks-collapse-exit is not supported with DDP: only rank 0 would stop, and its peers would block in the "
+            "next all-reduce. Run without --toks-collapse-exit (the guard still warns and logs)."
+        )
     world_size = env_world_size if ddp_active else int(args.world_size)
     worker_rank = env_rank if ddp_active else int(args.worker_rank)
     if ddp_active:
@@ -3499,6 +3685,12 @@ def _main_body(
     # when a save cadence is on. --save-every-minutes 0 with no --save-state-every / --milestone-every means no
     # training state is ever written, including at a deadline or on a signal.
     saving_enabled = can_save_state and (args.save_state_every > 0 or save_every_s > 0 or args.milestone_every > 0)
+    if args.toks_collapse_exit and not saving_enabled:
+        raise ValueError(
+            "--toks-collapse-exit saves the state before it exits, but this run writes no training state (needs "
+            "--data-dir/--data-families and --save-state-every, --save-every-minutes or --milestone-every). Enable "
+            "state saving or drop --toks-collapse-exit."
+        )
     if is_main_process and not _uses_shards(args) and save_every_s > 0:
         print(
             "NOTE: no --data-dir, so no training state is saved (--save-every-minutes needs pretokenized shards).",
@@ -3956,6 +4148,7 @@ def _main_body(
 
     start_step = 0
     tokens_seen = 0
+    resumed_nonfinite_skipped = 0
     non_pad_tokens = 0
     history: list[dict[str, Any]] = []
     metrics_jsonl = args.metrics_jsonl if args.metrics_jsonl is not None else (args.out / "metrics.jsonl")
@@ -4023,6 +4216,9 @@ def _main_body(
         "batch_size": args.batch_size,
         "grad_accum": args.grad_accum,
         "seq_warmup_frac": args.seq_warmup_frac,
+        "grad_clip": args.grad_clip,
+        "nonfinite_policy": args.nonfinite_policy,
+        "nonfinite_max_consecutive": args.nonfinite_max_consecutive,
         "schedule": args.schedule,
         # The configured --steps. A --total-tokens run without --steps has none: its length is derived from
         # total_tokens and the batch settings, which are compared on their own.
@@ -4148,7 +4344,17 @@ def _main_body(
                     if lr_key in saved_cfg and saved_cfg[lr_key] != run_config[lr_key]:
                         resume_lr_changes.append(f"{lr_key}: saved={saved_cfg[lr_key]!r}, now={run_config[lr_key]!r}")
                     saved_cfg.pop(lr_key, None)
+                # States written before --grad-clip existed always clipped at 1.0.
+                saved_cfg.setdefault("grad_clip", 1.0)
                 current_cfg = {k: v for k, v in run_config.items() if k not in ("end_step", "warmup_tokens")}
+                for policy_key in RESUME_FREE_POLICY_KEYS:
+                    if policy_key in saved_cfg and saved_cfg[policy_key] != current_cfg.get(policy_key):
+                        print(
+                            f"Resume: {policy_key} {saved_cfg[policy_key]!r} -> {current_cfg.get(policy_key)!r} (applies from here)",
+                            flush=True,
+                        )
+                    saved_cfg.pop(policy_key, None)
+                    current_cfg.pop(policy_key, None)
                 if RESUME_PRESET_LABEL in (saved_cfg.get("preset"), current_cfg.get("preset")):
                     # A run started with --resume <HF dir> has no preset (its shape came from the checkpoint), so
                     # there is nothing to compare; the architecture record below still must match. States written
@@ -4192,6 +4398,7 @@ def _main_body(
                 run_config["end_step"] = args.steps
             extra = resumed.get("extra") or {}
             non_pad_tokens = int(extra.get("non_pad_tokens", tokens_seen))
+            resumed_nonfinite_skipped = int(extra.get("nonfinite_skipped_total", 0))
             if token_keyed:
                 anchored = saved_warmup.get("tokens")
                 if (
@@ -4407,6 +4614,16 @@ def _main_body(
         mtp_logging = int(getattr(cfg, "mtp_steps", 0) or 0) > 0
         stopped_by_clock = False
         stopped_by_signal: str | None = None
+        stopped_by_collapse = False
+        # Non-finite step handling (see --nonfinite-policy): the run of consecutive skipped steps, the total, and
+        # whether the run is ending because of one (so the error handler saves the last finite boundary).
+        nonfinite_consecutive = 0
+        nonfinite_skipped_total = resumed_nonfinite_skipped
+        nonfinite_abort = False
+        last_finite_loss: float | None = None
+        clip_window = {"steps": 0, "clipped": 0}
+        collapse_guard = ToksCollapseGuard(args.toks_collapse_frac, args.toks_collapse_windows)
+        collapse_exit_requested = False
 
         # --profile-steps N: torch.profiler over N optimizer steps after warmup (the first step plus one warm step).
         # Only the main process profiles: under DDP the other ranks have no run dir and would overwrite its files.
@@ -4515,6 +4732,7 @@ def _main_body(
                             "document_start": cfg.document_start,
                             "save_reason": reason,
                             "ns_bucket_bytes": ns_cap["bytes"],
+                            "nonfinite_skipped_total": nonfinite_skipped_total,
                         },
                     )
                 except OSError as save_exc:
@@ -4592,7 +4810,9 @@ def _main_body(
                     raise KeyboardInterrupt
                 raise _GracefulTermSignal(signum)
 
-            for sig_attr in ("SIGTERM", "SIGINT"):
+            # SIGBREAK (Ctrl+Break on Windows; a console close also sends it, but the process may be killed before a large
+            # save finishes) is handled exactly like SIGTERM; it does not exist elsewhere.
+            for sig_attr in ("SIGTERM", "SIGINT", "SIGBREAK"):
                 sig_num = getattr(signal, sig_attr, None)
                 if sig_num is not None:
                     try:
@@ -4621,7 +4841,7 @@ def _main_body(
                 dl_epoch_pre = _read_wall_deadline_epoch(args)
                 # Under DDP every rank takes this decision from the same MAX, so none enters a collective alone.
                 pre_step_stop = _sync_stop_flag(
-                    signal_state["received"] == "SIGTERM" or (dl_epoch_pre is not None and time.time() >= dl_epoch_pre),
+                    signal_state["received"] in ("SIGTERM", "SIGBREAK") or (dl_epoch_pre is not None and time.time() >= dl_epoch_pre),
                     ddp_active=ddp_active,
                     device=device,
                 )
@@ -4773,7 +4993,7 @@ def _main_body(
                 # (not per microbatch) that carries both the loss and the gradient norm. Neither a NaN loss
                 # nor a NaN/Inf gradient is ever applied or saved.
                 if clip_params:
-                    grad_norm_t = torch.nn.utils.clip_grad_norm_(clip_params, 1.0).detach().float().reshape(())
+                    grad_norm_t = torch.nn.utils.clip_grad_norm_(clip_params, args.grad_clip).detach().float().reshape(())
                 else:
                     grad_norm_t = torch.zeros((), device=step_loss_t.device, dtype=torch.float32)
                 step_ce_value: float | None = None
@@ -4811,29 +5031,77 @@ def _main_body(
                 tokens_seen += step_tokens_added
                 non_pad_tokens += step_non_pad_added
                 last_saved_txt = last_saved_step if last_saved_step >= 0 else "none"
+                nonfinite_msg: str | None = None
                 if not math.isfinite(last_train_loss):
-                    raise NonFiniteStateError(
-                        f"Non-finite training loss ({last_train_loss}) at step {step + 1}; aborting before the "
-                        f"optimizer step. The last saved state (step {last_saved_txt}"
-                        f" of this session) was left untouched."
-                    )
-                if not math.isfinite(grad_norm):
-                    raise NonFiniteStateError(
-                        f"Non-finite gradient norm ({grad_norm}) at step {step + 1}; aborting before the "
-                        f"optimizer step. The last saved state (step {last_saved_txt}"
-                        f" of this session) was left untouched."
-                    )
-                if engram_mode == "cpu" and not engram_cpu_grads_finite(model):
+                    nonfinite_msg = f"Non-finite training loss ({last_train_loss}) at step {step + 1}"
+                elif not math.isfinite(grad_norm):
+                    nonfinite_msg = f"Non-finite gradient norm ({grad_norm}) at step {step + 1}"
+                elif engram_mode == "cpu" and not engram_cpu_grads_finite(model):
                     # The CPU-resident Engram table is outside ``clip_params``, so the norm above misses it.
-                    raise NonFiniteStateError(
-                        f"Non-finite Engram table gradient (CPU) at step {step + 1}; aborting before the "
-                        f"optimizer step. The last saved state (step {last_saved_txt}"
-                        f" of this session) was left untouched."
+                    nonfinite_msg = f"Non-finite Engram table gradient (CPU) at step {step + 1}"
+                step_skipped = nonfinite_msg is not None
+
+                def _abort_save_note() -> str:
+                    """What the abort handler will do about saving, stated from the actual state (not a promise)."""
+                    if not saving_enabled:
+                        return "State saving is off, so nothing is saved."
+                    if steps_completed == last_saved_step:
+                        return f"The state of step {steps_completed} is already saved."
+                    if steps_completed <= start_step:
+                        return "No step completed in this session, so there is nothing new to save."
+                    return (
+                        f"The step-{steps_completed} boundary (the last applied update, no update from this step) is "
+                        f"saved next; a failure to save is reported separately."
                     )
+
+                if step_skipped:
+                    nonfinite_consecutive += 1
+                    nonfinite_skipped_total += 1
+                    if args.nonfinite_policy == "raise":
+                        nonfinite_abort = True
+                        raise NonFiniteStepAbort(
+                            f"{nonfinite_msg}; aborting before the optimizer step (the optimizer did not run for this "
+                            f"step). Last saved state of this session: step {last_saved_txt}. {_abort_save_note()}"
+                        )
+                    _log_event(
+                        "nonfinite_skip",
+                        step=step + 1,
+                        consecutive=nonfinite_consecutive,
+                        total=nonfinite_skipped_total,
+                        reason=nonfinite_msg,
+                        loss=None if not math.isfinite(last_train_loss) else round(last_train_loss, 6),
+                        grad_norm=None if not math.isfinite(grad_norm) else round(grad_norm, 6),
+                        tokens=tokens_seen,
+                        loader_cursor=(shard_loader.state_dict().get("cursor") if shard_loader is not None else None),
+                        **({"family_mix": shard_loader.family_stats()} if isinstance(shard_loader, MixedFamilyLoader) else {}),
+                    )
+                    safe_print(
+                        f"WARNING: {nonfinite_msg}; skipping the step (no optimizer update; {nonfinite_consecutive} in a "
+                        f"row, {nonfinite_skipped_total} in total, limit {args.nonfinite_max_consecutive} in a row)."
+                    )
+                    if nonfinite_consecutive >= args.nonfinite_max_consecutive:
+                        nonfinite_abort = True
+                        raise NonFiniteStepAbort(
+                            f"{nonfinite_consecutive} consecutive non-finite steps (--nonfinite-max-consecutive "
+                            f"{args.nonfinite_max_consecutive}); last: {nonfinite_msg}. No optimizer update ran for any of "
+                            f"them. Last saved state of this session: step {last_saved_txt}. {_abort_save_note()}"
+                        )
+                    optimizer.zero_grad(set_to_none=True)
+                    _engram_mod = getattr(getattr(unwrap_model(model), "model", None), "engram", None)
+                    if _engram_mod is not None and hasattr(_engram_mod, "_touched_bucket_chunks"):
+                        _engram_mod._touched_bucket_chunks.clear()  # rows of a step that never updates
+                    last_train_loss = last_finite_loss
+                else:
+                    nonfinite_consecutive = 0
+                    last_finite_loss = last_train_loss
+                    clip_window["steps"] += 1
+                    if grad_norm > args.grad_clip:
+                        clip_window["clipped"] += 1
                 in_optimizer_step = True
-                optimizer.step()
-                if mu_opts["mu_centering"]:
-                    apply_mu_centering(unwrap_model(model).get_input_embeddings().weight)
+                if not step_skipped:
+                    optimizer.step()
+                    if mu_opts["mu_centering"]:
+                        apply_mu_centering(unwrap_model(model).get_input_embeddings().weight)
                 # The new weights, step number, counters and loader cursor become the step boundary together. The
                 # state stays checkpoint-ineligible (still "inside the optimizer step") until all of them are
                 # published, so an interrupt in between saves nothing rather than new weights under the old label.
@@ -4893,6 +5161,10 @@ def _main_body(
                 # At a clock cap the state is saved BEFORE any evaluation (the deadline is already behind us and
                 # the job may be killed during the eval); the final evaluation then runs after the loop.
                 need_eval = need_step_eval or need_time_eval or (is_last and not hit_clock_cap)
+                if step_skipped:
+                    # No loss to report for a skipped step; the next finite step (or the post-loop final eval) does.
+                    need_log = False
+                    need_eval = False
 
                 if need_log or need_eval:
                     last_train_ce = step_ce_value if step_ce_value is not None else float(step_ce_t.item())
@@ -4924,8 +5196,32 @@ def _main_body(
                         wall_seconds=round(total_wall_now, 2),
                         epoch=epoch_now,
                         seq_len=cur_seq,
+                        grad_norm=round(grad_norm, 6),
+                        clip_frac=round(clip_window["clipped"] / clip_window["steps"], 4) if clip_window["steps"] else None,
+                        **({"nonfinite_skipped_total": nonfinite_skipped_total} if nonfinite_skipped_total else {}),
+                        **cuda_memory_fields(device),
                         **({"family_mix": shard_loader.family_stats()} if isinstance(shard_loader, MixedFamilyLoader) else {}),
                     )
+                    clip_window["steps"] = 0
+                    clip_window["clipped"] = 0
+                    if collapse_guard.observe(tokens_seen, train_now):
+                        collapse_event = {
+                            "step": steps_completed,
+                            "tokens_per_sec_window": round(collapse_guard.last_rate or 0.0, 1),
+                            "baseline_tokens_per_sec": round(collapse_guard.baseline or 0.0, 1),
+                            "frac": args.toks_collapse_frac,
+                            "windows": args.toks_collapse_windows,
+                            "action": "exit" if args.toks_collapse_exit else "warn",
+                        }
+                        _log_event("toks_collapse", **collapse_event, **cuda_memory_fields(device))
+                        safe_print(
+                            f"WARNING: throughput collapse at step {steps_completed}: {collapse_event['tokens_per_sec_window']:,} tok/s "
+                            f"over the last window vs a post-warmup median of {collapse_event['baseline_tokens_per_sec']:,} "
+                            f"({args.toks_collapse_windows} windows below {args.toks_collapse_frac:g}x)."
+                            + (" Saving the state and exiting." if args.toks_collapse_exit else "")
+                        )
+                        if args.toks_collapse_exit:
+                            collapse_exit_requested = True
                     if isinstance(shard_loader, MixedFamilyLoader):
                         print(f"  {shard_loader.format_mix()}", flush=True)
 
@@ -4953,12 +5249,18 @@ def _main_body(
                     )
                     if is_main_process:
                         print(f"  EVAL step {steps_completed} (wall={total_wall_after_ev:.1f}s): {val_res}", flush=True)
-                        _log_event("eval", step=steps_completed, tokens=tokens_seen, train_seconds=round(train_now, 2), **val_res)
+                        _log_event("eval", step=steps_completed, tokens=tokens_seen, train_seconds=round(train_now, 2), **val_res, **cuda_memory_fields(device))
 
                 if not hit_clock_cap:
                     _step_boundary_save(is_last)
 
                 _flush_deferred_signal()
+
+                if collapse_exit_requested and not is_last:
+                    if saving_enabled and steps_completed > last_saved_step:
+                        _save_state("toks-collapse")
+                    stopped_by_collapse = True
+                    break
 
                 if hit_clock_cap:
                     stopped_by_clock = True
@@ -4999,10 +5301,12 @@ def _main_body(
             )
         except BaseException as exc:
             # Ctrl-C or any error: keep the work done so far, unless the state itself is the problem.
-            reason = "interrupt" if isinstance(exc, KeyboardInterrupt) else "exception"
-            if isinstance(exc, NonFiniteStateError):
+            reason = "interrupt" if isinstance(exc, KeyboardInterrupt) else ("nonfinite" if nonfinite_abort else "exception")
+            if nonfinite_abort:
                 safe_print(f"ABORT: {exc}")
-            elif in_optimizer_step:
+            if isinstance(exc, NonFiniteStateError) and not nonfinite_abort:
+                safe_print(f"ABORT: {exc}")
+            elif in_optimizer_step and not nonfinite_abort:
                 safe_print(
                     "ABORT inside the optimizer step or while publishing its step boundary: weights may be partly "
                     "or newly updated without a matching step label, so no state was saved."
@@ -5045,7 +5349,7 @@ def _main_body(
         # After a SIGTERM the grace period is short and the state is already saved: skip the evaluation, the sample
         # generation, the release and the GGUF export (all optional, minutes of work) so nothing half-written is
         # left for the follow-up SIGKILL, and report the exit promptly.
-        skip_post_loop_work = stopped_by_signal is not None
+        skip_post_loop_work = stopped_by_signal is not None or stopped_by_collapse
 
         # Snapshot before the final eval and the sample generation: decode steps (seq_len 1) resolve differently.
         resolved_backends = dict(resolved_deltanet_backends())
@@ -5278,7 +5582,12 @@ def _main_body(
             # cadence); True/False: whether a state of the final step is on disk.
             "final_state_saved": (last_saved_step == steps_completed) if saving_enabled else None,
             "final_state_save_error": final_state_save_error,
-            "post_loop_work_skipped": "signal" if skip_post_loop_work else None,
+            "post_loop_work_skipped": "signal" if stopped_by_signal is not None else ("toks_collapse" if stopped_by_collapse else None),
+            "stopped_by_toks_collapse": stopped_by_collapse,
+            "exit_code": TOKS_COLLAPSE_EXIT_CODE if stopped_by_collapse else 0,
+            "nonfinite_policy": args.nonfinite_policy,
+            "nonfinite_skipped_steps": nonfinite_skipped_total,
+            "grad_clip": args.grad_clip,
             "max_seconds": args.max_seconds,
             "wall_deadline_epoch": args.wall_deadline_epoch,
             "ddp": ddp_active,
@@ -5345,6 +5654,8 @@ def _main_body(
                 tokens_per_sec=metrics["tokens_per_sec"],
                 stopped_by_clock=stopped_by_clock,
                 stopped_by_signal=stopped_by_signal,
+                stopped_by_toks_collapse=stopped_by_collapse,
+                nonfinite_skipped_steps=nonfinite_skipped_total,
                 final_state_saved=metrics["final_state_saved"],
                 final_state_save_error=final_state_save_error,
                 release_dir=str(release_dir),
@@ -5382,4 +5693,4 @@ def _main_body(
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(cli_main())
