@@ -24,28 +24,28 @@
     {
       "id": "evalsets:cruxeval/problems.jsonl",
       "kind": "jsonl",
-      "lang": null,
+      "lang": "python",
       "path": "cruxeval/problems.jsonl",
       "root": "evalsets"
     },
     {
       "id": "evalsets:ds1000/problems.jsonl",
       "kind": "jsonl",
-      "lang": null,
+      "lang": "python",
       "path": "ds1000/problems.jsonl",
       "root": "evalsets"
     },
     {
       "id": "evalsets:humaneval/problems.jsonl",
       "kind": "jsonl",
-      "lang": null,
+      "lang": "python",
       "path": "humaneval/problems.jsonl",
       "root": "evalsets"
     },
     {
       "id": "evalsets:humaneval_plus/problems.jsonl",
       "kind": "jsonl",
-      "lang": null,
+      "lang": "python",
       "path": "humaneval_plus/problems.jsonl",
       "root": "evalsets"
     },
@@ -66,14 +66,14 @@
     {
       "id": "evalsets:mbpp/problems.jsonl",
       "kind": "jsonl",
-      "lang": null,
+      "lang": "python",
       "path": "mbpp/problems.jsonl",
       "root": "evalsets"
     },
     {
       "id": "evalsets:mbpp_plus/problems.jsonl",
       "kind": "jsonl",
-      "lang": null,
+      "lang": "python",
       "path": "mbpp_plus/problems.jsonl",
       "root": "evalsets"
     },
@@ -94,14 +94,14 @@
     {
       "id": "evalsets:nl2bash/problems.jsonl",
       "kind": "jsonl",
-      "lang": null,
+      "lang": "shell",
       "path": "nl2bash/problems.jsonl",
       "root": "evalsets"
     },
     {
       "id": "evalsets:nl2sh_alfa/problems.jsonl",
       "kind": "jsonl",
-      "lang": null,
+      "lang": "shell",
       "path": "nl2sh_alfa/problems.jsonl",
       "root": "evalsets"
     },
@@ -192,14 +192,14 @@
     {
       "id": "repo:orrery-zero/eval/multilang/bash_suite.jsonl",
       "kind": "jsonl",
-      "lang": null,
+      "lang": "shell",
       "path": "orrery-zero/eval/multilang/bash_suite.jsonl",
       "root": "repo"
     },
     {
       "id": "repo:orrery-zero/eval/multilang/powershell_suite.jsonl",
       "kind": "jsonl",
-      "lang": null,
+      "lang": "powershell",
       "path": "orrery-zero/eval/multilang/powershell_suite.jsonl",
       "root": "repo"
     },
@@ -234,14 +234,14 @@
     {
       "id": "scratch:data/raw/humaneval.jsonl",
       "kind": "jsonl",
-      "lang": null,
+      "lang": "python",
       "path": "data/raw/humaneval.jsonl",
       "root": "scratch"
     },
     {
       "id": "scratch:data/raw/mbpp.jsonl",
       "kind": "jsonl",
-      "lang": null,
+      "lang": "python",
       "path": "data/raw/mbpp.jsonl",
       "root": "scratch"
     },
@@ -339,21 +339,21 @@
     {
       "id": "scratch:eval/foundation-03/humaneval/final/suite.json",
       "kind": "json",
-      "lang": null,
+      "lang": "python",
       "path": "eval/foundation-03/humaneval/final/suite.json",
       "root": "scratch"
     },
     {
       "id": "scratch:eval/foundation-03/mbpp/development/suite.json",
       "kind": "json",
-      "lang": null,
+      "lang": "python",
       "path": "eval/foundation-03/mbpp/development/suite.json",
       "root": "scratch"
     },
     {
       "id": "scratch:eval/foundation-03/mbpp/final/suite.json",
       "kind": "json",
-      "lang": null,
+      "lang": "python",
       "path": "eval/foundation-03/mbpp/final/suite.json",
       "root": "scratch"
     },
@@ -395,14 +395,14 @@
     {
       "id": "scratch:eval/mbpp/official-test.json",
       "kind": "json",
-      "lang": null,
+      "lang": "python",
       "path": "eval/mbpp/official-test.json",
       "root": "scratch"
     },
     {
       "id": "scratch:eval/mbpp/prompts50.jsonl",
       "kind": "jsonl",
-      "lang": null,
+      "lang": "python",
       "path": "eval/mbpp/prompts50.jsonl",
       "root": "scratch"
     },
@@ -430,7 +430,7 @@
     {
       "id": "work:orrery-zero/eval_cache/mbpp_sanitized_test.jsonl",
       "kind": "jsonl",
-      "lang": null,
+      "lang": "python",
       "path": "orrery-zero/eval_cache/mbpp_sanitized_test.jsonl",
       "root": "work"
     }

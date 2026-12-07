@@ -89,7 +89,7 @@
     "The MIT License": "MIT",
     "public domain (US)": "public-domain"
   },
-  "normalizer_version": "6",
+  "normalizer_version": "9",
   "permissive_ids": [
     "MIT",
     "MIT-0",
@@ -107,7 +107,6 @@
     "PSF-2.0",
     "Python-2.0",
     "WTFPL",
-    "Artistic-2.0",
     "PostgreSQL",
     "NCSA",
     "UPL-1.0",

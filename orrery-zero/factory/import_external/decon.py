@@ -30,7 +30,7 @@ from typing import Any, Iterable, Iterator, Optional
 
 from . import reuse
 from .framework import Gate, GateResult, Row, RunContext
-from .parsing import _TREE_SITTER_MODULES
+from .parsing import _TREE_SITTER_MODULES, ParserUnavailable
 
 
 class EvalFreezeError(Exception):
@@ -251,9 +251,11 @@ def _iter_json_values(p: Path) -> Iterator[Any]:
                                   f"cannot be read cannot be decontaminated against")
     else:
         try:
-            yield json.loads(text)
-        except ValueError:
-            yield text
+            val = json.loads(text)
+        except ValueError as exc:  # raw text of a corrupt eval file would hash as one prose string and protect nothing
+            raise EvalFreezeError(f"{p}: not valid JSON ({exc}): an eval file that cannot be read cannot be decontaminated "
+                                  f"against") from exc
+        yield val
 
 
 def _walk_strings(v: Any, key: str = "") -> Iterator[tuple[str, str]]:
@@ -355,7 +357,7 @@ def token_ast_hashes(lang: str, text: str, parsers: Any, min_tokens: int = 30,
 
 _LANG_ALIASES = {"js": "javascript", "node": "javascript", "ts": "typescript", "cs": "csharp", "c#": "csharp",
                  "c++": "cpp", "rs": "rust", "rb": "ruby", "sh": "shell", "bash": "shell", "py": "python",
-                 "kt": "kotlin", "golang": "go"}
+                 "kt": "kotlin", "golang": "go", "ps1": "powershell", "pwsh": "powershell"}
 _REC_LANG_KEYS = ("language", "lang", "programming_language")
 
 
@@ -372,6 +374,28 @@ def _record_lang(val: Any, entry_lang: Optional[str]) -> Optional[str]:
         c = entry_lang.strip().casefold()
         return _LANG_ALIASES.get(c, c)
     return None
+
+
+PWSH_INSTALL_HINT = "uv pip install --python <venv python> --no-deps tree-sitter-pwsh==0.38.1"
+
+
+def _entry_has_powershell(entry: dict[str, Any]) -> bool:
+    """A registry entry whose records are PowerShell: ``lang`` powershell (or an alias), or the powershell suite file."""
+    lang = entry.get("lang")
+    if isinstance(lang, str) and _LANG_ALIASES.get(lang.strip().casefold(), lang.strip().casefold()) == "powershell":
+        return True
+    return _norm_slash(entry.get("path", "")).rsplit("/", 1)[-1] == "powershell_suite.jsonl"
+
+
+def _require_powershell_grammar(parsers: Any) -> None:
+    """The eval freeze holds PowerShell records: without the tree-sitter-pwsh parser they would drop out of the token-AST
+    tier unnoticed, so the tier refuses to build."""
+    parser = parsers.get("powershell") if parsers is not None else None
+    if parser is None or getattr(parser, "function_ast_hashes", None) is None:
+        raise ParserUnavailable(
+            "the eval freeze contains PowerShell records (lang powershell / powershell_suite.jsonl) but no tree-sitter "
+            "PowerShell grammar is loaded, so they would silently drop out of the token-AST decontamination tier. "
+            f"Install it: {PWSH_INSTALL_HINT}")
 
 
 _EXERCISE_REPO = re.compile(r"(?:eval|bench|leetcode|exercise|exercism|solutions?|swe-?bench|humaneval|mbpp|"
@@ -558,8 +582,14 @@ class DeconSuite:
                 yield e, _generated_values(e["id"], gen_paths)
 
         for e, vals in _sources():
+            ps_entry = parsers is not None and _entry_has_powershell(e)
+            if ps_entry:
+                _require_powershell_grammar(parsers)
             for val in vals:
                 rec_lang = _record_lang(val, e.get("lang"))
+                if rec_lang == "powershell" and parsers is not None and not ps_entry:
+                    ps_entry = True
+                    _require_powershell_grammar(parsers)
                 for key, s in _walk_strings(val):
                     ng |= ngram_hashes(s)
                     lk = key.lower()

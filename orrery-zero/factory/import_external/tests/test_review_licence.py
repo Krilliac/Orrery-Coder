@@ -25,7 +25,9 @@ def test_noncanonical_spdx_copyleft_forms_dropped(ident):
     assert res.drop_reason in ("copyleft_spdx", "copyleft_disjunction"), (ident, res)
 
 
-@pytest.mark.parametrize("ident", ["MIT", "Apache-2.0", "BSD-3-Clause", "MIT License", "ISC"])
+# "MIT License" is not SPDX syntax: since the cycle-2 licence review a malformed expression is never admitted (it
+# quarantines, see test_licence_hardening.test_malformed_expression_quarantines).
+@pytest.mark.parametrize("ident", ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC"])
 def test_permissive_spdx_forms_still_pass(ident):
     res = SCAN.scan(f"# SPDX-License-Identifier: {ident}\n" + body(1))
     assert res.drop_reason is None and res.quarantine_reason is None
@@ -38,16 +40,18 @@ def test_unknown_id_in_file_spdx_line_is_quarantined_not_passed():
     # an unclassified SPDX line stays visible to the header scan, so a copyleft phrase next to it still drops
     both = "# SPDX-License-Identifier: Totally-Unknown-1.0\n# see the GNU General Public License for details\n" + body(2)
     assert SCAN.scan(both).drop_reason == "copyleft_header"
-    # an alternative that is allowed makes the expression usable
-    assert SCAN.scan("# SPDX-License-Identifier: MIT OR Totally-Unknown-1.0\n" + body(2)).quarantine_reason is None
+    # OR elects only among recognised ids (cycle-2 licence review, as licence_v5): an unknown alternative quarantines
+    assert SCAN.scan("# SPDX-License-Identifier: MIT OR Totally-Unknown-1.0\n" + body(2)).quarantine_reason == \
+        "licence_unknown_spdx"
 
 
 def test_unknown_id_not_rescued_by_relaxed_disjunction_config():
     relaxed = FileLicenceScanner(LicencePolicy(copyleft_disjunction="allow_if_permissive_option"))
     res = relaxed.scan("# SPDX-License-Identifier: GPL-2.0 OR Totally-Unknown-1.0\n" + body(2))
-    assert res.drop_reason == "copyleft_header" and res.unknown_spdx  # the unclassified line stays visible to the leading-token scan
+    # an OR with an unrecognised alternative elects nothing, so the copyleft alternative drops the SPDX line itself
+    assert res.drop_reason == "copyleft_spdx"
     assert relaxed.scan("# SPDX-License-Identifier: MIT AND Totally-Unknown-1.0\n" + body(2)).quarantine_reason == "licence_unknown_spdx"
-    assert relaxed.scan("# SPDX-License-Identifier: GPL-2.0 OR MIT\n" + body(2)).drop_reason is None
+    assert relaxed.scan("# SPDX-License-Identifier: GPL-2.0 OR MIT\n" + body(2)).drop_reason == "copyleft_disjunction"
 
 
 @pytest.mark.parametrize("header", [

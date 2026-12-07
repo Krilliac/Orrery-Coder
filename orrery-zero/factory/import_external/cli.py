@@ -127,6 +127,17 @@ def _sample_v4(raw: Path, per_lang: int) -> dict[str, list[str]]:
     return out
 
 
+def powershell_grammar_needed(language_policy: dict[str, Any], spec: Any = None) -> bool:
+    """True when a PowerShell parse mode other than not_applicable / tag_only is in effect: the policy's powershell key
+    (falling back to ``parse_default``) or the source's ``parse_overrides`` entry for powershell."""
+    parse = language_policy.get("parse", {})
+    modes = [parse.get("powershell") or language_policy.get("parse_default", "tag_only")]
+    override = spec.parse_overrides.get("powershell") if spec is not None else None
+    if override:
+        modes.append(override)
+    return any(m not in ("not_applicable", "tag_only") for m in modes)
+
+
 def _cmd_run(a: argparse.Namespace) -> int:
     spec = load_source(SOURCES_DIR / f"{a.source}.json", revision=a.revision)
     try:
@@ -134,9 +145,9 @@ def _cmd_run(a: argparse.Namespace) -> int:
     except (OSError, ValueError) as exc:
         raise EvalFreezeError(f"eval freeze file unreadable: {a.eval_freeze}: {exc}") from exc
     cfg = GateConfig.load(CONFIG_DIR, audit_all=a.audit_all_gates)
-    # PowerShell is checked by tree-sitter-pwsh (never the pwsh worker). When the policy requires or tags the language, a
-    # missing grammar package is an error naming it, not a skipped check.
-    need_ps = cfg.language_policy.get("parse", {}).get("powershell") in ("require", "tag_only")
+    # PowerShell is checked by tree-sitter-pwsh (never the pwsh worker). When the effective mode is stricter than tag_only,
+    # a missing grammar package is an error naming it, not a skipped check. tag_only (the shipped default) tags without it.
+    need_ps = powershell_grammar_needed(cfg.language_policy, spec)
     parsers = ParserRegistry().with_tree_sitter(require=("powershell",) if need_ps else ())
     suite = DeconSuite.from_freeze(freeze, a.eval_registry, parsers=parsers)  # verifies the freeze, fails closed
     v4 = V4Index(a.v4_index)

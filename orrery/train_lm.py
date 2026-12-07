@@ -2780,6 +2780,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         metavar="K",
         help="After this run has saved a state, delete the rolling states of the runs it resumed from, keeping the "
         "newest K of the whole chain (this run's included; K >= 1). Milestones and run.json are never touched. "
+        "Warning: resuming from an older step treats the parent's newer, abandoned rolling states as prunable, and "
+        "sibling forks of one parent can delete the parent state another child's run.json points at. "
         "Default: off (nothing is deleted).",
     )
     parser.add_argument(
