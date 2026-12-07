@@ -121,7 +121,7 @@ def measure(tok: Any, sample_dir: Path, manifest: dict[str, Any]) -> dict[str, A
             continue
         docs = nbytes = chars = tokens = 0
         lengths: list[int] = []
-        for texts in _batches(Path(sample_dir) / info["path"]):
+        for texts in _batches(ts.manifest_file(sample_dir, fam, "eval", info)):
             ids_list = encode_literal_batch(tok, texts)
             decoded = backend.decode_batch(ids_list, skip_special_tokens=False)
             flat = [i for ids in ids_list for i in ids]

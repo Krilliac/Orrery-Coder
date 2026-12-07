@@ -14,7 +14,9 @@ Determinism: the training texts are the sample's ``train/<family>.jsonl`` files 
 order; the files are verified against the sample manifest (size and sha256) first. BPE training has no random
 component (merges are picked by count with a fixed tie-break on the pair ids), so the same sample gives a
 byte-identical ``tokenizer.json``; ``--seed`` only seeds the round-trip checks. No pretrained tokenizer or model is
-read: tok32k_ml_v2r1 enters only as the special-token template file.
+read: tok32k_ml_v2r1 enters only as the special-token template file. No synthetic text is trained on: the sample's
+documents are the only input (``code_tokenizer``'s structural tool/chat templates, which v2 appended, are not used;
+the provenance records ``structural_templates: false``).
 
 Output (``--out-dir``, installed atomically: built in ``<out-dir>.tmp`` and swapped in only after every check passed):
 ``tokenizer.json``, ``tokenizer_config.json``, ``tokenizer_manifest.json`` (the v2r1 schema; ``sample_report`` carries
@@ -74,15 +76,16 @@ def sha256_file(path: Path) -> str:
 
 
 def training_files(sample_dir: Path, manifest: dict[str, Any]) -> list[Path]:
-    """The train files in sorted family order (the order is part of the determinism contract)."""
-    return [Path(sample_dir) / manifest["families"][fam]["files"]["train"]["path"]
+    """The train files in sorted family order (the order is part of the determinism contract); each listed path is
+    checked to be ``train/<family>.jsonl`` before it is joined."""
+    return [ts.manifest_file(sample_dir, fam, "train", manifest["families"][fam]["files"]["train"])
             for fam in sorted(manifest["families"]) if manifest["families"][fam]["files"]["train"]["sha256"]]
 
 
-def iter_training_texts(files: Sequence[Path], extra: Sequence[str] = ()) -> Iterator[str]:
+def iter_training_texts(files: Sequence[Path]) -> Iterator[str]:
+    """The sample's texts only: nothing synthetic is ever added (owner rule)."""
     for path in files:
         yield from ts.iter_sample_texts(path)
-    yield from extra
 
 
 def load_eval_texts(sample_dir: Path, manifest: dict[str, Any], max_bytes: int) -> dict[str, dict[str, Any]]:
@@ -94,7 +97,7 @@ def load_eval_texts(sample_dir: Path, manifest: dict[str, Any], max_bytes: int) 
             continue
         texts: list[str] = []
         n = 0
-        for text in ts.iter_sample_texts(Path(sample_dir) / info["path"]):
+        for text in ts.iter_sample_texts(ts.manifest_file(sample_dir, fam, "eval", info)):
             texts.append(text)
             n += len(text.encode("utf-8"))
             if n >= max_bytes:
@@ -153,7 +156,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     if not files:
         raise TrainError("the sample has no training files")
     template = load_template(Path(args.specials_template))
-    extra = _ct._structural_tool_templates() if args.include_structural_templates else []
     eval_texts = load_eval_texts(sample_dir, manifest, args.check_eval_bytes)
 
     _recover = tmt._recover_replace
@@ -168,7 +170,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     try:
         log(f"[train] {out_dir.name}: vocab {args.vocab_size}, {PRETOKENIZER}, {len(files)} train files, "
             f"{manifest['totals']['train_bytes']:,} B, threads={os.environ.get('RAYON_NUM_THREADS', 'default')}")
-        fast = _ct.train_code_tokenizer(work_dir, iter_training_texts(files, extra), vocab_size=args.vocab_size,
+        fast = _ct.train_code_tokenizer(work_dir, iter_training_texts(files), vocab_size=args.vocab_size,
                                         min_frequency=MIN_FREQUENCY, pretokenizer=PRETOKENIZER)
         train_seconds = time.time() - t0
         if len(fast) != args.vocab_size:
@@ -198,7 +200,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "per_family": {fam: {k: e[k] for k in ("share", "train_bytes", "train_chars", "train_docs",
                                                    "eval_bytes", "eval_docs", "gate_config_sha256")}
                            for fam, e in sorted(manifest["families"].items())},
-            "structural_templates": {"included": bool(extra), "docs": len(extra)},
+            "structural_templates": False,  # no synthetic data: only the sample's documents are trained on
             "check_eval_bytes_per_family": args.check_eval_bytes,
         }
         tok_manifest = {
@@ -223,7 +225,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                                   "copied_from": template.get("copied_from")},
             "params": {"vocab_size": args.vocab_size, "min_frequency": MIN_FREQUENCY, "pretokenizer": PRETOKENIZER,
                        "seed": args.seed, "round_trip_cases": args.round_trip_cases,
-                       "structural_templates": bool(extra),
+                       "structural_templates": False,
                        "rayon_num_threads": os.environ.get("RAYON_NUM_THREADS")},
             "versions": _versions(),
             "from_scratch": "BPE trained on the sample only; no pretrained tokenizer or model was read. "
@@ -258,8 +260,6 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--check-eval-bytes", type=int, default=DEFAULT_CHECK_EVAL_BYTES,
                    help="eval bytes per family used by the install checks")
     p.add_argument("--specials-template", type=Path, default=TEMPLATE_PATH)
-    p.add_argument("--include-structural-templates", action="store_true",
-                   help="append code_tokenizer's synthetic tool/chat templates (v2 did; off: no synthetic data)")
     p.add_argument("--allow-incomplete", action="store_true", help="train on a sample with source failures")
     p.add_argument("--force", action="store_true", help="replace an existing tokenizer directory")
     a = p.parse_args(argv)

@@ -135,7 +135,8 @@ def make_sampler(world, out_dir, **kw):
     hub = world["hub"]
     args = dict(families=["code", "wiki", "qa"], total_bytes=9_000, eval_bytes=1_500, seed=7,
                 code_split_dir=world["split"], sources_dir=world["sources"], lister=hub.lister, fetcher=hub.fetcher,
-                sizes_fn=hub.sizes, min_free_bytes=1, base_gate_sha256="fixture-base", commit_bytes=1)
+                sizes_fn=hub.sizes, min_free_bytes=1, min_out_free_bytes=1, base_gate_sha256="fixture-base",
+                commit_bytes=1)
     args.update(kw)
     return ts.Sampler(out_dir, **args)
 
@@ -318,6 +319,207 @@ def test_redistribution_moves_shortfall_to_families_that_filled(world, tmp_path)
     assert m["families"]["code"]["train_bytes"] >= ts.SHORT_TOLERANCE * m["base_targets"]["code"]["train"]
 
 
+def test_code_heldout_row_equal_to_a_train_row_is_a_duplicate_not_eval(world, tmp_path):
+    """A held-out code row identical to a sampled train row must be counted as a duplicate and kept out of eval."""
+    split = tmp_path / "dupsplit"
+    train_docs, held_docs = code_docs(24, 30, 0), code_docs(19, 30, 5)
+    assert len(train_docs) >= 3 and len(held_docs) >= 2
+    shared = {"text": train_docs[1], "path": "pkg/shared.py"}
+    rows = {"train": [{"text": t, "path": f"pkg/t{i}.py"} for i, t in enumerate(train_docs)] + [shared],
+            "heldout": [shared] + [{"text": t, "path": f"pkg/h{i}.py"} for i, t in enumerate(held_docs)]}
+    for sub, rs in rows.items():
+        (split / sub).mkdir(parents=True)
+        with open(split / sub / "c.jsonl", "w", encoding="utf-8", newline="\n") as fh:
+            for r in rs:
+                fh.write(json.dumps({**r, "license": "permissive", "source": "fixture", "lang": "c"}) + "\n")
+    out = tmp_path / "s"
+    # budgets above the file sizes: sample_language takes every row, so the shared row is in train for sure
+    m = make_sampler(world, out, families=["code"], weights={"code": 1.0}, total_bytes=10 ** 6,
+                     eval_bytes=10 ** 6, code_split_dir=split).run()
+    body = f"pkg/shared.py\n{shared['text']}"
+    recs = read_records(out)
+    assert body in [r["text"] for r in recs[("train", "code")]]
+    assert body not in [r["text"] for r in recs[("eval", "code")]]
+    assert m["families"]["code"]["languages"]["eval"]["c"]["duplicate"] == 1
+    assert m["families"]["code"]["eval_docs"] == len(held_docs)
+
+
+def _ids_routed(seed, family, source, p_eval, want_eval, prefix):
+    k = 0
+    while True:
+        ident = f"{prefix}{k}"
+        if (ts.route_unit(seed, family, f"{source}/{ident}") < p_eval) == want_eval:
+            return ident
+        k += 1
+
+
+def test_prose_duplicate_routed_to_eval_is_dropped(world, tmp_path):
+    """The exact duplicate of a train document whose doc_id routes to eval must not reach eval."""
+    docs = world["docs"]
+    only = tmp_path / "only_sources"
+    write_spec(only, name="fake_wiki2", dataset_id="org/fake-wiki2", family="wiki", licence_field="metadata.license")
+    seed, p_eval = 7, 0.5  # one source, train target == eval target -> p_eval 0.5
+    orig_id = _ids_routed(seed, "wiki", "fake_wiki2", p_eval, False, "orig")
+    dup_id = _ids_routed(seed, "wiki", "fake_wiki2", p_eval, True, "dup")
+    rows = rows_of([docs[0]], "x", CCBYSA) + rows_of([docs[0]], "y", CCBYSA) + rows_of(docs[1:20], "f", CCBYSA)
+    rows[0]["id"], rows[1]["id"] = orig_id, dup_id
+    world["hub"].files["org/fake-wiki2"] = {"data/z.json.gz": rows}
+    out = tmp_path / "s"
+    m = make_sampler(world, out, families=["wiki"], weights={"wiki": 1.0}, total_bytes=3_000, eval_bytes=3_000,
+                     sources_dir=only).run()
+    recs = read_records(out)
+    train_ids = [r["id"] for r in recs[("train", "wiki")]]
+    eval_texts = [r["text"] for r in recs[("eval", "wiki")]]
+    assert f"fake_wiki2/{orig_id}" in train_ids
+    assert docs[0] not in eval_texts
+    assert m["families"]["wiki"]["sources"][0]["duplicate"] == 1
+    assert eval_texts, "the eval slice must be in use, or the routing check is vacuous"
+
+
+def test_records_carry_url_and_licence_for_attribution(world, tmp_path):
+    out = tmp_path / "s"
+    m = make_sampler(world, out).run()
+    recs = read_records(out)
+    assert '"url"' in m["format"] and '"licence"' in m["format"]
+    prose = [(fam, r) for (_split, fam), rs in recs.items() if fam != "code" for r in rs]
+    assert prose
+    for fam, r in prose:
+        assert list(r) == ["id", "source", "url", "licence", "text"]
+        prefix, idx = r["id"].split("/", 1)[1].rsplit("-", 1)
+        assert r["url"] == f"https://example.org/{prefix}-/{idx}", r  # the row's own url, kept for attribution
+    wiki = [r for fam, r in prose if fam == "wiki"]
+    assert wiki and all(r["licence"] == CCBYSA for r in wiki)  # share-alike prose keeps its licence string
+    qa_a = [r for fam, r in prose if r["source"] == "fake_qa_a"]
+    assert qa_a and all(r["licence"] == "cc0-1.0" for r in qa_a)
+    code = [r for (_s, fam), rs in recs.items() if fam == "code" for r in rs]
+    assert code and all(r["url"] is None and r["licence"] == "permissive" for r in code)
+
+
+@pytest.mark.parametrize("method", ["write", "sync"])
+def test_local_write_error_stops_the_run_and_is_not_a_source_failure(world, tmp_path, monkeypatch, method):
+    def broken(self, *a):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(ts.FamilyFiles, method, broken)
+    out = tmp_path / "s"
+    sampler = make_sampler(world, out, families=["wiki"], weights={"wiki": 1.0})
+    with pytest.raises(ts.LocalWriteError, match="No space left"):
+        sampler.run()
+    assert not (out / ts.MANIFEST_NAME).exists()
+    src = sampler.state["families"]["wiki"]["sources"]["fake_wiki"]  # what a source-failure record would commit
+    assert src["rows_in"] >= 1 and src["failed"] is None and src["failures"] == 0, src
+    on_disk = json.loads((out / ts.STATE_NAME).read_text(encoding="utf-8"))["families"]["wiki"]["sources"]
+    assert all(s["failed"] is None for s in on_disk.values()), on_disk
+
+
+def test_out_dir_free_space_floor_is_checked_at_every_commit(world, tmp_path, monkeypatch):
+    ref = tmp_path / "ref"
+    make_sampler(world, ref).run()
+    out = tmp_path / "s"
+    real = ss._fm.shutil.disk_usage
+    calls = {"out": 0}
+
+    def fake_usage(path):
+        if Path(path) == out:
+            calls["out"] += 1
+            free = 10 ** 12 if calls["out"] < 4 else 0  # the floor is hit at the 4th out_dir check
+            return type("U", (), {"total": 10 ** 12, "used": 0, "free": free})()
+        return real(path)
+
+    monkeypatch.setattr(ss._fm.shutil, "disk_usage", fake_usage)
+    with pytest.raises(ss.DiskLowError):
+        make_sampler(world, out, min_out_free_bytes=10 ** 6).run()
+    assert calls["out"] == 4  # the run-start check plus three commits
+    state = json.loads((out / ts.STATE_NAME).read_text(encoding="utf-8"))
+    written = {f: {s: (out / s / f"{f}.jsonl").stat().st_size for s in ts.SPLITS} for f in state["families"]}
+    assert {f: v["offsets"] for f, v in state["families"].items()} == written  # saved before the check
+    assert sum(sum(v.values()) for v in written.values()) > 0
+    monkeypatch.setattr(ss._fm.shutil, "disk_usage", real)
+    make_sampler(world, out).run()
+    assert tree_bytes(out) == tree_bytes(ref)
+    with pytest.raises(ss.DiskLowError):  # a floor no drive meets refuses to start
+        make_sampler(world, tmp_path / "huge", min_out_free_bytes=1 << 62).run()
+
+
+def _sample_files(out: Path) -> dict[str, bytes]:
+    return {k: v for k, v in tree_bytes(out).items() if k != ts.MANIFEST_NAME}
+
+
+def test_transient_source_failure_is_retried_on_the_next_run(world, tmp_path):
+    hub = world["hub"]
+    kw = dict(families=["code", "wiki"], total_bytes=120_000, eval_bytes=1_000)  # wiki falls short -> redistribution
+    ref = tmp_path / "ref"
+    assert make_sampler(world, ref, **kw).run()["redistribution"] is not None
+    state = {"fail": 1}
+
+    def flaky(spec, filename, dest):
+        if filename == "data/w1.json.gz" and state["fail"]:
+            state["fail"] -= 1
+            raise ConnectionError("hub unreachable")
+        return hub.fetcher(spec, filename, dest)
+
+    out = tmp_path / "s"
+    m1 = make_sampler(world, out, fetcher=flaky, **kw).run()
+    src = m1["families"]["wiki"]["sources"][0]
+    assert src["failure_kind"] == "transient" and src["failures"] == 1 and src["failed"].startswith("ConnectionError")
+    assert not m1["complete"] and m1["retryable_source_failures"] == ["wiki/fake_wiki"]
+    assert m1["redistribution"] is None  # no redistribution while a source can still recover
+    assert json.loads((out / ts.STATE_NAME).read_text(encoding="utf-8"))["complete"] is False
+    m2 = make_sampler(world, out, fetcher=flaky, **kw).run()
+    assert m2["complete"] and m2["source_failures"] == [] and m2["retryable_source_failures"] == []
+    assert m2["families"]["wiki"]["sources"][0]["failures"] == 1
+    assert _sample_files(out) == _sample_files(ref)  # the retry resumes where the failure stopped
+
+    # retry limit: with 0 retries the failure is final, the sample is done (incomplete) and a rerun is a no-op
+    state["fail"] = 1
+    lim = tmp_path / "lim"
+    m3 = make_sampler(world, lim, fetcher=flaky, max_source_retries=0, **kw).run()
+    assert not m3["complete"] and m3["retryable_source_failures"] == []
+    fetched = len(hub.fetched)
+    assert make_sampler(world, lim, fetcher=flaky, max_source_retries=0, **kw).run() == m3
+    assert len(hub.fetched) == fetched
+
+
+def test_profile_alias_is_refused_for_a_family_with_its_own_profile(world, tmp_path):
+    with pytest.raises(ts.SampleError, match="own prose profile"):
+        make_sampler(world, tmp_path / "s", families=["qa"], weights={"qa": 1.0}, profile_aliases={"qa": "wiki"})
+
+
+def test_registry_max_docs_caps_a_source(world, tmp_path):
+    only = tmp_path / "only_sources"
+    write_spec(only, name="fake_capped", dataset_id="org/fake-capped", family="wiki",
+               licence_field="metadata.license", max_docs=5)
+    world["hub"].files["org/fake-capped"] = {"data/c0.json.gz": rows_of(world["docs"][:3], "c0-", CCBYSA),
+                                             "data/c1.json.gz": rows_of(world["docs"][3:20], "c1-", CCBYSA)}
+    m = make_sampler(world, tmp_path / "s", families=["wiki"], weights={"wiki": 1.0}, total_bytes=50_000,
+                     eval_bytes=2_000, sources_dir=only).run()
+    src = m["families"]["wiki"]["sources"][0]
+    assert src["max_docs"] == 5 and src["capped"] and src["exhausted"]
+    assert src["rows_in"] == 5
+    assert src["train_docs"] + src["eval_docs"] <= 5
+    assert m["params"]["sources"]["wiki"][0]["max_docs"] == 5
+
+
+def test_manifest_paths_are_validated_before_use(sample_dir, tmp_path):
+    m, _ = ts.load_manifest(sample_dir)
+    assert ts.manifest_file(sample_dir, "wiki", "eval", m["families"]["wiki"]["files"]["eval"]) == \
+        sample_dir / "eval" / "wiki.jsonl"
+    for bad in ("../outside.jsonl", "train/qa.jsonl", str(tmp_path / "abs.jsonl"), "eval/wiki.jsonl/../wiki.jsonl"):
+        mm = json.loads(json.dumps(m))
+        mm["families"]["wiki"]["files"]["train"]["path"] = bad
+        mm["families"]["wiki"]["files"]["eval"]["path"] = bad
+        with pytest.raises(ts.SampleError, match="expected"):
+            ts.verify_sample_files(sample_dir, mm)
+        with pytest.raises(ts.SampleError, match="expected"):
+            tt.training_files(sample_dir, mm)
+        with pytest.raises(ts.SampleError, match="expected"):
+            tt.load_eval_texts(sample_dir, mm, 10 ** 6)
+    mm = json.loads(json.dumps(m))
+    mm["families"]["../x"] = mm["families"]["wiki"]
+    with pytest.raises(ts.SampleError, match="expected"):
+        ts.verify_sample_files(sample_dir, mm)
+
+
 def test_sample_language_on_accept_reports_rows_in_doc_order(tmp_path):
     import train_multilang_tokenizer as tmt
     p = tmp_path / "python.jsonl"
@@ -345,7 +547,7 @@ def sample_dir(world, tmp_path):
 def train_args(sample: Path, out: Path, **over) -> argparse.Namespace:
     a = dict(sample_dir=sample, out_dir=out, name="tok_fixture_v3", vocab_size=TINY_VOCAB, seed=1337,
              round_trip_cases=10_000, check_eval_bytes=100_000, specials_template=tt.TEMPLATE_PATH,
-             include_structural_templates=False, allow_incomplete=False, force=False)
+             allow_incomplete=False, force=False)
     a.update(over)
     return argparse.Namespace(**a)
 

@@ -15,7 +15,8 @@ aggregate label ``permissive``, which the v5 licence policy classes as unknown; 
 
 A family without a prose profile (``open_licensed`` today) is quarantined ``unknown_family`` by the gate, exactly as
 the real chain would do, unless ``--profile-alias FAMILY=PROFILE`` maps it to a profile; the alias is recorded in the
-manifest and in the parameter fingerprint.
+manifest and in the parameter fingerprint. Aliasing a family that has its own profile is refused. A source's
+registry ``max_docs`` caps the documents read from it over the whole sample (the source is then marked capped).
 
 Size and balance
 ----------------
@@ -33,11 +34,14 @@ proportion to their shares (one round; ``--no-redistribute`` turns it off).
 
 Output (``--out-dir``)
 ----------------------
-``train/<family>.jsonl`` and ``eval/<family>.jsonl``: one JSON object per line, ``{"id", "source", "text"}``; UTF-8;
-the text is the exact document (JSONL keeps document boundaries and CR/LF bytes exact, which a plain-text join could
-not). ``sample_manifest.json`` (schema ``orrery-v5-tok-sample-v1``): parameters, shares, per family the targets,
-bytes/chars/docs per split, file sha256s, source revisions and files read, gate counts, licence counts (raw string
-and licence_v5 class) and the gate config sha256. It has no timestamps, so the same inputs give the same manifest.
+``train/<family>.jsonl`` and ``eval/<family>.jsonl``: one JSON object per line,
+``{"id", "source", "url", "licence", "text"}``; UTF-8; the text is the exact document (JSONL keeps document
+boundaries and CR/LF bytes exact, which a plain-text join could not). ``url`` and ``licence`` are the attribution
+the licence gate checked (the upstream url, or null when the source has none, and the per-document licence string);
+code rows carry ``url`` null and the split row's licence label. ``sample_manifest.json`` (schema
+``orrery-v5-tok-sample-v1``): parameters, shares, per family the targets, bytes/chars/docs per split, file sha256s,
+source revisions and files read, gate counts, licence counts (raw string and licence_v5 class) and the gate config
+sha256. It has no timestamps, so the same inputs give the same manifest.
 ``sample_run.json`` holds wall time and peak RSS. ``state.json`` is the resume point, ``scratch/`` the transient
 download directory (one source file at a time, deleted after use by the adapter).
 
@@ -48,7 +52,15 @@ written text, every 5,000 processed documents, at every source-file end and at e
 truncates the family files to the committed offsets, rebuilds the dedup set from the committed text and skips the
 documents of the current source file that were already processed (the adapter re-reads a file in the same order),
 so an interrupted run produces the same files as an uninterrupted one. A state written with other parameters is
-refused. Memory: the dedup set (about 90 bytes per sampled document, ~70 MB at 3 GB of 4 KB documents), one code
+refused. Every commit also checks the free space on the drive of ``--out-dir`` against ``--min-out-free-gb``
+(default 20 GB) after saving the state, and stops with exit 4 below it.
+
+Failures: an error from the sampler's own writes (sample files, state) stops the run (``LocalWriteError``, exit 6);
+it is never recorded against a source. A source error is terminal (gated, schema, spec, disabled: recorded, not
+retried) or transient (network / Hub / I/O while reading the source): recorded with a count, and retried on the next
+run of the same ``--out-dir`` while the count is at most ``--max-source-retries`` (default 3). The redistribution
+waits until no retryable failure is left, and the sample is only marked done when none is, so a rerun retries.
+Memory: the dedup set (about 90 bytes per sampled document, ~70 MB at 3 GB of 4 KB documents), one code
 language's sampled documents (bounded by that language's budget, ~40 MB at the default size), the adapter's
 row-group / line buffers; never the sample.
 
@@ -103,6 +115,8 @@ DEFAULT_COMMIT_BYTES = 32 * 1024 ** 2
 COMMIT_DOCS = 5_000
 DIGEST_BYTES = 16
 SHORT_TOLERANCE = 0.99
+DEFAULT_MIN_OUT_FREE_BYTES = 20 * 1024 ** 3
+DEFAULT_MAX_SOURCE_RETRIES = 3
 WEIGHTS_SOURCE_DEFAULT = ("built-in default: code 0.30, the other 0.70 split evenly over the English families "
                           "(no family-mix weight config exists in the repo)")
 
@@ -113,6 +127,21 @@ SizesFn = Callable[[ss.SourceSpec, list[str]], Mapping[str, Optional[int]]]
 
 class SampleError(RuntimeError):
     """The sample cannot be built or resumed as asked (bad parameters, state mismatch, damaged files)."""
+
+
+class LocalWriteError(RuntimeError):
+    """An OS error from the sampler's own writes (sample files, state, scratch housekeeping).
+
+    Deliberately not an ``OSError``: the per-source handlers record OSErrors as source failures, and a local write
+    failure is not one; it stops the run."""
+
+
+@contextlib.contextmanager
+def _local_io(what: str) -> Any:
+    try:
+        yield
+    except OSError as exc:
+        raise LocalWriteError(f"{what}: {type(exc).__name__}: {exc}") from exc
 
 
 def log(msg: str) -> None:
@@ -255,8 +284,20 @@ def _family_stats() -> dict[str, Any]:
 
 def _source_state() -> dict[str, Any]:
     return {**_family_stats(), "files_done": [], "file": None, "file_docs_seen": 0, "exhausted": False,
-            "failed": None, "rows_in": 0, "dropped": {}, "quarantined": {}, "duplicate": 0, "unencodable": 0,
-            "licence_counts": {}, "licence_class_counts": {}, "adapter": {}}
+            "capped": False, "failed": None, "failure_kind": None, "failures": 0, "rows_in": 0, "dropped": {},
+            "quarantined": {}, "duplicate": 0, "unencodable": 0, "licence_counts": {}, "licence_class_counts": {},
+            "adapter": {}}
+
+
+def manifest_file(sample_dir: Path, family: str, split: str, info: Mapping[str, Any]) -> Path:
+    """The path of one family file listed in a manifest, after checking it is exactly ``<split>/<family>.jsonl``.
+
+    Raises ``SampleError`` for an unknown family or split, or any other recorded path (absolute, ``..``, another
+    name): a manifest is data, and its paths are never joined unchecked."""
+    want = f"{split}/{family}.jsonl"
+    if family not in FAMILIES_V3 or split not in SPLITS or info.get("path") != want:
+        raise SampleError(f"manifest lists {info.get('path')!r} for {family}/{split}; expected {want!r}")
+    return Path(sample_dir) / split / f"{family}.jsonl"
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -326,6 +367,8 @@ class Sampler:
                  profile_aliases: Optional[Mapping[str, str]] = None, file_order: str = "name",
                  redistribute: bool = True, commit_bytes: int = DEFAULT_COMMIT_BYTES,
                  min_free_bytes: int = ss.DEFAULT_MIN_FREE_BYTES, scratch_dir: Optional[Path] = None,
+                 min_out_free_bytes: int = DEFAULT_MIN_OUT_FREE_BYTES,
+                 max_source_retries: int = DEFAULT_MAX_SOURCE_RETRIES,
                  lister: Optional[Lister] = None, fetcher: Optional[Fetcher] = None,
                  sizes_fn: Optional[SizesFn] = None, prose_config: Optional[ProseConfig] = None,
                  licence_policy: Optional[LicencePolicyV5] = None, base_gate_sha256: Optional[str] = None,
@@ -349,6 +392,10 @@ class Sampler:
         self.redistribute = bool(redistribute)
         self.commit_bytes = max(1, int(commit_bytes))
         self.min_free_bytes = int(min_free_bytes)
+        self.min_out_free_bytes = int(min_out_free_bytes)
+        if int(max_source_retries) < 0:
+            raise SampleError("max_source_retries must be >= 0")
+        self.max_source_retries = int(max_source_retries)
         self.scratch_dir = Path(scratch_dir) if scratch_dir is not None else self.out_dir / "scratch"
         self.lister: Lister = lister or ss.hub_lister
         self.fetcher = fetcher
@@ -369,6 +416,9 @@ class Sampler:
         for fam, prof in self.aliases.items():
             if fam not in self.families or fam == CODE_FAMILY:
                 raise SampleError(f"--profile-alias names {fam!r}, which is not a sampled prose family")
+            if fam in self.prose_cfg.families():
+                raise SampleError(f"--profile-alias {fam}={prof}: {fam!r} has its own prose profile; only a family "
+                                  "without one may be aliased")
             if prof not in self.prose_cfg.families():
                 raise SampleError(f"--profile-alias target {prof!r} is not a prose profile "
                                   f"({sorted(self.prose_cfg.families())})")
@@ -400,7 +450,7 @@ class Sampler:
             "profile_aliases": {k: self.aliases[k] for k in sorted(self.aliases)},
             "gate_config_sha256": self.gate_sha256,
             "sources": {f: [{"name": s.name, "dataset_id": s.dataset_id, "revision": s.revision,
-                             "enabled": s.enabled} for s in self.family_sources(f)]
+                             "enabled": s.enabled, "max_docs": s.max_docs} for s in self.family_sources(f)]
                         for f in self.families if f != CODE_FAMILY},
             "code_split": code_id,
             "code_sampler": {"alpha": self._tmt().DEFAULT_ALPHA, "min_lang_frac": self._code_min_lang_frac(),
@@ -463,16 +513,27 @@ class Sampler:
 
     def _files_for(self, family: str) -> FamilyFiles:
         if family not in self._files:
-            self._files[family] = FamilyFiles(self.out_dir, family, self.state["families"][family]["offsets"])
+            with _local_io(f"opening the {family} sample files"):
+                self._files[family] = FamilyFiles(self.out_dir, family, self.state["families"][family]["offsets"])
         return self._files[family]
 
+    def check_out_free(self) -> None:
+        """``DiskLowError`` when the drive of ``out_dir`` has less free space than ``min_out_free_bytes``."""
+        with _local_io(f"checking free space on {self.out_dir}"):
+            ss.check_free_space([self.out_dir], self.min_out_free_bytes)
+
     def commit(self) -> None:
-        for fam, files in self._files.items():
-            files.sync()
-            self.state["families"][fam]["offsets"] = files.offsets()
-        _fm.atomic_write_json(self.state_path, self.state)
+        """Make everything written so far durable (fsync, then the state), then check the out_dir floor.
+
+        The check comes after the save so that stopping on it loses nothing: a resume continues from here."""
+        with _local_io(f"committing {self.out_dir}"):
+            for fam, files in self._files.items():
+                files.sync()
+                self.state["families"][fam]["offsets"] = files.offsets()
+            _fm.atomic_write_json(self.state_path, self.state)
         self._uncommitted_bytes = 0
         self._uncommitted_docs = 0
+        self.check_out_free()
 
     def _maybe_commit(self) -> None:
         if self._uncommitted_bytes >= self.commit_bytes or self._uncommitted_docs >= COMMIT_DOCS:
@@ -484,15 +545,19 @@ class Sampler:
         self._files = {}
 
     # ---------------------------------------------------------------- writing
-    def _write(self, family: str, split: str, record: dict[str, Any], data: bytes, text: str,
+    def _write(self, family: str, split: str, record: dict[str, Any], data: bytes, digest: bytes,
                *acc: dict[str, Any]) -> None:
+        """Append one record; ``data`` is the UTF-8 of ``record["text"]`` and ``digest`` its ``text_digest``."""
         line = json.dumps(record, ensure_ascii=False).encode("utf-8") + b"\n"
-        self._files_for(family).write(split, line)
+        files = self._files_for(family)
+        with _local_io(f"writing {split}/{family}.jsonl"):
+            files.write(split, line)
+        n_chars = len(record["text"])
         for d in (self.state["families"][family], *acc):
             _bump(d, f"{split}_bytes", len(data))
-            _bump(d, f"{split}_chars", len(text))
+            _bump(d, f"{split}_chars", n_chars)
             _bump(d, f"{split}_docs")
-        self.seen.add(text_digest(text))
+        self.seen.add(digest)
         self._uncommitted_bytes += len(data)
         self._written_this_call += 1
         if self.crash_after_docs is not None and self._written_this_call >= self.crash_after_docs:
@@ -544,25 +609,37 @@ class Sampler:
             files = sorted(files, key=lambda f: (sizes.get(f) if sizes.get(f) is not None else big, f))
         return files
 
+    @staticmethod
+    def _cap_reached(spec: ss.SourceSpec, sst: dict[str, Any]) -> bool:
+        """The registry ``max_docs`` caps the documents read from a source over the whole sample (``rows_in``);
+        reaching it marks the source capped and exhausted (its family's remaining target passes on)."""
+        if spec.max_docs is None or int(sst["rows_in"]) < spec.max_docs:
+            return False
+        sst["capped"] = sst["exhausted"] = True
+        return True
+
     def _sample_source(self, family: str, spec: ss.SourceSpec, t: int, e: int) -> None:
         fst = self.state["families"][family]
         sst = fst["sources"].setdefault(spec.name, _source_state())
-        if self._source_done(sst, t, e):
+        if self._source_done(sst, t, e) or self._cap_reached(spec, sst):
             return
         p_eval = e / (t + e) if (t + e) > 0 else 0.0
         gate_family = self.aliases.get(family, family)
         files = self._ordered_files(spec)
-        self.scratch_dir.mkdir(parents=True, exist_ok=True)
+        with _local_io(f"creating {self.scratch_dir}"):
+            self.scratch_dir.mkdir(parents=True, exist_ok=True)
         for fname in files:
             if fname in sst["files_done"]:
                 continue
-            if self._source_done(sst, t, e):
+            if self._source_done(sst, t, e) or self._cap_reached(spec, sst):
                 break
+            # one file per call and no per-call cap: the spec's max_docs is enforced here, over the whole sample
             one = ss.parse_spec({**spec.to_dict(), "file_globs": [glob_literal(fname)], "exclude_globs": [],
                                  "max_files": 1, "max_docs": None})
             adapter_state = self.scratch_dir / f"{spec.name}.adapter-state.json"
             if adapter_state.exists():
-                checked_path(adapter_state).unlink()  # each call re-reads its file from row 0; skipping is ours
+                with _local_io(f"removing {adapter_state}"):
+                    checked_path(adapter_state).unlink()  # each call re-reads its file from row 0; skipping is ours
             skip = int(sst["file_docs_seen"]) if sst["file"] == fname else 0
             sst["file"], sst["file_docs_seen"] = fname, skip
             finished = {"done": False}
@@ -579,6 +656,8 @@ class Sampler:
                 for i, doc in enumerate(gen):
                     if i < skip:
                         continue
+                    if self._cap_reached(spec, sst):
+                        break
                     sst["rows_in"] += 1
                     self._uncommitted_docs += 1
                     self._take(family, gate_family, doc, sst, t, e, p_eval)
@@ -606,15 +685,20 @@ class Sampler:
         if data is None:
             sst["unencodable"] += 1
             return
-        if text_digest(text) in self.seen:
+        digest = text_digest(text)
+        if digest in self.seen:
             sst["duplicate"] += 1
             return
         t_full, e_full = sst["train_bytes"] >= t, sst["eval_bytes"] >= e
         want_eval = route_unit(self.seed, family, str(doc["doc_id"])) < p_eval
         split = "eval" if (want_eval and not e_full) or t_full else "train"
-        _bump(sst["licence_counts"], str(doc["licence"]))
+        licence = str(doc["licence"])
+        _bump(sst["licence_counts"], licence)
         _bump(sst["licence_class_counts"], cls)
-        self._write(family, split, {"id": doc["doc_id"], "source": doc["source_id"], "text": text}, data, text, sst)
+        # url + licence: the attribution the licence gate checked (CC-BY / CC-BY-SA / GFDL prose needs it kept)
+        record = {"id": doc["doc_id"], "source": doc["source_id"], "url": doc.get("url") or None,
+                  "licence": licence, "text": text}
+        self._write(family, split, record, data, digest, sst)
 
     def _sample_prose_family(self, family: str) -> None:
         fst = self.state["families"][family]
@@ -632,25 +716,50 @@ class Sampler:
             try:
                 self._sample_source(family, spec, t, e)
             except (ss.GatedError, ss.SchemaError, ss.SourceDisabledError, ss.SpecError) as exc:
-                self._record_failure(family, spec, exc)
-            except ss.DiskLowError:
-                raise
+                self._record_failure(family, spec, exc, transient=False)
+            except (ss.DiskLowError, LocalWriteError):
+                raise  # local conditions, not the source's: stop the run
             except Exception as exc:  # network / Hub errors are recorded per source; anything else is a bug
                 from fetch_multilang_corpus import _status_code
                 if isinstance(exc, OSError) or _status_code(exc) is not None:
-                    self._record_failure(family, spec, exc)
+                    self._record_failure(family, spec, exc, transient=True)
                 else:
                     raise
             log(f"[sample] {family}/{spec.name}: train {sst['train_bytes']:,} B ({sst['train_docs']:,} docs), "
                 f"eval {sst['eval_bytes']:,} B; rows {sst['rows_in']:,}, exhausted={sst['exhausted']}, "
                 f"failed={sst['failed']}")
 
-    def _record_failure(self, family: str, spec: ss.SourceSpec, exc: BaseException) -> None:
+    def _record_failure(self, family: str, spec: ss.SourceSpec, exc: BaseException, *, transient: bool) -> None:
+        """Record a source failure and commit. A transient failure keeps the current file and its processed-document
+        count: the commit makes them match the written files, so a retry resumes after the last processed document
+        exactly as a crash resume does."""
         sst = self.state["families"][family]["sources"][spec.name]
         sst["failed"] = f"{type(exc).__name__}: {exc}"[:500]
-        sst["file"], sst["file_docs_seen"] = None, 0
-        log(f"[sample] SOURCE FAILED {family}/{spec.name}: {sst['failed']}")
+        sst["failure_kind"] = "transient" if transient else "terminal"
+        sst["failures"] = int(sst.get("failures", 0)) + 1
+        if not transient:
+            sst["file"], sst["file_docs_seen"] = None, 0
+        log(f"[sample] SOURCE FAILED ({sst['failure_kind']}, {sst['failures']}x) {family}/{spec.name}: "
+            f"{sst['failed']}")
         self.commit()
+
+    def _retryable(self, sst: Mapping[str, Any]) -> bool:
+        return bool(sst.get("failed")) and sst.get("failure_kind") == "transient" and not sst.get("skipped") \
+            and int(sst.get("failures", 0)) <= self.max_source_retries
+
+    def _retryable_sources(self) -> list[str]:
+        return [f"{fam}/{name}" for fam in self.families if fam != CODE_FAMILY
+                for name, sst in sorted(self.state["families"][fam]["sources"].items()) if self._retryable(sst)]
+
+    def _reset_retryable(self) -> None:
+        """At the start of a run: clear the transient failures still under the retry limit, so they run again."""
+        for fam in self.families:
+            if fam == CODE_FAMILY:
+                continue
+            for name, sst in sorted(self.state["families"][fam]["sources"].items()):
+                if self._retryable(sst):
+                    log(f"[sample] retrying {fam}/{name} (failed {sst['failures']}x: {sst['failed']})")
+                    sst["failed"] = None
 
     # ---------------------------------------------------------------- code family
     def _sample_code(self) -> None:
@@ -687,13 +796,15 @@ class Sampler:
                     data = _encodable(doc)
                     if data is None:
                         continue
-                    if text_digest(doc) in self.seen:
+                    digest = text_digest(doc)
+                    if digest in self.seen:
                         lst["duplicate"] += 1
                         continue
-                    _bump(lst["licence_counts"], str(meta["license"]))
+                    licence = str(meta["license"])
+                    _bump(lst["licence_counts"], licence)
                     _bump(lst["source_counts"], str(meta["source"]))
-                    self._write(CODE_FAMILY, split, {"id": None, "source": f"split_ml_v4:{lang}", "text": doc},
-                                data, doc, lst)
+                    self._write(CODE_FAMILY, split, {"id": None, "source": f"split_ml_v4:{lang}", "url": None,
+                                                     "licence": licence, "text": doc}, data, digest, lst)
                 del docs, rows
                 lst["budget_done"] = budget
                 lst["underfilled"] = bool(st["underfilled"])
@@ -732,12 +843,16 @@ class Sampler:
             if self.state.get("complete") and (self.out_dir / MANIFEST_NAME).is_file():
                 log(f"[sample] {self.out_dir} is already complete")
                 return json.loads((self.out_dir / MANIFEST_NAME).read_text(encoding="utf-8"))
+            self.check_out_free()  # refuse to start below the floor
             self._rebuild_seen()
+            self._reset_retryable()
             try:
                 for fam in self.families:  # truncate every family file to its committed offset (drops a crash tail)
                     self._files_for(fam)
                 self._run_round()
-                if self.redistribute and self.state["round"] == 1:
+                # a source that may still recover on a rerun is not a shortfall yet: redistribute only once none is
+                # left, so a recovered source never pushes the total past the redistributed target
+                if self.redistribute and self.state["round"] == 1 and not self._retryable_sources():
                     plan = self._plan_redistribution()
                     self.state["round"] = 2
                     self.state["redistribution"] = plan
@@ -753,7 +868,8 @@ class Sampler:
                 self._close_files()
             manifest = self._manifest()
             _fm.atomic_write_json(self.out_dir / MANIFEST_NAME, manifest)
-            self.state["complete"] = True
+            # done unless a transient source failure can still be retried by running again
+            self.state["complete"] = not manifest["retryable_source_failures"]
             _fm.atomic_write_json(self.state_path, self.state)
             run_info = {"wall_seconds": round(time.time() - t0, 1), "peak_rss_bytes": _peak_rss(),
                         "manifest_sha256": file_sha256(self.out_dir / MANIFEST_NAME)}
@@ -805,6 +921,9 @@ class Sampler:
                     srcs.append({"name": spec.name, "dataset_id": spec.dataset_id, "revision": spec.revision,
                                  "licence": spec.licence, "licence_field": spec.licence_field,
                                  "files_read": list(sst["files_done"]) + ([sst["file"]] if sst["file"] else []),
+                                 "max_docs": spec.max_docs, "capped": bool(sst.get("capped")),
+                                 "failure_kind": sst.get("failure_kind") if sst["failed"] else None,
+                                 "failures": int(sst.get("failures", 0)),
                                  **{k: sst[k] for k in ("exhausted", "failed", "rows_in", "duplicate",
                                                         "unencodable", "dropped", "quarantined", "adapter",
                                                         "licence_counts", "licence_class_counts")},
@@ -827,8 +946,11 @@ class Sampler:
             "gate_config": {"v5_gate_config_sha256": self.gate_sha256, "base_gate_sha256": self.base_gate_sha256,
                             "prose_quality_sha256": self.prose_cfg.sha256(),
                             "licence_policy_sha256": self.policy.sha256()},
-            "families": fams_out, "totals": tot, "source_failures": failures, "complete": not failures,
-            "format": "JSONL, one {\"id\", \"source\", \"text\"} object per line; text is the exact document",
+            "families": fams_out, "totals": tot, "source_failures": failures,
+            "retryable_source_failures": self._retryable_sources(), "complete": not failures,
+            "format": "JSONL, one {\"id\", \"source\", \"url\", \"licence\", \"text\"} object per line; text is the "
+                      "exact document; url (null when the source has none) and licence (the per-document licence "
+                      "string the licence gate checked; code: the split row's label) are kept for attribution",
             "dedup": "exact, blake2b-128 of the written UTF-8 text, over train and eval of every family",
         }
 
@@ -858,7 +980,7 @@ def verify_sample_files(sample_dir: Path, manifest: Mapping[str, Any], splits: S
     for fam, entry in manifest["families"].items():
         for split in splits:
             info = entry["files"][split]
-            p = Path(sample_dir) / info["path"]
+            p = manifest_file(sample_dir, fam, split, info)
             if info["sha256"] is None:
                 if p.exists() and p.stat().st_size:
                     raise SampleError(f"{p} exists but the manifest records no file")
@@ -894,7 +1016,12 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--no-redistribute", action="store_true")
     p.add_argument("--sources-dir", type=Path, default=None, help="source registry (default: v5/sources)")
     p.add_argument("--scratch-dir", type=Path, default=None, help="download scratch (default: <out-dir>/scratch)")
-    p.add_argument("--min-free-gb", type=float, default=ss.DEFAULT_MIN_FREE_BYTES / 1024 ** 3)
+    p.add_argument("--min-free-gb", type=float, default=ss.DEFAULT_MIN_FREE_BYTES / 1024 ** 3,
+                   help="free-space floor for the download scratch drive")
+    p.add_argument("--min-out-free-gb", type=float, default=DEFAULT_MIN_OUT_FREE_BYTES / 1024 ** 3,
+                   help="free-space floor on the --out-dir drive, checked at every commit (default 20)")
+    p.add_argument("--max-source-retries", type=int, default=DEFAULT_MAX_SOURCE_RETRIES,
+                   help="reruns that retry a source after a transient (network / Hub) failure (default 3)")
     p.add_argument("--commit-mb", type=float, default=DEFAULT_COMMIT_BYTES / 1024 ** 2)
     return p.parse_args(argv)
 
@@ -912,7 +1039,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                           seed=a.seed, code_split_dir=a.code_split_dir, sources_dir=a.sources_dir,
                           profile_aliases=parse_aliases(a.profile_alias), file_order=a.file_order,
                           redistribute=not a.no_redistribute, commit_bytes=int(a.commit_mb * 1024 ** 2),
-                          min_free_bytes=int(a.min_free_gb * 1024 ** 3), scratch_dir=a.scratch_dir)
+                          min_free_bytes=int(a.min_free_gb * 1024 ** 3), scratch_dir=a.scratch_dir,
+                          min_out_free_bytes=int(a.min_out_free_gb * 1024 ** 3),
+                          max_source_retries=a.max_source_retries)
         manifest = sampler.run()
     except (SampleError, ss.SpecError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -923,11 +1052,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except ss.LockError as exc:
         print(f"lock: {exc}", file=sys.stderr)
         return 5
+    except LocalWriteError as exc:
+        print(f"local write: {exc}", file=sys.stderr)
+        return 6
     summary = {f: {k: e[k] for k in ("share", "train_target_bytes", "train_bytes", "train_docs", "eval_bytes",
                                      "eval_docs", "train_underfilled", "eval_underfilled")}
                for f, e in manifest["families"].items()}
     print(json.dumps({"totals": manifest["totals"], "families": summary,
-                      "source_failures": manifest["source_failures"]}, indent=2))
+                      "source_failures": manifest["source_failures"],
+                      "retryable_source_failures": manifest["retryable_source_failures"]}, indent=2))
     return 0 if manifest["complete"] else 3
 
 
