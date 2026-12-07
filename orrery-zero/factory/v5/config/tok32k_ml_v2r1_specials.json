@@ -1,0 +1,417 @@
+{
+  "added_tokens": [
+    {
+      "content": "<pad>",
+      "id": 0,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<bos>",
+      "id": 1,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<eos>",
+      "id": 2,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<unk>",
+      "id": 3,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|im_start|>",
+      "id": 4,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|im_end|>",
+      "id": 5,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|system|>",
+      "id": 6,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|user|>",
+      "id": 7,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|assistant|>",
+      "id": 8,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|tool|>",
+      "id": 9,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|fim_prefix|>",
+      "id": 10,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|fim_suffix|>",
+      "id": 11,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|fim_middle|>",
+      "id": 12,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|fim_pad|>",
+      "id": 13,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|repo_name|>",
+      "id": 14,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|file_sep|>",
+      "id": 15,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<tool_call>",
+      "id": 16,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "</tool_call>",
+      "id": 17,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<tool_response>",
+      "id": 18,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "</tool_response>",
+      "id": 19,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<think>",
+      "id": 20,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "</think>",
+      "id": 21,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|reserved_0|>",
+      "id": 22,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|reserved_1|>",
+      "id": 23,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|reserved_2|>",
+      "id": 24,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|reserved_3|>",
+      "id": 25,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|reserved_4|>",
+      "id": 26,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|reserved_5|>",
+      "id": 27,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|reserved_6|>",
+      "id": 28,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|reserved_7|>",
+      "id": 29,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|reserved_8|>",
+      "id": 30,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|reserved_9|>",
+      "id": 31,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|reserved_10|>",
+      "id": 32,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|reserved_11|>",
+      "id": 33,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|reserved_12|>",
+      "id": 34,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|reserved_13|>",
+      "id": 35,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|reserved_14|>",
+      "id": 36,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|reserved_15|>",
+      "id": 37,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|reserved_16|>",
+      "id": 38,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "<|reserved_17|>",
+      "id": 39,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    }
+  ],
+  "copied_from": {
+    "tokenizer_config_sha256": "f2ac9b63f9ae921fd91b969f10f4e7679c81f51d6d88db644ffcee8d3839bcec",
+    "tokenizer_json_sha256": "6d2e2f50ef32cea6b7090bbadb1c29186f70055333467b1267e15dc16dc5f9d8",
+    "tokenizer_name": "tok32k_ml_v2r1"
+  },
+  "decoder": {
+    "add_prefix_space": true,
+    "trim_offsets": true,
+    "type": "ByteLevel",
+    "use_regex": true
+  },
+  "model": {
+    "byte_fallback": false,
+    "continuing_subword_prefix": null,
+    "dropout": null,
+    "end_of_word_suffix": null,
+    "fuse_unk": false,
+    "ignore_merges": false,
+    "type": "BPE",
+    "unk_token": "<unk>"
+  },
+  "normalizer": null,
+  "note": "Special-token table of tok32k_ml_v2r1 (added_tokens of tokenizer.json and the special-token keys of tokenizer_config.json). tok32k_mix_v3 must reproduce it exactly.",
+  "post_processor": null,
+  "pre_tokenizer": {
+    "pretokenizers": [
+      {
+        "behavior": "Isolated",
+        "invert": false,
+        "pattern": {
+          "Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+        },
+        "type": "Split"
+      },
+      {
+        "add_prefix_space": false,
+        "trim_offsets": true,
+        "type": "ByteLevel",
+        "use_regex": false
+      }
+    ],
+    "type": "Sequence"
+  },
+  "schema": "orrery-tokenizer-specials-template-v1",
+  "tokenizer_config": {
+    "add_bos_token": false,
+    "bos_token": "<bos>",
+    "document_format": "<|file_sep|>{path}\n{code}<eos>",
+    "eos_token": "<eos>",
+    "pad_token": "<pad>",
+    "unk_token": "<unk>"
+  },
+  "vocab_size": 32768
+}

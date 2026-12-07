@@ -33,7 +33,7 @@ import statistics
 import sys
 import time
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent.parent
@@ -124,7 +124,8 @@ def prepare_document(row: dict[str, Any], max_doc_bytes: int) -> tuple[str | Non
 
 
 def sample_language(
-    path: Path, budget: int, total_bytes: int, *, seed: int, lang: str, salt: str, max_doc_bytes: int
+    path: Path, budget: int, total_bytes: int, *, seed: int, lang: str, salt: str, max_doc_bytes: int,
+    on_accept: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
     """Stream ``path`` keeping rows with a seeded probability until ``budget`` code bytes are collected.
 
@@ -133,6 +134,9 @@ def sample_language(
     taken or rejected are skipped without parsing) with a probability sized from the remaining need and the
     bytes still believed available, and a final pass takes every remaining row. Stops when the budget is met
     or the file is exhausted; ``underfilled`` is set when less than 97% of the budget was reached.
+
+    ``on_accept`` (optional) is called with the parsed row of every accepted document, in the order of the
+    returned list (the v5 tokenizer sampler counts licence labels with it); it does not change the sample.
     """
     docs: list[str] = []
     seen_rows: set[int] = set()
@@ -163,7 +167,8 @@ def sample_language(
                     continue
                 seen_rows.add(idx)
                 counts["rows_visited"] += 1
-                doc, nb, reason = prepare_document(json.loads(line), max_doc_bytes)
+                row = json.loads(line)
+                doc, nb, reason = prepare_document(row, max_doc_bytes)
                 if doc is None:
                     if reason == "oversized":
                         counts["rejected_oversized"] += 1
@@ -175,6 +180,8 @@ def sample_language(
                     continue
                 counts["metadata_prefixed_rows"] += int(reason == "ok_metadata_prefix")
                 docs.append(doc)
+                if on_accept is not None:
+                    on_accept(row)
                 nbytes += nb
                 if nbytes >= budget:
                     break
