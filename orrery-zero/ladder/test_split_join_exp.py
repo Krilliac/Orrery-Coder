@@ -516,3 +516,40 @@ def test_smoke_rerun_reuses_every_stage(smoke):
 def test_wall_arm_requires_base_and_eq(smoke):
     with pytest.raises(ValueError):
         S.run_experiment(smoke["doc"], smoke["ctx"], torch.device("cpu"), smoke["out"], arms=["wall"])
+
+
+def test_step0_eval_applies_the_spec_backends_first_and_restores_rng(monkeypatch):
+    # The shared defaults use attn_backend "cudnn"; step 0 must be scored under the spec's backends (as the final eval
+    # is), and the eval must not shift the finetune's RNG stream.
+    import orrery.modeling_orrery as M
+
+    calls = []
+    monkeypatch.setattr(M, "set_attention_backend", lambda m, b: calls.append(("attn", b)) or 1)
+    monkeypatch.setattr(M, "set_deltanet_backend", lambda m, b: calls.append(("deltanet", b)) or 0)
+    monkeypatch.setattr(
+        M, "configure_intra_doc_backend", lambda m, b, d, check_shape: calls.append(("intra", b, check_shape)) or {}
+    )
+
+    def fake_val(*a, **k):
+        calls.append(("eval",))
+        torch.rand(5)  # a backend self-check or eval that draws random numbers
+        return {"val_bpb": 1.25}
+
+    import contextlib
+
+    monkeypatch.setattr(L, "eager_blocks", lambda m: contextlib.nullcontext())
+    monkeypatch.setattr(L, "eval_val_shard", fake_val)
+    monkeypatch.setattr(L, "eval_heldout", lambda *a, **k: {"h": {"bpb": 1.5}})
+    ctx = type("Ctx", (), {"heldout": {"h": None}, "heldout_primary": "h"})()
+    spec = {"seq_len": 8, "batch_size": 2, "val_tokens": 16, "attn_backend": "cudnn", "deltanet_backend": "auto",
+            "intra_doc_backend": "flex"}
+    model = torch.nn.Linear(2, 2)
+    torch.manual_seed(7)
+    expected_next = torch.rand(3)
+    torch.manual_seed(7)
+    out = S.eval_joined_step0(model, spec, ctx, torch.device("cpu"))
+    assert calls[:3] == [("attn", "cudnn"), ("deltanet", "auto"), ("intra", "flex", (2, 8))]
+    assert calls[3] == ("eval",)
+    assert torch.equal(torch.rand(3), expected_next)
+    assert model.training
+    assert out["val_bpb"] == 1.25 and out["heldout_primary_bpb"] == 1.5

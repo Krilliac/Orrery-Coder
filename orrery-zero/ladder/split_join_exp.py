@@ -305,13 +305,28 @@ def eval_joined_step0(model: Any, spec: Mapping[str, Any], ctx: Any, device: Any
     finetune step. Same functions and sizes as the final eval of a run, so the numbers are comparable with ``final``.
 
     ``model`` is the freshly joined model, still on the CPU (see ``patched_model_init``); it is moved to ``device`` for the
-    eval and back (parameters keep their identity, so the embedding / head tie survives), and left in train mode. The
-    ladder's attention backend selection has not run yet, so the model's default backend scores it. Not thread-safe.
+    eval and back (parameters keep their identity, so the embedding / head tie survives), and left in train mode.
+
+    The ladder applies the spec's attention / deltanet / intra-doc backends only after construction, i.e. after this
+    hook. The shared defaults set ``attn_backend: "cudnn"``, so the step-0 eval applies the same three backends itself;
+    otherwise step 0 and the final eval would be scored under different attention kernels. The ladder re-applies them
+    afterwards (idempotent). The CPU and CUDA RNG states are saved and restored around the eval, so a backend self-check
+    drawing random tensors cannot shift the finetune's RNG stream. Not thread-safe.
     """
+    import orrery.modeling_orrery as M  # the same functions run_one applies after construction
+
     seq_len = int(spec["seq_len"])
+    cpu_rng = torch.get_rng_state()
+    cuda_rng = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
     model.to(device)
     model.eval()
     try:
+        M.set_attention_backend(model, spec["attn_backend"])
+        M.set_deltanet_backend(model, spec["deltanet_backend"])
+        M.configure_intra_doc_backend(
+            model, spec["intra_doc_backend"], device, check_shape=(int(spec["batch_size"]), seq_len)
+        )
+        model.eval()
         with L.eager_blocks(model), torch.no_grad():
             val = L.eval_val_shard(
                 model, ctx, seq_len=seq_len, batch_size=L.EVAL_BATCH_SIZE, min_tokens=int(spec["val_tokens"]),
@@ -327,6 +342,9 @@ def eval_joined_step0(model: Any, spec: Mapping[str, Any], ctx: Any, device: Any
     finally:
         model.to("cpu")
         model.train()
+        torch.set_rng_state(cpu_rng)
+        if cuda_rng is not None:
+            torch.cuda.set_rng_state_all(cuda_rng)
     primary = ctx.heldout_primary
     return {
         "step": 0,
