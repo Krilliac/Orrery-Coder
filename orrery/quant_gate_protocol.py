@@ -11,8 +11,10 @@ to the gate but not here shows up as an unexpected key, and a knob added here bu
 
 Evidence. ``receipt_evidence_gaps`` re-derives the verdict from the receipt's own counts (the same ``judge_*``
 functions the gate uses), checks the item counts against the protocol and the suite sizes, requires both arms, a
-passing HF sanity pass, a passing numeric check, no void reasons, a non-vacuous reference, and that the receipt names
-the checkpoint being pushed.
+passing HF sanity pass, no void reasons, a non-vacuous reference, the MBPP-sanitized file's hash and size, and a
+numeric check that ``numeric_check_gaps`` re-judges from its recorded per-prompt (id, logprob) pairs and logit spreads
+against this module's tolerance (a receipt without those fields is refused). ``push_to_hf`` also requires that the
+receipt names the checkpoint being pushed.
 
 What this does NOT defend against: the receipt is unauthenticated JSON. Anyone who can write the file can write a
 self-consistent forged one, and nothing here can tell. The checks catch stale, reduced, hand-edited-by-mistake and
@@ -24,6 +26,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
@@ -46,13 +49,35 @@ REFERENCE_FLOOR = 0.05
 NUMERIC_PROMPT_SET = "orrery-numeric-v1"
 # sha256 of json.dumps(quant_release_gate.NUMERIC_PROMPTS): the set id names exactly these prompts (a test pins it).
 NUMERIC_PROMPTS_SHA256 = "6c1a3c8a0d3c74600fd5f23b2454d79f2d14c4b10a896ed0cbed95b17531291a"
-# Max |llama-server logprob - float32 PyTorch logprob| over the server's top-5 next tokens, for the reference GGUF, by
-# its weight type. Measured 2026-12-06 on the random-weight test fixture with the installed Ollama llama-server
-# (commit 52f6e0247) over the 9 prompts of the set (5 short, 4 of 389-476 tokens): f32 <= 0.0001, f16 <= 0.0002,
-# bf16 <= 0.0032. Errors the check must catch, same prompts: RoPE base x1.1 0.013-0.015, RoPE base x2 0.030-0.031,
-# a trunk-layer swap 0.90. Each tolerance is ~2x (bf16) to 5x (f32/f16) the measured noise and below the RoPE x1.1 gap.
-# UNVERIFIED on a trained checkpoint: peakier distributions may need a wider band (the receipt records every gap).
-NUMERIC_TOLERANCE = MappingProxyType({"f32": 0.0005, "f16": 0.001, "bf16": 0.006})
+NUMERIC_PROMPT_COUNT = 9
+NUMERIC_TOP_K = 5
+# The numeric check's metric. Per prompt: gap = max |llama-server logprob - PyTorch logprob| over the server's top-k next
+# tokens; normalized gap = gap / the PyTorch next-token logit standard deviation over the whole vocabulary (population
+# std). The PyTorch reference runs in float32 on weights first rounded to the reference GGUF's weight type (every
+# floating parameter: to that dtype and back), so only compute error is left. The check passes when the largest
+# normalized gap is within the tolerance and every prompt's top-1 token agrees.
+NUMERIC_METRIC = "orrery-numeric-normalized-v1"
+NUMERIC_REFERENCE_DTYPE = "float32"
+# Max normalized gap allowed, by the reference GGUF's weight type. Measured 2026-12-07 by
+# orrery-zero/eval/calibrate_quant_numeric.py: the random-weight test checkpoint with its final norm scaled by s (logit
+# std ~0.25 / ~2 / ~4 at s = 1 / 8 / 16), export_gguf.py, the installed Ollama llama-server on CPU (-ngl 0), the 9
+# prompts of the set. Max normalized gap over the prompts (raw max gap in brackets):
+#   type  s   honest            RoPE base x1.1    trunk layers 0/1 swapped
+#   bf16  1   0.00751 (0.0018)  0.05787 (0.0144)  3.857 (0.897)
+#   bf16  8   0.01202 (0.0229)  0.06573 (0.1288)  4.162 (7.741)
+#   bf16  16  0.01202 (0.0457)  0.06573 (0.2576)  4.166 (15.50)
+#   f16   1   0.00034 (0.0001)  0.06077 (0.0151)  3.858 (0.897)
+#   f16   8   0.00050 (0.0010)  0.06583 (0.1290)  4.164 (7.748)
+#   f16   16  0.00050 (0.0020)  0.06583 (0.2580)  4.169 (15.51)
+#   f32   1   0.00041 (0.0001)  0.06078 (0.0151)  3.859 (0.897)
+#   f32   8   0.00072 (0.0014)  0.06590 (0.1291)  4.165 (7.748)
+#   f32   16  0.00072 (0.0027)  0.06589 (0.2583)  4.169 (15.51)
+# Rule: tolerance >= 2x the worst honest gap and <= 0.5x the smallest bug gap over all scales; the value is the
+# geometric mean of the two bounds. bf16 [0.02404, 0.02893] -> 0.0264 (2.2x the worst honest gap, 1/2.2 of RoPE x1.1;
+# the narrowest band); f16 [0.00101, 0.03039] -> 0.0055; f32 [0.00144, 0.03039] -> 0.0066.
+# UNVERIFIED: a real trained checkpoint, GPU offload (n_gpu_layers > 0) and other llama-server builds; the receipt
+# records every per-prompt figure so a miss can be re-examined.
+NUMERIC_NORMALIZED_TOLERANCE = MappingProxyType({"f32": 0.0066, "f16": 0.0055, "bf16": 0.0264})
 
 
 class OneOf(tuple):
@@ -97,6 +122,14 @@ def _matches(expected: Any, value: Any) -> bool:
     if isinstance(expected, (int, float)):
         return type(value) in (int, float) and value == expected
     return type(value) is type(expected) and value == expected
+
+
+def _finite(x: Any) -> bool:
+    return type(x) in (int, float) and math.isfinite(x)
+
+
+def _close(recorded: Any, derived: float) -> bool:
+    return _finite(recorded) and math.isclose(recorded, derived, rel_tol=1e-9, abs_tol=1e-12)
 
 
 def _plain(value: Any) -> Any:
@@ -149,6 +182,85 @@ def judge_suite(b: int, c: int, *, alpha: float, symmetric: bool = False) -> tup
     return p, ((b > c and p < alpha) or (symmetric and c > b and p < alpha))
 
 
+def _pairs(value: Any, k: int) -> bool:
+    """``value`` is ``k`` (token id, logprob) pairs: an int id (not a bool) and a finite number each."""
+    return (isinstance(value, list) and len(value) == k and all(
+        isinstance(p, (list, tuple)) and len(p) == 2 and type(p[0]) is int and p[0] >= 0 and _finite(p[1]) for p in value))
+
+
+def numeric_prompt_figures(entry: Any, k: int = NUMERIC_TOP_K) -> dict[str, Any] | None:
+    """Gap, normalized gap and top-1 agreement for one prompt, derived from its recorded fields; None when malformed.
+
+    ``entry``: ``server_top`` (the server's top-``k`` (id, logprob), best first), ``torch_top`` (PyTorch's top-``k``,
+    best first), ``torch_at_server_top`` (PyTorch's logprob at each of the server's ids, same order) and ``logit_std``
+    (PyTorch's next-token logit std over the vocabulary, > 0). The gate fills its record with this function's output,
+    so a checker calling it again on the receipt gets the same numbers."""
+    if not isinstance(entry, dict):
+        return None
+    server, torch_top, at_server, std = (entry.get("server_top"), entry.get("torch_top"), entry.get("torch_at_server_top"),
+                                         entry.get("logit_std"))
+    if not (_pairs(server, k) and _pairs(torch_top, k) and isinstance(at_server, list) and len(at_server) == k
+            and all(_finite(x) for x in at_server) and _finite(std) and std > 0):
+        return None
+    gap = max(abs(float(p[1]) - float(t)) for p, t in zip(server, at_server))
+    return {"gap": gap, "normalized_gap": gap / float(std), "top1_agree": server[0][0] == torch_top[0][0]}
+
+
+def judge_numeric(figures: list[dict[str, Any]], tolerance: float) -> tuple[float, bool]:
+    """(largest normalized gap, ok): ok when it is within ``tolerance`` and every prompt's top-1 agrees."""
+    worst = max(f["normalized_gap"] for f in figures)
+    return worst, worst <= tolerance and all(f["top1_agree"] for f in figures)
+
+
+def numeric_check_gaps(numeric: Any) -> list[str]:
+    """Every way a recorded numeric check fails to show a pass; empty = it passes when judged again from its fields.
+
+    Does not trust the recorded ``ok``, ``tolerance`` or derived figures: the tolerance comes from
+    ``NUMERIC_NORMALIZED_TOLERANCE`` for the recorded weight type, and every gap is derived again from the pairs."""
+    if not isinstance(numeric, dict):
+        return [f"numeric check: none recorded (prompt set {NUMERIC_PROMPT_SET})"]
+    out: list[str] = []
+    fixed = {"prompt_set": NUMERIC_PROMPT_SET, "prompts_sha256": NUMERIC_PROMPTS_SHA256, "metric": NUMERIC_METRIC,
+             "top_k": NUMERIC_TOP_K, "reference_dtype": NUMERIC_REFERENCE_DTYPE}
+    out.extend(f"numeric check: {key} is {numeric.get(key)!r}, not {want!r}" for key, want in fixed.items()
+               if not _matches(want, numeric.get(key)))
+    kind = numeric.get("weight_kind")
+    tolerance = NUMERIC_NORMALIZED_TOLERANCE.get(kind) if type(kind) is str else None
+    if tolerance is None:
+        return out + [f"numeric check: no tolerance for weight_kind {kind!r}"]
+    if numeric.get("reference_weights_rounded_to") != kind:
+        out.append(f"numeric check: reference_weights_rounded_to is {numeric.get('reference_weights_rounded_to')!r}, not {kind!r}")
+    if not _matches(tolerance, numeric.get("tolerance")):
+        out.append(f"numeric check: recorded tolerance {numeric.get('tolerance')!r}, release {tolerance!r} for {kind}")
+    if not (type(numeric.get("hf_dtype")) is str and numeric["hf_dtype"]):
+        out.append("numeric check: hf_dtype not recorded")
+    if not (type(numeric.get("n_gpu_layers")) is int and numeric["n_gpu_layers"] >= 0):
+        out.append("numeric check: n_gpu_layers not recorded")
+    prompts = numeric.get("prompts")
+    if not isinstance(prompts, list) or len(prompts) != NUMERIC_PROMPT_COUNT:
+        return out + [f"numeric check: per-prompt records missing (need {NUMERIC_PROMPT_COUNT})"]
+    figures = []
+    for i, entry in enumerate(prompts):
+        fig = numeric_prompt_figures(entry)
+        if fig is None:
+            out.append(f"numeric check: prompt {i} has malformed or missing (id, logprob) pairs or logit_std")
+            continue
+        if not (_close(entry.get("gap"), fig["gap"]) and _close(entry.get("normalized_gap"), fig["normalized_gap"])
+                and entry.get("top1_agree") is fig["top1_agree"]):
+            out.append(f"numeric check: prompt {i}'s recorded gap / normalized gap / top-1 do not match its pairs")
+        figures.append(fig)
+    if len(figures) == NUMERIC_PROMPT_COUNT:
+        worst, ok = judge_numeric(figures, tolerance)
+        if not ok:
+            out.append(f"numeric check: fails when judged again (max normalized gap {worst:.6g}, tolerance {tolerance} "
+                       f"for {kind}, top-1 agreement {[f['top1_agree'] for f in figures]})")
+        if not _close(numeric.get("max_normalized_gap"), worst):
+            out.append("numeric check: recorded max_normalized_gap does not match the prompts")
+    if numeric.get("ok") is not True:
+        out.append("numeric check: ok is not true")
+    return out
+
+
 # ------------------------------------------------------------------------------------------------------------------
 # checkpoint identity
 # ------------------------------------------------------------------------------------------------------------------
@@ -175,6 +287,9 @@ def checkpoint_fingerprint(folder: Path) -> dict[str, Any] | None:
 # ------------------------------------------------------------------------------------------------------------------
 # evidence
 # ------------------------------------------------------------------------------------------------------------------
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
 def _count(x: Any) -> bool:
     return type(x) is int and x >= 0
 
@@ -197,10 +312,12 @@ def receipt_evidence_gaps(receipt: dict[str, Any], quant_name: str, entry: dict[
     sanity = receipt.get("sanity")
     if not isinstance(sanity, dict) or sanity.get("ok") is not True:
         gaps.append("no passing HF sanity pass (sanity.ok is not true)")
-    numeric = receipt.get("numeric_check")
-    if (not isinstance(numeric, dict) or numeric.get("ok") is not True or numeric.get("prompt_set") != NUMERIC_PROMPT_SET
-            or numeric.get("prompts_sha256") != NUMERIC_PROMPTS_SHA256):
-        gaps.append(f"no passing numeric check on prompt set {NUMERIC_PROMPT_SET}")
+    gaps.extend(numeric_check_gaps(receipt.get("numeric_check")))
+    datasets = receipt.get("datasets")
+    mbpp = datasets.get("mbpp_sanitized") if isinstance(datasets, dict) else None
+    if not (isinstance(mbpp, dict) and _matches(SUITE_SIZES["mbpp_sanitized"], mbpp.get("n_tasks"))
+            and type(mbpp.get("sha256")) is str and _HEX64.fullmatch(mbpp["sha256"])):
+        gaps.append(f"no MBPP-sanitized dataset record (sha256 and n_tasks={SUITE_SIZES['mbpp_sanitized']})")
     reference = receipt.get("reference")
     if not isinstance(reference, dict) or not isinstance(reference.get("gguf_sha256"), str) or len(reference["gguf_sha256"]) != 64:
         gaps.append("no reference GGUF recorded")

@@ -42,11 +42,11 @@ from orrery import execution_guard as guard  # noqa: E402
 from orrery import push_to_hf  # noqa: E402
 from orrery import quant_gate_protocol as QP  # noqa: E402
 from orrery.tests.test_export_hf_qwen3 import tok_dir  # noqa: E402,F401  (fixture)
-from orrery.tests.test_push_quant_gate import BF16, Q8_0, _gguf, release_dir, release_protocol  # noqa: E402
+from orrery.tests.test_push_quant_gate import (  # noqa: E402
+    BF16, MBPP_RECORD, Q8_0, _gguf, numeric_record, release_dir, release_protocol)
 
 ITEMS = A.build_items(0, 300)
-NUMERIC_OK = {"ok": True, "prompt_set": QP.NUMERIC_PROMPT_SET, "prompts_sha256": QP.NUMERIC_PROMPTS_SHA256, "top_k": 5,
-              "tolerance": 0.006, "gaps": [0.002], "max_gap": 0.002, "top1_agree": [True], "weight_kind": "bf16"}
+NUMERIC_OK = numeric_record()
 
 
 def _arith(wrong: int = 0, n: int = 300) -> dict[str, bool]:
@@ -87,17 +87,19 @@ def _copy(results):
     return {k: dict(v) for k, v in results.items()}
 
 
-def release_gate(tmp_path, results, *, protocol=None, sanity="same", numeric=NUMERIC_OK, quant="Q8_0"):
+def release_gate(tmp_path, results, *, protocol=None, sanity="same", numeric=NUMERIC_OK, quant="Q8_0", evaluate=None,
+                 preflight_void=()):
     """(gguf, release dir, receipt) from a real ``run_gate`` call shaped like a release run of ``main``.
 
     ``results`` maps arm name -> Results; ``sanity`` "same" returns the reference's results (a passing HF pass)."""
     g = _gguf(tmp_path / "q.gguf", weight_type=Q8_0)
     rel = release_dir(tmp_path / "rel")
     sanity_fn = (lambda: _copy(results["reference"])) if sanity == "same" else sanity
-    numeric_fn = (lambda: dict(numeric)) if isinstance(numeric, dict) else numeric
-    rec = G.run_gate(_arm("reference"), [_quant(g, quant)], lambda a: results[a["name"]], sanity=sanity_fn,
+    numeric_fn = (lambda: json.loads(json.dumps(numeric))) if isinstance(numeric, dict) else numeric
+    rec = G.run_gate(_arm("reference"), [_quant(g, quant)], evaluate or (lambda a: results[a["name"]]), sanity=sanity_fn,
                      numeric=numeric_fn, protocol=protocol if protocol is not None else release_protocol(),
-                     checkpoint=QP.checkpoint_fingerprint(rel))
+                     checkpoint=QP.checkpoint_fingerprint(rel), datasets={"mbpp_sanitized": dict(MBPP_RECORD)},
+                     preflight_void=preflight_void)
     return g, rel, rec
 
 
@@ -288,7 +290,8 @@ def test_code_suites_failing_on_both_arms_with_arithmetic_alive_is_not_vacuous(t
 # ---- numeric check ----------------------------------------------------------------------------------------
 def test_a_failed_numeric_check_voids_the_run(tmp_path):
     results = {"reference": _full(), "Q8_0": _full()}
-    bad = dict(NUMERIC_OK, ok=False, max_gap=0.03, gaps=[0.03])
+    bad = numeric_record(normalized=0.03)
+    assert bad["ok"] is False
     _, _, rec = release_gate(tmp_path, results, numeric=bad)
     assert rec["status"] == "void" and rec["numeric_check"]["ok"] is False
     assert len(rec["void_reasons"]) == 1 and rec["void_reasons"][0].startswith("numeric check: llama-server and the float32")
@@ -300,6 +303,96 @@ def test_a_numeric_check_that_cannot_run_voids_the_run(tmp_path):
 
     _, _, rec = release_gate(tmp_path, {"reference": _full(), "Q8_0": _full()}, numeric=broken)
     assert rec["status"] == "void" and rec["numeric_check"] is None and "numeric check: ArmVoid" in rec["void_reasons"][0]
+
+
+def _counting_evaluate(results, calls):
+    def evaluate(arm):
+        calls.append(arm["name"])
+        return results[arm["name"]]
+    return evaluate
+
+
+def test_the_numeric_check_runs_before_any_arm(tmp_path):
+    """A numeric void ends the run with zero arm evaluations (and no sanity pass); a pass lets the arms run after it."""
+    results = {"reference": _full(), "Q8_0": _full()}
+    order: list = []
+
+    def failing():
+        order.append("numeric")
+        return numeric_record(normalized=0.05)
+
+    def sanity():
+        order.append("sanity")
+        return _copy(results["reference"])
+
+    _, _, rec = release_gate(tmp_path, results, numeric=failing, sanity=sanity, evaluate=_counting_evaluate(results, order))
+    assert order == ["numeric"] and rec["status"] == "void" and rec["arms"] == {} and rec["sanity"] is None
+    assert rec["quants"]["Q8_0"]["verdict"] == "VOID" and rec["publishable"] == []
+    order.clear()
+
+    def passing():
+        order.append("numeric")
+        return numeric_record()
+
+    _, _, rec = release_gate(tmp_path, results, numeric=passing, sanity=sanity, evaluate=_counting_evaluate(results, order))
+    assert order == ["numeric", "reference", "Q8_0", "sanity"] and rec["status"] == "complete"
+
+
+@pytest.mark.parametrize("exc", [ValueError("no numeric tolerance for reference weight types [8]"),
+                                 RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB"), MemoryError(),
+                                 KeyError("bf16"), TypeError("bad record")])
+def test_any_exception_inside_the_numeric_check_is_a_void_reason_not_a_crash(tmp_path, exc):
+    calls: list = []
+
+    def boom():
+        raise exc
+
+    results = {"reference": _full(), "Q8_0": _full()}
+    _, _, rec = release_gate(tmp_path, results, numeric=boom, evaluate=_counting_evaluate(results, calls))
+    assert rec["status"] == "void" and calls == [] and rec["numeric_check"] is None
+    assert len(rec["void_reasons"]) == 1 and rec["void_reasons"][0].startswith(f"numeric check: {type(exc).__name__}")
+
+
+@pytest.mark.parametrize("ok", [None, "true", 1, "<missing>"])
+def test_a_numeric_record_whose_ok_is_not_exactly_true_voids(tmp_path, ok):
+    """Mutant R12: only ``ok is True`` passes; None, truthy stand-ins and a missing key all void."""
+    record = numeric_record()
+    if ok == "<missing>":
+        record.pop("ok")
+    else:
+        record["ok"] = ok
+    _, _, rec = release_gate(tmp_path, {"reference": _full(), "Q8_0": _full()}, numeric=record)
+    assert rec["status"] == "void" and rec["quants"]["Q8_0"]["verdict"] == "VOID" and rec["arms"] == {}
+    assert rec["void_reasons"][0].startswith("numeric check: llama-server and the float32")
+
+
+def test_a_preflight_reason_voids_before_the_numeric_check_and_the_arms(tmp_path):
+    calls: list = []
+
+    def numeric():
+        calls.append("numeric")
+        return numeric_record()
+
+    results = {"reference": _full(), "Q8_0": _full()}
+    _, _, rec = release_gate(tmp_path, results, numeric=numeric, evaluate=_counting_evaluate(results, calls),
+                             preflight_void=["mbpp_sanitized: no local MBPP-sanitized cache"])
+    assert calls == [] and rec["status"] == "void" and rec["void_reasons"] == ["mbpp_sanitized: no local MBPP-sanitized cache"]
+
+
+def test_every_code_suite_at_zero_on_both_arms_warns_without_voiding(tmp_path):
+    """Probe H: --timeout 0.01 (or a broken executor) fails every code item on both arms; arithmetic keeps the reference
+    above the floor, the paired tests see no loss, so the run passes. It must at least say so."""
+    dead = {"arithmetic": _arith(), **{s: {f"t{i}": False for i in range(n)} for s, n in QP.SUITE_SIZES.items()}}
+    g, rel, rec = release_gate(tmp_path, {"reference": dead, "Q8_0": _copy(dead)})
+    assert rec["status"] == "complete" and rec["quants"]["Q8_0"]["verdict"] == "PASS"
+    assert len(rec["warnings"]) == 1 and rec["warnings"][0].startswith("Q8_0: every code suite scored 0%")
+    assert push_check(g, rec, rel, tmp_path / "r.json")["verdict"] == "PASS"  # a warning, not a void
+    one_alive = _copy(dead)
+    one_alive["bash_suite"]["t0"] = True
+    _, _, rec = release_gate(tmp_path, {"reference": dead, "Q8_0": one_alive})
+    assert rec["warnings"] == []
+    _, _, rec = release_gate(tmp_path, {"reference": _full(), "Q8_0": _full()})
+    assert rec["warnings"] == []
 
 
 class _FakeModel:
@@ -321,9 +414,15 @@ def _model_logprobs(logits):
     return torch.log_softmax(torch.tensor(logits, dtype=torch.float32), dim=-1).tolist()
 
 
+LOGITS = [3.0, 2.5, 1.0, 0.5, 0.0, -1.0]
+LOGITS_STD = 1.384437  # population std of LOGITS
+
+
 @pytest.mark.parametrize("offset,swap_top1,ok", [(0.001, False, True), (0.01, False, False), (0.0, True, False)])
-def test_numeric_check_compares_top_k_logprobs_and_the_top_token(monkeypatch, offset, swap_top1, ok):
-    logits = [3.0, 2.5, 1.0, 0.5, 0.0, -1.0]
+@pytest.mark.parametrize("scale", [1.0, 8.0])
+def test_numeric_check_compares_top_k_logprobs_and_the_top_token(monkeypatch, offset, swap_top1, ok, scale):
+    """The gap is normalized by the PyTorch logit std: logits and gaps scaled together by 8 give the same verdict."""
+    logits = [x * scale for x in LOGITS]
     lp = _model_logprobs(logits)
     order = sorted(range(len(lp)), key=lambda i: -lp[i])[:5]
     if swap_top1:
@@ -332,14 +431,52 @@ def test_numeric_check_compares_top_k_logprobs_and_the_top_token(monkeypatch, of
 
     def fake_top(url, ids, k):
         calls.append((url, list(ids), k))
-        return [(i, lp[i] + offset) for i in order]
+        return [(i, lp[i] + offset * scale) for i in order]
 
     monkeypatch.setattr(G, "server_top_logprobs", fake_top)
     tok = lambda text, add_special_tokens=False: {"input_ids": [1, 2, 3]}  # noqa: E731
     rec = G.numeric_check("http://x", _FakeModel(logits), tok, tolerance=0.006, prompts=("a", "b"))
-    assert rec["ok"] is ok and len(rec["gaps"]) == 2 and rec["max_gap"] == pytest.approx(offset, abs=1e-6)
+    assert rec["ok"] is ok and len(rec["prompts"]) == 2
+    assert rec["max_gap"] == pytest.approx(offset * scale, abs=1e-5)
+    assert rec["max_normalized_gap"] == pytest.approx(offset / LOGITS_STD, abs=1e-5)
+    p = rec["prompts"][0]
+    assert p["logit_std"] == pytest.approx(LOGITS_STD * scale, rel=1e-5) and p["top1_agree"] is (not swap_top1)
+    assert p["server_top"] == [[i, pytest.approx(lp[i] + offset * scale)] for i in order]
+    assert [i for i, _ in p["torch_top"]] == sorted(range(5), key=lambda i: -lp[i])
+    assert p["torch_at_server_top"] == [pytest.approx(lp[i], abs=1e-6) for i in order]
     assert rec["prompt_set"] == QP.NUMERIC_PROMPT_SET and rec["prompts_sha256"] == G.prompts_sha256(("a", "b"))
+    assert rec["metric"] == QP.NUMERIC_METRIC and rec["tolerance"] == 0.006
     assert calls == [("http://x", [1, 2, 3], 5)] * 2
+
+
+def test_a_numeric_check_record_with_mains_fields_passes_the_checker(monkeypatch):
+    """What numeric_check returns plus the fields main adds is exactly what push_to_hf re-judges."""
+    lp = _model_logprobs(LOGITS)
+    order = sorted(range(len(lp)), key=lambda i: -lp[i])[:5]
+    monkeypatch.setattr(G, "server_top_logprobs", lambda url, ids, k: [(i, lp[i] + 0.002) for i in order])
+    tok = lambda text, add_special_tokens=False: {"input_ids": [1, 2, 3]}  # noqa: E731
+    rec = G.numeric_check("http://x", _FakeModel(LOGITS), tok, tolerance=QP.NUMERIC_NORMALIZED_TOLERANCE["bf16"])
+    assert rec["ok"] is True and len(rec["prompts"]) == QP.NUMERIC_PROMPT_COUNT
+    full = json.loads(json.dumps(dict(rec, weight_kind="bf16", reference_weights_rounded_to="bf16",
+                                      reference_dtype="float32", reference_device="cpu", hf_dtype="bfloat16",
+                                      n_gpu_layers=0)))  # through JSON, as the receipt is read back
+    assert QP.numeric_check_gaps(full) == []
+    assert QP.numeric_check_gaps(dict(full, weight_kind="f16")) != []  # judged against the recorded type's band
+
+
+def test_round_weights_to_rounds_every_float_parameter_and_keeps_ties():
+    import torch
+
+    model = torch.nn.Sequential(torch.nn.Embedding(4, 3), torch.nn.Linear(3, 4, bias=True))
+    model[1].weight = model[0].weight  # tied, as tie_word_embeddings does (shapes 4x3)
+    with torch.no_grad():
+        for prm in model.parameters():
+            prm.copy_(torch.tensor(1.0 + 2.0 ** -12).expand_as(prm))  # not representable in bf16 or f16
+    assert G.round_weights_to(model, "bf16") is model
+    assert all(torch.all(prm == 1.0) and prm.dtype == torch.float32 for prm in model.parameters())
+    assert model[1].weight is model[0].weight
+    with pytest.raises(KeyError):
+        G.round_weights_to(model, "q8_0")
 
 
 class _FakeClient:
@@ -377,7 +514,7 @@ def test_weight_kind_picks_the_tolerance_band():
     assert G.weight_kind([30, 0]) == "bf16" and G.weight_kind([1, 0]) == "f16" and G.weight_kind([0]) == "f32"
     with pytest.raises(ValueError):
         G.weight_kind([8])
-    assert set(QP.NUMERIC_TOLERANCE) == {"bf16", "f16", "f32"}
+    assert set(QP.NUMERIC_NORMALIZED_TOLERANCE) == {"bf16", "f16", "f32"} == set(G.WEIGHT_KIND_TORCH_DTYPE)
 
 
 # ---- receipts through push_to_hf ------------------------------------------------------------------------------
@@ -551,6 +688,17 @@ def test_suite_sizes_match_the_suite_files():
     assert set(QP.SUITE_SIZES) == set(QP.REQUIRED_SUITES) == set(QP.SUITE_EXEC_LANG)
 
 
+def test_isolation_choices_are_execution_guards_registry(monkeypatch):
+    """The --isolation choices are read from execution_guard.ISOLATION_BACKENDS, not a second hard-coded list."""
+    base = ["--reference-gguf", "r", "--quant", "Q8_0=q", "--llama-server", "s", "--tokenizer-dir", "t"]
+    monkeypatch.setitem(guard.ISOLATION_BACKENDS, "registered-later", lambda **request: None)
+    for name in guard.ISOLATION_BACKENDS:
+        assert G.parse_args(base + ["--isolation", name]).isolation == name
+    monkeypatch.delitem(guard.ISOLATION_BACKENDS, "wsl")
+    with pytest.raises(SystemExit):
+        G.parse_args(base + ["--isolation", "wsl"])
+
+
 def test_isolation_choices_are_the_selectable_backends():
     base = ["--reference-gguf", "r", "--quant", "Q8_0=q", "--llama-server", "s", "--tokenizer-dir", "t"]
     for name in QP.SELECTABLE_ISOLATION:
@@ -627,18 +775,15 @@ def test_evaluate_arm_scores_arithmetic_and_runs_every_suite():
 
 
 def test_mbpp_suite_runs_candidates_as_python_and_flags_infra_gaps(monkeypatch, fixture_isolation):
-    import run_e1_harness as H
-
     tasks = [
         {"id": "mbpp-1", "benchmark": "mbpp_sanitized", "prompt": "# Task: add\ndef add(a, b):\n", "header_prefix": "# Task: add\n",
          "entry_point": "add", "tests": ["assert add(1, 2) == 3"], "imports": ["import math"]},
         {"id": "mbpp-2", "benchmark": "mbpp_sanitized", "prompt": "# Task: sub\ndef sub(a, b):\n", "header_prefix": "# Task: sub\n",
          "entry_point": "sub", "tests": ["assert sub(3, 2) == 1"], "imports": []},
     ]
-    monkeypatch.setattr(H, "load_mbpp_sanitized_tasks", lambda *a, **k: tasks)
     answers = {"# Task: add\ndef add(a, b):\n": ["    return a + b\n"], "# Task: sub\ndef sub(a, b):\n": ["    return a + b\n"]}
     fixture_isolation.passes = lambda source: "def sub(a, b):\n    return a + b" not in source  # the wrong answer fails
-    run = G.mbpp_suite(cache_path=None, limit=None, tool_timeout=30, compile_timeout=30, workers=2)
+    run = G.mbpp_suite(tasks=tasks, limit=None, tool_timeout=30, compile_timeout=30, workers=2)
     res = run(lambda prompt, stops, index, *, path="": answers[prompt])
     assert res == {"mbpp-1": True, "mbpp-2": False}
     assert {r["lang"] for r in fixture_isolation.judged} == {"py"} and len(fixture_isolation.judged) == 2
@@ -671,13 +816,10 @@ def test_mbpp_suite_has_no_native_execution_path(monkeypatch):
     interpreter is touched."""
     for builder in (G.mbpp_suite, G.multilang_suite):
         assert "allow_unsandboxed_exec" not in inspect.signature(builder).parameters
-    import run_e1_harness as H
-
     task = {"id": "mbpp-1", "benchmark": "mbpp_sanitized", "prompt": "# Task: add\ndef add(a, b):\n", "header_prefix": "# Task: add\n",
             "entry_point": "add", "tests": ["assert add(1, 2) == 3"], "imports": []}
-    monkeypatch.setattr(H, "load_mbpp_sanitized_tasks", lambda *a, **k: [task])
     native = _native_traps(monkeypatch)
-    run = G.mbpp_suite(cache_path=None, limit=None, tool_timeout=30, compile_timeout=30, workers=1)
+    run = G.mbpp_suite(tasks=[task], limit=None, tool_timeout=30, compile_timeout=30, workers=1)
     with pytest.raises(rme.ex.ConfigurationRefused):
         run(lambda prompt, stops, index, *, path="": ["    return a + b\n"])
     assert native == []
@@ -972,6 +1114,55 @@ def test_cli_anti_cache_violation_makes_the_run_void_with_exit_code_2(tmp_path, 
     receipt, _, _ = _cli(tmp_path, tok_dir, "--suites", "bash_suite", "--limit", "3", serve=fake_serve)
     assert receipt["status"] == "void" and any("AntiCacheViolation" in r for r in receipt["void_reasons"])
     assert receipt["quants"]["Q8_0"]["verdict"] == "VOID" and G.exit_code(receipt) == 2
+
+
+def _mbpp_cache(path: Path, rows: int) -> Path:
+    """A local MBPP-sanitized jsonl with ``rows`` synthetic tasks in the dataset's field layout."""
+    with path.open("w", encoding="utf-8", newline="\n") as f:
+        for i in range(rows):
+            f.write(json.dumps({"task_id": i + 1, "prompt": f"Add two numbers plus {i}.",
+                                "code": f"def add_{i}(a, b):\n    return a + b + {i}\n",
+                                "test_list": [f"assert add_{i}(1, 2) == {3 + i}"], "test_imports": []}) + "\n")
+    return path
+
+
+def test_load_mbpp_tasks_needs_exactly_the_release_size(tmp_path):
+    good = _mbpp_cache(tmp_path / "mbpp.jsonl", 257)
+    tasks, record = G.load_mbpp_tasks(good)
+    assert len(tasks) == 257 and record == {"sha256": push_to_hf.sha256_file(good), "n_tasks": 257}
+    for rows in (256, 258):
+        with pytest.raises(G.PreflightVoid, match="mbpp_sanitized"):
+            G.load_mbpp_tasks(_mbpp_cache(tmp_path / f"m{rows}.jsonl", rows))
+    with pytest.raises(G.PreflightVoid, match="no local MBPP-sanitized cache"):
+        G.load_mbpp_tasks(tmp_path / "absent.jsonl")
+    (tmp_path / "bad.jsonl").write_text("{not json\n", encoding="utf-8")
+    with pytest.raises(G.PreflightVoid, match="cannot load"):
+        G.load_mbpp_tasks(tmp_path / "bad.jsonl")
+
+
+@pytest.mark.parametrize("cache", ["missing", 258])
+def test_cli_refuses_a_bad_mbpp_cache_before_any_arm(tmp_path, tok_dir, fixture_isolation, cache):
+    """A missing or wrong-sized MBPP-sanitized file is a receipt-level void found before any server starts."""
+    path = tmp_path / "absent.jsonl" if cache == "missing" else _mbpp_cache(tmp_path / "mbpp.jsonl", cache)
+    started = []
+
+    def never_serve(*a, **k):
+        started.append(a)
+        raise AssertionError("no server may start when MBPP-sanitized cannot be loaded")
+
+    receipt, _, out = _cli(tmp_path, tok_dir, "--suites", "bash_suite", "mbpp_sanitized", "--limit", "2",
+                           "--mbpp-cache", str(path), serve=never_serve)
+    assert started == [] and receipt["arms"] == {} and receipt["status"] == "void" and G.exit_code(receipt) == 2
+    assert len(receipt["void_reasons"]) == 1 and receipt["void_reasons"][0].startswith("mbpp_sanitized: ")
+    assert receipt["datasets"] == {} and json.loads(out.read_text(encoding="utf-8")) == receipt
+    assert local_path_leaks(receipt, [tmp_path, Path.home(), G.REPO_ROOT]) == []
+
+
+def test_cli_records_the_mbpp_file_hash(tmp_path, tok_dir, fixture_isolation):
+    path = _mbpp_cache(tmp_path / "mbpp.jsonl", 257)
+    receipt, _, _ = _cli(tmp_path, tok_dir, "--suites", "mbpp_sanitized", "--limit", "2", "--mbpp-cache", str(path))
+    assert receipt["datasets"] == {"mbpp_sanitized": {"sha256": push_to_hf.sha256_file(path), "n_tasks": 257}}
+    assert receipt["arms"]["reference"]["mbpp_sanitized"]["n"] == 2  # --limit applies after the full-size check
 
 
 def test_cli_refuses_mislabelled_quant_and_quantized_reference(tmp_path, tok_dir):

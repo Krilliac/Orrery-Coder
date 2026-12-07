@@ -11,10 +11,13 @@ Limits, stated so the result is not over-read: the fixture weights are random, s
 arm. The gate therefore voids the run (a reference below ``REFERENCE_FLOOR`` on every probe is vacuous), and the receipt is
 also a dry run (item limit, short decode, small context, no code suites, no isolation backend). What does check the
 export numerically is the gate's own numeric check (``quant_release_gate.numeric_check``): llama-server's top-5 next-token
-log-probabilities must match the float32 PyTorch model within ``quant_gate_protocol.NUMERIC_TOLERANCE`` on the pinned
-prompt set (5 short prompts and 4 of ~400-480 tokens). ``test_numeric_check_passes_the_export_and_catches_export_bugs``
-shows the same bar rejecting a trunk-layer swap and a wrong RoPE base (x2, and x1.1 for bf16). Top-1 agreement alone would
-not catch either on random weights. Only the arithmetic arm runs through the gate here: the code suites execute model
+log-probabilities must match the float32 PyTorch model (weights rounded to the export type) within
+``quant_gate_protocol.NUMERIC_NORMALIZED_TOLERANCE`` after dividing each prompt's gap by its PyTorch logit std, on the
+pinned prompt set (5 short prompts and 4 of ~400-480 tokens). ``test_numeric_check_passes_the_export_and_catches_export_bugs``
+shows the same bar rejecting a trunk-layer swap and a wrong RoPE base (x2, and x1.1 for bf16), and
+``test_numeric_check_at_trained_logit_scale`` repeats it with the final norm scaled so the logits spread like a trained
+model's (std ~2 and ~4), where the earlier absolute band refused every correct export. Top-1 agreement alone would not
+catch either bug on random weights. Only the arithmetic arm runs through the gate here: the code suites execute model
 output, which needs a real isolation backend. The binary is whatever is installed, not necessarily the Sonder-Inference pin.
 """
 from __future__ import annotations
@@ -38,13 +41,15 @@ from orrery import export_gguf, push_to_hf  # noqa: E402
 from orrery import quant_gate_protocol as QP  # noqa: E402
 from orrery.tests.test_gguf_export import _save_small_model  # noqa: E402
 from orrery.tests.test_push_quant_gate import release_dir, release_protocol  # noqa: E402
+from calibrate_quant_numeric import measure, scaled_checkpoint, swap_trunk_layers  # noqa: E402
 from test_quant_release_gate import local_path_leaks  # noqa: E402
 
 EXE = ".exe" if sys.platform == "win32" else ""
-# Q8_0 is judged against the float32 model only in this test (the gate's numeric check runs on the unquantized
-# reference). Measured 2026-12-06 on this fixture with the installed Ollama llama-server (commit 52f6e0247), the 9 prompts
-# of the set: Q8_0 <= 0.0077; RoPE base x2 0.031. 0.015 is ~2x the noise and half the RoPE x2 gap.
-Q8_0_TOLERANCE = 0.015
+# Q8_0 is judged against the (unrounded) float32 model only in this test (the gate's numeric check runs on the
+# unquantized reference). Normalized gap measured 2026-12-07 on this fixture with the installed Ollama llama-server on
+# CPU, the 9 prompts of the set: Q8_0 0.0316; RoPE base x2 0.127; trunk-layer swap 3.85. 0.0634 is the geometric mean
+# of 2x the noise and half the RoPE x2 gap.
+Q8_0_NORMALIZED_TOLERANCE = 0.0634
 
 
 def _find_binaries() -> tuple[Path | None, Path | None]:
@@ -140,9 +145,12 @@ def test_real_quantize_and_real_server_gate_run_is_void_and_refused(exported, bi
     assert receipt["void_reasons"][0].startswith("vacuous reference: below 0.05")
     assert receipt["sanity"]["ok"] is True
     num = receipt["numeric_check"]
-    assert num["ok"] is True and num["weight_kind"] == "bf16" and num["tolerance"] == QP.NUMERIC_TOLERANCE["bf16"]
+    assert num["ok"] is True and num["weight_kind"] == "bf16" and num["tolerance"] == QP.NUMERIC_NORMALIZED_TOLERANCE["bf16"]
+    assert num["reference_weights_rounded_to"] == "bf16" and num["reference_device"] == "cpu"
+    assert num["hf_dtype"] == "float32" and num["n_gpu_layers"] == 0
     assert num["prompt_set"] == QP.NUMERIC_PROMPT_SET and num["prompts_sha256"] == QP.NUMERIC_PROMPTS_SHA256
-    assert len(num["gaps"]) == len(G.NUMERIC_PROMPTS) and max(num["gaps"]) <= num["tolerance"] and all(num["top1_agree"])
+    assert len(num["prompts"]) == len(G.NUMERIC_PROMPTS) and QP.numeric_check_gaps(num) == []
+    assert receipt["warnings"] == [] and receipt["datasets"] == {}
     assert receipt["checkpoint"] == QP.checkpoint_fingerprint(ckpt)
     assert receipt["quants"]["Q8_0"]["verdict"] == "VOID" and receipt["publishable"] == []
     assert receipt["arms"]["reference"]["arithmetic"] == {"n": 8, "rate": 0.0}
@@ -208,19 +216,8 @@ def test_numeric_prompt_lengths_exercise_long_range_positions(exported):
     assert sum(300 <= n < 512 for n in lengths) == 4 and max(lengths) < 512, lengths  # 512 = the test's --ctx-size
 
 
-def _swap_trunk_layers(model):
-    """A copy of ``model`` with trunk layers 0 and 1 exchanged: what a layer-order bug in the exporter would serve."""
-    import torch
-
-    bad = copy.deepcopy(model)
-    sd = bad.state_dict()
-    with torch.no_grad():
-        for key in [k for k in sd if k.startswith("model.trunk.0.")]:
-            other = "model.trunk.1." + key[len("model.trunk.0."):]
-            tmp = sd[key].clone()
-            sd[key].copy_(sd[other])
-            sd[other].copy_(tmp)
-    return bad
+def _figures(rec):
+    return [(round(p["normalized_gap"], 5), p["top1_agree"]) for p in rec["prompts"]]
 
 
 def test_numeric_check_passes_the_export_and_catches_export_bugs(exported, binaries, q8_export):
@@ -233,17 +230,43 @@ def test_numeric_check_passes_the_export_and_catches_export_bugs(exported, binar
     _, ckpt, ref, model = exported
     assert model.dtype == torch.float32
     tok = PreTrainedTokenizerFast.from_pretrained(str(ckpt), local_files_only=True)
-    swapped = _swap_trunk_layers(model)
+    rounded = G.round_weights_to(copy.deepcopy(model), "bf16").eval()  # what the gate's numeric() compares against
     theta = float(model.config.rope_theta)
-    cases = [("bf16", ref, QP.NUMERIC_TOLERANCE["bf16"], (2.0, 1.1)), ("Q8_0", q8_export, Q8_0_TOLERANCE, (2.0,))]
-    for kind, gguf, tol, rope_factors in cases:
+    cases = [("bf16", ref, rounded, QP.NUMERIC_NORMALIZED_TOLERANCE["bf16"], (2.0, 1.1)),
+             ("Q8_0", q8_export, model, Q8_0_NORMALIZED_TOLERANCE, (2.0,))]
+    for kind, gguf, reference, tol, rope_factors in cases:
         with G.serve_gguf(server_bin, gguf, ctx_size=512, n_gpu_layers=0, startup_timeout=120) as url:
-            good = G.numeric_check(url, model, tok, tolerance=tol)
-            bad = G.numeric_check(url, swapped, tok, tolerance=tol)
-        assert good["ok"] is True, (kind, good["gaps"], good["top1_agree"])
-        assert bad["ok"] is False and bad["max_gap"] > tol, (kind, bad["gaps"])
+            good = G.numeric_check(url, reference, tok, tolerance=tol)
+            bad = G.numeric_check(url, swap_trunk_layers(reference), tok, tolerance=tol)
+        assert good["ok"] is True, (kind, _figures(good))
+        assert bad["ok"] is False and bad["max_normalized_gap"] > tol, (kind, _figures(bad))
         for factor in rope_factors:
             with G.serve_gguf(server_bin, gguf, ctx_size=512, n_gpu_layers=0, startup_timeout=120,
                               extra_args=["--rope-freq-base", str(theta * factor)]) as url:
-                rope = G.numeric_check(url, model, tok, tolerance=tol)
-            assert rope["ok"] is False and rope["max_gap"] > tol, (kind, factor, rope["gaps"])
+                rope = G.numeric_check(url, reference, tok, tolerance=tol)
+            assert rope["ok"] is False and rope["max_normalized_gap"] > tol, (kind, factor, _figures(rope))
+
+
+@pytest.fixture(scope="module")
+def scaled(tmp_path_factory):
+    """{scale: (checkpoint folder, float32 model)} with the final norm scaled so logit std is ~2 (s=8) and ~4 (s=16)."""
+    root = tmp_path_factory.mktemp("quant_gate_scaled")
+    return {s: (root / f"s{s:g}", scaled_checkpoint(root / f"s{s:g}", s)) for s in (8.0, 16.0)}
+
+
+@pytest.mark.parametrize("kind", ["bf16", "f16"])
+@pytest.mark.parametrize("scale", [8.0, 16.0])
+def test_numeric_check_at_trained_logit_scale(scaled, binaries, scale, kind):
+    """At a trained-like logit spread a correct export passes the release band and a RoPE base x1.1 or a trunk-layer swap
+    fails it (real export, real llama-server on CPU, the gate's numeric_check with the reference rounded to ``kind``)."""
+    _, server_bin = binaries
+    folder, model = scaled[scale]
+    stds = []
+    recs = measure(server_bin, folder, model, kind, tolerance=QP.NUMERIC_NORMALIZED_TOLERANCE[kind])
+    for probe, rec in recs.items():
+        stds += [p["logit_std"] for p in rec["prompts"]]
+        assert rec["ok"] is (probe == "honest"), (scale, kind, probe, rec["max_normalized_gap"], _figures(rec))
+    assert set(recs) == {"honest", "rope_x1.1", "layer_swap"}
+    assert min(stds) > 1.5 * scale / 8  # the spread really is trained-like (random weights: ~0.25)
+    if kind == "bf16":  # the earlier absolute bf16 band (0.006) would have refused this correct export
+        assert recs["honest"]["max_gap"] > 0.006

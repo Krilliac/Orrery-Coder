@@ -2,8 +2,8 @@
 
 Supports = sha256-bound to the file, complete, ``dry_run`` exactly false, the protocol equal to
 ``quant_gate_protocol.RELEASE_PROTOCOL`` on every key, run on the checkpoint in ``--dir``, and a PASS that the receipt's
-own counts re-derive (full item counts, both arms, sanity and numeric checks passed, no void reasons, a non-vacuous
-reference). These receipts are built by hand from the protocol module; test_quant_release_gate.py feeds real gate
+own counts re-derive (full item counts, both arms, a sanity pass, a numeric check re-judged from its recorded per-prompt
+pairs and logit spreads, the MBPP-sanitized file's hash and size, no void reasons, a non-vacuous reference). These receipts are built by hand from the protocol module; test_quant_release_gate.py feeds real gate
 output through the same checker.
 """
 from __future__ import annotations
@@ -90,6 +90,31 @@ def _arms(cmp: dict, quant_name: str = "Q8_0") -> dict:
 
 
 REF_PASS = {"arithmetic": 150, "bash_suite": 60, "powershell_suite": 55, "mbpp_sanitized": 120}
+MBPP_RECORD = {"sha256": "c" * 64, "n_tasks": QP.SUITE_SIZES["mbpp_sanitized"]}
+
+
+def numeric_record(kind: str = "bf16", normalized: float = 0.004, std: float = 2.0, top1: bool = True) -> dict:
+    """A numeric check record as main writes it: every prompt's largest gap is ``normalized`` x ``std`` (its logit std).
+
+    The figures are computed here, not by ``QP.numeric_prompt_figures``, so the checker is compared with an
+    independent derivation."""
+    tol = QP.NUMERIC_NORMALIZED_TOLERANCE[kind]
+    prompts = []
+    for i in range(QP.NUMERIC_PROMPT_COUNT):
+        server = [[100 + j, -0.25 - j] for j in range(QP.NUMERIC_TOP_K)]
+        at = [lp + (normalized * std if j == 1 else 0.0) for j, (_, lp) in enumerate(server)]
+        ranked = [[sid, lp] for (sid, _), lp in zip(server, at)]
+        if not top1:
+            ranked[0], ranked[1] = ranked[1], ranked[0]
+        gap = max(abs(lp - t) for (_, lp), t in zip(server, at))
+        prompts.append({"n_tokens": 10 + i, "server_top": server, "torch_top": ranked, "torch_at_server_top": at,
+                        "logit_std": std, "gap": gap, "normalized_gap": gap / std, "top1_agree": top1})
+    worst = max(p["normalized_gap"] for p in prompts)
+    return {"prompt_set": QP.NUMERIC_PROMPT_SET, "prompts_sha256": QP.NUMERIC_PROMPTS_SHA256, "top_k": QP.NUMERIC_TOP_K,
+            "metric": QP.NUMERIC_METRIC, "tolerance": tol, "prompts": prompts, "max_gap": max(p["gap"] for p in prompts),
+            "max_normalized_gap": worst, "ok": worst <= tol and top1, "weight_kind": kind, "reference_weights_rounded_to": kind,
+            "reference_dtype": QP.NUMERIC_REFERENCE_DTYPE, "reference_device": "cpu", "hf_dtype": "bfloat16",
+            "n_gpu_layers": 0}
 
 
 def release_receipt(gguf: Path | None, rel: Path, *, sha: str | None = None, verdict: str = "PASS",
@@ -102,9 +127,8 @@ def release_receipt(gguf: Path | None, rel: Path, *, sha: str | None = None, ver
         "schema": QP.SCHEMA, "status": "complete", "void_reasons": [], "dry_run": False, "release_shortfalls": [],
         "protocol": release_protocol(), "checkpoint": QP.checkpoint_fingerprint(rel),
         "reference": {"name": "reference", "gguf_name": "ref.gguf", "gguf_sha256": "f" * 64},
-        "arms": _arms(cmp), "sanity": {"ok": True, "reasons": []},
-        "numeric_check": {"ok": True, "prompt_set": QP.NUMERIC_PROMPT_SET, "prompts_sha256": QP.NUMERIC_PROMPTS_SHA256,
-                          "max_gap": 0.002, "tolerance": 0.006},
+        "arms": _arms(cmp), "sanity": {"ok": True, "reasons": []}, "numeric_check": numeric_record(),
+        "datasets": {"mbpp_sanitized": dict(MBPP_RECORD)},
         "quants": {"Q8_0": {"gguf_sha256": sha or push_to_hf.sha256_file(gguf), "verdict": verdict, "reasons": [],
                             "comparisons": cmp}},
     }
@@ -343,6 +367,127 @@ def test_refuse_counts_edited_to_pass_are_refused(tmp_path):
 )
 def test_receipts_whose_evidence_does_not_support_pass_are_refused(env, mutate, match):
     refuse(env, mutate, match)
+
+
+def _old_format(r):
+    """The b7c149a receipt shape: an absolute max gap and a bare ok, no per-prompt pairs, no dataset record."""
+    r["numeric_check"] = {"ok": True, "prompt_set": QP.NUMERIC_PROMPT_SET, "prompts_sha256": QP.NUMERIC_PROMPTS_SHA256,
+                          "top_k": 5, "tolerance": 0.006, "gaps": [0.002] * 9, "max_gap": 0.002, "top1_agree": [True] * 9,
+                          "weight_kind": "bf16"}
+    r.pop("datasets")
+
+
+def test_an_old_format_receipt_is_refused(env):
+    """A receipt written before the normalized numeric check (absolute gaps, no pairs, no MBPP hash) is refused."""
+    fresh = env[2].read_text(encoding="utf-8")
+    refuse(env, _old_format, "numeric check: metric is None")
+    env[2].write_text(fresh, encoding="utf-8")
+    refuse(env, lambda r: r.pop("datasets"), "no MBPP-sanitized dataset record")
+
+
+def _edit_prompt(i, **fields):
+    def mutate(r):
+        r["numeric_check"]["prompts"][i].update(fields)
+    return mutate
+
+
+def _over_tolerance(r):
+    """Pairs that really fail (normalized gap 0.05 > 0.0264 for bf16) with every derived field and ok hand-set to pass."""
+    bad = numeric_record(normalized=0.05)
+    assert bad["ok"] is False
+    good = r["numeric_check"]
+    for mine, theirs in zip(good["prompts"], bad["prompts"]):
+        mine.update(server_top=theirs["server_top"], torch_top=theirs["torch_top"],
+                    torch_at_server_top=theirs["torch_at_server_top"])
+
+
+def _loosened_tolerance(r):
+    """A real miss (normalized gap 0.05) recorded with tolerance 1.0 and ok true: the checker judges with its own band."""
+    r["numeric_check"] = dict(numeric_record(normalized=0.05), tolerance=1.0, ok=True)
+
+
+@pytest.mark.parametrize(
+    "mutate,match",
+    [
+        (lambda r: r["numeric_check"].update(ok=None), "ok is not true"),
+        (_loosened_tolerance, "fails when judged again"),
+        (lambda r: r["numeric_check"].update(metric="absolute-v0"), "metric"),
+        (lambda r: r["numeric_check"].update(top_k=3), "top_k"),
+        (lambda r: r["numeric_check"].update(reference_dtype="bfloat16"), "reference_dtype"),
+        (lambda r: r["numeric_check"].update(weight_kind="q8_0"), "no tolerance for weight_kind 'q8_0'"),
+        (lambda r: r["numeric_check"].pop("weight_kind"), "no tolerance for weight_kind None"),
+        (lambda r: r["numeric_check"].pop("reference_weights_rounded_to"), "reference_weights_rounded_to"),
+        (lambda r: r["numeric_check"].update(reference_weights_rounded_to="f16"), "reference_weights_rounded_to"),
+        (lambda r: r["numeric_check"].update(tolerance=1.0), "recorded tolerance 1.0"),
+        (lambda r: r["numeric_check"].pop("hf_dtype"), "hf_dtype"),
+        (lambda r: r["numeric_check"].pop("n_gpu_layers"), "n_gpu_layers"),
+        (lambda r: r["numeric_check"].update(n_gpu_layers=True), "n_gpu_layers"),
+        (lambda r: r["numeric_check"]["prompts"].pop(), "per-prompt records missing"),
+        (lambda r: r["numeric_check"].pop("prompts"), "per-prompt records missing"),
+        (_edit_prompt(3, logit_std=0.0), "prompt 3 has malformed"),
+        (_edit_prompt(3, logit_std=True), "prompt 3 has malformed"),
+        (_edit_prompt(2, server_top=[[1, -0.1]] * 4), "prompt 2 has malformed"),
+        (_edit_prompt(2, torch_at_server_top=[0.0] * 4), "prompt 2 has malformed"),
+        (_edit_prompt(2, torch_top=[[True, -0.1]] * 5), "prompt 2 has malformed"),
+        (_edit_prompt(5, normalized_gap=0.0), "prompt 5's recorded"),
+        (_edit_prompt(5, gap=0.0), "prompt 5's recorded"),
+        (_edit_prompt(5, top1_agree=False), "prompt 5's recorded"),
+        (lambda r: r["numeric_check"].update(max_normalized_gap=0.0), "max_normalized_gap does not match"),
+        (_over_tolerance, "fails when judged again"),
+        (lambda r: r.update(numeric_check=numeric_record(top1=False)), "fails when judged again"),
+        (lambda r: r.update(numeric_check=numeric_record(normalized=0.03)), "fails when judged again"),
+        (lambda r: r["datasets"]["mbpp_sanitized"].update(n_tasks=258), "no MBPP-sanitized dataset record"),
+        (lambda r: r["datasets"]["mbpp_sanitized"].update(sha256="c" * 63), "no MBPP-sanitized dataset record"),
+        (lambda r: r["datasets"].pop("mbpp_sanitized"), "no MBPP-sanitized dataset record"),
+    ],
+)
+def test_the_numeric_check_is_judged_again_from_its_recorded_fields(env, mutate, match):
+    refuse(env, mutate, match)
+
+
+@pytest.mark.parametrize("kind", ["bf16", "f16", "f32"])
+def test_a_numeric_check_within_its_types_tolerance_is_accepted(tmp_path, kind):
+    g = _gguf(tmp_path / "q.gguf", weight_type=Q8_0)
+    rel = release_dir(tmp_path / "rel")
+    tol = QP.NUMERIC_NORMALIZED_TOLERANCE[kind]
+    rec = release_receipt(g, rel)
+    rec["numeric_check"] = numeric_record(kind, normalized=tol * 0.9, std=4.0)  # trained-scale spread: raw gaps > old bands
+    assert rec["numeric_check"]["max_gap"] > 0.006  # the old absolute bf16 band would have refused it
+    assert check(g, write(tmp_path / "r.json", rec), rel)["verdict"] == "PASS"
+    rec["numeric_check"] = numeric_record(kind, normalized=tol * 1.1, std=4.0)
+    with pytest.raises(ValueError, match="fails when judged again"):
+        check(g, write(tmp_path / "r.json", rec), rel)
+
+
+def test_a_short_reference_sha_is_refused(env):
+    """Mutant R14: the reference GGUF hash must be a full 64-character sha256."""
+    refuse(env, lambda r: r["reference"].update(gguf_sha256="f" * 63), "no reference GGUF recorded")
+    refuse(env, lambda r: r["reference"].update(gguf_sha256="f" * 65), "no reference GGUF recorded")
+
+
+def _grow(probe: str, n: int):
+    """Comparisons (and arm summaries) on ``n`` items for ``probe``, every count self-consistent."""
+    def mutate(r):
+        c = r["quants"]["Q8_0"]["comparisons"][probe]
+        c["n"] = n
+        for arm, key in (("reference", "ref_pass"), ("Q8_0", "other_pass")):
+            r["arms"][arm][probe] = {"n": n, "rate": c[key] / n}
+    return mutate
+
+
+@pytest.mark.parametrize("probe,n", [("arithmetic", 301), ("bash_suite", 101), ("mbpp_sanitized", 258)])
+def test_comparisons_on_more_items_than_a_full_run_are_refused(env, probe, n):
+    """Mutant R9 (``n < n_expected``): a comparison on more items than the release size is not that release run."""
+    refuse(env, _grow(probe, n), f"{probe}: judged on n={n}")
+
+
+@pytest.mark.parametrize("key,value", [("n_samples", True), ("top_p", True), ("temperature", False), ("arith_seed", False)])
+def test_a_bool_is_not_a_number_in_the_protocol(env, key, value):
+    """Mutant R16: True == 1 and False == 0 in Python; the allowlist must still refuse a bool where a number is due."""
+    assert value == QP.RELEASE_PROTOCOL[key]
+    proto = release_protocol(**{key: value})
+    assert [g.split(":")[0] for g in QP.release_shortfalls(proto)] == [key]
+    refuse(env, lambda r: r.update(protocol=proto), "not a release-grade run")
 
 
 def test_a_vacuous_reference_is_refused(tmp_path):

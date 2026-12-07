@@ -10,9 +10,14 @@ the gate refuses to start a code suite without one, and there is no native-execu
 
 Export checks, both enabled by ``--hf-checkpoint`` (a release needs it): the HF sanity pass (the HF model vs the
 reference GGUF on the same probes; a disagreement voids the gate) and the numeric check (llama-server's top-5
-next-token log-probabilities for the reference GGUF vs the float32 PyTorch model on ``NUMERIC_PROMPTS``, within
-``quant_gate_protocol.NUMERIC_TOLERANCE`` for the reference's weight type; a miss voids the gate). A reference that
-scores below ``REFERENCE_FLOOR`` on every probe is vacuous and voids the gate too.
+next-token log-probabilities for the reference GGUF vs a float32 PyTorch model whose weights were first rounded to the
+reference's weight type, on ``NUMERIC_PROMPTS``; each prompt's largest gap divided by that prompt's PyTorch logit std
+must be within ``quant_gate_protocol.NUMERIC_NORMALIZED_TOLERANCE`` for the weight type, and the top-1 tokens must
+agree; a miss voids the gate). The numeric check runs first, before any arm, on CPU unless ``--hf-device`` is given; a
+miss or any exception inside it voids the run with zero arms measured. MBPP-sanitized is loaded once up front and must
+have exactly 257 tasks (its sha256 goes in the receipt); a missing or wrong-sized file voids the run before any arm. A
+reference that scores below ``REFERENCE_FLOOR`` on every probe is vacuous and voids the gate too. Every code suite at 0%
+on both arms (the probe-H shape of a broken executor) adds a ``warnings`` entry; it does not void.
 
 Refusal rule (``orrery/quant_gate_protocol.py``): REFUSE a quant when arithmetic exact match drops by more than 2
 points versus the reference, or any code suite shows a McNemar-significant (exact two-sided p < 0.05) NET LOSS of
@@ -79,7 +84,9 @@ ISOLATION_ENV = "ORRERY_EXEC_ISOLATION"
 GEN_TEMPERATURE, GEN_TOP_P, GEN_N_SAMPLES, GEN_CACHE_PROMPT = 0.0, 1.0, 1, False
 PROMPT_TRANSPORT = "token ids (client-side tokenization)"
 PROMPT_TEMPLATE = "orrery-document-prompt-v1"  # orrery.document_prompts.encode_document_prompt framing
-NUMERIC_TOP_K = 5
+NUMERIC_TOP_K = QP.NUMERIC_TOP_K
+# torch dtype attribute for each unquantized GGUF weight kind (the numeric reference rounds its weights to it)
+WEIGHT_KIND_TORCH_DTYPE = {"bf16": "bfloat16", "f16": "float16", "f32": "float32"}
 
 
 def _numeric_prompts() -> tuple[str, ...]:
@@ -110,6 +117,10 @@ Results = dict[str, dict[str, bool]]  # {"arithmetic": {item id: ok}, "<suite>":
 
 class ArmVoid(RuntimeError):
     """An arm could not be measured (infrastructure error, skipped toolchain, short suite): not a model result."""
+
+
+class PreflightVoid(RuntimeError):
+    """An input every arm needs is unusable (missing or wrong-sized dataset): the run is void before any arm."""
 
 
 def scrub_message(text: str) -> str:
@@ -203,18 +214,37 @@ def multilang_suite(target: str, *, limit: Optional[int], tool_timeout: float, c
     return run
 
 
-def mbpp_suite(*, cache_path: Optional[Path], limit: Optional[int], tool_timeout: float, compile_timeout: float,
+def load_mbpp_tasks(cache_path: Optional[Path]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """(tasks, dataset record) for MBPP-sanitized from the local cache (never downloaded here).
+
+    The file must hold exactly ``QP.SUITE_SIZES["mbpp_sanitized"]`` (257) tasks; the record is its sha256 and task count.
+    Raises ``PreflightVoid`` for a missing, unreadable or wrong-sized file: ``main`` loads it before any arm runs."""
+    import run_e1_harness as H
+
+    path = Path(cache_path) if cache_path else Path(H.DEFAULT_MBPP_CACHE_PATH)
+    expected = QP.SUITE_SIZES["mbpp_sanitized"]
+    if not path.is_file():
+        raise PreflightVoid(f"mbpp_sanitized: no local MBPP-sanitized cache at {path.name} (pass --mbpp-cache; never downloaded here)")
+    try:
+        digest = sha256_file(path)
+        tasks = H.load_mbpp_sanitized_tasks(cache_path=path, allow_download=False)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise PreflightVoid(f"mbpp_sanitized: cannot load {path.name}: {type(exc).__name__}: {exc}") from None
+    if len(tasks) != expected:
+        raise PreflightVoid(f"mbpp_sanitized: {path.name} has {len(tasks)} tasks, a release run needs exactly {expected}")
+    return tasks, {"sha256": digest, "n_tasks": len(tasks)}
+
+
+def mbpp_suite(*, tasks: Sequence[dict[str, Any]], limit: Optional[int], tool_timeout: float, compile_timeout: float,
                workers: int) -> Callable[[Generate], dict[str, bool]]:
-    """MBPP-sanitized pass@1: candidates are assembled as in the E1 harness and run as Python through ``executors``,
-    inside the selected isolation backend only (with none selected, ``run_program`` refuses: ``ConfigurationRefused``)."""
+    """MBPP-sanitized pass@1 on ``tasks`` (loaded once, up front, by ``load_mbpp_tasks``): candidates are assembled as in
+    the E1 harness and run as Python through ``executors``, inside the selected isolation backend only (with none
+    selected, ``run_program`` refuses: ``ConfigurationRefused``)."""
+    tasks = list(tasks if limit is None else tasks[:limit])
 
     def run(generate: Generate) -> dict[str, bool]:
         import run_e1_harness as H
 
-        kwargs: dict[str, Any] = {"allow_download": False}
-        tasks = H.load_mbpp_sanitized_tasks(**({"cache_path": cache_path} if cache_path else {}), **kwargs)
-        if limit is not None:
-            tasks = tasks[:limit]
         programs = []
         for i, task in enumerate(tasks):
             completion = generate(H.generation_prompt(task), list(H.STOP_MARKERS), i, path=f"{task['id']}.py")[0]
@@ -258,27 +288,62 @@ def arm_summary(results: Results) -> dict[str, Any]:
     return {name: {"n": len(r), "rate": _rate(r)} for name, r in sorted(results.items())}
 
 
+def _finish(receipt: dict[str, Any]) -> dict[str, Any]:
+    if receipt["void_reasons"]:
+        receipt["status"] = "void"
+        for entry in receipt["quants"].values():
+            entry["verdict"] = "VOID"
+    receipt["publishable"] = sorted(n for n, e in receipt["quants"].items() if e["verdict"] == "PASS")
+    return receipt
+
+
+def _all_code_suites_zero(results: Results) -> bool:
+    code = [name for name in results if name != "arithmetic"]
+    return bool(code) and all(not any(results[name].values()) for name in code)
+
+
 def run_gate(reference: dict[str, Any], quants: Sequence[dict[str, Any]], evaluate: Callable[[dict[str, Any]], Results], *,
              sanity: Optional[Callable[[], Results]] = None, numeric: Optional[Callable[[], dict[str, Any]]] = None,
              protocol: dict[str, Any], runtime: Optional[dict[str, Any]] = None,
-             checkpoint: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-    """Evaluate the reference and every quant and build the receipt.
+             checkpoint: Optional[dict[str, Any]] = None, preflight_void: Sequence[str] = (),
+             datasets: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """Run the numeric check, then evaluate the reference and every quant, and build the receipt.
 
     ``reference`` / each quant: ``{"name", "gguf_name", "gguf_sha256"}``. ``evaluate(arm)`` returns ``Results`` or raises
     ``ArmVoid`` / ``rme.AntiCacheViolation``; ``sanity()`` returns the HF ``Results``; ``numeric()`` returns the numeric
-    check record (``{"ok": bool, ...}``). Void (no quant may PASS) on: an arm that could not be measured, a failed sanity
-    pass, a failed numeric check, or a reference below ``REFERENCE_FLOOR`` on every probe. ``dry_run`` is set whenever
-    ``protocol`` differs from ``RELEASE_PROTOCOL`` (``release_shortfalls`` lists how).
+    check record (``{"ok": bool, ...}``). ``preflight_void``: reasons found before the run (an unusable dataset);
+    ``datasets``: what the arms will read (recorded as given). Void (no quant may PASS) on: a preflight reason, a numeric
+    check that fails or raises anything, an arm that could not be measured, a failed sanity pass, or a reference below
+    ``REFERENCE_FLOOR`` on every probe. A preflight reason or a numeric void ends the run before any arm is evaluated.
+    ``dry_run`` is set whenever ``protocol`` differs from ``RELEASE_PROTOCOL`` (``release_shortfalls`` lists how).
+    Every code suite at 0% on both the reference and a quant adds a ``warnings`` entry (not a void).
     """
     shortfalls = QP.release_shortfalls(protocol)
     receipt: dict[str, Any] = {
-        "schema": SCHEMA, "status": "complete", "void_reasons": [], "dry_run": bool(shortfalls),
+        "schema": SCHEMA, "status": "complete", "void_reasons": [], "warnings": [], "dry_run": bool(shortfalls),
         "release_shortfalls": shortfalls,
         "created_unix": int(time.time()), "protocol": protocol, "runtime": runtime or {}, "checkpoint": checkpoint,
-        "reference": {k: reference[k] for k in ("name", "gguf_name", "gguf_sha256")},
-        "arms": {}, "quants": {}, "sanity": None, "numeric_check": None,
+        "reference": {k: reference[k] for k in ("name", "gguf_name", "gguf_sha256")}, "datasets": datasets or {},
+        "arms": {}, "quants": {q["name"]: {"gguf_name": q["gguf_name"], "gguf_sha256": q["gguf_sha256"], "verdict": "VOID",
+                                           "reasons": [], "comparisons": {}} for q in quants},
+        "sanity": None, "numeric_check": None,
     }
     void = receipt["void_reasons"]
+    void.extend(scrub_message(str(reason)) for reason in preflight_void)
+    if not void and numeric is not None:
+        try:
+            check = numeric()
+        except Exception as exc:  # noqa: BLE001 - any failure to measure (weight_kind, OOM, server) is a void, not a crash
+            void.append(scrub_message(f"numeric check: {type(exc).__name__}: {exc}"))
+        else:
+            receipt["numeric_check"] = check
+            if not isinstance(check, dict) or check.get("ok") is not True:
+                got = check if isinstance(check, dict) else {}
+                void.append(f"numeric check: llama-server and the float32 PyTorch model disagree on the reference GGUF "
+                            f"(max normalized gap {got.get('max_normalized_gap')} > {got.get('tolerance')}, top-1 "
+                            f"{[p.get('top1_agree') for p in got.get('prompts') or [] if isinstance(p, dict)]}, ok {got.get('ok')!r})")
+    if void:
+        return _finish(receipt)
 
     def measure(label: str, run: Callable[[], Any]) -> Any:
         try:
@@ -299,13 +364,10 @@ def run_gate(reference: dict[str, Any], quants: Sequence[dict[str, Any]], evalua
         measured[q["name"]] = res
         if res is not None:
             receipt["arms"][q["name"]] = arm_summary(res)
-    if numeric is not None:
-        check = measure("numeric check", numeric)
-        if check is not None:
-            receipt["numeric_check"] = check
-            if check.get("ok") is not True:
-                void.append(f"numeric check: llama-server and the float32 PyTorch model disagree on the reference GGUF "
-                            f"(max logprob gap {check.get('max_gap')} > {check.get('tolerance')}, top-1 {check.get('top1_agree')})")
+            if ref_results is not None and _all_code_suites_zero(ref_results) and _all_code_suites_zero(res):
+                receipt["warnings"].append(
+                    f"{q['name']}: every code suite scored 0% on both the reference and this quant; the paired tests "
+                    "cannot see a loss there (a broken executor or toolchain looks like this): check the isolation backend")
     if sanity is not None and ref_results is not None:
         hf = measure("hf sanity", sanity)
         if hf is not None:
@@ -317,18 +379,11 @@ def run_gate(reference: dict[str, Any], quants: Sequence[dict[str, Any]], evalua
                             + "; ".join(cmp["reasons"]))
     for q in quants:
         res = measured[q["name"]]
-        entry: dict[str, Any] = {"gguf_name": q["gguf_name"], "gguf_sha256": q["gguf_sha256"], "verdict": "VOID",
-                                 "reasons": [], "comparisons": {}}
         if ref_results is not None and res is not None:
             cmp = compare(ref_results, res)
-            entry.update(verdict="PASS" if cmp["ok"] else "REFUSE", reasons=cmp["reasons"], comparisons=cmp["comparisons"])
-        receipt["quants"][q["name"]] = entry
-    if void:
-        receipt["status"] = "void"
-        for entry in receipt["quants"].values():
-            entry["verdict"] = "VOID"
-    receipt["publishable"] = sorted(n for n, e in receipt["quants"].items() if e["verdict"] == "PASS")
-    return receipt
+            receipt["quants"][q["name"]].update(verdict="PASS" if cmp["ok"] else "REFUSE", reasons=cmp["reasons"],
+                                                comparisons=cmp["comparisons"])
+    return _finish(receipt)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -365,26 +420,57 @@ def weight_kind(weight_types: Sequence[int]) -> str:
     raise ValueError(f"no numeric tolerance for reference weight types {sorted(types)}")
 
 
+def round_weights_to(model: Any, kind: str) -> Any:
+    """Round every floating parameter of ``model`` (float32) to the GGUF weight type ``kind`` and back, in place.
+
+    The numeric reference then holds the same weight values the export does, so the check sees only compute error.
+    Parameters shared by tied modules are visited once (``parameters()`` de-duplicates) and stay shared. Returns
+    ``model``. Raises KeyError for an unknown ``kind``."""
+    import torch
+
+    dtype = getattr(torch, WEIGHT_KIND_TORCH_DTYPE[kind])
+    with torch.no_grad():
+        for p in model.parameters():
+            if p.is_floating_point():
+                p.data = p.data.to(dtype).to(torch.float32)
+    return model
+
+
 def numeric_check(url: str, model: Any, tok: Any, *, tolerance: float, prompts: Sequence[str] = NUMERIC_PROMPTS,
                   k: int = NUMERIC_TOP_K) -> dict[str, Any]:
     """Compare llama-server's top-``k`` next-token logprobs with ``model``'s (float32 PyTorch) on ``prompts``.
 
-    ``ok`` when every per-prompt max |gap| over the server's top-``k`` is within ``tolerance`` and the top-1 tokens agree.
-    Top-1 alone is not enough: on random weights a layer-order bug keeps the top-1. The model is borrowed (no grad).
+    Per prompt the record keeps the server's top-``k`` (id, logprob), PyTorch's top-``k``, PyTorch's logprob at each of
+    the server's ids and PyTorch's logit std over the vocabulary; the gap, normalized gap and top-1 agreement are derived
+    from those by ``QP.numeric_prompt_figures`` (the checker derives them again). ``ok`` when the largest normalized gap
+    is within ``tolerance`` and every top-1 agrees: top-1 alone is not enough, a layer-order bug can keep it. The model
+    is borrowed (no grad); the caller rounds its weights (``round_weights_to``) before the call.
     """
     import torch
 
-    gaps, top1 = [], []
+    records, figures = [], []
     for prompt in prompts:
         ids = tok(prompt, add_special_tokens=False)["input_ids"]
         server = server_top_logprobs(url, ids, k)
         with torch.no_grad():
-            ref = torch.log_softmax(model(torch.tensor([ids], device=model.device)).logits[0, -1].float(), dim=-1).cpu()
-        gaps.append(round(max(abs(lp - float(ref[i])) for i, lp in server), 6))
-        top1.append(server[0][0] == int(ref.argmax()))
+            logits = model(torch.tensor([ids], device=model.device)).logits[0, -1].float().cpu()
+        ref = torch.log_softmax(logits, dim=-1)
+        top = torch.topk(ref, k)
+        entry = {"n_tokens": len(ids), "server_top": [[int(i), float(lp)] for i, lp in server],
+                 "torch_top": [[int(i), float(lp)] for lp, i in zip(top.values.tolist(), top.indices.tolist())],
+                 "torch_at_server_top": [float(ref[i]) for i, _ in server],
+                 "logit_std": float(logits.std(correction=0))}
+        fig = QP.numeric_prompt_figures(entry, k)
+        if fig is None:
+            raise ArmVoid(f"numeric check: unusable figures for a prompt ({len(server)} server pairs, logit std "
+                          f"{entry['logit_std']})")
+        entry.update(fig)
+        records.append(entry)
+        figures.append(fig)
+    worst, ok = QP.judge_numeric(figures, tolerance)
     return {"prompt_set": QP.NUMERIC_PROMPT_SET, "prompts_sha256": prompts_sha256(prompts), "top_k": k,
-            "tolerance": tolerance, "gaps": gaps,
-            "max_gap": max(gaps), "top1_agree": top1, "ok": max(gaps) <= tolerance and all(top1)}
+            "metric": QP.NUMERIC_METRIC, "tolerance": tolerance, "prompts": records,
+            "max_gap": max(f["gap"] for f in figures), "max_normalized_gap": worst, "ok": ok}
 
 
 # --------------------------------------------------------------------------------------------------
@@ -542,7 +628,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--hf-checkpoint", default=None,
                     help="the HF release directory the GGUFs were exported from: sanity pass, numeric check and the "
                          "checkpoint fingerprint push_to_hf compares with --dir (a release needs it)")
-    ap.add_argument("--hf-device", default="auto")
+    ap.add_argument("--hf-device", default=None,
+                    help="torch device for the HF models (default: cpu for the float32 numeric reference, auto for the "
+                         "sanity arm)")
     ap.add_argument("--hf-dtype", default="bfloat16", help="dtype of the HF sanity arm (the numeric check always uses float32)")
     ap.add_argument("--suites", nargs="*", default=list(SUITES), choices=SUITES,
                     help="code suites to run (default: all, which a release needs; none = arithmetic only, a dry run). "
@@ -560,7 +648,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--timeout", type=float, default=rme.ex.DEFAULT_RUN_TIMEOUT)
     ap.add_argument("--compile-timeout", type=float, default=rme.ex.DEFAULT_COMPILE_TIMEOUT)
-    ap.add_argument("--isolation", choices=("windows-sandbox", "wsl", "auto"), default=None,
+    ap.add_argument("--isolation", choices=sorted(execution_guard.ISOLATION_BACKENDS), default=None,
                     help="ORRERY_EXEC_ISOLATION for this run's generated-code jobs (see exec_isolation/README.md); "
                          "required (here or in the environment) whenever a code suite runs")
     ap.add_argument("--items-out", type=Path, default=None, help="also write every arm's per-item results here")
@@ -622,11 +710,22 @@ def _run(args: argparse.Namespace, serve: Callable[..., Any]) -> dict[str, Any]:
                          "(or --hf-checkpoint as a directory) so GGUF prompts match the HF path")
 
     items = arith.build_items(args.arith_seed, args.arith_items if args.limit is None else min(args.limit, args.arith_items))
+    preflight_void: list[str] = []
+    datasets: dict[str, Any] = {}
+    mbpp_tasks: Optional[list[dict[str, Any]]] = None
+    if "mbpp_sanitized" in args.suites:  # loaded once, before any arm: a bad file voids the run up front
+        try:
+            mbpp_tasks, datasets["mbpp_sanitized"] = load_mbpp_tasks(args.mbpp_cache)
+        except PreflightVoid as exc:
+            preflight_void.append(str(exc))
     suites: dict[str, Callable[[Generate], dict[str, bool]]] = {}
     common = dict(limit=args.limit, tool_timeout=args.timeout, compile_timeout=args.compile_timeout, workers=args.workers)
     for name in args.suites:
-        suites[name] = (mbpp_suite(cache_path=args.mbpp_cache, **common) if name == "mbpp_sanitized"
-                        else multilang_suite(name, **common))
+        if name == "mbpp_sanitized":
+            if mbpp_tasks is not None:  # else the run is void before any arm
+                suites[name] = mbpp_suite(tasks=mbpp_tasks, **common)
+        else:
+            suites[name] = multilang_suite(name, **common)
 
     def arm_spec(name: str, path: Path) -> dict[str, Any]:
         return {"name": name, "gguf_name": path.name, "gguf_sha256": sha256_file(path), "path": path}
@@ -656,7 +755,7 @@ def _run(args: argparse.Namespace, serve: Callable[..., Any]) -> dict[str, Any]:
     if args.hf_checkpoint:
         def sanity() -> Results:  # noqa: F811 - conditional definition
             hf_args = SimpleNamespace(backend="hf", checkpoint=args.hf_checkpoint, tokenizer_dir=args.tokenizer_dir,
-                                      data_manifest=args.data_manifest, device=args.hf_device, dtype=args.hf_dtype,
+                                      data_manifest=args.data_manifest, device=args.hf_device or "auto", dtype=args.hf_dtype,
                                       trust_remote_code=False, local_files_only=True, temperature=GEN_TEMPERATURE,
                                       top_p=GEN_TOP_P, n_samples=GEN_N_SAMPLES, seed=args.seed,
                                       max_new_tokens=args.max_new_tokens, sample_batch=1)
@@ -670,15 +769,19 @@ def _run(args: argparse.Namespace, serve: Callable[..., Any]) -> dict[str, Any]:
             import run_e1_harness as H
 
             kind = weight_kind(ref_info["weight_types"])
+            device = H.resolve_device(args.hf_device or "cpu")
             model, _, _ = H.load_eval_model_and_tokenizer(
-                args.hf_checkpoint, tokenizer_dir=args.tokenizer_dir, device=H.resolve_device(args.hf_device),
+                args.hf_checkpoint, tokenizer_dir=args.tokenizer_dir, device=device,
                 dtype=torch.float32, trust_remote_code=False, local_files_only=True)
             try:
+                round_weights_to(model, kind)
                 with serve_arm(args.reference_gguf) as url:
-                    record = numeric_check(url, model.eval(), tok, tolerance=QP.NUMERIC_TOLERANCE[kind])
+                    record = numeric_check(url, model.eval(), tok, tolerance=QP.NUMERIC_NORMALIZED_TOLERANCE[kind])
             finally:
                 del model
-            return dict(record, weight_kind=kind)
+            return dict(record, weight_kind=kind, reference_weights_rounded_to=kind,
+                        reference_dtype=QP.NUMERIC_REFERENCE_DTYPE, reference_device=str(device),
+                        hf_dtype=args.hf_dtype, n_gpu_layers=args.n_gpu_layers)
 
     protocol = {
         "limit": args.limit, "arith_items": len(items), "arith_seed": args.arith_seed, "suites": list(args.suites),
@@ -705,7 +808,8 @@ def _run(args: argparse.Namespace, serve: Callable[..., Any]) -> dict[str, Any]:
         return {k: v for k, v in arm.items() if k != "path"}
 
     receipt = run_gate(strip(reference), [strip(q) for q in quants], lambda arm: evaluate(by_name[arm["name"]]),
-                       sanity=sanity, numeric=numeric, protocol=protocol, runtime=runtime, checkpoint=checkpoint)
+                       sanity=sanity, numeric=numeric, protocol=protocol, runtime=runtime, checkpoint=checkpoint,
+                       preflight_void=preflight_void, datasets=datasets)
     receipt["doc_start"] = {"id": doc_start[0], "kind": doc_start[1]} if doc_start is not None else {"id": None, "kind": "plain"}
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
