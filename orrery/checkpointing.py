@@ -464,8 +464,8 @@ def save_training_state(
 
 
 def _default_mmap() -> bool:
-    """Map state files on resume unless this is Windows with the torch 2.4 fallback reader (not verified there)."""
-    return os.name != "nt" or hasattr(torch.serialization, "safe_globals")
+    """Map state files on resume by default everywhere except Windows (commit is charged for the whole mapping)."""
+    return os.name != "nt"
 
 
 def load_training_state(
@@ -487,12 +487,11 @@ def load_training_state(
 
     ``mmap`` maps the state file instead of reading it into host RAM first (weights and optimizer moments of a
     large model otherwise sit in RAM twice while ``load_state_dict`` copies them). ``None`` (default) maps it
-    wherever the installed torch has the scoped ``safe_globals`` loader (the one this module checks on Windows with
-    torch 2.14: ``os.replace`` and ``unlink`` of a mapped state file succeed and the mapped data stays readable, so
-    the pointer update is not blocked; only an in-place truncate fails, and no state file is ever rewritten in place).
-    The torch 2.4 fallback reader (DirectML) is not mapped on Windows because that was not verified. A file that
-    cannot be mapped (not the zip format) is read normally. The loaded dict is released before returning, so only
-    optimizer state of CPU-resident parameters stays mapped.
+    except on Windows. There ``mmap=True`` works (``os.replace`` and ``unlink`` of a mapped state file succeed on
+    torch 2.14, so the pointer update is not blocked) but the mapping is charged to the commit limit for the whole
+    file when it is created, so it saves no commit, and any one surviving CPU tensor (CPU-resident optimizer state)
+    keeps the whole file mapped. It stays available as an explicit ``mmap=True``. A file that cannot be mapped
+    (not the zip format) is read normally. The loaded dict is released before returning.
 
     ``validate_extra`` (optional) is called with the saved ``extra`` dict after the hash checks and
     before the model, optimizer, loader or RNG are touched; raise from it to refuse the resume.
@@ -930,6 +929,16 @@ _PROCESS_START = time.time()  # orphaned temp files must be older than this to b
 _TMP_TAIL = r"\.(\d+)-([0-9a-f]{8})\.tmp$"  # what every temp name of this module ends in: ``.<pid>-<8 hex>.tmp``
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
+# Limit of the link checks below (sweep and prune): they are check-then-delete. Windows has no handle-relative
+# delete, so a directory swapped for a junction between the check and the unlink is not detected. The damage is
+# bounded: only a file whose name matches this module's own temp or state-file pattern can be removed, and only
+# by a process that already has write access to the state root.
+
+
+def _norm_id(run_id: str) -> str:
+    """Comparison key of a run id: NTFS treats case and trailing dots/spaces as the same directory name."""
+    return os.path.normcase(run_id).rstrip(" .")
+
 
 def _is_link_or_reparse(path: Path) -> bool:
     """True for a symlink, a Windows junction or any other reparse point; also True when it cannot be examined."""
@@ -994,6 +1003,22 @@ def _pid_alive(pid: int) -> bool:
     except OSError:
         return True
     return True
+
+
+def _state_zip_readable(path: Path) -> bool:
+    """Cheap integrity check of a saved state: it opens as a zip archive (the central directory at the end of the
+    file is read, so a truncated file fails) and its ``data.pkl`` entry reads with a matching CRC."""
+    import zipfile
+
+    try:
+        with zipfile.ZipFile(path) as archive:
+            names = [n for n in archive.namelist() if n == "data.pkl" or n.endswith("/data.pkl")]
+            if len(names) != 1:
+                return False
+            archive.read(names[0])
+        return True
+    except (OSError, zipfile.BadZipFile, EOFError, ValueError):
+        return False
 
 
 class CheckpointRotator:
@@ -1170,15 +1195,38 @@ class CheckpointRotator:
                 safe_print(f"WARNING: orphaned temp file sweep failed: {type(exc).__name__}: {exc}")
         return self.run_dir
 
+    def _run_dir_for(self, run_id: Any) -> Path | None:
+        """``runs/<run_id>`` if the id is a plain directory name that resolves to exactly that child of ``runs/``.
+
+        Rejects ids that are not letters, digits, ``_``, ``.``, ``-``, ``.``/``..``, or that do not round-trip through
+        ``resolve()`` (a case or trailing-dot alias such as ``RUNB-0001`` or ``runb-0001.`` names the same NTFS
+        directory under another spelling) or that resolve outside ``runs/``. Does not require the directory to exist.
+        """
+        if not isinstance(run_id, str) or not _RUN_ID_RE.match(run_id) or run_id in (".", ".."):
+            return None
+        directory = self.runs_dir / run_id
+        try:
+            resolved = directory.resolve()
+            runs_resolved = self.runs_dir.resolve()
+        except (OSError, RuntimeError):
+            return None
+        if resolved.parent != runs_resolved or resolved.name != run_id:
+            return None
+        return directory
+
     def _ancestor_run_ids(self) -> list[str]:
-        """Run ids of the ``parent`` chain, nearest first, as far as their ``run.json`` files inside this root lead."""
+        """Run ids of the ``parent`` chain, nearest first, as far as their ``run.json`` files inside this root lead.
+
+        Ids are compared by ``_norm_id`` (case, trailing dots and spaces), so no alias of this run's own id, or of one
+        already seen, enters the chain.
+        """
         ids: list[str] = []
-        seen = {self._run_id}
+        seen = {_norm_id(self._run_id)}
         current = self.parent["run_id"] if self.parent else None
         root_resolved = self.root.resolve()
-        while isinstance(current, str) and _RUN_ID_RE.match(current) and current not in (".", "..") \
-                and current not in seen and len(ids) < 10000:
-            seen.add(current)
+        while isinstance(current, str) and self._run_dir_for(current) is not None \
+                and _norm_id(current) not in seen and len(ids) < 10000:
+            seen.add(_norm_id(current))
             ids.append(current)
             run_json = self.runs_dir / current / RUN_JSON_NAME
             nxt = None
@@ -1216,8 +1264,9 @@ class CheckpointRotator:
         if _is_real_dir_within(self.runs_dir, root_resolved):
             run_ids = [self._run_id] + ([self.parent["run_id"]] if self.parent else [])
             for rid in dict.fromkeys(run_ids):
-                if isinstance(rid, str) and _RUN_ID_RE.match(rid) and rid not in (".", ".."):
-                    targets.append((self.runs_dir / rid, run_re))
+                directory = self._run_dir_for(rid)
+                if directory is not None:
+                    targets.append((directory, run_re))
         removed: list[Path] = []
         for directory, pattern in targets:
             if directory != root and not _is_real_dir_within(directory, root_resolved):
@@ -1259,9 +1308,12 @@ class CheckpointRotator:
         runs_resolved = self.runs_dir.resolve()
         name_re = re.compile(r"^state\.step\d+" + re.escape(self._suffix) + "$")
 
+        own_resolved = self.run_dir.resolve()
+        own_files = [path for _, path in run_states(self.run_dir, self._suffix)]
+
         def states_of(run_id: str) -> list[Path]:
-            directory = self.runs_dir / run_id
-            if not _is_real_dir_within(directory, runs_resolved):
+            directory = self.run_dir if run_id == self._run_id else self._run_dir_for(run_id)
+            if directory is None or not _is_real_dir_within(directory, runs_resolved):
                 return []
             return [
                 path for _, path in sorted(run_states(directory, self._suffix), reverse=True)
@@ -1277,6 +1329,10 @@ class CheckpointRotator:
                 continue
             try:
                 if not _is_regular_file_within(path, runs_resolved):
+                    continue
+                # Whatever the ids said: never delete in this run's own directory or any file that is one of this
+                # run's states (a case/dot alias, a hard link). See the TOCTOU note at ``_norm_id``.
+                if path.resolve().parent == own_resolved or any(_is_same_file(path, own) for own in own_files):
                     continue
                 path.unlink()
             except OSError as exc:
@@ -1567,7 +1623,7 @@ class CheckpointRotator:
                 )
         if self._prune_parent_states is not None and latest_error is None and self.parent is not None:
             try:
-                if info.get("num_bytes") and step_file.stat().st_size == info["num_bytes"]:
+                if info.get("num_bytes") and step_file.stat().st_size == info["num_bytes"] and _state_zip_readable(step_file):
                     info["pruned_parent_states"] = [str(p) for p in self.prune_ancestor_states(self._prune_parent_states)]
             except Exception as exc:  # noqa: BLE001 - the new state is safe on disk; pruning is best effort
                 safe_print(f"WARNING: pruning parent-run states failed: {type(exc).__name__}: {exc}")

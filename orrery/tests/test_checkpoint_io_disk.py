@@ -125,7 +125,7 @@ def test_streamed_and_host_copy_saves_hold_identical_tensors(tmp_path):
 # --------------------------------------------------------------------------------------
 # O04-01: memory-mapped resume on Windows
 # --------------------------------------------------------------------------------------
-def test_default_resume_maps_the_file_with_the_scoped_loader_and_leaves_the_file_replaceable(tmp_path, monkeypatch):
+def test_default_resume_does_not_map_on_windows_and_explicit_mmap_still_works(tmp_path, monkeypatch):
     state_path, common = _rotator_env(tmp_path)
     src = nn.Linear(4, 4)
     rot = checkpointing.CheckpointRotator(state_path, keep_last=2)
@@ -138,12 +138,21 @@ def test_default_resume_maps_the_file_with_the_scoped_loader_and_leaves_the_file
         return real(path, **kw)
 
     monkeypatch.setattr(checkpointing, "load_state_file", spy)
+    for name, expected in (("nt", False), ("posix", True)):
+        monkeypatch.setattr(checkpointing.os, "name", name)
+        assert checkpointing._default_mmap() is expected
+    monkeypatch.undo()
+    monkeypatch.setattr(checkpointing, "load_state_file", spy)
     target = nn.Linear(4, 4)
     checkpointing.load_training_state(info["path"], model=target, tokenizer_dir=common["tokenizer_dir"],
                                       manifest_path=common["manifest_path"])
-    assert seen == [True], "mapped by default wherever torch has the scoped safe_globals loader (also on Windows)"
+    assert seen == [os.name != "nt"]
+    seen.clear()
+    checkpointing.load_training_state(info["path"], model=nn.Linear(4, 4), tokenizer_dir=common["tokenizer_dir"],
+                                      manifest_path=common["manifest_path"], mmap=True)
+    assert seen == [True]
     assert torch.equal(target.weight, src.weight)
-    # the mapped file does not block the next save from replacing or deleting it (verified on Windows, torch 2.14)
+    # an explicitly mapped file does not block the next save from replacing it (torch 2.14 on Windows)
     mapped = real(info["path"], map_location="cpu", mmap=True)
     pointer = Path(info["path"])
     replacement = pointer.with_name("replacement.tmp")
@@ -152,16 +161,6 @@ def test_default_resume_maps_the_file_with_the_scoped_loader_and_leaves_the_file
     assert torch.equal(mapped["model_state_dict"]["weight"], src.weight.detach())
     del mapped
     gc.collect()
-
-
-def test_default_mmap_is_off_on_windows_only_for_the_unverified_torch24_reader(monkeypatch):
-    monkeypatch.setattr(checkpointing.os, "name", "nt")
-    assert checkpointing._default_mmap() == hasattr(torch.serialization, "safe_globals")
-    monkeypatch.setattr(torch.serialization, "safe_globals", None, raising=False)
-    monkeypatch.delattr(torch.serialization, "safe_globals")
-    assert checkpointing._default_mmap() is False
-    monkeypatch.setattr(checkpointing.os, "name", "posix")
-    assert checkpointing._default_mmap() is True
 
 
 # --------------------------------------------------------------------------------------
@@ -400,3 +399,199 @@ def test_latest_with_a_missing_target_still_falls_back_to_the_pointer_of_the_sam
     # a latest.json without run_id (older layout) keeps the old behaviour
     (root / "latest.json").write_text(json.dumps({"step": 5, "path": "runs/gone/state.step000000005.pt"}), encoding="utf-8")
     assert checkpointing.resolve_resume_target("latest", state_path) == state_path
+
+
+# --------------------------------------------------------------------------------------
+# Review round 2: aliases of this run's own id, junctions, live writers, failed pointer, integrity
+# --------------------------------------------------------------------------------------
+def _make_junction(link: Path, target: Path) -> None:
+    """A real NTFS junction via ``cmd /c mklink /J`` (not a symlink); skips the test elsewhere."""
+    if os.name != "nt":
+        pytest.skip("junctions exist on Windows only")
+    res = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True)
+    if res.returncode != 0:
+        pytest.skip("mklink /J failed here")
+
+
+def _case_insensitive(tmp_path: Path) -> bool:
+    probe = tmp_path / "CaseProbe"
+    probe.mkdir()
+    return (tmp_path / "caseprobe").exists()
+
+
+@pytest.mark.parametrize("alias", ["RUNB-0001", "runb-0001.", "runb-0001 "])
+def test_a_parent_chain_naming_an_alias_of_this_run_never_prunes_its_own_states(tmp_path, alias):
+    if not _case_insensitive(tmp_path):
+        pytest.skip("aliases of one directory name need a case-insensitive filesystem")
+    state_path, common = _rotator_env(tmp_path)
+    parent = checkpointing.CheckpointRotator(state_path, keep_last=3)
+    for step in (1, 2):
+        parent.save(step=step, tokens_seen=step, **common)
+    run_json = parent.run_dir / "run.json"
+    meta = json.loads(run_json.read_text(encoding="utf-8"))
+    meta["parent"] = {"run_id": alias, "step": 0, "file": "x"}
+    run_json.write_text(json.dumps(meta), encoding="utf-8")
+    own = checkpointing.CheckpointRotator(
+        state_path, keep_last=2, run_id="runb-0001", prune_parent_states=1,
+        parent={"run_id": parent.run_id, "step": 2, "file": str(parent.step_path(2))},
+    )
+    own.save(step=3, tokens_seen=3, **common)
+    own.save(step=4, tokens_seen=4, **common)
+    assert own._ancestor_run_ids() == [parent.run_id], "an alias of this run's own id is not an ancestor"
+    assert [s for s, _ in own.rolling_states()] == [3, 4] and own.step_path(4).is_file()
+    assert checkpointing.load_state_file(state_path)["step"] == 4
+
+
+def test_prune_never_deletes_in_this_runs_directory_even_if_the_ids_lie(tmp_path, monkeypatch):
+    state_path, common, first, second = _chain(tmp_path, prune_parent_states=1)
+    second.save(step=4, tokens_seen=4, **common)
+    second.save(step=5, tokens_seen=5, **common)
+    monkeypatch.setattr(second, "_ancestor_run_ids", lambda: [second.run_id, "alias"])
+    monkeypatch.setattr(second, "_run_dir_for", lambda rid: second.run_dir)
+    assert second.prune_ancestor_states(1) == []
+    assert [s for s, _ in second.rolling_states()] == [4, 5]
+
+
+def test_own_states_beyond_k_are_counted_but_never_deleted(tmp_path):
+    state_path, common, first, second = _chain(tmp_path, prune_parent_states=1)
+    second = checkpointing.CheckpointRotator(
+        state_path, keep_last=3, prune_parent_states=1,
+        parent={"run_id": first.run_id, "step": 3, "file": str(first.step_path(3))},
+    )
+    for step in (4, 5, 6):
+        second.save(step=step, tokens_seen=step, **common)
+    assert [s for s, _ in second.rolling_states()] == [4, 5, 6]
+    assert [s for s, _ in first.rolling_states()] == []
+
+
+@pytest.mark.parametrize("bad_id", ["..", "a/b", "a\\b", "", ".", "x" * 3 + "\x00"])
+def test_run_dir_for_rejects_ids_that_are_not_a_child_of_runs(tmp_path, bad_id):
+    state_path, common, first, second = _chain(tmp_path)
+    assert second._run_dir_for(bad_id) is None
+    assert second._run_dir_for(first.run_id) == first.run_dir
+
+
+def test_within_helpers_reject_paths_outside_the_base_and_links_inside_it(tmp_path):
+    base = tmp_path / "base"
+    base.mkdir()
+    inside_dir = base / "d"
+    inside_dir.mkdir()
+    inside_file = inside_dir / "f"
+    inside_file.write_bytes(b"x")
+    outside_dir = tmp_path / "out"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "f"
+    outside_file.write_bytes(b"x")
+    base_resolved = base.resolve()
+    assert checkpointing._is_real_dir_within(inside_dir, base_resolved)
+    assert checkpointing._is_regular_file_within(inside_file, base_resolved)
+    assert not checkpointing._is_real_dir_within(outside_dir, base_resolved)
+    assert not checkpointing._is_regular_file_within(outside_file, base_resolved)
+    assert not checkpointing._is_real_dir_within(inside_file, base_resolved)
+    assert not checkpointing._is_regular_file_within(inside_dir, base_resolved)
+    # a junction (not a symlink) is refused even when its target lies inside the base
+    junction = base / "j"
+    _make_junction(junction, inside_dir)
+    try:
+        assert not checkpointing._is_real_dir_within(junction, base_resolved)
+    finally:
+        _unlink_dir_link(junction)
+
+
+def test_forced_junction_run_dir_and_parent_dir_are_refused(tmp_path):
+    state_path, common = _rotator_env(tmp_path)
+    root = state_path.parent
+    parent = checkpointing.CheckpointRotator(state_path, keep_last=3)
+    for step in (1, 2, 3):
+        parent.save(step=step, tokens_seen=step, **common)
+    dead = _dead_pid()
+    outside = tmp_path / "outside_target"
+    outside.mkdir()
+    states = [outside / f"state.step{n:09d}.pt" for n in (1, 2, 3)]
+    tmps = [outside / f"state.step000000009.pt.{dead}-0123abcd.tmp", outside / f"run.json.{dead}-0123abcd.tmp"]
+    for f in states + tmps:
+        f.write_bytes(b"outside")
+        _old(f)
+    parked = parent.run_dir.with_name("parked-parent")
+    parent.run_dir.rename(parked)
+    _make_junction(parent.run_dir, outside)  # a junction in place of the parent's run directory
+    own = checkpointing.CheckpointRotator(
+        state_path, keep_last=2, prune_parent_states=1,
+        parent={"run_id": parent.run_id, "step": 3, "file": str(parked / "state.step000000003.pt")},
+    )
+    own_junction = own.run_dir  # and one in place of this run's own directory, before it is begun
+    own.runs_dir.mkdir(exist_ok=True)
+    _make_junction(own_junction, outside)
+    try:
+        assert own.sweep_orphan_tmp(before=time.time() + 10) == []
+        assert own.prune_ancestor_states(1) == []
+    finally:
+        _unlink_dir_link(own_junction)
+        _unlink_dir_link(parent.run_dir)
+    assert all(f.read_bytes() == b"outside" for f in states + tmps)
+    assert len(list(parked.glob("state.step*.pt"))) == 3
+
+
+def test_a_junctioned_runs_directory_is_refused(tmp_path):
+    state_path, common = _rotator_env(tmp_path)
+    root = state_path.parent
+    root.mkdir(parents=True)
+    dead = _dead_pid()
+    outside = tmp_path / "outside_runs"
+    (outside / "somerun").mkdir(parents=True)
+    victim = outside / "somerun" / f"run.json.{dead}-0123abcd.tmp"
+    victim.write_bytes(b"outside")
+    _old(victim)
+    _make_junction(root / "runs", outside)
+    try:
+        rot = checkpointing.CheckpointRotator(state_path, run_id="somerun", sweep_orphans=False)
+        assert rot.sweep_orphan_tmp(before=time.time() + 10) == []
+    finally:
+        _unlink_dir_link(root / "runs")
+    assert victim.exists()
+
+
+def test_a_temp_file_of_a_live_other_process_is_kept(tmp_path):
+    state_path, common = _rotator_env(tmp_path)
+    root = state_path.parent
+    rot = checkpointing.CheckpointRotator(state_path, keep_last=2)
+    rot.save(step=1, tokens_seen=1, **common)
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    try:
+        live = root / f"training_state.pt.{sleeper.pid}-0123abcd.tmp"
+        live.write_bytes(b"in flight")
+        _old(live)
+        assert rot.sweep_orphan_tmp(before=time.time() + 10) == []
+        assert live.exists()
+    finally:
+        sleeper.kill()
+        sleeper.wait()
+    assert [p.name for p in rot.sweep_orphan_tmp(before=time.time() + 10)] == [live.name], "dead writer: swept"
+
+
+def test_a_failed_pointer_update_means_no_prune(tmp_path, monkeypatch):
+    state_path, common, first, second = _chain(tmp_path, prune_parent_states=1)
+    monkeypatch.setattr(second, "point_latest_at", lambda *a, **k: "simulated sharing violation")
+    info = second.save(step=4, tokens_seen=4, **common)
+    assert "latest_error" in info and "pruned_parent_states" not in info
+    assert [s for s, _ in first.rolling_states()] == [1, 2, 3]
+
+
+def test_prune_requires_a_readable_zip_state_and_the_checker_rejects_damage(tmp_path, monkeypatch):
+    state_path, common, first, second = _chain(tmp_path, prune_parent_states=1)
+    monkeypatch.setattr(checkpointing, "_state_zip_readable", lambda p: False)
+    info = second.save(step=4, tokens_seen=4, **common)
+    assert "pruned_parent_states" not in info and [s for s, _ in first.rolling_states()] == [1, 2, 3]
+    monkeypatch.undo()
+    good = second.step_path(4)
+    assert checkpointing._state_zip_readable(good)
+    data = good.read_bytes()
+    truncated = tmp_path / "trunc.pt"
+    truncated.write_bytes(data[: len(data) // 2])
+    garbage = tmp_path / "garbage.pt"
+    garbage.write_bytes(b"not a zip" * 100)
+    assert not checkpointing._state_zip_readable(truncated)
+    assert not checkpointing._state_zip_readable(garbage)
+    assert not checkpointing._state_zip_readable(tmp_path / "missing.pt")
+    second.save(step=5, tokens_seen=5, **common)
+    assert [s for s, _ in first.rolling_states()] == []
