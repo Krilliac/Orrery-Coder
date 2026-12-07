@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import signal
 import time as real_time
+from pathlib import Path
 import types
 
 import pytest
@@ -19,6 +20,7 @@ from orrery.tests.test_training_fixes import (
     run_env,  # noqa: F401 - fixture
 )
 
+_PRISTINE_FORWARD = train_lm.OrreryForCausalLM.forward
 NO_PERIODIC_SAVE = ("--save-state-every", "100", "--save-every-minutes", "0", "--milestone-every", "0")
 
 
@@ -41,6 +43,28 @@ def _count_optimizer_steps(monkeypatch):
 
     monkeypatch.setattr(torch.optim.AdamW, "step", spy)
     return calls
+
+
+def _wrap_forward(monkeypatch, spy=None, nan_calls=(), interrupt_at=None, counter=None):
+    """Wrap the training forward: ``spy(model, n, out)`` sees every training call, NaN loss on ``nan_calls``."""
+    orig = _PRISTINE_FORWARD
+    counter = counter if counter is not None else {"n": 0}
+
+    def wrapped(self, *args, **kwargs):
+        out = orig(self, *args, **kwargs)
+        if self.training:
+            counter["n"] += 1
+            n = counter["n"]
+            if interrupt_at is not None and n == interrupt_at:
+                raise KeyboardInterrupt
+            if spy is not None:
+                spy(self, n, out)
+            if n in nan_calls:
+                out.loss = out.loss * float("nan")
+        return out
+
+    monkeypatch.setattr(train_lm.OrreryForCausalLM, "forward", wrapped)
+    return counter
 
 
 def _interrupt_at(monkeypatch, call: int):
@@ -79,23 +103,29 @@ def test_skip_resets_consecutive_count_after_a_finite_step(run_env, monkeypatch)
 
 
 def test_skip_policy_max_consecutive_saves_last_finite_state_and_aborts(run_env, monkeypatch):
-    _patch_training_forward(monkeypatch, _nan_at(3, 4, 5))
+    """No periodic save is due anywhere in this run, so the state on disk can only come from the abort save."""
+    snaps: dict[int, dict] = {}
+
+    def spy(self, n, out):
+        if n == 3:  # the weights after step 2 (steps 3-5 never update them)
+            snaps[2] = {k: v.detach().clone() for k, v in self.state_dict().items()}
+
+    _wrap_forward(monkeypatch, spy, nan_calls=(3, 4, 5))
     with pytest.raises(train_lm.NonFiniteStepAbort, match="3 consecutive non-finite steps"):
         train_lm.main(
             run_env["argv"](
-                "--steps", "9", "--nonfinite-policy", "skip", "--nonfinite-max-consecutive", "3",
-                "--save-state-every", "2", "--save-every-minutes", "0", "--milestone-every", "0",
+                "--steps", "9", "--nonfinite-policy", "skip", "--nonfinite-max-consecutive", "3", *NO_PERIODIC_SAVE
             )
         )
     state = _load_state(run_env["out"] / "training_state.pt")
     # The two earlier skips consumed their batches (steps 3 and 4 are slots with no update); the third, fatal one is
-    # not consumed, so a resume replays it. The weights are untouched since step 2.
+    # not consumed, so a resume replays it.
     assert state["step"] == 4 and state["tokens_seen"] == 4 * 32
     assert state["loader_state_dict"]["cursor"] == 4 * 32
-    at_step_2 = _load_state(_only_run_dir(run_env["out"]) / "state.step000000002.pt")
-    for name, value in at_step_2["model_state_dict"].items():
-        assert torch.equal(state["model_state_dict"][name], value), name
-    assert all(torch.isfinite(t).all() for t in state["model_state_dict"].values() if t.is_floating_point())
+    assert state["extra"]["save_reason"] == "nonfinite"
+    for name, value in snaps[2].items():
+        if value.is_floating_point():
+            assert torch.equal(state["model_state_dict"][name], value), name
     assert [e["step"] for e in _events(run_env, "nonfinite_skip")] == [3, 4, 5]
     assert _events(run_env, "abort")[-1]["reason"] == "nonfinite"
 
@@ -319,3 +349,140 @@ def test_collapse_exit_saves_and_returns_the_distinct_exit_code(run_env, monkeyp
     assert metrics["final_state_saved"] is True
     assert _load_state(run_env["out"] / "training_state.pt")["step"] == metrics["steps_completed"]
     assert _events(run_env, "toks_collapse")[0]["action"] == "exit"
+
+
+# ---------------------------------------------------------------- follow-up: review items
+def _engram_preset(monkeypatch):
+    from orrery.tests.test_training_fixes import MICRO_PRESET
+
+    monkeypatch.setitem(train_lm.PRESETS, "tiny", dict(MICRO_PRESET, engram_num_buckets=64, engram_dim=48, engram_num_heads=4))
+
+
+def test_skip_clears_the_engram_touched_rows_of_the_dropped_step(run_env, monkeypatch):
+    _engram_preset(monkeypatch)
+    seen: dict[int, int] = {}
+
+    def spy(model, n, out):
+        seen[n] = len(model.model.engram._touched_bucket_chunks)
+
+    _wrap_forward(monkeypatch, spy, nan_calls=(3,))
+    train_lm.main(
+        run_env["argv"]("--steps", "5", "--engram-mode", "cpu", "--nonfinite-policy", "skip", *NO_PERIODIC_SAVE)
+    )
+    assert seen[2] >= 1
+    assert seen[4] == seen[2], f"rows of the skipped step leaked into step 4: {seen}"
+
+
+def test_skipped_steps_never_log_a_train_or_eval_record(run_env, monkeypatch):
+    _wrap_forward(monkeypatch, nan_calls=(3,))
+    train_lm.main(
+        run_env["argv"]("--steps", "5", "--eval-every", "1", "--nonfinite-policy", "skip", *NO_PERIODIC_SAVE)
+    )
+    assert 3 not in [e["step"] for e in _events(run_env, "train")]
+    assert 3 not in [e["step"] for e in _events(run_env, "eval")]
+    assert [e["step"] for e in _events(run_env, "eval")] == [1, 2, 4, 5]
+
+
+def test_a_skipped_final_step_leaves_the_last_finite_loss_in_the_history(run_env, monkeypatch):
+    _wrap_forward(monkeypatch, nan_calls=(5,))
+    metrics = train_lm.main(run_env["argv"]("--steps", "5", "--nonfinite-policy", "skip", *NO_PERIODIC_SAVE))
+    last = metrics["history"][-1]
+    assert last["step"] == 5 and last["train_loss"] == last["train_loss"] and last["train_loss"] != 0.0
+
+
+def test_nonfinite_skip_event_carries_the_loader_cursor(run_env, monkeypatch):
+    _wrap_forward(monkeypatch, nan_calls=(3,))
+    train_lm.main(run_env["argv"]("--steps", "4", "--nonfinite-policy", "skip", *NO_PERIODIC_SAVE))
+    assert _events(run_env, "nonfinite_skip")[0]["loader_cursor"] == 3 * 32
+
+
+def test_eval_events_carry_vram_fields_only_when_the_helper_reports_them(run_env, monkeypatch):
+    train_lm.main(run_env["argv"]("--steps", "2", "--eval-every", "1", *NO_PERIODIC_SAVE))
+    assert not any(k.startswith("vram_") for e in _events(run_env, "eval") for k in e)
+    monkeypatch.setattr(train_lm, "cuda_memory_fields", lambda device: {"vram_probe_mb": 1.0})
+    other = run_env["tmp"] / "probe"
+    train_lm.main(run_env["argv"]("--steps", "2", "--eval-every", "1", "--out", str(other), *NO_PERIODIC_SAVE))
+    evals = [r for r in _read_jsonl(other / "metrics.jsonl") if r["event"] == "eval"]
+    assert evals and all(e["vram_probe_mb"] == 1.0 for e in evals)
+
+
+@pytest.mark.parametrize(
+    "optimizer,extra,engram",
+    [("adamw", (), False), ("muon", (), False), ("adamw", ("--engram-mode", "cpu"), True)],
+    ids=["adamw", "muon", "engram-cpu"],
+)
+def test_resume_after_a_skip_reproduces_the_uninterrupted_run(run_env, monkeypatch, optimizer, extra, engram):
+    if engram:
+        _engram_preset(monkeypatch)
+    args = ("--steps", "8", "--optimizer", optimizer, "--nonfinite-policy", "skip", "--save-state-every", "100",
+            "--save-every-minutes", "0", "--milestone-every", "0", *extra)
+    counter = _wrap_forward(monkeypatch, nan_calls=(3,))
+    ref_out = run_env["tmp"] / "uninterrupted"
+    train_lm.main(run_env["argv"](*args, "--out", str(ref_out)))
+    reference = _load_state(ref_out / "training_state.pt")
+
+    counter["n"] = 0
+    _wrap_forward(monkeypatch, nan_calls=(3,), interrupt_at=6, counter=counter)
+    with pytest.raises(KeyboardInterrupt):
+        train_lm.main(run_env["argv"](*args))
+    state = run_env["out"] / "training_state.pt"
+    assert _load_state(state)["step"] == 5
+    assert _load_state(state)["extra"]["nonfinite_skipped_total"] == 1
+    counter["n"] = 5
+    _wrap_forward(monkeypatch, nan_calls=(3,), counter=counter)  # no interrupt this time
+    metrics = train_lm.main(run_env["argv"](*args, "--resume-state", str(state)))
+    assert metrics["resumed_from_step"] == 5 and metrics["steps_completed"] == 8
+    assert metrics["nonfinite_skipped_steps"] == 1, "the skip count survives the resume"
+    got = _load_state(run_env["out"] / "training_state.pt")
+    for name, value in reference["model_state_dict"].items():
+        assert torch.equal(got["model_state_dict"][name], value), name
+
+
+def test_collapse_exit_is_refused_under_ddp_and_without_saving(run_env, monkeypatch):
+    with pytest.raises(ValueError, match="toks-collapse-exit.*saves the state"):
+        train_lm.main(
+            run_env["argv"](
+                "--steps", "2", "--toks-collapse-exit", "--save-state-every", "0", "--save-every-minutes", "0",
+                "--milestone-every", "0",
+            )
+        )
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    with pytest.raises(ValueError, match="toks-collapse-exit is not supported with DDP"):
+        train_lm.main(run_env["argv"]("--steps", "2", "--toks-collapse-exit", *NO_PERIODIC_SAVE))
+
+
+def test_collapse_exit_is_not_requested_on_the_final_step(run_env, monkeypatch):
+    clock = FakeClock()
+    _fake_time(monkeypatch, clock)
+    _slowing_forward(monkeypatch, clock, slow_from=12)  # the third slow window lands exactly on step 14
+    metrics = train_lm.main(
+        run_env["argv"]("--steps", "14", "--toks-collapse-exit", "--save-state-every", "100", "--save-every-minutes", "0")
+    )
+    assert metrics["steps_completed"] == 14
+    assert not metrics["stopped_by_toks_collapse"] and metrics["exit_code"] == 0
+    assert metrics["post_loop_work_skipped"] is None and metrics["final_val"]["step"] == 14
+    assert any((p / "training_metrics.json").is_file() for p in run_env["out"].glob("orrery-*")), "release written"
+
+
+def test_collapse_guard_first_window_is_discarded_even_when_it_is_an_outlier():
+    guard = train_lm.ToksCollapseGuard(frac=0.3, windows=1, baseline_windows=3)
+    seconds, tokens, fired = 0.0, 0, []
+    guard.observe(tokens, seconds)
+    for rate in (10.0, 1000.0, 3000.0, 3000.0, 500.0):  # cold outlier, then the real windows, then a slow one
+        tokens += int(rate)
+        seconds += 1.0
+        fired.append(guard.observe(tokens, seconds))
+    assert guard.baseline == 3000.0
+    assert fired == [False, False, False, False, True]
+
+
+def test_cli_main_returns_the_collapse_exit_code_and_main_guard_exits_with_it(monkeypatch):
+    import ast
+
+    monkeypatch.setattr(train_lm, "main", lambda argv=None: {"exit_code": train_lm.TOKS_COLLAPSE_EXIT_CODE})
+    assert train_lm.cli_main([]) == 87
+    monkeypatch.setattr(train_lm, "main", lambda argv=None: {})
+    assert train_lm.cli_main([]) == 0
+    tree = ast.parse(Path(train_lm.__file__).read_text(encoding="utf-8"))
+    guard = [n for n in tree.body if isinstance(n, ast.If) and "__main__" in ast.dump(n.test)]
+    assert len(guard) == 1 and ast.unparse(guard[0].body[0]) == "sys.exit(cli_main())"

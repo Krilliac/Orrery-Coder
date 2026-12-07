@@ -2778,9 +2778,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=("raise", "skip"),
         default="raise",
         help="What a NaN/Inf loss or gradient does. 'raise' (default): save the last finite step boundary (when states "
-        "are saved at all), then abort with NonFiniteStateError. 'skip': drop the step (grads zeroed, no optimizer "
+        "are saved at all), then abort with NonFiniteStateError. That abort save takes one rotation slot, so with "
+        "--keep-last 2 it can evict the oldest rolling state (milestones are kept). 'skip': drop the step (grads zeroed, no optimizer "
         "step, the batch is consumed), log a nonfinite_skip event and continue; after --nonfinite-max-consecutive "
-        "skips in a row the last finite state is saved and the run aborts.",
+        "skips in a row the last finite state is saved (one rotation slot, as above) and the run aborts.",
     )
     parser.add_argument(
         "--nonfinite-max-consecutive",
@@ -3563,6 +3564,11 @@ def _resolve_auto_resume(args: argparse.Namespace) -> None:
     args.resume_state = "latest"
 
 
+def cli_main(argv: list[str] | None = None) -> int:
+    """Process exit code of a command-line run: 0, or ``TOKS_COLLAPSE_EXIT_CODE`` for a collapse exit."""
+    return int(main(argv).get("exit_code", 0))
+
+
 def main(argv: list[str] | None = None) -> dict[str, Any]:
     run_t0 = time.perf_counter()
     parser = build_arg_parser()
@@ -3592,6 +3598,11 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     env_rank = int(os.environ.get("RANK", "0"))
     env_local_rank = int(os.environ.get("LOCAL_RANK", str(env_rank)))
     ddp_active = bool(args.ddp or env_world_size > 1)
+    if args.toks_collapse_exit and ddp_active:
+        raise ValueError(
+            "--toks-collapse-exit is not supported with DDP: only rank 0 would stop, and its peers would block in the "
+            "next all-reduce. Run without --toks-collapse-exit (the guard still warns and logs)."
+        )
     world_size = env_world_size if ddp_active else int(args.world_size)
     worker_rank = env_rank if ddp_active else int(args.worker_rank)
     if ddp_active:
@@ -3674,6 +3685,12 @@ def _main_body(
     # when a save cadence is on. --save-every-minutes 0 with no --save-state-every / --milestone-every means no
     # training state is ever written, including at a deadline or on a signal.
     saving_enabled = can_save_state and (args.save_state_every > 0 or save_every_s > 0 or args.milestone_every > 0)
+    if args.toks_collapse_exit and not saving_enabled:
+        raise ValueError(
+            "--toks-collapse-exit saves the state before it exits, but this run writes no training state (needs "
+            "--data-dir/--data-families and --save-state-every, --save-every-minutes or --milestone-every). Enable "
+            "state saving or drop --toks-collapse-exit."
+        )
     if is_main_process and not _uses_shards(args) and save_every_s > 0:
         print(
             "NOTE: no --data-dir, so no training state is saved (--save-every-minutes needs pretokenized shards).",
@@ -4131,6 +4148,7 @@ def _main_body(
 
     start_step = 0
     tokens_seen = 0
+    resumed_nonfinite_skipped = 0
     non_pad_tokens = 0
     history: list[dict[str, Any]] = []
     metrics_jsonl = args.metrics_jsonl if args.metrics_jsonl is not None else (args.out / "metrics.jsonl")
@@ -4380,6 +4398,7 @@ def _main_body(
                 run_config["end_step"] = args.steps
             extra = resumed.get("extra") or {}
             non_pad_tokens = int(extra.get("non_pad_tokens", tokens_seen))
+            resumed_nonfinite_skipped = int(extra.get("nonfinite_skipped_total", 0))
             if token_keyed:
                 anchored = saved_warmup.get("tokens")
                 if (
@@ -4599,7 +4618,7 @@ def _main_body(
         # Non-finite step handling (see --nonfinite-policy): the run of consecutive skipped steps, the total, and
         # whether the run is ending because of one (so the error handler saves the last finite boundary).
         nonfinite_consecutive = 0
-        nonfinite_skipped_total = 0
+        nonfinite_skipped_total = resumed_nonfinite_skipped
         nonfinite_abort = False
         last_finite_loss: float | None = None
         clip_window = {"steps": 0, "clipped": 0}
@@ -4713,6 +4732,7 @@ def _main_body(
                             "document_start": cfg.document_start,
                             "save_reason": reason,
                             "ns_bucket_bytes": ns_cap["bytes"],
+                            "nonfinite_skipped_total": nonfinite_skipped_total,
                         },
                     )
                 except OSError as save_exc:
@@ -4790,7 +4810,8 @@ def _main_body(
                     raise KeyboardInterrupt
                 raise _GracefulTermSignal(signum)
 
-            # SIGBREAK (Ctrl+Break / console close on Windows) is handled exactly like SIGTERM; it is absent elsewhere.
+            # SIGBREAK (Ctrl+Break on Windows; a console close also sends it, but the process may be killed before a large
+            # save finishes) is handled exactly like SIGTERM; it does not exist elsewhere.
             for sig_attr in ("SIGTERM", "SIGINT", "SIGBREAK"):
                 sig_num = getattr(signal, sig_attr, None)
                 if sig_num is not None:
@@ -5019,16 +5040,28 @@ def _main_body(
                     # The CPU-resident Engram table is outside ``clip_params``, so the norm above misses it.
                     nonfinite_msg = f"Non-finite Engram table gradient (CPU) at step {step + 1}"
                 step_skipped = nonfinite_msg is not None
+
+                def _abort_save_note() -> str:
+                    """What the abort handler will do about saving, stated from the actual state (not a promise)."""
+                    if not saving_enabled:
+                        return "State saving is off, so nothing is saved."
+                    if steps_completed == last_saved_step:
+                        return f"The state of step {steps_completed} is already saved."
+                    if steps_completed <= start_step:
+                        return "No step completed in this session, so there is nothing new to save."
+                    return (
+                        f"The step-{steps_completed} boundary (the last applied update, no update from this step) is "
+                        f"saved next; a failure to save is reported separately."
+                    )
+
                 if step_skipped:
                     nonfinite_consecutive += 1
                     nonfinite_skipped_total += 1
                     if args.nonfinite_policy == "raise":
                         nonfinite_abort = True
                         raise NonFiniteStepAbort(
-                            f"{nonfinite_msg}; aborting before the optimizer step. The weights are still those of "
-                            f"step {steps_completed}; the last saved state (step {last_saved_txt}"
-                            f" of this session) was left untouched, and that step boundary is saved now when "
-                            f"states are saved at all."
+                            f"{nonfinite_msg}; aborting before the optimizer step (the optimizer did not run for this "
+                            f"step). Last saved state of this session: step {last_saved_txt}. {_abort_save_note()}"
                         )
                     _log_event(
                         "nonfinite_skip",
@@ -5039,6 +5072,7 @@ def _main_body(
                         loss=None if not math.isfinite(last_train_loss) else round(last_train_loss, 6),
                         grad_norm=None if not math.isfinite(grad_norm) else round(grad_norm, 6),
                         tokens=tokens_seen,
+                        loader_cursor=(shard_loader.state_dict().get("cursor") if shard_loader is not None else None),
                         **({"family_mix": shard_loader.family_stats()} if isinstance(shard_loader, MixedFamilyLoader) else {}),
                     )
                     safe_print(
@@ -5049,8 +5083,8 @@ def _main_body(
                         nonfinite_abort = True
                         raise NonFiniteStepAbort(
                             f"{nonfinite_consecutive} consecutive non-finite steps (--nonfinite-max-consecutive "
-                            f"{args.nonfinite_max_consecutive}); last: {nonfinite_msg}. The weights are still those of "
-                            f"the last finite step ({steps_completed}); that boundary is saved before this error ends the run."
+                            f"{args.nonfinite_max_consecutive}); last: {nonfinite_msg}. No optimizer update ran for any of "
+                            f"them. Last saved state of this session: step {last_saved_txt}. {_abort_save_note()}"
                         )
                     optimizer.zero_grad(set_to_none=True)
                     _engram_mod = getattr(getattr(unwrap_model(model), "model", None), "engram", None)
@@ -5215,14 +5249,14 @@ def _main_body(
                     )
                     if is_main_process:
                         print(f"  EVAL step {steps_completed} (wall={total_wall_after_ev:.1f}s): {val_res}", flush=True)
-                        _log_event("eval", step=steps_completed, tokens=tokens_seen, train_seconds=round(train_now, 2), **val_res)
+                        _log_event("eval", step=steps_completed, tokens=tokens_seen, train_seconds=round(train_now, 2), **val_res, **cuda_memory_fields(device))
 
                 if not hit_clock_cap:
                     _step_boundary_save(is_last)
 
                 _flush_deferred_signal()
 
-                if collapse_exit_requested and not hit_clock_cap:
+                if collapse_exit_requested and not is_last:
                     if saving_enabled and steps_completed > last_saved_step:
                         _save_state("toks-collapse")
                     stopped_by_collapse = True
@@ -5659,4 +5693,4 @@ def _main_body(
 
 
 if __name__ == "__main__":
-    sys.exit(int(main().get("exit_code", 0)))
+    sys.exit(cli_main())
