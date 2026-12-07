@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import struct
 import subprocess
@@ -595,23 +596,29 @@ def _load_tokenizer_payload(
     }
 
 
-def find_llama_quantize(explicit_bin: Path | None = None) -> Path | None:
-    """Locate a local llama-quantize binary if installed."""
+def find_llama_quantize(explicit_bin: Path | None = None) -> Path:
+    """Resolve llama-quantize: explicit path, else ``ORRERY_LLAMA_BIN_DIR``, else PATH.
+
+    No install location is guessed. Raises ``FileNotFoundError`` naming the env var and PATH when nothing resolves.
+    """
     if explicit_bin is not None:
         if not explicit_bin.is_file():
             raise FileNotFoundError(f"--quantize-bin not found: {explicit_bin}")
         return explicit_bin
+    exe = "llama-quantize.exe" if sys.platform == "win32" else "llama-quantize"
+    env_dir = os.environ.get("ORRERY_LLAMA_BIN_DIR")
+    if env_dir:
+        cand = Path(env_dir) / exe
+        if not cand.is_file():
+            raise FileNotFoundError(f"ORRERY_LLAMA_BIN_DIR={env_dir} does not contain {exe}")
+        return cand
     on_path = shutil.which("llama-quantize")
     if on_path:
         return Path(on_path)
-    candidates = [
-        Path.home() / "AppData" / "Local" / "Programs" / "Ollama" / "lib" / "ollama" / "llama-quantize.exe",
-        Path("D:/ollama/runtimes/PrismML-Eng/llama.cpp/build/bin/Release/llama-quantize.exe"),
-    ]
-    for cand in candidates:
-        if cand.is_file():
-            return cand
-    return None
+    raise FileNotFoundError(
+        "llama-quantize binary not found. Pass --quantize-bin PATH, set ORRERY_LLAMA_BIN_DIR to the directory "
+        "holding it, or put it on PATH; or export without --quantize."
+    )
 
 
 def _collect_layer_prefixes(cfg: dict[str, Any]) -> list[tuple[str, str]]:
@@ -1051,13 +1058,12 @@ def export_orrery_to_gguf(
         }
 
         if quantize:
-            qbin = find_llama_quantize(quantize_bin)
-            if qbin is None:
+            try:
+                qbin = find_llama_quantize(quantize_bin)
+            except FileNotFoundError:
                 if not keep_unquantized and base_gguf.exists():
                     base_gguf.unlink()
-                raise FileNotFoundError(
-                    "llama-quantize binary not found. Pass --quantize-bin PATH or export without --quantize."
-                )
+                raise
             proc = subprocess.run(
                 [str(qbin), str(base_gguf), str(out_path), quantize],
                 capture_output=True,
