@@ -10,6 +10,7 @@ import hashlib
 import importlib
 import atexit
 import base64
+import bisect
 import collections
 import json
 import logging
@@ -213,9 +214,10 @@ class TreeSitterParser:
 # was itself at a token start); elsewhere they are refused unless both readings provably agree (``@'`` whose quoted-part
 # reading ends on the same quote, ``$(`` whose inside holds no quote, comment, backtick or ``${``). Unterminated
 # strings, here-strings, comments, ``${...}`` and ``$(...)`` are refused too (fail closed). Documents that contain none
-# of the words every directive needs are not tokenized at all (``_PS_CANDIDATES``). Constructs that switch pwsh's
-# tokenizer into a raw mode are refused outright: ``--%`` anywhere, a ``:label`` followed directly by a quote or opener,
-# and a quote or opener in the assembly part of ``[name, ...]``.
+# of the words every directive needs, and nothing that looks like ``[name, ...]`` (``_PS_TYPE_HINT``), are not tokenized
+# at all (``_PS_CANDIDATES``). Constructs that switch pwsh's tokenizer into a raw mode are refused outright: ``--%``
+# anywhere and a ``:label`` followed directly by a quote or opener. A type literal with an assembly part
+# (``[name, Assembly]``, also inside generic arguments) is refused: ParseInput resolves that assembly with no parse error.
 #
 # A context-free scan can still misread a mode switch, so it is not the only guarantee: every document it passes must
 # also pass ``_PS_BACKSTOP``, plain-text rules that look at comments and strings too (directive text inside data is
@@ -228,11 +230,15 @@ _PS_WS = frozenset(" \t\f\v\u0085")                        # plus every Zs/Zl/Zp
 _PS_CODE_SPECIAL = re.compile("[\\s'\"\u2018-\u201e#<@$`;,(){}|&:\\[]")
 # A ``:label`` token takes the one character after its name raw (a quote there opens nothing) and goes on as a bare word.
 _PS_LABEL_OPENER = re.compile(":\\w+['\"\u2018-\u201e#<@$`]")
-# ``[name,`` makes pwsh read the rest, up to ``]`` or a newline, as a raw assembly name: quotes there open nothing.
-_PS_TYPE_HEAD = re.compile("\\[\\s*[\\w.`+]")
-_PS_TYPE_DELIM = re.compile("[^\\w.`+\\s]")
+# Type literals (``_ps_type_literal_end``): pwsh resolves an assembly part (``[name, Assembly]``) while it parses.
+_PS_TYPE_HEAD = re.compile("\\[[^\\S\r\n]*[^\\W\\d]")
+_PS_TYPE_DELIM = re.compile("[^\\w.+]")
 _PS_TYPE_SCAN_LIMIT = 256
-_PS_ASM_STOP = re.compile("[\\]\r\n'\"\u2018-\u201e#<@$`]")
+_PS_TYPE_MAX_DEPTH = 8
+_PS_OPERATOR_MAX = 16
+_PS_OPERATOR_BEFORE = re.compile("[-\u2013\u2014\u2015][A-Za-z]{1,16}\\Z")   # -as[ -is[ -split[ ... (dash forms too)
+# Cheap trigger for documents without a candidate word: ``[`` + type-name head, then a comma on the same line.
+_PS_TYPE_HINT = re.compile("\\[[^\\S\r\n]{0,64}[^\\W\\d][\\w.+` \t\\[\\]]{0,256},")
 _PS_SQ_NEXT = re.compile("['\u2018-\u201b]")
 _PS_SQ_FOOTER = re.compile("[\r\n]['\u2018-\u201b]@")
 _PS_DQ_SPECIAL = re.compile('[`$"\u201c-\u201e\r\n]')
@@ -255,6 +261,27 @@ _PS_DIRECTIVES = (
 )
 _PS_REQUIRES_HEAD = re.compile(r"\s*requires")
 _PS_REQUIRES_LOAD = re.compile(r"-\s*[ma]")                # -Modules / -Assembly (pwsh accepts prefixes)
+class _PsNear:
+    """``search(v)`` is truthy when a match of ``first`` is followed, at most ``gap`` chars after its end, by the start
+    of a match of ``second``: the same as ``first[\\s\\S]{0,gap}?second`` but O(n log n) instead of O(n * gap) when
+    ``first`` repeats (``"using " * n``). Immutable; thread-safe."""
+
+    def __init__(self, first: str, second: str, gap: int):
+        self._first = re.compile(first)
+        self._second = re.compile(second)
+        self._gap = gap
+
+    def search(self, v: str) -> bool:
+        starts = [m.start() for m in self._second.finditer(v)]
+        if not starts:
+            return False
+        for m in self._first.finditer(v):
+            k = bisect.bisect_left(starts, m.end())
+            if k < len(starts) and starts[k] - m.end() <= self._gap:
+                return True
+        return False
+
+
 # Text-level backstop, run on every document the scan above passes: comments and strings are NOT stripped, so it does
 # not depend on reading pwsh's tokenizer modes right. Matched on NFKC + casefolded text with backticks removed (once with
 # line continuations as a space, once with them removed). Each entry: (reason, rule, pattern).
@@ -265,7 +292,7 @@ _PS_BACKSTOP = (
     # match (no word char before). Backtick removal hides no keyword: ``x`using`` and ``x`<newline>using`` are one Generic
     # token for pwsh, and a continuation after a separator is a space in the first view. NFKC and ``_PS_FOLD`` turn no
     # pwsh separator or terminator into a word char.
-    ("load_directive", "using", re.compile(r"(?<!\w)using[\s\S]{0,256}?\b(?:module|assembly)\b")),
+    ("load_directive", "using", _PsNear(r"(?<!\w)using", r"\b(?:module|assembly)\b", 256)),
     ("load_directive", "requires", re.compile(r"requires[\s\S]{0,64}?-(?:module|assembly|pssnapin)")),
     ("load_directive", "import_dscresource", re.compile(r"import-dscresource")),
     # Not after a word char, ``$``, ``.`` or a single ``-``, but again after ``--``. Probed token classes (pwsh 7.7):
@@ -277,10 +304,22 @@ _PS_BACKSTOP = (
     # (``+``/``?`` are not excluded). Backticks: ``-`configuration``, ``.`configuration``, ``$`configuration`` and
     # ``x`configuration`` are Generic tokens for pwsh; ``-`<newline>configuration`` IS the keyword and matches in the
     # first view, where the continuation is a space.
+    # Also again after ``$$``, ``@$`` and ``..`` (``$$configuration``, ``@$configuration``, ``1..configuration`` are the
+    # keyword: ``$$`` and ``@$`` end a variable / splat token, ``..`` is the range operator).
     ("load_directive", "configuration",
-     re.compile(r"(?:(?<![\w$.-])|(?<=--))configuration(?!\w)\s*(?:\([^()]*\)|[^\s{}()=;,|&]+)\s*\{")),
+     re.compile(r"(?:(?<![\w$.-])|(?<=--)|(?<=\$\$)|(?<=@\$)|(?<=\.\.))configuration(?!\w)"
+                r"\s*(?:\([^()]*\)|[^\s{}()=;,|&]+)\s*\{")),
+    # A type literal with an assembly part: ``[name, Assembly]``, ``[name[args], Assembly]``, ``[[a, X]]`` inside
+    # generic arguments. Not after a word char (an index ``$a[i, j]`` or the arguments of ``Dictionary[string, int]``)
+    # unless that word is a ``-operator`` (``1 -as[a, X]``, ``-split[a, X]`` resolve X). The head is a letter or ``_``, so
+    # ``$a[1,2]``, ``$a[$i,$j]`` and ``$h['a','b']`` never match. Every repetition is bounded (linear time).
+    ("load_directive", "type_assembly",
+     re.compile(r"\[(?:(?<!\w\[)" + "".join(f"|(?<=-[a-z]{{{n}}}\\[)" for n in range(1, 17)) + r")"
+                r"\s{0,64}[^\W\d][\w.+]{0,256}(?:\[(?:[^\[\]\r\n]|\[[^\[\]\r\n]{0,256}\]){0,256}\]){0,8}"
+                r"\s{0,64},\s{0,64}[^\s,\[\]]")),
     ("prescan_untokenizable", "stop_parsing", re.compile(r"--%")),
 )
+_PS_WS_RUN = re.compile(r"\s+")
 
 
 class _PsRefusal(Exception):
@@ -306,33 +345,61 @@ def _ps_char(text: str, k: int) -> str:
     return text[k] if k < len(text) else ""
 
 
-def _ps_type_asm_opener(text: str, i: int) -> bool:
-    """``i`` is on a ``[``. True when pwsh may read it as a type literal with an assembly part (``[name,`` or
-    ``[name[args],``, comma at the outer level) and that part holds a quote, comment, here-string, ``$`` or backtick
-    before its ``]`` / newline. Also True when the type name runs past ``_PS_TYPE_SCAN_LIMIT`` chars (fail closed)."""
+def _ps_type_literal_end(text: str, i: int) -> int:
+    """``i`` is on a ``[`` in code. Returns -1 when pwsh does not read it as a type literal (it is then an ordinary
+    character), else the index after the literal's closing ``]``. Raises a refusal when the literal has an assembly part:
+    ``Parser.ParseInput`` asks the assembly loader for that name while it parses, with no parse error (pwsh 7.7).
+
+    A comma directly inside a bracket that starts a type (the outer one, or a generic argument written ``[[a, X]]``) is an
+    assembly separator; inside a bracket that follows a type name (``Dictionary[string, int]``, ``int[,]``) it separates
+    arguments. Not a type literal: a head that is not a letter or ``_`` (``$a[1,2]``, ``$a[$i,$j]``, ``$h['a','b']``),
+    ``[`` right after a word character other than the end of a ``-operator`` (an index or a bare word: ``$a[i]``,
+    ``x[a,b]``; but ``1 -as[a, X]`` IS a type literal), and a character outside type-name syntax
+    (``[Parameter(Mandatory, Position=0)]``). Fail closed: a backtick other than a generic arity (``List`1``), nesting
+    deeper than ``_PS_TYPE_MAX_DEPTH`` and a literal longer than ``_PS_TYPE_SCAN_LIMIT`` chars are refused.
+    Cost: one scan never passes ``_PS_TYPE_SCAN_LIMIT`` chars, and a character is reached by at most
+    ``_PS_TYPE_MAX_DEPTH + 1`` scans (a scan that ends early returns -1 only at a character outside the literal, and
+    closed inner literals are skipped by the caller), so the check is linear in the document."""
     if _PS_TYPE_HEAD.match(text, i) is None:
-        return False
-    limit = i + _PS_TYPE_SCAN_LIMIT
+        return -1
+    if i > 0 and (text[i - 1].isalnum() or text[i - 1] in "_`"):
+        if _PS_OPERATOR_BEFORE.search(text, max(0, i - _PS_OPERATOR_MAX - 1), i) is None:
+            return -1
+    limit = min(len(text), i + _PS_TYPE_SCAN_LIMIT)
+    kinds = ["T"]                                         # T: comma = assembly separator, A: comma = argument separator
+    after_name = False                                    # the last non-blank char ends a type name or an inner ]
     k = i + 1
-    depth = 1
     while True:
         m = _PS_TYPE_DELIM.search(text, k, limit)
         if m is None:
-            return limit < len(text)
+            if limit < len(text):
+                raise _ps_ambiguous("type name longer than the scan limit")
+            return -1                                     # text ends inside the literal: a parse error, no lookup
+        if m.start() > k:
+            after_name = True
         c = m.group()
-        if c == "[":
-            depth += 1
-        elif c == "]":
-            depth -= 1
-            if depth == 0:
-                return False
-        elif c == ",":
-            if depth == 1:
-                stop = _PS_ASM_STOP.search(text, m.end())
-                return stop is not None and stop.group() not in "]\r\n"
-        else:
-            return False
         k = m.end()
+        if c == "[":
+            kinds.append("A" if after_name else "T")
+            if len(kinds) > _PS_TYPE_MAX_DEPTH:
+                raise _ps_ambiguous("type name nested too deep")
+            after_name = False
+        elif c == "]":
+            kinds.pop()
+            if not kinds:
+                return k
+            after_name = True
+        elif c == ",":
+            if kinds[-1] == "T":
+                raise _ps_ambiguous("assembly part in a type name")
+            after_name = False
+        elif c == "`":
+            if not _ps_char(text, k).isdigit():
+                raise _ps_ambiguous("backtick in a type name")
+            k += 1
+            after_name = True
+        elif c in "\r\n" or not _ps_is_ws(c):
+            return -1
 
 
 def _ps_braced_var_end(text: str, i: int) -> int:
@@ -541,11 +608,14 @@ def _ps_scan_code(text: str, depth: int, out: list[str], requires: list[str]) ->
             token_start = False
             i += 1
         elif c == "[":
-            if _ps_type_asm_opener(text, i):
-                raise _ps_ambiguous("quote or opener in the assembly part of a type name")
-            out.append(c)
+            end = _ps_type_literal_end(text, i)            # raises on an assembly part
+            if end < 0:
+                out.append(c)
+                i += 1
+            else:                                          # a whole type literal: inner brackets are not re-checked
+                out.append(text[i:end].replace("`", ""))
+                i = end
             token_start = False
-            i += 1
         elif c == "`":
             if nxt == "":
                 raise _ps_untokenizable("backtick at end of text")
@@ -562,13 +632,32 @@ def _ps_scan_code(text: str, depth: int, out: list[str], requires: list[str]) ->
             i += 1
 
 
+def _ps_without_block_comments(t: str) -> str:
+    """``t`` with every ``<#...#>`` replaced by a space (an unclosed one runs to the end). Linear: plain ``find``."""
+    parts: list[str] = []
+    pos = 0
+    while True:
+        s = t.find("<#", pos)
+        if s < 0:
+            parts.append(t[pos:])
+            return " ".join(parts)
+        parts.append(t[pos:s])
+        e = t.find("#>", s + 2)
+        if e < 0:
+            return " ".join(parts)
+        pos = e + 2
+
+
 def _ps_backstop_views(text: str) -> list[str]:
     """``text`` as the backstop matches it: NFKC, casefolded, ``_PS_FOLD`` applied, backticks removed. A line
-    continuation is replaced by a space in the first view and removed in the second (only made when there is one)."""
+    continuation is replaced by a space in the first view and removed in the second (only made when there is one). The
+    last view is the first with ``<#...#>`` removed and whitespace runs collapsed to one space, so padding cannot push
+    ``module`` out of the ``using`` window."""
     t = unicodedata.normalize("NFKC", text).casefold().translate(_PS_FOLD)
     views = [t.replace("`\r\n", " ").replace("`\n", " ").replace("`\r", " ").replace("`", "")]
     if "`\n" in t or "`\r" in t:
         views.append(t.replace("`\r\n", "").replace("`\n", "").replace("`\r", "").replace("`", ""))
+    views.append(_PS_WS_RUN.sub(" ", _ps_without_block_comments(views[0])))
     return views
 
 
@@ -598,8 +687,8 @@ def _ps_lexer_prescan(text: str) -> Optional[tuple[str, str]]:
     """The tokenizing layer of :func:`prescan_powershell`: comments and string data stripped the way pwsh does."""
     probe = text.replace("`\r\n", "").replace("`\n", "").replace("`\r", "").replace("`", "")
     probe = probe.translate(_PS_FOLD).lower()
-    if not any(w in probe for w in _PS_CANDIDATES):
-        return None
+    if not any(w in probe for w in _PS_CANDIDATES) and _PS_TYPE_HINT.search(text) is None:
+        return None                                        # no directive word and nothing like [name, ...]
     if "--%" in probe:
         # After --% pwsh reads the rest of the line raw (to a newline or |): a quote or comment opener there opens nothing.
         return "prescan_untokenizable", "ambiguous: --% stop-parsing token"
@@ -629,6 +718,12 @@ class PowerShellUnavailable(RuntimeError):
 # Defence in depth behind ``prescan_powershell``: module lookups see only an empty directory (the process cwd is another
 # empty directory), the worker calls no cmdlet (so nothing is auto-loaded), and any parse error that reports a module,
 # assembly or DSC resource lookup comes back as ``load`` so the document is refused, never accepted.
+# ParseInput also resolves type names WITHOUT reporting an error (``[a, SomeAssembly]`` asks the loader for
+# SomeAssembly; ``[Some.Namespace.Type]`` can load a framework assembly or raise a resolve event). The worker therefore
+# hooks AssemblyLoadContext.Default.Resolving, AppDomain.AssemblyResolve and AppDomain.AssemblyLoad (the resolve handlers
+# return $null, so they never satisfy a request) and compares the loaded-assembly count around each parse: any event or
+# new assembly is reported as ``load``. The caller then refuses the document and restarts the worker, so one document's
+# loads never change the verdict on the next (the verdict is always "what a fresh worker does with this text").
 _PWSH_WORKER = r"""
 $ErrorActionPreference = 'Stop'
 if (-not $env:ORRERY_PWSH_EMPTY_MODULES) { exit 3 }
@@ -638,12 +733,56 @@ $utf8 = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = $utf8
 $in = [Console]::In
 $out = [Console]::Out
+$global:OrreryHits = [System.Collections.Generic.List[string]]::new()
+$onResolving = [System.Func[System.Runtime.Loader.AssemblyLoadContext, System.Reflection.AssemblyName, System.Reflection.Assembly]]{
+    param($context, $name) $global:OrreryHits.Add('AssemblyResolving'); return $null }
+[System.Runtime.Loader.AssemblyLoadContext]::Default.add_Resolving($onResolving)
+$onResolve = [System.ResolveEventHandler]{ param($sender, $info) $global:OrreryHits.Add('AssemblyResolve'); return $null }
+[AppDomain]::CurrentDomain.add_AssemblyResolve($onResolve)
+$onLoad = [System.AssemblyLoadEventHandler]{ param($sender, $info) $global:OrreryHits.Add('AssemblyLoad') }
+[AppDomain]::CurrentDomain.add_AssemblyLoad($onLoad)
 # TypeNotFound depends on what this host has loaded, not on the script text.
 $ignored = @('TypeNotFound')
 # ModuleNotFoundDuringParse, ErrorLoadingAssembly, CannotLoadAssembly*, DscResourcesNotFoundDuringParsing, ...
 $loadRx = 'Module|Assembly|Dsc|Resource|DataFile'                 # case-sensitive: ErrorIds are PascalCase
-$probe = $null; $perr = $null
-$null = [System.Management.Automation.Language.Parser]::ParseInput('1', [ref]$probe, [ref]$perr)
+function Get-OrreryVerdict([string]$text) {
+    $tokens = $null; $errs = $null
+    $before = [AppDomain]::CurrentDomain.GetAssemblies().Length
+    $global:OrreryHits.Clear()
+    $null = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$errs)
+    $hits = $global:OrreryHits.ToArray()
+    $after = [AppDomain]::CurrentDomain.GetAssemblies().Length
+    $n = 0
+    $load = @()
+    foreach ($h in $hits) { if ($load -notcontains $h) { $load += $h } }
+    if ($after -ne $before) { $load += 'AssemblyListChanged' }
+    foreach ($e in $errs) {
+        $eid = [string]$e.ErrorId
+        if ($eid -cmatch $loadRx) { $load += $(if ($eid -match '^[A-Za-z0-9_.]+$') { $eid } else { 'Other' }) }
+        elseif ($ignored -notcontains $eid) { $n++ }
+    }
+    $res = ',"errors":' + $n
+    if ($load.Count -gt 0) { $res += ',"load":"' + ($load -join ',') + '"' }
+    return $res
+}
+# Preload the runtime's trusted platform assemblies (the list ships with pwsh itself; ~290 assemblies, ~2 s): ParseInput
+# loads one of them whenever a document names a framework type (``[Net.WebClient]``), and that load would otherwise be
+# reported for about 5% of crawled documents. After this, a newly loaded assembly can only come from outside that list.
+foreach ($tpaPath in ([string][System.AppContext]::GetData('TRUSTED_PLATFORM_ASSEMBLIES')).Split([System.IO.Path]::PathSeparator)) {
+    try {
+        $tpaName = [System.Reflection.AssemblyName]::new([System.IO.Path]::GetFileNameWithoutExtension($tpaPath))
+        $null = [System.Runtime.Loader.AssemblyLoadContext]::Default.LoadFromAssemblyName($tpaName)
+    } catch { }
+}
+# Warm-up: run every code path of Get-OrreryVerdict (and the parser on common constructs) many times, so assemblies the
+# engine itself loads on first use (or when it compiles a hot script block) are loaded before the first real document.
+$warm = @(
+    "param([string]`$a)`nclass W { [int]`$x; [void] M([string]`$s) { } }`nenum E { A }`n" +
+    "function f { [CmdletBinding()] param([Parameter(Mandatory)][string]`$p) }`n" +
+    "`$h = @{ a = 1 }; `$l = [System.Collections.Generic.List[int]]::new(); 'x' -f 1; `"`$(1) `${a}`"`n" +
+    "`$s = @'`nx`n'@`n# c`n<# c #>`nswitch (1) { 1 { } }; try { } catch { } finally { }`n",
+    "function f {", "[a,]", "1")
+for ($k = 0; $k -lt 40; $k++) { foreach ($w in $warm) { $null = Get-OrreryVerdict $w } }
 $out.WriteLine('{"ready":true}'); $out.Flush()
 while ($true) {
     $line = $in.ReadLine()
@@ -652,18 +791,7 @@ while ($true) {
     $id = $line.Substring(0, $sp)
     try {
         $text = $utf8.GetString([Convert]::FromBase64String($line.Substring($sp + 1)))
-        $tokens = $null; $errs = $null
-        $null = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$errs)
-        $n = 0
-        $load = @()
-        foreach ($e in $errs) {
-            $eid = [string]$e.ErrorId
-            if ($eid -cmatch $loadRx) { $load += $(if ($eid -match '^[A-Za-z0-9_.]+$') { $eid } else { 'Other' }) }
-            elseif ($ignored -notcontains $eid) { $n++ }
-        }
-        $res = '{"id":' + $id + ',"errors":' + $n
-        if ($load.Count -gt 0) { $res += ',"load":"' + ($load -join ',') + '"' }
-        $res += '}'
+        $res = '{"id":' + $id + (Get-OrreryVerdict $text) + '}'
     } catch {
         $res = '{"id":' + $id + ',"fault":true}'
     }
@@ -795,7 +923,8 @@ class PowerShellParser:
             threading.Thread(target=pump, daemon=True).start()
             self._q = q
             line = q.get(timeout=self._startup_timeout)
-            ok = line is not None and json.loads(line).get("ready") is True
+            hello = json.loads(line) if line is not None else None
+            ok = isinstance(hello, dict) and hello.get("ready") is True
         except (queue.Empty, ValueError):
             ok = False
         except BaseException:
@@ -875,7 +1004,8 @@ class PowerShellParser:
 
     def check(self, text: str) -> Optional[str]:
         """None = parses with zero errors. ``load_directive`` / ``prescan_untokenizable`` = refused (see class doc).
-        A timeout is final; a dead worker is restarted once and the document retried."""
+        A timeout is final; a dead worker is restarted once and the document retried. A worker that reports a load is
+        killed after the reply (the next document gets a fresh one)."""
         if text.startswith("\ufeff"):
             text = text[1:]
         refused = prescan_powershell(text)
@@ -891,7 +1021,9 @@ class PowerShellParser:
                     if reply.get("fault"):
                         return "parser_crash"
                     if reply.get("load"):
+                        # The parse may have loaded something into the worker: restart it before the next document.
                         self.refusals[f"worker:{reply['load']}"] += 1
+                        self._kill()
                         return "load_directive"
                     return None if reply.get("errors") == 0 else "syntax_error"
             return "parser_crash"

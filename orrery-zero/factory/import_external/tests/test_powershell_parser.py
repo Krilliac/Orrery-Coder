@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import time
 from pathlib import Path
 
 import pytest
@@ -305,6 +306,11 @@ LOADING_BYPASSES = {
     # After -- pwsh reads the configuration keyword (a single - gives a Parameter token instead).
     "dsc-after-decrement": f"$x--configuration C {{ {DSC} }}\n",
     "dsc-after-prefix-decrement": f"--configuration C {{ {DSC} }}\n",
+    "dsc-after-dollar-dollar": f"$$configuration C {{ {DSC} }}\n",
+    "dsc-after-range": f"1..configuration C {{ {DSC} }}\n",
+    # Padding between using and module past the backstop's 256-char window (its last view drops it).
+    "using-300-spaces": f"using {' ' * 300}module {MOD}\n",
+    "using-300-char-block-comment": f"using <# {'x' * 300} #> module {MOD}\n",
 }
 
 # Refused by policy although pwsh 7.7 reports nothing at parse time (#requires is checked when the script runs,
@@ -359,6 +365,72 @@ DATA_REFUSED_BY_BACKSTOP = {
 }
 
 
+# Type literals with an assembly part: Parser.ParseInput asks the assembly loader for the name while it parses and
+# reports no parse error (pwsh 7.7; seen only through AssemblyLoadContext.Resolving / AppDomain.AssemblyResolve).
+ASM_NAME = "OrreryNoSuchAsmZ"
+TYPE_ASSEMBLY_BYPASSES = {
+    "plain": f"[a, {ASM_NAME}]\n",
+    "as-operator": f"$x = 1 -as [System.Int32, {ASM_NAME}]\n",
+    "as-operator-no-space": f"1 -as[a,{ASM_NAME}]\n",
+    "split-operator": f"-split[a,{ASM_NAME}]\n",
+    "format-operator": f"'{{0}}'-f[a,{ASM_NAME}]\n",
+    "function-parameter": f"function f([a, {ASM_NAME}]$p) {{ }}\n",
+    "param-block": f"param([System.Int32, {ASM_NAME}]$x)\n",
+    "static-member": f"[System.Int32, {ASM_NAME}]::new()\n",
+    "string-subexpression": f"\"$([a,{ASM_NAME}])\"\n",
+    "space-before-comma": f"[a , {ASM_NAME}]\n",
+    "inner-spaces": f"[ a,{ASM_NAME} ]\n",
+    "version": f"[a, {ASM_NAME}, Version=1.0.0.0]\n",
+    "class-property": f"class C {{ [System.Int32, {ASM_NAME}]$x }}\n",
+    "generic-argument": f"class C {{ [System.Collections.Generic.List[[a, {ASM_NAME}]]]$x }}\n",
+    "generic-base-class": f"class C : System.Collections.Generic.List[[a, {ASM_NAME}]] {{ }}\n",
+    "nested-generic-argument": f"[System.Tuple[int, [a, {ASM_NAME}]]]\n",
+    "after-cast": f"[int][a,{ASM_NAME}]\n",
+    "after-generic-name": f"[a[b], {ASM_NAME}]\n",
+    "array-type": f"[a[], {ASM_NAME}]\n",
+    "nested-type": f"[a+b, {ASM_NAME}]\n",
+    "generic-arity": f"[a`1, {ASM_NAME}]\n",
+    "escaped-comma": f"[a`,{ASM_NAME}]\n",
+    "member-access": f"$x.[a,{ASM_NAME}]\n",
+    "range-operator": f"1..[a,{ASM_NAME}]\n",
+    "in-parentheses": f"Write-Output ([a,{ASM_NAME}])\n",
+}
+# Type literals and index forms without an assembly part: no lookup, and neither layer refuses them.
+TYPE_LITERALS_WITHOUT_ASSEMBLY = [
+    "[System.Collections.Generic.Dictionary[string, int]]::new()\n", "$a = 1, 2; $a[1,0]\n", "$a[$i,$j]\n",
+    "$h = @{}; $h['a','b']\n", "function f { param([Parameter(Mandatory, Position=0)]$p) }\n",
+    "[int[,]]$m = $null\n", "[ValidateSet('a','b')]$v = 'a'\n", "[string[]]$s = 'x', 'y'\n",
+    "[System.Collections.Generic.List`1[[System.Int32]]]::new()\n",
+]
+
+
+def test_each_layer_alone_refuses_every_type_literal_with_an_assembly_part():
+    for name, doc in TYPE_ASSEMBLY_BYPASSES.items():
+        assert parsing._ps_lexer_prescan(doc) is not None, name
+        assert parsing._ps_backstop(doc) == ("load_directive", "prescan_backstop_type_assembly"), name
+
+
+def test_type_literals_without_an_assembly_part_pass_both_layers():
+    for doc in TYPE_LITERALS_WITHOUT_ASSEMBLY + ["New-Object System.Collections.Generic.Dictionary[string,int]\n",
+                                                 "[OutputType([string], [int])]\n"]:
+        assert parsing._ps_lexer_prescan(doc) is None, doc
+        assert parsing._ps_backstop(doc) is None, doc
+
+
+# Adversarial inputs of about 1 MB: each layer must stay roughly linear (the bound is generous on purpose).
+ADVERSARIAL_UNITS = ["[a,", "[a[", "[a(", "[a[a[a[a[a[a[a(", "using ", "$x--", "<#", "@'\n", "`", "`a", ":a",
+                     "configuration(", "requires ", "-as[a ", "#\n", "${", "\"$(", "[a, b "]
+
+
+@pytest.mark.parametrize("unit", ADVERSARIAL_UNITS)
+def test_each_layer_is_linear_on_adversarial_input(unit):
+    doc = unit * (1_000_000 // len(unit)) + "\nusing x\n"
+    for layer in (parsing._ps_lexer_prescan, parsing._ps_backstop):
+        t0 = time.perf_counter()
+        layer(doc)
+        assert time.perf_counter() - t0 < 3.0, (unit, layer.__name__)
+
+
 def test_prescan_refuses_every_loading_bypass():
     for name, doc in LOADING_BYPASSES.items():
         assert parsing.prescan_powershell(doc) is not None, name
@@ -378,6 +450,7 @@ BACKSTOP_RULE_DOCS = {
     # pwsh 7.7 reads the configuration keyword (a ConfigurationDefinitionAst, no lookup without Import-DscResource) in
     # every one of these, including after --, after ++ / $? and after a single - followed by a line continuation.
     "configuration": ["configuration C { }\n", "configuration C\n{\n}\n", "--configuration C { }\n",
+                      "$$configuration C { }\n", "@$configuration C { }\n", "1..configuration C { }\n",
                       "1--configuration C { }\n", "$x\u2013\u2013configuration C { }\n", "$x++configuration C { }\n",
                       "$?configuration C { }\n", "-`\nconfiguration C { }\n"],
     "stop_parsing": ["cmd --% x\n"],
@@ -449,13 +522,14 @@ def test_prescan_keeps_directive_text_that_is_only_data():
 
 
 def test_prescan_refuses_raw_mode_switches():
-    # Tokenizing layer point rules: --% anywhere, a quote/opener right after a :label, one in [name, ... ].
+    # Tokenizing layer point rules: --% anywhere, a quote/opener right after a :label, any assembly part in [name, ...].
     assert parsing._ps_lexer_prescan("cmd --% x\nusing x\n") == ("prescan_untokenizable",
                                                                  "ambiguous: --% stop-parsing token")
-    for doc in (":lbl'x'\nusing x\n", "-p:a\"x\"\nusing x\n", "[a,'x']\nusing x\n", "[a.b[c] , @'\nx\n'@\nusing x\n"):
+    for doc in (":lbl'x'\nusing x\n", "-p:a\"x\"\nusing x\n", "[a,'x']\nusing x\n", "[a.b[c] , @'\nx\n'@\nusing x\n",
+                "[a,b]::c('x')\nusing x\n", "[a[a[a[a[a[a[a[a[a]]]]]]]]]\nusing x\n"):
         res = parsing._ps_lexer_prescan(doc)
         assert res is not None and res[0] == "prescan_untokenizable", (doc, res)
-    for doc in (":outer foreach ($i in 1) { break outer }\nusing x\n", "[a,b]::c('x')\nusing x\n",
+    for doc in (":outer foreach ($i in 1) { break outer }\nusing x\n",
                 "[Parameter(Position=0, Mandatory)]$p\nusing x\n", "$env:Path; ::x\nusing x\n",
                 "[System.Collections.Generic.Dictionary[string, int]]::new()\nusing x\n"):
         assert parsing._ps_lexer_prescan(doc) is None, doc
@@ -510,10 +584,13 @@ def test_worker_reply_with_a_load_error_is_a_refusal(monkeypatch):
     p = PowerShellParser.__new__(PowerShellParser)
     p._lock = parsing.threading.Lock()
     p.refusals = parsing.collections.Counter()
+    kills: list = []
+    monkeypatch.setattr(p, "_kill", lambda: kills.append(1), raising=False)
     monkeypatch.setattr(p, "_ask", lambda text: ({"id": 1, "errors": 0, "load": "ErrorLoadingAssembly"}, False),
                         raising=False)
     assert p.check("Write-Output 1\n") == "load_directive"
     assert p.refusals == {"worker:ErrorLoadingAssembly": 1}
+    assert kills == [1]                                          # the worker is restarted for the next document
 
 
 def test_worker_starts_with_scrubbed_environment_and_empty_cwd(monkeypatch, tmp_path):
@@ -558,6 +635,34 @@ def test_worker_temp_directory_removed_when_popen_raises_anything(monkeypatch, t
     monkeypatch.setattr(parsing.subprocess, "Popen", fake_popen)
     with pytest.raises(Boom):
         PowerShellParser(pwsh=str(tmp_path / "pwsh-stand-in"))
+    assert not os.path.exists(os.path.dirname(seen["cwd"]))
+
+
+def test_handshake_that_is_json_but_not_an_object_is_unavailable(monkeypatch, tmp_path):
+    import io
+    seen: dict = {}
+
+    class HelloProc:
+        def __init__(self) -> None:
+            self.stdin = io.BytesIO()
+            self.stdout = io.BytesIO(b"[1]\n")
+
+        def kill(self) -> None:
+            pass
+
+        def wait(self, timeout=None) -> int:
+            return 0
+
+        def poll(self) -> int:
+            return 0
+
+    def fake_popen(args, **kw):
+        seen["cwd"] = kw["cwd"]
+        return HelloProc()
+
+    monkeypatch.setattr(parsing.subprocess, "Popen", fake_popen)
+    with pytest.raises(PowerShellUnavailable):
+        PowerShellParser(pwsh=str(tmp_path / "pwsh-stand-in"), startup_timeout_s=5.0)
     assert not os.path.exists(os.path.dirname(seen["cwd"]))
 
 
@@ -614,8 +719,12 @@ def raw_ps():
 
 
 def _load_errors(parser: PowerShellParser, doc: str) -> str:
+    """The worker's ``load`` report for ``doc`` (no pre-scan). After a report the worker is restarted, as check() does,
+    so an assembly one document made it load cannot hide the next document's load."""
     reply, timed_out = parser._ask(doc)
     assert not timed_out and reply is not None and not reply.get("fault"), (doc, reply)
+    if reply.get("load"):
+        parser._kill()
     return reply.get("load", "")
 
 
@@ -636,13 +745,34 @@ def test_data_only_documents_load_nothing_and_pass(raw_ps, ps):
         assert ps.check(doc) == expected, name
 
 
+RESOLVE_EVENTS = {"AssemblyResolving", "AssemblyResolve"}
+
+
 @needs_pwsh
-def test_empty_assembly_name_is_a_syntax_error_not_a_lookup(raw_ps):
-    # Minimised from the reviewer's fuzz seed 11: pwsh reports MissingAssemblyNameSpecification for an empty assembly
-    # part. It is a parse-time syntax error, not a lookup report (the same literal with a named, nonexistent assembly
-    # reports nothing at parse time); the worker refuses it anyway because the ErrorId names an assembly.
+def test_worker_alone_reports_every_type_literal_assembly_resolve(raw_ps):
+    """Both pre-scan layers bypassed (``_ask``): ParseInput reports no parse error for these, but it asks the assembly
+    loader for the named assembly; the worker's resolve hooks turn that into ``load``."""
+    for name, doc in TYPE_ASSEMBLY_BYPASSES.items():
+        assert RESOLVE_EVENTS & set(_load_errors(raw_ps, doc).split(",")), name
+    # An empty assembly part is a syntax error (MissingAssemblyNameSpecification); the worker refuses it by ErrorId.
     assert _load_errors(raw_ps, "[a,]\n") == "MissingAssemblyNameSpecification"
-    assert _load_errors(raw_ps, f"[a,{ASM}]\n") == ""
+
+
+@needs_pwsh
+def test_worker_alone_passes_type_literals_without_an_assembly_part(raw_ps):
+    for doc in TYPE_LITERALS_WITHOUT_ASSEMBLY:
+        assert _load_errors(raw_ps, doc) == "", doc
+
+
+@needs_pwsh
+def test_check_restarts_the_worker_after_a_load_report(monkeypatch):
+    monkeypatch.setattr(parsing, "prescan_powershell", lambda text: None)       # both layers bypassed
+    with PowerShellParser(timeout_s=30.0) as p:
+        assert p.check("1\n") is None
+        assert p.check(TYPE_ASSEMBLY_BYPASSES["plain"]) == "load_directive"
+        assert p._proc is None                                                  # killed: its state may be polluted
+        assert p.check("1\n") is None and p.restarts == 1
+        assert [k for k in p.refusals if k.startswith("worker:")] == ["worker:AssemblyResolving,AssemblyResolve"]
 
 
 @needs_pwsh
@@ -661,9 +791,11 @@ def test_canary_assembly_load_attempt_is_detected(raw_ps, ps):
 def test_worker_module_path_is_empty(raw_ps):
     # Microsoft.PowerShell.Utility ships in $PSHOME/Modules on every platform; with the scrubbed module path the parser
     # cannot find it, so nothing a document names can be resolved from the host's module directories.
-    assert "ModuleNotFoundDuringParse" in _load_errors(raw_ps, "using module Microsoft.PowerShell.Utility\n").split(",")
+    reply, _ = raw_ps._ask("using module Microsoft.PowerShell.Utility\n")
+    assert "ModuleNotFoundDuringParse" in reply["load"].split(",")
     assert raw_ps._root is not None and os.listdir(os.path.join(raw_ps._root, "cwd")) == []
     assert os.listdir(os.path.join(raw_ps._root, "modules")) == []
+    raw_ps._kill()
 
 
 @needs_pwsh
