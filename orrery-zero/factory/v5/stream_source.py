@@ -29,9 +29,15 @@ Consequences:
     and resumes at ``next_row`` (rows before it are skipped without being emitted).  Capped runs therefore make
     progress; the cost is one re-download per capped run.
   * Fail closed: a file whose rows parse but never contain ``text_field`` (or, with ``licence_field``, never
-    contain its top-level key) raises ``SchemaError`` and is NOT committed, so a wrong registry field name cannot
-    silently turn a source into zero documents.  Silent drops are counted in ``stats``: skipped_rows (blank or
-    non-string text), oversize_lines, bad_lines (undecodable JSON or non-object rows), unknown_licence.
+    contain the full dotted path, leaf included) raises ``SchemaError`` and is NOT committed, so a wrong registry
+    field name cannot silently turn a source into zero documents.  A file whose documents ALL have an unknown
+    licence (``licence_field`` set) is not recorded as completed either: it is recorded under ``quarantined`` in
+    the state (see ``quarantined_files``) and ``on_file_end`` is not called, so a rerun after a policy fix reads it
+    again.  Silent drops are counted in ``stats``: skipped_rows (blank or non-string text), oversize_lines,
+    bad_lines (undecodable JSON or non-object rows), nested_lines (JSON nested deeper than the parser allows: the
+    row is rejected, never a RecursionError), unknown_licence, quarantined_files.
+  * Model-generated datasets are refused (``SourceDeniedError``): see ``config/model_generated_denylist.json`` and
+    ``check_denylist``.  The check runs when a spec is parsed and again before any listing or fetch.
 
 Downloaded data is untrusted: it is only parsed as parquet / JSON, never executed.  All HF-specific plumbing
 (redirect-safe download, retries, gated detection, free-space check, directory lock) is reused by import from
@@ -47,6 +53,7 @@ import shutil
 import sys
 import warnings
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional
 
@@ -94,6 +101,10 @@ class SourceDisabledError(RuntimeError):
     """The registry entry is switched off (see ``disabled_reason``)."""
 
 
+class SourceDeniedError(SpecError):
+    """The source's id or path matches the model-generated dataset denylist."""
+
+
 @dataclass(frozen=True)
 class SourceSpec:
     name: str
@@ -132,6 +143,43 @@ class SourceSpec:
             "disabled_reason": self.disabled_reason, "unverified_fields": list(self.unverified_fields),
             "notes": self.notes,
         }
+
+
+# --------------------------------------------------------------------------- model-generated denylist
+
+DENYLIST_PATH = Path(__file__).resolve().parent / "config" / "model_generated_denylist.json"
+_DENY_FOLD = re.compile(r"[_.\s]+")
+
+
+def _fold(value: str) -> str:
+    return _DENY_FOLD.sub("-", value.lower())
+
+
+@lru_cache(maxsize=1)
+def _denylist() -> tuple[tuple[str, str], ...]:
+    """(folded pattern, reason).  A missing or malformed file raises: no denylist means no ingest."""
+    cfg = json.loads(DENYLIST_PATH.read_text(encoding="utf-8"))
+    entries = cfg.get("entries")
+    if not isinstance(entries, list) or not entries:
+        raise SpecError(f"{DENYLIST_PATH.name} has no entries")
+    out = []
+    for e in entries:
+        if not isinstance(e, dict) or not isinstance(e.get("pattern"), str) or not e["pattern"] \
+                or not isinstance(e.get("reason"), str) or not e["reason"]:
+            raise SpecError(f"{DENYLIST_PATH.name}: every entry needs a non-empty pattern and reason")
+        out.append((_fold(e["pattern"]), e["reason"]))
+    return tuple(out)
+
+
+def check_denylist(spec: "SourceSpec") -> None:
+    """Refuse a source whose name, dataset_id or any file glob matches a model-generated dataset pattern."""
+    fields = [("name", spec.name), ("dataset_id", spec.dataset_id), *(("file_glob", g) for g in spec.file_globs)]
+    for what, value in fields:
+        folded = _fold(value)
+        for pattern, reason in _denylist():
+            if pattern in folded:
+                raise SourceDeniedError(f"{spec.name}: {what} {value!r} matches the model-generated dataset denylist "
+                                        f"({pattern!r}: {reason})")
 
 
 def _str_list(raw: Mapping[str, Any], key: str, required: bool) -> tuple[str, ...]:
@@ -189,7 +237,7 @@ def parse_spec(raw: Mapping[str, Any], *, revision: Optional[str] = None) -> Sou
     mdb = raw.get("max_download_bytes", DEFAULT_MAX_DOWNLOAD_BYTES)
     if isinstance(mdb, bool) or not isinstance(mdb, int) or mdb < 1:
         raise SpecError("max_download_bytes must be a positive integer")
-    return SourceSpec(
+    spec = SourceSpec(
         name=name, dataset_id=dataset_id, revision=rev,
         file_globs=_str_list(raw, "file_globs", True), exclude_globs=_str_list(raw, "exclude_globs", False),
         text_field=text_field, family=family, provenance=provenance,
@@ -201,6 +249,8 @@ def parse_spec(raw: Mapping[str, Any], *, revision: Optional[str] = None) -> Sou
         unverified_fields=tuple(str(x) for x in raw.get("unverified_fields", [])),
         notes=str(raw.get("notes") or ""),
     )
+    check_denylist(spec)
+    return spec
 
 
 def load_spec(path: Path | str, *, revision: Optional[str] = None) -> SourceSpec:
@@ -258,6 +308,7 @@ def plan_files(spec: SourceSpec, lister: Callable[[SourceSpec], Listing] = hub_l
 
 
 def _require_enabled(spec: SourceSpec) -> None:
+    check_denylist(spec)  # a SourceSpec built without parse_spec is still refused before any listing or fetch
     if not spec.enabled:
         raise SourceDisabledError(f"{spec.name} is disabled: {spec.disabled_reason or 'no reason recorded'}")
 
@@ -267,16 +318,22 @@ def _require_enabled(spec: SourceSpec) -> None:
 def _load_state(path: Path, spec: SourceSpec) -> dict[str, Any]:
     if not path.exists():
         return {"schema": STATE_SCHEMA, "name": spec.name, "dataset_id": spec.dataset_id,
-                "revision": spec.revision, "completed": {}, "partial": {}}
+                "revision": spec.revision, "completed": {}, "partial": {}, "quarantined": {}}
     st = json.loads(path.read_text(encoding="utf-8"))
     if (st.get("schema") != STATE_SCHEMA or st.get("dataset_id") != spec.dataset_id
             or st.get("revision") != spec.revision or st.get("name") != spec.name):
         raise StateMismatchError(f"{path} was written for another dataset/revision; use a fresh state file")
     if not isinstance(st.get("completed"), dict):
         raise StateMismatchError(f"{path} is malformed")
-    if not isinstance(st.setdefault("partial", {}), dict):
+    if not isinstance(st.setdefault("partial", {}), dict) or not isinstance(st.setdefault("quarantined", {}), dict):
         raise StateMismatchError(f"{path} is malformed")
     return st
+
+
+def quarantined_files(state_path: Path) -> dict[str, dict[str, int]]:
+    """Files read but NOT committed because every document had an unknown licence (read-only helper)."""
+    p = Path(state_path)
+    return dict(json.loads(p.read_text(encoding="utf-8")).get("quarantined", {})) if p.exists() else {}
 
 
 def completed_files(state_path: Path) -> dict[str, int]:
@@ -299,7 +356,7 @@ def _path_get(obj: Any, dotted: str) -> Any:
         if isinstance(cur, str):  # struct stored as a JSON string
             try:
                 cur = json.loads(cur)
-            except ValueError:
+            except (ValueError, RecursionError):  # undecodable, or nested deeper than the parser allows
                 return None
         if not isinstance(cur, Mapping):
             return None
@@ -344,6 +401,9 @@ def _iter_jsonl(path: Path, spec: SourceSpec, counters: dict[str, int]) -> Itera
                 continue
             try:
                 row = json.loads(line)
+            except RecursionError:  # JSON nested deeper than the interpreter allows: reject the row, keep the file
+                counters["nested_lines"] += 1
+                continue
             except ValueError:
                 counters["bad_lines"] += 1
                 continue
@@ -409,18 +469,38 @@ def _remove(path: Path) -> None:
             pass
 
 
+_MISSING = object()
+
+
+def _path_present(obj: Any, dotted: str) -> bool:
+    """True when every segment of ``dotted`` exists (the leaf may hold null).  Same walk as ``_path_get``."""
+    cur = obj
+    for seg in dotted.split("."):
+        if isinstance(cur, str):
+            try:
+                cur = json.loads(cur)
+            except (ValueError, RecursionError):
+                return False
+        if not isinstance(cur, Mapping):
+            return False
+        cur = cur.get(seg, _MISSING)
+        if cur is _MISSING:
+            return False
+    return True
+
+
 def _check_schema(spec: SourceSpec, filename: str, seen: dict[str, int], counters: dict[str, int]) -> None:
     """Fail closed when a file's rows never carry the configured fields (wrong registry field name)."""
     if seen["rows"] == 0:
-        if counters["bad_lines"] or counters["oversize_lines"]:
-            raise SchemaError(f"{filename}: no readable JSON object rows "
-                              f"(bad_lines={counters['bad_lines']}, oversize_lines={counters['oversize_lines']})")
+        if counters["bad_lines"] or counters["oversize_lines"] or counters["nested_lines"]:
+            raise SchemaError(f"{filename}: no readable JSON object rows (bad_lines={counters['bad_lines']}, "
+                              f"oversize_lines={counters['oversize_lines']}, nested_lines={counters['nested_lines']})")
         return
     if seen["text_key"] == 0:
         raise SchemaError(f"{filename}: none of {seen['rows']} rows has text_field {spec.text_field!r}")
-    if spec.licence_field is not None and seen["licence_root"] == 0:
-        raise SchemaError(f"{filename}: none of {seen['rows']} rows has licence_field root "
-                          f"{spec.licence_field.split('.')[0]!r}")
+    if spec.licence_field is not None and seen["licence_leaf"] == 0:
+        raise SchemaError(f"{filename}: none of {seen['rows']} rows has the full licence_field path "
+                          f"{spec.licence_field!r}")
 
 
 def iter_documents(spec: SourceSpec, scratch_dir: Path, state_path: Path, *,
@@ -444,7 +524,8 @@ def iter_documents(spec: SourceSpec, scratch_dir: Path, state_path: Path, *,
     scratch_dir, state_path = Path(scratch_dir), Path(state_path)
     stats = stats if stats is not None else {}
     stats.pop("first_row_keys", None)
-    stats.update(files_done=0, docs=0, skipped_rows=0, oversize_lines=0, bad_lines=0, unknown_licence=0)
+    stats.update(files_done=0, docs=0, skipped_rows=0, oversize_lines=0, bad_lines=0, nested_lines=0,
+                 unknown_licence=0, quarantined_files=0)
     check_free_space([scratch_dir], min_free_bytes)  # refuse to start below the floor
     with OutDirLock(scratch_dir):
         files = plan_files(spec, lister)
@@ -468,8 +549,8 @@ def iter_documents(spec: SourceSpec, scratch_dir: Path, state_path: Path, *,
             local = Path(fetch(spec, filename, work))
             emitted = 0
             capped_at: Optional[int] = None
-            counters = {"oversize_lines": 0, "bad_lines": 0}
-            seen = {"rows": 0, "text_key": 0, "licence_root": 0}
+            counters = {"oversize_lines": 0, "bad_lines": 0, "nested_lines": 0}
+            seen = {"rows": 0, "text_key": 0, "licence_leaf": 0}
             unknown = 0
             try:
                 for index, row in enumerate(_reader_for(local)(local, spec, counters)):
@@ -482,7 +563,7 @@ def iter_documents(spec: SourceSpec, scratch_dir: Path, state_path: Path, *,
                     seen["rows"] += 1
                     seen["text_key"] += _path_get(row, spec.text_field) is not None
                     if spec.licence_field is not None:
-                        seen["licence_root"] += spec.licence_field.split(".")[0] in row
+                        seen["licence_leaf"] += _path_present(row, spec.licence_field)
                     doc = _normalize(spec, row, filename, index)
                     if doc is None:
                         stats["skipped_rows"] += 1
@@ -502,12 +583,16 @@ def iter_documents(spec: SourceSpec, scratch_dir: Path, state_path: Path, *,
                 for k, v in counters.items():
                     stats[k] += v
             _check_schema(spec, filename, seen, counters)
-            if unknown and unknown == emitted:
-                warnings.warn(f"{filename}: all {emitted} documents have an unknown licence although "
-                              f"licence_field={spec.licence_field!r} is set; the field name may be wrong",
-                              RuntimeWarning, stacklevel=2)
             run_docs += emitted
             total += emitted
+            if unknown and unknown == emitted and capped_at is None:
+                warnings.warn(f"{filename}: all {emitted} documents have an unknown licence although "
+                              f"licence_field={spec.licence_field!r} is set; the file is quarantined (not marked "
+                              f"complete) and is read again on the next run", RuntimeWarning, stacklevel=2)
+                state["quarantined"][filename] = {"docs": emitted, "unknown": unknown}
+                _fm.atomic_write_json(state_path, state)
+                stats["quarantined_files"] += 1
+                continue
             if capped_at is not None:
                 state["partial"][filename] = {"next_row": capped_at, "docs": prior_docs + emitted}
                 _fm.atomic_write_json(state_path, state)
@@ -516,5 +601,6 @@ def iter_documents(spec: SourceSpec, scratch_dir: Path, state_path: Path, *,
                 on_file_end(filename, prior_docs + emitted)
             state["completed"][filename] = prior_docs + emitted
             state["partial"].pop(filename, None)
+            state["quarantined"].pop(filename, None)
             _fm.atomic_write_json(state_path, state)
             stats["files_done"] += 1

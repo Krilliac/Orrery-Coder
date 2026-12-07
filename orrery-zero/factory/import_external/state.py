@@ -85,12 +85,16 @@ class UnitJournal:
         reuse.atomic_write_json(self.path, self.data)
 
     def iter_jsonl(self, name: str) -> Iterable[dict[str, Any]]:
-        size = self.data["sizes"][name]
+        """Committed records of ``name``, one line at a time (memory is one line, not the stage file)."""
+        remaining = int(self.data["sizes"][name])
         with open(self.stage / name, "rb") as fh:
-            data = fh.read(size)
-        for line in data.split(b"\n"):
-            if line.strip():
-                yield json.loads(line)
+            while remaining > 0:
+                line = fh.readline(remaining)
+                if not line:
+                    return
+                remaining -= len(line)
+                if line.strip():
+                    yield json.loads(line)
 
     def discard(self) -> None:
         """Remove the journal after a successful publication, so a later run into the same output directory (for

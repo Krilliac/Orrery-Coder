@@ -4,6 +4,10 @@ Tokens ``[A-Za-z_][A-Za-z0-9_]*|\\d+|\\S`` (case kept). Each token is hashed onc
 shingle hash is the polynomial of its token hashes in uint64 wrap-around arithmetic, finished with a splitmix-style
 avalanche. 128 hash functions ``((h ^ x_i) * a_i) >> 32`` with seeded odd ``a_i``. LSH: 16 bands x 8 rows
 (threshold about 0.71), candidates confirmed by the estimated Jaccard.
+
+The token-hash memo is a cache, not state: it holds at most ``memo_max`` entries (about 120 bytes each) and is cleared
+when full, so memory stays bounded at corpus scale (100M distinct tokens would otherwise cost about 12 GB). A token that
+was evicted is hashed again to the same value, so signatures never depend on the cap.
 """
 from __future__ import annotations
 
@@ -23,6 +27,7 @@ SHINGLE = 5
 DEFAULT_SEED = 20261206
 _TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|\d+|\S")
 _M64 = np.uint64(0xFFFFFFFFFFFFFFFF)
+DEFAULT_MEMO_MAX = 1 << 18  # entries; about 30 MB
 
 
 def _tok_hash(tok: str) -> int:
@@ -30,9 +35,13 @@ def _tok_hash(tok: str) -> int:
 
 
 class MinHasher:
-    """Immutable after construction; ``signature`` is safe to call from several threads (memo is append-only)."""
+    """Immutable after construction; ``signature`` is safe to call from several threads (the memo only caches a pure
+    function: a lost or cleared entry is recomputed to the same value)."""
 
-    def __init__(self, seed: int = DEFAULT_SEED, num_perm: int = NUM_PERM):
+    def __init__(self, seed: int = DEFAULT_SEED, num_perm: int = NUM_PERM, memo_max: int = DEFAULT_MEMO_MAX):
+        if memo_max < 1:
+            raise ValueError("memo_max must be >= 1")
+        self.memo_max = int(memo_max)
         rng = np.random.Generator(np.random.PCG64(seed))
         self.seed, self.num_perm = seed, num_perm
         self.x = rng.integers(0, 2 ** 63, size=num_perm, dtype=np.uint64) * np.uint64(2) + np.uint64(1)
@@ -44,13 +53,21 @@ class MinHasher:
         return {"num_perm": self.num_perm, "bands": BANDS, "rows": ROWS, "shingle": SHINGLE, "seed": self.seed,
                 "token_regex": _TOKEN.pattern}
 
+    def _token_hash(self, tok: str) -> int:
+        memo = self._memo
+        v = memo.get(tok)
+        if v is None:
+            v = _tok_hash(tok)
+            if len(memo) >= self.memo_max:
+                memo.clear()  # bounded cache: a cleared token is simply hashed again
+            memo[tok] = v
+        return v
+
     def shingle_hashes(self, text: str) -> np.ndarray:
         toks = _TOKEN.findall(text)
         if not toks:
             return np.zeros(0, dtype=np.uint64)
-        memo = self._memo
-        th = np.fromiter((memo[t] if t in memo else memo.setdefault(t, _tok_hash(t)) for t in toks),
-                         dtype=np.uint64, count=len(toks))
+        th = np.fromiter((self._token_hash(t) for t in toks), dtype=np.uint64, count=len(toks))
         k = SHINGLE
         if len(th) < k:
             h = np.zeros(1, dtype=np.uint64)

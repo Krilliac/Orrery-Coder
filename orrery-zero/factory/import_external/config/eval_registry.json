@@ -190,10 +190,45 @@
       "root": "repo"
     },
     {
+      "id": "repo:orrery-zero/eval/multilang/bash_suite.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "orrery-zero/eval/multilang/bash_suite.jsonl",
+      "root": "repo"
+    },
+    {
+      "id": "repo:orrery-zero/eval/multilang/powershell_suite.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "orrery-zero/eval/multilang/powershell_suite.jsonl",
+      "root": "repo"
+    },
+    {
+      "id": "repo:orrery-zero/eval_cache/mbpp_sanitized_test.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "orrery-zero/eval_cache/mbpp_sanitized_test.jsonl",
+      "root": "repo"
+    },
+    {
+      "id": "repo:orrery-zero/tooluse/tasks.py",
+      "kind": "text",
+      "lang": null,
+      "path": "orrery-zero/tooluse/tasks.py",
+      "root": "repo"
+    },
+    {
       "id": "repo:orrery/coding_holdout.json",
       "kind": "json",
       "lang": null,
       "path": "orrery/coding_holdout.json",
+      "root": "repo"
+    },
+    {
+      "id": "repo:orrery/tool_bench.py",
+      "kind": "text",
+      "lang": null,
+      "path": "orrery/tool_bench.py",
       "root": "repo"
     },
     {
@@ -369,6 +404,20 @@
       "kind": "jsonl",
       "lang": null,
       "path": "eval/mbpp/prompts50.jsonl",
+      "root": "scratch"
+    },
+    {
+      "id": "scratch:eval/multilang-checks/gold-completions.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "eval/multilang-checks/gold-completions.jsonl",
+      "root": "scratch"
+    },
+    {
+      "id": "scratch:eval/multilang-checks/prompts.jsonl",
+      "kind": "jsonl",
+      "lang": null,
+      "path": "eval/multilang-checks/prompts.jsonl",
       "root": "scratch"
     },
     {

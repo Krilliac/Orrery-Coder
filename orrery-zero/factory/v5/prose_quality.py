@@ -1257,7 +1257,9 @@ def gopher_repetition(text: str, p: Mapping[str, Any]) -> Result:
 # --------------------------------------------------------------------------- C4 line cleaner
 
 _CITATION = re.compile(r"\[\d*]|\[edit]|\[citation needed]")
-_SENT_END = re.compile(r"[.!?]+[\"”']?(?:\s|$)")
+# The lookbehind makes a run of terminators start one match attempt, not one per character (a run of n that never ends
+# a sentence cost O(n^2) without it); the matches are the same ones.
+_SENT_END = re.compile(r"(?<![.!?])[.!?]+[\"”']?(?:\s|$)")
 
 
 def _c4_run(text: str, c4: Mapping[str, Any]) -> tuple[str, Stats, Optional[str]]:

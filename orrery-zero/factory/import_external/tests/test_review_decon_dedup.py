@@ -26,6 +26,14 @@ from .helpers import REV, ListAdapter, body, ctx_for, make_spec, mk_row, tiny_v4
 from .test_review_protection import uniq
 
 SHIPPED = CONFIG_DIR / "eval_registry.json"
+# Local suites the v5 decon report scans that decon.required_eval_keys() does not name (O02-10); the registry lists them
+# on top of the 37 default files and the public sets. mbpp_sanitized_test lives in the untracked eval cache, the two
+# python sources are the generators of the tool_bench / tooluse held-out groups.
+LOCAL_SUITE_EXTRAS = frozenset({
+    "repo:orrery-zero/eval/multilang/bash_suite.jsonl", "repo:orrery-zero/eval/multilang/powershell_suite.jsonl",
+    "repo:orrery-zero/eval_cache/mbpp_sanitized_test.jsonl", "scratch:eval/multilang-checks/prompts.jsonl",
+    "scratch:eval/multilang-checks/gold-completions.jsonl", "repo:orrery-zero/tooluse/tasks.py",
+    "repo:orrery/tool_bench.py"})
 
 
 def _materialise(tmp_path, monkeypatch, skip: str = ""):
@@ -47,8 +55,8 @@ def _materialise(tmp_path, monkeypatch, skip: str = ""):
 def test_shipped_registry_covers_every_required_eval():
     reg = json.loads(SHIPPED.read_text(encoding="utf-8"))
     ids = {e["id"] for e in reg["entries"]}
-    assert ids == set(required_eval_keys())
-    assert len(ids) == 37 + len(PUBLIC_EVAL_SETS)
+    assert ids == set(required_eval_keys()) | LOCAL_SUITE_EXTRAS
+    assert len(ids) == 37 + len(PUBLIC_EVAL_SETS) + len(LOCAL_SUITE_EXTRAS)
     from orrery.wasi_factory import default_required_eval_files
     assert len(default_required_eval_files()) == 37
     for name in ("humaneval", "mbpp", "multipl_e", "apps", "codecontests", "livecodebench", "ds1000", "cruxeval", "bfcl", "tau2",
@@ -59,8 +67,10 @@ def test_shipped_registry_covers_every_required_eval():
 def test_shipped_registry_repo_entries_point_at_real_files():
     reg = json.loads(SHIPPED.read_text(encoding="utf-8"))
     repo = [e for e in reg["entries"] if e["root"] == "repo"]
-    assert len(repo) == 11
+    assert len(repo) == 11 + 5  # the 11 required ones, plus the repo-rooted local suites
     for e in repo:
+        if e["path"].startswith("orrery-zero/eval_cache/"):
+            continue  # the eval cache is untracked: present on the build host, not in a checkout
         assert (reuse.REPO_ROOT / e["path"]).is_file(), e["path"]
 
 
@@ -97,7 +107,7 @@ def test_freeze_fails_closed_when_a_file_or_root_is_missing(tmp_path, monkeypatc
 def test_full_registry_freezes_and_hands_every_file_to_the_decontaminator(tmp_path, monkeypatch):
     _materialise(tmp_path, monkeypatch)
     freeze = freeze_evals(SHIPPED, tmp_path / "freeze.json")
-    assert {e["id"] for e in freeze["entries"]} == set(required_eval_keys())
+    assert {e["id"] for e in freeze["entries"]} == set(required_eval_keys()) | LOCAL_SUITE_EXTRAS
     verify_freeze(freeze, SHIPPED)
     seen = {}
 
@@ -111,7 +121,7 @@ def test_full_registry_freezes_and_hands_every_file_to_the_decontaminator(tmp_pa
     import orrery.wasi_factory as wf
     monkeypatch.setattr(wf, "OrreryZeroDecontaminator", Recorder)
     DeconSuite.from_freeze(freeze, SHIPPED, with_base=True)
-    assert len(seen["files"]) == len(required_eval_keys())
+    assert len(seen["files"]) == len(required_eval_keys()) + len(LOCAL_SUITE_EXTRAS)
     names = {p.as_posix() for p in seen["files"]}
     assert any(n.endswith("orrery-round11/evaluation/final/coding.jsonl") for n in names)
     assert any(n.endswith("eval/mbpp/official-test.json") for n in names)

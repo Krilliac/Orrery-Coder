@@ -1,6 +1,7 @@
 """Run driver: canaries, Phase A (streaming, resumable), Phase B (global dedup/caps), Phase C (write + publish)."""
 from __future__ import annotations
 
+import itertools
 import json
 import math
 from collections import defaultdict
@@ -169,6 +170,12 @@ def _identity(job: Job, cfg: GateConfig, opts: RunOptions, mode: str) -> dict[st
             "seed": opts.seed, "mode": mode, "sample_rows": opts.sample_rows, "sample_rate": effective_sample_rate(job, opts),
             "max_rows": opts.max_rows, "v4_index": opts.v4_index.sha256 if opts.v4_index else None,
             "eval_freeze": opts.eval_freeze_sha256}
+
+
+def kept_info(journal: UnitJournal) -> dict[int, tuple[Optional[str], int]]:
+    """``{sig_idx: (lang, bytes)}`` of every kept survivor: what Phase B bookkeeping needs, never the text."""
+    return {int(rec["sig_idx"]): (rec["lang"], int(rec["bytes"]))
+            for rec in journal.iter_jsonl("survivors.jsonl") if rec["verdict"] == 0}
 
 
 def phase_a(job: Job, cfg: GateConfig, opts: RunOptions, chain: GateChain, ctx: RunContext,
@@ -375,10 +382,10 @@ def run_import(jobs: list[Job], cfg: GateConfig, opts: RunOptions) -> RunResult:
         for ji, e in enumerate(entries):
             counters: GateCounters = e["counters"]
             phase_b_counts: dict[str, int] = defaultdict(int)
-            kept_info = {rec["sig_idx"]: rec for rec in e["journal"].iter_jsonl("survivors.jsonl") if rec["verdict"] == 0}
+            info = kept_info(e["journal"])
             for si, (gate, reason) in sorted(drops[ji].items()):
-                rec = kept_info[si]
-                counters.reclassify_kept_as_dropped(e["spec"].name, rec["lang"] or "_unknown", gate, reason, int(rec["bytes"]))
+                lang, nbytes = info[si]
+                counters.reclassify_kept_as_dropped(e["spec"].name, lang or "_unknown", gate, reason, nbytes)
                 phase_b_counts[f"{gate}:{reason}"] += 1
             counters.invariant()
             e["phase_b"] = dict(phase_b_counts)
@@ -434,7 +441,7 @@ def run_import(jobs: list[Job], cfg: GateConfig, opts: RunOptions) -> RunResult:
             except WriterError as exc:
                 w.abort()
                 return RunResult(EXIT_USAGE, f"{spec.name}: {exc}")
-            w.write_rejects(list(e["journal"].iter_jsonl("rejects.jsonl")) + b_rejects)
+            w.write_rejects(itertools.chain(e["journal"].iter_jsonl("rejects.jsonl"), b_rejects))
             report["date_buckets"] = dict(sorted(w.date_buckets.items()))
             gen = w.finish(report=report, report_md=_report_md(spec, report), canary_report=canary_reports[spec.name])
             publish_manifest(job.family_dir, gen, spec, extra={
