@@ -1,0 +1,931 @@
+"""Per-family token shard writer for corpus v5 (lane V5-F1).
+
+Input is already-gated, already-tokenized documents of exactly ONE family (``stream_source`` document records plus
+their token ids).  Output is one *generation* directory that ``verify_manifest`` accepts and ``PinnedShardLoader``
+loads unchanged: ``manifest.json`` (format_version 2, plus a ``family`` field), ``val.bin``, ``train_NNN.bin`` and one
+``<shard>.doc_meta.parquet`` sidecar per shard.
+
+Framing, the same for EVERY family (the ``build_midtrain_shards`` convention, so ``doc_shuffle``, intra-document
+masking, FIM and ``pack_mode`` find document boundaries; ``resolve_doc_start`` reads ``document_format`` and
+``file_sep_token_id`` from the manifest and returns ``("file_sep", id)``):
+
+    ``<|file_sep|>`` + body tokens + ``<eos>``      (code: body = tokens of ``path\\ncode``)
+
+Both ids come from the tokenizer passed in.  A tokenizer whose ``<|file_sep|>`` is not a single special token is a hard
+error (no literal fallback in v5).  ``encode_bodies`` builds the body ids (literal encoding, no BOS); the writer adds
+the framing.  ``token_offset``/``token_length`` in doc_meta include the framing ids.
+
+Special ids.  The shard-set scan (``restamp_tokenizer.scan_shard_set``, rule D1) allows ids below
+``NUM_FIXED_SPECIALS`` (40) only from ``PRETRAIN_ALLOWED_LOW_IDS`` = {eos, file_sep}, which is exactly the framing; both
+constants are imported from ``restamp_tokenizer``.  So the writer requires {file_sep id, eos id} to equal that set, and
+refuses a BODY containing any id below 40 (a stray file_sep or eos would also split one document into two for the
+loader).  Such a refusal is input validation: the writer stays usable.
+
+Provenance linkage.  ``sources`` is a list of ``SourceSpec.to_dict()``-style entries; each needs ``name``,
+``dataset_id`` and a 40-hex ``revision``, and, when it has a fixed ``licence``, ``licence_url`` and
+``attribution_text``.  Every record's ``source_id`` must equal one entry's ``name``; when that entry has a fixed
+``licence`` the record's licence must equal it, and when it declares a ``family`` that must be this writer's family.
+``doc_meta.source`` is therefore a JOIN KEY into ``manifest.sources[*].name``, which holds the revision, licence URL and
+attribution text.
+
+doc_meta.parquet (one row per document, shard order, written in row groups as the shard grows): split, doc_index
+(inside its split), token_offset, token_length, source, id, url, licence, family, text_sha256, shard, path (code only,
+else null).  ``find_documents`` returns rows for ids and/or licences after verifying the sidecar's sha256 and row count.
+
+Publication is atomic.  Everything is written and fsynced in ``<family_dir>/.staging-<uuid>``, then verified there the
+same way ``publish_generation`` verifies (``verify_manifest``, which re-reads and hashes every shard, plus every doc_meta
+sidecar's sha256 and row count), renamed to ``<family_dir>/generations/<name>`` (``gen-`` + 16 hex of the manifest
+digest unless named), and only then ``<family_dir>/CURRENT.json`` is replaced.  A reader sees the previous complete
+generation or the new complete one.  On Windows a process holding a file open makes ``os.rename`` / ``os.replace`` fail
+with PermissionError; both the staging rename and the pointer swap are retried (10 tries over about 5 s).  If the
+staging rename still fails, ``close()`` keeps the finished staging directory and raises naming it; ``publish_staging``
+finishes it later (re-verifies, renames, swaps the pointer).  Do not run ``remove_stale_staging`` before that.  If the
+pointer swap still fails, ``close()`` raises naming the finished generation, which ``publish_generation`` re-points
+later after re-checking its manifest digest and running the same verification.  If ``generations/<name>`` already
+exists, the build is published by reusing it only when the name is digest-derived, its manifest is byte-identical and
+it passes the full verification; otherwise (an explicit name, a different or damaged directory) the verified build is
+kept in staging, ``close()`` raises naming both directories, and CURRENT.json is not touched.  ``publish_generation``
+and ``publish_staging`` take the expected ``family`` and refuse a manifest of another family.  A crash leaves at most a
+``.staging-*`` directory (``remove_stale_staging``) or an unreferenced complete generation
+(``unreferenced_generations``).  Nothing here ever deletes a generation.
+
+Failure.  Any exception after a document passed validation (dedup index, file write, shard roll-over) marks the writer
+FAILED: its staged files may disagree with its counters, so every later ``add_document`` raises and ``close()`` aborts
+(discards the staging directory) and raises.  Nothing is published.
+
+Takedown procedure (manual, nothing is auto-deleted): ``find_documents(ids=... / licences=...)`` shows which shards of
+the current generation hold the documents; rebuild the affected family from the gated stream without them into a new
+generation; ``publish_generation`` the new one; after checking it, delete the old generations (``unreferenced_generations``
+lists them) and any off-box copies.
+
+Split: a document goes to ``val`` when ``sha256(split_seed|val|doc_id)`` (first 8 bytes as a fraction) is below
+``val_frac``.  ``split_seed`` has a fixed default and is independent of the shuffle ``seed``; both are recorded.
+``verify_manifest`` needs a non-empty validation set, so a family whose split leaves val or train empty is a hard error.
+Shuffle: optional streaming shuffle over a buffer of at most ``shuffle_buffer`` documents and ``shuffle_buffer_tokens``
+tokens, with ``random.Random(seed)``; output order is a pure function of (input order, seed, buffer sizes).
+
+Memory: the shuffle buffer (token copies plus the doc_meta fields only, never the caller's record or text), one
+row-group of doc_meta rows per open shard, and for duplicate-id detection EITHER the injected ``dedup`` object OR,
+without one, 8 bytes per document plus a sort at close (about 0.8 GB at 100M documents).  Never the family.
+
+Doc-id uniqueness is checked within ONE build.  The built-in path (8 bytes per document, sorted at close) is the
+default.  An injected ``dedup`` index replaces it for very large builds and must be PER BUILD: every generation is a
+full-family rebuild, so an index carried over from an earlier build would refuse every document of the next rebuild.
+The caller gives it a fresh root for each build and deletes that root when the build fails (or once it is no longer
+needed after ``close()``).  The writer calls ``dedup.seen(doc_id) -> bool``, which must record the id when it returns
+False (a second call returns True).  Lane B's ``ExactDedupIndex`` does NOT have that interface: it exposes
+``check_and_add(digest: bytes) -> bool`` on 20-byte SHA-1 digests (True when already present); wrap it in
+``DigestDedupAdapter`` (doc id -> ``sha1(doc_id)``).  Never point it at lane B's content-dedup root, which holds text
+digests (a different hash space) and must persist across builds.
+
+Ownership / thread affinity: one writer owns its staging directory and open file handles; use from one thread.  Two
+writers publishing the same family at the same instant are not coordinated (last pointer swap wins, both generations
+stay intact).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import random
+import re
+import shutil
+import sys
+import time
+import uuid
+from array import array
+from pathlib import Path
+from typing import Any, Iterable, Mapping, Optional, Sequence
+
+import numpy as np
+
+_FACTORY = Path(__file__).resolve().parent.parent
+_REPO = _FACTORY.parent.parent
+for _p in (str(_FACTORY), str(_REPO)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from corpus_paths import checked_path  # noqa: E402
+from orrery import formats  # noqa: E402
+from orrery.data_pipeline import (  # noqa: E402
+    compute_tokenizer_sha256, compute_tokenizer_sidecars_sha256, relative_tokenizer_dir, require_plain_shard_name,
+    verify_manifest)
+from orrery.document_prompts import encode_literal_batch  # noqa: E402
+from restamp_tokenizer import NUM_FIXED_SPECIALS, PRETRAIN_ALLOWED_LOW_IDS  # noqa: E402  (rule D1)
+
+SCHEMA = "orrery-v5-family-shards-v1"
+DOC_META_SCHEMA = "orrery-v5-doc-meta-v1"
+POINTER_NAME = "CURRENT.json"
+GENERATIONS_DIR = "generations"
+STAGING_PREFIX = ".staging-"
+CODE_FAMILY = "code"
+FAMILIES = ("code", "web_rule", "open_licensed", "qa", "wiki", "books_pd", "textbooks", "papers", "llm_filtered")
+DOC_META_COLUMNS = ("split", "doc_index", "token_offset", "token_length", "source", "id", "url", "licence",
+                    "family", "text_sha256", "shard", "path")
+UINT16_MAX = 0xFFFF
+DEFAULT_SHARD_TOKENS = 4_000_000
+DEFAULT_SPLIT_SEED = 20261206
+DEFAULT_SHUFFLE_BUFFER_TOKENS = 64_000_000
+DOC_META_ROW_GROUP = 50_000
+REPLACE_TRIES = 10
+REPLACE_DELAY_S = 0.5
+_SLEEP = time.sleep
+_HEX64 = re.compile(r"[0-9a-f]{64}\Z")
+_HEX40 = re.compile(r"[0-9a-f]{40}\Z")
+_SOURCE_KEYS = ("name", "dataset_id", "revision", "family", "provenance", "licence", "licence_field", "licence_url",
+                "attribution_text", "url_field", "id_field")
+# Windows device names (any case, with or without an extension) and characters a Windows file name cannot hold.
+_WIN_RESERVED = frozenset({"CON", "PRN", "AUX", "NUL", *(f"COM{c}" for c in "0123456789¹²³"),
+                           *(f"LPT{c}" for c in "0123456789¹²³")})
+_WIN_BAD_CHARS = frozenset('<>:"/\\|?*')
+
+
+class ShardWriterError(ValueError):
+    """Bad input or an unusable configuration; nothing is published."""
+
+
+class TokenOverflowError(ShardWriterError):
+    """A token id does not fit uint16 (or lies outside the tokenizer's vocabulary)."""
+
+
+# --------------------------------------------------------------------------------------------------------------
+# tokenizer framing helpers
+# --------------------------------------------------------------------------------------------------------------
+def file_sep_id(tok: Any) -> int:
+    """Id of ``<|file_sep|>``; it must be one special token of the tokenizer."""
+    i = tok.get_vocab().get(formats.FILE_SEP)
+    if i is None:
+        raise ShardWriterError(f"tokenizer has no {formats.FILE_SEP} token; v5 shards need it as the document opener")
+    dec = getattr(tok, "added_tokens_decoder", {}) or {}
+    if not (getattr(dec.get(i), "special", False) or i in set(getattr(tok, "all_special_ids", ()))):
+        raise ShardWriterError(f"{formats.FILE_SEP} (id {i}) is not a special token of this tokenizer")
+    return int(i)
+
+
+def eos_id(tok: Any) -> int:
+    i = tok.convert_tokens_to_ids(formats.EOS)
+    if not isinstance(i, int) or i < 0 or i == getattr(tok, "unk_token_id", None):
+        raise ShardWriterError(f"tokenizer has no {formats.EOS} token")
+    return i
+
+
+def encode_bodies(tok: Any, family: str, items: Sequence[tuple[Optional[str], str]]) -> list[list[int]]:
+    """Body ids for ``(path, text)`` items (literal encoding, no BOS, no framing).
+
+    Code: ``path\\ncode``.  Prose: the text.  Pass the result to ``FamilyShardWriter.add_document``."""
+    if family == CODE_FAMILY:
+        bodies = []
+        for path, text in items:
+            if not isinstance(path, str) or not path:
+                raise ShardWriterError("code documents need a non-empty path")
+            bodies.append(formats.build_file_document(path, text)[len(formats.FILE_SEP):])
+    else:
+        bodies = [text for _path, text in items]
+    return encode_literal_batch(tok, bodies)
+
+
+# --------------------------------------------------------------------------------------------------------------
+# durability helpers
+# --------------------------------------------------------------------------------------------------------------
+def _fsync_path(path: Path) -> None:
+    with open(path, "rb+") as fh:
+        os.fsync(fh.fileno())
+
+
+def _fsync_dir(path: Path) -> None:
+    """Persist directory entries.  Directories cannot be opened for fsync on Windows; there NTFS journals the rename."""
+    if os.name == "nt":
+        return
+    fd = os.open(str(path), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 22), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _retry_permission(op: Any, src: Path, dst: Path) -> None:
+    """Run ``op(src, dst)``, retrying PermissionError (a Windows process briefly holding a file open) with bounded
+    backoff: ``REPLACE_TRIES`` tries, ``REPLACE_DELAY_S`` apart.  The last PermissionError propagates."""
+    for attempt in range(REPLACE_TRIES):
+        try:
+            op(src, dst)
+            return
+        except PermissionError:
+            if attempt == REPLACE_TRIES - 1:
+                raise
+            _SLEEP(REPLACE_DELAY_S)
+
+
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    """``os.replace`` that survives a reader briefly holding ``dst`` open."""
+    _retry_permission(os.replace, src, dst)
+
+
+def _rename_with_retry(src: Path, dst: Path) -> None:
+    """``os.rename`` of a directory that survives a scanner or indexer briefly holding a file inside it open."""
+    _retry_permission(os.rename, src, dst)
+
+
+def _write_pointer(family_dir: Path, generation: str, manifest_sha256: str) -> None:
+    ptr = family_dir / POINTER_NAME
+    checked_path(ptr, for_write=True)
+    tmp = ptr.with_name(ptr.name + f".{uuid.uuid4().hex[:8]}.tmp")
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        json.dump({"schema": SCHEMA, "generation": generation, "manifest_sha256": manifest_sha256},
+                  fh, indent=2, sort_keys=True)
+        fh.flush()
+        os.fsync(fh.fileno())
+    try:
+        _replace_with_retry(tmp, ptr)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    _fsync_dir(family_dir)
+
+
+def _finish_doc_meta(path: Path) -> None:
+    _fsync_path(path)
+
+
+def _doc_meta_schema() -> Any:
+    import pyarrow as pa
+
+    return pa.schema([
+        ("split", pa.string()), ("doc_index", pa.int64()), ("token_offset", pa.int64()), ("token_length", pa.int64()),
+        ("source", pa.string()), ("id", pa.string()), ("url", pa.string()), ("licence", pa.string()),
+        ("family", pa.string()), ("text_sha256", pa.string()), ("shard", pa.string()), ("path", pa.string()),
+    ])
+
+
+def _check_generation_name(name: Any) -> str:
+    """A generation name is a plain directory name valid on Windows and POSIX: no leading dot, no leading or trailing
+    space, no trailing dot, no ``<>:"/\\|?*`` or control characters, and not a Windows device name (``CON``, ``nul.txt``)."""
+    if (not isinstance(name, str) or not name or name.startswith(".") or name != name.strip() or name.endswith(".")
+            or any(c in _WIN_BAD_CHARS or ord(c) < 32 for c in name)
+            or name.split(".", 1)[0].rstrip(" ").upper() in _WIN_RESERVED):
+        raise ShardWriterError(f"invalid generation name {name!r}")
+    try:
+        require_plain_shard_name(name, Path("generation"))
+    except ValueError as exc:
+        raise ShardWriterError(f"invalid generation name {name!r}: {exc}") from exc
+    return name
+
+
+# --------------------------------------------------------------------------------------------------------------
+# reading a published family
+# --------------------------------------------------------------------------------------------------------------
+def current_generation(family_dir: Path | str) -> Path:
+    """The generation directory CURRENT.json points to, after checking the pointer's manifest digest."""
+    ptr = Path(family_dir) / POINTER_NAME
+    if not ptr.is_file():
+        raise ShardWriterError(f"{family_dir} has no {POINTER_NAME} (nothing published)")
+    data = json.loads(ptr.read_text(encoding="utf-8"))
+    gen = Path(family_dir) / GENERATIONS_DIR / _check_generation_name(data.get("generation"))
+    mp = gen / "manifest.json"
+    if not mp.is_file():
+        raise ShardWriterError(f"{ptr} names generation {gen.name!r}, which has no manifest.json")
+    if _file_sha256(mp) != data.get("manifest_sha256"):
+        raise ShardWriterError(f"{gen.name}/manifest.json does not match the manifest_sha256 recorded in {POINTER_NAME}")
+    return gen
+
+
+def list_generations(family_dir: Path | str) -> list[str]:
+    """Names of every generation directory under the family, sorted."""
+    d = Path(family_dir) / GENERATIONS_DIR
+    return sorted(p.name for p in d.iterdir() if p.is_dir()) if d.is_dir() else []
+
+
+def unreferenced_generations(family_dir: Path | str) -> list[str]:
+    """Generations CURRENT.json does not point to (previous builds, or a finished build whose pointer swap failed)."""
+    ptr = Path(family_dir) / POINTER_NAME
+    live = json.loads(ptr.read_text(encoding="utf-8")).get("generation") if ptr.is_file() else None
+    return [n for n in list_generations(family_dir) if n != live]
+
+
+def remove_stale_staging(family_dir: Path | str) -> list[str]:
+    """Delete ``.staging-*`` directories left by a crashed writer.  Call only when no writer is running on this family."""
+    removed = []
+    for p in sorted(Path(family_dir).glob(STAGING_PREFIX + "*")):
+        if p.is_dir():
+            shutil.rmtree(p)
+            removed.append(p.name)
+    return removed
+
+
+def publish_generation(family_dir: Path | str, name: str, *, family: str) -> Path:
+    """Point CURRENT.json at an existing complete generation (after a failed swap, or to roll back / forward).
+
+    Re-checks the generation's manifest, runs ``verify_manifest`` (every shard digest) and the doc_meta sidecars first,
+    and refuses a manifest whose ``family`` is not ``family``."""
+    family_dir = Path(family_dir)
+    gen = family_dir / GENERATIONS_DIR / _check_generation_name(name)
+    mp = gen / "manifest.json"
+    if not mp.is_file():
+        raise ShardWriterError(f"generation {name!r} does not exist under {family_dir}")
+    _verify_generation_dir(gen, family=family)
+    _write_pointer(family_dir, name, _file_sha256(mp))
+    return gen
+
+
+def _verify_generation_dir(gen: Path, *, family: str) -> dict[str, Any]:
+    """``verify_manifest`` (every shard's size and sha256), the schema, the expected ``family``, and every doc_meta
+    sidecar's sha256 and row count.  Used before publishing a staging directory, before adopting an existing generation
+    of the same name, and before re-pointing CURRENT.json.  Reads every shard once."""
+    if family not in FAMILIES:
+        raise ShardWriterError(f"unknown family {family!r}; expected one of {FAMILIES}")
+    manifest = verify_manifest(gen)
+    if manifest.get("schema") != SCHEMA:
+        raise ShardWriterError(f"{gen.name}: manifest schema {manifest.get('schema')!r} is not {SCHEMA!r}")
+    if manifest.get("family") != family:
+        raise ShardWriterError(f"{gen.name}: manifest family {manifest.get('family')!r} is not {family!r}")
+    for info in _shard_infos(manifest):
+        _check_doc_meta(gen, info)
+    return manifest
+
+
+def publish_staging(family_dir: Path | str, staging_name: str, name: Optional[str] = None, *, family: str) -> Path:
+    """Finish a build whose staging rename failed: verify ``<family_dir>/<staging_name>`` like ``publish_generation``,
+    rename it to ``generations/<name>`` (default ``gen-`` + 16 hex of its manifest digest), then swap CURRENT.json.
+
+    A staging directory that fails verification (including a manifest ``family`` other than ``family``), or whose
+    target name already exists, is left in place and an error is raised.  Call only when no writer is running on this family.  Manual equivalent: rename the directory into
+    ``generations/`` yourself, then ``publish_generation``."""
+    family_dir = Path(family_dir)
+    if not isinstance(staging_name, str) or not staging_name.startswith(STAGING_PREFIX):
+        raise ShardWriterError(f"{staging_name!r} is not a {STAGING_PREFIX}* directory name")
+    try:
+        require_plain_shard_name(staging_name, Path("staging"))
+    except ValueError as exc:
+        raise ShardWriterError(f"invalid staging directory name {staging_name!r}: {exc}") from exc
+    staging = family_dir / staging_name
+    mp = staging / "manifest.json"
+    if not mp.is_file():
+        raise ShardWriterError(f"{staging_name} under {family_dir} has no manifest.json (not a finished build)")
+    _verify_generation_dir(staging, family=family)
+    manifest_sha = _file_sha256(mp)
+    name = _check_generation_name(name) if name is not None else f"gen-{manifest_sha[:16]}"
+    gens = family_dir / GENERATIONS_DIR
+    gens.mkdir(exist_ok=True)
+    target = gens / name
+    if target.exists():
+        raise ShardWriterError(f"generation {name!r} already exists; {staging_name} was left in place")
+    _rename_with_retry(staging, target)
+    _fsync_dir(gens)
+    _write_pointer(family_dir, name, manifest_sha)
+    return target
+
+
+def _shard_infos(manifest: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    return [manifest["shards"]["val"], *manifest["shards"]["train_shards"]]
+
+
+def _check_doc_meta(gen: Path, info: Mapping[str, Any]) -> Path:
+    import pyarrow.parquet as pq
+
+    meta = info.get("doc_meta")
+    if not isinstance(meta, dict):
+        raise ShardWriterError(f"{info.get('filename')}: no doc_meta record in the manifest")
+    require_plain_shard_name(meta["filename"], gen / "manifest.json")
+    path = gen / meta["filename"]
+    if not path.is_file():
+        raise ShardWriterError(f"doc_meta {meta['filename']} is missing from {gen.name}")
+    if _file_sha256(path) != meta["sha256"]:
+        raise ShardWriterError(f"doc_meta {meta['filename']} does not match its manifest sha256")
+    if pq.ParquetFile(str(path)).metadata.num_rows != int(meta["rows"]) or int(meta["rows"]) != int(info["raw_docs"]):
+        raise ShardWriterError(f"doc_meta {meta['filename']} row count does not match the manifest")
+    return path
+
+
+def find_documents(family_dir: Path | str, *, ids: Optional[Iterable[str]] = None,
+                   licences: Optional[Iterable[str]] = None, generation: Optional[Path | str] = None) -> list[dict[str, Any]]:
+    """doc_meta rows (dicts, including the shard file name) whose id is in ``ids`` OR licence is in ``licences``.
+
+    With neither argument nothing matches.  Uses the current generation unless ``generation`` is given.  Each sidecar's
+    sha256 and row count are verified before it is read."""
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    gen = Path(generation) if generation is not None else current_generation(family_dir)
+    want_ids = set(ids) if ids is not None else set()
+    want_lic = set(licences) if licences is not None else set()
+    if not want_ids and not want_lic:
+        return []
+    manifest = json.loads((gen / "manifest.json").read_text(encoding="utf-8"))
+    out: list[dict[str, Any]] = []
+    for info in _shard_infos(manifest):
+        table = pq.read_table(str(_check_doc_meta(gen, info)))
+        mask = None
+        if want_ids:
+            mask = pc.is_in(table["id"], value_set=_arrow_strings(want_ids))
+        if want_lic:
+            m2 = pc.is_in(table["licence"], value_set=_arrow_strings(want_lic))
+            mask = m2 if mask is None else pc.or_(mask, m2)
+        out.extend(table.filter(mask).to_pylist())
+    return out
+
+
+def _arrow_strings(values: set[str]) -> Any:
+    import pyarrow as pa
+
+    return pa.array(sorted(values), type=pa.string())
+
+
+# --------------------------------------------------------------------------------------------------------------
+# the writer
+# --------------------------------------------------------------------------------------------------------------
+class _Meta:
+    """The only per-document fields kept after ``add_document`` returns (no record, no text)."""
+
+    __slots__ = ("doc_id", "source", "url", "licence", "family", "path", "text_sha")
+
+    def __init__(self, doc_id: str, source: str, url: Optional[str], licence: str, family: str,
+                 path: Optional[str], text_sha: str) -> None:
+        self.doc_id, self.source, self.url, self.licence = doc_id, source, url, licence
+        self.family, self.path, self.text_sha = family, path, text_sha
+
+
+class _Stream:
+    """One open output file (val.bin or one train shard); its doc_meta rows are flushed in row groups."""
+
+    def __init__(self, path: Path, split: str) -> None:
+        self.path = path
+        self.split = split
+        self.fh = open(path, "wb")
+        self.hash = hashlib.sha256()
+        self.tokens = 0
+        self.docs = 0
+        self.meta_path = path.with_name(path.stem + ".doc_meta.parquet")
+        self._pq: Any = None
+        self._rows: dict[str, list[Any]] = {c: [] for c in DOC_META_COLUMNS}
+
+    def add(self, raw: bytes, n_tokens: int, local_index: int, m: _Meta) -> None:
+        """Write the bytes first; the doc_meta row and the counters change only after the write returned.  A failed
+        write can still leave a partial write in the file, so the owning writer marks itself failed on any exception."""
+        self.fh.write(raw)
+        self.hash.update(raw)
+        r = self._rows
+        r["split"].append(self.split)
+        r["doc_index"].append(local_index)
+        r["token_offset"].append(self.tokens)
+        r["token_length"].append(n_tokens)
+        r["source"].append(m.source)
+        r["id"].append(m.doc_id)
+        r["url"].append(m.url)
+        r["licence"].append(m.licence)
+        r["family"].append(m.family)
+        r["text_sha256"].append(m.text_sha)
+        r["shard"].append(self.path.name)
+        r["path"].append(m.path)
+        self.tokens += n_tokens
+        self.docs += 1
+        if len(r["id"]) >= DOC_META_ROW_GROUP:
+            self._flush()
+
+    def _flush(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        if not self._rows["id"]:
+            return
+        schema = _doc_meta_schema()
+        if self._pq is None:
+            self._pq = pq.ParquetWriter(str(self.meta_path), schema)
+        self._pq.write_table(pa.table({k: self._rows[k] for k in DOC_META_COLUMNS}, schema=schema))
+        self._rows = {c: [] for c in DOC_META_COLUMNS}
+
+    def close_quietly(self) -> None:
+        for closer in (self.fh.close, getattr(self._pq, "close", None)):
+            try:
+                if closer is not None:
+                    closer()
+            except Exception:
+                pass
+
+    def finish(self) -> dict[str, Any]:
+        self.fh.flush()
+        os.fsync(self.fh.fileno())
+        self.fh.close()
+        self._flush()
+        self._pq.close()
+        _finish_doc_meta(self.meta_path)
+        return {"filename": self.path.name, "num_tokens": self.tokens, "num_bytes": self.tokens * 2,
+                "sha256": self.hash.hexdigest(), "raw_docs": self.docs, "nonempty_docs": self.docs,
+                "doc_meta": {"filename": self.meta_path.name, "sha256": _file_sha256(self.meta_path), "rows": self.docs}}
+
+
+def _validate_sources(sources: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    if not sources:
+        raise ShardWriterError("sources must list the datasets (name, dataset_id, revision ...) the documents came from")
+    out: list[dict[str, Any]] = []
+    names: set[str] = set()
+    for s in sources:
+        for key in ("name", "dataset_id"):
+            if not isinstance(s.get(key), str) or not s[key]:
+                raise ShardWriterError(f"every source needs a non-empty {key!r}, got {dict(s)!r}")
+        if not isinstance(s.get("revision"), str) or _HEX40.match(s["revision"]) is None:
+            raise ShardWriterError(f"source {s['name']!r}: revision must be a 40-character lowercase hex commit SHA")
+        if s["name"] in names:
+            raise ShardWriterError(f"duplicate source name {s['name']!r}")
+        names.add(s["name"])
+        if s.get("licence") is not None:
+            for key in ("licence_url", "attribution_text"):
+                if not isinstance(s.get(key), str) or not s[key].strip():
+                    raise ShardWriterError(f"source {s['name']!r} has a fixed licence, so it needs {key!r}")
+        out.append({k: s[k] for k in _SOURCE_KEYS if k in s})
+    return out
+
+
+class DigestDedupAdapter:
+    """``seen(doc_id)`` on top of a digest index such as lane B's ``ExactDedupIndex``.
+
+    The index must provide ``check_and_add(digest: bytes) -> bool``: True when the 20-byte digest was already present,
+    otherwise it records the digest and returns False.  The digest is ``sha1(doc_id as UTF-8)``.  The adapter owns no
+    state beyond the reference; the caller owns the index and its commits (see "Injected dedup" in the module
+    docstring).  Same thread affinity as the index (lane B: one thread)."""
+
+    __slots__ = ("index",)
+
+    def __init__(self, index: Any) -> None:
+        if not callable(getattr(index, "check_and_add", None)):
+            raise ShardWriterError("DigestDedupAdapter needs an index with check_and_add(digest: bytes) -> bool")
+        self.index = index
+
+    @staticmethod
+    def digest(doc_id: str) -> bytes:
+        return hashlib.sha1(doc_id.encode("utf-8", "surrogatepass")).digest()
+
+    def seen(self, doc_id: str) -> bool:
+        result = self.index.check_and_add(self.digest(doc_id))
+        if not isinstance(result, (bool, np.bool_)):
+            raise ShardWriterError(f"check_and_add returned {type(result).__name__}, expected bool")
+        return bool(result)
+
+
+class FamilyShardWriter:
+    """Streams tokenized documents of ONE family into a published, loader-ready generation.
+
+    ``sources``: see the module docstring.  ``gate_config_sha256``: digest of the gate configuration the documents
+    passed.  ``dedup``: optional PER-BUILD object with ``seen(doc_id) -> bool`` (records the id when returning False);
+    wrap lane B's index (fresh root per build) in ``DigestDedupAdapter``.  ``generation``: an explicit name, refused
+    if it already exists (checked here and again before publishing).
+    Use as a context manager: leaving the block without ``close()`` aborts and raises ``ShardWriterError`` (an exception
+    inside the block aborts and propagates).  The published family is never touched by an abort.
+    ``state``: ``open`` -> ``published``, or ``failed`` / ``aborted``, or ``staged`` (finished build kept in its
+    staging directory after the rename failed or the target name was taken) / ``renamed`` (generation complete,
+    pointer swap failed).
+    """
+
+    def __init__(self, family_dir: Path | str, tokenizer: Any, tokenizer_dir: Path | str, family: str, *,
+                 sources: Sequence[Mapping[str, Any]], gate_config_sha256: str,
+                 shard_tokens: int = DEFAULT_SHARD_TOKENS, val_frac: float = 0.01,
+                 shuffle_buffer: int = 0, shuffle_buffer_tokens: int = DEFAULT_SHUFFLE_BUFFER_TOKENS,
+                 seed: int = 1337, split_seed: int = DEFAULT_SPLIT_SEED, generation: Optional[str] = None,
+                 dedup: Any = None) -> None:
+        if family not in FAMILIES:
+            raise ShardWriterError(f"unknown family {family!r}; expected one of {FAMILIES}")
+        self.sources = _validate_sources(sources)
+        self._source_names = {s["name"] for s in self.sources}
+        if not (isinstance(gate_config_sha256, str) and _HEX64.match(gate_config_sha256)):
+            raise ShardWriterError("gate_config_sha256 must be 64 lowercase hex characters")
+        if shard_tokens < 1:
+            raise ShardWriterError(f"shard_tokens must be >= 1, got {shard_tokens}")
+        if not (0.0 < val_frac < 1.0):
+            raise ShardWriterError(f"val_frac must be in (0, 1), got {val_frac}")
+        if shuffle_buffer < 0 or shuffle_buffer_tokens < 1:
+            raise ShardWriterError("shuffle_buffer must be >= 0 and shuffle_buffer_tokens >= 1")
+        if dedup is not None and not callable(getattr(dedup, "seen", None)):
+            raise ShardWriterError("dedup must provide seen(doc_id) -> bool")
+        if generation is not None:
+            _check_generation_name(generation)
+            if (Path(family_dir) / GENERATIONS_DIR / generation).exists():
+                raise ShardWriterError(f"generation {generation!r} already exists under {family_dir}; generations are "
+                                       f"immutable")
+        self.vocab_size = len(tokenizer)
+        if self.vocab_size > UINT16_MAX + 1:
+            raise TokenOverflowError(f"tokenizer vocabulary {self.vocab_size} does not fit uint16 shards")
+        self.tok = tokenizer
+        self.tokenizer_dir = Path(tokenizer_dir)
+        self.family = family
+        self.gate_config_sha256 = gate_config_sha256
+        self.shard_tokens = int(shard_tokens)
+        self.val_frac = float(val_frac)
+        self.shuffle_buffer = int(shuffle_buffer)
+        self.shuffle_buffer_tokens = int(shuffle_buffer_tokens)
+        self.seed = int(seed)
+        self.split_seed = int(split_seed)
+        self.generation_name = generation
+        self.dedup = dedup
+        self.eos = eos_id(tokenizer)
+        self.sep = file_sep_id(tokenizer)
+        if (self.sep != formats.SPECIAL_TOKEN_IDS[formats.FILE_SEP] or self.eos != formats.EOS_ID
+                or {self.sep, self.eos} != set(PRETRAIN_ALLOWED_LOW_IDS)):
+            raise ShardWriterError(
+                f"framing ids file_sep={self.sep}, eos={self.eos} are not the ids shard-set rule D1 allows below "
+                f"{NUM_FIXED_SPECIALS} ({sorted(PRETRAIN_ALLOWED_LOW_IDS)}); this tokenizer does not use the fixed "
+                f"special-token layout")
+        self._source_by_name = {s["name"]: s for s in self.sources}
+        self.family_dir = Path(family_dir)
+        checked_path(self.family_dir, for_write=True)
+        self.family_dir.mkdir(parents=True, exist_ok=True)
+        # Relative to the FINAL location generations/<name>: same depth for every name.
+        self._tok_rel = relative_tokenizer_dir(self.tokenizer_dir, self.family_dir / GENERATIONS_DIR / "x")
+        self.staging = self.family_dir / f"{STAGING_PREFIX}{uuid.uuid4().hex}"
+        self.staging.mkdir()
+        self._rng = random.Random(self.seed)
+        self._buffer: list[tuple[np.ndarray, _Meta]] = []
+        self._buffer_tokens = 0
+        self._val: Optional[_Stream] = None
+        self._train: Optional[_Stream] = None
+        self._train_records: list[dict[str, Any]] = []
+        self._train_local_starts: list[int] = []
+        self._n_val = 0
+        self._n_train = 0
+        self._id_keys = array("Q")
+        self._licences: dict[str, dict[str, int]] = {}
+        self._state = "open"
+        self._failure = ""
+
+    @property
+    def state(self) -> str:
+        return self._state
+
+    def _mark_failed(self, exc: BaseException) -> None:
+        """The staged files may no longer match the counters: refuse every later add and make close() abort."""
+        self._state = "failed"
+        self._failure = f"{type(exc).__name__}: {exc}"
+
+    # ------------------------------------------------------------------ input
+    def add_document(self, tokens: Sequence[int] | np.ndarray, record: Mapping[str, Any]) -> None:
+        """Add one document.  ``tokens`` are BODY ids (see ``encode_bodies``); the writer adds the framing.
+
+        ``record``: ``doc_id``, ``source_id`` (a ``name`` in ``sources``), ``licence``, ``family`` (this writer's),
+        optional ``url`` and ``path`` (code), and either ``text`` (hashed here, not kept) or ``text_sha256``.
+
+        A ``ShardWriterError`` raised before the dedup check (bad record, bad body, duplicate id) leaves the writer
+        usable.  Any exception after it (dedup index error, I/O error) marks the writer failed."""
+        if self._state != "open":
+            why = f" ({self._failure}); close() aborts and nothing is published" if self._state == "failed" else ""
+            raise ShardWriterError(f"writer is {self._state}{why}")
+        for key in ("doc_id", "source_id", "licence"):
+            if not isinstance(record.get(key), str) or not record[key]:
+                raise ShardWriterError(f"record needs a non-empty string {key!r}")
+        doc_id = record["doc_id"]
+        if record["source_id"] not in self._source_names:
+            raise ShardWriterError(f"{doc_id}: source_id {record['source_id']!r} has no entry in sources "
+                                   f"({sorted(self._source_names)})")
+        if record.get("family") != self.family:
+            raise ShardWriterError(f"{doc_id}: family {record.get('family')!r} is not this writer's {self.family!r}")
+        src = self._source_by_name[record["source_id"]]
+        if src.get("licence") is not None and record["licence"] != src["licence"]:
+            raise ShardWriterError(f"{doc_id}: licence {record['licence']!r} differs from source {src['name']!r}'s "
+                                   f"fixed licence {src['licence']!r}")
+        if src.get("family") is not None and src["family"] != self.family:
+            raise ShardWriterError(f"{doc_id}: source {src['name']!r} declares family {src['family']!r}, not this "
+                                   f"writer's {self.family!r}")
+        text_sha = record.get("text_sha256")
+        if text_sha is None:
+            text = record.get("text")
+            if not isinstance(text, str):
+                raise ShardWriterError(f"{doc_id}: record needs text or text_sha256")
+            text_sha = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+        elif not (isinstance(text_sha, str) and _HEX64.match(text_sha)):
+            raise ShardWriterError(f"{doc_id}: text_sha256 must be 64 lowercase hex characters")
+        body = np.asarray(tokens)
+        if body.ndim != 1 or body.size == 0:
+            raise ShardWriterError(f"{doc_id}: a document needs a non-empty 1-D token list")
+        if body.dtype.kind not in "iu":
+            raise ShardWriterError(f"{doc_id}: token ids must be integers, got dtype {body.dtype}")
+        lo, hi = int(body.min()), int(body.max())
+        if lo < 0 or hi > UINT16_MAX:
+            raise TokenOverflowError(f"{doc_id}: token ids span [{lo}, {hi}], which does not fit uint16")
+        if hi >= self.vocab_size:
+            raise TokenOverflowError(f"{doc_id}: token id {hi} is outside the tokenizer vocabulary ({self.vocab_size})")
+        if lo < NUM_FIXED_SPECIALS:
+            bad = np.unique(body[body < NUM_FIXED_SPECIALS])[:8].tolist()
+            raise ShardWriterError(f"{doc_id}: body contains special ids {bad} (below {NUM_FIXED_SPECIALS}); bodies "
+                                   f"must be literal text, the writer adds the only special ids (file_sep, eos)")
+        path = record.get("path")
+        meta = _Meta(doc_id, record["source_id"], record.get("url") if isinstance(record.get("url"), str) else None,
+                     record["licence"], self.family, path if self.family == CODE_FAMILY and isinstance(path, str) and path else None, text_sha)
+        try:
+            dup = self.dedup.seen(doc_id) if self.dedup is not None else False
+        except BaseException as exc:
+            self._mark_failed(exc)
+            raise
+        if dup:
+            raise ShardWriterError(f"{doc_id}: duplicate document id (reported by the dedup index)")
+        try:
+            if self.dedup is None:
+                self._id_keys.append(int.from_bytes(hashlib.sha256(doc_id.encode("utf-8", "surrogatepass")).digest()[:8], "big"))
+            arr = np.concatenate([np.asarray([self.sep], dtype=np.uint16), body.astype(np.uint16),
+                                  np.asarray([self.eos], dtype=np.uint16)])  # always a fresh copy
+            if self.shuffle_buffer > 1:
+                self._buffer.append((arr, meta))
+                self._buffer_tokens += int(arr.size)
+                while self._buffer and (len(self._buffer) > self.shuffle_buffer or self._buffer_tokens > self.shuffle_buffer_tokens):
+                    self._emit(*self._pop_random())
+            else:
+                self._emit(arr, meta)
+        except BaseException as exc:
+            self._mark_failed(exc)
+            raise
+
+    def _pop_random(self) -> tuple[np.ndarray, _Meta]:
+        i = self._rng.randrange(len(self._buffer))
+        self._buffer[i], self._buffer[-1] = self._buffer[-1], self._buffer[i]
+        arr, meta = self._buffer.pop()
+        self._buffer_tokens -= int(arr.size)
+        return arr, meta
+
+    # ------------------------------------------------------------------ output
+    def _is_val(self, doc_id: str) -> bool:
+        h = hashlib.sha256(f"{self.split_seed}|val|{doc_id}".encode("utf-8", "surrogatepass")).digest()
+        return int.from_bytes(h[:8], "big") / float(1 << 64) < self.val_frac
+
+    def _emit(self, arr: np.ndarray, m: _Meta) -> None:
+        raw = arr.astype("<u2", copy=False).tobytes()
+        n = int(arr.size)
+        if self._is_val(m.doc_id):
+            if self._val is None:
+                self._val = _Stream(self.staging / "val.bin", "val")
+            self._val.add(raw, n, self._n_val, m)
+            self._n_val += 1
+        else:
+            if self._train is not None and self._train.tokens >= self.shard_tokens:
+                self._close_train()
+            if self._train is None:
+                self._train = _Stream(self.staging / f"train_{len(self._train_records):03d}.bin", "train")
+                self._train_local_starts.append(self._n_train)
+            self._train.add(raw, n, self._n_train, m)
+            self._n_train += 1
+        lic = self._licences.setdefault(m.licence, {"docs": 0, "tokens": 0})
+        lic["docs"] += 1
+        lic["tokens"] += n
+
+    def _close_train(self) -> None:
+        assert self._train is not None
+        self._train_records.append(self._train.finish())
+        self._train = None
+
+    # ------------------------------------------------------------------ lifecycle
+    def abort(self) -> None:
+        """Discard everything written so far (open or failed writer).  The published family is untouched.  A no-op once
+        the build left staging (``renamed``) or was kept there on purpose (``staged``)."""
+        if self._state not in ("open", "failed"):
+            return
+        for s in (self._val, self._train):
+            if s is not None:
+                s.close_quietly()
+        self._val = self._train = None
+        self._buffer = []
+        shutil.rmtree(self.staging, ignore_errors=True)
+        self._state = "aborted"
+
+    def __enter__(self) -> "FamilyShardWriter":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._state in ("open", "failed"):
+            failure = self._failure if self._state == "failed" else ""
+            self.abort()
+            if exc_type is None:
+                if failure:
+                    raise ShardWriterError(f"writer failed ({failure}): nothing was published and the staged data "
+                                           f"was discarded")
+                raise ShardWriterError("writer block exited without close(): nothing was published and the staged "
+                                       "data was discarded")
+
+    def close(self) -> dict[str, Any]:
+        """Finish the generation, verify it in staging, publish it atomically and return the manifest (plus
+        ``_generation``).  A failed writer aborts here and raises."""
+        if self._state == "failed":
+            failure = self._failure
+            self.abort()
+            raise ShardWriterError(f"writer failed earlier ({failure}): nothing was published and the staged data was "
+                                   f"discarded")
+        if self._state != "open":
+            raise ShardWriterError(f"writer is {self._state}")
+        try:
+            manifest, name = self._finalize()
+        except BaseException:
+            self.abort()  # no-op once the build is kept (staged) or the generation directory exists (renamed)
+            raise
+        self._state = "published"
+        return {**manifest, "_generation": name}
+
+    def _finalize(self) -> tuple[dict[str, Any], str]:
+        if self.dedup is None:
+            keys = np.frombuffer(self._id_keys, dtype=np.uint64)
+            if np.unique(keys).size != keys.size:
+                raise ShardWriterError("duplicate (or 64-bit-colliding) document ids: deduplicate by doc_id before writing")
+        while self._buffer:
+            self._emit(*self._pop_random())
+        if self._val is None or self._n_val == 0:
+            raise ShardWriterError(f"the split left no validation documents ({self._n_train} train); raise val_frac "
+                                   f"or add documents (verify_manifest needs a non-empty validation set)")
+        if self._train is None or self._n_train == 0:
+            raise ShardWriterError(f"the split left no training documents ({self._n_val} validation); lower val_frac")
+        val_rec = self._val.finish()
+        self._val = None
+        self._close_train()
+        n_val, n_train = self._n_val, self._n_train
+        for rec, start in zip(self._train_records, self._train_local_starts):
+            rec["doc_range"] = [n_val + start, n_val + start + rec["raw_docs"]]
+        train_tokens = sum(r["num_tokens"] for r in self._train_records)
+        total_tokens = val_rec["num_tokens"] + train_tokens
+        tok = self.tok
+        is_code = self.family == CODE_FAMILY
+        manifest: dict[str, Any] = {
+            "format_version": 2, "schema": SCHEMA, "family": self.family, "dtype": "uint16",
+            "dataset": f"orrery-v5/{self.family}", "config": "v5-family", "split": "train", "text_field": "text",
+            "document_format": "<|file_sep|>{path}\\n{code}<eos>" if is_code else "<|file_sep|>{text}<eos>",
+            "file_sep_encoding": "special-token-id", "file_sep_token_id": self.sep,
+            "tokenizer_dir": self._tok_rel,
+            "tokenizer_json_sha256": compute_tokenizer_sha256(self.tokenizer_dir),
+            "tokenizer_sidecars_sha256": compute_tokenizer_sidecars_sha256(self.tokenizer_dir),
+            "vocab_size": self.vocab_size, "bos_token_id": tok.bos_token_id, "eos_token_id": self.eos,
+            "pad_token_id": tok.pad_token_id, "unk_token_id": tok.unk_token_id,
+            "sources": self.sources, "gate_config_sha256": self.gate_config_sha256,
+            "doc_ranges": {"tokenizer_skip": [0, 0], "val": [0, n_val], "train": [n_val, n_val + n_train]},
+            "doc_counts": {"tokenizer_skip": 0, "val_raw_docs": n_val, "val_nonempty_docs": n_val,
+                           "train_raw_docs": n_train, "train_nonempty_docs": n_train, "total": n_val + n_train},
+            "token_counts": {"val": val_rec["num_tokens"], "train": train_tokens, "total": total_tokens},
+            "total_tokens": total_tokens, "total_documents": n_val + n_train, "target_train_tokens": train_tokens,
+            "licence_counts": {k: dict(v) for k, v in sorted(self._licences.items())},
+            "shuffle": {"seed": self.seed, "scope": "buffer" if self.shuffle_buffer > 1 else "none",
+                        "buffer_docs": self.shuffle_buffer, "buffer_tokens": self.shuffle_buffer_tokens},
+            "split_seed": self.split_seed, "val_frac": self.val_frac, "complete": True,
+            "doc_meta": {"schema": DOC_META_SCHEMA, "columns": list(DOC_META_COLUMNS), "source_join": "sources[].name"},
+            "shards": {"val": val_rec, "train_shards": self._train_records},
+        }
+        mp = self.staging / "manifest.json"
+        with open(mp, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(manifest, fh, indent=2, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _fsync_dir(self.staging)
+        _verify_generation_dir(self.staging, family=self.family)  # publish_generation's checks; a mismatch publishes nothing
+        manifest_sha = _file_sha256(mp)
+        name = self.generation_name or f"gen-{manifest_sha[:16]}"
+        gens = self.family_dir / GENERATIONS_DIR
+        gens.mkdir(exist_ok=True)
+        target = gens / name
+        if target.exists():
+            self._adopt_existing(target, name, manifest_sha)
+        else:
+            try:
+                _rename_with_retry(self.staging, target)
+            except OSError as exc:
+                self._state = "staged"  # the finished, verified build stays in staging; abort() must not delete it
+                named = f", {name!r}" if self.generation_name is not None else ""
+                raise ShardWriterError(
+                    f"the build is complete and verified in {self.staging} but could not be renamed to "
+                    f"{GENERATIONS_DIR}/{name} ({exc}); finish it later with {self._staging_call(named)} and do not "
+                    f"run remove_stale_staging before that") from exc
+        self._state = "renamed"  # the generation is complete on disk; abort() must not touch anything now
+        try:
+            _fsync_dir(gens)
+            _write_pointer(self.family_dir, name, manifest_sha)
+        except OSError as exc:
+            raise ShardWriterError(
+                f"generation {name!r} is complete but CURRENT.json could not be replaced ({exc}); re-point later with "
+                f"publish_generation({str(self.family_dir)!r}, {name!r}, family={self.family!r})") from exc
+        return manifest, name
+
+    def _staging_call(self, name_arg: str = "") -> str:
+        return f"publish_staging({str(self.family_dir)!r}, {self.staging.name!r}{name_arg}, family={self.family!r})"
+
+    def _adopt_existing(self, target: Path, name: str, manifest_sha: str) -> None:
+        """``generations/<name>`` already exists.  Reuse it only when the name is digest-derived, its manifest is
+        byte-identical to the staged one, and it passes the full verification; then the staged copy is redundant and
+        is deleted.  Otherwise keep the finished, verified build in staging (state ``staged``) and raise: CURRENT.json
+        is never pointed at a directory that was not verified here."""
+        if self.generation_name is not None:
+            reason = "generations are immutable and this name was given explicitly"
+        else:
+            reason = ""
+            try:
+                if _file_sha256(target / "manifest.json") != manifest_sha:
+                    reason = "its manifest.json differs from the staged one"
+                else:
+                    _verify_generation_dir(target, family=self.family)
+            except Exception as exc:  # any failure: the existing directory is not a usable copy of this build
+                reason = f"it fails verification ({type(exc).__name__}: {exc})"
+        if reason:
+            self._state = "staged"
+            raise ShardWriterError(
+                f"generation {target} already exists and {reason}; nothing was published. The complete, verified build "
+                f"is kept in {self.staging}: inspect or remove {target}, then finish with {self._staging_call()} (or "
+                f"pass a new name as the third argument); do not run remove_stale_staging before that")
+        shutil.rmtree(self.staging)  # byte-identical manifest + verified shards = the same content
