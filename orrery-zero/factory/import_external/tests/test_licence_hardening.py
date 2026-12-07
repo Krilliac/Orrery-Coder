@@ -415,7 +415,7 @@ def test_row_gate_quarantines_an_over_long_id(ids):
 
 def test_gate_version_bumped_for_the_licence_changes():
     import import_external
-    assert import_external.GATE_VERSION == "import-gate-1.2.0"
+    assert import_external.GATE_VERSION == "import-gate-1.3.0"
 
 
 # ---- cycle 3: bare-token and no-training scans read the NFKC views ----------------------------------------------
@@ -538,4 +538,4 @@ def test_cycle5_spdx_line_pattern_is_built_from_the_cap_constant():
 
 def test_cycle5_gate_version_bumped():
     import import_external
-    assert import_external.GATE_VERSION == "import-gate-1.2.0" != "import-gate-1.1.0"
+    assert import_external.GATE_VERSION == "import-gate-1.3.0" != "import-gate-1.1.0"

@@ -529,20 +529,35 @@ _COMPAT_BEFORE = re.compile(
 _COMPAT_AFTER = re.compile(r"^(?:[ \t\-]{0,2}compatib|[ \t]?-[ \t]?free\b)", re.IGNORECASE)
 # Value-level remark inside a ``License: X`` value: the whole value is the remark.
 _COMPAT = re.compile(r"compatib|\bnon[\s\-]?gpl\b|\bgpl[\s\-]?free\b|\bnot\s{1,4}(?:a\s{1,4})?gpl", re.IGNORECASE)
-# ``@license X`` docblock tags and ``License: X`` comment keys (PHP/WordPress/Drupal style headers).
+# ``@license X`` docblock tags and ``License: X`` comment keys (PHP/WordPress/Drupal style headers). The value is read up
+# to ``_KV_VALUE_MAX`` characters; a line the cap cut is ``uncertain`` (the file quarantines, see ``_kv_collect``).
+_KV_VALUE_MAX = 100
 _LICENSE_KV = re.compile(
     r"^[ \t]{0,20}(?:/\*{1,3}|\*|//{1,2}|#{1,3}|--|;{1,2}|<!--|\"\"\"|''')?[ \t]{0,4}"
-    r"(?:@licen[cs]e[ \t]{0,3}:?|licen[cs]e[ \t]{0,3}:)[ \t]{1,4}([^\r\n]{1,100})", re.IGNORECASE | re.MULTILINE)
+    r"(?:@licen[cs]e[ \t]{0,3}:?|licen[cs]e[ \t]{0,3}:)[ \t]{1,4}"
+    rf"([^\r\n]{{1,{_KV_VALUE_MAX}}})", re.IGNORECASE | re.MULTILINE)
 # Machine-readable declarations: JSON/TOML/YAML keys (``"license": "GPL-3.0"``, ``"licenses": ["MIT", "GPL-2.0"]``),
 # assignments (``__license__ = 'GPL'``, ``setup(license='GPL-3.0')``, gemspec ``s.license = ...``, Cargo ``license = ...``).
-# The key must stand alone (``sublicense``/``license_file`` do not match); every quoted value is classified separately.
+# The key must stand alone (``sublicense``/``license_file`` do not match). ``_LICENSE_DECL`` matches the key and the
+# opening of the value; ``_read_decl_values`` then reads every quoted value of the list or object array by hand, so no
+# count or length cap silently drops the tail (a cut is ``uncertain``).
 _LICENSE_DECL = re.compile(
     r"""(?<![A-Za-z0-9])(?:__)?licen[cs]e(?P<pl>s)?(?:__)?(?P<q>["'])?[ \t]{0,8}(?::|=>|:=|=)[ \t\r\n]{0,12}"""
-    r"""(?:\[[ \t\r\n]{0,12})?(?:\{[ \t\r\n]{0,12}["']?(?:type|name|spdx|id|text)["']?[ \t]{0,8}(?::|=)[ \t]{0,8})?"""
-    r"""(?P<vals>(?:["'][^"'\r\n]{1,100}["'](?![ \t]{0,8}:)(?:[ \t\r\n]{0,12},[ \t\r\n]{0,12})?){1,8})""", re.IGNORECASE)
-_QUOTED = re.compile(r"""["']([^"'\r\n]{1,100})["']""")
-# XML: <license>GPL-3.0</license>, <licenses><license><name>GNU ...</name>
-_LICENSE_XML = re.compile(r"<licen[cs]es?>[ \t\r\n]{0,8}(?:<name>[ \t]{0,4})?([^<\r\n]{1,100})<", re.IGNORECASE)
+    r"""(?P<open>\[[ \t\r\n]{0,12})?""", re.IGNORECASE)
+_DECL_OBJ_KEY = re.compile(r"""["']?(?:type|name|spdx|id|text|license)["']?[ \t]{0,8}(?::|=>|=)[ \t]{0,8}["']([^"'\r\n]*)["']""",
+                           re.IGNORECASE)
+_DECL_VALUE_MAX = 1000   # characters of one quoted declaration value read
+_DECL_LIST_MAX = 64      # values (or objects) of one declaration list read
+_DECL_OBJ_MAX = 1000     # characters of one ``{...}`` list element read
+_XML_READ_MAX = 2000     # characters after ``<license>`` read
+_JSON_MAX = 1 << 20      # json documents above this size are not parsed (a licence key in one is uncertain)
+_YAML_BLOCK_LINES = 200
+_YAML_KEY = re.compile(r"""^([ \t]*)(?:-[ \t]+)*["']?licen[cs]es?["']?[ \t]*:(?:[ \t]+(.*))?$""", re.IGNORECASE)
+_LICENSE_KEY_ANY = re.compile(r"""licen[cs]es?["']?[ \t]{0,8}[:=]""", re.IGNORECASE)
+_LICENSE_JSON_KEY = re.compile(r"""^licen[cs]es?$""", re.IGNORECASE)
+_JSON_VALUE_KEYS = frozenset(("type", "name", "spdx", "id", "text", "license"))
+_XML_OPEN = re.compile(r"<licen[cs]es?>", re.IGNORECASE)
+_XML_VALUE = re.compile(r"\s*(?:<name>\s*)?(?:<!\[CDATA\[)?([^<\]]*)", re.IGNORECASE)
 _KV_TAIL = re.compile(r"(?:\*/|-->|\"\"\"|''')[\s\S]{0,8}$")
 # Lines that may precede the licence comment without being code: tags, package/module lines, encoding cookies.
 _PREAMBLE = re.compile(
@@ -555,7 +570,7 @@ _BARE_TOKEN = re.compile(r"\b(?:A|L)?GPL(?:v?[23](?:\.[01])?)?\+?(?![A-Za-z0-9])
 # Short forms that are ordinary words when lower-case (cpl, epl, osl) are matched in capitals only.
 _BARE_TOKEN_CS = re.compile(r"\b(?:EPL|OSL|CDDL|CPL|GFDL|SSPL|ODbL|MS-RL|CeCILL(?:-[A-C0-9.]{1,4})?)(?:-?[0-9](?:\.[0-9])?)?(?![A-Za-z0-9])")
 _SPDX_LINE_MAX = 300  # characters of an SPDX line read (the pattern below); see ``FileLicenceScanner.scan``
-_SPDX_LINE = re.compile(r"SPDX-License-Identifier[ \t]{0,4}:[ \t]{0,4}([^\r\n]{1,300})", re.IGNORECASE)
+_SPDX_LINE = re.compile(rf"SPDX-License-Identifier[ \t]{{0,4}}:[ \t]{{0,4}}([^\r\n]{{1,{_SPDX_LINE_MAX}}})", re.IGNORECASE)
 _SPDX_TAIL = re.compile(r"(?:\*/|-->|\"\"\"|'''|#}|\*\))\s{0,8}$")
 _NO_TRAIN = tuple(re.compile(rx, re.IGNORECASE) for rx in (
     r"\bnot\s{1,8}(?:be\s{1,8})?used\s{1,8}(?:to|for)\s{1,8}(?:train|training)\b",
@@ -694,30 +709,249 @@ class FileLicenceScanner:
         after = text[end:end + 16]
         return _COMPAT_BEFORE.search(before) is not None or _COMPAT_AFTER.match(after) is not None
 
-    def _kv_values(self, text: str) -> Iterable[str]:
+    @staticmethod
+    def _read_decl_values(text: str, pos: int, opened: bool, bad: list[str]) -> list[str]:
+        """Quoted values after a declaration key (``_LICENSE_DECL`` ended at ``pos``): a single value, or with
+        ``opened`` every element of a ``[...]`` list (quoted strings, or ``{type: ..}`` objects whose type/name/spdx/id/
+        text values are read). A value or object longer than its cap, a list longer than ``_DECL_LIST_MAX``, and a list
+        that does not close after its last element append to ``bad`` (the value was never fully read)."""
+        out: list[str] = []
+        n = len(text)
+        i = pos
+        count = 0
+        while True:
+            while i < n and text[i] in " \t\r\n":
+                i += 1
+            if i >= n:
+                break
+            ch = text[i]
+            if count >= _DECL_LIST_MAX:
+                bad.append("list_too_long")
+                break
+            if ch in "\"'":
+                j = i + 1
+                lim = min(n, i + 1 + _DECL_VALUE_MAX)
+                while j < lim and text[j] not in "\"'\r\n":
+                    j += 1
+                if j >= lim:
+                    if j < n and text[j] not in "\"'\r\n":
+                        bad.append("value_too_long")
+                    break
+                if text[j] in "\r\n":
+                    break
+                k = j + 1
+                while k < n and text[k] in " \t":
+                    k += 1
+                if k < n and text[k] == ":":  # a quoted key, not a value
+                    break
+                out.append(text[i + 1:j].strip())
+                count += 1
+                i = j + 1
+            elif ch == "{" and (opened or count == 0):
+                end = text.find("}", i, i + _DECL_OBJ_MAX)
+                if end < 0:
+                    bad.append("object_too_long")
+                    break
+                found = [m.group(1).strip() for m in _DECL_OBJ_KEY.finditer(text, i, end)]
+                if not found:
+                    break
+                out.extend(found)
+                count += 1
+                i = end + 1
+            else:
+                break
+            if not opened:
+                break
+            while i < n and text[i] in " \t\r\n":
+                i += 1
+            if i < n and text[i] == ",":
+                i += 1
+                continue
+            if i < n and text[i] != "]":
+                bad.append("list_not_closed")
+            break
+        return out
+
+    @staticmethod
+    def _yaml_values(text: str, bad: list[str]) -> list[str]:
+        """Values under ``license:`` / ``licenses:`` keys of a YAML document: a scalar, a flow list ``[a, b]`` (it may
+        span lines), or a block list (``- item``, ``- type: X``, ``- {type: X}``) / nested mapping. Line based, no YAML
+        library. Anything it cannot read (a block scalar ``|``/``>``, an unclosed flow list, a block longer than
+        ``_YAML_BLOCK_LINES`` lines) appends to ``bad``."""
+        out: list[str] = []
+        lines = text.split("\n")
+
+        def clean(v: str) -> str:
+            v = re.sub(r"[ \t]+#.*$", "", v.strip()).strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                v = v[1:-1]
+            return v.strip()
+
+        def flow(body: str, idx: int) -> None:
+            buf = body
+            j = idx
+            while "]" not in buf and j + 1 < len(lines) and j - idx < _YAML_BLOCK_LINES:
+                j += 1
+                buf += " " + lines[j]
+            if "]" not in buf:
+                bad.append("yaml_flow_unclosed")
+                return
+            if "{" in buf:
+                out.extend(clean(m.group(1)) for m in re.finditer(
+                    r"(?:type|name|spdx|id|text|license)[ \t]*:[ \t]*([^,}\]]+)", buf, re.I))
+                return
+            items = buf[:buf.index("]")].split(",")
+            if len(items) > _DECL_LIST_MAX:
+                bad.append("yaml_list_too_long")
+            out.extend(clean(x) for x in items[:_DECL_LIST_MAX] if clean(x))
+
+        for idx, line in enumerate(lines):
+            m = _YAML_KEY.match(line.rstrip("\r"))
+            if not m:
+                continue
+            indent = len(m.group(1).expandtabs(8))
+            rest = clean(m.group(2) or "") if (m.group(2) or "").strip()[:1] not in ("[", "{") else (m.group(2) or "").strip()
+            if rest.startswith("["):
+                flow(rest[1:], idx)
+            elif rest.startswith("{"):
+                out.extend(clean(x.group(1)) for x in re.finditer(
+                    r"(?:type|name|spdx|id|text|license)[ \t]*:[ \t]*([^,}]+)", rest, re.I))
+            elif rest in ("|", ">", "|-", ">-", "|+", ">+"):
+                bad.append("yaml_block_scalar")
+            elif rest:
+                out.append(rest)
+            else:
+                taken = 0
+                for j in range(idx + 1, len(lines)):
+                    ln = lines[j].rstrip("\r")
+                    if not ln.strip() or ln.lstrip().startswith("#"):
+                        continue
+                    ind = len(ln) - len(ln.lstrip())
+                    body = ln.strip()
+                    if ind < indent or (ind == indent and not body.startswith("-")):
+                        break
+                    taken += 1
+                    if taken > _YAML_BLOCK_LINES:
+                        bad.append("yaml_block_too_long")
+                        break
+                    if body.startswith("-"):
+                        body = body[1:].strip()
+                    km = re.match(r"(?:type|name|spdx|id|text|license)[ \t]*:[ \t]*(.*)$", body, re.I)
+                    if km:
+                        body = km.group(1)
+                    elif re.match(r"[A-Za-z_][\w\-]*[ \t]*:([ \t]|$)", body):
+                        continue  # another key of the same mapping (url, file ...)
+                    if body.startswith("{"):
+                        out.extend(clean(x.group(1)) for x in re.finditer(
+                            r"(?:type|name|spdx|id|text|license)[ \t]*:[ \t]*([^,}]+)", body, re.I))
+                    elif body.startswith("["):
+                        flow(body[1:], j)
+                    elif clean(body):
+                        out.append(clean(body))
+        return out
+
+    @staticmethod
+    def _json_values(text: str, bad: list[str]) -> Optional[list[str]]:
+        """Every string under a ``license`` / ``licenses`` key of a JSON document, walking every list element and
+        object (``type``/``name``/``spdx``/``id``/``text``/``license`` values), duplicate keys included. ``None`` when
+        the document is too large or does not parse (the caller falls back to the regex path)."""
+        if len(text) > _JSON_MAX:
+            return None
+
+        class _Pairs(list):
+            pass
+
+        try:
+            doc = json.loads(text, object_pairs_hook=_Pairs)
+        except (ValueError, RecursionError):
+            return None
+        out: list[str] = []
+
+        def under(node: Any, depth: int) -> None:
+            if depth > 200:
+                bad.append("json_too_deep")
+            elif isinstance(node, str):
+                out.append(node.strip())
+            elif isinstance(node, _Pairs):
+                for k, v in node:
+                    if k.lower() in _JSON_VALUE_KEYS or _LICENSE_JSON_KEY.match(k):
+                        under(v, depth + 1)
+            elif isinstance(node, list):
+                for v in node:
+                    under(v, depth + 1)
+
+        def walk(node: Any, depth: int) -> None:
+            if depth > 200:
+                bad.append("json_too_deep")
+            elif isinstance(node, _Pairs):
+                for k, v in node:
+                    if _LICENSE_JSON_KEY.match(k):
+                        under(v, depth + 1)
+                    walk(v, depth + 1)
+            elif isinstance(node, list):
+                for v in node:
+                    walk(v, depth + 1)
+
+        walk(doc, 0)
+        return out
+
+    def _kv_collect(self, text: str, lang: Optional[str]) -> tuple[list[str], list[str]]:
+        """Every licence value declared by a comment key, declaration, manifest field or XML element, and the list of
+        reasons a declaration was found but not fully read (value cut by a cap, list not closed, a JSON/YAML document
+        that cannot be read). A non-empty second list quarantines the file unless a drop is found in what was read."""
+        values: list[str] = []
+        bad: list[str] = []
+        label = (lang or "").strip().lower()
         for m in _LICENSE_KV.finditer(text):
-            yield _KV_TAIL.sub("", m.group(1)).strip(" \t*#/")
+            raw = m.group(1)
+            if label in ("yaml", "yml") and raw.lstrip()[:1] in ("[", "{", "|", ">"):
+                continue  # a YAML list / mapping / block scalar value: ``_yaml_values`` reads it
+            if len(raw) == _KV_VALUE_MAX and m.end() < len(text) and text[m.end()] not in "\r\n":
+                bad.append("kv_value_cut")  # the cap cut the line: the rest was never read
+            values.append(_KV_TAIL.sub("", raw).strip(" \t*#/"))
+        json_vals = self._json_values(text, bad) if label in ("json", "jsonc") else None
+        json_ok = json_vals is not None
+        if json_ok:
+            values.extend(json_vals)
+        elif label in ("json", "jsonc") and _LICENSE_KEY_ANY.search(text):
+            bad.append("json_unreadable")
+        decl_bad: list[str] = []
         for m in _LICENSE_DECL.finditer(text):
             # a plural bare name (``LICENSES = ['MIT', 'GPL']``) is a licence picker in code, not a declaration; the
             # plural counts only as a quoted key (``"licenses": [...]``) or an attribute (``spec.licenses = [...]``)
             if m.group("pl") and not m.group("q") and (m.start() == 0 or text[m.start() - 1] != "."):
                 continue
-            for q in _QUOTED.finditer(m.group("vals")):
-                yield q.group(1).strip()
-        for m in _LICENSE_XML.finditer(text):
-            yield m.group(1).strip()
+            values.extend(self._read_decl_values(text, m.end(), bool(m.group("open")), decl_bad))
+        if not json_ok:
+            bad.extend(decl_bad)  # a parsed JSON document was read in full: the hand reader is only extra drop evidence
+        if label in ("yaml", "yml"):
+            values.extend(self._yaml_values(text, bad))
+        for m in _XML_OPEN.finditer(text):
+            rest = text[m.end():m.end() + _XML_READ_MAX]
+            vm = _XML_VALUE.match(rest)
+            if vm is None:
+                continue
+            if vm.end() >= len(rest) and len(rest) == _XML_READ_MAX:
+                bad.append("xml_value_cut")
+            values.append(vm.group(1).strip())
+        return values, bad
 
-    def _kv_reason(self, text: str) -> Optional[tuple[str, str]]:
-        """``@license X`` / ``License: X`` comment keys and machine-readable declarations (JSON/TOML/YAML keys,
+    def _kv_reason(self, text: str, lang: Optional[str] = None) -> tuple[Optional[tuple[str, str]], list[str]]:
+        """``@license X`` / ``License: X`` comment keys and machine-readable declarations (JSON/YAML/TOML keys,
         ``license = ...`` assignments, XML elements): each value is classified through the policy (compatibility
-        remarks skipped)."""
-        for value in self._kv_values(text):
+        remarks skipped). Returns ``(drop, uncertain)``: ``drop`` is ``(reason, value)`` for the first copyleft or
+        restricted value, ``uncertain`` the reasons a declaration was not fully read (see ``_kv_collect``). A value the
+        policy cannot classify quarantines (``unknown_value``); a file with no licence key at all is allowed."""
+        values, bad = self._kv_collect(text, lang)
+        for value in values:
             if not value or _COMPAT.search(value):
                 continue
             reason, _ids = self.policy.evaluate_file_expression(value)
             if reason in ("copyleft_spdx", "copyleft_disjunction", "restricted_spdx", "no_training_terms"):
-                return ("copyleft_header" if reason == "copyleft_spdx" else reason), value[:80]
-        return None
+                return (("copyleft_header" if reason == "copyleft_spdx" else reason), value[:80]), bad
+            if reason == "unknown_spdx" and not bad:
+                bad = ["unknown_value"]  # a declared licence the policy cannot classify is never admitted
+        return None, bad
 
     def scan(self, text: str, lang: Optional[str] = None, parsers: Any = None) -> FileLicence:
         """``lang`` selects the comment syntax of the body bare-token scan (see ``_body_comment_lines``); ``parsers``
@@ -769,7 +1003,11 @@ class FileLicenceScanner:
                 res.copyleft_hits.append(f"restricted:{name}")
                 res.drop_reason = "restricted_licence"
                 return res
-        kv = self._kv_reason(text)
+        kv, kv_bad = self._kv_reason(text, lang)
+        if kv_bad:
+            # a licence key was found but its value was cut by a cap or cannot be read: never admitted (a drop found in
+            # the part that was read, above, or by a later scan, still wins)
+            res.unknown_spdx.append("key:" + ",".join(sorted(set(kv_bad)))[:80])
         if kv is not None:
             res.copyleft_hits.append(f"key:{kv[1]}")
             res.drop_reason = kv[0]
