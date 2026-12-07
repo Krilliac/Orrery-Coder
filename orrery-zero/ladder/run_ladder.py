@@ -2080,6 +2080,15 @@ def _device_type(rec: dict[str, Any]) -> str | None:
     return str(dev).split(":")[0] if dev else None
 
 
+def _cli_value_ok(key: str, value: Any) -> bool:
+    """True when ``value`` is one ``apply_lang_cli`` could have produced for ``key`` (never None; str dir, int tokens)."""
+    if key == "heldout_lang_dir":
+        return isinstance(value, str)
+    if key == "heldout_lang_tokens":
+        return isinstance(value, int) and not isinstance(value, bool)
+    return False
+
+
 def receipt_cli_overrides(spec: dict[str, Any], rec: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     """``(overrides, problems)``: the spec fields ``rec`` took from the command line, validated against the allow list.
 
@@ -2093,13 +2102,16 @@ def receipt_cli_overrides(spec: dict[str, Any], rec: dict[str, Any]) -> tuple[di
     recorded = rec.get("cli_overrides")
     if recorded is None:
         current = {k: portable_value(spec.get(k), WORK_ROOT) for k in CLI_OVERRIDE_KEYS}
-        return {k: old[k] for k in CLI_OVERRIDE_KEYS if k in old and old[k] != spec.get(k) and old[k] != current[k]}, []
+        return {k: old[k] for k in CLI_OVERRIDE_KEYS if k in old and _cli_value_ok(k, old[k])
+                 and old[k] != spec.get(k) and old[k] != current[k]}, []
     if not isinstance(recorded, dict):
         return {}, [f"cli_overrides is not an object ({recorded!r})"]
     problems = [f"cli_overrides names {k!r}, which is not an allow-listed run-time override {list(CLI_OVERRIDE_KEYS)}"
                 for k in sorted(recorded) if k not in CLI_OVERRIDE_KEYS]
     problems += [f"cli_overrides[{k!r}]={v!r} disagrees with the receipt's spec value {old.get(k)!r}"
                  for k, v in sorted(recorded.items()) if k in CLI_OVERRIDE_KEYS and old.get(k) != v]
+    problems += [f"cli_overrides[{k!r}]={v!r} is not a value the command line can produce"
+                 for k, v in sorted(recorded.items()) if k in CLI_OVERRIDE_KEYS and not _cli_value_ok(k, v)]
     return ({} if problems else dict(recorded)), problems
 
 
