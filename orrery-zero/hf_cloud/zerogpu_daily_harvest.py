@@ -225,8 +225,9 @@ def load_ledger(ledger_path: Path | None = None) -> dict[str, Any]:
 
 LOCK_TIMEOUT_SECONDS = 120.0
 # How long a caller that finds the lock file but no ledger waits for the creating call to write it before it refuses
-# (a deleted ledger). The creator's critical section is a load-check-save, so this is generous.
-LEDGER_MISSING_GRACE_S = 1.0
+# (a deleted ledger). The creator's critical section is a load-check-save, but it can be descheduled for seconds on
+# a loaded machine, so the bound is generous; a genuinely deleted ledger only costs this long before it is refused.
+LEDGER_MISSING_GRACE_S = 15.0
 
 
 def _lock_path(ledger_path: Path) -> Path:
