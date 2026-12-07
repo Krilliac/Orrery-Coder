@@ -101,13 +101,13 @@ def numeric_record(kind: str = "bf16", normalized: float = 0.004, std: float = 2
     tol = QP.NUMERIC_NORMALIZED_TOLERANCE[kind]
     prompts = []
     for i in range(QP.NUMERIC_PROMPT_COUNT):
-        server = [[100 + j, -0.25 - j] for j in range(QP.NUMERIC_TOP_K)]
+        server = [[100 + 10 * i + j, -0.25 - j] for j in range(QP.NUMERIC_TOP_K)]  # distinct per prompt, as real prompts are
         at = [lp + (normalized * std if j == 1 else 0.0) for j, (_, lp) in enumerate(server)]
         ranked = [[sid, lp] for (sid, _), lp in zip(server, at)]
         if not top1:
             ranked[0], ranked[1] = ranked[1], ranked[0]
         gap = max(abs(lp - t) for (_, lp), t in zip(server, at))
-        prompts.append({"n_tokens": 10 + i, "server_top": server, "torch_top": ranked, "torch_at_server_top": at,
+        prompts.append({"prompt_index": i, "n_tokens": 10 + i, "server_top": server, "torch_top": ranked, "torch_at_server_top": at,
                         "logit_std": std, "gap": gap, "normalized_gap": gap / std, "top1_agree": top1})
     worst = max(p["normalized_gap"] for p in prompts)
     return {"prompt_set": QP.NUMERIC_PROMPT_SET, "prompts_sha256": QP.NUMERIC_PROMPTS_SHA256, "top_k": QP.NUMERIC_TOP_K,
@@ -438,6 +438,9 @@ def _loosened_tolerance(r):
         (lambda r: r.update(numeric_check=numeric_record(normalized=0.03)), "fails when judged again"),
         (lambda r: r["datasets"]["mbpp_sanitized"].update(n_tasks=258), "no MBPP-sanitized dataset record"),
         (lambda r: r["datasets"]["mbpp_sanitized"].update(sha256="c" * 63), "no MBPP-sanitized dataset record"),
+        (lambda r: r["datasets"]["mbpp_sanitized"].update(sha256="c" * 65), "no MBPP-sanitized dataset record"),  # X3
+        (lambda r: r["datasets"]["mbpp_sanitized"].update(sha256="c" * 64 + "\n"), "no MBPP-sanitized dataset record"),
+        (lambda r: r["datasets"]["mbpp_sanitized"].update(sha256="C" * 64), "no MBPP-sanitized dataset record"),
         (lambda r: r["datasets"].pop("mbpp_sanitized"), "no MBPP-sanitized dataset record"),
     ],
 )
@@ -460,9 +463,11 @@ def test_a_numeric_check_within_its_types_tolerance_is_accepted(tmp_path, kind):
 
 
 def test_a_short_reference_sha_is_refused(env):
-    """Mutant R14: the reference GGUF hash must be a full 64-character sha256."""
+    """Mutant R14: the reference GGUF hash must be a full 64-character sha256 (X3: the whole string, lowercase hex)."""
     refuse(env, lambda r: r["reference"].update(gguf_sha256="f" * 63), "no reference GGUF recorded")
     refuse(env, lambda r: r["reference"].update(gguf_sha256="f" * 65), "no reference GGUF recorded")
+    refuse(env, lambda r: r["reference"].update(gguf_sha256="f" * 63 + "g"), "no reference GGUF recorded")
+    refuse(env, lambda r: r["reference"].update(gguf_sha256="f" * 64 + "\n"), "no reference GGUF recorded")
 
 
 def _grow(probe: str, n: int):
@@ -603,3 +608,119 @@ def test_main_refuses_when_the_gguf_changes_between_the_gate_check_and_the_uploa
     with pytest.raises(ValueError, match="changed between the quant gate check and the upload snapshot"):
         push_to_hf.main(["--dir", str(rel), "--repo-id", "u/m", "--include-gguf", str(g)])
     assert "names" not in _FakeApi.seen
+
+
+# ---- cycle 6: internal-consistency checks on the recorded numeric pairs (each is a forged receipt that is otherwise
+# self-consistent: every derived field is recomputed, so only the named check can refuse it) ----
+def _rebuild(i, *, server=None, torch_top=None, at=None, **fields):
+    """Replace prompt ``i``'s pairs and recompute its gap / normalized gap / top-1 and the record's max and ok."""
+    def mutate(r):
+        n = r["numeric_check"]
+        p = n["prompts"][i]
+        p["server_top"] = server if server is not None else p["server_top"]
+        p["torch_top"] = torch_top if torch_top is not None else p["torch_top"]
+        p["torch_at_server_top"] = at if at is not None else p["torch_at_server_top"]
+        p.update(fields)
+        p["gap"] = max(abs(lp - t) for (_, lp), t in zip(p["server_top"], p["torch_at_server_top"]))
+        p["normalized_gap"] = p["gap"] / p["logit_std"]
+        p["top1_agree"] = p["server_top"][0][0] == p["torch_top"][0][0]
+        n["max_normalized_gap"] = max(q["normalized_gap"] for q in n["prompts"])
+        n["max_gap"] = max(q["gap"] for q in n["prompts"])
+    return mutate
+
+
+def _prompt(i):
+    return numeric_record()["prompts"][i]
+
+
+def test_a_consistent_rebuild_is_still_accepted(env):
+    """The forged-receipt helper itself must not trip any check (otherwise the tests below prove nothing)."""
+    g, rel, r = env
+    rec = json.loads(r.read_text(encoding="utf-8"))
+    _rebuild(3)(rec)
+    assert check(g, write(r, rec), rel)["verdict"] == "PASS"
+
+
+def _torch_value_differs(r):
+    p = r["numeric_check"]["prompts"][3]
+    top = [list(x) for x in p["torch_top"]]
+    top[1][1] -= 0.5  # token top[1][0] is also in torch_at_server_top, with the old value
+    _rebuild(3, torch_top=top)(r)
+
+
+def _server_ids_repeat(r):
+    p = _prompt(2)
+    server = [list(x) for x in p["server_top"]]
+    server[3][0] = server[1][0]
+    _rebuild(2, server=server)(r)
+
+
+def _torch_ids_repeat(r):
+    p = _prompt(2)
+    top = [list(x) for x in p["torch_top"]]
+    top[4] = list(top[3])
+    _rebuild(2, torch_top=top)(r)
+
+
+def _server_logprob_positive(r):
+    p = _prompt(6)
+    server = [list(x) for x in p["server_top"]]
+    server[2][1] = 0.25
+    _rebuild(6, server=server, at=[lp for _, lp in server])(r)
+
+
+def _torch_logprob_positive(r):
+    p = _prompt(6)
+    at = list(p["torch_at_server_top"])
+    at[4] = 0.5
+    server = [list(x) for x in p["server_top"]]
+    server[4][1] = 0.5
+    top = [list(x) for x in p["torch_top"]]
+    top[4][1] = 0.5
+    _rebuild(6, server=server, torch_top=top, at=at)(r)
+
+
+def _duplicate_record(r):
+    prompts = r["numeric_check"]["prompts"]
+    dup = dict(prompts[0], prompt_index=4, n_tokens=prompts[4]["n_tokens"])
+    prompts[4] = dup
+
+
+def _same_index_twice(r):
+    r["numeric_check"]["prompts"][4]["prompt_index"] = 3
+
+
+def _extra_record(r):
+    r["numeric_check"]["prompts"].append(dict(_prompt(0), prompt_index=9, server_top=[[900 + j, -1.0 - j] for j in range(5)],
+                                              torch_top=[[900 + j, -1.0 - j] for j in range(5)],
+                                              torch_at_server_top=[-1.0 - j for j in range(5)]))
+
+
+@pytest.mark.parametrize(
+    "mutate,match",
+    [
+        (_torch_value_differs, "PyTorch logprob for token .* in torch_at_server_top but"),
+        (_server_ids_repeat, "prompt 2's server top-k ids are not unique"),
+        (_torch_ids_repeat, "prompt 2's PyTorch top-k ids are not unique"),
+        (_server_logprob_positive, "prompt 6 has a logprob above 0"),
+        (_torch_logprob_positive, "prompt 6 has a logprob above 0"),
+        (_duplicate_record, "prompt 4 repeats the figures of prompt 0"),
+        (_same_index_twice, "record 4 has prompt_index 3, not 4"),
+        (_extra_record, "per-prompt records missing or extra"),
+        (_rebuild(1, n_tokens=0), "prompt 1's n_tokens 0"),
+        (_rebuild(1, n_tokens=21), "prompt 1's n_tokens 21"),  # the prompt is 20 bytes: no tokenizer emits more tokens
+        (_rebuild(1, n_tokens=True), "prompt 1's n_tokens True"),
+        (_rebuild(1, n_tokens="12"), "prompt 1's n_tokens '12'"),
+        (_rebuild(1, prompt_index=True), "record 1 has prompt_index True"),
+        (lambda r: r["numeric_check"]["prompts"][1].pop("n_tokens"), "prompt 1's n_tokens None"),
+        (lambda r: r["numeric_check"]["prompts"][1].pop("prompt_index"), "record 1 has prompt_index None"),
+    ],
+)
+def test_forged_numeric_receipts_with_inconsistent_pairs_are_refused(env, mutate, match):
+    refuse(env, mutate, match)
+
+
+def test_negative_token_ids_are_malformed(env):
+    """Mutant X4: a token id below 0 is not a token id (in the server's or PyTorch's list)."""
+    refuse(env, _edit_prompt(2, server_top=[[-1 if j == 0 else 100 + j, -0.25 - j] for j in range(5)]), "prompt 2 has malformed")
+    refuse(env, _edit_prompt(2, torch_top=[[-5 if j == 4 else 100 + j, -0.25 - j] for j in range(5)]), "prompt 2 has malformed")

@@ -50,6 +50,12 @@ NUMERIC_PROMPT_SET = "orrery-numeric-v1"
 # sha256 of json.dumps(quant_release_gate.NUMERIC_PROMPTS): the set id names exactly these prompts (a test pins it).
 NUMERIC_PROMPTS_SHA256 = "6c1a3c8a0d3c74600fd5f23b2454d79f2d14c4b10a896ed0cbed95b17531291a"
 NUMERIC_PROMPT_COUNT = 9
+# UTF-8 byte length of each prompt of the set (a test pins them to quant_release_gate.NUMERIC_PROMPTS). A tokenizer run
+# with add_special_tokens=False cannot emit more tokens than bytes, so a record's n_tokens above this is impossible.
+# The exact token counts are NOT pinned: they depend on the tokenizer, which the gate takes from --tokenizer-dir (the
+# release tokenizer is not fixed by this repo; the test tokenizer gives different counts than the Orrery one), so only
+# this tokenizer-independent bound and n_tokens >= 1 can be checked.
+NUMERIC_PROMPT_MAX_TOKENS = (25, 20, 19, 19, 21, 535, 525, 418, 614)
 NUMERIC_TOP_K = 5
 # The numeric check's metric. Per prompt: gap = max |llama-server logprob - PyTorch logprob| over the server's top-k next
 # tokens; normalized gap = gap / the PyTorch next-token logit standard deviation over the whole vocabulary (population
@@ -75,9 +81,49 @@ NUMERIC_REFERENCE_DTYPE = "float32"
 # Rule: tolerance >= 2x the worst honest gap and <= 0.5x the smallest bug gap over all scales; the value is the
 # geometric mean of the two bounds. bf16 [0.02404, 0.02893] -> 0.0264 (2.2x the worst honest gap, 1/2.2 of RoPE x1.1;
 # the narrowest band); f16 [0.00101, 0.03039] -> 0.0055; f32 [0.00144, 0.03039] -> 0.0066.
+# The band was calibrated on llama.cpp commit 52f6e0247 (``llama-server --version``: "version: 1.0.0-dev (build 1,
+# commit 52f6e0247)", the Ollama build), ctx 512, CPU, -ngl 0 (``NUMERIC_CALIBRATION`` below; the gate adds a receipt
+# warning when a run differs from any of those). calibrate_quant_numeric.py records the build's hashes and version.
 # UNVERIFIED: a real trained checkpoint, GPU offload (n_gpu_layers > 0) and other llama-server builds; the receipt
 # records every per-prompt figure so a miss can be re-examined.
 NUMERIC_NORMALIZED_TOLERANCE = MappingProxyType({"f32": 0.0066, "f16": 0.0055, "bf16": 0.0264})
+NUMERIC_CALIBRATION = MappingProxyType({
+    "llama_cpp_commit": "52f6e0247", "llama_server_version": "version: 1.0.0-dev (build 1, commit 52f6e0247)",
+    "ctx_size": 512, "n_gpu_layers": 0, "device": "cpu"})
+_COMMIT_IN_VERSION = (re.compile(r"\bcommit\s+([0-9a-f]{7,40})\b"), re.compile(r"\(([0-9a-f]{7,40})\)"))
+
+
+def calibration_warnings(runtime: Any, *, ctx_size: Any, n_gpu_layers: Any) -> list[str]:
+    """Receipt warnings (not voids) for a numeric check run away from the build and settings the band was calibrated on.
+
+    ``runtime``: the receipt's ``runtime`` section (``runtime["llama_server"]["version"]["output"]`` is the server's
+    ``--version`` text). A different llama-server version line or commit, an unreadable version, ``n_gpu_layers`` above
+    0 or a ctx other than ``NUMERIC_CALIBRATION["ctx_size"]`` each add one entry. Empty when the run matches."""
+    cal = NUMERIC_CALIBRATION
+    out: list[str] = []
+    server = runtime.get("llama_server") if isinstance(runtime, dict) else None
+    version = server.get("version") if isinstance(server, dict) else None
+    text = version.get("output") if isinstance(version, dict) else None
+    if not isinstance(text, str) or not text.strip():
+        out.append("numeric band: the llama-server version was not recorded, so the build cannot be compared with the "
+                   f"calibration build (commit {cal['llama_cpp_commit']})")
+    else:
+        commit = next((m.group(1) for rx in _COMMIT_IN_VERSION if (m := rx.search(text))), None)
+        if commit is None:
+            out.append(f"numeric band: no commit found in the llama-server version output; the band was calibrated on "
+                       f"commit {cal['llama_cpp_commit']}")
+        elif not (commit.startswith(cal["llama_cpp_commit"]) or cal["llama_cpp_commit"].startswith(commit)):
+            out.append(f"numeric band: llama-server commit {commit} differs from the calibration build "
+                       f"{cal['llama_cpp_commit']}")
+        first = text.strip().splitlines()[0].strip()
+        if first != cal["llama_server_version"]:
+            out.append(f"numeric band: llama-server version {first!r} differs from the calibration build "
+                       f"{cal['llama_server_version']!r}")
+    if not (type(n_gpu_layers) is int and n_gpu_layers == cal["n_gpu_layers"]):
+        out.append(f"numeric band: n_gpu_layers is {n_gpu_layers!r}; the band was calibrated with -ngl {cal['n_gpu_layers']} (CPU)")
+    if not (type(ctx_size) is int and ctx_size == cal["ctx_size"]):
+        out.append(f"numeric band: ctx_size is {ctx_size!r}; the band was calibrated at ctx {cal['ctx_size']}")
+    return out
 
 
 class OneOf(tuple):
@@ -207,9 +253,34 @@ def numeric_prompt_figures(entry: Any, k: int = NUMERIC_TOP_K) -> dict[str, Any]
 
 
 def judge_numeric(figures: list[dict[str, Any]], tolerance: float) -> tuple[float, bool]:
-    """(largest normalized gap, ok): ok when it is within ``tolerance`` and every prompt's top-1 agrees."""
+    """(largest normalized gap, ok): ok when it is within ``tolerance`` and every prompt's top-1 agrees.
+
+    "Within" is inclusive: a normalized gap exactly equal to the tolerance passes (``<=``). The band is a closed
+    interval chosen as a geometric mean with a 2x margin each side, so nothing depends on the boundary; the choice is
+    pinned by a test so a change to ``<`` is deliberate."""
     worst = max(f["normalized_gap"] for f in figures)
     return worst, worst <= tolerance and all(f["top1_agree"] for f in figures)
+
+
+def _prompt_consistency_gaps(i: int, entry: dict[str, Any]) -> list[str]:
+    """Internal-consistency problems of one prompt record whose pairs are well formed (``numeric_prompt_figures`` passed)."""
+    out: list[str] = []
+    server, torch_top, at_server = entry["server_top"], entry["torch_top"], entry["torch_at_server_top"]
+    if len({p[0] for p in server}) != len(server):
+        out.append(f"numeric check: prompt {i}'s server top-k ids are not unique")
+    if len({p[0] for p in torch_top}) != len(torch_top):
+        out.append(f"numeric check: prompt {i}'s PyTorch top-k ids are not unique")
+    if any(p[1] > 0 for p in server) or any(p[1] > 0 for p in torch_top) or any(x > 0 for x in at_server):
+        out.append(f"numeric check: prompt {i} has a logprob above 0")
+    torch_by_id = {p[0]: p[1] for p in torch_top}
+    for (sid, _), at in zip(server, at_server):
+        if sid in torch_by_id and not math.isclose(torch_by_id[sid], at, rel_tol=1e-6, abs_tol=1e-6):
+            out.append(f"numeric check: prompt {i}'s PyTorch logprob for token {sid} is {at!r} in torch_at_server_top but "
+                       f"{torch_by_id[sid]!r} in torch_top")
+    n_tokens = entry.get("n_tokens")
+    if not (type(n_tokens) is int and 1 <= n_tokens <= NUMERIC_PROMPT_MAX_TOKENS[i]):
+        out.append(f"numeric check: prompt {i}'s n_tokens {n_tokens!r} is not between 1 and its {NUMERIC_PROMPT_MAX_TOKENS[i]} bytes")
+    return out
 
 
 def numeric_check_gaps(numeric: Any) -> list[str]:
@@ -238,13 +309,22 @@ def numeric_check_gaps(numeric: Any) -> list[str]:
         out.append("numeric check: n_gpu_layers not recorded")
     prompts = numeric.get("prompts")
     if not isinstance(prompts, list) or len(prompts) != NUMERIC_PROMPT_COUNT:
-        return out + [f"numeric check: per-prompt records missing (need {NUMERIC_PROMPT_COUNT})"]
+        return out + [f"numeric check: per-prompt records missing or extra (need exactly {NUMERIC_PROMPT_COUNT})"]
     figures = []
+    seen: dict[str, int] = {}
     for i, entry in enumerate(prompts):
         fig = numeric_prompt_figures(entry)
         if fig is None:
             out.append(f"numeric check: prompt {i} has malformed or missing (id, logprob) pairs or logit_std")
             continue
+        if type(entry.get("prompt_index")) is not int or entry["prompt_index"] != i:
+            out.append(f"numeric check: record {i} has prompt_index {entry.get('prompt_index')!r}, not {i} "
+                       "(prompts duplicated or out of order)")
+        content = repr((entry["server_top"], entry["torch_top"], entry["logit_std"]))
+        if content in seen:
+            out.append(f"numeric check: prompt {i} repeats the figures of prompt {seen[content]} (a duplicated record)")
+        seen.setdefault(content, i)
+        out.extend(_prompt_consistency_gaps(i, entry))
         if not (_close(entry.get("gap"), fig["gap"]) and _close(entry.get("normalized_gap"), fig["normalized_gap"])
                 and entry.get("top1_agree") is fig["top1_agree"]):
             out.append(f"numeric check: prompt {i}'s recorded gap / normalized gap / top-1 do not match its pairs")
@@ -319,7 +399,7 @@ def receipt_evidence_gaps(receipt: dict[str, Any], quant_name: str, entry: dict[
             and type(mbpp.get("sha256")) is str and _HEX64.fullmatch(mbpp["sha256"])):
         gaps.append(f"no MBPP-sanitized dataset record (sha256 and n_tasks={SUITE_SIZES['mbpp_sanitized']})")
     reference = receipt.get("reference")
-    if not isinstance(reference, dict) or not isinstance(reference.get("gguf_sha256"), str) or len(reference["gguf_sha256"]) != 64:
+    if not isinstance(reference, dict) or type(reference.get("gguf_sha256")) is not str or not _HEX64.fullmatch(reference["gguf_sha256"]):
         gaps.append("no reference GGUF recorded")
     arms = receipt.get("arms") if isinstance(receipt.get("arms"), dict) else {}
     ref_arm, quant_arm = arms.get("reference"), arms.get(quant_name)

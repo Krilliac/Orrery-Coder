@@ -13,8 +13,10 @@ Rule for a weight type: tolerance >= 2x the worst honest normalized gap and <= 0
 over every scale; the tolerance chosen is the geometric mean of those two bounds. When the bounds cross, no tolerance
 is reported for that type (``feasible: false``): there is no band that separates noise from these bugs.
 
-Run on CPU only (``CUDA_VISIBLE_DEVICES=-1``; the server gets ``-ngl 0``). Writes the table as JSON to ``--out`` and
-prints it. Uses no network. Ownership: one llama-server child at a time (``serve_gguf`` always terminates it); the
+Run on CPU only (``CUDA_VISIBLE_DEVICES=-1``; the server gets ``-ngl 0``) at ctx 512. Writes the table as JSON to
+``--out`` and prints it. The JSON's ``provenance`` records what the band was measured with: the llama-server binary's
+sha256 and ``--version`` output, the llama-quantize sha256 (when one sits beside the server, in ``ORRERY_LLAMA_BIN_DIR``
+or on PATH), ``ctx_size`` and ``n_gpu_layers``. Uses no network. Ownership: one llama-server child at a time (``serve_gguf`` always terminates it); the
 work directory is a fresh temporary directory under ``--workdir`` (default: the system temp dir), removed at the end
 unless ``--keep``.
 """
@@ -45,21 +47,41 @@ PROBES = ("honest", "rope_x1.1", "layer_swap")
 BUGS = ("rope_x1.1", "layer_swap")
 HONEST_MARGIN = 2.0  # tolerance >= HONEST_MARGIN x worst honest normalized gap
 BUG_MARGIN = 0.5  # tolerance <= BUG_MARGIN x smallest bug normalized gap
+CALIBRATION_CTX = int(QP.NUMERIC_CALIBRATION["ctx_size"])  # the ctx every probe is served at
+CALIBRATION_NGL = int(QP.NUMERIC_CALIBRATION["n_gpu_layers"])  # CPU only
 
 
 def find_llama_server() -> Optional[Path]:
-    """``ORRERY_LLAMA_BIN_DIR``/llama-server, else the server beside export_gguf's llama-quantize, else PATH."""
+    """``ORRERY_LLAMA_BIN_DIR``/llama-server, else PATH; None when neither has one (no install path is guessed)."""
     env = os.environ.get("ORRERY_LLAMA_BIN_DIR")
     if env:
         path = Path(env) / ("llama-server" + EXE)
         if not path.is_file():
             raise FileNotFoundError(f"ORRERY_LLAMA_BIN_DIR={env} does not contain {path.name}")
         return path
-    quant = export_gguf.find_llama_quantize()
-    if quant is not None and (quant.parent / ("llama-server" + EXE)).is_file():
-        return quant.parent / ("llama-server" + EXE)
     found = shutil.which("llama-server")
     return Path(found) if found else None
+
+
+def find_llama_quantize(server: Path) -> Optional[Path]:
+    """The llama-quantize beside ``server``, else in ``ORRERY_LLAMA_BIN_DIR``, else on PATH; None when absent."""
+    beside = Path(server).parent / ("llama-quantize" + EXE)
+    if beside.is_file():
+        return beside
+    env = os.environ.get("ORRERY_LLAMA_BIN_DIR")
+    if env and (Path(env) / ("llama-quantize" + EXE)).is_file():
+        return Path(env) / ("llama-quantize" + EXE)
+    found = shutil.which("llama-quantize")
+    return Path(found) if found else None
+
+
+def provenance(server: Path) -> dict[str, Any]:
+    """What the band is measured with: server sha256 + ``--version``, llama-quantize sha256, ctx and n_gpu_layers."""
+    quant = find_llama_quantize(server)
+    return {"llama_server": {"name": Path(server).name, "sha256": G.sha256_file(Path(server)),
+                             "version": G.binary_version(Path(server))},
+            "llama_quantize": ({"name": quant.name, "sha256": G.sha256_file(quant)} if quant is not None else None),
+            "ctx_size": CALIBRATION_CTX, "n_gpu_layers": CALIBRATION_NGL}
 
 
 def swap_trunk_layers(model: Any) -> Any:
@@ -99,17 +121,19 @@ def measure(server: Path, folder: Path, model: Any, kind: str, *, tolerance: flo
     tok = PreTrainedTokenizerFast.from_pretrained(str(folder), local_files_only=True)
     gguf = Path(export_gguf.export_orrery_to_gguf(folder, folder / f"model-{kind}.gguf", outtype=kind,
                                                   write_modelfile=False)["output_path"])
-    reference = G.round_weights_to(copy.deepcopy(model), kind).eval()
+    reference = copy.deepcopy(model)
+    G.round_weights_to(reference, kind)
+    reference.eval()
     theta = float(model.config.rope_theta)
     out: dict[str, dict[str, Any]] = {}
     if "honest" in probes or "layer_swap" in probes:
-        with G.serve_gguf(server, gguf, ctx_size=512, n_gpu_layers=0, startup_timeout=startup_timeout) as url:
+        with G.serve_gguf(server, gguf, ctx_size=CALIBRATION_CTX, n_gpu_layers=CALIBRATION_NGL, startup_timeout=startup_timeout) as url:
             if "honest" in probes:
                 out["honest"] = G.numeric_check(url, reference, tok, tolerance=tolerance)
             if "layer_swap" in probes:
                 out["layer_swap"] = G.numeric_check(url, swap_trunk_layers(reference), tok, tolerance=tolerance)
     if "rope_x1.1" in probes:
-        with G.serve_gguf(server, gguf, ctx_size=512, n_gpu_layers=0, startup_timeout=startup_timeout,
+        with G.serve_gguf(server, gguf, ctx_size=CALIBRATION_CTX, n_gpu_layers=CALIBRATION_NGL, startup_timeout=startup_timeout,
                           extra_args=["--rope-freq-base", str(theta * 1.1)]) as url:
             out["rope_x1.1"] = G.numeric_check(url, reference, tok, tolerance=tolerance)
     return {p: out[p] for p in probes if p in out}
@@ -141,7 +165,8 @@ def calibrate(server: Path, workdir: Path, scales: Sequence[float], kinds: Seque
                       f"max_normalized_gap={rec['max_normalized_gap']:.5f} top1={rows[-1]['top1_agree']}/{len(stds)} "
                       f"logit_std={min(stds):.3f}-{max(stds):.3f}", flush=True)
     summary = {kind: bounds([r for r in rows if r["kind"] == kind]) for kind in kinds}
-    return {"metric": QP.NUMERIC_METRIC, "prompt_set": QP.NUMERIC_PROMPT_SET, "scales": list(scales), "rows": rows,
+    return {"metric": QP.NUMERIC_METRIC, "prompt_set": QP.NUMERIC_PROMPT_SET, "provenance": provenance(server),
+            "scales": list(scales), "rows": rows,
             "summary": summary, "rule": {"honest_margin": HONEST_MARGIN, "bug_margin": BUG_MARGIN,
                                          "choice": "geometric mean of the bounds"}}
 

@@ -17,7 +17,18 @@ agree; a miss voids the gate). The numeric check runs first, before any arm, on 
 miss or any exception inside it voids the run with zero arms measured. MBPP-sanitized is loaded once up front and must
 have exactly 257 tasks (its sha256 goes in the receipt); a missing or wrong-sized file voids the run before any arm. A
 reference that scores below ``REFERENCE_FLOOR`` on every probe is vacuous and voids the gate too. Every code suite at 0%
-on both arms (the probe-H shape of a broken executor) adds a ``warnings`` entry; it does not void.
+on both arms (the probe-H shape of a broken executor) adds a ``warnings`` entry; it does not void. So does a numeric
+check run on a llama-server version or commit other than the one the numeric band was calibrated on, with
+``--n-gpu-layers`` above 0, or at a ctx other than the calibration ctx (``QP.NUMERIC_CALIBRATION``: commit 52f6e0247,
+ctx 512, CPU).
+
+Release precondition (not enforced by code). Before the FIRST real release, re-check the band: run
+``calibrate_quant_numeric.py`` on a trained Orrery checkpoint (not the random-weight test model) with the release
+llama-server build, at the release ctx (``--ctx-size`` of the gate, 4096), and confirm each weight type's tolerance
+still sits inside its honest/bug bounds. Known margin risk: an honest bf16 export whose output rows reach about 6x the
+median row norm measured a normalized gap of 0.036 against the 0.0264 bf16 tolerance (the gate fails closed: it voids,
+it never passes a bad export). Real models measured so far have max/median output-row norm of about 2-2.4, where the
+honest gap stays well inside the band.
 
 Refusal rule (``orrery/quant_gate_protocol.py``): REFUSE a quant when arithmetic exact match drops by more than 2
 points versus the reference, or any code suite shows a McNemar-significant (exact two-sided p < 0.05) NET LOSS of
@@ -316,7 +327,8 @@ def run_gate(reference: dict[str, Any], quants: Sequence[dict[str, Any]], evalua
     check that fails or raises anything, an arm that could not be measured, a failed sanity pass, or a reference below
     ``REFERENCE_FLOOR`` on every probe. A preflight reason or a numeric void ends the run before any arm is evaluated.
     ``dry_run`` is set whenever ``protocol`` differs from ``RELEASE_PROTOCOL`` (``release_shortfalls`` lists how).
-    Every code suite at 0% on both the reference and a quant adds a ``warnings`` entry (not a void).
+    Every code suite at 0% on both the reference and a quant adds a ``warnings`` entry (not a void), and so does a
+    numeric check that ran away from the build and settings its band was calibrated on (``QP.calibration_warnings``).
     """
     shortfalls = QP.release_shortfalls(protocol)
     receipt: dict[str, Any] = {
@@ -337,6 +349,8 @@ def run_gate(reference: dict[str, Any], quants: Sequence[dict[str, Any]], evalua
             void.append(scrub_message(f"numeric check: {type(exc).__name__}: {exc}"))
         else:
             receipt["numeric_check"] = check
+            receipt["warnings"].extend(QP.calibration_warnings(
+                runtime, ctx_size=protocol.get("ctx_size"), n_gpu_layers=runtime.get("n_gpu_layers") if runtime else None))
             if not isinstance(check, dict) or check.get("ok") is not True:
                 got = check if isinstance(check, dict) else {}
                 void.append(f"numeric check: llama-server and the float32 PyTorch model disagree on the reference GGUF "
@@ -420,12 +434,13 @@ def weight_kind(weight_types: Sequence[int]) -> str:
     raise ValueError(f"no numeric tolerance for reference weight types {sorted(types)}")
 
 
-def round_weights_to(model: Any, kind: str) -> Any:
+def round_weights_to(model: Any, kind: str) -> str:
     """Round every floating parameter of ``model`` (float32) to the GGUF weight type ``kind`` and back, in place.
 
     The numeric reference then holds the same weight values the export does, so the check sees only compute error.
-    Parameters shared by tied modules are visited once (``parameters()`` de-duplicates) and stay shared. Returns
-    ``model``. Raises KeyError for an unknown ``kind``."""
+    Parameters shared by tied modules are visited once (``parameters()`` de-duplicates) and stay shared. Returns the
+    kind it applied (the receipt's ``reference_weights_rounded_to`` records this value, not the requested one).
+    Raises KeyError for an unknown ``kind``."""
     import torch
 
     dtype = getattr(torch, WEIGHT_KIND_TORCH_DTYPE[kind])
@@ -433,7 +448,7 @@ def round_weights_to(model: Any, kind: str) -> Any:
         for p in model.parameters():
             if p.is_floating_point():
                 p.data = p.data.to(dtype).to(torch.float32)
-    return model
+    return kind
 
 
 def numeric_check(url: str, model: Any, tok: Any, *, tolerance: float, prompts: Sequence[str] = NUMERIC_PROMPTS,
@@ -456,7 +471,7 @@ def numeric_check(url: str, model: Any, tok: Any, *, tolerance: float, prompts: 
             logits = model(torch.tensor([ids], device=model.device)).logits[0, -1].float().cpu()
         ref = torch.log_softmax(logits, dim=-1)
         top = torch.topk(ref, k)
-        entry = {"n_tokens": len(ids), "server_top": [[int(i), float(lp)] for i, lp in server],
+        entry = {"prompt_index": len(records), "n_tokens": len(ids), "server_top": [[int(i), float(lp)] for i, lp in server],
                  "torch_top": [[int(i), float(lp)] for lp, i in zip(top.values.tolist(), top.indices.tolist())],
                  "torch_at_server_top": [float(ref[i]) for i, _ in server],
                  "logit_std": float(logits.std(correction=0))}
@@ -774,12 +789,12 @@ def _run(args: argparse.Namespace, serve: Callable[..., Any]) -> dict[str, Any]:
                 args.hf_checkpoint, tokenizer_dir=args.tokenizer_dir, device=device,
                 dtype=torch.float32, trust_remote_code=False, local_files_only=True)
             try:
-                round_weights_to(model, kind)
+                rounded_to = round_weights_to(model, kind)
                 with serve_arm(args.reference_gguf) as url:
                     record = numeric_check(url, model.eval(), tok, tolerance=QP.NUMERIC_NORMALIZED_TOLERANCE[kind])
             finally:
                 del model
-            return dict(record, weight_kind=kind, reference_weights_rounded_to=kind,
+            return dict(record, weight_kind=kind, reference_weights_rounded_to=rounded_to,
                         reference_dtype=QP.NUMERIC_REFERENCE_DTYPE, reference_device=str(device),
                         hf_dtype=args.hf_dtype, n_gpu_layers=args.n_gpu_layers)
 

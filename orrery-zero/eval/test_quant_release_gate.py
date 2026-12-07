@@ -18,6 +18,8 @@ program that contains a repo-authored canonical solution) without running it. pu
 from __future__ import annotations
 
 import contextlib
+import copy
+import hashlib
 import inspect
 import json
 import os
@@ -47,6 +49,15 @@ from orrery.tests.test_push_quant_gate import (  # noqa: E402
 
 ITEMS = A.build_items(0, 300)
 NUMERIC_OK = numeric_record()
+# a runtime section whose llama-server is the calibration build (the numeric band warnings then name only what differs)
+CAL_RUNTIME = {"llama_server": {"version": {"returncode": 0, "output": QP.NUMERIC_CALIBRATION["llama_server_version"]
+                                                                     + "\nbuilt with Clang 18.1.8 for Windows AMD64"}},
+               "n_gpu_layers": 0}
+
+
+def other_warnings(rec: dict) -> list[str]:
+    """The receipt's warnings except the numeric-band ones (a release at ctx 4096 always carries the ctx warning)."""
+    return [w for w in rec["warnings"] if not w.startswith("numeric band:")]
 
 
 def _arith(wrong: int = 0, n: int = 300) -> dict[str, bool]:
@@ -76,7 +87,7 @@ def _zero() -> dict[str, dict[str, bool]]:
 
 
 def _arm(name):
-    return {"name": name, "gguf_name": f"{name}.gguf", "gguf_sha256": (name * 64)[:64]}
+    return {"name": name, "gguf_name": f"{name}.gguf", "gguf_sha256": hashlib.sha256(name.encode()).hexdigest()}
 
 
 def _quant(g: Path, name: str = "Q8_0") -> dict:
@@ -99,7 +110,7 @@ def release_gate(tmp_path, results, *, protocol=None, sanity="same", numeric=NUM
     rec = G.run_gate(_arm("reference"), [_quant(g, quant)], evaluate or (lambda a: results[a["name"]]), sanity=sanity_fn,
                      numeric=numeric_fn, protocol=protocol if protocol is not None else release_protocol(),
                      checkpoint=QP.checkpoint_fingerprint(rel), datasets={"mbpp_sanitized": dict(MBPP_RECORD)},
-                     preflight_void=preflight_void)
+                     preflight_void=preflight_void, runtime=copy.deepcopy(CAL_RUNTIME))
     return g, rel, rec
 
 
@@ -385,14 +396,14 @@ def test_every_code_suite_at_zero_on_both_arms_warns_without_voiding(tmp_path):
     dead = {"arithmetic": _arith(), **{s: {f"t{i}": False for i in range(n)} for s, n in QP.SUITE_SIZES.items()}}
     g, rel, rec = release_gate(tmp_path, {"reference": dead, "Q8_0": _copy(dead)})
     assert rec["status"] == "complete" and rec["quants"]["Q8_0"]["verdict"] == "PASS"
-    assert len(rec["warnings"]) == 1 and rec["warnings"][0].startswith("Q8_0: every code suite scored 0%")
+    assert len(other_warnings(rec)) == 1 and other_warnings(rec)[0].startswith("Q8_0: every code suite scored 0%")
     assert push_check(g, rec, rel, tmp_path / "r.json")["verdict"] == "PASS"  # a warning, not a void
     one_alive = _copy(dead)
     one_alive["bash_suite"]["t0"] = True
     _, _, rec = release_gate(tmp_path, {"reference": dead, "Q8_0": one_alive})
-    assert rec["warnings"] == []
+    assert other_warnings(rec) == []
     _, _, rec = release_gate(tmp_path, {"reference": _full(), "Q8_0": _full()})
-    assert rec["warnings"] == []
+    assert other_warnings(rec) == []
 
 
 class _FakeModel:
@@ -453,7 +464,13 @@ def test_a_numeric_check_record_with_mains_fields_passes_the_checker(monkeypatch
     """What numeric_check returns plus the fields main adds is exactly what push_to_hf re-judges."""
     lp = _model_logprobs(LOGITS)
     order = sorted(range(len(lp)), key=lambda i: -lp[i])[:5]
-    monkeypatch.setattr(G, "server_top_logprobs", lambda url, ids, k: [(i, lp[i] + 0.002) for i in order])
+    calls = []  # a different offset per prompt: real prompts never give identical figures (the checker refuses repeats)
+
+    def fake_top(url, ids, k):
+        calls.append(1)
+        return [(i, lp[i] + 0.002 + 1e-5 * len(calls)) for i in order]
+
+    monkeypatch.setattr(G, "server_top_logprobs", fake_top)
     tok = lambda text, add_special_tokens=False: {"input_ids": [1, 2, 3]}  # noqa: E731
     rec = G.numeric_check("http://x", _FakeModel(LOGITS), tok, tolerance=QP.NUMERIC_NORMALIZED_TOLERANCE["bf16"])
     assert rec["ok"] is True and len(rec["prompts"]) == QP.NUMERIC_PROMPT_COUNT
@@ -472,7 +489,7 @@ def test_round_weights_to_rounds_every_float_parameter_and_keeps_ties():
     with torch.no_grad():
         for prm in model.parameters():
             prm.copy_(torch.tensor(1.0 + 2.0 ** -12).expand_as(prm))  # not representable in bf16 or f16
-    assert G.round_weights_to(model, "bf16") is model
+    assert G.round_weights_to(model, "bf16") == "bf16"  # the kind it applied
     assert all(torch.all(prm == 1.0) and prm.dtype == torch.float32 for prm in model.parameters())
     assert model[1].weight is model[0].weight
     with pytest.raises(KeyError):
@@ -1178,3 +1195,141 @@ def test_cli_refuses_mislabelled_quant_and_quantized_reference(tmp_path, tok_dir
     with pytest.raises(SystemExit, match="NAME=PATH"):
         G.main(["--reference-gguf", str(ref), "--quant", "nope"] + base)
 
+
+# ---- cycle 6: the production numeric closure of _run, the tolerance boundary, calibration-build warnings ----
+class _ProbeModel(_FakeModel):
+    """_FakeModel with ``eval()`` and a hook on every forward pass (the closure calls ``model.eval()``)."""
+
+    def __init__(self, logits, events):
+        super().__init__(logits)
+        self.events = events
+
+    def eval(self):
+        return self
+
+    def __call__(self, ids):
+        self.events.append("forward")
+        return super().__call__(ids)
+
+
+def _run_with_numeric_closure(monkeypatch, tmp_path, tok_dir, *extra, rounded_returns=None):
+    """``main`` with ``--hf-checkpoint`` (real ``_run``, real ``numeric`` closure and ``run_gate``) against fakes for the
+    model loader, ``round_weights_to``, the server and its logprobs. Returns (receipt, events, resolve_device specs)."""
+    import run_e1_harness as H
+
+    events: list = []
+    specs: list = []
+    lp = _model_logprobs(LOGITS)
+    order = sorted(range(len(lp)), key=lambda i: -lp[i])[:5]
+    monkeypatch.setattr(G, "server_top_logprobs", lambda url, ids, k: [(i, lp[i]) for i in order])
+    real_resolve = H.resolve_device
+
+    def resolve(spec):
+        specs.append(spec)
+        return real_resolve(spec)
+
+    monkeypatch.setattr(H, "resolve_device", resolve)
+    monkeypatch.setattr(H, "load_eval_model_and_tokenizer",
+                        lambda *a, **kw: (_ProbeModel(LOGITS, events), None, {}))
+
+    def spy_round(model, kind):
+        events.append(("round", kind))
+        return kind if rounded_returns is None else rounded_returns
+
+    monkeypatch.setattr(G, "round_weights_to", spy_round)
+
+    @contextlib.contextmanager
+    def serve(binary, gguf, *, ctx_size, n_gpu_layers, startup_timeout):
+        events.append(("serve", Path(gguf).name))
+        with FakeLlamaServer("0\n") as srv:
+            yield srv.url
+
+    real_run_gate = G.run_gate  # the HF sanity arm needs a real model; the numeric closure is what is under test
+    monkeypatch.setattr(G, "run_gate", lambda *a, sanity=None, **kw: real_run_gate(*a, sanity=None, **kw))
+    rel = release_dir(tmp_path / "hfrel")
+    receipt, _, _ = _cli(tmp_path, tok_dir, "--suites", "--limit", "2", "--hf-checkpoint", str(rel), *extra, serve=serve)
+    return receipt, events, specs
+
+
+def test_the_production_numeric_closure_rounds_the_reference_weights_before_the_reference_forward_pass(
+        monkeypatch, tmp_path, tok_dir):
+    """Mutant X15: deleting ``round_weights_to(model, kind)`` from ``_run``'s numeric closure must fail a test."""
+    receipt, events, _ = _run_with_numeric_closure(monkeypatch, tmp_path, tok_dir)
+    rounds = [i for i, e in enumerate(events) if e == ("round", "bf16")]  # the reference GGUF is bf16
+    assert len(rounds) == 1, events
+    first_forward = events.index("forward")
+    assert rounds[0] < first_forward, events
+    assert events[rounds[0] + 1] == ("serve", "bf16.gguf")  # the reference is served after rounding, before any forward
+    numeric = receipt["numeric_check"]
+    assert numeric["weight_kind"] == "bf16" and numeric["reference_weights_rounded_to"] == "bf16"
+    assert numeric["ok"] is True and numeric["reference_device"] == "cpu"
+
+
+def test_the_receipt_records_the_kind_round_weights_to_returned_not_the_requested_one(monkeypatch, tmp_path, tok_dir):
+    receipt, events, _ = _run_with_numeric_closure(monkeypatch, tmp_path, tok_dir, rounded_returns="f16")
+    numeric = receipt["numeric_check"]
+    assert ("round", "bf16") in events
+    assert numeric["weight_kind"] == "bf16" and numeric["reference_weights_rounded_to"] == "f16"
+    assert any("reference_weights_rounded_to" in gap for gap in QP.numeric_check_gaps(json.loads(json.dumps(numeric))))
+
+
+def test_the_numeric_reference_device_defaults_to_cpu(monkeypatch, tmp_path, tok_dir):
+    """Mutant X8: without --hf-device the float32 reference is placed on "cpu" (not "auto", which may pick a busy GPU)."""
+    _, _, specs = _run_with_numeric_closure(monkeypatch, tmp_path, tok_dir)
+    assert specs == ["cpu"]
+    _, _, specs = _run_with_numeric_closure(monkeypatch, tmp_path, tok_dir, "--hf-device", "cpu")
+    assert specs == ["cpu"]
+
+
+def test_the_numeric_tolerance_is_inclusive_at_the_boundary():
+    """Mutant X1: a normalized gap exactly equal to the tolerance passes (``<=``); the next float above it fails."""
+    import math
+
+    tol = QP.NUMERIC_NORMALIZED_TOLERANCE["bf16"]
+    at = [{"normalized_gap": tol, "top1_agree": True}]
+    assert QP.judge_numeric(at, tol) == (tol, True)
+    above = [{"normalized_gap": math.nextafter(tol, 1.0), "top1_agree": True}]
+    assert QP.judge_numeric(above, tol)[1] is False
+    assert QP.judge_numeric([{"normalized_gap": 0.0, "top1_agree": False}], tol)[1] is False
+
+
+def test_the_pinned_prompt_byte_lengths_match_the_prompt_set():
+    assert QP.NUMERIC_PROMPT_MAX_TOKENS == tuple(len(p.encode("utf-8")) for p in G.NUMERIC_PROMPTS)
+    assert len(G.NUMERIC_PROMPTS) == QP.NUMERIC_PROMPT_COUNT
+
+
+def _warnings_for(runtime, ctx_size, ngl):
+    return QP.calibration_warnings(runtime, ctx_size=ctx_size, n_gpu_layers=ngl)
+
+
+def _runtime(version_output):
+    return {"llama_server": {"version": {"returncode": 0, "output": version_output}}}
+
+
+def test_a_numeric_check_away_from_the_calibration_build_warns_without_voiding(tmp_path):
+    cal = QP.NUMERIC_CALIBRATION
+    assert _warnings_for(CAL_RUNTIME, cal["ctx_size"], 0) == []
+    ctx = _warnings_for(CAL_RUNTIME, 4096, 0)
+    assert len(ctx) == 1 and "ctx_size is 4096" in ctx[0] and "ctx 512" in ctx[0]
+    ngl = _warnings_for(CAL_RUNTIME, cal["ctx_size"], 99)
+    assert len(ngl) == 1 and "n_gpu_layers is 99" in ngl[0]
+    other = _warnings_for(_runtime("version: 1.0.0-dev (build 1, commit 1234abcd)"), cal["ctx_size"], 0)
+    assert any("commit 1234abcd differs" in w for w in other) and any("version 'version: 1.0.0-dev" in w for w in other)
+    newer = _warnings_for(_runtime("version: 9000 (abcdef012)\nbuilt with gcc"), cal["ctx_size"], 0)
+    assert any("commit abcdef012 differs" in w for w in newer)
+    same_commit_other_build = _warnings_for(_runtime("version: 1.0.0-dev (build 7, commit 52f6e0247)"), cal["ctx_size"], 0)
+    assert len(same_commit_other_build) == 1 and "version 'version: 1.0.0-dev (build 7" in same_commit_other_build[0]
+    assert any("not recorded" in w for w in _warnings_for({}, cal["ctx_size"], 0))
+    assert any("not recorded" in w for w in _warnings_for(_runtime(""), cal["ctx_size"], 0))
+    assert any("no commit found" in w for w in _warnings_for(_runtime("version: custom"), cal["ctx_size"], 0))
+    assert any("n_gpu_layers is None" in w for w in _warnings_for(CAL_RUNTIME, cal["ctx_size"], None))
+    # through run_gate: the warnings land in the receipt, the run stays complete and the checker still accepts it
+    g, rel, rec = release_gate(tmp_path, {"reference": _full(), "Q8_0": _full()})
+    assert rec["status"] == "complete" and [w for w in rec["warnings"] if w.startswith("numeric band:")] == [
+        w for w in ctx]
+    rec2 = G.run_gate(_arm("reference"), [_quant(g)], lambda a: _full(), numeric=lambda: json.loads(json.dumps(NUMERIC_OK)),
+                      protocol=dict(release_protocol(), ctx_size=512),
+                      runtime=dict(_runtime("version: 1.0.0-dev (build 1, commit abcdef0)"), n_gpu_layers=4))
+    assert rec2["status"] == "complete"
+    text = " | ".join(rec2["warnings"])
+    assert "commit abcdef0 differs" in text and "n_gpu_layers is 4" in text and "ctx_size" not in text

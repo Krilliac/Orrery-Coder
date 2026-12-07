@@ -3,7 +3,7 @@
 push_to_hf REFUSES.
 
 The export, GGUF header verification and the gate's refusals always run. The llama-quantize / llama-server tests run when
-both binaries are found (``ORRERY_LLAMA_BIN_DIR``, else PATH or the install locations export_gguf.find_llama_quantize knows);
+both binaries are found (``ORRERY_LLAMA_BIN_DIR``, else PATH; no install location is guessed);
 otherwise they skip with the exact missing piece. A set ``ORRERY_LLAMA_BIN_DIR`` that lacks either binary is an error,
 never a fallback to another install.
 
@@ -41,7 +41,7 @@ from orrery import export_gguf, push_to_hf  # noqa: E402
 from orrery import quant_gate_protocol as QP  # noqa: E402
 from orrery.tests.test_gguf_export import _save_small_model  # noqa: E402
 from orrery.tests.test_push_quant_gate import release_dir, release_protocol  # noqa: E402
-from calibrate_quant_numeric import measure, scaled_checkpoint, swap_trunk_layers  # noqa: E402
+from calibrate_quant_numeric import measure, provenance, scaled_checkpoint, swap_trunk_layers  # noqa: E402
 from test_quant_release_gate import local_path_leaks  # noqa: E402
 
 EXE = ".exe" if sys.platform == "win32" else ""
@@ -61,13 +61,8 @@ def _find_binaries() -> tuple[Path | None, Path | None]:
         if missing:
             raise FileNotFoundError(f"ORRERY_LLAMA_BIN_DIR={env} does not contain {missing}")
         return quant, server
-    quant = export_gguf.find_llama_quantize()
-    server = None
-    if quant is not None and (quant.parent / ("llama-server" + EXE)).is_file():
-        server = quant.parent / ("llama-server" + EXE)  # the server built alongside the quantizer
-    elif shutil.which("llama-server"):
-        server = Path(shutil.which("llama-server"))
-    return quant, server
+    quant, server = shutil.which("llama-quantize"), shutil.which("llama-server")  # no install path is guessed
+    return (Path(quant) if quant else None), (Path(server) if server else None)
 
 
 @pytest.fixture(scope="module")
@@ -230,7 +225,9 @@ def test_numeric_check_passes_the_export_and_catches_export_bugs(exported, binar
     _, ckpt, ref, model = exported
     assert model.dtype == torch.float32
     tok = PreTrainedTokenizerFast.from_pretrained(str(ckpt), local_files_only=True)
-    rounded = G.round_weights_to(copy.deepcopy(model), "bf16").eval()  # what the gate's numeric() compares against
+    rounded = copy.deepcopy(model)
+    G.round_weights_to(rounded, "bf16")  # what the gate's numeric() compares against
+    rounded.eval()
     theta = float(model.config.rope_theta)
     cases = [("bf16", ref, rounded, QP.NUMERIC_NORMALIZED_TOLERANCE["bf16"], (2.0, 1.1)),
              ("Q8_0", q8_export, model, Q8_0_NORMALIZED_TOLERANCE, (2.0,))]
@@ -270,3 +267,25 @@ def test_numeric_check_at_trained_logit_scale(scaled, binaries, scale, kind):
     assert min(stds) > 1.5 * scale / 8  # the spread really is trained-like (random weights: ~0.25)
     if kind == "bf16":  # the earlier absolute bf16 band (0.006) would have refused this correct export
         assert recs["honest"]["max_gap"] > 0.006
+
+
+def test_calibration_provenance_records_the_binaries_ctx_and_offload(tmp_path, monkeypatch):
+    """calibrate_quant_numeric's JSON names the build the band was measured with (a stand-in binary: no server is run)."""
+    import hashlib
+
+    server = tmp_path / ("llama-server" + EXE)
+    quant = tmp_path / ("llama-quantize" + EXE)
+    server.write_bytes(b"server bytes")
+    quant.write_bytes(b"quantize bytes")
+    rec = provenance(server)
+    assert rec["llama_server"]["sha256"] == hashlib.sha256(b"server bytes").hexdigest()
+    assert rec["llama_server"]["name"] == server.name and "version" in rec["llama_server"]  # --version output or its error
+    assert rec["llama_quantize"] == {"name": quant.name, "sha256": hashlib.sha256(b"quantize bytes").hexdigest()}
+    assert rec["ctx_size"] == QP.NUMERIC_CALIBRATION["ctx_size"] == 512 and rec["n_gpu_layers"] == 0
+    quant.unlink()
+    solo = tmp_path / "solo" / ("llama-server" + EXE)
+    solo.parent.mkdir()
+    solo.write_bytes(b"s")
+    monkeypatch.delenv("ORRERY_LLAMA_BIN_DIR", raising=False)
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    assert provenance(solo)["llama_quantize"] is None  # none beside the server, in the env dir or on PATH
