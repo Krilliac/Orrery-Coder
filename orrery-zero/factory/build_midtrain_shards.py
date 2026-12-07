@@ -13,7 +13,8 @@ A *structured document* is a list of segments ``(text, special_id | None, superv
 * a segment with ``special_id`` is written as that single id (``text`` must be empty); its ``supervised`` flag is its mask;
 * any other segment's ``text`` goes through the literal encoder (no special-token matching), so text such as ``<eos>``
   or ``<|im_start|>`` in tool output is data and can never become a control id; every content id must be >= 40;
-* ``doc_start_id`` (default ``<|file_sep|>``, 15) is the document delimiter the loader splits on (``bos_id``);
+* ``doc_start_id`` (default ``<|file_sep|>``, 15) is the document delimiter the loader splits on (``bos_id``); the
+  manifest records it as ``file_sep_token_id`` and carries ``doc_ranges`` so ``verify_manifest`` and ``resolve_doc_start`` read it;
   ``<eos>`` and the delimiter may not be used as segment ids;
 * a document with no supervised token is refused (it would contribute nothing).
 
@@ -183,8 +184,12 @@ def build(
         groups[-1].append(item)
         size += item[0].shape[0]
     train_records, train_side = [], []
+    n_val = len(val)
+    doc_cursor = n_val  # document indices: validation [0, n_val), then train shards in order
     for i, grp in enumerate(groups):
         rec, side = _write_group(out, f"train_{i:03d}", grp)
+        rec["doc_range"] = [doc_cursor, doc_cursor + len(grp)]
+        doc_cursor += len(grp)
         train_records.append(rec)
         train_side.append({"filename": side["filename"], "sha256": side["sha256"], "num_bytes": side["num_bytes"]})
     val_rec, val_side = _write_group(out, "val", val)
@@ -195,8 +200,11 @@ def build(
         "format": FORMAT_MARKER,
         "kind": KIND,
         "dtype": "uint16",
-        "document_format": "structured: <doc_start> segments <eos>; ids < 40 only where a segment names them",
-        "doc_start_id": int(doc_start_id),
+        # The readers (resolve_doc_start, verify_manifest) expect the file_sep family fields: the document opener is
+        # recorded as file_sep_token_id and the format starts with the literal ``<|file_sep|>``.
+        "document_format": "<|file_sep|>structured: <doc_start> segments <eos>; ids < 40 only where a segment names them",
+        "file_sep_token_id": int(doc_start_id),
+        "doc_ranges": {"tokenizer_skip": [0, 0], "val": [0, n_val], "train": [n_val, doc_cursor]},
         "eos_token_id": int(eos_id),
         "tokenizer_dir": tokenizer_dir_rel,
         "tokenizer_json_sha256": tokenizer_json_sha256,

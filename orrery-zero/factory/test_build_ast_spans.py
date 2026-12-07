@@ -191,3 +191,29 @@ def test_build_writes_sidecars_report_and_feeds_the_ast_loader(tmp_path, enc):
             assert x.shape == s["ast"].shape
         assert ld.fim_ast_stats["ast_attempts"] > 0
         assert ld.fim_ast_fallback_share < 1.0
+
+
+def test_report_loads_as_manifest_sidecar_table_and_refuses_changes(tmp_path, enc):
+    from orrery.data_pipeline import load_manifest, sidecar_specs_from_ast_report
+
+    sd, _ = _write_shard_dir(tmp_path, enc)
+    out = tmp_path / "ast_out"
+    B.build(sd, out)
+    manifest = load_manifest(sd / "manifest.json")
+    specs = sidecar_specs_from_ast_report(out / "ast_spans.json", manifest)
+    assert set(specs) == {"ast"} and specs["ast"].paths == ((out / "train_000.astb").resolve(),)
+    import torch  # noqa: F401
+    from orrery.data_pipeline import PinnedShardLoader
+
+    with PinnedShardLoader(sd / "train_000.bin", seq_len=64, batch_size=2, pin_memory=False, allow_epochs=True,
+                           bos_id=SEP, eos_id=EOS, fim_rate=1.0, fim_mode="ast", fim_ast_fraction=1.0, sidecars=specs) as ld:
+        ld.next_batch("cpu")
+    wrong = dict(manifest)
+    wrong["shards"] = {"train_shards": [{**manifest["shards"]["train_shards"][0], "sha256": "0" * 64}]}
+    with pytest.raises(ValueError, match="different shard"):
+        sidecar_specs_from_ast_report(out / "ast_spans.json", wrong)
+    data = bytearray((out / "train_000.astb").read_bytes())
+    data[0] ^= 0x01
+    (out / "train_000.astb").write_bytes(bytes(data))
+    with pytest.raises(ValueError, match="manifest pins"):
+        sidecar_specs_from_ast_report(out / "ast_spans.json", manifest)

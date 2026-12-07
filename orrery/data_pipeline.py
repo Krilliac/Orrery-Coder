@@ -1919,6 +1919,7 @@ class EpochWrapError(RuntimeError):
 
 FIM_MODES = ("random", "ast")
 MIDTRAIN_STRUCTURED_KIND = "midtrain-structured"
+DEFAULT_AST_MAX_SPAN = 512  # tokens; longest span an AST FIM cut may use as the middle
 PACK_MODES = ("concat", "best_fit")
 AST_START_MASK = 0x07  # bits 0-2 of an AST-span sidecar byte: kind (1..7) of the span that STARTS at this token
 AST_END_SHIFT = 3  # bits 3-5: kind (1..7) of the span that ENDS at this token (inclusive)
@@ -1951,12 +1952,20 @@ def ast_spans_in_marks(marks: np.ndarray) -> list[tuple[int, int]]:
     return spans
 
 
-def sidecar_specs_from_manifest(manifest: Mapping[str, Any], shard_dir: str | Path) -> dict[str, SidecarSpec]:
+def sidecar_specs_from_manifest(
+    manifest: Mapping[str, Any], shard_dir: str | Path, *, verify: bool = True
+) -> dict[str, SidecarSpec]:
     """``SidecarSpec`` per entry of a shard manifest's ``sidecars`` table, digests pinned from the manifest.
 
     ``manifest["sidecars"][name]`` is ``{"train_shards": [{"filename", "sha256"}, ...], "fill_inserted": int,
-    "fill_pad": int}`` in train-shard order (written by ``build_midtrain_shards`` / ``build_ast_spans``); the files
-    live in ``shard_dir``. A table whose file count differs from the train shard count refuses.
+    "fill_pad": int}`` in train-shard order (written by ``build_midtrain_shards``; ``sidecar_specs_from_ast_report``
+    builds the same table from ``build_ast_spans``'s ``ast_spans.json``); the files live in ``shard_dir``. A table
+    whose file count differs from the train shard count refuses.
+
+    ``verify=True`` (default) hashes every sidecar file and refuses a mismatch with the pinned digest:
+    ``verify_manifest`` does not look at the ``sidecars`` table, and the loader trusts a pinned digest, so this is the
+    point where a corrupted or swapped mask is caught on a fresh run. Pass ``verify=False`` only when the caller has
+    hashed the files itself.
     """
     base = Path(shard_dir)
     n_train = len(manifest_train_shards(dict(manifest)))
@@ -1967,13 +1976,53 @@ def sidecar_specs_from_manifest(manifest: Mapping[str, Any], shard_dir: str | Pa
             raise ValueError(f"manifest sidecar {name!r} lists {None if files is None else len(files)} files for {n_train} train shards")
         for rec in files:
             require_plain_shard_name(rec.get("filename"), base / "manifest.json")
+        if verify:
+            for rec in files:
+                path = base / rec["filename"]
+                if not path.is_file():
+                    raise FileNotFoundError(f"manifest sidecar {name!r} file not found: {path}")
+                got = compute_file_sha256(path)
+                if got != rec["sha256"]:
+                    raise ValueError(
+                        f"manifest sidecar {name!r} file {path} has sha256 {got} but the manifest pins {rec['sha256']}"
+                    )
         out[name] = SidecarSpec(
             [base / rec["filename"] for rec in files],
             sha256=[rec["sha256"] for rec in files],
             fill_inserted=int(entry.get("fill_inserted", 0)),
             fill_pad=int(entry.get("fill_pad", 0)),
+            verified=bool(verify),
         )
     return out
+
+
+def sidecar_specs_from_ast_report(
+    report_path: str | Path, manifest: Mapping[str, Any], *, name: str = "ast", verify: bool = True
+) -> dict[str, SidecarSpec]:
+    """``{name: SidecarSpec}`` for the AST-span sidecars ``build_ast_spans`` wrote next to ``ast_spans.json``.
+
+    The report's ``sidecars`` list (one record per train shard: ``filename``, ``shard``, ``sha256``) is checked
+    against ``manifest``'s train shard list (same count, same file names in order) and turned into the table
+    ``sidecar_specs_from_manifest`` reads; the ``.astb`` files live next to the report. ``fill_inserted`` and
+    ``fill_pad`` are 0 (an inserted FIM sentinel or a pad position carries no span mark).
+    """
+    report_path = Path(report_path)
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    recs = report.get("sidecars")
+    shards = manifest_train_shards(dict(manifest))
+    if not isinstance(recs, list) or len(recs) != len(shards):
+        raise ValueError(f"{report_path} lists {None if recs is None else len(recs)} sidecars for {len(shards)} train shards")
+    for rec, shard in zip(recs, shards):
+        if rec.get("shard") != shard.get("filename"):
+            raise ValueError(f"{report_path}: sidecar {rec.get('filename')!r} was built for shard {rec.get('shard')!r}, manifest has {shard.get('filename')!r}")
+        if rec.get("shard_sha256") is not None and shard.get("sha256") is not None and rec["shard_sha256"] != shard["sha256"]:
+            raise ValueError(f"{report_path}: sidecar {rec.get('filename')!r} was built from a different shard than the manifest's {shard.get('filename')!r}")
+    table = {"sidecars": {name: {
+        "train_shards": [{"filename": r["filename"], "sha256": r["sha256"]} for r in recs],
+        "fill_inserted": 0,
+        "fill_pad": 0,
+    }}}
+    return sidecar_specs_from_manifest({**dict(manifest), **table}, report_path.parent, verify=verify)
 
 
 @dataclass(frozen=True)
@@ -1984,7 +2033,8 @@ class SidecarSpec:
     ``sha256`` optionally pins each file's digest (hex, same order), else the loader hashes the files itself.
     ``fill_inserted`` is the value at positions the FIM rewrite inserted (the ``<pre>``/``<suf>``/``<mid>``
     sentinels have no source token) and ``fill_pad`` the value at padding positions of a best-fit packed row.
-    Immutable; safe to share between loaders.
+    A pinned ``sha256`` is re-hashed by the loader on open unless ``verified=True`` (set by the manifest helpers, which
+    hash the files when they build the spec). Immutable; safe to share between loaders.
     """
 
     paths: tuple[Path, ...]
@@ -1992,6 +2042,7 @@ class SidecarSpec:
     dtype: str = "uint8"
     fill_inserted: int = 0
     fill_pad: int = 0
+    verified: bool = False
 
     def __post_init__(self) -> None:
         raw = (self.paths,) if isinstance(self.paths, (str, os.PathLike)) else tuple(self.paths)
@@ -2023,6 +2074,7 @@ def apply_fim_row(
     return_src_index: bool = False,
     fim_mode: str = "random",
     ast_fraction: float = 0.9,
+    ast_max_span: int = DEFAULT_AST_MAX_SPAN,
     ast_marks: np.ndarray | None = None,
     stats: dict[str, int] | None = None,
     no_fim: np.ndarray | None = None,
@@ -2055,8 +2107,9 @@ def apply_fim_row(
 
     ``fim_mode="ast"`` (C2-5) needs ``ast_marks``, the row's AST-span sidecar bytes (a hard error when absent). For
     each rewritten segment one extra draw decides, with probability ``ast_fraction``, to cut at one uniformly chosen
-    matched AST span of the segment body (see ``ast_spans_in_marks``) instead of two random cut points; a segment
-    with no usable span falls back to random cuts. ``stats`` (if given) accumulates ``ast_attempts`` (segments that
+    matched AST span of the segment body (see ``ast_spans_in_marks``) of at most ``ast_max_span`` tokens instead of two
+    random cut points (plan C2-5: uniform with a length cap, so a class body of nearly the whole file is never the
+    middle); a segment with no usable span falls back to random cuts. ``stats`` (if given) accumulates ``ast_attempts`` (segments that
     chose AST) and ``ast_fallbacks`` (of those, the ones without a span). ``fim_mode="random"`` consumes ``rng``
     exactly as before and is bit-identical.
 
@@ -2071,6 +2124,8 @@ def apply_fim_row(
             raise ValueError("fim_mode='ast' needs ast_marks (the AST-span sidecar row); none was given")
         if not (0.0 <= float(ast_fraction) <= 1.0):
             raise ValueError(f"ast_fraction must be in [0, 1], got {ast_fraction}")
+        if int(ast_max_span) < 1:
+            raise ValueError(f"ast_max_span must be >= 1, got {ast_max_span}")
         if int(ast_marks.shape[0]) != int(row.shape[0]):
             raise ValueError("ast_marks must have the same length as row")
     n = int(row.shape[0])
@@ -2101,7 +2156,7 @@ def apply_fim_row(
             continue
         span: tuple[int, int] | None = None
         if use_ast_mode and rng.random() < ast_fraction:
-            spans = ast_spans_in_marks(ast_marks[body_start:body_end])
+            spans = [sp for sp in ast_spans_in_marks(ast_marks[body_start:body_end]) if sp[1] - sp[0] <= ast_max_span]
             if stats is not None:
                 stats["ast_attempts"] = stats.get("ast_attempts", 0) + 1
             if spans:
@@ -2214,6 +2269,7 @@ class PinnedShardLoader:
         fim_mode: str = "random",
         fim_ast_fraction: float = 0.9,
         fim_ast_sidecar: str = "ast",
+        fim_ast_max_span: int = DEFAULT_AST_MAX_SPAN,
         loss_mask_sidecar: str | None = None,
         manifest_kind: str | None = None,
         pack_mode: str = "concat",
@@ -2241,6 +2297,8 @@ class PinnedShardLoader:
             raise ValueError(f"fim_mode must be one of {FIM_MODES}, got {fim_mode!r}")
         if not (0.0 <= float(fim_ast_fraction) <= 1.0):
             raise ValueError(f"fim_ast_fraction must be in [0, 1], got {fim_ast_fraction}")
+        if int(fim_ast_max_span) < 1:
+            raise ValueError(f"fim_ast_max_span must be >= 1, got {fim_ast_max_span}")
         if fim_mode == "ast" and (not sidecars or fim_ast_sidecar not in sidecars):
             raise ValueError(
                 f"fim_mode='ast' needs the AST-span sidecar {fim_ast_sidecar!r} in sidecars= "
@@ -2379,6 +2437,7 @@ class PinnedShardLoader:
         self.fim_mode = str(fim_mode)
         self.fim_ast_fraction = float(fim_ast_fraction)
         self.fim_ast_sidecar = str(fim_ast_sidecar)
+        self.fim_ast_max_span = int(fim_ast_max_span)
         self.loss_mask_sidecar = None if loss_mask_sidecar is None else str(loss_mask_sidecar)
         self.pack_mode = str(pack_mode)
         self.pack_buffer_docs = int(pack_buffer_docs)
@@ -2437,11 +2496,16 @@ class PinnedShardLoader:
                 list(spec.sha256) if spec.sha256 is not None else [compute_file_sha256(p) for p in spec.paths]
             )
             if spec.sha256 is not None:
-                # Like ``known_sha256``, a pinned digest is trusted: the caller that verified the manifest
-                # already hashed the file, so only its shape is checked here.
-                for path, want in zip(spec.paths, digests):
+                # A pinned digest is checked against the bytes unless the spec says the builder already hashed them
+                # (``verified``); only the files this worker maps are read.
+                for i, (path, want) in enumerate(zip(spec.paths, digests)):
                     if len(want) != 64 or any(c not in "0123456789abcdef" for c in want):
                         raise ValueError(f"sidecar {name!r} sha256 for {path} is not a hex digest: {want!r}")
+                    overlaps = self._bounds[i] < self.shard_end and self._bounds[i + 1] > self.shard_start
+                    if not spec.verified and overlaps:
+                        got = compute_file_sha256(path)
+                        if got != want:
+                            raise ValueError(f"Sidecar {name!r} file {path} has sha256 {got} but {want} was pinned.")
             maps: list[np.memmap | None] = []
             for i, path in enumerate(spec.paths):
                 if self._bounds[i] < self.shard_end and self._bounds[i + 1] > self.shard_start:
@@ -2854,6 +2918,7 @@ class PinnedShardLoader:
                     return_src_index=bool(self._side_bufs),
                     fim_mode=self.fim_mode,
                     ast_fraction=self.fim_ast_fraction,
+                    ast_max_span=self.fim_ast_max_span,
                     ast_marks=(
                         self._side_bufs[self.fim_ast_sidecar].reshape(self.batch_size, self.seq_len)[r, :n_real]
                         if self.fim_mode == "ast"
@@ -2944,6 +3009,7 @@ class PinnedShardLoader:
             state["fim_mode"] = "ast"
             state["fim_ast_fraction"] = self.fim_ast_fraction
             state["fim_ast_sidecar"] = self.fim_ast_sidecar
+            state["fim_ast_max_span"] = self.fim_ast_max_span
             state["fim_ast_sha256"] = self.sidecar_sha256[self.fim_ast_sidecar]
         return state
 
@@ -3040,11 +3106,13 @@ class PinnedShardLoader:
             want = (
                 float(state.get("fim_ast_fraction", -1.0)),
                 state.get("fim_ast_sidecar"),
+                int(state.get("fim_ast_max_span", -1)),
                 state.get("fim_ast_sha256"),
             )
             have = (
                 self.fim_ast_fraction,
                 self.fim_ast_sidecar,
+                self.fim_ast_max_span,
                 self.sidecar_sha256[self.fim_ast_sidecar],
             )
             if want != have:

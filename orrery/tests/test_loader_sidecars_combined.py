@@ -839,3 +839,75 @@ def test_pack_rows_are_exactly_seq_len_with_pad_only_at_row_tails_and_labels_mat
                 assert pad[first:].all(), "padding sits only at the tail of a row"
                 assert (er[pad] == FILL_PAD).all()
             assert (yr[pad] == -100).all() and (yr[~pad] == xr[~pad]).all()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Review fixes: AST span length cap, sidecar checksum verification
+# ---------------------------------------------------------------------------------------------------------------
+def test_ast_span_cap_never_picks_a_longer_span_and_falls_back_when_all_are_too_long():
+    row = np.concatenate([_doc_row(70, 3), np.array([BOS, 2000, 300], dtype=np.uint16)])  # fragment absorbs the +3
+    marks = np.zeros(row.shape[0], dtype=np.uint8)
+    marks[3] |= 1; marks[60] |= 1 << 3     # 58 tokens: nearly the whole body
+    marks[5] |= 2; marks[8] |= 2 << 3      # 4 tokens
+    pre, suf, mid = FIM_IDS
+    stats: dict[str, int] = {}
+    for trial in range(200):
+        out = apply_fim_row(row, np.random.default_rng(trial), fim_rate=1.0, fim_spm_rate=0.0, fim_ids=FIM_IDS,
+                            eos_id=EOS, fim_mode="ast", ast_fraction=1.0, ast_marks=marks, ast_max_span=10, stats=stats)
+        o = out.tolist()
+        middle = o[o.index(mid) + 1:]
+        middle = middle[: middle.index(EOS)]
+        assert len(middle) <= 10, "a span longer than the cap must never be the middle"
+        assert len(middle) == 4
+    assert stats.get("ast_fallbacks", 0) == 0
+    big = set()
+    for trial in range(200):
+        out = apply_fim_row(row, np.random.default_rng(trial), fim_rate=1.0, fim_spm_rate=0.0, fim_ids=FIM_IDS,
+                            eos_id=EOS, fim_mode="ast", ast_fraction=1.0, ast_marks=marks, ast_max_span=100)
+        o = out.tolist()
+        m_ = o[o.index(mid) + 1:]
+        big.add(len(m_[: m_.index(EOS)]))
+    assert big == {58, 4}, "with a roomy cap both spans are used"
+    stats = {}
+    apply_fim_row(row, np.random.default_rng(0), fim_rate=1.0, fim_ids=FIM_IDS, eos_id=EOS, fim_mode="ast",
+                  ast_fraction=1.0, ast_marks=marks, ast_max_span=2, stats=stats)
+    assert stats == {"ast_attempts": 1, "ast_fallbacks": 1}, "no span within the cap -> random fallback, counted"
+    with pytest.raises(ValueError, match="ast_max_span"):
+        apply_fim_row(row, np.random.default_rng(0), fim_rate=1.0, fim_ids=FIM_IDS, fim_mode="ast", ast_marks=marks, ast_max_span=0)
+
+
+def test_loader_records_and_checks_the_ast_cap_on_resume(shards):
+    side = write_ast_sidecars(shards)
+    kw = dict(seq_len=SSEQ, batch_size=SBATCH, pin_memory=False, allow_epochs=True, bos_id=BOS, eos_id=EOS,
+              fim_rate=1.0, fim_ids=FIM_IDS, fim_mode="ast", sidecars={"ast": SidecarSpec(side)})
+    with PinnedShardLoader(shards, fim_ast_max_span=20, **kw) as a:
+        a.next_batch("cpu")
+        state = a.state_dict()
+    assert state["fim_ast_max_span"] == 20
+    with PinnedShardLoader(shards, fim_ast_max_span=20, **kw) as b:
+        b.load_state_dict(state)
+    with PinnedShardLoader(shards, fim_ast_max_span=21, **kw) as c:
+        with pytest.raises(ValueError, match="AST FIM setting mismatch"):
+            c.load_state_dict(state)
+    with pytest.raises(ValueError, match="fim_ast_max_span"):
+        PinnedShardLoader(shards, fim_ast_max_span=0, **kw)
+
+
+def test_manifest_pinned_sidecar_byte_flip_refuses(shards):
+    side = write_echo_sidecars(shards)
+    m = _manifest_for(shards, side)
+    base = shards[0].parent
+    sidecar_specs_from_manifest(m, base)  # intact: accepted
+    good = side[1].read_bytes()
+    flipped = bytearray(good)
+    flipped[0] ^= 1
+    side[1].write_bytes(bytes(flipped))
+    with pytest.raises(ValueError, match="manifest pins"):
+        sidecar_specs_from_manifest(m, base)
+    # a spec built straight from the pinned digests (not verified by a helper) is re-hashed when the loader opens
+    pinned = SidecarSpec(side, sha256=[r["sha256"] for r in m["sidecars"]["echo"]["train_shards"]])
+    with pytest.raises(ValueError, match="was pinned"):
+        PinnedShardLoader(shards, seq_len=SEQ, batch_size=BATCH, pin_memory=False, sidecars={"echo": pinned})
+    side[1].write_bytes(good)
+    with PinnedShardLoader(shards, seq_len=SEQ, batch_size=BATCH, pin_memory=False, sidecars={"echo": pinned}) as ld:
+        assert ld.sidecar_names == ("echo",)

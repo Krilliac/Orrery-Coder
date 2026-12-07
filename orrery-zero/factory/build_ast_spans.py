@@ -18,8 +18,11 @@ Span boundaries are token aligned: the first token of a span may begin with whit
 last token may end with whitespace after it, but a token that straddles the header newline, or that contains any
 non-whitespace byte outside the node, rejects the span. Spans are accepted outermost first and each claims its start
 and end token, so the accepted spans are properly nested with distinct start tokens and distinct end tokens, which makes
-the loader's stack matching exact. Selection of which span to cut is uniform in the loader; nothing is ported from
-gonglinyuan/ast_fim (licence not checked).
+the loader's stack matching exact. Selection of which span to cut is uniform with a length cap in the loader (``fim_ast_max_span`` tokens, default
+512; spans longer than the cap are never the middle, so a class body of nearly the whole file is not chosen); nothing
+is ported from gonglinyuan/ast_fim (licence not checked). The loader reads the report through
+``orrery.data_pipeline.sidecar_specs_from_ast_report`` (it checks each ``.astb`` against the pinned sha256 and the
+shard it was built from).
 
 The tokenizer must be ByteLevel (``tokenizer.json`` pre-tokenizer and decoder contain a ``ByteLevel`` entry); token
 bytes come from the vocab through the GPT-2 byte<->unicode table, so no ``transformers`` import is needed.

@@ -118,7 +118,10 @@ def test_length_and_sha_mismatch_refuse(tmp_path):
     flipped = bytearray(good)
     flipped[0] ^= 1
     mask0.write_bytes(bytes(flipped))
-    # the manifest's pinned digest is trusted on open, so build the spec from the changed file: restore must refuse
+    # a manifest-built spec hashes the files, so the flipped byte is refused when the spec is built
+    with pytest.raises(ValueError, match="manifest pins"):
+        sidecar_specs_from_manifest(manifest, out)
+    # a spec built from the changed file without pins: restore must refuse
     from orrery.data_pipeline import SidecarSpec
     changed = {"lossmask": SidecarSpec([mask0, *[out / r["filename"] for r in manifest["sidecars"]["lossmask"]["train_shards"][1:]]],
                                        fill_inserted=1)}
@@ -131,3 +134,15 @@ def test_output_dir_must_be_new(tmp_path):
     out, _ = _build(tmp_path)
     with pytest.raises(ValueError, match="not empty"):
         M.build(out, _docs(2), _docs(2), encode, tokenizer_json_sha256="0" * 64, tokenizer_dir_rel="../tok", vocab_size=512)
+
+
+def test_manifest_is_readable_by_the_repo_pipeline(tmp_path):
+    from orrery.data_pipeline import verify_manifest
+    from orrery.document_prompts import resolve_doc_start
+
+    out, manifest = _build(tmp_path)
+    verified = verify_manifest(out)
+    assert verified["file_sep_token_id"] == 15 and verified["doc_ranges"]["train"][1] == manifest["doc_counts"]["val"] + manifest["doc_counts"]["train"]
+    assert resolve_doc_start(verified, type("T", (), {"bos_token_id": 1})()) == (15, "file_sep")
+    ranges = [r["doc_range"] for r in manifest["shards"]["train_shards"]]
+    assert ranges[0][0] == manifest["doc_ranges"]["train"][0] and ranges[-1][1] == manifest["doc_ranges"]["train"][1]
