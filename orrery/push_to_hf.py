@@ -18,6 +18,13 @@ Upload safety:
     for the artifact), or in `--snapshot-dir` (a new, nonexistent directory); they are removed afterwards.
   - The snapshot location must support private (owner-only) access lists; if the default is refused as
     not private (for example on NTFS under an inheriting parent), pass `--snapshot-dir`.
+  - A quantized `--include-gguf` (any 2-D tensor outside F32/F16/BF16) is refused unless a PASS `quant_gate.json`
+    written by `orrery-zero/eval/quant_release_gate.py` names that exact file by sha256 (default: `quant_gate.json`
+    beside the GGUF, or `--quant-gate PATH`). The receipt must record exactly the release protocol of
+    `orrery/quant_gate_protocol.py`, its own counts must re-derive a PASS, and it must name the checkpoint in `--dir`
+    (config and weights sha256). A missing, stale, void, reduced, unsandboxed, vacuous, ambiguous or REFUSE receipt
+    refuses the upload; the upload copy is hashed again so the bytes sent are the bytes the gate judged. The receipt is
+    unauthenticated JSON: this stops stale, reduced or mistaken receipts, not a deliberate forger.
   - Dataset mode: a different in-folder file named like the proof or manifest refuses the publish, and
     excluded directories are listed as `name/`.
 
@@ -29,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 from pathlib import Path
 import struct
@@ -38,7 +46,7 @@ import sys
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from orrery import safe_upload
+from orrery import quant_gate_protocol, safe_upload
 from orrery.release_hygiene import audit_release_json
 
 # Feature tags a card may carry only when the checkpoint really has the feature.
@@ -69,6 +77,12 @@ V3_PILLAR_KEYS = (
     "use_key_ridge_vault",
 )
 GGUF_MAGIC = b"GGUF"
+# ggml tensor types that are not weight quantization (F32, F16, I8..I64, F64, BF16); anything else on a 2-D+ tensor is a quant.
+_GGML_UNQUANTIZED_TYPES = frozenset({0, 1, 24, 25, 26, 27, 28, 30})
+QUANT_GATE_SCHEMA = quant_gate_protocol.SCHEMA
+QUANT_GATE_FILENAME = quant_gate_protocol.FILENAME
+QUANT_GATE_REQUIRED_SUITES = quant_gate_protocol.REQUIRED_SUITES
+QUANT_GATE_APPROVED_ISOLATION = quant_gate_protocol.SELECTABLE_ISOLATION
 
 
 def _cfg_bool(config: Any, key: str) -> bool:
@@ -421,13 +435,20 @@ def verify_gguf_artifact(gguf_path: Path, config_path: Path | None = None) -> di
                 if key == "tokenizer.ggml.tokens" and vt == 9:
                     tokens_count = count
 
+        quantized = False
+        weight_types: set[int] = set()
         for _ in range(n_tensors):
             _skip_str()
             (n_dims,) = struct.unpack("<I", _read_exact(4))
             if n_dims > 8:
                 raise ValueError(f"Suspicious GGUF tensor rank {n_dims} in {path}")
             _read_exact(8 * n_dims)
-            _read_exact(12)  # ggml_type + offset
+            (ggml_type,) = struct.unpack("<I", _read_exact(4))
+            _read_exact(8)  # offset
+            if n_dims >= 2:
+                weight_types.add(ggml_type)
+                if ggml_type not in _GGML_UNQUANTIZED_TYPES:
+                    quantized = True
 
     if config_path is not None:
         if "vocab_size" not in dims and tokens_count is not None:
@@ -441,7 +462,96 @@ def verify_gguf_artifact(gguf_path: Path, config_path: Path | None = None) -> di
         "tensor_count": n_tensors,
         "kv_count": n_kv,
         "bytes": size,
+        "quantized": quantized,
+        "weight_types": sorted(weight_types),
     }
+
+
+def sha256_file(path: Path, chunk: int = 1 << 20) -> str:
+    h = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        while block := f.read(chunk):
+            h.update(block)
+    return h.hexdigest()
+
+
+def quant_gate_release_shortfalls(protocol: Any) -> list[str]:
+    """``quant_gate_protocol.release_shortfalls``: every key whose recorded value differs from the release protocol."""
+    return quant_gate_protocol.release_shortfalls(protocol)
+
+
+def check_quant_gate(gguf_path: Path, gguf_info: dict[str, Any], gate_path: Path | None, *,
+                     release_dir: Path) -> dict[str, Any]:
+    """Refuse a quantized GGUF unless a quant gate receipt supports publishing it; returns what was checked.
+
+    Checks, in order: schema, ``status == "complete"``, ``dry_run is False``, no protocol shortfall (recomputed here,
+    not read from the receipt), the checkpoint fingerprint equals ``release_dir``'s, exactly one quant entry carries
+    this file's sha256 and says PASS, and ``receipt_evidence_gaps`` finds nothing (the verdict re-derived from the
+    receipt's counts, full item counts, both arms, sanity and numeric checks passed, no void reasons, non-vacuous
+    reference). Unquantized GGUFs (the reference) need no receipt.
+
+    This stops a stale, reduced, mismatched or mistakenly edited receipt. It cannot stop a deliberate forger: the
+    receipt is unauthenticated JSON that anyone able to write the file can make self-consistent.
+    """
+    if not gguf_info.get("quantized"):
+        return {"required": False}
+    path = Path(gate_path) if gate_path is not None else Path(gguf_path).parent / QUANT_GATE_FILENAME
+    name = Path(gguf_path).name
+    if not path.is_file():
+        raise ValueError(
+            f"Refusing quantized GGUF {name}: no quant gate receipt at {path}. Run orrery-zero/eval/quant_release_gate.py "
+            "and pass its PASS receipt with --quant-gate."
+        )
+    try:
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Refusing quantized GGUF {name}: cannot read quant gate receipt {path}: {exc}") from exc
+    if not isinstance(receipt, dict) or receipt.get("schema") != QUANT_GATE_SCHEMA:
+        raise ValueError(f"Refusing quantized GGUF {name}: {path} is not a {QUANT_GATE_SCHEMA} receipt")
+    if receipt.get("status") != "complete":
+        raise ValueError(
+            f"Refusing quantized GGUF {name}: the quant gate run was {receipt.get('status')!r}, not complete "
+            f"({receipt.get('void_reasons')})"
+        )
+    shortfalls = quant_gate_release_shortfalls(receipt.get("protocol"))
+    if receipt.get("dry_run") is True:
+        raise ValueError(f"Refusing quantized GGUF {name}: {path} is a dry-run receipt, not a release gate ({shortfalls})")
+    if receipt.get("dry_run") is not False:
+        raise ValueError(
+            f"Refusing quantized GGUF {name}: {path} has dry_run={receipt.get('dry_run', '<missing>')!r}; only a receipt "
+            "with an explicit dry_run=false is a release gate"
+        )
+    if shortfalls:
+        raise ValueError(f"Refusing quantized GGUF {name}: {path} is not a release-grade run: {'; '.join(shortfalls)}")
+    expected = quant_gate_protocol.checkpoint_fingerprint(release_dir)
+    recorded = receipt.get("checkpoint")
+    if expected is None or not isinstance(recorded, dict) or any(
+            recorded.get(k) != expected[k] for k in ("config_sha256", "weights_sha256")):
+        raise ValueError(
+            f"Refusing quantized GGUF {name}: {path} was not run on the checkpoint in {Path(release_dir).name} "
+            "(config.json / safetensors sha256 differ or are missing)"
+        )
+    digest = sha256_file(gguf_path)
+    quants = receipt.get("quants")
+    entries = ([(k, q) for k, q in quants.items() if isinstance(q, dict) and q.get("gguf_sha256") == digest]
+               if isinstance(quants, dict) else [])
+    if not entries:
+        raise ValueError(
+            f"Refusing quantized GGUF {name}: the quant gate receipt {path} does not cover this file "
+            f"(sha256 {digest[:16]}...); it is stale or belongs to another quantization"
+        )
+    if len(entries) > 1:
+        raise ValueError(
+            f"Refusing quantized GGUF {name}: the quant gate receipt {path} has {len(entries)} entries for this file's "
+            f"sha256 {digest[:16]}...; an ambiguous receipt is not a verdict"
+        )
+    quant_name, entry = entries[0]
+    if entry.get("verdict") != "PASS":
+        raise ValueError(f"Refusing quantized GGUF {name}: quant gate verdict {entry.get('verdict')!r} ({entry.get('reasons')})")
+    gaps = quant_gate_protocol.receipt_evidence_gaps(receipt, quant_name, entry)
+    if gaps:
+        raise ValueError(f"Refusing quantized GGUF {name}: the receipt {path} does not support its PASS: {'; '.join(gaps)}")
+    return {"required": True, "receipt": str(path), "sha256": digest, "verdict": "PASS"}
 
 
 def release_upload_files(release_dir: Path) -> list[str]:
@@ -519,6 +629,12 @@ def main(argv: list[str] | None = None):
         help="Optional verified .gguf artifact to bundle in a model release commit",
     )
     parser.add_argument(
+        "--quant-gate",
+        type=Path,
+        default=None,
+        help=f"PASS {QUANT_GATE_FILENAME} for a quantized --include-gguf (default: {QUANT_GATE_FILENAME} beside the GGUF)",
+    )
+    parser.add_argument(
         "--proof",
         type=Path,
         default=None,
@@ -584,6 +700,7 @@ def main(argv: list[str] | None = None):
     if args.include_gguf is not None:
         gguf_info = verify_gguf_artifact(args.include_gguf, args.dir / "config.json")
         gguf_name = gguf_info["name"]
+        gate_info = check_quant_gate(args.include_gguf, gguf_info, args.quant_gate, release_dir=args.dir)
         # Same containment as the release files; the root is the artifact's own directory.
         gguf_item = {gguf_name: (args.include_gguf, Path(args.include_gguf).parent)}
         safe_upload.snapshot_files(gguf_item, None)
@@ -620,6 +737,8 @@ def main(argv: list[str] | None = None):
                 gguf_info["bytes"], gguf_info["version"], gguf_info["tensor_count"], gguf_info["kv_count"],
             ):
                 raise ValueError("GGUF artifact changed between verification and snapshot")
+            if gate_info["required"] and sha256_file(snapshots[gguf_name]) != gate_info["sha256"]:
+                raise ValueError("GGUF artifact changed between the quant gate check and the upload snapshot")
         # Re-run the content checks on the exact bytes about to be uploaded.
         _check_release_folder(release_snap, skip_card_check=args.skip_card_check)
         api.create_repo(repo_id=args.repo_id, repo_type="model", private=args.private, exist_ok=True)
