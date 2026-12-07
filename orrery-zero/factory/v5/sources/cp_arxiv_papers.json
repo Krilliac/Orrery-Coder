@@ -1,4 +1,5 @@
 {
+  "attribution_text": "",
   "dataset_id": "common-pile/arxiv_papers_filtered",
   "disabled_reason": "",
   "enabled": true,
@@ -11,18 +12,18 @@
   "id_field": "id",
   "licence": null,
   "licence_field": "metadata.license",
+  "licence_url": "https://huggingface.co/datasets/common-pile/arxiv_papers_filtered",
   "max_docs": null,
   "max_download_bytes": 4294967296,
   "max_files": null,
   "name": "cp_arxiv_papers",
-  "notes": "Common Pile v0.1 arXiv papers (filtered).",
+  "notes": "Common Pile v0.1 arXiv papers (filtered). Fields text, id, metadata.license, metadata.url confirmed on a real 5-doc sample of arxiv-papers-0007.json.gz (2026-12-06).",
   "provenance": "human",
   "revision": "033cf7f53f9b348deec868c1a5a48484f3ee9e52",
   "schema": "orrery-v5-source-v1",
   "text_field": "text",
   "unverified_fields": [
-    "text_field/id_field/url_field/licence_field: names ('text','id','metadata.url','metadata.license') confirmed only on the sibling cp_peps file (same dolma layout) and the dataset card, not read from this dataset's own rows",
-    "licence_field value vocabulary not read (cp_peps shows free text such as 'Public Domain')"
+    "licence_field vocabulary: only ['Creative Commons - Attribution - https://creativecommons.org/licenses/by/4.0/', 'Creative Commons - Attribution Share-Alike - https://creativecommons.org/licenses/by-sa/4.0/'] seen in a 5-doc sample of arxiv-papers-0007.json.gz (2026-12-06); other values in the dataset not read"
   ],
   "url_field": "metadata.url"
 }

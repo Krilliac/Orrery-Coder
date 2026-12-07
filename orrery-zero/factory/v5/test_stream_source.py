@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -16,10 +17,16 @@ from v5 import stream_cli, stream_source as ss  # noqa: E402
 SHA = "a" * 40
 
 
+@pytest.fixture(autouse=True)
+def _no_retry_sleep(monkeypatch):
+    monkeypatch.setattr(ss._fm, "_SLEEP", lambda _s: None)
+
+
 def base(**over):
     raw = {"schema": ss.SCHEMA, "name": "toy", "dataset_id": "org/toy", "revision": SHA,
            "file_globs": ["data/*.parquet"], "text_field": "text", "id_field": "id", "url_field": "url",
-           "licence": "cc0-1.0", "family": "qa", "provenance": "human"}
+           "licence": "cc0-1.0", "licence_url": "https://example.org/licence", "attribution_text": "Toy data, CC0.",
+           "max_download_bytes": 1000, "family": "qa", "provenance": "human"}
     raw.update(over)
     return raw
 
@@ -251,6 +258,7 @@ def test_revision_override_is_validated():
     {"family": "nonsense"}, {"provenance": "model"}, {"licence": None},
     {"licence_field": "metadata.license"}, {"file_globs": []}, {"max_files": 0}, {"name": "../x"},
     {"dataset_id": "noslash"}, {"text_field": ""}, {"schema": "other"},
+    {"licence_url": None}, {"attribution_text": ""}, {"licence_url": "ftp://x"},
 ])
 def test_invalid_specs_rejected(over):
     with pytest.raises(ss.SpecError):
@@ -271,12 +279,129 @@ def test_glob_allowlist_excludes_and_max_files(tmp_path):
     assert len(docs) == 2
 
 
-def test_max_docs_stops_midfile_and_does_not_commit_it(tmp_path):
+def test_max_docs_stops_midfile_records_offset_and_does_not_commit_it(tmp_path):
     hub = FakeHub({"data/a.parquet": rows(5)})
     docs = list(run(spec_of(max_docs=3), hub, tmp_path))
     assert len(docs) == 3
     assert ss.completed_files(tmp_path / "state.json") == {}
+    assert ss.partial_files(tmp_path / "state.json") == {"data/a.parquet": {"next_row": 3, "docs": 3}}
     assert not hub.seen_paths[0].exists()
+
+
+def test_call_level_cap_smaller_than_a_file_still_makes_progress(tmp_path):
+    files = {"data/a.parquet": rows(5), "data/b.parquet": rows(2, 10)}
+    got = []
+    for _ in range(6):  # each call may take at most 2 docs
+        batch = list(run(spec_of(), FakeHub(files), tmp_path, max_docs=2))
+        if not batch:
+            break
+        got += [d["doc_id"] for d in batch]
+    assert got == ["toy/d0", "toy/d1", "toy/d2", "toy/d3", "toy/d4", "toy/d10", "toy/d11"]  # no repeats, no gaps
+    assert ss.completed_files(tmp_path / "state.json") == {"data/a.parquet": 5, "data/b.parquet": 2}
+    assert ss.partial_files(tmp_path / "state.json") == {}
+
+
+def test_spec_cap_counts_partial_docs_across_runs(tmp_path):
+    files = {"data/a.parquet": rows(5)}
+    assert len(list(run(spec_of(max_docs=3), FakeHub(files), tmp_path))) == 3
+    assert list(run(spec_of(max_docs=3), FakeHub(files), tmp_path)) == []
+
+
+def test_exactly_n_of_n_then_close_is_uncommitted_but_exhaustion_commits(tmp_path):
+    hub = FakeHub({"data/a.parquet": rows(3)})
+    gen = run(spec_of(), hub, tmp_path / "x")
+    for _ in range(3):
+        next(gen)
+    gen.close()
+    assert ss.completed_files(tmp_path / "x" / "state.json") == {}
+    gen = run(spec_of(), hub, tmp_path / "y")
+    for _ in range(3):
+        next(gen)
+    with pytest.raises(StopIteration):
+        next(gen)
+    assert ss.completed_files(tmp_path / "y" / "state.json") == {"data/a.parquet": 3}
+
+
+def test_jsonl_without_text_field_fails_closed_and_is_not_committed(tmp_path):
+    hub = FakeHub({"data/a.jsonl.gz": [{"id": "1", "body": "x"}, {"id": "2", "body": "y"}]})
+    stats: dict = {}
+    with pytest.raises(ss.SchemaError):
+        list(run(spec_of(file_globs=["data/*.jsonl.gz"], url_field=None), hub, tmp_path, stats=stats))
+    assert ss.completed_files(tmp_path / "state.json") == {}
+    assert not (tmp_path / "state.json").exists()
+    assert not hub.seen_paths[0].exists()
+
+
+def test_jsonl_without_licence_root_key_fails_closed(tmp_path):
+    hub = FakeHub({"data/a.jsonl.gz": [{"id": "1", "text": "x", "meta": {"license": "MIT"}}]})
+    spec = spec_of(file_globs=["data/*.jsonl.gz"], licence=None, licence_field="metadata.license", url_field=None)
+    with pytest.raises(ss.SchemaError):
+        list(run(spec, hub, tmp_path))
+    assert ss.completed_files(tmp_path / "state.json") == {}
+
+
+def test_jsonl_with_only_garbage_lines_fails_closed(tmp_path):
+    t = tmp_path / "scratch"
+    t.mkdir()
+
+    def fetch(spec, filename, dest):
+        p = Path(dest) / "a.jsonl.gz"
+        with gzip.open(p, "wt", encoding="utf-8") as fh:
+            fh.write("not json\n[1,2]\n")
+        return p
+    lister = lambda spec: ss.Listing(("data/a.jsonl.gz",))  # noqa: E731
+    with pytest.raises(ss.SchemaError):
+        list(ss.iter_documents(spec_of(file_globs=["data/*.jsonl.gz"]), t, tmp_path / "st.json", fetcher=fetch,
+                               lister=lister, min_free_bytes=1))
+
+
+def test_silent_drops_are_counted(tmp_path, monkeypatch):
+    monkeypatch.setattr(ss, "MAX_LINE_CHARS", 64)
+
+    def fetch(spec, filename, dest):
+        p = Path(dest) / "a.jsonl.gz"
+        with gzip.open(p, "wt", encoding="utf-8") as fh:
+            fh.write(json.dumps({"id": "1", "text": "ok"}) + "\n")
+            fh.write("garbage\n[1]\n")
+            fh.write(json.dumps({"id": "2", "text": "x" * 500}) + "\n")
+        return p
+    stats: dict = {}
+    docs = list(ss.iter_documents(spec_of(file_globs=["data/*.jsonl.gz"], url_field=None), tmp_path / "s",
+                                  tmp_path / "st.json", fetcher=fetch, min_free_bytes=1, stats=stats,
+                                  lister=lambda spec: ss.Listing(("data/a.jsonl.gz",))))
+    assert len(docs) == 1
+    assert (stats["bad_lines"], stats["oversize_lines"]) == (2, 1)
+
+
+def test_unknown_licence_counted_and_warned_when_all_unknown(tmp_path):
+    hub = FakeHub({"data/a.jsonl.gz": [{"id": "1", "text": "a", "metadata": {"licence": "MIT"}},
+                                       {"id": "2", "text": "b", "metadata": {}}]})
+    spec = spec_of(file_globs=["data/*.jsonl.gz"], licence=None, licence_field="metadata.license", url_field=None)
+    stats: dict = {}
+    with pytest.warns(RuntimeWarning, match="unknown licence"):
+        docs = list(run(spec, hub, tmp_path, stats=stats))
+    assert stats["unknown_licence"] == 2 and all(d["licence"] == "unknown" for d in docs)
+
+
+def test_free_space_must_cover_floor_plus_max_download(tmp_path, monkeypatch):
+    import collections
+    usage = collections.namedtuple("usage", "total used free")
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: usage(10 ** 6, 0, 1000))
+    hub = FakeHub({"data/a.parquet": rows(1)})
+    with pytest.raises(ss.DiskLowError):
+        list(run(spec_of(max_download_bytes=600), hub, tmp_path, min_free_bytes=500))
+    assert hub.fetched == []
+    assert len(list(run(spec_of(max_download_bytes=400), hub, tmp_path / "ok", min_free_bytes=500))) == 1
+
+
+def test_default_fetcher_gated_message_is_v5_specific(tmp_path, monkeypatch):
+    def boom(unit):
+        raise ss._fm.GatedError(ss._fm.GATED_MESSAGE)
+    monkeypatch.setattr(ss._fm, "make_hf_fetcher", lambda *a, **k: boom)
+    fetch = ss.make_default_fetcher(spec_of(), tmp_path, 1)
+    with pytest.raises(ss.GatedError) as ei:
+        fetch(spec_of(), "data/a.parquet", tmp_path)
+    assert "starcoder" not in str(ei.value).lower() and "org/toy" in str(ei.value)
 
 
 def test_call_level_max_docs(tmp_path):
@@ -325,15 +450,17 @@ def test_registry_entries_load_and_are_pinned():
     assert reg["fineweb_sample_100bt"].licence == "odc-by-1.0" and reg["fineweb_sample_100bt"].family == "web_rule"
     assert reg["cp_stackexchange"].family == "qa" and reg["cp_stackexchange"].licence_field == "metadata.license"
     assert reg["cp_pes2o"].family == "papers" and reg["cp_wikimedia"].family == "wiki"
+    assert reg["cp_pes2o"].licence_field == "metadata.oa_license"  # found on a real sample: peS2o differs
     assert reg["cp_project_gutenberg"].family == "books_pd" and reg["cp_doab"].family == "textbooks"
     assert not reg["pg19"].enabled and reg["pg19"].family == "books_pd"
-    assert all(s.unverified_fields for s in reg.values())
+    assert all(s.licence_url for s in reg.values())
+    assert all(s.attribution_text for s in reg.values() if s.licence is not None)
     assert all("stackv2" not in s.dataset_id and "cccc" not in s.dataset_id for s in reg.values())
 
 
 def test_fineweb_file_cap_fits_real_file_size():
     fw = ss.load_registry()["fineweb_sample_100bt"]
-    assert fw.max_download_bytes > 2_148_216_049  # largest sample file seen at the pinned revision
+    assert fw.max_download_bytes > 2_148_849_091  # largest of the 150 sample files at the pinned revision (Hub sizes)
 
 
 def test_cli_list_files_and_gated_exit_code(tmp_path, capsys):

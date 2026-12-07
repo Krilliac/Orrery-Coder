@@ -24,7 +24,14 @@ Consequences:
     else ``<source>/<file>#<row>``) and the same ``upstream_file``, so a consumer that writes one staging output
     per ``upstream_file`` and publishes it atomically inside ``on_file_end`` gets exactly-once output; a consumer
     that appends blindly must de-duplicate by ``doc_id``.
-  * ``max_docs`` (spec cap, counted over all runs) can stop inside a file; that file is then NOT marked complete.
+  * ``max_docs`` (spec cap over all runs, or the per-call argument) can stop inside a file.  The file is then NOT
+    marked complete; the state records ``partial[file] = {next_row, docs}`` and the next run re-downloads the file
+    and resumes at ``next_row`` (rows before it are skipped without being emitted).  Capped runs therefore make
+    progress; the cost is one re-download per capped run.
+  * Fail closed: a file whose rows parse but never contain ``text_field`` (or, with ``licence_field``, never
+    contain its top-level key) raises ``SchemaError`` and is NOT committed, so a wrong registry field name cannot
+    silently turn a source into zero documents.  Silent drops are counted in ``stats``: skipped_rows (blank or
+    non-string text), oversize_lines, bad_lines (undecodable JSON or non-object rows), unknown_licence.
 
 Downloaded data is untrusted: it is only parsed as parquet / JSON, never executed.  All HF-specific plumbing
 (redirect-safe download, retries, gated detection, free-space check, directory lock) is reused by import from
@@ -38,6 +45,7 @@ import json
 import re
 import shutil
 import sys
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional
@@ -97,6 +105,8 @@ class SourceSpec:
     provenance: str
     licence: Optional[str] = None
     licence_field: Optional[str] = None
+    licence_url: Optional[str] = None
+    attribution_text: str = ""
     id_field: Optional[str] = None
     url_field: Optional[str] = None
     exclude_globs: tuple[str, ...] = ()
@@ -115,6 +125,7 @@ class SourceSpec:
             "file_globs": list(self.file_globs), "exclude_globs": list(self.exclude_globs),
             "text_field": self.text_field, "id_field": self.id_field, "url_field": self.url_field,
             "licence": self.licence, "licence_field": self.licence_field,
+            "licence_url": self.licence_url, "attribution_text": self.attribution_text,
             "family": self.family, "provenance": self.provenance,
             "max_files": self.max_files, "max_docs": self.max_docs,
             "max_download_bytes": self.max_download_bytes, "gated": self.gated, "enabled": self.enabled,
@@ -168,6 +179,13 @@ def parse_spec(raw: Mapping[str, Any], *, revision: Optional[str] = None) -> Sou
                      ("id_field", raw.get("id_field")), ("url_field", raw.get("url_field"))):
         if val is not None and (not isinstance(val, str) or not val):
             raise SpecError(f"{key} must be a non-empty string or null")
+    licence_url, attribution = raw.get("licence_url"), raw.get("attribution_text") or ""
+    if licence_url is not None and (not isinstance(licence_url, str) or not licence_url.startswith(("http://", "https://"))):
+        raise SpecError("licence_url must be an http(s) URL or null")
+    if not isinstance(attribution, str):
+        raise SpecError("attribution_text must be a string")
+    if licence is not None and (licence_url is None or not attribution.strip()):
+        raise SpecError("a fixed licence requires licence_url and attribution_text")
     mdb = raw.get("max_download_bytes", DEFAULT_MAX_DOWNLOAD_BYTES)
     if isinstance(mdb, bool) or not isinstance(mdb, int) or mdb < 1:
         raise SpecError("max_download_bytes must be a positive integer")
@@ -175,7 +193,7 @@ def parse_spec(raw: Mapping[str, Any], *, revision: Optional[str] = None) -> Sou
         name=name, dataset_id=dataset_id, revision=rev,
         file_globs=_str_list(raw, "file_globs", True), exclude_globs=_str_list(raw, "exclude_globs", False),
         text_field=text_field, family=family, provenance=provenance,
-        licence=licence, licence_field=licence_field,
+        licence=licence, licence_field=licence_field, licence_url=licence_url, attribution_text=attribution,
         id_field=raw.get("id_field"), url_field=raw.get("url_field"),
         max_files=_opt_pos_int(raw, "max_files"), max_docs=_opt_pos_int(raw, "max_docs"),
         max_download_bytes=mdb, gated=bool(raw.get("gated", False)), enabled=bool(raw.get("enabled", True)),
@@ -249,12 +267,14 @@ def _require_enabled(spec: SourceSpec) -> None:
 def _load_state(path: Path, spec: SourceSpec) -> dict[str, Any]:
     if not path.exists():
         return {"schema": STATE_SCHEMA, "name": spec.name, "dataset_id": spec.dataset_id,
-                "revision": spec.revision, "completed": {}}
+                "revision": spec.revision, "completed": {}, "partial": {}}
     st = json.loads(path.read_text(encoding="utf-8"))
     if (st.get("schema") != STATE_SCHEMA or st.get("dataset_id") != spec.dataset_id
             or st.get("revision") != spec.revision or st.get("name") != spec.name):
         raise StateMismatchError(f"{path} was written for another dataset/revision; use a fresh state file")
     if not isinstance(st.get("completed"), dict):
+        raise StateMismatchError(f"{path} is malformed")
+    if not isinstance(st.setdefault("partial", {}), dict):
         raise StateMismatchError(f"{path} is malformed")
     return st
 
@@ -263,6 +283,12 @@ def completed_files(state_path: Path) -> dict[str, int]:
     """Files recorded as fully consumed, with their emitted document counts (read-only helper)."""
     p = Path(state_path)
     return dict(json.loads(p.read_text(encoding="utf-8"))["completed"]) if p.exists() else {}
+
+
+def partial_files(state_path: Path) -> dict[str, dict[str, int]]:
+    """Files stopped by a doc cap, with ``next_row`` and ``docs`` already emitted (read-only helper)."""
+    p = Path(state_path)
+    return dict(json.loads(p.read_text(encoding="utf-8")).get("partial", {})) if p.exists() else {}
 
 
 # --------------------------------------------------------------------------- readers
@@ -286,7 +312,7 @@ def _needed_roots(spec: SourceSpec) -> list[str]:
     return list(dict.fromkeys(f.split(".")[0] for f in fields if f))
 
 
-def _iter_parquet(path: Path, spec: SourceSpec) -> Iterator[dict[str, Any]]:
+def _iter_parquet(path: Path, spec: SourceSpec, counters: dict[str, int]) -> Iterator[dict[str, Any]]:
     import pyarrow.parquet as pq
     roots = _needed_roots(spec)
     with pq.ParquetFile(str(path)) as pf:
@@ -299,7 +325,7 @@ def _iter_parquet(path: Path, spec: SourceSpec) -> Iterator[dict[str, Any]]:
                 yield from batch.to_pylist()
 
 
-def _iter_jsonl(path: Path, spec: SourceSpec) -> Iterator[dict[str, Any]]:
+def _iter_jsonl(path: Path, spec: SourceSpec, counters: dict[str, int]) -> Iterator[dict[str, Any]]:
     opener = gzip.open if path.name.endswith(".gz") else open
     with opener(str(path), "rt", encoding="utf-8", errors="replace", newline="\n") as fh:
         while True:
@@ -311,6 +337,7 @@ def _iter_jsonl(path: Path, spec: SourceSpec) -> Iterator[dict[str, Any]]:
                     rest = fh.readline(MAX_LINE_CHARS)
                     if not rest or rest.endswith("\n"):
                         break
+                counters["oversize_lines"] += 1
                 continue
             line = line.strip()
             if not line:
@@ -318,12 +345,15 @@ def _iter_jsonl(path: Path, spec: SourceSpec) -> Iterator[dict[str, Any]]:
             try:
                 row = json.loads(line)
             except ValueError:
+                counters["bad_lines"] += 1
                 continue
             if isinstance(row, dict):
                 yield row
+            else:
+                counters["bad_lines"] += 1
 
 
-def _reader_for(path: Path) -> Callable[[Path, SourceSpec], Iterator[dict[str, Any]]]:
+def _reader_for(path: Path) -> Callable[[Path, SourceSpec, dict[str, int]], Iterator[dict[str, Any]]]:
     n = path.name.lower()
     if n.endswith(".parquet"):
         return _iter_parquet
@@ -362,7 +392,11 @@ def make_default_fetcher(spec: SourceSpec, scratch_dir: Path, min_free_bytes: in
     inner = _fm.make_hf_fetcher(_Shim(), scratch_dir, scratch_dir, min_free_bytes, spec.max_download_bytes)  # type: ignore[arg-type]
 
     def fetch(_spec: SourceSpec, filename: str, dest_dir: Path) -> Path:
-        return inner((spec.name, filename, None))
+        try:
+            return inner((spec.name, filename, None))
+        except _fm.GatedError:
+            raise GatedError(f"{spec.dataset_id} requires accepting dataset terms (gated); "
+                             "v5 refuses gated sources") from None
     return fetch
 
 
@@ -373,6 +407,20 @@ def _remove(path: Path) -> None:
                 _fm._retry_fs(checked_path(p).unlink)
         except FileNotFoundError:
             pass
+
+
+def _check_schema(spec: SourceSpec, filename: str, seen: dict[str, int], counters: dict[str, int]) -> None:
+    """Fail closed when a file's rows never carry the configured fields (wrong registry field name)."""
+    if seen["rows"] == 0:
+        if counters["bad_lines"] or counters["oversize_lines"]:
+            raise SchemaError(f"{filename}: no readable JSON object rows "
+                              f"(bad_lines={counters['bad_lines']}, oversize_lines={counters['oversize_lines']})")
+        return
+    if seen["text_key"] == 0:
+        raise SchemaError(f"{filename}: none of {seen['rows']} rows has text_field {spec.text_field!r}")
+    if spec.licence_field is not None and seen["licence_root"] == 0:
+        raise SchemaError(f"{filename}: none of {seen['rows']} rows has licence_field root "
+                          f"{spec.licence_field.split('.')[0]!r}")
 
 
 def iter_documents(spec: SourceSpec, scratch_dir: Path, state_path: Path, *,
@@ -386,13 +434,17 @@ def iter_documents(spec: SourceSpec, scratch_dir: Path, state_path: Path, *,
 
     ``fetcher(spec, filename, scratch_dir) -> Path`` must return a local file; it is deleted by this function
     after use (even on error / early close).  ``max_docs`` limits THIS call; ``spec.max_docs`` limits the total
-    across runs.  ``stats`` (optional dict) receives files_done / docs / skipped_rows.  Not thread-safe: one
-    iterator per scratch dir (enforced with an OS lock).
+    across runs; a cap inside a file records a resume offset (``partial`` in the state).  ``stats`` (optional
+    dict) receives files_done, docs, skipped_rows, oversize_lines, bad_lines, unknown_licence and
+    first_row_keys (field names of the first row, for diagnosing a wrong registry field).  Before each
+    fetch the free space must cover the floor plus ``spec.max_download_bytes``.  Not thread-safe: one iterator
+    per scratch dir (enforced with an OS lock).
     """
     _require_enabled(spec)
     scratch_dir, state_path = Path(scratch_dir), Path(state_path)
     stats = stats if stats is not None else {}
-    stats.update(files_done=0, docs=0, skipped_rows=0)
+    stats.pop("first_row_keys", None)
+    stats.update(files_done=0, docs=0, skipped_rows=0, oversize_lines=0, bad_lines=0, unknown_licence=0)
     check_free_space([scratch_dir], min_free_bytes)  # refuse to start below the floor
     with OutDirLock(scratch_dir):
         files = plan_files(spec, lister)
@@ -401,7 +453,8 @@ def iter_documents(spec: SourceSpec, scratch_dir: Path, state_path: Path, *,
         shutil.rmtree(checked_path(work), ignore_errors=True)  # leftovers from a crashed run
         work.mkdir(parents=True, exist_ok=True)
         fetch = fetcher or make_default_fetcher(spec, work, min_free_bytes)
-        total = sum(int(v) for v in state["completed"].values())
+        total = (sum(int(v) for v in state["completed"].values())
+                 + sum(int(v["docs"]) for v in state["partial"].values()))
         run_docs = 0
         for filename in files:
             if filename in state["completed"]:
@@ -409,31 +462,59 @@ def iter_documents(spec: SourceSpec, scratch_dir: Path, state_path: Path, *,
             if (spec.max_docs is not None and total >= spec.max_docs) or (
                     max_docs is not None and run_docs >= max_docs):
                 return
-            check_free_space([scratch_dir], min_free_bytes)
+            check_free_space([scratch_dir], min_free_bytes + spec.max_download_bytes)
+            prior = state["partial"].get(filename, {"next_row": 0, "docs": 0})
+            start_row, prior_docs = int(prior["next_row"]), int(prior["docs"])
             local = Path(fetch(spec, filename, work))
             emitted = 0
-            capped = False
+            capped_at: Optional[int] = None
+            counters = {"oversize_lines": 0, "bad_lines": 0}
+            seen = {"rows": 0, "text_key": 0, "licence_root": 0}
+            unknown = 0
             try:
-                for index, row in enumerate(_reader_for(local)(local, spec)):
+                for index, row in enumerate(_reader_for(local)(local, spec, counters)):
+                    if index < start_row:
+                        continue
+                    if "first_row_keys" not in stats:  # diagnostic: what the real rows look like
+                        stats["first_row_keys"] = sorted(
+                            [k for k in row if not isinstance(row[k], dict)]
+                            + [f"{k}.{kk}" for k in row if isinstance(row[k], dict) for kk in row[k]])
+                    seen["rows"] += 1
+                    seen["text_key"] += _path_get(row, spec.text_field) is not None
+                    if spec.licence_field is not None:
+                        seen["licence_root"] += spec.licence_field.split(".")[0] in row
                     doc = _normalize(spec, row, filename, index)
                     if doc is None:
                         stats["skipped_rows"] += 1
                         continue
                     if (spec.max_docs is not None and total + emitted >= spec.max_docs) or (
                             max_docs is not None and run_docs + emitted >= max_docs):
-                        capped = True
+                        capped_at = index
                         break
                     emitted += 1
                     stats["docs"] += 1
+                    if spec.licence_field is not None and doc["licence"] == UNKNOWN_LICENCE:
+                        unknown += 1
+                        stats["unknown_licence"] += 1
                     yield doc
             finally:
                 _remove(local)
+                for k, v in counters.items():
+                    stats[k] += v
+            _check_schema(spec, filename, seen, counters)
+            if unknown and unknown == emitted:
+                warnings.warn(f"{filename}: all {emitted} documents have an unknown licence although "
+                              f"licence_field={spec.licence_field!r} is set; the field name may be wrong",
+                              RuntimeWarning, stacklevel=2)
             run_docs += emitted
             total += emitted
-            if capped:
-                return  # partial file: not marked complete, so a later run re-reads it
+            if capped_at is not None:
+                state["partial"][filename] = {"next_row": capped_at, "docs": prior_docs + emitted}
+                _fm.atomic_write_json(state_path, state)
+                return
             if on_file_end is not None:
-                on_file_end(filename, emitted)
-            state["completed"][filename] = emitted
+                on_file_end(filename, prior_docs + emitted)
+            state["completed"][filename] = prior_docs + emitted
+            state["partial"].pop(filename, None)
             _fm.atomic_write_json(state_path, state)
             stats["files_done"] += 1

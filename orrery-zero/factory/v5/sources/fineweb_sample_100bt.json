@@ -1,4 +1,5 @@
 {
+  "attribution_text": "FineWeb (HuggingFaceFW), derived from Common Crawl, released under ODC-By 1.0. Individual pages keep their own rights.",
   "dataset_id": "HuggingFaceFW/fineweb",
   "disabled_reason": "",
   "enabled": true,
@@ -11,19 +12,18 @@
   "id_field": "id",
   "licence": "odc-by-1.0",
   "licence_field": null,
+  "licence_url": "https://opendatacommons.org/licenses/by/1-0/",
   "max_docs": null,
   "max_download_bytes": 4294967296,
   "max_files": null,
   "name": "fineweb_sample_100bt",
-  "notes": "FineWeb sample-100BT, heuristic-filtered only (no classifier), so provenance is human. Files are just over 2 GiB: the adapter default download cap is 8 GiB.",
+  "notes": "FineWeb sample-100BT, heuristic-filtered only (no classifier), so provenance is human. 150 files, 96 MB to 2.15 GB each (302 GB total, sizes read from the Hub). The adapter's per-file download cap for this entry is 4 GiB. Parquet footer of sample/100BT/000_00000.parquet read by HTTP range (no data download): columns text, id, dump, url, date, file_path, language, language_score, token_count.",
   "provenance": "human",
   "revision": "9bb295ddab0e05d785b879661af7260fed5140fc",
   "schema": "orrery-v5-source-v1",
   "text_field": "text",
   "unverified_fields": [
-    "text_field/id_field/url_field: 'text','id','url' taken from the FineWeb dataset card layout, parquet schema not read",
-    "licence: dataset card tag is odc-by; the underlying Common Crawl terms of use are not read and individual pages keep their own rights",
-    "file count: 150 files named sample/100BT/NNN_NNNNN.parquet at this revision, each about 2.1 GB (first three sizes read from the Hub)"
+    "licence: 'odc-by-1.0' comes from the Hub licence tag; the Common Crawl terms of use were not read and individual pages keep their own rights"
   ],
   "url_field": "url"
 }

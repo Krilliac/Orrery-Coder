@@ -1,4 +1,5 @@
 {
+  "attribution_text": "",
   "dataset_id": "common-pile/peS2o_filtered",
   "disabled_reason": "",
   "enabled": true,
@@ -10,19 +11,19 @@
   "gated": false,
   "id_field": "id",
   "licence": null,
-  "licence_field": "metadata.license",
+  "licence_field": "metadata.oa_license",
+  "licence_url": "https://huggingface.co/datasets/common-pile/peS2o_filtered",
   "max_docs": null,
   "max_download_bytes": 4294967296,
   "max_files": null,
   "name": "cp_pes2o",
-  "notes": "Common Pile v0.1 peS2o (filtered).",
+  "notes": "Common Pile v0.1 peS2o (filtered). Fields text, id, metadata.oa_license, metadata.oa_url confirmed on a real 5-doc sample of peS2o-0090.json.gz (2026-12-06). peS2o uses metadata.oa_license / metadata.oa_url, not metadata.license/url (found by the unknown-licence counter on the first sample).",
   "provenance": "human",
   "revision": "297747513bfb0ff1fbf61ddad3b03319d0f04597",
   "schema": "orrery-v5-source-v1",
   "text_field": "text",
   "unverified_fields": [
-    "text_field/id_field/url_field/licence_field: names ('text','id','metadata.url','metadata.license') confirmed only on the sibling cp_peps file (same dolma layout) and the dataset card, not read from this dataset's own rows",
-    "licence_field value vocabulary not read (cp_peps shows free text such as 'Public Domain')"
+    "licence_field vocabulary: only ['CCBY'] seen in a 5-doc sample of peS2o-0090.json.gz (2026-12-06); other values in the dataset not read"
   ],
-  "url_field": "metadata.url"
+  "url_field": "metadata.oa_url"
 }

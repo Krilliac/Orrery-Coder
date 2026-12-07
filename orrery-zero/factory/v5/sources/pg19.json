@@ -1,4 +1,5 @@
 {
+  "attribution_text": "PG-19 (DeepMind), built from Project Gutenberg books published before 1919.",
   "dataset_id": "deepmind/pg19",
   "disabled_reason": "deepmind/pg19 is a loading-script dataset: the Hub repo holds only file-name lists (data/*_files.txt) and pg19.py, the books live in a GCS bucket, and refs/convert/parquet holds no parquet files. The adapter reads Hub files only. Project Gutenberg text is covered by cp_project_gutenberg; enable this entry only after a pinned parquet/jsonl mirror is chosen.",
   "enabled": false,
@@ -11,6 +12,7 @@
   "id_field": null,
   "licence": "public-domain-us",
   "licence_field": null,
+  "licence_url": "https://huggingface.co/datasets/deepmind/pg19",
   "max_docs": null,
   "max_download_bytes": 4294967296,
   "max_files": null,
