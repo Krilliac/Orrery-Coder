@@ -35,7 +35,6 @@ LOCAL_SUITE_EXTRAS = frozenset({
     "work:orrery-zero/eval_cache/mbpp_sanitized_test.jsonl", "scratch:eval/multilang-checks/prompts.jsonl",
     "scratch:eval/multilang-checks/gold-completions.jsonl", "repo:orrery-zero/tooluse/tasks.py",
     "repo:orrery/tool_bench.py", "repo:orrery-zero/tooluse/eval_tooluse.py"})
-ENGLISH_IDS = frozenset(f"evalsets:{n}/problems.jsonl" for n in ENGLISH_EVAL_SETS)  # E5b: registered, not required
 GENERATED_SOURCES = ("orrery/tool_bench.py", "orrery-zero/tooluse/tasks.py", "orrery-zero/tooluse/eval_tooluse.py")
 
 
@@ -60,8 +59,8 @@ def _materialise(tmp_path, monkeypatch, skip: str = ""):
 def test_shipped_registry_covers_every_required_eval():
     reg = json.loads(SHIPPED.read_text(encoding="utf-8"))
     ids = {e["id"] for e in reg["entries"]}
-    assert ids == set(required_eval_keys()) | LOCAL_SUITE_EXTRAS | ENGLISH_IDS
-    assert len(ids) == 37 + len(PUBLIC_EVAL_SETS) + len(LOCAL_SUITE_EXTRAS) + len(ENGLISH_IDS)
+    assert ids == set(required_eval_keys()) | LOCAL_SUITE_EXTRAS
+    assert len(ids) == 37 + len(PUBLIC_EVAL_SETS) + len(ENGLISH_EVAL_SETS) + len(LOCAL_SUITE_EXTRAS)
     from orrery.wasi_factory import default_required_eval_files
     assert len(default_required_eval_files()) == 37
     for name in ("humaneval", "mbpp", "multipl_e", "apps", "codecontests", "livecodebench", "ds1000", "cruxeval", "bfcl", "tau2",
@@ -113,7 +112,7 @@ def test_full_registry_freezes_and_hands_every_file_to_the_decontaminator(tmp_pa
     _, roots = _materialise(tmp_path, monkeypatch)
     _copy_generators(roots)
     freeze = freeze_evals(SHIPPED, tmp_path / "freeze.json")
-    assert {e["id"] for e in freeze["entries"]} == set(required_eval_keys()) | LOCAL_SUITE_EXTRAS | ENGLISH_IDS
+    assert {e["id"] for e in freeze["entries"]} == set(required_eval_keys()) | LOCAL_SUITE_EXTRAS
     verify_freeze(freeze, SHIPPED)
     seen = {}
 
@@ -128,7 +127,7 @@ def test_full_registry_freezes_and_hands_every_file_to_the_decontaminator(tmp_pa
     monkeypatch.setattr(wf, "OrreryZeroDecontaminator", Recorder)
     DeconSuite.from_freeze(freeze, SHIPPED, with_base=True)
     # the two generated groups are frozen but not handed to the base as files
-    assert len(seen["files"]) == len(required_eval_keys()) + len(LOCAL_SUITE_EXTRAS) + len(ENGLISH_IDS) - 3
+    assert len(seen["files"]) == len(required_eval_keys()) + len(LOCAL_SUITE_EXTRAS) - 3
     assert not any(p.suffix == ".py" for p in seen["files"])
     names = {p.as_posix() for p in seen["files"]}
     assert any(n.endswith("orrery-round11/evaluation/final/coding.jsonl") for n in names)

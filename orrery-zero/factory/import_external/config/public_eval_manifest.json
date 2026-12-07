@@ -2,6 +2,28 @@
   "root_env": "ORRERY_PUBLIC_EVAL_ROOT",
   "schema": "orrery-public-evals-v1",
   "sets": {
+    "apps": {
+      "archive_bytes": 446695050,
+      "archive_sha256": "6ef8e98ecca10b0159df0da4b524ecc1ca782a3b9473c57fc547ebccbbc2d0ca",
+      "archive_url": "https://people.eecs.berkeley.edu/~hendrycks/APPS.tar.gz",
+      "license": "MIT (LICENSE)",
+      "license_note": "LICENSE of hendrycks/apps at 362aedc3c71c (the release README links the archive)",
+      "licenses": [
+        {
+          "file": "LICENSE",
+          "license": "MIT",
+          "sha256": "8f6401fb0b1fbfcac17aac8d61e4e1b0d2de9aa190d8aa655fedc5fd783b2ace"
+        }
+      ],
+      "members_sha256": "8f1157c15ff042b489176bba2124aef80278bad0b7e934b590217e71acad75cc",
+      "path": "apps/problems.jsonl",
+      "revision": "sha256:6ef8e98ecca10b0159df0da4b524ecc1ca782a3b9473c57fc547ebccbbc2d0ca",
+      "rows": 5000,
+      "sha256": "0f26c3791b23dd3207aa419b1289bbced715ea1359447eac6121bb2f0c62a5a8",
+      "source_type": "archive",
+      "source_url": "https://github.com/hendrycks/apps",
+      "split": "test (5000 problems) of the official APPS.tar.gz release; input_output.json (1.1 GB of test I/O numbers) not exported"
+    },
     "arc_challenge": {
       "hf_dataset": "allenai/ai2_arc",
       "license": "cc-by-sa-4.0",
@@ -380,6 +402,27 @@
       ],
       "split": "test"
     },
+    "intercode": {
+      "archive_bytes": 106087597,
+      "archive_sha256": "60fae74bde2ba079ab6a11bd87d23a5cf780c1fb91386b0d32a0c1535b41431f",
+      "archive_url": "https://codeload.github.com/princeton-nlp/intercode/tar.gz/c3e46d827cfc9d4c704ec078f7abf9f41e3191d8",
+      "license": "MIT (LICENSE.md)",
+      "licenses": [
+        {
+          "file": "LICENSE.md",
+          "license": "MIT",
+          "sha256": "837bf0fc3fe75298e6bcca9dbb66028b449bc456e16621d7a0f65292fa037274"
+        }
+      ],
+      "members_sha256": "3732022df2ba09490d637de5d23be70f15ed3e467a780d25818ecc051cc54e5a",
+      "path": "intercode/problems.jsonl",
+      "revision": "c3e46d827cfc9d4c704ec078f7abf9f41e3191d8",
+      "rows": 1792,
+      "sha256": "48e75ac55a4fcceed1e72b46fff4796a3912f69787f06c0755793ce8ef428aa0",
+      "source_type": "archive",
+      "source_url": "https://github.com/princeton-nlp/intercode",
+      "split": "bash (data/nl2bash) and sql (bird, spider dev, wikisql dev) task files"
+    },
     "lambada": {
       "hf_dataset": "EleutherAI/lambada_openai",
       "license": "mit",
@@ -486,6 +529,27 @@
         }
       ],
       "split": "test"
+    },
+    "mcp_universe": {
+      "archive_bytes": 3468275,
+      "archive_sha256": "c2a1c7c9be210aae3041cc2797a1882267f69951bb5115240f7d368801900f1f",
+      "archive_url": "https://codeload.github.com/SalesforceAIResearch/MCP-Universe/tar.gz/0df6c42717f2a618d34f5b271efd05be462b9e4d",
+      "license": "Apache-2.0 (LICENSE.txt)",
+      "licenses": [
+        {
+          "file": "LICENSE.txt",
+          "license": "Apache-2.0",
+          "sha256": "a32115015c1eea6186e519fa03ab3b77844170a75cf57ddbeb57f15dae44729a"
+        }
+      ],
+      "members_sha256": "9d0780c2a0e35a562dea3c0b5a7560df315dcabb59ae08219e698aa702046176",
+      "path": "mcp_universe/problems.jsonl",
+      "revision": "0df6c42717f2a618d34f5b271efd05be462b9e4d",
+      "rows": 359,
+      "sha256": "831c2014449e21467c92532e60ce1c48227cf3d7d813f61cd02a86d543845e5b",
+      "source_type": "archive",
+      "source_url": "https://github.com/SalesforceAIResearch/MCP-Universe",
+      "split": "benchmark task definitions (mcpuniverse/*/*.json, mcpmark/configs/**/*.json)"
     },
     "multipl_e": {
       "hf_dataset": "nuprl/MultiPL-E",
@@ -733,6 +797,32 @@
       ],
       "split": "test, every humaneval-<lang> and mbpp-<lang> config"
     },
+    "nl2bash": {
+      "archive_bytes": 106014307,
+      "archive_sha256": "c44a55db9dc90e924bd54393a9e7cf23bff4483ca7211644f6a476cf76178e89",
+      "archive_url": "https://codeload.github.com/TellinaTool/nl2bash/tar.gz/d6b9f5bdff45621d190134e31ab63b7bf7002190",
+      "license": "GPL-3.0 (LICENSE); MIT (data/bash/LICENSE)",
+      "licenses": [
+        {
+          "file": "LICENSE",
+          "license": "GPL-3.0",
+          "sha256": "589ed823e9a84c56feb95ac58e7cf384626b9cbf4fda2a907bc36e103de1bad2"
+        },
+        {
+          "file": "data/bash/LICENSE",
+          "license": "MIT",
+          "sha256": "4ac5c8b7fb1d1fccfa52916749674d67b2024c76616fed89db7f67a976056750"
+        }
+      ],
+      "members_sha256": "5350e999316e4d22801e90cc0c2e0555f7c8263cd04fc2c56d1741b80ff25658",
+      "path": "nl2bash/problems.jsonl",
+      "revision": "d6b9f5bdff45621d190134e31ab63b7bf7002190",
+      "rows": 12607,
+      "sha256": "3c14fa4545e16a8cb7228f6e6ac756a53866b9bc33e1340ce77fe943c376ad6a",
+      "source_type": "archive",
+      "source_url": "https://github.com/TellinaTool/nl2bash",
+      "split": "data/bash/all.nl + all.cm (the whole corpus; repo GPL-3.0, data directory MIT; eval/decon use only)"
+    },
     "nl2sh_alfa": {
       "hf_dataset": "westenfelder/NL2SH-ALFA",
       "license": "mit",
@@ -766,6 +856,43 @@
       ],
       "split": "validation (Hub parquet conversion)"
     },
+    "shio": {
+      "hf_dataset": "jragsdale1/ShIO-bash-26.1",
+      "license": "cc-by-4.0",
+      "path": "shio/problems.jsonl",
+      "revision": "874dab0b804daaf4334fc56f1062ad52338347d9",
+      "rows": 347,
+      "sha256": "9eb10598d39d615741b31c942fea99f95a4ba7a4c98d21ebf979b948cd1fdb85",
+      "sources": [
+        {
+          "bytes": 249966,
+          "file": "data/eval/single.ndjson",
+          "sha256": "bc4ee924e20ac3f410179365a9857f6f6d15204f9af6376bbf6ff5641e87f9b2"
+        }
+      ],
+      "split": "eval config, test split (data/eval/*.ndjson)"
+    },
+    "tau2": {
+      "archive_bytes": 117559084,
+      "archive_sha256": "f1310c812afc1116f1ab3b881709db94fbe1bf7ed98dc37cdc8b33da1a90d2c6",
+      "archive_url": "https://codeload.github.com/sierra-research/tau2-bench/tar.gz/65e418bb7cea9cbf546811ac9ec96e7f4468e6c4",
+      "license": "MIT (LICENSE)",
+      "licenses": [
+        {
+          "file": "LICENSE",
+          "license": "MIT",
+          "sha256": "e67c5aa0074dfcaefd3c3a1aedb94cb539234aecd15d5a972574e3200e6252fe"
+        }
+      ],
+      "members_sha256": "ed345a3a8ac8a952ffc80ebe7ad8c71a063cd2bf283bc32cdf98724ecf5f57a2",
+      "path": "tau2/problems.jsonl",
+      "revision": "65e418bb7cea9cbf546811ac9ec96e7f4468e6c4",
+      "rows": 2557,
+      "sha256": "5bfa2b494105e1b454e7dff8e3c15103d27b29e97eff67b602239f255c9c2f39",
+      "source_type": "archive",
+      "source_url": "https://github.com/sierra-research/tau2-bench",
+      "split": "task definitions (domains/*/tasks.json; voice, db and result files not read)"
+    },
     "winogrande": {
       "hf_dataset": "allenai/winogrande",
       "license": "not stated on the dataset card",
@@ -783,12 +910,5 @@
       "split": "winogrande_xl validation"
     }
   },
-  "skipped": {
-    "apps": "official release is the hendrycks/apps archive (not on the Hub); codeparrot/apps is a third-party copy (and a loading-script repo), so it is not substituted",
-    "intercode": "official source is the princeton-nlp/intercode GitHub repo; no official Hub dataset repo exists (the Hub entries found are third-party)",
-    "mcp_universe": "official source is the SalesforceAIResearch/MCP-Universe GitHub repo; no official Hub dataset repo exists (the Hub entries found are third-party)",
-    "nl2bash": "official source is the TellinaTool/nl2bash GitHub repo; jiacheng-ye/nl2bash on the Hub is a third-party loading-script copy",
-    "shio": "no official source could be identified (no Hub dataset repo of that name; unverifiable), nothing exported",
-    "tau2": "official source is the sierra-research/tau2-bench GitHub repo; no official Hub dataset repo exists (HuggingFaceH4/tau2-bench-data and similar are third-party copies)"
-  }
+  "skipped": {}
 }

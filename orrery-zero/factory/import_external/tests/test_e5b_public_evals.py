@@ -50,7 +50,7 @@ def test_exporter_pins_are_full_commit_shas_and_have_no_local_paths():
     for name, spec in X.SPECS.items():
         X._validate_spec(name, spec)
     src = Path(X.__file__).read_text(encoding="utf-8")
-    assert not re.search(r"[A-Za-z]:[\\/]", src)
+    assert not re.search(r"(?<![A-Za-z])[A-Za-z]:[\\/]", src)
     assert "Users" not in src
     assert "trust_remote_code" not in src
 
@@ -352,3 +352,470 @@ def test_exported_english_set_is_frozen_and_gated(small, tmp_path, monkeypatch, 
     fr = freeze_evals(reg)
     verify_freeze(fr, reg)
     assert fr["entries"][0]["sha256"] == json.loads((root / "manifest.json").read_text())["sets"]["english_a"]["sha256"]
+
+
+# =========================================================================== E5b-2: archive sources
+
+import hashlib  # noqa: E402
+import io  # noqa: E402
+import tarfile  # noqa: E402
+import zipfile  # noqa: E402
+
+MIT_TEXT = b"MIT License\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\n"
+SHA40 = "c" * 40
+URL = "https://codeload.github.com/o/r/tar.gz/" + SHA40
+
+
+def make_tar(members, root="r-" + SHA40) -> bytes:
+    """members: (name, bytes) regular files, (name, ("sym", target)) symlinks; names are used verbatim below ``root``
+    unless they start with '!' (then verbatim, no root)."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        d = tarfile.TarInfo(root)
+        d.type = tarfile.DIRTYPE
+        tf.addfile(d)
+        for name, data in members:
+            ti = tarfile.TarInfo(name[1:] if name.startswith("!") else f"{root}/{name}")
+            if isinstance(data, tuple):
+                ti.type = tarfile.SYMTYPE
+                ti.linkname = data[1]
+                tf.addfile(ti)
+            else:
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def make_zip(members) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for name, data in members:
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
+class FakeFetcher:
+    def __init__(self, blobs):
+        self.blobs = blobs
+        self.urls: list[str] = []
+
+    def fetch(self, url, dest, max_bytes):
+        self.urls.append(url)
+        data = self.blobs[url]
+        if len(data) > max_bytes:
+            raise X.ExportError("download exceeds the cap")
+        Path(dest).write_bytes(data)
+
+
+def _aspec(**kw):
+    spec = {"source": "archive", "repo_url": "https://github.com/o/r", "revision": SHA40, "url": URL, "format": "tar.gz",
+            "strip": 1, "mode": "files", "member_regex": r"^data/.*\.json$", "license_regex": r"^LICENSE$",
+            "tag_source": True, "split": "tasks"}
+    spec.update(kw)
+    return spec
+
+
+GOOD = [("LICENSE", MIT_TEXT), ("data/a.json", b'[{"id":"a1","q":"x"},{"id":"a2","q":"y"}]'),
+        ("data/b.json", b'{"id":"b1"}'), ("src/code.py", b"print(1)"), ("data/readme.md", b"not json")]
+
+
+@pytest.fixture
+def arch(tmp_path, monkeypatch):
+    def setup(spec, blob, name="tset"):
+        monkeypatch.setattr(X, "SPECS", {name: spec})
+        return FakeFetcher({spec["url"]: blob}), tmp_path / "root"
+    return setup
+
+
+def test_archive_files_mode_exports_rows_and_records_the_pin_and_licence(arch):
+    spec = _aspec()
+    blob = make_tar(GOOD)
+    fetcher, root = arch(spec, blob)
+    st = X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None)
+    assert st == {"tset": "exported"}
+    assert _lines(root / "tset" / "problems.jsonl") == [
+        {"id": "a1", "q": "x", "source_file": "data/a.json"}, {"id": "a2", "q": "y", "source_file": "data/a.json"},
+        {"id": "b1", "source_file": "data/b.json"}]
+    e = json.loads((root / "manifest.json").read_text())["sets"]["tset"]
+    assert (e["source_type"], e["source_url"], e["revision"], e["rows"], e["license"]) == (
+        "archive", "https://github.com/o/r", SHA40, 3, "MIT (LICENSE)")
+    assert e["archive_sha256"] == hashlib.sha256(blob).hexdigest() and e["archive_bytes"] == len(blob)
+    assert e["archive_url"] == URL and len(e["members_sha256"]) == 64
+    assert e["licenses"][0]["sha256"] == hashlib.sha256(MIT_TEXT).hexdigest()
+    assert not (root / ".staging").exists()
+
+
+def test_archive_rerun_verifies_without_fetching_and_pin_change_is_refused(arch, monkeypatch):
+    spec = _aspec()
+    fetcher, root = arch(spec, make_tar(GOOD))
+    X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None)
+    n = len(fetcher.urls)
+    assert X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None) == {"tset": "verified"}
+    assert len(fetcher.urls) == n
+    other = "d" * 40
+    monkeypatch.setattr(X, "SPECS", {"tset": _aspec(revision=other, url=URL.replace(SHA40, other))})
+    st = X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None)
+    assert st["tset"].startswith("ERROR") and "pins" in st["tset"]
+
+
+def test_archive_pairs_mode(arch):
+    spec = _aspec(mode="pairs", pairs=[["d/all.nl", "nl"], ["d/all.cm", "cm"]], tag_source=False, member_regex=None)
+    del spec["member_regex"]
+    fetcher, root = arch(spec, make_tar([("LICENSE", MIT_TEXT), ("d/all.nl", b"list files\nshow date\n"),
+                                         ("d/all.cm", b"ls\ndate\n")]))
+    assert X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None) == {"tset": "exported"}
+    assert _lines(root / "tset" / "problems.jsonl") == [{"cm": "ls", "nl": "list files"}, {"cm": "date", "nl": "show date"}]
+
+
+def test_archive_pairs_with_different_line_counts_are_refused(arch):
+    spec = _aspec(mode="pairs", pairs=[["d/all.nl", "nl"], ["d/all.cm", "cm"]])
+    del spec["member_regex"]
+    fetcher, root = arch(spec, make_tar([("LICENSE", MIT_TEXT), ("d/all.nl", b"a\nb\n"), ("d/all.cm", b"x\n")]))
+    st = X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None)
+    assert st["tset"].startswith("ERROR") and "line counts" in st["tset"]
+    assert not (root / "tset" / "problems.jsonl").exists()
+
+
+PD = dict(mode="problem_dirs", dir_regex=r"^T/test/(\d+)/", dir_files={"question.txt": "question", "solutions.json": "solutions"},
+          strip=0, tag_source=False)
+
+
+def test_archive_problem_dirs_mode_takes_only_the_test_split(arch):
+    spec = _aspec(**PD)
+    del spec["member_regex"]
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name, data in [("T/test/0001/question.txt", b"Q one"), ("T/test/0001/solutions.json", b'["s1"]'),
+                           ("T/train/0002/question.txt", b"train q"), ("T/test/0003/question.txt", b"Q three")]:
+            ti = tarfile.TarInfo(name)
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+    spec["license_url"] = "https://codeload.github.com/o/lic/tar.gz/" + SHA40
+    spec["license_format"], spec["license_strip"] = "tar.gz", 1
+    lic_blob = make_tar([("LICENSE", MIT_TEXT)])
+    fetcher = FakeFetcher({spec["url"]: buf.getvalue(), spec["license_url"]: lic_blob})
+    root = arch(spec, b"")[1]
+    assert X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None) == {"tset": "exported"}
+    assert _lines(root / "tset" / "problems.jsonl") == [
+        {"problem_id": "0001", "question": "Q one", "solutions": ["s1"]}, {"problem_id": "0003", "question": "Q three"}]
+    assert json.loads((root / "manifest.json").read_text())["sets"]["tset"]["license"] == "MIT (LICENSE)"
+
+
+def test_archive_problem_dirs_non_contiguous_members_are_refused(arch):
+    spec = _aspec(**PD)
+    del spec["member_regex"]
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name in ("T/test/0001/question.txt", "T/test/0002/question.txt", "T/test/0001/solutions.json"):
+            ti = tarfile.TarInfo(name)
+            ti.size = 2
+            tf.addfile(ti, io.BytesIO(b"[]"))
+    spec["license_url"] = "https://codeload.github.com/o/lic/tar.gz/" + SHA40
+    spec["license_format"], spec["license_strip"] = "tar.gz", 1
+    fetcher = FakeFetcher({spec["url"]: buf.getvalue(), spec["license_url"]: make_tar([("LICENSE", MIT_TEXT)])})
+    root = arch(spec, b"")[1]
+    st = X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None)
+    assert st["tset"].startswith("ERROR") and "contiguous" in st["tset"]
+
+
+@pytest.mark.parametrize("evil", ["!r/../../outside.json", "!/abs/evil.json", "!r\\evil.json", "!C:/evil.json", "!r/data/../../x"])
+def test_archive_with_an_unsafe_member_name_is_refused_whole(arch, tmp_path, evil):
+    fetcher, root = arch(_aspec(), make_tar(GOOD + [(evil, b"[]")]))
+    st = X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None)
+    assert st["tset"].startswith("ERROR") and "archive refused" in st["tset"]
+    assert not (root / "tset" / "problems.jsonl").exists()
+    assert not (tmp_path / "outside.json").exists() and not (root / "evil.json").exists()
+    assert not list(tmp_path.rglob("evil*"))
+
+
+def test_archive_symlink_member_that_would_be_read_is_refused_and_unselected_links_are_ignored(arch):
+    fetcher, root = arch(_aspec(), make_tar(GOOD + [("data/link.json", ("sym", "/etc/passwd"))]))
+    st = X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None)
+    assert st["tset"].startswith("ERROR") and "link" in st["tset"]
+    fetcher2, root2 = arch(_aspec(), make_tar(GOOD + [("src/link", ("sym", "/etc/passwd"))]))
+    assert X.export_all(root2, hub=object(), fetcher=fetcher2, log=lambda *_: None) == {"tset": "exported"}
+
+
+def test_archive_size_caps(arch, monkeypatch):
+    fetcher, root = arch(_aspec(), make_tar(GOOD))
+    monkeypatch.setattr(X, "MAX_MEMBER_BYTES", 10)
+    st = X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None)
+    assert st["tset"].startswith("ERROR") and "cap" in st["tset"]
+    monkeypatch.setattr(X, "MAX_MEMBER_BYTES", 1 << 20)
+    monkeypatch.setattr(X, "MAX_UNPACKED_BYTES", 20)
+    st = X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None)
+    assert st["tset"].startswith("ERROR") and "tar bomb" in st["tset"]
+    monkeypatch.setattr(X, "MAX_UNPACKED_BYTES", 1 << 30)
+    monkeypatch.setattr(X, "MAX_MEMBERS", 2)
+    st = X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None)
+    assert st["tset"].startswith("ERROR") and "tar bomb" in st["tset"]
+    monkeypatch.setattr(X, "MAX_MEMBERS", 1000)
+    monkeypatch.setattr(X, "MAX_ARCHIVE_BYTES", 10)
+    st = X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None)
+    assert st["tset"].startswith("ERROR") and "cap" in st["tset"]
+    assert not (root / "tset" / "problems.jsonl").exists() and not (root / "tset" / "problems.jsonl.tmp").exists()
+
+
+def test_archive_sha256_pin_mismatch_is_refused(arch):
+    blob = make_tar(GOOD)
+    fetcher, root = arch(_aspec(archive_sha256="0" * 64), blob)
+    st = X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None)
+    assert st["tset"].startswith("ERROR") and "does not match the pin" in st["tset"]
+    assert not (root / "tset" / "problems.jsonl").exists()
+    fetcher, root = arch(_aspec(archive_sha256=hashlib.sha256(blob).hexdigest()), blob)
+    assert X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None) == {"tset": "exported"}
+
+
+def test_archive_release_asset_is_pinned_by_sha256_alone(arch):
+    blob = make_tar(GOOD)
+    spec = _aspec(archive_sha256=hashlib.sha256(blob).hexdigest(), url="https://people.eecs.berkeley.edu/~x/R.tar.gz")
+    del spec["revision"]
+    fetcher, root = arch(spec, blob)
+    assert X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None) == {"tset": "exported"}
+    assert json.loads((root / "manifest.json").read_text())["sets"]["tset"]["revision"] == "sha256:" + spec["archive_sha256"]
+
+
+def test_archive_zip_format_and_missing_licence(arch):
+    spec = _aspec(format="zip", url=URL.replace("tar.gz", "zip"))
+    blob = make_zip([("r/LICENSE", MIT_TEXT), ("r/data/a.json", b'[{"id":"z"}]')])
+    fetcher, root = arch(spec, blob)
+    assert X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None) == {"tset": "exported"}
+    fetcher, root = arch(spec, make_zip([("r/data/a.json", b'[{"id":"z"}]')]))
+    root = root / "fresh"
+    st = X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None)
+    assert st["tset"].startswith("ERROR") and "licence" in st["tset"]
+    assert not (root / "tset" / "problems.jsonl").exists()
+
+
+def test_archive_traversal_in_a_zip_is_refused(arch):
+    spec = _aspec(format="zip", url=URL.replace("tar.gz", "zip"))
+    fetcher, root = arch(spec, make_zip([("r/LICENSE", MIT_TEXT), ("../escape.json", b"[]"), ("r/data/a.json", b"[]")]))
+    st = X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None)
+    assert st["tset"].startswith("ERROR") and "traversal" in st["tset"]
+
+
+def test_download_hosts_are_allowlisted_and_the_fetcher_caps_size(tmp_path, monkeypatch):
+    for bad in ("http://codeload.github.com/x", "https://evil.example.com/x", "file:///etc/passwd", "ftp://github.com/x"):
+        with pytest.raises(X.ExportError):
+            X._check_url(bad)
+    X._check_url(URL)
+
+    class Resp:
+        def __init__(self, url, n):
+            self._url, self._left = url, n
+
+        def geturl(self):
+            return self._url
+
+        def read(self, k):
+            k = min(k, self._left)
+            self._left -= k
+            return b"x" * k
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=0: Resp(URL, 100))
+    X.Fetcher().fetch(URL, tmp_path / "ok.bin", 1000)
+    assert (tmp_path / "ok.bin").stat().st_size == 100
+    with pytest.raises(X.ExportError, match="cap"):
+        X.Fetcher().fetch(URL, tmp_path / "big.bin", 50)
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=0: Resp("https://evil.example.com/y", 5))
+    with pytest.raises(X.ExportError, match="allowed"):
+        X.Fetcher().fetch(URL, tmp_path / "redir.bin", 50)
+
+
+def test_archive_spec_validation():
+    for bad in ({"revision": None, "archive_sha256": None}, {"revision": "main"}, {"format": "rar"}, {"mode": "odd"},
+                {"license_regex": ""}, {"url": "https://codeload.github.com/o/r/tar.gz/" + "e" * 40}):
+        spec = _aspec(**bad)
+        spec = {k: v for k, v in spec.items() if v is not None}
+        with pytest.raises(X.ExportError):
+            X._validate_spec("tset", spec)
+    X._validate_spec("tset", _aspec())
+
+
+def test_detect_licence():
+    assert X.detect_license("Apache License\nVersion 2.0, January 2004") == "Apache-2.0"
+    assert X.detect_license("GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007") == "GPL-3.0"
+    assert X.detect_license("MIT License\nCopyright") == "MIT"
+    assert "unrecognised" in X.detect_license("proprietary")
+
+
+def test_shipped_archive_specs_are_official_pinned_and_registered():
+    for name in ("apps", "tau2", "mcp_universe", "intercode", "nl2bash"):
+        spec = X.SPECS[name]
+        assert spec["source"] == "archive"
+        if name != "apps":
+            assert spec["revision"] in spec["url"]
+        assert spec["repo_url"].startswith("https://github.com/")
+    assert X.SPECS["apps"]["archive_sha256"] and "people.eecs.berkeley.edu" in X.SPECS["apps"]["url"]
+    assert X.SPECS["apps"]["dir_regex"].startswith("^APPS/test/")  # test split only
+    assert X.SPECS["shio"]["repo"] == "jragsdale1/ShIO-bash-26.1" and "eval" in X.SPECS["shio"]["files"][0]
+    assert not X.SKIPPED
+    ids = {e["id"] for e in _entries()}
+    assert {f"evalsets:{n}/problems.jsonl" for n in X.SPECS} <= ids
+    committed = json.loads((Path(decon.__file__).resolve().parent / "config" / "public_eval_manifest.json").read_text())
+    assert set(committed["sets"]) == set(X.SPECS) and not committed["skipped"]
+    for n, e in committed["sets"].items():
+        assert e["revision"] == X._pin_of_spec(X.SPECS[n])[1], n
+
+
+# =========================================================================== required:false (unavailable evals)
+
+def _unavail_registry(tmp_path: Path, **extra) -> Path:
+    (tmp_path / "e.jsonl").write_text(json.dumps({"prompt": "p"}) + "\n")
+    reg = tmp_path / "registry.json"
+    reg.write_text(json.dumps({"entries": [
+        {"id": "e1", "path": "e.jsonl", "kind": "jsonl", "lang": None},
+        {"id": "e2", "path": "gone.jsonl", "kind": "jsonl", "lang": None, **extra}]}))
+    return reg
+
+
+def test_unavailable_eval_with_a_reason_is_recorded_not_dropped(tmp_path, monkeypatch):
+    monkeypatch.setattr(decon, "required_eval_keys", lambda: frozenset({"_:e.jsonl", "_:gone.jsonl"}))
+    reg = _unavail_registry(tmp_path, required=False, unavailable="no official source")
+    fr = freeze_evals(reg)
+    assert [e["id"] for e in fr["entries"]] == ["e1"]
+    assert fr["unavailable"] == {"_:gone.jsonl": "no official source"}
+    verify_freeze(fr, reg)
+    plain = dict(fr)
+    plain.pop("unavailable")
+    with pytest.raises(EvalFreezeError):  # dropping the record is neither covered nor digest-consistent
+        verify_freeze(plain, reg)
+    assert fr["eval_freeze_sha256"] != decon._freeze_digest(fr["entries"])
+
+
+def test_unavailable_needs_a_reason_and_required_true_still_fails_closed(tmp_path, monkeypatch):
+    monkeypatch.setattr(decon, "required_eval_keys", lambda: frozenset({"_:e.jsonl", "_:gone.jsonl"}))
+    with pytest.raises(EvalFreezeError, match="no 'unavailable' reason"):
+        freeze_evals(_unavail_registry(tmp_path, required=False))
+    with pytest.raises(EvalFreezeError, match="required eval file missing"):
+        freeze_evals(_unavail_registry(tmp_path))
+    with pytest.raises(EvalFreezeError, match="required eval file missing"):
+        freeze_evals(_unavail_registry(tmp_path, required=True, unavailable="x"))
+
+
+def test_unavailable_record_must_match_the_registry(tmp_path, monkeypatch):
+    monkeypatch.setattr(decon, "required_eval_keys", lambda: frozenset({"_:e.jsonl", "_:gone.jsonl"}))
+    reg = _unavail_registry(tmp_path, required=False, unavailable="no official source")
+    fr = freeze_evals(reg)
+    reg2 = _unavail_registry(tmp_path)  # the registry no longer says required:false
+    with pytest.raises(EvalFreezeError, match="unavailable"):
+        verify_freeze(fr, reg2)
+
+
+def test_a_file_that_appears_later_is_frozen_normally(tmp_path, monkeypatch):
+    monkeypatch.setattr(decon, "required_eval_keys", lambda: frozenset({"_:e.jsonl", "_:gone.jsonl"}))
+    reg = _unavail_registry(tmp_path, required=False, unavailable="no official source")
+    (tmp_path / "gone.jsonl").write_text(json.dumps({"prompt": "q"}) + "\n")
+    fr = freeze_evals(reg)
+    assert {e["id"] for e in fr["entries"]} == {"e1", "e2"} and "unavailable" not in fr
+
+
+def test_required_keys_now_include_the_english_sets():
+    keys = decon.required_eval_keys()
+    assert {f"evalsets:{n}/problems.jsonl" for n in ENGLISH_EVAL_SETS} <= keys
+
+
+def test_decon_report_scans_every_public_and_english_set():
+    from v5 import decon_report
+    assert tuple(decon_report.ENGLISH_SETS) == tuple(ENGLISH_EVAL_SETS)
+
+
+# =========================================================================== English tier
+
+def _english_suite(tmp_path, records):
+    (tmp_path / "en.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+    reg = tmp_path / "registry.json"
+    reg.write_text(json.dumps({"entries": [{"id": "en", "path": "en.jsonl", "kind": "jsonl", "lang": "english"}]}))
+    return DeconSuite.from_freeze(freeze_evals(reg), reg, with_base=False, require_token_ast=False)
+
+
+ARC = {"id": "A1", "question": "Which property of a mineral can be seen by looking at it?",
+       "choices": {"text": ["luster", "mass", "weight", "hardness"], "label": ["A", "B", "C", "D"]}, "answerKey": "A"}
+PIQA = {"goal": "Keep a fresh basil plant alive", "sol1": "Water it daily", "sol2": "Leave it in the dark", "label": 0}
+WINO = {"sentence": "The trophy does not fit in the bag because the _ is big", "option1": "trophy", "option2": "bag", "answer": "1"}
+HELLA = {"ctx": "A man is sitting on a roof. He starts pulling up roofing on a roof. He carefully removes the old shingles and throws them into a dumpster below.", "endings": ["is using a hose to wash the roof.",
+         "is ripping level tiles off.", "is holding a rubik's cube.", "starts pulling up roofing."], "label": "3", "activity_label": "Roof"}
+
+
+class _R:
+    lang, path, repo, tags, upstream = None, "", "", (), {}
+
+    def __init__(self, text):
+        self.text = text
+
+
+def test_english_item_strings_layouts():
+    ex, q = decon.english_item_strings(ARC)
+    assert ARC["question"] + " luster" in ex and q == [ARC["question"]]
+    ex, _ = decon.english_item_strings(PIQA)
+    assert "Keep a fresh basil plant alive Water it daily" in ex
+    ex, _ = decon.english_item_strings(WINO)
+    assert "The trophy does not fit in the bag because the trophy is big" in ex
+    ex, _ = decon.english_item_strings(HELLA)
+    assert any(x.endswith("starts pulling up roofing.") for x in ex)
+    assert decon.english_item_strings({"choices": 5, "question": "a b c d e f g h", "answerKey": "Z"})[0]  # odd layout survives
+
+
+def test_english_exact_catches_a_short_question_the_13gram_tier_cannot(tmp_path, partial_eval_coverage):
+    suite = _english_suite(tmp_path, [ARC, PIQA, WINO])
+    doc = "Notes\n\nWHICH property of a mineral can be seen, by looking at it!?\n\nmore text"
+    assert len(decon.english_words(ARC["question"])) < 13
+    assert suite.check(_R(doc)) == "english_exact"
+    assert suite.ngrams13 and suite.ngrams13.isdisjoint(decon.ngram_hashes(doc))
+
+
+def test_english_exact_matches_context_plus_gold_answer_and_filled_sentence(tmp_path, partial_eval_coverage):
+    suite = _english_suite(tmp_path, [PIQA, WINO])
+    assert suite.check(_R(PIQA["goal"].upper() + "\n" + PIQA["sol1"] + ".")) == "english_exact"
+    assert suite.check(_R("The trophy does not fit in the bag because the trophy is big!")) == "english_exact"
+    assert suite.check(_R("Leave it in the dark and see what happens to the plant")) is None  # a wrong option alone is no item
+
+
+def test_english_8gram_matches_a_fragment_of_a_long_item(tmp_path, partial_eval_coverage):
+    suite = _english_suite(tmp_path, [HELLA])
+    doc = "intro text here and there. he carefully removes the old shingles and throws them into. and more"
+    assert suite.check(_R(doc)) == "english_8gram"
+    assert suite.english_exact
+
+
+def test_english_tier_ignores_unrelated_and_stopword_only_text(tmp_path, partial_eval_coverage):
+    suite = _english_suite(tmp_path, [ARC, {"question": "What is it that you are going to do with the"}])
+    assert suite.check(_R("A completely different sentence about volcanoes erupting on distant islands in spring.")) is None
+    assert suite.check(_R("what is it that you are going to do with the")) is None  # stopword-only windows
+    assert suite.check(_R("")) is None and suite.check(_R("which property")) is None
+    assert not any(decon._english_content(w) < decon.ENGLISH_MIN_CONTENT_NGRAM for w in [])  # thresholds are constants
+    assert decon.ENGLISH_NGRAM == 8 and decon.ENGLISH_MIN_WORDS == 5
+
+
+def test_english_tier_is_off_for_non_english_registries(tmp_path, partial_eval_coverage):
+    (tmp_path / "c.jsonl").write_text(json.dumps({"question": ARC["question"]}) + "\n")
+    reg = tmp_path / "registry.json"
+    reg.write_text(json.dumps({"entries": [{"id": "c", "path": "c.jsonl", "kind": "jsonl", "lang": "python"}]}))
+    suite = DeconSuite.from_freeze(freeze_evals(reg), reg, with_base=False, require_token_ast=False)
+    assert not suite.english_exact and not suite.english_ngrams8
+
+
+def test_english_canaries_are_seeded_and_must_be_dropped_by_the_english_tier(tmp_path, partial_eval_coverage):
+    suite = _english_suite(tmp_path, [ARC, HELLA])
+    suite.canary_required = False  # the humaneval/mbpp seeds are not under test here
+    assert {"english_exact", "english_8gram"} <= set(suite.canary_seeds)
+    rows = {r.canary: r for r, _ in canary.decon_canaries(SimpleNamespace(name="s"), suite)}
+    for kind in ("english_exact", "english_8gram"):
+        r = rows[f"decon_{kind}"]
+        assert r.upstream["canary_reason"] == f"decon:{kind}"
+        assert suite.check(r) == kind
+
+
+def test_english_canary_required_when_the_tier_is_live(tmp_path, partial_eval_coverage):
+    suite = _english_suite(tmp_path, [ARC])
+    suite.canary_seeds.pop("english_exact")
+    with pytest.raises(canary.CanaryUnavailable) as ei:
+        canary.decon_canaries(SimpleNamespace(name="s"), suite)
+    assert "'english_exact'" in str(ei.value) and "'english_8gram'" not in str(ei.value)

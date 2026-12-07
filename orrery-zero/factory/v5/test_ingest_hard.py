@@ -15,7 +15,6 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from v5 import decon_report, prose_quality as pq, stream_source as ss  # noqa: E402
-from import_external.decon import ENGLISH_EVAL_SETS  # noqa: E402
 from v5.test_stream_source import FakeHub, base, run, spec_of  # noqa: E402,F401
 
 FACTORY = Path(__file__).resolve().parent.parent
@@ -160,9 +159,8 @@ def test_registry_has_no_entry_decon_report_never_scans():
     """The other direction of the parity: a registered suite nobody scans is either a generated group's source or
     must be listed here on purpose."""
     reg = json.loads(REGISTRY.read_text(encoding="utf-8"))
-    scanned = {_key(r, p) for _n, r, p in decon_report._EVAL_TABLE} | {f"evalsets:{n}/problems.jsonl" for n in decon_report.PUBLIC_SETS}
-    # E5b English sets: frozen and decontaminated against by the gate; decon_report's retro scan does not read them yet
-    explicitly_unscanned: frozenset = frozenset(f"evalsets:{n}/problems.jsonl" for n in ENGLISH_EVAL_SETS)
+    scanned = {_key(r, p) for _n, r, p in decon_report._EVAL_TABLE} | {f"evalsets:{n}/problems.jsonl" for n in decon_report.PUBLIC_SETS + decon_report.ENGLISH_SETS}
+    explicitly_unscanned: frozenset = frozenset()
     extra = {e["id"] for e in reg["entries"]} - scanned - explicitly_unscanned
     frozen_only = {"repo:orrery-zero/tooluse/eval_tooluse.py"}  # the tooluse driver: frozen with its generator
     assert extra == set(GENERATED_GROUP_SOURCES.values()) | frozen_only

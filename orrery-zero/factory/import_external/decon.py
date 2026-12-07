@@ -78,7 +78,7 @@ def required_eval_keys() -> frozenset[str]:
             keys.add("scratch:" + s[len(scratch):])
         else:
             raise EvalFreezeError(f"required eval file {p} is under no known root; update decon.required_eval_keys")
-    keys.update(f"{PUBLIC_EVAL_ROOT}:{name}/problems.jsonl" for name in PUBLIC_EVAL_SETS)
+    keys.update(f"{PUBLIC_EVAL_ROOT}:{name}/problems.jsonl" for name in PUBLIC_EVAL_SETS + ENGLISH_EVAL_SETS)
     return frozenset(keys)
 
 
@@ -155,8 +155,12 @@ def _entry_key(e: dict[str, Any]) -> str:
     return f"{root}:{_norm_slash(e['path'])}" if root else f"_:{_norm_slash(e['path'])}"
 
 
-def _check_coverage(entries: list[dict[str, Any]]) -> None:
-    missing = sorted(required_eval_keys() - {_entry_key(e) for e in entries})
+def _check_coverage(entries: list[dict[str, Any]], unavailable: Iterable[str] = ()) -> None:
+    """Every required eval must be an entry of the freeze, or be named in ``unavailable`` (a registry entry with
+    ``"required": false`` and a non-empty ``"unavailable"`` reason whose file does not exist)."""
+    keys = {_entry_key(e) for e in entries}
+    keys.update(unavailable)
+    missing = sorted(required_eval_keys() - keys)
     if missing:
         raise EvalFreezeError(f"eval registry does not cover {len(missing)} required evals, first: {missing[:5]}")
 
@@ -197,8 +201,8 @@ def freeze_evals(registry_path: Path, out_path: Optional[Path] = None) -> dict[s
     entries = reg.get("entries") or []
     if not entries:
         raise EvalFreezeError("eval registry has no entries: refusing to freeze an empty eval set")
-    _check_coverage(entries)
     out: list[dict[str, Any]] = []
+    unavailable: dict[str, str] = {}
     seen: set[str] = set()
     for e in entries:
         eid = e["id"]
@@ -207,19 +211,33 @@ def freeze_evals(registry_path: Path, out_path: Optional[Path] = None) -> dict[s
         seen.add(eid)
         p = _resolve(e, registry_path, reg)
         if not p.is_file():
+            if e.get("required") is False:
+                reason = e.get("unavailable")
+                if not isinstance(reason, str) or not reason.strip():
+                    raise EvalFreezeError(f"eval {eid} is marked required:false but has no 'unavailable' reason")
+                unavailable[_entry_key(e)] = reason
+                continue
             raise EvalFreezeError(f"required eval file missing: {eid} -> {p}")
         out.append({"id": eid, "path": e["path"], "root": e.get("root"), "kind": e.get("kind", "jsonl"), "lang": e.get("lang"),
                     "sha256": _sha256_file(p)})
     out.sort(key=lambda x: x["id"])
+    _check_coverage(out, unavailable)
     freeze = {"schema": "orrery-eval-freeze-v1", "env_root": reg.get("env_root"), "roots": _roots_table(reg), "entries": out,
-              "eval_freeze_sha256": _freeze_digest(out)}
+              "eval_freeze_sha256": _freeze_digest(out, unavailable)}
+    if unavailable:  # visible in the freeze: a missing eval is a recorded decision, never a silent gap
+        freeze["unavailable"] = dict(sorted(unavailable.items()))
     if out_path is not None:
         reuse.atomic_write_json(Path(out_path), freeze)
     return freeze
 
 
-def _freeze_digest(entries: list[dict[str, Any]]) -> str:
-    return hashlib.sha256(json.dumps([(x["id"], x["path"], x["sha256"]) for x in entries]).encode()).hexdigest()
+def _freeze_digest(entries: list[dict[str, Any]], unavailable: Optional[dict[str, str]] = None) -> str:
+    """Digest of the frozen files; the unavailable list is part of it only when non-empty (digests of freezes without one
+    are unchanged)."""
+    payload: list[Any] = [(x["id"], x["path"], x["sha256"]) for x in entries]
+    if unavailable:
+        payload.append(("unavailable", sorted(unavailable.items())))
+    return hashlib.sha256(json.dumps(payload).encode()).hexdigest()
 
 
 def _check_registry_parity(freeze: dict[str, Any], registry_path: Path) -> None:
@@ -229,6 +247,10 @@ def _check_registry_parity(freeze: dict[str, Any], registry_path: Path) -> None:
     ``_freeze_digest``, so freezes written before this check keep their digest."""
     reg = json.loads(Path(registry_path).read_text(encoding="utf-8"))
     by_id = {e["id"]: e for e in reg.get("entries") or []}
+    for key, reason in (freeze.get("unavailable") or {}).items():
+        r = next((x for x in by_id.values() if _entry_key(x) == key), None)
+        if r is None or r.get("required") is not False or r.get("unavailable") != reason:
+            raise EvalFreezeError(f"frozen unavailable eval {key} is not a required:false registry entry with the same reason")
     for e in freeze["entries"]:
         r = by_id.get(e["id"])
         if r is None:
@@ -241,7 +263,8 @@ def _check_registry_parity(freeze: dict[str, Any], registry_path: Path) -> None:
 
 def verify_freeze(freeze: dict[str, Any], registry_path: Path) -> None:
     """Fail closed when any frozen file is missing or changed since the freeze, or coverage is incomplete."""
-    _check_coverage(freeze["entries"])
+    unavailable = freeze.get("unavailable") or {}
+    _check_coverage(freeze["entries"], unavailable)
     _check_registry_parity(freeze, Path(registry_path))
     for e in freeze["entries"]:
         p = _resolve(e, Path(registry_path), freeze)
@@ -249,7 +272,7 @@ def verify_freeze(freeze: dict[str, Any], registry_path: Path) -> None:
             raise EvalFreezeError(f"frozen eval file missing: {e['id']} -> {p}")
         if _sha256_file(p) != e["sha256"]:
             raise EvalFreezeError(f"frozen eval file changed: {e['id']}")
-    if _freeze_digest(freeze["entries"]) != freeze["eval_freeze_sha256"]:
+    if _freeze_digest(freeze["entries"], unavailable) != freeze["eval_freeze_sha256"]:
         raise EvalFreezeError("eval_freeze_sha256 does not match its entries")
 
 
@@ -296,7 +319,7 @@ _NUMBERED_KEYS = {"question_id", "frontend_question_id"}   # real public problem
 _WORD_TOK = re.compile(r"[^\W_]+", re.UNICODE)
 _CJK_RUN = re.compile(r"[㐀-鿿豈-﫿]{3,}")
 _TITLE_KEYS = {"title", "problem_title", "question_title", "title_slug", "slug", "titleslug"}
-_SHELL_KEYS = {"bash", "command", "cmd", "shell", "ground_truth", "gold", "canonical_solution_sh"}
+_SHELL_KEYS = {"bash", "command", "cmd", "cm", "shell", "ground_truth", "gold", "canonical_solution_sh"}
 
 
 def ngram_hashes(text: str, n: int = 13) -> set[int]:
@@ -305,6 +328,65 @@ def ngram_hashes(text: str, n: int = 13) -> set[int]:
         return set()
     return {int.from_bytes(hashlib.blake2b(" ".join(w[i:i + n]).encode("utf-8", "surrogatepass"), digest_size=8).digest(), "big")
             for i in range(len(w) - n + 1)}
+
+
+# --------------------------------------------------------------------------- English tier
+# The 13-gram tier cannot see an eval item shorter than 13 words (most ARC, PIQA, WinoGrande and BoolQ questions).  This
+# tier works on normalised words (casefolded ``\w+`` tokens: lower case, punctuation and whitespace runs gone):
+#   english_exact:  a whole item string (a question, a context, a context plus its gold answer, a sentence with the gold
+#                   option filled in) occurs as a contiguous word span of the document.  Indexed only when the item has at
+#                   least ENGLISH_MIN_WORDS words of which ENGLISH_MIN_CONTENT_EXACT are not stopwords.
+#   english_8gram:  an 8-word window of a question/context/passage field of an item occurs in the document.  Indexed only
+#                   when the window holds at least ENGLISH_MIN_CONTENT_NGRAM non-stopwords (no stopword-only matches).
+ENGLISH_NGRAM = 8
+ENGLISH_MIN_WORDS = 5
+ENGLISH_MIN_CONTENT_EXACT = 3
+ENGLISH_MIN_CONTENT_NGRAM = 5
+_ENGLISH_STOPWORDS = frozenset(
+    "a an the and or but if of to in on at by for with from as is are was were be been being am it its this that these those "
+    "he she they we you i me him her them us my your his their our not no nor so than then too very can could should would "
+    "will shall may might must do does did done have has had having into over under about up down out off again further "
+    "once here there when where why how all any both each few more most other some such only own same who whom whose which "
+    "what while because until against between through during before after above below".split())
+_ENGLISH_QUESTION_KEYS = ("question", "goal", "sentence", "ctx", "text", "passage", "query", "context")
+
+
+def english_words(text: str) -> list[str]:
+    return [w.casefold() for w in _WORDS.findall(text)]
+
+
+def _english_content(ws: Iterable[str]) -> int:
+    return sum(1 for w in ws if w not in _ENGLISH_STOPWORDS)
+
+
+def _english_hash(ws: Iterable[str]) -> int:
+    return int.from_bytes(hashlib.blake2b(" ".join(ws).encode("utf-8", "surrogatepass"), digest_size=8).digest(), "big")
+
+
+def english_item_strings(rec: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """(exact strings, question-like strings) of one eval record: the question/context/sentence fields themselves, and the
+    context joined with its gold answer for the HellaSwag, ARC, PIQA and WinoGrande layouts."""
+    def text(k: str) -> Optional[str]:
+        v = rec.get(k)
+        return v if isinstance(v, str) and v.strip() else None
+
+    quest = [v for v in (text(k) for k in _ENGLISH_QUESTION_KEYS) if v]
+    exact = list(quest)
+    try:
+        label = rec.get("label")
+        label_i = int(label) if isinstance(label, (int, str)) and not isinstance(label, bool) and str(label).lstrip("-").isdigit() else None
+        if text("ctx") and isinstance(rec.get("endings"), list) and label_i is not None:
+            exact.append(text("ctx") + " " + str(rec["endings"][label_i]))
+        ch = rec.get("choices")
+        if text("question") and isinstance(ch, dict) and text("answerKey"):
+            exact.append(text("question") + " " + str(ch["text"][list(ch["label"]).index(rec["answerKey"])]))
+        if text("goal") and label_i in (0, 1) and text(f"sol{(label_i or 0) + 1}"):
+            exact.append(text("goal") + " " + text(f"sol{label_i + 1}"))
+        if text("sentence") and text("option1") and text("option2") and str(rec.get("answer")) in ("1", "2"):
+            exact.append(text("sentence").replace("_", text("option" + str(rec["answer"]))))
+    except (ValueError, IndexError, KeyError, TypeError):
+        pass  # a record in another layout still contributes its question-like fields
+    return exact, quest
 
 
 def shell_skeleton(cmd: str) -> str:
@@ -527,6 +609,29 @@ class TitleIndex:
         return None
 
 
+def _index_english_record(rec: dict[str, Any], exact: dict[tuple[str, ...], list[tuple[str, ...]]], ngrams8: set[int],
+                          seeds: Optional[dict[str, Any]] = None) -> None:
+    """Adds one English eval record to the exact-span index and the 8-gram set (thresholds: see the English tier note)."""
+    items, questions = english_item_strings(rec)
+    for t in items:
+        ws = tuple(english_words(t))
+        if len(ws) >= ENGLISH_MIN_WORDS and _english_content(ws) >= ENGLISH_MIN_CONTENT_EXACT:
+            lst = exact.setdefault(ws[:ENGLISH_MIN_WORDS], [])
+            if ws not in lst:
+                lst.append(ws)
+            # canary seed: an item shorter than 13 words, so only this tier can stop a document holding it
+            if seeds is not None and "english_exact" not in seeds and len(ws) < 13:
+                seeds["english_exact"] = {"text": " ".join(ws)}
+    for t in questions:
+        ws = english_words(t)
+        for i in range(len(ws) - ENGLISH_NGRAM + 1):
+            win = ws[i:i + ENGLISH_NGRAM]
+            if _english_content(win) >= ENGLISH_MIN_CONTENT_NGRAM:
+                ngrams8.add(_english_hash(win))
+                if seeds is not None and "english_8gram" not in seeds and len(ws) >= 10:
+                    seeds["english_8gram"] = {"text": " ".join(win)}
+
+
 class DeconSuite:
     """Everything the gate checks against, built once from a freeze (or from explicit parts in tests).
 
@@ -547,7 +652,9 @@ class DeconSuite:
                  skeletons: Optional[set[str]] = None, freeze_sha256: Optional[str] = None,
                  problem_id_strings: Optional[set[str]] = None, canary_seeds: Optional[dict[str, Any]] = None,
                  canary_required: bool = False, token_ast_required: bool = False,
-                 token_ast_langs: Optional[set[str]] = None):
+                 token_ast_langs: Optional[set[str]] = None,
+                 english_exact: Optional[dict[tuple[str, ...], list[tuple[str, ...]]]] = None,
+                 english_ngrams8: Optional[set[int]] = None):
         self.base = base
         self.token_ast_required = token_ast_required
         self.token_ast_langs = frozenset(token_ast_langs or ())  # languages whose eval records yielded AST hashes
@@ -558,6 +665,8 @@ class DeconSuite:
         self.id_strings = problem_id_strings or set()
         self.numeric_ids = numeric_ids or set()
         self.skeletons = skeletons or set()
+        self.english_exact = english_exact or {}   # first 5 words -> every indexed item string starting with them
+        self.english_ngrams8 = english_ngrams8 or set()
         self.freeze_sha256 = freeze_sha256
         self.canary_seeds = canary_seeds or {}
         self.canary_required = canary_required
@@ -593,6 +702,8 @@ class DeconSuite:
         nums: set[str] = set()
         skel: set[str] = set()
         seeds: dict[str, Any] = {}
+        eng_exact: dict[tuple[str, ...], list[tuple[str, ...]]] = {}
+        eng8: set[int] = set()
         ast_langs: set[str] = set()  # languages that yielded hashes: a parser for them that cannot hash must raise
         # (lang, text, hashes) of every eval string that hashed; renamed only after the loop, and only until one passes
         ast_candidates: list[tuple[str, str, set[int]]] = []
@@ -626,6 +737,8 @@ class DeconSuite:
                             tast |= hs
                             ast_langs.add(rec_lang)
                             ast_candidates.append((rec_lang, s, hs))
+                if isinstance(val, dict) and rec_lang == "english":
+                    _index_english_record(val, eng_exact, eng8, seeds)
                 if isinstance(val, dict):
                     for k in _NUMBERED_KEYS:
                         v = val.get(k)
@@ -655,7 +768,22 @@ class DeconSuite:
         return cls(base=base, ngrams13=ng, token_ast=tast, titles=titles, numeric_ids=nums, skeletons=skel,
                    freeze_sha256=freeze["eval_freeze_sha256"], problem_id_strings=id_strings,
                    canary_seeds=seeds, canary_required=True, token_ast_required=bool(require_token_ast),
-                   token_ast_langs=ast_langs)
+                   token_ast_langs=ast_langs, english_exact=eng_exact, english_ngrams8=eng8)
+
+    def _english_check(self, text: str) -> Optional[str]:
+        ws = english_words(text)
+        if self.english_exact and len(ws) >= ENGLISH_MIN_WORDS:
+            for i in range(len(ws) - ENGLISH_MIN_WORDS + 1):
+                cands = self.english_exact.get(tuple(ws[i:i + ENGLISH_MIN_WORDS]))
+                if cands:
+                    for c in cands:
+                        if tuple(ws[i:i + len(c)]) == c:
+                            return "english_exact"
+        if self.english_ngrams8 and len(ws) >= ENGLISH_NGRAM:
+            for i in range(len(ws) - ENGLISH_NGRAM + 1):
+                if _english_hash(ws[i:i + ENGLISH_NGRAM]) in self.english_ngrams8:
+                    return "english_8gram"
+        return None
 
     def check(self, row: Row, parsers: Any = None) -> Optional[str]:
         text = row.text or ""
@@ -665,6 +793,10 @@ class DeconSuite:
                 return str(r)
         if self.ngrams13 and not self.ngrams13.isdisjoint(ngram_hashes(text)):
             return "13gram"
+        if self.english_exact or self.english_ngrams8:
+            hit = self._english_check(text)
+            if hit:
+                return hit
         if self.token_ast and row.lang and row.lang != "python":
             if not self.token_ast.isdisjoint(token_ast_hashes(row.lang, text, parsers, covered=self.token_ast_langs)):
                 return "token_ast"
