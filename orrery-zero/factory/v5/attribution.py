@@ -54,11 +54,15 @@ that term's class.  Rows of one source that resolve to the same terms (``mit`` a
 Curated URLs.  A term without an exact id (``CCBY``, the ``gfdl`` tag) needs a curated URL; the first hit of
 overrides ``licence_urls_noncanonical``, overrides ``licence_urls``, registry ``attribution_licence_urls`` and (single
 term, fixed-licence source only) the source's ``licence_url`` is used, keyed by the exact row label or the term text
-for a single-term row and by the term text only for a multi-term row.  A curated URL must pass ``url_problem``, must
-not name another licence (it is classified like a label: a CC URL of another family or version, or an NC URL, is
-refused) and must equal the canonical URL when one exists (compared with ``url_key``); the canonical URL is printed.
-Only ``licence_urls_noncanonical`` may print another URL for a term that has a canonical one.  A cp_* ``licence_url``
-is the Hugging Face dataset page, never a licence link.
+for a single-term row and by the term text only for a multi-term row.  A curated URL must pass ``url_problem``.  On a
+licence host (creativecommons.org, gnu.org, spdx.org, opensource.org, opendatacommons.org) it must be a licence page
+this module reads that names exactly one admitted licence of the term's family (the term's own licence when it has a
+canonical URL); a page the policy reads as ``unknown``, or the page of another licence (NC, share-alike, GPL, ODbL,
+another spdx id), is refused.  A term with a canonical URL prints it, and a curated URL must be that page (compared with
+``url_key``) unless it comes from ``licence_urls_noncanonical``.  A term without one (``CCBY``, the ``gfdl`` /
+``odc-by`` tags) accepts only a page of its own family and prints the clean page of the version it names.  This holds
+for overrides, the registry and the fixed-licence ``licence_url`` alike.  A cp_* ``licence_url`` is the Hugging Face
+dataset page, never a licence link.
 
 Registry.  Per source the registry supplies ``attribution_text`` (it wins over the manifest copy) and
 ``attribution_licence_urls`` (licence label or term text -> licence URL).
@@ -81,7 +85,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from . import shard_writer as sw  # also puts the repository root on sys.path, for the shared orrery package below
-from .licence_v5 import _ORDER, LicenceDecision, LicencePolicyV5, LicenceTerm
+from .licence_v5 import LicenceDecision, LicencePolicyV5, LicenceTerm, worst_class
 from .stream_source import SpecError, default_sources_dir, load_registry
 from orrery.release_notice import (  # noqa: E402  (format shared with the push_to_hf release gate)
     NOTICE_SCHEMA, NOTICE_SCHEMA_LINE, NOTICE_TITLE, check_notice_structure, has_visible)
@@ -95,7 +99,17 @@ _NONCANONICAL = "overrides licence_urls_noncanonical"
 _URL_OK = re.compile(r"[A-Za-z0-9\-._~:/?#@!$&*+,;=%]+")
 # A dotted DNS name whose last label (the TLD) starts with a letter: no localhost, no IPv4/IPv6 literal.
 _HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]")
-_CC_TAIL = re.compile(r"/(?:legalcode|deed)(?:\.[a-z]{2}(?:[-_][a-z]{2,4})?)?\Z")
+_CC_TAIL = re.compile(r"/(?:legalcode\.txt|(?:legalcode|deed)(?:\.[a-z]{2}(?:[-_][a-z]{2,4})?)?)\Z")
+# Licence pages this compiler reads, per host (path only, matched case-insensitively). A curated URL on one of these
+# hosts must be one of these pages and must name the term's own licence; any other host names no licence.
+_GNU_PAGE = re.compile(r"/licenses/(?:old-licenses/)?(agpl|lgpl|gpl|fdl)-(\d\.\d)"
+                       r"(?:\.(?:[a-z]{2}(?:-[a-z]{2})?\.)?(?:html|txt|md|tex|texi|xml|dbk|rtf|odt|pdf))?/?", re.I)
+_GNU_IDS = {"agpl": "AGPL", "lgpl": "LGPL", "gpl": "GPL", "fdl": "GFDL"}
+_SPDX_PAGE = re.compile(r"/licenses/([a-z0-9][a-z0-9.+-]*?)(?:\.html|\.txt|\.json)?/?", re.I)
+_OSI_PAGE = re.compile(r"/licenses?/([a-z0-9][a-z0-9.+-]*?)(?:\.php|\.html)?/?", re.I)
+_ODC_PAGE = re.compile(r"/licenses/(by|odbl|pddl)(?:/(?:1-0|1\.0|summary))?(?:/(?:index\.html)?)?/?", re.I)
+_ODC_IDS = {"by": "ODC-By-1.0", "odbl": "ODbL-1.0", "pddl": "PDDL-1.0"}
+_LICENCE_HOSTS = frozenset({"creativecommons.org", "gnu.org", "spdx.org", "opensource.org", "opendatacommons.org"})
 # Canonical licence pages of the exact ids that are neither CC licences nor GFDL nor permissive SPDX ids.
 _STATIC_URLS = {"ODC-By-1.0": "https://opendatacommons.org/licenses/by/1-0/",
                 "PDDL-1.0": "https://opendatacommons.org/licenses/pddl/1-0/",
@@ -412,13 +426,79 @@ def url_key(u: str) -> tuple[str, str, str, str]:
     return host, path, p.query, p.fragment
 
 
+def _page_label(u: str) -> Optional[str]:
+    """The licence label a URL's page names, for a URL on a licence host (``_LICENCE_HOSTS``): the URL itself on
+    creativecommons.org (classified by the policy; a ``/legalcode.txt`` tail reads as ``/legalcode``), else the id the
+    page path names ("GFDL-1.3", "GPL-3.0", "MIT", "ODbL-1.0"). '' for a page on a licence host that is none of the
+    pages read here; None for any other host. Call only on a URL that passed ``url_problem``. Pure."""
+    p = urllib.parse.urlsplit(u)
+    host = url_key(u)[0]
+    if host not in _LICENCE_HOSTS:
+        return None
+    path = p.path
+    if host == "creativecommons.org":
+        return u[:-len(".txt")] if p.path.lower().endswith("/legalcode.txt") and not (p.query or p.fragment) else u
+    if host == "gnu.org":
+        m = _GNU_PAGE.fullmatch(path)
+        return f"{_GNU_IDS[m.group(1).lower()]}-{m.group(2)}" if m else ""
+    if host == "opendatacommons.org":
+        m = _ODC_PAGE.fullmatch(path)
+        return _ODC_IDS[m.group(1).lower()] if m else ""
+    m = (_SPDX_PAGE if host == "spdx.org" else _OSI_PAGE).fullmatch(path)
+    return m.group(1) if m else ""
+
+
+def _check_curated(curated: str, origin: str, t: LicenceTerm, kind: str,
+                   policy: LicencePolicyV5) -> tuple[str, Optional[str]]:
+    """(URL to print, problem) for a curated licence URL keyed to term ``t``. Fail closed:
+
+    * it must pass ``url_problem``;
+    * on a licence host the page must be one this module reads and must name exactly one admitted licence with an
+      exact id, of the term's family, and (when the term has a canonical URL) the same licence: a page whose policy
+      reading is ``unknown`` (``legalcode.zz``, version 9.9, an unread path) never passes, and neither does the page of
+      another licence (an NC or share-alike CC page, a GPL or ODbL page, the spdx page of another id);
+    * a term with a canonical URL prints it; a curated URL that is not the canonical page (``url_key``) is a problem,
+      unless it comes from ``licence_urls_noncanonical`` (then it is printed);
+    * a term without a canonical URL (``CCBY``, the ``gfdl`` / ``odc-by`` tags) accepts only a page of its family on
+      that family's licence host and prints the clean canonical page of the version the page names.
+    """
+    bad = url_problem(curated)
+    if bad is not None:
+        return "", f"{origin} URL {curated!r} for term {t.text!r} {bad}"
+    derived = canonical_url(t)
+    label = _page_label(curated)
+    named: Optional[LicenceTerm] = None
+    if label is not None:  # a licence host: the page must name this term's licence
+        d = policy.decide(label, kind) if label else None
+        cand = d.terms[0] if d is not None and d.decision == "allow" and len(d.terms) == 1 else None
+        same = (cand is not None and cand.licence_id and cand.family == t.family
+                and (not derived or url_key(canonical_url(cand)) == url_key(derived)))
+        if not same:
+            what = (" AND ".join(f"{display_id(x)} ({x.cls})" for x in d.terms) if d is not None and d.terms
+                    else "no licence this compiler reads")
+            return "", f"{origin} URL {curated!r} names {what}, not {display_id(t)}"
+        named = cand
+    if derived:
+        if url_key(curated) == url_key(derived):
+            return derived, None
+        if origin == _NONCANONICAL:
+            return curated, None
+        return "", f"{origin} URL {curated!r} for {display_id(t)} differs from the canonical {derived!r}"
+    if named is None:
+        return "", (f"{origin} URL {curated!r} for {display_id(t)} is not a licence page of the {t.family or t.cls} "
+                    f"family (a {', '.join(sorted(_LICENCE_HOSTS))} page naming one of its versions)")
+    if origin == _NONCANONICAL:
+        return curated, None
+    return canonical_url(named) or curated, None
+
+
 def _drift(d: LicenceDecision, allow_classes: frozenset[str]) -> str:
     """'' when the decision's terms explain it (non-empty; their classes are exactly the obligations, all allowed, and
     the worst of them is the decision's class); else the reason. Guards the notice against a policy change that
     breaks the term structure: such a row is an error, never shown from a guess."""
     classes = {t.cls for t in d.terms}
     if (d.terms and classes == set(d.obligations) and classes <= allow_classes
-            and max(classes, key=_ORDER.index) == d.cls):
+            and worst_class(classes) == d.cls):
         return ""
     shown = [f"{display_id(t)} ({t.cls})" for t in d.terms]
     return (f"licence policy terms {shown} do not match its decision (class {d.cls}, obligations "
@@ -450,27 +530,11 @@ def _resolve_terms(lic: str, d: LicenceDecision, src: "_Source", kind: str, poli
                 break
         if not origin and single and src.fixed_licence is not None and src.fixed_licence == lic and src.licence_url:
             curated, origin = src.licence_url, "source licence_url"
-        derived = canonical_url(t)
-        url = derived
+        url = canonical_url(t)
         if origin:
-            bad = url_problem(curated)
-            if bad is not None:
-                problems.add(f"{where}: {origin} URL {curated!r} for term {t.text!r} {bad}")
-            else:
-                named = [x for x in policy.decide(curated, kind).terms if x.cls != "unknown"]
-                if named and not (len(named) == 1 and named[0].family == t.family
-                                  and (not t.licence_id or not named[0].licence_id
-                                       or named[0].licence_id == t.licence_id)):
-                    problems.add(f"{where}: {origin} URL {curated!r} names "
-                                 f"{' AND '.join(display_id(x) for x in named)}, not {display_id(t)}")
-                elif derived and url_key(curated) != url_key(derived):
-                    if origin == _NONCANONICAL:
-                        url = curated
-                    else:
-                        problems.add(f"{where}: {origin} URL {curated!r} for {display_id(t)} differs from the "
-                                     f"canonical {derived!r}")
-                elif not derived:
-                    url = curated
+            url, problem = _check_curated(curated, origin, t, kind, policy)
+            if problem is not None:
+                problems.add(f"{where}: {problem}")
         needs = bool(policy.raw["classes"][t.cls]["attribution_required"])
         if needs and not url:
             problems.add(f"{where} requires attribution but has no licence URL for term {t.text!r} (add overrides "
@@ -553,9 +617,12 @@ def _merge_registry(sources: Mapping[tuple[str, str], _Source], sources_dir: Opt
             if not src.page_url and spec.licence is None and spec.licence_url:
                 src.page_url = spec.licence_url
             src.reg_urls = dict(url_maps.get(name, {}))
-        over_text = _visible_line(attribution_over.get(name))
-        if over_text:
-            src.attribution = over_text
+        if name in attribution_over:
+            over_text = _visible_line(attribution_over[name])
+            if over_text:
+                src.attribution = over_text
+            else:  # an override that shows nothing is a mistake in the file, never silently skipped
+                problems.add(f"{family}: overrides attribution_text for source {name!r} shows no visible text")
 
 
 def compile_attribution(manifest_paths: Sequence[Path | str], *, sources_dir: Optional[Path | str] = None,

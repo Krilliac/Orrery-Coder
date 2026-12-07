@@ -3424,3 +3424,42 @@ def test_terms_change_no_classification_and_keep_the_normalizer_version():
                                           "obligations", "terms")
     assert lv.LicenceParse._fields == ("cls", "elected", "obligations", "terms")
     assert lv.LicenceTerm._fields == ("text", "cls", "family", "licence_id", "exception", "url")
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# E4 cycle 4: read-only shared rules, the decide cache
+# ---------------------------------------------------------------------------------------------------------------
+def test_shared_rules_maps_are_read_only():
+    import v5.licence_v5 as lv
+    for rules in (lv._default_rules(), LicencePolicyV5.load()._rules):
+        for m in (rules.exceptions, rules.permissive, rules.long_map, rules.aliases):
+            with pytest.raises(TypeError):
+                m["mit"] = "GPL-3.0"  # type: ignore[index]
+        assert rules.permissive["mit"] == "MIT" and "mit" in rules.permissive
+
+
+def test_decide_cache_is_bounded_exact_and_never_keeps_a_failure(monkeypatch):
+    import pickle
+    import v5.licence_v5 as lv
+    lp = LicencePolicyV5.load()
+    a, b = lp.decide("MIT", "code"), lp.decide("MIT", "code")
+    assert a is b and a.cls == "permissive"  # served from the cache
+    assert lp.decide("MIT", "text") is not a and lp.decide(None) == lp.decide("")
+    assert lp._cached.cache_info().maxsize == lv.DECIDE_CACHE_SIZE
+    long = "MIT" + " " * lv.DECIDE_CACHE_MAX_CHARS
+    hits = lp._cached.cache_info().currsize
+    assert lp.decide(long).cls == "permissive" and lp._cached.cache_info().currsize == hits  # long strings: not kept
+    odd = ["MIT"]  # not a string (unhashable): decided like before, never cached, never raises
+    assert lp.decide(odd) == lp._decide_strict(odd, "text") and lp._cached.cache_info().currsize == hits
+
+    def boom(*a, **k):
+        raise RuntimeError("parser bug")
+
+    monkeypatch.setattr(lv, "_parse", boom)
+    assert lp.decide("Apache-2.0", "code").cls == "unknown"  # a failure gives unknown...
+    monkeypatch.undo()
+    assert lp.decide("Apache-2.0", "code").cls == "permissive"  # ...and is not kept
+    # in-process round trip of our own object (no untrusted data): pickle / copy rebuild from raw, fresh cache
+    other = pickle.loads(pickle.dumps(lp))
+    assert other.decide("MIT", "code") == a and other._cached is not lp._cached
+    assert copy.deepcopy(lp).decide("cc-by-4.0").cls == "attribution"

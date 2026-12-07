@@ -694,7 +694,7 @@ def test_override_url_naming_another_licence_is_refused(tmp_path, sep_tok):
     _make(root, sep_tok, "papers", {**WIKI, "name": "p"}, "CCBY")
     ov = tmp_path / "ov.json"
     ov.write_text(json.dumps({"licence_urls": {"CCBY": "https://creativecommons.org/licenses/by-sa/4.0/"}}))
-    with pytest.raises(at.AttributionError, match="names CC-BY-SA-4.0, not ccby"):
+    with pytest.raises(at.AttributionError, match="names CC-BY-SA-4.0 .*not ccby"):
         _compile([root], tmp_path, overrides=ov)
 
 
@@ -750,3 +750,123 @@ def test_one_licence_in_two_spellings_is_one_row(tmp_path, sep_tok):
     rows = [ln for ln in sec.splitlines() if ln.startswith("  - ")]
     assert rows == [rows[0]] and rows[0].startswith("  - MIT (permissive, notice kept); https://spdx.org/licenses/MIT.html: 40 documents, ")
     assert sec.count("> Licence: MIT") == 1
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# cycle 4: a curated URL is accepted only as a page of the term's own licence (review of 6fc8311)
+# ---------------------------------------------------------------------------------------------------------------
+CC = "https://creativecommons.org/licenses"
+_CURATED_REPROS = [  # (label, key, url): each compiled on 6fc8311 with the URL printed for the term
+    ("CCBY", "CCBY", f"{CC}/by-nc/4.0/legalcode.txt"),
+    ("CCBY", "ccby", f"{CC}/by-sa/4.0/legalcode.txt"),
+    ("gfdl", "gfdl", f"{CC}/by-nc-sa/4.0/legalcode.txt"),
+    ("CCBY", "CCBY", f"{CC}/by-sa/9.9/"),
+    ("CCBY", "CCBY", f"{CC}/by/4.0/deed.zz"),
+    ("CCBY", "CCBY", "https://www.gnu.org/licenses/gpl-3.0.html"),
+    ("CCBY", "CCBY", "https://spdx.org/licenses/MIT.html"),
+    ("odc-by", "odc-by", "https://opendatacommons.org/licenses/odbl/1-0/"),
+]
+_ORIGINS = ["licence_urls", "licence_urls_noncanonical", "registry", "fixed"]
+
+
+def _curated_case(tmp_path, sep_tok, origin, label, key, url):
+    """Compile one source whose only licence is ``label`` with ``url`` curated through ``origin``."""
+    root = tmp_path / "f"
+    reg = _empty_registry(tmp_path)
+    kw = {}
+    if origin == "fixed":  # the fixed-licence source's own licence_url
+        _make(root, sep_tok, "papers", {**FIXED, "name": "cur_src", "licence": label, "licence_url": url}, label)
+    else:
+        _make(root, sep_tok, "papers", {**WIKI, "name": "cur_src"}, label)
+        if origin == "registry":
+            (reg / "cur_src.json").write_text(json.dumps(_reg_spec(
+                "cur_src", "papers", attribution_text="Reg.", attribution_licence_urls={key: url})))
+        else:
+            ov = tmp_path / "ov.json"
+            ov.write_text(json.dumps({origin: {key: url}}))
+            kw["overrides"] = ov
+    return lambda: at.compile_attribution([root], sources_dir=reg, **kw)
+
+
+@pytest.mark.parametrize("origin", _ORIGINS)
+@pytest.mark.parametrize("label,key,url", _CURATED_REPROS)
+def test_curated_url_of_another_or_unread_licence_is_refused(tmp_path, sep_tok, origin, label, key, url):
+    """A curated URL that names another licence (NC, share-alike, GPL, MIT, ODbL) or a page the policy reads as unknown
+    (version 9.9, deed.zz) is refused for a term without a canonical URL, from every origin; it is never printed."""
+    run = _curated_case(tmp_path, sep_tok, origin, label, key, url)
+    with pytest.raises(at.AttributionError, match=r"names .*, not (ccby|gfdl|odc-by)") as e:
+        run()
+    assert "cur_src" in str(e.value)
+
+
+@pytest.mark.parametrize("origin", _ORIGINS)
+@pytest.mark.parametrize("label,key,url,shown", [
+    ("CCBY", "CCBY", f"{CC}/by/4.0/legalcode.txt", f"{CC}/by/4.0/"),
+    ("CCBY", "ccby", f"{CC}/by/3.0/deed.de", f"{CC}/by/3.0/"),
+    ("gfdl", "gfdl", "https://www.gnu.org/licenses/old-licenses/fdl-1.2.html",
+     "https://www.gnu.org/licenses/old-licenses/fdl-1.2.html"),
+    ("gfdl", "gfdl", "https://www.gnu.org/licenses/fdl-1.3.txt", "https://www.gnu.org/licenses/fdl-1.3.html"),
+    ("odc-by", "odc-by", "https://opendatacommons.org/licenses/by/1-0/", "https://opendatacommons.org/licenses/by/1-0/"),
+])
+def test_curated_page_of_the_terms_family_is_accepted(tmp_path, sep_tok, origin, label, key, url, shown):
+    """A term without a canonical URL takes a page of its own family; the clean page of the named version is printed
+    (the curated spelling only under licence_urls_noncanonical)."""
+    text = _curated_case(tmp_path, sep_tok, origin, label, key, url)()
+    want = url if origin == "licence_urls_noncanonical" else shown
+    assert f"; {want}: 40 documents" in _section(text, "cur_src")
+
+
+@pytest.mark.parametrize("url", ["https://example.org/cc-by", "https://huggingface.co/datasets/org/x",
+                                 f"{CC}/by/", "https://www.gnu.org/licenses/licenses.html"])
+def test_term_without_canonical_url_needs_a_family_licence_page(tmp_path, sep_tok, url):
+    """No family page (another host, an unversioned CC URL, an unread gnu.org page): refused, also as noncanonical."""
+    for origin in ("licence_urls", "licence_urls_noncanonical"):
+        (tmp_path / origin).mkdir()
+        with pytest.raises(at.AttributionError, match="not a licence page of the cc-by family|names .*, not ccby"):
+            _curated_case(tmp_path / origin, sep_tok, origin, "CCBY", "CCBY", url)()
+
+
+@pytest.mark.parametrize("url", ["https://www.gnu.org/licenses/gpl-3.0.html", "https://spdx.org/licenses/Apache-2.0.html",
+                                 f"{CC}/by/4.0/", "https://opensource.org/license/bsd-3-clause"])
+def test_noncanonical_allowance_refuses_another_licences_page(tmp_path, sep_tok, url):
+    """NB1: licence_urls_noncanonical may print a non-canonical page of the term's own licence, never another licence's
+    page (GPL, the spdx page of another id, a CC page, another OSI page)."""
+    root = tmp_path / "f"
+    _make(root, sep_tok, "open_licensed", {**WIKI, "name": "perm_src"}, "mit")
+    ov = tmp_path / "ov.json"
+    ov.write_text(json.dumps({"licence_urls_noncanonical": {"mit": url}}))
+    with pytest.raises(at.AttributionError, match="names .*, not MIT"):
+        _compile([root], tmp_path, overrides=ov)
+
+
+def test_cc_legalcode_txt_is_the_same_page_as_legalcode(tmp_path, sep_tok):
+    """NB2: /legalcode.txt and /legalcode are the same CC page for the canonical comparison."""
+    assert at.url_key(f"{CC}/by-sa/4.0/legalcode.txt") == at.url_key(f"{CC}/by-sa/4.0/legalcode") == \
+        at.url_key(f"{CC}/by-sa/4.0/")
+    root = tmp_path / "f"
+    _make(root, sep_tok, "wiki", {**WIKI, "attribution_text": ""}, SA)
+    reg = _empty_registry(tmp_path)
+    (reg / "wiki_src.json").write_text(json.dumps(_reg_spec(
+        "wiki_src", "wiki", attribution_text="Reg.", attribution_licence_urls={SA: f"{CC}/by-sa/4.0/legalcode.txt"})))
+    text = at.compile_attribution([root], sources_dir=reg)
+    assert f"CC-BY-SA-4.0 (share-alike text, attribution required); {CC}/by-sa/4.0/: " in text
+
+
+@pytest.mark.parametrize("blank", _INVISIBLE_TEXTS + ["", "   "])
+def test_invisible_attribution_override_is_a_problem_even_with_other_text(tmp_path, sep_tok, blank):
+    """NB3: an attribution_text override that shows nothing is an error in the overrides file, not skipped (here the
+    manifest has visible text, so the old code silently used it)."""
+    root = tmp_path / "f"
+    _make(root, sep_tok, "wiki", WIKI, SA)
+    ov = tmp_path / "ov.json"
+    ov.write_text(json.dumps({"attribution_text": {"wiki_src": blank}}))
+    with pytest.raises(at.AttributionError, match="overrides attribution_text for source 'wiki_src' shows no visible"):
+        _compile([root], tmp_path, overrides=ov)
+
+
+def test_attribution_uses_the_public_class_order():
+    """NB5: the compiler uses the policy's public ``worst_class`` / ``CLASS_ORDER``, not a private list."""
+    import v5.licence_v5 as lv
+    assert not hasattr(at, "_ORDER") and at.worst_class is lv.worst_class
+    assert lv.CLASS_ORDER[0] == "public_domain" and lv.CLASS_ORDER[-1] == "restricted_nc_nd"
+    assert lv.worst_class(["permissive", "attribution", "share_alike_text"]) == "share_alike_text"

@@ -110,7 +110,8 @@ import unicodedata
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, NamedTuple, Optional
+from types import MappingProxyType
+from typing import Any, Callable, Iterable, Mapping, NamedTuple, Optional
 
 CONFIG_DIR = Path(__file__).resolve().parent / "config"
 SCHEMA = "orrery-licence-policy-v5"
@@ -120,6 +121,17 @@ KINDS = ("text", "code")
 # least restrictive -> most restrictive
 _ORDER = ["public_domain", "attribution", "permissive", "share_alike_text", "unknown", "copyleft", "restricted_nc_nd"]
 _IDX = {c: i for i, c in enumerate(_ORDER)}  # class -> rank, built once (no list scan per comparison)
+CLASS_ORDER: tuple[str, ...] = tuple(_ORDER)  # public, read-only: least -> most restrictive
+# ``decide`` keeps the decisions of this many distinct (string, kind) pairs per policy; longer strings are not kept.
+DECIDE_CACHE_SIZE = 65536
+DECIDE_CACHE_MAX_CHARS = 512
+
+
+def worst_class(classes: Iterable[str]) -> str:
+    """The most restrictive of ``classes`` (``CLASS_ORDER``); ValueError when empty, KeyError for an unknown class."""
+    return max(classes, key=_IDX.__getitem__)
+
+
 # Classes an OR may elect, per content kind (every alternative must be in the set). Share-alike text is allowed with
 # attribution by owner policy; on code a share-alike string already classifies as copyleft.
 _ADMITTED = {"code": frozenset({"public_domain", "attribution", "permissive"}),
@@ -265,14 +277,16 @@ def _folded(s: str) -> str:
 
 
 def _rules_from(raw: Mapping[str, Any]) -> _Rules:
-    exc = {_folded(x): str(x) for x in raw.get("with_exceptions_allowed", [])}
-    perm = {_folded(x): str(x) for x in raw.get("permissive_ids", [])}
-    long_map = {" ".join(k.lower().split()): str(v).lower() for k, v in raw.get("long_names", {}).items()}
+    # read-only views: the rules are shared (``_default_rules`` is cached) and must never change after construction
+    exc = MappingProxyType({_folded(x): str(x) for x in raw.get("with_exceptions_allowed", [])})
+    perm = MappingProxyType({_folded(x): str(x) for x in raw.get("permissive_ids", [])})
+    long_map = MappingProxyType({" ".join(k.lower().split()): str(v).lower()
+                                 for k, v in raw.get("long_names", {}).items()})
     rx = None
     if long_map:
         alts = "|".join(re.escape(k) for k in sorted(long_map, key=len, reverse=True))
         rx = re.compile(r"(?<![a-z0-9])(?:" + alts + r")(?![a-z0-9])")
-    aliases = {_folded(k): _folded(str(v)) for k, v in raw.get("term_aliases", {}).items()}
+    aliases = MappingProxyType({_folded(k): _folded(str(v)) for k, v in raw.get("term_aliases", {}).items()})
     return _Rules(exc, perm, long_map, rx, aliases)
 
 
@@ -334,6 +348,8 @@ def _cc_canonical_url(m: "re.Match[str]") -> str:
 def _distinct(terms: Atoms) -> Atoms:
     """Drop repeats of the same licence (same id or, without an id, the same text; same exception and class), keeping
     the first position and, of the copies, one that carries a URL. Pure; linear in the number of terms."""
+    if len(terms) < 2:
+        return terms
     out: dict[tuple[str, str, str], LicenceTerm] = {}
     for t in terms:
         key = (t.licence_id.lower() or t.text, t.exception, t.cls)
@@ -377,8 +393,9 @@ def _classify(term: str, kind: str, rules: _Rules) -> tuple[Classified, Atoms]:
         later = later_found[0] if len(later_found) == 1 else ""  # two endings: neither is put in the id
         s = _LATER_SUFFIX.sub("", s)
         bad = bad or not _GNU_LATER.fullmatch(_compact(_phrased(s)))  # "-only"/"-or-later" on GNU ids only
-    aliased = _folded(s) in rules.aliases  # an alias names a family, not a version: no exact id
-    s = rules.aliases.get(_folded(s), s)  # whole-term aliases on the folded term, before any phrase rewriting
+    fs = _folded(s)
+    aliased = fs in rules.aliases  # an alias names a family, not a version: no exact id
+    s = rules.aliases.get(fs, s)  # whole-term aliases on the folded term, before any phrase rewriting
     urls = list(_CC_URL.finditer(s))
     if urls:
         out: Optional[Classified] = None
@@ -778,13 +795,24 @@ def _validate_policy(raw: Any) -> None:
 @dataclass(frozen=True)
 class LicencePolicyV5:
     """Immutable after construction (``raw`` must not be mutated by callers); validated on construction, so a direct
-    ``LicencePolicyV5(raw)`` is held to the same rules as ``load``. Thread-safe to share."""
+    ``LicencePolicyV5(raw)`` is held to the same rules as ``load``. Thread-safe to share.
+
+    ``decide`` keeps a bounded per-policy cache (``DECIDE_CACHE_SIZE`` entries, ``functools.lru_cache``, which is
+    thread-safe) of the decisions of plain ``str`` / ``None`` inputs up to ``DECIDE_CACHE_MAX_CHARS`` characters: the
+    per-document hot path sees the same few labels again and again. A decision is an immutable tuple, so a cached one
+    is safe to share; a parse that raised is never cached (it gives ``unknown`` and is recomputed next time)."""
     raw: Mapping[str, Any]
     _rules: _Rules = field(init=False, repr=False, compare=False)
+    _cached: Callable[[Optional[str], str], LicenceDecision] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         _validate_policy(self.raw)
         object.__setattr__(self, "_rules", _rules_from(self.raw))
+        object.__setattr__(self, "_cached", functools.lru_cache(maxsize=DECIDE_CACHE_SIZE)(self._decide_strict))
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        # pickle / copy rebuild the policy (and a fresh cache) from ``raw``; the cache itself is never copied
+        return (type(self), (self.raw,))
 
     @classmethod
     def load(cls, path: Optional[Path] = None) -> "LicencePolicyV5":
@@ -796,10 +824,18 @@ class LicencePolicyV5:
         if kind not in KINDS:
             raise ValueError("kind must be 'text' or 'code'")
         try:
-            canonical = str(raw or "").strip()
-            parsed = parse_licence(raw, kind, rules=self._rules)
+            if raw is None or (type(raw) is str and len(raw) <= DECIDE_CACHE_MAX_CHARS):
+                return self._cached(raw, kind)
+            return self._decide_strict(raw, kind)
         except Exception:  # noqa: BLE001 - one bad string must not abort an ingest; it is quarantined instead
-            canonical, parsed = "", LicenceParse("unknown", "", ("unknown",))
+            return self._from_parse("", LicenceParse("unknown", "", ("unknown",)))
+
+    def _decide_strict(self, raw: Optional[str], kind: str) -> LicenceDecision:
+        """``decide`` without the cache and without the catch-all: an unexpected parser failure propagates (so the
+        cache never keeps it)."""
+        return self._from_parse(str(raw or "").strip(), parse_licence(raw, kind, rules=self._rules))
+
+    def _from_parse(self, canonical: str, parsed: LicenceParse) -> LicenceDecision:
         classes = self.raw["classes"]
         entry = classes[parsed.cls]
         attribution = bool(entry["attribution_required"]) or (entry["decision"] == "allow" and any(
