@@ -1110,8 +1110,8 @@ def test_non_list_manifest_digests_in_a_loader_state_are_a_value_error(tmp_path)
 def test_family_validation_total_uses_unrounded_losses(monkeypatch):
     # per-family values as reported (rounded to 4 places) and as measured; the weighted total must come from the measured ones:
     # (3 * 1.000049 + 1.00014) / 4 = 1.0000718 -> 1.0001, whereas the rounded pair would give (3 * 1.0 + 1.0001) / 4 -> 1.0
-    calls = iter([{"val_loss": 1.0, "_raw_val_loss": 1.000049, "val_ppl": 1.0, "val_batches": 1, "val_tokens": 4},
-                  {"val_loss": 1.0001, "_raw_val_loss": 1.00014, "val_ppl": 1.0, "val_batches": 1, "val_tokens": 4}])
+    calls = iter([{"val_loss": 1.0, "_raw_val_loss": 1.000049, "val_ppl": 1.0, "val_batches": 1, "val_tokens": 4, "val_packed_doc_mask": False},
+                  {"val_loss": 1.0001, "_raw_val_loss": 1.00014, "val_ppl": 1.0, "val_batches": 1, "val_tokens": 4, "val_packed_doc_mask": False}])
     monkeypatch.setattr(train_lm, "evaluate_val", lambda model, batches, device, **kw: next(calls))
     res = train_lm.evaluate_val_families(None, [("a", 3.0, [torch.zeros(1, 4)]), ("b", 1.0, [torch.zeros(1, 4)])], torch.device("cpu"))
     assert res["val_loss"] == 1.0001
