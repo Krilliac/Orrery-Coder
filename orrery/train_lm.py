@@ -1071,7 +1071,15 @@ DEFAULT_VOCAB_SIZE = 32768
 RESUME_LR_KEYS = ("adam_lr", "muon_lr", "engram_lr")
 # run_config keys that govern what happens on a bad step, not the training numerics: a resume may change them
 # (the new value applies and is logged), and a state written before they existed simply lacks them.
-RESUME_FREE_POLICY_KEYS = ("nonfinite_policy", "nonfinite_max_consecutive", "prune_parent_states", "sweep_orphans")
+RESUME_FREE_POLICY_KEYS = (
+    "nonfinite_policy",
+    "nonfinite_max_consecutive",
+    "prune_parent_states",
+    "sweep_orphans",
+    # Evaluation-only settings: neither touches a training step, so a resume may change them.
+    "skip_init_eval",
+    "eval_batch_size",
+)
 # Process exit code of a run stopped by --toks-collapse-exit (distinct from 1, an error, and 0, a finished run).
 TOKS_COLLAPSE_EXIT_CODE = 87
 
@@ -1683,6 +1691,19 @@ def plain_linear_forward(model: torch.nn.Module) -> Iterator[int]:
     finally:
         for m in swapped:
             del m.forward
+
+
+def regroup_val_batches(batches: list[torch.Tensor], rows_per_batch: int) -> list[torch.Tensor]:
+    """The same validation rows, in order, grouped ``rows_per_batch`` at a time (the last batch may be smaller)."""
+    if rows_per_batch < 1:
+        raise ValueError(f"rows_per_batch must be >= 1, got {rows_per_batch}")
+    if not batches:
+        return []
+    widths = {int(b.shape[-1]) for b in batches}
+    if len(widths) != 1:
+        return list(batches)  # ragged widths cannot be concatenated; leave the grouping as built
+    rows = torch.cat([b.reshape(-1, int(b.shape[-1])) for b in batches], dim=0)
+    return [c.contiguous() for c in rows.split(rows_per_batch, dim=0)]
 
 
 @torch.no_grad()
@@ -2737,6 +2758,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # Eval, sharding, logging & resume options
     parser.add_argument("--eval-every", type=int, default=200)
     parser.add_argument("--eval-every-seconds", type=float, default=None, help="Optional periodic eval interval in training seconds")
+    parser.add_argument(
+        "--skip-init-eval",
+        action="store_true",
+        help="Skip the validation pass before the first step. The first evaluation then happens at the first "
+        "--eval-every / --eval-every-seconds boundary (or at the end of the run). The metrics' initial_val is null "
+        "and a fresh run's history starts at its first scheduled evaluation. Default: off (also on a resume).",
+    )
+    parser.add_argument(
+        "--eval-batch-size",
+        type=int,
+        default=None,
+        help="Rows per validation batch (default: --batch-size). The validation slice is unchanged (same tokens); "
+        "only how its rows are grouped changes, and val_loss stays the token-weighted mean. Refused below 1.",
+    )
     parser.add_argument("--log-every", type=int, default=25)
     parser.add_argument(
         "--combine-step-stats", action="store_true",
@@ -3015,6 +3050,7 @@ def _validate_run_args(args: argparse.Namespace) -> None:
     at_least("--total-tokens", args.total_tokens, 1)
     at_least("--num-recursions", args.num_recursions, 1)
     at_least("--val-batches", args.val_batches, 1)
+    at_least("--eval-batch-size", getattr(args, "eval_batch_size", None), 1)
     at_least("--val-tokens", args.val_tokens, 1)
     at_least("--world-size", args.world_size, 1)
     at_least("--sync-every", args.sync_every, 1)
@@ -4162,6 +4198,12 @@ def _main_body(
             packer.next_batch(args.batch_size, args.seq_len, torch.device("cpu"))[0]
             for _ in range(n_stream_val)
         ]
+    if args.eval_batch_size is not None and args.eval_batch_size != args.batch_size:
+        # Same validation tokens, regrouped: the slice is fixed at --batch-size above, so --val-batches / --val-tokens
+        # keep meaning what they meant and only the per-forward batch changes (evaluate_val weights by scored tokens).
+        val_batches = regroup_val_batches(val_batches, args.eval_batch_size)
+        if val_groups:
+            val_groups = [(name, weight, regroup_val_batches(fb, args.eval_batch_size)) for name, weight, fb in val_groups]
 
     start_step = 0
     tokens_seen = 0
@@ -4231,6 +4273,8 @@ def _main_body(
         "engram_mode": engram_mode,
         "seq_len": args.seq_len,
         "batch_size": args.batch_size,
+        "eval_batch_size": args.eval_batch_size,
+        "skip_init_eval": bool(args.skip_init_eval),
         "grad_accum": args.grad_accum,
         "seq_warmup_frac": args.seq_warmup_frac,
         "grad_clip": args.grad_clip,
@@ -4584,12 +4628,17 @@ def _main_body(
             torch.cuda.synchronize(device)
 
         t_init_val0 = time.perf_counter()
-        init_val = _evaluate(model, val_batches, device)
-        if device.type == "cuda":
-            torch.cuda.synchronize(device)
+        init_val: dict[str, Any] | None
+        if args.skip_init_eval:
+            init_val = None
+            print("Initial held-out val: skipped (--skip-init-eval)", flush=True)
+        else:
+            init_val = _evaluate(model, val_batches, device)
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            print(f"Initial held-out val: {init_val} ({time.perf_counter() - t_init_val0:.2f}s)", flush=True)
         init_val_s = time.perf_counter() - t_init_val0
-        print(f"Initial held-out val: {init_val} ({init_val_s:.2f}s)", flush=True)
-        if not history:
+        if not history and init_val is not None:
             history.append(
                 {
                     "step": start_step,
@@ -4609,7 +4658,8 @@ def _main_body(
             run_config=run_config,
             seed=args.seed,
             epoch=shard_loader.epoch if shard_loader is not None else None,
-            **init_val,
+            skip_init_eval=bool(args.skip_init_eval),
+            **(init_val or {}),
         )
         if resume_lr_changes:
             _log_event("resume_lr_change", step=start_step, changes=resume_lr_changes, base_lrs=base_lrs)
@@ -5427,9 +5477,18 @@ def _main_body(
         # initial validation ran on live FP8 matmuls), so that case also reports the last recorded evaluation.
         if skip_post_loop_work and (steps_completed > start_step or fp8_active):
             final_val_linear = "not_measured_after_signal"
-            final_record = history[-1]  # the last evaluation of the run: its own "step" says which step it describes
-        elif fp8_active or steps_completed == start_step or history[-1].get("step") != steps_completed:
-            if not fp8_active and steps_completed == start_step:
+            # The last evaluation of the run: its own "step" says which step it describes. With --skip-init-eval a
+            # stop before the first scheduled evaluation leaves none, so the record says nothing was measured.
+            final_record = history[-1] if history else {
+                "step": steps_completed,
+                "elapsed_seconds": round(train_s, 2),
+                "wall_seconds": round(wall_s, 2),
+                "tokens": tokens_seen,
+                "non_pad_tokens": non_pad_tokens,
+                "val_measured": False,
+            }
+        elif fp8_active or steps_completed == start_step or not history or history[-1].get("step") != steps_completed:
+            if not fp8_active and steps_completed == start_step and init_val is not None:
                 final_res = {k: v for k, v in init_val.items()}  # measured at this step, in the same (plain) mode
             else:
                 with plain_linear_forward(model) as n_plain:
@@ -5444,7 +5503,7 @@ def _main_body(
                 "non_pad_tokens": non_pad_tokens,
                 **final_res,
             }
-            if history[-1].get("step") != steps_completed:
+            if not history or history[-1].get("step") != steps_completed:
                 history.append(final_record)
         else:
             final_record = history[-1]
