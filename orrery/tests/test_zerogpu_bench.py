@@ -1143,8 +1143,9 @@ def test_a_process_killed_between_charge_and_submit_leaves_a_counted_bounded_bur
     assert zh.get_daily_usage_seconds(ledger, now=edge + timedelta(seconds=1)) == 0.0
 
 
-def test_a_missing_ledger_whose_lock_file_exists_is_refused(zb, tmp_path):
+def test_a_missing_ledger_whose_lock_file_exists_is_refused(zb, tmp_path, monkeypatch):
     zh = zb.zh
+    monkeypatch.setattr(zh, "LEDGER_MISSING_GRACE_S", 0.1)
     ledger = tmp_path / "state" / "ledger.json"
     zh.charge_if_under_cap(60.0, 2.0, 1800.0, ledger_path=ledger)
     ledger.unlink()  # deleted by hand: reading it as empty would forget the burst

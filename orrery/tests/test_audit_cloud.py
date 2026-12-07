@@ -142,21 +142,51 @@ def test_f91b_the_gpu_wait_bound_moves_the_charge_end_but_never_its_amount(zh, t
     assert second["bound_end_utc"] > first["bound_end_utc"]
 
 
-def test_f91c_a_second_caller_waits_for_the_creator_to_write_the_ledger(zh, tmp_path):
+class _FakeClock:
+    """A stand-in for the ``time`` module inside zh: ``sleep`` advances a virtual clock and runs scheduled actions,
+    so a slow creator is modelled exactly, with no wall-clock sleeps and no scheduler dependence."""
+
+    def __init__(self):
+        self.now = 1000.0
+        self.actions: list[tuple[float, object]] = []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+        due = [a for a in self.actions if a[0] <= self.now]
+        self.actions = [a for a in self.actions if a[0] > self.now]
+        for _, fn in due:
+            fn()
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+def test_f91c_a_second_caller_waits_for_a_slow_creator_to_write_the_ledger(zh, tmp_path, monkeypatch):
+    """F108: the creator is 3 s late (a stalled thread under CPU contention). The old fixed 1 s grace refused at
+    once with ZeroGPULedgerMissing; the grace must outlast a stall of that size."""
     ledger = tmp_path / "state" / "ledger.json"
     ledger.parent.mkdir()
     ledger.with_name(ledger.name + ".lock").write_bytes(b"")  # another call created the lock but has not saved yet
+    clock = _FakeClock()
+    clock.actions.append((clock.now + 3.0, lambda: zh.save_ledger(zh.load_ledger(ledger), ledger)))
+    monkeypatch.setattr(zh, "time", clock)
+    assert zh.get_daily_usage_seconds(ledger) == 0.0
+    assert ledger.is_file()
 
-    def creator():
-        time.sleep(0.3)
-        zh.save_ledger(zh.load_ledger(ledger), ledger)
 
-    thread = threading.Thread(target=creator)
-    thread.start()
-    try:
-        assert zh.get_daily_usage_seconds(ledger) == 0.0  # used to raise ZeroGPULedgerMissing at once
-    finally:
-        thread.join()
+def test_f91c_the_creator_wait_is_bounded_and_fails_closed(zh, tmp_path, monkeypatch):
+    ledger = tmp_path / "state" / "ledger.json"
+    ledger.parent.mkdir()
+    ledger.with_name(ledger.name + ".lock").write_bytes(b"")
+    clock = _FakeClock()
+    clock.actions.append((clock.now + zh.LEDGER_MISSING_GRACE_S + 5.0, lambda: zh.save_ledger(zh.load_ledger(ledger), ledger)))
+    monkeypatch.setattr(zh, "time", clock)
+    with pytest.raises(zh.ZeroGPULedgerMissing):
+        zh.get_daily_usage_seconds(ledger)
+    assert clock.now - 1000.0 < zh.LEDGER_MISSING_GRACE_S + 1.0
 
 
 def test_f91c_a_ledger_that_never_appears_is_still_refused(zh, tmp_path, monkeypatch):
