@@ -74,8 +74,12 @@ target starts with the folded key and "-") and must be on the ``_ALIAS_KEYS_ALLO
 (gfdl, odc-by, apache: "bsl", "cdla", "cc" or "odc" each name families of different classes), and every target must
 be an allowed GFDL or ODC-By id, a CC-BY attribution id, or a listed permissive id. Every ``long_names`` name is
 classified with all long names off and with the other long names on, and a name carrying a share-alike, NC or ND
-marker or a copyleft family name (Mozilla, Eclipse, Affero, GNU, Server Side Public, EUPL, Business Source,
-CDLA-Sharing, ODbL, ShareAlike/BY-SA) needs a target at least that restrictive (``_long_name_floor``). ``decide``
+marker, a restrictive term ("commercial" in any form, Personal Use Only, Research Only) or a copyleft family name
+(Mozilla, Eclipse, Affero, GNU or GPL as whole words, General Public, Lesser General Public, Server Side Public, EUPL,
+Business Source, ODbL, CeCILL, OSL/Open Software, CDDL, RPL/Reciprocal Public, MS-RL, Sleepycat, Copyleft;
+CDLA-Sharing and ShareAlike/BY-SA for share-alike) needs a target at least that restrictive (``_long_name_floor``).
+A permissive licence named after a copyleft family ("Eclipse Distribution License") therefore cannot be a long name
+without an explicit allow in this module. ``decide``
 never raises for a licence string: any failure in parsing yields ``unknown`` (quarantine), so one bad string cannot
 abort an ingest.
 
@@ -459,9 +463,22 @@ def _validate_aliases(raw: Mapping[str, Any]) -> None:
 # phrase-rewritten name, see ``_long_name_floor``). Share-alike: the target must be share-alike or stricter (on code
 # that is copyleft or stricter, as the classifier already turns share-alike into copyleft there). NC/ND: restricted.
 # Copyleft families: copyleft or stricter; "GNU" counts as share-alike only in a GNU Free Documentation name.
+# Restrictive terms ("commercial" in any form, "Personal Use Only", "Research Only"): restricted.
+# These markers only gate which ``long_names`` entries a policy may hold; they never classify a licence string, so
+# adding one changes no classification (NORMALIZER_VERSION is unchanged).
+# Known limit, by design: a permissive licence whose name holds a copyleft family word cannot be mapped through
+# ``long_names``: "Eclipse Distribution License 1.0" -> BSD-3-Clause is refused, because "eclipse" is a copyleft
+# marker (the Eclipse Public License). Supporting it needs an explicit allow in this module (a reviewed code change,
+# like ``_ALIAS_KEYS_ALLOWED``), never a policy entry.
 _LONG_SA_COMPACT = ("bysa", "cdlasharing", "agreementsharing", "gnufreedocumentation")
-_LONG_COPYLEFT_COMPACT = ("mozilla", "eclipse", "affero", "gnu", "serversidepublic", "eupl", "europeanunionpublic",
-                          "businesssource", "odbl", "opendatabase")
+_LONG_COPYLEFT_COMPACT = ("mozilla", "eclipse", "affero", "serversidepublic", "eupl", "europeanunionpublic",
+                          "businesssource", "odbl", "opendatabase", "generalpublic", "lessergeneralpublic", "cecill",
+                          "opensoftware", "commondevelopmentanddistribution", "reciprocalpublic",
+                          "microsoftreciprocal", "sleepycat", "copyleft")
+# Short copyleft ids and "GNU" count only as whole words (optionally followed by a version: "GPLv3", "OSL-3.0"), so
+# "Magnus Permissive License" holds no "gnu" and "Oslo" no "osl".
+_LONG_COPYLEFT_WORD = re.compile(r"(?<![a-z0-9])(gnu|[al]?gpl|osl|cddl|rpl|ms[\s-]?rl|cecill)(?:v?\d[\d.]*)?(?![a-z])")
+_LONG_RESTRICT_COMPACT = ("commercial", "personaluse", "researchonly", "researchuseonly")
 
 
 def _long_name_floor(name: str) -> Optional[str]:
@@ -469,9 +486,11 @@ def _long_name_floor(name: str) -> Optional[str]:
     phrased = _phrased(" ".join(name.lower().split()))
     tokens = {x for x in re.split(r"[^a-z0-9]+", phrased) if x}
     compact = _NON_ALNUM.sub("", phrased)
-    if "nc" in tokens or "nd" in tokens:
+    if "nc" in tokens or "nd" in tokens or any(m in compact for m in _LONG_RESTRICT_COMPACT):
         return "restricted_nc_nd"
-    if any(m in compact for m in _LONG_COPYLEFT_COMPACT if not (m == "gnu" and "gnufreedocumentation" in compact)):
+    words = [m.group(1) for m in _LONG_COPYLEFT_WORD.finditer(phrased)]
+    gnu_extra = words.count("gnu") > compact.count("gnufreedocumentation")  # a "GNU" outside a GFDL name
+    if gnu_extra or any(w != "gnu" for w in words) or any(m in compact for m in _LONG_COPYLEFT_COMPACT):
         return "copyleft"
     if "sa" in tokens or any(m in compact for m in _LONG_SA_COMPACT):
         return "share_alike_text"
