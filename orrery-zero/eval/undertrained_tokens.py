@@ -18,14 +18,21 @@ import numpy as np
 
 FIRST_ORDINARY_ID = 40
 STRUCTURAL_IDS = (4, 5, 16, 17, 18, 19, 20, 21)
+FIM_IDS = (10, 11, 12)  # inserted by the loader at train time, never present in shards
 EMBED_KEY_SUFFIX = "embed_tokens.weight"
 
 
-def never_trained_ids(histogram: np.ndarray) -> np.ndarray:
+def never_trained_ids(histogram: np.ndarray, fim_rate: float = 0.0) -> np.ndarray:
+    """Zero-count ids; when ``fim_rate > 0`` the loader-inserted FIM ids 10-12 are trained, so they are removed."""
     hist = np.asarray(histogram)
     if hist.ndim != 1:
         raise ValueError("token histogram must be one-dimensional")
-    return np.flatnonzero(hist == 0)
+    if fim_rate < 0:
+        raise ValueError("fim_rate must be >= 0")
+    ids = np.flatnonzero(hist == 0)
+    if fim_rate > 0:
+        ids = ids[~np.isin(ids, FIM_IDS)]
+    return ids
 
 
 def _unit(rows: np.ndarray) -> np.ndarray:
@@ -70,17 +77,20 @@ def nearest_ordinary(embedding: np.ndarray, query_ids, k: int = 10) -> dict[int,
     return out
 
 
-def analyse(embedding: np.ndarray, histogram: np.ndarray, top_k: int = 50, neighbours: int = 10) -> dict:
+def analyse(embedding: np.ndarray, histogram: np.ndarray, top_k: int = 50, neighbours: int = 10,
+            fim_rate: float = 0.0) -> dict:
     emb = np.asarray(embedding)
     hist = np.asarray(histogram)
     if hist.shape[0] != emb.shape[0]:
         raise ValueError(f"histogram has {hist.shape[0]} ids but the embedding has {emb.shape[0]} rows")
-    untrained = never_trained_ids(hist)
+    untrained = never_trained_ids(hist, fim_rate)
     cosine = cosine_to_untrained_mean(emb, untrained)
     top = top_k_candidates(cosine, top_k)
     untrained_set = {int(i) for i in untrained}
     return {
         "vocab": int(emb.shape[0]),
+        "fim_rate": float(fim_rate),
+        "fim_ids_treated_as_trained": bool(fim_rate > 0),
         "never_trained_count": int(untrained.size),
         "never_trained_ids": [int(i) for i in untrained],
         "top_k": [{"id": i, "cosine": float(cosine[i]), "never_trained": i in untrained_set} for i in top],
@@ -97,10 +107,10 @@ def load_embedding(path: str | Path) -> np.ndarray:
     for file in files:
         if file.suffix == ".safetensors":
             from safetensors import safe_open
-            with safe_open(str(file), framework="np") as handle:
+            with safe_open(str(file), framework="pt") as handle:  # "np" cannot read bfloat16
                 for key in handle.keys():
                     if key.endswith(EMBED_KEY_SUFFIX):
-                        return np.asarray(handle.get_tensor(key), dtype=np.float32)
+                        return handle.get_tensor(key).float().cpu().numpy()
         else:
             from orrery.checkpointing import load_state_file
             state = load_state_file(file)
@@ -116,11 +126,15 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--checkpoint", required=True, help="release dir, .safetensors or state .pt file")
     p.add_argument("--histogram", required=True, help="token_histogram.npy from the shard scan")
+    p.add_argument("--fim-rate", type=float, default=0.0,
+                   help="FIM rate the checkpoint was trained with; > 0 removes loader-inserted ids 10-12 from the "
+                        "never-trained set (they have zero shard counts but were trained)")
     p.add_argument("--top-k", type=int, default=50)
     p.add_argument("--neighbours", type=int, default=10)
     p.add_argument("--out", help="write the JSON report here (default: stdout)")
     args = p.parse_args(argv)
-    report = analyse(load_embedding(args.checkpoint), np.load(args.histogram), args.top_k, args.neighbours)
+    report = analyse(load_embedding(args.checkpoint), np.load(args.histogram), args.top_k, args.neighbours,
+                     args.fim_rate)
     text = json.dumps(report, indent=2)
     if args.out:
         Path(args.out).write_text(text + "\n", encoding="utf-8")

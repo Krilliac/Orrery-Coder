@@ -77,3 +77,33 @@ def test_cli_with_safetensors_checkpoint(tmp_path):
     assert rc == 0
     report = json.loads(out.read_text(encoding="utf-8"))
     assert report["top_k_never_trained_hits"] == len(planted)
+
+
+def test_fim_ids_excluded_only_when_fim_used():
+    emb, hist, planted = _fixture()
+    hist[[10, 11, 12]] = 0
+    no_fim = U.analyse(emb, hist, top_k=5)
+    assert {10, 11, 12} <= set(no_fim["never_trained_ids"])
+    assert no_fim["fim_ids_treated_as_trained"] is False
+    with_fim = U.analyse(emb, hist, top_k=5, fim_rate=0.5)
+    assert not {10, 11, 12} & set(with_fim["never_trained_ids"])
+    assert with_fim["never_trained_ids"] == sorted(planted)
+    assert with_fim["fim_rate"] == 0.5 and with_fim["fim_ids_treated_as_trained"] is True
+
+
+def test_cli_bf16_safetensors_and_fim_rate(tmp_path):
+    torch = pytest.importorskip("torch")
+    st = pytest.importorskip("safetensors.torch")
+    emb, hist, planted = _fixture()
+    hist[[10, 11, 12]] = 0
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    st.save_file({"model.embed_tokens.weight": torch.from_numpy(emb).to(torch.bfloat16)}, str(ckpt / "model.safetensors"))
+    np.save(tmp_path / "hist.npy", hist)
+    out = tmp_path / "report.json"
+    rc = U.main(["--checkpoint", str(ckpt), "--histogram", str(tmp_path / "hist.npy"), "--top-k", str(len(planted)),
+                 "--fim-rate", "0.5", "--out", str(out)])
+    assert rc == 0
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert report["never_trained_ids"] == sorted(planted)
+    assert report["top_k_never_trained_hits"] == len(planted)
