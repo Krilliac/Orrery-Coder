@@ -17,7 +17,17 @@
       "min_stopword_frac": 0.12
     },
     "exempt": {
+      "code_max_blank_gap": 1,
+      "code_max_line_stopword_frac": 0.15,
+      "code_min_run_frac": 0.5,
+      "code_min_run_lines": 3,
+      "code_min_symbol_frac": 0.25,
+      "code_min_symbol_tokens": 2,
+      "code_prose_min_tokens": 4,
+      "code_runs": false,
       "fenced_code": false,
+      "indented_code": false,
+      "indented_min_code_frac": 0.5,
       "max_exempt_frac": null,
       "max_removed_chars": 20000,
       "min_prose_words": 20,
@@ -76,7 +86,9 @@
         "min_stopword_frac": 0.2
       },
       "exempt": {
+        "code_runs": true,
         "fenced_code": true,
+        "indented_code": true,
         "max_exempt_frac": 0.7,
         "min_prose_words": 50,
         "pre_blocks": true
@@ -95,7 +107,9 @@
         "min_stopword_frac": 0.2
       },
       "exempt": {
+        "code_runs": true,
         "fenced_code": true,
+        "indented_code": true,
         "max_exempt_frac": 0.7,
         "min_prose_words": 20,
         "pre_blocks": true
@@ -110,7 +124,9 @@
         "min_stopword_frac": 0.2
       },
       "exempt": {
+        "code_runs": true,
         "fenced_code": true,
+        "indented_code": true,
         "max_exempt_frac": 0.7,
         "min_prose_words": 20,
         "pre_blocks": true
@@ -355,7 +371,10 @@
     },
     "wiki": {
       "exempt": {
+        "code_runs": true,
         "fenced_code": false,
+        "indented_code": true,
+        "max_exempt_frac": 0.7,
         "min_prose_words": 20,
         "pre_blocks": false
       },
@@ -364,5 +383,5 @@
       "min_words": 30
     }
   },
-  "schema": "orrery-prose-quality-v2"
+  "schema": "orrery-prose-quality-v3"
 }

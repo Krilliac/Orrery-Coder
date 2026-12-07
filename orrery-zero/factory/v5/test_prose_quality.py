@@ -466,9 +466,13 @@ def test_b1_prose_in_a_closed_fence_never_counts_toward_a_keep():
 def test_b1_wiki_and_books_have_no_fence_exemption():
     code = chr(10).join(f"x{i} = foo(bar[{i}], {{'a': [{i}, 3]}});" for i in range(30))
     text = "```" + chr(10) + code + chr(10) + "```"
-    assert pq.split_exempt(text, prof("wiki")["exempt"])[1] == 0
+    # wiki removes no fence (lane C2: only the detected code lines inside it, not the fence lines)
+    sp = pq.split_exempt(text, prof("wiki")["exempt"])
+    assert sp.exempt_chars == sp.code_chars == len(code) + 1 and sp.prose == "```" + chr(10) + "```"
     assert pq.split_exempt(text, prof("books_pd")["exempt"])[1] == 0
     assert pq.split_exempt(text, prof("qa")["exempt"])[1] > 0
+    prose_fence = "```" + chr(10) + prose(30) + chr(10) + "```"  # a fence of prose: wiki removes nothing at all
+    assert pq.split_exempt(prose_fence, prof("wiki")["exempt"]).exempt_chars == 0
 
 
 def test_b1_exempt_share_cap():
@@ -709,9 +713,12 @@ def test_probe_foreign_text_in_math_spans_drop(fam):
 
 def test_probe_web_rule_exempts_nothing():
     doc = "```python" + NL + REAL_CODE + NL + "```" + NL + "<pre>" + REAL_CODE + "</pre>"
-    for fam in ("web_rule", "wiki", "books_pd"):
+    for fam in ("web_rule", "books_pd"):
         sp = pq.split_exempt(doc, prof(fam)["exempt"])
         assert sp[1] == 0, fam
+    # wiki removes no fence and no <pre> element; since lane C2 it removes the detected code lines only
+    sp = pq.split_exempt(doc, prof("wiki")["exempt"])
+    assert sp.exempt_chars == sp.code_chars > 0 and "```python" in sp.prose and "<pre>" in sp.prose
 
 
 SE_ANSWER_HTML = (
@@ -770,8 +777,12 @@ def test_probe_short_remainder_rules():
     raw = copy.deepcopy(dict(CFG.raw))
     raw["families"]["qa"]["exempt"]["min_prose_words"] = 21
     assert pq.evaluate_document(S20 + NL + small, "qa", pq.ProseConfig(raw)).reason == "prose_too_short"
-    # no removed span: all prose, so every prose rule runs on it
-    res = pq.evaluate_document(NL.join(["x = 1;"] * 3 + [f"y{i} = {i};" for i in range(12)]), "qa", CFG)
+    # unfenced statements are detected code (lane C2): nothing is left for the prose floor
+    unfenced = NL.join(["x = 1;"] * 3 + [f"y{i} = {i};" for i in range(12)])
+    res = pq.evaluate_document(unfenced, "qa", CFG)
+    assert not res.keep and res.reason == "prose_too_short" and res.stats["code_spans"] == 1, res.reason
+    # web_rule detects nothing: all prose, so every prose rule runs on it
+    res = pq.evaluate_document(unfenced, "web_rule", CFG)
     assert not res.keep and res.reason.startswith(("gopher_", "english_", "rep_")), res.reason
     # remainder that is not English: dropped (by the share cap first with the caps on)
     fr_doc = FR_LINES[0] + " " + FR_LINES[1] + NL + "```" + NL + code + NL + "```"
@@ -830,12 +841,16 @@ def test_probe_full_text_checks_see_exempt_spans():
     assert not pq.evaluate_document(doc, "qa", CFG).keep
 
 
-def test_exempt_config_has_no_code_line_heuristic():
+def test_exempt_config_keys_and_versions():
+    # lane C2 added unfenced-code detection (indented blocks and code runs) to the exempt section
     for fam in pq.FAMILIES:
-        assert set(prof(fam)["exempt"]) == {"fenced_code", "max_exempt_frac", "max_removed_chars", "min_prose_words",
-                                            "pre_blocks"}, fam
+        assert set(prof(fam)["exempt"]) == {
+            "fenced_code", "max_exempt_frac", "max_removed_chars", "min_prose_words", "pre_blocks", "indented_code",
+            "code_runs", "indented_min_code_frac", "code_min_run_lines", "code_min_run_frac", "code_max_blank_gap",
+            "code_max_line_stopword_frac", "code_prose_min_tokens", "code_min_symbol_tokens",
+            "code_min_symbol_frac"}, fam
     assert not hasattr(pq, "is_code_line") and not hasattr(pq, "is_prose_line")
-    assert pq.RULES_VERSION == "prose-quality-6.0.0" and pq.SCHEMA == "orrery-prose-quality-v2"
+    assert pq.RULES_VERSION == "prose-quality-7.0.0" and pq.SCHEMA == "orrery-prose-quality-v3"
 
 
 # ---- FineWeb on the C4-edited text (datatrove examples/fineweb.py order) -----------------------------
@@ -2367,7 +2382,7 @@ def test_c6_alias_separator_rule(raw):
 
 # -- cycle 7: alias and long_names validation, CC zero URL, survivor mutants
 
-@pytest.mark.parametrize("aliases", [{"cc": "CC-BY-4.0"}, {"odc": "ODC-By-1.0"}, {"mi": "MIT"}])
+@pytest.mark.parametrize("aliases", [{"cc": "CC-BY-4.0"}, {"odc": "ODC-By-1.0"}])
 def test_c7_ambiguous_alias_keys_are_refused(aliases):
     raw = _policy_raw()
     raw["term_aliases"] = aliases
@@ -2457,3 +2472,440 @@ def test_c7_gate_reads_attribution_fields_from_licence_meta():
               licence_meta={"detected_licenses": ["CC-BY-4.0"], "url": "https://example.org/a"})
     res = gate.check(row, RunContext())
     assert res.verdict == Verdict.QUARANTINE and res.reason == "attribution_missing"
+
+
+# ---- lane C2: policy-JSON hardening (cycle-7 review) ---------------------------------------------------------------
+
+@pytest.mark.parametrize("aliases", [{"cdla": "CDLA-Permissive-2.0"}, {"bsl": "BSL-1.0"}, {"busl": "BUSL-1.1"},
+                                     {"cdla-sharing": "CDLA-Sharing-1.0"}, {"cdla": "CDLA-Permissive-1.0"},
+                                     {"cc": "CC-BY-4.0"}, {"odc": "ODC-By-1.0"}])
+def test_c2_ambiguous_family_alias_keys_are_refused(aliases):
+    # "bsl" is Boost or Business Source, "cdla" CDLA-Permissive or CDLA-Sharing: only allow-listed keys may alias
+    raw = _policy_raw()
+    raw["term_aliases"] = aliases
+    with pytest.raises(ValueError, match="term_aliases"):
+        LicencePolicyV5(raw)
+
+
+def test_c2_alias_allow_list_keeps_the_unambiguous_families():
+    import v5.licence_v5 as lv
+    assert lv._ALIAS_KEYS_ALLOWED == frozenset({"gfdl", "odc-by", "apache"})
+    raw = _policy_raw()
+    raw["term_aliases"] = {"gfdl": "GFDL-1.3", "odc-by": "ODC-By-1.0", "apache": "Apache-2.0"}
+    lp = LicencePolicyV5(raw)
+    assert lp.decide("apache").cls == "permissive" and lp.decide("bsl").cls == "unknown"
+
+
+@pytest.mark.parametrize("aliases", [{"mi": "MIT"}, {"gfd": "GFDL-1.3"}, {"odc-b": "ODC-By-1.0"},
+                                     {"apach": "Apache-2.0"}])
+def test_c2_alias_key_must_be_the_family_part_before_a_dash(aliases):
+    raw = _policy_raw()
+    raw["term_aliases"] = aliases
+    with pytest.raises(ValueError, match="family part"):
+        LicencePolicyV5(raw)
+
+
+@pytest.mark.parametrize("name,target", [
+    ("Mozilla Public License 2.0", "MIT"), ("Eclipse Public License 2.0", "Apache-2.0"),
+    ("Affero General Public License 3.0", "MIT"), ("GNU Classpath Licence", "BSD-3-Clause"),
+    ("Server Side Public License, Version 1", "MIT"), ("European Union Public Licence 1.2", "MIT"),
+    ("Business Source License 1.1", "Apache-2.0"), ("Community Data License Agreement - Sharing - Version 1.0",
+                                                    "CDLA-Permissive-2.0"),
+    ("CDLA-Sharing 1.0 terms", "CDLA-Permissive-2.0"), ("ODbL Open Database Licence v1", "MIT"),
+    ("Open Database Licence", "ODC-By-1.0"), ("Some ShareAlike Licence", "CC-BY-4.0"),
+    ("BY-SA Licence Text", "CC-BY-4.0"), ("GNU Free Documentation Licence (any edition)", "CC-BY-4.0"),
+    ("NonCommercial Use Terms", "CC-BY-4.0"), ("No Derivatives Terms", "MIT")])
+def test_c2_long_names_with_copyleft_or_restrictive_markers_need_a_matching_target(name, target):
+    raw = _policy_raw()
+    raw["long_names"][name] = target
+    with pytest.raises(ValueError, match="long_names"):
+        LicencePolicyV5(raw)
+
+
+@pytest.mark.parametrize("name,target", [
+    ("Mozilla Public License 2.0", "MPL-2.0"), ("Eclipse Public License 2.0", "EPL-2.0"),
+    ("Some ShareAlike Licence", "CC-BY-SA-4.0"), ("GNU Free Documentation Licence (any edition)", "GFDL-1.3"),
+    ("Business Source License 1.1", "CC-BY-NC-4.0"), ("NonCommercial Use Terms", "CC-BY-NC-4.0")])
+def test_c2_long_names_with_markers_and_matching_targets_are_accepted(name, target):
+    raw = _policy_raw()
+    raw["long_names"][name] = target
+    LicencePolicyV5(raw)
+
+
+def test_c2_long_names_are_also_classified_with_the_other_long_names_on():
+    raw = _policy_raw()
+    raw["long_names"]["Example Restricted Terms"] = "CC-BY-NC-4.0"
+    LicencePolicyV5(raw)  # alone: fine
+    raw["long_names"]["Example Restricted Terms and Notes"] = "MIT"  # holds the other name: restricted AND unknown
+    with pytest.raises(ValueError, match="long_names"):
+        LicencePolicyV5(raw)
+    del raw["long_names"]["Example Restricted Terms"]
+    LicencePolicyV5(raw)  # without the other name it classifies as unknown, so MIT is accepted
+
+
+# ---- lane C2: unfenced code (CommonMark indented blocks and code runs) -------------------------------------------
+
+C2_FAMS = ("wiki", "textbooks", "qa", "papers")
+
+
+def _c2_sql(n=80, seed=5):
+    """Lower-case SQL whose keywords are English stop words (from, in, is, not, and, or, as, on, by, all, with): the
+    F135 case that passed the stop-word check before lane C2. Seeded, varied (no repetition rule fires)."""
+    import random
+    rng = random.Random(seed)
+    tables = "users orders items invoices payments shipments carts reviews tags posts authors comments".split()
+    cols = "id name email status total created_at user_id order_id price qty title body score kind region".split()
+    out = []
+    for _ in range(n):
+        t1, t2 = rng.sample(tables, 2)
+        a, b, c, d = rng.sample(cols, 4)
+        k = rng.randint(1, 99)
+        out.append(rng.choice([
+            f"select {a}, {b} from {t1} where {c} is not null and {d} in (select {d} from {t2} where {a} is null) "
+            f"or {b} = {k}",
+            f"select {a} as {b} from {t1} join {t2} on {t1}.{c} = {t2}.{c} where {d} is not null and {a} > {k}",
+            f"select all {a} from {t1} where {b} in ({k}, {k + 7}) and not {c} = {d} order by {a}",
+            f"with recent as (select {a}, {b} from {t1} where {c} > {k}) select {a} from recent where {b} is not null",
+            f"update {t1} set {a} = {b} where {c} in (select {c} from {t2} where {d} is null) and {a} <> {k}",
+            f"delete from {t1} where {a} not in (select {a} from {t2}) and {b} is null or {c} = {k}"]))
+    return NL.join(out)
+
+
+def _c2_stdlib_source():
+    """A raw CPython stdlib module, read at test time (never stored in the repo)."""
+    import textwrap
+    return Path(textwrap.__file__).read_text(encoding="utf-8")
+
+
+def _c2_detection_off():
+    raw = copy.deepcopy(dict(CFG.raw))
+    for over in [raw["base"], *raw["families"].values()]:
+        for k in ("indented_code", "code_runs"):
+            if k in over.get("exempt", {}):
+                over["exempt"][k] = False
+    return pq.ProseConfig(raw)
+
+
+C2_OFF = _c2_detection_off()
+
+C2_SE_JAVA = NL.join([
+    "I am trying to read a file line by line in Java, but the loop never stops and the program keeps running until I",
+    "kill it from the task manager. Here is what I have written so far, and I cannot see what is wrong with it:",
+    "",
+    "    BufferedReader reader = new BufferedReader(new FileReader(\"data.txt\"));",
+    "    String line = reader.readLine();",
+    "    while (line != null) {",
+    "        System.out.println(line);",
+    "    }",
+    "",
+    "What am I doing wrong here? The file only has ten lines in it and they are all short.",
+    "",
+    "You never read the next line inside the loop, so the condition stays true for ever. Move the call to the end of",
+    "the loop body, like this:",
+    "",
+    "    while (line != null) {",
+    "        System.out.println(line);",
+    "        line = reader.readLine();",
+    "    }",
+    "",
+    "It is also a good idea to close the reader when you are done with it, for example with a try block that has",
+    "a resource in it, so that the file handle is released even when an exception is thrown.",
+])
+
+
+@pytest.mark.parametrize("fam", C2_FAMS)
+def test_c2_unfenced_lowercase_sql_drops(fam):
+    sql = _c2_sql()
+    res = pq.evaluate_document(sql, fam, CFG)
+    assert not res.keep and res.reason == "prose_too_short", res.reason
+    assert pq.evaluate_document(sql, fam, C2_OFF).keep  # the F135 hole: SQL keywords are English stop words
+    sp = pq.split_exempt(sql, prof(fam)["exempt"])
+    assert sp.code_chars == len(sql) and sp.code_spans == 1
+    intro = prose(8, seed=4) + NL + NL  # a short English note does not carry it either
+    res = pq.evaluate_document(intro + sql, fam, CFG)
+    assert not res.keep and res.reason in ("prose_too_short", "exempt_share_too_high"), res.reason
+
+
+@pytest.mark.parametrize("fam", C2_FAMS)
+def test_c2_raw_stdlib_python_drops(fam):
+    src = _c2_stdlib_source()
+    res = pq.evaluate_document(src, fam, CFG)
+    assert not res.keep and res.reason == "exempt_share_too_high", res.reason
+    assert pq.evaluate_document(src, fam, C2_OFF).keep  # kept as prose before lane C2
+    sp = pq.split_exempt(src, prof(fam)["exempt"])
+    assert sp.code_chars / len(src) > 0.7, sp.code_chars / len(src)
+
+
+def test_c2_indented_block_is_a_removed_span_that_counts_toward_the_share():
+    assert pq.split_exempt(C2_SE_JAVA, prof("qa")["exempt"]).exempt_chars > 0  # removed, like a fenced block
+    sp = pq.split_exempt(C2_SE_JAVA, prof("qa")["exempt"])
+    assert sp.code_spans == 2 and "BufferedReader" not in sp.prose and "readLine" not in sp.prose
+    assert "What am I doing wrong here?" in sp.prose
+    res = pq.evaluate_document(C2_SE_JAVA, "qa", CFG)
+    assert res.keep and res.stats["code_spans"] == 2, res.reason
+    # the same answer drowned in its own code: the share cap drops it, exactly as for a fenced block
+    body = NL.join(f"    total{i} = compute(values[{i}], weights[{i}]);" for i in range(120))
+    heavy = C2_SE_JAVA + NL + NL + body + NL
+    res = pq.evaluate_document(heavy, "qa", CFG)
+    assert not res.keep and res.reason == "exempt_share_too_high", res.reason
+    fenced = C2_SE_JAVA + NL + NL + "```" + NL + body.replace("    total", "total") + NL + "```" + NL
+    assert pq.evaluate_document(fenced, "qa", CFG).reason == "exempt_share_too_high"
+    # web_rule and books_pd detect nothing
+    for fam in ("web_rule", "books_pd"):
+        assert pq.split_exempt(C2_SE_JAVA, prof(fam)["exempt"]).code_chars == 0, fam
+
+
+def test_c2_list_continuation_is_not_an_indented_block():
+    code = "    import os" + NL + "    x = 1"
+    in_list = "1. Open a terminal and install the package first:" + NL + NL + code + NL + NL + "2. Then run it."
+    plain = "Open a terminal and install the package first:" + NL + NL + code + NL + NL + "Then run it."
+    ex = prof("qa")["exempt"]
+    assert pq.split_exempt(plain, ex).exempt_chars == len(code) + 1
+    assert pq.split_exempt(plain, ex).code_chars == len(code) + 1  # its two lines and one newline
+    assert pq.split_exempt(in_list, ex).code_chars == 0
+    bullet = "- Open a terminal and install the package first:" + NL + NL + code + NL
+    assert pq.split_exempt(bullet, ex).code_chars == 0
+    # after the list ends (a less indented paragraph after a blank line) an indented block counts again
+    after = in_list + NL + NL + "That is all for the setup part." + NL + NL + code + NL
+    assert pq.split_exempt(after, ex).code_chars == len(code) + 1
+
+
+def test_c2_indented_lists_definitions_and_verse_are_not_code():
+    ex = prof("papers")["exempt"]
+    for doc in (
+            # extracted nested bullets and tab-indented lists (sampled arXiv and DOAB layouts)
+            "  5. Guidelines:" + NL + NL + "     * •" + NL + NL + "The answer NA means that the paper has none.",
+            "To help you plan, you will learn:" + NL + NL + "\t- How to adopt a holistic approach to the patient"
+            + NL + "\t- How to write down the plan of care",
+            # a definition list
+            "KB" + NL + NL + "    Knowledge Base" + NL + "CNN" + NL + NL + "    Convolutional Neural Network",
+            # indented verse
+            "The poem opens quietly." + NL + NL + "    The river bends below the hill," + NL
+            + "    and all the town is sleeping still."):
+        assert pq.split_exempt(doc, ex).code_chars == 0, doc
+
+
+C2_TEXTBOOK = NL.join([
+    "The acidity of a solution is measured on the pH scale, which is defined as the negative logarithm of the",
+    "hydrogen ion concentration. For a solution in which \\([H^+] = 1.0 \\times 10^{-4}\\,M\\), the pH is 4.0, and a",
+    "change of one unit corresponds to a tenfold change in concentration.",
+    "",
+    "\\[pH = -\\log [H^+]\\]",
+    "",
+    "pH = – log [H+] = – log (1.0 × 10−4) = 4.0",
+    "",
+    "In the laboratory we add 5 mL of the acid to 50 mL of water, and the blood pressure of the volunteer stays near",
+    "120 mmHg during the whole of the session. The table below gives the readings that were taken:",
+    "",
+    "| Trial | Volume (mL) | pH |",
+    "| 1 | 5.0 | 4.02 |",
+    "| 2 | 10.0 | 3.71 |",
+    "| 3 | 15.0 | 3.55 |",
+    "",
+    "For a function such as f(x) = 3x + 2 the slope is the same everywhere, while y = sin(x) and E = mc^2 behave in",
+    "very different ways. We write $v = d/t$ for the speed, and the result $x_2 \\le 4$ follows from the bound.",
+    "",
+    "Each of these results was checked twice by the students, who then wrote a short report on what they had found",
+    "and how the method could be improved in the next year of the course.",
+])
+
+
+@pytest.mark.parametrize("fam", ("textbooks", "papers", "wiki"))
+def test_c2_realistic_textbook_paragraph_with_math_still_passes(fam):
+    assert pq.split_exempt(C2_TEXTBOOK, prof(fam)["exempt"]).code_chars == 0
+    doc = prose(14, seed=31) + NL + NL + C2_TEXTBOOK  # long enough for the textbooks and papers word floors
+    res = pq.evaluate_document(doc, fam, CFG)
+    assert res.keep and res.stats["code_chars"] == 0, res.reason
+
+
+def test_c2_prose_with_inline_formula_and_inline_code_is_not_code():
+    doc = NL.join([
+        "The energy is $E = mc^2$, and for the case $n = 2$ the bound $x_2 \\le 4$ holds as the appendix shows.",
+        "You can call os.path.join() to build the path, which is what the docs for the module suggest you do.",
+        "If the value is not in the list, the function returns None and the caller has to handle that case.",
+        "select the option that fits your case from the list in the settings menu and save it.",
+        "return to the main page when you are done, and then open the report from the menu at the top.",
+        "for each item in the list: count it once and write the total down at the end of the page.",
+    ])
+    for fam in C2_FAMS:
+        assert pq.split_exempt(doc, prof(fam)["exempt"]).code_chars == 0, fam
+    for ln in doc.split(NL):
+        assert pq.code_line_kind(ln, prof("qa")["exempt"]) == pq.PROSE, ln
+
+
+# De-identified, real-like rows: written for these tests, modelled on layouts seen in the lane C2 samples (no row is
+# copied). (family, text, code expected, keep expected or None when the verdict does not matter here). A row without
+# detected code must get exactly the verdict it got before lane C2.
+C2_FIXTURE = [
+    ("wiki", NL.join([
+        "The club finished third in the league that season, and the coach said that the team had played its best",
+        "football in the second half of the year, when the young players were given more time on the field.",
+        "",
+        "== Career statistics ==",
+        "",
+        "* 31 || 12.4 || .412 || .301 || .688 || 3.1 || 2.2 || 0.9 || 0.1 || 6.3",
+        "* 64 || 22.8 || .447 || .352 || .741 || 4.4 || 3.9 || 1.2 || 0.2 || 11.9",
+        "* 58 || 25.1 || .430 || .337 || .802 || 4.0 || 4.6 || 1.4 || 0.3 || 13.2",
+        "",
+        "== Personal life ==",
+        "",
+        "He lives in the city with his family and has said that he would like to coach a youth team when he retires",
+        "from the game, because he was helped by a coach of that kind when he was a boy.",
+    ]), False, None),
+    ("wiki", NL.join([
+        "A query language lets the user ask the database for rows that match a condition. A simple query that",
+        "returns every row of a table whose field has a given value looks like this:",
+        "",
+        "SELECT * FROM my_table WHERE my_field = 95",
+        "",
+        "The language also has statements for adding, changing and removing rows, and for defining the tables in",
+        "the first place, and most systems add their own extensions to the standard on top of that.",
+    ]), False, None),
+    ("qa", NL.join([
+        "My script crashes on start and prints the trace below. I have reinstalled the package twice and it is",
+        "still the same, so I think that the problem is in my own code and not in the library itself:",
+        "",
+        "    Traceback (most recent call last):",
+        "      File \"main.py\", line 12, in <module>",
+        "        result = parser.parse_args(sys.argv[1:])",
+        "      File \"cli.py\", line 40, in parse_args",
+        "        return self._handle(value.strip())",
+        "    AttributeError: 'NoneType' object has no attribute 'strip'",
+        "",
+        "Does anyone know what this means and how I can find out which value is missing when it runs?",
+    ]), True, True),
+    ("papers", NL.join([
+        "We implement the update in a few lines on top of the existing library, as the listing below shows.",
+        "",
+        "1 def step(model, batch, optimizer):",
+        "2     loss = model.loss(batch.inputs, batch.targets)",
+        "3     loss.backward()",
+        "4     optimizer.step()",
+        "5     return loss.item()",
+        "",
+        "The step function is called once for every batch, and the loss is logged after each epoch of training.",
+    ]), True, None),
+    ("papers", NL.join([
+        "The construction is shown in the figure, which was produced from the source of the paper.",
+        "}\\pgfsys@endscope}}} \\pgfsys@invoke{\\lxSVG@closescope }\\pgfsys@endscope}}}",
+        "{}{}}{}{}{{}{}}}}}{{}}{}{}{}{}\\pgfsys@moveto{118.4pt}{-28.4pt}\\pgfsys@lineto{139.8pt}{-28.4pt}",
+        "} \\pgfsys@invoke{\\lxSVG@closescope }\\pgfsys@endscope}}} \\pgfsys@invoke{ }\\hbox{}",
+        "The two halves of the graph are joined at the vertex on the right.",
+    ]), False, None),
+    ("textbooks", NL.join([
+        "Style sheets control how a page looks. The rule below makes every table on the page take the full width",
+        "and sets the padding of its cells, which is easier to maintain than setting it on each table by hand.",
+        "",
+        "table.wide {",
+        "  width: 100%;",
+        "  border-collapse: collapse;",
+        "}",
+        "td, th {",
+        "  padding: 4px 8px;",
+        "}",
+        "",
+        "Try changing the values and reload the page to see what each of the properties does to the layout.",
+    ]), True, None),
+]
+
+
+@pytest.mark.parametrize("i", range(len(C2_FIXTURE)))
+def test_c2_regression_fixture_of_real_like_rows(i):
+    fam, text, want_code, want_keep = C2_FIXTURE[i]
+    sp = pq.split_exempt(text, prof(fam)["exempt"])
+    assert (sp.code_chars > 0) == want_code, (i, sp.code_chars)
+    res = pq.evaluate_document(text, fam, CFG)
+    if want_keep is not None:
+        assert res.keep == want_keep, (i, res.reason)
+    if not want_code:
+        before = pq.evaluate_document(text, fam, C2_OFF)
+        assert (res.keep, res.reason) == (before.keep, before.reason), i
+
+
+def test_c2_line_kinds():
+    ex = prof("qa")["exempt"]
+    code = ["def parse(self, value):", "import os.path", "from collections import Counter",
+            "#include <stdio.h>", "class Node:", "for key, value in items.items():", "if x is not None and y in z:",
+            "return self._data[key]", "select name, email from users where id in (1, 2)",
+            "delete from t where a is null", "width: 100%;", "if (count == 0) {", "System.out.println(line);", "Dim total As Integer", "End Sub",
+            "<groupId>org.example</groupId>", "x = compute(a, b)"]
+    for ln in code:
+        assert pq.code_line_kind(ln, ex) == pq.CODE, ln
+    weak = ["}", "x = 1", "// read the file", "# step two of the plan", "where a.id = b.id", "end"]
+    for ln in weak:
+        assert pq.code_line_kind(ln, ex) == pq.WEAK, ln
+    prose_lines = ["The river runs to the sea and the people that live there have a market.", "== History ==",
+                   "* 287 || 24.5 || .404 || .282 || .709 || 4.7", "yield on large field trials. Theor Appl Genet,",
+                   "**Cover design: A. Person, BA(Hons), DipEd, BFA(Hons), PhD.**", "\\[v_x = v \\cos \\theta\\]",
+                   "<sup>1</sup> Department of Physics, University of Somewhere", "pH = – log [H+]",
+                   "Q}_{\\rm a}^{t}$ (hidden state),", "https://example.org/path/to_page?featureId=1"]
+    for ln in prose_lines:
+        assert pq.code_line_kind(ln, ex) != pq.CODE, ln
+
+
+def test_c2_scoring_is_linear_each_line_scored_once(monkeypatch):
+    calls = []
+    real = pq.code_line_kind
+
+    def counting(line, ex):
+        calls.append(1)
+        return real(line, ex)
+
+    monkeypatch.setattr(pq, "code_line_kind", counting)
+    doc = NL.join(("    x = f(a);" if i % 3 else "") for i in range(3000)) + NL + _c2_sql(200)
+    sp = pq.split_exempt(doc, prof("qa")["exempt"])
+    assert len(calls) == sum(1 for ln in doc.split(NL) if ln.strip())
+    assert sp.code_chars > 0
+    # a single huge line is cut to _SCAN_CHARS before any regex sees it
+    calls.clear()
+    pq.split_exempt("a" * 2_000_000 + "(" * 100_000, prof("qa")["exempt"])
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("doc", ["", NL * 50, "\t" * 1000, "    " + NL + "    ", "\r\n".join(["    x = 1;"] * 5),
+                                 "\x00\x01\x02 select * from t where a = 1;", "$" * 5000, "\\(" * 3000 + "x",
+                                 "[latex]" * 2000, "<" * 5000 + ">" * 5000, "`" * 3000 + "\"" * 3000])
+def test_c2_detector_never_raises(doc):
+    for fam in pq.FAMILIES:
+        pq.split_exempt(doc, prof(fam)["exempt"])
+        pq.evaluate_document(doc, fam, CFG)
+
+
+@pytest.mark.parametrize("key,value", [
+    ("code_min_run_lines", 0), ("code_min_run_lines", True), ("code_min_run_lines", 2.5),
+    ("code_min_run_frac", 1.5), ("code_min_run_frac", -0.1), ("code_min_run_frac", "0.5"),
+    ("indented_min_code_frac", None), ("code_max_line_stopword_frac", float("nan")), ("code_runs", 1),
+    ("indented_code", "yes"), ("code_max_blank_gap", -1), ("code_min_symbol_tokens", 0),
+    ("code_prose_min_tokens", 0), ("code_min_symbol_frac", -1.0)])
+def test_c2_code_detection_values_are_validated(key, value):
+    raw = copy.deepcopy(dict(CFG.raw))
+    raw["families"]["qa"]["exempt"][key] = prof("qa")["exempt"][key]  # the shipped value is accepted
+    pq.ProseConfig(raw)
+    raw["families"]["qa"]["exempt"][key] = value
+    with pytest.raises(ValueError, match=key):
+        pq.ProseConfig(raw)
+
+
+def test_c2_code_detection_keys_are_strict_and_required():
+    raw = copy.deepcopy(dict(CFG.raw))
+    raw["families"]["qa"]["exempt"]["code_min_run_linez"] = 3
+    with pytest.raises(ValueError, match="code_min_run_linez"):
+        pq.ProseConfig(raw)
+    raw = copy.deepcopy(dict(CFG.raw))
+    del raw["base"]["exempt"]["code_min_run_frac"]
+    with pytest.raises(ValueError, match="code_min_run_frac"):
+        pq.ProseConfig(raw)
+    old = copy.deepcopy(dict(CFG.raw))
+    old["schema"] = "orrery-prose-quality-v2"
+    with pytest.raises(ValueError, match="schema"):
+        pq.ProseConfig(old)
+
+
+def test_c2_shipped_detection_settings():
+    for fam in C2_FAMS:
+        ex = prof(fam)["exempt"]
+        assert ex["indented_code"] and ex["code_runs"], fam
+        assert ex["max_exempt_frac"] == 0.7, fam
+    for fam in ("web_rule", "books_pd"):
+        ex = prof(fam)["exempt"]
+        assert not ex["indented_code"] and not ex["code_runs"], fam

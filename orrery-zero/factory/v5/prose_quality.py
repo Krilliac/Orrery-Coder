@@ -37,20 +37,34 @@ Sources (checked against huggingface/datatrove main, src/datatrove/pipeline/filt
     qa), all ``english`` thresholds, the per-family ``max_bytes``, and every ``exempt`` setting.
 
 Tokens containing a digit are never alpha words (all families), so digit-bearing code tokens (``0x1f``, ``v2``,
-``m/s²``: ``'²'.isdigit()`` is True) never count as prose. Known gap: unfenced or indented code made of alphabetic
-tokens (SQL, Python) is not detected yet; it is tracked as lane C2. Indented blocks are not removed spans. An "alpha
-word" is a whitespace token with at least one letter and no digit. The document word floor (``min_words``) and the
-remainder floor (``prose_floor``) count alpha words only; the Gopher alphabetic-word fraction counts alpha words over all tokens; the English stop-word fraction divides
+``m/s²``: ``'²'.isdigit()`` is True) never count as prose. Code made of alphabetic tokens (lower-case SQL, Python) is
+caught by the unfenced-code detector below (lane C2). An "alpha word" is a whitespace token with at least one letter
+and no digit. The document word floor (``min_words``) and the remainder floor (``prose_floor``) count alpha words
+only; the Gopher alphabetic-word fraction counts alpha words over all tokens; the English stop-word fraction divides
 by every non-symbol token, digit-bearing ones included. The upper bound ``max_words`` and the Gopher mean word length
 count every non-symbol token.
 
-Code spans are never a reason to keep a document. In qa, textbooks and papers (web_rule, wiki and books_pd remove
-nothing), closed fenced blocks and ``<pre>`` elements are removed from the PROSE statistics, whatever they contain.
+Code spans are never a reason to keep a document. In qa, textbooks and papers (web_rule, wiki and books_pd remove no
+fence), closed fenced blocks and ``<pre>`` elements are removed from the PROSE statistics, whatever they contain.
 Fences follow CommonMark: an opener is three or more backticks or tildes indented at most three spaces (a tab or four
 spaces make an indented line, not a fence), and a backtick opener whose info string holds a backtick is not an
 opener; the closer is a line of the same character, at least as many marks, indented at most three spaces and
-followed only by spaces or tabs; an unclosed fence removes nothing. Inline ``<code>``, indented blocks and math are
-never removed. A document with removed spans then has to pass, in this order:
+followed only by spaces or tabs; an unclosed fence removes nothing. Inline ``<code>`` and math are never removed.
+
+Unfenced code (lane C2; on in wiki, textbooks, qa and papers, off in web_rule and books_pd) is removed the same way,
+after fences and ``<pre>``, so it counts toward the same share cap and never toward a word floor. Every non-blank
+line is scored once by ``code_line_kind`` as CODE, WEAK or PROSE: math spans and TeX markup are prose, a line whose
+share of English stop words that are not code keywords (``_PROSE_STOP_WORDS``; string literals and trailing comments
+of a code-like line do not count) is over ``code_max_line_stopword_frac`` is prose, and code needs a code-syntax line
+start (Python, C family, JavaScript, Visual Basic, SQL in any case, CSS declarations, markup-only lines) or a density
+of code symbols. Removed: (1) CommonMark indented blocks (four columns, a tab counting to the next multiple of four,
+after a blank line, ending before a less indented line) holding a CODE line and at least ``indented_min_code_frac``
+non-prose lines (``indented_code``); own deviations, from the sampled rows, where extracted lists and definition
+lists are indented: a block inside a list item and a block whose first line is a list marker are not code blocks;
+(2) runs of CODE and WEAK lines, with at most ``code_max_blank_gap`` blank lines in a row inside, from a CODE line to
+a CODE line, with at least ``code_min_run_lines`` CODE lines making at least ``code_min_run_frac`` of the run's
+non-blank lines (``code_runs``). Thresholds were calibrated on streamed Common Pile samples
+(``code_detect_calibration.py``). A document with removed spans then has to pass, in this order:
   * the prose remainder (the text outside the spans) must stand on its own: at least
     ``max(min_words, exempt.min_prose_words)`` alpha words of remainder (else ``prose_too_short``, also for an
     all-code document). Words inside removed spans never count toward any word floor;
@@ -65,13 +79,14 @@ never removed. A document with removed spans then has to pass, in this order:
 A document without removed spans is its own remainder and gets every prose rule once (``min_words`` alpha words is
 its length floor).
 
-Config: ``ProseConfig`` is strict. The schema must be ``orrery-prose-quality-v2`` and every section (top level,
+Config: ``ProseConfig`` is strict. The schema must be ``orrery-prose-quality-v3`` and every section (top level,
 ``base``, each family, and ``english``/``exempt``/``c4``/``fineweb``/n-gram tables inside them) may hold only known
 keys; an unknown, removed or misspelt key raises ValueError naming it, and every merged profile must hold every
-required key.
+required key. The code-detection values in ``exempt`` are also type- and range-checked (``_CODE_VALUE_RULES``).
 
 Ownership: ``ProseConfig`` is immutable after load (cached profiles must not be mutated); all functions are
-thread-safe and allocate per call. Complexity: linear in text size plus O(words * 9) n-gram scans.
+thread-safe and allocate per call. Complexity: linear in text size plus O(words * 9) n-gram scans; the code detector
+scores each line once on at most ``_SCAN_CHARS`` characters with bounded regexes and never raises.
 """
 from __future__ import annotations
 
@@ -85,8 +100,8 @@ from pathlib import Path
 from typing import Any, Mapping, NamedTuple, Optional
 
 CONFIG_DIR = Path(__file__).resolve().parent / "config"
-SCHEMA = "orrery-prose-quality-v2"
-RULES_VERSION = "prose-quality-6.0.0"
+SCHEMA = "orrery-prose-quality-v3"
+RULES_VERSION = "prose-quality-7.0.0"
 
 FAMILIES = ("web_rule", "wiki", "books_pd", "textbooks", "papers", "qa")
 
@@ -116,7 +131,10 @@ _PROFILE_KEYS = frozenset({
     "min_alpha_word_frac", "min_mean_word_len", "min_stopwords", "min_words", "top_ngram_char_frac"})
 _SECTION_KEYS: dict[str, frozenset[str]] = {
     "english": frozenset({"min_ascii_frac", "min_latin_frac", "min_stopword_frac"}),
-    "exempt": frozenset({"fenced_code", "max_exempt_frac", "max_removed_chars", "min_prose_words", "pre_blocks"}),
+    "exempt": frozenset({"code_max_blank_gap", "code_max_line_stopword_frac", "code_min_run_frac", "code_min_run_lines",
+                         "code_min_symbol_frac", "code_min_symbol_tokens", "code_prose_min_tokens", "code_runs",
+                         "fenced_code", "indented_code", "indented_min_code_frac", "max_exempt_frac",
+                         "max_removed_chars", "min_prose_words", "pre_blocks"}),
     "c4": frozenset({"enabled", "doc_phrases", "drop_curly_bracket", "filter_terminal_punct", "line_drop_words",
                      "line_phrases", "max_word_len", "min_kept_line_frac", "min_sentences", "min_words_per_line",
                      "remove_citations", "terminal_chars"}),
@@ -154,6 +172,31 @@ def _check_profile_keys(where: str, prof: Any) -> None:
             _check_keys(f"{where}.{sec}", prof[sec], allowed)
 
 
+# Value rules of the code-detection keys in ``exempt``: (type, minimum, maximum or None). bool is checked on its own
+# (in Python a bool is an int, so an int key refuses bools explicitly).
+_CODE_VALUE_RULES: dict[str, tuple[type, float, Optional[float]]] = {
+    "code_runs": (bool, 0, None), "indented_code": (bool, 0, None),
+    "code_max_blank_gap": (int, 0, 10), "code_min_run_lines": (int, 1, 1000), "code_min_symbol_tokens": (int, 1, 100),
+    "code_prose_min_tokens": (int, 1, 100), "code_max_line_stopword_frac": (float, 0.0, 1.0),
+    "code_min_run_frac": (float, 0.0, 1.0), "code_min_symbol_frac": (float, 0.0, 10.0),
+    "indented_min_code_frac": (float, 0.0, 1.0)}
+
+
+def _check_code_values(where: str, ex: Mapping[str, Any]) -> None:
+    for k, (typ, lo, hi) in _CODE_VALUE_RULES.items():
+        v = ex[k]
+        if typ is bool:
+            ok = isinstance(v, bool)
+        elif typ is int:
+            ok = isinstance(v, int) and not isinstance(v, bool) and lo <= v <= (hi if hi is not None else v)
+        else:
+            ok = (isinstance(v, (int, float)) and not isinstance(v, bool) and v == v
+                  and lo <= v <= (hi if hi is not None else v))
+        if not ok:
+            raise ValueError(f"prose quality config {where}.exempt.{k} has invalid value {v!r} (want {typ.__name__}"
+                             + (f" in [{lo}, {hi}])" if typ is not bool else ")"))
+
+
 def _check_required(where: str, prof: Mapping[str, Any]) -> None:
     for k in sorted(_PROFILE_KEYS):
         if k not in prof:
@@ -163,6 +206,7 @@ def _check_required(where: str, prof: Mapping[str, Any]) -> None:
         for k in sorted(need):
             if k not in prof[sec]:
                 raise ValueError(f"prose quality config {where}.{sec} lacks required key {k}")
+    _check_code_values(where, prof["exempt"])
 
 
 def validate_config(raw: Any) -> None:
@@ -316,15 +360,308 @@ def _pre_spans(text: str) -> list[tuple[int, int]]:
     return out
 
 
+# --------------------------------------------------------------------------- unfenced code (indented blocks, code runs)
+
+PROSE, WEAK, CODE = 0, 1, 2  # line kinds of ``code_line_kind`` (a blank line is never asked about)
+
+_TAB_STOP = 4
+_SCAN_CHARS = 500  # the line rules read at most this many characters of a stripped line (bounded regex work)
+# A list item marker after the indentation (CommonMark bullet or ordered marker, plus the bullet characters that
+# extracted text uses), followed by a space, a tab or the end of the line.
+_LIST_ITEM = re.compile(r"(?:[-*+•–—▪●]|\d{1,9}[.)]|\(?[a-z]\))(?:[ \t]|$)")
+# Math spans removed before a line is scored (bounded, so each match attempt is O(span limit)): $$..$$, $..$, \(..\),
+# \[..\] and the Pressbooks [latex]..[/latex] shortcode.
+_MATH_SPAN = re.compile(r"\$\$.{0,2000}?\$\$|\$[^$]{1,300}\$|\\\(.{0,1000}?\\\)|\\\[.{0,2000}?\\\]"
+                        r"|\[latex\].{0,2000}?\[/latex\]", re.I)
+# A LaTeX command left after the math spans are gone: the line is mathematics or TeX markup, never code here. Also
+# TeX markup: two or more backslash commands, or one followed by "{" or "[" (TikZ/pgf output, \rm, \widetilde{..}),
+# and the sub/superscript forms "_{" and "^{".
+_TEX_MARKUP = re.compile(r"\\[A-Za-z@]{2,}\s*[{\[]|\\[A-Za-z@]{2,}.{0,500}?\\[A-Za-z@]{2,}|[_^]\{|\\[{}]"
+                         r"|\\\\\s*$")
+# A "$" left after the math spans are gone that is not a variable sigil ($x, ${..}, $(..)): a math span that the
+# line wrap cut, so the line is mathematics.
+_STRAY_DOLLAR = re.compile(r"\$(?![A-Za-z_({])")
+_URL = re.compile(r"(?:https?|ftp)://\S{1,2000}|www\.\S{1,2000}")
+# HTML character references ("&empty;", "&#x2713;"): read as one letter, so their ";" is not a statement end.
+_ENTITY = re.compile(r"&(?:[A-Za-z][A-Za-z0-9]{1,30}|#[0-9]{1,7}|#[xX][0-9A-Fa-f]{1,6});")
+_LATEX_CMD = re.compile(r"\\(?:begin|end|frac|dfrac|tfrac|left|right|math[a-z]{2,4}|text[a-z]{0,2}|emph|sqrt|sum|prod"
+                        r"|int|oint|lim|cdot|times|div|pm|mp|leq?|geq?|neq|approx|equiv|sim|infty|partial|nabla"
+                        r"|alpha|beta|gamma|delta|epsilon|varepsilon|zeta|eta|theta|kappa|lambda|mu|nu|xi|rho|sigma"
+                        r"|tau|phi|varphi|chi|psi|omega|pi|label|ref|eqref|cite|section|subsection|item|hline|quad"
+                        r"|qquad|ce|nonumber|displaystyle|over|hat|bar|vec|dot|overline|underline)(?![A-Za-z])")
+# Line starts that are code syntax (case-sensitive: code keywords are lower case, a prose sentence starts upper case).
+_CODE_START = re.compile(
+    r"(?:async\s+)?def\s+[A-Za-z_]\w*\s*\(.{0,300}\)\s*(?:->\s*[^:]{1,80})?:\s*(?:#.*)?$"
+    r"|class\s+[A-Za-z_]\w*\s*(?:\([^)]{0,200}\))?\s*:\s*(?:#.*)?$"
+    r"|import\s+[A-Za-z_][\w.]*(?:\s+as\s+[A-Za-z_]\w*)?(?:\s*,\s*[A-Za-z_][\w.]*(?:\s+as\s+[A-Za-z_]\w*)?){0,20}\s*;?$"
+    r"|from\s+\.{0,3}[A-Za-z_][\w.]*\s+import\s+(?:\*|\(|[A-Za-z_]\w*\s*(?:,|as\b|$))"
+    r"|import\s+[{*\w$, ]{1,200}\s+from\s+['\"]"
+    r"|#\s{0,2}(?:include|define|ifdef|ifndef|endif|pragma|undef)\b"
+    r"|#!/"
+    r"|<\?php\b"
+    r"|(?:using|package)\s+[\w.:]+\s*;$"
+    r"|(?:function|func|fn)\s+[A-Za-z_$][\w$]*\s*\([^)]{0,200}\)\s*(?:->\s*[\w<>\[\], &]{1,60}\s*)?(?:\{|$)"
+    r"|(?:var|const)\s+[A-Za-z_$][\w$]*\s*(?::\s*[\w<>\[\]]{1,40}\s*)?=|let\s+(?:mut\s+)?[A-Za-z_$][\w$]*\s*=.{0,300};$"
+    r"|(?:if|elif|while)\s+[^:]{0,200}(?:==|!=|<=|>=|\bnot\b|\bin\b|\bis\b|[(\[])[^:]{0,200}:\s*(?:#.*)?$"
+    r"|for\s+[A-Za-z_][\w, ()]{0,80}\s+in\s+.{1,200}:\s*(?:#.*)?$"
+    r"|(?:else|try|finally)\s*:\s*(?:#.*)?$|except\b[\w.(), ]{0,120}:\s*(?:#.*)?$"
+    r"|(?:if|for|while|switch|catch)\s*\([^)]{0,300}[=<>!;&|][^)]{0,300}\)\s*\{?\s*$"
+    r"|(?:if|for|while|switch|catch)\s*\(.{0,300}\)\s*\{\s*$"
+    # shell: a "$ " prompt, an unambiguous command-line tool with an argument, or a common word-like command
+    # ("find", "make", "cat", ...) only with a flag, a path or an assignment after it
+    r"|\$\s+[a-z][\w.+-]*(?:\s|$)"
+    r"|(?:sudo|apt-get|apt|yum|dnf|pacman|pip3?|npm|npx|yarn|git|docker|kubectl|ls|grep|egrep|sed|awk|chmod|chown"
+    r"|mkdir|rmdir|rm|tar|curl|wget|ssh|scp|rsync|systemctl|journalctl|brew|conda|cmake|gcc|clang|mvn|gradle"
+    r"|ifconfig|mount|umount|crontab|useradd|usermod)\s+(?:-{1,2}\w|[\w./~$@:=*-]+(?:\s|$))"
+    r"|(?:find|make|export|echo|cat|cut|sort|head|tail|kill|touch|source|cd|cp|mv|ln|ps|ip|du|df|python3?|node|java"
+    r"|ruby|perl|php|bash|sh|zsh)\s+(?:-{1,2}\w|[~./$]|\S*[/=])"
+    # Visual Basic declarations and block ends
+    r"|(?:Dim|ReDim|Private|Public|Protected|Friend|Const)\s+[A-Za-z_]\w*(?:\([^)]{0,40}\))?\s+As\s+(?:New\s+)?[\w.]+"
+    r"|End\s+(?:Sub|Function|Property|If|Class|Module|With|Select|Try|Get|Set|While|Using|Namespace|Structure|Enum"
+    r"|Interface)\s*$"
+    r"|(?:(?:Private|Public|Protected|Friend)\s+)?(?:Shared\s+)?(?:Sub|Function)\s+[A-Za-z_]\w*\s*\("
+    # a line made only of markup tags and short text between them (HTML, XML), except inline formatting tags and
+    # all-capital placeholders such as <EMAIL_ADDRESS>
+    r"|<(?!/?(?:sup|sub|i|b|em|strong|span|br|u|small|big)\b)(?!/?[A-Z_]+>)/?[A-Za-z!?][^>]{0,300}>"
+    r"(?:[^<]{0,80}<[^>]{0,300}>){0,20}$")
+# return/raise/yield/throw and a short expression (at most ``_RETURN_MAX_TOKENS`` tokens, no sentence break, not
+# ending in "," or "."), so "yield on large field trials. Theor Appl Genet," stays prose.
+_RETURN = re.compile(r"(?:return|raise|yield|throw)(?:\s+(.{1,200}))?$")
+_RETURN_MAX_TOKENS = 8
+_SENTENCE_BREAK = re.compile(r"[.!?]\s|[.,]$")
+# SQL statements, case-insensitive (lower-case SQL is the case a stop-word check cannot see): a statement keyword
+# followed by the syntax that makes it a statement and not an English sentence.
+_SQL_START = re.compile(
+    r"(?:select\s+(?:distinct\s+|all\s+|top\s+\d+\s+)?(?:\*|[\w.`\"\[\]]+\s*(?:\(|,|\bas\b|\bfrom\b))"
+    r"|with\s+(?:recursive\s+)?[\w`\"]+\s*(?:\([\w, ]{0,200}\)\s*)?as\s*\("
+    r"|insert\s+into\s+[\w.`\"\[\]]+\s*(?:\(|values\b|select\b|$)"
+    r"|update\s+[\w.`\"\[\]]+\s+set\s+[\w.`\"\[\]]+\s*="
+    r"|delete\s+from\s+[\w.`\"\[\]]+\s*(?:where\b|;|$)"
+    r"|create\s+(?:or\s+replace\s+)?(?:temp(?:orary)?\s+|unique\s+)?(?:table|view|index|procedure|function|trigger"
+    r"|database|schema)\s+(?:if\s+not\s+exists\s+)?[\w.`\"\[\]]+\s*(?:\(|as\b|on\b|$)"
+    r"|alter\s+table\s+[\w.`\"\[\]]+\s+(?:add|drop|alter|modify|rename)\b"
+    r"|drop\s+(?:table|view|index|database|schema)\s+(?:if\s+exists\s+)?[\w.`\"\[\]]+\s*;?$)", re.I)
+# SQL clause lines that continue a statement (weak: they extend a run but never start one); "a.id" is fine, a
+# sentence break or a final period is not.
+_SQL_CLAUSE = re.compile(r"(?:from|where|and|or|on|join|(?:inner|left|right|full|cross)(?:\s+outer)?\s+join"
+                         r"|group\s+by|order\s+by|having|limit|offset|union(?:\s+all)?|values|set|into|as)\b"
+                         r"(?:(?![.!?]\s)[^!?]){0,200}(?<!\.)$", re.I)
+# A CSS declaration ("width: 100%;", "border-collapse: collapse;"): lower-case property, colon, value, semicolon.
+_CSS_DECL = re.compile(r"-?[a-z][a-z-]{1,40}\s*:\s*[^;:]{1,200};$")
+_CLOSER = re.compile(r"[)\]}]{1,6}[;,)]?$|end;?$|(?:pass|break|continue|fi|done|esac|then|do|begin)$")
+_COMMENT = re.compile(r"(?://|/\*|\*/|#|--\s|<!--)")
+_ASSIGN = re.compile(r"[A-Za-z_$][\w.$]*(?:\[[^\]]{0,60}\])?\s*(?:[-+*/%|&^]|<<|>>)?=(?!=)\s*\S")
+# Code symbols. Spaced arrows, "<=" / ">=", "++" ("C++"), "||" (wiki and Markdown table rows) and inner ";" are left
+# out: prose, tables and mathematics use them.
+# "==" and "!=" count only with an operand on both sides, so a wiki heading "== History ==" is not code.
+_CODE_OPS = re.compile(r"(?:(?<=[\w)\]'\"])|(?<=[\w)\]'\"]\s))(?:==|!=)(?!=)(?=\s?[\w(\['\"-])"
+                       r"|&&|[-+*/]=(?!=)|\w->\w|\w::\w|\)\s*=>|=>\s*\{|\w\s*<-\s*[\w(]|[{}]")
+# name( with a name of two or more characters holding a lower-case letter or "_" and ending in a letter or "_" (not
+# "BA(Hons)", "HD95(mm)" or the formula "Sc22.3(5)"), followed by an argument or ")" ("Sens(%)" is a table header);
+# "word(s)" and the usual mathematical function names are not calls.
+_CALL = re.compile(r"\b(?!(?:sin|cos|tan|cot|sec|csc|sinh|cosh|tanh|arcsin|arccos|arctan|log|ln|lg|exp|max|min|det"
+                   r"|arg|deg|gcd|lcm|mod|var|cov|corr|sup|inf|lim|dim|ker|tr|rank|Pr|E|P|Var|Cov)\()"
+                   r"(?=[\w.]{0,80}[a-z_])[A-Za-z_][\w.]*[A-Za-z_]\((?!s\))(?=[\w\"'\[\]()*&@:$-]|\s*\))")
+# snake_case (two or more characters each side, so "x_i" is not), camelCase of six or more characters starting with
+# two lower-case letters ("getName", not "pH", "mL", "mmHg" or "iPhone") and dotted calls ("os.path.join(").
+_IDENT = re.compile(r"\b[a-z][a-z0-9]+_[a-z0-9]{2,}\w*|\b(?=\w{6})[a-z]{2,}[A-Z][a-z0-9]+\w*"
+                    r"|\b[A-Za-z_]\w*\.[a-z_]\w*\(")
+_END_CODE = (";", "{", "};", ");", "});")
+# A brace pair holding no ";", ":", "=", quote or nested brace is set or index notation ("{1, 2, 3}", "V = {v1, v2}",
+# "b[0-9]\{3\}"), not a code block or object literal: its braces are not code symbols.
+_SET_LITERAL = re.compile(r"\{[^{};:\"'=\n]{0,200}\}")
+# English stop words that are not keywords of common languages (and, as, by, for, from, in, is, not, on, or, with
+# and all are SQL/Python keywords; "a", "i" and "do" are variable names or shell syntax): the prose test of a line
+# counts only these, so lower-case SQL or Python cannot pass as prose through its keywords.
+_PROSE_STOP_WORDS = frozenset(ENGLISH_STOP_WORDS - {"and", "as", "by", "for", "from", "in", "is", "not", "on", "or",
+                                                    "with", "all", "a", "i", "do"})
+# String literals and trailing comments, removed before the prose test of a line that has code syntax (an error
+# message or a comment does not make a code line prose). Bounded, so each match attempt is O(300).
+_STRING_OR_COMMENT = re.compile(r"\"[^\"\n]{0,300}\"|'[^'\n]{0,300}'|`[^`\n]{0,300}`|\s(?://|#)\s.*$")
+
+
+def _indent_width(line: str) -> int:
+    """Leading indentation in columns (a tab advances to the next multiple of four, as CommonMark)."""
+    col = 0
+    for ch in line:
+        if ch == " ":
+            col += 1
+        elif ch == "\t":
+            col += _TAB_STOP - col % _TAB_STOP
+        else:
+            break
+    return col
+
+
+def code_line_kind(line: str, ex: Mapping[str, Any]) -> int:
+    """``CODE``, ``WEAK`` or ``PROSE`` for one non-blank line (thresholds from the profile's ``exempt`` section).
+
+    The line is stripped and cut to ``_SCAN_CHARS`` characters. Its math spans ($..$, \\(..\\), \\[..\\],
+    [latex]..[/latex]) are removed; a line that still holds a LaTeX command, TeX markup or a stray "$" (a math span
+    cut by the line wrap) is mathematics and ``PROSE``, and URLs are dropped before scoring. A line with at least
+    ``code_prose_min_tokens`` tokens whose fraction of ``_PROSE_STOP_WORDS`` (English stop words that are not code
+    keywords; string literals and trailing comments removed first when the line has code syntax) is over
+    ``code_max_line_stopword_frac`` is ``PROSE`` whatever else it holds (a sentence with inline code is prose).
+    ``CODE``: a code-syntax line start (``_CODE_START``, case-sensitive; ``_SQL_START``, case-insensitive; a CSS
+    declaration; a short return/raise/yield/throw expression), or at least ``code_min_symbol_tokens`` code symbols
+    (``_CODE_OPS`` outside set literals, name calls, snake_case/camelCase/dotted-call identifiers, a final ";" or "{")
+    making at least ``code_min_symbol_frac`` of the tokens, or an assignment with a code symbol. ``WEAK`` (can
+    continue a run, never counts toward one): other assignments, closers, comment lines, SQL clause lines, or fewer
+    code symbols. Never raises; O(len(line))."""
+    s = line.strip()[:_SCAN_CHARS]
+    if "$" in s or "\\" in s or "[latex]" in s.lower():
+        s = _MATH_SPAN.sub(" ", s).strip()
+        if not s or _LATEX_CMD.search(s) or _TEX_MARKUP.search(s) or _STRAY_DOLLAR.search(s):
+            return PROSE
+    elif "_{" in s or "^{" in s:
+        return PROSE
+    if "://" in s or "www." in s:
+        s = _URL.sub(" ", s).strip()  # a URL is neither prose nor code
+    if "&" in s:
+        s = _ENTITY.sub("e", s)
+    if not s.split():
+        return PROSE
+    start = bool(_CODE_START.match(s) or _SQL_START.match(s) or _CSS_DECL.match(s))
+    if not start:
+        m = _RETURN.match(s)
+        if m is not None:
+            rest = m.group(1) or ""
+            start = len(rest.split()) <= _RETURN_MAX_TOKENS and not _SENTENCE_BREAK.search(rest)
+    if not start and _COMMENT.match(s):
+        return WEAK  # a comment line ("// read the file", "# step 2") may continue a run, whatever its words
+    ops = _SET_LITERAL.sub(" ", s) if "{" in s else s
+    sym = (len(_CODE_OPS.findall(ops)) + len(_CALL.findall(s)) + len(_IDENT.findall(s))
+           + (1 if s.endswith(_END_CODE) else 0))
+    toks = (_STRING_OR_COMMENT.sub(" ", s) if start or sym else s).split()
+    n = len(toks)
+    if n >= ex["code_prose_min_tokens"]:
+        sw = sum(1 for w in toks if w.lower().strip(_STOP_EDGE) in _PROSE_STOP_WORDS)
+        if sw / n > ex["code_max_line_stopword_frac"]:
+            return PROSE
+    n = max(1, n)
+    if start:
+        return CODE
+    if sym >= ex["code_min_symbol_tokens"] and sym / n >= ex["code_min_symbol_frac"]:
+        return CODE
+    if _ASSIGN.match(s):
+        return CODE if sym else WEAK  # "x = foo(y)" or "x = 1;" is code; "f = ma" may be mathematics
+    if sym or _CLOSER.match(s) or _SQL_CLAUSE.match(s):
+        return WEAK
+    return PROSE
+
+
+def _indented_blocks(lines: list[str], skip: list[bool]) -> list[tuple[int, int]]:
+    """Line ranges [start, end] of CommonMark-style indented blocks: a line indented four or more columns after a
+    blank line (or at the start), continued by blank lines and lines indented four or more columns, ending before
+    the next less indented non-blank line (trailing blank lines are not part of it). Not a block (own deviations,
+    from the sampled rows, where extracted lists and definition lists are indented): a block inside a list item (the
+    last non-blank line before it is a list item or its continuation) and a block whose first line starts with a
+    list marker. Lines already removed (``skip``) end a block. One pass, O(len(lines))."""
+    n = len(lines)
+    out: list[tuple[int, int]] = []
+    list_indent: Optional[int] = None  # content column of the open list item, None outside lists
+    prev_blank = True
+    i = 0
+    while i < n:
+        if skip[i]:
+            prev_blank = True
+            list_indent = None
+            i += 1
+            continue
+        ln = lines[i]
+        if not ln.strip():
+            prev_blank = True
+            i += 1
+            continue
+        ind = _indent_width(ln)
+        body = ln.lstrip(" \t")
+        if ind >= 4 and prev_blank and list_indent is None and not _LIST_ITEM.match(body):
+            j = i
+            last = i
+            while j < n and not skip[j] and (not lines[j].strip() or _indent_width(lines[j]) >= 4):
+                if lines[j].strip():
+                    last = j
+                j += 1
+            out.append((i, last))
+            prev_blank = False
+            i = last + 1
+            continue
+        m = _LIST_ITEM.match(body)
+        if m and ind <= (3 if list_indent is None else list_indent + 3):
+            list_indent = ind + max(1, m.end())  # content column of this item
+        elif list_indent is not None and not (ind >= list_indent or not prev_blank):
+            list_indent = None  # a less indented paragraph after a blank line closes the list
+        prev_blank = False
+        i += 1
+    return out
+
+
+def _code_spans(lines: list[str], ex: Mapping[str, Any]) -> list[tuple[int, int]]:
+    """Line ranges [start, end] of detected unfenced code (see the module docstring): indented blocks with at least
+    one ``CODE`` line and ``CODE``+``WEAK`` lines making at least ``indented_min_code_frac`` of their non-blank
+    lines (``indented_code``), and runs of ``CODE``/``WEAK`` lines (at most ``code_max_blank_gap`` blank lines in a
+    row inside) that start and end on a ``CODE`` line, hold at least ``code_min_run_lines`` ``CODE`` lines and whose
+    ``CODE`` lines are at least ``code_min_run_frac`` of their non-blank lines (``code_runs``). Each line is scored
+    once; O(len(lines))."""
+    n = len(lines)
+    kinds: list[int] = [-1] * n  # -1 blank
+    for i, ln in enumerate(lines):
+        if ln.strip():
+            kinds[i] = code_line_kind(ln, ex)
+    taken = [False] * n
+    spans: list[tuple[int, int]] = []
+    if ex.get("indented_code"):
+        for a, b in _indented_blocks(lines, taken):
+            ks = [k for k in kinds[a:b + 1] if k >= 0]
+            if ks and CODE in ks and sum(1 for k in ks if k != PROSE) / len(ks) >= ex["indented_min_code_frac"]:
+                spans.append((a, b))
+                for k in range(a, b + 1):
+                    taken[k] = True
+    if ex.get("code_runs"):
+        gap = int(ex["code_max_blank_gap"])
+        i = 0
+        while i < n:
+            if taken[i] or kinds[i] != CODE:
+                i += 1
+                continue
+            last_code = i  # i: first CODE line of the run; extend while CODE/WEAK lines (and short gaps) follow
+            code = 1
+            blanks = 0
+            j = i + 1
+            while j < n and not taken[j]:
+                k = kinds[j]
+                if k == -1:
+                    blanks += 1
+                    if blanks > gap:
+                        break
+                elif k == PROSE:
+                    break
+                else:
+                    blanks = 0
+                    if k == CODE:
+                        code += 1
+                        last_code = j
+                j += 1
+            nonblank = sum(1 for k in kinds[i:last_code + 1] if k >= 0)
+            if code >= ex["code_min_run_lines"] and code / nonblank >= ex["code_min_run_frac"]:
+                spans.append((i, last_code))
+            i = last_code + 1
+    spans.sort()
+    return spans
+
+
 class ExemptSplit(NamedTuple):
     prose: str  # the text outside the removed spans
-    exempt_chars: int  # characters removed
-    spans: int  # number of removed spans
+    exempt_chars: int  # characters removed (all kinds of span)
+    spans: int  # number of removed spans (all kinds)
+    code_chars: int = 0  # of which: characters in detected unfenced code (indented blocks and code runs)
+    code_spans: int = 0  # of which: number of detected unfenced code spans
 
 
 def split_exempt(text: str, ex: Mapping[str, Any]) -> ExemptSplit:
-    """Remove closed fenced blocks and <pre> elements, whatever they contain, from the text used for the prose
-    statistics (see the module docstring). Removal never makes a document pass on its own."""
+    """Remove closed fenced blocks, <pre> elements (whatever they contain) and detected unfenced code (indented
+    blocks and code runs) from the text used for the prose statistics (see the module docstring). Removal never
+    makes a document pass on its own."""
     cur = text
     removed = 0
     spans = 0
@@ -351,7 +688,21 @@ def split_exempt(text: str, ex: Mapping[str, Any]) -> ExemptSplit:
             parts.append(cur[last:])
             spans += len(found)
             cur = "".join(parts)
-    return ExemptSplit(cur, removed, spans)
+    code_chars = 0
+    code_spans = 0
+    if ex.get("indented_code") or ex.get("code_runs"):
+        lines = cur.split("\n")
+        found_lines = _code_spans(lines, ex)
+        if found_lines:
+            keep = [True] * len(lines)
+            last = len(lines) - 1
+            for a, b in found_lines:
+                code_spans += 1
+                for k in range(a, b + 1):
+                    keep[k] = False
+                    code_chars += len(lines[k]) + (k < last)  # its newline, when it has one
+            cur = "\n".join(ln for ln, kp in zip(lines, keep) if kp)
+    return ExemptSplit(cur, removed + code_chars, spans + code_spans, code_chars, code_spans)
 
 
 # --------------------------------------------------------------------------- Gopher quality
@@ -681,6 +1032,8 @@ def evaluate_document(text: str, family: str, cfg: ProseConfig) -> DocResult:
     sp = prep.split
     stats["exempt_chars"] = sp.exempt_chars
     stats["exempt_spans"] = sp.spans
+    stats["code_chars"] = sp.code_chars
+    stats["code_spans"] = sp.code_spans
     stats["prose_words"] = prep.prose_words
     if not sp.exempt_chars:
         if prep.prose_words < p["min_words"]:  # alpha words: digit-bearing tokens never reach the floor
