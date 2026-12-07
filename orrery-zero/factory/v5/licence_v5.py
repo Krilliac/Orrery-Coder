@@ -221,11 +221,11 @@ def _and(a: Classified, b: Classified) -> Classified:
 
 
 def _bad_chars(s: str) -> bool:
-    """A control character (Unicode Cc) other than whitespace anywhere, or ``*``/``^``/``#`` at either edge of the
-    stripped term."""
+    """A control character (Unicode Cc) anywhere, or ``*``/``^``/``#`` at either edge of the stripped term. Cc
+    whitespace (tab, newline, ...) never reaches a term: ``_parse`` splits the string on whitespace first."""
     s = s.strip()
     return bool(s) and (s[0] in _EDGE_BAD or s[-1] in _EDGE_BAD
-                        or any(unicodedata.category(ch) == "Cc" and not ch.isspace() for ch in s))
+                        or any(unicodedata.category(ch) == "Cc" for ch in s))
 
 
 def _cc_url_term(m: "re.Match[str]") -> Optional[str]:
@@ -417,8 +417,9 @@ def _is_str_map(v: Any) -> bool:
 
 
 def _validate_aliases(raw: Mapping[str, Any]) -> None:
-    """Every alias key must be a term the classifier does not know (unknown with the aliases off, in both kinds) and
-    the family part of its target; every target must be an allowed GFDL or ODC-By id, a CC-BY attribution id or a
+    """Every alias key must be a term the classifier does not know (unknown with the aliases off; the content kind
+    only ever turns share-alike into copyleft, so checking the text kind covers both) and the family part of its
+    target; every target must be an allowed GFDL or ODC-By id, a CC-BY attribution id or a
     listed permissive id. So an alias can never turn a known (copyleft, restricted, ...) term into an allowed one,
     never chain, and never map an unrelated word ("proprietary") to a licence."""
     no_alias = _rules_from({**raw, "term_aliases": {}})
@@ -426,8 +427,7 @@ def _validate_aliases(raw: Mapping[str, Any]) -> None:
         fk, fv = _folded(k), _folded(v)
         if not fk or not k.isascii():
             raise ValueError(f"licence policy term_aliases key {k!r} must be a non-empty ASCII term")
-        known = [kind for kind in KINDS if parse_licence(k, kind, rules=no_alias).cls != "unknown"]
-        if known:
+        if parse_licence(k, "text", rules=no_alias).cls != "unknown":
             raise ValueError(f"licence policy term_aliases key {k!r} is already classified without aliases")
         ccby = _CCBY.fullmatch(fv)
         if not (_GFDL.fullmatch(fv) or _ODCBY.fullmatch(fv) or (ccby and not ccby.group(1))

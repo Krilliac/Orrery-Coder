@@ -2072,6 +2072,10 @@ def test_c6_b2_cc_url_surrounding_text_rules():
     assert lp.decide("GPL-3.0 " + CC_BY_URL).cls == "copyleft"  # the most restrictive class decides
     d = lp.decide("https://creativecommons.org/publicdomain/zero/1.0/ MIT")
     assert d.cls == "permissive" and d.obligations == ("public_domain", "permissive")
+    for raw in ("https://creativecommons.org/publicdomain/zero/1.0/ " + CC_BY_URL,
+                CC_BY_URL + " https://creativecommons.org/publicdomain/zero/1.0/"):  # two URLs: AND of both
+        d = lp.decide(raw)
+        assert d.cls == "attribution" and d.obligations == ("public_domain", "attribution"), (raw, d)
 
 
 @pytest.mark.parametrize("raw", ["MIT " + CC_BY_URL, CC_BY_URL + " MIT"])
@@ -2221,7 +2225,9 @@ def _policy_raw():
 @pytest.mark.parametrize("aliases", [{"gpl-3.0": "MIT"}, {"proprietary": "mit"}, {"gfdl": "gfdl"},
                                      {"x": "y", "y": "MIT"}, {"": "MIT"}, {"cc-by-nc-4.0": "MIT"},
                                      {"gfdl": "not-a-licence"}, {"gfdl": "GPL-3.0"}, {"odc-by": "CC-BY-SA-4.0"},
-                                     {"mit": "MIT"}, {"cc0": "CC0-1.0"}, {"gfdl": "GFDL-1.3-or-later-x"}])
+                                     {"mit": "MIT"}, {"cc0": "CC0-1.0"}, {"gfdl": "GFDL-1.3-or-later-x"},
+                                     # keys the classifier already knows, with an allowed target of their family
+                                     {"cc-by": "CC-BY-4.0"}, {"gfdl-1.2": "GFDL-1.2-invariants-only"}])
 def test_c6_policy_refuses_unsafe_aliases(aliases):
     raw = _policy_raw()
     raw["term_aliases"] = aliases
@@ -2302,7 +2308,8 @@ def test_c6_fence_scan_has_no_memo():
 
 @pytest.mark.parametrize("raw", ["MIT\x00", "\x00MIT", "MIT\x7f", "M\x01IT", "MIT\x1b[0m", "MIT*", "*MIT", "MIT^",
                                  "^MIT", "MIT#", "#MIT", "gfdl*", "gfdl\x00", "(MIT*)", "MIT WITH LLVM-exception*",
-                                 "MIT* WITH LLVM-exception", CC_BY_URL + "#", "odc-by^"])
+                                 "MIT* WITH LLVM-exception", "MIT WITH *LLVM-exception", "MIT WITH ^LLVM-exception",
+                                 CC_BY_URL + "#", "odc-by^"])
 def test_c6_control_and_edge_characters_are_unknown(raw):
     assert normalize_licence(raw, "text") == "unknown", raw
 
