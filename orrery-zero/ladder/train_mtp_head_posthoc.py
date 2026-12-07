@@ -234,7 +234,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     k = min(10, len(losses))
     receipt = {
         "kind": "mtp_head_posthoc",
-        "trunk_checkpoint": str(args.trunk_checkpoint),
+        "trunk_checkpoint": Path(args.trunk_checkpoint).name,  # names only: receipts carry no local paths
         "trunk_sha256_before": before,
         "trunk_sha256_after": after,
         "trunk_unchanged": True,
@@ -248,7 +248,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         "grad_accum": args.grad_accum,
         "lr": args.lr,
         "seed": args.seed,
-        "shards": [str(s) for s in shards],
+        "shards": [Path(s).name for s in shards],
         "shard_sha256": shard_sha,
         "mtp_loss_first": sum(losses[:k]) / k,
         "mtp_loss_last": sum(losses[-k:]) / k,

@@ -230,7 +230,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     prompts = load_prompts(args)
     model = OrreryForCausalLM.from_pretrained(args.checkpoint, dtype=getattr(torch, args.dtype)).to(args.device)
     report = run_bench(model, prompts, args.new_tokens, repeats=args.repeats)
-    report["checkpoint"] = str(args.checkpoint)
+    report["checkpoint"] = Path(args.checkpoint).name  # name only: reports carry no local paths
     report["device"] = str(args.device)
     report["dtype"] = args.dtype
     text = json.dumps(report, indent=2, sort_keys=True)

@@ -111,3 +111,5 @@ def test_cli_end_to_end_on_a_saved_checkpoint_and_a_token_shard(tmp_path):
     )
     assert json.loads(out.read_text(encoding="utf-8"))["lossless"] is True
     assert rep["n_prompts"] == 2
+    assert rep["checkpoint"] == "ckpt"  # name, not a local path
+    assert str(tmp_path).lower() not in json.dumps(rep).replace("\\\\", "\\").lower()

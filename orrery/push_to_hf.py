@@ -20,11 +20,11 @@ Upload safety:
     not private (for example on NTFS under an inheriting parent), pass `--snapshot-dir`.
   - A quantized `--include-gguf` (any 2-D tensor outside F32/F16/BF16) is refused unless a PASS `quant_gate.json`
     written by `orrery-zero/eval/quant_release_gate.py` names that exact file by sha256 (default: `quant_gate.json`
-    beside the GGUF, or `--quant-gate PATH`). Only a release-grade receipt counts: `dry_run` explicitly false, no item
-    limit, at least `QUANT_GATE_MIN_ARITH_ITEMS` arithmetic items, every suite in `QUANT_GATE_REQUIRED_SUITES` both in
-    the protocol and in the verdict's comparisons, and model code executed by an approved isolation backend. A missing,
-    stale, void, reduced, unsandboxed, ambiguous or REFUSE receipt refuses the upload; the upload copy is hashed again
-    so the bytes sent are the bytes the gate judged.
+    beside the GGUF, or `--quant-gate PATH`). The receipt must record exactly the release protocol of
+    `orrery/quant_gate_protocol.py`, its own counts must re-derive a PASS, and it must name the checkpoint in `--dir`
+    (config and weights sha256). A missing, stale, void, reduced, unsandboxed, vacuous, ambiguous or REFUSE receipt
+    refuses the upload; the upload copy is hashed again so the bytes sent are the bytes the gate judged. The receipt is
+    unauthenticated JSON: this stops stale, reduced or mistaken receipts, not a deliberate forger.
   - Dataset mode: a different in-folder file named like the proof or manifest refuses the publish, and
     excluded directories are listed as `name/`.
 
@@ -46,7 +46,7 @@ import sys
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from orrery import safe_upload
+from orrery import quant_gate_protocol, safe_upload
 from orrery.release_hygiene import audit_release_json
 
 # Feature tags a card may carry only when the checkpoint really has the feature.
@@ -79,14 +79,10 @@ V3_PILLAR_KEYS = (
 GGUF_MAGIC = b"GGUF"
 # ggml tensor types that are not weight quantization (F32, F16, I8..I64, F64, BF16); anything else on a 2-D+ tensor is a quant.
 _GGML_UNQUANTIZED_TYPES = frozenset({0, 1, 24, 25, 26, 27, 28, 30})
-QUANT_GATE_SCHEMA = "orrery-quant-gate-v1"
-QUANT_GATE_FILENAME = "quant_gate.json"
-# What a release-grade quant gate run must cover; quant_release_gate.py imports these, so the gate and this checker agree.
-QUANT_GATE_MIN_ARITH_ITEMS = 300
-QUANT_GATE_REQUIRED_SUITES = ("bash_suite", "powershell_suite", "mbpp_sanitized")
-# The isolation backends registered in orrery.execution_guard.ISOLATION_BACKENDS (a test pins the two together).
-# Anything else, including "unsandboxed" or no backend, means model-generated code ran natively or not at all.
-QUANT_GATE_APPROVED_ISOLATION = frozenset({"windows-sandbox", "wsl", "auto"})
+QUANT_GATE_SCHEMA = quant_gate_protocol.SCHEMA
+QUANT_GATE_FILENAME = quant_gate_protocol.FILENAME
+QUANT_GATE_REQUIRED_SUITES = quant_gate_protocol.REQUIRED_SUITES
+QUANT_GATE_APPROVED_ISOLATION = quant_gate_protocol.SELECTABLE_ISOLATION
 
 
 def _cfg_bool(config: Any, key: str) -> bool:
@@ -440,6 +436,7 @@ def verify_gguf_artifact(gguf_path: Path, config_path: Path | None = None) -> di
                     tokens_count = count
 
         quantized = False
+        weight_types: set[int] = set()
         for _ in range(n_tensors):
             _skip_str()
             (n_dims,) = struct.unpack("<I", _read_exact(4))
@@ -448,8 +445,10 @@ def verify_gguf_artifact(gguf_path: Path, config_path: Path | None = None) -> di
             _read_exact(8 * n_dims)
             (ggml_type,) = struct.unpack("<I", _read_exact(4))
             _read_exact(8)  # offset
-            if n_dims >= 2 and ggml_type not in _GGML_UNQUANTIZED_TYPES:
-                quantized = True
+            if n_dims >= 2:
+                weight_types.add(ggml_type)
+                if ggml_type not in _GGML_UNQUANTIZED_TYPES:
+                    quantized = True
 
     if config_path is not None:
         if "vocab_size" not in dims and tokens_count is not None:
@@ -464,6 +463,7 @@ def verify_gguf_artifact(gguf_path: Path, config_path: Path | None = None) -> di
         "kv_count": n_kv,
         "bytes": size,
         "quantized": quantized,
+        "weight_types": sorted(weight_types),
     }
 
 
@@ -476,55 +476,22 @@ def sha256_file(path: Path, chunk: int = 1 << 20) -> str:
 
 
 def quant_gate_release_shortfalls(protocol: Any) -> list[str]:
-    """Why a quant gate run with this ``protocol`` section is not release-grade; empty means it is.
-
-    Release-grade: no item limit (``limit`` present and null), at least ``QUANT_GATE_MIN_ARITH_ITEMS`` arithmetic
-    items, every suite in ``QUANT_GATE_REQUIRED_SUITES``, and an approved isolation backend. The gate marks a run with
-    any shortfall as ``dry_run``; ``check_quant_gate`` recomputes the list itself, so editing ``dry_run`` does not help.
-    """
-    if not isinstance(protocol, dict):
-        return ["the receipt has no protocol section"]
-    out: list[str] = []
-    if "limit" not in protocol or protocol["limit"] is not None:
-        out.append(f"item limit set (protocol.limit={protocol.get('limit', '<missing>')!r})")
-    items = protocol.get("arith_items")
-    if type(items) is not int or items < QUANT_GATE_MIN_ARITH_ITEMS:
-        out.append(f"{items!r} arithmetic items (release minimum {QUANT_GATE_MIN_ARITH_ITEMS})")
-    suites = protocol.get("suites")
-    missing = [s for s in QUANT_GATE_REQUIRED_SUITES if not isinstance(suites, list) or s not in suites]
-    if missing:
-        out.append(f"missing code suites {missing}")
-    isolation = protocol.get("isolation")
-    if not isinstance(isolation, str) or isolation not in QUANT_GATE_APPROVED_ISOLATION:
-        out.append(f"code execution isolation {isolation!r} is not an approved isolation backend "
-                   f"{sorted(QUANT_GATE_APPROVED_ISOLATION)}")
-    return out
+    """``quant_gate_protocol.release_shortfalls``: every key whose recorded value differs from the release protocol."""
+    return quant_gate_protocol.release_shortfalls(protocol)
 
 
-def _verdict_coverage_gaps(entry: dict[str, Any]) -> list[str]:
-    """What the verdict's own comparisons did not cover: the protocol may claim a full run, the comparisons are what was judged."""
-    cmp = entry.get("comparisons")
-    if not isinstance(cmp, dict):
-        return ["no comparisons"]
-    out: list[str] = []
-    arith = cmp.get("arithmetic")
-    n = arith.get("n") if isinstance(arith, dict) else None
-    if type(n) is not int or n < QUANT_GATE_MIN_ARITH_ITEMS:
-        out.append(f"{n!r} arithmetic items")
-    missing = [s for s in QUANT_GATE_REQUIRED_SUITES
-               if not isinstance(cmp.get(s), dict) or type(cmp[s].get("n")) is not int or cmp[s]["n"] < 1]
-    if missing:
-        out.append(f"no result for {missing}")
-    return out
+def check_quant_gate(gguf_path: Path, gguf_info: dict[str, Any], gate_path: Path | None, *,
+                     release_dir: Path) -> dict[str, Any]:
+    """Refuse a quantized GGUF unless a quant gate receipt supports publishing it; returns what was checked.
 
+    Checks, in order: schema, ``status == "complete"``, ``dry_run is False``, no protocol shortfall (recomputed here,
+    not read from the receipt), the checkpoint fingerprint equals ``release_dir``'s, exactly one quant entry carries
+    this file's sha256 and says PASS, and ``receipt_evidence_gaps`` finds nothing (the verdict re-derived from the
+    receipt's counts, full item counts, both arms, sanity and numeric checks passed, no void reasons, non-vacuous
+    reference). Unquantized GGUFs (the reference) need no receipt.
 
-def check_quant_gate(gguf_path: Path, gguf_info: dict[str, Any], gate_path: Path | None) -> dict[str, Any]:
-    """Refuse a quantized GGUF that has no matching, release-grade PASS quant-gate receipt; returns what was checked.
-
-    The receipt is bound to the file's sha256 (computed here from ``gguf_path``), so editing, re-quantizing or swapping
-    the file invalidates it. Unquantized GGUFs (the bf16/f16/f32 reference) need no receipt. Accepted only when the run is
-    complete, ``dry_run`` is exactly ``false``, ``quant_gate_release_shortfalls`` finds nothing, exactly one quant entry
-    carries this hash, that entry is PASS, and its comparisons cover the full arithmetic set and every required suite.
+    This stops a stale, reduced, mismatched or mistakenly edited receipt. It cannot stop a deliberate forger: the
+    receipt is unauthenticated JSON that anyone able to write the file can make self-consistent.
     """
     if not gguf_info.get("quantized"):
         return {"required": False}
@@ -556,9 +523,18 @@ def check_quant_gate(gguf_path: Path, gguf_info: dict[str, Any], gate_path: Path
         )
     if shortfalls:
         raise ValueError(f"Refusing quantized GGUF {name}: {path} is not a release-grade run: {'; '.join(shortfalls)}")
+    expected = quant_gate_protocol.checkpoint_fingerprint(release_dir)
+    recorded = receipt.get("checkpoint")
+    if expected is None or not isinstance(recorded, dict) or any(
+            recorded.get(k) != expected[k] for k in ("config_sha256", "weights_sha256")):
+        raise ValueError(
+            f"Refusing quantized GGUF {name}: {path} was not run on the checkpoint in {Path(release_dir).name} "
+            "(config.json / safetensors sha256 differ or are missing)"
+        )
     digest = sha256_file(gguf_path)
     quants = receipt.get("quants")
-    entries = [q for q in quants.values() if isinstance(q, dict) and q.get("gguf_sha256") == digest] if isinstance(quants, dict) else []
+    entries = ([(k, q) for k, q in quants.items() if isinstance(q, dict) and q.get("gguf_sha256") == digest]
+               if isinstance(quants, dict) else [])
     if not entries:
         raise ValueError(
             f"Refusing quantized GGUF {name}: the quant gate receipt {path} does not cover this file "
@@ -569,13 +545,12 @@ def check_quant_gate(gguf_path: Path, gguf_info: dict[str, Any], gate_path: Path
             f"Refusing quantized GGUF {name}: the quant gate receipt {path} has {len(entries)} entries for this file's "
             f"sha256 {digest[:16]}...; an ambiguous receipt is not a verdict"
         )
-    entry = entries[0]
+    quant_name, entry = entries[0]
     if entry.get("verdict") != "PASS":
         raise ValueError(f"Refusing quantized GGUF {name}: quant gate verdict {entry.get('verdict')!r} ({entry.get('reasons')})")
-    gaps = _verdict_coverage_gaps(entry)
+    gaps = quant_gate_protocol.receipt_evidence_gaps(receipt, quant_name, entry)
     if gaps:
-        raise ValueError(f"Refusing quantized GGUF {name}: the PASS verdict in {path} was judged on {'; '.join(gaps)}, "
-                         "not a release-grade run")
+        raise ValueError(f"Refusing quantized GGUF {name}: the receipt {path} does not support its PASS: {'; '.join(gaps)}")
     return {"required": True, "receipt": str(path), "sha256": digest, "verdict": "PASS"}
 
 
@@ -725,7 +700,7 @@ def main(argv: list[str] | None = None):
     if args.include_gguf is not None:
         gguf_info = verify_gguf_artifact(args.include_gguf, args.dir / "config.json")
         gguf_name = gguf_info["name"]
-        gate_info = check_quant_gate(args.include_gguf, gguf_info, args.quant_gate)
+        gate_info = check_quant_gate(args.include_gguf, gguf_info, args.quant_gate, release_dir=args.dir)
         # Same containment as the release files; the root is the artifact's own directory.
         gguf_item = {gguf_name: (args.include_gguf, Path(args.include_gguf).parent)}
         safe_upload.snapshot_files(gguf_item, None)

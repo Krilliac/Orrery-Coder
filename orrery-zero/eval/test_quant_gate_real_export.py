@@ -1,6 +1,6 @@
 """C13-B dry run on CPU: a real tiny Orrery checkpoint -> export_gguf.py (bf16) -> llama-quantize Q8_0 -> real llama-server
--> quant_release_gate (arithmetic arm + HF-vs-GGUF sanity pass) -> a dry-run receipt that push_to_hf REFUSES (an item
-limit, 8 arithmetic items, no code suites and no isolation backend: not release-grade).
+-> quant_release_gate (arithmetic arm, HF-vs-GGUF sanity pass, numeric check, checkpoint fingerprint) -> a receipt that
+push_to_hf REFUSES.
 
 The export, GGUF header verification and the gate's refusals always run. The llama-quantize / llama-server tests run when
 both binaries are found (``ORRERY_LLAMA_BIN_DIR``, else PATH or the install locations export_gguf.find_llama_quantize knows);
@@ -8,13 +8,14 @@ otherwise they skip with the exact missing piece. A set ``ORRERY_LLAMA_BIN_DIR``
 never a fallback to another install.
 
 Limits, stated so the result is not over-read: the fixture weights are random, so exact-match arithmetic is 0/N on every
-arm and the gate's PASS says nothing about quantization quality. What does check the export numerically is
-``test_server_next_token_logprobs_match_pytorch``: llama-server's top-5 next-token log-probabilities for the bf16 and Q8_0
-GGUFs must match the float32 PyTorch model within a per-type tolerance, and a negative control (the PyTorch model with its
-two trunk layers swapped, i.e. a layer-order export bug) must fall outside it. Top-1 agreement alone would not catch that
-bug on random weights (when this was measured, the swapped model kept the same top-1 on every prompt), so the
-log-probabilities are compared. Only the arithmetic arm runs through the gate here: the code suites execute model output,
-which needs a real isolation backend. The binary is whatever is installed, not necessarily the Sonder-Inference pin.
+arm. The gate therefore voids the run (a reference below ``REFERENCE_FLOOR`` on every probe is vacuous), and the receipt is
+also a dry run (item limit, short decode, small context, no code suites, no isolation backend). What does check the
+export numerically is the gate's own numeric check (``quant_release_gate.numeric_check``): llama-server's top-5 next-token
+log-probabilities must match the float32 PyTorch model within ``quant_gate_protocol.NUMERIC_TOLERANCE`` on the pinned
+prompt set (5 short prompts and 4 of ~400-480 tokens). ``test_numeric_check_passes_the_export_and_catches_export_bugs``
+shows the same bar rejecting a trunk-layer swap and a wrong RoPE base (x2, and x1.1 for bf16). Top-1 agreement alone would
+not catch either on random weights. Only the arithmetic arm runs through the gate here: the code suites execute model
+output, which needs a real isolation backend. The binary is whatever is installed, not necessarily the Sonder-Inference pin.
 """
 from __future__ import annotations
 
@@ -33,18 +34,17 @@ for p in (str(HERE.parents[1]), str(HERE), str(HERE / "multilang")):
         sys.path.insert(0, p)
 
 import quant_release_gate as G  # noqa: E402
-import run_multilang_eval as rme  # noqa: E402
 from orrery import export_gguf, push_to_hf  # noqa: E402
+from orrery import quant_gate_protocol as QP  # noqa: E402
 from orrery.tests.test_gguf_export import _save_small_model  # noqa: E402
+from orrery.tests.test_push_quant_gate import release_dir, release_protocol  # noqa: E402
 from test_quant_release_gate import local_path_leaks  # noqa: E402
 
 EXE = ".exe" if sys.platform == "win32" else ""
-NUMERIC_PROMPTS = ("def add(a, b):\n    return", "assert 347 + 589 == ", "for i in range(10):", "The quick brown fox",
-                   "import os\nimport sys\n")
-# Max |llama-server logprob - PyTorch float32 logprob| over the server's top-5 next tokens, per GGUF type. Measured on this
-# fixture (2026-12-06, installed Ollama llama-server, commit 52f6e0247): bf16 <= 0.0033, Q8_0 <= 0.0052 (f32/f16 ~1e-4);
-# the trunk-layer-swap control was off by 0.07-0.89 per prompt. The tolerances leave ~6x headroom over the measurement.
-LOGPROB_TOL = {"bf16": 0.02, "Q8_0": 0.03}
+# Q8_0 is judged against the float32 model only in this test (the gate's numeric check runs on the unquantized
+# reference). Measured 2026-12-06 on this fixture with the installed Ollama llama-server (commit 52f6e0247), the 9 prompts
+# of the set: Q8_0 <= 0.0077; RoPE base x2 0.031. 0.015 is ~2x the noise and half the RoPE x2 gap.
+Q8_0_TOLERANCE = 0.015
 
 
 def _find_binaries() -> tuple[Path | None, Path | None]:
@@ -124,7 +124,7 @@ def test_gate_refuses_an_unquantized_export_posing_as_a_quant(exported, tmp_path
         G.main(_args(ckpt, ref, ref, fake_server, tmp_path / "g.json"))
 
 
-def test_real_quantize_and_real_server_gate_dry_run(exported, binaries, q8_export, tmp_path):
+def test_real_quantize_and_real_server_gate_run_is_void_and_refused(exported, binaries, q8_export, tmp_path):
     quant_bin, server_bin = binaries
     _, ckpt, ref, _ = exported
     q8 = q8_export
@@ -134,66 +134,78 @@ def test_real_quantize_and_real_server_gate_dry_run(exported, binaries, q8_expor
     receipt = G.main(_args(ckpt, ref, q8, server_bin, out, "--llama-quantize", str(quant_bin)))
 
     assert json.loads(out.read_text(encoding="utf-8")) == receipt
-    assert receipt["status"] == "complete", receipt["void_reasons"]  # not VOID: anti-cache and HF-vs-GGUF sanity held
+    # random weights: 0/8 arithmetic on the reference, so the run is void for exactly that reason and no other
+    # (anti-cache, the HF-vs-GGUF sanity pass and the numeric check all held)
+    assert receipt["status"] == "void" and len(receipt["void_reasons"]) == 1, receipt["void_reasons"]
+    assert receipt["void_reasons"][0].startswith("vacuous reference: below 0.05")
     assert receipt["sanity"]["ok"] is True
-    assert receipt["quants"]["Q8_0"]["verdict"] == "PASS" and receipt["publishable"] == ["Q8_0"]
-    assert receipt["arms"]["reference"]["arithmetic"]["n"] == receipt["arms"]["Q8_0"]["arithmetic"]["n"] == 8
+    num = receipt["numeric_check"]
+    assert num["ok"] is True and num["weight_kind"] == "bf16" and num["tolerance"] == QP.NUMERIC_TOLERANCE["bf16"]
+    assert num["prompt_set"] == QP.NUMERIC_PROMPT_SET and num["prompts_sha256"] == QP.NUMERIC_PROMPTS_SHA256
+    assert len(num["gaps"]) == len(G.NUMERIC_PROMPTS) and max(num["gaps"]) <= num["tolerance"] and all(num["top1_agree"])
+    assert receipt["checkpoint"] == QP.checkpoint_fingerprint(ckpt)
+    assert receipt["quants"]["Q8_0"]["verdict"] == "VOID" and receipt["publishable"] == []
+    assert receipt["arms"]["reference"]["arithmetic"] == {"n": 8, "rate": 0.0}
+    assert receipt["arms"]["Q8_0"]["arithmetic"]["n"] == 8
     assert receipt["quants"]["Q8_0"]["gguf_sha256"] == push_to_hf.sha256_file(q8)
     assert receipt["reference"]["gguf_sha256"] == push_to_hf.sha256_file(ref)
-    # not release-grade on four counts, so a dry run
-    gaps = receipt["release_shortfalls"]
-    assert receipt["dry_run"] is True and len(gaps) == 4, gaps
-    assert "item limit" in gaps[0] and "8 arithmetic items" in gaps[1] and "missing code suites" in gaps[2] and "isolation" in gaps[3]
+    # and a dry run: every deviation from RELEASE_PROTOCOL is listed by key
+    assert receipt["dry_run"] is True
+    keys = {s.split(":", 1)[0] for s in receipt["release_shortfalls"]}
+    assert keys == {"limit", "arith_items", "suites", "max_new_tokens", "ctx_size", "isolation"}, receipt["release_shortfalls"]
+    assert set(receipt["protocol"]) == set(QP.RELEASE_PROTOCOL)
+    assert receipt["protocol"]["sanity_pass"] is True and receipt["protocol"]["numeric_check"] == QP.NUMERIC_PROMPT_SET
 
-    # runtime: binary hashes, --version output, and every shared library beside each binary
+    # runtime: binary hashes, --version output, and every shared library beside each binary (no GPU layers: top level only)
+    assert receipt["runtime"]["n_gpu_layers"] == 0
     for key, binary in (("llama_server", server_bin), ("llama_quantize", quant_bin)):
         entry = receipt["runtime"][key]
         assert entry["name"] == binary.name and entry["sha256"] == push_to_hf.sha256_file(binary)
         folder = binary.resolve().parent
         libs = {f.name: push_to_hf.sha256_file(f) for f in folder.iterdir() if f.is_file() and G._is_shared_library(f.name)}
-        assert entry["libraries"] == libs
+        assert entry["libraries"] == libs and entry["libraries_scope"] == "binary directory"
         assert entry["version"].get("returncode") is not None and entry["version"].get("output")
         if (folder / "libllama-server-impl.dll").is_file():  # the Ollama layout: the exe is a stub over these DLLs
             assert {"libllama-server-impl.dll", "libllama.dll", "ggml-base.dll"} <= set(entry["libraries"])
     assert receipt["runtime"]["llama_server"]["version"]["returncode"] == 0
     assert "version" in receipt["runtime"]["llama_server"]["version"]["output"].lower()
 
-    # no local paths anywhere in the receipt: the test dir, the home directory, the binaries' directory
-    roots = [tmp_path, Path.home(), server_bin.resolve().parent, quant_bin.resolve().parent]
+    # no local paths anywhere in the receipt: the test dir, the home directory, the binaries' directory, the repo
+    roots = [tmp_path, Path.home(), server_bin.resolve().parent, quant_bin.resolve().parent, G.REPO_ROOT, ckpt]
     assert local_path_leaks(receipt, roots) == []
 
-    # push_to_hf must refuse this dry-run receipt for the quantized GGUF, and again if dry_run is forged to false
+    # push_to_hf refuses the void receipt, then each forged step: complete, not a dry run, the release protocol
+    rel = release_dir(tmp_path / "unused")  # replaced below by the real checkpoint folder
     gguf_info = push_to_hf.verify_gguf_artifact(q8, ckpt / "config.json")
-    with pytest.raises(ValueError, match="dry-run"):
-        push_to_hf.check_quant_gate(q8, gguf_info, out)
+    with pytest.raises(ValueError, match="not complete"):
+        push_to_hf.check_quant_gate(q8, gguf_info, out, release_dir=ckpt)
     forged = tmp_path / "forged.json"
-    forged.write_text(json.dumps(dict(receipt, dry_run=False)), encoding="utf-8")
+    step = dict(receipt, status="complete", void_reasons=[], dry_run=False)
+    step["quants"] = {"Q8_0": dict(receipt["quants"]["Q8_0"], verdict="PASS")}
+    forged.write_text(json.dumps(step), encoding="utf-8")
     with pytest.raises(ValueError, match="not a release-grade run"):
-        push_to_hf.check_quant_gate(q8, gguf_info, forged)
+        push_to_hf.check_quant_gate(q8, gguf_info, forged, release_dir=ckpt)
+    step["protocol"] = release_protocol()
+    forged.write_text(json.dumps(step), encoding="utf-8")
+    with pytest.raises(ValueError, match="not run on the checkpoint"):  # the receipt names ckpt, not another folder
+        push_to_hf.check_quant_gate(q8, gguf_info, forged, release_dir=rel)
+    with pytest.raises(ValueError, match=r"comparisons cover \['arithmetic'\]"):  # the evidence: no code suites...
+        push_to_hf.check_quant_gate(q8, gguf_info, forged, release_dir=ckpt)
+    cmp = step["quants"]["Q8_0"]["comparisons"]
+    for s in QP.REQUIRED_SUITES:  # ...and with code-suite comparisons forged in too, 8 arithmetic items is not 300
+        cmp[s] = dict(n=QP.SUITE_SIZES[s], ref_pass=50, other_pass=50, ref_only_pass=0, other_only_pass=0, fails=False)
+    forged.write_text(json.dumps(step), encoding="utf-8")
+    with pytest.raises(ValueError, match="arithmetic: judged on n=8"):
+        push_to_hf.check_quant_gate(q8, gguf_info, forged, release_dir=ckpt)
 
 
-def _server_top_logprobs(url: str, ids: list[int], k: int = 5) -> list[tuple[int, float]]:
-    """Next-token (id, logprob) pairs, best first, from one llama-server ``/completion`` with ``n_probs``."""
-    resp = rme.LlamaServerClient(url, timeout=120).post(
-        "/completion", {"prompt": ids, "n_predict": 1, "n_probs": k, "temperature": 0.0, "cache_prompt": False})
-    assert rme.reported_prompt_tokens(resp) == len(ids)  # every prompt token evaluated, nothing cached
-    return [(int(t["id"]), float(t["logprob"])) for t in resp["completion_probabilities"][0]["top_logprobs"]]
+def test_numeric_prompt_lengths_exercise_long_range_positions(exported):
+    from transformers import PreTrainedTokenizerFast
 
-
-def _gaps(url: str, models: dict, tok) -> dict[str, dict[str, list]]:
-    """Per model and prompt: max |server logprob - model logprob| over the server's top-k, and top-1 agreement."""
-    import torch
-
-    out = {name: {"gap": [], "top1": []} for name in models}
-    for prompt in NUMERIC_PROMPTS:
-        ids = tok(prompt, add_special_tokens=False)["input_ids"]
-        server = _server_top_logprobs(url, ids)
-        for name, model in models.items():
-            with torch.no_grad():
-                ref = torch.log_softmax(model(torch.tensor([ids])).logits[0, -1].float(), dim=-1)
-            out[name]["gap"].append(max(abs(lp - float(ref[i])) for i, lp in server))
-            out[name]["top1"].append(server[0][0] == int(ref.argmax()))
-    return out
+    _, ckpt, _, _ = exported
+    tok = PreTrainedTokenizerFast.from_pretrained(str(ckpt), local_files_only=True)
+    lengths = [len(tok(p, add_special_tokens=False)["input_ids"]) for p in G.NUMERIC_PROMPTS]
+    assert sum(300 <= n < 512 for n in lengths) == 4 and max(lengths) < 512, lengths  # 512 = the test's --ctx-size
 
 
 def _swap_trunk_layers(model):
@@ -211,7 +223,9 @@ def _swap_trunk_layers(model):
     return bad
 
 
-def test_server_next_token_logprobs_match_pytorch(exported, binaries, q8_export):
+def test_numeric_check_passes_the_export_and_catches_export_bugs(exported, binaries, q8_export):
+    """The gate's numeric check on real llama-server output: the export passes; a layer-order bug (trunk layers swapped)
+    and a wrong RoPE base served by the same binary must fail the same bar."""
     import torch
     from transformers import PreTrainedTokenizerFast
 
@@ -220,11 +234,16 @@ def test_server_next_token_logprobs_match_pytorch(exported, binaries, q8_export)
     assert model.dtype == torch.float32
     tok = PreTrainedTokenizerFast.from_pretrained(str(ckpt), local_files_only=True)
     swapped = _swap_trunk_layers(model)
-    for kind, gguf in (("bf16", ref), ("Q8_0", q8_export)):
+    theta = float(model.config.rope_theta)
+    cases = [("bf16", ref, QP.NUMERIC_TOLERANCE["bf16"], (2.0, 1.1)), ("Q8_0", q8_export, Q8_0_TOLERANCE, (2.0,))]
+    for kind, gguf, tol, rope_factors in cases:
         with G.serve_gguf(server_bin, gguf, ctx_size=512, n_gpu_layers=0, startup_timeout=120) as url:
-            res = _gaps(url, {"export": model, "swapped": swapped}, tok)
-        tol = LOGPROB_TOL[kind]
-        assert max(res["export"]["gap"]) <= tol, (kind, res["export"]["gap"])
-        assert all(res["export"]["top1"]), (kind, res["export"]["top1"])
-        # negative control: the same bar must reject a layer-order export bug
-        assert max(res["swapped"]["gap"]) > tol, (kind, res["swapped"]["gap"])
+            good = G.numeric_check(url, model, tok, tolerance=tol)
+            bad = G.numeric_check(url, swapped, tok, tolerance=tol)
+        assert good["ok"] is True, (kind, good["gaps"], good["top1_agree"])
+        assert bad["ok"] is False and bad["max_gap"] > tol, (kind, bad["gaps"])
+        for factor in rope_factors:
+            with G.serve_gguf(server_bin, gguf, ctx_size=512, n_gpu_layers=0, startup_timeout=120,
+                              extra_args=["--rope-freq-base", str(theta * factor)]) as url:
+                rope = G.numeric_check(url, model, tok, tolerance=tol)
+            assert rope["ok"] is False and rope["max_gap"] > tol, (kind, factor, rope["gaps"])

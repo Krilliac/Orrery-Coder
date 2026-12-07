@@ -120,7 +120,10 @@ def test_cli_end_to_end_writes_loadable_checkpoint_and_receipt_then_bench_runs_o
     )
     assert rec["steps"] == 20 and rec["trunk_unchanged"] is True and rec["trunk_sha256_before"] == rec["trunk_sha256_after"]
     assert rec["mtp_loss_last"] < rec["mtp_loss_first"]
-    assert json.loads((tmp_path / "out" / "posthoc_receipt.json").read_text(encoding="utf-8"))["steps"] == 20
+    text = (tmp_path / "out" / "posthoc_receipt.json").read_text(encoding="utf-8")
+    assert json.loads(text)["steps"] == 20
+    assert rec["trunk_checkpoint"] == "trunk" and rec["shards"] == ["train.bin"]  # names, not local paths
+    assert str(tmp_path).lower() not in json.dumps(rec).replace("\\\\", "\\").lower()
     reloaded = OrreryForCausalLM.from_pretrained(tmp_path / "out", dtype=torch.float32).eval()
     assert reloaded.config.mtp_steps == 1 and len(reloaded.mtp_heads) == 1
     assert P.trunk_digest(reloaded) == rec["trunk_sha256_before"]

@@ -1,33 +1,38 @@
 """C13-B: quantized-release gate (row C13(b): a quant broke arithmetic while chat looked fine).
 
-Protocol (C2-C5-C13 plan section 2e). One unquantized (bf16/f16/f32) GGUF is the reference; every quantized GGUF (Q8_0, Q4_K_M, ...) is
-judged against it on the SAME ``llama-server`` binary, greedy (temperature 0), ``cache_prompt=false``, prompts sent as
-token ids with the server's reported prompt-token count checked against what was sent (a mismatch voids the run).
-Probes: arithmetic exact match (``arith_probes``, 300 items) and pass@1 on ``bash_suite``, ``powershell_suite`` and
-MBPP-sanitized. The code suites execute model output, so they run only through an ``orrery/exec_isolation`` backend
-(``--isolation`` / ``ORRERY_EXEC_ISOLATION``); the gate refuses to start a code suite without one, and there is no
-native-execution opt-in.
-An optional HF-bf16 vs GGUF-bf16 sanity pass separates an export bug from quantization loss: when it disagrees, the
-whole gate is void and no quant gets a PASS.
+Protocol (C2-C5-C13 plan section 2e). One unquantized (bf16/f16/f32) GGUF is the reference; every quantized GGUF
+(Q8_0, Q4_K_M, ...) is judged against it on the SAME ``llama-server`` binary, greedy (temperature 0),
+``cache_prompt=false``, prompts sent as token ids with the server's reported prompt-token count checked against what
+was sent (a mismatch voids the run). Probes: arithmetic exact match (``arith_probes``, 300 items) and pass@1 on
+``bash_suite``, ``powershell_suite`` and MBPP-sanitized. The code suites execute model output, so they run only
+through an ``orrery/exec_isolation`` backend (``--isolation`` / ``ORRERY_EXEC_ISOLATION``, set for this run only);
+the gate refuses to start a code suite without one, and there is no native-execution opt-in.
 
-Refusal rule (proposed thresholds, constants below): REFUSE a quant when arithmetic exact match drops by more than
-2 points versus the reference, or any code suite shows a McNemar-significant (exact two-sided p < 0.05) NET LOSS of
+Export checks, both enabled by ``--hf-checkpoint`` (a release needs it): the HF sanity pass (the HF model vs the
+reference GGUF on the same probes; a disagreement voids the gate) and the numeric check (llama-server's top-5
+next-token log-probabilities for the reference GGUF vs the float32 PyTorch model on ``NUMERIC_PROMPTS``, within
+``quant_gate_protocol.NUMERIC_TOLERANCE`` for the reference's weight type; a miss voids the gate). A reference that
+scores below ``REFERENCE_FLOOR`` on every probe is vacuous and voids the gate too.
+
+Refusal rule (``orrery/quant_gate_protocol.py``): REFUSE a quant when arithmetic exact match drops by more than 2
+points versus the reference, or any code suite shows a McNemar-significant (exact two-sided p < 0.05) NET LOSS of
 paired items. Q4_K_M can REFUSE while Q8_0 PASSes: the receipt is per quant.
 
-Output: ``quant_gate.json`` (schema ``orrery-quant-gate-v1``), every quant keyed by the sha256 of its GGUF. A run is
-release-grade only with no ``--limit``, at least ``QUANT_GATE_MIN_ARITH_ITEMS`` arithmetic items, every suite in
-``QUANT_GATE_REQUIRED_SUITES`` and an approved isolation backend (constants and the check shared with ``push_to_hf``);
-anything less sets ``dry_run`` and lists ``release_shortfalls``. ``push_to_hf`` refuses a quantized GGUF unless that
-receipt is ``complete``, ``dry_run`` is false, it re-derives no shortfall itself, and the quant's verdict is PASS.
-``runtime`` records, for llama-server and (with ``--llama-quantize``) llama-quantize: the binary's sha256, its
-``--version`` output and the sha256 of every shared library beside it (in the Ollama layout ``llama-server.exe`` is a
-~24 KB stub importing ``libllama-server-impl.dll``, which imports ``libllama.dll`` and the ggml DLLs, so the binary hash
-alone says little).
+Output: ``quant_gate.json`` (schema ``orrery-quant-gate-v2``), every quant keyed by the sha256 of its GGUF, with the
+counts behind every comparison, the protocol actually run, the checkpoint fingerprint (config + weights sha256), and
+``runtime``: for llama-server and (with ``--llama-quantize``) llama-quantize the binary's sha256, its ``--version``
+output and the sha256 of every shared library beside it, including subdirectories when ``--n-gpu-layers`` > 0 (in the
+Ollama layout ``llama-server.exe`` is a ~24 KB stub importing ``libllama-server-impl.dll``, which imports
+``libllama.dll`` and the ggml DLLs; the GPU backends live in ``cuda_v12`` etc.). Any difference from
+``RELEASE_PROTOCOL`` sets ``dry_run`` and lists it in ``release_shortfalls``; ``push_to_hf`` refuses such a receipt.
+Receipts carry no local paths.
 
 Ownership / threading: one llama-server child process at a time, owned by ``serve_gguf`` and always terminated;
 generation is serial; sample execution is parallel inside ``rme.evaluate_language`` (``--workers``, forced to 1 with an
 isolation backend). Generated code only ever runs through ``executors.run_program`` with ``allow_unsandboxed_exec=False``
-and ``trusted_input=False``, i.e. inside the selected isolation backend or not at all.
+and ``trusted_input=False``, i.e. inside the selected isolation backend or not at all. ``main`` changes
+``ORRERY_EXEC_ISOLATION`` only for its own duration (restored on exit), so two gates must not run concurrently in one
+process.
 """
 from __future__ import annotations
 
@@ -35,7 +40,6 @@ import argparse
 import contextlib
 import hashlib
 import json
-import math
 import os
 import re
 import socket
@@ -58,16 +62,48 @@ for _p in (str(HERE / "multilang"), str(HERE), str(REPO_ROOT)):
 import arith_probes as arith  # noqa: E402
 import run_multilang_eval as rme  # noqa: E402
 from orrery import execution_guard  # noqa: E402
-from orrery.push_to_hf import (  # noqa: E402
-    QUANT_GATE_MIN_ARITH_ITEMS, QUANT_GATE_REQUIRED_SUITES, QUANT_GATE_SCHEMA, quant_gate_release_shortfalls)
+from orrery import quant_gate_protocol as QP  # noqa: E402
+from orrery.push_to_hf import verify_gguf_artifact  # noqa: E402
 
-SCHEMA = QUANT_GATE_SCHEMA
-ARITH_MAX_DROP_POINTS = 2.0  # proposed in the plan
-ALPHA = 0.05  # proposed in the plan
-SUITES = QUANT_GATE_REQUIRED_SUITES  # a release run needs all of them (push_to_hf checks the same tuple)
-ARITH_MIN_ITEMS = QUANT_GATE_MIN_ARITH_ITEMS
+SCHEMA = QP.SCHEMA
+ARITH_MAX_DROP_POINTS = QP.RELEASE_PROTOCOL["arith_max_drop_points"]
+ALPHA = QP.RELEASE_PROTOCOL["alpha"]
+SUITES = QP.REQUIRED_SUITES
+ARITH_MIN_ITEMS = QP.RELEASE_PROTOCOL["arith_items"]
+DEFAULT_MAX_NEW_TOKENS = QP.RELEASE_PROTOCOL["max_new_tokens"]
+REFERENCE_FLOOR = QP.REFERENCE_FLOOR
+mcnemar_exact_p = QP.mcnemar_exact_p
 VERSION_OUTPUT_LIMIT = 4096  # characters of ``--version`` output kept in the receipt
-DEFAULT_MAX_NEW_TOKENS = 384
+ISOLATION_ENV = "ORRERY_EXEC_ISOLATION"
+# Generation settings: used for every arm AND recorded in the protocol from these same names.
+GEN_TEMPERATURE, GEN_TOP_P, GEN_N_SAMPLES, GEN_CACHE_PROMPT = 0.0, 1.0, 1, False
+PROMPT_TRANSPORT = "token ids (client-side tokenization)"
+PROMPT_TEMPLATE = "orrery-document-prompt-v1"  # orrery.document_prompts.encode_document_prompt framing
+NUMERIC_TOP_K = 5
+
+
+def _numeric_prompts() -> tuple[str, ...]:
+    """Prompt set ``orrery-numeric-v1``: 5 short prompts and 4 long ones (389-476 tokens with the Orrery tokenizer) so
+    rotary position handling at long range is exercised. A test pins its sha256 (changing it needs a new set id)."""
+    short = ("def add(a, b):\n    return", "assert 347 + 589 == ", "for i in range(10):", "The quick brown fox",
+             "import os\nimport sys\n")
+    py = "import math\n\n\nclass Ledger:\n    \"\"\"Running totals per account.\"\"\"\n\n    def __init__(self):\n        self.totals = {}\n\n" + "".join(
+        f"    def apply_{i}(self, account, amount):\n        value = self.totals.get(account, 0) + amount * {i + 1} - {i * i}\n"
+        f"        self.totals[account] = round(math.sqrt(abs(value)) + value, 3)\n        return self.totals[account]\n\n"
+        for i in range(2))
+    sh = "#!/usr/bin/env bash\nset -euo pipefail\n\n" + "".join(
+        f"step_{i}() {{\n  local dir=\"build/part_{i}\"\n  mkdir -p \"$dir\"\n  for f in src/*.c; do\n"
+        f"    gcc -O{i % 3} -c \"$f\" -o \"$dir/$(basename \"$f\" .c).o\"\n  done\n  echo \"step {i} done\"\n}}\n\n" for i in range(3))
+    ps = "param([string]$Root = '.')\n\n" + "".join(
+        f"function Get-Report{i} {{\n    param([int]$Limit = {10 * (i + 1)})\n    Get-ChildItem -Path $Root -Filter '*.log' |\n"
+        f"        Where-Object {{ $_.Length -gt {i * 512} }} |\n        Select-Object -First $Limit Name, Length\n}}\n\n" for i in range(2))
+    prose = " ".join(
+        f"Section {i}: the scheduler assigns each job to the queue with the fewest pending tasks, and when two queues tie it"
+        f" prefers the one whose last job finished earliest, which keeps latency bounded under load {i}." for i in range(3))
+    return short + (py, sh, ps, prose)
+
+
+NUMERIC_PROMPTS = _numeric_prompts()
 
 Results = dict[str, dict[str, bool]]  # {"arithmetic": {item id: ok}, "<suite>": {item id: ok}}
 
@@ -76,26 +112,27 @@ class ArmVoid(RuntimeError):
     """An arm could not be measured (infrastructure error, skipped toolchain, short suite): not a model result."""
 
 
-# --------------------------------------------------------------------------------------------------
-# statistics and comparison (pure)
-# --------------------------------------------------------------------------------------------------
-def mcnemar_exact_p(b: int, c: int) -> float:
-    """Exact two-sided McNemar p-value from the discordant counts (b: reference-only passes, c: other-only passes)."""
-    n = b + c
-    if n == 0:
-        return 1.0
-    k = min(b, c)
-    tail = sum(math.comb(n, i) for i in range(k + 1)) / 2.0**n
-    return min(1.0, 2.0 * tail)
+def scrub_message(text: str) -> str:
+    """``text`` with the repository root and the home directory replaced (``<repo>``, ``~``): void reasons carry
+    dataset paths and exception text, and receipts carry no local paths. Case-insensitive on Windows."""
+    flags = re.IGNORECASE if sys.platform == "win32" else 0
+    for root, label in ((REPO_ROOT, "<repo>"), (Path.home(), "~")):
+        for spelled in {str(root), root.as_posix()}:
+            if len(spelled) > 3:
+                text = re.sub(re.escape(spelled), lambda _m, label=label: label, text, flags=flags)
+    return text
 
 
+# --------------------------------------------------------------------------------------------------
+# statistics and comparison (pure; the judges live in orrery.quant_gate_protocol and are shared with push_to_hf)
+# --------------------------------------------------------------------------------------------------
 def _rate(results: dict[str, bool]) -> float:
     return sum(results.values()) / len(results) if results else 0.0
 
 
 def compare(ref: Results, other: Results, *, max_drop_points: float = ARITH_MAX_DROP_POINTS, alpha: float = ALPHA,
             symmetric: bool = False) -> dict[str, Any]:
-    """Judge ``other`` against ``ref`` on the same items.
+    """Judge ``other`` against ``ref`` on the same items; every comparison records the counts it was judged on.
 
     One-sided (default): arithmetic drop > ``max_drop_points`` or a significant net loss on any suite fails.
     ``symmetric`` (the HF-vs-GGUF export sanity pass): a difference in either direction beyond the same limits fails.
@@ -110,23 +147,19 @@ def compare(ref: Results, other: Results, *, max_drop_points: float = ARITH_MAX_
             raise ValueError(f"{name}: arms ran different items")
         if not ref[name]:
             raise ValueError(f"{name}: no items")
-        r_rate, o_rate = _rate(ref[name]), _rate(other[name])
+        n, rp, op = len(ref[name]), sum(ref[name].values()), sum(other[name].values())
         if name == "arithmetic":
-            drop = round((r_rate - o_rate) * 100.0, 9)  # rounded so exactly 2.0 points is not tripped by float noise
-            bad = abs(drop) > max_drop_points if symmetric else drop > max_drop_points
-            out[name] = {"n": len(ref[name]), "ref_em": r_rate, "other_em": o_rate, "drop_points": drop,
-                         "max_drop_points": max_drop_points, "fails": bad}
+            drop, bad = QP.judge_arithmetic(n, rp, op, max_drop_points=max_drop_points, symmetric=symmetric)
+            out[name] = {"n": n, "ref_pass": rp, "other_pass": op, "ref_em": rp / n, "other_em": op / n,
+                         "drop_points": drop, "max_drop_points": max_drop_points, "fails": bad}
             if bad:
-                reasons.append(f"arithmetic exact match {r_rate:.4f} -> {o_rate:.4f} ({drop:+.2f} points drop, limit {max_drop_points})")
+                reasons.append(f"arithmetic exact match {rp / n:.4f} -> {op / n:.4f} ({drop:+.2f} points drop, limit {max_drop_points})")
             continue
         b = sum(1 for k, v in ref[name].items() if v and not other[name][k])
         c = sum(1 for k, v in ref[name].items() if not v and other[name][k])
-        p = mcnemar_exact_p(b, c)
-        net_loss = b > c and p < alpha
-        net_gain = c > b and p < alpha
-        bad = net_loss or (symmetric and net_gain)
-        out[name] = {"n": len(ref[name]), "ref_pass_at_1": r_rate, "other_pass_at_1": o_rate, "ref_only_pass": b,
-                     "other_only_pass": c, "mcnemar_p": p, "alpha": alpha, "fails": bad}
+        p, bad = QP.judge_suite(b, c, alpha=alpha, symmetric=symmetric)
+        out[name] = {"n": n, "ref_pass": rp, "other_pass": op, "ref_pass_at_1": rp / n, "other_pass_at_1": op / n,
+                     "ref_only_pass": b, "other_only_pass": c, "mcnemar_p": p, "alpha": alpha, "fails": bad}
         if bad:
             reasons.append(f"{name}: {b} paired items lost vs {c} gained (McNemar p={p:.4g} < {alpha})")
     return {"ok": not reasons, "reasons": reasons, "comparisons": out}
@@ -226,48 +259,61 @@ def arm_summary(results: Results) -> dict[str, Any]:
 
 
 def run_gate(reference: dict[str, Any], quants: Sequence[dict[str, Any]], evaluate: Callable[[dict[str, Any]], Results], *,
-             sanity: Optional[Callable[[], Results]] = None, protocol: dict[str, Any],
-             runtime: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+             sanity: Optional[Callable[[], Results]] = None, numeric: Optional[Callable[[], dict[str, Any]]] = None,
+             protocol: dict[str, Any], runtime: Optional[dict[str, Any]] = None,
+             checkpoint: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Evaluate the reference and every quant and build the receipt.
 
     ``reference`` / each quant: ``{"name", "gguf_name", "gguf_sha256"}``. ``evaluate(arm)`` returns ``Results`` or raises
-    ``ArmVoid`` / ``rme.AntiCacheViolation``; ``sanity()`` returns the HF-bf16 ``Results`` (optional). ``dry_run`` is set
-    whenever ``protocol`` is not release-grade (``release_shortfalls`` says why), not only for ``--limit``.
+    ``ArmVoid`` / ``rme.AntiCacheViolation``; ``sanity()`` returns the HF ``Results``; ``numeric()`` returns the numeric
+    check record (``{"ok": bool, ...}``). Void (no quant may PASS) on: an arm that could not be measured, a failed sanity
+    pass, a failed numeric check, or a reference below ``REFERENCE_FLOOR`` on every probe. ``dry_run`` is set whenever
+    ``protocol`` differs from ``RELEASE_PROTOCOL`` (``release_shortfalls`` lists how).
     """
-    shortfalls = quant_gate_release_shortfalls(protocol)
+    shortfalls = QP.release_shortfalls(protocol)
     receipt: dict[str, Any] = {
         "schema": SCHEMA, "status": "complete", "void_reasons": [], "dry_run": bool(shortfalls),
         "release_shortfalls": shortfalls,
-        "created_unix": int(time.time()), "protocol": protocol, "runtime": runtime or {},
+        "created_unix": int(time.time()), "protocol": protocol, "runtime": runtime or {}, "checkpoint": checkpoint,
         "reference": {k: reference[k] for k in ("name", "gguf_name", "gguf_sha256")},
-        "arms": {}, "quants": {}, "sanity": None,
+        "arms": {}, "quants": {}, "sanity": None, "numeric_check": None,
     }
     void = receipt["void_reasons"]
 
-    def measure(label: str, run: Callable[[], Results]) -> Optional[Results]:
+    def measure(label: str, run: Callable[[], Any]) -> Any:
         try:
             return run()
         except (ArmVoid, rme.AntiCacheViolation) as exc:
-            void.append(f"{label}: {type(exc).__name__}: {exc}")
+            void.append(scrub_message(f"{label}: {type(exc).__name__}: {exc}"))
             return None
 
     ref_results = measure(reference["name"], lambda: evaluate(reference))
     if ref_results is not None:
         receipt["arms"][reference["name"]] = arm_summary(ref_results)
+        if max(_rate(r) for r in ref_results.values()) < REFERENCE_FLOOR:
+            rates = {k: round(_rate(v), 4) for k, v in sorted(ref_results.items())}
+            void.append(f"vacuous reference: below {REFERENCE_FLOOR} on every probe ({rates}); nothing can be learned from it")
     measured: dict[str, Optional[Results]] = {}
     for q in quants:
         res = measure(q["name"], lambda q=q: evaluate(q))
         measured[q["name"]] = res
         if res is not None:
             receipt["arms"][q["name"]] = arm_summary(res)
+    if numeric is not None:
+        check = measure("numeric check", numeric)
+        if check is not None:
+            receipt["numeric_check"] = check
+            if check.get("ok") is not True:
+                void.append(f"numeric check: llama-server and the float32 PyTorch model disagree on the reference GGUF "
+                            f"(max logprob gap {check.get('max_gap')} > {check.get('tolerance')}, top-1 {check.get('top1_agree')})")
     if sanity is not None and ref_results is not None:
-        hf = measure("hf-bf16 sanity", sanity)
+        hf = measure("hf sanity", sanity)
         if hf is not None:
             cmp = compare(hf, ref_results, symmetric=True)
             receipt["sanity"] = {"ok": cmp["ok"], "reasons": cmp["reasons"], "comparisons": cmp["comparisons"],
                                  "arm": arm_summary(hf)}
             if not cmp["ok"]:
-                void.append("sanity: HF-bf16 and the bf16 GGUF disagree (export bug suspected, not quantization loss): "
+                void.append("sanity: the HF model and the reference GGUF disagree (export bug suspected, not quantization loss): "
                             + "; ".join(cmp["reasons"]))
     for q in quants:
         res = measured[q["name"]]
@@ -286,6 +332,62 @@ def run_gate(reference: dict[str, Any], quants: Sequence[dict[str, Any]], evalua
 
 
 # --------------------------------------------------------------------------------------------------
+# numeric export check
+# --------------------------------------------------------------------------------------------------
+def server_top_logprobs(url: str, ids: Sequence[int], k: int = NUMERIC_TOP_K, *, timeout: float = 600.0) -> list[tuple[int, float]]:
+    """Next-token (id, logprob) pairs, best first, from one llama-server ``/completion`` with ``n_probs`` (greedy, no
+    prompt cache; raises ``AntiCacheViolation`` unless every prompt token was evaluated)."""
+    ids = [int(t) for t in ids]
+    resp = rme.LlamaServerClient(url, timeout=timeout).post(
+        "/completion", {"prompt": ids, "n_predict": 1, "n_probs": int(k), "temperature": GEN_TEMPERATURE,
+                        "cache_prompt": GEN_CACHE_PROMPT})
+    if rme.reported_prompt_tokens(resp) != len(ids):
+        raise rme.AntiCacheViolation(f"numeric check: sent {len(ids)} prompt tokens, the server evaluated another count")
+    probs = resp.get("completion_probabilities")
+    if not isinstance(probs, list) or not probs or not isinstance(probs[0], dict) or not isinstance(probs[0].get("top_logprobs"), list):
+        raise ArmVoid("numeric check: the server reports no completion_probabilities[0].top_logprobs (n_probs unsupported?)")
+    return [(int(t["id"]), float(t["logprob"])) for t in probs[0]["top_logprobs"]]
+
+
+def prompts_sha256(prompts: Sequence[str]) -> str:
+    return hashlib.sha256(json.dumps(list(prompts)).encode("utf-8")).hexdigest()
+
+
+def weight_kind(weight_types: Sequence[int]) -> str:
+    """'bf16' / 'f16' / 'f32' for an unquantized GGUF from its 2-D tensor ggml types (the loosest type present wins)."""
+    types = set(weight_types)
+    if 30 in types:
+        return "bf16"
+    if 1 in types:
+        return "f16"
+    if types <= {0}:
+        return "f32"
+    raise ValueError(f"no numeric tolerance for reference weight types {sorted(types)}")
+
+
+def numeric_check(url: str, model: Any, tok: Any, *, tolerance: float, prompts: Sequence[str] = NUMERIC_PROMPTS,
+                  k: int = NUMERIC_TOP_K) -> dict[str, Any]:
+    """Compare llama-server's top-``k`` next-token logprobs with ``model``'s (float32 PyTorch) on ``prompts``.
+
+    ``ok`` when every per-prompt max |gap| over the server's top-``k`` is within ``tolerance`` and the top-1 tokens agree.
+    Top-1 alone is not enough: on random weights a layer-order bug keeps the top-1. The model is borrowed (no grad).
+    """
+    import torch
+
+    gaps, top1 = [], []
+    for prompt in prompts:
+        ids = tok(prompt, add_special_tokens=False)["input_ids"]
+        server = server_top_logprobs(url, ids, k)
+        with torch.no_grad():
+            ref = torch.log_softmax(model(torch.tensor([ids], device=model.device)).logits[0, -1].float(), dim=-1).cpu()
+        gaps.append(round(max(abs(lp - float(ref[i])) for i, lp in server), 6))
+        top1.append(server[0][0] == int(ref.argmax()))
+    return {"prompt_set": QP.NUMERIC_PROMPT_SET, "prompts_sha256": prompts_sha256(prompts), "top_k": k,
+            "tolerance": tolerance, "gaps": gaps,
+            "max_gap": max(gaps), "top1_agree": top1, "ok": max(gaps) <= tolerance and all(top1)}
+
+
+# --------------------------------------------------------------------------------------------------
 # llama-server lifecycle
 # --------------------------------------------------------------------------------------------------
 def free_port() -> int:
@@ -294,10 +396,11 @@ def free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def server_command(binary: Path, gguf: Path, port: int, *, ctx_size: int, n_gpu_layers: int) -> list[str]:
+def server_command(binary: Path, gguf: Path, port: int, *, ctx_size: int, n_gpu_layers: int,
+                   extra_args: Sequence[str] = ()) -> list[str]:
     """Argument vector for one llama-server instance: loopback only, one slot, no web UI dependency."""
     return [str(binary), "-m", str(gguf), "--host", "127.0.0.1", "--port", str(port), "-c", str(ctx_size),
-            "-ngl", str(n_gpu_layers), "-np", "1"]
+            "-ngl", str(n_gpu_layers), "-np", "1", *map(str, extra_args)]
 
 
 def wait_healthy(url: str, proc: Optional[subprocess.Popen], timeout: float, *, poll: float = 0.5) -> None:
@@ -319,10 +422,14 @@ def wait_healthy(url: str, proc: Optional[subprocess.Popen], timeout: float, *, 
 
 
 @contextlib.contextmanager
-def serve_gguf(binary: Path, gguf: Path, *, ctx_size: int, n_gpu_layers: int, startup_timeout: float) -> Iterator[str]:
-    """Run ``binary`` on ``gguf`` for the duration of the block and yield its base URL; always terminates the child."""
+def serve_gguf(binary: Path, gguf: Path, *, ctx_size: int, n_gpu_layers: int, startup_timeout: float,
+               extra_args: Sequence[str] = ()) -> Iterator[str]:
+    """Run ``binary`` on ``gguf`` for the duration of the block and yield its base URL; always terminates the child.
+
+    ``extra_args`` is appended to the command line (tests use it to inject a deliberately wrong RoPE base)."""
     port = free_port()
-    proc = subprocess.Popen(server_command(binary, gguf, port, ctx_size=ctx_size, n_gpu_layers=n_gpu_layers),
+    proc = subprocess.Popen(server_command(binary, gguf, port, ctx_size=ctx_size, n_gpu_layers=n_gpu_layers,
+                                           extra_args=extra_args),
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         url = f"http://127.0.0.1:{port}"
@@ -338,7 +445,7 @@ def serve_gguf(binary: Path, gguf: Path, *, ctx_size: int, n_gpu_layers: int, st
 
 
 # --------------------------------------------------------------------------------------------------
-# runtime fingerprint
+# runtime fingerprint and isolation record
 # --------------------------------------------------------------------------------------------------
 def _is_shared_library(name: str) -> bool:
     low = name.lower()
@@ -370,19 +477,50 @@ def binary_version(binary: Path, *, timeout: float = 60.0) -> dict[str, Any]:
     return {"returncode": proc.returncode, "output": text[:VERSION_OUTPUT_LIMIT], "truncated": len(text) > VERSION_OUTPUT_LIMIT}
 
 
-def binary_fingerprint(binary: Path, *, library_cache: Optional[dict[Path, dict[str, str]]] = None) -> dict[str, Any]:
-    """sha256 of ``binary``, its ``--version`` output and the sha256 of every shared library in the same directory.
+def binary_fingerprint(binary: Path, *, library_cache: Optional[dict[tuple[Path, bool], dict[str, str]]] = None,
+                       recursive: bool = False) -> dict[str, Any]:
+    """sha256 of ``binary``, its ``--version`` output and the sha256 of every shared library beside it.
 
-    Only the binary's own directory is hashed (not subdirectories such as Ollama's ``cuda_v12`` GPU backends).
-    ``library_cache`` (keyed by resolved directory) avoids hashing one directory twice when both binaries share it."""
+    ``recursive`` (set when layers are offloaded to a GPU) also hashes libraries in subdirectories, such as Ollama's
+    ``cuda_v12`` / ``vulkan`` GPU backends; keys are paths relative to the binary's directory, in POSIX spelling.
+    ``library_cache`` avoids hashing one directory twice when both binaries share it."""
     binary = Path(binary)
     folder = binary.resolve().parent
-    libs = library_cache.get(folder) if library_cache is not None else None
+    key = (folder, recursive)
+    libs = library_cache.get(key) if library_cache is not None else None
     if libs is None:
-        libs = {f.name: sha256_file(f) for f in sorted(folder.iterdir()) if f.is_file() and _is_shared_library(f.name)}
+        found = folder.rglob("*") if recursive else folder.iterdir()
+        libs = {f.relative_to(folder).as_posix(): sha256_file(f)
+                for f in sorted(found) if f.is_file() and _is_shared_library(f.name)}
         if library_cache is not None:
-            library_cache[folder] = libs
-    return {"name": binary.name, "sha256": sha256_file(binary), "version": binary_version(binary), "libraries": dict(libs)}
+            library_cache[key] = libs
+    return {"name": binary.name, "sha256": sha256_file(binary), "version": binary_version(binary), "libraries": dict(libs),
+            "libraries_scope": "recursive" if recursive else "binary directory"}
+
+
+def resolve_isolation(selection: Optional[str], suites: Sequence[str]) -> dict[str, Optional[str]]:
+    """The backend each code suite actually runs on. ``auto`` sends ps1/cs to windows-sandbox and everything else to
+    wsl (orrery/exec_isolation/auto.py decides by ``langspec.NEEDS_WINDOWS_LANGS``); a named backend runs every suite."""
+    selected = (selection or "").strip() or None
+    if selected == "auto":
+        from orrery.exec_isolation.langspec import NEEDS_WINDOWS_LANGS
+        return {s: "windows-sandbox" if QP.SUITE_EXEC_LANG[s] in NEEDS_WINDOWS_LANGS else "wsl" for s in suites}
+    return {s: selected for s in suites}
+
+
+@contextlib.contextmanager
+def scoped_env(name: str, value: Optional[str]) -> Iterator[None]:
+    """Set ``name`` to ``value`` (when not None) for the block and restore the previous state afterwards."""
+    before = os.environ.get(name)
+    if value is not None:
+        os.environ[name] = value
+    try:
+        yield
+    finally:
+        if before is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = before
 
 
 # --------------------------------------------------------------------------------------------------
@@ -401,20 +539,21 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--checkpoint-config", type=Path, default=None,
                     help="config.json (or directory) of the checkpoint the GGUFs were exported from; its document_start "
                          "record frames GGUF prompts exactly as on the HF path. Defaults to --hf-checkpoint when that is a directory")
-    ap.add_argument("--hf-checkpoint", default=None, help="optional: HF bf16 checkpoint for the export-vs-quant sanity pass")
+    ap.add_argument("--hf-checkpoint", default=None,
+                    help="the HF release directory the GGUFs were exported from: sanity pass, numeric check and the "
+                         "checkpoint fingerprint push_to_hf compares with --dir (a release needs it)")
     ap.add_argument("--hf-device", default="auto")
-    ap.add_argument("--hf-dtype", default="bfloat16")
+    ap.add_argument("--hf-dtype", default="bfloat16", help="dtype of the HF sanity arm (the numeric check always uses float32)")
     ap.add_argument("--suites", nargs="*", default=list(SUITES), choices=SUITES,
                     help="code suites to run (default: all, which a release needs; none = arithmetic only, a dry run). "
                          "Code suites need an isolation backend")
-    ap.add_argument("--arith-items", type=int, default=ARITH_MIN_ITEMS,
-                    help=f"arithmetic probe count; fewer than {ARITH_MIN_ITEMS} makes the receipt a dry run")
-    ap.add_argument("--arith-seed", type=int, default=0)
+    ap.add_argument("--arith-items", type=int, default=ARITH_MIN_ITEMS)
+    ap.add_argument("--arith-seed", type=int, default=QP.RELEASE_PROTOCOL["arith_seed"])
     ap.add_argument("--mbpp-cache", type=Path, default=None, help="local MBPP-sanitized jsonl (never downloaded here)")
     ap.add_argument("--limit", type=int, default=None, help="first N problems per code suite and N arithmetic items: DRY RUN receipt")
     ap.add_argument("--max-new-tokens", type=int, default=DEFAULT_MAX_NEW_TOKENS)
-    ap.add_argument("--seed", type=int, default=1337)
-    ap.add_argument("--ctx-size", type=int, default=4096)
+    ap.add_argument("--seed", type=int, default=QP.RELEASE_PROTOCOL["seed"])
+    ap.add_argument("--ctx-size", type=int, default=QP.RELEASE_PROTOCOL["ctx_size"])
     ap.add_argument("--n-gpu-layers", type=int, default=0)
     ap.add_argument("--startup-timeout", type=float, default=600.0)
     ap.add_argument("--server-timeout", type=float, default=600.0)
@@ -422,7 +561,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--timeout", type=float, default=rme.ex.DEFAULT_RUN_TIMEOUT)
     ap.add_argument("--compile-timeout", type=float, default=rme.ex.DEFAULT_COMPILE_TIMEOUT)
     ap.add_argument("--isolation", choices=("windows-sandbox", "wsl", "auto"), default=None,
-                    help="sets ORRERY_EXEC_ISOLATION for the generated-code runs (see exec_isolation/README.md); "
+                    help="ORRERY_EXEC_ISOLATION for this run's generated-code jobs (see exec_isolation/README.md); "
                          "required (here or in the environment) whenever a code suite runs")
     ap.add_argument("--items-out", type=Path, default=None, help="also write every arm's per-item results here")
     ap.add_argument("--out", type=Path, default=Path("quant_gate.json"))
@@ -442,12 +581,13 @@ def _split_quants(specs: Sequence[str]) -> list[tuple[str, Path]]:
 
 
 def main(argv: Optional[Sequence[str]] = None, *, serve: Callable[..., Any] = serve_gguf) -> dict[str, Any]:
-    """Run the gate. ``serve`` is the llama-server launcher (tests inject a fake)."""
-    from orrery.push_to_hf import verify_gguf_artifact
-
+    """Run the gate. ``serve`` is the llama-server launcher (tests inject a fake). ``--isolation`` applies to this call only."""
     args = parse_args(argv)
-    if args.isolation:
-        os.environ["ORRERY_EXEC_ISOLATION"] = args.isolation
+    with scoped_env(ISOLATION_ENV, args.isolation):
+        return _run(args, serve)
+
+
+def _run(args: argparse.Namespace, serve: Callable[..., Any]) -> dict[str, Any]:
     if args.suites:  # model-generated code: an isolation backend or nothing (there is no native opt-in)
         try:
             backend = execution_guard.selected_execution_backend()
@@ -457,7 +597,7 @@ def main(argv: Optional[Sequence[str]] = None, *, serve: Callable[..., Any] = se
             raise SystemExit(f"code suites {args.suites} execute model-generated code, which never runs natively: pass "
                              "--isolation windows-sandbox|wsl|auto (or set ORRERY_EXEC_ISOLATION), or run arithmetic only "
                              "with an empty --suites (a dry run)")
-    if os.environ.get("ORRERY_EXEC_ISOLATION") and args.workers != 1:
+    if os.environ.get(ISOLATION_ENV) and args.workers != 1:
         print("note: an isolation backend serves one job at a time; using --workers 1")
         args.workers = 1
     if args.llama_quantize is not None and not args.llama_quantize.is_file():
@@ -465,7 +605,8 @@ def main(argv: Optional[Sequence[str]] = None, *, serve: Callable[..., Any] = se
     named = _split_quants(args.quant)
     if not args.reference_gguf.is_file() or any(not p.is_file() for _, p in named):
         raise SystemExit("a GGUF path does not exist")
-    if verify_gguf_artifact(args.reference_gguf)["quantized"]:
+    ref_info = verify_gguf_artifact(args.reference_gguf)
+    if ref_info["quantized"]:
         raise SystemExit(f"--reference-gguf {args.reference_gguf.name} is quantized; the reference must be bf16/f16/f32")
     for name, path in named:
         if not verify_gguf_artifact(path)["quantized"]:
@@ -474,8 +615,8 @@ def main(argv: Optional[Sequence[str]] = None, *, serve: Callable[..., Any] = se
     if args.checkpoint_config is None and args.hf_checkpoint and Path(args.hf_checkpoint).is_dir():
         args.checkpoint_config = Path(args.hf_checkpoint)
     from transformers import PreTrainedTokenizerFast
-    doc_start = rme.resolve_server_doc_start(
-        PreTrainedTokenizerFast.from_pretrained(str(args.tokenizer_dir), local_files_only=True), args)
+    tok = PreTrainedTokenizerFast.from_pretrained(str(args.tokenizer_dir), local_files_only=True)
+    doc_start = rme.resolve_server_doc_start(tok, args)
     if doc_start is None and args.data_manifest is None and args.checkpoint_config is None:
         raise SystemExit("cannot determine the prompt document format: pass --data-manifest or --checkpoint-config "
                          "(or --hf-checkpoint as a directory) so GGUF prompts match the HF path")
@@ -496,53 +637,76 @@ def main(argv: Optional[Sequence[str]] = None, *, serve: Callable[..., Any] = se
         raise SystemExit("the quant name 'reference' is reserved")
     items_dump: dict[str, Any] = {}
 
-    def server_args() -> SimpleNamespace:
-        return SimpleNamespace(backend="llamacpp-server", server_url=None, tokenizer_dir=args.tokenizer_dir,
-                               data_manifest=args.data_manifest, checkpoint_config=args.checkpoint_config,
-                               temperature=0.0, top_p=1.0, n_samples=1, seed=args.seed, max_new_tokens=args.max_new_tokens, server_timeout=args.server_timeout)
+    def serve_arm(path: Path):
+        return serve(args.llama_server, path, ctx_size=args.ctx_size, n_gpu_layers=args.n_gpu_layers,
+                     startup_timeout=args.startup_timeout)
 
     def evaluate(arm: dict[str, Any]) -> Results:
-        with serve(args.llama_server, arm["path"], ctx_size=args.ctx_size, n_gpu_layers=args.n_gpu_layers,
-                   startup_timeout=args.startup_timeout) as url:
-            sa = server_args()
-            sa.server_url = url
+        with serve_arm(arm["path"]) as url:
+            sa = SimpleNamespace(backend="llamacpp-server", server_url=url, tokenizer_dir=args.tokenizer_dir,
+                                 data_manifest=args.data_manifest, checkpoint_config=args.checkpoint_config,
+                                 temperature=GEN_TEMPERATURE, top_p=GEN_TOP_P, n_samples=GEN_N_SAMPLES, seed=args.seed,
+                                 max_new_tokens=args.max_new_tokens, server_timeout=args.server_timeout)
             generate, _ = rme.build_server_generator(sa)
             results = evaluate_arm(generate, items=items, suites=suites)
         items_dump[arm["name"]] = results
         return results
 
-    sanity = None
+    sanity = numeric = None
     if args.hf_checkpoint:
         def sanity() -> Results:  # noqa: F811 - conditional definition
             hf_args = SimpleNamespace(backend="hf", checkpoint=args.hf_checkpoint, tokenizer_dir=args.tokenizer_dir,
                                       data_manifest=args.data_manifest, device=args.hf_device, dtype=args.hf_dtype,
-                                      trust_remote_code=False, local_files_only=True, temperature=0.0, top_p=1.0,
-                                      n_samples=1, seed=args.seed, max_new_tokens=args.max_new_tokens, sample_batch=1)
+                                      trust_remote_code=False, local_files_only=True, temperature=GEN_TEMPERATURE,
+                                      top_p=GEN_TOP_P, n_samples=GEN_N_SAMPLES, seed=args.seed,
+                                      max_new_tokens=args.max_new_tokens, sample_batch=1)
             generate, _ = rme.build_generator(hf_args)
             results = evaluate_arm(generate, items=items, suites=suites)
-            items_dump["hf-bf16"] = results
+            items_dump["hf"] = results
             return results
 
+        def numeric() -> dict[str, Any]:  # noqa: F811 - conditional definition
+            import torch
+            import run_e1_harness as H
+
+            kind = weight_kind(ref_info["weight_types"])
+            model, _, _ = H.load_eval_model_and_tokenizer(
+                args.hf_checkpoint, tokenizer_dir=args.tokenizer_dir, device=H.resolve_device(args.hf_device),
+                dtype=torch.float32, trust_remote_code=False, local_files_only=True)
+            try:
+                with serve_arm(args.reference_gguf) as url:
+                    record = numeric_check(url, model.eval(), tok, tolerance=QP.NUMERIC_TOLERANCE[kind])
+            finally:
+                del model
+            return dict(record, weight_kind=kind)
+
     protocol = {
-        "temperature": 0.0, "cache_prompt": False, "prompt_transport": "token ids (client-side tokenization)",
-        "doc_start": {"id": doc_start[0], "kind": doc_start[1]} if doc_start is not None else {"id": None, "kind": "plain"},
-        "arith_items": len(items), "arith_seed": args.arith_seed, "suites": list(args.suites), "limit": args.limit,
-        "arith_max_drop_points": ARITH_MAX_DROP_POINTS, "alpha": ALPHA, "max_new_tokens": args.max_new_tokens,
-        "seed": args.seed, "isolation": (os.environ.get("ORRERY_EXEC_ISOLATION") or "").strip() or None,
+        "limit": args.limit, "arith_items": len(items), "arith_seed": args.arith_seed, "suites": list(args.suites),
+        "max_new_tokens": args.max_new_tokens, "timeout": args.timeout, "compile_timeout": args.compile_timeout,
+        "ctx_size": args.ctx_size, "temperature": GEN_TEMPERATURE, "top_p": GEN_TOP_P, "n_samples": GEN_N_SAMPLES,
+        "seed": args.seed, "cache_prompt": GEN_CACHE_PROMPT, "prompt_transport": PROMPT_TRANSPORT,
+        "prompt_template": PROMPT_TEMPLATE, "isolation": resolve_isolation(os.environ.get(ISOLATION_ENV), args.suites),
+        "sanity_pass": sanity is not None, "numeric_check": QP.NUMERIC_PROMPT_SET if numeric is not None else None,
+        "arith_max_drop_points": ARITH_MAX_DROP_POINTS, "alpha": ALPHA, "reference_floor": REFERENCE_FLOOR,
     }
-    library_cache: dict[Path, dict[str, str]] = {}
+    library_cache: dict[tuple[Path, bool], dict[str, str]] = {}
+    gpu = args.n_gpu_layers > 0
     runtime = {
-        "llama_server": binary_fingerprint(args.llama_server, library_cache=library_cache),
-        "llama_quantize": (binary_fingerprint(args.llama_quantize, library_cache=library_cache)
+        "llama_server": binary_fingerprint(args.llama_server, library_cache=library_cache, recursive=gpu),
+        "llama_quantize": (binary_fingerprint(args.llama_quantize, library_cache=library_cache, recursive=gpu)
                            if args.llama_quantize is not None else None),
+        "n_gpu_layers": args.n_gpu_layers,
     }
+    checkpoint = (QP.checkpoint_fingerprint(Path(args.hf_checkpoint))
+                  if args.hf_checkpoint and Path(args.hf_checkpoint).is_dir() else None)
     by_name = {a["name"]: a for a in (reference, *quants)}
 
     def strip(arm: dict[str, Any]) -> dict[str, Any]:  # receipts carry names and hashes, never local paths
         return {k: v for k, v in arm.items() if k != "path"}
 
     receipt = run_gate(strip(reference), [strip(q) for q in quants], lambda arm: evaluate(by_name[arm["name"]]),
-                       sanity=sanity, protocol=protocol, runtime=runtime)
+                       sanity=sanity, numeric=numeric, protocol=protocol, runtime=runtime, checkpoint=checkpoint)
+    receipt["doc_start"] = {"id": doc_start[0], "kind": doc_start[1]} if doc_start is not None else {"id": None, "kind": "plain"}
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     if args.items_out:
