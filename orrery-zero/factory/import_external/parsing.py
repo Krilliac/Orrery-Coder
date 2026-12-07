@@ -12,6 +12,7 @@ import atexit
 import base64
 import collections
 import json
+import logging
 import os
 import queue
 import re
@@ -26,6 +27,8 @@ import warnings
 from typing import Any, Callable, Iterable, Optional, Protocol
 
 from .framework import Gate, GateResult, Row, RunContext
+
+_LOG = logging.getLogger(__name__)
 
 _TREE_SITTER_MODULES: dict[str, tuple[str, str]] = {
     "python": ("tree_sitter_python", "language"), "c": ("tree_sitter_c", "language"),
@@ -210,13 +213,26 @@ class TreeSitterParser:
 # was itself at a token start); elsewhere they are refused unless both readings provably agree (``@'`` whose quoted-part
 # reading ends on the same quote, ``$(`` whose inside holds no quote, comment, backtick or ``${``). Unterminated
 # strings, here-strings, comments, ``${...}`` and ``$(...)`` are refused too (fail closed). Documents that contain none
-# of the words every directive needs are not tokenized at all (``_PS_CANDIDATES``).
+# of the words every directive needs are not tokenized at all (``_PS_CANDIDATES``). Constructs that switch pwsh's
+# tokenizer into a raw mode are refused outright: ``--%`` anywhere, a ``:label`` followed directly by a quote or opener,
+# and a quote or opener in the assembly part of ``[name, ...]``.
+#
+# A context-free scan can still misread a mode switch, so it is not the only guarantee: every document it passes must
+# also pass ``_PS_BACKSTOP``, plain-text rules that look at comments and strings too (directive text inside data is
+# refused as well; that costs a little recall, measured on the v4 train split).
 _PS_SQ = frozenset("'\u2018\u2019\u201a\u201b")             # pwsh accepts these as single quotes
 _PS_DQ = frozenset('"\u201c\u201d\u201e')                   # ... and these as double quotes
 _PS_TERMINATORS = frozenset(";,(){}|&")                    # always end a token, in every tokenizer mode
 _PS_HEADER_WS = frozenset(" \t\u00a0")                     # allowed between @' / @" and the newline
 _PS_WS = frozenset(" \t\f\v\u0085")                        # plus every Zs/Zl/Zp character (pwsh whitespace)
-_PS_CODE_SPECIAL = re.compile("[\\s'\"\u2018-\u201e#<@$`;,(){}|&]")
+_PS_CODE_SPECIAL = re.compile("[\\s'\"\u2018-\u201e#<@$`;,(){}|&:\\[]")
+# A ``:label`` token takes the one character after its name raw (a quote there opens nothing) and goes on as a bare word.
+_PS_LABEL_OPENER = re.compile(":\\w+['\"\u2018-\u201e#<@$`]")
+# ``[name,`` makes pwsh read the rest, up to ``]`` or a newline, as a raw assembly name: quotes there open nothing.
+_PS_TYPE_HEAD = re.compile("\\[\\s*[\\w.`+]")
+_PS_TYPE_DELIM = re.compile("[^\\w.`+\\s]")
+_PS_TYPE_SCAN_LIMIT = 256
+_PS_ASM_STOP = re.compile("[\\]\r\n'\"\u2018-\u201e#<@$`]")
 _PS_SQ_NEXT = re.compile("['\u2018-\u201b]")
 _PS_SQ_FOOTER = re.compile("[\r\n]['\u2018-\u201b]@")
 _PS_DQ_SPECIAL = re.compile('[`$"\u201c-\u201e\r\n]')
@@ -239,6 +255,16 @@ _PS_DIRECTIVES = (
 )
 _PS_REQUIRES_HEAD = re.compile(r"\s*requires")
 _PS_REQUIRES_LOAD = re.compile(r"-\s*[ma]")                # -Modules / -Assembly (pwsh accepts prefixes)
+# Text-level backstop, run on every document the scan above passes: comments and strings are NOT stripped, so it does
+# not depend on reading pwsh's tokenizer modes right. Matched on NFKC + casefolded text with backticks removed (once with
+# line continuations as a space, once with them removed). Each entry: (reason, rule, pattern).
+_PS_BACKSTOP = (
+    ("load_directive", "using", re.compile(r"using[\s\S]{0,256}?\b(?:module|assembly)\b")),
+    ("load_directive", "requires", re.compile(r"requires[\s\S]{0,64}?-(?:module|assembly|pssnapin)")),
+    ("load_directive", "import_dscresource", re.compile(r"import-dscresource")),
+    ("load_directive", "configuration", re.compile(r"configuration\s*[^\s{}]+\s*\{")),
+    ("prescan_untokenizable", "stop_parsing", re.compile(r"--%")),
+)
 
 
 class _PsRefusal(Exception):
@@ -262,6 +288,35 @@ def _ps_is_ws(c: str) -> bool:
 
 def _ps_char(text: str, k: int) -> str:
     return text[k] if k < len(text) else ""
+
+
+def _ps_type_asm_opener(text: str, i: int) -> bool:
+    """``i`` is on a ``[``. True when pwsh may read it as a type literal with an assembly part (``[name,`` or
+    ``[name[args],``, comma at the outer level) and that part holds a quote, comment, here-string, ``$`` or backtick
+    before its ``]`` / newline. Also True when the type name runs past ``_PS_TYPE_SCAN_LIMIT`` chars (fail closed)."""
+    if _PS_TYPE_HEAD.match(text, i) is None:
+        return False
+    limit = i + _PS_TYPE_SCAN_LIMIT
+    k = i + 1
+    depth = 1
+    while True:
+        m = _PS_TYPE_DELIM.search(text, k, limit)
+        if m is None:
+            return limit < len(text)
+        c = m.group()
+        if c == "[":
+            depth += 1
+        elif c == "]":
+            depth -= 1
+            if depth == 0:
+                return False
+        elif c == ",":
+            if depth == 1:
+                stop = _PS_ASM_STOP.search(text, m.end())
+                return stop is not None and stop.group() not in "]\r\n"
+        else:
+            return False
+        k = m.end()
 
 
 def _ps_braced_var_end(text: str, i: int) -> int:
@@ -461,6 +516,20 @@ def _ps_scan_code(text: str, depth: int, out: list[str], requires: list[str]) ->
             out.append(")")
             i = close + 1
             token_start = False
+        elif c == ":":
+            # Checked at every ``:``, not only at a token start: in expression mode ``-p:a'`` splits into ``-p`` and the
+            # label ``:a'`` (pwsh 7.7), while in argument mode ``-p:`` is one parameter token.
+            if _PS_LABEL_OPENER.match(text, i):
+                raise _ps_ambiguous("quote or opener right after a :label")
+            out.append(c)
+            token_start = False
+            i += 1
+        elif c == "[":
+            if _ps_type_asm_opener(text, i):
+                raise _ps_ambiguous("quote or opener in the assembly part of a type name")
+            out.append(c)
+            token_start = False
+            i += 1
         elif c == "`":
             if nxt == "":
                 raise _ps_untokenizable("backtick at end of text")
@@ -477,13 +546,47 @@ def _ps_scan_code(text: str, depth: int, out: list[str], requires: list[str]) ->
             i += 1
 
 
+def _ps_backstop_views(text: str) -> list[str]:
+    """``text`` as the backstop matches it: NFKC, casefolded, ``_PS_FOLD`` applied, backticks removed. A line
+    continuation is replaced by a space in the first view and removed in the second (only made when there is one)."""
+    t = unicodedata.normalize("NFKC", text).casefold().translate(_PS_FOLD)
+    views = [t.replace("`\r\n", " ").replace("`\n", " ").replace("`\r", " ").replace("`", "")]
+    if "`\n" in t or "`\r" in t:
+        views.append(t.replace("`\r\n", "").replace("`\n", "").replace("`\r", "").replace("`", ""))
+    return views
+
+
+def _ps_backstop(text: str) -> Optional[tuple[str, str]]:
+    """The first ``_PS_BACKSTOP`` rule that matches ``text`` as ``(reason, "prescan_backstop_<rule>")``, else None.
+    Pure; thread-safe. Strings and comments count: directive text inside data is refused too."""
+    views = _ps_backstop_views(text)
+    for reason, rule, rx in _PS_BACKSTOP:
+        if any(rx.search(v) for v in views):
+            return reason, f"prescan_backstop_{rule}"
+    return None
+
+
 def prescan_powershell(text: str) -> Optional[tuple[str, str]]:
     """None when ``text`` holds no construct that makes pwsh's parser load or look up anything, else
-    ``(reason, detail)`` with reason ``load_directive`` or ``prescan_untokenizable``. Pure; thread-safe."""
+    ``(reason, detail)`` with reason ``load_directive`` or ``prescan_untokenizable``. Pure; thread-safe.
+
+    Two layers, and a document must pass both: the tokenizing scan (:func:`_ps_lexer_prescan`, which skips documents
+    without a candidate word) and then, for every document that scan passes, the text-level :func:`_ps_backstop`."""
+    refused = _ps_lexer_prescan(text)
+    if refused is not None:
+        return refused
+    return _ps_backstop(text)
+
+
+def _ps_lexer_prescan(text: str) -> Optional[tuple[str, str]]:
+    """The tokenizing layer of :func:`prescan_powershell`: comments and string data stripped the way pwsh does."""
     probe = text.replace("`\r\n", "").replace("`\n", "").replace("`\r", "").replace("`", "")
     probe = probe.translate(_PS_FOLD).lower()
     if not any(w in probe for w in _PS_CANDIDATES):
         return None
+    if "--%" in probe:
+        # After --% pwsh reads the rest of the line raw (to a newline or |): a quote or comment opener there opens nothing.
+        return "prescan_untokenizable", "ambiguous: --% stop-parsing token"
     out: list[str] = []
     requires: list[str] = []
     try:
@@ -586,11 +689,38 @@ def _pwsh_worker_env(root: str, exe: str) -> dict[str, str]:
     return env
 
 
+_WORKER_EXIT_WAIT_S = 30.0
+
+
+def _remove_worker_root(root: str, proc: Optional[subprocess.Popen]) -> None:
+    """Removes the worker's temp directory. If that fails (on Windows a child still alive holds its cwd), waits up to
+    ``_WORKER_EXIT_WAIT_S`` for ``proc`` to exit and retries once; a second failure is logged, not raised."""
+    try:
+        shutil.rmtree(root)
+        return
+    except FileNotFoundError:
+        return
+    except OSError:
+        pass
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.wait(timeout=_WORKER_EXIT_WAIT_S)
+        except subprocess.TimeoutExpired:
+            pass
+    try:
+        shutil.rmtree(root)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        _LOG.warning("could not remove pwsh worker temp directory %s: %s", root, exc)
+
+
 class PowerShellParser:
     """PowerShell syntax check through one long-lived ``pwsh`` worker (``Parser.ParseInput``; parse only, never run).
 
-    Every document first goes through :func:`prescan_powershell`; one that holds a module/assembly load directive (or
-    that the pre-scan cannot tokenize with confidence) is refused and never reaches pwsh. The worker runs with
+    Every document first goes through :func:`prescan_powershell`; one that holds a module/assembly load directive, that
+    the pre-scan cannot tokenize with confidence, or whose text (strings and comments included) spells a directive for
+    the text backstop, is refused and never reaches pwsh. The worker runs with
     ``-NoProfile -NonInteractive``, a scrubbed environment (:func:`_pwsh_worker_env`), an empty module path and an empty
     private cwd; a parse error that reports a load attempt anyway is a refusal too (``load_directive``).
 
@@ -630,9 +760,13 @@ class PowerShellParser:
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
                 cwd=cwd, env=_pwsh_worker_env(root, self._exe))
         except OSError as exc:
-            shutil.rmtree(root, ignore_errors=True)
+            _remove_worker_root(root, None)
             raise PowerShellUnavailable(f"cannot start {self._exe}: {exc}") from exc
+        except BaseException:
+            _remove_worker_root(root, None)
+            raise
         self._root = root
+        self._proc = proc
         q: "queue.Queue[Optional[bytes]]" = queue.Queue()
 
         def pump() -> None:
@@ -641,13 +775,16 @@ class PowerShellParser:
                 q.put(raw)
             q.put(None)
 
-        threading.Thread(target=pump, daemon=True).start()
-        self._proc, self._q = proc, q
         try:
+            threading.Thread(target=pump, daemon=True).start()
+            self._q = q
             line = q.get(timeout=self._startup_timeout)
             ok = line is not None and json.loads(line).get("ready") is True
         except (queue.Empty, ValueError):
             ok = False
+        except BaseException:
+            self._kill()
+            raise
         if not ok:
             self._kill()
             raise PowerShellUnavailable(f"{self._exe} did not complete the parser handshake")
@@ -657,7 +794,7 @@ class PowerShellParser:
         root, self._root = self._root, None
         if proc is None:
             if root is not None:
-                shutil.rmtree(root, ignore_errors=True)
+                _remove_worker_root(root, None)
             return
         try:
             proc.kill()
@@ -675,7 +812,7 @@ class PowerShellParser:
             except OSError:
                 pass
         if root is not None:
-            shutil.rmtree(root, ignore_errors=True)
+            _remove_worker_root(root, proc)
 
     def close(self) -> None:
         with self._lock:

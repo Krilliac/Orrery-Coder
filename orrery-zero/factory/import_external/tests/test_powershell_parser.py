@@ -209,7 +209,10 @@ def test_v4_powershell_sample_measured_not_assumed_clean(ps):
     # Real crawled scripts do hold using module / #requires / DSC directives: those are refused before pwsh.
     assert set(reasons) <= {"syntax_error", "load_directive", "prescan_untokenizable"}, set(reasons)
     print("v4 powershell refusals:", {r: reasons.count(r) for r in set(reasons)})
-    assert len(reasons) / 200 < 0.10, len(reasons)
+    # Parse failures and pre-scan refusals are bounded separately: the text backstop refuses directive text inside
+    # strings and comments too (about 7.4% of the full v4 train split is refused before pwsh; 14 of these 200).
+    assert reasons.count("syntax_error") / 200 < 0.10, reasons
+    assert (len(reasons) - reasons.count("syntax_error")) / 200 < 0.15, reasons
     reg = ParserRegistry()
     reg.register("powershell", ps)
     rep = calibrate({"powershell": docs}, reg, max_failure_rate=0.02)
@@ -267,6 +270,37 @@ LOADING_BYPASSES = {
     "dsc-in-string-subexpression": f"Write-Output \"$(configuration C {{ {DSC} }})\"\n",
     "dsc-in-function": f"function f {{ configuration C {{ {DSC} }} }}\n",
     "dsc-comment-between": f"configuration C <# x #> {{ {DSC} }}\n",
+    # After --% pwsh reads the rest of the line raw (to a newline or |): the opener after it opens nothing. (The dash
+    # variants of --% are plain arguments in pwsh 7.7; both pre-scan layers refuse them anyway.)
+    "stop-parsing-quote": f"cmd --% '\nusing module {MOD}\n'\n",
+    "stop-parsing-double-quote": f"cmd --% \"\nusing assembly {ASM}\n\"\n",
+    "stop-parsing-smart-quote": f"cmd --% \u201c\nusing module {MOD}\n\u201d\n",
+    "stop-parsing-block-comment": f"cmd --% <#\nusing module {MOD}\n#>\n",
+    "stop-parsing-braced-variable": f"cmd --% ${{\nusing module {MOD}\n}}\n",
+    "stop-parsing-here-string": f"cmd --% @'\nusing module {MOD}\n'@\n",
+    "stop-parsing-with-argument": f". cmd --% x '\nusing module {MOD}\n'\n",
+    # A :label token takes the next character raw, so a quote or opener right after the name opens nothing.
+    "label-quote": f":lbl'\nusing module {MOD}\n'\n",
+    "label-double-quote": f":lbl\"\nusing module {MOD}\n\"\n",
+    "label-smart-quote": f":lbl\u2018\nusing module {MOD}\n'\n",
+    "label-as-argument": f"Write-Output :lbl'\nusing module {MOD}\n'\n",
+    "label-in-expression": f"$x = :lbl'\nusing module {MOD}\n'\n",
+    "label-line-comment": f":lbl#\nusing module {MOD}\n",
+    "label-block-comment": f":lbl<#\nusing module {MOD}\n#>\n",
+    "label-braced-variable": f":lbl${{\nusing module {MOD}\n}}\n",
+    "label-backtick": f":lbl`\nusing module {MOD}\n'\n",
+    "label-after-parameter": f"--\u3000-p:a'b'\u3000[\x1c@'\nusing module {MOD}\n'@ x",
+    # [name, makes pwsh read the rest of the line up to ] as a raw assembly name: quotes there open nothing.
+    "type-assembly-quote": f"[a,'\nusing module {MOD}\n'\n",
+    "type-assembly-double-quote": f"[a,\"\nusing module {MOD}\n\"\n",
+    "type-assembly-space-quote": f"[a, '\nusing module {MOD}\n'\n",
+    "type-assembly-smart-quote": f"[a,\u201c\nusing module {MOD}\n\u201d\n",
+    "type-assembly-here-string": f"[a,@'\nusing module {MOD}\n'@\n",
+    "type-assembly-block-comment": f"[a,<#\nusing module {MOD}\n#>\n",
+    "type-assembly-after-generic": f"[a[b],'\nusing module {MOD}\n'\n",
+    "type-assembly-after-cast": f"[int][a,'\nusing module {MOD}\n'\n",
+    "type-assembly-nel-nbsp": f"[\x85a,\xa0\u201c\nusing assembly {ASM}\n\u201d x",
+    "type-assembly-tab-formfeed": f"foreach ($i in $x)\x85#c\n\u3000[\ta,\x0c\"\nusing assembly {ASM}\n\"\n",
 }
 
 # Refused by policy although pwsh 7.7 reports nothing at parse time (#requires is checked when the script runs,
@@ -310,11 +344,63 @@ DATA_ONLY = {
     "configuration-parameter": "Set-Thing -Configuration $c\n",
     "get-dscresource": "Get-DscResource -Name File\n",
 }
+# The tokenizing layer lets every DATA_ONLY document through; the text backstop does not strip strings or comments, so
+# it refuses the ones whose data spells a directive (by design: it must not depend on reading pwsh's modes right).
+DATA_REFUSED_BY_BACKSTOP = {
+    "single-quoted-here-string": "prescan_backstop_using", "double-quoted-here-string": "prescan_backstop_using",
+    "smart-quote-here-string": "prescan_backstop_using", "here-string-with-quotes-inside": "prescan_backstop_using",
+    "single-quoted-string": "prescan_backstop_using", "double-quoted-string": "prescan_backstop_using",
+    "escaped-quote-string": "prescan_backstop_using", "line-comment": "prescan_backstop_using",
+    "block-comment": "prescan_backstop_using", "using-scope-variable": "prescan_backstop_using",
+}
 
 
 def test_prescan_refuses_every_loading_bypass():
     for name, doc in LOADING_BYPASSES.items():
         assert parsing.prescan_powershell(doc) is not None, name
+
+
+def test_each_layer_alone_refuses_every_loading_bypass():
+    """Neither layer leans on the other: the tokenizing scan and the text backstop each refuse every known bypass."""
+    for name, doc in {**LOADING_BYPASSES, **AMBIGUOUS_BYPASSES}.items():
+        assert parsing._ps_lexer_prescan(doc) is not None, name
+        assert parsing._ps_backstop(doc) is not None, name
+
+
+BACKSTOP_RULE_DOCS = {
+    "using": [f"using module {MOD}\n", f"using assembly {ASM}\n", f"using <# {'x' * 200} #> module {MOD}\n"],
+    "requires": [f"#requires -Modules {MOD}\n", f"#Requires -Version 5 -Assembly {ASM}\n", "#requires -PSSnapin S\n"],
+    "import_dscresource": [f"{DSC}\n"],
+    "configuration": ["configuration C { }\n", "configuration C\n{\n}\n"],
+    "stop_parsing": ["cmd --% x\n"],
+}
+
+
+@pytest.mark.parametrize("rule", sorted(BACKSTOP_RULE_DOCS))
+def test_backstop_rule_fires_inside_data_when_the_lexer_is_fooled(monkeypatch, rule):
+    """Mutate the tokenizing layer to pass everything: each backstop rule must still refuse its directive, placed as
+    code, inside a here-string, a string, a line comment and a block comment."""
+    monkeypatch.setattr(parsing, "_ps_lexer_prescan", lambda text: None)
+    reason = "prescan_untokenizable" if rule == "stop_parsing" else "load_directive"
+    for body in BACKSTOP_RULE_DOCS[rule]:
+        line = body.rstrip("\n")
+        for doc in (body, f"$s = @'\n{body}'@\n", f"$s = @\"\n{body}\"@\n", f"$s = '{line}'\n", f"# {line}\n",
+                    f"<#\n{body}#>\n", f"$s = @'\n{line.replace(' ', ' `' + chr(10), 1)}\n'@\n",
+                    f"$s = @'\n{line.upper()}\n'@\n"):
+            assert parsing.prescan_powershell(doc) == (reason, f"prescan_backstop_{rule}"), (rule, doc)
+    assert parsing.prescan_powershell("Write-Output 1\n") is None
+
+
+def test_backstop_normalises_before_matching(monkeypatch):
+    monkeypatch.setattr(parsing, "_ps_lexer_prescan", lambda text: None)
+    for doc in (f"us`ing mod`ule {MOD}\n",                         # backticks removed
+                f"using`\nmodule {MOD}\n",                         # continuation as a space (first view)
+                f"Import-Dsc`\nResource -ModuleName {MOD}\n",      # continuation removed (second view)
+                f"\uff55\uff53\uff49\uff4e\uff47 module {MOD}\n",  # fullwidth letters: NFKC
+                f"USING MODULE {MOD}\n",                           # casefold
+                "cmd \u2013\u2013% x\n",                           # dash variants folded to '-'
+                f"Import\u2014DscResource -ModuleName {MOD}\n"):
+        assert parsing.prescan_powershell(doc) is not None, ascii(doc)
 
 
 def test_prescan_refuses_policy_directives():
@@ -331,7 +417,24 @@ def test_prescan_refuses_mode_dependent_text_as_untokenizable():
 
 def test_prescan_keeps_directive_text_that_is_only_data():
     for name, doc in DATA_ONLY.items():
-        assert parsing.prescan_powershell(doc) is None, name
+        assert parsing._ps_lexer_prescan(doc) is None, name              # the tokenizing layer reads it as data
+        expected = DATA_REFUSED_BY_BACKSTOP.get(name)
+        assert parsing.prescan_powershell(doc) == (expected and ("load_directive", expected)), name
+
+
+def test_prescan_refuses_raw_mode_switches():
+    # Tokenizing layer point rules: --% anywhere, a quote/opener right after a :label, one in [name, ... ].
+    assert parsing._ps_lexer_prescan("cmd --% x\nusing x\n") == ("prescan_untokenizable",
+                                                                 "ambiguous: --% stop-parsing token")
+    for doc in (":lbl'x'\nusing x\n", "-p:a\"x\"\nusing x\n", "[a,'x']\nusing x\n", "[a.b[c] , @'\nx\n'@\nusing x\n"):
+        res = parsing._ps_lexer_prescan(doc)
+        assert res is not None and res[0] == "prescan_untokenizable", (doc, res)
+    for doc in (":outer foreach ($i in 1) { break outer }\nusing x\n", "[a,b]::c('x')\nusing x\n",
+                "[Parameter(Position=0, Mandatory)]$p\nusing x\n", "$env:Path; ::x\nusing x\n",
+                "[System.Collections.Generic.Dictionary[string, int]]::new()\nusing x\n"):
+        assert parsing._ps_lexer_prescan(doc) is None, doc
+    # A type name longer than the scan limit is refused rather than scanned without bound.
+    assert parsing._ps_lexer_prescan("[" + "a" * 300 + "\nusing x\n") is not None
 
 
 def test_prescan_fails_closed_when_it_cannot_tokenize():
@@ -370,10 +473,11 @@ def test_check_refuses_before_pwsh_and_counts(monkeypatch):
     assert p.check(LOADING_BYPASSES["inline-comment"]) == "load_directive"
     assert p.check(POLICY_REFUSALS["requires-modules"]) == "load_directive"
     assert p.check(AMBIGUOUS_BYPASSES["hash-inside-bare-word"]) == "prescan_untokenizable"
+    assert p.check(DATA_ONLY["single-quoted-here-string"]) == "load_directive"      # the backstop, not the lexer
     assert sent == []
-    assert p.refusals == {"using": 1, "#requires": 1, "ambiguous: '#' inside a token": 1}
-    assert p.check(DATA_ONLY["single-quoted-here-string"]) is None
-    assert sent == [DATA_ONLY["single-quoted-here-string"]]
+    assert p.refusals == {"using": 1, "#requires": 1, "ambiguous: '#' inside a token": 1, "prescan_backstop_using": 1}
+    assert p.check(DATA_ONLY["requires-version"]) is None
+    assert sent == [DATA_ONLY["requires-version"]]
 
 
 def test_worker_reply_with_a_load_error_is_a_refusal(monkeypatch):
@@ -415,6 +519,64 @@ def test_worker_starts_with_scrubbed_environment_and_empty_cwd(monkeypatch, tmp_
     assert not os.path.exists(root)                              # a failed start leaves no temp directory
 
 
+def test_worker_temp_directory_removed_when_popen_raises_anything(monkeypatch, tmp_path):
+    seen: dict = {}
+
+    class Boom(BaseException):
+        pass
+
+    def fake_popen(args, **kw):
+        seen["cwd"] = kw["cwd"]
+        raise Boom()
+
+    monkeypatch.setattr(parsing.subprocess, "Popen", fake_popen)
+    with pytest.raises(Boom):
+        PowerShellParser(pwsh=str(tmp_path / "pwsh-stand-in"))
+    assert not os.path.exists(os.path.dirname(seen["cwd"]))
+
+
+class _FakeProc:
+    def __init__(self) -> None:
+        self.waits: list = []
+        self.alive = True
+
+    def poll(self):
+        return None if self.alive else 0
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        self.alive = False
+        return 0
+
+
+def test_worker_root_removal_retries_once_after_the_child_exits(monkeypatch, tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    real_rmtree = shutil.rmtree
+    calls: list = []
+
+    def flaky_rmtree(path, *a, **kw):
+        calls.append(path)
+        if len(calls) == 1:
+            raise PermissionError("in use by the child")
+        real_rmtree(path, *a, **kw)
+
+    monkeypatch.setattr(parsing.shutil, "rmtree", flaky_rmtree)
+    proc = _FakeProc()
+    parsing._remove_worker_root(str(root), proc)
+    assert len(calls) == 2 and proc.waits == [parsing._WORKER_EXIT_WAIT_S] and not root.exists()
+
+
+def test_worker_root_removal_failure_is_logged(monkeypatch, tmp_path, caplog):
+    def stuck_rmtree(path, *a, **kw):
+        raise PermissionError("still in use")
+
+    monkeypatch.setattr(parsing.shutil, "rmtree", stuck_rmtree)
+    with caplog.at_level("WARNING", logger=parsing.__name__):
+        parsing._remove_worker_root(str(tmp_path / "root"), _FakeProc())
+    assert any("could not remove pwsh worker temp directory" in r.getMessage() for r in caplog.records)
+
+
 @pytest.fixture(scope="module")
 def raw_ps():
     """A worker that tests drive through ``_ask`` (no pre-scan): only harmless local inputs go through it."""
@@ -441,9 +603,20 @@ def test_bypasses_really_trigger_a_lookup_in_pwsh(raw_ps, ps):
 
 @needs_pwsh
 def test_data_only_documents_load_nothing_and_pass(raw_ps, ps):
+    """pwsh loads nothing for these; check() passes them unless their data spells a directive (text backstop)."""
     for name, doc in DATA_ONLY.items():
         assert _load_errors(raw_ps, doc) == "", name
-        assert ps.check(doc) not in ("load_directive", "prescan_untokenizable"), name
+        expected = "load_directive" if name in DATA_REFUSED_BY_BACKSTOP else None
+        assert ps.check(doc) == expected, name
+
+
+@needs_pwsh
+def test_empty_assembly_name_is_a_syntax_error_not_a_lookup(raw_ps):
+    # Minimised from the reviewer's fuzz seed 11: pwsh reports MissingAssemblyNameSpecification for an empty assembly
+    # part. It is a parse-time syntax error, not a lookup report (the same literal with a named, nonexistent assembly
+    # reports nothing at parse time); the worker refuses it anyway because the ErrorId names an assembly.
+    assert _load_errors(raw_ps, "[a,]\n") == "MissingAssemblyNameSpecification"
+    assert _load_errors(raw_ps, f"[a,{ASM}]\n") == ""
 
 
 @needs_pwsh
