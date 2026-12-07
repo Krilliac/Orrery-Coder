@@ -690,7 +690,16 @@ _SQL_REQUIRED = {"select": "from", "with": "select", "insert": ("values", "selec
 # string and operator characters, at most _SQL_EXPR_MAX_TOKENS tokens.
 _SQL_EXPR_CHARS = re.compile(r"[\w.*,()'\"`\[\]=<>!+\-/%:| \t;]{1,200}")
 _SQL_EXPR_MAX_TOKENS = 6
-_SQL_EVIDENCE = re.compile(r"[,=*(;<>]|\w\.\w")  # syntax a statement must show somewhere (not keywords alone)
+# SQL structure a statement must show somewhere (keywords, commas and brackets alone are not enough: verse and
+# headings have them): an operator or "*", a ";" terminator, a call "count(", a dotted name "u.id" (two or more
+# characters after the dot, so "D.C" is not one), a snake_case name or a variable or parameter ("@t", "$1"); or, on
+# its words, a clause pair such as "group by" / "order by" / "primary key" / "not null", a join or a values list; in
+# a create statement also a column type ("id integer").
+_SQL_EVIDENCE = re.compile(r"[=*;<>]|\w\(|[A-Za-z_]\w*\.[A-Za-z_]\w|[A-Za-z0-9]_[A-Za-z0-9]|@[A-Za-z_]|\$\d")
+_SQL_EVIDENCE_WORDS = re.compile(r"\b(?:(?:group|order|partition)\s+by|primary\s+key|not\s+null|join|values"
+                                 r"|references)\b")
+_SQL_CREATE_WORDS = re.compile(_SQL_EVIDENCE_WORDS.pattern + r"|\b(?:int|integer|bigint|smallint|serial|varchar|char"
+                               r"|text|numeric|decimal|real|float|double|boolean|bool|date|datetime|timestamp|blob)\b")
 _SQL_STRIP = re.compile(r"'[^'\n]{0,300}'|\"[^\"\n]{0,300}\"|--\s.*$")  # literals and "-- " comments
 _SENTENCE_PUNCT = re.compile(r"[.!?](?:\s|$)")
 
@@ -717,8 +726,9 @@ def _mark_sql_statements(lines: list[str], kinds: list[int]) -> None:
     """A head line (``_SQL_HEAD``) followed by continuation lines (``_SQL_CONT_KW`` at the start, or a short
     expression line), all passing ``_sql_line_ok``, ending at a line that ends with ";" or before a blank line or the
     end of the text; at least two lines, at least one continuation line starting with a clause keyword, the keyword the
-    statement needs (select ... from, update ... set, ...), and some SQL syntax (``_SQL_EVIDENCE``): every line
-    becomes CODE. A rejected statement is skipped as a whole (no rescans: linear)."""
+    statement needs (select ... from, update ... set, ...), and SQL structure (``_SQL_EVIDENCE`` on a line, or
+    ``_SQL_EVIDENCE_WORDS``, in a create statement ``_SQL_CREATE_WORDS``, on its words): every line becomes CODE. A
+    rejected statement is skipped as a whole (no rescans: linear)."""
     n = len(lines)
     i = 0
     while i < n:
@@ -750,7 +760,10 @@ def _mark_sql_statements(lines: list[str], kinds: list[int]) -> None:
                 words.update(_sql_words(lines[k]))
             need = _SQL_REQUIRED[head]
             need_any = (need,) if isinstance(need, str) else need
-            if any(w in words for w in need_any) and any(_SQL_EVIDENCE.search(lines[k]) for k in range(i, j + 1)):
+            words_rx = _SQL_CREATE_WORDS if head == "create" else _SQL_EVIDENCE_WORDS
+            if any(w in words for w in need_any) and (
+                    any(_SQL_EVIDENCE.search(lines[k]) for k in range(i, j + 1))
+                    or any(words_rx.search(" ".join(_sql_words(lines[k]))) for k in range(i, j + 1))):
                 for k in range(i, j + 1):
                     kinds[k] = CODE
         i = j + 1
@@ -825,6 +838,16 @@ _YAML_KEY = re.compile(r"( *)(- +)?([a-z_][\w.-]{0,40}):(?:[ ]+(\S.{0,120}))?")
 _YAML_ITEM = re.compile(r"( *)(- +)(\S.{0,120})")
 _YAML_MIN_LINES = 3
 _YAML_MIN_KEYS = 3
+# Nesting alone is not enough: an outline of lower-case words ("pros:" / "  price: cheap for what you get",
+# "ingredients:" / "  flour: 2 cups") has it too. A block needs one line with configuration syntax: a key with "_",
+# "-" or "." or in camelCase ("runs-on", "max_size", "apiVersion"), or a value that is a boolean or null, a quoted
+# string, a dotted version ("1.0.0"), a flow list or map, an anchor or alias, a template ("${x}", "{{ x }}",
+# "<%= x %>"), a URL, a path or a reference ("actions/checkout", "nginx:1.19", "a=b", "x@v4"). Plain numbers, times
+# and words are not.
+_YAML_CODE_KEY = re.compile(r"[\w.-]*(?:[_.-]|[a-z][A-Z])[\w.-]*")
+_YAML_CODE_VALUE = re.compile(
+    r"(?:true|false|null|~|[\"'].*[\"']|v?\d+\.\d+\.\d+\S*|[\[{&*!|<>].*)"
+    r"|\S*(?:[A-Za-z_]/[A-Za-z_.]|[A-Za-z]:[\w/]|\$\{|\{\{|://|[\w)]=|\w@\w)\S*")
 
 
 def _mark_yaml_blocks(lines: list[str], kinds: list[int]) -> None:
@@ -832,14 +855,16 @@ def _mark_yaml_blocks(lines: list[str], kinds: list[int]) -> None:
     for indentation, values without sentence punctuation). Indentation must be consistent: after a parent key the
     next line is deeper than the key (or a "- " item at the key's column), otherwise a line returns to a column that is
     still open; a "- key: value" item opens the column of its key. A stretch of at least ``_YAML_MIN_LINES`` lines with
-    ``_YAML_MIN_KEYS`` keys and two parent keys or three open levels becomes CODE. Linear: the scan resumes at the
-    line that ended a stretch."""
+    ``_YAML_MIN_KEYS`` keys, two parent keys or three open levels, and one line with configuration syntax
+    (``_YAML_CODE_KEY`` / ``_YAML_CODE_VALUE``) becomes CODE. Linear: the scan resumes at the line that ended a
+    stretch."""
     n = len(lines)
     i = 0
     while i < n:
         j = i
         stack: list[int] = []  # open indentation columns
         keys = parents = depth = 0
+        evidence = False
         parent_col = -1  # column of the previous line's key when it was a parent key, else -1
         while j < n and kinds[j] >= 0:
             ln = lines[j].rstrip()
@@ -853,6 +878,8 @@ def _mark_yaml_blocks(lines: list[str], kinds: list[int]) -> None:
                 break
             if value and _SENTENCE_PUNCT.search(value):
                 break
+            evidence = evidence or (mk is not None and _YAML_CODE_KEY.fullmatch(mk.group(3)) is not None) \
+                or (value != "" and _YAML_CODE_VALUE.fullmatch(value) is not None)
             col = ind + len(dash)  # where this line's key (or item value) starts
             if not stack:
                 stack.append(ind)
@@ -873,7 +900,7 @@ def _mark_yaml_blocks(lines: list[str], kinds: list[int]) -> None:
             parent_col = col if mk is not None and not value else -1
             keys += mk is not None
             j += 1
-        if j - i >= _YAML_MIN_LINES and keys >= _YAML_MIN_KEYS and (parents >= 2 or depth >= 3):
+        if j - i >= _YAML_MIN_LINES and keys >= _YAML_MIN_KEYS and (parents >= 2 or depth >= 3) and evidence:
             for k in range(i, j):
                 kinds[k] = CODE
         i = max(j, i + 1)
@@ -926,12 +953,13 @@ _MINIFIED_MIN_DENSITY = 0.08
 def _is_minified(s: str) -> bool:
     """A stripped line of at least ``_MINIFIED_MIN_CHARS`` characters whose first ``_MINIFIED_WINDOW`` characters hold
     at most ``_MINIFIED_MAX_SPACE_FRAC`` spaces or tabs, at least ``_MINIFIED_MIN_DENSITY`` of ";{}()=", three ";",
-    two braces or six parentheses, and no TeX markup. O(min(len(s), _MINIFIED_WINDOW))."""
+    two braces (bundles always have blocks; chemical notations such as SMILES and InChI, dense in "();=", have none)
+    and no TeX markup. O(min(len(s), _MINIFIED_WINDOW))."""
     if len(s) < _MINIFIED_MIN_CHARS:
         return False
     w = s[:_MINIFIED_WINDOW]
     semi, brace, paren = w.count(";"), w.count("{") + w.count("}"), w.count("(") + w.count(")")
-    if semi < 3 or (brace < 2 and paren < 6):
+    if semi < 3 or brace < 2:
         return False
     if w.count(" ") + w.count("\t") > _MINIFIED_MAX_SPACE_FRAC * len(w):
         return False

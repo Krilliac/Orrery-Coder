@@ -470,14 +470,17 @@ def _validate_aliases(raw: Mapping[str, Any]) -> None:
 # ``long_names``: "Eclipse Distribution License 1.0" -> BSD-3-Clause is refused, because "eclipse" is a copyleft
 # marker (the Eclipse Public License). Supporting it needs an explicit allow in this module (a reviewed code change,
 # like ``_ALIAS_KEYS_ALLOWED``), never a policy entry.
-_LONG_SA_COMPACT = ("bysa", "cdlasharing", "agreementsharing", "gnufreedocumentation")
+_LONG_SA_COMPACT = ("bysa", "cdlasharing", "agreementsharing", "gnufreedocumentation", "gnufdl")
 _LONG_COPYLEFT_COMPACT = ("mozilla", "eclipse", "affero", "serversidepublic", "eupl", "europeanunionpublic",
                           "businesssource", "odbl", "opendatabase", "generalpublic", "lessergeneralpublic", "cecill",
                           "opensoftware", "commondevelopmentanddistribution", "reciprocalpublic",
-                          "microsoftreciprocal", "sleepycat", "copyleft")
-# Short copyleft ids and "GNU" count only as whole words (optionally followed by a version: "GPLv3", "OSL-3.0"), so
-# "Magnus Permissive License" holds no "gnu" and "Oslo" no "osl".
-_LONG_COPYLEFT_WORD = re.compile(r"(?<![a-z0-9])(gnu|[al]?gpl|osl|cddl|rpl|ms[\s-]?rl|cecill)(?:v?\d[\d.]*)?(?![a-z])")
+                          "microsoftreciprocal", "sleepycat", "copyleft", "gnugpl", "gnulgpl", "gnuagpl")
+# Short copyleft ids and "GNU" count only as whole words (optionally followed by a version and "only", "orlater" or
+# "plus": "GPLv3", "OSL-3.0", "GPLv2orlater"), so "Magnus Permissive License" holds no "gnu" and "Oslo" no "osl".
+# "GNU" glued to an id is caught on the compact form instead: "gnugpl", "gnulgpl", "gnuagpl" (copyleft above) and
+# "gnufdl" (share-alike above), so "XGNUGPL" and "GNUFDL" cannot escape the floor.
+_LONG_COPYLEFT_WORD = re.compile(
+    r"(?<![a-z0-9])(gnu|[al]?gpl|osl|cddl|rpl|ms[\s_-]?rl|cecill)(?:v?\d[\d.]*)?(?:only|orlater|plus)?(?![a-z])")
 _LONG_RESTRICT_COMPACT = ("commercial", "personaluse", "researchonly", "researchuseonly")
 
 

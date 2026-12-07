@@ -2958,6 +2958,9 @@ def test_lane_c3_sql_statement_recogniser_forms():
         ["update orders", "set status = 'closed'", "where total = 0;"],
         ["delete from sessions", "where expired = 1;"],
         ["create table invoice (", "  id integer primary key,", "  total numeric", ");"],
+        # no ";", no operator: column types (create) and a T-SQL variable are the SQL structure
+        ["create table invoice (", "  id integer", "  total numeric", ")"],
+        ["insert into @t", "select 168, 1, 'open' union", "select 164, 2, 'closed'"],
     ]
     for st in stmts:
         kinds = [pq.code_line_kind(ln, ex) for ln in st]
@@ -2968,8 +2971,9 @@ def test_lane_c3_sql_statement_recogniser_forms():
             doc = prose(8, seed=2) + NL + NL + block + NL + NL + prose(8, seed=3)
             sp = pq.split_exempt(doc, ex)
             assert sp.code_chars == len(block) + 1 and sp.code_spans == 1, (st, sp.code_chars)
-    # a statement needs its companion keyword, SQL syntax and an end (";", a blank line or the end of the text)
-    for st in (["select name", "where id = 1;"], ["select a, b", "from t", "This query returns every row."],
+    # a statement needs its companion keyword, SQL syntax and an end (";", a blank line or the end of the text); each
+    # of these has the other two
+    for st in (["select name", "where id = 1;"], ["select t.id, t.name", "from t", "This query returns every row."],
                ["update t", "where a = 1;"]):
         kinds = [pq.code_line_kind(ln, ex) for ln in st]
         pq._mark_sql_statements(st, kinds)
@@ -2991,7 +2995,12 @@ def test_lane_c3_sql_statement_recogniser_keeps_prose():
             "Select Committee Reports," + NL + "From Regional Archives," + NL + "Where Available;",
             # verse and a status note
             "With every step" + NL + "from dawn to dusk" + NL + "where rivers run" + NL + "and grasses grow;",
-            "update:" + NL + "fixed it, thanks" + NL + "set the flag"):
+            "update:" + NL + "fixed it, thanks" + NL + "set the flag",
+            # commas, bracketed words and an initialism are not SQL structure
+            "select, gather" + NL + "from fields, rivers" + NL + "and hills, valleys" + NL + "where rain, snow" + NL
+            + "or wind, falls",
+            "delete, erase" + NL + "from memory, mind" + NL + "where grief (once) lived",
+            "SELECT COMMITTEE ON INTELLIGENCE (1976)" + NL + "FROM SENATE, HOUSE" + NL + "WHERE: WASHINGTON, D.C"):
         lines = doc.split(NL)
         kinds = [pq.code_line_kind(ln, ex) for ln in lines]
         pq._mark_sql_statements(lines, kinds)
@@ -3004,7 +3013,7 @@ def test_lane_c3_json_yaml_makefile_and_minified_blocks_are_code():
     blocks = {
         "json": NL.join(["{", '  "name": "orrery",', '  "version": "1.0.0",', '  "dependencies": {',
                          '    "left-pad": "^1.3.0",', '    "flags": [1, 2, true, null]', "  }", "}"]),
-        "yaml": NL.join(["version: 2", "services:", "  web:", "    image: nginx", "    ports:", "      - 80:80",
+        "yaml": NL.join(["version: 2", "services:", "  web:", "    image: nginx", "    ports:", '      - "80:80"',
                          "  db:", "    image: postgres"]),
         "yaml_ci": NL.join(["name: build", "on: push", "jobs:", "  test:", "    runs-on: ubuntu-latest", "    steps:",
                             "      - uses: actions/checkout", "        with:", "          depth: 1",
@@ -3021,6 +3030,41 @@ def test_lane_c3_json_yaml_makefile_and_minified_blocks_are_code():
         assert sp.code_spans == 1, name
         off = pq.split_exempt(doc, prof("web_rule")["exempt"])
         assert off.code_chars == 0, name  # web_rule and books_pd detect nothing
+
+
+def test_lane_c3_json_blocks_need_three_lines():
+    assert pq._JSON_MIN_LINES == 3
+    two = ['{"a": 1,', '"b": 2}']
+    three = ['{"a": 1,', '"b": 2,', '"c": 3}']
+    kinds = [pq.PROSE] * 2
+    pq._mark_json_blocks(two, kinds)
+    assert kinds == [pq.PROSE] * 2  # a two-line block is left to per-line scoring
+    kinds = [pq.PROSE] * 3
+    pq._mark_json_blocks(three, kinds)
+    assert kinds == [pq.CODE] * 3
+
+
+def test_lane_c3_yaml_needs_configuration_syntax():
+    # the same outline becomes YAML once one line has configuration syntax (a snake_case key, a quoted string, a
+    # boolean, a version, a path, a camelCase key, a template)
+    base = ["server:", "  host: localhost", "  port: 8080", "database:", "  user: admin"]
+    kinds = [pq.PROSE] * len(base)
+    pq._mark_yaml_blocks(base, kinds)
+    assert kinds == [pq.PROSE] * len(base)
+    for line in ("  max_conn: 10", '  name: "main"', "  debug: true", "  version: 1.2.0", "  root: srv/data",
+                 "  apiVersion: v1", "  root: <%= storage_root %>"):
+        lines = base + [line]
+        kinds = [pq.PROSE] * len(lines)
+        pq._mark_yaml_blocks(lines, kinds)
+        assert kinds == [pq.CODE] * len(lines), line
+    # configuration syntax does not replace the structural rules: flat key lists (no nesting), fewer than three keys
+    # and sentence values are still left alone
+    for lines in (["name: my_app", "version: 1.2.0", "debug: true", "port: 8080"],
+                  ["pros:", '- "cheap"', '- "fast"', "cons:", '- "slow"'],
+                  ["notes:", "  first_note: The town grew.", "  second: It burned down.", "other:", "  x: 1"]):
+        kinds = [pq.PROSE] * len(lines)
+        pq._mark_yaml_blocks(lines, kinds)
+        assert kinds == [pq.PROSE] * len(lines), lines
 
 
 def test_lane_c3_block_recognisers_keep_prose_lists_and_notes():
@@ -3048,6 +3092,8 @@ def test_lane_c3_block_recognisers_keep_prose_lists_and_notes():
         "long_prose_line": ("The town (founded 1820) grew; its mills (three) ran day and night; the river gave "
                             "power; ") * 4,
         "wiki_template": "{{Infobox settlement|name=Foo|population=1234|area=12|elevation=100|website=x}}" * 3,
+        # a long line dense in "{};" with ordinary word spacing: set notation, not a bundle
+        "set_notation": "Each set {a, b} is closed; " * 10,
         # a long line dense in "();" but with ordinary word spacing (more than 200 characters)
         "enumeration": "The kit holds " + " ".join(f"({r}) a {w};" for r, w in zip(
             "i ii iii iv v vi vii viii ix x xi xii xiii xiv xv xvi".split(),
@@ -3055,6 +3101,18 @@ def test_lane_c3_block_recognisers_keep_prose_lists_and_notes():
             .split())),
         # a sentence ending in a colon before tab-indented code is an introduction, not a Makefile rule
         "intro_tab_code": NL.join(["Here is the fix:", "\tx = foo(y);", "\tz = bar(x);"]),
+        # nested lower-case outlines: YAML structure, but no configuration syntax on any line
+        "pros_outline": NL.join(["pros:", "  price: cheap for what you get", "  size: fits in a pocket", "cons:",
+                                 "  battery: dies after a day"]),
+        "terms_outline": NL.join(["terms:", "  river: a large natural stream of water", "  brook: a small stream",
+                                  "places:", "  ford: a shallow place in a river"]),
+        "recipe_outline": NL.join(["ingredients:", "  flour: 2 cups", "  sugar: 1 cup", "method:", "  bake: 30 minutes",
+                                   "  cool: overnight"]),
+        "schedule_outline": NL.join(["monday:", "  open: 9:00", "  close: 17:00", "tuesday:", "  open: 9:00"]),
+        # chemical notation: dense in "();=" with few spaces, but no braces
+        "smiles": "SMILES=CC(C)CC1=CC=C(C=C1)C(C)C(=O)O;InChI=1S/C13H18O2/c1-9(2)8-11-4-6-12(7-5-11)10(3)13(14)15"
+                  "/h4-7,9-10H,8H2,1-3H3,(H,14,15);Formula=C13H18O2;Mass=206.28;Ring=(C1=CC=CC=C1);Chain=(CC(C)C)"
+                  ";Cas=15687-27-1;Index=3672;Key=HEFNNWSXXWATRW",
     }
     for name, d in docs.items():
         lines = d.split(NL)
@@ -3084,6 +3142,12 @@ def test_lane_c3_long_run_of_weak_lines_splits_the_run():
     assert ex["code_max_noncode_gap"] == 6
     doc7 = NL.join(code + weak[:7] + ["z = bar(q);"])
     assert pq.split_exempt(doc7, ex).code_chars == len(NL.join(code)) + 1
+    # the limit is exact on a failing run too: 3 CODE, 6 WEAK, 1 CODE (4 of 10) is not cut at a gap of 6 (nothing is
+    # removed), while 3 CODE, 7 WEAK, 1 CODE is cut and its first part stands
+    doc3_6 = NL.join(code[:3] + weak[:6] + ["z = bar(q);"])
+    assert pq.split_exempt(doc3_6, ex).code_chars == 0
+    doc3_7 = NL.join(code[:3] + weak[:7] + ["z = bar(q);"])
+    assert pq.split_exempt(doc3_7, ex).code_chars == len(NL.join(code[:3])) + 1
     # the limit is a setting: with 20 the diluted run is one piece again and nothing is removed
     raw = copy.deepcopy(dict(CFG.raw))
     raw["families"]["textbooks"]["exempt"]["code_max_noncode_gap"] = 20
@@ -3187,7 +3251,11 @@ def test_lane_c3_fixture_has_no_copied_stdlib_text():
     ("Reciprocal Public License 1.5", "MIT"), ("RPL Terms", "MIT"), ("Microsoft Reciprocal License", "MIT"),
     ("MS-RL Terms", "MIT"), ("Sleepycat License", "MIT"), ("Copyleft Free Licence", "MIT"), ("GPLv3 Terms", "MIT"),
     ("Personal Use Only Licence", "MIT"), ("Academic Research Only License", "MIT"),
-    ("Research Use Only Terms", "MIT")])
+    ("Research Use Only Terms", "MIT"),
+    # "GNU" glued to an id (the classifier reads these as unknown, so only the floor refuses them)
+    ("GNUFDL", "MIT"), ("GNUFDL 1.3", "MIT"), ("XGNUGPL", "MIT"), ("TheGNUGPLv3", "MIT"), ("ProjectGNUGPL", "MIT"),
+    ("GNULGPL Terms", "MIT"), ("GNUAGPL Terms", "MIT"), ("GNUFDL", "CC-BY-4.0"),
+    ("MS_RL Terms", "MIT"), ("GPLv2orlater", "MIT"), ("GPLv2only License", "MIT"), ("LGPLv2.1plus Terms", "MIT")])
 def test_lane_c3_long_names_with_new_copyleft_or_restrictive_markers_are_refused(name, target):
     raw = _policy_raw()
     raw["long_names"][name] = target
@@ -3211,7 +3279,11 @@ def test_lane_c3_restrictive_and_eclipse_long_names_stay_refused(name, target):
 @pytest.mark.parametrize("name,target", [
     ("Magnus Permissive License", "MIT"), ("Gnuplot Permissive Terms", "MIT"), ("Oslo Permissive License", "MIT"),
     ("Sleepycat License", "GPL-3.0"), ("General Public License v3", "GPL-3.0"),
-    ("Personal Use Only Licence", "CC-BY-NC-4.0")])
+    ("Personal Use Only Licence", "CC-BY-NC-4.0"),
+    # a word that ends in a marker holds no marker either ("Vosl", "Bagnu")
+    ("Vosl Permissive License", "MIT"), ("Bagnu Permissive License", "MIT"),
+    # a glued GFDL name may still map to a GFDL id
+    ("GNUFDL", "GFDL-1.3"), ("XGNUGPL", "GPL-3.0")])
 def test_lane_c3_long_names_with_words_containing_markers_or_matching_targets_are_accepted(name, target):
     # "gnu" and the short ids are whole-word markers: "Magnus" and "Gnuplot" hold no "GNU"
     raw = _policy_raw()
