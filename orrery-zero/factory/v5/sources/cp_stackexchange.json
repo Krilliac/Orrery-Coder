@@ -1,0 +1,29 @@
+{
+  "attribution_text": "",
+  "dataset_id": "common-pile/stackexchange_filtered",
+  "disabled_reason": "",
+  "enabled": true,
+  "exclude_globs": [],
+  "family": "qa",
+  "file_globs": [
+    "stackexchange-dolma-*.json.gz"
+  ],
+  "gated": false,
+  "id_field": "id",
+  "licence": null,
+  "licence_field": "metadata.license",
+  "licence_url": "https://huggingface.co/datasets/common-pile/stackexchange_filtered",
+  "max_docs": null,
+  "max_download_bytes": 4294967296,
+  "max_files": null,
+  "name": "cp_stackexchange",
+  "notes": "Common Pile v0.1 Stack Exchange (filtered). Question+comments+answers per document; per-doc CC-BY-SA licences. Fields text, id, metadata.license, metadata.url confirmed on a real 5-doc sample of stackexchange-dolma-0008.json.gz (2026-12-06).",
+  "provenance": "human",
+  "revision": "c0ac7373830c688a43fc12d1988c4b19ccd884ab",
+  "schema": "orrery-v5-source-v1",
+  "text_field": "text",
+  "unverified_fields": [
+    "licence_field vocabulary: only ['Creative Commons - Attribution Share-Alike - https://creativecommons.org/licenses/by-sa/3.0/'] seen in a 5-doc sample of stackexchange-dolma-0008.json.gz (2026-12-06); other values in the dataset not read"
+  ],
+  "url_field": "metadata.url"
+}

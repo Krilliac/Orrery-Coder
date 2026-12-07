@@ -1,0 +1,29 @@
+{
+  "attribution_text": "",
+  "dataset_id": "common-pile/python_enhancement_proposals_filtered",
+  "disabled_reason": "",
+  "enabled": true,
+  "exclude_globs": [],
+  "family": "open_licensed",
+  "file_globs": [
+    "peps-dolma-*.json.gz"
+  ],
+  "gated": false,
+  "id_field": "id",
+  "licence": null,
+  "licence_field": "metadata.license",
+  "licence_url": "https://huggingface.co/datasets/common-pile/python_enhancement_proposals_filtered",
+  "max_docs": null,
+  "max_download_bytes": 4294967296,
+  "max_files": null,
+  "name": "cp_peps",
+  "notes": "Common Pile v0.1 Python Enhancement Proposals (filtered); one 3.7 MB file. Fields text, id, metadata.license, metadata.url confirmed on a real 5-doc sample of peps-dolma-0000.json.gz (2026-12-06).",
+  "provenance": "human",
+  "revision": "582170907dd303c207770fceacd38e6abf133edc",
+  "schema": "orrery-v5-source-v1",
+  "text_field": "text",
+  "unverified_fields": [
+    "licence_field vocabulary: only ['Public Domain'] seen in a 5-doc sample of peps-dolma-0000.json.gz (2026-12-06); other values in the dataset not read"
+  ],
+  "url_field": "metadata.url"
+}
