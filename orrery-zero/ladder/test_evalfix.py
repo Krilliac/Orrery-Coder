@@ -291,30 +291,40 @@ def test_null_false_keep_rate_stays_at_or_below_about_one_percent_for_n4_to_12(n
     assert keeps / trials < 0.016
 
 
-def test_costly_false_keep_rate_never_exceeds_the_plain_rate():
+def test_costly_false_keep_rate_equals_the_plain_rate_when_the_floor_does_not_bind():
     rng = np.random.default_rng(5)
     trials = 6000
-    for n in (2, 3, 4):
+    for n in (2, 3, 4, 6):
         g = rng.standard_normal((trials, n))
         base = {s: 0.0 for s in range(n)}
-        plain = costly = 0
         for row in g:
             cand = {s: -float(row[s]) for s in range(n)}
-            p = L.decide(base, cand, noise_floor=1e-12)["verdict"] == "KEEP"
-            c = L.decide(base, cand, noise_floor=1e-12, export_cost=True)["verdict"] == "KEEP"
-            assert not (c and not p)  # the premium only ever removes KEEPs
-            plain += p
-            costly += c
-        assert costly <= plain and costly / trials < plain / trials + 1e-12
+            p = L.decide(base, cand, noise_floor=1e-12)
+            c = L.decide(base, cand, noise_floor=1e-12, export_cost=True)
+            assert p["bar"] == c["bar"] and p["verdict"] == c["verdict"]  # unit noise >> floor: the premium is invisible
 
 
-def test_costly_bar_is_mult_spread_or_twice_the_larger_of_spread_and_floor():
+def test_costly_bar_is_mult_spread_or_twice_the_floor():
     d = L.decide({1: 0.0, 2: 0.0, 3: 0.0}, {1: -0.098, 2: -0.131, 3: -0.087}, export_cost=True)
-    assert d["spread"] == pytest.approx(0.044) and d["bar"] == pytest.approx(2 * 0.044)  # 2 x spread beats 1.5 x spread
+    assert d["spread"] == pytest.approx(0.044) and d["bar"] == pytest.approx(1.5 * 0.044)  # 1.5 x range, floor 0.006 far below
     d = L.decide({1: 0.0, 2: 0.0}, {1: -0.01, 2: -0.01}, noise_floor=0.006, export_cost=True)
     assert d["bar"] == pytest.approx(0.012)  # zero spread: 2 x floor
     d = L.decide({1: 0.0, 2: 0.0}, {1: -1.0, 2: -1.1}, export_cost=True)
-    assert d["bar"] == pytest.approx(3.16 * 0.1)  # n=2: the multiplier (3.16) beats 2 x spread
+    assert d["bar"] == pytest.approx(3.16 * 0.1)  # n=2: the multiplier bar, same as a plain arm
+
+
+def test_costly_power_at_3_sigma_does_not_fall_as_n_grows():
+    rng = np.random.default_rng(11)
+    trials = 20_000
+    power = []
+    for n in range(2, 13):
+        g = rng.standard_normal((trials, n)) + 3.0  # paired gains ~ N(3, 1), floor 1e-12 negligible
+        base = {s: 0.0 for s in range(n)}
+        keeps = sum(L.decide(base, {s: -float(row[s]) for s in range(n)}, noise_floor=1e-12, export_cost=True)["verdict"] == "KEEP"
+                    for row in g)
+        power.append(keeps / trials)
+    assert all(b >= a - 0.015 for a, b in zip(power, power[1:])), power  # monotone up to Monte-Carlo noise
+    assert power[-1] > 0.9 and power[-1] > power[0]
 
 
 def test_c1_like_costly_arm_with_three_seeds_keeps():
@@ -324,7 +334,7 @@ def test_c1_like_costly_arm_with_three_seeds_keeps():
     cand = {1337: 2.000 - 0.098, 2027: 2.000 - 0.131, 3407: 2.000 - 0.087}
     d = L.decide(base, cand, export_cost=True)
     assert d["mean_gain"] == pytest.approx(0.105333, abs=1e-5)
-    assert d["bar"] == pytest.approx(0.088) and d["costly"]
+    assert d["bar"] == pytest.approx(0.066) and d["costly"]
     assert d["decision"] == "KEEP" and d["verdict"] == "KEEP"
     # the same numbers on the receipts path (summarize)
     d2 = L.decide(base, cand, toks_cost=0.2)

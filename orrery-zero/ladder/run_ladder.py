@@ -2089,7 +2089,7 @@ def decide(
     gain_s = base[s] - cand[s] on the seeds both rungs share (the seed fixes the data order); seeds that are not shared
     are ignored and listed in ``unshared_seeds``. spread = max(gain) - min(gain) (= |g1 - g2| for two seeds);
     bar = max(spread_mult(n) x spread, ``noise_floor``); when the change costs GGUF export or more than 10% tok/s the KEEP
-    bar is max(spread_mult(n) x spread, 2 x max(spread, ``noise_floor``)), so it is never below the plain bar. KEEP: every gain > 0 and mean gain > bar. DROP: every gain < 0 and -mean gain > the undoubled bar. TIE
+    bar is max(spread_mult(n) x spread, 2 x ``noise_floor``): the same false-KEEP control as a plain arm plus a doubled floor. KEEP: every gain > 0 and mean gain > bar. DROP: every gain < 0 and -mean gain > the plain bar. TIE
     otherwise. Fewer than 2 shared seeds: INSUFFICIENT. Exactly 2: the verdict reads ``KEEP(provisional n=2)`` /
     ``DROP(provisional n=2)`` (``verdict`` holds the bare token, ``provisional`` is True). Any FAILED / CORRUPT seed named in
     ``failed_seeds`` (labels or {label: status}) turns every verdict into ``INCOMPLETE(failed seeds: ...)``.
@@ -2107,9 +2107,10 @@ def decide(
     mult = spread_mult(len(common))
     costly = bool(export_cost) or (toks_cost is not None and toks_cost > 0.10)
     drop_bar = max(mult * spread, float(noise_floor))
-    # the cost premium is "2x the noise or 2x the floor" on top of the multiplied bar, never mult x 2 x spread (that made a
-    # costly arm need 6.32x the paired range at n=2 and kept the costly false-KEEP rate far below the plain one)
-    bar = max(mult * spread, 2.0 * max(spread, float(noise_floor))) if costly else drop_bar
+    # the cost premium is an effect-size premium (twice the floor), not a noise premium: a costly arm gets the same false-KEEP
+    # control as a plain one (mult x spread) and must also clear 2 x floor. Doubling the spread term as well made a costly arm
+    # need 6.32x the paired range at n=2 (it turned the C1 KEEP into TIE) and left no power at larger n
+    bar = max(mult * spread, 2.0 * float(noise_floor)) if costly else drop_bar
     out: dict[str, Any] = {
         "seeds_paired": common,
         "n_paired": len(common),
