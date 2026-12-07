@@ -74,7 +74,7 @@ How to read the table:
 `orrery/export_gguf.py` is a self-contained, streaming pure-Python GGUF v3 exporter (zero external `gguf` pip install needed):
 - **Dense GQA (`num_experts == 1`)** exports 1:1 to `general.architecture = "qwen3"`.
 - **FlexOlmo MoE (`num_experts > 1`, Engram-free)** exports 1:1 to `general.architecture = "glm4moe"` (routed Softmax top-k experts + shared expert + QK-RMSNorm + RoPE NEOX, ready for `Sonder-Inference`'s `--n-cpu-moe` Host-RAM expert offloading and `sonder-infer plan/serve/bench`).
-- Optional `--quantize Q8_0|Q4_K_M|TQ1_0|TQ2_0|NVFP4` wraps local `llama-quantize.exe` automatically.
+- Optional `--quantize Q8_0|Q4_K_M|TQ1_0|TQ2_0|NVFP4` runs `llama-quantize` from `--quantize-bin`, else `ORRERY_LLAMA_BIN_DIR`, else PATH (no install path is guessed; an error names these if none is found).
 - `tokenizer.ggml.add_bos_token` follows the tokenizer: `true` for tokenizers built by `train_lm.py` (their post-processor prepends `<bos>`, as every training document starts with it), else `tokenizer_config.json`'s `add_bos_token`, else `false`. The default chat template writes no BOS, and a custom template that writes one is refused when `add_bos_token` is true, so the prompt gets exactly one. Checked once by Antigravity on 2026-11-28 against `llama-server` (single-BOS parity for `qwen3` and `glm4moe` exports); no test in this repo reproduces it.
 
 ```powershell
