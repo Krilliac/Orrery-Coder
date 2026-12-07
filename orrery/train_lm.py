@@ -1513,10 +1513,16 @@ def evaluate_val(
     ``byte_table`` (``int64[vocab]``, see ``orrery.bpb``) adds ``val_bpb`` and ``val_bytes``: the UTF-8 bytes of exactly
     the scored targets (``x[:, 1:]``, the tokens whose cross-entropy enters ``val_loss``; special tokens are 0 bytes)
     and the summed nll in bits per byte. Without it the result is unchanged.
+
+    ``val_batches`` are packed rows (several documents each). A model configured with ``intra_doc_mask`` trains with
+    per-document attention, so it is scored the same way (``packed_doc_mask=True`` into the forward); otherwise val
+    would run outside the training regime (O07-10). The result carries ``val_packed_doc_mask`` (bool) for the receipt.
     """
     was_training = model.training
     model.eval()
     raw_model = unwrap_model(model)
+    doc_mask = bool(getattr(getattr(raw_model, "config", None), "intra_doc_mask", False))
+    doc_kw: dict[str, Any] = {"packed_doc_mask": True} if doc_mask else {}
     loss_sum_t = torch.zeros((), device=device, dtype=torch.float32)
     val_tokens = 0
     bytes_t = torch.zeros((), dtype=torch.int64) if byte_table is not None else None
@@ -1535,15 +1541,15 @@ def evaluate_val(
             with training_autocast(device):
                 if supports_pure_ce:
                     try:
-                        out = model(input_ids=xb, labels=xb, return_pure_ce=True)
+                        out = model(input_ids=xb, labels=xb, return_pure_ce=True, **doc_kw)
                     except TypeError:
                         supports_pure_ce = False
                         saved_mtp = getattr(raw_model, "mtp_heads", None)
                         raw_model.mtp_heads = None
                         mtp_disabled = True
-                        out = model(input_ids=xb, labels=xb)
+                        out = model(input_ids=xb, labels=xb, **doc_kw)
                 else:
-                    out = model(input_ids=xb, labels=xb)
+                    out = model(input_ids=xb, labels=xb, **doc_kw)
             ce = getattr(out, "ce_loss", None)
             loss_t = ce if ce is not None else out.loss
             # Weight by tokens so a smaller last batch (fixed token slice) does not skew the mean.
@@ -1566,6 +1572,7 @@ def evaluate_val(
         "val_ppl": round(math.exp(min(20.0, mean_loss)), 2),
         "val_batches": len(val_batches),
         "val_tokens": val_tokens,
+        "val_packed_doc_mask": doc_mask,
     }
     if bytes_t is not None:
         n_bytes = int(bytes_t.item())
@@ -1653,6 +1660,7 @@ def evaluate_val_families(
         "val_ppl": round(math.exp(min(20.0, total)), 2),
         "val_batches": sum(r["val_batches"] for r in per_family.values()),
         "val_tokens": sum(r["val_tokens"] for r in per_family.values()),
+        "val_packed_doc_mask": all(r["val_packed_doc_mask"] for r in per_family.values()),
         "family_val_loss": {n: {"val_loss": r["val_loss"], "val_ppl": r["val_ppl"], "val_tokens": r["val_tokens"]} for n, r in per_family.items()},
     }
     if byte_table is not None:

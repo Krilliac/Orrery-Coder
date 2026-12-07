@@ -101,12 +101,13 @@ def test_evaluate_val_without_a_table_is_unchanged(tok, table):
     model, batches = _model(vocab), _batches(vocab)
     plain = train_lm.evaluate_val(model, batches, CPU)
     # The exact key set and values measured at a0668ef (before byte_table existed).
-    assert set(plain) == {"val_loss", "val_ppl", "val_batches", "val_tokens"}
+    assert set(plain) == {"val_loss", "val_ppl", "val_batches", "val_tokens", "val_packed_doc_mask"}
     assert plain == {
         "val_loss": 6.2538, "val_ppl": 519.96, "val_batches": 2, "val_tokens": 2 * 16 + 3 * 8,
+        "val_packed_doc_mask": False,  # added by O07-10; the values above are the a0668ef ones
     }
     raw = train_lm.evaluate_val(model, batches, CPU, with_raw=True)
-    assert set(raw) == {"val_loss", "val_ppl", "val_batches", "val_tokens", "_raw_val_loss"}
+    assert set(raw) == {"val_loss", "val_ppl", "val_batches", "val_tokens", "val_packed_doc_mask", "_raw_val_loss"}
     with_table = train_lm.evaluate_val(model, batches, CPU, byte_table=table)
     assert {k: with_table[k] for k in plain} == plain
     assert set(with_table) - set(plain) == {"val_bpb", "val_bytes"}
