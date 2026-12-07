@@ -1803,17 +1803,33 @@ def test_mu_loss_adds_the_expected_term_before_backward_and_is_recorded(_ladder_
     calls = _spy_mu(monkeypatch)
     data = make_data_dir(tmp_path)
     out = tmp_path / "runs"
-    coef = 5e-3
+    coef = 1e7  # the fresh-init embedding mean is ~1e-4 per unit, so a large coef makes the term ~0.01-1 (visible)
     assert cli(tmp_path, tiny_rungs_doc({"optim_opts": {"mu_loss_coef": coef}}), data, out) == 0
     rec = json.loads(L.receipt_path(out, "A", 1).read_text(encoding="utf-8"))
     assert rec["status"] == "MEASURED" and not calls["center"]
     assert len(calls["mu"]) == len(calls["backward"]) == len(calls["forward"]) == 12  # grad_accum 1
     for (got, expect, c), fwd_loss, bwd_loss in zip(calls["mu"], calls["forward"], calls["backward"]):
-        assert c == coef and got > 0.0 and abs(got - expect) <= 1e-6 * max(1.0, expect)
+        assert c == coef and got > 1e-3 and abs(got - expect) <= 1e-4 * expect
         assert abs(bwd_loss - (fwd_loss + got)) <= 1e-4 * max(1.0, abs(bwd_loss))
     assert rec["train"]["mu_loss_coef"] == coef and rec["train"]["mu_centering"] is False
     # the reported train CE stays the pure main-head CE: it must not carry the mu term
     assert abs(rec["final"]["train_ce_last50"] - sum(calls["forward"]) / 12) < 1e-4
+
+
+def test_mu_loss_is_scaled_by_grad_accum(_ladder_tokenizer, tmp_path, monkeypatch):
+    """With grad_accum 2 each micro-batch backprops (CE + mu) / 2, so the mu term is coef * ||mean||^2 / accum."""
+    calls = _spy_mu(monkeypatch)
+    data = make_data_dir(tmp_path)
+    out = tmp_path / "runs"
+    coef = 1e7  # the fresh-init embedding mean is ~1e-4 per unit, so a large coef makes the term ~0.01-1 (visible)
+    extra = {"optim_opts": {"mu_loss_coef": coef}, "grad_accum": 2, "tokens": SEQ * BATCH * 2 * 12}
+    assert cli(tmp_path, tiny_rungs_doc(extra), data, out) == 0
+    rec = json.loads(L.receipt_path(out, "A", 1).read_text(encoding="utf-8"))
+    assert rec["status"] == "MEASURED"
+    assert len(calls["mu"]) == len(calls["backward"]) == len(calls["forward"]) == 24  # 12 steps x 2 micro-batches
+    for (got, expect, c), fwd_loss, bwd_loss in zip(calls["mu"], calls["forward"], calls["backward"]):
+        assert c == coef and got > 1e-3 and abs(got - expect) <= 1e-4 * expect
+        assert abs(bwd_loss - (fwd_loss + got) / 2.0) <= 1e-4 * max(1.0, abs(bwd_loss))
 
 
 def test_mu_defaults_leave_the_run_untouched(_ladder_tokenizer, tmp_path, monkeypatch):
