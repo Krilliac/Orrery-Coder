@@ -151,6 +151,20 @@ def test_visible_attribution_field_in_a_list_is_present():
     assert _run({"license": "CC-BY-4.0"}, {"url": ["", "http://x"], "doc_id": "d"}).verdict is Verdict.KEEP
 
 
+@pytest.mark.parametrize("url", ["\u3164", "\u2800", ["\u3164"], "\u115f\u1160", "\uffa0", " \u2800 \u3164 ",
+                                 "\u034f", "\u0301", ["\u2800", "\u200b"]])
+def test_invisible_character_only_attribution_field_is_missing(url):
+    for meta, up in (({"license": "CC-BY-4.0"}, {"url": url, "doc_id": "d"}),
+                     ({"license": "CC-BY-4.0", "url": url}, {"source_id": "a"})):
+        r = _run(meta, up)
+        assert r.verdict is Verdict.QUARANTINE and r.reason == "attribution_missing", (url, r)
+
+
+@pytest.mark.parametrize("url", ["http://x", "\u00e9", "\u4f8b", "x\u3164"])
+def test_visible_attribution_field_is_present(url):
+    assert _run({"license": "CC-BY-4.0"}, {"url": url, "doc_id": "d"}).verdict is Verdict.KEEP
+
+
 # ---- cycle 2: classification changed (list precedence, OR election, WITH under OR): NORMALIZER_VERSION bumped -------
 
 _SHA256_AT_5F5FBE5 = "8de9909f215ceba0d29a122085cd203c20c7452e5449dc81d7635985bb2f38f8"

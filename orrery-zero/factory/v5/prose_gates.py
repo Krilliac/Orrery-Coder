@@ -124,10 +124,18 @@ def _licence_ids(meta: Mapping[str, Any]) -> Union[list[str], str]:
     return out
 
 
+# Letters and symbols that render as nothing although their category is not a space/format/mark one: the Hangul fillers
+# (U+115F, U+1160, U+3164, U+FFA0) and the blank Braille pattern (U+2800).
+_INVISIBLE = frozenset({0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800})
+_INVISIBLE_CATEGORIES = frozenset({"Zs", "Zl", "Zp", "Cc", "Cf", "Cs", "Co", "Cn", "Mn", "Me"})
+
+
 def _visible(s: str) -> bool:
-    """True when the string holds a character that is neither whitespace nor a format character (Unicode Cf: zero-width
-    space/joiners, BOM, soft hyphen ...), so a zero-width space alone, or a BOM between spaces, is blank."""
-    return any(not ch.isspace() and unicodedata.category(ch) != "Cf" for ch in s)
+    """True when the string holds a visible character: printable, not whitespace, not a space/format/control/combining
+    mark/unassigned character (Unicode Z*, Cc, Cf, Cs, Co, Cn, Mn, Me) and not one of ``_INVISIBLE``. So a zero-width
+    space, a BOM between spaces, a Hangul filler or a blank Braille pattern alone is blank."""
+    return any(ch.isprintable() and not ch.isspace() and ord(ch) not in _INVISIBLE
+               and unicodedata.category(ch) not in _INVISIBLE_CATEGORIES for ch in s)
 
 
 def _present(v: Any) -> bool:

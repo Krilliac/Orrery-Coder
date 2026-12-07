@@ -184,7 +184,7 @@ def test_well_formed_permissive_expression_is_kept_with_notice(expr):
     ("MIT \u4ec5\u9650\u975e\u5546\u4e1a\u7528\u9014", "unknown_spdx"),  # Chinese: non-commercial use only
     ("MIT \U0001d40d\U0001d402", "restricted_spdx"),  # mathematical bold NC
     ("MIT \u00e9", "unknown_spdx"),
-    ("Apache-2.0 OR \uff27\uff30\uff2c", "copyleft_spdx"),  # fullwidth GPL
+    ("Apache-2.0 OR \uff27\uff30\uff2c", "copyleft_disjunction"),  # fullwidth GPL (a copyleft alternative: drop)
     ("CC-BY-4.0 \uff2e\uff23", "restricted_spdx"),
     ("CC-BY-4.0 \uff2e\uff24", "restricted_spdx"),
 ])
@@ -287,10 +287,14 @@ def test_or_with_an_unrecognised_alternative_elects_nothing(expr, reason):
         POL.check_dataset(expr)
 
 
-@pytest.mark.parametrize("expr", ["MIT OR CC-BY-NC-4.0", "MIT OR LicenseRef-NC", "MIT OR Apache-2.0"])
-def test_or_among_recognised_ids_still_elects(expr):
+@pytest.mark.parametrize("expr", ["MIT OR Apache-2.0", "MIT OR CC-BY-4.0", "CC0-1.0 OR MIT",
+                                  "MIT OR Apache-2.0 WITH LLVM-exception", "MIT OR (Apache-2.0 AND CC-BY-4.0)"])
+def test_or_among_admitted_ids_still_elects(expr):
     assert POL.evaluate_file_expression(expr)[0] is None, expr
-    assert _row_gate({"detected_licenses": [expr]}).verdict is Verdict.KEEP
+    meta = {"detected_licenses": [expr]}
+    assert _row_gate(meta).verdict is Verdict.KEEP and meta.get("notice_required") is True
+    s = _scan(expr)
+    assert s.drop_reason is None and s.quarantine_reason is None
 
 
 # ---- cycle 2: exact SPDX variants of BSD and CC-BY (no prefixes) -------------------------------------------------
@@ -321,3 +325,126 @@ def test_header_phrase_with_format_or_fullwidth_characters_drops(head, lang):
     text = head.replace("/*", "#").replace("*/", "") if lang == "python" else head
     s = SCAN.scan(text + "\nx = 1\n", lang, None)
     assert s.drop_reason == "copyleft_header", (head, lang, s)
+
+
+# ---- cycle 3: OR elects only among admitted classes; copyleft detection survives restriction markers --------------
+
+RELAX = LicencePolicy(copyleft_disjunction="allow_if_permissive_option")
+
+
+@pytest.mark.parametrize("expr,reason", [
+    # a copyleft id carrying a restriction marker (it was elected past as restricted_other)
+    ("MIT OR GPL-3.0-NC", "restricted_spdx"), ("Apache-2.0 OR LGPL-2.1-nd", "restricted_spdx"),
+    ("MIT OR GPL-3.0-only-noncommercial", "restricted_spdx"), ("MIT OR CC-BY-NC-SA-4.0", "restricted_spdx"),
+    # a LicenseRef naming a copyleft (or NC share-alike) licence
+    ("MIT OR LicenseRef-GPL-3.0", "copyleft_disjunction"), ("MIT OR LicenseRef-GPL", "copyleft_disjunction"),
+    ("MIT OR DocumentRef-x:LicenseRef-GPL", "copyleft_disjunction"),
+    ("MIT OR LicenseRef-GNU-General-Public-License", "copyleft_disjunction"),
+    ("MIT OR LicenseRef-MPL-2.0", "copyleft_disjunction"),
+    ("MIT OR LicenseRef-scancode-gpl-2.0-plus-ekiga-exception", "copyleft_disjunction"),
+    ("Apache-2.0 OR LicenseRef-scancode-lgpl-2.1-plus-linking", "copyleft_disjunction"),
+    ("MIT OR LicenseRef-scancode-agpl-3.0-plus", "copyleft_disjunction"),
+    ("MIT OR LicenseRef-scancode-cc-by-nc-sa-4.0", "restricted_spdx"),
+])
+def test_or_never_elects_past_copyleft_or_restricted(expr, reason):
+    assert POL.evaluate_file_expression(expr)[0] == reason, expr
+    r = _row_gate({"detected_licenses": [expr]})
+    assert r.verdict is Verdict.DROP, (expr, r)
+    s = _scan(expr)
+    assert s.drop_reason == reason, (expr, s)
+    with pytest.raises(SourceBlocked):
+        POL.check_dataset(expr)
+
+
+@pytest.mark.parametrize("expr", ["MIT OR GPL-3.0-NC", "Apache-2.0 OR LGPL-2.1-nd", "MIT OR GPL-3.0-only-noncommercial",
+                                  "MIT OR CC-BY-NC-SA-4.0", "MIT OR LicenseRef-scancode-cc-by-nc-sa-4.0"])
+def test_restricted_copyleft_alternative_drops_even_with_the_relaxed_disjunction(expr):
+    assert RELAX.evaluate_file_expression(expr)[0] == "restricted_spdx", expr
+    r = RowLicenceGate().check(Row(row_id="1", source="s", licence_meta={"detected_licenses": [expr]}),
+                               RunContext(licence_policy=RELAX))
+    assert r.verdict is Verdict.DROP, (expr, r)
+
+
+@pytest.mark.parametrize("expr,reason", [
+    ("MIT OR CC-BY-NC-4.0", "restricted_spdx"), ("MIT OR LicenseRef-NC", "restricted_spdx"),
+    ("MIT OR BUSL-1.1", "restricted_spdx"), ("MIT OR JSON", "restricted_spdx"),
+    ("MIT OR Elastic-2.0", "restricted_spdx"),
+    ("MIT OR OFL-1.1", "restricted_spdx"), ("MIT OR LicenseRef-Proprietary", "unknown_spdx"),
+    ("MIT OR LicenseRef-x", "unknown_spdx"), ("MIT OR LicenseRef-MIT", "unknown_spdx"), ("MIT OR NONE", "unknown_spdx"),
+])
+def test_or_with_a_non_admitted_alternative_is_never_kept(expr, reason):
+    assert POL.evaluate_file_expression(expr)[0] == reason, expr
+    r = _row_gate({"detected_licenses": [expr]})
+    assert r.verdict is (Verdict.QUARANTINE if reason == "unknown_spdx" else Verdict.DROP), (expr, r)
+    s = _scan(expr)
+    if reason == "unknown_spdx":
+        assert s.drop_reason is None and s.quarantine_reason == "licence_unknown_spdx", (expr, s)
+    else:
+        assert s.drop_reason == reason, (expr, s)
+    with pytest.raises(SourceBlocked):
+        POL.check_dataset(expr)
+
+
+def test_dataset_or_with_copyleft_follows_the_disjunction_policy():
+    with pytest.raises(SourceBlocked):
+        POL.check_dataset("MIT OR GPL-3.0")
+    assert RELAX.check_dataset("MIT OR GPL-3.0") == "permissive"
+
+
+# ---- cycle 3: refused format characters, over-long row ids, GATE_VERSION -----------------------------------------
+
+@pytest.mark.parametrize("expr", ["MIT \U000e004e\U000e0043", "MIT\U000e007f", "MIT\U000e0001", "MIT\u2062",
+                                  "MIT\u180e", "MIT\U000e0020OR\U000e0020Apache-2.0"])
+def test_refused_format_character_quarantines(expr):
+    assert POL.evaluate_file_expression(expr)[0] == "unknown_spdx", expr
+    assert _row_gate({"detected_licenses": [expr]}).verdict is Verdict.QUARANTINE
+    assert _scan(expr).quarantine_reason == "licence_unknown_spdx"
+
+
+@pytest.mark.parametrize("expr", ["\u200fMIT\u200e", "M\u200bIT", "MIT\u00ad", "\ufeffMIT", "\u2066MIT\u2069"])
+def test_tolerated_format_character_is_removed(expr):
+    assert POL.evaluate_file_expression(expr)[0] is None, expr
+    assert _row_gate({"detected_licenses": [expr]}).verdict is Verdict.KEEP
+
+
+@pytest.mark.parametrize("ids", [["MIT" + " " * 600], ["(" * 20 + "MIT" + ")" * 20 + " " * 480], ["MIT", "MIT " * 200]])
+def test_row_gate_quarantines_an_over_long_id(ids):
+    r = _row_gate({"detected_licenses": ids, "license_type": "permissive"})
+    assert r.verdict is Verdict.QUARANTINE and r.reason == "licence_unknown", r
+
+
+def test_gate_version_bumped_for_the_licence_changes():
+    import import_external
+    assert import_external.GATE_VERSION == "import-gate-1.1.0"
+
+
+# ---- cycle 3: bare-token and no-training scans read the NFKC views ----------------------------------------------
+
+@pytest.mark.parametrize("text,reason", [
+    ("// Licensed under the \uff27\uff30\uff2c v3\nint x;\n", "copyleft_header"),
+    ("int y;\nint z;\n// Licensed under the \uff27\uff30\uff2c v3\nint x;\n", "copyleft_header"),
+    ("// \uff2e\uff4f \uff21\uff29 training\nint x;\n", "no_training_terms"),
+    ("int y;\n/* \uff2e\uff4f\u200b \uff21\uff29 training */\nint x;\n", "no_training_terms"),
+])
+def test_fullwidth_bare_token_and_no_training_terms_drop(text, reason):
+    assert SCAN.scan(text, "c", None).drop_reason == reason, text
+    py = text.replace("//", "#").replace("/*", "#").replace("*/", "").replace("int ", "")
+    assert SCAN.scan(py, "python", None).drop_reason == reason, py
+
+
+def test_dataset_terms_no_training_reads_nfkc():
+    from import_external.licence import NoTrainingScanner
+    assert NoTrainingScanner.hits("\uff2e\uff4f \uff21\uff29 training")
+
+
+# ---- cycle 3: an unclassified SPDX line stays visible to the bare-token scan (mechanism) --------------------------
+
+def test_unclassified_spdx_line_stays_visible_to_the_bare_token_scan():
+    tail = "def f(x):\n    return x + 1\n"
+    # classified (benign exception): the SPDX line is removed before the token scans, so "GPL" in it is not evidence
+    ok = SCAN.scan("# SPDX-License-Identifier: MIT WITH Qt-GPL-exception-1.0\n" + tail, "python", None)
+    assert ok.drop_reason is None and ok.quarantine_reason is None, ok
+    # unclassified (unknown exception): the line stays, and the bare-token scan drops the file on its "GPL"
+    bad = SCAN.scan("# SPDX-License-Identifier: MIT WITH Qt-GPL-exception-9.9\n" + tail, "python", None)
+    assert bad.unknown_spdx and bad.drop_reason == "copyleft_header", bad
+    assert any(h.startswith("leading:") for h in bad.copyleft_hits), bad
