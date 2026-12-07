@@ -111,7 +111,7 @@ CONFIG_DIR = Path(__file__).resolve().parent / "config"
 SCHEMA = "orrery-prose-quality-v4"
 RULES_VERSION = "prose-quality-8.0.0"
 
-FAMILIES = ("web_rule", "wiki", "books_pd", "textbooks", "papers", "qa")
+FAMILIES = ("web_rule", "wiki", "books_pd", "textbooks", "papers", "qa", "open_licensed")
 
 GOPHER_STOP_WORDS = frozenset({"the", "be", "to", "of", "and", "that", "have", "with"})
 # Common English function words for the English check (own list).

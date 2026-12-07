@@ -22,6 +22,8 @@ LICENCE_DATA = HERE / "licence_data"
 PER_FILE_TOKENS = frozenset({"stack-v2-per-file", "stack-v3-per-file", "odc-by+per-file", "refinecode-per-file"})
 ALLOWED_CLASSES = frozenset({"permissive", "attribution", "no_license"})
 BLOCKED_CLASSES = frozenset({"copyleft", "restricted_no_training", "restricted_other"})
+# least to most restrictive (``_rank``: OR takes the least, AND the most restrictive class)
+_ORDER = ["permissive", "attribution", "no_license", "unknown", "copyleft", "restricted_other", "restricted_no_training"]
 
 
 class SourceBlocked(Exception):
@@ -45,13 +47,16 @@ class _Node:
     op: str  # "id", "and", "or"
     value: str = ""
     kids: list["_Node"] = field(default_factory=list)
+    exception: str = ""  # the ``WITH <exception>`` of an id node ("" when there is none)
 
 
 _TOKEN = re.compile(r"\(|\)|[A-Za-z0-9.+_:\-]{1,128}")
 
 
 def parse_spdx_expression(expr: str) -> _Node:
-    """AND/OR/WITH and parentheses. Raises ValueError on malformed input (callers treat that as unknown)."""
+    """AND/OR/WITH and parentheses. Raises ValueError on malformed input (callers treat that as unknown). The
+    exception of ``<id> WITH <exception>`` is kept on the id node (``_Node.exception``) and classified by
+    ``LicencePolicy``: it is never dropped."""
     toks = _TOKEN.findall(expr)
     if not toks or len(toks) > 64:
         raise ValueError("empty or oversized SPDX expression")
@@ -78,9 +83,11 @@ def parse_spdx_expression(expr: str) -> _Node:
         node = _Node("id", t)
         if peek() is not None and peek().upper() == "WITH":  # type: ignore[union-attr]
             pos += 1
-            if peek() is None:
+            exc = peek()
+            if exc is None or exc in ("(", ")") or exc.upper() in ("AND", "OR", "WITH"):
                 raise ValueError("WITH without exception")
-            pos += 1  # exception id: carried by the licence id, not classified separately
+            node.exception = exc
+            pos += 1
         return node
 
     def and_expr() -> _Node:
@@ -135,6 +142,11 @@ class LicencePolicy:
         data = json.loads((classes_path or LICENCE_DATA / "spdx_classes.json").read_text(encoding="utf-8"))
         self.exact: dict[str, str] = dict(data["exact"])
         self.prefix: list[tuple[str, str]] = [(p, c) for p, c in data["prefix"]]
+        marks = data.get("restricted_markers", {})
+        self._marker_no_training: tuple[str, ...] = tuple(marks.get("restricted_no_training", ()))
+        self._marker_other: tuple[str, ...] = tuple(marks.get("restricted_other", ()))
+        self._marker_tokens: frozenset[str] = frozenset(marks.get("restricted_tokens", ()))
+        self.benign_exceptions: frozenset[str] = frozenset(data.get("with_exceptions_benign", ()))
         self.copyleft_disjunction = copyleft_disjunction
         from . import reuse  # seed permissive ids with the fetcher's allow list
         for lid in reuse.fm.ALLOWED_LICENSES:
@@ -152,10 +164,41 @@ class LicencePolicy:
         full = raw.strip().lower()
         if full in self.exact:
             return self.exact[full]
+        marked = self._restricted_marker(key)
+        if marked is not None:
+            return marked
         for pre, cls in self.prefix:
             if key.startswith(pre) or full.startswith(pre):
                 return cls
         return self.classify_loose(raw)
+
+    def _restricted_marker(self, key: str) -> Optional[str]:
+        """The restricted class of an id (already ``_norm_id``-ed and not listed exactly) that carries a no-training,
+        non-commercial, no-military/nuclear or Commons Clause marker, else None. Looks at the whole id, so a restriction
+        appended to a permissive id (``BSD-3-Clause-NonCommercial``, ``CC-BY-4.0-NC``) still drops it."""
+        compact = _NON_ALNUM.sub("", key)
+        if any(m in compact for m in self._marker_no_training):
+            return "restricted_no_training"
+        if any(m in compact for m in self._marker_other):
+            return "restricted_other"
+        if self._marker_tokens.intersection(t for t in re.split(r"[^a-z0-9]+", key) if t):
+            return "restricted_other"
+        return None
+
+    def classify_exception(self, raw: str) -> str:
+        """Class of the exception of ``<id> WITH <exception>``: ``permissive`` for a known benign exception (one that
+        only adds permissions: LLVM-exception, Classpath-exception-2.0, GCC/Autoconf/Bison/Font exceptions, ...), a
+        restricted class for Commons Clause / no-AI / non-commercial terms, else ``unknown``."""
+        key = raw.strip().lower().replace("_", "-")
+        listed = self.exact.get(key)
+        if listed in ("restricted_no_training", "restricted_other"):
+            return listed
+        marked = self._restricted_marker(key)
+        if marked is not None:
+            return marked
+        if key in self.benign_exceptions:
+            return "permissive"
+        return "unknown"
 
     @staticmethod
     def classify_loose(raw: str) -> str:
@@ -170,15 +213,32 @@ class LicencePolicy:
             return "restricted_other"
         return "unknown"
 
+    def leaf_class(self, node: _Node) -> str:
+        """Class of an id node: its licence id and, for ``<id> WITH <exception>``, the exception; the more restrictive
+        of the two decides (a benign exception leaves the licence class unchanged)."""
+        base = self.classify_id(node.value)
+        if not node.exception:
+            return base
+        exc = self.classify_exception(node.exception)
+        if exc == "permissive":
+            return base
+        return _ORDER[max(_ORDER.index(base), _ORDER.index(exc))]
+
+    def _leaf_classes(self, node: _Node) -> list[str]:
+        if node.op == "id":
+            return [self.leaf_class(node)]
+        out: list[str] = []
+        for k in node.kids:
+            out.extend(self._leaf_classes(k))
+        return out
+
     def _rank(self, node: _Node) -> str:
         """Best-case class of an expression: OR picks the best alternative, AND the worst component."""
-        order = ["permissive", "attribution", "no_license", "unknown", "copyleft", "restricted_other",
-                 "restricted_no_training"]
         if node.op == "id":
-            return self.classify_id(node.value)
+            return self.leaf_class(node)
         ranks = [self._rank(k) for k in node.kids]
-        idx = [order.index(r) for r in ranks]
-        return order[min(idx)] if node.op == "or" else order[max(idx)]
+        idx = [_ORDER.index(r) for r in ranks]
+        return _ORDER[min(idx)] if node.op == "or" else _ORDER[max(idx)]
 
     def classify_expression(self, expr: str) -> tuple[str, list[str]]:
         """-> (class, ids). For a malformed expression the class is 'unknown'."""
@@ -204,7 +264,7 @@ class LicencePolicy:
         except ValueError:
             return self._evaluate_malformed(expr)
         ids = _ids_of(node)
-        classes = [self.classify_id(i) for i in ids]
+        classes = self._leaf_classes(node)
         if "restricted_no_training" in classes:
             return "no_training_terms", ids
         if "copyleft" not in classes:
@@ -594,33 +654,50 @@ class NoTrainingScanner:
 # --------------------------------------------------------------------------- gates
 
 class RowLicenceGate(Gate):
-    """Gate 4: dataset metadata (``license_type`` / ``detected_licenses``)."""
+    """Gate 4: dataset metadata (``license_type`` / ``detected_licenses``).
+
+    Every detected id is read as an SPDX expression (``LicencePolicy.evaluate_file_expression``): a compound id such as
+    ``BSD-3-Clause AND GPL-3.0`` drops, ``MIT WITH <unknown exception>`` quarantines, ``MIT OR Apache-2.0`` is
+    permissive. A row with no ids and no recognised ``license_type`` label carries no licence evidence and is
+    quarantined, never kept."""
     id = "row_licence"
+
+    _LABELS = ("permissive", "no_license", "attribution", "per_file")
 
     def check(self, row: Row, ctx: RunContext) -> GateResult:
         policy: LicencePolicy = ctx.licence_policy
-        meta = row.licence_meta or {}
-        ids: Iterable[str] = meta.get("detected_licenses") or []
-        if isinstance(ids, str):
-            ids = [ids]
-        classes = {i: policy.classify_id(str(i)) for i in ids}
-        for i, c in classes.items():
-            if c == "copyleft":
-                return self.drop("copyleft_id", id=str(i))
-            if c in ("restricted_no_training", "restricted_other"):
-                return self.drop("restricted_id", id=str(i))
+        meta = row.licence_meta if isinstance(row.licence_meta, dict) else {}
+        raw_ids: Any = meta.get("detected_licenses") or []
+        if isinstance(raw_ids, str):
+            raw_ids = [raw_ids]
+        if not isinstance(raw_ids, (list, tuple)):
+            return self.quarantine("licence_unknown", ids=[str(raw_ids)[:80]])
+        ids = [str(i) for i in raw_ids]
+        unknown: list[str] = []
+        for i in ids:
+            reason, _toks = policy.evaluate_file_expression(i)
+            if reason in ("copyleft_spdx", "copyleft_disjunction"):
+                return self.drop("copyleft_id", id=i)
+            if reason in ("restricted_spdx", "no_training_terms"):
+                return self.drop("restricted_id", id=i)
+            if reason is not None:
+                unknown.append(i)
         label = meta.get("license_type")
         if isinstance(label, str):
             lab = label.strip().lower()
             if lab in ("copyleft", "weak_copyleft", "strong_copyleft"):
                 return self.drop("copyleft_id", id=lab)
-            if lab not in ("permissive", "no_license", "attribution", "per_file", ""):
+            if lab not in self._LABELS and lab != "":
                 return self.quarantine("licence_unknown", label=lab)
-        if any(c == "unknown" for c in classes.values()):
-            return self.quarantine("licence_unknown", ids=[i for i, c in classes.items() if c == "unknown"])
-        if any(c in ("permissive", "attribution") for c in classes.values()):
+        else:
+            lab = ""
+        if unknown:
+            return self.quarantine("licence_unknown", ids=unknown)
+        if not ids and lab not in self._LABELS:
+            return self.quarantine("licence_missing")
+        if any(policy.classify_expression(i)[0] in ("permissive", "attribution") for i in ids):
             row.licence_meta["notice_required"] = True  # MIT/BSD/Apache/CC-BY terms require the notice to travel
-        return self.keep(label=label, ids=list(ids))
+        return self.keep(label=label, ids=ids)
 
 
 class FileLicenceGate(Gate):

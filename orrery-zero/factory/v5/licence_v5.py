@@ -21,11 +21,18 @@ Parsing, in order:
   1. Known long names (``long_names`` in the JSON) are replaced by short ids before anything is split, so a name
      such as "Public Domain Dedication and License" is not cut at its "and". "or later" / "and later" / "or any
      later version" are glued to the term before them as ``-or-later`` (so the "or" is not read as OR).
-  2. The string is parsed as an SPDX-style expression: ``AND`` (also "," and ";") takes the most restrictive class
-     for the keep/drop decision and carries the obligations of EVERY term (the union of their classes, so "MIT AND
-     CC-BY-4.0" needs the CC-BY attribution fields); ``OR`` elects the least restrictive alternative and carries only
-     its obligations; parentheses group; an unbalanced expression, or one nested deeper than 64 parentheses, is
-     ``unknown``.
+  2. The string is parsed as an SPDX-style expression. "," and ";" are LIST separators with the lowest precedence:
+     each listed item is parsed on its own (with its own AND/OR) and every item must be acceptable, so a list is an
+     AND across the items ("GPL-3.0; MIT or Apache-2.0" is GPL-3.0 AND (MIT OR Apache-2.0), which drops). ``AND``
+     takes the most restrictive class for the keep/drop decision and carries the obligations of EVERY term (the
+     union of their classes, so "MIT AND CC-BY-4.0" needs the CC-BY attribution fields); ``OR`` elects the least
+     restrictive alternative and carries only its obligations, but ONLY when every alternative is a recognised
+     licence id (a known SPDX id or CC URL, optionally with an allowed WITH exception, or a well-formed SPDX
+     ``LicenseRef-`` reference, whose own class is unknown). An OR with any other
+     alternative (free prose such as "Not licensed under GPL-3.0", "Unclear whether GPL-3.0", "Proprietary", or a
+     restrictive marker inside prose) never elects: its class is the most restrictive class of its alternatives, at
+     least ``unknown`` (quarantine, or drop when an alternative is restricted). Parentheses group (a parenthesised
+     list is an AND); an unbalanced expression, or one nested deeper than 64 parentheses, is ``unknown``.
   3. Per term, before anything is stripped: "commercial", "no sale"/"not for sale", "Commons Clause" and "no
      derivatives" make the term ``restricted_nc_nd``. A term holding a control character (Unicode Cc other than
      whitespace) or starting or ending with ``*``, ``^`` or ``#`` can be at best ``unknown`` (the restrictive checks
@@ -138,6 +145,11 @@ _PHRASES = [  # longhand -> the short forms the classifier knows
     (re.compile(r"\b(?:international|unported|universal|license|licence|version|dedication)\b"), " "),
 ]
 _TOKEN = re.compile(r"\(|\)|[^\s()]+")
+_CC_NCND = re.compile(r"cc-?by(?:-(?:sa|nc|nd)){1,3}(?:-(?:1\.0|2\.0|2\.5|3\.0|4\.0))?")
+# An SPDX user-defined licence reference ("LicenseRef-Acme", "DocumentRef-x:LicenseRef-y"): well-formed SPDX syntax whose
+# class stays ``unknown``. It is not free prose, so an OR with a recognised alternative may still elect that one.
+_LICENSEREF = re.compile(r"(?:documentref-[a-z0-9.\-]+:)?licenseref-[a-z0-9.\-]+")
+_LIST_SEP = ";"  # "," and ";" both become this token before tokenising
 _WITH = re.compile(r"\s+with\s+")
 # Restrictive markers checked on the compact (alphanumeric-only) form of every term, before WITH is stripped.
 _RESTRICT_COMPACT = ("commercial", "nosale", "notforsale", "commonsclause", "noderiv")
@@ -323,6 +335,34 @@ def _classify_term(term: str, kind: str, rules: _Rules) -> Classified:
     return _one("unknown")
 
 
+def _known_form(term: str, rules: _Rules) -> bool:
+    """True when the term is nothing but a recognised licence id: an exact SPDX id of any class (CC-BY[-SA][-NC|-ND],
+    GFDL, ODC-By, public-domain forms, the GPL/copyleft family, a listed permissive id), a CC licence URL, or one of
+    those with an allowed ``WITH`` exception and ``-only``/``-or-later``. Free prose ("not licensed under gpl-3.0",
+    "proprietary", "all rights reserved") and a restrictive marker inside prose ("not for commercial use") are not.
+    ``OR`` may elect an alternative only when every alternative is of a known form."""
+    s = term.lower().strip()
+    if _LICENSEREF.fullmatch(s):
+        return True
+    parts_with = _WITH.split(s, maxsplit=1)
+    if len(parts_with) == 2:
+        s, exc = parts_with[0].strip(), parts_with[1]
+        if not exc.isascii() or _bad_chars(exc) or _folded(exc) not in rules.exceptions:
+            return False
+    if _bad_chars(s) or not s.isascii():
+        return False
+    s = _LATER_SUFFIX.sub("", s)
+    s = rules.aliases.get(_folded(s), s)
+    m = _CC_URL.fullmatch(s)
+    if m:
+        return _cc_url_term(m) is not None
+    s = _phrased(s)
+    f = _folded(s)
+    c = _NON_ALNUM.sub("", s)
+    return bool(f and (_CCBY.fullmatch(f) or _CC_NCND.fullmatch(f) or _GFDL.fullmatch(f) or _ODCBY.fullmatch(f)
+                       or _PD.fullmatch(f) or _COPYLEFT.fullmatch(c) or f in rules.permissive))
+
+
 def _prenormalise(raw: str) -> Optional[str]:
     """Percent-decode, NFKC, drop format characters. None when a non-ASCII letter remains (homoglyph risk)."""
     s = unicodedata.normalize("NFKC", urllib.parse.unquote(raw))
@@ -336,31 +376,33 @@ def _parse(raw: str, kind: str, rules: _Rules) -> LicenceParse:
     s = " ".join(raw.lower().split())
     if rules.long_rx is not None:
         s = rules.long_rx.sub(lambda m: rules.long_map[m.group(0)], s)
-    s = _LATER_WORDS.sub("-or-later", s).replace(",", " and ").replace(";", " and ")
+    s = _LATER_WORDS.sub("-or-later", s).replace(",", f" {_LIST_SEP} ").replace(";", f" {_LIST_SEP} ")
     toks = _TOKEN.findall(s)
     pos = 0
     depth = 0
+    Part = tuple[LicenceParse, bool]  # (parse, every term of it is a recognised licence id)
 
-    def term() -> Optional[LicenceParse]:
+    def term() -> Optional[Part]:
         nonlocal pos
         words: list[str] = []
-        while pos < len(toks) and toks[pos] not in ("(", ")", "and", "or"):
+        while pos < len(toks) and toks[pos] not in ("(", ")", "and", "or", _LIST_SEP):
             words.append(toks[pos])
             pos += 1
         if not words:
             return None
         t = " ".join(words)
         c, obligations = _classify_term(t, kind, rules)
-        return LicenceParse(c, t, obligations)
+        return LicenceParse(c, t, obligations), _known_form(t, rules) and (
+            c != "unknown" or _LICENSEREF.fullmatch(t.lower()) is not None)
 
-    def atom() -> LicenceParse:
+    def atom() -> Part:
         nonlocal pos, depth
         if pos < len(toks) and toks[pos] == "(":
             depth += 1
             if depth > _MAX_DEPTH:
                 raise ValueError("nesting too deep")
             pos += 1
-            v = expr()
+            v = listing()
             if pos >= len(toks) or toks[pos] != ")":
                 raise ValueError("unbalanced")
             pos += 1
@@ -371,27 +413,50 @@ def _parse(raw: str, kind: str, rules: _Rules) -> LicenceParse:
             raise ValueError("empty term")
         return v
 
-    def and_expr() -> LicenceParse:
+    def both(a: Part, b: Part, joiner: str) -> Part:
+        c, obligations = _and((a[0].cls, a[0].obligations), (b[0].cls, b[0].obligations))
+        return LicenceParse(c, f"{a[0].elected} {joiner} {b[0].elected}", obligations), a[1] and b[1]
+
+    def and_expr() -> Part:
         nonlocal pos
         v = atom()
         while pos < len(toks) and toks[pos] == "and":
             pos += 1
-            b = atom()
-            c, obligations = _and((v.cls, v.obligations), (b.cls, b.obligations))
-            v = LicenceParse(c, f"{v.elected} and {b.elected}", obligations)
+            v = both(v, atom(), "and")
         return v
 
-    def expr() -> LicenceParse:
+    def or_expr() -> Part:
         nonlocal pos
-        v = and_expr()
+        alts = [and_expr()]
         while pos < len(toks) and toks[pos] == "or":
             pos += 1
-            b = and_expr()
-            if _ORDER.index(b.cls) < _ORDER.index(v.cls):
-                v = b
+            alts.append(and_expr())
+        if len(alts) == 1:
+            return alts[0]
+        if all(known for _p, known in alts):  # every alternative is a recognised id: the least restrictive is elected
+            best = alts[0]
+            for alt in alts[1:]:
+                if _ORDER.index(alt[0].cls) < _ORDER.index(best[0].cls):
+                    best = alt
+            return best
+        # free prose next to an alternative: nothing is elected, the most restrictive class (at least unknown) stands
+        cls = "unknown"
+        obl: set[str] = set()
+        for p, _k in alts:
+            cls = _worst(cls, p.cls)
+            obl.update(p.obligations)
+        return (LicenceParse(cls, " or ".join(p.elected for p, _k in alts), tuple(sorted(obl, key=_ORDER.index))),
+                False)
+
+    def listing() -> Part:
+        nonlocal pos
+        v = or_expr()
+        while pos < len(toks) and toks[pos] == _LIST_SEP:  # every listed licence must be acceptable
+            pos += 1
+            v = both(v, or_expr(), "and")
         return v
 
-    out = expr()
+    out = listing()[0]
     if pos != len(toks):
         raise ValueError("trailing tokens")
     return out

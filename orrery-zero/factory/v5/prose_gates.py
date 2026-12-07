@@ -4,10 +4,11 @@ The v5 runner builds its chain from these instead of the code-oriented gates of 
 (id ``hygiene``), ``ProseEnglishGate`` (id ``english``) and ``ProseLicenceGate`` (id ``row_licence``). Gate ids and
 bit positions are unchanged, so ``GateChain`` and published pass bits stay valid. The family is read from
 ``ctx.extra["v5_family"]`` or ``row.upstream["v5_family"]``; the content kind (``text``/``code``) from
-``row.upstream["content_kind"]`` (default ``text``; any other value quarantines the row).
+``row.upstream["content_kind"]`` (default ``text``; any other value quarantines the row), but a row of family
+``code`` is always judged with the code rules (share-alike and GFDL stay copyleft), whatever ``content_kind`` says.
 
 No gate raises for row data: a family that is not a string quarantines (``family_invalid``) in every gate, and a
-licence value (``licence_meta["detected_licenses"]``, else ``["license"]``) that is not a string or a list/tuple of
+licence value (``licence_meta["detected_licenses"]`` and ``["license"]``: both are judged, the stricter wins) that is not a string or a list/tuple of
 strings quarantines (``licence_value_invalid``), as does a ``licence_meta`` that is not a dict
 (``licence_meta_invalid``); an empty licence string or list quarantines (``licence_unknown``).
 
@@ -104,9 +105,10 @@ def _family_problem(gate: Gate, fam: Any, families: frozenset[str]) -> Optional[
 
 
 def _licence_ids(meta: Mapping[str, Any]) -> Union[list[str], str]:
-    """The licence strings of a row: ``detected_licenses`` when it is set and non-empty, else ``license``. Returns
-    the list (empty when neither holds anything), or the name of the key whose value is not a string or a list/tuple
-    of strings."""
+    """The licence strings of a row: those of ``detected_licenses`` AND of ``license`` (both are judged, so one never
+    shadows the other: the stricter verdict wins in the gate). Returns the list (empty when neither holds anything),
+    or the name of the first key whose value is not a string or a list/tuple of strings."""
+    out: list[str] = []
     for key in ("detected_licenses", "license"):
         v = meta.get(key)
         if v is None:
@@ -117,9 +119,13 @@ def _licence_ids(meta: Mapping[str, Any]) -> Union[list[str], str]:
             ids = list(v)
         else:
             return key  # int, bool, dict, nested list, None inside a list, ...: never iterated or str()-ed
-        if ids:
-            return ids
-    return []
+        out.extend(ids)
+    return out
+
+
+def _present(v: Any) -> bool:
+    """A usable attribution field: a non-blank string, or any other truthy value (an integer id)."""
+    return bool(v.strip()) if isinstance(v, str) else bool(v)
 
 
 def _utf8_len(text: str) -> int:
@@ -206,6 +212,8 @@ class ProseLicenceGate(Gate):
         if not isinstance(kind, str) or kind not in KINDS:
             return self.quarantine("content_kind_unknown",
                                    content_kind=kind if isinstance(kind, str) else type(kind).__name__)
+        if _family(row, ctx) == "code":
+            kind = "code"  # the family decides: share-alike and GFDL on code stay copyleft, whatever content_kind says
         decisions = [self.policy.decide(i, kind) for i in ids]
         for d in decisions:
             if d.decision == "drop":
@@ -215,7 +223,7 @@ class ProseLicenceGate(Gate):
                 return self.quarantine("licence_unknown", id=d.canonical)
         for d in decisions:
             for group in self.policy.required_groups_for(d):  # AND carries every term's fields
-                if not any(row.upstream.get(f) or meta.get(f) for f in group):
+                if not any(_present(row.upstream.get(f)) or _present(meta.get(f)) for f in group):
                     return self.quarantine("attribution_missing", cls=d.cls, obligations=list(d.obligations),
                                            need_any_of=group)
         classes = sorted({d.cls for d in decisions})

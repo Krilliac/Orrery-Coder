@@ -80,6 +80,22 @@
       "min_alpha_word_frac": 0.8,
       "min_words": 2000
     },
+    "open_licensed": {
+      "english": {
+        "min_stopword_frac": 0.2
+      },
+      "exempt": {
+        "code_runs": true,
+        "fenced_code": true,
+        "indented_code": true,
+        "max_exempt_frac": 0.7,
+        "min_prose_words": 20,
+        "pre_blocks": true
+      },
+      "max_bytes": 5000000,
+      "max_words": 2000000,
+      "min_words": 100
+    },
     "papers": {
       "english": {
         "min_ascii_frac": 0.8,
