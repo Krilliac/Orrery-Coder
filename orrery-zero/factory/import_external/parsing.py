@@ -1286,6 +1286,11 @@ class TieredPowerShellParser:
         self.worker = worker
         self.name = f"{tree_sitter_parser.name}+{worker.name}"
 
+    def replace_tree_sitter(self, tree_sitter_parser: "TreeSitterParser") -> None:
+        """Swaps only the tree-sitter half; the pwsh worker (and its process) is untouched."""
+        self.tree_sitter = tree_sitter_parser
+        self.name = f"{tree_sitter_parser.name}+{self.worker.name}"
+
     def check(self, text: str) -> Optional[str]:
         verdict = self.tree_sitter.check(text)
         if verdict is not None:
@@ -1356,10 +1361,18 @@ class ParserRegistry:
             existing = self._parsers.get(lang)
             if isinstance(existing, PowerShellParser):
                 self._parsers[lang] = TieredPowerShellParser(ts_parser, existing)
+            elif isinstance(existing, TieredPowerShellParser):
+                existing.replace_tree_sitter(ts_parser)  # keep the tier and its worker; upgrade only the tree-sitter half
             else:
                 self._parsers[lang] = ts_parser
         for lang in required:
-            if lang not in self._parsers:
+            have = self._parsers.get(lang)
+            if lang == "powershell":
+                # Only tree-sitter satisfies a required PowerShell check, never the pwsh worker alone.
+                if not isinstance(have, (TreeSitterParser, TieredPowerShellParser)):
+                    raise ParserUnavailable("required language 'powershell' has no tree-sitter parser (the pwsh worker "
+                                            "alone does not satisfy it; it needs the PyPI package tree-sitter-pwsh)")
+            elif have is None:
                 raise ParserUnavailable(f"required language {lang!r} has no parser (not requested from with_tree_sitter)")
         return self
 
