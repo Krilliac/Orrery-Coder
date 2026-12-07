@@ -71,6 +71,37 @@
       }
     },
     {
+      "id": "SJ_split_eq_lr0p3",
+      "group": "SJ",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "export_cost": false,
+      "compare_to": "SJ_base",
+      "description": "SPLIT-EQ with the joint finetune at 0.3x the C1 peak learning rates (join_lr_scale 0.3, fixed by this rung). Its bottom and top stages are the SJ_split_eq ones (same stage ids and specs), so only the join stage runs. The spec tokens field is the BASE budget N (the comparison label); the real per-stage tokens are in receipt.split_join.",
+      "hypothesis": "A gentler restart of the joint finetune loses less of the halves' trained state than the full C1 peak LR of SJ_split_eq.",
+      "run": {
+        "preset": "zero-core-150m-gqa",
+        "tokens": 50000000,
+        "muon_lr": 0.001,
+        "adam_lr": 0.0006,
+        "config_overrides": {
+          "attn_value_residual": true,
+          "intra_doc_mask": true
+        },
+        "optim_opts": {
+          "normuon": true,
+          "normuon_beta2": 0.95
+        },
+        "loader_opts": {
+          "doc_shuffle": true
+        },
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"
+      }
+    },
+    {
       "id": "SJ_split_eq_adapter",
       "group": "SJ",
       "kind": "quality",

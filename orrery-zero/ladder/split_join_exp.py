@@ -31,12 +31,23 @@ Join decisions (documented in the receipts under ``split_join.join``):
     keep their trained ``value_lam`` but now mix the bottom layer-0 values instead of the top's own first-layer values.
 (c) Optional stitch adapter (flag ``--adapter``, default off): a bias-free linear layer, identity-initialised, applied to
     the residual stream entering the first top layer. It adds hidden^2 parameters, so it is a different architecture from
-    C1 and gets its own arm ids (``*_adapter``).
+    C1 and gets its own arm ids (``*_adapter``). Its weight is a 2-D matrix, so it lands in the Muon group and receives
+    Muon weight decay (``weight_decay``, 0.05 by default): the decay pulls it from the identity towards zero, a small
+    bias against the adapter staying an identity unless the gradient asks otherwise.
 
 Finetune schedule: the ladder's own WSD (5% warmup = ~8 steps at 153 steps, stable, 15% linear-to-zero decay) at the C1
 peak LRs times ``join_lr_scale`` (default 1.0). The halves ended at LR 0 and the joined network starts at a seam that is
 badly off, so a restart at the full C1 peak is the plain choice; ``--join-lr-scale`` is the knob if that diverges.
 Finetune data order uses its own seed (``seed + JOIN_SEED_OFFSET``) so it does not replay the bottom's first batches.
+``SJ_split_eq_lr0p3`` is ``SJ_split_eq`` with ``join_lr_scale`` 0.3 (fixed by the rung, see ``JOIN_LR_SCALE_OVERRIDE``); its
+bottom and top stages are the SJ_split_eq ones (``STAGE_FAMILY``), so only its join stage trains.
+
+Fairness framing (read before comparing arms). SPLIT-EQ trains two half-depth models for N steps each plus 0.1 N joint
+steps: about 2.1x BASE's tokens and about 1.1x BASE's FLOPs (each half costs about half a full step in the layers; the
+embedding / head matmul is paid twice). It is a concept test, not an equal-compute comparison. SPLIT-WALL is the equal
+wall-clock arm on main + Node1 and sees about 1.55x N tokens in the bottom half alone (the half model's steps are faster,
+so more of them fit in BASE's wall time). Every bottom / top stage whose token budget exceeds the train shards' token
+count repeats data; ``data_repeat_warnings`` flags that in the log and in ``split_join.warnings`` instead of hiding it.
 
 Equal wall-clock model (``wall_plan``), per seed: ``t_full`` = BASE steady seconds per step, ``t_half`` = the SPLIT-EQ
 bottom's steady seconds per step (same GPU, same run), ``F = round(finetune_frac * N)``. Main has
@@ -82,7 +93,11 @@ FRAGMENT = HERE / "rungs_lane_split_join.json"
 BASE_RUNG = "SJ_base"
 EQ_RUNG = "SJ_split_eq"
 WALL_RUNG = "SJ_split_wall"
-ARMS = ("base", "eq", "wall")
+LR03_RUNG = "SJ_split_eq_lr0p3"
+ARMS = ("base", "eq", "wall", "eq_lr0p3")
+# eq_lr0p3 shares SJ_split_eq's bottom and top stages (same stage rung ids, same stage specs) and fixes its own join LR scale.
+STAGE_FAMILY = {LR03_RUNG: EQ_RUNG}
+JOIN_LR_SCALE_OVERRIDE = {LR03_RUNG: 0.3}
 TOP_SEED_OFFSET = 10_000  # the top half streams its own data order (a different machine would)
 JOIN_SEED_OFFSET = 20_000  # the joint finetune does not replay the first batches the bottom saw
 DEFAULT_FINETUNE_FRAC = 0.1
@@ -285,6 +300,64 @@ def patched_model_init(post_init: Callable[[Any], None] | None) -> Iterator[None
         M.OrreryForCausalLM = original
 
 
+def eval_joined_step0(model: Any, spec: Mapping[str, Any], ctx: Any, device: Any) -> dict[str, Any]:
+    """Full eval (val shard, held-out sets, per-language held-out when the spec has it) of the joined model BEFORE any
+    finetune step. Same functions and sizes as the final eval of a run, so the numbers are comparable with ``final``.
+
+    ``model`` is the freshly joined model, still on the CPU (see ``patched_model_init``); it is moved to ``device`` for the
+    eval and back (parameters keep their identity, so the embedding / head tie survives), and left in train mode. The
+    ladder's attention backend selection has not run yet, so the model's default backend scores it. Not thread-safe.
+    """
+    seq_len = int(spec["seq_len"])
+    model.to(device)
+    model.eval()
+    try:
+        with L.eager_blocks(model), torch.no_grad():
+            val = L.eval_val_shard(
+                model, ctx, seq_len=seq_len, batch_size=L.EVAL_BATCH_SIZE, min_tokens=int(spec["val_tokens"]),
+                device=device, want_unigram=False,
+            )
+            ho = L.eval_heldout(model, ctx, seq_len=seq_len, device=device, names=list(ctx.heldout), max_docs=None)
+            lang = None
+            if spec.get("heldout_lang_dir") is not None:
+                lang = L.eval_lang_heldout(
+                    model, ctx, lang_dir=L.resolve_lang_dir(spec["heldout_lang_dir"]), seq_len=seq_len,
+                    tokens_per_lang=int(spec["heldout_lang_tokens"]), device=device,
+                )
+    finally:
+        model.to("cpu")
+        model.train()
+    primary = ctx.heldout_primary
+    return {
+        "step": 0,
+        "val_bpb": float(val["val_bpb"]),
+        "heldout_primary_name": primary,
+        "heldout_primary_bpb": float(ho[primary]["bpb"]) if primary else None,
+        "lang_macro_bpb": float(lang["macro_bpb"]) if lang is not None else None,
+    }
+
+
+def train_token_count(ctx: Any) -> int | None:
+    """Tokens in the train shards according to the manifest (``None`` when a shard record has no ``num_tokens``)."""
+    from orrery.data_pipeline import manifest_train_shards
+
+    infos = manifest_train_shards(ctx.manifest)
+    if not infos or any("num_tokens" not in i for i in infos):
+        return None
+    return sum(int(i["num_tokens"]) for i in infos)
+
+
+def data_repeat_warnings(stage_tokens: Mapping[str, int], shard_tokens: int | None) -> list[str]:
+    """One message per stage whose token budget exceeds the train shards' token count (it will see data more than once)."""
+    if shard_tokens is None:
+        return []
+    return [
+        f"{name}: {int(tok):,} tokens exceed the {int(shard_tokens):,} train-shard tokens ({tok / shard_tokens:.2f} epochs): data repeats"
+        for name, tok in stage_tokens.items()
+        if int(tok) > int(shard_tokens)
+    ]
+
+
 # --------------------------------------------------------------------------------------------------------------
 # stages
 # --------------------------------------------------------------------------------------------------------------
@@ -319,6 +392,7 @@ def run_stage(
     meta: Mapping[str, Any],
     force: bool = False,
     upstream_fresh: bool = False,
+    rerun_stale: bool = False,
     post_init: Callable[[Any], None] | None = None,
     extra: Mapping[str, Any] | None = None,
     log: Callable[[str], None] = print,
@@ -327,11 +401,16 @@ def run_stage(
 
     A MEASURED receipt with the current spec hash is reused unless ``force`` or ``upstream_fresh`` (an upstream stage ran
     in this invocation, so weights that feed this stage changed and the spec hash cannot see it). A MEASURED receipt for a
-    different spec is STALE and raises, like the ladder. ``extra`` is stored under ``split_join_stage`` in the receipt.
+    different spec is STALE and raises, like the ladder, unless ``rerun_stale`` (the join stage: its spec carries the join
+    identity, so a changed seam_lam / adapter / join_lr_scale / upstream weights means "run it again", and it overwrites the
+    old receipt). ``extra`` is stored under ``split_join_stage`` in the receipt after the run; it may be a dict that
+    ``post_init`` fills in while the model is built.
     """
     path = L.receipt_path(stage_dir, spec["rung"], spec["seed"])
     state = L.receipt_state(path, L.spec_hash(spec, ctx.fingerprint, device.type))
-    if state == "STALE" and not force:
+    if state == "STALE" and rerun_stale:
+        log(f"[{spec['rung']} s{spec['seed']}] receipt is for a different spec; re-running this stage")
+    elif state == "STALE" and not force:
         raise StageFailed(f"{path} is STALE (MEASURED for a different spec or data); re-run with --force or move it aside")
     if state == "MEASURED" and not force and not upstream_fresh:
         log(f"[{spec['rung']} s{spec['seed']}] reusing MEASURED stage receipt")
@@ -375,7 +454,12 @@ def make_arm_receipt(
     join_rec: Mapping[str, Any], arm_spec: Mapping[str, Any], arm_meta: Mapping[str, Any], ctx: Any, device: Any,
     split_join: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """The comparable receipt of an arm: the joint-finetune receipt re-labelled with the arm's rungs spec."""
+    """The comparable receipt of an arm: the joint-finetune receipt re-labelled with the arm's rungs spec.
+
+    ``train.warm_tok_s`` is set to None: the join stage's throughput is not the arm's (the arm trained three stages), and
+    ``run_ladder.summarize`` would turn it into ``toks_cost``, which ``decide`` uses to double the KEEP bar above 10%. The
+    true per-stage numbers are in ``split_join.stages`` and ``split_join.throughput_tok_s``.
+    """
     from orrery.artifact_paths import portable_value
 
     rec = copy.deepcopy(dict(join_rec))
@@ -390,6 +474,7 @@ def make_arm_receipt(
     )
     rec["spec"] = portable_value(copy.deepcopy(dict(arm_spec)), L.WORK_ROOT)
     rec["spec_hash"] = L.spec_hash(dict(arm_spec), ctx.fingerprint, device.type, rec["reuse_identity"])
+    rec["train"]["warm_tok_s"] = None
     rec["split_join"] = json.loads(json.dumps(dict(split_join), default=str))
     return rec
 
@@ -402,52 +487,92 @@ def arm_ids(adapter: bool) -> tuple[str, str]:
     return EQ_RUNG + suffix, WALL_RUNG + suffix
 
 
+def default_arms(adapter: bool) -> tuple[str, ...]:
+    """All arms; the LR-scale arm has no adapter variant, so an adapter run leaves it out."""
+    return tuple(a for a in ARMS if not (adapter and a == "eq_lr0p3"))
+
+
 def _split_stages(
     arm_spec: dict[str, Any], arm_meta: dict[str, Any], *, ctx: Any, device: Any, out_dir: Path, stage_dir: Path,
     layer_types: Sequence[str], n_bottom: int, bottom_steps: int, top_steps: int, ft_steps: int, join_lr_scale: float,
     seam_lam: float, adapter: bool, force: bool, plan: Mapping[str, Any], log: Callable[[str], None],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Bottom, top, join + finetune, arm receipt for one arm. Returns ``(arm receipt, bottom stage receipt)``."""
+    """Bottom, top, join + finetune, arm receipt for one arm. Returns ``(arm receipt, bottom stage receipt)``.
+
+    Stage rung ids use the arm's ``STAGE_FAMILY`` (itself by default), so an arm that only changes the join (the LR-scale
+    arm) finds the other arm's bottom and top receipts and checkpoints and reuses them. The join stage's spec carries a
+    ``split_join_identity`` block (join_lr_scale, seam_lam, adapter and the sha256 of both half checkpoints), so changing
+    any of them, or retraining a half, makes the join receipt STALE and it is re-run.
+    """
     arm, seed = arm_spec["rung"], int(arm_spec["seed"])
+    family = STAGE_FAMILY.get(arm, arm)
+    join_lr_scale = float(JOIN_LR_SCALE_OVERRIDE.get(arm, join_lr_scale))
     no_mid = {"eval_points": 0}  # the halves need only their final eval ("for interest"); mid evals cost GPU time
     save = {"save_checkpoints": {"final": True}}
     cli = arm_meta.get("cli_overrides") or {}
+    tps = int(arm_spec["seq_len"]) * int(arm_spec["batch_size"]) * int(arm_spec["grad_accum"])
+    warnings = data_repeat_warnings(
+        {"bottom": bottom_steps * tps, "top": top_steps * tps, "join": ft_steps * tps}, train_token_count(ctx)
+    )
+    for msg in warnings:
+        log(f"[{arm} s{seed}] WARNING {msg}")
 
     def half(which: str, steps: int, hseed: int) -> dict[str, Any]:
         over = {**copy.deepcopy(arm_spec["config_overrides"]), **half_overrides(layer_types, which)}
-        return stage_spec(arm_spec, f"{arm}__{which}", hseed, steps, config_overrides=over, **no_mid, **save)
+        return stage_spec(arm_spec, f"{family}__{which}", hseed, steps, config_overrides=over, **no_mid, **save)
 
     b_spec = half("bottom", bottom_steps, seed)
     b_rec, b_new = run_stage(
         b_spec, ctx, device, stage_dir, force=force, log=log,
-        meta=_stage_meta(f"{arm}: bottom half ({n_bottom} layers), trained alone for {bottom_steps} steps", cli),
+        meta=_stage_meta(f"{family}: bottom half ({n_bottom} layers), trained alone for {bottom_steps} steps", cli),
     )
     t_spec = half("top", top_steps, seed + TOP_SEED_OFFSET)
     t_rec, t_new = run_stage(
         t_spec, ctx, device, stage_dir, force=force, log=log,
-        meta=_stage_meta(f"{arm}: top half ({len(layer_types) - n_bottom} layers), trained alone for {top_steps} steps", cli),
+        meta=_stage_meta(f"{family}: top half ({len(layer_types) - n_bottom} layers), trained alone for {top_steps} steps", cli),
     )
+    bottom_sum, top_sum = stage_summary(b_rec), stage_summary(t_rec)
     bottom_sd = load_half_state(stage_ckpt_dir(stage_dir, b_rec))
     top_sd = load_half_state(stage_ckpt_dir(stage_dir, t_rec))
-    report: dict[str, Any] = {}
-
-    def init(model: Any) -> None:
-        report.update(join_state(model, bottom_sd, top_sd, n_bottom=n_bottom, seam_lam=seam_lam, adapter=adapter))
 
     j_spec = stage_spec(
         arm_spec, f"{arm}__join", seed + JOIN_SEED_OFFSET, ft_steps,
         muon_lr=float(arm_spec["muon_lr"]) * join_lr_scale, adam_lr=float(arm_spec["adam_lr"]) * join_lr_scale,
+        **save,
     )
+    j_spec["split_join_identity"] = {
+        "join_lr_scale": join_lr_scale, "seam_lam": float(seam_lam), "adapter": bool(adapter),
+        "bottom_weights_sha256": bottom_sum["weights_sha256"], "top_weights_sha256": top_sum["weights_sha256"],
+        "step0_eval": True,
+    }
+    report: dict[str, Any] = {}
+    step0: dict[str, Any] = {}
+
+    def init(model: Any) -> None:
+        report.update(join_state(model, bottom_sd, top_sd, n_bottom=n_bottom, seam_lam=seam_lam, adapter=adapter))
+        step0.update(eval_joined_step0(model, j_spec, ctx, device))
+        log(f"[{arm} s{seed}] joined model at step 0: {json.dumps(step0)}")
+
     j_rec, _ = run_stage(
-        j_spec, ctx, device, stage_dir, force=force, upstream_fresh=b_new or t_new, post_init=init, log=log,
-        meta=_stage_meta(f"{arm}: joint finetune of the joined model for {ft_steps} steps", cli),
-        extra={"bottom": stage_summary(b_rec), "top": stage_summary(t_rec)},
+        j_spec, ctx, device, stage_dir, force=force, upstream_fresh=b_new or t_new, rerun_stale=True, post_init=init,
+        log=log, meta=_stage_meta(f"{arm}: joint finetune of the joined model for {ft_steps} steps", cli),
+        extra={"bottom": bottom_sum, "top": top_sum, "join_report": report, "join_step0": step0},
     )
+    stage_extra = j_rec.get("split_join_stage") or {}  # filled in by this run, or persisted by the run that made the receipt
+    join_sum = stage_summary(j_rec)
     split_join = {
         "arm": arm,
         "plan": dict(plan),
-        "join": {**(report or {"note": "join stage reused from a previous invocation"}), "join_lr_scale": float(join_lr_scale)},
-        "stages": {"bottom": stage_summary(b_rec), "top": stage_summary(t_rec), "join": stage_summary(j_rec)},
+        "join": {
+            **(stage_extra.get("join_report") or {"note": "join report missing from the stage receipt"}),
+            "join_lr_scale": join_lr_scale,
+        },
+        "join_step0": stage_extra.get("join_step0"),
+        "stages": {"bottom": bottom_sum, "top": top_sum, "join": join_sum},
+        "throughput_tok_s": {k: v["warm_tok_s"] for k, v in (("bottom", bottom_sum), ("top", top_sum), ("join", join_sum))},
+        "warm_tok_s_note": "receipt.train.warm_tok_s is None for split arms: throughput is per stage, see throughput_tok_s",
+        "stage_family": family,
+        "warnings": warnings,
         "seeds": {"bottom": seed, "top": seed + TOP_SEED_OFFSET, "join": seed + JOIN_SEED_OFFSET},
         "tokens_label": "receipt.spec.tokens is the BASE budget N (comparison label); real tokens per stage are in stages",
         "total_tokens_trained": b_rec["train"]["tokens"] + t_rec["train"]["tokens"] + j_rec["train"]["tokens"],
@@ -464,7 +589,7 @@ def run_experiment(
     out_dir: Path,
     *,
     seeds: Sequence[int] | None = None,
-    arms: Sequence[str] = ARMS,
+    arms: Sequence[str] | None = None,
     finetune_frac: float = DEFAULT_FINETUNE_FRAC,
     top_ratio: float = DEFAULT_TOP_RATIO,
     join_lr_scale: float = 1.0,
@@ -477,17 +602,21 @@ def run_experiment(
 ) -> dict[str, Any]:
     """Run the selected arms for every seed. ``doc`` is a merged rungs doc holding the SJ rungs (see ``merged_doc``).
 
-    Order per seed: base, eq, wall (wall needs base's and eq's measured step times, so it requires both arms).
-    Returns ``{(rung, seed): receipt}`` keyed as ``"<rung>__s<seed>"``.
+    Order per seed: base, eq, wall (wall needs base's and eq's measured step times, so it requires both arms), eq_lr0p3
+    (reuses the eq arm's bottom and top stages; it has no adapter variant). ``arms=None`` runs every arm the adapter
+    setting allows. Returns ``{(rung, seed): receipt}`` keyed as ``"<rung>__s<seed>"``.
     """
+    arms = default_arms(adapter) if arms is None else tuple(arms)
     unknown = set(arms) - set(ARMS)
     if unknown:
         raise ValueError(f"unknown arms {sorted(unknown)}; choose from {ARMS}")
     if "wall" in arms and not {"base", "eq"} <= set(arms):
         raise ValueError("the wall arm needs the base and eq arms of the same invocation (they supply the step times)")
+    if adapter and "eq_lr0p3" in arms:
+        raise ValueError("the eq_lr0p3 arm has no adapter variant; drop it from --arms when --adapter is set")
     eq_id, wall_id = arm_ids(adapter)
     out_dir, stage_dir = Path(out_dir), Path(out_dir) / "stages"
-    runs = L.apply_lang_cli(L.expand_runs(doc, [BASE_RUNG, eq_id, wall_id], seeds), heldout_lang_dir, heldout_lang_tokens)
+    runs = L.apply_lang_cli(L.expand_runs(doc, [BASE_RUNG, eq_id, wall_id, LR03_RUNG], seeds), heldout_lang_dir, heldout_lang_tokens)
     by_key = {(s["rung"], int(s["seed"])): (s, m) for s, m in runs}
     seed_list = sorted({int(s["seed"]) for s, _ in runs})
     results: dict[str, Any] = {}
@@ -521,6 +650,15 @@ def run_experiment(
                 join_lr_scale=join_lr_scale, seam_lam=seam_lam, adapter=adapter, force=force, plan=plan, log=log,
             )
             results[f"{wall_id}__s{seed}"] = wall_rec
+        if "eq_lr0p3" in arms:
+            spec, meta = by_key[(LR03_RUNG, seed)]
+            plan = {"arm": "eq_lr0p3", "n_steps": n_steps, "finetune_steps": ft, "bottom_steps": n_steps, "top_steps": n_steps}
+            lr_rec, _ = _split_stages(
+                spec, meta, ctx=ctx, device=device, out_dir=out_dir, stage_dir=stage_dir, layer_types=layer_types,
+                n_bottom=n_bottom, bottom_steps=n_steps, top_steps=n_steps, ft_steps=ft, join_lr_scale=join_lr_scale,
+                seam_lam=seam_lam, adapter=False, force=force, plan=plan, log=log,
+            )
+            results[f"{LR03_RUNG}__s{seed}"] = lr_rec
     return results
 
 
@@ -547,10 +685,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--no-verify", action="store_true")
     ap.add_argument("--force", action="store_true", help="re-run MEASURED stages (also STALE ones)")
     ap.add_argument("--seeds", type=int, nargs="+", default=None)
-    ap.add_argument("--arms", nargs="+", choices=ARMS, default=list(ARMS))
+    ap.add_argument("--arms", nargs="+", choices=ARMS, default=None, help="default: every arm (without eq_lr0p3 under --adapter)")
     ap.add_argument("--finetune-frac", type=float, default=DEFAULT_FINETUNE_FRAC)
     ap.add_argument("--top-ratio", type=float, default=DEFAULT_TOP_RATIO, help="Node1/main step ratio for SPLIT-WALL's top half")
-    ap.add_argument("--join-lr-scale", type=float, default=1.0, help="multiplier on the C1 peak LRs of the joint finetune")
+    ap.add_argument("--join-lr-scale", type=float, default=1.0, help="multiplier on the C1 peak LRs of the joint finetune (the eq_lr0p3 arm fixes its own, 0.3)")
     ap.add_argument("--seam-lam", type=float, default=1.0, help="initial value_lam of the first top layer")
     ap.add_argument("--adapter", action="store_true", help="identity-initialised linear adapter at the seam (arms *_adapter)")
     return ap.parse_args(argv)
