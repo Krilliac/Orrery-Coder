@@ -33,6 +33,8 @@ import random
 import re
 import secrets
 import shutil
+import stat
+import time
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -88,6 +90,24 @@ def extract_clean_model_state_dict(
     if not to_cpu:
         return raw_sd
     return {k: v.detach().cpu() for k, v in raw_sd.items()}
+
+
+def _model_state_for_save(model: torch.nn.Module, *, stream_device_weights: bool) -> dict[str, torch.Tensor]:
+    """Model weights in the form ``torch.save`` is given.
+
+    With ``stream_device_weights`` (the default) CUDA tensors stay on the GPU: ``torch.save`` copies one storage at
+    a time to host memory while it writes (``torch.serialization._save``), so the peak extra host memory is the
+    largest single tensor instead of a second copy of every weight (about 3.6 GiB for the 1B model). The file holds
+    the same values; only the recorded storage location of those tensors says ``cuda:N`` (as the optimizer state in
+    the same file already does), so it is read with ``map_location="cpu"``, which every loader here uses. Devices
+    other than CPU and CUDA (DirectML) are copied to host as before.
+    """
+    raw_sd = extract_clean_model_state_dict(model, to_cpu=False)
+    out: dict[str, torch.Tensor] = {}
+    for key, tensor in raw_sd.items():
+        tensor = tensor.detach()
+        out[key] = tensor if (stream_device_weights and tensor.device.type in ("cpu", "cuda")) else tensor.cpu()
+    return out
 
 
 def load_clean_model_state_dict(
@@ -370,6 +390,7 @@ def save_training_state(
     *,
     require_finite: bool = True,
     rng_state: dict[str, Any] | None = None,
+    stream_device_weights: bool = True,
 ) -> dict[str, Any]:
     """Atomically save complete resumable training state with SHA-256 integrity hashes.
 
@@ -378,6 +399,8 @@ def save_training_state(
     With ``require_finite`` (default) a model holding any NaN/Inf weight raises
     ``NonFiniteStateError`` before anything is written, leaving the previous state in place.
     When rolling back a partial step, pass the RNG snapshot taken alongside the saved loader cursor.
+    ``stream_device_weights`` (default) lets ``torch.save`` copy CUDA weights to the file one tensor at a time instead of
+    first building a full host copy (see ``_model_state_for_save``); False restores the old full host copy.
 
     Returns a compact metadata summary dict.
     """
@@ -405,7 +428,7 @@ def save_training_state(
         "tokens_seen": int(tokens_seen),
         "tokenizer_sha256": tokenizer_sha256,
         "manifest_sha256": manifest_sha256,
-        "model_state_dict": extract_clean_model_state_dict(model, to_cpu=True),
+        "model_state_dict": _model_state_for_save(model, stream_device_weights=stream_device_weights),
         "optimizer_state_dict": optimizer_state,
         "loader_state_dict": loader.state_dict() if loader is not None else None,
         "rng_state": capture_rng_state() if rng_state is None else rng_state,
@@ -440,6 +463,11 @@ def save_training_state(
     }
 
 
+def _default_mmap() -> bool:
+    """Map state files on resume by default everywhere except Windows (commit is charged for the whole mapping)."""
+    return os.name != "nt"
+
+
 def load_training_state(
     path: str | Path,
     model: torch.nn.Module,
@@ -459,8 +487,11 @@ def load_training_state(
 
     ``mmap`` maps the state file instead of reading it into host RAM first (weights and optimizer moments of a
     large model otherwise sit in RAM twice while ``load_state_dict`` copies them). ``None`` (default) maps it
-    except on Windows, where an open mapping blocks the next save from replacing the pointer file; a file that
-    cannot be mapped (not the zip format) is read normally.
+    except on Windows. There ``mmap=True`` works (``os.replace`` and ``unlink`` of a mapped state file succeed on
+    torch 2.14, so the pointer update is not blocked) but the mapping is charged to the commit limit for the whole
+    file when it is created, so it saves no commit, and any one surviving CPU tensor (CPU-resident optimizer state)
+    keeps the whole file mapped. It stays available as an explicit ``mmap=True``. A file that cannot be mapped
+    (not the zip format) is read normally. The loaded dict is released before returning.
 
     ``validate_extra`` (optional) is called with the saved ``extra`` dict after the hash checks and
     before the model, optimizer, loader or RNG are touched; raise from it to refuse the resume.
@@ -480,7 +511,7 @@ def load_training_state(
     actual_tokenizer_sha256 = compute_tokenizer_sha256(tokenizer_dir)
     actual_manifest_sha256 = compute_file_sha256(m_path)
 
-    use_mmap = (os.name != "nt") if mmap is None else bool(mmap)
+    use_mmap = _default_mmap() if mmap is None else bool(mmap)
     try:
         ckpt = load_state_file(
             ckpt_path, map_location=map_location, mmap=use_mmap, trust_legacy_pickle=trust_legacy_pickle
@@ -534,7 +565,7 @@ def load_training_state(
     if restore_rng and ckpt.get("rng_state") is not None:
         restore_rng_state(ckpt["rng_state"])
 
-    return {
+    result = {
         "format_version": int(ckpt.get("format_version", 1)),
         "step": int(ckpt["step"]),
         "tokens_seen": int(ckpt["tokens_seen"]),
@@ -542,6 +573,8 @@ def load_training_state(
         "manifest_sha256": saved_manifest_sha256,
         "extra": ckpt.get("extra"),
     }
+    del ckpt  # drop the weights now (with mmap this unmaps them) instead of when the caller's frame ends
+    return result
 
 
 def validate_resume_config(
@@ -734,6 +767,19 @@ def resolve_resume_target(spec: str | Path, state_path: str | Path) -> Path:
         named = Path(latest["path"]) if latest is not None and Path(latest["path"]).is_file() else None
         if named is None:
             if plain.is_file():
+                named_run_id = latest.get("run_id") if latest is not None else None
+                if named_run_id is not None:
+                    # latest.json names a state that is gone: the plain file is only acceptable if it belongs to the
+                    # same run, as in the branch below. Otherwise it could be another trajectory's pointer.
+                    pointer_run_id, pointer_step = _state_identity(plain, root)
+                    if pointer_run_id != named_run_id:
+                        raise ValueError(
+                            f"--resume-state latest: {root / LATEST_JSON_NAME} names run {named_run_id!r} (step "
+                            f"{latest.get('step')}) but its file {latest['path']} is missing, and {plain.name} holds "
+                            f"{'run ' + repr(pointer_run_id) if pointer_run_id else 'a state of unknown run'}"
+                            f"{'' if pointer_step is None else f' (step {pointer_step})'}. Falling back to it could "
+                            f"resume the wrong trajectory, so pass the state file you mean explicitly."
+                        )
                 return plain
             raise FileNotFoundError(
                 f"--resume-state latest: neither {root / LATEST_JSON_NAME} (naming an existing file) nor {plain} exists."
@@ -799,9 +845,10 @@ def _state_identity(path: Path, root: Path) -> tuple[str | None, int | None]:
     """
     pattern = re.compile(r"state\.step(\d+)" + re.escape(path.suffix) + r"$")
     try:
+        size = path.stat().st_size
         for entry in _run_state_files(root, path.suffix):
             m = pattern.match(entry.name)
-            if m and _same_content(entry, path):
+            if m and entry.stat().st_size == size and _same_content(entry, path):  # size first: no hashing on a mismatch
                 return entry.parent.name, int(m.group(1))
     except OSError:
         pass
@@ -879,6 +926,108 @@ def _same_content(a: Path, b: Path) -> bool:
     return compute_file_sha256(a) == compute_file_sha256(b)
 
 
+_PROCESS_START = time.time()  # orphaned temp files must be older than this to be swept
+_TMP_TAIL = r"\.(\d+)-([0-9a-f]{8})\.tmp$"  # what every temp name of this module ends in: ``.<pid>-<8 hex>.tmp``
+_RUN_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+# Limit of the link checks below (sweep and prune): they are check-then-delete. Windows has no handle-relative
+# delete, so a directory swapped for a junction between the check and the unlink is not detected. The damage is
+# bounded: only a file whose name matches this module's own temp or state-file pattern can be removed, and only
+# by a process that already has write access to the state root.
+
+
+def _norm_id(run_id: str) -> str:
+    """Comparison key of a run id: NTFS treats case and trailing dots/spaces as the same directory name."""
+    return os.path.normcase(run_id).rstrip(" .")
+
+
+def _is_link_or_reparse(path: Path) -> bool:
+    """True for a symlink, a Windows junction or any other reparse point; also True when it cannot be examined."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(getattr(st, "st_file_attributes", 0) & reparse)
+
+
+def _is_real_dir_within(path: Path, base_resolved: Path) -> bool:
+    """A directory that is not a link and whose fully resolved path lies inside ``base_resolved``."""
+    try:
+        if _is_link_or_reparse(path) or not stat.S_ISDIR(os.lstat(path).st_mode):
+            return False
+        return path.resolve(strict=True).is_relative_to(base_resolved)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _is_regular_file_within(path: Path, base_resolved: Path) -> bool:
+    """A regular file that is not a link and whose fully resolved path lies inside ``base_resolved``."""
+    try:
+        if _is_link_or_reparse(path) or not stat.S_ISREG(os.lstat(path).st_mode):
+            return False
+        return path.resolve(strict=True).is_relative_to(base_resolved)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _pid_alive(pid: int) -> bool:
+    """Whether process ``pid`` may still be running. Errs towards True (a live writer's temp file is never swept)."""
+    if pid == os.getpid():
+        return True
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER: no such process
+            try:
+                code = ctypes.c_ulong()
+                if not kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code)):
+                    return True
+                return code.value == 259  # STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(ctypes.c_void_p(handle))
+        except Exception:  # noqa: BLE001 - cannot tell: keep the file
+            return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _state_zip_readable(path: Path) -> bool:
+    """Cheap integrity check of a saved state before a prune.
+
+    It checks that the file opens as a zip archive (the central directory at the end is read, so a truncated file
+    fails) and that its ``data.pkl`` entry reads with a matching CRC. It does NOT read the tensor records: damage in
+    the middle of the file (for example 64 KiB of it) passes. That is acceptable here because this same process
+    wrote the file moments earlier through a temp file that was flushed, fsynced and atomically renamed, so what
+    this guards against is a save that did not complete, not later bit rot.
+    """
+    import zipfile
+
+    try:
+        with zipfile.ZipFile(path) as archive:
+            names = [n for n in archive.namelist() if n == "data.pkl" or n.endswith("/data.pkl")]
+            if len(names) != 1:
+                return False
+            archive.read(names[0])
+        return True
+    except (OSError, zipfile.BadZipFile, EOFError, ValueError):
+        return False
+
+
 class CheckpointRotator:
     """Training-state saves of one trajectory (one ``run_id``), kept in that run's own directory.
 
@@ -910,6 +1059,14 @@ class CheckpointRotator:
     ``save_training_state`` (temp file, fsync, atomic rename); a failed or refused save leaves every
     existing state as it was.
 
+    Housekeeping (both confined to the state root; nothing is ever followed through a symlink or junction):
+      - ``sweep_orphans`` (default on): ``begin_run`` removes temp files (``<name>.<pid>-<8 hex>.tmp`` of this module's
+        own file names) that a hard-killed process left in the state root, this run's directory and the parent
+        run's directory, when they are older than this process and their writer pid is gone.
+      - ``prune_parent_states=K`` (default off): after this run has saved a state and moved the pointer, the rolling
+        states of the runs this one resumed from (the ``parent`` chain) are deleted except the newest ``K`` of the
+        whole chain (this run's included). Milestones, ``run.json`` and every other file are never touched.
+
     Ownership/threading: holds its paths, the list of rolling files it wrote (in save order) and the
     step the pointer holds. Copying or sharing an object between processes is not supported; one writer
     per run directory; not thread-safe.
@@ -923,9 +1080,13 @@ class CheckpointRotator:
         run_id: str | None = None,
         parent: dict[str, Any] | None = None,
         run_meta: dict[str, Any] | None = None,
+        sweep_orphans: bool = True,
+        prune_parent_states: int | None = None,
     ) -> None:
         if keep_last < 1:
             raise ValueError(f"keep_last must be >= 1, got {keep_last}")
+        if prune_parent_states is not None and int(prune_parent_states) < 1:
+            raise ValueError(f"prune_parent_states must be >= 1 or None, got {prune_parent_states}")
         if run_id is not None and (not run_id or _MILESTONE_TAG_RE.search(run_id) or run_id in (".", "..")):
             raise ValueError(f"run_id may only hold letters, digits, '_', '.' and '-', got {run_id!r}")
         if parent is not None and not {"run_id", "step", "file"} <= set(parent):
@@ -947,6 +1108,8 @@ class CheckpointRotator:
             }
         )
         self._run_meta = dict(run_meta or {})
+        self._sweep_orphans = bool(sweep_orphans)
+        self._prune_parent_states = None if prune_parent_states is None else int(prune_parent_states)
         self._begun = False
         # Rolling files written by this object, oldest save first: the only files rotation may delete.
         self._rolling: list[Path] = []
@@ -1032,7 +1195,159 @@ class CheckpointRotator:
             raise
         _fsync_dir(self.runs_dir)
         self._begun = True
+        if self._sweep_orphans:
+            try:
+                self.sweep_orphan_tmp()
+            except Exception as exc:  # noqa: BLE001 - housekeeping must never stop a run from starting
+                safe_print(f"WARNING: orphaned temp file sweep failed: {type(exc).__name__}: {exc}")
         return self.run_dir
+
+    def _run_dir_for(self, run_id: Any) -> Path | None:
+        """``runs/<run_id>`` if the id is a plain directory name that resolves to exactly that child of ``runs/``.
+
+        Rejects ids that are not letters, digits, ``_``, ``.``, ``-``, ``.``/``..``, or that do not round-trip through
+        ``resolve()`` (a case or trailing-dot alias such as ``RUNB-0001`` or ``runb-0001.`` names the same NTFS
+        directory under another spelling) or that resolve outside ``runs/``. Does not require the directory to exist.
+        """
+        if not isinstance(run_id, str) or not _RUN_ID_RE.match(run_id) or run_id in (".", ".."):
+            return None
+        directory = self.runs_dir / run_id
+        try:
+            resolved = directory.resolve()
+            runs_resolved = self.runs_dir.resolve()
+        except (OSError, RuntimeError):
+            return None
+        if resolved.parent != runs_resolved or resolved.name != run_id:
+            return None
+        return directory
+
+    def _ancestor_run_ids(self) -> list[str]:
+        """Run ids of the ``parent`` chain, nearest first, as far as their ``run.json`` files inside this root lead.
+
+        Ids are compared by ``_norm_id`` (case, trailing dots and spaces), so no alias of this run's own id, or of one
+        already seen, enters the chain.
+        """
+        ids: list[str] = []
+        seen = {_norm_id(self._run_id)}
+        current = self.parent["run_id"] if self.parent else None
+        root_resolved = self.root.resolve()
+        while isinstance(current, str) and self._run_dir_for(current) is not None \
+                and _norm_id(current) not in seen and len(ids) < 10000:
+            seen.add(_norm_id(current))
+            ids.append(current)
+            run_json = self.runs_dir / current / RUN_JSON_NAME
+            nxt = None
+            if _is_regular_file_within(run_json, root_resolved):
+                try:
+                    meta = json.loads(run_json.read_text(encoding="utf-8"))
+                    parent = meta.get("parent") if isinstance(meta, dict) else None
+                    nxt = parent.get("run_id") if isinstance(parent, dict) else None
+                except (OSError, ValueError):
+                    nxt = None
+            current = nxt
+        return ids
+
+    def sweep_orphan_tmp(self, *, before: float | None = None) -> list[Path]:
+        """Delete temp files a hard-killed process left behind; return the paths removed.
+
+        Candidates are files directly inside the state root, this run's directory and the parent run's directory
+        whose whole name is one of this module's own (``<state or pointer file name>.<pid>-<8 hex>.tmp``), that are
+        regular files (not links), were last modified before ``before`` (default: this process's start) and whose
+        writer pid is not running. A directory that is a symlink or junction, or resolves outside the state root,
+        is skipped, so nothing outside the root can be deleted. Individual failures are skipped.
+        """
+        cutoff = _PROCESS_START if before is None else float(before)
+        root = self.root
+        if not root.is_dir():
+            return []
+        root_resolved = root.resolve()
+        suffix = re.escape(self._suffix)
+        root_re = re.compile("^(?:" + re.escape(self.state_path.name) + "|" + re.escape(LATEST_JSON_NAME) + ")" + _TMP_TAIL)
+        run_re = re.compile(
+            "^(?:state\\.step\\d+" + suffix + "|milestone-[A-Za-z0-9_.-]+" + suffix + "|" + re.escape(RUN_JSON_NAME) + ")"
+            + _TMP_TAIL
+        )
+        targets: list[tuple[Path, re.Pattern[str]]] = [(root, root_re)]
+        if _is_real_dir_within(self.runs_dir, root_resolved):
+            run_ids = [self._run_id] + ([self.parent["run_id"]] if self.parent else [])
+            for rid in dict.fromkeys(run_ids):
+                directory = self._run_dir_for(rid)
+                if directory is not None:
+                    targets.append((directory, run_re))
+        removed: list[Path] = []
+        for directory, pattern in targets:
+            if directory != root and not _is_real_dir_within(directory, root_resolved):
+                continue
+            try:
+                entries = list(directory.iterdir())
+            except OSError:
+                continue
+            for entry in entries:
+                m = pattern.match(entry.name)
+                if m is None or not _is_regular_file_within(entry, root_resolved):
+                    continue
+                try:
+                    if os.lstat(entry).st_mtime >= cutoff or _pid_alive(int(m.group(1))):
+                        continue
+                    entry.unlink()
+                except (OSError, ValueError):
+                    continue
+                removed.append(entry)
+                safe_print(f"NOTE: removed orphaned temp file {entry} left by an interrupted save.")
+        return removed
+
+    def prune_ancestor_states(self, keep_newest: int) -> list[Path]:
+        """Delete rolling states of the runs this one resumed from, keeping the newest ``keep_newest`` of the chain.
+
+        The chain is this run, its parent, the parent's parent and so on (``run.json`` ``parent.run_id``, only runs
+        whose directory is inside this root). Recency is: this run before its parent before the grandparent, and
+        by step (higher first) inside one run, so a resume from an older step is not mistaken for old data.
+        This run's own states are counted but never deleted here (``keep_last`` rotation owns them); only files
+        named ``state.stepNNNNNNNNN<suffix>`` that are regular, non-link files directly inside ``runs/<id>/`` of an
+        ancestor are removed. Milestones, ``run.json`` and anything else stay. Returns the paths removed.
+        """
+        keep_newest = int(keep_newest)
+        if keep_newest < 1:
+            raise ValueError(f"keep_newest must be >= 1, got {keep_newest}")
+        root_resolved = self.root.resolve()
+        if not _is_real_dir_within(self.runs_dir, root_resolved):
+            return []
+        runs_resolved = self.runs_dir.resolve()
+        name_re = re.compile(r"^state\.step\d+" + re.escape(self._suffix) + "$")
+
+        own_resolved = self.run_dir.resolve()
+        own_files = [path for _, path in run_states(self.run_dir, self._suffix)]
+
+        def states_of(run_id: str) -> list[Path]:
+            directory = self.run_dir if run_id == self._run_id else self._run_dir_for(run_id)
+            if directory is None or not _is_real_dir_within(directory, runs_resolved):
+                return []
+            return [
+                path for _, path in sorted(run_states(directory, self._suffix), reverse=True)
+                if name_re.match(path.name) and _is_regular_file_within(path, runs_resolved)
+            ]
+
+        ordered: list[tuple[bool, Path]] = [(False, p) for p in states_of(self._run_id)]
+        for rid in self._ancestor_run_ids():
+            ordered.extend((True, p) for p in states_of(rid))
+        removed: list[Path] = []
+        for is_ancestor, path in ordered[keep_newest:]:
+            if not is_ancestor:
+                continue
+            try:
+                if not _is_regular_file_within(path, runs_resolved):
+                    continue
+                # Whatever the ids said: never delete in this run's own directory or any file that is one of this
+                # run's states (a case/dot alias, a hard link). See the TOCTOU note at ``_norm_id``.
+                if path.resolve().parent == own_resolved or any(_is_same_file(path, own) for own in own_files):
+                    continue
+                path.unlink()
+            except OSError as exc:
+                safe_print(f"WARNING: could not delete parent-run state {path}: {type(exc).__name__}: {exc}")
+                continue
+            removed.append(path)
+            safe_print(f"NOTE: pruned parent-run state {path} (keeping the newest {keep_newest} of the resume chain).")
+        return removed
 
     @staticmethod
     def _link_or_copy(src: Path, dst: Path) -> None:
@@ -1313,6 +1628,19 @@ class CheckpointRotator:
                     f"WARNING: could not delete rotated-out state {old_path}: {type(exc).__name__}: {exc}. "
                     f"It is left in place and deleted on a later save."
                 )
+        if self._prune_parent_states is not None and latest_error is None and self.parent is not None:
+            try:
+                if not (info.get("num_bytes") and step_file.stat().st_size == info["num_bytes"]):
+                    safe_print(f"WARNING: parent-run states were not pruned: {step_file} does not have the size just written.")
+                elif not _state_zip_readable(step_file):
+                    safe_print(
+                        f"WARNING: parent-run states were not pruned: the new state {step_file} did not pass the "
+                        f"integrity check (it must open as a zip archive and its data.pkl must read with a valid CRC)."
+                    )
+                else:
+                    info["pruned_parent_states"] = [str(p) for p in self.prune_ancestor_states(self._prune_parent_states)]
+            except Exception as exc:  # noqa: BLE001 - the new state is safe on disk; pruning is best effort
+                safe_print(f"WARNING: pruning parent-run states failed: {type(exc).__name__}: {exc}")
         return info
 
     def mark_milestone(self, step: int, tag: str) -> Path:
