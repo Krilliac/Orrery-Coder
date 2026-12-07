@@ -1,8 +1,9 @@
 """Per-partition (family) near-duplicate index: banded MinHash LSH stored as sorted runs on disk (an LSM design that
 reuses ``dedup_index``'s commit, lock and compaction machinery) plus a signature file.
 
-Why not SQLite: a b-tree keyed by random 64-bit band hashes becomes random-I/O bound once the partition outgrows the page
-cache (measured earlier on this lane: 2090 -> 754 docs/s while growing 10k -> 60k documents, falling). Sorted runs keep
+Why not SQLite: a b-tree keyed by random 64-bit band hashes becomes random-I/O bound once the partition outgrows the
+page cache (measured earlier on this lane: 2090 -> 754 docs/s while growing 10k -> 60k documents, falling). Sorted
+runs keep
 lookups at a handful of binary searches and make all writes sequential.
 
 Parameters are those of ``import_external.minhash`` (128 permutations, 16 bands x 8 rows, FNV-style band hash) and the
@@ -33,7 +34,14 @@ writer refuses to open):
   is adopted in memory the moment that replace succeeds; after it nothing raises: a failing directory fsync is
   recorded (``dir_sync_pending``) and retried, superseded runs are deleted best effort, a failed compaction is
   deferred, and warnings go through ``post_commit_warnings``, all exactly as in ``dedup_index``. Run names come from
-  the same kind of never-decreasing high-water mark, so no name is ever reused.
+  the same kind of never-decreasing high-water mark (a name is never reused while a file of that name exists or a
+  manifest references it).
+* Merge victims are not unlinked while ``dir_sync_pending`` is True: the last durable manifest may still list them.
+  They wait in ``_sync_deferred`` until a later directory fsync succeeds (next commit or ``close``). On Linux a later
+  successful fsync after an EIO does not prove the earlier metadata reached disk (fsyncgate), so this narrows the
+  window but cannot close it. The writer-open orphan sweep first fsyncs the partition directory, so the manifest it
+  reads is the durable one and it deletes only files no durable manifest references; if that fsync fails the sweep is
+  skipped for this open (a warning goes to ``post_commit_warnings``) and a later open removes the orphans.
 * Free-disk floor: ``commit`` and every merge first check that ``min_free_bytes`` (default 20 GiB) stays free after
   their estimated output (new entries + signature-file growth) and raise ``DiskFloorError`` before writing otherwise.
 * Re-adding a committed id adds duplicate entries; ``query`` still reports each document once and counts it once per
@@ -64,7 +72,7 @@ import mmap
 import os
 import re
 import time
-from collections import Counter, deque
+from collections import Counter
 from pathlib import Path
 from typing import Any, Optional, Union
 
@@ -72,9 +80,9 @@ import numpy as np
 
 from import_external.minhash import BANDS, NUM_PERM, ROWS
 
-from .dedup_index import (_POST_COMMIT_LOG, DEFAULT_MIN_FREE_BYTES, DedupIndexError, DirLock, ensure_free_disk,
-                          fsync_dir, make_dirs, pick_merge_victims, read_manifest, replace_manifest, retry_pending,
-                          unlink_or_defer, warn_post_commit, write_file)
+from .dedup_index import (DEFAULT_MIN_FREE_BYTES, DedupIndexError, DirLock, PostCommitLog, ensure_free_disk,
+                          fsync_dir, make_dirs, pick_merge_victims, read_manifest, release_deferred,
+                          replace_manifest, retry_pending, unlink_or_defer, warn_post_commit, write_file)
 
 _RUN_RE = re.compile(r"^lsh_([0-9a-f]+)\.")  # a run's .k/.d file or its .tmp; group 1 is the run number (hex)
 _NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -164,9 +172,10 @@ class PartitionedLSH:
         self._sigs = None
         self._runs: dict[str, _LRun] = {}
         self._pending_delete: list[Path] = []  # superseded run files the OS would not delete yet (see module doc)
+        self._sync_deferred: list[Path] = []   # superseded run files kept until a directory fsync succeeds
         self.deferred_compaction_error: Optional[Exception] = None  # as in ExactDedupIndex
         self.dir_sync_pending = False                                # as in ExactDedupIndex
-        self.post_commit_warnings: "deque[str]" = deque(maxlen=_POST_COMMIT_LOG)
+        self.post_commit_warnings = PostCommitLog()
         self._next_run = 0  # run-name high-water mark (writer only); never decreases, see ``_new_run_name``
         mp = self.dir / "manifest.json"
         if read_only:
@@ -185,7 +194,7 @@ class PartitionedLSH:
                 else:
                     self._m = {"version": 2, "params": f"{NUM_PERM}x{BANDS}", "next_run": 0, "runs": [],
                                "entries": 0, "meta": None}
-                self._next_run = max(int(self._m["next_run"]), self._remove_orphans())
+                self._next_run = max(int(self._m["next_run"]), self._remove_orphans(self._sync_before_sweep()))
                 if not mp.is_file():
                     self._commit_manifest(self._m)
                 sp = self.dir / "sigs.u32"
@@ -227,16 +236,31 @@ class PartitionedLSH:
         if self.read_only:
             raise DedupIndexError("partition opened read_only")
 
-    def _remove_orphans(self) -> int:
+    def _sync_before_sweep(self) -> bool:
+        """Open-time gate of the orphan sweep (see ``ExactDedupIndex._sync_before_sweep``): fsync the partition
+        directory so the manifest just read is the durable one. False, after a warning, if that failed. Never raises."""
+        if not self.fsync:
+            return True
+        try:
+            fsync_dir(self.dir)
+        except Exception as e:  # noqa: BLE001 - recorded; the sweep is skipped, the open goes on
+            warn_post_commit(self.post_commit_warnings,
+                             f"{self.dir}: directory fsync at open failed; the orphan sweep is skipped (the files "
+                             f"stay until a later open): {e!r}", stacklevel=3)
+            return False
+        return True
+
+    def _remove_orphans(self, delete: bool = True) -> int:
         """Delete run files no manifest entry refers to; a file the OS refuses to delete is retried later. Returns one
-        more than the highest run number of any run file seen (0 if none): the high-water mark starts above it."""
+        more than the highest run number of any run file seen (0 if none): the high-water mark starts above it. With
+        ``delete=False`` it only scans."""
         keep = {r["name"] + ext for r in self._m["runs"] for ext in (".k", ".d")}
         top = 0
         for f in self._runs_dir.iterdir():
             m = _RUN_RE.match(f.name)
             if m:
                 top = max(top, int(m.group(1), 16) + 1)
-            if f.name not in keep:
+            if delete and f.name not in keep:
                 unlink_or_defer(f, self._pending_delete)
         return top
 
@@ -271,6 +295,7 @@ class PartitionedLSH:
                              f"stands, the fsync is retried by the next commit and by close: {e!r}", stacklevel=4)
         else:
             self.dir_sync_pending = False
+            release_deferred(self._sync_deferred, self._pending_delete)
 
     def _run(self, r: dict[str, Any]) -> _LRun:
         run = self._runs.get(r["name"])
@@ -282,9 +307,9 @@ class PartitionedLSH:
         for run in self._runs.values():
             run.close()
         self._runs.clear()
-        retry_pending(self._pending_delete)
         if self.dir_sync_pending and self._lock is not None:
-            self._sync_dir_after_commit()
+            self._sync_dir_after_commit()  # on success this releases the deferred victims into _pending_delete
+        retry_pending(self._pending_delete)
         if self._sigs is not None:
             self._sigs.close()
             self._sigs = None
@@ -421,6 +446,22 @@ class PartitionedLSH:
             fsync_dir(self._runs_dir)
         return {"name": name, "count": int(ks.shape[0])}
 
+    def _write_all(self, data: bytes) -> None:
+        """Write all of ``data`` to the unbuffered signature file (``write`` may be short); raise OSError if it
+        makes no progress. Called before the commit point, so a failure never commits a truncated signature. The loop
+        is also bounded (at most ``len(data) + 8`` calls, each of which must advance by at least one byte), so a
+        broken progress check cannot spin forever."""
+        view = memoryview(data)
+        for _ in range(len(data) + 8):
+            if not len(view):
+                return
+            n = self._sigs.write(view)
+            if not n:
+                raise OSError(f"{self.dir / 'sigs.u32'}: write made no progress "
+                              f"({len(view)} of {len(data)} bytes left)")
+            view = view[n:]
+        raise OSError(f"{self.dir / 'sigs.u32'}: signature write did not finish within {len(data) + 8} write calls")
+
     def commit(self, meta: Optional[str] = None) -> int:
         """Commit point (see module docstring). Returns the number of documents committed. Raises only before the
         commit point (buffer, signatures in memory and meta then unchanged)."""
@@ -436,7 +477,7 @@ class PartitionedLSH:
         if self._buf_sigs:
             for doc in sorted(self._buf_sigs):
                 self._sigs.seek(doc * _SIG_BYTES)
-                self._sigs.write(self._buf_sigs[doc])
+                self._write_all(self._buf_sigs[doc])
             if self.fsync:
                 os.fsync(self._sigs.fileno())
             ks = np.empty(n_entries, dtype=np.uint64)
@@ -548,7 +589,10 @@ class PartitionedLSH:
             if old is not None:
                 old.close()
             for ext in (".k", ".d"):
-                unlink_or_defer(self._runs_dir / (r["name"] + ext), self._pending_delete)
+                if self.dir_sync_pending:
+                    self._sync_deferred.append(self._runs_dir / (r["name"] + ext))  # durable manifest may list it
+                else:
+                    unlink_or_defer(self._runs_dir / (r["name"] + ext), self._pending_delete)
 
     # ------------------------------------------------------------------ stats
     def stats(self) -> dict[str, int]:
