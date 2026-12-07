@@ -25,7 +25,8 @@ then the driver calls ``ProsePiiGate().check(row, ctx)`` as an explicit step aft
 Per-document counts: ``row.upstream["pii"]`` = ``{"email", "phone", "ip", "secret", "home_path", "total"}`` (also on a
 clean row, with zeros), the tag ``pii_redacted`` when ``total`` > 0.  The driver copies ``total`` (``doc_meta_total``)
 into the record it gives ``FamilyShardWriter.add_document`` as ``pii_redactions``; the writer stores it in the
-``pii_redactions`` doc_meta column.
+``pii_redactions`` doc_meta column.  0 means "the gate ran and redacted nothing"; a record without the field is stored as
+-1, "the gate never ran", so an audit can tell an unredacted document from a clean one.
 
 The gate mutates ``row.text`` and never drops or quarantines.  All patterns are linear (bounded classes and
 quantifiers).  Ownership: one row per thread, like every gate; the module holds no state.
@@ -106,7 +107,7 @@ class ProsePiiGate(Gate):
 
     @staticmethod
     def doc_meta_total(row: Row) -> int:
-        """The per-document redaction count the driver stores as ``pii_redactions`` in doc_meta (0 when the gate has
-        not run on the row)."""
+        """The per-document redaction count the driver stores as ``pii_redactions`` in doc_meta (-1 when the gate has
+        not run on the row: never 0, which means "ran, found nothing")."""
         pii: Any = row.upstream.get("pii")
-        return int(pii["total"]) if isinstance(pii, dict) and "total" in pii else 0
+        return int(pii["total"]) if isinstance(pii, dict) and "total" in pii else -1

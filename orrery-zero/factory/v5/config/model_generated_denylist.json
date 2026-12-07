@@ -1,6 +1,6 @@
 {
   "schema": "orrery-v5-model-generated-denylist-v1",
-  "note": "Datasets whose rows were written, rewritten, labelled or selected by a model are excluded from the v5 corpus (owner rule: human-written data only; decisions D1-D9 of NATHAN-QUESTIONS-2026-12-06 and the O08-09 finding). A source whose name, dataset_id or file_globs contain one of these patterns is refused by stream_source. Matching is case-insensitive, with '_', '.' and spaces folded to '-', as a substring of each field.",
+  "note": "Datasets whose rows were written, rewritten, labelled or selected by a model are excluded from the v5 corpus (owner rule: human-written data only; decisions D1-D9 of NATHAN-QUESTIONS-2026-12-06 and the O08-09 finding). A source whose name, dataset_id or file_globs contain one of these patterns is refused by stream_source. Matching folds case and every non-alphanumeric character away on both sides (Open-Code-Instruct, open_code_instruct and OpenCodeInstruct are the same), as a substring of each field.",
   "entries": [
     {"pattern": "opencodeinstruct", "reason": "nvidia/OpenCodeInstruct: LLM-generated instruction data (O08-09)"},
     {"pattern": "self-oss-instruct", "reason": "bigcode/self-oss-instruct-sc2-exec-filter-50k: StarCoder2-generated (O08-09)"},

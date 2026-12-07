@@ -99,8 +99,8 @@ def test_all_unknown_file_is_quarantined_not_completed_and_reprocessed(tmp_path)
         docs = list(run(_lic_spec(), _jsonl_hub(bad), tmp_path, stats=stats, on_file_end=lambda f, n: ended.append(f)))
     assert len(docs) == 3 and ended == []
     assert ss.completed_files(state) == {}
-    assert ss.quarantined_files(state) == {"data/a.jsonl.gz": {"docs": 3, "unknown": 3}}
-    assert stats["quarantined_files"] == 1 and stats["files_done"] == 0
+    assert ss.quarantined_files(state) == {"data/a.jsonl.gz": {"docs": 3, "unknown": 3, "policy": None}}
+    assert stats["quarantined_files"] == 1 and stats["files_done"] == 0 and stats["quarantined_docs"] == 3
     # policy fixed upstream: the same state file reprocesses the file and completes it
     good = [json.dumps({"id": str(i), "text": f"t{i}", "metadata": {"license": "MIT"}}) for i in range(3)]
     hub2 = _jsonl_hub(good)
@@ -138,7 +138,7 @@ def _registry_ids() -> set[str]:
 
 
 def _key(root: str, rel: str) -> str:
-    return f"{'repo' if root == 'work' else root}:{rel}"  # the 'work' checkout is the repo root of the registry
+    return f"{root}:{rel}"
 
 
 def test_registry_covers_every_suite_decon_report_scans():
@@ -150,9 +150,20 @@ def test_registry_covers_every_suite_decon_report_scans():
 def test_registry_names_the_five_local_suites():
     ids = _registry_ids()
     for want in ("repo:orrery-zero/eval/multilang/bash_suite.jsonl", "repo:orrery-zero/eval/multilang/powershell_suite.jsonl",
-                 "repo:orrery-zero/eval_cache/mbpp_sanitized_test.jsonl", "scratch:eval/multilang-checks/prompts.jsonl",
+                 "work:orrery-zero/eval_cache/mbpp_sanitized_test.jsonl", "scratch:eval/multilang-checks/prompts.jsonl",
                  "scratch:eval/multilang-checks/gold-completions.jsonl", GENERATED_GROUP_SOURCES["tooluse_heldout"]):
         assert want in ids
+
+
+def test_registry_has_no_entry_decon_report_never_scans():
+    """The other direction of the parity: a registered suite nobody scans is either a generated group's source or
+    must be listed here on purpose."""
+    reg = json.loads(REGISTRY.read_text(encoding="utf-8"))
+    scanned = {_key(r, p) for _n, r, p in decon_report._EVAL_TABLE} | {f"evalsets:{n}/problems.jsonl" for n in decon_report.PUBLIC_SETS}
+    explicitly_unscanned: frozenset = frozenset()
+    extra = {e["id"] for e in reg["entries"]} - scanned - explicitly_unscanned
+    assert extra == set(GENERATED_GROUP_SOURCES.values())
+    assert {e["id"] for e in reg["entries"] if e.get("kind") == "generated"} == set(GENERATED_GROUP_SOURCES.values())
 
 
 def test_generated_eval_groups_have_a_registered_source_file():
@@ -184,7 +195,7 @@ def test_decon_report_has_no_group_the_parity_test_does_not_know(tmp_path):
 DENIED = ["nvidia/OpenCodeInstruct", "bigcode/self-oss-instruct-sc2-exec-filter-50k", "ise-uiuc/Magicoder-OSS-Instruct-75K",
           "OpenCoder-LLM/opc-annealing-corpus", "tokyotech-llm/swallow-code", "OpenCoder-LLM/opc-sft-stage1",
           "HuggingFaceTB/stack-edu", "openbmb/UltraData-Code", "someorg/Davinci-ToolData", "someorg/ZGCM-Recurloop-Data",
-          "someorg/MidTool-Mix"]
+          "someorg/MidTool-Mix", "x/Open-Code-Instruct", "x/open_code_instruct", "x/SwallowCode", "x/StackEdu", "x/OpcSft"]
 
 
 def test_current_registry_passes_the_denylist():
@@ -209,6 +220,11 @@ def test_denylist_matches_name_and_file_glob_and_ignores_case_and_separators():
         ss.parse_spec(base(dataset_id="org/Swallow_Code"))
 
 
+def test_denylist_current_registry_still_passes_the_folded_matching():
+    for spec in ss.load_registry().values():
+        ss.check_denylist(spec)
+
+
 def test_a_spec_built_directly_is_still_refused_at_run_time(tmp_path):
     spec = spec_of()
     bad = ss.SourceSpec(**{**spec.__dict__, "dataset_id": "nvidia/OpenCodeInstruct"})
@@ -225,3 +241,42 @@ def test_denylist_config_is_valid_and_covers_the_named_datasets():
                  "stack-edu", "ultradata-code", "davinci-tooldata", "zgcm", "midtool-mix"):
         assert want in pats
     assert all(e["reason"] for e in cfg["entries"])
+
+
+# --------------------------------------------------------------------------- quarantine policy guard, cap condition
+
+def test_quarantine_is_skipped_on_rerun_only_for_the_same_policy_fingerprint(tmp_path):
+    state = tmp_path / "state.json"
+    bad = [json.dumps({"id": str(i), "text": f"t{i}", "metadata": {"license": ""}}) for i in range(2)]
+    with pytest.warns(RuntimeWarning):
+        list(run(_lic_spec(), _jsonl_hub(bad), tmp_path, policy_fingerprint="p1"))
+    assert ss.quarantined_files(state)["data/a.jsonl.gz"]["policy"] == "p1"
+    hub = _jsonl_hub(bad)
+    stats: dict = {}
+    assert list(run(_lic_spec(), hub, tmp_path, policy_fingerprint="p1", stats=stats)) == []
+    assert hub.fetched == [] and stats["quarantined_skipped"] == 1       # same policy: not downloaded again
+    hub2 = _jsonl_hub(bad)
+    with pytest.warns(RuntimeWarning):
+        assert len(list(run(_lic_spec(), hub2, tmp_path, policy_fingerprint="p2"))) == 2
+    assert hub2.fetched == ["data/a.jsonl.gz"]                           # policy changed: read again
+    hub3 = _jsonl_hub(bad)
+    with pytest.warns(RuntimeWarning):
+        list(run(_lic_spec(), hub3, tmp_path))
+    assert hub3.fetched == ["data/a.jsonl.gz"]                           # no fingerprint given: always read again
+
+
+def test_quarantined_documents_were_already_yielded():
+    """Documented limitation: quarantine does not withhold documents."""
+    assert "NOT A FILTER" in ss.__doc__
+
+
+def test_a_capped_all_unknown_file_is_a_partial_not_a_quarantine(tmp_path):
+    lines = [json.dumps({"id": str(i), "text": f"t{i}", "metadata": {"license": ""}}) for i in range(3)]
+    state = tmp_path / "state.json"
+    stats: dict = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # no quarantine warning: the file was not fully read
+        docs = list(run(_lic_spec(), _jsonl_hub(lines), tmp_path, max_docs=2, stats=stats))
+    assert len(docs) == 2
+    assert ss.quarantined_files(state) == {} and stats["quarantined_files"] == 0
+    assert ss.partial_files(state) == {"data/a.jsonl.gz": {"next_row": 2, "docs": 2}}

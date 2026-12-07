@@ -112,3 +112,11 @@ def test_linear_on_hostile_input():
 def test_module_docstring_says_where_the_driver_inserts_it():
     doc = pii_gate.__doc__ or ""
     assert "after" in doc and "ProseHygieneGate" in doc and "shard writer" in doc
+
+
+def test_doc_meta_total_is_minus_one_when_the_gate_never_ran():
+    assert GATE.doc_meta_total(_row("x")) == -1
+    GATE.check(_row("clean"), RunContext(spec=None, seed=0))
+    row = _row("clean text")
+    GATE.check(row, RunContext(spec=None, seed=0))
+    assert GATE.doc_meta_total(row) == 0

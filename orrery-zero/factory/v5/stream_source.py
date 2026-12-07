@@ -35,7 +35,16 @@ Consequences:
     the state (see ``quarantined_files``) and ``on_file_end`` is not called, so a rerun after a policy fix reads it
     again.  Silent drops are counted in ``stats``: skipped_rows (blank or non-string text), oversize_lines,
     bad_lines (undecodable JSON or non-object rows), nested_lines (JSON nested deeper than the parser allows: the
-    row is rejected, never a RecursionError), unknown_licence, quarantined_files.
+    row is rejected, never a RecursionError), unknown_licence, quarantined_files, quarantined_docs (documents of
+    quarantined files, already yielded), quarantined_skipped (quarantined files not re-read, see below).
+  * QUARANTINE IS BOOKKEEPING, NOT A FILTER.  The documents of an all-unknown file are yielded BEFORE the file is
+    judged (the judgement needs the whole file), so a consumer has already seen them.  They reach shards only if the
+    licence gate lets ``unknown`` through, which ``licence_v5`` refuses (unknown -> quarantine).  A consumer must keep
+    gating by each document's ``licence`` and must not rely on the quarantine to withhold documents.  The state
+    records ``docs``, ``unknown`` and the ``policy`` fingerprint per quarantined file.  A rerun re-reads a quarantined
+    file unless the caller passes ``policy_fingerprint`` and it equals the recorded one (a policy fix changes the
+    fingerprint; without one the file is always re-read), which caps repeated re-downloads of a file that cannot
+    change outcome.
   * Model-generated datasets are refused (``SourceDeniedError``): see ``config/model_generated_denylist.json`` and
     ``check_denylist``.  The check runs when a spec is parsed and again before any listing or fetch.
 
@@ -148,11 +157,13 @@ class SourceSpec:
 # --------------------------------------------------------------------------- model-generated denylist
 
 DENYLIST_PATH = Path(__file__).resolve().parent / "config" / "model_generated_denylist.json"
-_DENY_FOLD = re.compile(r"[_.\s]+")
+_DENY_FOLD = re.compile(r"[^a-z0-9]+")
 
 
 def _fold(value: str) -> str:
-    return _DENY_FOLD.sub("-", value.lower())
+    """Lower case, letters and digits only: ``Open-Code-Instruct``, ``open_code_instruct`` and ``OpenCodeInstruct`` fold
+    to the same string, so a separator or camel-case spelling cannot slip past a pattern."""
+    return _DENY_FOLD.sub("", value.lower())
 
 
 @lru_cache(maxsize=1)
@@ -330,7 +341,7 @@ def _load_state(path: Path, spec: SourceSpec) -> dict[str, Any]:
     return st
 
 
-def quarantined_files(state_path: Path) -> dict[str, dict[str, int]]:
+def quarantined_files(state_path: Path) -> dict[str, dict[str, Any]]:
     """Files read but NOT committed because every document had an unknown licence (read-only helper)."""
     p = Path(state_path)
     return dict(json.loads(p.read_text(encoding="utf-8")).get("quarantined", {})) if p.exists() else {}
@@ -508,15 +519,17 @@ def iter_documents(spec: SourceSpec, scratch_dir: Path, state_path: Path, *,
                    lister: Callable[[SourceSpec], Listing] = hub_lister,
                    min_free_bytes: int = DEFAULT_MIN_FREE_BYTES,
                    max_docs: Optional[int] = None,
+                   policy_fingerprint: Optional[str] = None,
                    on_file_end: Optional[Callable[[str, int], None]] = None,
                    stats: Optional[dict[str, Any]] = None) -> Iterator[dict[str, Any]]:
     """Yield normalized documents file by file (see the module docstring for the delivery contract).
 
     ``fetcher(spec, filename, scratch_dir) -> Path`` must return a local file; it is deleted by this function
     after use (even on error / early close).  ``max_docs`` limits THIS call; ``spec.max_docs`` limits the total
-    across runs; a cap inside a file records a resume offset (``partial`` in the state).  ``stats`` (optional
-    dict) receives files_done, docs, skipped_rows, oversize_lines, bad_lines, unknown_licence and
-    first_row_keys (field names of the first row, for diagnosing a wrong registry field).  Before each
+    across runs; a cap inside a file records a resume offset (``partial`` in the state).  ``policy_fingerprint``
+    (optional string, for example the licence policy digest) lets a rerun skip files already quarantined under the same
+    fingerprint.  ``stats`` (optional dict) receives files_done, docs, skipped_rows, oversize_lines, bad_lines,
+    nested_lines, unknown_licence, quarantined_files, quarantined_docs, quarantined_skipped and first_row_keys (field names of the first row, for diagnosing a wrong registry field).  Before each
     fetch the free space must cover the floor plus ``spec.max_download_bytes``.  Not thread-safe: one iterator
     per scratch dir (enforced with an OS lock).
     """
@@ -525,7 +538,7 @@ def iter_documents(spec: SourceSpec, scratch_dir: Path, state_path: Path, *,
     stats = stats if stats is not None else {}
     stats.pop("first_row_keys", None)
     stats.update(files_done=0, docs=0, skipped_rows=0, oversize_lines=0, bad_lines=0, nested_lines=0,
-                 unknown_licence=0, quarantined_files=0)
+                 unknown_licence=0, quarantined_files=0, quarantined_docs=0, quarantined_skipped=0)
     check_free_space([scratch_dir], min_free_bytes)  # refuse to start below the floor
     with OutDirLock(scratch_dir):
         files = plan_files(spec, lister)
@@ -539,6 +552,10 @@ def iter_documents(spec: SourceSpec, scratch_dir: Path, state_path: Path, *,
         run_docs = 0
         for filename in files:
             if filename in state["completed"]:
+                continue
+            qrec = state["quarantined"].get(filename)
+            if qrec is not None and policy_fingerprint is not None and qrec.get("policy") == policy_fingerprint:
+                stats["quarantined_skipped"] += 1  # same policy, same bytes at the pinned revision: same outcome
                 continue
             if (spec.max_docs is not None and total >= spec.max_docs) or (
                     max_docs is not None and run_docs >= max_docs):
@@ -589,9 +606,10 @@ def iter_documents(spec: SourceSpec, scratch_dir: Path, state_path: Path, *,
                 warnings.warn(f"{filename}: all {emitted} documents have an unknown licence although "
                               f"licence_field={spec.licence_field!r} is set; the file is quarantined (not marked "
                               f"complete) and is read again on the next run", RuntimeWarning, stacklevel=2)
-                state["quarantined"][filename] = {"docs": emitted, "unknown": unknown}
+                state["quarantined"][filename] = {"docs": emitted, "unknown": unknown, "policy": policy_fingerprint}
                 _fm.atomic_write_json(state_path, state)
                 stats["quarantined_files"] += 1
+                stats["quarantined_docs"] += emitted
                 continue
             if capped_at is not None:
                 state["partial"][filename] = {"next_row": capped_at, "docs": prior_docs + emitted}

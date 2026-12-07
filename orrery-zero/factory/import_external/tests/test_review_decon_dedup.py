@@ -27,19 +27,22 @@ from .test_review_protection import uniq
 
 SHIPPED = CONFIG_DIR / "eval_registry.json"
 # Local suites the v5 decon report scans that decon.required_eval_keys() does not name (O02-10); the registry lists them
-# on top of the 37 default files and the public sets. mbpp_sanitized_test lives in the untracked eval cache, the two
-# python sources are the generators of the tool_bench / tooluse held-out groups.
+# on top of the 37 default files and the public sets. mbpp_sanitized_test lives in the untracked eval cache (root
+# "work", as in decon_report), the two python sources are the generators of the tool_bench / tooluse held-out groups
+# (kind "generated").
 LOCAL_SUITE_EXTRAS = frozenset({
     "repo:orrery-zero/eval/multilang/bash_suite.jsonl", "repo:orrery-zero/eval/multilang/powershell_suite.jsonl",
-    "repo:orrery-zero/eval_cache/mbpp_sanitized_test.jsonl", "scratch:eval/multilang-checks/prompts.jsonl",
+    "work:orrery-zero/eval_cache/mbpp_sanitized_test.jsonl", "scratch:eval/multilang-checks/prompts.jsonl",
     "scratch:eval/multilang-checks/gold-completions.jsonl", "repo:orrery-zero/tooluse/tasks.py",
     "repo:orrery/tool_bench.py"})
 
 
 def _materialise(tmp_path, monkeypatch, skip: str = ""):
     """The shipped registry with every entry present as a tiny file under three temporary roots."""
-    roots = {"repo": tmp_path / "repo", "scratch": tmp_path / "scratch", "evalsets": tmp_path / "pub"}
+    roots = {"repo": tmp_path / "repo", "scratch": tmp_path / "scratch", "evalsets": tmp_path / "pub",
+             "work": tmp_path / "work"}
     monkeypatch.setenv("ORRERY_REPO_ROOT", str(roots["repo"]))
+    monkeypatch.setenv("ORRERY_EVAL_WORK_ROOT", str(roots["work"]))
     monkeypatch.setenv("ORRERY_EVAL_SCRATCH_ROOT", str(roots["scratch"]))
     monkeypatch.setenv("ORRERY_PUBLIC_EVAL_ROOT", str(roots["evalsets"]))
     reg = json.loads(SHIPPED.read_text(encoding="utf-8"))
@@ -67,11 +70,11 @@ def test_shipped_registry_covers_every_required_eval():
 def test_shipped_registry_repo_entries_point_at_real_files():
     reg = json.loads(SHIPPED.read_text(encoding="utf-8"))
     repo = [e for e in reg["entries"] if e["root"] == "repo"]
-    assert len(repo) == 11 + 5  # the 11 required ones, plus the repo-rooted local suites
+    assert len(repo) == 11 + 4  # the 11 required ones, plus bash/powershell suites and the two generator sources
     for e in repo:
-        if e["path"].startswith("orrery-zero/eval_cache/"):
-            continue  # the eval cache is untracked: present on the build host, not in a checkout
         assert (reuse.REPO_ROOT / e["path"]).is_file(), e["path"]
+    work = [e for e in reg["entries"] if e["root"] == "work"]  # the untracked eval cache: on the build host only
+    assert [e["path"] for e in work] == ["orrery-zero/eval_cache/mbpp_sanitized_test.jsonl"]
 
 
 def test_freeze_fails_when_a_required_id_is_missing_from_the_registry(tmp_path, monkeypatch):
@@ -121,7 +124,9 @@ def test_full_registry_freezes_and_hands_every_file_to_the_decontaminator(tmp_pa
     import orrery.wasi_factory as wf
     monkeypatch.setattr(wf, "OrreryZeroDecontaminator", Recorder)
     DeconSuite.from_freeze(freeze, SHIPPED, with_base=True)
-    assert len(seen["files"]) == len(required_eval_keys()) + len(LOCAL_SUITE_EXTRAS)
+    # the two generated groups are frozen but not handed to the base as files
+    assert len(seen["files"]) == len(required_eval_keys()) + len(LOCAL_SUITE_EXTRAS) - 2
+    assert not any(p.suffix == ".py" for p in seen["files"])
     names = {p.as_posix() for p in seen["files"]}
     assert any(n.endswith("orrery-round11/evaluation/final/coding.jsonl") for n in names)
     assert any(n.endswith("eval/mbpp/official-test.json") for n in names)
@@ -286,3 +291,47 @@ def test_ultradata_algorithm_is_remeasured_per_unit(tmp_path):
     assert ad.algorithm == "sha1"
     rows = list(ad.rows(units[1]))
     assert ad.algorithm is None and not any(r.upstream.get("content_tampered") for r in rows)
+
+
+# ---------------------------------------------------------------- generated eval groups (review cycle 2)
+
+def test_generated_entries_are_never_handed_to_the_base_decontaminator(tmp_path, monkeypatch):
+    """The base parses every non-.jsonl eval file as JSON; a generator source is Python. No Recorder stub here: the real
+    OrreryZeroDecontaminator runs on the real generator sources."""
+    _, roots = _materialise(tmp_path, monkeypatch)
+    for rel in ("orrery/tool_bench.py", "orrery-zero/tooluse/tasks.py"):
+        (roots["repo"] / rel).write_text((reuse.REPO_ROOT / rel).read_text(encoding="utf-8"), encoding="utf-8")
+    freeze = freeze_evals(SHIPPED, tmp_path / "freeze.json")
+    kinds = {e["id"]: e["kind"] for e in freeze["entries"]}
+    assert kinds["repo:orrery/tool_bench.py"] == kinds["repo:orrery-zero/tooluse/tasks.py"] == "generated"
+    suite = DeconSuite.from_freeze(freeze, SHIPPED, with_base=True)
+    assert suite.base is not None
+
+
+def test_generated_groups_are_covered_by_the_suite(tmp_path, monkeypatch):
+    """Both generated groups block a document that embeds one of their prompts (the tooluse held-out is not covered by
+    the base at all, so this is the only protection it has)."""
+    _, roots = _materialise(tmp_path, monkeypatch)
+    for rel in ("orrery/tool_bench.py", "orrery-zero/tooluse/tasks.py"):
+        (roots["repo"] / rel).write_text((reuse.REPO_ROOT / rel).read_text(encoding="utf-8"), encoding="utf-8")
+    suite = DeconSuite.from_freeze(freeze_evals(SHIPPED), SHIPPED, with_base=False)
+    from import_external.decon import _generated_values
+    for eid in ("repo:orrery-zero/tooluse/tasks.py", "repo:orrery/tool_bench.py"):
+        vals = _generated_values(eid)
+        assert vals
+        prompt = vals[0]["prompt"]
+        assert len(prompt.split()) >= 13, eid
+        hit = suite.check(mk_row("Some intro text."+chr(10)+ prompt + chr(10)+"and an outro line."))
+        assert hit, eid
+
+
+def test_unknown_generated_entry_fails_closed(tmp_path, monkeypatch):
+    _, roots = _materialise(tmp_path, monkeypatch)
+    reg = json.loads(SHIPPED.read_text(encoding="utf-8"))
+    reg["entries"].append({"id": "repo:orrery/other.py", "kind": "generated", "lang": None, "path": "orrery/other.py", "root": "repo"})
+    (roots["repo"] / "orrery").mkdir(parents=True, exist_ok=True)
+    (roots["repo"] / "orrery" / "other.py").write_text("x = 1"+chr(10), encoding="utf-8")
+    path = tmp_path / "registry.json"
+    path.write_text(json.dumps(reg), encoding="utf-8")
+    with pytest.raises(EvalFreezeError, match="no generator"):
+        DeconSuite.from_freeze(freeze_evals(path), path, with_base=False)

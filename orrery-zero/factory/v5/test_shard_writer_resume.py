@@ -252,11 +252,20 @@ def test_pii_redactions_is_a_doc_meta_column(sep_tok, tmp_path):
     _write(tmp_path / "fam", tok_dir, tok, "wiki", docs)
     rows = sw.find_documents(tmp_path / "fam", ids=[d["doc_id"] for d in docs])
     by_id = {r["id"]: r["pii_redactions"] for r in rows}
-    assert by_id["toy/3"] == 3 and by_id["toy/4"] == 0 and len(by_id) == 40
+    assert by_id["toy/3"] == 3 and by_id["toy/4"] == -1 and len(by_id) == 40  # -1: the PII gate never ran
     assert "pii_redactions" in sw.DOC_META_COLUMNS
 
 
-@pytest.mark.parametrize("bad", [-1, 1.5, "2", True])
+def test_pii_redactions_zero_means_the_gate_ran_and_found_nothing(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
+    docs = _docs("wiki", 40)
+    for d in docs:
+        d["pii_redactions"] = 0
+    _write(tmp_path / "fam", tok_dir, tok, "wiki", docs)
+    assert {r["pii_redactions"] for r in sw.find_documents(tmp_path / "fam", ids=[d["doc_id"] for d in docs])} == {0}
+
+
+@pytest.mark.parametrize("bad", [-2, 1.5, "2", True])
 def test_pii_redactions_must_be_a_non_negative_int(sep_tok, tmp_path, bad):
     tok_dir, tok = sep_tok
     w = _writer(tmp_path / "fam", tok_dir, tok)
@@ -265,3 +274,77 @@ def test_pii_redactions_must_be_a_non_negative_int(sep_tok, tmp_path, bad):
         w.add_document([100, 101], d)
     assert w.state == "open"
     w.abort()
+
+
+# --------------------------------------------------------------------------- review cycle 2
+
+def test_val_prefix_damage_is_detected_on_resume(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
+    fam = _crash_after(tmp_path, tok_dir, tok, _docs("wiki", 150), 97)
+    val = fam / f"{sw.STAGING_PREFIX}resume-b1" / "val.bin"
+    raw = bytearray(val.read_bytes())
+    raw[2] ^= 0xFF  # same length, one flipped byte inside the committed prefix
+    val.write_bytes(bytes(raw))
+    with pytest.raises(sw.ShardWriterError, match="validation data was damaged"):
+        _writer(fam, tok_dir, tok, resume_id="b1")
+
+
+def test_val_doc_meta_part_damage_is_detected_on_resume(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
+    fam = _crash_after(tmp_path, tok_dir, tok, _docs("wiki", 150), 97)
+    staging = fam / f"{sw.STAGING_PREFIX}resume-b1"
+    parts = json.loads((staging / "resume.json").read_text(encoding="utf-8"))["val"]["parts"]
+    assert parts
+    p = staging / parts[0]
+    p.write_bytes(p.read_bytes()[:-1] + b"\x00")
+    with pytest.raises(sw.ShardWriterError, match=parts[0]):
+        _writer(fam, tok_dir, tok, resume_id="b1")
+
+
+def test_a_checkpoint_naming_a_part_outside_the_directory_is_refused(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
+    fam = _crash_after(tmp_path, tok_dir, tok, _docs("wiki", 150), 97)
+    rp = fam / f"{sw.STAGING_PREFIX}resume-b1" / "resume.json"
+    st = json.loads(rp.read_text(encoding="utf-8"))
+    st["val"]["parts"][0] = "../escape.parquet"
+    rp.write_text(json.dumps(st), encoding="utf-8")
+    with pytest.raises(Exception, match="escape|plain|name"):
+        _writer(fam, tok_dir, tok, resume_id="b1")
+
+
+def test_a_failed_rename_leaves_a_build_that_resume_refuses_to_wipe(sep_tok, tmp_path, monkeypatch):
+    tok_dir, tok = sep_tok
+    docs = _docs("wiki", 60)
+    fam = tmp_path / "fam"
+    real = sw._rename_with_retry
+
+    def boom(src, dst):
+        raise OSError("injected: a scanner holds a file open")
+
+    monkeypatch.setattr(sw, "_rename_with_retry", boom)
+    w = _writer(fam, tok_dir, tok, resume_id="b1")
+    _feed(w, tok, docs)
+    with pytest.raises(sw.ShardWriterError, match="publish_staging"):
+        w.close()
+    assert w.state == "staged"
+    staging = fam / f"{sw.STAGING_PREFIX}resume-b1"
+    before = sorted(p.name for p in staging.iterdir())
+    assert "manifest.json" in before and (staging / "resume.json").exists()
+    with pytest.raises(sw.ShardWriterError, match="publish_staging"):
+        _writer(fam, tok_dir, tok, resume_id="b1")
+    assert sorted(p.name for p in staging.iterdir()) == before  # nothing was deleted
+    monkeypatch.setattr(sw, "_rename_with_retry", real)
+    gen = sw.publish_staging(fam, staging.name, family="wiki")
+    assert sw.current_generation(fam) == gen
+    assert not (gen / "resume.json").exists() and not (gen / sw.STAGED_MARKER).exists()
+    verify_manifest(gen, tokenizer_dir=tok_dir)
+
+
+def test_a_successful_publish_leaves_no_marker(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
+    fam = tmp_path / "fam"
+    with _writer(fam, tok_dir, tok, resume_id="b1") as w:
+        _feed(w, tok, _docs("wiki", 60))
+        w.close()
+    gen = sw.current_generation(fam)
+    assert not (gen / sw.STAGED_MARKER).exists() and not (gen / "resume.json").exists()
