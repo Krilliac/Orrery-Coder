@@ -28,9 +28,12 @@ writer refuses to open):
   manifest is replaced atomically (``meta``, a string such as the caller's resume position, rides in the same manifest;
   read it back via ``committed_meta``). A crash loses exactly the uncommitted adds; every committed entry has a durable
   signature because signatures are fsynced before the manifest. Orphan files are removed on the next writer open.
-* ``commit`` raises only BEFORE its commit point, and then keeps the buffer, the buffered signatures and the meta
-  unchanged (manifest copy-and-swap), so it can simply be retried. After the commit point it never raises: superseded
-  runs are deleted best effort and a failed compaction is deferred exactly as in ``dedup_index``.
+* ``commit`` raises only BEFORE its commit point (the ``os.replace`` of the manifest), and then keeps the buffer, the
+  buffered signatures and the meta unchanged (manifest copy-and-swap), so it can simply be retried. The new manifest
+  is adopted in memory the moment that replace succeeds; after it nothing raises: a failing directory fsync is
+  recorded (``dir_sync_pending``) and retried, superseded runs are deleted best effort, a failed compaction is
+  deferred, and warnings go through ``post_commit_warnings``, all exactly as in ``dedup_index``. Run names come from
+  the same kind of never-decreasing high-water mark, so no name is ever reused.
 * Free-disk floor: ``commit`` and every merge first check that ``min_free_bytes`` (default 20 GiB) stays free after
   their estimated output (new entries + signature-file growth) and raise ``DiskFloorError`` before writing otherwise.
 * Re-adding a committed id adds duplicate entries; ``query`` still reports each document once and counts it once per
@@ -55,13 +58,13 @@ Measured cost and throughput: see ``MEASUREMENTS`` below.
 from __future__ import annotations
 
 import copy
+import heapq
 import json
 import mmap
 import os
 import re
 import time
-import warnings
-from collections import Counter
+from collections import Counter, deque
 from pathlib import Path
 from typing import Any, Optional, Union
 
@@ -69,10 +72,11 @@ import numpy as np
 
 from import_external.minhash import BANDS, NUM_PERM, ROWS
 
-from .dedup_index import (DEFAULT_MIN_FREE_BYTES, DedupIndexError, DirLock, ensure_free_disk, fsync_dir, make_dirs,
-                          pick_merge_victims, read_manifest, replace_manifest, retry_pending, unlink_or_defer,
-                          write_file)
+from .dedup_index import (_POST_COMMIT_LOG, DEFAULT_MIN_FREE_BYTES, DedupIndexError, DirLock, ensure_free_disk,
+                          fsync_dir, make_dirs, pick_merge_victims, read_manifest, replace_manifest, retry_pending,
+                          unlink_or_defer, warn_post_commit, write_file)
 
+_RUN_RE = re.compile(r"^lsh_([0-9a-f]+)\.")  # a run's .k/.d file or its .tmp; group 1 is the run number (hex)
 _NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _RESERVED = re.compile(r"^(con|prn|aux|nul|com[0-9]|lpt[0-9])$")
 _SIG_BYTES = NUM_PERM * 4
@@ -146,8 +150,8 @@ class PartitionedLSH:
             raise ValueError("partition must match [a-z0-9][a-z0-9_-]{0,63} and not be a reserved device name")
         if not 0.0 < threshold <= 1.0:
             raise ValueError("threshold must be in (0, 1]")
-        if max_runs < 2 or merge_ram_bytes < 12 * 4 * 1024:
-            raise ValueError("max_runs >= 2 and merge_ram_bytes >= 48 KiB required")
+        if max_runs < 2 or merge_ram_bytes < 12 * 4 * 1024 or max_verify < 1:
+            raise ValueError("max_runs >= 2, merge_ram_bytes >= 48 KiB and max_verify >= 1 required")
         if not 1 <= max_doc_id <= 2 ** 32 or min_free_bytes < 0:
             raise ValueError("max_doc_id must be in [1, 2**32] and min_free_bytes >= 0")
         self.threshold, self.max_per_band, self.max_verify = threshold, max_per_band, max_verify
@@ -161,6 +165,9 @@ class PartitionedLSH:
         self._runs: dict[str, _LRun] = {}
         self._pending_delete: list[Path] = []  # superseded run files the OS would not delete yet (see module doc)
         self.deferred_compaction_error: Optional[Exception] = None  # as in ExactDedupIndex
+        self.dir_sync_pending = False                                # as in ExactDedupIndex
+        self.post_commit_warnings: "deque[str]" = deque(maxlen=_POST_COMMIT_LOG)
+        self._next_run = 0  # run-name high-water mark (writer only); never decreases, see ``_new_run_name``
         mp = self.dir / "manifest.json"
         if read_only:
             if not mp.is_file():
@@ -178,7 +185,7 @@ class PartitionedLSH:
                 else:
                     self._m = {"version": 2, "params": f"{NUM_PERM}x{BANDS}", "next_run": 0, "runs": [],
                                "entries": 0, "meta": None}
-                self._remove_orphans()
+                self._next_run = max(int(self._m["next_run"]), self._remove_orphans())
                 if not mp.is_file():
                     self._commit_manifest(self._m)
                 sp = self.dir / "sigs.u32"
@@ -220,21 +227,50 @@ class PartitionedLSH:
         if self.read_only:
             raise DedupIndexError("partition opened read_only")
 
-    def _remove_orphans(self) -> None:
-        """Delete run files no manifest entry refers to; a file the OS refuses to delete is retried later."""
+    def _remove_orphans(self) -> int:
+        """Delete run files no manifest entry refers to; a file the OS refuses to delete is retried later. Returns one
+        more than the highest run number of any run file seen (0 if none): the high-water mark starts above it."""
         keep = {r["name"] + ext for r in self._m["runs"] for ext in (".k", ".d")}
+        top = 0
         for f in self._runs_dir.iterdir():
+            m = _RUN_RE.match(f.name)
+            if m:
+                top = max(top, int(m.group(1), 16) + 1)
             if f.name not in keep:
                 unlink_or_defer(f, self._pending_delete)
+        return top
+
+    def _new_run_name(self, m: dict[str, Any]) -> str:
+        """Next run name from the high-water mark (see ``ExactDedupIndex._new_run_name``); advances it now."""
+        n = self._next_run
+        self._next_run = n + 1
+        m["next_run"] = max(int(m["next_run"]), n + 1)
+        return f"lsh_{n:08x}"
 
     def _commit_manifest(self, new: dict[str, Any]) -> None:
-        """Write ``new`` as the manifest, then adopt it. If writing raises, ``self._m`` is unchanged."""
+        """Write ``new`` as the manifest and adopt it. Raises only before ``os.replace`` of the manifest succeeded
+        (``self._m`` then unchanged); from that replace on it adopts ``new`` and never raises (see
+        ``ExactDedupIndex._commit``)."""
+        new["next_run"] = max(int(new["next_run"]), self._next_run)
         tmp = self.dir / "manifest.json.tmp"
         write_file(tmp, json.dumps(new, sort_keys=True).encode("utf-8"), self.fsync)
-        replace_manifest(tmp, self.dir / "manifest.json")
-        if self.fsync:
-            fsync_dir(self.dir)
+        replace_manifest(tmp, self.dir / "manifest.json")  # the commit point
         self._m = new
+        self._sync_dir_after_commit()
+
+    def _sync_dir_after_commit(self) -> None:
+        """Never raises; see ``ExactDedupIndex._sync_root_after_commit``."""
+        if not self.fsync:
+            return
+        try:
+            fsync_dir(self.dir)
+        except Exception as e:  # noqa: BLE001 - post-commit: recorded and retried, never raised
+            self.dir_sync_pending = True
+            warn_post_commit(self.post_commit_warnings,
+                             f"{self.dir}: directory fsync after a committed manifest replace failed; the commit "
+                             f"stands, the fsync is retried by the next commit and by close: {e!r}", stacklevel=4)
+        else:
+            self.dir_sync_pending = False
 
     def _run(self, r: dict[str, Any]) -> _LRun:
         run = self._runs.get(r["name"])
@@ -247,6 +283,8 @@ class PartitionedLSH:
             run.close()
         self._runs.clear()
         retry_pending(self._pending_delete)
+        if self.dir_sync_pending and self._lock is not None:
+            self._sync_dir_after_commit()
         if self._sigs is not None:
             self._sigs.close()
             self._sigs = None
@@ -297,11 +335,10 @@ class PartitionedLSH:
         for rec in self._m["runs"]:
             run = self._run(rec)
             kk, dd = run.k, run.d
-            lo = np.searchsorted(kk, keys)
-            eq = kk[np.minimum(lo, run.count - 1)] == keys
-            for i in np.nonzero(eq)[0].tolist():
-                hi = int(np.searchsorted(kk, keys[i], side="right"))
-                a = int(lo[i])
+            los = np.searchsorted(kk, keys, side="left")   # one vectorised call per side and run, not one per band
+            his = np.searchsorted(kk, keys, side="right")
+            for i in np.nonzero(his > los)[0].tolist():    # his > los exactly when keys[i] occurs in the run
+                a, hi = int(los[i]), int(his[i])
                 if hi - a > cap:
                     truncated, a = True, hi - cap
                 per_band[i].update(dd[a:hi].tolist())
@@ -312,11 +349,17 @@ class PartitionedLSH:
         self._truncated += truncated
         return hits
 
+    def _rank(self, hits: Counter) -> list[tuple[int, int]]:
+        """The ``max_verify`` best (doc, band hits): most bands first, then newest (highest id) first. ``nsmallest``
+        is documented equal to ``sorted(...)[:n]`` and costs O(m log max_verify) instead of a full O(m log m) sort;
+        the ids are unique, so there are no ties left to order."""
+        return heapq.nsmallest(self.max_verify, hits.items(), key=lambda t: (-t[1], -t[0]))
+
     def _query_keys(self, keys: np.ndarray, sig: np.ndarray) -> list[tuple[int, float]]:
         hits = self._candidates(keys)
         if not hits:
             return []
-        ranked = sorted(hits.items(), key=lambda t: (-t[1], -t[0]))[:self.max_verify]
+        ranked = self._rank(hits)
         out: list[tuple[int, float]] = []
         for d, _n in ranked:
             raw = self._sig_bytes(d)
@@ -369,8 +412,7 @@ class PartitionedLSH:
 
     # ------------------------------------------------------------------ commit
     def _write_run(self, m: dict[str, Any], ks: np.ndarray, ds: np.ndarray) -> dict[str, Any]:
-        name = f"lsh_{int(m['next_run']):08x}"
-        m["next_run"] += 1
+        name = self._new_run_name(m)
         for ext, arr in ((".k", ks), (".d", ds)):
             tmp = self._runs_dir / (name + ext + ".tmp")
             write_file(tmp, np.ascontiguousarray(arr), self.fsync)
@@ -435,8 +477,9 @@ class PartitionedLSH:
             self._compact_due()
         except Exception as e:  # noqa: BLE001 - recorded, warned, and re-raised by the next commit
             self.deferred_compaction_error = e
-            warnings.warn(f"{self.dir}: compaction after a successful commit failed and is deferred: {e!r}",
-                          RuntimeWarning, stacklevel=3)
+            warn_post_commit(self.post_commit_warnings,
+                             f"{self.dir}: compaction after a successful commit failed and is deferred: {e!r}",
+                             stacklevel=3)
         else:
             self.deferred_compaction_error = None
 
@@ -459,8 +502,7 @@ class PartitionedLSH:
                          f"LSH merge of {len(victims)} runs")
         runs = [_LRun(self._runs_dir, r["name"], r["count"]) for r in victims]
         new = copy.deepcopy(self._m)
-        name = f"lsh_{int(new['next_run']):08x}"
-        new["next_run"] += 1
+        name = self._new_run_name(new)
         total = 0
         tk, td = self._runs_dir / (name + ".k.tmp"), self._runs_dir / (name + ".d.tmp")
         try:

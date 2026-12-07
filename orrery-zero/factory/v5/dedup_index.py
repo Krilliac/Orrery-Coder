@@ -20,10 +20,17 @@ lifetime, so a second writer process refuses to open instead of deleting the fir
   digests and the position commit together (on POSIX the shard and root directories, and the parent of any directory
   it creates, are fsynced too). A crash before the manifest replace loses exactly the unflushed buffer; every digest
   of an earlier ``flush`` survives. Orphan run files from a crash are deleted on the next writer open.
-* ``flush`` raises only BEFORE its commit point, and then leaves the buffer and the in-memory state unchanged (it builds
-  a new manifest copy and adopts it only after it was written). After the commit point it never raises: superseded
-  runs are deleted best effort and a failed compaction is deferred (``deferred_compaction_error``, a RuntimeWarning)
-  and retried before the next commit, which raises if it fails again. ``bulk_import_flat`` chunks behave the same way.
+* ``flush`` raises only BEFORE its commit point (the ``os.replace`` of the manifest), and then leaves the buffer and the
+  in-memory state unchanged (it builds a new manifest copy). The moment that replace succeeds the new manifest is
+  adopted in memory, so memory and disk never disagree. After it nothing raises: a failing directory fsync of the root
+  is recorded (``dir_sync_pending``) and retried by the next commit and by ``close``; superseded runs are deleted best
+  effort; a failed compaction is deferred (``deferred_compaction_error``) and retried before the next commit, which
+  raises if it fails again. ``bulk_import_flat`` chunks behave the same way. Each such event is a RuntimeWarning and is
+  also appended to ``post_commit_warnings``; a warnings filter that turns it into an exception is caught there too.
+* Run names are never reused: an in-memory high-water mark, initialised at open to above both the manifest's
+  ``next_run`` and the highest run number of any file on disk (orphans included), advances with every name handed
+  out, also when the write or commit that wanted it then fails. A retry therefore never overwrites a file an older
+  manifest, a crash leftover or a reader might still refer to.
 * Free-disk floor: every flush, import chunk and merge first checks that the volume keeps ``min_free_bytes`` (default
   20 GiB) free after writing its estimated output, and raises ``DiskFloorError`` before writing anything otherwise.
 * Resume: reopen, read ``committed_meta``, re-feed documents from that position. Re-fed documents whose digests were
@@ -67,10 +74,11 @@ import copy
 import json
 import mmap
 import os
+import re
 import shutil
 import time
 import warnings
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any, Iterator, Optional, Union
 
@@ -88,6 +96,10 @@ _PREFIX_KEYS: Optional[np.ndarray] = None
 DEFAULT_MIN_FREE_BYTES = 20 * 2 ** 30  # design item 6: refuse to write below this much free space on the index volume
 _SNAPSHOT_ATTEMPTS = 20                # read_only open: re-read the manifest when a writer removed a run meanwhile
 _WIN_RETRY_S = 1.0                     # Windows: how long a manifest replace/read waits out a transient sharing lock
+_RETRY_SHARING = os.name == "nt"       # only Windows has transient sharing violations (tests switch it on elsewhere)
+_LOCK_WAIT_S = 1.0                     # writer open: how long to wait for a lock a just-killed writer still holds
+_RUN_RE = re.compile(r"^run_([0-9a-f]+)\.bin")  # a run file or its .tmp; group 1 is the run number (hex)
+_POST_COMMIT_LOG = 64                  # post_commit_warnings keeps this many recent messages
 
 AMPLIFICATION = """
 Simulated by ``pick_merge_victims`` on equal-size flushes (rewrites = entries rewritten by merges / entries; the
@@ -122,24 +134,35 @@ class DiskFloorError(DedupIndexError):
 
 
 class DirLock:
-    """Exclusive, non-blocking lock on ``<dir>/LOCK`` held until ``release``. Released by the OS if the process dies."""
+    """Exclusive lock on ``<dir>/LOCK`` held until ``release``. When the holder process dies the OS frees the lock
+    shortly afterwards, not necessarily at once (Windows releases it when it tears the process down), so a held lock
+    is retried for up to ``_LOCK_WAIT_S`` (1 s) before ``DedupIndexError`` is raised. Owned by the opening thread."""
 
     def __init__(self, directory: Path):
         path = directory / "LOCK"
         path.touch()
         self._fh = open(path, "r+b")
+        deadline = time.monotonic() + _LOCK_WAIT_S
         try:
-            if msvcrt is not None:
-                if os.fstat(self._fh.fileno()).st_size == 0:
-                    self._fh.write(b"\0")
-                    self._fh.flush()
-                self._fh.seek(0)
-                msvcrt.locking(self._fh.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as e:
+            if msvcrt is not None and os.fstat(self._fh.fileno()).st_size == 0:
+                self._fh.write(b"\0")
+                self._fh.flush()
+            while True:
+                try:
+                    if msvcrt is not None:
+                        self._fh.seek(0)
+                        msvcrt.locking(self._fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return
+                except OSError as e:
+                    if time.monotonic() > deadline:
+                        raise DedupIndexError(f"{directory.name}: opened by another writer (lock held for more "
+                                              f"than {_LOCK_WAIT_S:g} s)") from e
+                    time.sleep(0.02)
+        except BaseException:
             self._fh.close()
-            raise DedupIndexError(f"{directory.name}: opened by another writer (lock held)") from e
+            raise
 
     def release(self) -> None:
         if self._fh is None:
@@ -191,17 +214,25 @@ def make_dirs(path: Path, sync: bool) -> None:
             fsync_dir(d.parent)
 
 
+def _still_locked(e: PermissionError, path: Path, what: str) -> PermissionError:
+    return PermissionError(e.errno, f"{what} of {path} failed: the file was still locked by another process after "
+                           f"{_WIN_RETRY_S:g} s of retries (Windows sharing violation): {e.strerror}", str(path))
+
+
 def replace_manifest(src: Path, dst: Path) -> None:
     """``os.replace`` of a manifest. On Windows a reader that is reading ``dst`` at that instant makes the replace fail
-    with a sharing violation for microseconds, so a PermissionError is retried for up to ``_WIN_RETRY_S``."""
+    with a sharing violation for microseconds, so a PermissionError is retried for up to ``_WIN_RETRY_S``; if it
+    persists, a PermissionError saying so is raised (nothing was replaced)."""
     deadline = time.monotonic() + _WIN_RETRY_S
     while True:
         try:
             os.replace(src, dst)
             return
-        except PermissionError:
-            if os.name != "nt" or time.monotonic() > deadline:
+        except PermissionError as e:
+            if not _RETRY_SHARING:
                 raise
+            if time.monotonic() > deadline:
+                raise _still_locked(e, dst, "manifest replace") from e
             time.sleep(0.01)
 
 
@@ -211,10 +242,23 @@ def read_manifest(path: Path) -> dict[str, Any]:
     while True:
         try:
             return json.loads(path.read_text(encoding="utf-8"))
-        except PermissionError:
-            if os.name != "nt" or time.monotonic() > deadline:
+        except PermissionError as e:
+            if not _RETRY_SHARING:
                 raise
+            if time.monotonic() > deadline:
+                raise _still_locked(e, path, "manifest read") from e
             time.sleep(0.01)
+
+
+def warn_post_commit(log: "deque[str]", message: str, stacklevel: int) -> None:
+    """Report a problem that happened AFTER a commit point. Never raises: the message is appended to ``log`` and
+    issued as a RuntimeWarning; if a warnings filter turns the warning into an exception (``simplefilter("error")``)
+    that exception is swallowed and noted in ``log``, because raising here would read as "not committed"."""
+    log.append(message)
+    try:
+        warnings.warn(message, RuntimeWarning, stacklevel=stacklevel + 1)
+    except Exception as e:  # noqa: BLE001 - a warnings filter or showwarning hook raised; the commit stands
+        log.append(f"(the warning above was raised as {type(e).__name__} by a warnings filter and suppressed)")
 
 
 def ensure_free_disk(directory: Path, need_bytes: int, floor_bytes: int, what: str) -> None:
@@ -320,6 +364,12 @@ class ExactDedupIndex:
         self._pending_delete: list[Path] = []  # superseded runs the OS would not delete yet (Windows reader maps them)
         # A compaction that failed after its flush had committed; retried (and raised) before the next commit.
         self.deferred_compaction_error: Optional[Exception] = None
+        # True while the directory fsync after the last manifest replace failed (POSIX); retried by the next commit
+        # and by close. The commit itself stood: the manifest on disk was already the new one.
+        self.dir_sync_pending = False
+        # Recent post-commit problems (also issued as RuntimeWarnings); see ``warn_post_commit``.
+        self.post_commit_warnings: "deque[str]" = deque(maxlen=_POST_COMMIT_LOG)
+        self._next_run = 0  # run-name high-water mark (writer only); never decreases, see ``_new_run_name``
         self._open: "OrderedDict[tuple[int, str], _Run]" = OrderedDict()
         self.n_shards = n_shards
         mp = self.root / _MANIFEST
@@ -340,7 +390,7 @@ class ExactDedupIndex:
                 else:
                     self._m = {"version": 1, "digest_len": DIGEST_LEN, "n_shards": n_shards, "next_run": 0,
                                "runs": {}, "imports": {}, "meta": None, "count": 0}
-                self._remove_orphans()
+                self._next_run = max(int(self._m["next_run"]), self._remove_orphans())
                 if not mp.is_file():
                     self._commit(self._m)
         except BaseException:
@@ -388,29 +438,55 @@ class ExactDedupIndex:
     def _shard_of(self, digest: bytes) -> int:
         return digest[0] * self.n_shards // 256
 
-    def _remove_orphans(self) -> None:
+    def _remove_orphans(self) -> int:
         """Delete files no manifest entry refers to (leftovers of a crash, or superseded runs a reader still mapped
         when they were replaced). Only the lock holder may call this. A file the OS refuses to delete (Windows: a
-        read_only open still maps it) is left and retried after later commits and at ``close``."""
+        read_only open still maps it) is left and retried after later commits and at ``close``. Returns one more
+        than the highest run number of any run file seen (kept, deleted or left), 0 if none, so the run-name
+        high-water mark starts above every file that exists or existed at open."""
         sd = self.root / "shards"
+        top = 0
         if not sd.is_dir():
-            return
+            return top
         for d in sd.iterdir():
             if not d.is_dir():
                 continue
             keep = {r["name"] for r in self._m["runs"].get(str(int(d.name)), [])} if d.name.isdigit() else set()
             for f in d.iterdir():
+                m = _RUN_RE.match(f.name)
+                if m:
+                    top = max(top, int(m.group(1), 16) + 1)
                 if f.name not in keep:
                     unlink_or_defer(f, self._pending_delete)
+        return top
 
     def _commit(self, new: dict[str, Any]) -> None:
-        """Write ``new`` as the manifest, then adopt it. If writing raises, ``self._m`` is unchanged."""
+        """Write ``new`` as the manifest and adopt it. Raises only before ``os.replace`` of the manifest succeeded,
+        and then ``self._m`` is unchanged. Once the replace succeeded the manifest on disk IS ``new``, so it is
+        adopted at once and nothing after it raises (a failing directory fsync is recorded and retried later).
+        ``new["next_run"]`` is raised to the high-water mark first, so the disk records every name handed out."""
+        new["next_run"] = max(int(new["next_run"]), self._next_run)
         tmp = self.root / (_MANIFEST + ".tmp")
         write_file(tmp, json.dumps(new, sort_keys=True).encode("utf-8"), self.fsync)
-        replace_manifest(tmp, self.root / _MANIFEST)
-        if self.fsync:
-            fsync_dir(self.root)
+        replace_manifest(tmp, self.root / _MANIFEST)  # the commit point
         self._m = new
+        self._sync_root_after_commit()
+
+    def _sync_root_after_commit(self) -> None:
+        """Directory fsync of the root after a committed manifest replace (POSIX durability of the rename). Never
+        raises: a failure sets ``dir_sync_pending`` and warns; the next commit's fsync (which covers this rename too)
+        or ``close`` retries it."""
+        if not self.fsync:
+            return
+        try:
+            fsync_dir(self.root)
+        except Exception as e:  # noqa: BLE001 - post-commit: recorded and retried, never raised
+            self.dir_sync_pending = True
+            warn_post_commit(self.post_commit_warnings,
+                             f"{self.root}: directory fsync after a committed manifest replace failed; the commit "
+                             f"stands, the fsync is retried by the next commit and by close: {e!r}", stacklevel=4)
+        else:
+            self.dir_sync_pending = False
 
     def _need_free(self, n_digests: int, what: str) -> None:
         ensure_free_disk(self.root, n_digests * DIGEST_LEN, self.min_free_bytes, what)
@@ -425,8 +501,9 @@ class ExactDedupIndex:
             self._compact_due()
         except Exception as e:  # noqa: BLE001 - recorded, warned, and re-raised by the next commit call
             self.deferred_compaction_error = e
-            warnings.warn(f"{self.root}: compaction after a successful commit failed and is deferred: {e!r}",
-                          RuntimeWarning, stacklevel=3)
+            warn_post_commit(self.post_commit_warnings,
+                             f"{self.root}: compaction after a successful commit failed and is deferred: {e!r}",
+                             stacklevel=3)
         else:
             self.deferred_compaction_error = None
 
@@ -459,6 +536,8 @@ class ExactDedupIndex:
         if hasattr(self, "_open"):
             self._open.clear()
         retry_pending(self._pending_delete)  # own maps are closed now; files a reader maps stay for the next writer
+        if self.dir_sync_pending and self._lock is not None:
+            self._sync_root_after_commit()
         if self._lock is not None:
             self._lock.release()
             self._lock = None
@@ -526,10 +605,12 @@ class ExactDedupIndex:
         return False
 
     # ------------------------------------------------------------------ commit
-    @staticmethod
-    def _new_run_name(m: dict[str, Any]) -> str:
-        n = int(m["next_run"])
-        m["next_run"] = n + 1
+    def _new_run_name(self, m: dict[str, Any]) -> str:
+        """Hand out the next run name from the high-water mark (never from ``m``, which may be an older manifest
+        copy): the mark advances now, whether or not the write and commit that use the name then succeed."""
+        n = self._next_run
+        self._next_run = n + 1
+        m["next_run"] = max(int(m["next_run"]), n + 1)
         return f"run_{n:08x}.bin"
 
     def _write_run(self, m: dict[str, Any], shard: int, arr: np.ndarray) -> dict[str, Any]:
@@ -699,11 +780,34 @@ class ExactDedupIndex:
         return {"read": read, "added": added, "skipped": read - added}
 
     def iter_committed(self, chunk: int = 65536) -> Iterator[bytes]:
-        """Every committed digest (unordered across shards); for audits. Copies ``chunk`` digests at a time so no
-        array view into a run is held across a yield (cache eviction can close the run safely)."""
-        for s in range(self.n_shards):
-            for r in list(self._m["runs"].get(str(s), [])):
-                for off in range(0, r["count"], chunk):
-                    part = np.array(self._run(s, r["name"], r["count"]).arr[off:off + chunk])
+        """Every digest committed at the time of THIS CALL (unordered across shards); for audits.
+
+        Snapshot semantics: the call maps every run of the current manifest privately (outside the run cache) before
+        it returns, and the iterator reads only those maps. Flushes, merges and compactions may run while it is
+        consumed: they do not change what it yields and cannot make it fail (on POSIX a superseded run stays readable
+        through the map; on Windows the writer cannot delete a mapped run and defers the deletion, as for a
+        read_only open). The maps are closed when the iterator is exhausted or closed (``close()``, or garbage
+        collection of an iterator that was never started). Digests are copied out ``chunk`` at a time, so no view into
+        a map is held across a yield. Consume it on the thread that owns the index, like every other call."""
+        snap: list[_Run] = []
+        try:
+            for s in range(self.n_shards):
+                for r in self._m["runs"].get(str(s), []):
+                    snap.append(_Run(self._shard_dir(s) / r["name"], r["count"]))
+        except BaseException:
+            for run in snap:
+                run.close()
+            raise
+        return self._iter_snapshot(snap, chunk)
+
+    @staticmethod
+    def _iter_snapshot(snap: list[_Run], chunk: int) -> Iterator[bytes]:
+        try:
+            for run in snap:
+                for off in range(0, run.arr.shape[0], chunk):
+                    part = np.array(run.arr[off:off + chunk])
                     for x in part:
                         yield bytes(x).ljust(DIGEST_LEN, b"\0")
+        finally:
+            for run in snap:
+                run.close()

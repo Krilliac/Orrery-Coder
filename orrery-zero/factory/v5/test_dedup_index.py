@@ -9,12 +9,17 @@ import errno
 import hashlib
 import math
 import os
+import pickle
 import random
+import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import tracemalloc
+import warnings
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -631,6 +636,26 @@ def test_pick_merge_victims_write_amplification_is_near_logarithmic():
             assert rewritten <= AMP_C * n * math.log2(n), (max_runs, n, rewritten / n)
 
 
+def amplification_table() -> dict[int, dict[int, float]]:
+    """``dix.AMPLIFICATION`` parsed: max_runs -> {n flushes: rewrites per entry}."""
+    table: dict[int, dict[int, float]] = {}
+    for m in re.finditer(r"^\s*max_runs (\d+):\s+n = (.*?)(?:\(|$)", dix.AMPLIFICATION, re.M):
+        table[int(m.group(1))] = {int(n): float(v) for n, v in re.findall(r"(\d+): ([\d.]+)", m.group(2))}
+    return table
+
+
+def test_write_amplification_matches_the_documented_table_within_ten_percent():
+    """Pins ``pick_merge_victims`` to the figures it documents: the extension factor (2 * acc) changed either way
+    (4 * acc or 1 * acc) moves several entries by far more than 10 %."""
+    table = amplification_table()
+    assert sorted(table) == [4, 8, 16] and all(sorted(row) == [150, 500, 1500, 5000, 10000] for row in table.values())
+    for max_runs, row in table.items():
+        for n, documented in row.items():
+            rewritten, runs = amp_sim(n, max_runs)
+            assert runs <= max_runs
+            assert abs(rewritten / n - documented) <= 0.1 * documented, (max_runs, n, rewritten / n, documented)
+
+
 def count_rewrites(monkeypatch, index) -> list[int]:
     """Spy on ``index._merge``: adds up the entries of every merged run (each one is rewritten once)."""
     total, real = [0], index._merge
@@ -1169,22 +1194,638 @@ def test_make_dirs_fsyncs_parents_of_new_directories(tmp_path, monkeypatch):
     assert tmp_path in synced and tmp_path / "l" in synced and tmp_path / "l" / "p" in synced
 
 
-@windows_only
+def windows_sharing_retries(monkeypatch, seconds: float = 0.2) -> None:
+    """Switch on the Windows sharing-violation retry on any OS, with a short deadline to keep the tests fast."""
+    monkeypatch.setattr(dix, "_RETRY_SHARING", True)
+    monkeypatch.setattr(dix, "_WIN_RETRY_S", seconds)
+
+
 def test_manifest_replace_waits_out_a_transient_sharing_violation(tmp_path, monkeypatch):
     real, fails = os.replace, [3]
 
     def replace(src, dst):
         if Path(dst).name == "manifest.json" and fails[0]:
             fails[0] -= 1
-            raise PermissionError(errno.EACCES, "a reader is reading the manifest (simulated)")
+            raise PermissionError(errno.EACCES, "a reader is reading the manifest (simulated WinError 32)")
         return real(src, dst)
 
+    windows_sharing_retries(monkeypatch)
     with small(tmp_path / "ix") as ix:
         monkeypatch.setattr(os, "replace", replace)
         ix.check_and_add(b"\x02" * 20)
-        assert ix.flush({"p": 1}) == 1 and fails[0] == 0
+        assert ix.flush({"p": 1}) == 1 and fails[0] == 0  # transient: retried, committed
         fails[0] = 10 ** 9  # a holder that never lets go: the flush raises before its commit point
         ix.check_and_add(b"\x03" * 20)
-        with pytest.raises(PermissionError):
+        with pytest.raises(PermissionError, match="still locked by another process"):
             ix.flush({"p": 2})
         assert ix.committed_meta == {"p": 1} and ix.buffered == 1
+        monkeypatch.setattr(dix, "_RETRY_SHARING", False)  # POSIX: no retry, the first error propagates as is
+        fails[0] = 1
+        with pytest.raises(PermissionError, match="simulated"):
+            ix.flush({"p": 2})
+        assert fails[0] == 0 and ix.committed_meta == {"p": 1}
+        assert ix.flush({"p": 2}) == 1
+
+
+def test_read_manifest_waits_out_a_transient_sharing_violation(tmp_path, monkeypatch):
+    mp = tmp_path / "manifest.json"
+    mp.write_text('{"a": 1}', encoding="utf-8")
+    real, fails = Path.read_text, [3]
+
+    def read_text(self, *a, **k):
+        if self.name == "manifest.json" and fails[0]:
+            fails[0] -= 1
+            raise PermissionError(errno.EACCES, "a writer is replacing the manifest (simulated WinError 32)")
+        return real(self, *a, **k)
+
+    windows_sharing_retries(monkeypatch)
+    monkeypatch.setattr(Path, "read_text", read_text)
+    assert dix.read_manifest(mp) == {"a": 1} and fails[0] == 0  # transient: retried
+    fails[0] = 10 ** 9
+    with pytest.raises(PermissionError, match="manifest read .* still locked by another process"):
+        dix.read_manifest(mp)
+    monkeypatch.setattr(dix, "_RETRY_SHARING", False)
+    fails[0] = 1
+    with pytest.raises(PermissionError, match="simulated"):
+        dix.read_manifest(mp)
+
+
+def flaky_class(base, fails: list[int]):
+    """A subclass of a run class whose constructor raises a WinError-32-style PermissionError ``fails[0]`` times."""
+    class Flaky(base):
+        def __init__(self, *a, **k):
+            if fails[0]:
+                fails[0] -= 1
+                raise PermissionError(errno.EACCES, "the run is being replaced (simulated WinError 32)")
+            super().__init__(*a, **k)
+    return Flaky
+
+
+def test_read_only_snapshot_retries_a_run_that_is_locked_for_a_moment(tmp_path, monkeypatch):
+    root = tmp_path / "ix"
+    ds = digests(200, 71)
+    sigs = rand_sigs(10, 72)
+    with small(root, n_shards=1) as w, lsh(tmp_path, "p") as p:
+        for d in ds:
+            w.check_and_add(d)
+        w.flush()
+        for i in range(10):
+            p.add(sigs[i], i)
+        p.commit()
+    fails = [2]
+    monkeypatch.setattr(dix, "_Run", flaky_class(dix._Run, fails))
+    monkeypatch.setattr(mlsh, "_LRun", flaky_class(mlsh._LRun, fails))
+    with small(root, n_shards=1, read_only=True) as ro:  # transient: the snapshot is retried
+        assert fails[0] == 0 and all(ro.contains(d) for d in ds)
+    fails[0] = 2
+    with PartitionedLSH(tmp_path, "p", read_only=True) as ro:
+        assert fails[0] == 0 and ro.query(sigs[4])[0][0] == 4
+    fails[0] = 10 ** 9  # persistent: a clear error after the bounded number of attempts
+    with pytest.raises(DedupIndexError, match="no consistent snapshot"):
+        small(root, n_shards=1, read_only=True)
+    with pytest.raises(DedupIndexError, match="no consistent snapshot"):
+        PartitionedLSH(tmp_path, "p", read_only=True)
+
+
+# ----------------------------------------------------------------------------- after the commit point; run names
+class DirFsyncFault:
+    """Wraps ``module.fsync_dir``: counts calls on ``target`` and raises EIO on the next one while ``armed``."""
+
+    def __init__(self, monkeypatch, module, target: Path):
+        self.real, self.target, self.armed, self.calls = module.fsync_dir, target, False, 0
+        monkeypatch.setattr(module, "fsync_dir", self)
+
+    def __call__(self, d):
+        if Path(d) == self.target:
+            self.calls += 1
+            if self.armed:
+                self.armed = False
+                raise OSError(errno.EIO, "injected directory fsync failure after the manifest replace")
+        return self.real(d)
+
+
+class ReplaceSpy:
+    """Wraps ``os.replace``: records the final name of every run-file rename and fails manifest replaces (EIO) while
+    ``fail_manifest`` is set."""
+
+    def __init__(self, monkeypatch):
+        self.real, self.run_names, self.fail_manifest = os.replace, [], False
+        monkeypatch.setattr(os, "replace", self)
+
+    def __call__(self, src, dst):
+        name = Path(dst).name
+        if name == "manifest.json" and self.fail_manifest:
+            raise OSError(errno.EIO, "injected manifest replace failure")
+        if name.startswith(("run_", "lsh_")):
+            self.run_names.append(name)
+        return self.real(src, dst)
+
+    def assert_no_name_reused(self):
+        assert len(self.run_names) == len(set(self.run_names)), sorted(self.run_names)
+
+
+def crash_exact(ix: ExactDedupIndex) -> None:
+    """Abandon a writer as a killed process would: no close (no deferred-delete or fsync retry), lock released."""
+    for r in ix._open.values():
+        r.close()
+    ix._open.clear()
+    ix._lock.release()
+    ix._lock = None
+
+
+def crash_lsh(p: PartitionedLSH) -> None:
+    for r in p._runs.values():
+        r.close()
+    p._runs.clear()
+    p._sigs.close()
+    p._sigs = None
+    p._lock.release()
+    p._lock = None
+
+
+def lsh_files_match_manifest(p: PartitionedLSH) -> bool:
+    return {f.stem for f in p._runs_dir.iterdir()} == {r["name"] for r in p._m["runs"]}
+
+
+def test_exact_dir_fsync_failure_after_the_manifest_replace_is_post_commit(tmp_path, monkeypatch):
+    """Reviewer case A: the root fsync fails after the replace. The flush must count as committed (memory adopts the
+    new manifest), and a later flush that fails before its commit must not reuse a run name the disk refers to."""
+    root = tmp_path / "ix"
+    a = digests(400, 73)
+    fault = DirFsyncFault(monkeypatch, dix, root)
+    spy = ReplaceSpy(monkeypatch)
+    w = ExactDedupIndex(root, n_shards=1, max_runs=50, fsync=True, min_free_bytes=0)
+    for d in a[:100]:
+        w.check_and_add(d)
+    w.flush({"n": 100})
+    for d in a[100:200]:
+        w.check_and_add(d)
+    fault.armed = True
+    with pytest.warns(RuntimeWarning, match="directory fsync"):
+        assert w.flush({"n": 200}) == 100  # returns: the manifest on disk was already the new one
+    assert not fault.armed and w.dir_sync_pending
+    assert dix.read_manifest(root / "manifest.json")["meta"] == w.committed_meta == {"n": 200}
+    assert w.buffered == 0 and w.committed_count == 200
+    assert any("directory fsync" in m for m in w.post_commit_warnings)
+    for d in a[200:300]:  # ingesting continues
+        assert not w.check_and_add(d)
+    assert all(w.check_and_add(d) for d in a[:200])
+    spy.fail_manifest = True
+    with pytest.raises(OSError, match="injected manifest replace"):
+        w.flush({"n": 300})
+    spy.fail_manifest = False
+    crash_exact(w)
+    with small(root, n_shards=1, max_runs=50) as w2:
+        assert w2.committed_meta == {"n": 200} and w2.committed_count == 200
+        assert all(w2.contains(d) for d in a[:200]) and not any(w2.contains(d) for d in a[200:300])
+        assert run_files(root) == manifest_runs(w2)
+    spy.assert_no_name_reused()
+
+
+def test_lsh_dir_fsync_failure_after_the_manifest_replace_is_post_commit(tmp_path, monkeypatch):
+    sigs = rand_sigs(30, 74)
+    fault = DirFsyncFault(monkeypatch, mlsh, tmp_path / "p")
+    spy = ReplaceSpy(monkeypatch)
+    p = PartitionedLSH(tmp_path, "p", max_runs=50, fsync=True, min_free_bytes=0)
+    for i in range(10):
+        p.add(sigs[i], i)
+    p.commit(meta="10")
+    for i in range(10, 20):
+        p.add(sigs[i], i)
+    fault.armed = True
+    with pytest.warns(RuntimeWarning, match="directory fsync"):
+        assert p.commit(meta="20") == 10
+    assert not fault.armed and p.dir_sync_pending
+    assert dix.read_manifest(tmp_path / "p" / "manifest.json")["meta"] == p.committed_meta == "20"
+    assert p.stats()["documents"] == 20 and not p.needs_commit
+    for i in range(20, 30):  # ingesting continues
+        assert p.query_and_add(sigs[i], i) == []
+    spy.fail_manifest = True
+    with pytest.raises(OSError, match="injected manifest replace"):
+        p.commit(meta="30")
+    spy.fail_manifest = False
+    crash_lsh(p)
+    with lsh(tmp_path, "p", max_runs=50) as q:
+        assert q.committed_meta == "20" and q.stats()["documents"] == 20
+        assert all(q.query(sigs[i])[0][0] == i for i in range(20)) and q.query(sigs[25]) == []
+        assert lsh_files_match_manifest(q)
+    spy.assert_no_name_reused()
+
+
+def test_failed_dir_fsync_is_retried_by_the_next_commit_and_by_close(tmp_path, monkeypatch):
+    root = tmp_path / "ix"
+    fault = DirFsyncFault(monkeypatch, dix, root)
+    w = ExactDedupIndex(root, n_shards=1, fsync=True, min_free_bytes=0)
+    fault.armed = True
+    with pytest.warns(RuntimeWarning, match="directory fsync"):
+        w.flush({"p": 1})
+    assert w.dir_sync_pending
+    w.flush({"p": 2})                      # the next commit's fsync covers the earlier rename too
+    assert not w.dir_sync_pending
+    fault.armed = True
+    with pytest.warns(RuntimeWarning, match="directory fsync"):
+        w.flush({"p": 3})
+    calls = fault.calls
+    w.close()                              # close retries it
+    assert fault.calls == calls + 1 and not w.dir_sync_pending
+    w = ExactDedupIndex(root, n_shards=1, fsync=True, min_free_bytes=0)
+    fault.armed = True
+    with pytest.warns(RuntimeWarning, match="directory fsync"):
+        w.flush({"p": 4})
+    fault.armed = True
+    with pytest.warns(RuntimeWarning, match="directory fsync"):
+        w.close()                          # a retry that fails again at close warns, never raises
+    lfault = DirFsyncFault(monkeypatch, mlsh, tmp_path / "q")
+    p = PartitionedLSH(tmp_path, "q", fsync=True, min_free_bytes=0)
+    lfault.armed = True
+    with pytest.warns(RuntimeWarning, match="directory fsync"):
+        p.commit(meta="1")
+    assert p.dir_sync_pending
+    p.commit(meta="2")
+    assert not p.dir_sync_pending
+    lfault.armed = True
+    with pytest.warns(RuntimeWarning, match="directory fsync"):
+        p.commit(meta="3")
+    calls = lfault.calls
+    p.close()
+    assert lfault.calls == calls + 1 and not p.dir_sync_pending
+    with small(root, n_shards=1) as again, lsh(tmp_path, "q") as q:
+        assert again.committed_meta == {"p": 4} and q.committed_meta == "3"
+
+
+def test_exact_failed_manifest_replace_never_reuses_a_run_name(tmp_path, monkeypatch):
+    root = tmp_path / "ix"
+    ds = digests(400, 75)
+    spy = ReplaceSpy(monkeypatch)
+    with small(root, n_shards=1, max_runs=50) as ix:
+        for b in (0, 100):
+            for d in ds[b:b + 100]:
+                ix.check_and_add(d)
+            ix.flush({"p": b + 100})
+        on_disk = {n: (root / "shards" / "000" / n).read_bytes() for n in manifest_runs(ix)}
+        for d in ds[200:300]:
+            ix.check_and_add(d)
+        spy.fail_manifest = True
+        with pytest.raises(OSError, match="injected"):
+            ix.flush({"p": 300})               # its run file was written under a name, then the commit failed
+        with pytest.raises(OSError, match="injected"):
+            ix.compact()                       # the same for a merge
+        spy.fail_manifest = False
+        assert ix.flush({"p": 300}) == 100     # the retry uses a fresh name ...
+        spy.assert_no_name_reused()
+        for name, data in on_disk.items():     # ... and no file the disk manifest referred to was touched
+            assert (root / "shards" / "000" / name).read_bytes() == data
+        assert ix.committed_meta == {"p": 300} and all(ix.contains(d) for d in ds[:300])
+        assert dix.read_manifest(root / "manifest.json")["next_run"] == ix._next_run
+        spy.fail_manifest = True
+        with pytest.raises(OSError, match="injected"):
+            ix.compact()                       # hands out a name, then fails
+        spy.fail_manifest = False
+        ix.flush({"p": "meta only"})           # writes no run, yet the manifest records the advanced mark
+        assert dix.read_manifest(root / "manifest.json")["next_run"] == ix._next_run
+    with small(root, n_shards=1) as again:
+        assert again.committed_count == 300 and run_files(root) == manifest_runs(again)
+
+
+def test_lsh_failed_manifest_replace_never_reuses_a_run_name(tmp_path, monkeypatch):
+    sigs = rand_sigs(30, 76)
+    spy = ReplaceSpy(monkeypatch)
+    with lsh(tmp_path, "p", max_runs=50) as p:
+        for b in (0, 10):
+            for i in range(b, b + 10):
+                p.add(sigs[i], i)
+            p.commit(meta=str(b + 10))
+        on_disk = {f.name: f.read_bytes() for f in p._runs_dir.iterdir()}
+        for i in range(20, 30):
+            p.add(sigs[i], i)
+        spy.fail_manifest = True
+        with pytest.raises(OSError, match="injected"):
+            p.commit(meta="30")
+        with pytest.raises(OSError, match="injected"):
+            p.compact()
+        spy.fail_manifest = False
+        assert p.commit(meta="30") == 10
+        spy.assert_no_name_reused()
+        for name, data in on_disk.items():
+            assert (p._runs_dir / name).read_bytes() == data
+        assert p.committed_meta == "30" and all(p.query(sigs[i])[0][0] == i for i in range(30))
+        spy.fail_manifest = True
+        with pytest.raises(OSError, match="injected"):
+            p.compact()
+        spy.fail_manifest = False
+        p.commit(meta="meta only")
+        assert dix.read_manifest(tmp_path / "p" / "manifest.json")["next_run"] == p._next_run
+    with lsh(tmp_path, "p") as q:
+        assert q.stats()["documents"] == 30 and lsh_files_match_manifest(q)
+
+
+def test_open_starts_run_names_above_files_it_cannot_delete(tmp_path, monkeypatch):
+    """A leftover run file with the very name the manifest would hand out next (an orphan a reader still maps, so the
+    open cannot delete it) must not be overwritten: the high-water mark starts above every file on disk."""
+    root = tmp_path / "ix"
+    with small(root, n_shards=1) as ix, lsh(tmp_path, "p") as p:
+        ix.check_and_add(b"\x01" * 20)
+        ix.flush()
+        p.add(rand_sigs(1, 77)[0], 0)
+        p.commit()
+        nxt, lnxt = ix._m["next_run"], p._m["next_run"]
+    orphan = root / "shards" / "000" / f"run_{nxt:08x}.bin"
+    lorphan = tmp_path / "p" / "runs" / f"lsh_{lnxt:08x}.k"
+    orphan.write_bytes(b"orphan held by a reader")
+    lorphan.write_bytes(b"orphan held by a reader")
+    real_unlink = Path.unlink
+
+    def unlink(self, *a, **k):
+        if self in (orphan, lorphan):
+            raise PermissionError(errno.EACCES, "mapped by a reader (simulated)", str(self))
+        return real_unlink(self, *a, **k)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    with small(root, n_shards=1) as ix, lsh(tmp_path, "p") as p:
+        assert orphan in ix._pending_delete and lorphan in p._pending_delete
+        ix.check_and_add(b"\x02" * 20)
+        ix.flush()
+        p.add(rand_sigs(1, 78)[0], 1)
+        p.commit()
+        assert orphan.read_bytes() == lorphan.read_bytes() == b"orphan held by a reader"
+        assert orphan.name not in manifest_runs(ix) and lorphan.stem not in {r["name"] for r in p._m["runs"]}
+        assert ix.contains(b"\x01" * 20) and ix.contains(b"\x02" * 20) and p.stats()["documents"] == 2
+        monkeypatch.undo()
+    assert not orphan.exists() and not lorphan.exists()  # close retried the deferred deletions
+
+
+def test_post_commit_warnings_never_raise_even_when_filtered_as_errors(tmp_path, monkeypatch):
+    """Reviewer case B: with ``warnings.simplefilter("error")`` a post-commit RuntimeWarning must not become an
+    exception out of the commit call (it would read as "not committed")."""
+    def boom(*a, **k):
+        raise OSError(errno.EIO, "injected merge failure")
+
+    root = tmp_path / "ix"
+    b = digests(300, 79)
+    sigs = rand_sigs(3, 80)
+    w = small(root, n_shards=1, max_runs=2)
+    p = lsh(tmp_path, "p", max_runs=2)
+    for i in range(0, 200, 100):
+        for d in b[i:i + 100]:
+            w.check_and_add(d)
+        w.flush({"n": i + 100})
+        p.add(sigs[i // 100], i // 100)
+        p.commit(meta=str(i))
+    for d in b[200:300]:
+        w.check_and_add(d)
+    p.add(sigs[2], 2)
+    monkeypatch.setattr(w, "_merge", boom)
+    monkeypatch.setattr(p, "_merge", boom)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert w.flush({"n": 300}) == 100
+        assert p.commit(meta="200") == 1
+    assert w.committed_meta == {"n": 300} and w.buffered == 0 and isinstance(w.deferred_compaction_error, OSError)
+    assert p.committed_meta == "200" and p.stats()["documents"] == 3 and p.deferred_compaction_error is not None
+    for log in (w.post_commit_warnings, p.post_commit_warnings):
+        assert any("deferred" in m for m in log) and any("suppressed" in m for m in log)
+    monkeypatch.undo()
+    w.close()
+    p.close()
+    root2 = tmp_path / "fs"
+    fault = DirFsyncFault(monkeypatch, dix, root2)
+    w = ExactDedupIndex(root2, n_shards=1, fsync=True, min_free_bytes=0)
+    w.check_and_add(b"\x03" * 20)
+    w.flush({"n": 1})  # creates shards/ (whose creation fsyncs the root before the commit point)
+    w.check_and_add(b"\x04" * 20)
+    fault.armed = True
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert w.flush({"n": 2}) == 1  # the directory fsync warning is guarded the same way
+    assert w.dir_sync_pending and w.committed_meta == {"n": 2}
+    assert any("suppressed" in m for m in w.post_commit_warnings)
+    w.close()
+
+
+def test_exact_close_retries_deferred_deletions(tmp_path, monkeypatch):
+    root = tmp_path / "ix"
+    ds = digests(300, 81)
+    held = [True]
+    real_unlink = Path.unlink
+
+    def unlink(self, *a, **k):
+        if held[0] and self.name.startswith("run_"):
+            raise PermissionError(errno.EACCES, "held by a reader (simulated)", str(self))
+        return real_unlink(self, *a, **k)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    ix = small(root, n_shards=1, max_runs=50)
+    for b in range(0, 300, 100):
+        for d in ds[b:b + 100]:
+            ix.check_and_add(d)
+        ix.flush()
+    ix.compact()
+    assert len(ix._pending_delete) == 3
+    held[0] = False
+    ix.close()  # no further commit: only close can delete them
+    disk = dix.read_manifest(root / "manifest.json")
+    assert run_files(root) == {r["name"] for rs in disk["runs"].values() for r in rs}
+
+
+def test_bulk_import_finishes_a_deferred_compaction_before_its_first_chunk(tmp_path, monkeypatch):
+    """"At most max_runs + 1 runs per shard" must hold during an import too: its first chunk retries a compaction an
+    earlier flush had to defer before it commits anything."""
+    floor = 1 << 20
+    ds = digests(330, 82)
+    with small(tmp_path / "ix", n_shards=1, max_runs=2, min_free_bytes=floor) as ix:
+        fake_free(monkeypatch, 1 << 40)
+        for b in (0, 10):
+            for d in ds[b:b + 10]:
+                ix.check_and_add(d)
+            ix.flush()
+        for d in ds[20:30]:
+            ix.check_and_add(d)
+        fake_free(monkeypatch, floor + 300)  # the flush fits, its merge does not
+        with pytest.warns(RuntimeWarning, match="deferred"):
+            ix.flush()
+        assert ix.run_counts() == [3] and ix.deferred_compaction_error is not None
+        fake_free(monkeypatch, 1 << 40)
+        runs_at_commit, real_commit = [], ix._commit
+
+        def commit(new):
+            runs_at_commit.append(len(new["runs"].get("0", [])))
+            return real_commit(new)
+
+        monkeypatch.setattr(ix, "_commit", commit)
+        flat = tmp_path / "f.bin"
+        flat.write_bytes(b"".join(ds[30:]))
+        assert ix.bulk_import_flat(flat, chunk_digests=100)["added"] == 300
+        assert runs_at_commit and max(runs_at_commit) <= ix.max_runs + 1, runs_at_commit
+        assert ix.deferred_compaction_error is None and all(ix.contains(d) for d in ds)
+
+
+def test_deferred_compaction_error_cleared_once_retried_even_if_the_commit_then_fails(tmp_path, monkeypatch):
+    floor = 1 << 20
+    ds = digests(40, 83)
+    sigs = rand_sigs(22, 84)
+    with small(tmp_path / "ix", n_shards=1, max_runs=2, min_free_bytes=floor) as ix, \
+            lsh(tmp_path, "p", max_runs=2, min_free_bytes=floor) as p:
+        fake_free(monkeypatch, 1 << 40)
+        for b in (0, 10):
+            for d in ds[b:b + 10]:
+                ix.check_and_add(d)
+            ix.flush()
+            for i in range(b, b + 10):
+                p.add(sigs[i], i)
+            p.commit()
+        for d in ds[20:30]:
+            ix.check_and_add(d)
+        p.add(sigs[20], 20)
+        fake_free(monkeypatch, floor + 300)
+        with pytest.warns(RuntimeWarning, match="deferred"):
+            ix.flush()
+        fake_free(monkeypatch, floor + 2048)
+        with pytest.warns(RuntimeWarning, match="deferred"):
+            p.commit()
+        assert ix.deferred_compaction_error is not None and p.deferred_compaction_error is not None
+        fake_free(monkeypatch, 1 << 40)
+        fail_nth_commit(monkeypatch, ix, 2)  # 1st: the retried merge commits; 2nd: the flush's own commit fails
+        real, calls = p._commit_manifest, [0]
+
+        def commit_manifest(new):
+            calls[0] += 1
+            if calls[0] == 2:
+                raise Boom("injected manifest failure")
+            return real(new)
+
+        monkeypatch.setattr(p, "_commit_manifest", commit_manifest)
+        for d in ds[30:40]:
+            ix.check_and_add(d)
+        p.add(sigs[21], 21)
+        with pytest.raises(Boom):
+            ix.flush()
+        with pytest.raises(Boom):
+            p.commit()
+        assert ix.deferred_compaction_error is None and ix.run_counts()[0] <= 2 and ix.buffered == 10
+        assert p.deferred_compaction_error is None and p.stats()["runs"] <= 2
+
+
+def test_lsh_verifies_at_most_max_verify_candidates_newest_first(tmp_path):
+    rng = np.random.default_rng(85)
+    q = rng.integers(0, 2 ** 32, size=128, dtype=np.uint32)
+    with lsh(tmp_path, "p", max_verify=3) as p:
+        for i in range(10):  # ten matches (J = 98/128), each sharing exactly one band: all tied on band hits
+            p.add(one_band_match(q, rng), i)
+        assert [d for d, _ in p.query(q)] == [7, 8, 9]  # only 3 verified, and the tie goes to the newest
+        p.commit()
+        assert [d for d, _ in p.query(q)] == [7, 8, 9]
+    with pytest.raises(ValueError, match="max_verify"):
+        lsh(tmp_path, "z", max_verify=0)
+
+
+def test_lsh_free_disk_floor_counts_the_whole_signature_record(tmp_path, monkeypatch):
+    floor = 1 << 20
+    with lsh(tmp_path, "p", min_free_bytes=floor) as p:
+        p.add(rand_sigs(1, 86)[0], 0)  # 16 entries of 12 B, and the empty signature file grows by one 512 B record
+        need = 16 * 12 + 512
+        fake_free(monkeypatch, floor + need - 1)
+        with pytest.raises(DiskFloorError, match="LSH commit refused"):
+            p.commit()
+        fake_free(monkeypatch, floor + need)
+        assert p.commit() == 1
+
+
+def test_writer_open_waits_briefly_for_a_lock_that_is_being_released(tmp_path):
+    root = tmp_path / "ix"
+    root.mkdir()
+    holder = dix.DirLock(root)  # e.g. a writer that was just killed and whose lock the OS has not freed yet
+    timer = threading.Timer(0.3, holder.release)
+    t0 = time.monotonic()
+    timer.start()
+    try:
+        with small(root) as ix:
+            waited = time.monotonic() - t0
+            ix.check_and_add(b"\x04" * 20)
+            ix.flush()
+    finally:
+        timer.join()
+    assert 0.2 <= waited < dix._LOCK_WAIT_S + 0.5
+    holder = dix.DirLock(root)
+    t0 = time.monotonic()
+    with pytest.raises(DedupIndexError, match="another writer"):
+        small(root)  # a live holder: refused after the bounded wait
+    assert time.monotonic() - t0 >= dix._LOCK_WAIT_S
+    holder.release()
+
+
+def test_iter_committed_is_a_snapshot_that_writes_cannot_break(tmp_path):
+    root = tmp_path / "ix"
+    old, newer = digests(600, 87), digests(600, 88)
+    with small(root, n_shards=2, max_runs=2) as w:
+        for i in range(0, 600, 200):
+            for d in old[i:i + 200]:
+                w.check_and_add(d)
+            w.flush()
+        it = w.iter_committed(chunk=50)
+        first = [next(it) for _ in range(10)]
+        for i in range(0, 600, 200):  # merges replace (and try to delete) the runs being iterated
+            for d in newer[i:i + 200]:
+                w.check_and_add(d)
+            assert w.flush() == 200
+        w.compact()
+        rest = list(it)
+        assert len(first) + len(rest) == 600 and set(first + rest) == set(old)
+        it2 = w.iter_committed()      # the snapshot is taken by the call, not by the first next()
+        w.check_and_add(b"\x09" * 20)
+        w.flush()
+        assert set(it2) == set(old + newer)
+        w.check_and_add(b"\x0a" * 20)
+        w.flush()                     # both iterators are finished: deferred deletions go through now
+        assert not w._pending_delete and run_files(root) == manifest_runs(w)
+        assert len(set(w.iter_committed())) == 1202
+
+
+def reference_candidates(p: PartitionedLSH, keys: np.ndarray) -> Counter:
+    """The cycle-3 ``_candidates``: one scalar ``searchsorted`` per matching band."""
+    cap = p.max_per_band
+    per_band: list[set[int]] = [set() for _ in range(keys.shape[0])]
+    for i, k in enumerate(keys.tolist()):
+        v = p._buf.get(k)
+        if v is not None:
+            per_band[i].update((v if isinstance(v, list) else [v])[-cap:])
+    for rec in p._m["runs"]:
+        run = p._run(rec)
+        lo = np.searchsorted(run.k, keys)
+        eq = run.k[np.minimum(lo, run.count - 1)] == keys
+        for i in np.nonzero(eq)[0].tolist():
+            hi = int(np.searchsorted(run.k, keys[i], side="right"))
+            per_band[i].update(run.d[max(int(lo[i]), hi - cap):hi].tolist())
+    hits: Counter = Counter()
+    for members in per_band:
+        hits.update(members)
+    return hits
+
+
+def test_lsh_candidates_and_ranking_identical_to_the_scalar_full_sort_version(tmp_path):
+    rng = np.random.default_rng(89)
+    base = rng.integers(0, 2 ** 32, size=(5, 128), dtype=np.uint32)
+    with lsh(tmp_path, "p", max_per_band=6, max_verify=5, max_runs=50) as p:
+        doc = 0
+        for commit in range(6):          # several runs, hot buckets (truncated at 6), re-added ids, then a buffer
+            for _ in range(40):
+                src = base[int(rng.integers(0, 5))]
+                s = src.copy()
+                for band in rng.choice(16, size=int(rng.integers(0, 15)), replace=False):
+                    s[band * 8 + int(rng.integers(0, 8))] = rng.integers(0, 2 ** 32, dtype=np.uint32)
+                p.add(s, doc if rng.random() > 0.1 else max(0, doc - 7))
+                doc += 1
+            if commit < 5:
+                p.commit()
+        assert p.stats()["runs"] == 5
+        compared = 0
+        queries = list(base) + [one_band_match(b, rng) for b in base] + list(rand_sigs(3, 90))
+        for q in queries:
+            keys = band_keys(q)
+            hits = p._candidates(keys)
+            ref = reference_candidates(p, keys)
+            assert sorted(hits.items()) == sorted(ref.items())
+            want = sorted(ref.items(), key=lambda t: (-t[1], -t[0]))[:p.max_verify]
+            assert pickle.dumps(p._rank(hits)) == pickle.dumps(want)
+            compared += len(hits) > p.max_verify
+        assert compared >= 8                    # the max_verify cap actually cut most rankings
+        assert p.stats()["truncated_lookups"] >= 8  # and most lookups met a bucket over max_per_band
