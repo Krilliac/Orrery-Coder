@@ -20,7 +20,7 @@ from .intake import SchemaError as _SchemaError  # noqa: F401
 from .licence import LicencePolicy, SourceBlocked
 from .mixcap import MixCapError, check_plan, plan_budgets
 from .notices import NoticeError, write_notices
-from .parsing import ParserRegistry, calibrate
+from .parsing import ParserRegistry, ParserUnavailable, calibrate
 from .pipeline import CONFIG_DIR, GateConfig
 from .runner import Job, RunOptions, run_import
 from .spec import CONFIG_DIR as _SPEC_CFG, SpecError, load_source
@@ -133,7 +133,11 @@ def _cmd_run(a: argparse.Namespace) -> int:
         freeze = json.loads(a.eval_freeze.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise EvalFreezeError(f"eval freeze file unreadable: {a.eval_freeze}: {exc}") from exc
-    parsers = ParserRegistry().with_tree_sitter()
+    cfg = GateConfig.load(CONFIG_DIR, audit_all=a.audit_all_gates)
+    # PowerShell is checked by tree-sitter-pwsh (never the pwsh worker). When the policy requires or tags the language, a
+    # missing grammar package is an error naming it, not a skipped check.
+    need_ps = cfg.language_policy.get("parse", {}).get("powershell") in ("require", "tag_only")
+    parsers = ParserRegistry().with_tree_sitter(require=("powershell",) if need_ps else ())
     suite = DeconSuite.from_freeze(freeze, a.eval_registry, parsers=parsers)  # verifies the freeze, fails closed
     v4 = V4Index(a.v4_index)
     acks = {}
@@ -143,7 +147,6 @@ def _cmd_run(a: argparse.Namespace) -> int:
             raise SpecError(f"--ack-anomaly needs GATE=REASON, got {item!r}")
         acks[g] = why
     out_root = a.out or default_imports_root()
-    cfg = GateConfig.load(CONFIG_DIR, audit_all=a.audit_all_gates)
     opts = RunOptions(seed=a.seed, sample_rows=a.sample_rows, sample_rate=a.sample_rate, max_rows=a.max_rows, ack=acks,
                       against_family=list(a.against_family), v4_index=v4, decon=suite, parsers=parsers,
                       eval_freeze_sha256=freeze["eval_freeze_sha256"])
@@ -179,7 +182,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"eval freeze {fr['eval_freeze_sha256']} ({len(fr['entries'])} files)")
         elif a.cmd == "calibrate":
             samples = _sample_v4(a.v4_raw, a.sample_per_lang)
-            cal = calibrate(samples, ParserRegistry().with_tree_sitter())
+            cal = calibrate(samples, ParserRegistry().with_tree_sitter(require=("powershell",) if "powershell" in samples else ()))
             cur = json.loads(a.out.read_text(encoding="utf-8")) if a.out.exists() else {}
             cur["parse"] = {**cur.get("parse", {}), **cal["parse"], "markdown": "not_applicable"}
             cur["calibrated_from"] = {"v4_raw": a.v4_raw.name, "sample_per_lang": a.sample_per_lang, "rates": cal["rates"]}
@@ -234,7 +237,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except EvalFreezeError as exc:
         print(f"eval freeze: {exc}", file=sys.stderr)
         return EXIT_EVAL_FREEZE
-    except (SpecError, SchemaError, V4IndexError, NoticeError, MixCapError, TokenError, StateError, ValueError) as exc:
+    except (SpecError, SchemaError, V4IndexError, NoticeError, MixCapError, TokenError, StateError, ParserUnavailable, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE
 

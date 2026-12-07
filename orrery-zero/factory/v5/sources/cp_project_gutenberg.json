@@ -1,5 +1,11 @@
 {
-  "attribution_text": "",
+  "attribution_licence_urls": {},
+  "attribution_notes": "Public domain: no attribution obligation claimed. Project Gutenberg licence page: public-domain texts may be redistributed if all references to Project Gutenberg (the trademarked name) are removed along with the licence text; keeping the name/licence is the alternative. Acknowledgement-style references (colophons, reference sections) are described as not trademark use. Action: strip PG header/footer and PG references from redistributed text, or keep the full licence. 'PD in the US' is not a claim for other jurisdictions; the card warns metadata may be wrong.",
+  "attribution_source_urls": [
+    "https://huggingface.co/datasets/common-pile/project_gutenberg_filtered/blob/3cdf6879c807f4e4e063f2ceb23bc268d8c29ab7/README.md",
+    "https://www.gutenberg.org/policy/license.html"
+  ],
+  "attribution_text": "English books from Project Gutenberg via the Common Pile v0.1 dataset common-pile/project_gutenberg_filtered (revision 3cdf6879c807f4e4e063f2ceb23bc268d8c29ab7), marked public domain in the metadata. No attribution is required; credit is courtesy only. Cite: Kandpal et al. 2025, The Common Pile v0.1 (arXiv:2506.05209). Also cites Rae et al. 2019 (PG-19, arXiv:1911.05507).",
   "dataset_id": "common-pile/project_gutenberg_filtered",
   "disabled_reason": "",
   "enabled": true,

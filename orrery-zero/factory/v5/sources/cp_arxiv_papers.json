@@ -1,5 +1,15 @@
 {
-  "attribution_text": "",
+  "attribution_licence_urls": {
+    "Creative Commons - Attribution - https://creativecommons.org/licenses/by/4.0/": "https://creativecommons.org/licenses/by/4.0/",
+    "Creative Commons - Attribution Share-Alike - https://creativecommons.org/licenses/by-sa/4.0/": "https://creativecommons.org/licenses/by-sa/4.0/"
+  },
+  "attribution_notes": "Dataset card names CC BY, CC BY-SA and CC0 papers but gives no versions or CC0 string; only the two labels listed were seen in a 5-doc sample. Any other metadata.license string (e.g. a CC0 label or a different CC version) has NO url here and must fail closed. The card gives no attribution wording; the credit is a plain factual one.",
+  "attribution_source_urls": [
+    "https://huggingface.co/datasets/common-pile/arxiv_papers_filtered/blob/033cf7f53f9b348deec868c1a5a48484f3ee9e52/README.md",
+    "https://creativecommons.org/licenses/by/4.0/",
+    "https://creativecommons.org/licenses/by-sa/4.0/"
+  ],
+  "attribution_text": "Text from arXiv papers via the Common Pile v0.1 dataset common-pile/arxiv_papers_filtered (revision 033cf7f53f9b348deec868c1a5a48484f3ee9e52). Each paper remains under its own per-document licence (CC BY 4.0, CC BY-SA 4.0 or CC0 as recorded in metadata.license); authors are credited via the per-document metadata.url. Cite: Kandpal et al. 2025, The Common Pile v0.1 (arXiv:2506.05209).",
   "dataset_id": "common-pile/arxiv_papers_filtered",
   "disabled_reason": "",
   "enabled": true,

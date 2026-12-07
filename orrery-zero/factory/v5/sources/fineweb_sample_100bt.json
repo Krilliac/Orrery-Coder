@@ -1,5 +1,12 @@
 {
-  "attribution_text": "FineWeb (HuggingFaceFW), derived from Common Crawl, released under ODC-By 1.0. Individual pages keep their own rights.",
+  "attribution_licence_urls": {
+    "odc-by-1.0": "https://opendatacommons.org/licenses/by/1-0/"
+  },
+  "attribution_notes": "Card front matter license: odc-by and text says ODC-By v1.0. Common Crawl terms of use and individual page rights were not read (existing unverified_fields entry stays true). The licence url in licence_url was not itself fetched; it is the existing value.",
+  "attribution_source_urls": [
+    "https://huggingface.co/datasets/HuggingFaceFW/fineweb/blob/9bb295ddab0e05d785b879661af7260fed5140fc/README.md"
+  ],
+  "attribution_text": "FineWeb (HuggingFaceFW/fineweb, sample-100BT, revision 9bb295ddab0e05d785b879661af7260fed5140fc) by Hugging Face, released under the Open Data Commons Attribution License (ODC-By) v1.0; use is also subject to the Common Crawl Terms of Use. Cite Penedo et al. 2024, The FineWeb Datasets.",
   "dataset_id": "HuggingFaceFW/fineweb",
   "disabled_reason": "",
   "enabled": true,

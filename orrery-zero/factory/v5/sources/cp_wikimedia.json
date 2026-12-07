@@ -1,5 +1,14 @@
 {
-  "attribution_text": "",
+  "attribution_licence_urls": {
+    "Creative Commons - Attribution Share-Alike - https://creativecommons.org/licenses/by-sa/4.0/": "https://creativecommons.org/licenses/by-sa/4.0/"
+  },
+  "attribution_notes": "Wikimedia Terms of Use section 7 accepts attribution by hyperlink/URL to the reused page, a link to another free copy crediting authors, or a list of authors. Imported text may carry its own attribution requirements. Only the BY-SA 4.0 string was seen; older Wikimedia content may carry other versions or GFDL strings which have NO url recorded and must fail closed. The card says licensing metadata may be inaccurate for some documents.",
+  "attribution_source_urls": [
+    "https://huggingface.co/datasets/common-pile/wikimedia_filtered/blob/0641bb84bd9b7162bcddf8be7836822161a9a342/README.md",
+    "https://foundation.wikimedia.org/wiki/Policy:Terms_of_Use",
+    "https://creativecommons.org/licenses/by-sa/4.0/"
+  ],
+  "attribution_text": "Text from Wikimedia projects (Wikipedia, Wikinews, Wikibooks, Wikiquote, Wikisource, Wikiversity, Wikivoyage, Wiktionary) via the Common Pile v0.1 dataset common-pile/wikimedia_filtered (revision 0641bb84bd9b7162bcddf8be7836822161a9a342), used under CC BY-SA as recorded in metadata.license. Authors are credited through the page URL in metadata.url (each page's history lists its contributors). Cite: Kandpal et al. 2025, The Common Pile v0.1 (arXiv:2506.05209).",
   "dataset_id": "common-pile/wikimedia_filtered",
   "disabled_reason": "",
   "enabled": true,

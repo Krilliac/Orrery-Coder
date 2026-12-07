@@ -11,8 +11,8 @@ Reads the v4 train split and reports, per language:
 (c) parse-failure rate by documents and by lexical tokens, for languages that have a parser (``parsing``).
 
 It prints which of the proposed C2 decision rules fire. Nothing here executes corpus code: documents are only tokenised
-and handed to the parsers in ``import_external.parsing`` (Python ``ast``, strict JSON, tree-sitter, the pwsh
-``ParseInput`` worker), none of which run the text.
+and handed to the parsers in ``import_external.parsing`` (Python ``ast``, strict JSON, tree-sitter incl. PowerShell via
+tree-sitter-pwsh; the pwsh worker is never used here), none of which run the text.
 
 Stars: the v4 split strips the ``<gh_stars>`` metadata line, so train rows carry no star count. A ``stars`` field is
 used when a row has one (fixtures do); otherwise every document counts as 0 stars and the keeper is the lowest sha1.
@@ -384,14 +384,18 @@ def find_generation(split_dir: Path) -> Path:
     return gens[-1]
 
 
-_REGISTRY: Optional[ParserRegistry] = None
+_REGISTRIES: dict[bool, ParserRegistry] = {}
 
 
-def _registry() -> ParserRegistry:
-    global _REGISTRY
-    if _REGISTRY is None:
-        _REGISTRY = ParserRegistry().with_tree_sitter().with_powershell()
-    return _REGISTRY
+def _registry(need_powershell: bool = False) -> ParserRegistry:
+    """Tree-sitter parsers for every language whose wheel is installed. PowerShell is checked by tree-sitter-pwsh, which
+    never loads anything; it is required (``ParserUnavailable`` naming the package, never a silent skip) whenever
+    PowerShell is audited. The pwsh worker is never built here: it resolves attacker-chosen names while parsing."""
+    reg = _REGISTRIES.get(need_powershell)
+    if reg is None:
+        reg = ParserRegistry().with_tree_sitter(require=("powershell",) if need_powershell else ())
+        _REGISTRIES[need_powershell] = reg
+    return reg
 
 
 def audit_language(task: dict[str, Any]) -> dict[str, Any]:
@@ -403,7 +407,7 @@ def audit_language(task: dict[str, Any]) -> dict[str, Any]:
     errors: list[str] = []
     try:
         docs = (d for d in iter_docs(Path(task["train"])) if in_sample(d, rate))
-        r = analyse_docs(lang, docs, _registry().get(lang), hasher, task["threshold"])
+        r = analyse_docs(lang, docs, _registry(lang == "powershell").get(lang), hasher, task["threshold"])
     except AuditError as e:
         return {"lang": lang, "result": None, "errors": [str(e)], "seconds": round(time.time() - tl, 1), "peak": peak_rss_bytes(),
                 "line": f"ERROR {e}"}
