@@ -595,3 +595,49 @@ def test_prune_requires_a_readable_zip_state_and_the_checker_rejects_damage(tmp_
     assert not checkpointing._state_zip_readable(tmp_path / "missing.pt")
     second.save(step=5, tokens_seen=5, **common)
     assert [s for s, _ in first.rolling_states()] == []
+
+
+# --------------------------------------------------------------------------------------
+# Round 3: data.pkl damage, hard-linked ancestor state, skipped-prune warning
+# --------------------------------------------------------------------------------------
+def test_corrupt_data_pkl_with_an_intact_zip_directory_is_not_readable(tmp_path):
+    import zipfile
+
+    state_path, common, first, second = _chain(tmp_path)
+    good = second.save(step=4, tokens_seen=4, **common)["path"]
+    assert checkpointing._state_zip_readable(Path(good))
+    with zipfile.ZipFile(good) as z:
+        info = next(i for i in z.infolist() if i.filename.endswith("/data.pkl") or i.filename == "data.pkl")
+        offset, size = info.header_offset, info.compress_size
+    data = bytearray(Path(good).read_bytes())
+    name_len, extra_len = int.from_bytes(data[offset + 26:offset + 28], "little"), int.from_bytes(data[offset + 28:offset + 30], "little")
+    start = offset + 30 + name_len + extra_len  # local header (its own lengths), then the stored bytes
+    for k in range(start, start + min(size, 16)):
+        data[k] ^= 0xFF
+    bad = tmp_path / "bad_pkl.pt"
+    bad.write_bytes(bytes(data))
+    with zipfile.ZipFile(bad) as z:  # the directory still parses
+        assert z.namelist()
+    assert not checkpointing._state_zip_readable(bad)
+
+
+def test_prune_warns_why_it_was_skipped_when_the_state_fails_the_check(tmp_path, monkeypatch, capsys):
+    state_path, common, first, second = _chain(tmp_path, prune_parent_states=1)
+    monkeypatch.setattr(checkpointing, "_state_zip_readable", lambda p: False)
+    second.save(step=4, tokens_seen=4, **common)
+    out = capsys.readouterr().out
+    assert "not pruned" in out and "integrity check" in out
+
+
+def test_an_ancestor_state_that_is_a_hard_link_of_this_runs_state_is_never_unlinked(tmp_path):
+    state_path, common, first, second = _chain(tmp_path, prune_parent_states=1)
+    second.save(step=4, tokens_seen=4, **common)
+    alias = first.run_dir / "state.step000000009.pt"
+    try:
+        os.link(second.step_path(4), alias)
+    except OSError:
+        pytest.skip("hard links unavailable")
+    # the alias sits in the parent's directory, so only the same-file guard protects this run's data
+    removed = second.prune_ancestor_states(1)
+    assert alias not in removed and alias.exists()
+    assert second.step_path(4).exists()

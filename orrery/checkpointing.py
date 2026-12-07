@@ -845,9 +845,10 @@ def _state_identity(path: Path, root: Path) -> tuple[str | None, int | None]:
     """
     pattern = re.compile(r"state\.step(\d+)" + re.escape(path.suffix) + r"$")
     try:
+        size = path.stat().st_size
         for entry in _run_state_files(root, path.suffix):
             m = pattern.match(entry.name)
-            if m and _same_content(entry, path):
+            if m and entry.stat().st_size == size and _same_content(entry, path):  # size first: no hashing on a mismatch
                 return entry.parent.name, int(m.group(1))
     except OSError:
         pass
@@ -1006,8 +1007,14 @@ def _pid_alive(pid: int) -> bool:
 
 
 def _state_zip_readable(path: Path) -> bool:
-    """Cheap integrity check of a saved state: it opens as a zip archive (the central directory at the end of the
-    file is read, so a truncated file fails) and its ``data.pkl`` entry reads with a matching CRC."""
+    """Cheap integrity check of a saved state before a prune.
+
+    It checks that the file opens as a zip archive (the central directory at the end is read, so a truncated file
+    fails) and that its ``data.pkl`` entry reads with a matching CRC. It does NOT read the tensor records: damage in
+    the middle of the file (for example 64 KiB of it) passes. That is acceptable here because this same process
+    wrote the file moments earlier through a temp file that was flushed, fsynced and atomically renamed, so what
+    this guards against is a save that did not complete, not later bit rot.
+    """
     import zipfile
 
     try:
@@ -1623,7 +1630,14 @@ class CheckpointRotator:
                 )
         if self._prune_parent_states is not None and latest_error is None and self.parent is not None:
             try:
-                if info.get("num_bytes") and step_file.stat().st_size == info["num_bytes"] and _state_zip_readable(step_file):
+                if not (info.get("num_bytes") and step_file.stat().st_size == info["num_bytes"]):
+                    safe_print(f"WARNING: parent-run states were not pruned: {step_file} does not have the size just written.")
+                elif not _state_zip_readable(step_file):
+                    safe_print(
+                        f"WARNING: parent-run states were not pruned: the new state {step_file} did not pass the "
+                        f"integrity check (it must open as a zip archive and its data.pkl must read with a valid CRC)."
+                    )
+                else:
                     info["pruned_parent_states"] = [str(p) for p in self.prune_ancestor_states(self._prune_parent_states)]
             except Exception as exc:  # noqa: BLE001 - the new state is safe on disk; pruning is best effort
                 safe_print(f"WARNING: pruning parent-run states failed: {type(exc).__name__}: {exc}")
