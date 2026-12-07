@@ -762,6 +762,7 @@ def collect_source_hashes(pkg_dir: Path | None = None, *, data_families: bool = 
         "document_prompts.py",
         "formats.py",
         "checkpointing.py",
+        "bpb.py",
     ) + (("family_mix.py",) if data_families else ())
     out: dict[str, str] = {}
     for fname in tracked:
@@ -1577,8 +1578,10 @@ def evaluate_val(
     return result
 
 
-def build_val_byte_table(tokenizer: Any, vocab_size: int | None = None) -> torch.Tensor | None:
-    """The byte-length table for ``evaluate_val``, or ``None`` (after one log line) when it cannot be built.
+def build_val_byte_table_with_reason(
+    tokenizer: Any, vocab_size: int | None = None
+) -> tuple[torch.Tensor | None, str | None]:
+    """``(table, None)``, or ``(None, "<ExceptionType: message>")`` after one log line when the table cannot be built.
 
     Never raises: bits per byte is a report, not a reason to stop training. The table is padded with 0 to
     ``vocab_size`` (a model vocabulary larger than the tokenizer's) so every target id indexes it.
@@ -1588,10 +1591,15 @@ def build_val_byte_table(tokenizer: Any, vocab_size: int | None = None) -> torch
         check_byte_length_table(tokenizer, table)
         if vocab_size is not None and int(table.numel()) < int(vocab_size):
             table = torch.cat([table, torch.zeros(int(vocab_size) - int(table.numel()), dtype=table.dtype)])
-        return table
+        return table, None
     except Exception as exc:  # noqa: BLE001 - any failure means "no bpb", never "no training"
         print(f"val_bpb disabled: byte-length table unavailable ({type(exc).__name__}: {exc})", flush=True)
-        return None
+        return None, f"{type(exc).__name__}: {exc}"
+
+
+def build_val_byte_table(tokenizer: Any, vocab_size: int | None = None) -> torch.Tensor | None:
+    """The byte-length table for ``evaluate_val``, or ``None`` (after one log line) when it cannot be built."""
+    return build_val_byte_table_with_reason(tokenizer, vocab_size)[0]
 
 
 def split_budget_by_weight(total: int, weights: list[float], *, at_least_one: bool = True) -> list[int]:
@@ -3681,7 +3689,9 @@ def _main_body(
     packer: PackedTokenStream | None = None
     val_groups: list[tuple[str, float, list[torch.Tensor]]] | None = None  # (family, weight, batches) under --data-families
 
-    val_byte_table = build_val_byte_table(tokenizer, int(cfg.vocab_size) if getattr(cfg, "vocab_size", None) else None)
+    val_byte_table, val_bpb_unavailable = build_val_byte_table_with_reason(
+        tokenizer, int(cfg.vocab_size) if getattr(cfg, "vocab_size", None) else None
+    )
 
     def _evaluate(m: OrreryForCausalLM, vb: list[torch.Tensor], dev: torch.device) -> dict[str, Any]:
         if val_groups:
@@ -5153,6 +5163,7 @@ def _main_body(
             "warm_tokens": warm_tok,
             "peak_vram_allocated_mb": peak_alloc_mb,
             "peak_vram_reserved_mb": peak_res_mb,
+            "val_bpb_unavailable": val_bpb_unavailable,
             "optimizer_state_mb": round(optimizer.optimizer_state_bytes() / (1024 ** 2), 2),
             "gpu_optimizer_state_mb": round(optimizer.optimizer_state_bytes(device.type) / (1024 ** 2), 2) if device.type != "cpu" else 0.0,
             "cpu_optimizer_state_mb": round(optimizer.optimizer_state_bytes("cpu") / (1024 ** 2), 2),
@@ -5164,7 +5175,18 @@ def _main_body(
             "history": history,
         }
 
+        # The run's cost figures go to metrics.jsonl and the console on every run, whatever the save mode: with
+        # --no-final-save (a benchmark) no release is written, so the metrics dict alone would drop them.
+        run_cost = {
+            "peak_vram_allocated_mb": peak_alloc_mb,
+            "peak_vram_reserved_mb": peak_res_mb,
+            "cold_compile_seconds": metrics["cold_compile_seconds"],
+            "engram_step_ms": engram_telemetry.get("engram_step_ms"),
+            "core_step_ms": engram_telemetry.get("core_step_ms"),
+            "val_bpb_unavailable": val_bpb_unavailable,
+        }
         if is_main_process:
+            print(f"Run summary: {json.dumps(run_cost, sort_keys=True)}", flush=True)
             if not args.no_final_save and not skip_post_loop_work:
                 package_hf_release_atomically(
                     model, tokenizer, release_dir, metrics, samples, source_snapshot=source_snapshot,
@@ -5189,6 +5211,7 @@ def _main_body(
                 intra_doc_selfcheck=intra_doc_info["selfcheck"],
                 intra_doc_fallback_reason=intra_doc_info["fallback_reason"],
                 final_val_linear=final_val_linear,
+                **run_cost,
                 **{k: v for k, v in final_record.items() if k.startswith("val_")},
             )
             if args.export_gguf is not None and not args.no_final_save and not skip_post_loop_work:

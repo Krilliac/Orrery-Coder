@@ -4,6 +4,7 @@ CPU-only. The tokenizer is the on-demand tiny ByteLevel BPE fixture, so nothing 
 """
 from __future__ import annotations
 
+import json
 import math
 import sys
 from pathlib import Path
@@ -18,7 +19,9 @@ if str(ROOT) not in sys.path:
 import orrery.bpb as bpb_mod  # noqa: E402
 import orrery.train_lm as train_lm  # noqa: E402
 from orrery.configuration_orrery import OrreryConfig  # noqa: E402
-from orrery.tests.test_audit_train import _card_metrics, _gqa_cfg  # noqa: E402
+from orrery.tests.test_audit_train import _card_metrics, _events, _gqa_cfg  # noqa: E402
+from orrery.tests.test_family_mix import _families_arg, _second_family  # noqa: E402
+from orrery.tests.test_training_fixes import run_env  # noqa: E402,F401  (run_env is a fixture)
 from orrery.tests.tokenizer_fixture import tiny_tokenizer_dir  # noqa: E402
 
 CPU = torch.device("cpu")
@@ -148,3 +151,56 @@ def test_model_card_shows_bpb_only_when_measured():
     assert "| Held-out validation bits per byte | 0.8123 |" in card
     metrics["final_val"].pop("val_bpb")
     assert "bits per byte" not in train_lm.build_model_card(metrics, {"trunk_layer_types": ["gqa"]}, samples=[])
+
+
+def test_main_reports_val_bpb_and_val_bytes_and_never_disables_it(run_env, capsys):
+    metrics = train_lm.main(run_env["argv"]("--steps", "2", "--save-state-every", "0"))
+    final = metrics["final_val"]
+    assert final["val_bpb"] > 0 and final["val_bytes"] > 0
+    assert metrics["val_bpb_unavailable"] is None
+    assert "val_bpb disabled" not in capsys.readouterr().out
+    end = _events(run_env["out"], "run_end")[0]
+    assert end["val_bpb"] == final["val_bpb"] and end["val_bpb_unavailable"] is None
+
+
+def test_main_with_data_families_reports_per_family_val_bpb(run_env, capsys):
+    second = _second_family(run_env)
+    metrics = train_lm.main(_families_arg(run_env, second) + ["--steps", "2", "--save-state-every", "0"])
+    final = metrics["final_val"]
+    assert final["val_bpb"] > 0 and final["val_bytes"] > 0
+    assert set(final["family_val_loss"]) == {"alpha", "beta"}
+    for name in ("alpha", "beta"):
+        assert final["family_val_loss"][name]["val_bpb"] > 0
+    assert "val_bpb disabled" not in capsys.readouterr().out
+
+
+def test_val_bpb_unavailable_reason_is_recorded_in_metrics_and_log(run_env, monkeypatch, capsys):
+    def boom(_tokenizer):
+        raise ValueError("fake tokenizer is not byte level")
+
+    monkeypatch.setattr(train_lm, "build_byte_length_table", boom)
+    metrics = train_lm.main(run_env["argv"]("--steps", "1", "--save-state-every", "0"))
+    reason = "ValueError: fake tokenizer is not byte level"
+    assert metrics["val_bpb_unavailable"] == reason
+    assert "val_bpb" not in metrics["final_val"]
+    out = capsys.readouterr().out
+    assert out.count("val_bpb disabled") == 1
+    assert _events(run_env["out"], "run_end")[0]["val_bpb_unavailable"] == reason
+    published = json.loads((next(run_env["out"].glob("*/training_metrics.json"))).read_text(encoding="utf-8"))
+    assert published["val_bpb_unavailable"] == reason
+
+
+def test_build_val_byte_table_with_reason_names_the_exception():
+    class NotByteLevel:
+        def get_vocab(self):
+            return {"hello world": 0}
+
+        def __len__(self):
+            return 1
+
+    table, reason = train_lm.build_val_byte_table_with_reason(NotByteLevel())
+    assert table is None and reason and reason.split(": ", 1)[0].endswith("Error")
+
+
+def test_source_hashes_cover_bpb_module():
+    assert "bpb.py" in train_lm.collect_source_hashes()
