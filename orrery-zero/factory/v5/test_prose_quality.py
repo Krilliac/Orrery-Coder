@@ -324,8 +324,8 @@ def test_config_fingerprint_changes_with_thresholds():
 # ---- licence -----------------------------------------------------------------------------------
 
 LIC_TABLE = [
-    ("cc-by-sa-4.0", "share_alike_text"), ("CC BY-SA 3.0", "share_alike_text"), ("gfdl", "unknown"),
-    ("GFDL-1.3", "share_alike_text"), ("odc-by", "unknown"), ("ODC-By-1.0", "attribution"),
+    ("cc-by-sa-4.0", "share_alike_text"), ("CC BY-SA 3.0", "share_alike_text"), ("gfdl", "share_alike_text"),
+    ("GFDL-1.3", "share_alike_text"), ("odc-by", "attribution"), ("ODC-By-1.0", "attribution"),
     ("public domain", "public_domain"), ("cc0-1.0", "public_domain"), ("CC0", "public_domain"), ("pd", "public_domain"),
     ("cc-by-4.0", "attribution"), ("CC BY 4.0", "attribution"), ("cc-by", "attribution"),
     ("apache-2.0", "permissive"), ("mit", "permissive"), ("BSD-3-Clause", "permissive"),
@@ -335,8 +335,8 @@ LIC_TABLE = [
     ("Creative Commons Attribution-ShareAlike 4.0", "share_alike_text"), ("cc-by-4.0-international", "attribution"),
     ("ODC-ODbL-1.0", "copyleft"), ("BSL", "unknown"), ("BSL-1.0", "permissive"),
     ("Boost Software License 1.0", "permissive"), ("Boost Software License", "unknown"),
-    # cycle 4: GFDL is anchored to the versioned SPDX ids, so the bare "GFDL" (and an AND with it) is unknown
-    ("CC-BY-SA-3.0 AND GFDL", "unknown"), ("CC BY-SA 3.0 and GFDL", "unknown"),
+    # GFDL is anchored to the versioned SPDX ids; the bare Hugging Face tag "gfdl" is an exact alias of GFDL-1.3
+    ("CC-BY-SA-3.0 AND GFDL", "share_alike_text"), ("CC BY-SA 3.0 and GFDL", "share_alike_text"),
     ("CC-BY-SA-3.0 AND GFDL-1.3", "share_alike_text"), ("CC BY-SA 3.0 and GFDL-1.2-or-later", "share_alike_text"),
     ("CC-BY-SA-3.0 OR GFDL-1.3", "share_alike_text"), ("not public domain", "unknown"),
     ("GPL-3.0; parts public domain", "copyleft"), ("MIT OR GPL-2.0", "permissive"), ("(MIT OR Apache-2.0) AND CC-BY-4.0", "permissive"),
@@ -355,7 +355,7 @@ def test_licence_normalizer_text(raw, cls):
 def test_licence_code_kind_keeps_sharealike_as_copyleft():
     assert normalize_licence("cc-by-sa-4.0", "code") == "copyleft"
     assert normalize_licence("GFDL-1.3", "code") == "copyleft"
-    assert normalize_licence("gfdl", "code") == "unknown"  # not a versioned SPDX id
+    assert normalize_licence("gfdl", "code") == "copyleft"  # the bare tag is an alias of GFDL-1.3
     assert normalize_licence("mit", "code") == "permissive"
     with pytest.raises(ValueError):
         normalize_licence("mit", "audio")
@@ -369,7 +369,7 @@ def test_licence_decisions():
     assert lp.decide("weird").decision == "quarantine"
     assert lp.decide("cc0-1.0").attribution_required is False
     assert lp.decide("ODC-By-1.0").decision == "allow"
-    assert lp.decide("odc-by").decision == "quarantine"  # only ODC-By-1.0 and its long name are attribution
+    assert lp.decide("odc-by").decision == "allow"  # the bare Hugging Face tag is an exact alias of ODC-By-1.0
 
 
 def test_shared_v4_policy_unchanged():
@@ -1347,7 +1347,7 @@ LIC_TABLE_C3 = [('(MIT OR Apache-2.0) AND CC-BY-4.0', 'permissive'), ('MIT AND C
     ('Creative Commons - Attribution - https://creativecommons.org/licenses/by-nc/4.0/', 'restricted_nc_nd'),
     ('Creative Commons - Attribution Share-Alike - https://creativecommons.org/licenses/by-sa/4.0/', 'share_alike_text'),
     ('Public Domain Dedication and License', 'public_domain'),
-    ('Open Data Commons Attribution License', 'attribution'), ('odc-by', 'unknown'), ('ODbL', 'copyleft'),
+    ('Open Data Commons Attribution License', 'attribution'), ('odc-by', 'attribution'), ('ODbL', 'copyleft'),
     ('cc-by-sa-4.0 WITH Classpath-exception-2.0', 'share_alike_text'),
     ('MIT AND (CC-BY-4.0 OR CC-BY-NC-4.0)', 'permissive'), ('MIT OR CC-BY-4.0', 'attribution'),
     ('CC-BY-4.0 OR MIT', 'attribution'), ('MIT-0', 'permissive'), ('Unlicense', 'public_domain'),
@@ -1627,9 +1627,9 @@ def test_c4_b4_licence_policy_is_strict(tmp_path):
 
 B2_UNKNOWN = ["GFDL-1.3 no redistribution", "GFDL-1.3 all rights reserved", "GFDL proprietary",
               "fdl1.3 evaluation only", "gfdl-1.3-invariant-sections-research-only", "OpenStreetMap ODC-By proprietary", "pd-research-only",
-              "GFDL", "gfdl", "fdl1.3", "GFDL-1.4", "GFDL-1.3-invariants", "GFDL-1.3-invariant-only", "gfdl13",
+              "gfdl proprietary", "gfdl-only-research", "fdl1.3", "GFDL-1.4", "GFDL-1.3-invariants", "GFDL-1.3-invariant-only", "gfdl13",
               "GNU Free Documentation License", "GNU Free Documentation License v1.3 proprietary",
-              "odc-by", "ODC-By", "ODC-By-2.0", "OpenStreetMap ODC-By", "odc-by-1.0-research",
+              "odc-by proprietary", "ODC-By research", "ODC-By-2.0", "OpenStreetMap ODC-By", "odc-by-1.0-research",
               "cc0-99", "pddl-99", "publicdomain9", "pd self", "public domain research only"]
 
 
@@ -1751,7 +1751,7 @@ def test_c4_gate_quarantines_unknown_licences():
     from import_external.framework import RunContext, Verdict
     from v5.prose_gates import ProseLicenceGate
     chain = _gate_chain(ProseLicenceGate(LicencePolicyV5.load()))
-    for lic in ("something-custom", "GFDL proprietary", "odc-by", "pd-research-only"):
+    for lic in ("something-custom", "GFDL proprietary", "odc-by proprietary", "pd-research-only"):
         row = _row("t", lic, url="https://example.org/q/1", upstream_id="q1")  # attribution fields present
         out = chain.run(row, RunContext())
         assert out.verdict == Verdict.QUARANTINE and out.reason == "licence_unknown", (lic, out.reason)
@@ -1869,3 +1869,76 @@ def test_c4_merged_profiles_need_every_required_key():
                 over.pop("min_words", None)
         with pytest.raises(ValueError, match=key):
             pq.ProseConfig(raw)
+
+
+# ---- Hugging Face licence tags: exact whole-term aliases (Wikipedia "gfdl", FineWeb "odc-by") ------------------
+
+@pytest.mark.parametrize("raw", ["odc-by", "ODC-By", "ODC BY", "odc_by"])
+def test_hf_tag_odc_by_is_odc_by_1_0(raw):
+    d = LicencePolicyV5.load().decide(raw)
+    assert (d.cls, d.decision, d.attribution_required) == ("attribution", "allow", True), raw
+    assert normalize_licence(raw, "code") == "attribution"
+
+
+@pytest.mark.parametrize("raw", ["gfdl", "GFDL", "Gfdl"])
+def test_hf_tag_gfdl_is_gfdl_1_3(raw):
+    assert normalize_licence(raw, "text") == "share_alike_text"
+    assert normalize_licence(raw, "code") == "copyleft"
+
+
+def test_hf_tags_in_an_and_expression_carry_attribution():
+    lp = LicencePolicyV5.load()
+    d = lp.decide("cc-by-sa-3.0 AND gfdl")
+    assert (d.cls, d.decision, d.attribution_required) == ("share_alike_text", "allow", True)
+    # obligations are per class: both terms are share_alike_text, whose url + source-id groups are required
+    assert d.obligations == ("share_alike_text",) and d.elected == "cc-by-sa-3.0 and gfdl"
+    assert lp.required_groups_for(d) == lp.required_groups("share_alike_text") != []
+
+
+@pytest.mark.parametrize("raw", ["GFDL proprietary", "odc-by proprietary", "gfdl-1.3-proprietary", "odc-by-nc",
+                                 "OpenStreetMap ODC-By", "gfdl only"])
+def test_hf_tag_aliases_never_match_inside_a_longer_term(raw):
+    d = LicencePolicyV5.load().decide(raw)
+    assert d.decision != "allow", (raw, d.cls)
+    assert d.cls in ("unknown", "restricted_nc_nd"), (raw, d.cls)
+
+
+def test_hf_tag_aliases_live_in_json_and_are_strict():
+    lp = LicencePolicyV5.load()
+    assert lp.raw["term_aliases"] == {"gfdl": "GFDL-1.3", "odc-by": "ODC-By-1.0"}
+    raw = copy.deepcopy(dict(lp.raw))
+    raw["term_aliases"] = {"gfdl": 13}
+    with pytest.raises(ValueError, match="term_aliases"):
+        LicencePolicyV5(raw)
+    raw["term_aliases"] = {}
+    assert LicencePolicyV5(raw).decide("gfdl").cls == "unknown"  # without the alias the bare tag is unknown
+
+
+def _hf_row(tags, key="detected_licenses", **up):
+    from import_external.framework import Row
+    return Row(row_id="w1", source="wiki", text="t", upstream={"v5_family": "wiki", **up}, licence_meta={key: tags})
+
+
+@pytest.mark.parametrize("key", ["detected_licenses", "license"])
+def test_hf_wikipedia_tag_list_through_the_row_licence_gate(key):
+    # The import_external metadata path does not join tags into one string: licence_meta["detected_licenses"]
+    # (or "license") is a list and the row_licence gate decides every tag on its own; all must pass (AND semantics:
+    # any drop drops, any unknown quarantines, the attribution fields of every tag are required).
+    from import_external.framework import RunContext, Verdict
+    from v5.prose_gates import ProseLicenceGate
+    chain = _gate_chain(ProseLicenceGate(LicencePolicyV5.load()))
+    tags = ["cc-by-sa-3.0", "gfdl"]
+    row = _hf_row(tags, key, url="https://en.example.org/wiki/River", upstream_id="12345")
+    out = chain.run(row, RunContext())
+    assert out.verdict == Verdict.KEEP, out.reason
+    meta = row.licence_meta
+    assert meta["licence_class"] == "share_alike_text" and meta["attribution_required"] and meta["notice_required"]
+    assert [(e["expression"], e["class"]) for e in meta["licence_expressions"]] == [
+        ("cc-by-sa-3.0", "share_alike_text"), ("gfdl", "share_alike_text")]
+    out = chain.run(_hf_row(tags, key), RunContext())  # no url / source id
+    assert out.verdict == Verdict.QUARANTINE and out.reason == "attribution_missing"
+    out = chain.run(_hf_row(["cc-by-sa-3.0", "gfdl proprietary"], key, url="u", upstream_id="1"), RunContext())
+    assert out.verdict == Verdict.QUARANTINE and out.reason == "licence_unknown"
+    fineweb = _hf_row(["odc-by"], key, url="https://example.org/p", upstream_id="fw1")  # FineWeb's tag
+    out = chain.run(fineweb, RunContext())
+    assert out.verdict == Verdict.KEEP and fineweb.licence_meta["licence_class"] == "attribution"

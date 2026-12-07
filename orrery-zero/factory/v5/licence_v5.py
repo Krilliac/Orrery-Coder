@@ -19,7 +19,9 @@ Parsing, in order:
      holds any other non-ASCII character once the restrictive checks of step 3 have run (a symbol inside "MIT", or
      "M" + combining acute U+0301 + "IT").
   1. Known long names (``long_names`` in the JSON) are replaced by short ids before anything is split, so a name
-     such as "Public Domain Dedication and License" is not cut at its "and".
+     such as "Public Domain Dedication and License" is not cut at its "and". ``term_aliases`` map a whole term,
+     compared after separator folding, to an id (the Hugging Face tags ``gfdl`` -> GFDL-1.3 and ``odc-by`` ->
+     ODC-By-1.0); unlike long names they never match inside a longer term, so "gfdl proprietary" stays unknown.
   2. The string is parsed as an SPDX-style expression: ``AND`` (also "," and ";") takes the most restrictive class
      for the keep/drop decision and carries the obligations of EVERY term (the union of their classes, so "MIT AND
      CC-BY-4.0" needs the CC-BY attribution fields); ``OR`` elects the least restrictive alternative and carries only
@@ -116,7 +118,7 @@ _ISO_639_1 = frozenset(
     "su sv sw ta te tg th ti tk tl tn to tr ts tt tw ty ug uk ur uz ve vi vo wa wo xh yi yo za zh zu".split())
 # Deed/legalcode suffixes read as licence elements, never as a language (nd and sa are also ISO 639-1 codes).
 _CC_SUFFIX_DENY = frozenset({"nc", "nd", "sa"})
-_POLICY_KEYS = frozenset({"classes", "long_names", "normalizer_version", "permissive_ids", "schema",
+_POLICY_KEYS = frozenset({"classes", "long_names", "normalizer_version", "permissive_ids", "schema", "term_aliases",
                           "with_exceptions_allowed"})
 _CLASS_KEYS = frozenset({"attribution_required", "decision", "require_groups"})
 _DECISIONS = frozenset({"allow", "drop", "quarantine"})
@@ -143,6 +145,7 @@ class _Rules(NamedTuple):
     permissive: frozenset[str]  # separator-folded forms of permissive SPDX ids
     long_map: Mapping[str, str]  # normalised long name -> short id (read-only after construction)
     long_rx: Optional["re.Pattern[str]"]
+    aliases: Mapping[str, str]  # folded whole term -> folded id (exact match only; read-only after construction)
 
 
 def _compact(s: str) -> str:
@@ -163,7 +166,8 @@ def _rules_from(raw: Mapping[str, Any]) -> _Rules:
     if long_map:
         alts = "|".join(re.escape(k) for k in sorted(long_map, key=len, reverse=True))
         rx = re.compile(r"(?<![a-z0-9])(?:" + alts + r")(?![a-z0-9])")
-    return _Rules(exc, perm, long_map, rx)
+    aliases = {_folded(k): _folded(str(v)) for k, v in raw.get("term_aliases", {}).items()}
+    return _Rules(exc, perm, long_map, rx, aliases)
 
 
 @functools.lru_cache(maxsize=1)
@@ -229,6 +233,7 @@ def _classify_term(term: str, kind: str, rules: _Rules) -> str:
     if not s.isascii():
         return "unknown"  # a non-ASCII character left after NFKC (combining mark, symbol, Unicode dash)
     f = _folded(s)
+    f = rules.aliases.get(f, f)  # exact whole-term aliases (Hugging Face tags such as "gfdl"); never a substring
     m = _CCBY.fullmatch(f)
     if m:
         if m.group(1):
@@ -361,6 +366,10 @@ def _validate_policy(raw: Any) -> None:
     classes = raw.get("classes")
     if not isinstance(classes, Mapping):
         raise ValueError("licence policy key 'classes' must be an object")
+    aliases = raw.get("term_aliases", {})
+    if not isinstance(aliases, Mapping) or not all(isinstance(k, str) and isinstance(v, str)
+                                                     for k, v in aliases.items()):
+        raise ValueError("licence policy key 'term_aliases' must map strings to strings")
     for name in classes:
         if name not in _ORDER:
             raise ValueError(f"unknown licence policy class {name!r}")
