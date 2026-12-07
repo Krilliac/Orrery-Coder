@@ -1,9 +1,10 @@
 """C13-B tests: gate statistics, verdicts, receipt contract with push_to_hf, and a CLI protocol test against a fake llama-server.
 
-The fake-server test is NOT the plan 2e dry run. The real dry run (tiny fixture checkpoint -> bf16 GGUF -> llama-quantize Q8_0
--> pinned llama-server on CPU -> ``--limit N`` receipt) is DEFERRED: it needs the A4 GGUF export (export_gguf.py, gated on A3)
-and the pinned Sonder-Inference llama-server binary. The field name ``timings.prompt_n`` is confirmed only in upstream
-llama.cpp master, NOT yet against the pinned runtime; that check is part of the deferred dry run.
+The fake-server test is NOT the plan 2e dry run. The CPU dry run (tiny random-weight checkpoint -> export_gguf.py bf16 -> llama-quantize Q8_0 -> real llama-server -> arithmetic
+arm + HF sanity -> receipt -> push gate) lives in test_quant_gate_real_export.py and ran against the installed llama.cpp
+binaries. Still unverified: the pinned Sonder-Inference llama-server build (the field name ``timings.prompt_n`` held on the
+installed build, not on that pin), the bash/powershell/mbpp code suites against a real server (they execute model output and
+need an isolation backend), and quantization quality (random weights score 0/N, so the drop test is vacuous there).
 
 No GPU, no network, no real llama-server. Code suites run only repo-authored canonical solutions (via a fake server)
 through ``executors`` with the repo's own ``allow_unsandboxed_exec`` fixture opt-in; no model output is executed.
