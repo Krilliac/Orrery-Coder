@@ -68,6 +68,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from orrery import formats  # noqa: E402
+from orrery.bpb import bpb as _bits_per_byte, build_byte_length_table, check_byte_length_table  # noqa: E402
 from orrery.checkpointing import (  # noqa: E402
     RUN_JSON_NAME,
     RUNS_DIRNAME,
@@ -1497,17 +1498,27 @@ def plain_linear_forward(model: torch.nn.Module) -> Iterator[int]:
 
 @torch.no_grad()
 def evaluate_val(
-    model: OrreryForCausalLM, val_batches: list[torch.Tensor], device: torch.device, *, with_raw: bool = False
+    model: OrreryForCausalLM,
+    val_batches: list[torch.Tensor],
+    device: torch.device,
+    *,
+    with_raw: bool = False,
+    byte_table: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     """Evaluate pure next-token cross-entropy (`out.ce_loss`, fallback `out.loss`) with zero aux/MTP pollution.
 
     ``with_raw`` adds the unrounded mean as ``_raw_val_loss`` (for weighted totals); the default result is unchanged.
+
+    ``byte_table`` (``int64[vocab]``, see ``orrery.bpb``) adds ``val_bpb`` and ``val_bytes``: the UTF-8 bytes of exactly
+    the scored targets (``x[:, 1:]``, the tokens whose cross-entropy enters ``val_loss``; special tokens are 0 bytes)
+    and the summed nll in bits per byte. Without it the result is unchanged.
     """
     was_training = model.training
     model.eval()
     raw_model = unwrap_model(model)
     loss_sum_t = torch.zeros((), device=device, dtype=torch.float32)
     val_tokens = 0
+    bytes_t = torch.zeros((), dtype=torch.int64) if byte_table is not None else None
     supports_pure_ce = True
     saved_mtp = None
     mtp_disabled = False
@@ -1517,6 +1528,8 @@ def evaluate_val(
             # exactly these, so they are both the count reported and the weight of this batch's mean.
             scored = int(x.shape[0]) * max(0, int(x.shape[-1]) - 1)
             val_tokens += scored
+            if bytes_t is not None and scored > 0:
+                bytes_t += byte_table[x[:, 1:].cpu().long()].sum()
             xb = x.to(device, non_blocking=(device.type == "cuda"))
             with training_autocast(device):
                 if supports_pure_ce:
@@ -1553,9 +1566,32 @@ def evaluate_val(
         "val_batches": len(val_batches),
         "val_tokens": val_tokens,
     }
+    if bytes_t is not None:
+        n_bytes = int(bytes_t.item())
+        result["val_bpb"] = _bits_per_byte(mean_loss * val_tokens, n_bytes)
+        result["val_bytes"] = n_bytes
     if with_raw:
         result["_raw_val_loss"] = mean_loss
+        if bytes_t is not None:
+            result["_raw_val_nll"] = mean_loss * val_tokens
     return result
+
+
+def build_val_byte_table(tokenizer: Any, vocab_size: int | None = None) -> torch.Tensor | None:
+    """The byte-length table for ``evaluate_val``, or ``None`` (after one log line) when it cannot be built.
+
+    Never raises: bits per byte is a report, not a reason to stop training. The table is padded with 0 to
+    ``vocab_size`` (a model vocabulary larger than the tokenizer's) so every target id indexes it.
+    """
+    try:
+        table = build_byte_length_table(tokenizer)
+        check_byte_length_table(tokenizer, table)
+        if vocab_size is not None and int(table.numel()) < int(vocab_size):
+            table = torch.cat([table, torch.zeros(int(vocab_size) - int(table.numel()), dtype=table.dtype)])
+        return table
+    except Exception as exc:  # noqa: BLE001 - any failure means "no bpb", never "no training"
+        print(f"val_bpb disabled: byte-length table unavailable ({type(exc).__name__}: {exc})", flush=True)
+        return None
 
 
 def split_budget_by_weight(total: int, weights: list[float], *, at_least_one: bool = True) -> list[int]:
@@ -1588,23 +1624,37 @@ def evaluate_val_families(
     model: OrreryForCausalLM,
     groups: list[tuple[str, float, list[torch.Tensor]]],
     device: torch.device,
+    byte_table: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     """Validation over several families: the headline ``val_loss`` is the weight-averaged family loss.
 
     ``groups`` is ``(name, weight, batches)`` per family. Each family is scored with ``evaluate_val``; the total is
     ``sum(weight_i * loss_i) / sum(weight_i)`` (the loss under the training mix), and ``family_val_loss`` lists every
     family's own loss. ``val_batches`` / ``val_tokens`` are the sums over families.
+
+    With ``byte_table`` each family also reports ``val_bpb`` / ``val_bytes`` and the total adds a combined ``val_bpb`` =
+    summed nll over summed bytes of all families (not the weighted mean: bytes, not the mix weights, are the unit).
     """
-    per_family = {name: evaluate_val(model, batches, device, with_raw=True) for name, _w, batches in groups}
+    per_family = {
+        name: evaluate_val(model, batches, device, with_raw=True, byte_table=byte_table) for name, _w, batches in groups
+    }
     wsum = math.fsum(w for _n, w, _b in groups)
     total = math.fsum(w * per_family[n]["_raw_val_loss"] for n, w, _b in groups) / wsum
-    return {
+    result = {
         "val_loss": round(total, 4),
         "val_ppl": round(math.exp(min(20.0, total)), 2),
         "val_batches": sum(r["val_batches"] for r in per_family.values()),
         "val_tokens": sum(r["val_tokens"] for r in per_family.values()),
         "family_val_loss": {n: {"val_loss": r["val_loss"], "val_ppl": r["val_ppl"], "val_tokens": r["val_tokens"]} for n, r in per_family.items()},
     }
+    if byte_table is not None:
+        total_bytes = sum(r["val_bytes"] for r in per_family.values())
+        result["val_bpb"] = _bits_per_byte(math.fsum(r["_raw_val_nll"] for r in per_family.values()), total_bytes)
+        result["val_bytes"] = total_bytes
+        for n, r in per_family.items():
+            result["family_val_loss"][n]["val_bpb"] = r["val_bpb"]
+            result["family_val_loss"][n]["val_bytes"] = r["val_bytes"]
+    return result
 
 
 FINEWEB_EDU_DATASET = "HuggingFaceFW/fineweb-edu"
@@ -1755,6 +1805,11 @@ def build_model_card(
     final_val = metrics.get("final_val") or {}
     val_tokens = final_val.get("val_tokens")
     val_scope = f" ({val_tokens:,} tokens)" if isinstance(val_tokens, int) else ""
+    val_bpb_row = (
+        f"| Held-out validation bits per byte | {float(final_val['val_bpb']):.4f} |\n"
+        if final_val.get("val_bpb") is not None
+        else ""
+    )
 
     example = "The solar system consists of"
     quickstart_inputs = f'inputs = tokenizer({example!r}, return_tensors="pt").to(model.device)'
@@ -1816,7 +1871,7 @@ tags:
 | Tokens trained | {metrics['tokens_seen']:,} |
 | Throughput this session / warm | {metrics['tokens_per_sec']:,.0f} tok/s (warm: {metrics['warm_tokens_per_sec']:,.0f} tok/s) |
 | Held-out validation loss / perplexity{val_scope} | {final_val.get('val_loss')} / {final_val.get('val_ppl')} |
-| Training dataset | {dataset_desc} |
+{val_bpb_row}| Training dataset | {dataset_desc} |
 {ablation_md}
 ## Requirements
 
@@ -3626,10 +3681,12 @@ def _main_body(
     packer: PackedTokenStream | None = None
     val_groups: list[tuple[str, float, list[torch.Tensor]]] | None = None  # (family, weight, batches) under --data-families
 
+    val_byte_table = build_val_byte_table(tokenizer, int(cfg.vocab_size) if getattr(cfg, "vocab_size", None) else None)
+
     def _evaluate(m: OrreryForCausalLM, vb: list[torch.Tensor], dev: torch.device) -> dict[str, Any]:
         if val_groups:
-            return evaluate_val_families(m, val_groups, dev)
-        return evaluate_val(m, vb, dev)
+            return evaluate_val_families(m, val_groups, dev, byte_table=val_byte_table)
+        return evaluate_val(m, vb, dev, byte_table=val_byte_table)
     if _uses_shards(args):
         assert manifest_info is not None and manifest_path is not None
         if args.randomize_data_order and args.doc_shuffle:
