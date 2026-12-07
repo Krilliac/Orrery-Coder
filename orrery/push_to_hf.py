@@ -33,6 +33,7 @@ import contextlib
 import json
 from pathlib import Path
 import struct
+import unicodedata
 from typing import Any
 
 import sys
@@ -261,20 +262,31 @@ UPLOAD_ALLOWLIST = (
 # A model release carries the training-data attribution compiled by orrery-zero/factory/v5/attribution.py under one of
 # these names (share-alike and attribution-required text is in the data; the weights are MIT but the credit must ship).
 NOTICE_FILENAMES = ("NOTICE.md", "ATTRIBUTION.md")
+# The header line orrery-zero/factory/v5/attribution.py writes (NOTICE_SCHEMA there; a test pins the two together). A
+# placeholder file without it is not a compiled notice.
+NOTICE_SCHEMA_LINE = "Schema: orrery-v5-notice-v1"
+
+
+def _visible_text(text: str) -> str:
+    """``text`` without whitespace, control (Cc) and format (Cf: BOM, zero-width, bidi) characters."""
+    return "".join(c for c in text if not c.isspace() and unicodedata.category(c) not in ("Cc", "Cf"))
 
 
 def check_release_notice(release_dir: Path) -> list[str]:
-    """Refuse a model release without a non-empty LICENSE and at least one non-empty NOTICE.md / ATTRIBUTION.md.
+    """Refuse a model release without a LICENSE that shows text and a compiled NOTICE.md / ATTRIBUTION.md.
 
-    Returns the notice file names found. A notice file that is present must be non-empty even when the other exists."""
+    A file counts as empty when nothing is left after stripping whitespace and all Unicode Cc / Cf characters (a BOM or
+    a zero-width space is not content). A notice must carry the ``Schema: orrery-v5-notice-v1`` header line the
+    compiler writes. Returns the notice file names found. A notice file that is present must pass even when the other
+    exists."""
     release_dir = Path(release_dir)
 
     def _body(name: str) -> str:
-        return (release_dir / name).read_text(encoding="utf-8", errors="replace")
+        return (release_dir / name).read_text(encoding="utf-8-sig", errors="replace")
 
     if not (release_dir / "LICENSE").is_file():
         raise FileNotFoundError(f"Release dir {release_dir} has no LICENSE file; refusing to upload")
-    if not _body("LICENSE").strip():
+    if not _visible_text(_body("LICENSE")):
         raise ValueError(f"Release dir {release_dir}: LICENSE is empty; refusing to upload")
     found = [n for n in NOTICE_FILENAMES if (release_dir / n).is_file()]
     if not found:
@@ -282,8 +294,12 @@ def check_release_notice(release_dir: Path) -> list[str]:
             f"Release dir {release_dir} has no NOTICE.md or ATTRIBUTION.md; refusing to upload. Compile it from the "
             f"training-data manifests with orrery-zero/factory/v5/attribution.py")
     for name in found:
-        if not _body(name).strip():
+        body = _body(name)
+        if not _visible_text(body):
             raise ValueError(f"Release dir {release_dir}: {name} is empty; refusing to upload")
+        if NOTICE_SCHEMA_LINE not in (line.strip() for line in body.splitlines()):
+            raise ValueError(f"Release dir {release_dir}: {name} is not a compiled notice (no {NOTICE_SCHEMA_LINE!r} "
+                             f"line); refusing to upload. Compile it with orrery-zero/factory/v5/attribution.py")
     return found
 
 

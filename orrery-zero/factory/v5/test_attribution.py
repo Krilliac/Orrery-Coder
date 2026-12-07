@@ -263,3 +263,239 @@ def test_all_problems_are_reported_together(tmp_path, sep_tok):
     with pytest.raises(at.AttributionError) as e:
         _compile([root], tmp_path)
     assert "wiki_src" in str(e.value) and "qa_src" in str(e.value) and "2 problem(s)" in str(e.value)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# cycle 2: licence URLs, registry integration, fail-closed edges
+# ---------------------------------------------------------------------------------------------------------------
+from v5.licence_v5 import LicencePolicyV5  # noqa: E402
+
+_POLICY = LicencePolicyV5.load()
+REAL_SOURCES = Path(at.default_sources_dir())
+
+
+def _decide(raw: str, kind: str = "text"):
+    return _POLICY.decide(raw, kind)
+
+
+def _real_entry(name: str) -> dict:
+    """The manifest source dict a real cp_* registry entry produces, with the attribution text left out."""
+    spec = json.loads((REAL_SOURCES / f"{name}.json").read_text(encoding="utf-8"))
+    return {"name": spec["name"], "dataset_id": spec["dataset_id"], "revision": spec["revision"],
+            "licence": spec["licence"], "licence_field": spec["licence_field"], "licence_url": spec["licence_url"],
+            "attribution_text": ""}
+
+
+@pytest.mark.parametrize("raw,url", [
+    ("GFDL-1.1", "https://www.gnu.org/licenses/old-licenses/fdl-1.1.html"),
+    ("GFDL-1.1-only", "https://www.gnu.org/licenses/old-licenses/fdl-1.1.html"),
+    ("GFDL-1.1-or-later", "https://www.gnu.org/licenses/old-licenses/fdl-1.1.html"),
+    ("GFDL-1.2", "https://www.gnu.org/licenses/old-licenses/fdl-1.2.html"),
+    ("GFDL-1.2-only", "https://www.gnu.org/licenses/old-licenses/fdl-1.2.html"),
+    ("GFDL-1.2-or-later", "https://www.gnu.org/licenses/old-licenses/fdl-1.2.html"),
+    ("GFDL-1.3", "https://www.gnu.org/licenses/fdl-1.3.html"),
+    ("GFDL-1.3-only", "https://www.gnu.org/licenses/fdl-1.3.html"),
+    ("GFDL-1.3-or-later", "https://www.gnu.org/licenses/fdl-1.3.html"),
+    ("GFDL-1.3-invariants-only", "https://www.gnu.org/licenses/fdl-1.3.html"),
+])
+def test_gfdl_urls_are_exact_per_version(raw, url):
+    d = _decide(raw)
+    assert d.decision == "allow", raw
+    assert at.derive_licence_url(raw, d.elected, d.cls, _POLICY) == url
+    assert at.derive_licence_url(raw, d.elected, d.cls) == url  # default policy
+
+
+@pytest.mark.parametrize("raw,canon", [
+    ("mit", "MIT"), ("MIT", "MIT"), ("Mit", "MIT"), ("apache-2.0", "Apache-2.0"), ("APACHE-2.0", "Apache-2.0"),
+    ("Apache-2.0", "Apache-2.0"), ("bsd-3-clause", "BSD-3-Clause"), ("Bsd-2-Clause", "BSD-2-Clause"),
+    (" isc ", "ISC")])
+def test_spdx_url_and_id_use_the_canonical_case(raw, canon):
+    d = _decide(raw, "code")
+    assert d.decision == "allow" and d.cls == "permissive"
+    assert at.derive_licence_url(raw, d.elected, d.cls, _POLICY) == f"https://spdx.org/licenses/{canon}.html"
+    assert at.licence_id(raw, d.elected, _POLICY) == canon
+
+
+def test_bare_gfdl_tag_has_no_version_so_no_url():
+    d = _decide("gfdl")
+    assert d.decision == "allow" and at.derive_licence_url("gfdl", d.elected, d.cls, _POLICY) == ""
+
+
+def test_spdx_id_outside_permissive_ids_gets_no_url():
+    assert at.derive_licence_url("Foo-1.0", "foo-1.0", "permissive", _POLICY) == ""
+    assert at.derive_licence_url("CCBY", "ccby", "attribution", _POLICY) == ""
+
+
+@pytest.mark.parametrize("label,canon", [("mit", "MIT"), ("apache-2.0", "Apache-2.0"), ("Apache-2.0", "Apache-2.0")])
+def test_notice_shows_canonical_spdx_id_and_url(tmp_path, sep_tok, label, canon):
+    root = tmp_path / "f"
+    _make(root, sep_tok, "open_licensed", {**WIKI, "name": "perm_src"}, label)
+    text = _compile([root], tmp_path)
+    assert f"  - {canon} (permissive, notice kept); https://spdx.org/licenses/{canon}.html: " in text
+    assert f"> Licence: {canon} (https://spdx.org/licenses/{canon}.html)" in text
+
+
+def test_registry_licence_urls_come_first_then_derived_then_overrides_win(tmp_path, sep_tok):
+    root = tmp_path / "f"
+    _make(root, sep_tok, "papers", {**WIKI, "name": "reg_src", "attribution_text": ""}, "CCBY")
+    reg = tmp_path / "reg"
+    reg.mkdir()
+    spec = {"schema": "orrery-v5-source-v1", "name": "reg_src", "dataset_id": "org/wiki", "revision": "a" * 40,
+            "file_globs": ["*.json.gz"], "text_field": "text", "family": "papers", "provenance": "human",
+            "licence": None, "licence_field": "metadata.license",
+            "licence_url": "https://huggingface.co/datasets/org/wiki", "attribution_text": "Registry credit.",
+            "attribution_licence_urls": {"CCBY": "https://creativecommons.org/licenses/by/3.0/"}}
+    (reg / "reg_src.json").write_text(json.dumps(spec))
+    text = at.compile_attribution([root], sources_dir=reg)
+    assert "https://creativecommons.org/licenses/by/3.0/" in text and "> Registry credit." in text
+    assert "huggingface.co" in text.split("- Source page: ")[1].splitlines()[0]  # the dataset page, as a page only
+    assert "licenses/by/4.0" not in text
+    ov = tmp_path / "ov.json"
+    ov.write_text(json.dumps({"licence_urls": {"CCBY": "https://creativecommons.org/licenses/by/2.0/"}}))
+    text = at.compile_attribution([root], sources_dir=reg, overrides=ov)
+    assert "licenses/by/2.0/" in text and "licenses/by/3.0/" not in text
+
+
+def test_dataset_page_licence_url_is_never_used_as_a_licence_link(tmp_path, sep_tok):
+    root = tmp_path / "f"
+    _make(root, sep_tok, "papers", {**WIKI, "name": "page_src"}, "CCBY")  # licence_url is the HF dataset page
+    with pytest.raises(at.AttributionError, match="no licence URL is available"):
+        _compile([root], tmp_path)
+
+
+@pytest.mark.parametrize("name,family,label,url", [
+    ("cp_wikimedia", "wiki", "Creative Commons - Attribution Share-Alike - https://creativecommons.org/licenses/by-sa/4.0/",
+     "https://creativecommons.org/licenses/by-sa/4.0/"),
+    ("cp_stackexchange", "qa", "Creative Commons - Attribution Share-Alike - https://creativecommons.org/licenses/by-sa/3.0/",
+     "https://creativecommons.org/licenses/by-sa/3.0/")])
+def test_real_registry_entries_compile_with_their_attribution_text(tmp_path, sep_tok, name, family, label, url):
+    spec = json.loads((REAL_SOURCES / f"{name}.json").read_text(encoding="utf-8"))
+    assert spec["attribution_licence_urls"][label] == url  # the registry maps the exact label
+    root = tmp_path / "f"
+    _make(root, sep_tok, family, _real_entry(name), label, prefix="r")
+    text = at.compile_attribution([root], sources_dir=REAL_SOURCES)
+    assert spec["attribution_text"] in text and url in text and f"### {name}" in text
+    assert text.count("huggingface.co/datasets") == 1 and f"- Source page: {spec['licence_url']}" in text
+    assert text.isascii() or "\r" not in text
+
+
+def test_real_registry_pes2o_ccby_still_fails_closed_without_an_override(tmp_path, sep_tok):
+    root = tmp_path / "f"
+    _make(root, sep_tok, "papers", _real_entry("cp_pes2o"), "CCBY", prefix="p")
+    with pytest.raises(at.AttributionError, match="'CCBY' requires attribution but no licence URL is available"):
+        at.compile_attribution([root], sources_dir=REAL_SOURCES)
+    ov = tmp_path / "ov.json"
+    ov.write_text(json.dumps({"licence_urls": {"CCBY": "https://creativecommons.org/licenses/by/4.0/"}}))
+    assert "licenses/by/4.0/" in at.compile_attribution([root], sources_dir=REAL_SOURCES, overrides=ov)
+
+
+def test_registry_text_wins_over_the_manifest_copy(tmp_path, sep_tok):
+    root = tmp_path / "f"
+    _make(root, sep_tok, "wiki", WIKI, SA)  # manifest carries its own text
+    reg = tmp_path / "reg"
+    reg.mkdir()
+    spec = {"schema": "orrery-v5-source-v1", "name": "wiki_src", "dataset_id": "org/wiki", "revision": "a" * 40,
+            "file_globs": ["*.json.gz"], "text_field": "text", "family": "wiki", "provenance": "human",
+            "licence": None, "licence_field": "metadata.license", "licence_url": "https://huggingface.co/datasets/org/wiki",
+            "attribution_text": "Registry line."}
+    (reg / "wiki_src.json").write_text(json.dumps(spec))
+    text = at.compile_attribution([root], sources_dir=reg)
+    assert "> Registry line." in text and "individual contributors" not in text
+
+
+def test_explicit_missing_sources_dir_is_an_error(release, tmp_path):
+    with pytest.raises(at.AttributionError, match="does not exist"):
+        at.compile_attribution([release], sources_dir=tmp_path / "no_such_registry")
+    assert at.main(["--manifests", str(release), "--out", str(tmp_path / "o"), "--sources",
+                    str(tmp_path / "no_such_registry")]) == 2
+
+
+def test_registry_fixed_licence_must_match_the_manifest(tmp_path, sep_tok):
+    root = tmp_path / "f"
+    _make(root, sep_tok, "web_rule", FIXED, "cc-by-4.0")
+    reg = tmp_path / "reg"
+    reg.mkdir()
+    spec = {"schema": "orrery-v5-source-v1", "name": "fixed_src", "dataset_id": "org/fixed", "revision": "c" * 40,
+            "file_globs": ["*.json.gz"], "text_field": "text", "family": "web_rule", "provenance": "human",
+            "licence": "cc-by-4.0", "licence_url": "https://creativecommons.org/licenses/by/4.0/",
+            "attribution_text": "Fixed Data authors."}
+    (reg / "fixed_src.json").write_text(json.dumps(spec))
+    assert "Fixed Data authors." in at.compile_attribution([root], sources_dir=reg)
+    (reg / "fixed_src.json").write_text(json.dumps({**spec, "licence": "mit",
+                                                    "licence_url": "https://spdx.org/licenses/MIT.html"}))
+    with pytest.raises(at.AttributionError, match="in the registry"):
+        at.compile_attribution([root], sources_dir=reg)
+    # licence_url alone is not compared (on a cp_* entry it is the dataset page)
+    (reg / "fixed_src.json").write_text(json.dumps({**spec, "licence_url": "https://example.org/other"}))
+    at.compile_attribution([root], sources_dir=reg)
+
+
+def test_manifest_dtype_other_than_uint16_is_refused(release, tmp_path):
+    gen = sw.current_generation(release / "wiki")
+    path = gen / "manifest.json"
+    man = json.loads(path.read_text())
+    assert man["dtype"] == "uint16"
+    path.write_text(json.dumps({**man, "dtype": "uint32"}, indent=2, sort_keys=True))
+    with pytest.raises(at.AttributionError, match="dtype 'uint32' is not 'uint16'"):
+        _compile([gen], tmp_path)
+    path.write_text(json.dumps({k: v for k, v in man.items() if k != "dtype"}, indent=2, sort_keys=True))
+    with pytest.raises(at.AttributionError, match="dtype None"):
+        _compile([gen], tmp_path)
+
+
+@pytest.mark.parametrize("blank", ["   ", "\t\n", " "])
+def test_whitespace_only_url_counts_as_missing(release, tmp_path, blank):
+    gen = sw.current_generation(release / "wiki")
+    _tamper(gen, "url", lambda v: blank)
+    with pytest.raises(at.AttributionError, match="carry no url"):
+        _compile([gen], tmp_path)
+
+
+def test_notice_is_utf8_nfc_without_control_or_format_characters(tmp_path, sep_tok):
+    decomposed = "Jose\u0301 Mu\u0308ller\u200b and \u202eEve\x07\x1b[31m"  # combining marks, ZWSP, bidi, controls
+    root = tmp_path / "f"
+    _make(root, sep_tok, "wiki", {**WIKI, "attribution_text": f"Credit: {decomposed}"}, SA)
+    out = tmp_path / "out"
+    rc = at.main(["--manifests", str(root), "--out", str(out), "--sources", str(_empty_registry(tmp_path))])
+    assert rc == 0
+    raw = (out / "NOTICE.md").read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf") and b"\r" not in raw
+    body = raw.decode("utf-8")
+    assert "Credit: Jos\u00e9 M\u00fcller and Eve[31m" in body  # NFC, accents kept, controls and Cf dropped
+    assert body.count("\\u") == 0  # no backslash escapes
+    assert not any(ord(c) < 32 and c != "\n" for c in body) and not any(c in body for c in "\u200b\u202e\x1b")
+
+
+def test_and_expression_lists_every_term_and_never_swaps_in_a_url_from_the_string(tmp_path, sep_tok):
+    root = tmp_path / "f"
+    _make(root, sep_tok, "open_licensed", {**WIKI, "name": "and_src"}, "cc-by-4.0 AND mit")
+    text = _compile([root], tmp_path)
+    assert "CC-BY-4.0 AND MIT" in text
+    assert "https://creativecommons.org/licenses/by/4.0/; https://spdx.org/licenses/MIT.html" in text
+    # a CC URL beside MIT must not replace MIT: both terms stay
+    root2 = tmp_path / "g"
+    _make(root2, sep_tok, "open_licensed", {**WIKI, "name": "and_src"}, "MIT https://creativecommons.org/licenses/by/4.0/")
+    text2 = _compile([root2], tmp_path)
+    assert "MIT AND CC-BY-4.0" in text2 and "https://spdx.org/licenses/MIT.html" in text2
+
+
+@pytest.mark.parametrize("label", ["cc-by-4.0 AND ccby", "ccby AND https://creativecommons.org/licenses/by/4.0/"])
+def test_and_expression_with_a_term_without_url_fails_closed(tmp_path, sep_tok, label):
+    root = tmp_path / "f"
+    _make(root, sep_tok, "open_licensed", {**WIKI, "name": "and_src"}, label)
+    with pytest.raises(at.AttributionError, match="no licence URL for term.*'ccby'"):
+        _compile([root], tmp_path)
+    ov = tmp_path / "ov.json"
+    ov.write_text(json.dumps({"licence_urls": {label: "https://creativecommons.org/licenses/by/4.0/"}}))
+    assert "https://creativecommons.org/licenses/by/4.0/" in _compile([root], tmp_path, overrides=ov)
+
+
+def test_gate_accepts_a_compiled_notice(release, tmp_path):
+    from orrery import push_to_hf
+
+    assert push_to_hf.NOTICE_SCHEMA_LINE == f"Schema: {at.NOTICE_SCHEMA}"
+    rel = tmp_path / "rel"
+    rel.mkdir()
+    (rel / "LICENSE").write_text("MIT licence text\n", encoding="utf-8")
+    at.write_attribution([release], rel, sources_dir=_empty_registry(tmp_path))
+    assert push_to_hf.check_release_notice(rel) == ["NOTICE.md"]

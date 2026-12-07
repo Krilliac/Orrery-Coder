@@ -37,7 +37,7 @@ def _write_minimal_model_release(
     for fname in ("configuration_orrery.py", "modeling_orrery.py", "tokenizer.json", "model.safetensors"):
         (rel_dir / fname).write_text("stub", encoding="utf-8")
     (rel_dir / "LICENSE").write_text("MIT licence text\n", encoding="utf-8")
-    (rel_dir / "NOTICE.md").write_text("# Notice\nTraining-data attribution.\n", encoding="utf-8")
+    (rel_dir / "NOTICE.md").write_text("# Notice\nSchema: orrery-v5-notice-v1\nTraining-data attribution.\n", encoding="utf-8")
     for extra in extras:
         (rel_dir / extra).write_text("stub", encoding="utf-8")
     card_tags = tags if tags is not None else ["orrery", "custom_code"]

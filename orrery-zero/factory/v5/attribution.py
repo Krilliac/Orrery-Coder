@@ -16,9 +16,14 @@ them is raised; no file is written then.  Problems:
   * a document whose licence is not admitted by ``licence_v5`` (decision other than ``allow``: unknown / empty,
     copyleft, NC/ND), classified as ``code`` for the code family and as ``text`` for every other family;
   * an admitted licence that requires attribution but has no attribution text (manifest source, registry spec or
-    overrides file) or no licence URL (inside the licence string, on a fixed-licence source, derivable from a CC / GFDL
-    / ODC-By / SPDX id, or in the overrides file), or a document of such a licence that carries no ``url``;
-  * a registry entry that disagrees with the manifest on dataset id or revision;
+    overrides file) or no licence URL (in the registry's ``attribution_licence_urls``, inside the licence string, on a
+    fixed-licence source, derivable from a CC / GFDL / ODC-By id or a canonical-case SPDX id of the v5 policy's
+    ``permissive_ids``, or in the overrides file), or a document of such a licence that carries no ``url``;
+  * a licence made of several terms (``A AND B``) of which one has no licence URL (every term is listed, none is
+    dropped in favour of a URL found elsewhere in the string);
+  * a registry entry that disagrees with the manifest on dataset id, revision or fixed licence, or an explicit
+    ``--sources`` directory that does not exist;
+  * a manifest whose shard dtype is not uint16;
   * a doc_meta sidecar that is missing or does not match its manifest sha256 / row count, a manifest of another
     schema, and generations that disagree about a source.
 
@@ -26,12 +31,18 @@ Input.  ``--manifests`` takes any number of paths; each is a generation director
 directory (has ``CURRENT.json``, whose current generation is read) or a directory holding family directories.
 
 Counts.  ``documents`` is the doc_meta row count; ``tokens`` is the sum of ``token_length`` (framing ids included);
-``token bytes`` is tokens * 2 (the shards are uint16).  The original text size is not recorded in doc_meta, so no text
+``token bytes`` is tokens * 2 (the manifest dtype must be uint16, anything else is refused).  The original text size is not recorded in doc_meta, so no text
 byte count exists to report.
 
 Determinism.  Families follow ``shard_writer.FAMILIES`` order, sources and licences are sorted, paths are never printed
 and there is no timestamp unless ``generated_for`` (a release label) is passed.  Identical input gives byte-identical
-output (LF, ASCII).
+output (LF, UTF-8 without BOM, NFC; control and format characters other than the newline are removed, so contributor
+names with accents are kept).  The source files themselves stay ASCII.
+
+Registry.  Per source the registry supplies ``attribution_text`` (it wins over the manifest copy) and
+``attribution_licence_urls`` (exact row licence label -> licence URL).  A cp_* ``licence_url`` is the Hugging Face
+dataset page, never a licence link: it is used as a link only for a fixed-licence source.  URL order per licence
+string: overrides file, registry ``attribution_licence_urls``, then the URL derived from the string / elected term.
 
 ``--overrides FILE`` (JSON, optional): ``{"licence_urls": {"<licence string>": "<url>"}, "attribution_text":
 {"<source name>": "<text>"}}`` for values the registry does not carry yet.  Overrides win over manifest and registry.
@@ -40,8 +51,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import functools
 import re
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
@@ -56,7 +69,7 @@ BATCH_ROWS = 65536
 _URL = re.compile(r"https?://[^\s<>\"']+")
 _CC_ID = re.compile(r"cc-by(-sa)?-(1\.0|2\.0|2\.5|3\.0|4\.0)\Z")
 _GFDL_ID = re.compile(r"gfdl-(1\.[123])(?:-(?:no-)?invariants)?(?:-(?:only|or-later))?\Z")
-_SPDX_TERM = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+-]*\Z")
+_AND = re.compile(r"\s+and\s+")
 _CC_URL_ID = re.compile(r"creativecommons\.org/(licenses|publicdomain)/([a-z0-9-]+)/(\d\.\d)", re.I)
 _CLASS_LABEL = {"public_domain": "public domain", "attribution": "attribution required",
                 "permissive": "permissive, notice kept", "share_alike_text": "share-alike text, attribution required"}
@@ -90,13 +103,15 @@ class _Problems:
         return out
 
 
-def _ascii(s: str) -> str:
-    """The notice is ASCII: anything else is written as a ``\\uXXXX`` escape (upstream credit text may hold accents)."""
-    return s.encode("ascii", "backslashreplace").decode("ascii")
+def _clean(s: str) -> str:
+    """NFC-normalise ``s`` and drop control (Cc), format (Cf, e.g. zero-width, bidi) and surrogate (Cs) characters.
+    The notice is UTF-8 text, so accented contributor names are kept; no character can hide or reorder text."""
+    kept = "".join(c for c in unicodedata.normalize("NFC", s) if unicodedata.category(c) not in ("Cc", "Cf", "Cs"))
+    return unicodedata.normalize("NFC", kept)
 
 
 def _one_line(s: str) -> str:
-    return _ascii(" ".join(str(s).split()))
+    return _clean(" ".join(str(s).split())).strip()
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -139,6 +154,8 @@ class _Source:
         self.licence_url: str = entry.get("licence_url") or ""
         self.attribution: str = (entry.get("attribution_text") or "").strip()
         self.page_url: str = "" if self.fixed_licence is not None else self.licence_url
+        # exact row licence label -> licence URL, from the registry's attribution_licence_urls
+        self.reg_urls: dict[str, str] = {}
         # licence string -> [documents, tokens]
         self.licences: dict[str, list[int]] = {}
 
@@ -148,7 +165,7 @@ def _batch_groups(table: Any) -> Any:
     import pyarrow.compute as pc
 
     url = table["url"]
-    has_url = pc.fill_null(pc.greater(pc.utf8_length(url), 0), False)
+    has_url = pc.fill_null(pc.greater(pc.utf8_length(pc.utf8_trim_whitespace(url)), 0), False)
     t = pa.table({"source": table["source"], "licence": table["licence"], "family": table["family"],
                   "has_url": has_url, "token_length": table["token_length"]})
     return t.group_by(["source", "licence", "family", "has_url"]).aggregate(
@@ -170,6 +187,10 @@ def _read_generation(gen: Path, policy: LicencePolicyV5, problems: _Problems,
     family = manifest.get("family")
     if family not in sw.FAMILIES:
         problems.add(f"{gen.name}: manifest family {family!r} is not one of {sw.FAMILIES}")
+        return
+    if manifest.get("dtype") != "uint16":
+        problems.add(f"{family}/{gen.name}: manifest dtype {manifest.get('dtype')!r} is not 'uint16' (token bytes "
+                     f"are counted at 2 bytes per token)")
         return
     kind = "code" if family == sw.CODE_FAMILY else "text"
     entries: dict[str, Mapping[str, Any]] = {}
@@ -274,8 +295,20 @@ def _fold_batch(batch: Any, family: str, kind: str, gen: Path, entries: Mapping[
 # --------------------------------------------------------------------------------------------------------------
 # licence ids and URLs
 # --------------------------------------------------------------------------------------------------------------
-def licence_id(raw: str, elected: str) -> str:
-    """A short licence id for display: from a CC URL inside the string, else from the elected term, else the string."""
+@functools.lru_cache(maxsize=1)
+def _default_policy() -> LicencePolicyV5:
+    return LicencePolicyV5.load()
+
+
+def _spdx_canonical(policy: Optional[LicencePolicyV5]) -> dict[str, str]:
+    """Lower-case -> canonical-case SPDX id, from the policy's ``permissive_ids`` (the list ``decide`` admits)."""
+    raw = (policy or _default_policy()).raw
+    return {str(x).lower(): str(x) for x in raw.get("permissive_ids", [])}
+
+
+def licence_id(raw: str, elected: str, policy: Optional[LicencePolicyV5] = None) -> str:
+    """A short licence id for display: from a CC URL inside the string, else from the elected term (canonical case for
+    a permissive SPDX id), else the string."""
     m = _CC_URL_ID.search(raw)
     if m:
         kind, code, ver = m.group(1).lower(), m.group(2).lower(), m.group(3)
@@ -290,28 +323,73 @@ def licence_id(raw: str, elected: str) -> str:
         return "GFDL-" + e[len("gfdl-"):]
     if e in ("cc0-1.0", "odc-by-1.0"):
         return {"cc0-1.0": "CC0-1.0", "odc-by-1.0": "ODC-By-1.0"}[e]
+    canon = _spdx_canonical(policy).get(e.lower())
+    if canon:
+        return canon
     return _one_line(raw)
 
 
-def derive_licence_url(raw: str, elected: str, cls: str) -> str:
-    """A licence URL for ``raw``: one inside the string, else derived from a CC / GFDL / ODC-By / SPDX id; '' if none."""
-    m = _URL.search(raw)
-    if m:
-        return m.group(0).rstrip(".,;)")
-    e = elected.strip()
+def _gfdl_url(version: str) -> str:
+    # 1.1 and 1.2 live under old-licenses; the 1.3 page is at the top level (old-licenses/fdl-1.3.html is a 404).
+    if version == "1.3":
+        return "https://www.gnu.org/licenses/fdl-1.3.html"
+    return f"https://www.gnu.org/licenses/old-licenses/fdl-{version}.html"
+
+
+def _term_url(term: str, policy: Optional[LicencePolicyV5]) -> str:
+    """A licence URL for one elected term (a CC / GFDL / ODC-By / CC0 id, a canonical-case SPDX id or a URL), else ''."""
+    e = term.strip()
+    if _URL.fullmatch(e):
+        return e.rstrip(".,;)")
     mc = _CC_ID.match(e)
     if mc:
         return f"https://creativecommons.org/licenses/{'by-sa' if mc.group(1) else 'by'}/{mc.group(2)}/"
     mg = _GFDL_ID.match(e)
     if mg:
-        return f"https://www.gnu.org/licenses/old-licenses/fdl-{mg.group(1)}.html"
+        return _gfdl_url(mg.group(1))
     if e == "odc-by-1.0":
         return "https://opendatacommons.org/licenses/by/1-0/"
     if e == "cc0-1.0":
         return "https://creativecommons.org/publicdomain/zero/1.0/"
-    if cls == "permissive" and _SPDX_TERM.match(raw.strip()):
-        return f"https://spdx.org/licenses/{raw.strip()}.html"
+    canon = _spdx_canonical(policy).get(e.lower())
+    if canon:  # only the canonical case exists on spdx.org; an id outside permissive_ids gets no URL (fail closed)
+        return f"https://spdx.org/licenses/{canon}.html"
     return ""
+
+
+def derive_licence_url(raw: str, elected: str, cls: str, policy: Optional[LicencePolicyV5] = None) -> str:
+    """A licence URL for ``raw``: one inside the string, else derived from the elected CC / GFDL / ODC-By / SPDX id
+    (canonical case from the policy's ``permissive_ids``); '' if none. ``cls`` is kept for callers; not needed."""
+    m = _URL.search(raw)
+    if m:
+        return m.group(0).rstrip(".,;)")
+    return _term_url(elected, policy)
+
+
+def _classes(d: Any) -> set[str]:
+    return {d.cls, *d.obligations}
+
+
+def split_terms(elected: str, policy: Optional[LicencePolicyV5] = None, kind: str = "text") -> list[str]:
+    """The terms of an elected expression: its AND-joined parts, a URL standing beside other text being a term of its
+    own. Text that only restates the URL's licence ("Creative Commons - Attribution - <CC-BY URL>") adds no term, the
+    same rule the policy applies; "MIT <CC-BY URL>" is two terms. Explicit ``A AND <URL>`` is always two terms."""
+    pol = policy or _default_policy()
+    terms: list[str] = []
+    for part in _AND.split(f" {elected.strip()} "):
+        part = part.strip()
+        urls = [u.rstrip(".,;)") for u in _URL.findall(part)]
+        rest = _URL.sub(" ", part).strip(" -:,;()")
+        if not urls:
+            if rest:
+                terms.append(rest)
+            continue
+        if rest:
+            dr, du = pol.decide(rest, kind), pol.decide(urls[0], kind)
+            if not (dr.decision == "allow" and _classes(dr) <= _classes(du)):
+                terms.append(rest)
+        terms.extend(urls)
+    return terms
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -333,27 +411,54 @@ def _load_overrides(path: Optional[Path | str]) -> tuple[dict[str, str], dict[st
     return out[0], out[1]
 
 
+def _registry_url_maps(directory: Path, problems: _Problems) -> dict[str, dict[str, str]]:
+    """source name -> ``attribution_licence_urls`` (exact licence label -> http(s) URL) of every registry file."""
+    out: dict[str, dict[str, str]] = {}
+    for path in sorted(directory.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue  # load_registry reports an unreadable file
+        if not isinstance(data, dict) or not isinstance(data.get("name"), str):
+            continue
+        urls = data.get("attribution_licence_urls", {})
+        if not isinstance(urls, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) and v.startswith(("http://", "https://"))
+                for k, v in urls.items()):
+            problems.add(f"registry {path.name}: attribution_licence_urls must map licence labels to http(s) URLs")
+            continue
+        out[data["name"]] = dict(urls)
+    return out
+
+
 def _merge_registry(sources: Mapping[tuple[str, str], _Source], sources_dir: Optional[Path | str],
                     attribution_over: Mapping[str, str], problems: _Problems) -> None:
     registry: dict[str, Any] = {}
+    url_maps: dict[str, dict[str, str]] = {}
     directory = Path(sources_dir) if sources_dir is not None else default_sources_dir()
     if directory.is_dir():
         try:
             registry = load_registry(directory)
+            url_maps = _registry_url_maps(directory, problems)
         except (SpecError, ValueError, OSError) as exc:
             problems.add(f"source registry {directory.name} cannot be read ({exc})")
+    elif sources_dir is not None:
+        problems.add(f"source registry directory {directory.name!r} does not exist")
     for (family, name), src in sources.items():
         spec = registry.get(name)
         if spec is not None:
-            if spec.dataset_id != src.dataset_id or spec.revision != src.revision:
-                problems.add(f"{family}: source {name!r} is {src.dataset_id}@{src.revision} in the manifest but "
-                             f"{spec.dataset_id}@{spec.revision} in the registry")
-            if not src.attribution and spec.attribution_text.strip():
+            if (spec.dataset_id, spec.revision, spec.licence) != (src.dataset_id, src.revision, src.fixed_licence):
+                problems.add(f"{family}: source {name!r} is {src.dataset_id}@{src.revision} (licence "
+                             f"{src.fixed_licence!r}) in the manifest but {spec.dataset_id}@{spec.revision} (licence "
+                             f"{spec.licence!r}) in the registry")
+            if spec.attribution_text.strip():
                 src.attribution = spec.attribution_text.strip()
-            if not src.licence_url and spec.licence_url:
+            # licence_url is a licence link only for a fixed-licence source; on a cp_* entry it is the dataset page
+            if spec.licence is not None and spec.licence_url and not src.licence_url:
                 src.licence_url = spec.licence_url
             if not src.page_url and spec.licence is None and spec.licence_url:
                 src.page_url = spec.licence_url
+            src.reg_urls = dict(url_maps.get(name, {}))
         if name in attribution_over and attribution_over[name].strip():
             src.attribution = attribution_over[name].strip()
 
@@ -376,19 +481,39 @@ def compile_attribution(manifest_paths: Sequence[Path | str], *, sources_dir: Op
     for key in sorted(sources, key=lambda k: (sw.FAMILIES.index(k[0]), k[1])):
         src = sources[key]
         for lic in sorted(src.licences):
-            d = policy.decide(lic, "code" if src.family == sw.CODE_FAMILY else "text")
-            url = licence_urls.get(lic) or derive_licence_url(lic, d.elected, d.cls)
-            if not url and src.fixed_licence is not None and src.fixed_licence == lic:
-                url = src.licence_url
+            kind = "code" if src.family == sw.CODE_FAMILY else "text"
+            d = policy.decide(lic, kind)
             needs = d.attribution_required
             where = f"{src.family}: source {src.name!r} licence {lic!r}"
+            curated = licence_urls.get(lic) or src.reg_urls.get(lic) or ""
+            terms = split_terms(d.elected, policy, kind)
+            if len(terms) > 1:
+                # Every term is listed; a URL or id found elsewhere in the string never replaces the parsed terms.
+                ids, urls, missing = [], [], []
+                for term in terms:
+                    t_url = _term_url(term, policy)
+                    ids.append(licence_id(term, term, policy))
+                    if t_url and t_url not in urls:
+                        urls.append(t_url)
+                    if not t_url and policy.decide(term, kind).attribution_required:
+                        missing.append(term)
+                disp_id = " AND ".join(ids)
+                url = curated or ("; ".join(urls) if not missing else "")
+                if needs and not curated and missing:
+                    problems.add(f"{where} requires attribution but has no licence URL for term(s) "
+                                 f"{', '.join(repr(t) for t in missing)}")
+            else:
+                url = curated or derive_licence_url(lic, d.elected, d.cls, policy)
+                if not url and src.fixed_licence is not None and src.fixed_licence == lic:
+                    url = src.licence_url
+                disp_id = licence_id(lic, d.elected, policy)
+                if needs and not url:
+                    problems.add(f"{where} requires attribution but no licence URL is available")
             if needs and not src.attribution:
                 problems.add(f"{where} requires attribution but no attribution text is available (manifest source, "
                              f"registry spec or overrides)")
-            if needs and not url:
-                problems.add(f"{where} requires attribution but no licence URL is available")
             docs, toks = src.licences[lic]
-            rows.setdefault(key, []).append({"raw": lic, "id": licence_id(lic, d.elected), "cls": d.cls, "url": url,
+            rows.setdefault(key, []).append({"raw": lic, "id": disp_id, "cls": d.cls, "url": url,
                                              "needs": needs, "obl": d.obligations, "docs": docs, "tokens": toks})
     if not sources:
         problems.add("no sources found in the given manifests")
@@ -422,14 +547,14 @@ def _render(sources: Mapping[tuple[str, str], _Source], rows: Mapping[tuple[str,
         fdocs = sum(r["docs"] for k, rs in rows.items() if k[0] == family for r in rs)
         out += [f"## Family: {family}", "", f"Documents: {fdocs:,}"]
         for name, sha in sorted(gens_seen.get(family, {}).items()):
-            out += [f"Generation: {name} (manifest sha256 {sha})"]
+            out += [f"Generation: {_one_line(name)} (manifest sha256 {_one_line(sha)})"]
         out += [""]
         for key in sorted((k for k in sources if k[0] == family), key=lambda k: k[1]):
             src = sources[key]
             rs = rows.get(key, [])
-            out += [f"### {src.name}", "",
+            out += [f"### {_one_line(src.name)}", "",
                     f"- Dataset: {_one_line(src.dataset_id)}",
-                    f"- Revision: {src.revision}"]
+                    f"- Revision: {_one_line(src.revision)}"]
             if src.page_url:
                 out += [f"- Source page: {_one_line(src.page_url)}"]
             out += [f"- Documents: {sum(r['docs'] for r in rs):,}",
@@ -456,12 +581,12 @@ def _render(sources: Mapping[tuple[str, str], _Source], rows: Mapping[tuple[str,
 
 
 def write_attribution(manifest_paths: Sequence[Path | str], out_dir: Path | str, **kwargs: Any) -> Path:
-    """Compile and write ``<out_dir>/NOTICE.md`` (LF). Nothing is written when a problem is found."""
+    """Compile and write ``<out_dir>/NOTICE.md`` (LF, UTF-8, no BOM). Nothing is written when a problem is found."""
     text = compile_attribution(manifest_paths, **kwargs)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     target = out / NOTICE_NAME
-    with open(target, "w", encoding="ascii", newline="\n") as fh:
+    with open(target, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(text)
     return target
 
