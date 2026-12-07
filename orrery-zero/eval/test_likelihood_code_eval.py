@@ -200,3 +200,36 @@ def test_cli_arguments_parse():
     assert args.sets == ["bash_suite"] and args.window == 512 and args.decontamination_check
     with pytest.raises(SystemExit):
         LC._parse_args(["--model", "m", "--sets", "nope"])
+
+
+def test_decontamination_verdict_flags_uncovered_sets():
+    cov = {"a": {"covered": True}, "b": {"covered": False}}
+    v = LC.decontamination_verdict(cov)
+    assert v["uncovered_sets"] == ["b"] and v["numbers_usable"] is False and v["sets"] is cov
+    assert LC.decontamination_verdict({"a": {"covered": True}})["numbers_usable"] is True
+    assert LC.decontamination_verdict({})["numbers_usable"] is False
+
+
+def test_decontamination_check_is_on_by_default_and_model_optional_only_for_check_only():
+    assert LC._parse_args(["--model", "m"]).decontamination_check is True
+    assert LC._parse_args(["--model", "m", "--no-decontamination-check"]).decontamination_check is False
+    only = LC._parse_args(["--decontamination-only"])
+    assert only.model is None and only.decontamination_only
+    with pytest.raises(SystemExit):
+        LC._parse_args([])
+    with pytest.raises(SystemExit):
+        LC._parse_args(["--decontamination-only", "--no-decontamination-check"])
+
+
+def test_decontamination_only_runs_without_a_model(monkeypatch, tmp_path, capsys):
+    import types
+
+    class Filter:
+        def check_document(self, text):
+            return None
+
+    monkeypatch.setitem(sys.modules, "orrery.wasi_factory", types.SimpleNamespace(OrreryZeroDecontaminator=Filter))
+    out = tmp_path / "d.json"
+    res = LC.main(["--decontamination-only", "--sets", "bash_suite", "--limit", "3", "--out", str(out)])
+    assert res["decontamination"]["numbers_usable"] is False and res["decontamination"]["uncovered_sets"] == ["bash_suite"]
+    assert json.loads(out.read_text(encoding="utf-8"))["decontamination"]["sets"]["bash_suite"]["n_items"] == 3

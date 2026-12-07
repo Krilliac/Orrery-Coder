@@ -22,7 +22,11 @@ counted (``boundary_excluded`` reports how many). Every other gold token and its
 
 Decontamination: ``decontamination_coverage`` asks a decontaminator (``OrreryZeroDecontaminator`` in production)
 whether a corpus document equal to ``context + gold`` would be dropped. Plan C5-L1 requires that to be confirmed before
-the numbers are used; ``--decontamination-check`` runs it against the real filter.
+the numbers are used, so the real filter runs by default (``--no-decontamination-check`` opts out) and the result
+carries ``uncovered_sets`` and ``numbers_usable`` (False while any set is not fully blocked). ``--decontamination-only``
+runs just that check (CPU, no model). Recorded 2026-12-06 against ``OrreryZeroDecontaminator``: bash_suite 0/100 and
+powershell_suite 0/100 blocked (``default_required_eval_files`` names neither suite), so L1 numbers on those sets are
+NOT usable until the filter is extended (``orrery/wasi_factory.py``, outside lane D).
 
 Ownership / threading: pure functions; scoring only reads the model under ``torch.no_grad`` (caller owns
 ``model.eval()`` and any autocast passed as ``amp``). ``encode_gold_item`` toggles
@@ -235,9 +239,15 @@ def decontamination_coverage(items: Sequence[GoldItem], decontaminator: Any) -> 
     return out
 
 
+def decontamination_verdict(coverage: dict[str, Any]) -> dict[str, Any]:
+    """``{"sets": coverage, "uncovered_sets": [...], "numbers_usable": bool}``: usable only if every set is fully blocked."""
+    uncovered = sorted(name for name, row in coverage.items() if not row["covered"])
+    return {"sets": coverage, "uncovered_sets": uncovered, "numbers_usable": bool(coverage) and not uncovered}
+
+
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--model", required=True, help="Orrery release dir or training_state .pt (see run_e1_harness)")
+    ap.add_argument("--model", default=None, help="Orrery release dir or training_state .pt (see run_e1_harness)")
     ap.add_argument("--tokenizer-dir", type=Path, default=None)
     ap.add_argument("--data-manifest", type=Path, default=None, help="shard manifest.json naming the document format")
     ap.add_argument("--sets", nargs="+", default=list(GOLD_SETS), choices=GOLD_SETS)
@@ -247,14 +257,43 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--device", default="auto")
     ap.add_argument("--dtype", default="auto")
     ap.add_argument("--limit", type=int, default=None, help="smoke only: first N items of every set")
-    ap.add_argument("--decontamination-check", action="store_true",
-                    help="also run the corpus decontaminator over the gold documents and record coverage")
+    ap.add_argument("--decontamination-check", action=argparse.BooleanOptionalAction, default=True,
+                    help="run the corpus decontaminator over the gold documents and record coverage (default on)")
+    ap.add_argument("--decontamination-only", action="store_true",
+                    help="only run the decontamination check (CPU, no model); --model is not needed")
     ap.add_argument("--out", type=Path, default=None)
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    if args.model is None and not args.decontamination_only:
+        ap.error("--model is required unless --decontamination-only is given")
+    if args.decontamination_only and not args.decontamination_check:
+        ap.error("--decontamination-only conflicts with --no-decontamination-check")
+    return args
+
+
+def _load_items(args: argparse.Namespace) -> list[GoldItem]:
+    items: list[GoldItem] = []
+    for name in args.sets:
+        items += load_gold_items(name, path=args.mbpp_path if name == "mbpp_sanitized_test" else None, limit=args.limit)
+    return items
+
+
+def _decontamination_only(args: argparse.Namespace) -> dict[str, Any]:
+    from orrery.wasi_factory import OrreryZeroDecontaminator
+
+    verdict = decontamination_verdict(decontamination_coverage(_load_items(args), OrreryZeroDecontaminator()))
+    result = {"schema": SCHEMA + "-decontamination", "decontamination": verdict}
+    text = json.dumps(result, indent=2)
+    if args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(text + "\n", encoding="utf-8")
+    print(text)
+    return result
 
 
 def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     args = _parse_args(argv)
+    if args.decontamination_only:
+        return _decontamination_only(args)
     import run_e1_harness as H
 
     device = H.resolve_device(args.device)
@@ -267,9 +306,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     doc_start = resolve_checkpoint_doc_start(tok, model.config, manifest=manifest, recorded=meta.get("document_start"))
     if doc_start is None:
         doc_start = resolve_doc_start({}, tok)
-    items: list[GoldItem] = []
-    for name in args.sets:
-        items += load_gold_items(name, path=args.mbpp_path if name == "mbpp_sanitized_test" else None, limit=args.limit)
+    items = _load_items(args)
     model.eval()
     result = score_gold_items(model, tok, items, device=device, doc_start=doc_start, window=args.window,
                               batch_size=args.batch_size)
@@ -277,7 +314,10 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     if args.decontamination_check:
         from orrery.wasi_factory import OrreryZeroDecontaminator
 
-        result["decontamination"] = decontamination_coverage(items, OrreryZeroDecontaminator())
+        result["decontamination"] = decontamination_verdict(decontamination_coverage(items, OrreryZeroDecontaminator()))
+        if not result["decontamination"]["numbers_usable"]:
+            print(f"WARNING: gold not covered by the decontamination filter: {result['decontamination']['uncovered_sets']}; "
+                  "do not use these likelihood numbers", file=sys.stderr)
     else:
         result["decontamination"] = "not checked (plan C5-L1 requires --decontamination-check before the numbers are used)"
     text = json.dumps(result, indent=2)

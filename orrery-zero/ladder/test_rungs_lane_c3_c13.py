@@ -22,7 +22,8 @@ C3 = HERE / "rungs_lane_c3.json"
 C13 = HERE / "rungs_lane_c13.json"
 LANG = "orrery-zero/pretrain_shards_ml_v2"
 C3_IDS = ["Q0L_rp", "C1_rp", "Q6h_rp", "Q6e_rp", "C1g_h", "C1g_e", "R1_ratio", "R3_ratio", "R7_ratio", "R3g_ratio", "T5h"]
-C13_IDS = ["Q0L_ck", "M1_ck", "T_350m_base", "T_350m_mtp1", "T_1b_base", "T_1b_mtp1"]
+C13_IDS = ["Q0L_ck", "M1_ck", "T_350m_base", "T_350m_mtp1", "T_1b_base", "T_1b_mtp1",
+            "T_flex_62m_sdpa", "T_flex_62m_flex", "T_flex_350m_sdpa", "T_flex_350m_flex"]
 
 
 class _FakeTok:
@@ -138,3 +139,34 @@ def test_mtp_rung_matches_the_existing_m1_recipe(merged_doc):
     for key in ("config_overrides", "heldout_lang_dir", "tokens", "preset", "muon_lr"):
         assert m1[key] == ck[key], key
     assert specs["Q0L"]["heldout_lang_dir"] == specs["Q0L_ck"]["heldout_lang_dir"] == LANG
+
+
+def test_intra_doc_backend_spec_key_validates_and_is_hash_neutral_at_default():
+    base = {"rung": "x", **{k: copy.deepcopy(v) for k, v in L.RUN_DEFAULTS.items() if k != "rung"}}
+    fp = {"d": 1}
+    ident = {"code_sha256": {}, "runner_sha256": "r", "heldout_lang_sha256": None}
+    legacy = {k: v for k, v in base.items() if k != "intra_doc_backend"}
+    h_auto = L.spec_hash(base, fp, "cuda", identity=ident)
+    assert h_auto == L.spec_hash(legacy, fp, "cuda", identity=ident)  # default is not hashed: old receipts stay valid
+    h_flex = L.spec_hash({**base, "intra_doc_backend": "flex"}, fp, "cuda", identity=ident)
+    h_sdpa = L.spec_hash({**base, "intra_doc_backend": "sdpa"}, fp, "cuda", identity=ident)
+    assert len({h_auto, h_flex, h_sdpa}) == 3
+    L.validate_spec({**base, "intra_doc_backend": "flex"})
+    with pytest.raises(ValueError, match="intra_doc_backend"):
+        L.validate_spec({**base, "intra_doc_backend": "triton"})
+
+
+def test_flex_throughput_rungs_differ_only_in_the_backend(merged_doc):
+    specs = {s["rung"]: (s, m) for s, m in L.expand_runs(merged_doc, only=C13_IDS[6:])}
+    assert set(specs) == set(C13_IDS[6:])
+    for size, preset in (("62m", "zero-core-62m-gqa"), ("350m", "zero-core-350m-gqa")):
+        sd, sm = specs[f"T_flex_{size}_sdpa"]
+        fx, fm = specs[f"T_flex_{size}_flex"]
+        L.validate_spec(sd)
+        L.validate_spec(fx)
+        assert sd["preset"] == fx["preset"] == preset and sm["compare_to"] is None and fm["compare_to"] == f"T_flex_{size}_sdpa"
+        assert (sd["intra_doc_backend"], fx["intra_doc_backend"]) == ("sdpa", "flex")
+        assert sd["config_overrides"] == fx["config_overrides"] == {"intra_doc_mask": True}
+        assert sd["eval"] == fx["eval"] == "none"
+        for key in L.THROUGHPUT_INVARIANT_SPEC:
+            assert sd[key] == fx[key], key

@@ -110,6 +110,7 @@ RUN_DEFAULTS: dict[str, Any] = {
     "tf32": True,
     "attn_backend": "auto",
     "deltanet_backend": "auto",
+    "intra_doc_backend": "auto",  # intra-document mask path: auto | flex | sdpa (plan 2f); hashed only when not "auto"
     "eval": "full",  # "none" = throughput rung: train CE only, no val / held-out passes
     "warmup_steps": 3,  # steps excluded from warm tok/s and peak VRAM (compile + allocator + optimizer state)
     "eval_points": 4,  # cheap intermediate evals at i/(n+1) of the run, plus the final full eval
@@ -129,6 +130,8 @@ LANG_EVAL_KEYS = ("heldout_lang_dir", "heldout_lang_tokens")
 RECALL_EVAL_KEYS = ("recall_probes",)
 # Checkpoint / tail-eval seam (plan C5-CK): both None = off, and then absent from the spec hash.
 CKPT_SPEC_KEYS = ("tail_evals", "save_checkpoints")
+INTRA_DOC_BACKEND_DEFAULT = "auto"
+INTRA_DOC_BACKENDS = ("auto", "flex", "sdpa")
 TAIL_EVAL_KEYS = ("count", "every_steps")
 SAVE_CHECKPOINT_KEYS = ("final", "tail")
 # ``recall_probes`` config keys with their defaults (the resolved config, not the sparse spec value, is what a run uses).
@@ -241,6 +244,10 @@ def validate_spec(spec: dict[str, Any]) -> None:
             raise ValueError(f"{spec['rung']}: heldout_lang_dir needs eval='full' (throughput rungs run no evaluation)")
         if int(spec.get("heldout_lang_tokens", 0)) < 2:
             raise ValueError(f"{spec['rung']}: heldout_lang_tokens must be >= 2, got {spec.get('heldout_lang_tokens')!r}")
+    if spec.get("intra_doc_backend", INTRA_DOC_BACKEND_DEFAULT) not in INTRA_DOC_BACKENDS:
+        raise ValueError(
+            f"{spec['rung']}: intra_doc_backend must be one of {list(INTRA_DOC_BACKENDS)}, got {spec.get('intra_doc_backend')!r}"
+        )
     validate_recall_probes(spec)
     validate_checkpoint_options(spec)
     validate_optim_opts(spec["rung"], spec["optim_opts"])
@@ -481,6 +488,8 @@ def _hash_view(spec: dict[str, Any]) -> dict[str, Any]:
     if spec.get("recall_probes") is None:
         out = {k: v for k, v in out.items() if k not in RECALL_EVAL_KEYS}
     out = {k: v for k, v in out.items() if not (k in CKPT_SPEC_KEYS and v is None)}
+    if out.get("intra_doc_backend", INTRA_DOC_BACKEND_DEFAULT) == INTRA_DOC_BACKEND_DEFAULT:
+        out.pop("intra_doc_backend", None)
     return out
 
 
@@ -1440,6 +1449,7 @@ def run_one(
     from orrery.data_pipeline import PinnedShardLoader
     from orrery.modeling_orrery import (
         OrreryForCausalLM,
+        configure_intra_doc_backend,
         reset_resolved_deltanet_backends,
         resolved_deltanet_backends,
         set_attention_backend,
@@ -1485,6 +1495,9 @@ def run_one(
         pkm_mod = getattr(model.model, "pkm", None)
         n_attn = set_attention_backend(model, spec["attn_backend"])
         n_dn = set_deltanet_backend(model, spec["deltanet_backend"])
+        intra_doc_info = configure_intra_doc_backend(
+            model, spec["intra_doc_backend"], device, check_shape=(int(spec["batch_size"]), int(spec["seq_len"]))
+        )
         model.train()
         optim_opts = {**OPTIM_OPT_DEFAULTS, **spec["optim_opts"]}
         model.z_loss_coef = float(optim_opts["z_loss_coef"])
@@ -1751,6 +1764,10 @@ def run_one(
             "attention_modules": n_attn,
             "deltanet_backend": spec["deltanet_backend"],
             "deltanet_modules": n_dn,
+            "intra_doc_backend": spec["intra_doc_backend"],
+            "intra_doc_backend_resolved": intra_doc_info["resolved"],
+            "intra_doc_selfcheck": intra_doc_info["selfcheck"],
+            "intra_doc_fallback_reason": intra_doc_info["fallback_reason"],
             "resolved_deltanet_backends": {k: v for k, v in train_backends.items() if k != "_snapshot"},
             "resolved_deltanet_backends_after_eval": copy.deepcopy(resolved_deltanet_backends()),
         }
