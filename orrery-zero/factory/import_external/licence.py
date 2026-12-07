@@ -548,7 +548,7 @@ _COMMENT_END = re.compile(r"\*/|-->")
 _LICENSE_KV_PROSE = tuple(re.compile(rx, re.IGNORECASE) for rx in (
     r"(?:[.!?;>)]|\|)[ \t]{1,4}" + _EMPH + r"?licen[cs]e" + _EMPH + r"?:" + _EMPH + rf"?[ \t]{{1,4}}(?P<val>[^\r\n]{{1,{_KV_VALUE_MAX}}})",
     r"\|[ \t]{0,4}" + _EMPH + r"?licen[cs]e" + _EMPH + rf"?[ \t]{{0,4}}\|[ \t]{{1,4}}(?P<val>[^|\r\n]{{1,{_KV_VALUE_MAX}}})"))
-_PROSE_CUT = re.compile(r"\.(?:[ \t]|$)|[ \t]\|")
+_PROSE_CUT = re.compile(r"[ \t]\|")
 # A bare ``license: str`` / ``License: Optional[String]`` line in code (a field or type annotation, no comment marker)
 # declares nothing; it is read for drop evidence only.
 _KV_ANNOTATION = re.compile(
@@ -656,7 +656,7 @@ def _ckey(key: str) -> str:
 _PAIRS = {"(": ")", "[": "]", "{": "}", "<": ">"}
 
 
-# Residual risk of the declaration scanner (import-gate-1.5.0), kept as adversarial-only: a deliberate evader can still
+# Residual risk of the declaration scanner (import-gate-1.5.1), kept as adversarial-only: a deliberate evader can still
 # KEEP a file whose licence is declared by
 #   - a key or value assembled at run time ("lic" + "ense", getattr, ``license = LICENSE_TEXT`` defined elsewhere,
 #     ``license=lookup("x")``): a bare word after a key in code is read for drop evidence only;
@@ -1132,9 +1132,68 @@ _PAREN_OK = frozenset(("expat", "the license", "license", "c", "tm", "r"))
 # (``(v2)``, ``(2.0+)``, ``(or later)``), a bare pointer to the licence file (``(see the file LICENSE or <url>)``)
 _PAREN_OK_RX = re.compile(
     r"\d[- ]?clause(?: bsd)?|v?\d{1,3}(?:\.\d{1,3}){0,2}\+?|version \d{1,3}(?:\.\d{1,3}){0,2}|or later|only"
-    r"|(?:see |in |per )?(?:the )?(?:file )?(?:licen[cs]e|copying)(?:\.(?:md|txt|rst))?(?: file)?(?: or https?://\S{1,200})?",
+    r"|(?:see |in |per )?(?:the )?(?:file )?(?:licen[cs]e|copying)(?:\.(?:md|txt|rst))?(?: file)?",
+    re.IGNORECASE)
+# a pointer to the licence file with a url (``(see the file LICENSE or http://...)``): the url must name the same licence
+_PAREN_PTR_URL = re.compile(
+    r"(?:see |in |per )?(?:the )?(?:file )?(?:licen[cs]e|copying)(?:\.(?:md|txt|rst))?(?: file)? or (https?://\S{1,200})",
     re.IGNORECASE)
 _NAME_SPLIT = re.compile(r"(\s+(?:and|or|with)\s+|\s*[/&]\s*)", re.IGNORECASE)
+_CANON_TEXTS = {
+    "mit": (
+        "Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated "
+        "documentation files (the \"Software\"), to deal in the Software without restriction, including without limitation "
+        "the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and "
+        "to permit persons to whom the Software is furnished to do so, subject to the following conditions: The above "
+        "copyright notice and this permission notice shall be included in all copies or substantial portions of the "
+        "Software. THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT "
+        "LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT "
+        "SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION "
+        "OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER "
+        "DEALINGS IN THE SOFTWARE."),
+    "apache-2.0": (
+        "Licensed under the Apache License, Version 2.0 (the \"License\"); you may not use this file except in compliance "
+        "with the License. You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0 Unless "
+        "required by applicable law or agreed to in writing, software distributed under the License is distributed on an "
+        "\"AS IS\" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the "
+        "specific language governing permissions and limitations under the License."),
+}
+_CANON_SHINGLES: dict[str, set[int]] = {}
+_BODY_MARK = re.compile(r"^[ \t]*(?:///?|\*+/?|/\*+|#+|--|;+|<!--|-->)?[ \t]?")
+_BODY_SKIP = re.compile(r"(?:(?:the )?mit licen[cs]e|copyright\b.*|\(c\).*|\u00a9.*|spdx-.*)", re.IGNORECASE)
+_BODY_POINTER = re.compile(
+    r"see (?:the )?(?:file )?(?:licen[cs]e|copying)(?:\.(?:md|txt|rst))?(?: file)?(?: in (?:the )?(?:project|repo(?:sitory)?|solution)"
+    r"(?: root)?)?(?: for (?:full |more )?(?:licen[cs]e |licen[cs]ing )?(?:information|details))?\.?", re.IGNORECASE)
+
+
+def _body_is_named_text(body: str, ids: list[str]) -> bool:
+    """True when the body of a ``<license id=...>`` element is only the standard text of a licence the element names
+    (every 8-word run of the body occurs in the canonical text, and the body covers most of it; copyright and title
+    lines are ignored), or a bare pointer to the licence file (``See LICENSE.md in the project root``). Anything else, a
+    restriction appended to the text included, is not recognised."""
+    lines = []
+    for ln in body.split("\n"):
+        ln = _BODY_MARK.sub("", ln, count=1).strip()
+        if ln and _BODY_SKIP.fullmatch(ln) is None:
+            lines.append(ln)
+    joined = " ".join(lines)
+    if not joined:
+        return True
+    if _BODY_POINTER.fullmatch(joined):
+        return True
+    named = {(_name_id(v) or v).strip().lower() for v in ids}
+    got = _shingles(joined)
+    if not got:
+        return False
+    for key, canon in _CANON_TEXTS.items():
+        if key not in named:
+            continue
+        ref = _CANON_SHINGLES.get(key)
+        if ref is None:
+            ref = _CANON_SHINGLES[key] = _shingles(canon)
+        if got <= ref and len(got) >= 0.9 * len(ref):
+            return True
+    return False
 
 
 def _name_id(part: str) -> Optional[str]:
@@ -1194,18 +1253,28 @@ def normalise_licence_value(value: str) -> Optional[str]:
     # ``(https://www.apache.org/licenses/LICENSE-2.0)``) or on a small allow-list (``(the "License")``); any other remark
     # (``(with Commons Clause)``, ``(personal use only)``, ``(modified)``) may restrict the licence: the value stays unknown
     restricted = False
+    named: list[str] = []  # ids the parentheticals name: each must be the id of the outer value
 
     def _paren(mo: "re.Match[str]") -> str:
         nonlocal restricted
         inner = re.sub(r"[\"'\u201c\u201d]", "", mo.group(0).strip()[1:-1]).strip()
-        if (inner.lower() not in _PAREN_OK and _PAREN_OK_RX.fullmatch(inner.rstrip(" .")) is None
-                and _url_id(inner) is None and _name_id(inner) is None):
+        if inner.lower() in _PAREN_OK or _PAREN_OK_RX.fullmatch(inner.rstrip(" .")) is not None:
+            return ""
+        pm = _PAREN_PTR_URL.fullmatch(inner.rstrip(" ."))
+        pid = _url_id(pm.group(1)) if pm else (_url_id(inner) or _name_id(inner))
+        if pid is None:
             restricted = True
+        else:
+            named.append(pid)
         return ""
 
     bare = _PAREN.sub(_paren, v).strip(" \t,;.")
     if restricted or "(" in bare or ")" in bare:
         return None
+    if named:
+        outer = {(_name_id(p) or p.strip()).lower() for p in _NAME_SPLIT.split(bare)[::2]}
+        if any(pid.lower() not in outer for pid in named):
+            return None  # a parenthetical that names another licence is not a restatement of the first
     if "://" in bare or not bare or bare.lower() in _NULLISH:
         return None  # ``none (public domain)`` is not read as the id ``NONE``
     pieces = _NAME_SPLIT.split(bare)
@@ -1644,13 +1713,13 @@ class FileLicenceScanner:
         for m in _XML_OPEN.finditer(text):
             attrs = m.group("attrs") or ""
             plural = bool(m.group("pl"))
-            has_id = False  # the element names a licence in an attribute (``<license type="MIT">``)
+            attr_vals: list[str] = []  # the licence ids the element names in attributes (``<license type="MIT">``)
             if not plural:
                 for am in _XML_ATTR_ID.finditer(attrs):
                     val = (am.group("a") if am.group("a") is not None else am.group("b")).strip()
                     if val and not (am.group("k").lower() == "type" and val.lower() in _XML_TYPE_KINDS):
                         out.append(val)
-                        has_id = True
+                        attr_vals.append(val)
             if attrs.rstrip().endswith("/"):
                 continue
             if plural:
@@ -1665,6 +1734,18 @@ class FileLicenceScanner:
                     break
             if cm is None:
                 bad.append("xml_value_cut")
+                if attr_vals:
+                    # an unclosed element in a comment (``/// <license name="MIT">`` then the text): the comment lines that
+                    # follow are its body
+                    first, _, rest = text[m.end():m.end() + _XML_READ_MAX].partition("\n")
+                    lines = [first] if first.strip() else []
+                    for ln in rest.split("\n"):
+                        if not ln.lstrip().startswith(_COMMENT_LEAD):
+                            break
+                        lines.append(ln)
+                    tail = html.unescape("\n".join(lines)).strip()
+                    if tail and not _body_is_named_text(tail, attr_vals):
+                        out.append(tail)
                 continue
             body = re.sub(r"<!--.*?-->", "", text[m.end():cm.start()], flags=re.DOTALL)
             if "<!--" in body:
@@ -1684,10 +1765,10 @@ class FileLicenceScanner:
                     other += 1
             leftover = html.unescape(_XML_TAGS.sub("", _XML_CHILD.sub("", body))).strip()
             if leftover:
-                # an element that already names its licence in an attribute may carry the licence text as free text: that
-                # text is drop evidence only. Without an id attribute the text is the declaration: it is classified and
-                # quarantined when unknown (``<license>`` / ``See license.txt or http://.../MS-PL`` / ``</license>``)
-                (soft if has_id and ("\n" in leftover or len(leftover) > 200) else out).append(leftover)
+                # the text of an element is a declaration: it is classified and quarantined when unknown, with or without an
+                # id attribute (``<license id="MIT">Personal use only.</license>``). It is drop evidence only when it is
+                # recognised as the standard text (or a bare pointer to the licence file) of the licence the element names.
+                (soft if attr_vals and _body_is_named_text(leftover, attr_vals) else out).append(leftover)
             if ids:
                 out.extend(ids)
                 soft.extend(urls)
@@ -1756,7 +1837,10 @@ class FileLicenceScanner:
         if label in _PROSE_LANGS or not label:
             for rx in _LICENSE_KV_PROSE:
                 for m in rx.finditer(text):
-                    val = _PROSE_CUT.split(m.group("val"), 1)[0].strip(" \t*_#/")
+                    raw = m.group("val")
+                    if len(raw) == _KV_VALUE_MAX and m.end() < len(text) and text[m.end()] not in "\r\n":
+                        bad.append("kv_value_cut")
+                    val = _PROSE_CUT.split(raw, 1)[0].strip(" \t*_#/")
                     if val and val.lower() not in _NULLISH:
                         values.append(val)
         has_key = _LICENSE_KEY_ANY.search(dtext) is not None

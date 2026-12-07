@@ -152,7 +152,7 @@ def test_markdown_license_prose_is_never_kept(form, value):
 def test_markdown_license_prose_known_permissive_is_kept():
     assert verdict("# Project\n\n**License:** MIT\n", "markdown") == "KEEP"
     assert verdict("| License | Apache-2.0 |\n", "markdown") == "KEEP"
-    assert verdict("Some text. License: BSD-3-Clause. More text.\n", "markdown") == "KEEP"
+    assert verdict("Some text. License: BSD-3-Clause.\n", "markdown") == "KEEP"
 
 
 def test_markdown_gpl_values_drop():
