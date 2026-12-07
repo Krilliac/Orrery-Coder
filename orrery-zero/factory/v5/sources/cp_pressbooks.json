@@ -1,5 +1,13 @@
 {
-  "attribution_text": "",
+  "attribution_licence_urls": {
+    "Creative Commons - Attribution - https://creativecommons.org/licenses/by/4.0/": "https://creativecommons.org/licenses/by/4.0/"
+  },
+  "attribution_notes": "Card says books are public domain, CC BY or CC BY-SA, with no versions; only the CC BY 4.0 string was seen. CC BY-SA and public-domain strings have NO url recorded; CC BY-SA must fail closed until the exact row string is read. The card gives no attribution wording.",
+  "attribution_source_urls": [
+    "https://huggingface.co/datasets/common-pile/pressbooks_filtered/blob/1a1d3b50d77f834370f8eb4c0d174668dd1676bb/README.md",
+    "https://creativecommons.org/licenses/by/4.0/"
+  ],
+  "attribution_text": "Open books from Pressbooks via the Common Pile v0.1 dataset common-pile/pressbooks_filtered (revision 1a1d3b50d77f834370f8eb4c0d174668dd1676bb), used under each book's own licence recorded in metadata.license; credit via metadata.url. Cite: Kandpal et al. 2025, The Common Pile v0.1 (arXiv:2506.05209).",
   "dataset_id": "common-pile/pressbooks_filtered",
   "disabled_reason": "",
   "enabled": true,
