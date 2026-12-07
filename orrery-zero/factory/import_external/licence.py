@@ -5,12 +5,14 @@ linear-time constructs, so a scan is linear in the input (tested on a 1 MB adver
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, NamedTuple, Optional
 
 from .framework import Gate, GateResult, Row, RunContext, Verdict
 from .langscope import _FAMILY as _COMMENT_FAMILY
@@ -51,12 +53,60 @@ class _Node:
 
 
 _TOKEN = re.compile(r"\(|\)|[A-Za-z0-9.+_:\-]{1,128}")
+# Any character of a normalised expression that is not a token character, whitespace or a parenthesis: the expression
+# is malformed (it is never read as if the character were not there).
+_EXPR_BAD_CHAR = re.compile(r"[^A-Za-z0-9.+_:\-()\s]")
+# An SPDX user-defined reference (``LicenseRef-x``, ``DocumentRef-a:LicenseRef-b``), lower-cased: well-formed syntax
+# whose own class stays whatever ``classify_id`` says (``unknown`` unless a restricted marker drops it).
+_LICENSEREF = re.compile(r"(?:documentref-[a-z0-9.\-]+:)?licenseref-[a-z0-9.\-]+")
+
+
+@functools.lru_cache(maxsize=2)
+def _cf_table(rep: str) -> dict[int, Optional[str]]:
+    """``str.translate`` table mapping every Unicode format character (category Cf, from this interpreter's
+    ``unicodedata``) to ``rep`` (``""`` deletes). Built once per process and per ``rep`` (one pass over all code
+    points, a fraction of a second); never mutated afterwards, so safe to share across threads."""
+    return {cp: (rep or None) for cp in range(0x110000) if unicodedata.category(chr(cp)) == "Cf"}
+
+
+def _replace_cf(text: str, rep: str) -> str:
+    """``text`` with every Unicode format character (Cf: zero-width space/joiners, BOM, soft hyphen ...) replaced by
+    ``rep``. An ASCII text holds no Cf character and is returned as is; otherwise one C-level ``str.translate`` pass."""
+    return text if text.isascii() else text.translate(_cf_table(rep))
+
+
+def _nfkc_views(text: str) -> tuple[str, ...]:
+    """The forms a licence pattern is matched on: the text itself and, when it holds any non-ASCII character, its NFKC
+    form with format characters removed (``G<ZWSP>NU`` -> ``GNU``) and with them read as a space (``GNU<ZWSP>General``
+    -> ``GNU General``). Fullwidth and mathematical letters fold to ASCII under NFKC. Pure; allocates up to three
+    copies of a non-ASCII text, none for an ASCII one."""
+    if text.isascii():
+        return (text,)
+    nfkc = unicodedata.normalize("NFKC", text)
+    out = [text]
+    for v in (_replace_cf(nfkc, ""), _replace_cf(nfkc, " ")):
+        if v not in out:
+            out.append(v)
+    return tuple(out)
+
+
+def normalise_expression(expr: str) -> str:
+    """NFKC with format characters removed, as ``licence_v5._prenormalise`` does (fullwidth ``MIT NC`` -> ASCII
+    ``MIT NC``)."""
+    if expr.isascii():
+        return expr
+    return _replace_cf(unicodedata.normalize("NFKC", expr), "")
 
 
 def parse_spdx_expression(expr: str) -> _Node:
     """AND/OR/WITH and parentheses. Raises ValueError on malformed input (callers treat that as unknown). The
     exception of ``<id> WITH <exception>`` is kept on the id node (``_Node.exception``) and classified by
-    ``LicencePolicy``: it is never dropped."""
+    ``LicencePolicy``: it is never dropped. The expression is NFKC-normalised and stripped of format characters
+    first (``normalise_expression``); any character left that is not a token character, whitespace or a parenthesis
+    (a CJK, Cyrillic or accented letter, ``/``, ``,``, a control character) makes it malformed."""
+    expr = normalise_expression(expr)
+    if _EXPR_BAD_CHAR.search(expr):
+        raise ValueError("character outside the SPDX expression syntax")
     toks = _TOKEN.findall(expr)
     if not toks or len(toks) > 64:
         raise ValueError("empty or oversized SPDX expression")
@@ -133,6 +183,17 @@ _LOOSE_CC_NC_ND = re.compile(r"ccby(?:nc|nd)[0-9a-z]{0,10}")
 _EXPR_NOISE = frozenset({"gnu", "license", "licence", "licensed", "the", "version", "only", "later", "general", "public"})
 _OR_LATER = re.compile(r"[ \t]{1,4}(?:or|and)[ \t]{1,4}(?:any[ \t]{1,4})?(?:later|newer)(?:[ \t]{1,4}version)?[ \t]{0,4}$", re.IGNORECASE)
 _VERSION_TOKEN = re.compile(r"v?\d+(?:\.\d+){0,3}\+?")
+_OPERATORS = ("AND", "OR", "WITH")
+_DROP_REASONS = frozenset({"copyleft_spdx", "copyleft_disjunction", "restricted_spdx", "no_training_terms"})
+
+
+class ExpressionEvaluation(NamedTuple):
+    """Result of ``LicencePolicy.evaluate_expression``: an immutable tuple; its ``ids`` list is a fresh list owned by
+    the caller."""
+    reason: Optional[str]  # drop/quarantine reason, None when the expression is admitted
+    ids: list[str]  # licence ids (or, for a malformed expression, the tokens read)
+    well_formed: bool  # the expression parsed as SPDX syntax
+    notice: bool  # admitted and some licence in it is permissive or attribution (its notice must travel)
 
 
 class LicencePolicy:
@@ -232,13 +293,33 @@ class LicencePolicy:
             out.extend(self._leaf_classes(k))
         return out
 
+    def _recognised(self, node: _Node) -> bool:
+        """True when every id of the expression is a recognised licence id: listed exactly or under a listed prefix
+        (whatever its class, so a copyleft or CC-BY-NC id counts), or a well-formed ``LicenseRef-`` reference, and every
+        ``WITH`` exception is a known benign one. An id recognised only through a restricted marker or a loose spelling
+        (``Proprietary``, ``MIT-NC``, ``GPL``) or with any other exception is not. Mirrors
+        ``licence_v5._known_form``."""
+        if node.op != "id":
+            return all(self._recognised(k) for k in node.kids)
+        if node.exception and self.classify_exception(node.exception) != "permissive":
+            return False
+        key, full = _norm_id(node.value), node.value.strip().lower()
+        if key in self.exact or full in self.exact or _LICENSEREF.fullmatch(full):
+            return True
+        return any(key.startswith(pre) or full.startswith(pre) for pre, _cls in self.prefix)
+
     def _rank(self, node: _Node) -> str:
-        """Best-case class of an expression: OR picks the best alternative, AND the worst component."""
+        """Best-case class of an expression: AND takes the worst component. OR elects the best alternative only when
+        every alternative is recognised (``_recognised``); an OR with any other alternative (free prose such as
+        ``Proprietary``, a Commons Clause exception) elects nothing and takes the worst class, at least ``unknown``."""
         if node.op == "id":
             return self.leaf_class(node)
-        ranks = [self._rank(k) for k in node.kids]
-        idx = [_ORDER.index(r) for r in ranks]
-        return _ORDER[min(idx)] if node.op == "or" else _ORDER[max(idx)]
+        idx = [_ORDER.index(self._rank(k)) for k in node.kids]
+        if node.op == "and":
+            return _ORDER[max(idx)]
+        if all(self._recognised(k) for k in node.kids):
+            return _ORDER[min(idx)]
+        return _ORDER[max(idx + [_ORDER.index("unknown")])]
 
     def classify_expression(self, expr: str) -> tuple[str, list[str]]:
         """-> (class, ids). For a malformed expression the class is 'unknown'."""
@@ -256,50 +337,85 @@ class LicencePolicy:
 
         Reasons: ``copyleft_spdx``, ``copyleft_disjunction``, ``restricted_spdx``, ``no_training_terms`` (all drops) and
         ``unknown_spdx`` (the file declares a licence this policy cannot classify: the caller quarantines it, it never
-        passes). A malformed expression is read token by token, so ``GPL v2 or later`` still drops.
+        passes). A malformed expression is read token by token, so ``GPL v2 or later`` still drops, and is never
+        admitted (at best ``unknown_spdx``). See ``evaluate_expression``.
         """
+        ev = self.evaluate_expression(expr)
+        return ev.reason, ev.ids
+
+    def evaluate_expression(self, expr: str) -> ExpressionEvaluation:
+        """``evaluate_file_expression`` with the detail a caller needs to admit a row: whether the expression parsed
+        and whether an admitted expression carries a permissive or attribution licence (its notice must travel; for
+        ``AND`` that is any component, for an elected ``OR`` any alternative, so the notice is never lost). Licence
+        header phrases (``GNU General Public License``, ``Mozilla Public License`` ...) anywhere in the expression
+        text, read through NFKC with format characters removed or as spaces, drop it as copyleft. The expression is
+        parsed with format characters removed (``M<ZWSP>IT`` is ``MIT``); when reading them as spaces instead gives a
+        drop (``MIT<ZWSP>OR<ZWSP>GPL-3.0``), that drop wins. Pure."""
+        ev = self._evaluate_parsed(expr)
+        if ev.reason not in _DROP_REASONS and not expr.isascii():
+            spaced = _replace_cf(unicodedata.normalize("NFKC", expr), " ")
+            if spaced != normalise_expression(expr):
+                alt = self._evaluate_parsed(spaced)
+                if alt.reason in _DROP_REASONS:
+                    return alt
+        return ev
+
+    def _evaluate_parsed(self, expr: str) -> ExpressionEvaluation:
         expr = _OR_LATER.sub("+", expr)
+        header = _header_hit(expr)
         try:
             node = parse_spdx_expression(expr)
         except ValueError:
-            return self._evaluate_malformed(expr)
+            reason, toks = self._evaluate_malformed(expr, header)
+            return ExpressionEvaluation(reason, toks, False, False)
         ids = _ids_of(node)
         classes = self._leaf_classes(node)
+        if header is not None and "copyleft" not in classes:
+            return ExpressionEvaluation("copyleft_spdx", ids, True, False)
+        reason = self._reason(node, classes)
+        notice = reason is None and any(c in ("permissive", "attribution") for c in classes)
+        return ExpressionEvaluation(reason, ids, True, notice)
+
+    def _reason(self, node: _Node, classes: list[str]) -> Optional[str]:
+        """Drop/quarantine reason of a parsed expression whose leaf classes are ``classes``, or None (admitted)."""
         if "restricted_no_training" in classes:
-            return "no_training_terms", ids
-        if "copyleft" not in classes:
-            if any(c in BLOCKED_CLASSES for c in classes) and self._rank(node) in BLOCKED_CLASSES:
-                return "restricted_spdx", ids
-            if self._rank(node) == "unknown":
-                return "unknown_spdx", ids
-            return None, ids
+            return "no_training_terms"
         best = self._rank(node)
+        if "copyleft" not in classes:
+            if any(c in BLOCKED_CLASSES for c in classes) and best in BLOCKED_CLASSES:
+                return "restricted_spdx"
+            if best == "unknown":
+                return "unknown_spdx"
+            return None
         if best == "copyleft":
-            return "copyleft_spdx", ids
+            return "copyleft_spdx"
         if best in ("restricted_other", "restricted_no_training"):
-            return "restricted_spdx", ids
+            return "restricted_spdx"
         # a copyleft id appears, but another alternative is allowed (disjunction)
         if self.copyleft_disjunction == "drop":
-            return "copyleft_disjunction", ids
+            return "copyleft_disjunction"
         if best == "unknown":
-            return "unknown_spdx", ids
-        return None, ids
+            return "unknown_spdx"
+        return None
 
-    def _evaluate_malformed(self, expr: str) -> tuple[Optional[str], list[str]]:
-        toks = [t for t in _TOKEN.findall(expr) if t not in ("(", ")") and t.upper() not in ("AND", "OR", "WITH")]
-        toks = [t for t in toks if t.lower() not in _EXPR_NOISE and not _VERSION_TOKEN.fullmatch(t.lower())]
-        classes = [self.classify_id(t) for t in toks]
-        if self.classify_loose(expr) == "copyleft":
+    def _evaluate_malformed(self, expr: str, header: Optional[str]) -> tuple[str, list[str]]:
+        """Reason for an expression that does not parse: read token by token (after NFKC and format-character removal)
+        for drop evidence only. It is never admitted: without a drop reason it is ``unknown_spdx`` (quarantine), so
+        noise words (``MIT and the GNU General Public License``), characters outside the syntax (a CJK or accented
+        letter) and missing operators can never turn into an allow."""
+        norm = normalise_expression(expr)
+        words = [t for t in _TOKEN.findall(norm) if t not in ("(", ")") and t.upper() not in _OPERATORS]
+        classes = [self.classify_id(t) for t in words]
+        if header is not None or self.classify_loose(norm) == "copyleft":
             classes.append("copyleft")
+        toks = [t for t in words if t.lower() not in _EXPR_NOISE and not _VERSION_TOKEN.fullmatch(t.lower())]
         if "restricted_no_training" in classes:
             return "no_training_terms", toks
         if "copyleft" in classes:
             return "copyleft_spdx", toks
-        if any(c in ("restricted_other",) for c in classes):
+        if "restricted_other" in classes:
             return "restricted_spdx", toks
-        if not toks or any(c == "unknown" for c in classes):
-            return "unknown_spdx", toks
-        return None, toks
+        return "unknown_spdx", toks
 
     def check_dataset(self, expr: str) -> str:
         """Dataset-level preflight. Returns the class; raises SourceBlocked for copyleft/restricted/unknown."""
@@ -336,6 +452,18 @@ _HEADER_PATTERNS: tuple[tuple[str, "re.Pattern[str]"], ...] = tuple(
         ("odbl", r"open\s{1,8}database\s{1,8}licen[cs]e"),
         ("gfdl", r"gnu\s{1,8}free\s{1,8}documentation\s{1,8}licen[cs]e"),
     ))
+
+
+def _header_hit(text: str) -> Optional[str]:
+    """Name of the first ``_HEADER_PATTERNS`` entry found in any ``_nfkc_views`` form of a licence expression, else
+    None. No compatibility exemption: an expression that names a copyleft licence is copyleft evidence."""
+    views = _nfkc_views(text)
+    for name, rx in _HEADER_PATTERNS:
+        if any(rx.search(v) for v in views):
+            return name
+    return None
+
+
 # Licence classes the owner decisions do not cover (CC BY-NC / BY-ND) are excluded by default (fail closed).
 _RESTRICTED_PATTERNS: tuple[tuple[str, "re.Pattern[str]"], ...] = tuple(
     (name, re.compile(rx, re.IGNORECASE)) for name, rx in (
@@ -571,16 +699,17 @@ class FileLicenceScanner:
         # token scans when every id on every SPDX line was classified: an unclassified line stays visible to them.
         if res.spdx_ids and not res.unknown_spdx:
             text = _SPDX_LINE.sub("", text)
+        # Phrases are matched on the text and, for a non-ASCII text, on its NFKC forms with format characters removed
+        # or read as spaces, so fullwidth letters or a zero-width space inside "GNU General Public License" still hit.
+        views = _nfkc_views(text)
         for name, rx in _HEADER_PATTERNS:
-            for m in rx.finditer(text):
-                if not self._line_is_compat(text, m.start(), m.end()):
-                    res.copyleft_hits.append(f"header:{name}")
-                    break
+            if any(not self._line_is_compat(v, m.start(), m.end()) for v in views for m in rx.finditer(v)):
+                res.copyleft_hits.append(f"header:{name}")
         if res.copyleft_hits:
             res.drop_reason = "copyleft_header"
             return res
         for name, rx in _RESTRICTED_PATTERNS:
-            if rx.search(text):
+            if any(rx.search(v) for v in views):
                 res.copyleft_hits.append(f"restricted:{name}")
                 res.drop_reason = "restricted_licence"
                 return res
@@ -656,10 +785,13 @@ class NoTrainingScanner:
 class RowLicenceGate(Gate):
     """Gate 4: dataset metadata (``license_type`` / ``detected_licenses``).
 
-    Every detected id is read as an SPDX expression (``LicencePolicy.evaluate_file_expression``): a compound id such as
+    Every detected id is read as an SPDX expression (``LicencePolicy.evaluate_expression``): a compound id such as
     ``BSD-3-Clause AND GPL-3.0`` drops, ``MIT WITH <unknown exception>`` quarantines, ``MIT OR Apache-2.0`` is
-    permissive. A row with no ids and no recognised ``license_type`` label carries no licence evidence and is
-    quarantined, never kept."""
+    permissive. Only a well-formed SPDX expression is ever admitted: one that does not parse (``MIT License``,
+    ``MIT/Apache-2.0``, ``MIT, CC-BY-4.0``, a fullwidth ``MIT NC`` after NFKC) drops on drop evidence and is otherwise
+    quarantined. A row with no ids and no recognised ``license_type`` label carries no licence evidence and is
+    quarantined, never kept. A kept row whose admitted expressions (or ``license_type`` label) include a permissive or
+    attribution licence gets ``notice_required``, taken from the same evaluation that admitted it."""
     id = "row_licence"
 
     _LABELS = ("permissive", "no_license", "attribution", "per_file")
@@ -674,14 +806,17 @@ class RowLicenceGate(Gate):
             return self.quarantine("licence_unknown", ids=[str(raw_ids)[:80]])
         ids = [str(i) for i in raw_ids]
         unknown: list[str] = []
+        notice = False
         for i in ids:
-            reason, _toks = policy.evaluate_file_expression(i)
-            if reason in ("copyleft_spdx", "copyleft_disjunction"):
+            ev = policy.evaluate_expression(i)
+            if ev.reason in ("copyleft_spdx", "copyleft_disjunction"):
                 return self.drop("copyleft_id", id=i)
-            if reason in ("restricted_spdx", "no_training_terms"):
+            if ev.reason in ("restricted_spdx", "no_training_terms"):
                 return self.drop("restricted_id", id=i)
-            if reason is not None:
+            if ev.reason is not None or not ev.well_formed:
                 unknown.append(i)
+            else:
+                notice = notice or ev.notice
         label = meta.get("license_type")
         if isinstance(label, str):
             lab = label.strip().lower()
@@ -695,7 +830,7 @@ class RowLicenceGate(Gate):
             return self.quarantine("licence_unknown", ids=unknown)
         if not ids and lab not in self._LABELS:
             return self.quarantine("licence_missing")
-        if any(policy.classify_expression(i)[0] in ("permissive", "attribution") for i in ids):
+        if notice or lab in ("permissive", "attribution"):
             row.licence_meta["notice_required"] = True  # MIT/BSD/Apache/CC-BY terms require the notice to travel
         return self.keep(label=label, ids=ids)
 

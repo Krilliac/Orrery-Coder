@@ -1623,7 +1623,7 @@ def test_c4_b4_old_and_misspelt_prose_configs_are_refused(tmp_path):
 def test_c4_b4_licence_policy_is_strict(tmp_path):
     import v5.licence_v5 as lv
     lp = LicencePolicyV5.load()
-    assert lv.NORMALIZER_VERSION == "6" and lp.raw["normalizer_version"] == "6"
+    assert lv.NORMALIZER_VERSION == "7" and lp.raw["normalizer_version"] == "7"
     old = copy.deepcopy(dict(lp.raw))
     old["normalizer_version"] = "3"
     path = tmp_path / "licence_policy_v3.json"
@@ -3308,7 +3308,7 @@ def test_lane_c3_long_names_with_words_containing_markers_or_matching_targets_ar
 
 def test_lane_c3_licence_markers_change_no_classification():
     import v5.licence_v5 as lv
-    assert lv.NORMALIZER_VERSION == "6"
+    assert lv.NORMALIZER_VERSION == "7"
     LicencePolicyV5.load()  # the shipped policy still validates
     for raw, cls in [("General Public License", "unknown"), ("Magnus Permissive License", "unknown"),
                      ("Personal Use Only", "unknown"), ("Sleepycat", "unknown"), ("Copyleft", "copyleft"),

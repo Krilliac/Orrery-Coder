@@ -139,6 +139,29 @@ def test_blank_attribution_field_is_missing():
     assert _run(meta, {"source_id": "a"}).verdict is Verdict.QUARANTINE
 
 
+@pytest.mark.parametrize("url", ["\u200b", [""], ["\u200b"], " \ufeff ", ["  ", "\u2060"], "\u00a0\u200d"])
+def test_format_or_whitespace_only_attribution_field_is_missing(url):
+    for meta, up in (({"license": "CC-BY-4.0"}, {"url": url, "doc_id": "d"}),
+                     ({"license": "CC-BY-4.0", "url": url}, {"source_id": "a"})):
+        r = _run(meta, up)
+        assert r.verdict is Verdict.QUARANTINE and r.reason == "attribution_missing", (url, r)
+
+
+def test_visible_attribution_field_in_a_list_is_present():
+    assert _run({"license": "CC-BY-4.0"}, {"url": ["", "http://x"], "doc_id": "d"}).verdict is Verdict.KEEP
+
+
+# ---- cycle 2: classification changed (list precedence, OR election, WITH under OR): NORMALIZER_VERSION bumped -------
+
+_SHA256_AT_5F5FBE5 = "8de9909f215ceba0d29a122085cd203c20c7452e5449dc81d7635985bb2f38f8"
+
+
+def test_normalizer_version_bumped_and_policy_fingerprint_changed():
+    import v5.licence_v5 as lv
+    assert lv.NORMALIZER_VERSION == "7" and LP.raw["normalizer_version"] == "7"
+    assert LP.sha256() != _SHA256_AT_5F5FBE5
+
+
 # ---- O06-02 open_licensed profile -------------------------------------------------------------------------------
 
 PEP = """PEP: 8

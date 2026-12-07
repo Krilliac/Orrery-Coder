@@ -23,6 +23,7 @@ gate (``LicencePolicyV5.decide`` does not raise for the string). Ownership: one 
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any, Mapping, Optional, Union
 
 from import_external import reuse
@@ -123,9 +124,22 @@ def _licence_ids(meta: Mapping[str, Any]) -> Union[list[str], str]:
     return out
 
 
+def _visible(s: str) -> bool:
+    """True when the string holds a character that is neither whitespace nor a format character (Unicode Cf: zero-width
+    space/joiners, BOM, soft hyphen ...), so a zero-width space alone, or a BOM between spaces, is blank."""
+    return any(not ch.isspace() and unicodedata.category(ch) != "Cf" for ch in s)
+
+
 def _present(v: Any) -> bool:
-    """A usable attribution field: a non-blank string, or any other truthy value (an integer id)."""
-    return bool(v.strip()) if isinstance(v, str) else bool(v)
+    """A usable attribution field: a string with a visible character, a list/tuple holding at least one such string
+    (``[]``, ``[""]`` and a list of zero-width spaces are absent; a nested list, tuple or dict counts as absent), or
+    any other truthy value (an integer id). Pure; linear in the length of the value."""
+    if isinstance(v, str):
+        return _visible(v)
+    if isinstance(v, (list, tuple)):
+        return any(_visible(x) if isinstance(x, str) else (bool(x) and not isinstance(x, (list, tuple, dict)))
+                   for x in v)
+    return bool(v)
 
 
 def _utf8_len(text: str) -> int:

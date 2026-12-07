@@ -106,7 +106,7 @@ from typing import Any, Mapping, NamedTuple, Optional
 
 CONFIG_DIR = Path(__file__).resolve().parent / "config"
 SCHEMA = "orrery-licence-policy-v5"
-NORMALIZER_VERSION = "6"
+NORMALIZER_VERSION = "7"
 KINDS = ("text", "code")
 
 # least restrictive -> most restrictive
