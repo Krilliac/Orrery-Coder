@@ -136,7 +136,7 @@ def test_server_prompts_match_hf_prompts_when_the_checkpoint_config_records_docu
             generate("def add(a, b):\n", [], 0)
             assert srv.requests[-1]["prompt"] == expect
             assert meta["doc_start_id"] == sep and meta["doc_start_kind"] == "file_sep"
-        generate, meta = rme.build_server_generator(_args(srv.url, tok_dir))  # no record: plain, and the receipt says so
+        generate, meta = rme.build_server_generator(_args(srv.url, tok_dir))  # no record: plain, and the meta says so
         assert meta["doc_start_kind"] == "plain" and meta["doc_start_id"] is None
 
 

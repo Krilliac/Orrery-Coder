@@ -273,13 +273,15 @@ class AntiCacheViolation(RuntimeError):
 def reported_prompt_tokens(response: dict) -> int:
     """Prompt tokens a llama-server ``/completion`` response says it actually PROCESSED: ``timings.prompt_n``.
 
-    UNVERIFIED against the pinned Sonder-Inference runtime: ``prompt_n``/``cache_n`` are confirmed only in upstream llama.cpp
-    master (a response lacking them fails closed). Per the llama.cpp server README ``timings.prompt_n`` is the number of prompt tokens processed, while the top-level
-    ``tokens_evaluated`` is the TOTAL prompt length even when a cached prefix was reused (total context =
-    prompt_n + cache_n + predicted_n). So ``tokens_evaluated`` alone cannot detect caching and is never accepted as the
-    count: ``timings.prompt_n`` is required (a response without it raises, so an unknown runtime fails closed).
-    ``tokens_evaluated`` is only a cross-check (it must equal ``prompt_n + cache_n``), and a non-zero
-    ``tokens_cached`` / ``timings.cache_n`` voids the run because cache_prompt=false must reuse nothing.
+    UNVERIFIED against the pinned Sonder-Inference runtime. ``timings.prompt_n`` is documented for upstream llama.cpp
+    master, and the installed Ollama llama-server build (commit 52f6e0247) reported it equal to the sent prompt length
+    in test_quant_gate_real_export.py. Per the llama.cpp server README ``timings.prompt_n`` is the number of prompt tokens
+    processed, while the top-level ``tokens_evaluated`` is the TOTAL prompt length even when a cached prefix was reused
+    (total context = prompt_n + cache_n + predicted_n). So ``tokens_evaluated`` alone cannot detect caching and is never
+    accepted as the count: ``timings.prompt_n`` is required (a response without it raises, so an unknown runtime fails
+    closed). A missing ``timings.cache_n`` / ``tokens_cached`` is read as 0; a non-integer or non-zero one voids the run,
+    because cache_prompt=false must reuse nothing. ``tokens_evaluated``, when present, is a cross-check: it must equal
+    ``prompt_n`` (``cache_n`` is 0 by then).
     """
     timings = response.get("timings")
     if not isinstance(timings, dict) or isinstance(timings.get("prompt_n"), bool) or not isinstance(timings.get("prompt_n"), int):

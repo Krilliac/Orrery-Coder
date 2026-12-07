@@ -1,22 +1,25 @@
 """C13-B tests: gate statistics, verdicts, receipt contract with push_to_hf, and a CLI protocol test against a fake llama-server.
 
 The fake-server test is NOT the plan 2e dry run. The CPU dry run (tiny random-weight checkpoint -> export_gguf.py bf16 -> llama-quantize Q8_0 -> real llama-server -> arithmetic
-arm + HF sanity -> receipt -> push gate) lives in test_quant_gate_real_export.py and ran against the installed llama.cpp
-binaries. Still unverified: the pinned Sonder-Inference llama-server build (the field name ``timings.prompt_n`` held on the
-installed build, not on that pin), the bash/powershell/mbpp code suites against a real server (they execute model output and
-need an isolation backend), and quantization quality (random weights score 0/N, so the drop test is vacuous there).
+arm + HF sanity -> dry-run receipt that push_to_hf refuses) lives in test_quant_gate_real_export.py and runs against the installed
+llama.cpp binaries. Still unverified: the pinned Sonder-Inference llama-server build (the field name ``timings.prompt_n`` held on the
+installed build, not on that pin), the bash/powershell/mbpp code suites against a real server inside a real isolation backend
+(Windows Sandbox / WSL), and quantization quality on trained weights (random weights score 0/N on arithmetic).
 
-No GPU, no network, no real llama-server. Code suites run only repo-authored canonical solutions (via a fake server)
-through ``executors`` with the repo's own ``allow_unsandboxed_exec`` fixture opt-in; no model output is executed.
+No GPU, no network, no real llama-server. Code suites never execute anything here: model-generated code only runs through an
+isolation backend, and these tests register a ``fixture`` backend that judges each program by its text (it passes a program
+that contains a repo-authored canonical solution) without running it. push_to_hf refuses that backend's receipts.
 """
 from __future__ import annotations
 
 import contextlib
+import inspect
 import json
 import re
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -29,6 +32,7 @@ import arith_probes as A  # noqa: E402
 import quant_release_gate as G  # noqa: E402
 import run_multilang_eval as rme  # noqa: E402
 from llama_fake_server import FakeLlamaServer  # noqa: E402
+from orrery import execution_guard as guard  # noqa: E402
 from orrery import push_to_hf  # noqa: E402
 from orrery.tests.test_export_hf_qwen3 import tok_dir  # noqa: E402,F401  (fixture)
 from orrery.tests.test_push_quant_gate import BF16, Q8_0, _gguf  # noqa: E402
@@ -50,6 +54,67 @@ def _suite(n: int = 100, lost: int = 0, gained: int = 0) -> tuple[dict[str, bool
     for k in failing[:gained]:
         other[k] = True
     return ref, other
+
+
+RELEASE_PROTOCOL = {"limit": None, "arith_items": 300, "suites": list(push_to_hf.QUANT_GATE_REQUIRED_SUITES),
+                    "isolation": "windows-sandbox"}
+
+
+def _full_results(wrong_arith: int = 0) -> dict[str, dict[str, bool]]:
+    """Results covering the release minimum: 300 arithmetic items and every required code suite."""
+    ref, _ = _suite(40)
+    return {"arithmetic": _arith(wrong_arith), **{s: dict(ref) for s in push_to_hf.QUANT_GATE_REQUIRED_SUITES}}
+
+
+def local_path_leaks(obj, roots) -> list[str]:
+    """Every string (key or value) in ``obj`` that contains one of ``roots``, in either separator spelling, ignoring case.
+
+    Walks the parsed object: searching ``json.dumps(obj)`` for a Windows path cannot work, because JSON escapes each
+    backslash and the raw path text never appears."""
+    needles = {spelled.lower() for r in roots for spelled in (str(r), Path(r).as_posix()) if len(spelled) > 3}
+    found: list[str] = []
+
+    def walk(o):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                walk(k)
+                walk(v)
+        elif isinstance(o, (list, tuple)):
+            for v in o:
+                walk(v)
+        elif isinstance(o, str) and any(n in o.lower() for n in needles):
+            found.append(o)
+
+    walk(obj)
+    return found
+
+
+def test_local_path_leaks_finds_windows_and_posix_spellings(tmp_path):
+    rec = {"a": [str(tmp_path / "x.gguf")], "b": {"c": (tmp_path / "y").as_posix().upper()}, "ok": "model.gguf"}
+    assert len(local_path_leaks(rec, [tmp_path])) == 2
+    assert local_path_leaks({"ok": "model.gguf", "rt": {"version": "built for x86_64"}}, [tmp_path, Path.home()]) == []
+
+
+@pytest.fixture
+def fixture_isolation(monkeypatch):
+    """A test isolation backend named ``fixture``: it never executes a program, it passes one that contains a
+    repo-authored answer (``state.passes(source)``). Toolchain discovery reports sh/ps1/py as available."""
+    judged: list = []
+    state = SimpleNamespace(passes=lambda source: True)
+
+    def adapter(**request):
+        if request.get("kind") == "capabilities":
+            return {"languages": {"sh": "fixture", "ps1": "fixture", "py": "fixture"}, "shells": {}}
+        judged.append(request)
+        token = re.search(r"ORRERY_COMPLETE_[0-9a-f]+", request["source"])[0]
+        ok = bool(state.passes(request["source"]))
+        return None, rme.ex.ProcOutcome(0 if ok else 1, token + "\n" if ok else "", "", False, 0.0, None)
+
+    monkeypatch.setenv("ORRERY_EXEC_ISOLATION", "fixture")
+    monkeypatch.setitem(guard.ISOLATION_BACKENDS, "fixture", adapter)
+    monkeypatch.setattr(rme.ex, "_backend_reuses_vm", lambda: False)
+    state.judged = judged
+    return state
 
 
 # ---- statistics ---------------------------------------------------------------------------------------
@@ -100,8 +165,8 @@ def test_q4_can_refuse_while_q8_passes_and_only_q8_is_publishable():
         "Q8_0": {"arithmetic": _arith(3), "bash": ref_s},
         "Q4_K_M": {"arithmetic": _arith(40), "bash": q4_s},
     }
-    rec = G.run_gate(_arm("reference"), [_arm("Q8_0"), _arm("Q4_K_M")], lambda a: by_name[a["name"]], protocol={"limit": None})
-    assert rec["status"] == "complete" and rec["dry_run"] is False
+    rec = G.run_gate(_arm("reference"), [_arm("Q8_0"), _arm("Q4_K_M")], lambda a: by_name[a["name"]], protocol=RELEASE_PROTOCOL)
+    assert rec["status"] == "complete" and rec["dry_run"] is False and rec["release_shortfalls"] == []
     assert rec["quants"]["Q8_0"]["verdict"] == "PASS" and rec["quants"]["Q4_K_M"]["verdict"] == "REFUSE"
     assert len(rec["quants"]["Q4_K_M"]["reasons"]) == 2  # arithmetic and the suite
     assert rec["publishable"] == ["Q8_0"]
@@ -160,9 +225,10 @@ def test_limit_marks_the_receipt_as_a_dry_run_that_push_to_hf_rejects(tmp_path):
 @pytest.mark.parametrize("fail", [False, True])
 def test_a_real_gate_receipt_round_trips_through_push_to_hf(tmp_path, fail):
     g = _gguf(tmp_path / "q.gguf", weight_type=Q8_0)
-    results = {"reference": {"arithmetic": _arith(0)}, "Q8_0": {"arithmetic": _arith(90 if fail else 0)}}
+    results = {"reference": _full_results(), "Q8_0": _full_results(90 if fail else 0)}
     quant = {"name": "Q8_0", "gguf_name": g.name, "gguf_sha256": push_to_hf.sha256_file(g)}
-    rec = G.run_gate(_arm("reference"), [quant], lambda a: results[a["name"]], protocol={"limit": None})
+    rec = G.run_gate(_arm("reference"), [quant], lambda a: results[a["name"]], protocol=RELEASE_PROTOCOL)
+    assert rec["dry_run"] is False
     (tmp_path / "quant_gate.json").write_text(json.dumps(rec), encoding="utf-8")
     info = push_to_hf.verify_gguf_artifact(g)
     if fail:
@@ -170,6 +236,37 @@ def test_a_real_gate_receipt_round_trips_through_push_to_hf(tmp_path, fail):
             push_to_hf.check_quant_gate(g, info, None)
     else:
         assert push_to_hf.check_quant_gate(g, info, None)["verdict"] == "PASS"
+
+
+def test_gate_and_checker_share_the_release_constants():
+    assert G.SUITES is push_to_hf.QUANT_GATE_REQUIRED_SUITES
+    assert G.ARITH_MIN_ITEMS is push_to_hf.QUANT_GATE_MIN_ARITH_ITEMS
+    args = G.parse_args(["--reference-gguf", "r", "--quant", "Q8_0=q", "--llama-server", "s", "--tokenizer-dir", "t"])
+    assert args.arith_items == push_to_hf.QUANT_GATE_MIN_ARITH_ITEMS and tuple(args.suites) == G.SUITES
+
+
+@pytest.mark.parametrize(
+    "change,needle",
+    [
+        ({"limit": 5}, "item limit"),
+        ({"arith_items": 5}, "arithmetic items"),  # --arith-items 5 without --limit
+        ({"suites": ["bash_suite"]}, "missing code suites"),  # --suites bash_suite without --limit
+        ({"isolation": None}, "isolation"),
+    ],
+)
+def test_every_reduced_run_is_a_dry_run_that_push_to_hf_refuses(tmp_path, change, needle):
+    g = _gguf(tmp_path / "q.gguf", weight_type=Q8_0)
+    quant = {"name": "Q8_0", "gguf_name": g.name, "gguf_sha256": push_to_hf.sha256_file(g)}
+    rec = G.run_gate(_arm("reference"), [quant], lambda a: _full_results(), protocol={**RELEASE_PROTOCOL, **change})
+    assert rec["status"] == "complete" and rec["quants"]["Q8_0"]["verdict"] == "PASS"
+    assert rec["dry_run"] is True and any(needle in r for r in rec["release_shortfalls"])
+    (tmp_path / "quant_gate.json").write_text(json.dumps(rec), encoding="utf-8")
+    with pytest.raises(ValueError, match="dry-run"):
+        push_to_hf.check_quant_gate(g, push_to_hf.verify_gguf_artifact(g), None)
+    rec["dry_run"] = False  # a hand-edited receipt: the checker recomputes the shortfalls itself
+    (tmp_path / "quant_gate.json").write_text(json.dumps(rec), encoding="utf-8")
+    with pytest.raises(ValueError, match="not a release-grade run"):
+        push_to_hf.check_quant_gate(g, push_to_hf.verify_gguf_artifact(g), None)
 
 
 # ---- arm evaluation -----------------------------------------------------------------------------------
@@ -185,7 +282,7 @@ def test_evaluate_arm_scores_arithmetic_and_runs_every_suite():
     assert seen == [_solver]
 
 
-def test_mbpp_suite_runs_candidates_as_python_and_flags_infra_gaps(monkeypatch):
+def test_mbpp_suite_runs_candidates_as_python_and_flags_infra_gaps(monkeypatch, fixture_isolation):
     import run_e1_harness as H
 
     tasks = [
@@ -196,9 +293,14 @@ def test_mbpp_suite_runs_candidates_as_python_and_flags_infra_gaps(monkeypatch):
     ]
     monkeypatch.setattr(H, "load_mbpp_sanitized_tasks", lambda *a, **k: tasks)
     answers = {"# Task: add\ndef add(a, b):\n": ["    return a + b\n"], "# Task: sub\ndef sub(a, b):\n": ["    return a + b\n"]}
-    run = G.mbpp_suite(cache_path=None, limit=None, tool_timeout=30, compile_timeout=30, workers=2, allow_unsandboxed_exec=True)
+    fixture_isolation.passes = lambda source: "def sub(a, b):\n    return a + b" not in source  # the wrong answer fails
+    run = G.mbpp_suite(cache_path=None, limit=None, tool_timeout=30, compile_timeout=30, workers=2)
     res = run(lambda prompt, stops, index, *, path="": answers[prompt])
     assert res == {"mbpp-1": True, "mbpp-2": False}
+    assert {r["lang"] for r in fixture_isolation.judged} == {"py"} and len(fixture_isolation.judged) == 2
+    sources = [r["source"] for r in fixture_isolation.judged]
+    assert any("import math" in src and "assert add(1, 2) == 3" in src for src in sources)  # imports + tests assembled
+    assert any("assert sub(3, 2) == 1" in src for src in sources)
 
     def boom(*a, **k):
         return rme.ex.ExecResult(False, rme.ex.STATUS_INFRA_ERROR, "", "backend down", 0.0)
@@ -206,6 +308,52 @@ def test_mbpp_suite_runs_candidates_as_python_and_flags_infra_gaps(monkeypatch):
     monkeypatch.setattr(rme, "run_sample", boom)
     with pytest.raises(G.ArmVoid, match="not executed"):
         run(lambda prompt, stops, index, *, path="": answers[prompt])
+
+
+def test_code_suites_have_no_native_execution_path(monkeypatch):
+    """Model-generated code never runs natively: the suite builders take no unsandboxed opt-in, and without an isolation
+    backend a sample is refused before any host interpreter is touched."""
+    for builder in (G.mbpp_suite, G.multilang_suite):
+        assert "allow_unsandboxed_exec" not in inspect.signature(builder).parameters
+    import run_e1_harness as H
+
+    task = {"id": "mbpp-1", "benchmark": "mbpp_sanitized", "prompt": "# Task: add\ndef add(a, b):\n", "header_prefix": "# Task: add\n",
+            "entry_point": "add", "tests": ["assert add(1, 2) == 3"], "imports": []}
+    monkeypatch.setattr(H, "load_mbpp_sanitized_tasks", lambda *a, **k: [task])
+    monkeypatch.delenv("ORRERY_EXEC_ISOLATION", raising=False)
+    native = []
+    monkeypatch.setitem(rme.ex._EXECUTORS, "py", lambda *a, **k: native.append(a))
+    monkeypatch.setattr(rme.ex, "detect_toolchains", lambda: native.append("probe") or {})
+    run = G.mbpp_suite(cache_path=None, limit=None, tool_timeout=30, compile_timeout=30, workers=1)
+    with pytest.raises(rme.ex.ConfigurationRefused):
+        run(lambda prompt, stops, index, *, path="": ["    return a + b\n"])
+    assert native == []
+
+
+def test_allow_unsandboxed_exec_flag_is_gone():
+    base = ["--reference-gguf", "r", "--quant", "Q8_0=q", "--llama-server", "s", "--tokenizer-dir", "t"]
+    with pytest.raises(SystemExit):
+        G.parse_args(base + ["--allow-unsandboxed-exec"])
+
+
+@pytest.mark.parametrize("isolation", [None, "", "bogus"])
+def test_cli_refuses_code_suites_without_an_isolation_backend(tmp_path, tok_dir, monkeypatch, isolation):
+    if isolation is None:
+        monkeypatch.delenv("ORRERY_EXEC_ISOLATION", raising=False)
+    else:
+        monkeypatch.setenv("ORRERY_EXEC_ISOLATION", isolation)
+    ref = _gguf(tmp_path / "bf16.gguf", weight_type=BF16)
+    q8 = _gguf(tmp_path / "q8.gguf", weight_type=Q8_0, salt=b"8")
+    binary = tmp_path / "llama-server"
+    binary.write_bytes(b"x")
+
+    def never_serve(*a, **k):
+        raise AssertionError("no server may start when the code suites cannot be isolated")
+
+    with pytest.raises(SystemExit, match="isolation"):
+        G.main(["--reference-gguf", str(ref), "--quant", f"Q8_0={q8}", "--llama-server", str(binary),
+                "--tokenizer-dir", str(tok_dir), "--checkpoint-config", str(_cfg(tmp_path, tok_dir)),
+                "--suites", "bash_suite", "--limit", "2", "--out", str(tmp_path / "g.json")], serve=never_serve)
 
 
 # ---- server lifecycle ---------------------------------------------------------------------------------
@@ -226,14 +374,8 @@ def test_wait_healthy_succeeds_against_a_live_server_and_fails_fast_on_a_dead_ch
         G.wait_healthy("http://127.0.0.1:9", None, 0.3, poll=0.05)
 
 
-# ---- CLI protocol test: fake llama-server, real suites, real receipt (NOT the plan 2e dry run; see module docstring) --------------------------
-def _suite_keys():
-    out = []
-    for name in ("bash_suite", "powershell_suite"):
-        lang = rme.resolve_target(name)[1]
-        if rme.ex.detect_toolchains()[lang].available:
-            out.append(name)
-    return out
+# ---- CLI protocol test: fake llama-server, fixture isolation backend, real receipt (NOT the plan 2e dry run; see module docstring) ----
+CODE_SUITES = ("bash_suite", "powershell_suite")
 
 
 def _cfg(tmp_path, tok_dir):
@@ -252,10 +394,10 @@ def test_cli_refuses_to_run_without_a_document_format_source(tmp_path, tok_dir):
     binary.write_bytes(b"x")
     with pytest.raises(SystemExit, match="document format"):
         G.main(["--reference-gguf", str(ref), "--quant", f"Q8_0={q8}", "--llama-server", str(binary),
-                "--tokenizer-dir", str(tok_dir), "--out", str(tmp_path / "g.json")])
+                "--tokenizer-dir", str(tok_dir), "--suites", "--out", str(tmp_path / "g.json")])
 
 
-def test_cli_receipt_records_the_resolved_doc_start(tmp_path, tok_dir):
+def test_cli_receipt_records_the_resolved_doc_start(tmp_path, tok_dir, fixture_isolation):
     @contextlib.contextmanager
     def fake_serve(binary, gguf, *, ctx_size, n_gpu_layers, startup_timeout):
         with FakeLlamaServer("0\n") as srv:
@@ -271,16 +413,15 @@ def test_cli_receipt_records_the_resolved_doc_start(tmp_path, tok_dir):
     assert receipt["protocol"]["doc_start"]["kind"] == "file_sep" and isinstance(receipt["protocol"]["doc_start"]["id"], int)
 
 
-def test_cli_protocol_end_to_end_pass_and_refuse_with_a_fake_server(tmp_path, tok_dir):
-    suites = _suite_keys()
-    if not suites:
-        pytest.skip("no bash/powershell toolchain for the code suites")
+def test_cli_protocol_end_to_end_pass_and_refuse_with_a_fake_server(tmp_path, tok_dir, fixture_isolation):
+    suites = list(CODE_SUITES)
     canon = {}
     for name in suites:
         for row in rme.load_problems(rme.SUITES[name][1]):
             canon[row["prompt"]] = row["canonical"]
     from transformers import PreTrainedTokenizerFast
 
+    fixture_isolation.passes = lambda source: any(sol in source for sol in canon.values())
     tok = PreTrainedTokenizerFast.from_pretrained(str(tok_dir), local_files_only=True)
     dry_items = A.build_items(0, 5)  # --limit 5 draws a 5-item set, not the first 5 of the 300
     answers = {it["prompt"]: it["answer"] for it in dry_items}
@@ -314,27 +455,94 @@ def test_cli_protocol_end_to_end_pass_and_refuse_with_a_fake_server(tmp_path, to
     out = tmp_path / "gate" / "quant_gate.json"
     argv = ["--reference-gguf", str(ref), "--quant", f"Q8_0={q8}", "--quant", f"Q4_K_M={q4}", "--llama-server", str(binary),
             "--tokenizer-dir", str(tok_dir), "--checkpoint-config", str(_cfg(tmp_path, tok_dir)), "--suites", *suites, "--limit", "5", "--workers", "2", "--timeout", "60",
-            "--allow-unsandboxed-exec", "--out", str(out), "--items-out", str(tmp_path / "items.json")]
+            "--out", str(out), "--items-out", str(tmp_path / "items.json")]
     receipt = G.main(argv, serve=fake_serve)
 
     assert out.is_file() and json.loads(out.read_text(encoding="utf-8")) == receipt
     assert receipt["status"] == "complete" and receipt["dry_run"] is True
+    assert receipt["protocol"]["isolation"] == "fixture" and fixture_isolation.judged  # every sample went to the backend
     assert receipt["quants"]["Q8_0"]["verdict"] == "PASS"
     assert receipt["quants"]["Q4_K_M"]["verdict"] == "REFUSE" and "arithmetic" in receipt["quants"]["Q4_K_M"]["reasons"][0]
-    assert receipt["runtime"]["llama_server"] == "llama-server" and len(receipt["runtime"]["llama_server_sha256"]) == 64
+    server_rt = receipt["runtime"]["llama_server"]
+    assert server_rt["name"] == "llama-server" and server_rt["sha256"] == push_to_hf.sha256_file(binary)
+    assert server_rt["libraries"] == {} and "version" in server_rt and receipt["runtime"]["llama_quantize"] is None
     assert receipt["reference"]["gguf_sha256"] == push_to_hf.sha256_file(ref)
-    assert str(tmp_path) not in json.dumps(receipt)  # no local paths in the receipt
+    assert local_path_leaks(receipt, [tmp_path, Path.home()]) == []  # no local paths in the receipt
     assert G.exit_code(receipt) == 1
     items = json.loads((tmp_path / "items.json").read_text(encoding="utf-8"))
     assert set(items) == {"reference", "Q8_0", "Q4_K_M"} and all(items["reference"]["arithmetic"].values())
-    assert all(all(v for v in items["reference"][s].values()) for s in suites)  # canonical solutions pass in the real executor
+    assert all(all(v for v in items["reference"][s].values()) for s in suites)  # the fixture backend passed every canonical answer
     assert len(items["reference"]["arithmetic"]) == 5
     # every request: ids only, no prompt cache, greedy
     reqs = [r for s in servers for r in s.requests]
     assert reqs and all(r["cache_prompt"] is False and r["temperature"] == 0.0 and isinstance(r["prompt"], list) for r in reqs)
+    for gguf in (q8, q4):  # a --limit run is a dry run: push_to_hf refuses it
+        with pytest.raises(ValueError, match="dry-run"):
+            push_to_hf.check_quant_gate(gguf, push_to_hf.verify_gguf_artifact(gguf), out)
 
 
-def test_cli_anti_cache_violation_makes_the_run_void_with_exit_code_2(tmp_path, tok_dir):
+def test_cli_reduced_run_without_limit_is_still_refused_by_push_to_hf(tmp_path, tok_dir, fixture_isolation):
+    """The review-cycle-2 hole: ``--arith-items 5 --suites bash_suite`` (no --limit) used to yield a PASS receipt that
+    push_to_hf accepted."""
+    from transformers import PreTrainedTokenizerFast
+
+    tok = PreTrainedTokenizerFast.from_pretrained(str(tok_dir), local_files_only=True)
+    answers = {it["prompt"]: it["answer"] for it in A.build_items(0, 5)}
+    canon = {row["prompt"]: row["canonical"] for row in rme.load_problems(rme.SUITES["bash_suite"][1])}
+
+    def content(ids):
+        text = tok.decode(ids, skip_special_tokens=False)
+        for prompt, ans in {**answers, **canon}.items():
+            if text.endswith(prompt):
+                return ans if prompt in canon else ans + "\n"
+        raise AssertionError(f"unrecognised prompt: {text[-80:]!r}")
+
+    @contextlib.contextmanager
+    def fake_serve(binary, gguf, *, ctx_size, n_gpu_layers, startup_timeout):
+        with FakeLlamaServer(content) as srv:
+            yield srv.url
+
+    ref = _gguf(tmp_path / "bf16.gguf", weight_type=BF16)
+    q8 = _gguf(tmp_path / "q8.gguf", weight_type=Q8_0, salt=b"8")
+    binary = tmp_path / "llama-server"
+    binary.write_bytes(b"x")
+    out = tmp_path / "quant_gate.json"
+    receipt = G.main(["--reference-gguf", str(ref), "--quant", f"Q8_0={q8}", "--llama-server", str(binary),
+                      "--tokenizer-dir", str(tok_dir), "--checkpoint-config", str(_cfg(tmp_path, tok_dir)),
+                      "--arith-items", "5", "--suites", "bash_suite", "--out", str(out)], serve=fake_serve)
+    assert receipt["status"] == "complete" and receipt["protocol"]["limit"] is None
+    assert receipt["quants"]["Q8_0"]["verdict"] == "PASS" and receipt["dry_run"] is True
+    gaps = receipt["release_shortfalls"]
+    assert len(gaps) == 3, gaps
+    assert "5 arithmetic items" in gaps[0] and "missing code suites" in gaps[1] and "isolation" in gaps[2]
+    with pytest.raises(ValueError, match="dry-run"):
+        push_to_hf.check_quant_gate(q8, push_to_hf.verify_gguf_artifact(q8), None)
+
+
+def test_runtime_fingerprint_hashes_sibling_libraries_and_scrubs_local_paths(tmp_path):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    exe = bindir / "llama-server.exe"
+    exe.write_bytes(b"stub")
+    (bindir / "libllama.dll").write_bytes(b"dll")
+    (bindir / "libggml-base.so").write_bytes(b"so")
+    (bindir / "libggml.so.1").write_bytes(b"so1")
+    (bindir / "README.txt").write_text("not a library", encoding="utf-8")
+    (bindir / "cuda_v12").mkdir()
+    (bindir / "cuda_v12" / "ggml-cuda.dll").write_bytes(b"gpu")
+    fp = G.binary_fingerprint(exe)
+    assert fp["name"] == "llama-server.exe" and fp["sha256"] == push_to_hf.sha256_file(exe)
+    assert fp["libraries"] == {n: push_to_hf.sha256_file(bindir / n) for n in ("libggml-base.so", "libggml.so.1", "libllama.dll")}
+    assert set(fp["version"]) >= {"returncode"}  # a stub that cannot run records why instead of a version
+    home = str(Path.home())
+    text = f"usage: {bindir / 'llama-quantize.exe'} [--help]; cache {home}{'/' if '/' in home else chr(92)}x"
+    scrubbed = G.scrub_local_paths(text, exe)
+    assert str(bindir) not in scrubbed and home not in scrubbed and "<bin_dir>" in scrubbed
+    if sys.platform == "win32":  # Windows paths are case-insensitive, so is the scrub
+        assert str(bindir).upper() not in G.scrub_local_paths(text.upper(), exe)
+
+
+def test_cli_anti_cache_violation_makes_the_run_void_with_exit_code_2(tmp_path, tok_dir, fixture_isolation):
     @contextlib.contextmanager
     def fake_serve(binary, gguf, *, ctx_size, n_gpu_layers, startup_timeout):
         with FakeLlamaServer("0\n", prompt_n_delta=-1) as srv:
@@ -355,7 +563,7 @@ def test_cli_refuses_mislabelled_quant_and_quantized_reference(tmp_path, tok_dir
     q8 = _gguf(tmp_path / "q8.gguf", weight_type=Q8_0, salt=b"8")
     binary = tmp_path / "llama-server"
     binary.write_bytes(b"x")
-    base = ["--llama-server", str(binary), "--tokenizer-dir", str(tok_dir), "--out", str(tmp_path / "g.json")]
+    base = ["--llama-server", str(binary), "--tokenizer-dir", str(tok_dir), "--suites", "--out", str(tmp_path / "g.json")]
     with pytest.raises(SystemExit, match="not quantized"):
         G.main(["--reference-gguf", str(ref), "--quant", f"Q8_0={ref}"] + base)
     with pytest.raises(SystemExit, match="must be bf16"):
