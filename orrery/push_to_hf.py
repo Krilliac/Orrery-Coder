@@ -6,6 +6,7 @@ Before uploading a model release:
   - Required self-contained files (plus `delta_core.py` / `v3_core.py` when Delta or v3 pillars are enabled)
     are verified present, and `fused_deltanet.py` / `fused_deltanet_hip.py` are included when present.
   - Release JSON files are audited against external remote-code pointers.
+  - `LICENSE` and a `NOTICE.md` / `ATTRIBUTION.md` (the training-data attribution) must be present and non-empty.
   - The model card is checked against the checkpoint's own `config.json`: a card whose tags claim a
     feature the checkpoint does not have (`engram`, `flexolmo`, `gated-deltanet`, `orrery-v3`,
     `span-delta`, `boundary-deliberation`, `line-critic`, `key-ridge-vault`) is refused.
@@ -243,6 +244,8 @@ UPLOAD_ALLOWLIST = (
     "fused_deltanet.py",
     "fused_deltanet_hip.py",
     "LICENSE",
+    "NOTICE.md",
+    "ATTRIBUTION.md",
     "episodic_vault.pt",
     "tokenizer.json",
     "tokenizer_config.json",
@@ -253,6 +256,35 @@ UPLOAD_ALLOWLIST = (
     "model.safetensors",
     "model.safetensors.index.json",
 )
+
+
+# A model release carries the training-data attribution compiled by orrery-zero/factory/v5/attribution.py under one of
+# these names (share-alike and attribution-required text is in the data; the weights are MIT but the credit must ship).
+NOTICE_FILENAMES = ("NOTICE.md", "ATTRIBUTION.md")
+
+
+def check_release_notice(release_dir: Path) -> list[str]:
+    """Refuse a model release without a non-empty LICENSE and at least one non-empty NOTICE.md / ATTRIBUTION.md.
+
+    Returns the notice file names found. A notice file that is present must be non-empty even when the other exists."""
+    release_dir = Path(release_dir)
+
+    def _body(name: str) -> str:
+        return (release_dir / name).read_text(encoding="utf-8", errors="replace")
+
+    if not (release_dir / "LICENSE").is_file():
+        raise FileNotFoundError(f"Release dir {release_dir} has no LICENSE file; refusing to upload")
+    if not _body("LICENSE").strip():
+        raise ValueError(f"Release dir {release_dir}: LICENSE is empty; refusing to upload")
+    found = [n for n in NOTICE_FILENAMES if (release_dir / n).is_file()]
+    if not found:
+        raise FileNotFoundError(
+            f"Release dir {release_dir} has no NOTICE.md or ATTRIBUTION.md; refusing to upload. Compile it from the "
+            f"training-data manifests with orrery-zero/factory/v5/attribution.py")
+    for name in found:
+        if not _body(name).strip():
+            raise ValueError(f"Release dir {release_dir}: {name} is empty; refusing to upload")
+    return found
 
 
 _GGUF_INT_FORMATS = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 10: "<Q", 11: "<q"}
@@ -481,6 +513,7 @@ def _check_release_folder(release_dir: Path, *, skip_card_check: bool) -> list[s
     missing.extend(_verify_safetensors_weights(release_dir))
     if missing:
         raise FileNotFoundError(f"Release dir {release_dir} is missing required HF files: {missing}")
+    check_release_notice(release_dir)  # not skippable: --skip-card-check only relaxes the card tags
 
     problems = audit_release_json(release_dir)
     if problems:

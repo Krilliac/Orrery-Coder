@@ -311,6 +311,8 @@ def test_push_to_hf_uploads_only_allowlisted_files(tmp_path, monkeypatch, capsys
         (rel / name).write_text("x", encoding="utf-8")
     (rel / "config.json").write_text(json.dumps({"num_experts": 1, "trunk_layer_types": ["gqa"]}))
     (rel / "README.md").write_text("---\ntags: [orrery]\n---\n# card\n", encoding="utf-8")
+    (rel / "LICENSE").write_text("MIT licence text\n", encoding="utf-8")
+    (rel / "NOTICE.md").write_text("# Notice\n", encoding="utf-8")
     for stray in ("training_state.pt", "metrics.jsonl", ".env", "optimizer.pt"):
         (rel / stray).write_text("secret", encoding="utf-8")
     (rel / "sub").mkdir()
@@ -333,9 +335,10 @@ def test_push_to_hf_uploads_only_allowlisted_files(tmp_path, monkeypatch, capsys
     push_to_hf.main(["--dir", str(rel), "--repo-id", "u/m"])
     assert seen["folder"] == 0, "the whole folder must never be uploaded"
     assert seen["ops"] == sorted(
-        ["config.json", "configuration_orrery.py", "modeling_orrery.py", "model.safetensors", "tokenizer.json", "README.md"]
+        ["config.json", "configuration_orrery.py", "modeling_orrery.py", "model.safetensors", "tokenizer.json", "README.md",
+         "LICENSE", "NOTICE.md"]
     )
-    assert "Will upload exactly 6 files" in capsys.readouterr().out
+    assert "Will upload exactly 8 files" in capsys.readouterr().out
 
 
 # --------------------------------------------------------------------------------------
@@ -1122,6 +1125,8 @@ def test_push_to_hf_refuses_poisoned_release(tmp_path, poison):
     for name in ("configuration_orrery.py", "modeling_orrery.py", "tokenizer.json", "model.safetensors"):
         (rel / name).write_text("x", encoding="utf-8")
     (rel / "README.md").write_text("---\ntags: [orrery]\n---\n# card\n", encoding="utf-8")
+    (rel / "LICENSE").write_text("MIT licence text\n", encoding="utf-8")
+    (rel / "NOTICE.md").write_text("# Notice\n", encoding="utf-8")
     cfg = {"num_experts": 1, "trunk_layer_types": ["gqa"], "auto_map": dict(CANONICAL_AUTO_MAP)}
     (rel / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
     push_to_hf.main(["--dir", str(rel), "--repo-id", "u/m", "--dry-run"])  # the clean folder passes
