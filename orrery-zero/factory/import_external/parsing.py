@@ -259,10 +259,26 @@ _PS_REQUIRES_LOAD = re.compile(r"-\s*[ma]")                # -Modules / -Assembl
 # not depend on reading pwsh's tokenizer modes right. Matched on NFKC + casefolded text with backticks removed (once with
 # line continuations as a space, once with them removed). Each entry: (reason, rule, pattern).
 _PS_BACKSTOP = (
-    ("load_directive", "using", re.compile(r"using[\s\S]{0,256}?\b(?:module|assembly)\b")),
+    # Not after a word char. Probed token classes (pwsh 7.7): a word char before it gives one Identifier/Generic token
+    # (``xusing``, ``_using``, ``1using``, ``1kbusing``, ``0x1using``; superscript, circled, fullwidth and Arabic-Indic
+    # chars too), never the keyword. ``$x--using``, ``${a}using``, ``$?using`` and ``@$using`` do give the keyword and still
+    # match (no word char before). Backtick removal hides no keyword: ``x`using`` and ``x`<newline>using`` are one Generic
+    # token for pwsh, and a continuation after a separator is a space in the first view. NFKC and ``_PS_FOLD`` turn no
+    # pwsh separator or terminator into a word char.
+    ("load_directive", "using", re.compile(r"(?<!\w)using[\s\S]{0,256}?\b(?:module|assembly)\b")),
     ("load_directive", "requires", re.compile(r"requires[\s\S]{0,64}?-(?:module|assembly|pssnapin)")),
     ("load_directive", "import_dscresource", re.compile(r"import-dscresource")),
-    ("load_directive", "configuration", re.compile(r"configuration\s*[^\s{}]+\s*\{")),
+    # Not after a word char, ``$``, ``.`` or a single ``-``, but again after ``--``. Probed token classes (pwsh 7.7):
+    # ``-configuration`` is a Parameter (also ``$x -configuration``, ``1-configuration``, ``[int]-configuration``),
+    # ``$a.configuration`` an Identifier and ``x.configuration`` a Generic, ``$configuration`` a Variable, a word char
+    # before it an Identifier/Generic (``xconfiguration``, ``1configuration``). After ``--`` it IS the keyword and defines
+    # a configuration (``$x--configuration``, ``--configuration``, ``1--configuration``), hence ``(?<=--)``; en/em dashes
+    # are already ``-`` here (``_PS_FOLD``). ``$x++configuration`` / ``$?configuration`` are the keyword too and match
+    # (``+``/``?`` are not excluded). Backticks: ``-`configuration``, ``.`configuration``, ``$`configuration`` and
+    # ``x`configuration`` are Generic tokens for pwsh; ``-`<newline>configuration`` IS the keyword and matches in the
+    # first view, where the continuation is a space.
+    ("load_directive", "configuration",
+     re.compile(r"(?:(?<![\w$.-])|(?<=--))configuration(?!\w)\s*(?:\([^()]*\)|[^\s{}()=;,|&]+)\s*\{")),
     ("prescan_untokenizable", "stop_parsing", re.compile(r"--%")),
 )
 

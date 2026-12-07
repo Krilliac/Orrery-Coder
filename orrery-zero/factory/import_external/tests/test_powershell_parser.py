@@ -209,8 +209,9 @@ def test_v4_powershell_sample_measured_not_assumed_clean(ps):
     # Real crawled scripts do hold using module / #requires / DSC directives: those are refused before pwsh.
     assert set(reasons) <= {"syntax_error", "load_directive", "prescan_untokenizable"}, set(reasons)
     print("v4 powershell refusals:", {r: reasons.count(r) for r in set(reasons)})
-    # Parse failures and pre-scan refusals are bounded separately: the text backstop refuses directive text inside
-    # strings and comments too (about 7.4% of the full v4 train split is refused before pwsh; 14 of these 200).
+    # Parse failures and pre-scan refusals are bounded separately (accepted by the coordinator in the orrery-v5-pwsh
+    # lane, review cycle 2): the text backstop refuses directive text inside strings and comments too, so a few percent
+    # of the full v4 train split is refused before pwsh (see the commit message for the measured per-rule cost).
     assert reasons.count("syntax_error") / 200 < 0.10, reasons
     assert (len(reasons) - reasons.count("syntax_error")) / 200 < 0.15, reasons
     reg = ParserRegistry()
@@ -301,6 +302,9 @@ LOADING_BYPASSES = {
     "type-assembly-after-cast": f"[int][a,'\nusing module {MOD}\n'\n",
     "type-assembly-nel-nbsp": f"[\x85a,\xa0\u201c\nusing assembly {ASM}\n\u201d x",
     "type-assembly-tab-formfeed": f"foreach ($i in $x)\x85#c\n\u3000[\ta,\x0c\"\nusing assembly {ASM}\n\"\n",
+    # After -- pwsh reads the configuration keyword (a single - gives a Parameter token instead).
+    "dsc-after-decrement": f"$x--configuration C {{ {DSC} }}\n",
+    "dsc-after-prefix-decrement": f"--configuration C {{ {DSC} }}\n",
 }
 
 # Refused by policy although pwsh 7.7 reports nothing at parse time (#requires is checked when the script runs,
@@ -371,7 +375,11 @@ BACKSTOP_RULE_DOCS = {
     "using": [f"using module {MOD}\n", f"using assembly {ASM}\n", f"using <# {'x' * 200} #> module {MOD}\n"],
     "requires": [f"#requires -Modules {MOD}\n", f"#Requires -Version 5 -Assembly {ASM}\n", "#requires -PSSnapin S\n"],
     "import_dscresource": [f"{DSC}\n"],
-    "configuration": ["configuration C { }\n", "configuration C\n{\n}\n"],
+    # pwsh 7.7 reads the configuration keyword (a ConfigurationDefinitionAst, no lookup without Import-DscResource) in
+    # every one of these, including after --, after ++ / $? and after a single - followed by a line continuation.
+    "configuration": ["configuration C { }\n", "configuration C\n{\n}\n", "--configuration C { }\n",
+                      "1--configuration C { }\n", "$x\u2013\u2013configuration C { }\n", "$x++configuration C { }\n",
+                      "$?configuration C { }\n", "-`\nconfiguration C { }\n"],
     "stop_parsing": ["cmd --% x\n"],
 }
 
@@ -389,6 +397,24 @@ def test_backstop_rule_fires_inside_data_when_the_lexer_is_fooled(monkeypatch, r
                     f"$s = @'\n{line.upper()}\n'@\n"):
             assert parsing.prescan_powershell(doc) == (reason, f"prescan_backstop_{rule}"), (rule, doc)
     assert parsing.prescan_powershell("Write-Output 1\n") is None
+
+
+def test_backstop_lookbehinds_skip_only_non_keyword_tokens(monkeypatch):
+    """The narrowed using / configuration rules skip exactly the prefixes pwsh 7.7 reads as another token: a word char
+    (Identifier/Generic), ``$`` (Variable), ``.`` (Identifier/Generic) and a single ``-`` (Parameter)."""
+    monkeypatch.setattr(parsing, "_ps_lexer_prescan", lambda text: None)
+    for doc in ("xconfiguration C { }\n", "1configuration C { }\n", "$configuration C { }\n",
+                "$a.configuration C { }\n", "x.configuration C { }\n", "-configuration C { }\n",
+                "$x -configuration C { }\n", "[int]-configuration C { }\n",
+                f"xusing module {MOD}\n", f"_using module {MOD}\n", f"1kbusing module {MOD}\n"):
+        assert parsing.prescan_powershell(doc) is None, doc
+
+
+@needs_pwsh
+def test_configuration_keyword_after_decrement_is_real(raw_ps):
+    # The reason the configuration lookbehind re-admits ``--``: pwsh does the DSC lookup there.
+    assert "ModuleNotFoundDuringParse" in _load_errors(raw_ps, LOADING_BYPASSES["dsc-after-decrement"]).split(",")
+    assert _load_errors(raw_ps, f"-configuration C {{ {DSC} }}\n") == ""        # Parameter token: no configuration
 
 
 def test_backstop_normalises_before_matching(monkeypatch):
