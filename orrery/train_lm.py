@@ -1071,7 +1071,7 @@ DEFAULT_VOCAB_SIZE = 32768
 RESUME_LR_KEYS = ("adam_lr", "muon_lr", "engram_lr")
 # run_config keys that govern what happens on a bad step, not the training numerics: a resume may change them
 # (the new value applies and is logged), and a state written before they existed simply lacks them.
-RESUME_FREE_POLICY_KEYS = ("nonfinite_policy", "nonfinite_max_consecutive")
+RESUME_FREE_POLICY_KEYS = ("nonfinite_policy", "nonfinite_max_consecutive", "prune_parent_states", "sweep_orphans")
 # Process exit code of a run stopped by --toks-collapse-exit (distinct from 1, an error, and 0, a finished run).
 TOKS_COLLAPSE_EXIT_CODE = 87
 
@@ -2774,6 +2774,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "(weights_only) format, so a state file cannot run code; still only resume from files you wrote.",
     )
     parser.add_argument(
+        "--prune-parent-states",
+        type=int,
+        default=None,
+        metavar="K",
+        help="After this run has saved a state, delete the rolling states of the runs it resumed from, keeping the "
+        "newest K of the whole chain (this run's included; K >= 1). Milestones and run.json are never touched. "
+        "Default: off (nothing is deleted).",
+    )
+    parser.add_argument(
+        "--no-sweep-orphans",
+        action="store_true",
+        help="Do not remove temp files a hard-killed earlier process left in the state directory at start-up",
+    )
+    parser.add_argument(
         "--nonfinite-policy",
         choices=("raise", "skip"),
         default="raise",
@@ -3003,6 +3017,7 @@ def _validate_run_args(args: argparse.Namespace) -> None:
     at_least("--world-size", args.world_size, 1)
     at_least("--sync-every", args.sync_every, 1)
     at_least("--nonfinite-max-consecutive", args.nonfinite_max_consecutive, 1)
+    at_least("--prune-parent-states", args.prune_parent_states, 1)
     at_least("--toks-collapse-windows", args.toks_collapse_windows, 1)
     if not (math.isfinite(args.grad_clip) and args.grad_clip > 0.0):
         problems.append(f"--grad-clip must be a finite value > 0, got {args.grad_clip}")
@@ -4219,6 +4234,8 @@ def _main_body(
         "grad_clip": args.grad_clip,
         "nonfinite_policy": args.nonfinite_policy,
         "nonfinite_max_consecutive": args.nonfinite_max_consecutive,
+        "prune_parent_states": args.prune_parent_states,
+        "sweep_orphans": not args.no_sweep_orphans,
         "schedule": args.schedule,
         # The configured --steps. A --total-tokens run without --steps has none: its length is derived from
         # total_tokens and the batch settings, which are compared on their own.
@@ -4530,6 +4547,8 @@ def _main_body(
                 state_path,
                 run_id=planned_run_id,
                 keep_last=args.keep_last,
+                sweep_orphans=not args.no_sweep_orphans,
+                prune_parent_states=args.prune_parent_states,
                 parent=run_parent,
                 run_meta={"argv": list(sys.argv[1:] if argv is None else argv), "run_config": run_config},
             )
