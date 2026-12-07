@@ -3499,6 +3499,12 @@ def _main_body(
                 # resume that switches one on is refused by name instead of silently changing the dynamics.
                 saved_opts = saved_cfg.get("optim_opts")
                 saved_cfg["optim_opts"] = {**_OPTIM_OPT_DEFAULTS, **(saved_opts if isinstance(saved_opts, dict) else {})}
+                # Same for the C5-MU options (kept apart from optim_opts, which feeds the optimizer constructor).
+                saved_mu = saved_cfg.get("mu_opts")
+                saved_cfg["mu_opts"] = {
+                    **mu_opts_from_args(argparse.Namespace()),
+                    **(saved_mu if isinstance(saved_mu, dict) else {}),
+                }
                 # States written before FP8 status and the full model config were recorded cannot vouch for either.
                 # Fill the missing records with values that differ from any real run, so the comparison refuses
                 # them by name (unless --allow-resume-mismatch) instead of skipping the absent keys.

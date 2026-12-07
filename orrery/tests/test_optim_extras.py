@@ -10,7 +10,7 @@ import torch
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 
-from orrery import train_lm
+from orrery import checkpointing, train_lm
 from orrery.optim_extras import apply_mu_centering, mu_loss
 from orrery.tests.test_training_fixes import _load_state, run_env  # noqa: F401  (run_env is a fixture)
 
@@ -255,3 +255,39 @@ def test_train_lm_both_options_together_and_grad_accum(run_env):
     assert cfg["mu_opts"] == {"mu_centering": True, "mu_loss_coef": 1e-2}
     assert torch.isfinite(emb).all()
     assert emb.mean(0).abs().max().item() < 1e-5
+
+
+# --------------------------------------------------------------------------------------------------------------
+# resume: a mu option switched on across a resume is refused by name (mirrors test_muon_options.py)
+# --------------------------------------------------------------------------------------------------------------
+_MU_BASE = ("--total-tokens", "320", "--steps", "2", "--save-state-every", "0")
+
+
+def _mu_state(run_env, *, legacy):
+    train_lm.main(run_env["argv"](*_MU_BASE))
+    payload = _load_state(run_env["out"] / "training_state.pt")
+    run_config = payload["extra"]["run_config"]
+    assert run_config["mu_opts"] == train_lm.mu_opts_from_args(train_lm.build_arg_parser().parse_args([]))
+    if not legacy:
+        return run_env["out"] / "training_state.pt"
+    del run_config["mu_opts"]
+    path = run_env["out"] / "legacy_mu_state.pt"
+    torch.save(payload, path)
+    return path
+
+
+@pytest.mark.parametrize(
+    "flag, value, key",
+    [("--mu-centering", None, "mu_centering"), ("--mu-loss-coef", "1e-4", "mu_loss_coef")],
+)
+@pytest.mark.parametrize("legacy", [True, False])
+def test_resume_refuses_a_mu_option_switched_on(run_env, flag, value, key, legacy):
+    state = _mu_state(run_env, legacy=legacy)
+    extra = (flag,) if value is None else (flag, value)
+    with pytest.raises(checkpointing.ResumeMismatchError, match=f"mu_opts.{key}"):
+        train_lm.main(run_env["argv"](*_MU_BASE, *extra, "--resume-state", str(state)))
+
+
+def test_legacy_state_resumes_with_default_mu_options(run_env):
+    state = _mu_state(run_env, legacy=True)
+    assert train_lm.main(run_env["argv"](*_MU_BASE, "--resume-state", str(state)))["resumed_from_step"] == 2
