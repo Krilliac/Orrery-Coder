@@ -56,10 +56,12 @@ from __future__ import annotations
 
 import fnmatch
 import gzip
+import hashlib
 import json
 import re
 import shutil
 import sys
+import unicodedata
 import warnings
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -157,13 +159,13 @@ class SourceSpec:
 # --------------------------------------------------------------------------- model-generated denylist
 
 DENYLIST_PATH = Path(__file__).resolve().parent / "config" / "model_generated_denylist.json"
-_DENY_FOLD = re.compile(r"[^a-z0-9]+")
+_DENY_FOLD = re.compile(r"[^a-z0-9]+")  # applied after NFKC, so fullwidth and compatibility forms fold too
 
 
 def _fold(value: str) -> str:
     """Lower case, letters and digits only: ``Open-Code-Instruct``, ``open_code_instruct`` and ``OpenCodeInstruct`` fold
     to the same string, so a separator or camel-case spelling cannot slip past a pattern."""
-    return _DENY_FOLD.sub("", value.lower())
+    return _DENY_FOLD.sub("", unicodedata.normalize("NFKC", value).lower())
 
 
 @lru_cache(maxsize=1)
@@ -450,6 +452,25 @@ def _normalize(spec: SourceSpec, row: Mapping[str, Any], filename: str, index: i
             "provenance": spec.provenance, "upstream_file": filename}
 
 
+@lru_cache(maxsize=1)
+def _licence_policy_sha() -> str:
+    from v5.licence_v5 import LicencePolicyV5
+    return LicencePolicyV5.load().sha256()
+
+
+def effective_policy_fingerprint(spec: SourceSpec, caller: Optional[str]) -> Optional[str]:
+    """The key stored with a quarantined file: the caller's ``policy_fingerprint`` folded with everything that can change
+    how a file's licences are read or judged: the spec's ``licence`` / ``licence_field`` and the ``licence_v5`` policy
+    digest.  Fixing the spec or the policy therefore always re-reads the file.  None (no caller fingerprint) stays None:
+    the file is always re-read."""
+    if caller is None:
+        return None
+    blob = json.dumps({"caller": caller, "licence": spec.licence, "licence_field": spec.licence_field,
+                       "licence_url": spec.licence_url, "text_field": spec.text_field,
+                       "licence_policy_v5": _licence_policy_sha()}, sort_keys=True)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
 # --------------------------------------------------------------------------- fetch
 
 Fetcher = Callable[[SourceSpec, str, Path], Path]
@@ -528,12 +549,14 @@ def iter_documents(spec: SourceSpec, scratch_dir: Path, state_path: Path, *,
     after use (even on error / early close).  ``max_docs`` limits THIS call; ``spec.max_docs`` limits the total
     across runs; a cap inside a file records a resume offset (``partial`` in the state).  ``policy_fingerprint``
     (optional string, for example the licence policy digest) lets a rerun skip files already quarantined under the same
-    fingerprint.  ``stats`` (optional dict) receives files_done, docs, skipped_rows, oversize_lines, bad_lines,
+    fingerprint; it is folded with the spec's licence fields and the licence_v5 policy digest
+    (``effective_policy_fingerprint``), so a spec or policy fix always re-reads the file.  ``stats`` (optional dict) receives files_done, docs, skipped_rows, oversize_lines, bad_lines,
     nested_lines, unknown_licence, quarantined_files, quarantined_docs, quarantined_skipped and first_row_keys (field names of the first row, for diagnosing a wrong registry field).  Before each
     fetch the free space must cover the floor plus ``spec.max_download_bytes``.  Not thread-safe: one iterator
     per scratch dir (enforced with an OS lock).
     """
     _require_enabled(spec)
+    effective_fp = effective_policy_fingerprint(spec, policy_fingerprint)
     scratch_dir, state_path = Path(scratch_dir), Path(state_path)
     stats = stats if stats is not None else {}
     stats.pop("first_row_keys", None)
@@ -554,7 +577,7 @@ def iter_documents(spec: SourceSpec, scratch_dir: Path, state_path: Path, *,
             if filename in state["completed"]:
                 continue
             qrec = state["quarantined"].get(filename)
-            if qrec is not None and policy_fingerprint is not None and qrec.get("policy") == policy_fingerprint:
+            if qrec is not None and effective_fp is not None and qrec.get("policy") == effective_fp:
                 stats["quarantined_skipped"] += 1  # same policy, same bytes at the pinned revision: same outcome
                 continue
             if (spec.max_docs is not None and total >= spec.max_docs) or (
@@ -606,7 +629,7 @@ def iter_documents(spec: SourceSpec, scratch_dir: Path, state_path: Path, *,
                 warnings.warn(f"{filename}: all {emitted} documents have an unknown licence although "
                               f"licence_field={spec.licence_field!r} is set; the file is quarantined (not marked "
                               f"complete) and is read again on the next run", RuntimeWarning, stacklevel=2)
-                state["quarantined"][filename] = {"docs": emitted, "unknown": unknown, "policy": policy_fingerprint}
+                state["quarantined"][filename] = {"docs": emitted, "unknown": unknown, "policy": effective_fp}
                 _fm.atomic_write_json(state_path, state)
                 stats["quarantined_files"] += 1
                 stats["quarantined_docs"] += emitted

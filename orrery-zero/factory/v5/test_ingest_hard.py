@@ -162,8 +162,9 @@ def test_registry_has_no_entry_decon_report_never_scans():
     scanned = {_key(r, p) for _n, r, p in decon_report._EVAL_TABLE} | {f"evalsets:{n}/problems.jsonl" for n in decon_report.PUBLIC_SETS}
     explicitly_unscanned: frozenset = frozenset()
     extra = {e["id"] for e in reg["entries"]} - scanned - explicitly_unscanned
-    assert extra == set(GENERATED_GROUP_SOURCES.values())
-    assert {e["id"] for e in reg["entries"] if e.get("kind") == "generated"} == set(GENERATED_GROUP_SOURCES.values())
+    frozen_only = {"repo:orrery-zero/tooluse/eval_tooluse.py"}  # the tooluse driver: frozen with its generator
+    assert extra == set(GENERATED_GROUP_SOURCES.values()) | frozen_only
+    assert {e["id"] for e in reg["entries"] if e.get("kind") == "generated"} == extra
 
 
 def test_generated_eval_groups_have_a_registered_source_file():
@@ -250,7 +251,7 @@ def test_quarantine_is_skipped_on_rerun_only_for_the_same_policy_fingerprint(tmp
     bad = [json.dumps({"id": str(i), "text": f"t{i}", "metadata": {"license": ""}}) for i in range(2)]
     with pytest.warns(RuntimeWarning):
         list(run(_lic_spec(), _jsonl_hub(bad), tmp_path, policy_fingerprint="p1"))
-    assert ss.quarantined_files(state)["data/a.jsonl.gz"]["policy"] == "p1"
+    assert ss.quarantined_files(state)["data/a.jsonl.gz"]["policy"] == ss.effective_policy_fingerprint(_lic_spec(), "p1")
     hub = _jsonl_hub(bad)
     stats: dict = {}
     assert list(run(_lic_spec(), hub, tmp_path, policy_fingerprint="p1", stats=stats)) == []
@@ -280,3 +281,27 @@ def test_a_capped_all_unknown_file_is_a_partial_not_a_quarantine(tmp_path):
     assert len(docs) == 2
     assert ss.quarantined_files(state) == {} and stats["quarantined_files"] == 0
     assert ss.partial_files(state) == {"data/a.jsonl.gz": {"next_row": 2, "docs": 2}}
+
+
+def test_spec_or_policy_fix_always_rereads_a_quarantined_file(tmp_path, monkeypatch):
+    bad = [json.dumps({"id": "1", "text": "t", "metadata": {"license": ""}})]
+    with pytest.warns(RuntimeWarning):
+        list(run(_lic_spec(), _jsonl_hub(bad), tmp_path, policy_fingerprint="p"))
+    # same caller fingerprint, but the spec's licence field changed: the file is read again
+    other = spec_of(file_globs=["data/*.jsonl.gz"], licence=None, licence_field="metadata.oa_license", url_field=None)
+    assert ss.effective_policy_fingerprint(other, "p") != ss.effective_policy_fingerprint(_lic_spec(), "p")
+    hub = _jsonl_hub([json.dumps({"id": "1", "text": "t", "metadata": {"oa_license": "CCBY"}})])
+    assert [d["licence"] for d in run(other, hub, tmp_path, policy_fingerprint="p")] == ["CCBY"]
+    assert hub.fetched == ["data/a.jsonl.gz"]
+    # same spec, but the licence_v5 policy digest changed
+    before = ss.effective_policy_fingerprint(_lic_spec(), "p")
+    monkeypatch.setattr(ss, "_licence_policy_sha", lambda: "0" * 64)
+    assert ss.effective_policy_fingerprint(_lic_spec(), "p") != before
+    assert ss.effective_policy_fingerprint(_lic_spec(), None) is None
+
+
+def test_denylist_folds_fullwidth_compatibility_forms():
+    fullwidth = "".join(chr(ord(c) + 0xFEE0) for c in "OpenCodeInstruct")
+    assert fullwidth != "OpenCodeInstruct"
+    with pytest.raises(ss.SourceDeniedError):
+        ss.parse_spec(base(file_globs=[f"data/{fullwidth}/*.parquet"]))

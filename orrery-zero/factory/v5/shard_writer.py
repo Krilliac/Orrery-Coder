@@ -111,6 +111,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import random
 import re
@@ -140,7 +141,8 @@ from restamp_tokenizer import NUM_FIXED_SPECIALS, PRETRAIN_ALLOWED_LOW_IDS  # no
 
 SCHEMA = "orrery-v5-family-shards-v1"
 DOC_META_SCHEMA = "orrery-v5-doc-meta-v2"
-RESUME_SCHEMA = "orrery-v5-shard-resume-v1"
+RESUME_SCHEMA = "orrery-v5-shard-resume-v2"
+_OLD_RESUME_SCHEMAS = ("orrery-v5-shard-resume-v1",)
 RESUME_NAME = "resume.json"
 STAGED_MARKER = "staged.ok"  # written once a staged build is complete and verified; see _open_resume
 POINTER_NAME = "CURRENT.json"
@@ -263,14 +265,26 @@ def _write_resume(staging: Path, state: Mapping[str, Any]) -> None:
     _fsync_dir(staging)
 
 
+_LOG = logging.getLogger(__name__)
+
+
 def _strip_resume_files(gen: Path) -> None:
     """Remove the checkpoint and the staged marker of a resumable build from a generation that was just renamed into
-    place (neither is in the manifest, so the generation's verification is unaffected)."""
+    place (neither is in the manifest, so the generation's verification is unaffected).  Best effort: a Windows
+    scanner holding one of them must not stop the CURRENT.json swap that follows, so an OSError is only logged (the
+    leftover file is harmless and ``publish_generation`` ignores it)."""
     for name in (RESUME_NAME, STAGED_MARKER):
         try:
             (gen / name).unlink()
         except FileNotFoundError:
             pass
+        except OSError as exc:
+            _LOG.warning("could not remove %s from %s (%s); the generation is complete, the file is harmless", name, gen, exc)
+
+
+def _unlink_part(path: Path) -> None:
+    """Delete one merged val doc_meta part (a seam for the crash-injection test)."""
+    path.unlink(missing_ok=True)
 
 
 def _file_sha256(path: Path) -> str:
@@ -385,10 +399,14 @@ def unreferenced_generations(family_dir: Path | str) -> list[str]:
 
 
 def remove_stale_staging(family_dir: Path | str) -> list[str]:
-    """Delete ``.staging-*`` directories left by a crashed writer.  Call only when no writer is running on this family."""
+    """Delete ``.staging-*`` directories left by a crashed writer.  Call only when no writer is running on this family.
+    A directory that holds a finished, verified build (``staged.ok``) is skipped with a warning: use ``publish_staging``."""
     removed = []
     for p in sorted(Path(family_dir).glob(STAGING_PREFIX + "*")):
         if p.is_dir():
+            if (p / STAGED_MARKER).is_file():
+                _LOG.warning("%s holds a complete, verified build (%s): not removed; finish it with publish_staging", p, STAGED_MARKER)
+                continue
             shutil.rmtree(p)
             removed.append(p.name)
     return removed
@@ -839,6 +857,9 @@ class FamilyShardWriter:
             self.staging.mkdir()
             return
         st = json.loads(rp.read_text(encoding="utf-8"))
+        if st.get("schema") in _OLD_RESUME_SCHEMAS:
+            raise ShardWriterError(f"{rp} has the old resume schema {st.get('schema')!r} (current {RESUME_SCHEMA!r}); an "
+                                   f"old checkpoint cannot be resumed: remove {self.staging} and rebuild")
         if st.get("schema") != RESUME_SCHEMA:
             raise ShardWriterError(f"{rp} has schema {st.get('schema')!r}, expected {RESUME_SCHEMA!r}")
         if st.get("fingerprint") != self._fingerprint():
@@ -1149,11 +1170,13 @@ class FamilyShardWriter:
             # Verified. The merged parts are redundant now. resume.json stays until the rename has succeeded, and the
             # marker tells a later writer with this resume_id that the directory is a finished build (publish_staging),
             # not something to resume or wipe.
-            for name in self._val_part_files:
-                (self.staging / name).unlink(missing_ok=True)
+            # The marker is written and fsynced FIRST: a crash between it and the part deletes still leaves a directory
+            # a rerun recognises as a finished build (publish_staging), never one it would resume or wipe.
             (self.staging / STAGED_MARKER).write_text(manifest_sha, encoding="utf-8")
             _fsync_path(self.staging / STAGED_MARKER)
             _fsync_dir(self.staging)
+            for name in self._val_part_files:
+                _unlink_part(self.staging / name)
         name = self.generation_name or f"gen-{manifest_sha[:16]}"
         gens = self.family_dir / GENERATIONS_DIR
         gens.mkdir(exist_ok=True)

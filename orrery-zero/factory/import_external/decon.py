@@ -84,26 +84,62 @@ def required_eval_keys() -> frozenset[str]:
 # detected, but it is NOT an eval file: it is never handed to the base decontaminator (which would parse it as JSON);
 # the group's records come from ``_generated_values``.
 GENERATED_KIND = "generated"
-TOOLUSE_PER_FAMILY = 20  # the same default as v5.decon_report --tooluse-per-family
+TOOLUSE_PER_FAMILY = 20  # the same default as v5.decon_report --tooluse-per-family; >= eval_tooluse's and the README's (tested)
 
 
-def _generated_values(entry_id: str) -> list[Any]:
-    """The records of a generated eval group, as plain JSON-like values (fail closed when the generator is unusable)."""
+TOOLUSE_DRIVER_SUFFIX = ":orrery-zero/tooluse/eval_tooluse.py"
+TOOLUSE_TASKS_SUFFIX = ":orrery-zero/tooluse/tasks.py"
+TOOL_BENCH_SUFFIX = ":orrery/tool_bench.py"
+
+
+def _same_source(module: Any, frozen: Path, what: str) -> None:
+    """The generator that runs must be the file the registry froze: same bytes (the module is imported through sys.path,
+    the frozen file through the registry root; the two may be different checkouts)."""
+    loaded = Path(module.__file__)
+    if _sha256_file(loaded) != _sha256_file(frozen):
+        raise EvalFreezeError(f"generated eval group {what}: the imported generator {loaded} differs from the frozen "
+                              f"registry file {frozen}")
+
+
+def _entry_path(paths: dict[str, Path], suffix: str) -> Optional[Path]:
+    return next((p for k, p in paths.items() if k.endswith(suffix)), None)
+
+
+def _generated_values(entry_id: str, paths: Optional[dict[str, Path]] = None) -> list[Any]:
+    """The records of a generated eval group, as plain JSON-like values (fail closed when the generator is unusable).
+    ``paths`` maps every generated entry id to its resolved registry file; the imported generator modules must be
+    byte-identical to them.  The tooluse driver entry (``eval_tooluse.py``, which holds HELDOUT_SEED0 and
+    ``heldout_tasks``) is frozen with the generator but yields no records of its own."""
+    paths = paths or {}
     try:
         for p in (str(reuse.REPO_ROOT), str(reuse.REPO_ROOT / "orrery-zero")):
             if p not in sys.path:
                 sys.path.insert(0, p)
-        if entry_id.endswith(":orrery/tool_bench.py"):
+        if entry_id.endswith(TOOL_BENCH_SUFFIX):
             from orrery import tool_bench
+            if entry_id in paths:
+                _same_source(tool_bench, paths[entry_id], entry_id)
             return [{"id": t.id, "prompt": t.prompt, "files": dict(t.sandbox_files), "public_tests": list(t.public_tests),
                      "hidden_tests": list(t._hidden_tests), "edits": [list(e) for e in t._edits]} for t in tool_bench.tasks()]
-        if entry_id.endswith(":orrery-zero/tooluse/tasks.py"):
+        if entry_id.endswith(TOOLUSE_DRIVER_SUFFIX):
+            return []
+        if entry_id.endswith(TOOLUSE_TASKS_SUFFIX):
             from tooluse import eval_tooluse as E
-            out = [{"id": f"{t.family}-{t.seed}", "prompt": t.prompt, "files": dict(t.files),
-                    "steps": {k: list(v) for k, v in t.steps.items()}} for t in E.heldout_tasks(TOOLUSE_PER_FAMILY)]
-            if not out:
-                raise EvalFreezeError("the tooluse held-out generator produced no tasks")
-            return out
+            from tooluse import tasks as T
+            if entry_id in paths:
+                _same_source(T, paths[entry_id], entry_id)
+            driver = _entry_path(paths, TOOLUSE_DRIVER_SUFFIX)
+            if paths and driver is None:
+                raise EvalFreezeError("the tooluse held-out group must also freeze eval_tooluse.py (HELDOUT_SEED0, heldout_tasks)")
+            if driver is not None:
+                _same_source(E, driver, "eval_tooluse.py")
+            tasks = E.heldout_tasks(TOOLUSE_PER_FAMILY)
+            seen = {t.family for t in tasks}
+            empty = [f for f in T.HELDOUT_FAMILIES if f not in seen]
+            if empty:  # heldout_tasks skips a family this host cannot run (no git); a silent gap is an unprotected eval
+                raise EvalFreezeError(f"tooluse held-out families produced no tasks: {empty}")
+            return [{"id": f"{t.family}-{t.seed}", "prompt": t.prompt, "files": dict(t.files),
+                     "steps": {k: list(v) for k, v in t.steps.items()}} for t in tasks]
     except EvalFreezeError:
         raise
     except Exception as exc:
@@ -142,6 +178,9 @@ def _resolve(entry: dict[str, Any], registry_path: Path, reg: dict[str, Any]) ->
             return Path(env) / p
         if spec.get("fallback") == "repo":
             return reuse.REPO_ROOT / p
+        if spec.get("fallback") == "work":  # the shared work-folder resolver (ORRERY_WORK_ROOT, then the publish-orrery parent)
+            from orrery.artifact_paths import resolve_work_root
+            return resolve_work_root(reuse.REPO_ROOT) / p
         raise EvalFreezeError(f"eval {entry.get('id')}: set the environment variable {spec.get('env')} for root {root_name!r}")
     root = os.environ.get(reg.get("env_root") or "")
     return (Path(root) if root else registry_path.parent) / p
@@ -497,6 +536,7 @@ class DeconSuite:
         verify_freeze(freeze, registry_path)
         files = [(_resolve(e, Path(registry_path), freeze), e) for e in freeze["entries"] if e.get("kind") != GENERATED_KIND]
         generated = [e for e in freeze["entries"] if e.get("kind") == GENERATED_KIND]
+        gen_paths = {e["id"]: _resolve(e, Path(registry_path), freeze) for e in generated}
         base = None
         if with_base:
             from orrery.wasi_factory import OrreryZeroDecontaminator
@@ -515,7 +555,7 @@ class DeconSuite:
             for p, e in files:
                 yield e, _iter_json_values(p)
             for e in generated:  # covered here; the base covers tool_bench itself through _ingest_tool_bench
-                yield e, _generated_values(e["id"])
+                yield e, _generated_values(e["id"], gen_paths)
 
         for e, vals in _sources():
             for val in vals:

@@ -308,7 +308,7 @@ def test_a_checkpoint_naming_a_part_outside_the_directory_is_refused(sep_tok, tm
     st = json.loads(rp.read_text(encoding="utf-8"))
     st["val"]["parts"][0] = "../escape.parquet"
     rp.write_text(json.dumps(st), encoding="utf-8")
-    with pytest.raises(Exception, match="escape|plain|name"):
+    with pytest.raises(ValueError, match="must be a plain file name"):
         _writer(fam, tok_dir, tok, resume_id="b1")
 
 
@@ -348,3 +348,75 @@ def test_a_successful_publish_leaves_no_marker(sep_tok, tmp_path):
         w.close()
     gen = sw.current_generation(fam)
     assert not (gen / sw.STAGED_MARKER).exists() and not (gen / "resume.json").exists()
+
+
+# --------------------------------------------------------------------------- review cycle 3
+
+def test_a_crash_between_the_marker_and_the_part_deletes_still_points_at_publish_staging(sep_tok, tmp_path, monkeypatch):
+    tok_dir, tok = sep_tok
+    fam = tmp_path / "fam"
+
+    def boom(path):
+        raise OSError("injected crash while deleting the merged val parts")
+
+    monkeypatch.setattr(sw, "_unlink_part", boom)
+    w = _writer(fam, tok_dir, tok, resume_id="b1")
+    _feed(w, tok, _docs("wiki", 60))
+    with pytest.raises(OSError, match="injected"):
+        w.close()
+    staging = fam / f"{sw.STAGING_PREFIX}resume-b1"
+    assert (staging / sw.STAGED_MARKER).is_file() and list(staging.glob("*.part*"))  # marker first, parts still there
+    monkeypatch.undo()
+    with pytest.raises(sw.ShardWriterError, match="publish_staging"):
+        _writer(fam, tok_dir, tok, resume_id="b1")
+    assert staging.is_dir()
+    gen = sw.publish_staging(fam, staging.name, family="wiki")
+    verify_manifest(gen, tokenizer_dir=tok_dir)
+
+
+def test_remove_stale_staging_skips_a_finished_staged_build(sep_tok, tmp_path, monkeypatch, caplog):
+    tok_dir, tok = sep_tok
+    fam = tmp_path / "fam"
+    monkeypatch.setattr(sw, "_rename_with_retry", lambda s, d: (_ for _ in ()).throw(OSError("injected")))
+    w = _writer(fam, tok_dir, tok, resume_id="b1")
+    _feed(w, tok, _docs("wiki", 60))
+    with pytest.raises(sw.ShardWriterError):
+        w.close()
+    monkeypatch.undo()
+    (fam / ".staging-deadbeef").mkdir()
+    with caplog.at_level("WARNING"):
+        assert sw.remove_stale_staging(fam) == [".staging-deadbeef"]
+    assert (fam / f"{sw.STAGING_PREFIX}resume-b1" / "manifest.json").is_file()
+    assert "publish_staging" in caplog.text
+
+
+def test_a_locked_resume_file_cannot_stop_the_pointer_swap(sep_tok, tmp_path, monkeypatch, caplog):
+    tok_dir, tok = sep_tok
+    fam = tmp_path / "fam"
+    real = Path.unlink
+
+    def locked(self, *a, **k):
+        if self.name == "resume.json":
+            raise PermissionError("injected: a scanner holds the file")
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(Path, "unlink", locked)
+    with caplog.at_level("WARNING"):
+        with _writer(fam, tok_dir, tok, resume_id="b1") as w:
+            _feed(w, tok, _docs("wiki", 60))
+            w.close()
+    monkeypatch.undo()
+    gen = sw.current_generation(fam)  # CURRENT.json was swapped
+    verify_manifest(gen, tokenizer_dir=tok_dir)
+    assert "could not remove resume.json" in caplog.text
+
+
+def test_an_old_resume_schema_is_refused_with_a_clear_message(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
+    fam = _crash_after(tmp_path, tok_dir, tok, _docs("wiki", 150), 97)
+    rp = fam / f"{sw.STAGING_PREFIX}resume-b1" / "resume.json"
+    st = json.loads(rp.read_text(encoding="utf-8"))
+    st["schema"] = "orrery-v5-shard-resume-v1"
+    rp.write_text(json.dumps(st), encoding="utf-8")
+    with pytest.raises(sw.ShardWriterError, match="old resume schema"):
+        _writer(fam, tok_dir, tok, resume_id="b1")
