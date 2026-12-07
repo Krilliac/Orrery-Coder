@@ -1328,7 +1328,7 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
         )
         base_lrs = [float(g["lr"]) for g in opt.param_groups]
         if compile_scope(spec["compile_mode"]) == "transformer-blocks" and device.type == "cuda":
-            _compile_blocks(model)  # the trainer's own helper: torch.compile(dynamic=False) per block, in place
+            _compile_blocks(model)  # the trainer's helper: torch.compile(dynamic=False) per block, in place, and it raises the dynamo recompile limit to the block-call count (the default 8 would leave blocks 9+ eager)
             compiled = True
 
         warmup = max(1, round(WARMUP_FRAC * total_steps))

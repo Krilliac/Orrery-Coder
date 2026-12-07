@@ -714,8 +714,10 @@ class HybridMuonAdamW(Optimizer):
         if ns_bucket_bytes is not None and int(ns_bucket_bytes) < 1:
             raise ValueError(f"ns_bucket_bytes must be a positive byte count or None, got {ns_bucket_bytes!r}")
         # Cap on the fp32 bytes of matrices stacked into one batched NS call (None = one call per shape bucket). A
-        # parameter is never split across calls, so one larger than the cap runs alone. Exact: every matrix is
-        # orthogonalised independently of its batch neighbours.
+        # parameter is never split across calls, so one larger than the cap runs alone. Per matrix the math is the
+        # same, but batched matmul results can differ at ULP level with the batch size (about 2e-7 on CPU fp32), and
+        # with bf16 state + NorMuon the cap also reorders the stochastic-rounding draws (about 3e-5): a run resumed
+        # under another cap is not bit-for-bit the run it continues.
         self.ns_bucket_bytes = None if ns_bucket_bytes is None else int(ns_bucket_bytes)
         self.compile_ns = bool(compile_ns)
         # Training-dynamics options (all default to the original behaviour). Instance attributes, not param-group
