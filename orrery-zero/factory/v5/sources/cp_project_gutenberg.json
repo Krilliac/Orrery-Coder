@@ -1,0 +1,29 @@
+{
+  "attribution_text": "",
+  "dataset_id": "common-pile/project_gutenberg_filtered",
+  "disabled_reason": "",
+  "enabled": true,
+  "exclude_globs": [],
+  "family": "books_pd",
+  "file_globs": [
+    "project_gutenberg-dolma-*.json.gz"
+  ],
+  "gated": false,
+  "id_field": "id",
+  "licence": null,
+  "licence_field": "metadata.license",
+  "licence_url": "https://huggingface.co/datasets/common-pile/project_gutenberg_filtered",
+  "max_docs": null,
+  "max_download_bytes": 4294967296,
+  "max_files": null,
+  "name": "cp_project_gutenberg",
+  "notes": "Common Pile v0.1 Project Gutenberg (filtered). Fields text, id, metadata.license, metadata.url confirmed on a real 5-doc sample of project_gutenberg-dolma-0014.json.gz (2026-12-06).",
+  "provenance": "human",
+  "revision": "3cdf6879c807f4e4e063f2ceb23bc268d8c29ab7",
+  "schema": "orrery-v5-source-v1",
+  "text_field": "text",
+  "unverified_fields": [
+    "licence_field vocabulary: only ['Public Domain'] seen in a 5-doc sample of project_gutenberg-dolma-0014.json.gz (2026-12-06); other values in the dataset not read"
+  ],
+  "url_field": "metadata.url"
+}

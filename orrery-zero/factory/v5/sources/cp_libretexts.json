@@ -1,0 +1,29 @@
+{
+  "attribution_text": "",
+  "dataset_id": "common-pile/libretexts_filtered",
+  "disabled_reason": "",
+  "enabled": true,
+  "exclude_globs": [],
+  "family": "textbooks",
+  "file_globs": [
+    "libretexts-*.json.gz"
+  ],
+  "gated": false,
+  "id_field": "id",
+  "licence": null,
+  "licence_field": "metadata.license",
+  "licence_url": "https://huggingface.co/datasets/common-pile/libretexts_filtered",
+  "max_docs": null,
+  "max_download_bytes": 4294967296,
+  "max_files": null,
+  "name": "cp_libretexts",
+  "notes": "Common Pile v0.1 LibreTexts (filtered). Fields text, id, metadata.license, metadata.url confirmed on a real 5-doc sample of libretexts-0000.json.gz (2026-12-06).",
+  "provenance": "human",
+  "revision": "70388bca52b4a93515e14b1d56618fd7944988fd",
+  "schema": "orrery-v5-source-v1",
+  "text_field": "text",
+  "unverified_fields": [
+    "licence_field vocabulary: only ['Creative Commons - Attribution - https://creativecommons.org/licenses/by/4.0/'] seen in a 5-doc sample of libretexts-0000.json.gz (2026-12-06); other values in the dataset not read"
+  ],
+  "url_field": "metadata.url"
+}

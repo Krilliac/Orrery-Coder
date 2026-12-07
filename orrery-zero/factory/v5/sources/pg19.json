@@ -1,0 +1,30 @@
+{
+  "attribution_text": "PG-19 (DeepMind), built from Project Gutenberg books published before 1919.",
+  "dataset_id": "deepmind/pg19",
+  "disabled_reason": "deepmind/pg19 is a loading-script dataset: the Hub repo holds only file-name lists (data/*_files.txt) and pg19.py, the books live in a GCS bucket, and refs/convert/parquet holds no parquet files. The adapter reads Hub files only. Project Gutenberg text is covered by cp_project_gutenberg; enable this entry only after a pinned parquet/jsonl mirror is chosen.",
+  "enabled": false,
+  "exclude_globs": [],
+  "family": "books_pd",
+  "file_globs": [
+    "data/*.txt"
+  ],
+  "gated": false,
+  "id_field": null,
+  "licence": "public-domain-us",
+  "licence_field": null,
+  "licence_url": "https://huggingface.co/datasets/deepmind/pg19",
+  "max_docs": null,
+  "max_download_bytes": 4294967296,
+  "max_files": null,
+  "name": "pg19",
+  "notes": "Disabled placeholder so the family is registered. The Hub repo's own licence tag is apache-2.0.",
+  "provenance": "human",
+  "revision": "4d28bd77e66947ad3835cf78ed7aaeb4dd87ad8b",
+  "schema": "orrery-v5-source-v1",
+  "text_field": "text",
+  "unverified_fields": [
+    "licence: 'public-domain-us' is the intended label for pre-1919 Gutenberg books; the dataset card tag says apache-2.0 for the compilation and the per-book status was not read",
+    "text_field/file_globs: placeholders, there is no readable data file at this revision"
+  ],
+  "url_field": null
+}
