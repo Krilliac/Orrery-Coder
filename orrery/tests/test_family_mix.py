@@ -459,7 +459,7 @@ def test_train_lm_smoke_with_data_families_saves_and_resumes_the_mixed_state(run
     assert set(ls["families"]) == {"alpha", "beta"}
     assert sum(ls["tokens"]) == 3 * 32
     fams = state["extra"]["run_config"]["data_order"]["families"]
-    assert [(f["name"], f["weight"]) for f in fams] == [("alpha", 2.0), ("beta", 1.0)]
+    assert [(f["name"], f["weight"]) for f in fams] == [("alpha", round(2.0 / 3.0, 12)), ("beta", round(1.0 / 3.0, 12))]  # recorded normalized
     assert [f["manifest_sha256"] for f in fams] == [_sha(run_env["data"] / "manifest.json"), _sha(second / "manifest.json")]
     assert ls["manifest_sha256"] == [f["manifest_sha256"] for f in fams]
     mix_logs = [json.loads(l) for l in (run_env["out"] / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if '"family_mix"' in l]
@@ -905,3 +905,214 @@ def test_shard_only_flag_error_names_both_data_sources():
     args = train_lm.build_arg_parser().parse_args(["--randomize-data-order"])
     with pytest.raises(ValueError, match="--data-dir or --data-families"):
         train_lm._validate_run_args(args)
+
+
+# ====================================================================================== review fixes (F2 round 3)
+
+
+def _read_train_records(run_env) -> list[dict]:
+    return [json.loads(l) for l in (run_env["out"] / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
+
+
+def _capture_step(monkeypatch, masks):
+    """Record every micro-batch (after masking), a pre-step copy of the model and the first step's pre-clip gradients.
+
+    ``masks[k]`` is ``"half"`` (row 0 unsupervised), ``"all"`` (nothing supervised), ``"prefix"`` (the first 8 positions
+    of every row unsupervised, as a loss-mask sidecar would) or ``None`` for micro-batch ``k``.
+    """
+    import copy
+
+    rec: dict = {"xy": [], "snap": None, "model": None, "grads": None}
+    orig_next = MixedFamilyLoader.next_batch
+    count = {"n": 0}
+
+    def masked_next(self, device):
+        x, y = orig_next(self, device)[:2]
+        mode = masks[count["n"]] if count["n"] < len(masks) else None
+        count["n"] += 1
+        y = y.clone()
+        if mode == "half":
+            y[0, :] = -100
+        elif mode == "all":
+            y[:, :] = -100
+        elif mode == "prefix":
+            y[:, :8] = -100
+        rec["xy"].append((x.clone(), y.clone()))
+        return x, y
+
+    monkeypatch.setattr(MixedFamilyLoader, "next_batch", masked_next)
+    orig_fwd = train_lm.OrreryForCausalLM.forward
+
+    def fwd(self, *a, **k):
+        if self.training and rec["snap"] is None:
+            rec["snap"] = copy.deepcopy(self)
+            rec["model"] = self
+        return orig_fwd(self, *a, **k)
+
+    monkeypatch.setattr(train_lm.OrreryForCausalLM, "forward", fwd)
+    orig_clip = torch.nn.utils.clip_grad_norm_
+
+    def clip(params, max_norm, *a, **k):
+        params = list(params)
+        if rec["grads"] is None:
+            ids = {id(p): n for n, p in rec["model"].named_parameters()}
+            rec["grads"] = {ids[id(p)]: p.grad.detach().clone() for p in params if p.grad is not None}
+        return orig_clip(params, max_norm, *a, **k)
+
+    monkeypatch.setattr(torch.nn.utils, "clip_grad_norm_", clip)
+    return rec
+
+
+def _one_big_backward(rec, accum, mu_coef=0.0):
+    """The reference: a single forward/backward over the concatenated micro-batches (CE = supervised-token-weighted mean)."""
+    ref = rec["snap"]
+    ref.zero_grad(set_to_none=True)
+    xs = torch.cat([x for x, _ in rec["xy"][:accum]])
+    ys = torch.cat([y for _, y in rec["xy"][:accum]])
+    out = ref(input_ids=xs, labels=ys)
+    loss = out.loss
+    mu_value = 0.0
+    if mu_coef > 0.0:
+        from orrery.optim_extras import mu_loss
+
+        mu_term = mu_loss(ref.get_input_embeddings().weight, mu_coef)
+        mu_value = float(mu_term)
+        loss = loss + mu_term
+    loss.backward()
+    return float(out.loss), mu_value, {n: p.grad.detach().clone() for n, p in ref.named_parameters() if p.grad is not None}
+
+
+@pytest.mark.parametrize(
+    "mu_coef, masks",
+    [(0.0, [None, "half", "all"]), (500.0, [None, "half", "all"]), (0.0, ["prefix", "half", None])],
+    ids=["plain", "mu_loss", "prefix_mask"],
+)
+def test_family_step_gradient_and_logged_losses_equal_one_big_batch(run_env, monkeypatch, mu_coef, masks):
+    """grad_accum 3 with a full, a half-masked and a fully masked micro-batch.
+
+    The accumulated, normalized gradient must equal one backward over the concatenated batch (kills an un-normalized
+    gradient), the logged ``ce_loss`` must be the normalized pure CE (kills an un-normalized or overwritten ce), and the
+    mu term must enter once per step, not once per micro-batch divided by ``grad_accum``.
+    """
+    second = _second_family(run_env)
+    rec = _capture_step(monkeypatch, masks)
+    extra = ["--mu-loss-coef", str(mu_coef)] if mu_coef else []
+    train_lm.main(_families_arg(run_env, second) + ["--steps", "1", "--grad-accum", "3", "--save-state-every", "0", *extra])
+    train = next(r for r in _read_train_records(run_env) if r.get("event") == "train")
+    ref_ce, ref_mu, ref_grads = _one_big_backward(rec, 3, mu_coef)
+    got = rec["grads"]
+    assert got and set(got) == set(ref_grads), "the step's gradients were not captured"
+    max_ref = max(float(g.abs().max()) for g in ref_grads.values())
+    assert max_ref > 0.0
+    for name, g in got.items():
+        diff = float((g - ref_grads[name]).abs().max())
+        assert diff <= 1e-5 * max(max_ref, 1.0), (name, diff, max_ref)
+    assert abs(train["ce_loss"] - ref_ce) < 2e-4, (train["ce_loss"], ref_ce)  # the pure CE, normalized
+    assert abs(train["loss"] - (ref_ce + ref_mu)) < 2e-4, (train["loss"], ref_ce, ref_mu)
+    assert abs((train["loss"] - train["ce_loss"]) - ref_mu) < 2e-4  # ce is kept apart from the mu term in the loss
+    if mu_coef:
+        assert ref_mu > 1e-3  # the case is only meaningful when the mu term is visible
+
+
+def test_val_tokens_budget_is_split_by_weight_over_families(run_env, monkeypatch):
+    second = _second_family(run_env)
+    seen: list[list[tuple[str, int]]] = []
+    orig = train_lm.evaluate_val_families
+
+    def spy(model, groups, device):
+        seen.append([(n, sum(int(b.shape[0]) for b in batches)) for n, _w, batches in groups])
+        return orig(model, groups, device)
+
+    monkeypatch.setattr(train_lm, "evaluate_val_families", spy)
+    val_tokens = 9 * 16  # nine sequences of --seq-len 16, no --val-batches
+    train_lm.main(_families_arg(run_env, second, 2.0, 1.0) + ["--steps", "1", "--save-state-every", "0", "--val-tokens", str(val_tokens)])
+    assert seen[0] == [("alpha", 6), ("beta", 3)]  # proportional to the weights and summing to the whole budget
+    seen.clear()
+    train_lm.main(_families_arg(run_env, second, 50.0, 1.0) + ["--steps", "1", "--save-state-every", "0", "--val-tokens", str(val_tokens), "--new-run"])
+    assert seen[0] == [("alpha", 8), ("beta", 1)]  # a light family keeps at least one sequence
+    assert sum(n for _f, n in seen[0]) == 9
+
+
+def test_each_family_is_validated_on_its_own_val_shard(run_env, monkeypatch):
+    from orrery.data_pipeline import load_val_batches
+
+    second = _second_family(run_env)
+    seen: list[list[tuple[str, list[torch.Tensor]]]] = []
+    orig = train_lm.evaluate_val_families
+
+    def spy(model, groups, device):
+        seen.append([(n, [b.clone() for b in batches]) for n, _w, batches in groups])
+        return orig(model, groups, device)
+
+    monkeypatch.setattr(train_lm, "evaluate_val_families", spy)
+    train_lm.main(_families_arg(run_env, second, 2.0, 1.0) + ["--steps", "1", "--save-state-every", "0", "--val-batches", "5"])
+    budgets = {"alpha": 3, "beta": 2}
+    wanted = {}
+    for name, fam_dir in (("alpha", run_env["data"]), ("beta", second)):
+        manifest = json.loads((fam_dir / "manifest.json").read_text(encoding="utf-8"))
+        wanted[name] = load_val_batches(fam_dir / manifest["shards"]["val"]["filename"], seq_len=16, batch_size=2, max_batches=budgets[name])
+    groups = dict(seen[0])
+    assert set(groups) == {"alpha", "beta"}
+    for name, batches in groups.items():
+        assert len(batches) == len(wanted[name])
+        assert all(torch.equal(a, b) for a, b in zip(batches, wanted[name])), name
+    # the two shards really differ, so "every family scored on family 0's shard" cannot pass
+    assert not torch.equal(wanted["alpha"][0], wanted["beta"][0])
+
+
+def test_data_families_refuse_the_world_size_environment_variable(run_env, monkeypatch):
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    with pytest.raises(ValueError, match="multi-rank family draw is not implemented"):
+        train_lm.main(_families_arg(run_env, _second_family(run_env)) + ["--steps", "1", "--world-size", "1"])
+
+
+def test_doc_shuffle_needs_the_doc_start_id_in_every_familys_first_shard(run_env):
+    second = _second_family(run_env)
+    mpath = second / "manifest.json"
+    manifest = json.loads(mpath.read_text(encoding="utf-8"))
+    for info in [manifest["shards"]["val"], manifest["shards"]["train"]]:
+        path = second / info["filename"]
+        toks = np.fromfile(path, dtype="<u2")
+        toks[toks == BOS] = 7  # the manifest still says <bos> opens documents, but the shards never contain it
+        toks.tofile(path)
+        info["sha256"] = _sha(path)
+    mpath.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"document-start id .* does not occur"):
+        train_lm.main(_families_arg(run_env, second) + ["--steps", "1", "--doc-shuffle", "--save-state-every", "0"])
+
+
+def test_data_order_records_normalized_weights_so_scaled_mixes_resume(run_env):
+    second = _second_family(run_env)
+    base = ["--steps", "2", "--save-state-every", "0"]
+    train_lm.main(_families_arg(run_env, second, 2.0, 1.0) + base)
+    state_file = run_env["out"] / "training_state.pt"
+    recorded = load_state_file(state_file)["extra"]["run_config"]["data_order"]["families"]
+    assert [f["weight"] for f in recorded] == [pytest.approx(2.0 / 3.0), pytest.approx(1.0 / 3.0)]
+    # the same mix written as [4, 2] resumes (data_order and the loader both compare after normalizing)
+    train_lm.main(_families_arg(run_env, second, 4.0, 2.0) + base + ["--resume-state", str(state_file)])
+    # a different ratio is refused
+    with pytest.raises(ValueError, match="data_order"):
+        train_lm.main(_families_arg(run_env, second, 3.0, 1.0) + base + ["--resume-state", str(state_file)])
+
+
+def test_non_list_manifest_digests_in_a_loader_state_are_a_value_error(tmp_path):
+    with _members_with_sha(tmp_path, ["a" * 64, "b" * 64], tag="nl") as a:
+        _stream(a, 2)
+        state = a.state_dict()
+    with _members_with_sha(tmp_path, ["a" * 64, "b" * 64], tag="nl") as b:
+        for bad in (5, "ab", None, {"x": 1}):
+            broken = dict(state)
+            broken["manifest_sha256"] = bad
+            with pytest.raises(ValueError, match="manifest_sha256"):
+                b.load_state_dict(broken)
+
+
+def test_family_validation_total_uses_unrounded_losses(monkeypatch):
+    # per-family values as reported (rounded to 4 places) and as measured; the weighted total must come from the measured ones:
+    # (3 * 1.000049 + 1.00014) / 4 = 1.0000718 -> 1.0001, whereas the rounded pair would give (3 * 1.0 + 1.0001) / 4 -> 1.0
+    calls = iter([{"val_loss": 1.0, "_raw_val_loss": 1.000049, "val_ppl": 1.0, "val_batches": 1, "val_tokens": 4},
+                  {"val_loss": 1.0001, "_raw_val_loss": 1.00014, "val_ppl": 1.0, "val_batches": 1, "val_tokens": 4}])
+    monkeypatch.setattr(train_lm, "evaluate_val", lambda model, batches, device, **kw: next(calls))
+    res = train_lm.evaluate_val_families(None, [("a", 3.0, [torch.zeros(1, 4)]), ("b", 1.0, [torch.zeros(1, 4)])], torch.device("cpu"))
+    assert res["val_loss"] == 1.0001
+    assert "_raw_val_loss" not in json.dumps(res)

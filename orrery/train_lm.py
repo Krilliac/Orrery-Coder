@@ -1472,8 +1472,13 @@ def plain_linear_forward(model: torch.nn.Module) -> Iterator[int]:
 
 
 @torch.no_grad()
-def evaluate_val(model: OrreryForCausalLM, val_batches: list[torch.Tensor], device: torch.device) -> dict[str, Any]:
-    """Evaluate pure next-token cross-entropy (`out.ce_loss`, fallback `out.loss`) with zero aux/MTP pollution."""
+def evaluate_val(
+    model: OrreryForCausalLM, val_batches: list[torch.Tensor], device: torch.device, *, with_raw: bool = False
+) -> dict[str, Any]:
+    """Evaluate pure next-token cross-entropy (`out.ce_loss`, fallback `out.loss`) with zero aux/MTP pollution.
+
+    ``with_raw`` adds the unrounded mean as ``_raw_val_loss`` (for weighted totals); the default result is unchanged.
+    """
     was_training = model.training
     model.eval()
     raw_model = unwrap_model(model)
@@ -1518,12 +1523,15 @@ def evaluate_val(model: OrreryForCausalLM, val_batches: list[torch.Tensor], devi
             f"at least 2 tokens). Check val.bin and --val-tokens / --val-batches against --seq-len."
         )
     mean_loss = float((loss_sum_t / val_tokens).item())
-    return {
+    result = {
         "val_loss": round(mean_loss, 4),
         "val_ppl": round(math.exp(min(20.0, mean_loss)), 2),
         "val_batches": len(val_batches),
         "val_tokens": val_tokens,
     }
+    if with_raw:
+        result["_raw_val_loss"] = mean_loss
+    return result
 
 
 def split_budget_by_weight(total: int, weights: list[float], *, at_least_one: bool = True) -> list[int]:
@@ -1563,9 +1571,9 @@ def evaluate_val_families(
     ``sum(weight_i * loss_i) / sum(weight_i)`` (the loss under the training mix), and ``family_val_loss`` lists every
     family's own loss. ``val_batches`` / ``val_tokens`` are the sums over families.
     """
-    per_family = {name: evaluate_val(model, batches, device) for name, _w, batches in groups}
+    per_family = {name: evaluate_val(model, batches, device, with_raw=True) for name, _w, batches in groups}
     wsum = math.fsum(w for _n, w, _b in groups)
-    total = math.fsum(w * per_family[n]["val_loss"] for n, w, _b in groups) / wsum
+    total = math.fsum(w * per_family[n]["_raw_val_loss"] for n, w, _b in groups) / wsum
     return {
         "val_loss": round(total, 4),
         "val_ppl": round(math.exp(min(20.0, total)), 2),
@@ -2494,7 +2502,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--allow-resume-mismatch",
         action="store_true",
         help="Resume even if preset/optimizer/shape/schedule/length/weight-decay/seed/architecture arguments "
-        "differ from the saved run (a changed learning rate never needs this: it is applied and logged)",
+        "differ from the saved run (a changed learning rate never needs this: it is applied and logged). With "
+        "--data-families it also waives later families' manifest digests; family 0's manifest is checked by the "
+        "checkpoint itself and cannot be waived",
     )
     parser.add_argument(
         "--allow-incomplete-data",
@@ -3152,9 +3162,13 @@ def _data_order_config(args: argparse.Namespace) -> dict[str, Any]:
     if sidecar_names:
         cfg["sidecars"] = sorted(sidecar_names)
     if getattr(args, "data_families", None) is not None:
+        # Weights are recorded normalized (to 12 places), so [2, 1] and [4, 2] resume as the same mix, as the loader's own check does.
+        specs = parse_family_specs(args.data_families)
+        total_w = math.fsum(f.weight for f in specs)
+        probs = [round(f.weight / total_w, 12) for f in specs]
         cfg["families"] = [
-            {"name": f.name, "weight": f.weight, "manifest_sha256": compute_file_sha256(f.manifest)}
-            for f in parse_family_specs(args.data_families)
+            {"name": f.name, "weight": w, "manifest_sha256": compute_file_sha256(f.manifest)}
+            for f, w in zip(specs, probs)
         ]
         cfg["family_exhaustion"] = _family_exhaustion(args)
     return cfg
@@ -4429,7 +4443,7 @@ def _main_body(
                 local_step_tokens = 0
                 # --data-families: each micro-batch weighs by its supervised-token count (see below); default path unchanged.
                 token_weighted = bool(family_specs)
-                step_weight = 0.0
+                step_weight_t = torch.zeros((), device=device, dtype=torch.float32)
                 for micro_idx in range(args.grad_accum):
                     if shard_loader is not None:
                         x, y = shard_loader.next_batch(device)[:2]  # a loader with sidecars returns (x, y, side); the loss mask is already in y
@@ -4452,9 +4466,10 @@ def _main_body(
                                 # (relative to a fully supervised batch, which keeps the factor <= 1); the step then
                                 # divides by the summed weights. A family with fewer supervised tokens per batch no
                                 # longer counts more per token.
-                                micro_weight = float((y[:, 1:] != -100).sum().item()) / float(max(1, y.shape[0] * (y.shape[1] - 1)))
-                                step_weight += micro_weight
-                                loss = out.loss * micro_weight
+                                # Kept on the device (no host sync per micro-batch).
+                                micro_weight = (y[:, 1:] != -100).sum().to(torch.float32) / float(max(1, y.shape[0] * (y.shape[1] - 1)))
+                                step_weight_t = step_weight_t + micro_weight
+                                loss = out.loss * micro_weight.to(out.loss.dtype)
                             else:
                                 micro_weight = 1.0 / args.grad_accum
                                 loss = out.loss / args.grad_accum
@@ -4475,13 +4490,13 @@ def _main_body(
                 if token_weighted:
                     # Normalize by the step's total supervised weight: the losses and the accumulated gradients become the
                     # supervised-token-weighted mean over the step's micro-batches. (Multi-rank is refused with families.)
-                    inv_weight = 1.0 / max(step_weight, 1e-12)
+                    inv_weight = 1.0 / step_weight_t.clamp(min=1e-12)
                     step_loss_t = step_loss_t * inv_weight
                     step_ce_t = step_ce_t * inv_weight
                     step_mtp_t = step_mtp_t * inv_weight
-                    for prm in model.parameters():
-                        if prm.grad is not None:
-                            prm.grad.mul_(inv_weight)
+                    step_grads = [prm.grad for prm in model.parameters() if prm.grad is not None]
+                    if step_grads:
+                        torch._foreach_mul_(step_grads, inv_weight)
 
                 if ddp_active:
                     missing_grads = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]

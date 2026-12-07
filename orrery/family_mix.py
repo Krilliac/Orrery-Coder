@@ -416,7 +416,9 @@ class MixedFamilyLoader:
                 f"mixed-family weights mismatch on loader restore: checkpoint={saved_weights!r}, current={list(self.weights)!r} "
                 f"(compared after normalizing)"
             )
-        if not self.allow_manifest_mismatch and list(state["manifest_sha256"]) != list(self.manifest_sha256):
+        if not self.allow_manifest_mismatch and not isinstance(state["manifest_sha256"], list):
+            raise ValueError(f"mixed-family manifest_sha256 must be a list, got {type(state['manifest_sha256']).__name__}")
+        if not self.allow_manifest_mismatch and state["manifest_sha256"] != list(self.manifest_sha256):
             diff = [
                 f"{n}: checkpoint={a}, current={b}"
                 for n, a, b in zip(self.names, state["manifest_sha256"], self.manifest_sha256)
