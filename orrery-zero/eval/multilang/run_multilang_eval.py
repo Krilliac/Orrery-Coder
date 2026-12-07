@@ -273,7 +273,8 @@ class AntiCacheViolation(RuntimeError):
 def reported_prompt_tokens(response: dict) -> int:
     """Prompt tokens a llama-server ``/completion`` response says it actually PROCESSED: ``timings.prompt_n``.
 
-    Per the llama.cpp server README ``timings.prompt_n`` is the number of prompt tokens processed, while the top-level
+    UNVERIFIED against the pinned Sonder-Inference runtime: ``prompt_n``/``cache_n`` are confirmed only in upstream llama.cpp
+    master (a response lacking them fails closed). Per the llama.cpp server README ``timings.prompt_n`` is the number of prompt tokens processed, while the top-level
     ``tokens_evaluated`` is the TOTAL prompt length even when a cached prefix was reused (total context =
     prompt_n + cache_n + predicted_n). So ``tokens_evaluated`` alone cannot detect caching and is never accepted as the
     count: ``timings.prompt_n`` is required (a response without it raises, so an unknown runtime fails closed).

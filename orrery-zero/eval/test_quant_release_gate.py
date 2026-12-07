@@ -1,4 +1,9 @@
-"""C13-B tests: gate statistics, verdicts, receipt contract with push_to_hf, and a CPU dry run through a fake llama-server.
+"""C13-B tests: gate statistics, verdicts, receipt contract with push_to_hf, and a CLI protocol test against a fake llama-server.
+
+The fake-server test is NOT the plan 2e dry run. The real dry run (tiny fixture checkpoint -> bf16 GGUF -> llama-quantize Q8_0
+-> pinned llama-server on CPU -> ``--limit N`` receipt) is DEFERRED: it needs the A4 GGUF export (export_gguf.py, gated on A3)
+and the pinned Sonder-Inference llama-server binary. The field name ``timings.prompt_n`` is confirmed only in upstream
+llama.cpp master, NOT yet against the pinned runtime; that check is part of the deferred dry run.
 
 No GPU, no network, no real llama-server. Code suites run only repo-authored canonical solutions (via a fake server)
 through ``executors`` with the repo's own ``allow_unsandboxed_exec`` fixture opt-in; no model output is executed.
@@ -220,7 +225,7 @@ def test_wait_healthy_succeeds_against_a_live_server_and_fails_fast_on_a_dead_ch
         G.wait_healthy("http://127.0.0.1:9", None, 0.3, poll=0.05)
 
 
-# ---- CPU dry run through the CLI: fake llama-server, real suites, real receipt --------------------------
+# ---- CLI protocol test: fake llama-server, real suites, real receipt (NOT the plan 2e dry run; see module docstring) --------------------------
 def _suite_keys():
     out = []
     for name in ("bash_suite", "powershell_suite"):
@@ -265,7 +270,7 @@ def test_cli_receipt_records_the_resolved_doc_start(tmp_path, tok_dir):
     assert receipt["protocol"]["doc_start"]["kind"] == "file_sep" and isinstance(receipt["protocol"]["doc_start"]["id"], int)
 
 
-def test_cli_dry_run_end_to_end_pass_and_refuse_with_a_fake_server(tmp_path, tok_dir):
+def test_cli_protocol_end_to_end_pass_and_refuse_with_a_fake_server(tmp_path, tok_dir):
     suites = _suite_keys()
     if not suites:
         pytest.skip("no bash/powershell toolchain for the code suites")
