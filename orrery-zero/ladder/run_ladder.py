@@ -128,6 +128,9 @@ RUN_DEFAULTS: dict[str, Any] = {
 }
 RUN_KEYS = tuple(RUN_DEFAULTS)
 LANG_EVAL_KEYS = ("heldout_lang_dir", "heldout_lang_tokens")
+# The ONLY spec fields the command line may override (--heldout-lang-dir / --heldout-lang-tokens). A receipt records the
+# ones it was launched with under ``cli_overrides`` and the staleness check re-applies exactly those (allow list).
+CLI_OVERRIDE_KEYS = LANG_EVAL_KEYS
 RECALL_EVAL_KEYS = ("recall_probes",)
 # Checkpoint / tail-eval seam (plan C5-CK): both None = off, and then absent from the spec hash.
 CKPT_SPEC_KEYS = ("tail_evals", "save_checkpoints")
@@ -1860,6 +1863,7 @@ def execute_run(
         "description": meta["description"],
         "started": started,
         "spec": spec,
+        "cli_overrides": dict(meta.get("cli_overrides") or {}),
         "heldout_lang_dir_resolved": (
             str(resolve_lang_dir(spec["heldout_lang_dir"])) if spec.get("heldout_lang_dir") is not None else None
         ),
@@ -2076,11 +2080,35 @@ def _device_type(rec: dict[str, Any]) -> str | None:
     return str(dev).split(":")[0] if dev else None
 
 
+def receipt_cli_overrides(spec: dict[str, Any], rec: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """``(overrides, problems)``: the spec fields ``rec`` took from the command line, validated against the allow list.
+
+    ``spec`` is the rung's spec as today's rungs.json expands it. A receipt written since F139 records them under
+    ``cli_overrides`` (``{}`` = none): every key must be in ``CLI_OVERRIDE_KEYS`` and carry the value of the receipt's own
+    spec, else ``problems`` is non-empty (the receipt is then STALE). A legacy receipt has no ``cli_overrides`` key; for
+    it the overrides are inferred ONLY for allow-listed fields whose recorded value differs from rungs.json. Any other
+    differing field is not inferred, stays in the spec diff and keeps the receipt STALE.
+    """
+    old = rec.get("spec") or {}
+    recorded = rec.get("cli_overrides")
+    if recorded is None:
+        current = {k: portable_value(spec.get(k), WORK_ROOT) for k in CLI_OVERRIDE_KEYS}
+        return {k: old[k] for k in CLI_OVERRIDE_KEYS if k in old and old[k] != spec.get(k) and old[k] != current[k]}, []
+    if not isinstance(recorded, dict):
+        return {}, [f"cli_overrides is not an object ({recorded!r})"]
+    problems = [f"cli_overrides names {k!r}, which is not an allow-listed run-time override {list(CLI_OVERRIDE_KEYS)}"
+                for k in sorted(recorded) if k not in CLI_OVERRIDE_KEYS]
+    problems += [f"cli_overrides[{k!r}]={v!r} disagrees with the receipt's spec value {old.get(k)!r}"
+                 for k, v in sorted(recorded.items()) if k in CLI_OVERRIDE_KEYS and old.get(k) != v]
+    return ({} if problems else dict(recorded)), problems
+
+
 def stale_reasons(rungs_doc: dict[str, Any], rec: dict[str, Any]) -> list[str]:
     """Why ``rec`` is no longer the receipt of the run that today's rungs.json describes (empty = current).
 
-    The expected spec_hash is recomputed from the CURRENT rungs.json plus the data fingerprint and device type the
-    receipt itself recorded, so a changed default / rung field marks it stale without needing the data directory.
+    The expected spec_hash is recomputed from the CURRENT rungs.json plus the receipt's recorded command-line overrides
+    (``receipt_cli_overrides``), the data fingerprint and the device type the receipt itself recorded, so a changed default
+    / rung field marks it stale without needing the data directory.
     """
     rid, seed = str(rec.get("rung")), int(rec.get("seed", -1))
     try:
@@ -2091,10 +2119,13 @@ def stale_reasons(rungs_doc: dict[str, Any], rec: dict[str, Any]) -> list[str]:
         return [f"{rid} s{seed}: rung is not in the current rungs.json"]
     spec = specs[0]
     old_spec = rec.get("spec") or {}
-    if spec.get("heldout_lang_dir") is None and old_spec.get("heldout_lang_dir") is not None:
-        # per-language eval switched on from the command line (--heldout-lang-dir): the receipt's own setting stands;
-        # the language sets it scored are compared by sha256 / token counts in _incomparable
-        spec = {**spec, **{k: old_spec[k] for k in LANG_EVAL_KEYS if k in old_spec}}
+    overrides, problems = receipt_cli_overrides(spec, rec)
+    if problems:
+        return [f"{rid} s{seed}: {p}" for p in problems]
+    # command-line overrides (allow-listed run-time fields only): rungs.json plus the receipt's recorded overrides is the
+    # spec that run had; the hash below must still match exactly, and the data identity of both arms is compared in
+    # _incomparable
+    spec = {**spec, **overrides}
     data = rec.get("data") or {}
     fp = {k: data.get(k) for k in ("manifest_sha256", "tokenizer_json_sha256")}
     fp.update({k: data[k] for k in ("heldout_sha256", "training_repositories_sha256") if k in data})
@@ -2167,6 +2198,18 @@ def _incomparable(
     for key in ENV_INVARIANT:
         need(f"env.{key}", _dig(a, f"env.{key}"), _dig(b, f"env.{key}"), required=False)
     sa, sb = a.get("spec") or {}, b.get("spec") or {}
+    # F139: both arms must have run with the same command-line overrides and the same data identity, whatever the metric
+    va, vb = _hash_view(sa), _hash_view(sb)
+    for key in CLI_OVERRIDE_KEYS:
+        need(f"spec.{key} (CLI-overridable)", va.get(key), vb.get(key), required=False)
+    if a.get("cli_overrides") is not None and b.get("cli_overrides") is not None:
+        need("cli_overrides", a["cli_overrides"], b["cli_overrides"])
+    need("data.heldout_sha256", _dig(a, "data.heldout_sha256"), _dig(b, "data.heldout_sha256"), required=False)
+    need("data.training_repositories_sha256", _dig(a, "data.training_repositories_sha256"),
+         _dig(b, "data.training_repositories_sha256"), required=False)
+    langs_a = {n: (v or {}).get("sha256") for n, v in (_dig(a, "final.heldout_lang.langs") or {}).items()}
+    langs_b = {n: (v or {}).get("sha256") for n, v in (_dig(b, "final.heldout_lang.langs") or {}).items()}
+    need("final.heldout_lang per-language sha256", langs_a or None, langs_b or None, required=False)
     for key in THROUGHPUT_INVARIANT_SPEC if kind == "throughput" else QUALITY_INVARIANT_SPEC:
         if window_ok and key == "seq_len" and kind != "throughput":
             continue
@@ -2558,8 +2601,9 @@ def apply_lang_cli(
 ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
     """Fold ``--heldout-lang-dir`` / ``--heldout-lang-tokens`` into the specs of the quality rungs that run a full eval.
 
-    The overrides land in the spec (so they are in the receipt and in its spec_hash); throughput / eval-less rungs are
-    left alone. With neither option given the runs are returned unchanged.
+    The overrides land in the spec (so they are in the receipt and in its spec_hash) and are listed in the run's
+    ``meta["cli_overrides"]`` (written to the receipt as ``cli_overrides``); throughput / eval-less rungs are left alone.
+    With neither option given the runs are returned unchanged.
     """
     if lang_dir is None and lang_tokens is None:
         return runs
@@ -2567,11 +2611,13 @@ def apply_lang_cli(
     for spec, meta in runs:
         if meta["kind"] == "quality" and spec["eval"] == "full":
             spec = copy.deepcopy(spec)
+            applied: dict[str, Any] = {}
             if lang_dir is not None:
-                spec["heldout_lang_dir"] = str(Path(lang_dir).resolve())
+                spec["heldout_lang_dir"] = applied["heldout_lang_dir"] = str(Path(lang_dir).resolve())
             if lang_tokens is not None:
-                spec["heldout_lang_tokens"] = int(lang_tokens)
+                spec["heldout_lang_tokens"] = applied["heldout_lang_tokens"] = int(lang_tokens)
             validate_spec(spec)
+            meta = {**meta, "cli_overrides": applied}
         out.append((spec, meta))
     return out
 
