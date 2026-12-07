@@ -126,3 +126,23 @@ def test_summarize_metric_recall_decides_on_the_gain_and_flags_other_probe_sets(
         _with_recall(out, "Qa", s_, g)
     assert _qa(L.summarize(_doc(), out, metric="recall"))["decision"] == "DROP"
     assert L.parse_args(["--summarize", "--metric", "recall"]).metric == "recall"
+
+
+def test_probe_and_restamp_modules_stay_out_of_the_hashed_import_closure(monkeypatch):
+    """recall_probes.py / restamp_tokenizer.py enter evaluation_identity only via generator_sha256 when probes are on."""
+    hashed = L.code_hashes()
+    assert not any(k.endswith(("eval/recall_probes.py", "factory/restamp_tokenizer.py")) for k in hashed), sorted(hashed)
+    off = _spec()
+    fp = {"manifest_sha256": "m", "tokenizer_json_sha256": "t"}
+    before = L.spec_hash(off, fp, "cpu")
+    # an edit to either file changes no probes-off hash: simulate by hashing a different content for just those paths
+    real = L._sha256_file
+
+    def edited(path):
+        return "0" * 64 if Path(path).name in ("recall_probes.py", "restamp_tokenizer.py") else real(path)
+
+    monkeypatch.setattr(L, "_sha256_file", edited)
+    assert L.spec_hash(off, fp, "cpu") == before
+    assert "recall_probes" not in L.evaluation_identity(off)
+    on = _spec({"recall_probes": {}})
+    assert L.evaluation_identity(on)["recall_probes"]["generator_sha256"] == "0" * 64

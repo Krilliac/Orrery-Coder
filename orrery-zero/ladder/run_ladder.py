@@ -55,6 +55,7 @@ import copy
 import functools
 import gc
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -297,14 +298,18 @@ def save_run_checkpoint(model: Any, path: Path) -> dict[str, Any]:
             "weights_bytes": weights.stat().st_size if weights.is_file() else None}
 
 
+_RECALL_PROBES_MODULE = "recall_probes"
+_RESTAMP_MODULE = "restamp_tokenizer"
+
+
 def _recall_probes_module():
     """``orrery-zero/eval/recall_probes.py`` (a bare-name module, like run_e1_harness)."""
     eval_dir = REPO_ROOT / "orrery-zero" / "eval"
     if str(eval_dir) not in sys.path:
         sys.path.insert(0, str(eval_dir))
-    import recall_probes
-
-    return recall_probes
+    # A variable module name keeps this out of code_hashes()'s import closure (it only follows constant names): the
+    # probe generator is hashed into evaluation_identity only when a spec turns the probes on (generator_sha256).
+    return importlib.import_module(_RECALL_PROBES_MODULE)
 
 
 def recall_probe_config(spec: dict[str, Any]) -> dict[str, Any] | None:
@@ -2023,6 +2028,15 @@ def _mean(values: Sequence[float | None]) -> float | None:
     return statistics.fmean(vals) if vals else None
 
 
+def _tps_agg(kind: str, values: Sequence[float | None]) -> float | None:
+    """Throughput rungs report the MEDIAN of their runs (plan C13-C: speed metrics are median of 3 with min/max);
+    other rungs keep the mean. With 1-2 runs the median equals the mean."""
+    vals = [v for v in values if v is not None]
+    if kind == "throughput":
+        return statistics.median(vals) if vals else None
+    return _mean(vals)
+
+
 def _dig(obj: Any, path: str) -> Any:
     for part in path.split("."):
         if not isinstance(obj, dict) or part not in obj:
@@ -2079,7 +2093,7 @@ def load_restamp_records(paths: Sequence[Path]) -> list[dict[str, Any]]:
     factory = REPO_ROOT / "orrery-zero" / "factory"
     if str(factory) not in sys.path:
         sys.path.insert(0, str(factory))
-    import restamp_tokenizer
+    restamp_tokenizer = importlib.import_module(_RESTAMP_MODULE)  # variable name: not part of the hashed import closure
 
     return [restamp_tokenizer.load_restamp(p) for p in paths]
 
@@ -2092,7 +2106,7 @@ def restamp_aliased(a: dict[str, Any], b: dict[str, Any], restamps: Sequence[dic
     factory = REPO_ROOT / "orrery-zero" / "factory"
     if str(factory) not in sys.path:
         sys.path.insert(0, str(factory))
-    import restamp_tokenizer
+    restamp_tokenizer = importlib.import_module(_RESTAMP_MODULE)  # variable name: not part of the hashed import closure
 
     da, db = a.get("data") or {}, b.get("data") or {}
     return any(restamp_tokenizer.restamp_alias(r, da, db) for r in restamps)
@@ -2269,7 +2283,9 @@ def summarize(
             "recall_gain_macro": {s: (recs[s].get("final") or {}).get("recall_gain_macro") for s in seeds},
             "heldout_name": sorted({str((recs[s].get("final") or {}).get("heldout_primary_name")) for s in seeds}),
             "train_ce_last50": {s: (recs[s].get("final") or {}).get("train_ce_last50") for s in seeds},
-            "warm_tok_s": _mean([(recs[s].get("train") or {}).get("warm_tok_s") for s in seeds]),
+            "warm_tok_s": _tps_agg(kind, [(recs[s].get("train") or {}).get("warm_tok_s") for s in seeds]),
+            "warm_tok_s_min": min([v for v in ((recs[s].get("train") or {}).get("warm_tok_s") for s in seeds) if v is not None], default=None),
+            "warm_tok_s_max": max([v for v in ((recs[s].get("train") or {}).get("warm_tok_s") for s in seeds) if v is not None], default=None),
             "peak_vram_mb": _mean([(recs[s].get("train") or {}).get("peak_vram_alloc_mb") for s in seeds]),
             "compile_seconds": _mean([(recs[s].get("train") or {}).get("compile_seconds_est") for s in seeds]),
             "params_total": recs[seeds[0]]["model"]["params_total"],
@@ -2286,7 +2302,7 @@ def summarize(
         if base_recs:
             stale = row["stale"] + [r for s in sorted(base_recs) for r in stale_reasons(rungs_doc, base_recs[s])]
             base_ref = base_recs[min(base_recs)]
-            base_tps = _mean([(base_recs[s].get("train") or {}).get("warm_tok_s") for s in base_recs])
+            base_tps = _tps_agg(kind, [(base_recs[s].get("train") or {}).get("warm_tok_s") for s in base_recs])
             if kind == "throughput":
                 bs = sorted(set(base_recs) & set(recs))
                 if stale:
@@ -2414,6 +2430,8 @@ def format_summary(rows: Sequence[dict[str, Any]]) -> str:
             lines.append(f"   lang_macro bpb mean={statistics.fmean(lm):.4f}  {_fmt_seeds(row['lang_macro_bpb'])}")
         tc = [x for x in row["train_ce_last50"].values() if x is not None]
         tps = f"{row['warm_tok_s']:,.0f}" if row["warm_tok_s"] else "-"
+        if row["warm_tok_s"] and row.get("kind") == "throughput" and len(row["seeds"]) > 1:
+            tps += f" (median of {len(row['seeds'])}, min {row['warm_tok_s_min']:,.0f} max {row['warm_tok_s_max']:,.0f})"
         vram = f"{row['peak_vram_mb']:,.0f} MiB" if row["peak_vram_mb"] else "-"
         comp = f"{row['compile_seconds']:.1f}s" if row["compile_seconds"] is not None else "-"
         lines.append(

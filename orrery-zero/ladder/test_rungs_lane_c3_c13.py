@@ -21,7 +21,7 @@ import run_ladder as L  # noqa: E402
 C3 = HERE / "rungs_lane_c3.json"
 C13 = HERE / "rungs_lane_c13.json"
 LANG = "orrery-zero/pretrain_shards_ml_v2"
-C3_IDS = ["Q0L_rp", "C1_rp", "Q6h_rp", "Q6e_rp", "C1g_h", "C1g_e", "R1_ratio", "R3_ratio", "R7_ratio", "R3g_ratio", "T5h"]
+C3_IDS = ["Q0L_rp", "C1_rp", "Q6h_rp", "Q6e_rp", "C1g_h", "C1g_e", "R1_ratio", "R3_ratio", "R7_ratio", "R3g_ratio", "T5h_base", "T5h"]
 C13_IDS = ["Q0L_ck", "M1_ck", "T_350m_base", "T_350m_mtp1", "T_1b_base", "T_1b_mtp1",
             "T_flex_62m_sdpa", "T_flex_62m_flex", "T_flex_350m_sdpa", "T_flex_350m_flex"]
 
@@ -73,7 +73,7 @@ def test_every_rung_expands_validates_and_pairs_with_its_baseline(merged_doc):
         assert spec["seed"] in base_seeds, f"{spec['rung']} seed {spec['seed']} has no paired baseline seed in {base}"
     quality = [(s, m) for s, m in runs if m["kind"] == "quality"]
     assert all(m["kind"] == "throughput" or s["heldout_lang_dir"] == LANG for s, m in runs if s["eval"] == "full")
-    assert {s["rung"] for s, m in quality if s["recall_probes"] is not None} == set(C3_IDS) - {"T5h"}
+    assert {s["rung"] for s, m in quality if s["recall_probes"] is not None} == set(C3_IDS) - {"T5h", "T5h_base"}
     assert all(s["tail_evals"] == {"count": 5, "every_steps": 76} for s, m in quality if s["rung"] in C3_IDS)
     assert all(s["save_checkpoints"] == {"final": True} for s, m in quality if s["rung"] in ("Q0L_ck", "M1_ck"))
     assert all(m["export_cost"] for s, m in quality if s["rung"] in {"Q6h_rp", "Q6e_rp", "C1g_h", "C1g_e"} | {"R1_ratio", "R3_ratio", "R7_ratio", "R3g_ratio"})
@@ -120,7 +120,7 @@ def test_gate_and_ratio_arms_build_the_intended_models(merged_doc):
 def test_throughput_rungs_use_the_intended_presets_and_report_only(merged_doc):
     specs = {s["rung"]: (s, m) for s, m in L.expand_runs(merged_doc, only=["T5h"] + C13_IDS[2:])}
     s, m = specs["T5h"]
-    assert s["preset"] == "zero-core-62m-hybrid" and m["compare_to"] == "T0_62m_compiled" and s["eval"] == "none"
+    assert s["preset"] == "zero-core-62m-hybrid" and m["compare_to"] == "T5h_base" and s["eval"] == "none"
     for size, preset in (("350m", "zero-core-350m-gqa"), ("1b", "zero-core-1b-gqa")):
         base, bm = specs[f"T_{size}_base"]
         mtp, mm = specs[f"T_{size}_mtp1"]
@@ -170,3 +170,21 @@ def test_flex_throughput_rungs_differ_only_in_the_backend(merged_doc):
         assert sd["eval"] == fx["eval"] == "none"
         for key in L.THROUGHPUT_INVARIANT_SPEC:
             assert sd[key] == fx[key], key
+
+
+def test_flex_arms_keep_the_ce_check_and_throughput_rungs_run_three_seeds(merged_doc):
+    by_id = {r["id"]: r for r in merged_doc["rungs"]}
+    for rid in C13_IDS[6:] + ["T_350m_base", "T_350m_mtp1", "T_1b_base", "T_1b_mtp1", "T5h_base", "T5h"]:
+        assert by_id[rid]["seeds"] == [1337, 2027, 3407], rid
+    for rid in ("T_flex_62m_flex", "T_flex_350m_flex"):
+        assert "loss_tol" not in by_id[rid]  # default 0.02 applies
+        tol = float(by_id[rid].get("loss_tol", 0.02))
+        res = L.decide_throughput(1000.0, 1500.0, 3.00, 3.10, float(by_id[rid]["adopt_min_gain"]), tol)
+        assert res["decision"] == "REJECT" and res["ce_delta"] == pytest.approx(0.10)
+        assert L.decide_throughput(1000.0, 1500.0, 3.00, 3.01, float(by_id[rid]["adopt_min_gain"]), tol)["decision"] == "ADOPT"
+
+
+def test_throughput_tps_is_the_median_of_runs():
+    assert L._tps_agg("throughput", [100.0, 300.0, 110.0]) == 110.0
+    assert L._tps_agg("quality", [100.0, 300.0, 110.0]) == pytest.approx(170.0)
+    assert L._tps_agg("throughput", [None, None]) is None

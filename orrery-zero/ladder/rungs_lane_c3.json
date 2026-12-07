@@ -5,7 +5,8 @@
     "Plan C3-1 signal-check rungs (Q0L_rp, C1_rp), C3-2 attention-gate arms (Q6h_rp, Q6e_rp, C1g_h, C1g_e) and C3-3 62M ratio arms (R1/R3/R7/R3g_ratio, T5h).",
     "Fragment-local baselines: every recall comparison runs against Q0L_rp / C1_rp (same seeds 1337, 2027, 3407), never against Q0L receipts, which have no recall data. Run with --data-dir pretrain_shards_ml_v2 --tokenizer-dir tok32k_ml_v2.",
     "Q6 (existing rung) still needs its third seed: run_ladder --only Q6 --seeds 3407; no JSON change. D1g (D1_150m_combo + the gate winner) is not defined here: it depends on the winner of the 62M gate arms.",
-    "The ratio-arm layer layouts and intermediate sizes were recomputed, not taken from the spec: R1 1216 (+1.05%), R3 and R3g 1088 (+0.31%), R7 1024 (-0.07%) against the 61,884,928-parameter 62m-gqa on the 64-multiple grid. None of these rungs has been run (no GPU in the authoring lane)."
+    "The ratio-arm layer layouts and intermediate sizes were recomputed, not taken from the spec: R1 1216 (+1.05%), R3 and R3g 1088 (+0.31%), R7 1024 (-0.07%) against the 61,884,928-parameter 62m-gqa on the 64-multiple grid. None of these rungs has been run (no GPU in the authoring lane).",
+    "Throughput rungs here run seeds 1337/2027/3407 (3 runs per arm); the ladder summary reports warm tok/s as the MEDIAN with min/max (plan C13-C). The flex arms keep the default loss_tol (0.02) so a flex-vs-SDPA train-CE gap is REJECTed rather than ADOPTed; only the tok/s bar is disabled (adopt_min_gain -1)."
   ],
   "rungs": [
     {
@@ -357,17 +358,39 @@
       }
     },
     {
+      "id": "T5h_base",
+      "group": "T5",
+      "kind": "throughput",
+      "seeds": [
+        1337,
+        2027,
+        3407
+      ],
+      "export_cost": false,
+      "compare_to": null,
+      "adopt_min_gain": -1.0,
+      "loss_tol": 10.0,
+      "description": "Throughput baseline for T5h: 62M dense GQA, compiled, same run as T0_62m_compiled but 3 seeds in this fragment so T5h pairs per seed (median of 3 with min/max).",
+      "run": {
+        "compile_mode": "model",
+        "tokens": 10485760,
+        "eval": "none"
+      }
+    },
+    {
       "id": "T5h",
       "group": "T5",
       "kind": "throughput",
       "seeds": [
-        1337
+        1337,
+        2027,
+        3407
       ],
       "export_cost": false,
-      "compare_to": "T0_62m_compiled",
+      "compare_to": "T5h_base",
       "adopt_min_gain": -1.0,
       "loss_tol": 10.0,
-      "description": "Throughput of the 62M 3:1 DeltaNet:GQA hybrid (zero-core-62m-hybrid), compiled; measurement only (adopt_min_gain -1 and loss_tol 10 make ADOPT/REJECT uninformative: read tps_gain against T0_62m_compiled). Q5 never produced a receipt.",
+      "description": "Throughput of the 62M 3:1 DeltaNet:GQA hybrid (zero-core-62m-hybrid), compiled; measurement only (adopt_min_gain -1 and loss_tol 10 make ADOPT/REJECT uninformative: read tps_gain against T5h_base). Q5 never produced a receipt.",
       "run": {
         "preset": "zero-core-62m-hybrid",
         "compile_mode": "model",

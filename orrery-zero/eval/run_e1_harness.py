@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import importlib
 import json
 import math
 import os
@@ -987,6 +988,9 @@ def e1_entries_comparable(a: dict[str, Any], b: dict[str, Any]) -> tuple[bool, s
     return True, "ok"
 
 
+_RECALL_PROBES_MODULE = "recall_probes"
+
+
 def score_recall(
     model: Any, tokenizer: Any, *, device: torch.device, doc_start: tuple[int | None, str] | None, window: int, seed: int,
     items_per_cell: int = 4,
@@ -995,7 +999,9 @@ def score_recall(
     here = str(Path(__file__).resolve().parent)
     if here not in sys.path:
         sys.path.insert(0, here)
-    import recall_probes
+    # Variable module name: the ladder's code_hashes() follows only constant import names, so recall_probes.py stays
+    # out of every probes-off run's code_sha256 (it is hashed as generator_sha256 only when probes are on).
+    recall_probes = importlib.import_module(_RECALL_PROBES_MODULE)
 
     ctx = getattr(getattr(model, "config", None), "max_position_embeddings", None)
     if ctx is not None and int(window) > int(ctx):

@@ -6,7 +6,8 @@
     "Run with --data-dir pretrain_shards_ml_v2 --tokenizer-dir tok32k_ml_v2. Decision thresholds are the plan's proposed ones: joint MTP only if the 1B tok/s cost <= 10%, joint acceptance exceeds post-hoc by >= 0.10 on both seeds, and bpb is not a DROP.",
     "UNVERIFIED: whether the 1B pair fits in 16 GB (batch 1 x accum 16, eager). If it does not fit on the main GPU, report the OOM and run it on Node1; no run was made while authoring. 350M uses batch 4 x accum 4 (32,768 tokens/step like the 150M throughput rungs).",
     "Not here: the speculative bench (C13-A1) and the post-hoc head trainer (C13-A2) belong to the release/decode lane. The flex doc-mask throughput rungs (plan 2f, T_flex_*) are below: lane M's --intra-doc-backend is merged in the base, and the ladder spec key intra_doc_backend (default 'auto', hashed only when not 'auto') selects the path.",
-    "Flex rungs (plan 2f GPU queue item 1): run with --data-dir pretrain_shards_ml_v2 --tokenizer-dir tok32k_ml_v2 (intra_doc_mask needs the <|file_sep|> document-start id). Each pair differs only in intra_doc_backend (sdpa vs flex); read tps_gain on the flex arm. Expected: flex is already the CUDA default (L5 -4.1% cost), so this quantifies it. The Node1 1b-core 4x1024 flex-on-triton A/B is a train_lm.py / Node1 launcher run, not a ladder rung. No run was made while authoring."
+    "Flex rungs (plan 2f GPU queue item 1): run with --data-dir pretrain_shards_ml_v2 --tokenizer-dir tok32k_ml_v2 (intra_doc_mask needs the <|file_sep|> document-start id). Each pair differs only in intra_doc_backend (sdpa vs flex); read tps_gain on the flex arm. Expected: flex is already the CUDA default (L5 -4.1% cost), so this quantifies it. The Node1 1b-core 4x1024 flex-on-triton A/B is a train_lm.py / Node1 launcher run, not a ladder rung. No run was made while authoring.",
+    "Throughput rungs here run seeds 1337/2027/3407 (3 runs per arm); the ladder summary reports warm tok/s as the MEDIAN with min/max (plan C13-C). The flex arms keep the default loss_tol (0.02) so a flex-vs-SDPA train-CE gap is REJECTed rather than ADOPTed; only the tok/s bar is disabled (adopt_min_gain -1)."
   ],
   "rungs": [
     {
@@ -56,7 +57,9 @@
       "group": "TM",
       "kind": "throughput",
       "seeds": [
-        1337
+        1337,
+        2027,
+        3407
       ],
       "export_cost": false,
       "compare_to": null,
@@ -77,7 +80,9 @@
       "group": "TM",
       "kind": "throughput",
       "seeds": [
-        1337
+        1337,
+        2027,
+        3407
       ],
       "export_cost": false,
       "compare_to": "T_350m_base",
@@ -102,7 +107,9 @@
       "group": "TM",
       "kind": "throughput",
       "seeds": [
-        1337
+        1337,
+        2027,
+        3407
       ],
       "export_cost": false,
       "compare_to": null,
@@ -123,7 +130,9 @@
       "group": "TM",
       "kind": "throughput",
       "seeds": [
-        1337
+        1337,
+        2027,
+        3407
       ],
       "export_cost": false,
       "compare_to": "T_1b_base",
@@ -148,12 +157,13 @@
       "group": "TF",
       "kind": "throughput",
       "seeds": [
-        1337
+        1337,
+        2027,
+        3407
       ],
       "export_cost": false,
       "compare_to": null,
       "adopt_min_gain": -1.0,
-      "loss_tol": 10.0,
       "description": "Throughput baseline, zero-core-62m-gqa, intra_doc_mask on, boolean-mask SDPA forced (intra_doc_backend=sdpa), compiled.",
       "run": {
         "preset": "zero-core-62m-gqa",
@@ -176,13 +186,14 @@
       "group": "TF",
       "kind": "throughput",
       "seeds": [
-        1337
+        1337,
+        2027,
+        3407
       ],
       "export_cost": false,
       "compare_to": "T_flex_62m_sdpa",
       "adopt_min_gain": -1.0,
-      "loss_tol": 10.0,
-      "description": "Throughput, zero-core-62m-gqa, intra_doc_mask on, FlexAttention forced (intra_doc_backend=flex), compiled. Measurement only (adopt_min_gain -1, loss_tol 10: read tps_gain).",
+      "description": "Throughput, zero-core-62m-gqa, intra_doc_mask on, FlexAttention forced (intra_doc_backend=flex), compiled. Measurement only (adopt_min_gain -1: read tps_gain; the default loss_tol still refuses a CE gap).",
       "run": {
         "preset": "zero-core-62m-gqa",
         "compile_mode": "model",
@@ -204,12 +215,13 @@
       "group": "TF",
       "kind": "throughput",
       "seeds": [
-        1337
+        1337,
+        2027,
+        3407
       ],
       "export_cost": false,
       "compare_to": null,
       "adopt_min_gain": -1.0,
-      "loss_tol": 10.0,
       "description": "Throughput baseline, zero-core-350m-gqa, intra_doc_mask on, boolean-mask SDPA forced (intra_doc_backend=sdpa), compiled.",
       "run": {
         "preset": "zero-core-350m-gqa",
@@ -232,13 +244,14 @@
       "group": "TF",
       "kind": "throughput",
       "seeds": [
-        1337
+        1337,
+        2027,
+        3407
       ],
       "export_cost": false,
       "compare_to": "T_flex_350m_sdpa",
       "adopt_min_gain": -1.0,
-      "loss_tol": 10.0,
-      "description": "Throughput, zero-core-350m-gqa, intra_doc_mask on, FlexAttention forced (intra_doc_backend=flex), compiled. Measurement only (adopt_min_gain -1, loss_tol 10: read tps_gain).",
+      "description": "Throughput, zero-core-350m-gqa, intra_doc_mask on, FlexAttention forced (intra_doc_backend=flex), compiled. Measurement only (adopt_min_gain -1: read tps_gain; the default loss_tol still refuses a CE gap).",
       "run": {
         "preset": "zero-core-350m-gqa",
         "compile_mode": "model",
