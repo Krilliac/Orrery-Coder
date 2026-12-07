@@ -13,15 +13,19 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from v5 import shard_writer as sw  # noqa: E402
 from orrery import formats  # noqa: E402
-from orrery.data_pipeline import PinnedShardLoader, compute_tokenizer_sha256, verify_manifest  # noqa: E402
+from orrery.document_prompts import encode_literal_batch, resolve_doc_start  # noqa: E402
+from orrery.data_pipeline import PinnedShardLoader, resolve_manifest_tokenizer_dir, compute_tokenizer_sha256, verify_manifest  # noqa: E402
 from orrery.tests.tokenizer_fixture import tiny_tokenizer_dir  # noqa: E402
 
 GATE = "b" * 64
-SOURCES = [{"dataset_id": "org/toy", "revision": "a" * 40}]
+SOURCES = [{"name": "toy", "dataset_id": "org/toy", "revision": "a" * 40, "licence": None, "licence_field": "lic",
+            "licence_url": None, "attribution_text": ""}]
+FIXED = {"name": "fixed", "dataset_id": "org/fixed", "revision": "c" * 40, "licence": "cc0-1.0",
+         "licence_url": "https://example.org/cc0", "attribution_text": "Fixed data, CC0."}
 
 
 @pytest.fixture(scope="module")
-def prose_tok():
+def no_sep_tok():
     from transformers import PreTrainedTokenizerFast
 
     d = tiny_tokenizer_dir()
@@ -57,9 +61,10 @@ def _docs(family: str, n: int, licences=("cc0-1.0", "mit", "cc-by-4.0")):
 
 
 def _write(family_dir, tok_dir, tok, family, docs, **kw):
+    kw.setdefault("sources", SOURCES)
     kw.setdefault("shard_tokens", 400)
     kw.setdefault("val_frac", 0.2)
-    with sw.FamilyShardWriter(family_dir, tok, tok_dir, family, sources=SOURCES, gate_config_sha256=GATE, **kw) as w:
+    with sw.FamilyShardWriter(family_dir, tok, tok_dir, family, gate_config_sha256=GATE, **kw) as w:
         bodies = sw.encode_bodies(tok, family, [(d["path"] if family == "code" else None, d["text"]) for d in docs])
         for b, d in zip(bodies, docs):
             w.add_document(b, d)
@@ -70,8 +75,8 @@ def _read_shard(gen: Path, name: str) -> np.ndarray:
     return np.fromfile(gen / name, dtype="<u2")
 
 
-def test_round_trip_real_loader(prose_tok, tmp_path):
-    tok_dir, tok = prose_tok
+def test_round_trip_real_loader(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
     man = _write(tmp_path / "fam", tok_dir, tok, "wiki", _docs("wiki", 60))
     gen = sw.current_generation(tmp_path / "fam")
     assert gen.name == man["_generation"] and gen.parent.name == "generations"
@@ -96,14 +101,15 @@ def test_round_trip_real_loader(prose_tok, tmp_path):
         assert vl.shard_len == verified["token_counts"]["val"]
 
 
-def test_doc_meta_matches_tokens_exactly(prose_tok, tmp_path):
-    tok_dir, tok = prose_tok
+def test_doc_meta_matches_tokens_exactly(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
     docs = _docs("qa", 50)
     by_id = {d["doc_id"]: d for d in docs}
     _write(tmp_path / "fam", tok_dir, tok, "qa", docs)
     gen = sw.current_generation(tmp_path / "fam")
     man = json.loads((gen / "manifest.json").read_text())
     eos = tok.convert_tokens_to_ids(formats.EOS)
+    sep = tok.get_vocab()[formats.FILE_SEP]
     seen = 0
     for info in [man["shards"]["val"], *man["shards"]["train_shards"]]:
         tokens = _read_shard(gen, info["filename"])
@@ -115,9 +121,8 @@ def test_doc_meta_matches_tokens_exactly(prose_tok, tmp_path):
             d = by_id[row["id"]]
             assert row["token_offset"] == pos and row["shard"] == info["filename"]
             seg = tokens[pos: pos + row["token_length"]]
-            assert seg[-1] == eos
-            assert seg[:-1].tolist() == tok(d["text"], add_special_tokens=False)["input_ids"] or seg[:-1].tolist() == \
-                sw.encode_bodies(tok, "qa", [(None, d["text"])])[0]
+            assert seg[0] == sep and seg[-1] == eos
+            assert seg[1:-1].tolist() == encode_literal_batch(tok, [d["text"]])[0]  # independent of the writer's own encoder
             assert row["text_sha256"] == hashlib.sha256(d["text"].encode()).hexdigest()
             assert (row["source"], row["licence"], row["family"], row["url"]) == (d["source_id"], d["licence"], "qa", d["url"])
             pos += row["token_length"]
@@ -149,50 +154,72 @@ def test_code_framing_matches_v4_encoder(sep_tok, tmp_path):
     verify_manifest(gen, tokenizer_dir=tok_dir)
 
 
-def test_code_framing_literal_when_tokenizer_has_no_file_sep(prose_tok, tmp_path):
-    import build_multilang_shards as bms
-
-    tok_dir, tok = prose_tok
+def test_tokenizer_without_file_sep_is_refused(no_sep_tok, tmp_path):
+    tok_dir, tok = no_sep_tok
     assert tok.get_vocab().get(formats.FILE_SEP) is None
-    docs = _docs("code", 20)
-    _write(tmp_path / "fam", tok_dir, tok, "code", docs)
-    gen = sw.current_generation(tmp_path / "fam")
-    man = json.loads((gen / "manifest.json").read_text())
-    assert man["file_sep_encoding"] == "literal-bytes" and man["file_sep_token_id"] is None
-    by_id = {d["doc_id"]: d for d in docs}
-    info = man["shards"]["val"]
-    tokens = _read_shard(gen, info["filename"])
-    row = pq.read_table(gen / info["doc_meta"]["filename"]).to_pylist()[0]
-    d = by_id[row["id"]]
-    want = bms.encode_documents(tok, [(d["path"], d["text"])], None)[0]
-    assert tokens[row["token_offset"]: row["token_offset"] + row["token_length"]].tolist() == want.tolist()
+    for fam in ("code", "wiki"):
+        with pytest.raises(sw.ShardWriterError, match="file_sep"):
+            sw.FamilyShardWriter(tmp_path / fam, tok, tok_dir, fam, sources=SOURCES, gate_config_sha256=GATE)
 
 
-def test_prose_family_has_no_file_sep(sep_tok, tmp_path):
+def test_prose_family_is_framed_with_file_sep(sep_tok, tmp_path):
     tok_dir, tok = sep_tok
     _write(tmp_path / "fam", tok_dir, tok, "books_pd", _docs("books_pd", 20))
     gen = sw.current_generation(tmp_path / "fam")
     man = json.loads((gen / "manifest.json").read_text())
-    assert man["file_sep_token_id"] is None and man["document_format"] == "{text}<eos>"
-    assert tok.get_vocab()[formats.FILE_SEP] not in _read_shard(gen, man["shards"]["val"]["filename"]).tolist()
+    sep = tok.get_vocab()[formats.FILE_SEP]
+    assert man["file_sep_token_id"] == sep and man["document_format"].startswith(formats.FILE_SEP)
+    assert resolve_doc_start(man, tok) == (sep, "file_sep")
+    for info in [man["shards"]["val"], *man["shards"]["train_shards"]]:
+        tokens = _read_shard(gen, info["filename"])
+        starts = np.flatnonzero(tokens == sep)
+        assert starts.tolist() == [r["token_offset"] for r in pq.read_table(gen / info["doc_meta"]["filename"]).to_pylist()]
 
 
-def test_uint16_overflow_is_a_hard_error(prose_tok, tmp_path):
-    tok_dir, tok = prose_tok
+def test_prose_family_loads_with_doc_shuffle_and_best_fit_pack(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
+    _write(tmp_path / "fam", tok_dir, tok, "wiki", _docs("wiki", 80))
+    gen = sw.current_generation(tmp_path / "fam")
+    man = verify_manifest(gen, tokenizer_dir=tok_dir)
+    sep, why = resolve_doc_start(man, tok)
+    assert (sep, why) == (tok.get_vocab()[formats.FILE_SEP], "file_sep")
+    paths = [gen / s["filename"] for s in man["shards"]["train_shards"]]
+    with PinnedShardLoader(paths, seq_len=16, batch_size=2, pin_memory=False, allow_epochs=True, doc_shuffle=True,
+                           bos_id=sep, epoch_seed=3) as ld:
+        assert ld._doc_starts is not None and ld._doc_starts.shape[0] == man["doc_counts"]["train_raw_docs"]
+        ld.next_batch("cpu")
+    with PinnedShardLoader(paths, seq_len=16, batch_size=2, pin_memory=False, allow_epochs=True, pack_mode="best_fit",
+                           bos_id=sep, pad_id=tok.pad_token_id, epoch_seed=3) as ld:
+        x = ld.next_batch("cpu")[0]
+        assert x.shape == (2, 16)
+
+
+def test_tokenizer_dir_is_manifest_relative(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
+    _write(tmp_path / "fam", tok_dir, tok, "wiki", _docs("wiki", 30))
+    gen = sw.current_generation(tmp_path / "fam")
+    man = json.loads((gen / "manifest.json").read_text())
+    assert not Path(man["tokenizer_dir"]).is_absolute()
+    assert (resolve_manifest_tokenizer_dir(man["tokenizer_dir"], gen / "manifest.json") / "tokenizer.json").is_file()
+
+
+def test_uint16_overflow_is_a_hard_error(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
     rec = _docs("wiki", 1)[0]
-    with sw.FamilyShardWriter(tmp_path / "fam", tok, tok_dir, "wiki", sources=SOURCES, gate_config_sha256=GATE) as w:
-        with pytest.raises(sw.TokenOverflowError, match="uint16"):
-            w.add_document([5, 70000, 6], rec)
-        with pytest.raises(sw.TokenOverflowError):
-            w.add_document([-1], rec)
-        with pytest.raises(sw.TokenOverflowError, match="vocabulary"):
-            w.add_document([len(tok)], rec)
+    w = sw.FamilyShardWriter(tmp_path / "fam", tok, tok_dir, "wiki", sources=SOURCES, gate_config_sha256=GATE)
+    with pytest.raises(sw.TokenOverflowError, match="uint16"):
+        w.add_document([5, 70000, 6], rec)
+    with pytest.raises(sw.TokenOverflowError):
+        w.add_document([-1], rec)
+    with pytest.raises(sw.TokenOverflowError, match="vocabulary"):
+        w.add_document([len(tok)], rec)
+    w.abort()
     assert not (tmp_path / "fam" / sw.POINTER_NAME).exists()
     assert list((tmp_path / "fam").glob(".staging-*")) == []
 
 
-def test_bad_inputs_are_refused(prose_tok, tmp_path):
-    tok_dir, tok = prose_tok
+def test_bad_inputs_are_refused(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
     rec = _docs("wiki", 1)[0]
     with pytest.raises(sw.ShardWriterError, match="gate_config"):
         sw.FamilyShardWriter(tmp_path / "a", tok, tok_dir, "wiki", sources=SOURCES, gate_config_sha256="xyz")
@@ -210,22 +237,22 @@ def test_bad_inputs_are_refused(prose_tok, tmp_path):
     assert not (tmp_path / "c" / sw.POINTER_NAME).exists()
 
 
-def test_crash_mid_write_keeps_previous_generation(prose_tok, tmp_path, monkeypatch):
-    tok_dir, tok = prose_tok
+def test_crash_mid_write_keeps_previous_generation(sep_tok, tmp_path, monkeypatch):
+    tok_dir, tok = sep_tok
     fam = tmp_path / "fam"
     _write(fam, tok_dir, tok, "wiki", _docs("wiki", 40))
     first = sw.current_generation(fam)
     before = (fam / sw.POINTER_NAME).read_bytes()
     calls = {"n": 0}
-    real = sw._write_doc_meta
+    real = sw._finish_doc_meta
 
-    def boom(path, rows):
+    def boom(path):
         calls["n"] += 1
         if calls["n"] == 2:
             raise OSError("injected crash while writing a shard sidecar")
-        real(path, rows)
+        real(path)
 
-    monkeypatch.setattr(sw, "_write_doc_meta", boom)
+    monkeypatch.setattr(sw, "_finish_doc_meta", boom)
     with pytest.raises(OSError, match="injected"):
         _write(fam, tok_dir, tok, "wiki", _docs("wiki", 80))
     assert (fam / sw.POINTER_NAME).read_bytes() == before and sw.current_generation(fam) == first
@@ -234,8 +261,8 @@ def test_crash_mid_write_keeps_previous_generation(prose_tok, tmp_path, monkeypa
     assert list(fam.glob(".staging-*")) == []
 
 
-def test_crash_between_rename_and_pointer_swap(prose_tok, tmp_path, monkeypatch):
-    tok_dir, tok = prose_tok
+def test_crash_between_rename_and_pointer_swap(sep_tok, tmp_path, monkeypatch):
+    tok_dir, tok = sep_tok
     fam = tmp_path / "fam"
     _write(fam, tok_dir, tok, "wiki", _docs("wiki", 40))
     first = sw.current_generation(fam)
@@ -244,7 +271,7 @@ def test_crash_between_rename_and_pointer_swap(prose_tok, tmp_path, monkeypatch)
         raise OSError("injected crash before the pointer swap")
 
     monkeypatch.setattr(sw, "_write_pointer", boom)
-    with pytest.raises(OSError, match="injected"):
+    with pytest.raises(sw.ShardWriterError, match="publish_generation"):
         _write(fam, tok_dir, tok, "wiki", _docs("wiki", 80))
     assert sw.current_generation(fam) == first
     verify_manifest(first, tokenizer_dir=tok_dir)
@@ -252,8 +279,8 @@ def test_crash_between_rename_and_pointer_swap(prose_tok, tmp_path, monkeypatch)
         verify_manifest(g, tokenizer_dir=tok_dir)
 
 
-def test_killed_writer_leaves_only_stale_staging(prose_tok, tmp_path):
-    tok_dir, tok = prose_tok
+def test_killed_writer_leaves_only_stale_staging(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
     fam = tmp_path / "fam"
     _write(fam, tok_dir, tok, "wiki", _docs("wiki", 40))
     first = sw.current_generation(fam)
@@ -269,8 +296,8 @@ def test_killed_writer_leaves_only_stale_staging(prose_tok, tmp_path):
     assert sw.remove_stale_staging(fam) == [".staging-deadbeef"]
 
 
-def test_second_generation_swaps_pointer(prose_tok, tmp_path):
-    tok_dir, tok = prose_tok
+def test_second_generation_swaps_pointer(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
     fam = tmp_path / "fam"
     _write(fam, tok_dir, tok, "wiki", _docs("wiki", 40))
     first = sw.current_generation(fam)
@@ -287,8 +314,8 @@ def _shard_bytes(fam):
     return gen.name, [(_read_shard(gen, s["filename"])).tobytes() for s in [man["shards"]["val"], *man["shards"]["train_shards"]]]
 
 
-def test_shuffle_is_deterministic_and_seed_dependent(prose_tok, tmp_path):
-    tok_dir, tok = prose_tok
+def test_shuffle_is_deterministic_and_seed_dependent(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
     docs = _docs("wiki", 70)
     _write(tmp_path / "a", tok_dir, tok, "wiki", docs, shuffle_buffer=16, seed=5)
     _write(tmp_path / "b", tok_dir, tok, "wiki", docs, shuffle_buffer=16, seed=5)
@@ -305,8 +332,8 @@ def test_shuffle_is_deterministic_and_seed_dependent(prose_tok, tmp_path):
     assert order(tmp_path / "a") != order(tmp_path / "d")
 
 
-def test_licence_counts_and_takedown_lookup(prose_tok, tmp_path):
-    tok_dir, tok = prose_tok
+def test_licence_counts_and_takedown_lookup(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
     docs = _docs("papers", 45, licences=("cc0-1.0", "mit", "cc-by-4.0"))
     _write(tmp_path / "fam", tok_dir, tok, "papers", docs)
     gen = sw.current_generation(tmp_path / "fam")
@@ -330,15 +357,15 @@ def test_licence_counts_and_takedown_lookup(prose_tok, tmp_path):
     assert {"shard", "token_offset", "token_length", "doc_index", "split"} <= set(row)
 
 
-def test_empty_validation_is_refused(prose_tok, tmp_path):
-    tok_dir, tok = prose_tok
+def test_empty_validation_is_refused(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
     with pytest.raises(sw.ShardWriterError, match="validation"):
         _write(tmp_path / "fam", tok_dir, tok, "wiki", _docs("wiki", 3), val_frac=1e-9)
     assert not (tmp_path / "fam" / sw.POINTER_NAME).exists()
 
 
-def test_shards_are_bounded(prose_tok, tmp_path):
-    tok_dir, tok = prose_tok
+def test_shards_are_bounded(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
     docs = _docs("wiki", 120)
     _write(tmp_path / "fam", tok_dir, tok, "wiki", docs, shard_tokens=300)
     gen = sw.current_generation(tmp_path / "fam")
@@ -348,3 +375,266 @@ def test_shards_are_bounded(prose_tok, tmp_path):
     assert len(man["shards"]["train_shards"]) > 3
     for info in man["shards"]["train_shards"]:
         assert 300 <= info["num_tokens"] < 300 + longest or info is man["shards"]["train_shards"][-1]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# review cycle 1
+# ---------------------------------------------------------------------------------------------------------------
+def test_clean_exit_without_close_raises_and_discards(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
+    fam = tmp_path / "fam"
+    with pytest.raises(sw.ShardWriterError, match="without close"):
+        with sw.FamilyShardWriter(fam, tok, tok_dir, "wiki", sources=SOURCES, gate_config_sha256=GATE) as w:
+            d = _docs("wiki", 1)[0]
+            w.add_document(sw.encode_bodies(tok, "wiki", [(None, d["text"])])[0], d)
+    assert not (fam / sw.POINTER_NAME).exists() and list(fam.glob(".staging-*")) == []
+
+
+def test_source_validation(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
+    mk = lambda srcs: sw.FamilyShardWriter(tmp_path / "x", tok, tok_dir, "wiki", sources=srcs, gate_config_sha256=GATE)  # noqa: E731
+    good = dict(SOURCES[0])
+    for bad, pat in (({**good, "revision": "main"}, "40-character"), ({**good, "revision": "A" * 40}, "40-character"),
+                     ({k: v for k, v in good.items() if k != "name"}, "name"),
+                     ({k: v for k, v in good.items() if k != "dataset_id"}, "dataset_id"),
+                     ({**FIXED, "licence_url": None}, "licence_url"), ({**FIXED, "attribution_text": " "}, "attribution_text")):
+        with pytest.raises(sw.ShardWriterError, match=pat):
+            mk([bad])
+    with pytest.raises(sw.ShardWriterError, match="duplicate source"):
+        mk([good, good])
+    with pytest.raises(sw.ShardWriterError):
+        mk([])
+    mk([FIXED]).abort()  # a complete fixed-licence entry is accepted
+
+
+def test_unknown_source_id_is_refused_and_sources_are_in_the_manifest(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
+    w = sw.FamilyShardWriter(tmp_path / "fam", tok, tok_dir, "wiki", sources=[FIXED], gate_config_sha256=GATE)
+    d = _docs("wiki", 1)[0]
+    with pytest.raises(sw.ShardWriterError, match="source_id 'toy' has no entry"):
+        w.add_document([5], d)
+    w.abort()
+    docs = [{**d, "source_id": "fixed", "licence": "cc0-1.0"} for d in _docs("wiki", 30)]
+    man = _write(tmp_path / "ok", tok_dir, tok, "wiki", docs, sources=[FIXED])
+    gen = sw.current_generation(tmp_path / "ok")
+    on_disk = json.loads((gen / "manifest.json").read_text())
+    entry = on_disk["sources"][0]
+    assert (entry["name"], entry["revision"], entry["licence_url"], entry["attribution_text"]) == \
+        ("fixed", "c" * 40, "https://example.org/cc0", "Fixed data, CC0.")
+    meta = pq.read_table(gen / on_disk["shards"]["val"]["doc_meta"]["filename"]).to_pylist()
+    assert {r["source"] for r in meta} <= {e["name"] for e in on_disk["sources"]}
+
+
+def test_source_spec_to_dict_is_accepted(sep_tok, tmp_path):
+    from v5 import stream_source as ss
+
+    tok_dir, tok = sep_tok
+    spec = ss.parse_spec({"schema": ss.SCHEMA, "name": "toy", "dataset_id": "org/toy", "revision": "d" * 40,
+                          "file_globs": ["data/*.parquet"], "text_field": "text", "licence": "cc0-1.0",
+                          "licence_url": "https://example.org/l", "attribution_text": "Toy.", "family": "wiki",
+                          "provenance": "human", "max_download_bytes": 1000})
+    _write(tmp_path / "fam", tok_dir, tok, "wiki", [{**d, "licence": "cc0-1.0"} for d in _docs("wiki", 30)],
+           sources=[spec.to_dict()])
+    man = json.loads((sw.current_generation(tmp_path / "fam") / "manifest.json").read_text())
+    assert man["sources"][0]["revision"] == "d" * 40
+
+
+def test_pointer_swap_retries_permission_errors(sep_tok, tmp_path, monkeypatch):
+    tok_dir, tok = sep_tok
+    fam = tmp_path / "fam"
+    _write(fam, tok_dir, tok, "wiki", _docs("wiki", 40))
+    real, fails, sleeps = sw.os.replace, {"n": 4}, []
+
+    def flaky(src, dst):
+        if str(dst).endswith(sw.POINTER_NAME) and fails["n"] > 0:
+            fails["n"] -= 1
+            raise PermissionError(5, "Access is denied")
+        return real(src, dst)
+
+    monkeypatch.setattr(sw.os, "replace", flaky)
+    monkeypatch.setattr(sw, "_SLEEP", sleeps.append)
+    man = _write(fam, tok_dir, tok, "wiki", _docs("wiki", 80))
+    assert len(sleeps) == 4 and sw.current_generation(fam).name == man["_generation"]
+    assert sw.REPLACE_TRIES >= 10 and 4.0 <= sw.REPLACE_TRIES * sw.REPLACE_DELAY_S <= 6.0
+
+
+def test_failed_swap_then_publish_generation_repoints(sep_tok, tmp_path, monkeypatch):
+    tok_dir, tok = sep_tok
+    fam = tmp_path / "fam"
+    _write(fam, tok_dir, tok, "wiki", _docs("wiki", 40))
+    first = sw.current_generation(fam)
+    real = sw.os.replace
+    monkeypatch.setattr(sw, "_SLEEP", lambda _s: None)
+
+    def always(src, dst):
+        if str(dst).endswith(sw.POINTER_NAME):
+            raise PermissionError(5, "Access is denied")
+        return real(src, dst)
+
+    monkeypatch.setattr(sw.os, "replace", always)
+    with pytest.raises(sw.ShardWriterError, match="publish_generation"):
+        _write(fam, tok_dir, tok, "wiki", _docs("wiki", 80))
+    monkeypatch.setattr(sw.os, "replace", real)
+    assert sw.current_generation(fam) == first
+    pending = sw.unreferenced_generations(fam)
+    assert len(pending) == 1 and sw.list_generations(fam) == sorted([first.name, pending[0]])
+    assert list(fam.glob("CURRENT.json.*.tmp")) == []
+    assert sw.publish_generation(fam, pending[0]).name == pending[0]
+    assert sw.current_generation(fam).name == pending[0] and sw.unreferenced_generations(fam) == [first.name]
+    sw.publish_generation(fam, first.name)  # roll back works the same way
+    assert sw.current_generation(fam) == first
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="an open file blocks os.replace only on Windows")
+def test_reader_holding_pointer_open_during_publish(sep_tok, tmp_path, monkeypatch):
+    tok_dir, tok = sep_tok
+    fam = tmp_path / "fam"
+    _write(fam, tok_dir, tok, "wiki", _docs("wiki", 40))
+    first = sw.current_generation(fam)
+    reader = open(fam / sw.POINTER_NAME, "rb")
+    calls = []
+
+    def sleeper(_s):
+        calls.append(1)
+        if len(calls) == 2:
+            reader.close()
+
+    monkeypatch.setattr(sw, "_SLEEP", sleeper)
+    try:
+        man = _write(fam, tok_dir, tok, "wiki", _docs("wiki", 80))
+    finally:
+        reader.close()
+    assert len(calls) >= 2 and sw.current_generation(fam).name == man["_generation"] != first.name
+    # reader that never lets go: close() fails clearly, then a later publish_generation succeeds
+    reader = open(fam / sw.POINTER_NAME, "rb")
+    monkeypatch.setattr(sw, "_SLEEP", lambda _s: None)
+    try:
+        with pytest.raises(sw.ShardWriterError, match="publish_generation"):
+            _write(fam, tok_dir, tok, "wiki", _docs("wiki", 120))
+    finally:
+        reader.close()
+    newest = [n for n in sw.unreferenced_generations(fam) if n != first.name][0]
+    assert sw.publish_generation(fam, newest).name == newest
+
+
+def test_publish_generation_refuses_bad_generations(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
+    fam = tmp_path / "fam"
+    _write(fam, tok_dir, tok, "wiki", _docs("wiki", 40))
+    gen = sw.current_generation(fam)
+    with pytest.raises(sw.ShardWriterError, match="does not exist"):
+        sw.publish_generation(fam, "gen-nope")
+    for bad in ("..", "a:b", "a/b", ".hidden", ""):
+        with pytest.raises(sw.ShardWriterError, match="invalid generation"):
+            sw.publish_generation(fam, bad)
+    with pytest.raises(sw.ShardWriterError, match="invalid generation"):
+        sw.FamilyShardWriter(fam, tok, tok_dir, "wiki", sources=SOURCES, gate_config_sha256=GATE, generation="x:y")
+    man = json.loads((gen / "manifest.json").read_text())
+    shard = gen / man["shards"]["train_shards"][0]["filename"]
+    raw = bytearray(shard.read_bytes())
+    raw[0] ^= 0xFF
+    shard.write_bytes(bytes(raw))
+    with pytest.raises(ValueError, match="SHA-256"):
+        sw.publish_generation(fam, gen.name)
+
+
+def test_pointer_digest_and_doc_meta_tampering_are_detected(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
+    fam = tmp_path / "fam"
+    _write(fam, tok_dir, tok, "wiki", _docs("wiki", 40))
+    gen = sw.current_generation(fam)
+    man = json.loads((gen / "manifest.json").read_text())
+    meta = gen / man["shards"]["val"]["doc_meta"]["filename"]
+    good = meta.read_bytes()
+    meta.write_bytes(good + b"x")
+    with pytest.raises(sw.ShardWriterError, match="sha256"):
+        sw.find_documents(fam, ids=["toy/1"])
+    meta.write_bytes(good)
+    assert sw.find_documents(fam, ids=["toy/1"])
+    (gen / "manifest.json").write_text(json.dumps({**man, "family": "qa"}))
+    with pytest.raises(sw.ShardWriterError, match="manifest_sha256"):
+        sw.current_generation(fam)
+
+
+def test_injected_dedup_checker(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
+
+    class Index:
+        def __init__(self):
+            self.ids = {"toy/7"}
+
+        def seen(self, i):
+            if i in self.ids:
+                return True
+            self.ids.add(i)
+            return False
+
+    w = sw.FamilyShardWriter(tmp_path / "fam", tok, tok_dir, "wiki", sources=SOURCES, gate_config_sha256=GATE, dedup=Index())
+    docs = _docs("wiki", 8)
+    for d in docs[:7]:
+        w.add_document([5, 6], d)
+    with pytest.raises(sw.ShardWriterError, match="duplicate document id"):
+        w.add_document([5, 6], docs[7])
+    assert len(w._id_keys) == 0  # no in-RAM id set when the checker is injected
+    w.abort()
+
+
+def test_text_sha_validation_and_record_not_retained(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
+    d = _docs("wiki", 1)[0]
+    w = sw.FamilyShardWriter(tmp_path / "fam", tok, tok_dir, "wiki", sources=SOURCES, gate_config_sha256=GATE,
+                             shuffle_buffer=8)
+    with pytest.raises(sw.ShardWriterError, match="text_sha256"):
+        w.add_document([5], {k: v for k, v in d.items() if k != "text"} | {"text_sha256": "XYZ"})
+    w.add_document([5, 6], d)
+    arr, meta = w._buffer[0]
+    assert not hasattr(meta, "__dict__") and not any(isinstance(getattr(meta, k), dict) for k in meta.__slots__)
+    assert "Document number" not in repr([getattr(meta, k) for k in meta.__slots__])
+    w.abort()
+
+
+def test_shuffle_buffer_is_capped_by_tokens(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
+    w = sw.FamilyShardWriter(tmp_path / "fam", tok, tok_dir, "wiki", sources=SOURCES, gate_config_sha256=GATE,
+                             shuffle_buffer=1000, shuffle_buffer_tokens=50)
+    for d in _docs("wiki", 40):
+        w.add_document(list(range(5, 15)), d)  # 12 tokens framed
+        assert w._buffer_tokens <= 50 and len(w._buffer) <= 4
+    w.abort()
+
+
+def test_doc_meta_is_written_in_row_groups(sep_tok, tmp_path, monkeypatch):
+    tok_dir, tok = sep_tok
+    monkeypatch.setattr(sw, "DOC_META_ROW_GROUP", 7)
+    _write(tmp_path / "fam", tok_dir, tok, "wiki", _docs("wiki", 60), shard_tokens=10_000_000, val_frac=0.4)
+    gen = sw.current_generation(tmp_path / "fam")
+    man = json.loads((gen / "manifest.json").read_text())
+    info = man["shards"]["train_shards"][0]
+    pf = pq.ParquetFile(str(gen / info["doc_meta"]["filename"]))
+    assert pf.num_row_groups > 1 and pf.metadata.num_rows == info["raw_docs"]
+    assert [r["doc_index"] for r in pf.read().to_pylist()] == list(range(info["raw_docs"]))
+    assert len(sw.find_documents(tmp_path / "fam", licences=["mit", "cc0-1.0", "cc-by-4.0"])) == 60
+
+
+def test_split_seed_is_separate_from_shuffle_seed(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
+    docs = _docs("wiki", 80)
+    _write(tmp_path / "a", tok_dir, tok, "wiki", docs, seed=1, split_seed=9)
+    _write(tmp_path / "b", tok_dir, tok, "wiki", docs, seed=2, split_seed=9)
+    _write(tmp_path / "c", tok_dir, tok, "wiki", docs, seed=1, split_seed=10)
+    val = lambda f: sorted(r["id"] for r in pq.read_table(  # noqa: E731
+        sw.current_generation(tmp_path / f) / "val.doc_meta.parquet").to_pylist() and
+        [r for r in pq.read_table(sw.current_generation(tmp_path / f) / "val.doc_meta.parquet").to_pylist()])
+    assert val("a") == val("b") != val("c")
+    man = json.loads((sw.current_generation(tmp_path / "a") / "manifest.json").read_text())
+    assert man["split_seed"] == 9 and man["shuffle"]["seed"] == 1
+    assert sw.DEFAULT_SPLIT_SEED == 20261206
+
+
+def test_code_path_column(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
+    _write(tmp_path / "fam", tok_dir, tok, "code", _docs("code", 30))
+    rows = sw.find_documents(tmp_path / "fam", licences=["mit", "cc0-1.0", "cc-by-4.0"])
+    assert all(r["path"] == f"pkg/mod{r['id'].split('/')[1]}.py" for r in rows)
+    _write(tmp_path / "prose", tok_dir, tok, "wiki", _docs("wiki", 30))
+    assert all(r["path"] is None for r in sw.find_documents(tmp_path / "prose", licences=["mit"]))
